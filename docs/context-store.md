@@ -126,7 +126,11 @@ counts only restored tokens.
 
 A dedicated thread owns the bundled SQLite connection in WAL mode with
 `synchronous=NORMAL`. The daemon holds an exclusive process-owner `flock` lock
-in the `<database>.owner` sidecar file beside the database. A completed child
+in the `<database>.owner` sidecar file beside the database. A second thread
+opens the same canonical database path read-only and checks that it found the
+writer's file in WAL mode. Cache probes read history there, so they never
+wait behind a write. The reader closes before the writer, which closes last
+and checkpoints the log. A completed child
 extends retention for the ancestors it needs. An expired or missing parent
 causes a continuation error.
 Temporary response history lives in memory for the WebSocket lifetime and

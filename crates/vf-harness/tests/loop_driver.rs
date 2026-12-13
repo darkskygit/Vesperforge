@@ -239,6 +239,7 @@ impl Fixture {
             data_dir: dir.path().join("state"),
             model: model.clone(),
             registry: registry.clone(),
+            streams: None,
         })
         .unwrap();
         let addr = kernel

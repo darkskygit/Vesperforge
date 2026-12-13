@@ -1,0 +1,977 @@
+//! The session index: the summaries a person picks a session from, the title and archive flag
+//! a person sets, and the one title the kernel makes for a session nobody named.
+//!
+//! A summary reads session metadata and never moves a head, a branch revision or the time the
+//! list sorts by. `meta_rev` versions the metadata a person edits, so a change made from a stale
+//! view fails and the view refreshes instead of overwriting it.
+
+use std::collections::HashMap;
+
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use vf_harness_proto::events::{Envelope, ServerEvent};
+use vf_harness_proto::tree::{Node, NodeKind, SessionAddr};
+
+use super::model::{Effort, ModelSelection, TitleInput, TitleTurn};
+use super::{KernelError, LIVE, SessionKernel, team, tree};
+use crate::builtin::session::SESSION_TOOLS;
+use crate::ext::ToolOutput;
+
+/// Largest page a list request returns.
+pub const MAX_PAGE: usize = 100;
+const DEFAULT_PAGE: usize = 50;
+/// Longest title a person can set, in characters.
+pub const MAX_TITLE_CHARS: usize = 200;
+/// Characters kept of the text a summary shows when the session has no title, and of its preview.
+const EXCERPT_CHARS: usize = 160;
+/// User turns a session completes before the kernel makes its title.
+const TITLE_TURNS: usize = 3;
+/// Characters of one question or answer a title request carries.
+const TITLE_PART_CHARS: usize = 400;
+/// Characters a generated title keeps.
+const GENERATED_TITLE_CHARS: usize = 80;
+
+/// What a row shows at its end, strongest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStatus {
+    /// A tool call waits for an approval.
+    AsksYou,
+    Running,
+    /// The last run failed.
+    Failed,
+    Idle,
+}
+
+/// One row of the session list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub uid: String,
+    pub workspace: String,
+    /// The title a person set, else the start of the first user message, else empty.
+    pub title: String,
+    pub archived: bool,
+    pub meta_rev: u64,
+    pub branch_count: u64,
+    /// The latest user or assistant text on the active branch.
+    pub preview: String,
+    pub status: SessionStatus,
+    /// The last time a branch of the session moved. Titles and archiving never change it.
+    pub updated_ms: i64,
+    /// The team the row stands for, when the session leads one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<TeamListing>,
+}
+
+/// What a team row adds. The row's preview, status and time cover every member, and its preview
+/// is the newest post of the main view, never a member's own output.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamListing {
+    pub id: i64,
+    pub members: u64,
+    /// The member session that wrote the post in the preview, or `None` for a person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_from: Option<String>,
+}
+
+/// One page of the list, newest first. `next` continues it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPage {
+    pub sessions: Vec<SessionSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionQuery {
+    /// Lists archived sessions instead of the others.
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// The `next` of the page before.
+    #[serde(default)]
+    pub after: Option<String>,
+}
+
+/// A change a person makes to the metadata of one session.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionUpdate {
+    pub expected_meta_rev: u64,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub archived: Option<bool>,
+}
+
+/// Sessions a person sees in the list: every session outside a team, and the lead of each team,
+/// which stands for its members.
+const LISTED: &str = "(NOT EXISTS (SELECT 1 FROM member m WHERE m.session_id = s.id)
+     OR t.id IS NOT NULL)";
+
+/// The sessions a row covers: the session, and every member of the team it leads.
+const COVERED: &str = "SELECT s.id UNION ALL SELECT m.session_id FROM member m
+     WHERE m.team_id = t.id AND m.session_id <> s.id";
+
+/// A post a member of the row's team sent to the person and asked a reply for, which no post of
+/// the person answers yet.
+const TEAM_ASKS: &str = "EXISTS (SELECT 1 FROM message q JOIN node n ON n.id = q.source_node
+     JOIN member x ON x.session_id = n.session_id
+     WHERE x.team_id = t.id AND q.target = 'user' AND q.needs_reply
+     AND NOT EXISTS (SELECT 1 FROM message a WHERE a.reply_to = q.id AND a.source_node IS NULL))";
+
+fn summary_sql(filter: &str) -> String {
+    format!(
+        "SELECT * FROM (
+             SELECT s.id, s.uid, s.workspace_root, s.title, s.archived, s.meta_rev,
+                 (SELECT COUNT(*) FROM branch b WHERE b.session_id = s.id),
+                 COALESCE((SELECT MAX(b.updated_ms) FROM branch b WHERE b.session_id IN ({COVERED})),
+                     s.created_ms) AS updated_ms,
+                 CASE
+                     WHEN EXISTS (SELECT 1 FROM exec e JOIN run r ON r.id = e.run_id
+                         WHERE r.session_id IN ({COVERED}) AND r.{active} AND e.state = 'awaiting')
+                         OR {TEAM_ASKS} THEN 'asks_you'
+                     WHEN EXISTS (SELECT 1 FROM run r WHERE r.session_id IN ({COVERED}) AND r.{live})
+                         THEN 'running'
+                     WHEN (SELECT r.status FROM run r WHERE r.session_id IN ({COVERED})
+                         ORDER BY r.id DESC LIMIT 1) = 'failed' THEN 'failed'
+                     ELSE 'idle'
+                 END,
+                 (SELECT b.head_node_id FROM branch b WHERE b.session_id = s.id AND b.id = s.active_branch),
+                 t.id AS team_id,
+                 (SELECT COUNT(*) FROM member m WHERE m.team_id = t.id)
+             FROM session s LEFT JOIN team t ON t.lead_session_id = s.id WHERE {LISTED}
+         ) {filter}",
+        active = super::ACTIVE,
+        live = LIVE,
+    )
+}
+
+/// Posts of the main view of `team`: from a person, or from a member to the person.
+const MAIN_POSTS: &str =
+    "SELECT m.body, s.uid FROM message m LEFT JOIN node n ON n.id = m.source_node
+     LEFT JOIN session s ON s.id = n.session_id
+     WHERE ((m.target = 'user' AND EXISTS (SELECT 1 FROM member x
+             WHERE x.session_id = n.session_id AND x.team_id = ?1))
+         OR (m.source_node IS NULL AND EXISTS (SELECT 1 FROM delivery d JOIN member x
+             ON x.session_id = d.recipient WHERE d.message_id = m.id AND x.team_id = ?1)))";
+
+/// The newest post of the main view of `team` and the member that wrote it.
+fn team_preview(conn: &Connection, team: i64) -> Result<(String, Option<String>), KernelError> {
+    let post: Option<(String, Option<String>)> = conn
+        .query_row(
+            &format!("{MAIN_POSTS} ORDER BY m.id DESC LIMIT 1"),
+            [team],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    Ok(post
+        .map(|(body, from)| (excerpt(&body), from))
+        .unwrap_or_default())
+}
+
+/// The first post a person made to `team`, which is the brief that started it.
+fn team_brief(conn: &Connection, team: i64) -> Result<String, KernelError> {
+    let body: Option<String> = conn
+        .query_row(
+            &format!("{MAIN_POSTS} AND m.source_node IS NULL ORDER BY m.id LIMIT 1"),
+            [team],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(body.as_deref().map(excerpt).unwrap_or_default())
+}
+
+/// Collapses whitespace and keeps the first `EXCERPT_CHARS` characters.
+fn excerpt(text: &str) -> String {
+    let mut out = String::new();
+    for (count, word) in text.split_whitespace().enumerate() {
+        if out.chars().count() >= EXCERPT_CHARS {
+            break;
+        }
+        if count > 0 {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out.chars().take(EXCERPT_CHARS).collect()
+}
+
+/// The newest non-empty user or assistant text at or above `head`.
+fn preview(conn: &Connection, head: Option<i64>) -> Result<String, KernelError> {
+    let Some(head) = head else {
+        return Ok(String::new());
+    };
+    let body: Option<String> = conn
+        .query_row(
+            "WITH RECURSIVE up(id, parent_id, kind, body, depth) AS (
+                 SELECT id, parent_id, kind, body, 0 FROM node WHERE id = ?1
+                 UNION ALL
+                 SELECT n.id, n.parent_id, n.kind, n.body, up.depth + 1 FROM node n
+                 JOIN up ON n.id = up.parent_id
+                 WHERE up.kind NOT IN ('user', 'assistant') OR TRIM(up.body) = ''
+             )
+             SELECT body FROM up WHERE kind IN ('user', 'assistant') AND TRIM(body) <> ''
+             ORDER BY depth LIMIT 1",
+            [head],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(body.as_deref().map(excerpt).unwrap_or_default())
+}
+
+fn first_user_text(conn: &Connection, session: i64) -> Result<String, KernelError> {
+    let body: Option<String> = conn
+        .query_row(
+            "SELECT body FROM node WHERE session_id = ?1 AND kind = 'user' AND TRIM(body) <> ''
+             ORDER BY id LIMIT 1",
+            [session],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(body.as_deref().map(excerpt).unwrap_or_default())
+}
+
+/// Reads the rows `sql` selects, with its parameters, as summaries and their session IDs.
+fn summaries(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<(i64, SessionSummary)>, KernelError> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt
+        .query_map(params, |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, bool>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, Option<i64>>(9)?,
+                row.get::<_, Option<i64>>(10)?,
+                row.get::<_, i64>(11)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(
+            |(
+                id,
+                uid,
+                workspace,
+                title,
+                archived,
+                meta_rev,
+                branches,
+                updated_ms,
+                status,
+                head,
+                team,
+                members,
+            )| {
+                let title = match team {
+                    _ if !title.is_empty() => title,
+                    Some(team) => team_brief(conn, team)?,
+                    None => first_user_text(conn, id)?,
+                };
+                let (preview, team) = match team {
+                    Some(team) => {
+                        let (preview, last_from) = team_preview(conn, team)?;
+                        let listing = TeamListing {
+                            id: team,
+                            members: members.max(0) as u64,
+                            last_from,
+                        };
+                        (preview, Some(listing))
+                    }
+                    None => (preview(conn, head)?, None),
+                };
+                let status = match status.as_str() {
+                    "asks_you" => SessionStatus::AsksYou,
+                    "running" => SessionStatus::Running,
+                    "failed" => SessionStatus::Failed,
+                    _ => SessionStatus::Idle,
+                };
+                Ok((
+                    id,
+                    SessionSummary {
+                        uid,
+                        workspace,
+                        title,
+                        archived,
+                        meta_rev: meta_rev.max(0) as u64,
+                        branch_count: branches.max(0) as u64,
+                        preview,
+                        status,
+                        updated_ms,
+                        team,
+                    },
+                ))
+            },
+        )
+        .collect()
+}
+
+fn cursor(updated_ms: i64, id: i64) -> String {
+    format!("{updated_ms}.{id}")
+}
+
+fn parse_cursor(raw: &str) -> Result<(i64, i64), KernelError> {
+    raw.split_once('.')
+        .and_then(|(time, id)| Some((time.parse().ok()?, id.parse().ok()?)))
+        .ok_or_else(|| KernelError::Invalid("invalid session list cursor".into()))
+}
+
+/// Checks a title a person sets and returns it trimmed.
+fn checked_title(raw: &str) -> Result<String, KernelError> {
+    let title = raw.trim();
+    if title.is_empty() {
+        return Err(KernelError::Invalid("title must not be empty".into()));
+    }
+    if title.chars().count() > MAX_TITLE_CHARS {
+        return Err(KernelError::Invalid(format!(
+            "title must be at most {MAX_TITLE_CHARS} characters"
+        )));
+    }
+    if title.chars().any(char::is_control) {
+        return Err(KernelError::Invalid(
+            "title must not contain control characters".into(),
+        ));
+    }
+    Ok(title.to_owned())
+}
+
+/// Whether a run of `session` may name it: a session outside a team, or the lead of a team, which
+/// names the team in the list. Another member never names it.
+pub(super) fn names_itself(conn: &Connection, session: i64) -> Result<bool, KernelError> {
+    Ok(conn.query_row(
+        "SELECT NOT EXISTS (SELECT 1 FROM member WHERE session_id = ?1)
+            OR EXISTS (SELECT 1 FROM team WHERE lead_session_id = ?1)",
+        [session],
+        |row| row.get(0),
+    )?)
+}
+
+fn session_patch(
+    tx: &Transaction<'_>,
+    session: i64,
+    addr: &SessionAddr,
+    key: &str,
+    value: Value,
+) -> Result<Envelope, KernelError> {
+    tree::log(
+        tx,
+        session,
+        None,
+        addr,
+        None,
+        ServerEvent::DocPatch {
+            session_uid: addr.session.clone(),
+            scope: "session_meta".to_owned(),
+            plugin_id: SESSION_TOOLS.to_owned(),
+            branch_id: Some(addr.branch.clone()),
+            key: Some(key.to_owned()),
+            value,
+        },
+    )
+}
+
+/// Commits the title a `set_title` call of `session` gives, in the transaction of its receipt,
+/// and returns the receipt. A title a person set stays, and so does the title of an archived
+/// session. The title never moves a head, a branch revision or the time the list sorts by.
+pub(super) fn title_in_tx(
+    tx: &Transaction<'_>,
+    session: i64,
+    addr: &SessionAddr,
+    raw: &str,
+    envs: &mut Vec<Envelope>,
+) -> Result<ToolOutput, KernelError> {
+    let title = match checked_title(raw) {
+        Ok(title) => title,
+        Err(err) => return Ok(ToolOutput::error(err.to_string())),
+    };
+    if !names_itself(tx, session)? {
+        return Ok(ToolOutput::error("only the lead names its team"));
+    }
+    let (source, archived): (String, bool) = tx.query_row(
+        "SELECT title_source, archived FROM session WHERE id = ?1",
+        [session],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if source == "user" {
+        return Ok(ToolOutput::error(
+            "the person named this session, so its title stays",
+        ));
+    }
+    if archived {
+        return Ok(ToolOutput::error("the session is archived"));
+    }
+    let meta_rev: i64 = tx.query_row(
+        "UPDATE session SET title = ?2, title_source = 'agent', meta_rev = meta_rev + 1
+         WHERE id = ?1 RETURNING meta_rev",
+        params![session, title],
+        |row| row.get(0),
+    )?;
+    // Lists refresh from this event instead of waiting for the next turn.
+    envs.push(session_patch(
+        tx,
+        session,
+        addr,
+        "title",
+        json!({ "title": title, "title_source": "agent", "meta_rev": meta_rev }),
+    )?);
+    Ok(ToolOutput::ok(json!({ "title": title }).to_string()))
+}
+
+/// Whether `node` is a user message a person typed as a new turn. A steer adds to a running turn.
+fn starts_turn(node: &Node) -> bool {
+    node.kind == NodeKind::User
+        && !node
+            .meta
+            .as_ref()
+            .is_some_and(|meta| meta["steered"] == true)
+}
+
+fn clip(text: &str, chars: usize) -> String {
+    text.trim().chars().take(chars).collect()
+}
+
+/// The visible start of a conversation: its first three turns, each the person's text and the
+/// answer they saw. A team shows the person only what its lead sends to them. Tool calls and
+/// results, reasoning, attachments and host sections never go in, and each part is clipped.
+/// When `sent_to_user` is `Some`, the session is a team lead and only committed `send(to="user")`
+/// calls present in that map count as visible answers.
+pub(super) fn title_input(
+    path: &[Node],
+    sent_to_user: Option<&HashMap<i64, String>>,
+) -> TitleInput {
+    let mut turns: Vec<TitleTurn> = Vec::new();
+    for node in path {
+        let answer = match node.kind {
+            NodeKind::User if starts_turn(node) => {
+                if turns.len() == TITLE_TURNS {
+                    break;
+                }
+                turns.push(TitleTurn {
+                    question: clip(&node.body, TITLE_PART_CHARS),
+                    answer: String::new(),
+                });
+                continue;
+            }
+            NodeKind::Assistant if sent_to_user.is_none() => node.body.as_str(),
+            NodeKind::ToolCall => {
+                let Some(sent) = sent_to_user else {
+                    continue;
+                };
+                match sent.get(&node.id) {
+                    Some(body) => body.as_str(),
+                    None => continue,
+                }
+            }
+            _ => continue,
+        };
+        if let Some(turn) = turns.last_mut()
+            && turn.answer.chars().count() < TITLE_PART_CHARS
+        {
+            if !turn.answer.is_empty() {
+                turn.answer.push('\n');
+            }
+            turn.answer.push_str(answer.trim());
+            turn.answer = clip(&turn.answer, TITLE_PART_CHARS);
+        }
+    }
+    TitleInput { turns }
+}
+
+/// Committed `send(to="user")` bodies of `session` whose execution finished (`exec.state = 'done'`).
+fn committed_user_sends(
+    conn: &Connection,
+    session: i64,
+) -> Result<HashMap<i64, String>, KernelError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT m.source_node, m.body
+         FROM message m
+         JOIN exec e ON e.call_node_id = m.source_node
+         JOIN node n ON n.id = m.source_node
+         WHERE n.session_id = ?1
+           AND m.sender_scope = 'call'
+           AND m.target = 'user'
+           AND e.state = 'done'",
+    )?;
+    let rows = stmt.query_map([session], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
+}
+
+/// The title a backend wrote, made fit for the list: its first line without a label, quotes or
+/// markup, one space between words and at most 80 characters. `None` when nothing is left.
+pub(super) fn clean_title(raw: &str) -> Option<String> {
+    let line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let line = line.trim_start_matches('#').trim();
+    let line = match line.split_once(':') {
+        Some((label, rest)) if label.trim().eq_ignore_ascii_case("title") => rest,
+        _ => line,
+    };
+    let line = line
+        .trim()
+        .trim_matches(|ch: char| {
+            matches!(ch, '"' | '\'' | '`' | '*' | '_' | '\u{201c}' | '\u{201d}')
+        })
+        .trim_end_matches('.');
+    let words: Vec<&str> = line
+        .split(|ch: char| ch.is_whitespace() || ch.is_control())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let title: String = words
+        .join(" ")
+        .chars()
+        .take(GENERATED_TITLE_CHARS)
+        .collect();
+    let title = title.trim_end().to_owned();
+    (!title.is_empty()).then_some(title)
+}
+
+/// What a claimed title is made from, and the metadata version the claim saw.
+struct TitleClaim {
+    input: TitleInput,
+    meta_rev: i64,
+}
+
+/// Claims the one generated title of `session` when it completed three user turns on `addr` and
+/// nobody named it. The claim is durable, so a crash after it never makes a second request.
+fn claim_title(
+    tx: &Transaction<'_>,
+    session: i64,
+    addr: &SessionAddr,
+) -> Result<Option<TitleClaim>, KernelError> {
+    let row: Option<(i64, bool)> = tx
+        .query_row(
+            "SELECT meta_rev, EXISTS (SELECT 1 FROM team WHERE lead_session_id = ?1)
+             FROM session WHERE id = ?1 AND title_source = 'empty' AND title_attempted = 0
+                 AND archived = 0",
+            [session],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((meta_rev, lead)) = row else {
+        return Ok(None);
+    };
+    if !names_itself(tx, session)? {
+        return Ok(None);
+    }
+    let head = tree::branch(tx, session, addr)?.head;
+    let path = tree::path(tx, &addr.session, head)?;
+    if path.iter().filter(|node| starts_turn(node)).count() < TITLE_TURNS {
+        return Ok(None);
+    }
+    let claimed = tx.execute(
+        "UPDATE session SET title_attempted = 1
+         WHERE id = ?1 AND title_attempted = 0 AND title_source = 'empty' AND archived = 0",
+        [session],
+    )?;
+    if claimed != 1 {
+        return Ok(None);
+    }
+    let sent_to_user = if lead {
+        Some(committed_user_sends(tx, session)?)
+    } else {
+        None
+    };
+    Ok(Some(TitleClaim {
+        input: title_input(&path, sent_to_user.as_ref()),
+        meta_rev,
+    }))
+}
+
+/// Commits a generated title when the session still has no title and its metadata did not change
+/// since the claim. A title a person or a run set wins.
+fn commit_generated(
+    tx: &Transaction<'_>,
+    session: i64,
+    addr: &SessionAddr,
+    title: &str,
+    meta_rev: i64,
+    envs: &mut Vec<Envelope>,
+) -> Result<(), KernelError> {
+    let committed: Option<i64> = tx
+        .query_row(
+            "UPDATE session SET title = ?2, title_source = 'generated', meta_rev = meta_rev + 1
+             WHERE id = ?1 AND title_source = 'empty' AND archived = 0 AND meta_rev = ?3
+             RETURNING meta_rev",
+            params![session, title, meta_rev],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(meta_rev) = committed {
+        envs.push(session_patch(
+            tx,
+            session,
+            addr,
+            "title",
+            json!({ "title": title, "title_source": "generated", "meta_rev": meta_rev }),
+        )?);
+    }
+    Ok(())
+}
+
+impl SessionKernel {
+    /// Called when a run of `addr` in `session` ended done. Once the session completed three user
+    /// turns and nobody named it, it claims the session's one generated title and makes it in the
+    /// background, outside every lease and transaction. A failed request leaves the session
+    /// untitled, so the list keeps showing its first message.
+    pub(in crate::kernel) fn offer_title(
+        &self,
+        addr: &SessionAddr,
+        session: i64,
+        selection: Option<&ModelSelection>,
+    ) {
+        if self.inner.model.titles().is_none() {
+            return;
+        }
+        let claim = match self.write(|tx| claim_title(tx, session, addr)) {
+            Ok(Some(claim)) => claim,
+            Ok(None) => return,
+            Err(err) => {
+                eprintln!("vf-harness: could not claim a title: {err}");
+                return;
+            }
+        };
+        // The title uses the session's model at its default effort.
+        let selection = selection.map(|selection| ModelSelection {
+            model: selection.model.clone(),
+            effort: Effort::Auto,
+        });
+        let kernel = self.clone();
+        let addr = addr.clone();
+        tokio::spawn(async move {
+            let model = kernel.inner.model.clone();
+            let Some(titles) = model.titles() else { return };
+            // In a team a title runs only on a stream that is free now. Otherwise it is skipped
+            // for good, since its claim already counts as the one attempt.
+            let stream = match kernel.team_budget(session) {
+                Ok(Some(_)) => match kernel.teams().try_stream_turn() {
+                    Some(stream) => Some(stream),
+                    None => return,
+                },
+                Ok(None) => None,
+                Err(err) => {
+                    eprintln!("vf-harness: could not read the team of a title: {err}");
+                    return;
+                }
+            };
+            let call = titles.generate(selection.as_ref(), &claim.input);
+            let raw = match kernel
+                .side_request(session, 0, 0, stream.as_ref(), call)
+                .await
+            {
+                Ok((turn, _)) => turn.text,
+                Err(err) => {
+                    eprintln!("vf-harness: could not make a title: {}", err.code());
+                    return;
+                }
+            };
+            let Some(title) = clean_title(&raw) else {
+                return;
+            };
+            let committed = kernel.write(|tx| {
+                let mut envs = Vec::new();
+                commit_generated(tx, session, &addr, &title, claim.meta_rev, &mut envs)?;
+                Ok(envs)
+            });
+            match committed {
+                Ok(envs) => kernel.emit(envs),
+                Err(err) => eprintln!("vf-harness: could not commit a title: {err}"),
+            }
+        });
+    }
+
+    /// One page of the sessions a person can pick, newest first and in a stable order.
+    pub fn list_sessions(&self, query: &SessionQuery) -> Result<SessionPage, KernelError> {
+        let limit = query.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
+        let after = query.after.as_deref().map(parse_cursor).transpose()?;
+        let (time, id) = after.unwrap_or((i64::MAX, i64::MAX));
+        let sql = summary_sql(
+            "WHERE archived = ?1 AND (updated_ms < ?2 OR (updated_ms = ?2 AND id < ?3))
+             ORDER BY updated_ms DESC, id DESC LIMIT ?4",
+        );
+        self.with_db(|conn| {
+            let mut rows = summaries(
+                conn,
+                &sql,
+                params![query.archived, time, id, limit as i64 + 1],
+            )?;
+            let next = (rows.len() > limit).then(|| {
+                rows.truncate(limit);
+                let (id, last) = &rows[limit - 1];
+                cursor(last.updated_ms, *id)
+            });
+            Ok(SessionPage {
+                sessions: rows.into_iter().map(|(_, summary)| summary).collect(),
+                next,
+            })
+        })
+    }
+
+    /// Sets the title or the archive flag a person chose. It fails when the metadata changed
+    /// since `expected_meta_rev`, when it changes a team session other than the title of a lead,
+    /// which renames the team, and when a run is active in a session being archived. A title a person sets is never replaced by a generated one.
+    pub fn update_session(
+        &self,
+        uid: &str,
+        update: SessionUpdate,
+    ) -> Result<SessionSummary, KernelError> {
+        if update.title.is_none() && update.archived.is_none() {
+            return Err(KernelError::Invalid(
+                "set a title or the archive flag".into(),
+            ));
+        }
+        let title = update.title.as_deref().map(checked_title).transpose()?;
+        let (summary, envs) = self.write(|tx| {
+            let session = super::tree::session(tx, uid)?;
+            // A person renames a team through the row of its lead. No team session is archived.
+            if update.archived.is_some() || !team::leads(tx, session.id)? {
+                team::admit_write(tx, session.id)?;
+            }
+            let meta_rev: i64 = tx.query_row(
+                "SELECT meta_rev FROM session WHERE id = ?1",
+                [session.id],
+                |row| row.get(0),
+            )?;
+            if meta_rev.max(0) as u64 != update.expected_meta_rev {
+                return Err(KernelError::Rejected {
+                    code: "session_meta_stale",
+                    message: "the session changed since it was read. Refresh and try again",
+                });
+            }
+            if update.archived == Some(true) {
+                let busy: bool = tx.query_row(
+                    &format!("SELECT EXISTS (SELECT 1 FROM run WHERE session_id = ?1 AND {LIVE})"),
+                    [session.id],
+                    |row| row.get(0),
+                )?;
+                if busy {
+                    return Err(KernelError::Rejected {
+                        code: "run_active",
+                        message: "a run is active in this session",
+                    });
+                }
+            }
+            let (active_branch, title_source): (String, String) = tx.query_row(
+                "UPDATE session SET
+                     title = COALESCE(?2, title),
+                     title_source = CASE WHEN ?2 IS NULL THEN title_source ELSE 'user' END,
+                     archived = COALESCE(?3, archived),
+                     meta_rev = meta_rev + 1
+                 WHERE id = ?1
+                 RETURNING active_branch, title_source",
+                params![session.id, title, update.archived],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let mut rows = summaries(tx, &summary_sql("WHERE id = ?1"), [session.id])?;
+            let summary = rows
+                .pop()
+                .map(|(_, summary)| summary)
+                .ok_or_else(|| KernelError::NotFound(format!("session {uid}")))?;
+            let addr = SessionAddr {
+                session: uid.to_owned(),
+                branch: active_branch,
+            };
+            let key = match (title.is_some(), update.archived.is_some()) {
+                (true, false) => "title",
+                (false, true) => "archived",
+                _ => "meta",
+            };
+            let env = session_patch(
+                tx,
+                session.id,
+                &addr,
+                key,
+                json!({
+                    "title": summary.title,
+                    "title_source": title_source,
+                    "archived": summary.archived,
+                    "meta_rev": summary.meta_rev,
+                }),
+            )?;
+            Ok((summary, vec![env]))
+        })?;
+        self.emit(envs);
+        Ok(summary)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excerpts_collapse_whitespace_and_keep_the_start() {
+        assert_eq!(excerpt("  fix\n the   build "), "fix the build");
+        let long = "word ".repeat(100);
+        assert_eq!(excerpt(&long).chars().count(), EXCERPT_CHARS);
+        assert!(checked_title(" Release notes ").is_ok_and(|title| title == "Release notes"));
+        for bad in ["", "   ", "a\nb", &"x".repeat(MAX_TITLE_CHARS + 1)] {
+            assert!(checked_title(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(parse_cursor(&cursor(12, 3)).unwrap(), (12, 3));
+        assert!(parse_cursor("12").is_err());
+    }
+
+    fn node(id: i64, kind: NodeKind, body: &str, meta: Option<serde_json::Value>) -> Node {
+        Node {
+            id,
+            session_uid: "s".to_owned(),
+            parent_id: (id > 1).then_some(id - 1),
+            gen_id: None,
+            kind,
+            call_node_id: None,
+            call_id: None,
+            body: body.to_owned(),
+            meta,
+            blobs: Vec::new(),
+            created_ms: 0,
+        }
+    }
+
+    #[test]
+    fn title_input_keeps_three_visible_turns() {
+        let long = "x".repeat(TITLE_PART_CHARS + 50);
+        let path = vec![
+            node(1, NodeKind::System, "host section with a key", None),
+            node(2, NodeKind::User, " Plan the trip ", None),
+            node(3, NodeKind::Reasoning, "private thinking", None),
+            node(4, NodeKind::Assistant, "Here is a plan", None),
+            node(
+                5,
+                NodeKind::ToolCall,
+                "{}",
+                Some(json!({ "tool": "read", "args": { "path": "notes" } })),
+            ),
+            node(6, NodeKind::ToolResult, "tool output", None),
+            node(
+                7,
+                NodeKind::User,
+                "and hotels",
+                Some(json!({ "steered": true })),
+            ),
+            node(8, NodeKind::Assistant, "Hotels too", None),
+            node(9, NodeKind::User, &long, None),
+            node(10, NodeKind::Assistant, "Done", None),
+            node(11, NodeKind::User, "Third", None),
+            node(12, NodeKind::User, "Fourth stays out", None),
+            node(13, NodeKind::Assistant, "Late answer", None),
+        ];
+        let input = title_input(&path, None);
+        let pairs: Vec<(&str, &str)> = input
+            .turns
+            .iter()
+            .map(|turn| (turn.question.as_str(), turn.answer.as_str()))
+            .collect();
+        let clipped = "x".repeat(TITLE_PART_CHARS);
+        assert_eq!(
+            pairs,
+            [
+                ("Plan the trip", "Here is a plan\nHotels too"),
+                (clipped.as_str(), "Done"),
+                ("Third", ""),
+            ]
+        );
+
+        // A team lead shows the person only committed `send(to="user")` calls.
+        let send = |id, to: &str, body: &str| {
+            node(
+                id,
+                NodeKind::ToolCall,
+                "{}",
+                Some(json!({ "tool": "send", "args": { "to": to, "body": body } })),
+            )
+        };
+        let path = vec![
+            node(1, NodeKind::User, "Ship the release", None),
+            node(2, NodeKind::Assistant, "thinking aloud", None),
+            send(3, "everyone", "split the work"),
+            send(4, "user", "On it"),
+            send(5, "user", "Failed send"),
+        ];
+        let mut sent = HashMap::new();
+        sent.insert(4, "On it".to_owned());
+        assert_eq!(
+            title_input(&path, Some(&sent)).turns,
+            [TitleTurn {
+                question: "Ship the release".to_owned(),
+                answer: "On it".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn clean_title_keeps_one_plain_line() {
+        for (raw, expected) in [
+            ("Trip plan", Some("Trip plan")),
+            ("  \n# Title: \"Trip   plan.\"\nmore", Some("Trip plan")),
+            ("**Release notes**", Some("Release notes")),
+            ("title: `Budget`", Some("Budget")),
+            ("Ratio: 3 to 1", Some("Ratio: 3 to 1")),
+            ("\u{201c}Quoted\u{201d}", Some("Quoted")),
+            ("   \n  ", None),
+            ("\"\"", None),
+        ] {
+            assert_eq!(clean_title(raw).as_deref(), expected, "{raw:?}");
+        }
+        let long = "word ".repeat(40);
+        assert_eq!(
+            clean_title(&long).unwrap().chars().count(),
+            GENERATED_TITLE_CHARS - 1
+        );
+    }
+
+    #[test]
+    fn committed_user_sends_excludes_failed_execs() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(super::super::db::SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO session (id, uid, workspace_root, created_ms) VALUES (1, 's1', '/w', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO run (id, session_id, branch_id, owner, epoch, status, updated_ms, lock_protocol)
+             VALUES (1, 1, 'main', 'test', 1, 'done', 1, ?1)",
+            [super::super::db::WRITE_LOCK_PROTOCOL],
+        )
+        .unwrap();
+        for (id, body) in [(10, "done"), (11, "failed"), (12, "denied")] {
+            conn.execute(
+                "INSERT INTO node (id, session_id, kind, body, created_ms)
+                 VALUES (?1, 1, 'tool_call', '{}', 1)",
+                [id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO exec (call_node_id, run_id, class, state, lock_protocol)
+                 VALUES (?1, 1, 'read', ?2, ?3)",
+                params![id, body, super::super::db::WRITE_LOCK_PROTOCOL],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message (sender_scope, op, source_node, target, body, needs_reply, created_ms)
+                 VALUES ('call', ?1, ?2, 'user', ?3, 0, 1)",
+                params![id.to_string(), id, format!("msg-{body}")],
+            )
+            .unwrap();
+        }
+        let sent = committed_user_sends(&conn, 1).unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent.get(&10).map(String::as_str), Some("msg-done"));
+        assert!(!sent.contains_key(&11));
+        assert!(!sent.contains_key(&12));
+    }
+}

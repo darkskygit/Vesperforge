@@ -13,7 +13,8 @@ use crate::ext::{BoxFuture, Tool, ToolCtx, ToolOutput, ToolSpec};
 use crate::sandbox::{
     DenialEvidence, FailureKind, FileAccess, PROVIDER_RUNNER_FAILURE_CODE, SandboxBackend,
     SandboxError, SandboxKind, SandboxMode, SandboxPolicy, ToolSandbox, default_backend,
-    prepare_command, resolve_existing_or_lexical, with_default_denials, writable_roots,
+    effective_run_policy, prepare_command, resolve_existing_or_lexical, with_default_denials,
+    writable_roots,
 };
 
 /// Environment variables that carry harness credentials. `bash` never passes them on.
@@ -275,15 +276,7 @@ fn effective_policy(
     policy: Option<&SandboxPolicy>,
     ctx: &ToolCtx,
 ) -> Result<SandboxPolicy, SandboxError> {
-    if let Some(policy) = policy {
-        return with_default_denials(policy);
-    }
-    let workspace = std::path::absolute(&ctx.workspace)
-        .map_err(|err| SandboxError::PolicyInvalid(format!("workspace: {err}")))?;
-    let root = workspace
-        .to_str()
-        .ok_or_else(|| SandboxError::PolicyInvalid("workspace must be UTF-8".into()))?;
-    with_default_denials(&SandboxPolicy::workspace_write(root))
+    with_default_denials(&effective_run_policy(policy, ctx.run, &ctx.workspace)?)
 }
 
 fn sandbox_failure(
@@ -767,6 +760,7 @@ impl Tool for BashTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sandbox::RunPolicy;
 
     fn tool(name: &str) -> Arc<dyn Tool> {
         match core_tools().into_iter().find(|t| t.spec().name == name) {
@@ -806,6 +800,7 @@ mod tests {
         };
         let ctx = ToolCtx {
             workspace: dir.path().to_path_buf(),
+            run: RunPolicy::HOST,
         };
         let out = tool("write")
             .call(json!({ "path": "a/b.txt", "content": "hello world" }), &ctx)
@@ -866,6 +861,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ToolCtx {
             workspace: dir.path().to_path_buf(),
+            run: RunPolicy::HOST,
         };
         // 8 MiB on each stream. Without concurrent draining the child blocks on a full pipe.
         let out = tool("bash")
@@ -921,6 +917,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), dir.path().join("out")).unwrap();
         let ctx = ToolCtx {
             workspace: dir.path().to_path_buf(),
+            run: RunPolicy::HOST,
         };
         for path in ["evil", "out/new.txt"] {
             let out = tool("write")
@@ -939,6 +936,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ToolCtx {
             workspace: dir.path().to_path_buf(),
+            run: RunPolicy::HOST,
         };
         let out = tool("bash")
             .call(

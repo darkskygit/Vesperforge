@@ -2,127 +2,195 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, SceneBuilder};
-use vf_gpui::text::{TextMeasurer, TypeStep, truncate_middle, type_metrics};
+use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, PathData, SceneBuilder};
+use vf_gpui::text::{TextMeasurer, TypeMetrics, TypeStep, type_metrics};
 use vf_gpui::theme::{ThemeMode, ThemeTokenStore};
 use vf_harness_proto::tree::{Node, NodeKind};
 
 use crate::state::ClientState;
+use crate::ui::{ButtonKind, button, label};
 
-/// Single row rendered in the `/tree` causal navigation panel.
+/// Which nodes the Tree panel presents.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TreeFilter {
+    #[default]
+    Turns,
+    Forks,
+    All,
+}
+
+impl TreeFilter {
+    const OPTIONS: [(Self, &'static str, &'static str); 3] = [
+        (Self::Turns, "Turns", "turns"),
+        (Self::Forks, "Forks", "forks"),
+        (Self::All, "All", "all"),
+    ];
+}
+
+/// Single row rendered in the Tree panel. An aggregated row targets its last node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TreeRowModel {
     pub node_id: i64,
+    pub node_ids: Vec<i64>,
     pub depth: usize,
-    pub glyph: &'static str,
+    rail: i64,
+    from_fork: Option<i64>,
+    pub icon: IconId,
     pub on_active_path: bool,
-    pub is_shared_ancestor: bool,
+    pub branch_point: bool,
     pub is_head: bool,
     pub branch_labels: Vec<(String, String)>,
     pub unnamed_tip: bool,
     pub summary: String,
+    pub steps: usize,
+    pub tool_batch: Option<i64>,
 }
 
-/// Interactive selection state for `/tree` keyboard and two-step move-head confirmation.
+/// Selection and presentation state for the Tree panel.
 #[derive(Clone, Debug, Default)]
 pub struct TreeNavState {
     pub selected_node_id: Option<i64>,
     pub pending_move_head_node_id: Option<i64>,
     pub collapsed_turns: BTreeSet<i64>,
     pub menu_open: Option<i64>,
+    pub filter: TreeFilter,
 }
 
-/// Derives visual tree rows from immutable nodes and branch pointers.
-pub fn build_tree_rows(state: &ClientState) -> Vec<TreeRowModel> {
-    if state.nodes.is_empty() {
-        return Vec::new();
-    }
-
+/// Projects the known causal tree without changing any branch pointer.
+pub fn build_tree_rows(state: &ClientState, filter: TreeFilter) -> Vec<TreeRowModel> {
     let active_ids: BTreeSet<i64> = state.active_branch_path().iter().map(|n| n.id).collect();
-    let active_bid = state.active_branch_id().unwrap_or("");
-    let active_head_id = state.active_branch().and_then(|b| b.head_node_id);
-
-    let mut children_map: BTreeMap<Option<i64>, Vec<i64>> = BTreeMap::new();
+    let active_bid = state.active_branch_id();
+    let active_head = state.active_branch().and_then(|b| b.head_node_id);
+    let mut children: BTreeMap<Option<i64>, Vec<i64>> = BTreeMap::new();
     for node in state.nodes.values() {
-        children_map
-            .entry(node.parent_id)
-            .or_default()
-            .push(node.id);
+        let parent = node.parent_id.filter(|id| state.nodes.contains_key(id));
+        children.entry(parent).or_default().push(node.id);
     }
-
-    let mut head_branches: BTreeMap<i64, Vec<(String, String)>> = BTreeMap::new();
-    let mut branch_paths: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
-    for (bid, b) in &state.branches {
-        if let Some(hid) = b.head_node_id {
-            head_branches
-                .entry(hid)
+    let mut heads: BTreeMap<i64, Vec<(String, String)>> = BTreeMap::new();
+    for (bid, branch) in &state.branches {
+        if let Some(id) = branch.head_node_id {
+            heads
+                .entry(id)
                 .or_default()
-                .push((bid.clone(), b.name.clone()));
+                .push((bid.clone(), branch.name.clone()));
         }
-        let ids: BTreeSet<i64> = state.branch_path(bid).iter().map(|n| n.id).collect();
-        branch_paths.insert(bid.clone(), ids);
     }
 
-    let mut rows = Vec::new();
-    let mut stack: Vec<(i64, usize)> = children_map
+    let mut rows: Vec<TreeRowModel> = Vec::new();
+    let mut stack: Vec<_> = children
         .get(&None)
         .into_iter()
         .flatten()
         .rev()
-        .map(|&id| (id, 0))
+        .map(|&id| (id, 0, id, None))
         .collect();
+    let mut generations = BTreeSet::new();
     let mut visited = BTreeSet::new();
-
-    while let Some((nid, depth)) = stack.pop() {
-        if !visited.insert(nid) {
+    while let Some((id, depth, rail, from_fork)) = stack.pop() {
+        if !visited.insert(id) {
             continue;
         }
-        let Some(node) = state.nodes.get(&nid) else {
-            continue;
-        };
-        let kids = children_map.get(&Some(nid)).map_or(&[][..], Vec::as_slice);
-        let on_active = active_ids.contains(&nid);
-        let on_other = branch_paths
+        let node = &state.nodes[&id];
+        let kids = children.get(&Some(id)).map_or(&[][..], Vec::as_slice);
+        let branch_point = kids.len() > 1;
+        let primary = kids
             .iter()
-            .any(|(bid, set)| bid != active_bid && set.contains(&nid));
-        let is_shared_ancestor = on_active && on_other && kids.len() > 1;
-        let is_head = active_head_id == Some(nid);
-        let labels = head_branches.get(&nid).cloned().unwrap_or_default();
+            .find(|kid| active_ids.contains(kid))
+            .or_else(|| kids.first());
+        if let Some(&primary) = primary {
+            // Keep the active path on the current rail. Draw its side branches at the fork.
+            stack.push((primary, depth, rail, from_fork));
+            stack.extend(
+                kids.iter()
+                    .rev()
+                    .filter(|&&kid| kid != primary)
+                    .map(|&kid| (kid, depth + 1, kid, Some(id))),
+            );
+        }
+
+        let mut labels = heads.get(&id).cloned().unwrap_or_default();
+        labels.sort_by_key(|(name, _)| Some(name.as_str()) != active_bid);
         let unnamed_tip = kids.is_empty() && labels.is_empty();
-        let glyph = if is_shared_ancestor {
-            "<>"
-        } else if on_active {
-            "*"
+        if filter == TreeFilter::Forks && !branch_point && labels.is_empty() && !unnamed_tip {
+            continue;
+        }
+
+        let starts_turn = node.kind == NodeKind::User
+            && !node
+                .meta
+                .as_ref()
+                .is_some_and(|meta| meta["steered"] == true);
+        let continues_turn = filter == TreeFilter::Turns
+            && !starts_turn
+            && rows.last().is_some_and(|previous| {
+                node.parent_id == Some(previous.node_id)
+                    && !previous.branch_point
+                    && previous.branch_labels.is_empty()
+            });
+        let steps = if filter == TreeFilter::Turns {
+            if !continues_turn {
+                generations.clear();
+            }
+            if let Some(generation) = model_generation(node, state) {
+                generations.insert(generation);
+            }
+            generations.len()
         } else {
-            "o"
+            0
         };
-
-        rows.push(TreeRowModel {
-            node_id: nid,
-            depth,
-            glyph,
-            on_active_path: on_active,
-            is_shared_ancestor,
-            is_head,
-            branch_labels: labels,
-            unnamed_tip,
-            summary: summarize_node(node, state),
-        });
-
-        for (k_idx, &kid) in kids.iter().rev().enumerate() {
-            let next_depth = if kids.len() > 1 && k_idx + 1 < kids.len() {
-                depth + 1
-            } else {
-                depth
-            };
-            stack.push((kid, next_depth));
+        if continues_turn {
+            let row = rows.last_mut().expect("continuation has a preceding row");
+            row.node_id = id;
+            row.node_ids.push(id);
+            row.branch_point = branch_point;
+            row.is_head = active_head == Some(id);
+            row.branch_labels = labels;
+            row.unnamed_tip = unnamed_tip;
+            row.steps = steps;
+        } else {
+            let (icon, summary) = summarize_node(node, state);
+            rows.push(TreeRowModel {
+                node_id: id,
+                node_ids: vec![id],
+                depth,
+                rail,
+                from_fork,
+                icon,
+                on_active_path: active_ids.contains(&id),
+                branch_point,
+                is_head: active_head == Some(id),
+                branch_labels: labels,
+                unnamed_tip,
+                summary,
+                steps,
+                tool_batch: (filter == TreeFilter::All)
+                    .then(|| tool_batch(node, state))
+                    .flatten(),
+            });
         }
     }
-
     rows
 }
 
-/// Renders the `/tree` navigation panel (`Host(TreeNav)`) inside `bounds`.
+fn tool_batch(node: &Node, state: &ClientState) -> Option<i64> {
+    match node.kind {
+        NodeKind::ToolCall => node.gen_id,
+        NodeKind::ToolResult | NodeKind::SkippedToolResult => node
+            .call_node_id
+            .and_then(|id| state.nodes.get(&id))
+            .and_then(|call| call.gen_id),
+        _ => None,
+    }
+}
+
+fn model_generation(node: &Node, state: &ClientState) -> Option<i64> {
+    match node.kind {
+        NodeKind::Assistant | NodeKind::Reasoning => node.gen_id,
+        _ => tool_batch(node, state),
+    }
+}
+
+/// Draws the Tree panel, including the filter and its current row projection.
 pub fn render_tree_nav(
     state: &ClientState,
     nav: &TreeNavState,
@@ -136,368 +204,451 @@ pub fn render_tree_nav(
     let u = geom.space_unit;
     let sm = type_metrics(geom.text_base, TypeStep::Sm);
     let xs = type_metrics(geom.text_base, TypeStep::Xs);
+    let sep = theme.color(mode, "sep");
+    let rail_color = theme.color(mode, "sep-strong");
+    let ink = theme.color(mode, "ink");
+    let secondary = theme.color(mode, "ink-2");
+    let accent = theme.color(mode, "accent-ink");
+    let bubble = theme.color(mode, "bubble");
+    let left = bounds.x + 2.0 * u;
+    let right = bounds.x + bounds.w - 2.0 * u;
 
-    scene.fill_rect(bounds, theme.color(mode, "sidebar"), 0.0);
-    scene.line(
-        bounds.x,
-        bounds.y,
-        bounds.x,
-        bounds.y + bounds.h,
-        theme.color(mode, "sidebar-border"),
-        1.0,
-    );
+    // The panel frame or the drawer draws the surface under the tree.
+    scene.push_clip(bounds);
 
-    let header = Rect::new(bounds.x, bounds.y, bounds.w, 32.0);
-    scene.line(
-        header.x,
-        header.y + 31.0,
-        header.x + header.w,
-        header.y + 31.0,
-        theme.color(mode, "sidebar-border"),
-        1.0,
-    );
-    scene.text(
-        header.x + 3.0 * u,
-        header.y + 7.0,
-        "Tree",
-        theme.color(mode, "sidebar-foreground"),
-        sm.size,
-        sm.line_height,
-        false,
-        FontWeight::Semibold,
-        false,
-        Some(100.0),
-    );
-
-    let fork_rect = Rect::new(header.x + header.w - 60.0, header.y + 5.0, 48.0, 22.0);
-    scene.stroke_rect(
-        fork_rect,
-        theme.color(mode, "sidebar-border"),
-        1.0,
-        geom.radius_sm(),
-        false,
-    );
-    scene.text(
-        fork_rect.x + 10.0,
-        fork_rect.y + 3.0,
-        "Fork",
-        theme.color(mode, "sidebar-foreground"),
-        xs.size,
-        xs.line_height,
-        false,
-        FontWeight::Medium,
-        false,
-        None,
-    );
-    if let Some(target) = nav
-        .selected_node_id
-        .or_else(|| state.active_branch().and_then(|b| b.head_node_id))
-    {
-        scene.push_hit(HitRegion {
-            id: "tree:fork_btn".to_owned(),
-            rect: fork_rect,
-            cursor: CursorKind::Pointer,
-            action: "tree:fork".to_owned(),
-            payload: target.to_string(),
-        });
-    }
-
-    let sub_h = 26.0;
-    let active_branch_name = state.active_branch().map_or("main", |b| b.name.as_str());
-    scene.text(
-        bounds.x + 3.0 * u,
-        bounds.y + 36.0,
-        format!("Branch  {active_branch_name}  (0 reruns)"),
-        theme.color(mode, "muted-foreground"),
-        xs.size,
-        xs.line_height,
-        false,
-        FontWeight::Medium,
-        false,
-        Some((bounds.w - 6.0 * u).max(0.0)),
-    );
-
-    let mut y = bounds.y + 32.0 + sub_h;
-    if let Some(pending_id) = nav.pending_move_head_node_id {
-        let banner = Rect::new(bounds.x + 2.0 * u, y, (bounds.w - 4.0 * u).max(40.0), 22.0);
-        scene.fill_rect(banner, theme.color(mode, "accent"), geom.radius_sm());
-        scene.text(
-            banner.x + 2.0 * u,
-            banner.y + 3.0,
-            format!("Confirm move head to #{pending_id}: click/Enter or Esc"),
-            theme.color(mode, "accent-foreground"),
-            xs.size,
-            xs.line_height,
-            false,
+    let control_h = (sm.line_height + 2.0 * u).max(26.0);
+    let control_y = bounds.y + u;
+    let mut x = left;
+    let fork_w = measurer.measure_weighted("Fork", sm.size, false, FontWeight::Medium) + 4.0 * u;
+    let tab_w = ((right - left - fork_w - u) / 3.0).max(0.0);
+    for (filter, name, payload) in TreeFilter::OPTIONS {
+        let width = (measurer.measure_weighted(name, sm.size, false, FontWeight::Medium) + 3.0 * u)
+            .min(tab_w);
+        let rect = Rect::new(x, control_y, width, control_h);
+        let selected = filter == nav.filter;
+        if selected {
+            scene.fill_rect(rect, bubble, geom.capsule(rect.h));
+        }
+        label(
+            scene,
+            x + u,
+            control_y + (control_h - sm.line_height) / 2.0,
+            name,
+            if selected { accent } else { secondary },
+            sm,
             FontWeight::Medium,
-            false,
-            Some((banner.w - 4.0 * u).max(0.0)),
+            width - 2.0 * u,
         );
-        y += 26.0;
+        tree_hit(
+            scene,
+            format!("tree:filter:{payload}"),
+            rect,
+            "tree:filter",
+            payload.to_owned(),
+        );
+        x += width;
+    }
+    let read_only = state.is_read_only_member();
+    if !read_only {
+        let fork_target = nav
+            .selected_node_id
+            .or_else(|| state.active_branch().and_then(|b| b.head_node_id));
+        let fork = Rect::new(right - fork_w, control_y, fork_w, control_h);
+        button(
+            scene,
+            theme,
+            mode,
+            fork,
+            "Fork",
+            sm,
+            ButtonKind::Secondary,
+            false,
+            fork_target.is_none(),
+        );
+        if let Some(target) = fork_target {
+            tree_hit(
+                scene,
+                "tree:fork_btn".to_owned(),
+                fork,
+                "tree:fork",
+                target.to_string(),
+            );
+        }
     }
 
-    let rows = build_tree_rows(state);
-    if rows.is_empty() {
-        scene.text(
-            bounds.x + 3.0 * u,
-            y + 8.0,
-            "No tree nodes yet.",
-            theme.color(mode, "muted-foreground"),
-            sm.size,
-            sm.line_height,
-            false,
-            FontWeight::Regular,
-            false,
-            Some((bounds.w - 6.0 * u).max(0.0)),
+    let mut y = control_y + control_h + 2.0 * u;
+    if !read_only && let Some(pending_id) = nav.pending_move_head_node_id {
+        let banner = Rect::new(left, y, right - left, control_h);
+        scene.fill_rect(banner, bubble, geom.capsule(banner.h));
+        label(
+            scene,
+            left + 2.0 * u,
+            y + (control_h - xs.line_height) / 2.0,
+            format!("Move HEAD to #{pending_id}?"),
+            accent,
+            xs,
+            FontWeight::Medium,
+            banner.w - 4.0 * u,
         );
-        return;
+        y += control_h + u;
     }
+    scene.push_clip(Rect::new(
+        bounds.x,
+        y,
+        bounds.w,
+        (bounds.y + bounds.h - y).max(0.0),
+    ));
 
-    let list_clip = Rect::new(bounds.x, y, bounds.w, (bounds.y + bounds.h - y).max(0.0));
-    scene.push_clip(list_clip);
-
-    for row in &rows {
+    let mut rail_ends = BTreeMap::<i64, f32>::new();
+    let mut forks = BTreeMap::<i64, (f32, f32)>::new();
+    let mut previous_batch = None;
+    let row_h = (sm.line_height + 2.0 * u).max(28.0);
+    let max_indent = ((bounds.w - 152.0) / (3.0 * u)).floor().clamp(0.0, 4.0) as usize;
+    for row in build_tree_rows(state, nav.filter) {
         if y >= bounds.y + bounds.h {
             break;
         }
-        let rrect = Rect::new(bounds.x + u, y, (bounds.w - 2.0 * u).max(0.0), 24.0);
-        let selected = nav.selected_node_id == Some(row.node_id);
-        if selected {
-            scene.fill_rect(rrect, theme.color(mode, "sidebar-accent"), geom.radius_sm());
+        if previous_batch.is_some() && row.tool_batch.is_some() && previous_batch != row.tool_batch
+        {
+            y += u;
         }
-        let indent = (row.depth.min(4) as f32) * 12.0;
-        let gx = rrect.x + 2.0 * u + indent;
-        let glyph_col = if row.is_shared_ancestor {
-            theme.color(mode, "tree-branch-ancestor")
-        } else if row.on_active_path {
-            theme.color(mode, "tree-branch-active")
-        } else {
-            theme.color(mode, "muted-foreground")
+        let rect = Rect::new(left, y, right - left, row_h);
+        let cy = y + row_h / 2.0;
+        let marker_x = left + 3.0 * u + row.depth.min(max_indent) as f32 * 3.0 * u;
+        let receipt_color = match row.icon {
+            IconId::CheckCircle => Some(theme.color(mode, "ok")),
+            IconId::Warning => Some(theme.color(mode, "err")),
+            IconId::Pause => Some(secondary),
+            _ => None,
         };
-        scene.text(
-            gx,
-            rrect.y + 3.0,
-            row.glyph,
-            glyph_col,
-            sm.size,
-            sm.line_height,
-            true,
-            FontWeight::Semibold,
-            false,
-            Some(20.0),
-        );
-
-        let text_col = if selected {
-            theme.color(mode, "sidebar-accent-foreground")
-        } else if row.on_active_path {
-            theme.color(mode, "sidebar-foreground")
+        let icon_offset = if row.branch_point && receipt_color.is_some() {
+            4.0 * u
         } else {
-            theme.color(mode, "muted-foreground")
+            0.0
         };
+        let summary_x = marker_x + icon_offset + 3.0 * u;
+        let selected = nav
+            .selected_node_id
+            .is_some_and(|id| row.node_ids.contains(&id));
+        if selected {
+            scene.fill_rect(rect, bubble, geom.capsule(rect.h));
+        }
 
-        let mut right_edge = rrect.x + rrect.w - u;
-        let mut menu_anchor = None;
-        if selected && state.range_has_fs_write(row.node_id) {
-            right_edge -= 20.0;
-            let more = Rect::new(right_edge, rrect.y + 2.0, 20.0, 20.0);
-            scene.text(
-                more.x + 3.0,
-                more.y + 1.0,
-                "...",
-                text_col,
-                sm.size,
-                sm.line_height,
-                false,
-                FontWeight::Medium,
-                false,
-                Some(16.0),
+        if let Some(prev_y) = rail_ends.insert(row.rail, cy) {
+            scene.line(marker_x, prev_y + 7.0, marker_x, cy - 7.0, rail_color, 1.0);
+        } else if let Some(&(fork_x, fork_y)) = row.from_fork.and_then(|id| forks.get(&id)) {
+            scene.path(
+                &PathData::new()
+                    .move_to(fork_x + 6.0, fork_y)
+                    .line_to(marker_x, fork_y)
+                    .line_to(marker_x, cy - 7.0),
+                rail_color,
+                Some(1.0),
             );
-            scene.push_hit(HitRegion {
-                id: format!("tree:menu:{}", row.node_id),
-                rect: more,
-                cursor: CursorKind::Pointer,
-                action: "tree:menu".to_owned(),
-                payload: row.node_id.to_string(),
+        }
+        if row.branch_point {
+            forks.insert(row.node_id, (marker_x, cy));
+            let marker = PathData::new()
+                .move_to(marker_x, cy - 5.0)
+                .line_to(marker_x + 5.0, cy)
+                .line_to(marker_x, cy + 5.0)
+                .line_to(marker_x - 5.0, cy)
+                .close();
+            scene.path(
+                &marker,
+                if row.on_active_path {
+                    accent
+                } else {
+                    secondary
+                },
+                None,
+            );
+        }
+        if !row.branch_point || receipt_color.is_some() {
+            let color = receipt_color.unwrap_or(if selected || row.on_active_path {
+                accent
+            } else {
+                secondary
             });
+            scene.icon(
+                row.icon,
+                Rect::new(marker_x + icon_offset - 7.0, cy - 7.0, 14.0, 14.0),
+                color,
+                ICON_STROKE,
+            );
+        }
+
+        let mut edge = right - 2.0 * u;
+        let mut menu_anchor = None;
+        if selected && state.range_has_fs_write(row.node_id) && edge - summary_x >= 48.0 {
+            edge -= 22.0;
+            let more = Rect::new(edge, y, 22.0, row_h);
+            scene.icon(
+                IconId::More,
+                Rect::new(edge + 3.0, cy - 8.0, 16.0, 16.0),
+                accent,
+                ICON_STROKE,
+            );
+            tree_hit(
+                scene,
+                format!("tree:menu:{}", row.node_id),
+                more,
+                "tree:menu",
+                row.node_id.to_string(),
+            );
             menu_anchor = Some(more);
-            right_edge -= u;
+            edge -= u;
         }
         if row.is_head {
-            let pill_w = 42.0;
-            right_edge -= pill_w;
-            let pill = Rect::new(right_edge, rrect.y + 3.0, pill_w, 18.0);
-            scene.stroke_rect(pill, theme.color(mode, "primary"), 1.0, 9.0, false);
-            scene.text(
-                pill.x + 6.0,
-                pill.y + 1.0,
-                "HEAD",
-                theme.color(mode, "primary"),
-                xs.size,
-                xs.line_height,
-                false,
+            let width =
+                measurer.measure_weighted("HEAD", xs.size, false, FontWeight::Medium) + 2.0 * u;
+            if edge - summary_x >= width + 24.0 {
+                edge -= width;
+                let tag = Rect::new(
+                    edge,
+                    cy - (xs.line_height + u) / 2.0,
+                    width,
+                    xs.line_height + u,
+                );
+                scene.fill_rect(tag, theme.color(mode, "card-raised"), geom.capsule(tag.h));
+                label(
+                    scene,
+                    edge + u,
+                    cy - xs.line_height / 2.0,
+                    "HEAD",
+                    accent,
+                    xs,
+                    FontWeight::Medium,
+                    width - 2.0 * u,
+                );
+                edge -= u;
+            }
+        }
+        for (bid, name) in &row.branch_labels {
+            let max_w = (edge - summary_x - 40.0).min(72.0);
+            let name = fit_label(measurer, name, xs, FontWeight::Medium, max_w);
+            if name.is_empty() {
+                break;
+            }
+            let width =
+                measurer.measure_weighted(&name, xs.size, false, FontWeight::Medium) + 2.0 * u;
+            edge -= width;
+            let tag = Rect::new(edge, y, width, row_h);
+            label(
+                scene,
+                edge + u,
+                cy - xs.line_height / 2.0,
+                name,
+                accent,
+                xs,
                 FontWeight::Medium,
-                false,
-                None,
+                width - 2.0 * u,
             );
-            right_edge -= u;
+            tree_hit(
+                scene,
+                format!("tree:checkout:{bid}"),
+                tag,
+                "tree:checkout",
+                bid.clone(),
+            );
+            edge -= u;
+        }
+        if !read_only && row.unnamed_tip && edge - summary_x >= 56.0 {
+            edge -= 22.0;
+            let name = Rect::new(edge, y, 22.0, row_h);
+            scene.icon(
+                IconId::Fork,
+                Rect::new(edge + 3.0, cy - 8.0, 16.0, 16.0),
+                accent,
+                ICON_STROKE,
+            );
+            tree_hit(
+                scene,
+                format!("tree:name_tip:{}", row.node_id),
+                name,
+                "tree:fork",
+                row.node_id.to_string(),
+            );
+            edge -= u;
+        }
+        if row.steps > 0 {
+            let steps = format!(
+                "{} {}",
+                row.steps,
+                if row.steps == 1 { "step" } else { "steps" }
+            );
+            let width = measurer.measure_width(&steps, xs.size, false);
+            if edge - summary_x >= width + 40.0 {
+                edge -= width;
+                label(
+                    scene,
+                    edge,
+                    cy - xs.line_height / 2.0,
+                    steps,
+                    secondary,
+                    xs,
+                    FontWeight::Regular,
+                    width,
+                );
+                edge -= u;
+            }
         }
 
-        if let Some((bid, bname)) = row.branch_labels.first() {
-            let bw = (measurer.measure_width(bname, xs.size, false) + 10.0).min(88.0);
-            right_edge -= bw;
-            let brect = Rect::new(right_edge, rrect.y + 3.0, bw, 18.0);
-            scene.text(
-                brect.x + 2.0,
-                brect.y + 1.0,
-                bname,
-                theme.color(mode, "tree-branch-active"),
-                xs.size,
-                xs.line_height,
-                false,
-                FontWeight::Medium,
-                false,
-                Some(bw),
-            );
-            scene.push_hit(HitRegion {
-                id: format!("tree:checkout:{bid}"),
-                rect: brect,
-                cursor: CursorKind::Pointer,
-                action: "tree:checkout".to_owned(),
-                payload: bid.clone(),
-            });
-            right_edge -= u;
-        } else if row.unnamed_tip {
-            let tag_w = 54.0;
-            right_edge -= tag_w;
-            let name_rect = Rect::new(right_edge, rrect.y + 3.0, tag_w, 18.0);
-            scene.text(
-                name_rect.x + 2.0,
-                name_rect.y + 1.0,
-                "[Name]",
-                theme.color(mode, "primary"),
-                xs.size,
-                xs.line_height,
-                false,
-                FontWeight::Medium,
-                false,
-                None,
-            );
-            scene.push_hit(HitRegion {
-                id: format!("tree:name_tip:{}", row.node_id),
-                rect: name_rect,
-                cursor: CursorKind::Pointer,
-                action: "tree:fork".to_owned(),
-                payload: row.node_id.to_string(),
-            });
-            right_edge -= u;
-        }
-
-        let summary_x = gx + 18.0;
-        let summary_w = (right_edge - summary_x).max(40.0);
-        scene.text(
+        let width = edge - summary_x;
+        let summary = fit_label(measurer, &row.summary, sm, FontWeight::Regular, width);
+        label(
+            scene,
             summary_x,
-            rrect.y + 3.0,
-            truncate_middle(&row.summary, 28),
-            text_col,
-            sm.size,
-            sm.line_height,
-            false,
+            cy - sm.line_height / 2.0,
+            summary,
+            if selected || row.on_active_path {
+                ink
+            } else {
+                secondary
+            },
+            sm,
             FontWeight::Regular,
-            false,
-            Some(summary_w),
+            width,
+        );
+        tree_hit(
+            scene,
+            format!("tree:node:{}", row.node_id),
+            Rect::new(left, y, edge - left, row_h),
+            "tree:select_node",
+            row.node_id.to_string(),
         );
 
-        scene.push_hit(HitRegion {
-            id: format!("tree:node:{}", row.node_id),
-            rect: Rect::new(rrect.x, rrect.y, (right_edge - rrect.x).max(40.0), rrect.h),
-            cursor: CursorKind::Pointer,
-            action: "tree:select_node".to_owned(),
-            payload: row.node_id.to_string(),
-        });
-
-        y += 24.0;
-        if let Some(anchor) = menu_anchor
-            && nav.menu_open == Some(row.node_id)
-        {
+        previous_batch = row.tool_batch;
+        y += row_h;
+        if let Some(anchor) = menu_anchor.filter(|_| nav.menu_open == Some(row.node_id)) {
             let menu = Rect::new(
-                (anchor.x + anchor.w - 240.0).max(bounds.x + u),
+                (anchor.x + anchor.w - 240.0).max(left),
                 y,
-                240.0_f32.min(bounds.w - 2.0 * u),
-                28.0,
+                240.0_f32.min(right - left),
+                row_h,
             );
-            scene.fill_rect(menu, theme.color(mode, "popover"), geom.radius_sm());
-            scene.stroke_rect(
-                menu,
-                theme.color(mode, "border"),
-                1.0,
-                geom.radius_sm(),
-                false,
-            );
+            scene.fill_rect(menu, theme.color(mode, "card-raised"), geom.radius_card);
+            scene.stroke_rect(menu, sep, 1.0, geom.radius_card, false);
             let blocked = state.run_blocks_rollback();
-            scene.text(
-                menu.x + 3.0 * u,
-                menu.y + 5.0,
-                if blocked {
-                    "Stop the run first. A running tool can write the same files."
-                } else {
-                    "Roll back files to before here"
-                },
-                theme.color(
-                    mode,
-                    if blocked {
-                        "muted-foreground"
-                    } else {
-                        "popover-foreground"
-                    },
-                ),
-                sm.size,
-                sm.line_height,
-                false,
+            let title = if blocked {
+                "Stop the run first"
+            } else {
+                "Roll back files to before here"
+            };
+            label(
+                scene,
+                menu.x + 2.0 * u,
+                y + (row_h - sm.line_height) / 2.0,
+                title,
+                if blocked { secondary } else { ink },
+                sm,
                 FontWeight::Regular,
-                false,
-                Some(menu.w - 6.0 * u),
+                menu.w - 4.0 * u,
             );
-            scene.push_hit(HitRegion {
-                id: format!("tree:menu_item:{}", row.node_id),
-                rect: menu,
-                cursor: CursorKind::Pointer,
-                action: if blocked {
-                    "tree:menu_noop"
-                } else {
-                    "rollback:open"
-                }
-                .to_owned(),
-                payload: row.node_id.to_string(),
-            });
-            y += 30.0;
+            if !blocked {
+                tree_hit(
+                    scene,
+                    format!("tree:menu_item:{}", row.node_id),
+                    menu,
+                    "rollback:open",
+                    row.node_id.to_string(),
+                );
+            }
+            y += row_h + u;
         }
     }
-
+    scene.pop_clip();
     scene.pop_clip();
 }
 
-fn summarize_node(node: &Node, state: &ClientState) -> String {
-    match node.kind {
-        NodeKind::User => format!("You  {}", node.body),
-        NodeKind::Assistant => node.body.clone(),
-        NodeKind::Reasoning => "Thinking".to_owned(),
-        NodeKind::ToolCall => {
-            let name = state
-                .execs
-                .get(&node.id)
-                .map_or("tool", |e| e.tool_name.as_str());
-            format!("{name}  {}", node.body)
-        }
-        NodeKind::ToolResult => "tool result".to_owned(),
-        NodeKind::SkippedToolResult => "skipped".to_owned(),
-        NodeKind::Compaction | NodeKind::Summary => "compaction".to_owned(),
-        NodeKind::PluginStatePatch => "state patch".to_owned(),
-        NodeKind::Config => "config".to_owned(),
-        NodeKind::Inject => "inject".to_owned(),
-        NodeKind::Override => "override".to_owned(),
-        NodeKind::FileRollback => "file rollback".to_owned(),
-        NodeKind::System => "system".to_owned(),
+fn tree_hit(scene: &mut SceneBuilder, id: String, rect: Rect, action: &str, payload: String) {
+    if rect.w > 0.0 && rect.h > 0.0 {
+        scene.push_hit(HitRegion {
+            id,
+            rect,
+            cursor: CursorKind::Pointer,
+            action: action.to_owned(),
+            payload,
+        });
     }
+}
+
+fn fit_label(
+    measurer: &dyn TextMeasurer,
+    text: &str,
+    tm: TypeMetrics,
+    weight: FontWeight,
+    width: f32,
+) -> String {
+    let measure = |text| measurer.measure_weighted(text, tm.size, tm.mono, weight);
+    if measure(text) <= width {
+        return text.to_owned();
+    }
+    let width = width - measure("…");
+    if width <= 0.0 {
+        return String::new();
+    }
+    let end = text
+        .char_indices()
+        .map(|(index, _)| index)
+        .skip(1)
+        .take_while(|&index| measure(&text[..index]) <= width)
+        .last()
+        .unwrap_or(0);
+    format!("{}…", text[..end].trim_end())
+}
+
+fn tool_name<'a>(node: &'a Node, state: &'a ClientState) -> Option<&'a str> {
+    state
+        .execs
+        .get(&node.id)
+        .map(|exec| exec.tool_name.as_str())
+        .or_else(|| node.meta.as_ref().and_then(|meta| meta["tool"].as_str()))
+}
+
+fn summarize_node(node: &Node, state: &ClientState) -> (IconId, String) {
+    let (icon, title) = match node.kind {
+        NodeKind::User => (IconId::User, node.body.as_str()),
+        NodeKind::Assistant => (IconId::Spark, node.body.as_str()),
+        NodeKind::Reasoning => (IconId::Spark, "Thinking"),
+        NodeKind::ToolCall => (IconId::Terminal, tool_name(node, state).unwrap_or("Tool")),
+        NodeKind::ToolResult | NodeKind::SkippedToolResult => {
+            let icon = if node.kind == NodeKind::SkippedToolResult {
+                IconId::Pause
+            } else if node.meta.as_ref().is_some_and(|meta| {
+                meta["is_error"] == true
+                    || matches!(meta["status"].as_str(), Some("failed" | "denied"))
+            }) {
+                IconId::Warning
+            } else {
+                IconId::CheckCircle
+            };
+            let call = node.call_node_id.and_then(|id| state.nodes.get(&id));
+            let name = call
+                .and_then(|call| tool_name(call, state))
+                .or_else(|| tool_name(node, state))
+                .unwrap_or("Tool result");
+            (icon, name)
+        }
+        NodeKind::Compaction | NodeKind::Summary => (IconId::Box, "Compaction"),
+        NodeKind::PluginStatePatch => (IconId::Plugins, "State patch"),
+        NodeKind::Config => (IconId::Sliders, "Settings"),
+        NodeKind::Inject => (IconId::ArrowDown, "Injected context"),
+        NodeKind::Override => (IconId::Pencil, "Edit"),
+        NodeKind::FileRollback => (IconId::Undo, "File rollback"),
+        NodeKind::System => (IconId::Chip, "System"),
+    };
+    let title = title
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or(title);
+    let mut chars = title.chars();
+    let mut summary: String = chars.by_ref().take(96).collect();
+    if chars.next().is_some() {
+        summary.push('…');
+    }
+    (icon, summary)
 }
 
 #[cfg(test)]
@@ -527,6 +678,165 @@ mod tests {
             blobs: Vec::new(),
             created_ms: id * 100,
         }
+    }
+
+    #[test]
+    fn turn_rows_preserve_receipt_nodes() {
+        use NodeKind::*;
+
+        let mut state = ClientState::new(false);
+        state.session = Some(SessionMeta {
+            uid: "s1".to_owned(),
+            workspace_root: "/repo".to_owned(),
+            title: "Review".to_owned(),
+            active_branch: "main".to_owned(),
+            created_ms: 0,
+            archived: false,
+        });
+        for (branch, head) in [("main", 12), ("alternate", 15)] {
+            state.branches.insert(
+                branch.to_owned(),
+                Branch {
+                    session_uid: "s1".to_owned(),
+                    id: branch.to_owned(),
+                    name: branch.to_owned(),
+                    head_node_id: Some(head),
+                    rev: 1,
+                    updated_ms: 1,
+                },
+            );
+        }
+        for (id, parent, kind, call, generation, body) in [
+            (1, None, User, None, None, "Review files"),
+            (2, Some(1), ToolCall, None, Some(41), "{}"),
+            (3, Some(2), ToolCall, None, Some(41), "{}"),
+            (4, Some(3), ToolResult, Some(2), None, "first receipt"),
+            (
+                5,
+                Some(4),
+                SkippedToolResult,
+                Some(3),
+                None,
+                "second receipt",
+            ),
+            (6, Some(5), Assistant, None, Some(42), "First report"),
+            (7, Some(6), User, None, None, "Verify the report"),
+            (8, Some(7), ToolCall, None, Some(44), "{}"),
+            (9, Some(8), ToolResult, Some(8), None, "later receipt"),
+            (10, Some(9), User, None, None, "Check dates too"),
+            (11, Some(10), Assistant, None, Some(45), "Report verified"),
+            (12, Some(11), Compaction, None, None, ""),
+            (13, Some(6), User, None, None, "Compare alternatives"),
+            (
+                14,
+                Some(13),
+                Assistant,
+                None,
+                Some(46),
+                "Alternative report",
+            ),
+            (15, Some(14), Config, None, None, ""),
+        ] {
+            let mut node = make_node(id, parent, kind, call, body);
+            node.gen_id = generation;
+            if id == 9 {
+                node.meta = Some(json!({"tool": "read", "status": "failed", "is_error": true}));
+            } else if id == 10 {
+                node.meta = Some(json!({"steered": true}));
+            }
+            state.nodes.insert(id, node);
+        }
+
+        let turns = build_tree_rows(&state, TreeFilter::Turns);
+        assert_eq!(
+            turns
+                .iter()
+                .map(|row| (row.node_id, row.depth, row.steps))
+                .collect::<Vec<_>>(),
+            [(6, 0, 2), (15, 1, 1), (12, 0, 2)],
+        );
+        assert_eq!(turns[0].summary, "Review files");
+        assert_eq!(turns[0].node_ids, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(turns[2].node_ids, [7, 8, 9, 10, 11, 12]);
+        assert!(turns[0].branch_point && turns[2].is_head);
+
+        let forks = build_tree_rows(&state, TreeFilter::Forks);
+        assert_eq!(
+            forks.iter().map(|row| row.node_id).collect::<Vec<_>>(),
+            [6, 15, 12]
+        );
+        assert_eq!(forks[1].from_fork, Some(6));
+        assert_eq!(
+            forks[1].branch_labels,
+            [("alternate".to_owned(), "alternate".to_owned())]
+        );
+
+        let all = build_tree_rows(&state, TreeFilter::All);
+        assert_eq!(all.len(), state.nodes.len());
+        let receipts: Vec<_> = all
+            .iter()
+            .filter(|row| {
+                matches!(
+                    state.nodes[&row.node_id].kind,
+                    ToolResult | SkippedToolResult
+                )
+            })
+            .map(|row| (row.node_id, row.tool_batch, row.icon))
+            .collect();
+        assert_eq!(
+            receipts,
+            [
+                (4, Some(41), IconId::CheckCircle),
+                (5, Some(41), IconId::Pause),
+                (9, Some(44), IconId::Warning),
+            ]
+        );
+        assert!(
+            all.iter()
+                .filter(|row| row.on_active_path)
+                .all(|row| row.depth == 0)
+        );
+
+        // A receipt at a fork keeps its status icon beside the fork marker.
+        state.nodes.insert(
+            16,
+            make_node(16, Some(9), Assistant, None, "Alternate report"),
+        );
+        let theme = ThemeTokenStore::from_embedded();
+        let theme_mode = ThemeMode::Dark;
+        let context = vf_gpui::text::CachedTextMeasurer::new();
+        let mut scene = SceneBuilder::new(320.0, 600.0, 2.0);
+        render_tree_nav(
+            &state,
+            &TreeNavState {
+                filter: TreeFilter::All,
+                ..TreeNavState::default()
+            },
+            Rect::new(0.0, 0.0, 320.0, 600.0),
+            &theme,
+            theme_mode,
+            &context,
+            &mut scene,
+        );
+        let frame = scene.finish();
+        for (icon, tone) in [
+            (IconId::CheckCircle, "ok"),
+            (IconId::Warning, "err"),
+            (IconId::Pause, "ink-2"),
+        ] {
+            assert!(frame.commands.iter().any(|cmd| matches!(
+                cmd, vf_gpui::scene::DrawCommand::Icon { id, color, .. }
+                    if *id == icon && *color == theme.color(theme_mode, tone).to_css()
+            )));
+        }
+
+        state.nodes.retain(|&id, _| id <= 12);
+        state.branches.remove("alternate");
+        assert!(
+            build_tree_rows(&state, TreeFilter::All)
+                .iter()
+                .all(|row| row.depth == 0)
+        );
     }
 
     #[test]
@@ -572,7 +882,7 @@ mod tests {
             models: Vec::new(),
         });
 
-        let rows = build_tree_rows(&st);
+        let rows = build_tree_rows(&st, TreeFilter::All);
         assert_eq!(rows.len(), 4);
         assert!(rows.iter().any(|r| r.node_id == 3 && r.is_head));
 

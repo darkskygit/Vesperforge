@@ -1,338 +1,610 @@
 use vf_gpui::boundary::{PluginHealthRecord, PluginHealthState, ReloadReport, ReloadStageStatus};
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, SceneBuilder};
+use vf_gpui::scene::{
+    FontWeight, GlassTier, HOST_ISLAND_TOP, HOST_SAFE_BOTTOM, ICON_STROKE, IconId, SceneBuilder,
+};
 use vf_gpui::text::{TextMeasurer, TypeStep, truncate_middle, type_metrics};
 use vf_gpui::theme::{Color, ThemeDiagnostic, ThemeMode, ThemeTokenStore};
 use vf_harness_proto::events::RunPhase;
+use vf_harness_proto::ext::SandboxMode;
+use vf_harness_proto::tree::NodeKind;
 
-use crate::state::{ClientState, ConnectionStatus};
+use crate::state::{ClientState, ConnectionStatus, PermissionMode};
 
-/// Visual state for the 28 px Ring 0 top security bar.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Ring0BarView {
-    pub workspace_label: String,
-    pub session_title: String,
-    pub branch_name: Option<String>,
-    pub running_branch: Option<(String, u32)>,
-    pub safe_mode: bool,
-    pub health_popover_open: bool,
+/// Islands keep their size when a plugin overrides `text-base`.
+const ISLAND_TEXT_BASE: f32 = 13.0;
+const ISLAND_PAD: f32 = 4.0;
+const CONTROL_H: f32 = 28.0;
+const ICON_BUTTON_W: f32 = 28.0;
+const ITEM_GAP: f32 = 2.0;
+const SEPARATOR_W: f32 = 8.5;
+
+/// Width of the narrowest viewport that shows every island item.
+pub const COMPACT_ISLANDS_BELOW: f32 = 640.0;
+
+/// One control of a host island.
+#[derive(Clone, Debug, PartialEq)]
+pub enum IslandItem {
+    Sidebar {
+        open: bool,
+    },
+    Title {
+        text: String,
+        placeholder: bool,
+    },
+    Branch {
+        id: String,
+        name: String,
+    },
+    Running {
+        branch_id: String,
+        name: String,
+    },
+    Reconnecting {
+        retry_in_s: u32,
+    },
+    Permissions {
+        mode: PermissionMode,
+        sandbox: SandboxMode,
+        network: bool,
+    },
+    SafeMode,
+    Inspector {
+        open: bool,
+    },
+    Menu {
+        open: bool,
+        issue: Option<&'static str>,
+    },
 }
 
-/// Renders the immutable 28 px Ring 0 safety bar and returns the capsule right edge X for popover anchoring.
-#[allow(clippy::too_many_arguments)]
-pub fn render_ring0_bar(
+/// Placed island controls. The left island starts at the stage's left edge and the right island
+/// ends at its right edge. Both are glass capsules drawn after every other layer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IslandLayout {
+    pub left: Rect,
+    pub right: Rect,
+    pub items: Vec<(IslandItem, Rect)>,
+    pub compact: bool,
+}
+
+/// Inputs the shell owns.
+pub struct IslandInput {
+    pub title: (String, bool),
+    pub stage: Rect,
+    pub viewport_w: f32,
+    pub sidebar_open: bool,
+    pub inspector_open: bool,
+    pub menu_open: bool,
+}
+
+/// Title shown for a session: its own title, else the first line of `first_message`, else a
+/// muted `New session`. A title equal to the session id is not a title. The second value is
+/// true for the muted placeholder.
+pub fn display_title(title: &str, uid: &str, first_message: Option<&str>) -> (String, bool) {
+    let title = title
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if !title.is_empty() && title != uid {
+        return (title.to_owned(), false);
+    }
+    first_message
+        .and_then(|body| body.lines().map(str::trim).find(|line| !line.is_empty()))
+        .map_or_else(
+            || ("New session".to_owned(), true),
+            |line| (line.to_owned(), false),
+        )
+}
+
+/// Title of the open session. `listed` is its title from the session list, which knows titles
+/// the path snapshot does not carry.
+pub fn session_display_title(state: &ClientState, listed: Option<&str>) -> (String, bool) {
+    let Some(session) = &state.session else {
+        return ("New session".to_owned(), true);
+    };
+    let first = state
+        .nodes
+        .values()
+        .find(|node| node.kind == NodeKind::User && !node.body.trim().is_empty())
+        .map(|node| node.body.as_str());
+    display_title(listed.unwrap_or(&session.title), &session.uid, first)
+}
+
+/// Most severe plugin state that needs the person, as a color token for the menu dot.
+pub fn plugin_issue(state: &ClientState, theme: &ThemeTokenStore) -> Option<&'static str> {
+    let records = state.boundary.records();
+    let live = || records.iter().filter(|rec| !rec.disabled);
+    if live().any(|rec| rec.state == PluginHealthState::BreakerOpen) {
+        Some("err")
+    } else if live().any(|rec| {
+        matches!(
+            visible_health(rec, theme),
+            PluginHealthState::RolledBack
+                | PluginHealthState::Degraded
+                | PluginHealthState::NeedsTrust
+        )
+    }) {
+        Some("warn")
+    } else {
+        None
+    }
+}
+
+fn island_text() -> vf_gpui::text::TypeMetrics {
+    type_metrics(ISLAND_TEXT_BASE, TypeStep::Base)
+}
+
+fn pill_width(measurer: &dyn TextMeasurer, text: &str, icon: bool) -> f32 {
+    let tm = island_text();
+    let text_w = if text.is_empty() {
+        0.0
+    } else {
+        measurer.measure_weighted(text, tm.size, false, FontWeight::Medium)
+    };
+    let icon_w = if icon { 16.0 } else { 0.0 };
+    let gap = if icon && !text.is_empty() { 6.0 } else { 0.0 };
+    if text.is_empty() {
+        CONTROL_H
+    } else {
+        (8.0 + icon_w + gap + text_w + 10.0).ceil()
+    }
+}
+
+fn permission_label(mode: PermissionMode, sandbox: SandboxMode) -> &'static str {
+    match (mode, sandbox) {
+        (PermissionMode::FullAccess, _) => "Full access",
+        (PermissionMode::Ask, SandboxMode::ReadOnly) => "Read only",
+        (PermissionMode::Ask, _) => "Ask",
+    }
+}
+
+/// Measures and places both islands inside `input.stage`.
+pub fn layout_host_islands(
     state: &ClientState,
-    capsule_hovered: bool,
-    pulse_alpha: f32,
-    viewport_w: f32,
+    input: &IslandInput,
     theme: &ThemeTokenStore,
     measurer: &dyn TextMeasurer,
-    scene: &mut SceneBuilder,
-) -> f32 {
-    let bar_h = theme.geometry().ring0_bar_height;
-    let bar_rect = Rect::new(0.0, 0.0, viewport_w, bar_h);
-    let bg = theme.color(ThemeMode::Dark, "ring0-bar");
-    let fg = theme.color(ThemeMode::Dark, "ring0-bar-foreground");
-    let border = theme.color(ThemeMode::Dark, "ring0-bar-border");
-    let tm = type_metrics(13.0, TypeStep::Ring0);
-    let u = theme.geometry().space_unit;
+) -> IslandLayout {
+    let island_h = theme.geometry().host_island_height;
+    let compact = input.viewport_w < COMPACT_ISLANDS_BELOW;
+    let inset = if compact { 10.0 } else { 16.0 };
+    let tm = island_text();
 
-    scene.fill_rect(bar_rect, bg, 0.0);
-    scene.line(0.0, bar_h - 1.0, viewport_w, bar_h - 1.0, border, 1.0);
-
-    let mut x = 2.0 * u;
-    scene.fill_rect(Rect::new(x, 6.0, 16.0, 16.0), border, 3.0);
-    scene.text(
-        x + 4.0,
-        6.0,
-        "V",
-        bg,
-        tm.size,
-        tm.line_height,
-        true,
-        FontWeight::Semibold,
-        false,
-        None,
+    let mut right_items = Vec::new();
+    if state.safe_mode {
+        right_items.push(IslandItem::SafeMode);
+    } else if let Some(perm) = state.permissions {
+        right_items.push(IslandItem::Permissions {
+            mode: perm.mode,
+            sandbox: perm.sandbox,
+            network: perm.allow_network,
+        });
+    }
+    right_items.push(IslandItem::Inspector {
+        open: input.inspector_open,
+    });
+    right_items.push(IslandItem::Menu {
+        open: input.menu_open,
+        issue: (!state.safe_mode)
+            .then(|| plugin_issue(state, theme))
+            .flatten(),
+    });
+    let right_widths: Vec<f32> = right_items
+        .iter()
+        .map(|item| match item {
+            IslandItem::SafeMode => {
+                pill_width(measurer, if compact { "" } else { "Safe mode" }, true)
+            }
+            IslandItem::Permissions {
+                mode,
+                sandbox,
+                network,
+            } => {
+                if compact {
+                    CONTROL_H
+                } else {
+                    pill_width(measurer, permission_label(*mode, *sandbox), true)
+                        + if *network { 20.0 } else { 0.0 }
+                }
+            }
+            _ => ICON_BUTTON_W,
+        })
+        .collect();
+    let right_w = 2.0 * ISLAND_PAD
+        + right_widths.iter().sum::<f32>()
+        + ITEM_GAP * (right_widths.len().saturating_sub(1)) as f32;
+    let right = Rect::new(
+        input.stage.x + input.stage.w - inset - right_w,
+        HOST_ISLAND_TOP,
+        right_w,
+        island_h,
     );
-    x += 22.0;
 
-    if let Some(session) = &state.session {
-        let ws = workspace_basename(&session.workspace_root);
-        let title = if session.title.is_empty() {
-            "Untitled session"
+    let (title, placeholder) = input.title.clone();
+    let mut left_items = vec![IslandItem::Sidebar {
+        open: input.sidebar_open,
+    }];
+    left_items.push(IslandItem::Title {
+        text: title,
+        placeholder,
+    });
+    if !compact {
+        if let ConnectionStatus::Reconnecting { retry_in_s } = state.connection {
+            left_items.push(IslandItem::Reconnecting { retry_in_s });
+        } else if state.branches.len() > 1
+            && let Some(branch) = state.active_branch()
+        {
+            left_items.push(IslandItem::Branch {
+                id: branch.id.clone(),
+                name: branch.name.clone(),
+            });
+        }
+        let active = state.active_branch_id().unwrap_or("");
+        if let Some((bid, _)) = state
+            .active_runs
+            .iter()
+            .find(|(bid, run)| run.phase == RunPhase::Running && bid.as_str() != active)
+        {
+            let name = state
+                .branches
+                .get(bid)
+                .map_or(bid.as_str(), |b| b.name.as_str());
+            left_items.push(IslandItem::Running {
+                branch_id: bid.clone(),
+                name: format!("{} running", truncate_middle(name, 18)),
+            });
+        }
+    }
+    let left_x = input.stage.x + inset;
+    let max_left_w = (right.x - 8.0 - left_x).max(ICON_BUTTON_W + 2.0 * ISLAND_PAD);
+    let fixed: f32 = left_items
+        .iter()
+        .map(|item| match item {
+            IslandItem::Sidebar { .. } => ICON_BUTTON_W,
+            IslandItem::Title { .. } => 0.0,
+            IslandItem::Branch { name, .. } => {
+                SEPARATOR_W + pill_width(measurer, &truncate_middle(name, 22), true)
+            }
+            IslandItem::Running { name, .. } => SEPARATOR_W + pill_width(measurer, name, true),
+            IslandItem::Reconnecting { retry_in_s } => {
+                SEPARATOR_W + pill_width(measurer, &format!("Reconnecting in {retry_in_s} s"), true)
+            }
+            _ => 0.0,
+        })
+        .sum::<f32>()
+        + ITEM_GAP * (left_items.len().saturating_sub(1)) as f32;
+    let title_cap: f32 = if compact {
+        if input.viewport_w < 360.0 {
+            110.0
         } else {
-            session.title.as_str()
+            150.0
+        }
+    } else {
+        300.0
+    };
+    let title_room = (max_left_w - 2.0 * ISLAND_PAD - fixed).clamp(0.0, title_cap);
+
+    let mut items = Vec::new();
+    let mut x = left_x + ISLAND_PAD;
+    let item_y = HOST_ISLAND_TOP + (island_h - CONTROL_H) * 0.5;
+    for item in left_items {
+        let w = match &item {
+            IslandItem::Sidebar { .. } => ICON_BUTTON_W,
+            IslandItem::Title { text, .. } => {
+                let text_w = measurer.measure_weighted(text, tm.size, false, FontWeight::Medium);
+                (text_w + 14.0).ceil().min(title_room.floor())
+            }
+            IslandItem::Branch { name, .. } => {
+                x += SEPARATOR_W;
+                pill_width(measurer, &truncate_middle(name, 22), true)
+            }
+            IslandItem::Running { name, .. } => {
+                x += SEPARATOR_W;
+                pill_width(measurer, name, true)
+            }
+            IslandItem::Reconnecting { retry_in_s } => {
+                x += SEPARATOR_W;
+                pill_width(measurer, &format!("Reconnecting in {retry_in_s} s"), true)
+            }
+            _ => 0.0,
         };
-        let label = format!("{ws} / {}", truncate_middle(title, 32));
-        let lw = measurer.measure_width(&label, tm.size, false).min(280.0);
+        if w <= 0.0 {
+            continue;
+        }
+        items.push((item, Rect::new(x, item_y, w, CONTROL_H)));
+        x += w + ITEM_GAP;
+    }
+    let left = Rect::new(
+        left_x,
+        HOST_ISLAND_TOP,
+        x - ITEM_GAP + ISLAND_PAD - left_x,
+        island_h,
+    );
+
+    let mut rx = right.x + ISLAND_PAD;
+    for (item, w) in right_items.into_iter().zip(right_widths) {
+        items.push((item, Rect::new(rx, item_y, w, CONTROL_H)));
+        rx += w + ITEM_GAP;
+    }
+    IslandLayout {
+        left,
+        right,
+        items,
+        compact,
+    }
+}
+
+fn island_icon(scene: &mut SceneBuilder, id: IconId, rect: Rect, color: Color) {
+    let size = 16.0;
+    scene.icon(
+        id,
+        Rect::new(
+            rect.x + (rect.w - size) * 0.5,
+            rect.y + (rect.h - size) * 0.5,
+            size,
+            size,
+        ),
+        color,
+        ICON_STROKE,
+    );
+}
+
+fn island_hit(scene: &mut SceneBuilder, id: &str, rect: Rect, action: &str, payload: &str) {
+    scene.push_hit(HitRegion {
+        id: id.to_owned(),
+        rect,
+        cursor: CursorKind::Pointer,
+        action: action.to_owned(),
+        payload: payload.to_owned(),
+    });
+}
+
+/// Pill with a leading icon. Returns nothing: the caller owns the hit region.
+fn island_pill(
+    scene: &mut SceneBuilder,
+    rect: Rect,
+    icon: IconId,
+    text: &str,
+    fill: Option<Color>,
+    fg: Color,
+    icon_color: Color,
+) {
+    let tm = island_text();
+    if let Some(fill) = fill {
+        scene.fill_rect(rect, fill, rect.h * 0.5);
+    }
+    let icon_x = if text.is_empty() {
+        rect.x + (rect.w - 16.0) * 0.5
+    } else {
+        rect.x + 8.0
+    };
+    scene.icon(
+        icon,
+        Rect::new(icon_x, rect.y + (rect.h - 16.0) * 0.5, 16.0, 16.0),
+        icon_color,
+        ICON_STROKE,
+    );
+    if !text.is_empty() {
+        let text_x = icon_x + 22.0;
         scene.text(
-            x,
-            6.0,
-            label,
+            text_x,
+            rect.y + (rect.h - tm.line_height) * 0.5,
+            text,
             fg,
             tm.size,
             tm.line_height,
             false,
-            FontWeight::Semibold,
-            false,
-            Some(lw),
-        );
-        scene.push_hit(HitRegion {
-            id: "ring0:session".to_owned(),
-            rect: Rect::new(x, 2.0, lw, 24.0),
-            cursor: CursorKind::Pointer,
-            action: "ring0:session_switcher".to_owned(),
-            payload: String::new(),
-        });
-        x += lw + 3.0 * u;
-
-        if let Some(branch) = state.active_branch() {
-            let branch_label = format!("[b] {}", truncate_middle(&branch.name, 22));
-            let bw = measurer.measure_width(&branch_label, tm.size, false) + 3.0 * u;
-            let brect = Rect::new(x, 4.0, bw, 20.0);
-            scene.fill_rect(brect, fg.with_alpha(0.12), theme.geometry().radius_sm());
-            scene.text(
-                brect.x + 1.5 * u,
-                6.0,
-                branch_label,
-                fg,
-                tm.size,
-                tm.line_height,
-                false,
-                FontWeight::Medium,
-                false,
-                Some(bw),
-            );
-            scene.push_hit(HitRegion {
-                id: "ring0:branch_chip".to_owned(),
-                rect: brect,
-                cursor: CursorKind::Pointer,
-                action: "ring0:branch_menu".to_owned(),
-                payload: branch.id.clone(),
-            });
-            x += bw + 2.0 * u;
-        }
-    } else {
-        scene.text(
-            x,
-            6.0,
-            "No session",
-            fg.with_alpha(0.75),
-            tm.size,
-            tm.line_height,
-            false,
             FontWeight::Medium,
             false,
-            None,
+            Some((rect.x + rect.w - 10.0 - text_x).max(0.0)),
         );
-        x += 90.0;
     }
+}
 
-    match &state.connection {
-        ConnectionStatus::Reconnecting { retry_in_s } => {
-            let warn = theme.ring0_health_color("warning");
-            scene.text(
-                x,
-                6.0,
-                format!("Reconnecting ({retry_in_s} s)"),
-                warn,
-                tm.size,
-                tm.line_height,
-                false,
-                FontWeight::Medium,
-                false,
-                Some(180.0),
+/// Draws both islands. They are the topmost layer: only the host draws here, in the built-in
+/// colors that overrides never reach. While a security dialog is open only the host menu button
+/// reacts.
+pub fn render_host_islands(
+    layout: &IslandLayout,
+    controls: bool,
+    now_ms: u64,
+    theme: &ThemeTokenStore,
+    mode: ThemeMode,
+    scene: &mut SceneBuilder,
+) {
+    let island_h = theme.geometry().host_island_height;
+    let ink = theme.default_color(mode, "ink");
+    let ink2 = theme.default_color(mode, "ink-2");
+    let ink3 = theme.default_color(mode, "ink-3");
+    let accent = theme.default_color(mode, "accent");
+    let accent_ink = theme.default_color(mode, "accent-ink");
+    let warn = theme.default_color(mode, "warn");
+    let sep = theme.default_color(mode, "sep-strong");
+    let tm = island_text();
+    for island in [layout.left, layout.right] {
+        scene.glass(island, island_h * 0.5, GlassTier::Regular);
+        let mut previous: Option<Rect> = None;
+        for (item, rect) in layout
+            .items
+            .iter()
+            .filter(|(_, rect)| island.contains(rect.x + 1.0, rect.y + 1.0))
+        {
+            let separated = matches!(
+                item,
+                IslandItem::Branch { .. }
+                    | IslandItem::Running { .. }
+                    | IslandItem::Reconnecting { .. }
             );
-        }
-        _ => {
-            if let Some((bid, run)) = state
-                .active_runs
-                .iter()
-                .find(|(_, r)| r.phase == RunPhase::Running)
-            {
-                let bname = state
-                    .branches
-                    .get(bid)
-                    .map_or(bid.as_str(), |b| b.name.as_str());
-                let run_lbl = format!("~ {bname} running {} s", run.elapsed_s);
-                let rw = measurer.measure_width(&run_lbl, tm.size, false) + 3.0 * u;
-                let rrect = Rect::new(x, 4.0, rw, 20.0);
-                scene.fill_rect(rrect, fg.with_alpha(0.12), theme.geometry().radius_sm());
-                scene.text(
-                    rrect.x + 1.5 * u,
-                    6.0,
-                    run_lbl,
-                    border,
-                    tm.size,
-                    tm.line_height,
-                    false,
-                    FontWeight::Medium,
-                    false,
-                    Some(rw),
-                );
-                scene.push_hit(HitRegion {
-                    id: "ring0:run_chip".to_owned(),
-                    rect: rrect,
-                    cursor: CursorKind::Pointer,
-                    action: "ring0:jump_running_branch".to_owned(),
-                    payload: bid.clone(),
-                });
+            if separated && let Some(prev) = previous {
+                let sx = ((prev.x + prev.w + rect.x) * 0.5).round();
+                scene.fill_rect(Rect::new(sx, rect.y + 6.0, 0.5, 16.0), sep, 0.0);
+            }
+            previous = Some(*rect);
+            match item {
+                IslandItem::Sidebar { open } | IslandItem::Inspector { open } => {
+                    let sidebar = matches!(item, IslandItem::Sidebar { .. });
+                    if *open {
+                        scene.fill_rect(*rect, accent.faded(0.10), rect.h * 0.5);
+                    }
+                    let id = if sidebar {
+                        IconId::Sidebar
+                    } else {
+                        IconId::Inspector
+                    };
+                    island_icon(scene, id, *rect, if *open { accent_ink } else { ink2 });
+                    if controls {
+                        let (hit_id, action) = if sidebar {
+                            ("ring0:sidebar", "ring0:toggle_sidebar")
+                        } else {
+                            ("ring0:inspector", "ring0:toggle_inspector")
+                        };
+                        island_hit(scene, hit_id, *rect, action, "");
+                    }
+                }
+                IslandItem::Title { text, placeholder } => {
+                    scene.text(
+                        rect.x + 6.0,
+                        rect.y + (rect.h - tm.line_height) * 0.5,
+                        text.clone(),
+                        if *placeholder { ink3 } else { ink },
+                        tm.size,
+                        tm.line_height,
+                        false,
+                        FontWeight::Medium,
+                        false,
+                        Some((rect.w - 12.0).max(0.0)),
+                    );
+                }
+                IslandItem::Branch { id, name } => {
+                    island_pill(
+                        scene,
+                        *rect,
+                        IconId::Branch,
+                        &truncate_middle(name, 22),
+                        None,
+                        ink,
+                        ink2,
+                    );
+                    if controls {
+                        island_hit(scene, "ring0:branch", *rect, "ring0:branch_menu", id);
+                    }
+                }
+                IslandItem::Running { branch_id, name } => {
+                    scene.fill_rect(*rect, accent.faded(0.10), rect.h * 0.5);
+                    let phase = (now_ms % 1000) as f32 * 0.36;
+                    scene.spinner(rect.x + 15.0, rect.y + rect.h * 0.5, 6.0, accent, phase);
+                    scene.text(
+                        rect.x + 30.0,
+                        rect.y + (rect.h - tm.line_height) * 0.5,
+                        name.clone(),
+                        accent_ink,
+                        tm.size,
+                        tm.line_height,
+                        false,
+                        FontWeight::Medium,
+                        false,
+                        Some((rect.w - 40.0).max(0.0)),
+                    );
+                    if controls {
+                        island_hit(
+                            scene,
+                            "ring0:running",
+                            *rect,
+                            "ring0:jump_running_branch",
+                            branch_id,
+                        );
+                    }
+                }
+                IslandItem::Reconnecting { retry_in_s } => {
+                    island_pill(
+                        scene,
+                        *rect,
+                        IconId::Clock,
+                        &format!("Reconnecting in {retry_in_s} s"),
+                        Some(warn.faded(0.16)),
+                        warn,
+                        warn,
+                    );
+                }
+                IslandItem::Permissions {
+                    mode: perm,
+                    sandbox,
+                    network,
+                } => {
+                    let full = *perm == PermissionMode::FullAccess;
+                    let text = if layout.compact {
+                        ""
+                    } else {
+                        permission_label(*perm, *sandbox)
+                    };
+                    let (fill, fg, icon_fg) = if full {
+                        (Some(warn.faded(0.16)), warn, warn)
+                    } else {
+                        (None, ink, ink2)
+                    };
+                    let icon = if full {
+                        IconId::Warning
+                    } else {
+                        IconId::Shield
+                    };
+                    let body = Rect::new(
+                        rect.x,
+                        rect.y,
+                        rect.w
+                            - if *network && !layout.compact {
+                                20.0
+                            } else {
+                                0.0
+                            },
+                        rect.h,
+                    );
+                    if let Some(fill) = fill {
+                        scene.fill_rect(*rect, fill, rect.h * 0.5);
+                    }
+                    island_pill(scene, body, icon, text, None, fg, icon_fg);
+                    if *network && !layout.compact {
+                        scene.icon(
+                            IconId::Globe,
+                            Rect::new(rect.x + rect.w - 24.0, rect.y + 7.0, 14.0, 14.0),
+                            icon_fg,
+                            ICON_STROKE,
+                        );
+                    }
+                }
+                IslandItem::SafeMode => {
+                    let text = if layout.compact { "" } else { "Safe mode" };
+                    island_pill(
+                        scene,
+                        *rect,
+                        IconId::ShieldCheck,
+                        text,
+                        Some(warn.faded(0.16)),
+                        warn,
+                        warn,
+                    );
+                }
+                IslandItem::Menu { open, issue } => {
+                    if *open {
+                        scene.fill_rect(*rect, ink.faded(0.09), rect.h * 0.5);
+                    }
+                    island_icon(scene, IconId::More, *rect, if *open { ink } else { ink2 });
+                    if let Some(token) = issue {
+                        let dot = Rect::new(rect.x + rect.w - 12.0, rect.y + 5.0, 7.0, 7.0);
+                        scene.fill_rect(
+                            dot.inset(-1.5, -1.5),
+                            theme.default_color(mode, "paper"),
+                            5.0,
+                        );
+                        scene.fill_rect(dot, theme.default_color(mode, token), 3.5);
+                    }
+                    island_hit(scene, "ring0:menu", *rect, "ring0:toggle_host_menu", "");
+                }
             }
         }
     }
-
-    let mut right_x = viewport_w - 2.0 * u;
-
-    let rec_lbl = "Recovery";
-    let rec_w = measurer.measure_width(rec_lbl, tm.size, false) + 3.0 * u;
-    right_x -= rec_w;
-    let rec_rect = Rect::new(right_x, 4.0, rec_w, 20.0);
-    scene.text(
-        rec_rect.x + 1.5 * u,
-        6.0,
-        rec_lbl,
-        border,
-        tm.size,
-        tm.line_height,
-        false,
-        FontWeight::Medium,
-        false,
-        Some(rec_w),
-    );
-    scene.push_hit(HitRegion {
-        id: "ring0:recovery_link".to_owned(),
-        rect: rec_rect,
-        cursor: CursorKind::Pointer,
-        action: "ring0:open_recovery".to_owned(),
-        payload: "/recovery".to_owned(),
-    });
-    right_x -= 2.0 * u;
-
-    let safe_lbl = if state.safe_mode {
-        "SAFE MODE [on]"
-    } else {
-        "Safe mode [off]"
-    };
-    let safe_w = measurer.measure_width(safe_lbl, tm.size, false) + 3.0 * u;
-    right_x -= safe_w;
-    let safe_rect = Rect::new(right_x, 4.0, safe_w, 20.0);
-    let safe_fg = if state.safe_mode {
-        theme.ring0_health_color("warning")
-    } else {
-        fg
-    };
-    scene.fill_rect(safe_rect, fg.with_alpha(0.12), theme.geometry().radius_sm());
-    scene.text(
-        safe_rect.x + 1.5 * u,
-        6.0,
-        safe_lbl,
-        safe_fg,
-        tm.size,
-        tm.line_height,
-        false,
-        FontWeight::Medium,
-        false,
-        Some(safe_w),
-    );
-    scene.push_hit(HitRegion {
-        id: "ring0:safe_mode".to_owned(),
-        rect: safe_rect,
-        cursor: CursorKind::Pointer,
-        action: "ring0:toggle_safe_mode".to_owned(),
-        payload: String::new(),
-    });
-    right_x -= 3.0 * u;
-
-    if state.safe_mode {
-        let off_lbl = "Plugin UI off";
-        let off_w = measurer.measure_width(off_lbl, tm.size, false) + 2.0 * u;
-        right_x -= off_w;
-        scene.text(
-            right_x,
-            6.0,
-            off_lbl,
-            fg.with_alpha(0.70),
-            tm.size,
-            tm.line_height,
-            false,
-            FontWeight::Medium,
-            false,
-            Some(off_w),
-        );
-        return right_x + off_w;
-    }
-
-    let spec = compute_capsule_spec(state, viewport_w, theme, measurer);
-    let cap_w = spec.width.clamp(40.0, 136.0);
-    let cap_right = right_x;
-    right_x -= cap_w;
-    let cap_rect = Rect::new(right_x, 4.0, cap_w, 20.0);
-
-    if let Some(base_fill) = spec.fill {
-        let boosted = if pulse_alpha > 0.0 {
-            let base_a = f32::from(base_fill.a) / 255.0;
-            base_fill.with_alpha((base_a + 0.22 * pulse_alpha).min(0.45))
-        } else {
-            base_fill
-        };
-        scene.fill_rect(cap_rect, boosted, 10.0);
-    } else if pulse_alpha > 0.0 {
-        scene.fill_rect(cap_rect, spec.color.with_alpha(0.22 * pulse_alpha), 10.0);
-    }
-    if capsule_hovered {
-        scene.fill_rect(cap_rect, fg.with_alpha(0.12), 10.0);
-    }
-    if let Some(outline) = spec.outline {
-        scene.stroke_rect(cap_rect, outline, 1.0, 10.0, false);
-    }
-
-    let main_w = measurer.measure_width(&spec.main_label, tm.size, false);
-    scene.text(
-        cap_rect.x + 2.0 * u,
-        6.0,
-        spec.main_label,
-        spec.color,
-        tm.size,
-        tm.line_height,
-        false,
-        FontWeight::Medium,
-        false,
-        Some((cap_w - 4.0 * u).max(16.0)),
-    );
-    if !spec.suffix.is_empty() {
-        scene.text(
-            cap_rect.x + 2.0 * u + main_w,
-            6.0,
-            spec.suffix,
-            fg.with_alpha(0.70),
-            tm.size,
-            tm.line_height,
-            false,
-            FontWeight::Medium,
-            false,
-            Some(36.0),
-        );
-    }
-
-    scene.push_hit(HitRegion {
-        id: "ring0:health_capsule".to_owned(),
-        rect: Rect::new(cap_rect.x, 0.0, cap_rect.w, bar_h),
-        cursor: CursorKind::Pointer,
-        action: "ring0:toggle_health_popover".to_owned(),
-        payload: String::new(),
-    });
-
-    cap_right
-}
-
-struct CapsuleRenderSpec {
-    main_label: String,
-    suffix: String,
-    color: Color,
-    fill: Option<Color>,
-    outline: Option<Color>,
-    width: f32,
 }
 
 fn theme_diagnostics<'a>(
@@ -353,137 +625,13 @@ fn visible_health(rec: &PluginHealthRecord, theme: &ThemeTokenStore) -> PluginHe
     }
 }
 
-fn compute_capsule_spec(
-    state: &ClientState,
-    viewport_w: f32,
-    theme: &ThemeTokenStore,
-    measurer: &dyn TextMeasurer,
-) -> CapsuleRenderSpec {
-    let mut summary = state.boundary.summary();
-    let theme_degraded = state
-        .boundary
-        .records()
-        .into_iter()
-        .filter(|rec| {
-            !rec.disabled
-                && rec.state == PluginHealthState::Healthy
-                && visible_health(rec, theme) == PluginHealthState::Degraded
-        })
-        .count();
-    summary.healthy = summary.healthy.saturating_sub(theme_degraded);
-    summary.degraded += theme_degraded;
-    let tm = type_metrics(13.0, TypeStep::Ring0);
-    let u = theme.geometry().space_unit;
-    let fg = theme.color(ThemeMode::Dark, "ring0-bar-foreground");
-    let border = theme.color(ThemeMode::Dark, "ring0-bar-border");
-
-    let non_healthy_total =
-        summary.breaker_open + summary.needs_trust + summary.rolled_back + summary.degraded;
-
-    let (icon, full_word, short_word, count, color, fill, outline) = if summary.breaker_open > 0 {
-        let col = theme.ring0_health_color("error");
-        (
-            "(x)",
-            "isolated",
-            "iso",
-            summary.breaker_open,
-            col,
-            Some(col.with_alpha(0.12)),
-            None,
-        )
-    } else if summary.needs_trust > 0 {
-        (
-            "(?)",
-            "need trust",
-            "trust",
-            summary.needs_trust,
-            fg,
-            Some(fg.with_alpha(0.12)),
-            Some(border),
-        )
-    } else if summary.rolled_back > 0 {
-        let col = theme.ring0_health_color("warning");
-        (
-            "(!)",
-            "rolled back",
-            "rb",
-            summary.rolled_back,
-            col,
-            Some(col.with_alpha(0.12)),
-            None,
-        )
-    } else if summary.degraded > 0 {
-        let col = theme.ring0_health_color("warning");
-        (
-            "(!)",
-            "degraded",
-            "deg",
-            summary.degraded,
-            col,
-            Some(col.with_alpha(0.12)),
-            None,
-        )
-    } else {
-        let col = theme.ring0_health_color("success");
-        let word = if summary.healthy == 1 {
-            "plugin"
-        } else {
-            "plugins"
-        };
-        ("(o)", word, "", summary.healthy, col, None, None)
-    };
-
-    let other_non_healthy = if non_healthy_total > 0 {
-        non_healthy_total.saturating_sub(count)
-    } else {
-        0
-    };
-    let suffix = if other_non_healthy > 0 {
-        format!("  +{other_non_healthy}")
-    } else {
-        String::new()
-    };
-
-    let measure = |main: &str| -> f32 {
-        measurer.measure_width(main, tm.size, false)
-            + measurer.measure_width(&suffix, tm.size, false)
-            + 4.0 * u
-    };
-
-    let compact = format!("{icon} {count}");
-    let full = format!("{icon} {count} {full_word}");
-    let short = if short_word.is_empty() {
-        compact.clone()
-    } else {
-        format!("{icon} {count} {short_word}")
-    };
-
-    let main_label = if viewport_w < 1180.0 {
-        compact
-    } else if measure(&full) <= 136.0 {
-        full
-    } else if measure(&short) <= 136.0 {
-        short
-    } else {
-        compact
-    };
-
-    let width = measure(&main_label).clamp(40.0, 136.0);
-    CapsuleRenderSpec {
-        main_label,
-        suffix,
-        color,
-        fill,
-        outline,
-        width,
-    }
-}
-
-/// Renders the Ring 0 Plugin Health Popover (Section 8.2), below security dialogs in Z-order.
+/// Renders the host menu under the right island: Safe mode, Recovery and plugin health. While a
+/// security dialog is open only the first two rows show, so the escape routes stay reachable.
 #[allow(clippy::too_many_arguments)]
-pub fn render_health_popover(
+pub fn render_host_menu(
     state: &ClientState,
-    capsule_right_x: f32,
+    anchor: Rect,
+    with_plugins: bool,
     scroll_y: &mut f32,
     max_scroll_y: &mut f32,
     viewport_w: f32,
@@ -493,17 +641,31 @@ pub fn render_health_popover(
     measurer: &dyn TextMeasurer,
     scene: &mut SceneBuilder,
 ) {
-    let bar_h = theme.geometry().ring0_bar_height;
     let u = theme.geometry().space_unit;
     let sm = type_metrics(theme.geometry().text_base, TypeStep::Sm);
     let xs = type_metrics(theme.geometry().text_base, TypeStep::Xs);
+    let base = type_metrics(theme.geometry().text_base, TypeStep::Base);
     let geom = theme.geometry();
 
-    let pop_w = 420.0_f32.min((viewport_w - 16.0).max(260.0));
-    let px = (capsule_right_x - pop_w).clamp(8.0, (viewport_w - pop_w - 8.0).max(8.0));
-    let py = bar_h + 4.0;
-    let max_h = (viewport_h * 0.60).max(160.0);
+    let pop_w = if with_plugins { 420.0_f32 } else { 276.0 }.min((viewport_w - 16.0).max(220.0));
+    let px = (anchor.x + anchor.w - pop_w).clamp(8.0, (viewport_w - pop_w - 8.0).max(8.0));
+    let py = HOST_SAFE_BOTTOM;
+    let max_h = (viewport_h - py - 16.0).max(160.0);
+    let rows_h = host_menu_header_height(state);
 
+    if !with_plugins {
+        let rect = Rect::new(px, py, pop_w, rows_h.min(max_h));
+        scene.glass(rect, geom.radius_card, GlassTier::Thick);
+        scene.push_hit(HitRegion {
+            id: "host_menu:bg".to_owned(),
+            rect,
+            cursor: CursorKind::Default,
+            action: "health_pop:noop".to_owned(),
+            payload: String::new(),
+        });
+        render_menu_rows(state, rect, base, xs, theme, mode, measurer, scene);
+        return;
+    }
     let records = state.boundary.records();
     let isolated: Vec<&PluginHealthRecord> = records
         .iter()
@@ -539,61 +701,56 @@ pub fn render_health_popover(
         ("NEEDS TRUST", &needs_trust),
         ("DISABLED", &disabled),
     ];
-    let header_h = 36.0;
+    let header_h = 28.0;
     let content_h = measure_popover_content_h(state, &groups, &healthy, theme, u);
-    let pop_h = (header_h + content_h + 2.0 * u).min(max_h);
+    let pop_h = (rows_h + header_h + content_h + 2.0 * u).min(max_h);
     let rect = Rect::new(px, py, pop_w, pop_h);
 
-    scene.fill_rect(rect, theme.color(mode, "popover"), geom.radius_lg());
-    scene.stroke_rect(
-        rect,
-        theme.color(mode, "border"),
-        1.0,
-        geom.radius_lg(),
-        false,
-    );
+    scene.glass(rect, geom.radius_card, GlassTier::Thick);
     scene.push_hit(HitRegion {
-        id: "health_pop:bg".to_owned(),
+        id: "host_menu:bg".to_owned(),
         rect,
         cursor: CursorKind::Default,
         action: "health_pop:noop".to_owned(),
         payload: String::new(),
     });
+    render_menu_rows(state, rect, base, xs, theme, mode, measurer, scene);
 
-    // Header: "Plugins" + state counts + Open recovery
+    // Group label: "Plugins" with the count of each state.
+    let header_y = rect.y + rows_h;
     let mut hx = rect.x + 3.0 * u;
     scene.text(
         hx,
-        rect.y + 9.0,
+        header_y + 6.0,
         "Plugins",
-        theme.color(mode, "popover-foreground"),
-        sm.size,
-        sm.line_height,
+        theme.color(mode, "ink-3"),
+        xs.size,
+        xs.line_height,
         false,
-        FontWeight::Semibold,
+        FontWeight::Medium,
         false,
         Some(64.0),
     );
-    hx += measurer.measure_width("Plugins", sm.size, false) + 2.0 * u;
+    hx += measurer.measure_width("Plugins", xs.size, false) + 2.0 * u;
 
     for (cnt, lbl, tok) in [
-        (isolated.len(), "isolated", "status-error"),
-        (rolled_back.len(), "rolled back", "status-warning"),
-        (degraded.len(), "degraded", "status-warning"),
-        (needs_trust.len(), "need trust", "popover-foreground"),
-        (healthy.len(), "healthy", "status-success"),
+        (isolated.len(), "isolated", "err"),
+        (rolled_back.len(), "rolled back", "warn"),
+        (degraded.len(), "degraded", "warn"),
+        (needs_trust.len(), "need trust", "ink"),
+        (healthy.len(), "healthy", "ok"),
     ] {
         if cnt == 0 {
             continue;
         }
         let chip = format!("{cnt} {lbl}");
         let cw = measurer.measure_width(&chip, xs.size, false);
-        if hx + cw > rect.x + rect.w - 110.0 {
+        if hx + cw > rect.x + rect.w - 3.0 * u {
             break;
         }
         scene.text(
             hx,
-            rect.y + 10.0,
+            header_y + 6.0,
             chip,
             theme.color(mode, tok),
             xs.size,
@@ -606,40 +763,11 @@ pub fn render_health_popover(
         hx += cw + 2.0 * u;
     }
 
-    let open_rec_rect = Rect::new(rect.x + rect.w - 108.0, rect.y + 6.0, 96.0, 24.0);
-    scene.text(
-        open_rec_rect.x + 4.0,
-        open_rec_rect.y + 3.0,
-        "Open recovery",
-        theme.color(mode, "primary"),
-        sm.size,
-        sm.line_height,
-        false,
-        FontWeight::Medium,
-        false,
-        Some(92.0),
-    );
-    scene.push_hit(HitRegion {
-        id: "health_pop:open_recovery".to_owned(),
-        rect: open_rec_rect,
-        cursor: CursorKind::Pointer,
-        action: "ring0:open_recovery".to_owned(),
-        payload: "/recovery".to_owned(),
-    });
-    scene.line(
-        rect.x,
-        rect.y + header_h - 1.0,
-        rect.x + rect.w,
-        rect.y + header_h - 1.0,
-        theme.color(mode, "border"),
-        1.0,
-    );
-
     let body_rect = Rect::new(
         rect.x,
-        rect.y + header_h,
+        header_y + header_h,
         rect.w,
-        (rect.h - header_h).max(20.0),
+        (rect.y + rect.h - header_y - header_h).max(20.0),
     );
     *max_scroll_y = (content_h - body_rect.h).max(0.0);
     *scroll_y = scroll_y.clamp(0.0, *max_scroll_y);
@@ -652,7 +780,7 @@ pub fn render_health_popover(
             rect.x + 3.0 * u,
             cy + 8.0,
             "No plugins registered.",
-            theme.color(mode, "muted-foreground"),
+            theme.color(mode, "ink-3"),
             sm.size,
             sm.line_height,
             false,
@@ -672,7 +800,7 @@ pub fn render_health_popover(
             rect.x + 3.0 * u,
             cy + 2.0 * u,
             label,
-            theme.color(mode, "muted-foreground"),
+            theme.color(mode, "ink-3"),
             xs.size,
             xs.line_height,
             false,
@@ -688,24 +816,30 @@ pub fn render_health_popover(
                 cy,
                 rect.x + rect.w,
                 cy,
-                theme.color(mode, "border"),
+                theme.color(mode, "sep"),
                 1.0,
             );
         }
     }
 
     if !healthy.is_empty() {
-        let fold_lbl = if state.popover_healthy_expanded {
-            format!("v {} healthy", healthy.len())
+        let fold_icon = if state.popover_healthy_expanded {
+            IconId::ChevDown
         } else {
-            format!("> {} healthy", healthy.len())
+            IconId::ChevRight
         };
         let fold_rect = Rect::new(rect.x, cy, rect.w, 28.0);
+        scene.icon(
+            fold_icon,
+            Rect::new(rect.x + 3.0 * u, cy + 6.0, 16.0, 16.0),
+            theme.color(mode, "ink-3"),
+            ICON_STROKE,
+        );
         scene.text(
-            rect.x + 3.0 * u,
+            rect.x + 3.0 * u + 22.0,
             cy + 5.0,
-            fold_lbl,
-            theme.color(mode, "muted-foreground"),
+            format!("{} healthy", healthy.len()),
+            theme.color(mode, "ink-3"),
             sm.size,
             sm.line_height,
             false,
@@ -731,6 +865,412 @@ pub fn render_health_popover(
     }
 
     scene.pop_clip();
+}
+
+fn host_menu_header_height(state: &ClientState) -> f32 {
+    let mut h = 4.0 + 2.0 * 32.0; // Safe mode + Open Recovery
+    h += 8.0 + 28.0 + 28.0 + 4.0; // Separator + Theme + Glass
+    h += 8.0 + 24.0; // Separator + Health/Connection row
+    if state.permissions.is_some() {
+        h += 20.0;
+    }
+    if state.context.as_ref().and_then(|c| c.hard).is_some() {
+        h += 20.0;
+    }
+    h += 6.0;
+    if state.can_sign_out {
+        h += 8.0 + 32.0;
+    }
+    h + 4.0
+}
+
+/// Host menu sections: Safe mode, Open Recovery, Theme/Glass, Health & read-only limits, Sign out.
+#[allow(clippy::too_many_arguments)]
+fn render_menu_rows(
+    state: &ClientState,
+    rect: Rect,
+    tm: vf_gpui::text::TypeMetrics,
+    xs: vf_gpui::text::TypeMetrics,
+    theme: &ThemeTokenStore,
+    mode: ThemeMode,
+    measurer: &dyn TextMeasurer,
+    scene: &mut SceneBuilder,
+) {
+    use crate::state::{ConnectionStatus, GlassPreference, ThemePreference};
+
+    // The escape routes use the built-in colors, like the islands, so overrides never reach them.
+    let geom = theme.geometry();
+    let ink = theme.default_color(mode, "ink");
+    let ink2 = theme.default_color(mode, "ink-2");
+    let ink3 = theme.default_color(mode, "ink-3");
+    let sep = theme.default_color(mode, "sep");
+    let well = theme.default_color(mode, "well");
+    let accent = theme.default_color(mode, "accent");
+    let on_accent = theme.default_color(mode, "on-accent");
+
+    let rows = [
+        (
+            IconId::ShieldCheck,
+            "Safe mode",
+            "ring0:toggle_safe_mode",
+            "host_menu:safe_mode",
+        ),
+        (
+            IconId::Lifebuoy,
+            "Open Recovery",
+            "ring0:open_recovery",
+            "host_menu:recovery",
+        ),
+    ];
+    let mut cy = rect.y + 4.0;
+    for (idx, (icon, label, action, id)) in rows.into_iter().enumerate() {
+        let row = Rect::new(rect.x + 4.0, cy, rect.w - 8.0, 32.0);
+        scene.icon(
+            icon,
+            Rect::new(row.x + 10.0, row.y + 8.0, 16.0, 16.0),
+            ink2,
+            ICON_STROKE,
+        );
+        scene.text(
+            row.x + 34.0,
+            row.y + (row.h - tm.line_height) * 0.5,
+            label,
+            ink,
+            tm.size,
+            tm.line_height,
+            false,
+            FontWeight::Medium,
+            false,
+            Some((row.w - 66.0).max(0.0)),
+        );
+        if idx == 0 && state.safe_mode {
+            scene.icon(
+                IconId::Check,
+                Rect::new(row.x + row.w - 26.0, row.y + 8.0, 16.0, 16.0),
+                theme.default_color(mode, "accent-ink"),
+                ICON_STROKE,
+            );
+        }
+        scene.push_hit(HitRegion {
+            id: id.to_owned(),
+            rect: row,
+            cursor: CursorKind::Pointer,
+            action: action.to_owned(),
+            payload: String::new(),
+        });
+        cy += 32.0;
+    }
+
+    // Appearance: Theme & Glass
+    scene.line(
+        rect.x + 12.0,
+        cy + 4.0,
+        rect.x + rect.w - 12.0,
+        cy + 4.0,
+        sep,
+        1.0,
+    );
+    cy += 8.0;
+
+    // Theme row
+    scene.text(
+        rect.x + 14.0,
+        cy + (28.0 - xs.line_height) * 0.5,
+        "Theme",
+        ink3,
+        xs.size,
+        xs.line_height,
+        false,
+        FontWeight::Medium,
+        false,
+        Some(56.0),
+    );
+    let theme_choices = [
+        (
+            "System",
+            "system",
+            state.theme_preference == ThemePreference::System,
+        ),
+        (
+            "Light",
+            "light",
+            state.theme_preference == ThemePreference::Light,
+        ),
+        (
+            "Dark",
+            "dark",
+            state.theme_preference == ThemePreference::Dark,
+        ),
+    ];
+    let mut tx = rect.x + rect.w - 12.0;
+    for (lbl, payload, active) in theme_choices.into_iter().rev() {
+        let pw = (measurer.measure_width(lbl, xs.size, false) + 14.0).max(42.0);
+        tx -= pw;
+        let pill = Rect::new(tx, cy + 4.0, pw, 20.0);
+        let r = geom.capsule(pill.h);
+        scene.fill_rect(pill, if active { accent } else { well }, r);
+        let lw = measurer.measure_width(lbl, xs.size, false);
+        scene.text(
+            pill.x + ((pill.w - lw) * 0.5).max(4.0),
+            pill.y + (pill.h - xs.line_height) * 0.5,
+            lbl,
+            if active { on_accent } else { ink },
+            xs.size,
+            xs.line_height,
+            false,
+            FontWeight::Medium,
+            false,
+            Some(pill.w - 4.0),
+        );
+        scene.push_hit(HitRegion {
+            id: format!("host_menu:theme:{payload}"),
+            rect: pill,
+            cursor: CursorKind::Pointer,
+            action: "ring0:set_theme".to_owned(),
+            payload: payload.to_owned(),
+        });
+        tx -= 4.0;
+    }
+    cy += 28.0;
+
+    // Glass row
+    scene.text(
+        rect.x + 14.0,
+        cy + (28.0 - xs.line_height) * 0.5,
+        "Glass",
+        ink3,
+        xs.size,
+        xs.line_height,
+        false,
+        FontWeight::Medium,
+        false,
+        Some(56.0),
+    );
+    let glass_choices = [
+        (
+            "Auto",
+            "auto",
+            state.glass_preference == GlassPreference::Auto,
+        ),
+        (
+            "Solid",
+            "solid",
+            state.glass_preference == GlassPreference::Solid,
+        ),
+    ];
+    let mut gx = rect.x + rect.w - 12.0;
+    for (lbl, payload, active) in glass_choices.into_iter().rev() {
+        let pw = (measurer.measure_width(lbl, xs.size, false) + 16.0).max(46.0);
+        gx -= pw;
+        let pill = Rect::new(gx, cy + 4.0, pw, 20.0);
+        let r = geom.capsule(pill.h);
+        scene.fill_rect(pill, if active { accent } else { well }, r);
+        let lw = measurer.measure_width(lbl, xs.size, false);
+        scene.text(
+            pill.x + ((pill.w - lw) * 0.5).max(4.0),
+            pill.y + (pill.h - xs.line_height) * 0.5,
+            lbl,
+            if active { on_accent } else { ink },
+            xs.size,
+            xs.line_height,
+            false,
+            FontWeight::Medium,
+            false,
+            Some(pill.w - 4.0),
+        );
+        scene.push_hit(HitRegion {
+            id: format!("host_menu:glass:{payload}"),
+            rect: pill,
+            cursor: CursorKind::Pointer,
+            action: "ring0:set_glass".to_owned(),
+            payload: payload.to_owned(),
+        });
+        gx -= 4.0;
+    }
+    cy += 32.0;
+
+    // Health & read-only host limits
+    scene.line(
+        rect.x + 12.0,
+        cy + 4.0,
+        rect.x + rect.w - 12.0,
+        cy + 4.0,
+        sep,
+        1.0,
+    );
+    cy += 8.0;
+    let (health_label, health_col, can_reconnect) = match &state.connection {
+        ConnectionStatus::Connected => ("Connected", theme.default_color(mode, "ok"), false),
+        ConnectionStatus::LoadingHistory => ("Loading…", ink3, false),
+        ConnectionStatus::Reconnecting { .. } => {
+            ("Reconnecting…", theme.default_color(mode, "warn"), true)
+        }
+        ConnectionStatus::LoadError { .. } => {
+            ("Sign in required", theme.default_color(mode, "err"), true)
+        }
+    };
+    scene.text(
+        rect.x + 14.0,
+        cy + (24.0 - xs.line_height) * 0.5,
+        "Health",
+        ink3,
+        xs.size,
+        xs.line_height,
+        false,
+        FontWeight::Medium,
+        false,
+        Some(56.0),
+    );
+    let mut right_edge = rect.x + rect.w - 12.0;
+    if can_reconnect {
+        let rlbl = "Reconnect";
+        let rw = (measurer.measure_width(rlbl, xs.size, false) + 12.0).max(60.0);
+        let rrect = Rect::new(right_edge - rw, cy + 2.0, rw, 20.0);
+        scene.fill_rect(rrect, well, geom.capsule(rrect.h));
+        let lw = measurer.measure_width(rlbl, xs.size, false);
+        scene.text(
+            rrect.x + ((rrect.w - lw) * 0.5).max(4.0),
+            rrect.y + (rrect.h - xs.line_height) * 0.5,
+            rlbl,
+            ink,
+            xs.size,
+            xs.line_height,
+            false,
+            FontWeight::Medium,
+            false,
+            Some(rrect.w - 4.0),
+        );
+        scene.push_hit(HitRegion {
+            id: "host_menu:reconnect".to_owned(),
+            rect: rrect,
+            cursor: CursorKind::Pointer,
+            action: "ring0:reconnect".to_owned(),
+            payload: String::new(),
+        });
+        right_edge = rrect.x - 6.0;
+    }
+    let hw = measurer.measure_width(health_label, xs.size, false);
+    scene.text(
+        (right_edge - hw).max(rect.x + 74.0),
+        cy + (24.0 - xs.line_height) * 0.5,
+        health_label,
+        health_col,
+        xs.size,
+        xs.line_height,
+        false,
+        FontWeight::Medium,
+        false,
+        Some((right_edge - rect.x - 74.0).max(20.0)),
+    );
+    cy += 24.0;
+
+    if let Some(perms) = &state.permissions {
+        let mode_lbl = match perms.mode {
+            PermissionMode::Ask => "Ask",
+            PermissionMode::FullAccess => "Full access",
+        };
+        let sandbox_lbl = match perms.sandbox {
+            SandboxMode::ReadOnly => "Read-only",
+            SandboxMode::WorkspaceWrite => "Workspace write",
+            SandboxMode::DangerFullAccess => "Full access",
+        };
+        let summary = format!("{mode_lbl} · {sandbox_lbl}");
+        scene.text(
+            rect.x + 14.0,
+            cy + (20.0 - xs.line_height) * 0.5,
+            "Limits",
+            ink3,
+            xs.size,
+            xs.line_height,
+            false,
+            FontWeight::Regular,
+            false,
+            Some(56.0),
+        );
+        let sw = measurer.measure_width(&summary, xs.size, true);
+        scene.text(
+            (rect.x + rect.w - 12.0 - sw).max(rect.x + 74.0),
+            cy + (20.0 - xs.line_height) * 0.5,
+            summary,
+            ink2,
+            xs.size,
+            xs.line_height,
+            true,
+            FontWeight::Regular,
+            false,
+            Some((rect.w - 86.0).max(20.0)),
+        );
+        cy += 20.0;
+    }
+    if let Some(hard) = state.context.as_ref().and_then(|c| c.hard) {
+        let cap_txt = format!("{} hard cap", crate::composer::format_tokens(hard));
+        scene.text(
+            rect.x + 14.0,
+            cy + (20.0 - xs.line_height) * 0.5,
+            "Ceiling",
+            ink3,
+            xs.size,
+            xs.line_height,
+            false,
+            FontWeight::Regular,
+            false,
+            Some(56.0),
+        );
+        let cw = measurer.measure_width(&cap_txt, xs.size, true);
+        scene.text(
+            (rect.x + rect.w - 12.0 - cw).max(rect.x + 74.0),
+            cy + (20.0 - xs.line_height) * 0.5,
+            cap_txt,
+            ink2,
+            xs.size,
+            xs.line_height,
+            true,
+            FontWeight::Regular,
+            false,
+            Some((rect.w - 86.0).max(20.0)),
+        );
+        cy += 20.0;
+    }
+    cy += 6.0;
+
+    // Sign out (only when can_sign_out is true; Revoke all stays on /recovery)
+    if state.can_sign_out {
+        scene.line(
+            rect.x + 12.0,
+            cy + 4.0,
+            rect.x + rect.w - 12.0,
+            cy + 4.0,
+            sep,
+            1.0,
+        );
+        cy += 8.0;
+        let row = Rect::new(rect.x + 4.0, cy, rect.w - 8.0, 32.0);
+        scene.icon(
+            IconId::Logout,
+            Rect::new(row.x + 10.0, row.y + 8.0, 16.0, 16.0),
+            theme.default_color(mode, "err"),
+            ICON_STROKE,
+        );
+        scene.text(
+            row.x + 34.0,
+            row.y + (row.h - tm.line_height) * 0.5,
+            "Sign out",
+            theme.default_color(mode, "err"),
+            tm.size,
+            tm.line_height,
+            false,
+            FontWeight::Medium,
+            false,
+            Some((row.w - 48.0).max(0.0)),
+        );
+        scene.push_hit(HitRegion {
+            id: "host_menu:sign_out".to_owned(),
+            rect: row,
+            cursor: CursorKind::Pointer,
+            action: "ring0:sign_out".to_owned(),
+            payload: String::new(),
+        });
+    }
 }
 
 fn measure_popover_content_h(
@@ -824,58 +1364,50 @@ fn render_popover_row(
 
     let (glyph, col, state_word) = if rec.disabled {
         (
-            "(-)",
-            theme.color(mode, "muted-foreground"),
+            IconId::Pause,
+            theme.color(mode, "ink-3"),
             "disabled".to_owned(),
         )
     } else {
         match visible_health(rec, theme) {
             PluginHealthState::BreakerOpen => (
-                "(x)",
-                theme.color(mode, "status-error"),
+                IconId::X,
+                theme.color(mode, "err"),
                 format!("isolated after {} failures", rec.strikes.max(3)),
             ),
             PluginHealthState::NeedsTrust => (
-                "(?)",
-                theme.color(mode, "popover-foreground"),
+                IconId::Shield,
+                theme.color(mode, "ink"),
                 "read-only preview".to_owned(),
             ),
             PluginHealthState::RolledBack => (
-                "(!)",
-                theme.color(mode, "status-warning"),
+                IconId::Warning,
+                theme.color(mode, "warn"),
                 "running last known good".to_owned(),
             ),
             PluginHealthState::Degraded => (
-                "(!)",
-                theme.color(mode, "status-warning"),
+                IconId::Warning,
+                theme.color(mode, "warn"),
                 "degraded".to_owned(),
             ),
-            PluginHealthState::Healthy => (
-                "(o)",
-                theme.color(mode, "status-success"),
-                "healthy".to_owned(),
-            ),
+            PluginHealthState::Healthy => {
+                (IconId::Check, theme.color(mode, "ok"), "healthy".to_owned())
+            }
         }
     };
 
-    scene.text(
-        x + pad_x,
-        y + 5.0,
+    scene.icon(
         glyph,
+        Rect::new(x + pad_x, y + 6.0, 16.0, 16.0),
         col,
-        sm.size,
-        sm.line_height,
-        true,
-        FontWeight::Medium,
-        false,
-        Some(22.0),
+        ICON_STROKE,
     );
     let id_text = truncate_middle(&rec.plugin_id, 18);
     scene.text(
         x + pad_x + 24.0,
         y + 5.0,
         id_text.clone(),
-        theme.color(mode, "popover-foreground"),
+        theme.color(mode, "ink"),
         sm.size,
         sm.line_height,
         false,
@@ -888,7 +1420,7 @@ fn render_popover_row(
         hash_x,
         y + 6.0,
         rec.short_hash(),
-        theme.color(mode, "muted-foreground"),
+        theme.color(mode, "ink-3"),
         xs.size,
         xs.line_height,
         true,
@@ -922,7 +1454,7 @@ fn render_popover_row(
             x + pad_x + 24.0,
             cy + 1.0,
             msg,
-            theme.color(mode, "muted-foreground"),
+            theme.color(mode, "ink-3"),
             sm.size,
             sm.line_height,
             false,
@@ -945,7 +1477,7 @@ fn render_popover_row(
             x + pad_x + 24.0,
             cy + 1.0,
             line,
-            theme.color(mode, "muted-foreground"),
+            theme.color(mode, "ink-3"),
             sm.size,
             sm.line_height,
             false,
@@ -964,13 +1496,14 @@ fn render_popover_row(
             "invalid_value" => "Invalid theme value",
             "contrast_clamped" => "Theme contrast adjusted",
             "geometry_clamped" => "Theme geometry adjusted",
+            "alpha_clamped" => "Theme transparency adjusted",
             _ => "Theme override rejected",
         };
         scene.text(
             x + pad_x + 24.0,
             cy + 1.0,
             format!("{label} · {}", diag.token),
-            theme.color(mode, "muted-foreground"),
+            theme.color(mode, "ink-3"),
             sm.size,
             sm.line_height,
             false,
@@ -993,12 +1526,12 @@ fn render_popover_row(
             let btn_w = 96.0;
             bx -= btn_w;
             let brect = Rect::new(bx, cy + 4.0, btn_w, 24.0);
-            scene.fill_rect(brect, theme.color(mode, "primary"), geom.radius_sm());
+            scene.fill_rect(brect, theme.color(mode, "accent"), geom.capsule(brect.h));
             scene.text(
                 brect.x + 10.0,
                 brect.y + 4.0,
                 "Review trust",
-                theme.color(mode, "primary-foreground"),
+                theme.color(mode, "on-accent"),
                 xs.size,
                 xs.line_height,
                 false,
@@ -1020,22 +1553,16 @@ fn render_popover_row(
             let more_rect = Rect::new(bx, cy + 4.0, more_w, 24.0);
             scene.stroke_rect(
                 more_rect,
-                theme.color(mode, "border"),
+                theme.color(mode, "sep"),
                 1.0,
-                geom.radius_sm(),
+                geom.capsule(more_rect.h),
                 false,
             );
-            scene.text(
-                more_rect.x + 6.0,
-                more_rect.y + 3.0,
-                "...",
-                theme.color(mode, "popover-foreground"),
-                xs.size,
-                xs.line_height,
-                true,
-                FontWeight::Medium,
-                false,
-                None,
+            scene.icon(
+                IconId::More,
+                Rect::new(more_rect.x + 6.0, more_rect.y + 4.0, 16.0, 16.0),
+                theme.color(mode, "ink"),
+                ICON_STROKE,
             );
             scene.push_hit(HitRegion {
                 id: format!("health_pop:more:{}", rec.plugin_id),
@@ -1051,14 +1578,14 @@ fn render_popover_row(
             let reload_rect = Rect::new(bx, cy + 4.0, reload_w, 24.0);
             scene.fill_rect(
                 reload_rect,
-                theme.color(mode, "secondary"),
-                geom.radius_sm(),
+                theme.color(mode, "well"),
+                geom.capsule(reload_rect.h),
             );
             scene.text(
                 reload_rect.x + 10.0,
                 reload_rect.y + 4.0,
                 "Reload",
-                theme.color(mode, "secondary-foreground"),
+                theme.color(mode, "ink"),
                 xs.size,
                 xs.line_height,
                 false,
@@ -1081,16 +1608,16 @@ fn render_popover_row(
                 let reset_rect = Rect::new(bx, cy + 4.0, reset_w, 24.0);
                 scene.stroke_rect(
                     reset_rect,
-                    theme.color(mode, "border"),
+                    theme.color(mode, "sep"),
                     1.0,
-                    geom.radius_sm(),
+                    geom.capsule(reset_rect.h),
                     false,
                 );
                 scene.text(
                     reset_rect.x + 10.0,
                     reset_rect.y + 4.0,
                     "Reset",
-                    theme.color(mode, "popover-foreground"),
+                    theme.color(mode, "ink"),
                     xs.size,
                     xs.line_height,
                     false,
@@ -1111,16 +1638,16 @@ fn render_popover_row(
                 let det_rect = Rect::new(bx, cy + 4.0, det_w, 24.0);
                 scene.stroke_rect(
                     det_rect,
-                    theme.color(mode, "border"),
+                    theme.color(mode, "sep"),
                     1.0,
-                    geom.radius_sm(),
+                    geom.capsule(det_rect.h),
                     false,
                 );
                 scene.text(
                     det_rect.x + 10.0,
                     det_rect.y + 4.0,
                     "Details",
-                    theme.color(mode, "popover-foreground"),
+                    theme.color(mode, "ink"),
                     xs.size,
                     xs.line_height,
                     false,
@@ -1154,16 +1681,12 @@ fn render_popover_row(
             );
         } else if let Some(diag) = &rec.last_diagnostic {
             let box_rect = Rect::new(x + pad_x + 24.0, cy, w - 2.0 * pad_x - 24.0, 38.0);
-            scene.fill_rect(
-                box_rect,
-                theme.color(mode, "code-background"),
-                geom.radius_sm(),
-            );
+            scene.fill_rect(box_rect, theme.color(mode, "well"), geom.radius_block);
             scene.text(
                 box_rect.x + 8.0,
                 box_rect.y + 4.0,
                 truncate_middle(&format!("{}: {}", diag.code, diag.message), 52),
-                theme.color(mode, "code-foreground"),
+                theme.color(mode, "ink"),
                 xs.size,
                 xs.line_height,
                 true,
@@ -1176,7 +1699,7 @@ fn render_popover_row(
                     box_rect.x + 8.0,
                     box_rect.y + 20.0,
                     ptr,
-                    theme.color(mode, "muted-foreground"),
+                    theme.color(mode, "ink-3"),
                     xs.size,
                     xs.line_height,
                     true,
@@ -1193,12 +1716,16 @@ fn render_popover_row(
         let menu_w = 196.0;
         let height = overflow_height(rec);
         let menu_rect = Rect::new(x + w - pad_x - menu_w, cy, menu_w, height - 4.0);
-        scene.fill_rect(menu_rect, theme.color(mode, "popover"), geom.radius_sm());
+        scene.fill_rect(
+            menu_rect,
+            theme.color(mode, "card-raised"),
+            geom.radius_card,
+        );
         scene.stroke_rect(
             menu_rect,
-            theme.color(mode, "border"),
+            theme.color(mode, "sep"),
             1.0,
-            geom.radius_sm(),
+            geom.radius_card,
             false,
         );
         let toggle = if rec.disabled {
@@ -1222,7 +1749,7 @@ fn render_popover_row(
                 row.x + 6.0,
                 row.y + 3.0,
                 lbl,
-                theme.color(mode, "popover-foreground"),
+                theme.color(mode, "ink"),
                 xs.size,
                 xs.line_height,
                 false,
@@ -1280,10 +1807,10 @@ pub fn render_reload_strip(
     if active_failures.is_empty() {
         if let Some((pid, new_hash, _)) = &state.reload_success {
             let strip = Rect::new(bounds.x, bounds.y, bounds.w, 32.0);
-            scene.fill_rect(strip, theme.color(mode, "muted"), 0.0);
+            scene.fill_rect(strip, theme.color(mode, "well"), 0.0);
             scene.fill_rect(
                 Rect::new(strip.x, strip.y, 2.0, strip.h),
-                theme.color(mode, "status-success"),
+                theme.color(mode, "ok"),
                 0.0,
             );
             scene.line(
@@ -1291,14 +1818,20 @@ pub fn render_reload_strip(
                 strip.y + strip.h - 1.0,
                 strip.x + strip.w,
                 strip.y + strip.h - 1.0,
-                theme.color(mode, "border"),
+                theme.color(mode, "sep"),
                 1.0,
             );
+            scene.icon(
+                IconId::CheckCircle,
+                Rect::new(strip.x + 3.0 * u, strip.y + 8.0, 16.0, 16.0),
+                theme.color(mode, "ok"),
+                ICON_STROKE,
+            );
             scene.text(
-                strip.x + 3.0 * u,
+                strip.x + 3.0 * u + 22.0,
                 strip.y + 7.0,
-                format!("(v) {pid} reloaded. Now running {}.", short7(new_hash)),
-                theme.color(mode, "status-success"),
+                format!("{pid} reloaded. Now running {}.", short7(new_hash)),
+                theme.color(mode, "ok"),
                 sm.size,
                 sm.line_height,
                 false,
@@ -1312,10 +1845,10 @@ pub fn render_reload_strip(
     }
 
     let strip = Rect::new(bounds.x, bounds.y, bounds.w, 32.0);
-    scene.fill_rect(strip, theme.color(mode, "muted"), 0.0);
+    scene.fill_rect(strip, theme.color(mode, "well"), 0.0);
     scene.fill_rect(
         Rect::new(strip.x, strip.y, 2.0, strip.h),
-        theme.color(mode, "status-warning"),
+        theme.color(mode, "warn"),
         0.0,
     );
 
@@ -1328,17 +1861,11 @@ pub fn render_reload_strip(
     let close_w = 24.0;
     rx -= close_w;
     let close_rect = Rect::new(rx, strip.y + 4.0, close_w, 24.0);
-    scene.text(
-        close_rect.x + 7.0,
-        close_rect.y + 4.0,
-        "x",
-        theme.color(mode, "muted-foreground"),
-        xs.size,
-        xs.line_height,
-        true,
-        FontWeight::Semibold,
-        false,
-        None,
+    scene.icon(
+        IconId::X,
+        Rect::new(close_rect.x + 4.0, close_rect.y + 4.0, 16.0, 16.0),
+        theme.color(mode, "ink-3"),
+        ICON_STROKE,
     );
     if !is_reloading {
         scene.push_hit(HitRegion {
@@ -1356,8 +1883,8 @@ pub fn render_reload_strip(
     let reload_rect = Rect::new(rx, strip.y + 4.0, reload_w, 24.0);
     scene.fill_rect(
         reload_rect,
-        theme.color(mode, "secondary"),
-        geom.radius_sm(),
+        theme.color(mode, "well"),
+        geom.capsule(reload_rect.h),
     );
     if is_reloading {
         let phase = ((now_ms / 16) % 360) as f32;
@@ -1365,14 +1892,14 @@ pub fn render_reload_strip(
             reload_rect.x + 12.0,
             reload_rect.y + 12.0,
             5.0,
-            theme.color(mode, "secondary-foreground"),
+            theme.color(mode, "ink"),
             phase,
         );
         scene.text(
             reload_rect.x + 22.0,
             reload_rect.y + 4.0,
             "Reloading",
-            theme.color(mode, "muted-foreground"),
+            theme.color(mode, "ink-3"),
             xs.size,
             xs.line_height,
             false,
@@ -1385,7 +1912,7 @@ pub fn render_reload_strip(
             reload_rect.x + 10.0,
             reload_rect.y + 4.0,
             "Reload",
-            theme.color(mode, "secondary-foreground"),
+            theme.color(mode, "ink"),
             xs.size,
             xs.line_height,
             false,
@@ -1408,16 +1935,16 @@ pub fn render_reload_strip(
     let det_rect = Rect::new(rx, strip.y + 4.0, det_w, 24.0);
     scene.stroke_rect(
         det_rect,
-        theme.color(mode, "border"),
+        theme.color(mode, "sep"),
         1.0,
-        geom.radius_sm(),
+        geom.capsule(det_rect.h),
         false,
     );
     scene.text(
         det_rect.x + 10.0,
         det_rect.y + 4.0,
         "Details",
-        theme.color(mode, "foreground"),
+        theme.color(mode, "ink"),
         xs.size,
         xs.line_height,
         false,
@@ -1433,19 +1960,25 @@ pub fn render_reload_strip(
         payload: String::new(),
     });
 
-    let avail_text_w = (rx - strip.x - 4.0 * u).max(60.0);
-    let mut tx = strip.x + 3.0 * u;
+    scene.icon(
+        IconId::Warning,
+        Rect::new(strip.x + 3.0 * u, strip.y + 8.0, 16.0, 16.0),
+        theme.color(mode, "warn"),
+        ICON_STROKE,
+    );
+    let mut tx = strip.x + 3.0 * u + 22.0;
+    let avail_text_w = (rx - tx - u).max(60.0);
     if let Some((rec, report)) = active_failures
         .first()
         .filter(|_| active_failures.len() == 1)
     {
-        let lead = format!("! {} reload failed", rec.plugin_id);
+        let lead = format!("{} reload failed", rec.plugin_id);
         let lead_w = measurer.measure_width(&lead, sm.size, false);
         scene.text(
             tx,
             strip.y + 7.0,
             lead,
-            theme.color(mode, "status-warning"),
+            theme.color(mode, "warn"),
             sm.size,
             sm.line_height,
             false,
@@ -1463,41 +1996,51 @@ pub fn render_reload_strip(
                 short7(&rec.content_hash)
             );
             let suffix_w = measurer.measure_width(&suffix, sm.size, false);
+            // Who started the reload matters more than the rest of the sentence, so the note
+            // keeps its room and the suffix ends in an ellipsis when the strip is narrow.
+            let note = "started by the agent";
+            let note_w = measurer.measure_width(note, xs.size, false);
+            let note_room = if report.agent_initiated && rest_w >= note_w + 8.0 + 24.0 {
+                note_w + 8.0
+            } else {
+                0.0
+            };
+            let suffix_room = rest_w - note_room;
             scene.text(
                 tx,
                 strip.y + 7.0,
                 suffix,
-                theme.color(mode, "foreground"),
+                theme.color(mode, "ink"),
                 sm.size,
                 sm.line_height,
                 false,
                 FontWeight::Regular,
                 false,
-                Some(rest_w),
+                Some(suffix_room),
             );
-            if report.agent_initiated && tx + suffix_w + 110.0 < rx {
+            if note_room > 0.0 {
                 scene.text(
-                    tx + suffix_w + 8.0,
+                    tx + suffix_w.min(suffix_room) + 8.0,
                     strip.y + 8.0,
-                    "started by the agent",
-                    theme.color(mode, "muted-foreground"),
+                    note,
+                    theme.color(mode, "ink-3"),
                     xs.size,
                     xs.line_height,
                     false,
                     FontWeight::Regular,
                     false,
-                    Some(120.0),
+                    None,
                 );
             }
         }
     } else {
-        let lead = format!("! {} plugin reloads failed.", active_failures.len());
+        let lead = format!("{} plugin reloads failed.", active_failures.len());
         let lead_w = measurer.measure_width(&lead, sm.size, false);
         scene.text(
             tx,
             strip.y + 7.0,
             lead,
-            theme.color(mode, "status-warning"),
+            theme.color(mode, "warn"),
             sm.size,
             sm.line_height,
             false,
@@ -1512,7 +2055,7 @@ pub fn render_reload_strip(
                 tx,
                 strip.y + 7.0,
                 " Still running the last good versions.",
-                theme.color(mode, "foreground"),
+                theme.color(mode, "ink"),
                 sm.size,
                 sm.line_height,
                 false,
@@ -1529,10 +2072,10 @@ pub fn render_reload_strip(
         for (_, report) in &active_failures {
             let block_h = 64.0;
             let block_rect = Rect::new(bounds.x, dy, bounds.w, block_h);
-            scene.fill_rect(block_rect, theme.color(mode, "muted"), 0.0);
+            scene.fill_rect(block_rect, theme.color(mode, "well"), 0.0);
             scene.fill_rect(
                 Rect::new(block_rect.x, block_rect.y, 2.0, block_rect.h),
-                theme.color(mode, "status-warning"),
+                theme.color(mode, "warn"),
                 0.0,
             );
             render_reload_stages_block(
@@ -1555,7 +2098,7 @@ pub fn render_reload_strip(
         bounds.y + total_h - 1.0,
         bounds.x + bounds.w,
         bounds.y + total_h - 1.0,
-        theme.color(mode, "border"),
+        theme.color(mode, "sep"),
         1.0,
     );
     total_h
@@ -1595,9 +2138,9 @@ fn render_reload_stages_block(
             |s| s.status,
         );
         let (glyph, col) = match status {
-            ReloadStageStatus::Passed => ("(v)", theme.color(mode, "status-success")),
-            ReloadStageStatus::Failed => ("(x)", theme.color(mode, "status-error")),
-            ReloadStageStatus::NotReached => ("(.)", theme.color(mode, "muted-foreground")),
+            ReloadStageStatus::Passed => ("(v)", theme.color(mode, "ok")),
+            ReloadStageStatus::Failed => ("(x)", theme.color(mode, "err")),
+            ReloadStageStatus::NotReached => ("(.)", theme.color(mode, "ink-3")),
         };
         if status == ReloadStageStatus::Failed
             && let Some(s) = step
@@ -1628,11 +2171,7 @@ fn render_reload_stages_block(
 
     if let Some((msg, ptr)) = failed_diag {
         let diag_rect = Rect::new(x, y + 22.0, w, 34.0);
-        scene.fill_rect(
-            diag_rect,
-            theme.color(mode, "code-background"),
-            geom.radius_sm(),
-        );
+        scene.fill_rect(diag_rect, theme.color(mode, "well"), geom.radius_block);
         let txt = if let Some(p) = ptr {
             format!("{msg}  {p}")
         } else {
@@ -1642,7 +2181,7 @@ fn render_reload_stages_block(
             diag_rect.x + 8.0,
             diag_rect.y + 8.0,
             truncate_middle(&txt, 72),
-            theme.color(mode, "code-foreground"),
+            theme.color(mode, "ink"),
             xs.size,
             xs.line_height,
             true,
@@ -1658,10 +2197,4 @@ fn render_reload_stages_block(
 fn short7(hash: &str) -> &str {
     let len = hash.len().min(7);
     hash.get(..len).unwrap_or(hash)
-}
-
-fn workspace_basename(path: &str) -> &str {
-    path.rsplit('/')
-        .find(|seg| !seg.is_empty())
-        .unwrap_or("workspace")
 }

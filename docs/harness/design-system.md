@@ -1,8 +1,8 @@
 # VF Harness design system
 
-This document specifies the visual language, the design tokens, the component geometry and the Phase 0 screens of the VF Harness web client (`web/crates/vf-web` on `web/crates/vf-gpui`). It is the contract between design and code. `theme-tokens.json` is the machine readable source for every value below. `ThemeTokenStore` embeds it, and the zero Wasm `/recovery` page uses the generated `recovery-theme.css`.
+This document specifies the visual language, the design tokens, the component geometry and the screens of the VF Harness Web client (`web/crates/vf-web` on `web/crates/vf-gpui`). It is the contract between design and code. `theme-tokens.json` is the machine readable source for every value below. `ThemeTokenStore` embeds it, and the zero Wasm `/recovery` page uses the generated `recovery-theme.css`.
 
-Rule for every new screen: a screen, view, dialog or bar is designed in this document before its first line of code. A pull request that adds a new surface links the section that specifies it.
+Specify the visual design and interactions for each new screen, view, dialog or bar here before implementation. Link the relevant section in the change description.
 
 ## 1. Principles
 
@@ -10,7 +10,7 @@ Rule for every new screen: a screen, view, dialog or bar is designed in this doc
 2. **State is never color alone.** Every status has an icon, a word and a color. Tool card status capsules and the `[Raw]` toggle are drawn by the host and no plugin can restyle or hide them.
 3. **Tree first.** Revert and fork move pointers. The interface says what moved, shows that nothing reran, and never starts work on its own.
 4. **Keyboard first.** Every action in this document has a shortcut or a command palette entry. Reserved keys (interrupt, Safe Mode, approval) cannot be rebound by plugins.
-5. **Fail small.** A broken slot falls back to its default view with a folded warning strip. The Ring 0 bar and `/recovery` stay reachable in every state.
+5. **Fail small.** A broken slot falls back to its default view with a folded warning strip. The host islands, their menu and `/recovery` stay reachable in every state.
 
 Interaction density, foldable tool cards and branch navigation take cues from existing terminal coding agents. Branch semantics, receipt adoption, sandbox escalation and slot isolation follow the VF Harness model and are specified here from first principles.
 
@@ -18,7 +18,7 @@ Interaction density, foldable tool cards and branch navigation take cues from ex
 
 ### 2.1 Candidates
 
-All Pantone Color of the Year light blues and blue greens were measured in OKLCH and against the surfaces of this system. Contrast uses the WCAG 2.1 formula. "Dark background" is the dark theme `background` and "dark label" is `cerulean-950`.
+All Pantone Color of the Year light blues and blue greens were measured in OKLCH and against the surfaces of this system. Contrast uses the WCAG 2.1 formula. "Dark background" is `#0E1216` and "dark label" is `cerulean-950`.
 
 | Candidate | Hex | OKLCH | vs white | vs dark background | with dark label | Nearest semantic hue |
 |---|---|---|---|---|---|---|
@@ -34,7 +34,7 @@ Cerulean `#9BB7D4` is the brand anchor.
 
 1. **Hue sits in open space.** At 249.4 degrees it is a pure blue. Its nearest semantic neighbor is 49 degrees away. Aqua Sky, Blue Turquoise and Turquoise sit within 14 degrees of the cyan that every common syntax theme uses for types, and within 50 degrees of the success green and diff add color. Serenity drifts to 262.7 degrees, 37 degrees from the violet used for keywords, and reads as lavender at small sizes.
 2. **Lowest chroma of the set (0.052).** A primary that sits beside syntax highlighting all day must not compete with it. Cerulean is the quietest candidate and still reads as clearly blue.
-3. **Strong in dark mode as is.** The exact anchor is the dark theme `primary`, `ring` and active branch color. It reaches 9.06 against the dark background and 7.60 with a `cerulean-950` label, so the Pantone value itself ships unmodified.
+3. **Strong in dark mode as is.** The exact anchor is the dark theme `accent`, the color of buttons, focus rings and the active branch. It reaches 9.06 against the dark background and 7.60 with a `cerulean-950` label, so the Pantone value itself ships unmodified.
 4. **Honest about light mode.** No candidate reaches 3.0 against white, so every light theme use derives a darker step on the same hue. Cerulean keeps the most even lightness ladder from 50 to 950 in OKLCH without hue drift.
 
 Pantone and the color names are trademarks of Pantone LLC. The hex value is the published sRGB approximation and serves only as a color reference.
@@ -61,100 +61,71 @@ Both ramps hold the anchor hue fixed in OKLCH. The cerulean ramp places the exac
 
 ### 3.1 Semantic tokens
 
-The token set starts from the `shadcn/ui` semantic names and keeps their meaning. It adds the tokens the harness needs: elevated surfaces, the Ring 0 bar, run status, tree branches, code and diff. There are 46 color tokens and 9 geometry tokens (section 4), 55 in total.
+Every color is written in OKLCH on the product hue (Cerulean, 250 degrees). The dark `accent` is the brand anchor `#9BB7D4`. There are 25 color tokens and 11 geometry tokens (section 4), 36 in total. `theme-tokens.json` is the source of every value.
 
-| Token | Light | Dark |
-|---|---|---|
-| `background` | `#FFFFFF` `oklch(1.000 0.000 0.0)` | `#0E1216` `oklch(0.180 0.010 248.4)` |
-| `foreground` | `#0B0F13` `oklch(0.166 0.011 248.5)` | `#F1F4F6` `oklch(0.965 0.004 236.5)` |
-| `card` | `#F9FAFB` `oklch(0.985 0.002 247.8)` | `#15191D` `oklch(0.211 0.010 248.3)` |
-| `card-foreground` | `#0B0F13` `oklch(0.166 0.011 248.5)` | `#F1F4F6` `oklch(0.965 0.004 236.5)` |
-| `popover` | `#FFFFFF` `oklch(1.000 0.000 0.0)` | `#191D22` `oklch(0.229 0.011 254.1)` |
-| `popover-foreground` | `#0B0F13` `oklch(0.166 0.011 248.5)` | `#F1F4F6` `oklch(0.965 0.004 236.5)` |
-| `primary` | `#2C6192` `oklch(0.480 0.097 249.0)` | `#9BB7D4` `oklch(0.768 0.052 249.4)` |
-| `primary-foreground` | `#FFFFFF` `oklch(1.000 0.000 0.0)` | `#0A243C` `oklch(0.254 0.055 249.4)` |
-| `secondary` | `#F3F4F6` `oklch(0.967 0.003 264.5)` | `#22272C` `oklch(0.270 0.012 248.3)` |
-| `secondary-foreground` | `#161A1E` `oklch(0.215 0.010 248.3)` | `#F1F4F6` `oklch(0.965 0.004 236.5)` |
-| `muted` | `#F3F4F6` `oklch(0.967 0.003 264.5)` | `#1E2227` `oklch(0.250 0.011 254.0)` |
-| `muted-foreground` | `#696E75` `oklch(0.536 0.013 256.7)` | `#868C92` `oklch(0.637 0.011 248.0)` |
-| `accent` | `#E3EFFC` `oklch(0.947 0.022 250.2)` | `#1E354B` `oklch(0.321 0.049 248.6)` |
-| `accent-foreground` | `#11375A` `oklch(0.329 0.075 249.7)` | `#E3EFFC` `oklch(0.947 0.022 250.2)` |
-| `destructive` | `#D1383A` `oklch(0.574 0.190 24.9)` | `#B02A2D` `oklch(0.501 0.170 24.9)` |
-| `destructive-foreground` | `#FFFFFF` `oklch(1.000 0.000 0.0)` | `#FFFFFF` `oklch(1.000 0.000 0.0)` |
-| `border` | `#E4E6E9` `oklch(0.924 0.005 258.3)` | `#2F3338` `oklch(0.319 0.011 254.0)` |
-| `input` | `#898F95` `oklch(0.647 0.011 248.0)` | `#62686E` `oklch(0.514 0.012 248.1)` |
-| `ring` | `#477AAC` `oklch(0.566 0.095 249.4)` | `#9BB7D4` `oklch(0.768 0.052 249.4)` |
-| `sidebar` | `#F9FAFB` `oklch(0.985 0.002 247.8)` | `#0B0F13` `oklch(0.166 0.011 248.5)` |
-| `sidebar-foreground` | `#161A1E` `oklch(0.215 0.010 248.3)` | `#F1F4F6` `oklch(0.965 0.004 236.5)` |
-| `sidebar-primary` | `#2C6192` `oklch(0.480 0.097 249.0)` | `#9BB7D4` `oklch(0.768 0.052 249.4)` |
-| `sidebar-primary-foreground` | `#FFFFFF` `oklch(1.000 0.000 0.0)` | `#0A243C` `oklch(0.254 0.055 249.4)` |
-| `sidebar-accent` | `#E3EFFC` `oklch(0.947 0.022 250.2)` | `#1E354B` `oklch(0.321 0.049 248.6)` |
-| `sidebar-accent-foreground` | `#11375A` `oklch(0.329 0.075 249.7)` | `#E3EFFC` `oklch(0.947 0.022 250.2)` |
-| `sidebar-border` | `#E4E6E9` `oklch(0.924 0.005 258.3)` | `#25292E` `oklch(0.279 0.011 254.0)` |
-| `sidebar-ring` | `#477AAC` `oklch(0.566 0.095 249.4)` | `#9BB7D4` `oklch(0.768 0.052 249.4)` |
-| `surface-elevated` | `#FFFFFF` `oklch(1.000 0.000 0.0)` | `#1D2126` `oklch(0.246 0.011 254.0)` |
-| `overlay` | `rgba(11, 15, 19, 0.45)` | `rgba(0, 0, 0, 0.60)` |
-| `ring0-bar` | `#0A243C` `oklch(0.254 0.055 249.4)` | `#0A243C` `oklch(0.254 0.055 249.4)` |
-| `ring0-bar-foreground` | `#F1F8FF` `oklch(0.976 0.012 247.9)` | `#F1F8FF` `oklch(0.976 0.012 247.9)` |
-| `ring0-bar-border` | `#9BB7D4` `oklch(0.768 0.052 249.4)` | `#9BB7D4` `oklch(0.768 0.052 249.4)` |
-| `status-success` | `#007A36` `oklch(0.507 0.139 150.0)` | `#56AF6D` `oklch(0.682 0.130 150.1)` |
-| `status-running` | `#386DA1` `oklch(0.523 0.100 249.9)` | `#7BA1C7` `oklch(0.695 0.070 248.9)` |
-| `status-warning` | `#945D00` `oklch(0.527 0.114 70.0)` | `#CF9143` `oklch(0.703 0.120 69.7)` |
-| `status-denial` | `#A84097` `oklch(0.544 0.170 334.6)` | `#D482C3` `oklch(0.714 0.130 334.8)` |
-| `status-error` | `#BE3939` `oklch(0.542 0.170 24.8)` | `#EE7D76` `oklch(0.715 0.140 24.9)` |
-| `status-skipped` | `#696E75` `oklch(0.536 0.013 256.7)` | `#868C92` `oklch(0.637 0.011 248.0)` |
-| `tree-branch-active` | `#2C6192` `oklch(0.480 0.097 249.0)` | `#9BB7D4` `oklch(0.768 0.052 249.4)` |
-| `tree-branch-ancestor` | `#81878E` `oklch(0.621 0.013 252.1)` | `#797F85` `oklch(0.593 0.012 248.0)` |
-| `code-background` | `#F3F4F6` `oklch(0.967 0.003 264.5)` | `#080C10` `oklch(0.152 0.011 247.7)` |
-| `code-foreground` | `#161A1E` `oklch(0.215 0.010 248.3)` | `#F1F4F6` `oklch(0.965 0.004 236.5)` |
-| `diff-add` | `#E3FAE6` `oklch(0.963 0.036 149.1)` | `#152D1A` `oklch(0.271 0.046 149.2)` |
-| `diff-add-foreground` | `#0B7E3A` `oklch(0.520 0.139 150.1)` | `#49A261` `oklch(0.641 0.129 150.1)` |
-| `diff-del` | `#FFECEA` `oklch(0.958 0.021 24.8)` | `#3B1C1A` `oklch(0.269 0.049 24.7)` |
-| `diff-del-foreground` | `#C13B3B` `oklch(0.549 0.171 24.7)` | `#DC6D66` `oklch(0.664 0.140 25.3)` |
+| Token | Light | Dark | Role |
+|---|---|---|---|
+| `canvas` | `#EFF3F6` `oklch(0.962 0.006 250)` | `#0A0D10` `oklch(0.158 0.008 250)` | App background and the session bar |
+| `paper` | `#FCFDFE` `oklch(0.994 0.002 250)` | `#121518` `oklch(0.192 0.008 250)` | The stage and the reading column |
+| `card` | `#F4F7F9` `oklch(0.974 0.004 250)` | `#191D21` `oklch(0.228 0.010 250)` | Cards in the content layer |
+| `card-raised` | `#FFFFFF` `oklch(1 0 0)` | `#21252A` `oklch(0.262 0.011 250)` | Menus, dialogs and secondary buttons drawn solid |
+| `well` | `#ECF0F3` `oklch(0.953 0.006 250)` | `#0C0F12` `oklch(0.165 0.008 250)` | Code blocks, tool output and quiet fills |
+| `bubble` | `#E1ECF8` `oklch(0.938 0.020 250)` | `#1F2E3D` `oklch(0.295 0.034 250)` | User messages and the selected row |
+| `ink` | `#151A1F` `oklch(0.215 0.012 250)` | `#EEF0F3` `oklch(0.955 0.004 250)` | Primary text |
+| `ink-2` | `#4B5056` `oklch(0.43 0.012 250)` | `#B0B5B9` `oklch(0.77 0.008 250)` | Secondary text |
+| `ink-3` | `#666C72` `oklch(0.528 0.012 250)` | `#898E94` `oklch(0.645 0.010 250)` | Meta text, skipped state and tree ancestors |
+| `accent` | `#2666A2` `oklch(0.50 0.115 250)` | `#9BB7D4` `oklch(0.768 0.052 249.4)` | Filled buttons, focus rings, the running state and the active branch |
+| `accent-ink` | `#125289` `oklch(0.43 0.11 250)` | `#A2C1E2` `oklch(0.80 0.058 250)` | Accent text and links |
+| `on-accent` | `#FFFFFF` `oklch(1 0 0)` | `#081C2F` `oklch(0.22 0.045 250)` | Labels on `accent` and `err` fills |
+| `ok` | `#0A7E3A` `oklch(0.52 0.14 150)` | `#62C37A` `oklch(0.74 0.14 150)` | Success |
+| `warn` | `#9D6300` `oklch(0.55 0.12 70)` | `#E7AF5C` `oklch(0.79 0.12 75)` | Waiting, interrupted, degraded |
+| `err` | `#C92F33` `oklch(0.55 0.19 25)` | `#F87E77` `oklch(0.73 0.15 25)` | Failure and destructive actions |
+| `deny` | `#A73F95` `oklch(0.54 0.17 335)` | `#DD8ACB` `oklch(0.74 0.13 335)` | A guard or the OS sandbox refused the call |
+| `diff-add` | `#DDF9E2` `oklch(0.955 0.042 150)` | `#152E1B` `oklch(0.275 0.048 150)` | Added line background |
+| `diff-add-ink` | `#006E30` `oklch(0.47 0.13 150)` | `#62C37A` `oklch(0.74 0.14 150)` | Added line signs and emphasis |
+| `diff-del` | `#FFEBE8` `oklch(0.957 0.026 25)` | `#3E1D1A` `oklch(0.275 0.052 25)` | Removed line background |
+| `diff-del-ink` | `#B63132` `oklch(0.52 0.17 25)` | `#F87E77` `oklch(0.73 0.15 25)` | Removed line signs and emphasis |
+| `glass-thin` | `oklch(0.99 0.003 250 / 0.42)` | `oklch(0.30 0.012 250 / 0.40)` | Pressed lens and hover |
+| `glass-regular` | `oklch(0.99 0.003 250 / 0.56)` | `oklch(0.29 0.012 250 / 0.54)` | Top islands and the composer island |
+| `glass-thick` | `oklch(0.985 0.003 250 / 0.82)` | `oklch(0.27 0.012 250 / 0.82)` | Decision cards, menus, dialogs, drawers and toasts |
+| `sep` | `oklch(0.215 0.012 250 / 0.09)` | `oklch(1 0 0 / 0.09)` | Hairlines and dividers |
+| `sep-strong` | `oklch(0.215 0.012 250 / 0.16)` | `oklch(1 0 0 / 0.16)` | Field borders and stronger dividers |
 
-Token roles beyond `shadcn/ui`:
+Only glass and separator tokens carry alpha. Status colors are for text, icons and tinted fills at 10 to 16 percent. The host draws a translucent tint by fading an opaque token, so a token never needs a second translucent twin.
 
-| Token | Role |
-|---|---|
-| `surface-elevated` | Dialogs, the approval modal and floating panels. Draws with a shadow in light mode and with a lighter surface in dark mode. |
-| `overlay` | Scrim behind modal dialogs. The only token with alpha. |
-| `ring0-bar`, `ring0-bar-foreground`, `ring0-bar-border` | The Ring 0 safety bar. Identical in both themes so the bar is recognisable and hard to imitate. |
-| `status-success`, `status-running`, `status-warning`, `status-denial`, `status-error`, `status-skipped` | Host drawn run and tool state. Text and icon color on any surface. |
-| `tree-branch-active` | Rail, node dot and label of the active branch in the tree and in inline fork pointers. |
-| `tree-branch-ancestor` | Marker of a shared ancestor where branches diverge. |
-| `code-background`, `code-foreground` | `Code` and `Diff` primitives and inline code in `Markdown`. |
-| `diff-add`, `diff-del` | Line backgrounds for added and removed lines. |
-| `diff-add-foreground`, `diff-del-foreground` | The `+` and `-` gutter signs, line numbers of changed lines and word level emphasis. |
+Host materials sit outside the token set and never take overrides. `scrim` dims the stage under a modal (`oklch(0.2 0.02 250 / 0.28)` light, `oklch(0 0 0 / 0.50)` dark).
+
+An override that names a token outside this set is reported as `unknown_token`.
 
 ### 3.2 Run status semantics
 
-| Status token | Icon | Used for | Never used for |
-|---|---|---|---|
-| `status-success` | check | Tool done, exit code 0, test pass, receipt adopted | Anything a plugin claims without a host receipt |
-| `status-running` | spinner | Run streaming, tool executing, upload in flight | Idle states |
-| `status-warning` | triangle | Awaiting approval, interrupted, unknown after a crash, degraded plugin | Errors |
-| `status-denial` | shield | A guard or the OS sandbox refused the call. The refusal is reviewable and may allow a one time escalation | Sandbox runner failure |
-| `status-error` | cross | Tool failed, non zero exit, sandbox runner failure, breaker open | Policy refusals |
-| `status-skipped` | dashed circle | Call recorded as skipped because the user branched before it ran | Calls that are still pending |
+| State | Token | Icon | Used for | Never used for |
+|---|---|---|---|---|
+| Success | `ok` | check | Tool done, exit code 0, test pass, receipt adopted | Anything a plugin claims without a host receipt |
+| Running | `accent` | spinner | Run streaming, tool executing, upload in flight | Idle states |
+| Warning | `warn` | triangle | Awaiting approval, interrupted, unknown after a crash, degraded plugin | Errors |
+| Denial | `deny` | shield | A guard or the OS sandbox refused the call. The refusal is reviewable and may allow a one time escalation | Sandbox runner failure |
+| Error | `err` | cross | Tool failed, non zero exit, sandbox runner failure, breaker open | Policy refusals |
+| Skipped | `ink-3` | dashed circle | Call recorded as skipped because the user branched before it ran | Calls that are still pending |
 
-Denial and error are separate on purpose. Denial means the system worked and said no. Error means something broke. The closest pair of status colors still differs by delta E OK 0.089 in light and 0.083 in dark, well above the visible threshold, and every capsule also carries its icon and word.
+Denial and error are separate on purpose. Denial means the system worked and said no. Error means something broke. The closest pair of state colors still differs by delta E OK 0.107 in light and 0.120 in dark, well above the visible threshold, and every capsule also carries its icon and word.
 
 ### 3.3 Tone mapping for `ViewSpec`
 
-`ViewSpec` nodes carry a `Tone` (`default`, `muted`, `accent`, `success`, `warning`, `danger`). The host maps each tone to a token. Plugins cannot name `status-running`, `status-denial` or `status-skipped`, so a plugin view cannot imitate host owned states.
+`ViewSpec` nodes carry a `Tone` (`default`, `muted`, `accent`, `success`, `warning`, `danger`). The host maps each tone to a token. Host status capsules always carry their icon and word, so a plugin tone never stands in for a host owned state.
 
 | Tone | Text, icon, badge | Button |
 |---|---|---|
-| `default` | `foreground` | Secondary: `secondary` fill, `secondary-foreground` label, `border` outline |
-| `muted` | `muted-foreground` | Ghost: no fill, `muted-foreground` label, `muted` fill on hover |
-| `accent` | `primary` | Primary: `primary` fill, `primary-foreground` label |
-| `success` | `status-success` | Outline: `card` fill, `status-success` label and 1 px outline |
-| `warning` | `status-warning` | Outline: `card` fill, `status-warning` label and 1 px outline |
-| `danger` | `status-error` | Destructive: `destructive` fill, `destructive-foreground` label |
+| `default` | `ink` | `well` fill, `ink` label, `sep` outline |
+| `muted` | `ink-3` | No fill, `ink-3` label |
+| `accent` | `accent-ink` | `accent` fill, `on-accent` label |
+| `success` | `ok` | `card` fill, `ok` label and outline |
+| `warning` | `warn` | `card` fill, `warn` label and outline |
+| `danger` | `err` | `err` fill, `on-accent` label |
 
 ### 3.4 Syntax palette
 
-Syntax colors are fixed per theme and are not part of the semantic token set. Every role reaches 4.5 against `code-background`, `card`, `diff-add` and `diff-del`. Functions use the brand hue at low chroma so code stays calm.
+Syntax colors are fixed per theme and are not part of the semantic token set. Every role reaches 4.5 against `well`, `card`, `diff-add` and `diff-del`. Functions use the brand hue at low chroma so code stays calm.
 
 | Role | Light | Dark |
 |---|---|---|
@@ -169,90 +140,56 @@ Syntax colors are fixed per theme and are not part of the semantic token set. Ev
 
 ### 3.5 Contrast verification
 
-`theme-tokens.json` holds 208 checks (every foreground against every surface it can sit on, both themes, plus syntax roles). All pass. Text pairs need 4.5. Focus rings, input boundaries, tree markers and health lights need 3.0. The lowest ratio in each theme is a 3.0 class pair (3.11 light, 3.11 dark). Key pairs:
+`theme-tokens.json` holds 154 checks (77 per theme). All pass. Text pairs need 4.5 and the accent as a focus ring or rail needs 3.0. The override clamp in section 5 enforces these constraints:
 
-| Foreground | Background | Min | Light | Dark |
-|---|---|---|---|---|
-| `foreground` | `background` | 4.5 | 19.23 | 17.02 |
-| `foreground` | `card` | 4.5 | 18.40 | 15.99 |
-| `muted-foreground` | `card` | 4.5 | 4.92 | 5.20 |
-| `muted-foreground` | `muted` | 4.5 | 4.67 | 4.71 |
-| `muted-foreground` | `code-background` | 4.5 | 4.67 | 5.77 |
-| `primary-foreground` | `primary` | 4.5 | 6.50 | 7.60 |
-| `primary` | `background` | 4.5 | 6.50 | 9.06 |
-| `accent-foreground` | `accent` | 4.5 | 10.49 | 10.82 |
-| `destructive-foreground` | `destructive` | 4.5 | 4.84 | 6.53 |
-| `ring0-bar-foreground` | `ring0-bar` | 4.5 | 14.74 | 14.74 |
-| `code-foreground` | `diff-add` | 4.5 | 15.89 | 13.37 |
-| `code-foreground` | `diff-del` | 4.5 | 15.36 | 13.91 |
-| `diff-add-foreground` | `diff-add` | 4.5 | 4.70 | 4.66 |
-| `diff-del-foreground` | `diff-del` | 4.5 | 4.66 | 4.70 |
-| `status-success` | `card` | 4.5 | 5.24 | 6.52 |
-| `status-running` | `card` | 4.5 | 5.19 | 6.53 |
-| `status-warning` | `card` | 4.5 | 5.25 | 6.55 |
-| `status-denial` | `card` | 4.5 | 5.23 | 6.55 |
-| `status-error` | `card` | 4.5 | 5.24 | 6.59 |
-| `status-skipped` | `muted` | 4.5 | 4.67 | 4.71 |
-| `ring` | `background` | 3.0 | 4.52 | 9.06 |
-| `input` | `background` | 3.0 | 3.27 | 3.34 |
-| `tree-branch-active` | `sidebar` | 4.5 | 6.22 | 9.27 |
-| `tree-branch-ancestor` | `sidebar` | 3.0 | 3.47 | 4.75 |
-| health light `success` | `ring0-bar` | 3.0 | 5.82 | 5.82 |
-| health light `warning` | `ring0-bar` | 3.0 | 5.85 | 5.85 |
-| health light `error` | `ring0-bar` | 3.0 | 5.89 | 5.89 |
-| `status-warning` | `surface-elevated` | 4.5 | 5.49 | 6.00 |
-| `status-error` | `surface-elevated` | 4.5 | 5.48 | 6.03 |
-| `status-denial` | `surface-elevated` | 4.5 | 5.46 | 6.00 |
-| `muted-foreground` | `surface-elevated` | 4.5 | 5.14 | 4.76 |
-| `status-warning` | `muted` | 4.5 | 4.99 | 5.93 |
-| `status-error` | `muted` | 4.5 | 4.98 | 5.96 |
-| `status-warning` | `popover` | 4.5 | 5.49 | 6.28 |
-| `status-error` | `popover` | 4.5 | 5.48 | 6.31 |
-| `status-success` | `popover` | 4.5 | 5.47 | 6.25 |
-| `muted-foreground` | `accent` | 4.5 | 4.41 | 3.71 |
-| `muted-foreground` | `sidebar` | 4.5 | 4.92 | 5.66 |
-| `sidebar-foreground` | `sidebar` | 4.5 | 16.74 | 17.41 |
-| `status-warning` | `sidebar` | 4.5 | 5.25 | 7.13 |
-| `status-error` | `sidebar` | 4.5 | 5.24 | 7.17 |
-| `muted-foreground` | `background` | 4.5 | 5.14 | 5.53 |
-| `primary` | `surface-elevated` | 4.5 | 6.50 | 7.80 |
-| `secondary-foreground` | `secondary` | 4.5 | 15.89 | 13.63 |
-| `diff-add-foreground` | `surface-elevated` | 4.5 | 5.17 | 5.10 |
-| `diff-del-foreground` | `surface-elevated` | 4.5 | 5.31 | 4.95 |
-| `ring` | `sidebar` | 3.0 | 4.32 | 9.27 |
-| `ring` | `surface-elevated` | 3.0 | 4.52 | 7.80 |
-| `input` | `card` | 3.0 | 3.13 | 3.13 |
-| `input` | `sidebar` | 3.0 | 3.13 | 3.41 |
-| `foreground` at 60 percent | `surface-elevated` | 3.0 | 5.05 | 6.14 |
+| Foreground | Backgrounds | Min |
+|---|---|---|
+| `ink` | `canvas`, `paper`, `card`, `card-raised`, `well`, `bubble`, `diff-add`, `diff-del` | 4.5 |
+| `ink-2` | `canvas`, `paper`, `card`, `card-raised`, `well`, `bubble` | 4.5 |
+| `ink-3` | `canvas`, `paper`, `card`, `card-raised`, `well` | 4.5 |
+| `accent-ink` | `paper`, `card`, `card-raised`, `bubble` | 4.5 |
+| `accent` | `paper`, `card`, `card-raised` | 4.5 |
+| `accent` | `canvas`, `well`, `bubble` | 3.0 |
+| `on-accent` | `accent`, `err` | 4.5 |
+| `ok`, `warn`, `err`, `deny` | `paper`, `card`, `card-raised` | 4.5 |
+| `diff-add-ink` | `diff-add` | 4.5 |
+| `diff-del-ink` | `diff-del` | 4.5 |
 
-The `muted-foreground` pair on `accent` fails the text threshold. Use `accent-foreground` on `accent`.
-
-`border` and `sidebar-border` are decorative dividers. Interactive boundaries use `input` and `ring`, which meet 3.0. In dark mode, checkboxes inside `surface-elevated` use `foreground` at 60 percent alpha for the 1 px outline because `input` alone reaches 2.87 there.
+`ink-3` on `bubble` and status text on `canvas`, `well` or `bubble` are below 4.5 in at least one theme. Put status text on `paper`, `card` or `card-raised`. Syntax colors reach 4.5 on `well`, `card`, `diff-add` and `diff-del`.
 
 ## 4. Geometry, type and layout tokens
 
 | Token | Default | Min | Max | Note |
 |---|---|---|---|---|
-| `radius` | 6 px | 0 | 12 | `radius-sm` = max(radius - 2, 0), `radius-lg` = radius + 2. Pills use a full radius. |
+| `radius-overlay` | 24 px | 20 | 28 | Dialogs, decision cards, drawers and the composer island. |
+| `radius-card` | 16 px | 12 | 20 | Cards and menus. |
+| `radius-block` | 10 px | 6 | 12 | Code blocks, diffs and tiles inside a card. |
 | `space-unit` | 4 px | 3 | 6 | Every padding and gap below is a multiple of this unit. |
 | `font-sans` | `system-ui, -apple-system, "Segoe UI", sans-serif` | | | At most 8 families. The host appends `system-ui, sans-serif`. |
 | `font-mono` | `ui-monospace, "SF Mono", Menlo, Consolas, monospace` | | | At most 8 families. The host appends `ui-monospace, monospace`. |
 | `text-base` | 13 px | 12 | 16 | Drives the type scale below. |
-| `ring0-bar-height` | 28 px | 28 | 28 | Locked. |
-| `sidebar-left-width` | 260 px | 200 | 420 | Drag resize uses the same range. |
+| `host-island-height` | 36 px | 36 | 36 | Locked for every origin. The two host islands and the static bar of the boot page and Recovery use it. |
+| `sidebar-left-width` | 264 px | 200 | 420 | Drag resize uses the same range. |
 | `sidebar-right-width` | 320 px | 240 | 560 | Drag resize uses the same range. |
-| `panel-bottom-height` | 220 px | 120 | 60 percent of (viewport height - 28) | |
+| `panel-bottom-height` | 220 px | 120 | 60 percent of (viewport height - 56) | |
 
-Type scale, derived from `text-base` (line height = 2 * ceil(size * 0.7)):
+`panel-bottom-height` is clamped to 60 percent of the viewport height below the host islands (`0.6 * (viewport_height - 56)`).
 
-| Step | Size | Line | Use |
-|---|---|---|---|
-| `xs` | base - 2 (11) | 16 | Capsules, badges, timestamps, status bar |
-| `sm` | base - 1 (12) | 18 | Code, diff, tool card meta, sidebars |
-| `base` | 13 | 20 | Body text, buttons, inputs |
-| `lg` | base + 2 (15) | 22 | Markdown h2 and h3, dialog titles |
-| `xl` | base + 5 (18) | 26 | Markdown h1, empty state titles |
-| `ring0` | 12, locked | 16 | Ring 0 bar only. Not affected by overrides. |
+The radius ranges do not overlap, so an override keeps the ladder in order. Controls are capsules (radius is half the height). A shape nested inside another keeps one center: its radius is the outer radius minus the inset (`GeometryTokens::concentric`). A focus ring 3 px outside a control is a capsule of the ring height.
+
+Type scale at the default `text-base` of 13 px. Every step scales by `text-base / 13`, and line heights round to whole pixels. The host islands keep a fixed 13 px base.
+
+| Step | Size / line | Use |
+|---|---|---|
+| `xs` | 11 / 16 | Capsules, badges, timestamps |
+| `sm` | 12 / 16 | Meta lines, sidebars, tool card details |
+| `base` | 13 / 18 | Interface labels, buttons, inputs |
+| `body` | 14 / 22 | Transcript prose |
+| `lg` | 15 / 22 | Titles |
+| `xl` | 18 / 26 | Empty state titles |
+| `code` | 12.5 / 19, monospaced | Code, paths, commands, hashes |
+
+The web client can set a font scale from 1.0 to 1.5. It multiplies `text-base` after the override clamp, so layout, wrapping and hit regions follow it while a theme override still cannot pass 16 px.
 
 Weights: 400 body, 500 labels and buttons, 600 headings and the session title. Code never uses bold except syntax emphasis.
 
@@ -260,39 +197,32 @@ Spacing in units of `space-unit` (u): 0.5u, 1u, 1.5u, 2u, 3u, 4u, 6u, 8u (2, 4, 
 
 Motion: 120 ms for hover and press, 160 ms for disclosure and tab changes, 200 ms for popovers and dialogs, ease out. `prefers-reduced-motion` sets all durations to 0. The running spinner rotates once per second and stops under reduced motion (the capsule keeps its word).
 
-Elevation: light mode uses `0 1px 2px rgba(11,15,19,0.06)` for cards on hover and `0 8px 24px rgba(11,15,19,0.16)` for popovers and dialogs. Dark mode uses no shadow and relies on the surface ladder `sidebar` < `background` < `card` < `popover` < `surface-elevated`.
+Elevation: light mode uses `0 1px 2px rgba(11,15,19,0.06)` for cards on hover and `0 8px 24px rgba(11,15,19,0.16)` for popovers and dialogs. Dark mode uses no shadow and relies on the surface ladder `canvas` < `paper` < `card` < `card-raised`.
 
-## 5. U0 override safety clamp
+## 5. Theme override safety clamp
 
-Plugins and user themes override tokens through `ThemeTokenStore` (U0). The host validates every override in one pass before it reaches a frame. Overrides never fail silently and never produce an unreadable screen.
+Plugins and user themes override tokens through `ThemeTokenStore`. The host validates every override in one pass before it reaches a frame. Overrides never fail silently and never produce an unreadable screen.
 
-**Locked tokens.**
-
-| Token | Project and session origin | User global origin |
-|---|---|---|
-| `ring0-bar`, `ring0-bar-foreground`, `ring0-bar-border`, `ring0-bar-height`, `overlay` | Locked | Locked |
-| `status-*`, `destructive`, `destructive-foreground` | Locked | Allowed within 20 degrees of the default hue and subject to every contrast rule (for color vision needs) |
-
-A locked override keeps the default and emits `token_locked`.
+`host-island-height` is locked for every origin. `ok`, `warn`, `err` and `deny` are locked for project and session origins. A user global theme may move them within 20 degrees of hue and must pass every contrast constraint. An alpha below 1 on a token other than glass or a separator is rejected with `invalid_color`. `glass-thick` keeps an alpha of at least 0.80. A lower request is raised to 0.80 and emits `alpha_clamped`.
 
 **Color rules.**
 
 1. Accept `#RRGGBB` or `oklch(L C H)`. Anything else is rejected with `invalid_color`.
-2. Every color except `overlay` is opaque. Alpha below 1 is rejected.
+2. Only glass and separator tokens accept alpha, as stated above.
 3. Colors outside sRGB map into sRGB by lowering OKLCH chroma at fixed lightness and hue.
 4. Each token carries its constraint list in `theme-tokens.json` (`override_clamp.color.constraints`). Text pairs need 4.5. UI pairs need 3.0.
 5. If a pair fails, the host moves the OKLCH lightness of the foreground away from its background in steps of 0.005 until the ratio reaches the minimum plus 0.05. Hue stays fixed. If only the background came from the override, the host moves the background instead.
 6. The applied value is used and a diagnostic is emitted:
 
 ```json
-{"code": "contrast_clamped", "token": "muted-foreground", "theme": "dark",
- "requested": "#4A5056", "applied": "#868C92", "pair": "muted-foreground on card",
+{"code": "contrast_clamped", "token": "ink-3", "theme": "dark",
+ "requested": "#4A5056", "applied": "#898E94", "pair": "ink-3 on card",
  "ratio_before": 2.1, "ratio_after": 4.62, "plugin_id": "example.theme"}
 ```
 
 The search always ends: black or white reaches at least 4.58 against any opaque background, above both thresholds.
 
-**Geometry rules.** Values outside the range in section 4 clamp to the nearest bound and emit `geometry_clamped`. Non numeric values are rejected. Zero is legal only where the minimum is zero (`radius`). Nothing can collapse a column to 0 px or push content under the 28 px bar.
+**Geometry rules.** Values outside the range in section 4 clamp to the nearest bound and emit `geometry_clamped`. Non numeric values are rejected. Nothing can collapse a column to 0 px or move plugin content above the 56 px line below the host islands.
 
 **`ViewSpec` numeric props.**
 
@@ -305,36 +235,15 @@ The search always ends: black or white reaches at least 4.58 against any opaque 
 | `image.max_height` | 16 to 1600 px |
 | `surface.height` | 120 to 1600 px, default 320 |
 
-Diagnostics go to the plugin health popover (section 8.2), to `plugin_reload` self check output and to the breaker log on `/recovery`. Reload and recovery check each plugin separately against the built-in light and dark themes at a 900 px reference height. Each check reports up to 32 distinct diagnostics per theme with only the code, token name and theme. Recovery shows the 50 newest diagnostic entries from successful reloads in the session, including entries for removed plugins. Theme diagnostics are advisory and leave publication and plugin failure counts unchanged.
+Diagnostics go to the plugin health of the host menu (section 8.2), to `plugin_reload` self check output and to the breaker log on `/recovery`. Reload and recovery check each plugin separately against the built-in light and dark themes at a 900 px reference height. Each check reports up to 32 distinct diagnostics per theme with only the code, token name and theme. Recovery shows the 50 newest diagnostic entries from successful reloads in the session, including entries for removed plugins. Theme diagnostics are advisory and leave publication and plugin failure counts unchanged.
 
 ## 6. Shell layout and slots
 
 ### 6.1 Frame
 
-```text
-+------------------------------------------------------------------------------------------+
-| RING 0 BAR 28 px (host only, top z, never covered)                                       |
-+----------------+------------------------------------------------------+------------------+
-| sidebar.left   | stage.main                                           | sidebar.right    |
-| 260 px         |  +------------------------------------------------+  | 320 px           |
-|                |  | Host(Transcript)   max content width 860 px    |  | tree view        |
-| sessions       |  |   render.node:<kind>                           |  | (host default)   |
-| plugin panels  |  |   render.tool:<name>                           |  | plugin panels    |
-|                |  |     tool.card.actions:<name>                   |  |                  |
-|                |  +------------------------------------------------+  |                  |
-|                |  | composer.dock  (0 px when empty)               |  |                  |
-|                |  | Host(Composer)                                 |  |                  |
-|                |  +------------------------------------------------+  |                  |
-+----------------+------------------------------------------------------+------------------+
-| panel.bottom 220 px (hidden by default)                                                  |
-+------------------------------------------------------------------------------------------+
-| statusbar.items 24 px                                                                    |
-+------------------------------------------------------------------------------------------+
-```
+The stage spans the full height between the session sidebar and the inspector. Two host islands float over its top edge at y 12, 36 px tall. Everything below y 56 is the plugin plane: stage panes other than the transcript, the fold tabs, drawers and every plugin surface start there. The transcript scrolls the full height. Its rows start 8 px below the islands, end 44 px above the dock and pass under both, with a 16 px paper fade at the top and a seam at the bottom: 40 px of fade over 16 px of solid paper. The dock sits at the bottom of the transcript column, at most 752 px wide and 16 px from the stage edges (10 px below 640 px). It holds the composer island, with the `composer.dock` rows inside its top, and the approval card above it. Toasts sit in the 44 px gap above it. `statusbar.items` render in the session sidebar footer and `topbar.items` in their own island after the left host island. `panel.bottom` rises from the bottom of the stage with 16 px top corners. Below 1180 px the inspector and below 860 px the session sidebar open as Thick glass drawers that start at y 56. The scrim covers the whole viewport and stays under the islands. `HostGeometry` carries the island rectangles, the 56 px line and the dock. Layout, hit testing and DOM clipping all read it: a surface iframe never starts above 56, and a stage pane's iframe ends at the dock where it overlaps it.
 
-`topbar.items` renders inside the stage header row (32 px, below the Ring 0 bar, above the transcript). Plugin content never renders inside the Ring 0 bar.
-
-Breakpoints: below 1180 px `sidebar.right` becomes an overlay drawer. Below 860 px `sidebar.left` does too. `stage.main` keeps at least 480 px. Drawers open over the stage with `overlay` and close with `Esc` or a click on the scrim.
+The session sidebar lists sessions from `GET /v1/sessions`, grouped by workspace, with the open session's group first. A row shows the title, a preview line and the branch count when there is more than one branch. The title comes from the server. Without one, the row and the left host island both fall back to the first line of the first user message, then to a muted `New session`. A `session_meta` patch replaces the title in place without moving the row. The end of the first line shows one state, strongest first: `Asks you`, running, failed, finished and unread, then the age. While the pointer is over the list the rows keep their places: new rows join at the end and removed rows drop out. Leaving the list or the window restores the server order. The list reloads after a branch snapshot, after a `run_state` event, and every 10 s while another session runs or waits, with at most one read in flight. The row menu renames the session in a field over its title (Enter or blur keeps the text, Escape drops it) or archives it, both through `PATCH /v1/sessions/{id}` with `expected_meta_rev`. The sidebar header is 56 px when docked so it lines up with the host islands. A slot that holds only its host panel shows its name instead of tabs: `Sessions` or `Tree`. The session sidebar always keeps its new session button, and a slot keeps its panel menu while it hides any panel. The list scrolls with the wheel and leaves 16 px below its last row. The session sidebar docks at 860 px and the inspector at 1180 px.
 
 ### 6.2 Slot and primitive matrix
 
@@ -354,7 +263,7 @@ The table restates `validate_view_spec`. Y means legal, a dash means the validat
 
 Within `stage.main`, each of Transcript, TreeNav, CompareTranscript, Composer and ToolCardDefault may appear at most once and may not appear inside a list.
 
-Inline bar slots are single row, 24 px high in the status bar and the tool card header, and 32 px in the stage header. The host truncates overflowing items from the end and shows a `+N` overflow menu.
+Inline bar slots are single row, 24 px high in the session sidebar footer and the tool card header, and 28 px inside the `topbar.items` island. The host truncates overflowing items from the end and shows a `+N` overflow menu.
 
 The default shell draws the tree view in `sidebar.right` as host chrome. A plugin can move the tree only by placing `Host(TreeNav)` in a `stage.main` layout, because the validator limits that handle to `stage.main`.
 
@@ -373,15 +282,15 @@ The default shell draws the tree view in `sidebar.right` as host chrome. A plugi
 
 | Part | Spec |
 |---|---|
-| Header | 32 px, `sidebar` fill, bottom 1 px `sidebar-border`, padding 0 2u. Tab list on the left, owner label and actions on the right. |
-| Tab | 32 px high, padding 0 3u, label `sm` weight 500. Inactive label `muted-foreground` (4.92 Light, 5.66 Dark on `sidebar`). Active label `sidebar-foreground` with a 2 px `sidebar-primary` underline. Hover `sidebar-foreground`. Focus 2 px `sidebar-ring`. Min width 64 px, max 160 px, label truncates at the end with the full title in a tooltip. |
+| Header | 32 px, `canvas` fill, bottom 1 px `sep`, padding 0 2u. Tab list on the left, owner label and actions on the right. |
+| Tab | 32 px high, padding 0 3u, label `sm` weight 500. Inactive label `ink-3` (4.76 Light, 5.90 Dark on `canvas`). Active label `ink` with a 2 px `accent` underline. Hover `ink`. Focus 2 px `accent`. Min width 64 px, max 160 px, label truncates at the end with the full title in a tooltip. |
 | Host tabs | First in the list, in fixed order (`sidebar.left`: Sessions. `sidebar.right`: Tree, unless the stage layout moved it). A host tab starts with the 12 px app mark. A plugin tab can never draw that mark. |
 | Plugin tabs | After the host tabs, ordered by plugin id, then by view id, so the order is stable across reloads. The manifest requires a nonempty `title` on every `[[view]]` entry. It reports `reserved_title` when the title equals Sessions, Tree, Chat, Compare, Inspector, Default, Focused transcript, Split compare or Workbench, regardless of case. |
-| Tab health | A degraded plugin tab shows a 12 px `(!)` icon in `status-warning` after the label (5.25 Light, 7.13 Dark on `sidebar`). An isolated one shows `(x)` in `status-error` (5.24 Light, 7.17 Dark). Needs trust shows `(?)` in `muted-foreground`. The icon also carries the word in the tooltip and the accessible name ("Lint, degraded"). |
-| Owner label | Right of the tabs: the plugin id of the active tab in `xs` `muted-foreground`, max 120 px with middle truncation. Click opens the health popover at that plugin (8.3.2). Host tabs show no owner label. |
+| Tab health | A degraded plugin tab shows a 12 px `(!)` icon in `warn` after the label (4.46 Light, 9.91 Dark on `canvas`, below 4.5 in Light, see 3.5). An isolated one shows `(x)` in `err` (4.78 Light, 7.65 Dark). Needs trust shows `(?)` in `ink-3`. The icon also carries the word in the tooltip and the accessible name ("Lint, degraded"). |
+| Owner label | Right of the tabs: the plugin id of the active tab in `xs` `ink-3`, max 120 px with middle truncation. Click opens the host menu at that plugin (8.3.2). Host tabs show no owner label. |
 | Actions | `[...]` 24 px ghost: "Hide this panel", "Show hidden panels (N)", "Plugin details", "Copy plugin path". Collapse `[<]` (sidebar.left), `[>]` (sidebar.right), `[v]` (panel.bottom), 24 px ghost, same as `Mod+B`, `Mod+Alt+B`, ``Ctrl+` ``. |
 | Hidden panels | "Hide this panel" removes the tab for this workspace. The plugin keeps running. "Show hidden panels" lists them with a check to show again. A slot whose tabs are all hidden collapses like a slot with no tabs. |
-| Empty slot | A slot with no visible tab and no host tab takes 0 px. Its toggle key opens it with "No panels here. Plugins can add panels to this slot." in `sm` `muted-foreground`. |
+| Empty slot | A slot with no visible tab and no host tab takes 0 px. Its toggle key opens it with "No panels here. Plugins can add panels to this slot." in `sm` `ink-3`. |
 | Content | Each tab keeps its own scroll and local state while inactive. An inactive tab stays mounted only when it holds a `surface`, so its iframe does not reload. Other inactive tabs are not evaluated. |
 
 #### 6.3.2 Overflow
@@ -389,8 +298,8 @@ The default shell draws the tree view in `sidebar.right` as host chrome. A plugi
 | Rule | Spec |
 |---|---|
 | Fit | Tabs keep their natural width while they fit. When they do not, plugin tabs shrink to 96 px before any tab leaves the strip. |
-| Overflow menu | Tabs that still do not fit move into a `+N` menu button, 32 px high, label `sm` weight 500 `muted-foreground` with a 12 px chevron. The active tab is never inside the menu. Host tabs never move into it. |
-| Menu | `popover`, rows 28 px, each row: health icon, title `sm` `foreground`, plugin id `xs` `muted-foreground`. Max 8 visible rows then scroll. |
+| Overflow menu | Tabs that still do not fit move into a `+N` menu button, 32 px high, label `sm` weight 500 `ink-3` with a 12 px chevron. The active tab is never inside the menu. Host tabs never move into it. |
+| Menu | `card-raised`, rows 28 px, each row: health icon, title `sm` `ink`, plugin id `xs` `ink-3`. Max 8 visible rows then scroll. |
 | Pick from menu | The picked tab becomes active and takes the last visible position. The tab that was there moves into the menu. |
 | Health in the menu | When any tab inside the menu is degraded or isolated, the `+N` label carries the most severe icon of them. |
 
@@ -400,99 +309,59 @@ The default shell draws the tree view in `sidebar.right` as host chrome. A plugi
 |---|---|
 | Under 1180 px viewport | `sidebar.right` is a drawer (section 6.1). The drawer keeps the same header, with a close `[x]` in place of the collapse button. Width min(320, viewport width - 48). |
 | Under 860 px viewport | `sidebar.left` is a drawer too, same rules. |
-| Under 860 px viewport | `panel.bottom` becomes a bottom sheet: full width, 60 percent of the height below the bar, radius-lg on the top corners, a 4 by 32 px drag handle in `input` centered in the header. Drag down 80 px or `Esc` closes it. |
-| Drawers and sheets | `overlay` scrim, open over the stage, close with `Esc` or a scrim click. Focus moves into the header on open and returns on close. Only one drawer or sheet is open at a time. |
+| Under 860 px viewport | `panel.bottom` becomes a bottom sheet: full width, 60 percent of the height below the bar, `radius-overlay` on the top corners, a 4 by 32 px drag handle in `sep-strong` centered in the header. Drag down 80 px or `Esc` closes it. |
+| Drawers and sheets | `scrim`, open over the stage, close with `Esc` or a scrim click. Focus moves into the header on open and returns on close. Only one drawer or sheet is open at a time. |
 | Tabs in a drawer | Same fit and overflow rules with the drawer width. |
 
 ## 7. Primitive specifications
 
 All sizes at default tokens. u is `space-unit`. Taffy terms refer to the style each primitive sets on its node.
 
+Host buttons and inline labels can carry a built-in vector icon. The host draws each icon on a 16 px grid with a 1.5 px round stroke and centers it in the first line box beside text. Tool card icons, disclosure chevrons and select indicators use these paths. Labels and code keep their literal text, including text that contains punctuation used by an icon elsewhere.
+
 | Primitive | Taffy layout | Size and spacing | Visual | States |
 |---|---|---|---|---|
 | `row` | `flex_direction: row`, `align_items` from `align` (default `center`), `gap` px, `flex_wrap: no_wrap`, children `flex_shrink: 1`, text children `min_width: 0` | No padding | None | None |
 | `col` | `flex_direction: column`, `align_items` from `align` (default `stretch`), `gap` px | No padding | None | None |
-| `split` | Two children, `flex_basis` = ratio and 1 - ratio, 1 px divider with an 8 px hit area | Pane min 160 px | Divider `border`, `ring` while dragging | Drag preview is local. One persistence command on release. Double click resets. |
-| `tabs` | Column: tab list 32 px, then content `flex_grow: 1` | Tab padding 0 3u, gap 1u | Label `muted-foreground`, active label `foreground` with a 2 px `primary` underline | Hover `foreground`. Focus `ring`. Arrow keys move between tabs. |
-| `scroll` | `overflow: scroll` on the main axis, `max_size.height` from `max_height` | Scrollbar 8 px overlay | Thumb `border`, hover `input` | Wheel, keyboard page keys when focused |
-| `list` | Column, virtualized above 200 items, fixed 28 px rows unless the template sets its own height | Row padding 0 2u | Hover `muted`, selected `accent` | `empty` renders when the list is empty. Up and down move selection. |
-| `disclosure` | Column: header 28 px, then child | Header padding 0 2u, chevron 12 px | Title `foreground` weight 500, chevron `muted-foreground` | Open, closed. `Space` or `Enter` toggles. 160 ms height transition. |
+| `split` | Two children, `flex_basis` = ratio and 1 - ratio, 1 px divider with an 8 px hit area | Pane min 160 px | Divider `sep`, `accent` while dragging | Drag preview is local. One persistence command on release. Double click resets. |
+| `tabs` | Column: tab list 32 px, then content `flex_grow: 1` | Tab padding 0 3u, gap 1u | Label `ink-3`, active label `ink` with a 2 px `accent` underline | Hover `ink`. Focus `accent`. Arrow keys move between tabs. |
+| `scroll` | `overflow: scroll` on the main axis, `max_size.height` from `max_height` | Scrollbar 8 px overlay | Thumb `sep`, hover `sep-strong` | Wheel, keyboard page keys when focused |
+| `list` | Column, virtualized above 200 items, fixed 28 px rows unless the template sets its own height | Row padding 0 2u | Hover `well`, selected `bubble` | `empty` renders when the list is empty. Up and down move selection. |
+| `disclosure` | Column: header 28 px, then child | Header padding 0 2u, chevron 12 px | Title `ink` weight 500, chevron `ink-3` | Open, closed. `Space` or `Enter` toggles. 160 ms height transition. |
 | `text` | Inline text run, wraps | Line height from scale | Tone color, size `base` | None |
 | `badge` | Row, `align_items: center` | Height 18, padding 0 1.5u, text `xs` weight 500, radius full | `card` fill, 1 px outline and label in tone color | None |
 | `icon` | Fixed box | 14 px inline, 16 px in buttons and headers | Tone color, 1.5 px stroke | None |
-| `button` | Row, center, `gap` 1.5u | Height 28, padding 0 2.5u, radius `radius`, label `base` weight 500. Icon only: 28 by 28. | From tone (section 3.3) | Hover: fill 8 percent toward `foreground`. Pressed: 14 percent. Focus: 2 px `ring` outside with 1 px gap. Disabled: 50 percent opacity, no pointer. |
-| `toggle` | Row: 28 by 16 track, then label | Gap 2u | Off: `input` track, `background` knob. On: `primary` track, `primary-foreground` knob | Focus `ring`. `Space` toggles. |
-| `input` | Fixed height 28, `flex_grow: 1` | Padding 0 2u, radius `radius`, text `base` | `background` fill, 1 px `input` border, placeholder `muted-foreground` | Focus: border `ring` plus 2 px `ring` at 40 percent alpha. `Enter` runs `on_submit`. |
-| `select` | Like `input` with a 12 px chevron | Menu row 28, max 8 rows visible | Menu in `popover` with `border` and elevation | Up and down move, `Enter` picks, `Esc` closes |
-| `progress` | Row: optional label, then 4 px track | Track radius full, min width 64 | Track `muted`, fill `primary` | Indeterminate when `max_expr` is absent and the value is not a number: sliding 30 percent segment |
-| `markdown` | Column of blocks | Block gap 2u, paragraphs `base` | Links `primary` underlined on hover. Inline code `code-background` with radius-sm. Tables with `border`. | Code blocks inside follow `code` |
-| `code` | Column, `overflow_x: scroll` | Padding 2u 3u, text `sm` mono, line height 18 | `code-background`, `code-foreground`, syntax palette, radius `radius` | Line numbers in `muted-foreground` above 3 lines. Copy button appears on hover (host chrome). |
-| `diff` | Column of 18 px lines | Gutter 2 by 40 px numbers plus 16 px sign column | Unified view. Added lines `diff-add` with `diff-add-foreground` sign. Removed lines `diff-del` with `diff-del-foreground` sign. Path header 24 px in `muted`. | Unchanged runs over 6 lines fold to "N unchanged lines" rows. Side by side above 1100 px stage width. |
-| `image` | Fixed box from intrinsic size within `max_width` and `max_height` | Radius `radius`, 1 px `border` | `muted` placeholder while loading | Loading skeleton, loaded, failed (icon plus `alt`). Click opens the blob viewer. |
+| `button` | Row, center, `gap` 1.5u | Height 28, padding 0 2.5u, capsule, label `base` weight 500. Icon only: 28 by 28. | From tone (section 3.3) | Hover: fill 8 percent toward `ink`. Pressed: 14 percent. Focus: 2 px `accent` outside with 1 px gap. Disabled: 50 percent opacity, no pointer. |
+| `toggle` | Row: 28 by 16 track, then label | Gap 2u | Off: `ink-3` track, `paper` knob. On: `accent` track, `on-accent` knob | Focus `accent`. `Space` toggles. |
+| `input` | Fixed height 28, `flex_grow: 1` | Padding 0 2u, capsule, text `base` | `paper` fill, 1 px `sep-strong` border, placeholder `ink-3` | Focus: border `accent` plus 2 px `accent` at 40 percent alpha. `Enter` runs `on_submit`. |
+| `select` | Like `input` with a 12 px chevron | Menu row 28, max 8 rows visible | Menu in `card-raised` with `sep` and elevation | Up and down move, `Enter` picks, `Esc` closes |
+| `progress` | Row: optional label, then 4 px track | Track radius full, min width 64 | Track `well`, fill `accent` | Indeterminate when `max_expr` is absent and the value is not a number: sliding 30 percent segment |
+| `markdown` | Column of blocks | Block gap 2u, paragraphs `base` | Links `accent` underlined on hover. Inline code on `well` with a 4 px radius. Tables with `sep`. | Code blocks inside follow `code` |
+| `code` | Column, `overflow_x: scroll` | Padding 2u 3u, text `sm` mono, line height 18 | `well`, `ink`, syntax palette, `radius-block` | Line numbers in `ink-3` above 3 lines. Copy button appears on hover (host chrome). |
+| `diff` | Column of 18 px lines | Gutter 2 by 40 px numbers plus 16 px sign column | Unified view. Added lines `diff-add` with `diff-add-ink` sign. Removed lines `diff-del` with `diff-del-ink` sign. Path header 24 px in `well`. | Unchanged runs over 6 lines fold to "N unchanged lines" rows. Side by side above 1100 px stage width. |
+| `image` | Fixed box from intrinsic size within `max_width` and `max_height` | `radius-block`, 1 px `sep` | `well` placeholder while loading | Loading skeleton, loaded, failed (icon plus `alt`). Click opens the blob viewer. |
 | `host` | The host widget fills its box | Per widget (section 9) | Per widget | Per widget |
-| `surface` | Fixed `height`, width fills | Radius `radius`, 1 px `border` | Opaque iframe placeholder `muted` until visible | Lazy mounted when visible. Hidden and replaced by a placeholder while any approval dialog is open. Fails to a card with the error and a reload button. |
+| `surface` | Fixed `height`, width fills | `radius-block`, 1 px `sep` | Opaque iframe placeholder `well` until visible | Lazy mounted when visible. Hidden and replaced by a placeholder while any approval dialog is open. Fails to a card with the error and a reload button. |
 
 Conditional rendering: a node whose `when` is false takes no space. Text in `value`, `label`, `title` and `content` supports `${expr}` interpolation.
 
-## 8. Ring 0 bar and plugin health
+## 8. Ring 0 host islands and plugin health
 
-### 8.1 Ring 0 bar
+### 8.1 Ring 0 host islands
 
-```text
-+---------------------------------------------------------------------------------------------------+
-| [V] demo-repo / Fix flaky fetch  >  [b] fix-timeout (2 ahead)  [~ main running]  |  [(x) 1 isolated  +2]  |  Safe mode [ ]  |  Recovery  |
-+---------------------------------------------------------------------------------------------------+
-  28 px high including the 1 px ring0-bar-border at the bottom
-```
+Ring 0 is two host islands. Only the host draws them, after every other layer, in the built-in colors of the active theme with a fixed 13 px type, so no override reaches them. The left island holds the sidebar toggle, the session title (its own title, else the first line of the first message, else a muted `New session`), the branch capsule when the session has more than one branch, and a running capsule for another branch. While the event stream reconnects, a `warn` capsule with the retry countdown takes the place of the branch capsule. The right island holds the permission capsule (`Ask`, `Read only`, or amber `Full access`, with a globe when the network is open), or an amber `Safe mode` capsule, the inspector toggle and the host menu button. The menu button carries a dot in `warn` or `err` while a plugin needs attention. Below 640 px the left island keeps the toggle and title and the permission capsule keeps its icon. The host menu lists `Safe mode`, `Open Recovery` and plugin health, and its two escape rows use the built-in colors too. While a security dialog is open only the menu button reacts, and the menu shows its first two rows above the dialog. Without Wasm the static bar of `index.html` still links Safe mode and Recovery.
 
-| Zone | Content | Behavior |
-|---|---|---|
-| Identity | App mark (16 px), workspace name, session title (weight 600, truncates first) | Click opens the session switcher (`Mod+P`) |
-| Branch chip | Branch icon, active branch name, divergence hint ("2 ahead" of its fork point), pinned to the session | Click or `Mod+Shift+B` opens the branch menu: checkout, rename, fork here, open tree |
-| Run chip | Appears only while a run streams on any branch: spinner plus "main running" or "running 14 s" | Click jumps to that branch. A run on another branch never blocks the visible branch. |
-| Plugin capsule | Single state capsule showing the highest severity plugin state plus `+N` for lower non healthy states, max 136 px | Click opens the health popover (section 8.2) |
-| Safe mode | Switch. On reloads with `?safe=1` and shows a `SAFE MODE` pill in `status-warning` | `Mod+Alt+S`. Reserved. Plugins cannot intercept it. |
-| Recovery | Link to `/recovery` | Opens in the same tab. Always reachable without Wasm. |
+### 8.2 Host menu and plugin health
 
-Tokens: fill `ring0-bar`, text `ring0-bar-foreground`, bottom rule `ring0-bar-border`, dividers `ring0-bar-foreground` at 20 percent alpha, capsule state colors use the dark theme `status-success`, `status-warning` and `status-error` in both themes (5.82 to 5.89 against the bar). Text is 12 px, weight 500 for chips. Chips are 20 px high with radius-sm and a 12 percent `ring0-bar-foreground` hover fill. Focus uses a 2 px `ring0-bar-border` ring.
+The host menu button on the right island carries the plugin health. It shows a 7 px dot in `err` while a plugin is isolated, else in `warn` while one is rolled back, degraded or needs trust. Healthy plugins and Safe mode show no dot. The button never grows, so no other island item moves. When a state gets worse, screen readers get a polite live region: "repo.check isolated after 3 failures". There is no pulse and no sound, and focus stays where it is.
 
-Z order from top: the Ring 0 bar and the security dialogs (section 13) share the top layer, then Ring 0 popovers, other dialogs, drawers and the page. The dialog overlay starts below the bar (y = 28 px), so neither covers the other. Nothing else draws above the bar and nothing can position content under it.
-
-States:
-
-| State | Bar shows |
-|---|---|
-| Loading (Wasm booting) | Static HTML version of the bar from `boot.js`: identity, `Loading`, Safe mode link, Recovery link |
-| Disconnected | Run chip replaced by "Reconnecting" in `status-warning` with a retry countdown |
-| Safe mode | `SAFE MODE` pill, plugin capsule replaced by "Plugin UI off" |
-| No session | Identity plus "No session", branch chip hidden |
-
-### 8.2 Ring 0 plugin capsule and health popover
-
-The capsule replaces the three health counters in the same zone. It uses the existing 136 px budget and never grows past it, so no other zone moves.
-
-| State (highest wins) | Icon and word | Color on `ring0-bar` |
-|---|---|---|
-| Isolated (breaker open after 3 strikes) | `(x) N isolated` | dark `status-error` (5.89) |
-| Needs trust | `(?) N need trust` | `ring0-bar-foreground` (14.74) with 1 px `ring0-bar-border` outline |
-| Rolled back (last reload failed, last known good runs) | `(!) N rolled back` | dark `status-warning` (5.85) |
-| Degraded (slot fell back or clamp fired) | `(!) N degraded` | dark `status-warning` (5.85) |
-| Healthy | `(o) N plugins` | dark `status-success` (5.82) |
-| Safe mode | `Plugin UI off` | `ring0-bar-foreground` at 70 percent |
-
-| Part | Spec |
-|---|---|
-| Geometry | Height 20 px, y = 4 px, radius full, padding 0 2u, gap 1u between icon and word. Ring 0 type (12/16, locked) weight 500. Width = content, max 136 px. When the content would exceed 136 px the capsule shortens in this order: the word shortens ("isolated" to "iso", "rolled back" to "rb", "need trust" to "trust", "degraded" to "deg", "plugins" dropped), then the word drops. The icon, the number and the `+N` suffix are never truncated. |
-| Other states | When more than one non healthy state exists, a suffix `+N` (count of plugins in lower non healthy states) follows the word in `ring0-bar-foreground` at 70 percent. |
-| Narrow bars | Below 1180 px viewport the word drops and the capsule shows icon and number only, min 40 px. |
-| Fill | Non healthy states use a 12 percent fill of their own color. Healthy has no fill. Hover adds the 12 percent `ring0-bar-foreground` fill of every Ring 0 chip. Focus uses the 2 px `ring0-bar-border` ring. |
-| Change cue | When the state gets worse, the capsule pulses its fill once (200 ms in, 200 ms out). No pulse under reduced motion. No sound, no focus change. Screen readers get a polite live region: "repo.check isolated after 3 failures". |
-| Click | Toggles the health popover. Hit area is the full 28 px bar height across the capsule width. |
-
-Health popover:
+Host menu:
 
 ```text
-+-- Plugins  1 isolated  1 rolled back  4 healthy ---------------- [Open recovery] --+
++-------------------------------------------------------------------------------------+
+| [shield] Safe mode                                                                  |
+| [lifebuoy] Open Recovery                                                            |
+| Plugins  1 isolated  1 rolled back  4 healthy                                       |
 | ISOLATED                                                                            |
 | (x) lint-panel      c21f7b0   isolated after 3 failures                             |
 |     render.tool:edit  eval_limit at /root/children/2   3 times in 40 s              |
@@ -509,16 +378,19 @@ Health popover:
 
 | Part | Spec |
 |---|---|
-| Surface | `popover`, width 420 px (min(420, viewport width - 16)), radius-lg, padding 2u 0, max height 60 percent of the viewport with internal scroll. Opens below the bar, right aligned to the capsule. Closes on `Esc`, outside click or capsule click. Normal Ring 0 popover layer, below the security dialogs. While it is open every U4 `surface` iframe gets `pointer-events: none` and `inert`, so an iframe can neither take the click that closes the popover nor take focus. Both are removed on close. |
-| Header | "Plugins" `sm` weight 600, then the counts in `xs` with their state colors (Light `popover`: warning 5.49, success 5.47. Dark `popover`: warning 6.28, error 6.31, success 6.25). `Open recovery` link on the right. |
-| Groups | Isolated, Rolled back, Degraded, Needs trust, then Healthy folded as "> N healthy". Group label `xs` weight 600 `muted-foreground`, letter spacing 0.04em, padding 2u 3u 1u. |
-| Row | Line 1, 28 px: light icon in state color, plugin id `sm` weight 500, hash = first 7 hex of `content_hash` in mono `xs` `muted-foreground`, state words `sm` in state color. Line 2, 20 px: failure reason `sm` `muted-foreground`: slot, diagnostic code, JSON pointer and strike count with time span. Line 3: actions, right aligned, 24 px buttons, gap 2u. Rows separate with a 1 px `border`. |
+| Surface | Thick glass, width 420 px (min(420, viewport width - 16)), `radius-card`, right aligned to the right island, from y 56 down to at most 16 px above the viewport bottom with internal scroll. Closes on `Esc`, outside click or a click on the menu button. While a security dialog is open the menu is 240 px wide and shows only the Safe mode and Open Recovery rows, above the dialog. While it is open every plugin `surface` iframe gets `pointer-events: none` and `inert`, so an iframe can neither take the click that closes the menu nor take focus. Both are removed on close. |
+| Rows | Two 32 px rows first: `Safe mode` with a check while it is on, and `Open Recovery`. Icons and labels use the built-in colors, so no override reaches them. In Safe mode the menu shows only these rows. |
+| Header | "Plugins" `xs` weight 500 `ink-3`, then the counts in `xs` with their state colors, in a 28 px row. |
+| Groups | Isolated, Rolled back, Degraded, Needs trust, Disabled, then Healthy folded as "> N healthy". Group label `xs` weight 600 `ink-3`, letter spacing 0.04em, padding 2u 3u 1u. |
+| Row | Line 1, 28 px: light icon in state color, plugin id `sm` weight 500, hash = first 7 hex of `content_hash` in mono `xs` `ink-3`, state words `sm` in state color. Line 2, 20 px: failure reason `sm` `ink-3`: slot, diagnostic code, JSON pointer and strike count with time span. Line 3: actions, right aligned, 24 px buttons, gap 2u. Rows separate with a 1 px `sep`. |
 | Reset (isolated) | Clears the 3 strikes for this exact `(plugin_id, content_hash)` and loads it again. If it fails 3 more times it is isolated again. Outline button. |
-| Reload (isolated, rolled back) | Reads the plugin files again and runs the 4 stage `plugin_reload`. A new content hash starts with zero strikes. A new hash that needs trust goes to Needs trust instead. `secondary` button. |
+| Reload (isolated, rolled back) | Reads the plugin files again and runs the 4 stage `plugin_reload`. A new content hash starts with zero strikes. A new hash that needs trust goes to Needs trust instead. Secondary button (`well` fill). |
 | Overflow `[...]` | Disable for this session, Copy diagnostics, Copy plugin path. The browser client never asks the host to open a folder. |
 | Review trust | Opens the trust modal (section 13.1) for that plugin. |
 | Details (rolled back) | Expands the 4 stage result (section 8.4) in place. |
 | Live update | Rows update in place while open. A row that becomes healthy fades out after 1 s into the folded group. |
+
+The right-island host menu (`…`) renders with built-in shell colors immune to plugin theme overrides and surfaces Safe mode, Open Recovery, Theme (`System` / `Light` / `Dark`), Glass (`Auto` / `Solid`), connection health (with an explicit `Reconnect` action when disconnected), and read-only host permission and context-ceiling summaries with no controls to relax host hard limits. When the branch snapshot reports `can_sign_out: true`, the menu includes an in-app `Sign out` action that posts `POST /auth/logout?app=true` to revoke only the current browser lease (`Revoke all` remains on `/recovery`). Both explicit sign-out and `401` responses immediately close and fence the active event stream so stale SSE events cannot mutate state while preserving any in-progress composer draft across re-authentication and stream reconnection.
 
 ### 8.3 Slot error boundary
 
@@ -534,14 +406,14 @@ When one contribution fails to validate, evaluate or render, only that contribut
 
 | Part | Spec |
 |---|---|
-| Geometry | 24 px, padding 0 2u, gap 2u, `card` fill, 2 px left rule in the state color, bottom 1 px `border`. Buttons 20 px ghost. |
-| Strike 1 and 2 | `(!)` icon and the first sentence `sm` weight 500 `status-warning` (5.25 Light, 6.55 Dark on `card`), rest `sm` `foreground`. Rule `status-warning`. |
-| Strike 3 (isolated) | `(x)` icon and text in `status-error` (5.24 Light, 6.59 Dark on `card`). Rule `status-error`. `Details` moves into the popover. Every slot of that plugin hash shows this strip in place of its content. |
-| Strike meter | Three 6 px dots, gap 1u. Filled dots in the state color, empty dots as a 1 px ring in `input` (3.13 Light, 3.13 Dark on `card`). Accessible name "2 of 3 failures". Tooltip "The plugin is isolated after 3 failures in a row." The meter is part of the `Plugin health` hit area. |
+| Geometry | 24 px, padding 0 2u, gap 2u, `card` fill, 2 px left rule in the state color, bottom 1 px `sep`. Buttons 20 px ghost. |
+| Strike 1 and 2 | `(!)` icon and the first sentence `sm` weight 500 `warn` (4.63 Light, 8.62 Dark on `card`), rest `sm` `ink`. Rule `warn`. |
+| Strike 3 (isolated) | `(x)` icon and text in `err` (4.96 Light, 6.65 Dark on `card`). Rule `err`. `Details` moves into the host menu. Every slot of that plugin hash shows this strip in place of its content. |
+| Strike meter | Three 6 px dots, gap 1u. Filled dots in the state color, empty dots as a 1 px ring in `ink-3` (4.94 Light, 5.13 Dark on `card`). Accessible name "2 of 3 failures". Tooltip "The plugin is isolated after 3 failures in a row." The meter is part of the `Plugin health` hit area. |
 | Counting | Strikes count consecutive failed render passes for one `(plugin_id, content_hash)`. One pass that fails in many instances counts once. The count resets to 0 only when the state is not `breaker_open` and the pass evaluated at least one instance of the plugin and none failed (`evaluated > 0` and `failed == 0`). A pass that evaluated nothing (hidden tabs, `breaker_open`, `needs_trust`, `rolled_back`) leaves the count as it is. |
 | Details | Expands the strip downward (160 ms) to show the diagnostic: stage, code, JSON pointer and message in `code`, plus "First failed 12:03, last 12:04". |
 | Text width | The plugin title truncates first, then the second sentence. Icon, meter and buttons never truncate. |
-| Slot without a host default | `sidebar.*` and `panel.bottom` tabs of a plugin have no default view. Below the strip the body shows "This panel is off until the plugin renders again." in `sm` `muted-foreground`. |
+| Slot without a host default | `sidebar.*` and `panel.bottom` tabs of a plugin have no default view. Below the strip the body shows "This panel is off until the plugin renders again." in `sm` `ink-3`. |
 | `stage.main` | Same strip in the place of the reload strip (section 8.4), 32 px high, with `Reset layout` before `Plugin health`. The stage shows the `default` template (14.8). |
 
 Nested and repeated failures:
@@ -558,10 +430,10 @@ Nested and repeated failures:
 
 | Action | Result |
 |---|---|
-| `Plugin health`, the strike meter, a failed inline icon, the owner label (6.3.1) | Opens the Ring 0 health popover (section 8.2) anchored on the capsule, scrolls to the row of that `(plugin_id, content_hash)`, and highlights it with an `accent` fill that fades out over 600 ms (none under reduced motion). Focus moves to the first action of the row: `Reset` for isolated, `Details` for rolled back, `Reload` for degraded. |
-| Popover already open | It scrolls and highlights without closing. |
-| Row gone | When the plugin recovered before the click, the popover opens at the top with the toast "repo.check is healthy again." |
-| Close | `Esc` closes the popover and returns focus to the strip button that opened it. |
+| `Plugin health`, the strike meter, a failed inline icon, the owner label (6.3.1) | Opens the host menu (section 8.2) under the right island, scrolls to the row of that `(plugin_id, content_hash)`, and highlights it with a `bubble` fill that fades out over 600 ms (none under reduced motion). Focus moves to the first action of the row: `Reset` for isolated, `Details` for rolled back, `Reload` for degraded. |
+| Menu already open | It scrolls and highlights without closing. |
+| Row gone | When the plugin recovered before the click, the host menu opens at the top with the toast "repo.check is healthy again." |
+| Close | `Esc` closes the host menu and returns focus to the strip button that opened it. |
 
 #### 8.3.3 Data contract
 
@@ -612,7 +484,7 @@ Nested and repeated failures:
 
 ### 8.4 Reload failed strip (last known good kept)
 
-When `plugin_reload` fails at any stage and the host keeps the last known good snapshot, a non blocking strip appears at the top of `stage.main`, between the stage header row and the transcript. It pushes the transcript down by its height. It never overlays content, never takes focus, and does not stop a run.
+When `plugin_reload` fails at any stage and the host keeps the last known good snapshot, a non blocking strip appears at the top of `stage.main`, right below the host islands. The transcript rows start below it. It never overlays content, never takes focus, and does not stop a run.
 
 ```text
 + ! canvas-view reload failed at stage 3 of 4 (self test). Still running 9d40e8a.   [Details] [Reload] [x] +
@@ -620,20 +492,22 @@ When `plugin_reload` fails at any stage and the host keeps the last known good s
 
 | Part | Spec |
 |---|---|
-| Geometry | Height 32 px, padding 0 3u, full stage width, radius 0, bottom 1 px `border`. Same visual family as the slot fallback strip (section 8.3): `muted` fill, 2 px left rule `status-warning`. |
-| Text | Icon and "canvas-view reload failed" `sm` weight 500 `status-warning` (4.99 Light, 5.93 Dark on `muted`). Rest `sm` `foreground`. Hash in mono. Truncates the middle part first, buttons never truncate. |
+| Geometry | Height 32 px, padding 0 3u, full stage width, radius 0, bottom 1 px `sep`. Same visual family as the slot fallback strip (section 8.3): `well` fill, 2 px left rule `warn`. |
+| Text | Icon and "canvas-view reload failed" `sm` weight 500 `warn` (4.34 Light, 9.78 Dark on `well`, below 4.5 in Light, see 3.5). Rest `sm` `ink`. Hash in mono. Truncates the middle part first, buttons never truncate. |
 | Several failures | One strip only: "2 plugin reloads failed. Still running the last good versions." Details lists them. |
-| Details | Expands the strip downward (animate 160 ms) to show the 4 stages as a row of steps: `Validate`, `Handshake`, `Self test`, `Swap`. Passed steps: `status-success` check. Failed step: `status-error` cross and the diagnostic with its JSON pointer in `code`. Not reached steps: `muted-foreground` dot. |
+| Details | Expands the strip downward (animate 160 ms) to show the 4 stages as a row of steps: `Validate`, `Handshake`, `Self test`, `Swap`. Passed steps: `ok` check. Failed step: `err` cross and the diagnostic with its JSON pointer in `code`. Not reached steps: `ink-3` dot. |
 | Reload | Runs `plugin_reload` again. While running, the strip shows a 12 px spinner and "Reloading", buttons disabled. |
-| Dismiss `[x]` | Hides the strip until the next failure of a different hash. The capsule keeps Rolled back until a reload succeeds. |
-| Clears | On a successful reload of that plugin, the strip turns to "canvas-view reloaded. Now running 2be91f0." with a `status-success` rule for 3 s, then collapses (160 ms). |
-| Agent self repair | A reload started by the agent mid run uses the same strip. It shows "started by the agent" in `xs` `muted-foreground` after the hash. |
+| Dismiss `[x]` | Hides the strip until the next failure of a different hash. The host menu keeps the plugin under Rolled back until a reload succeeds. |
+| Clears | On a successful reload of that plugin, the strip turns to "canvas-view reloaded. Now running 2be91f0." with an `ok` rule for 3 s, then collapses (160 ms). |
+| Agent self repair | A reload started by the agent mid run uses the same strip. It shows "started by the agent" in `xs` `ink-3` after the hash. |
 
-## 9. Phase 0 screens
+## 9. Web client screens
 
 ### 9.1 Recovery page (`/recovery`)
 
 Static HTML and CSS served by the harness before any plugin loads. No Wasm. Every action is a plain form `POST` so the page works with scripts disabled. It links `recovery-theme.css`, which carries the same tokens, and follows the system color scheme.
+
+`recovery-theme.css` is generated from `theme-tokens.json`. It defines every color token for both schemes, `--scrim`, the radius ladder and the Ring 0 values `--ring0-surface`, `--ring0-ink`, `--ring0-accent` and `--ring0-on-accent`, which stay the same in both schemes. The two copies under `web/assets/` and `crates/vf-harness/assets/` are identical.
 
 ```text
 +----------------------------------------------------------------------------------+
@@ -673,24 +547,36 @@ Static HTML and CSS served by the harness before any plugin loads. No Wasm. Ever
 
 | Element | Spec |
 |---|---|
-| Static bar | Same tokens and height as the Ring 0 bar. Shows the app mark, the title and two links: `Open app` (`/`) and `Safe app` (`/?safe=1`). |
-| Section cards | `card` fill, 1 px `border`, radius-lg, padding 4u, title `lg` weight 600 |
-| Status rows | Label `muted-foreground`, value `foreground`, lights in status colors with a word next to each |
+| Static bar | `host-island-height` and the `--ring0-*` values. It is its own static element, not the runtime islands. Shows the app mark, the title and two links: `Open app` (`/`) and `Safe app` (`/?safe=1`). |
+| Section cards | `card` fill, 1 px `sep`, `radius-card`, padding 4u, title `lg` weight 600 |
+| Status rows | Label `ink-3`, value `ink`, lights in status colors with a word next to each |
 | Plugin table | Rows 36 px, mono hash, state word in its status color. Enabled column is a native checkbox styled as a toggle inside a form with a submit button labelled `Apply` per row (works without scripts). |
 | Breaker log | `code` block, newest first, 50 entries, horizontal scroll |
 | Buttons | Primary `Open in safe mode`. Secondary for the rest. `Disable all project plugins` asks for confirmation on a second page (no scripts). |
 
-States: empty ("No plugins installed. Nothing to recover." with `Open app`), registry unreadable (`status-error` card: "The plugin registry could not be read. Core features keep working without plugins." plus `Download diagnostics`), action done (top banner in `status-success`, for example "lint-panel disabled. Reload the app to apply."), action failed (banner in `status-error` with the server message).
+States: empty ("No plugins installed. Nothing to recover." with `Open app`), registry unreadable (`err` card: "The plugin registry could not be read. Core features keep working without plugins." plus `Download diagnostics`), action done (top banner in `ok`, for example "lint-panel disabled. Reload the app to apply."), action failed (banner in `err` with the server message).
 
-Keyboard: native tab order only, visible focus ring `ring` 2 px. No custom shortcuts on this page.
+Keyboard: native tab order only, visible focus ring `accent` 2 px. No custom shortcuts on this page.
 
-### 9.2 Ring 0 bar
+### 9.2 Ring 0 host islands
 
 Specified in section 8.1. It is the first host element painted after boot and the last one removed.
 
 ### 9.3 Transcript (`Host(Transcript)`)
 
 A virtual list of nodes on the path `root` to `branch.head_node_id` of the active branch. Content column max width 860 px, centered in `stage.main`, padding 4u.
+
+In a turn, consecutive thoughts and successful built-in read-only steps share a work disclosure. Groups in the latest turn start open and fold when the next user message arrives. The disclosure summarizes the files read and commands run. Its compact tool rows retain status, available line range with total and duration, and Raw. A Thinking disclosure shows the complete text. Failed tools, approvals, file changes, interruptions and subtask rows stay visible when a group is closed. A subtask row opens its branch when that branch is available.
+
+The transcript follows the end while the reader is at the bottom. When a work group folds, an anchor in a hidden row moves to the group header. The streamed thought and reply keep their row identity as they are committed. A paused run reserves the footer row so the composer inset stays separate.
+
+Assistant replies lay out Markdown on the transcript column. Headings, lists, inline code, fenced code and tables use the same line breaks for virtual row measurement and painting. Fenced code uses the code face and syntax colors. A copy icon copies its contents. A Markdown thumbnail resolves only to a raster blob attached to the current session, using its content hash. Unresolved image references display their alt text. The renderer paints HTML as text.
+
+Tables size each column to its widest cell when the sum fits the transcript column. For wider tables, columns give up space toward the width of their longest unbreakable word, and cell text wraps with the same line breaker used for measurement and painting. If the sum of those word widths exceeds the available space, the line breaker can split a word to keep the grid inside the column. The table uses this wrapping behavior at every viewport width.
+
+Explicit HTTP and HTTPS Markdown links use `accent` labels. The transcript places a pointer hit region over every measured link fragment and opens its destination in a new tab with no opener. Other link labels use `ink` and have no pointer hit region. Standalone thematic breaks draw a 1 px `sep` rule with the standard 2u gaps between Markdown blocks. The streaming block caret uses `ink`, the current text face size, and the measured width of one character.
+
+A Markdown thumbnail uses the attachment's display-oriented dimensions to size its box before image decode. The box preserves the image aspect ratio, fits in the transcript column, and caps each edge at 240 CSS px. Small images keep their intrinsic size. Records without dimensions reserve a 16:9 box. Measurement and drawing use the same box so decoding leaves the transcript row height stable.
 
 ```text
 +--------------------------------------------------------------------------+
@@ -723,31 +609,31 @@ Node rendering:
 
 | Node kind | Rendering | Tokens |
 |---|---|---|
-| `user` | Header row: "You", inline fork pointer when the parent has more than one user child, time. Body `base`. Attachments as 64 px thumbnails. | Header `muted-foreground` `sm`, body `foreground` |
-| `reasoning` | Disclosure, closed by default: "Thinking", token count, duration. While streaming: open with the last 3 lines in `muted-foreground` italic and a pulsing dot. Collapses when text starts. | `muted-foreground`, body `sm` |
-| `text` | `markdown`. While streaming: block caret at the end. | `foreground` |
+| `user` | Header row: "You", inline fork pointer when the parent has more than one user child, time. Body `base`. Attachments as 64 px thumbnails. | Header `ink-3` `sm`, body `ink` |
+| `reasoning` | Disclosure, closed by default: "Thinking", token count, duration. While streaming: open with the last 3 lines in `ink-3` italic and a pulsing dot. Collapses when text starts. | `ink-3`, body `sm` |
+| `text` | `markdown`. While streaming: block caret at the end. | `ink` |
 | `tool_call` and `tool_result` | One tool card per call (section 9.4). Calls from one generation group into a "Tool calls N parallel" frame when N is above 1. | Section 9.4 |
-| image handle (blob in `node_blob`) | `image` with max 320 by 240, caption with name, MIME and size. Click opens a full viewer with zoom. | Caption `muted-foreground` `xs` |
+| image handle (blob in `node_blob`) | `image` with max 320 by 240, caption with name, MIME and size. Click opens a full viewer with zoom. | Caption `ink-3` `xs` |
 | `override` | The edited result with a badge "Edited by you" and a link "Show original" | Badge `default` tone |
-| `config` | 20 px divider row: "Context sections changed: rules, skills" | `muted-foreground` `xs`, rule `border` |
-| `compaction`, `summary` | Divider row "Compacted 42 earlier nodes" with a disclosure to show the summary | `muted-foreground` |
-| `inject` | Row "Added by plan-verify: Verify step required" with a plugin icon | `muted-foreground` `sm` |
-| interrupted (`meta.interrupted`) | Normal rendering plus a capsule "Interrupted" | `status-warning` |
+| `config` | 20 px divider row: "Context sections changed: rules, skills" | `ink-3` `xs`, rule `sep` |
+| `compaction`, `summary` | Divider row "Compacted 42 earlier nodes" with a disclosure to show the summary | `ink-3` |
+| `inject` | Row "Added by plan-verify: Verify step required" with a plugin icon | `ink-3` `sm` |
+| interrupted (`meta.interrupted`) | Normal rendering plus a capsule "Interrupted" | `warn` |
 
 Vertical rhythm: 4u between turns, 2u between nodes of one turn, 1u inside a parallel tool frame.
 
-Run footer (the last row while a run is active): spinner, "Running", elapsed seconds, count of tools, and the hint "Esc to stop". After stop: "Stopped. Partial text kept." in `status-warning`.
+Run footer (the last row while a run is active): spinner, "Running", elapsed seconds, count of tools, and the hint "Esc to stop". After stop: "Stopped. Partial text kept." in `warn`.
 
-Streaming and scroll: the list follows the tail while the user is at the bottom. Any upward scroll pins the position and shows "Jump to latest" (pill, `secondary`, bottom center, `End`). New content never shifts the visible rows: the scroll anchor is the first fully visible node.
+Streaming and scroll: the list follows the tail while the user is at the bottom. Any upward scroll pins the position and shows "Jump to latest" (pill, `well` fill, bottom center, `End`). New content never shifts the visible rows: the scroll anchor is the first fully visible node.
 
 States:
 
 | State | Spec |
 |---|---|
 | Empty session | Centered block: title "Start with a task" (`xl`), three hints with shortcuts: `Enter` send, `/` commands, `Mod+Shift+T` tree. |
-| Loading history | 6 skeleton rows in `muted`, heights 20, 64, 20, 120, 20, 48 px. No spinner. |
-| Event stream lost | 28 px strip at the top of the transcript in `status-warning`: "Reconnecting. Events resume from where they stopped." It disappears on reconnect with no content jump. |
-| Load error | Card in `status-error`: "This session could not be loaded." with `Retry` and `Open recovery`. |
+| Loading history | 6 skeleton rows in `well`, heights 20, 64, 20, 120, 20, 48 px. No spinner. |
+| Event stream lost | 28 px strip right below the host islands in `warn`: "Reconnecting. Events resume from where they stopped." It disappears on reconnect with no content jump. |
+| Load error | Card in `err`: "This session could not be loaded." with `Retry` and `Open recovery`. |
 
 Keyboard: `Mod+Up` and `Mod+Down` jump between user turns, `j` and `k` move node focus when the transcript has focus, `Enter` on a tool card toggles it, `[` and `]` on a user node switch the inline fork pointer, `e` on a user node edits it (section 9.5), `c` copies the focused node, `End` jumps to latest.
 
@@ -767,7 +653,7 @@ Every tool card, built in or plugin rendered, sits in the same host frame:
 
 | Part | Spec |
 |---|---|
-| Frame | `card` fill, 1 px `border`, radius `radius`. Left rule 2 px in the status color for failed, denied, sandbox failure and unknown states. |
+| Frame | `card` fill, 1 px `sep`, `radius-card`. Left rule 2 px in the status color for failed, denied, sandbox failure and unknown states. |
 | Header | 32 px, padding 0 3u. Icon 16 px, tool name weight 500, primary argument in mono `sm` (path or command, middle truncated), then `tool.card.actions:<name>` items, duration, status capsule, `[Raw]`, overflow menu. |
 | Status capsule | Pill 20 px, padding 0 2u, `xs` weight 500, icon plus word, status color for icon, word and 1 px outline on `card`. Always drawn by the host from `exec.state` and the outcome. |
 | `[Raw]` | Ghost icon button with text "Raw". Toggles the body between the `ViewSpec` and `Host(ToolCardRawOutput)`. Always present. Shortcut `r` with the card focused. |
@@ -777,19 +663,23 @@ Capsule words:
 
 | Condition | Capsule | Token |
 |---|---|---|
-| Awaiting approval | Needs approval | `status-warning` |
-| Executing | Running and elapsed seconds | `status-running` |
-| Done | Done | `status-success` |
-| Done with non zero exit or tool error | Failed | `status-error` |
-| Guard denied | Denied | `status-denial` |
-| OS sandbox refused | Blocked by sandbox | `status-denial` |
-| Sandbox runner broke | Sandbox failed | `status-error` |
-| Stopped by the user or a crash | Interrupted | `status-warning` |
-| Intent found after restart | Unknown, verify | `status-warning` |
-| Branched away before execution | Skipped | `status-skipped`, dashed outline |
-| Receipt taken from another branch | Done, plus badge "Adopted from main" | `status-success` |
+| Awaiting approval | Needs approval | `warn` |
+| Executing | Running and elapsed seconds | `accent` |
+| Done | Done | `ok` |
+| Done with non zero exit or tool error | Failed | `err` |
+| Guard denied | Denied | `deny` |
+| OS sandbox refused | Blocked by sandbox | `deny` |
+| Sandbox runner broke | Sandbox failed | `err` |
+| Stopped by the user or a crash | Interrupted | `warn` |
+| Intent found after restart | Unknown, verify | `warn` |
+| Branched away before execution | Skipped | `ink-3`, dashed outline |
+| Receipt taken from another branch | Done, plus badge "Adopted from main" | `ok` |
 
 A plugin card that renders "pass" while the host capsule says Failed keeps the Failed capsule and the red rule. The plugin cannot reach the header.
+
+Successful built-in file edits and writes show the tool, file link, status, Raw and Roll back in their header. The file link and Copy path share a second row with the change count when the record carries both file versions. The body keeps write metadata and Content. The unified Diff stays under a disclosure and folds runs of more than six unchanged lines. The card keeps its status and Raw when the Diff is closed. Failed tools and pending approvals stay in their own cards.
+
+A finished turn with file changes ends with a summary. Each path appears once. Counts add the lines shown as added and removed across that file's calls in the turn when their file versions are available. Review opens the first file, and each file row opens its own Diff or recorded content. Roll back files opens a preflight for the turn's user message through its last committed step.
 
 #### Data contracts (`ui_details`)
 
@@ -978,13 +868,13 @@ While running, `$doc` streams from the branch live document at about 100 ms and 
 | Rule | Spec |
 |---|---|
 | Footer independence | The card body splits into a content region and a host footer region. The footer is drawn after the content in every body mode (summary, `ViewSpec`, raw, slot fallback) and is never inside a branch that can return early. |
-| Footer geometry | Height 40 px, fixed, measured once in `measure_tool_entry`. Top divider 1 px `border` at the footer top, inset 0 in the body width. Buttons 24 px high, vertically centered (8 px above and below). Hit rects are the button rects extended 4 px up and down (32 px tall), which stays inside the footer because the content region ends 8 px above the divider. Allow 96 x 24, Deny 72 x 24, gap 2u, right aligned to the body right edge. Prompt text `xs` weight 500 `status-warning` left aligned, truncates before the buttons. |
-| Content region | Height = body height minus 40. The raw `code-background` fill covers only this region, never the footer. |
-| Raw content while awaiting approval | Title row 20 px: "Arguments (frozen)" `sm` weight 500 `foreground`, the approval fingerprint (first 16 characters, prefixed "fp") in mono `xs` `muted-foreground`, and a 24 px `[Copy]` ghost button that copies the full JSON. Below it, `record.final_args` pretty printed with 2 space indent in mono `sm` on `code-background` (`code-foreground`), padding 1u 2u. |
+| Footer geometry | Height 40 px, fixed, measured once in `measure_tool_entry`. Top divider 1 px `sep` at the footer top, inset 0 in the body width. Buttons 24 px high, vertically centered (8 px above and below). Hit rects are the button rects extended 4 px up and down (32 px tall), which stays inside the footer because the content region ends 8 px above the divider. Allow 96 x 24, Deny 72 x 24, gap 2u, right aligned to the body right edge. Prompt text `xs` weight 500 `warn` left aligned, truncates before the buttons. |
+| Content region | Height = body height minus 40. The raw `well` fill covers only this region, never the footer. |
+| Raw content while awaiting approval | Title row 20 px: "Arguments (frozen)" `sm` weight 500 `ink`, the approval fingerprint (first 16 characters, prefixed "fp") in mono `xs` `ink-3`, and a 24 px `[Copy]` ghost button that copies the full JSON. Below it, `record.final_args` pretty printed with 2 space indent in mono `sm` on `well` (`ink`), padding 1u 2u. |
 | Raw content after the run | Unchanged: `raw_output`. The `Arguments (frozen)` block stays above it, folded to one line, for every call that went through approval. Once `pending_approval` is none the folded line drops the fingerprint and shows only "Arguments (frozen)" and Copy. |
 | Height cap | At most 16 lines in the content region. Longer content scrolls inside the region with a 4 px scrollbar. The card height does not change with the scroll position. `measure_tool_entry` counts the argument lines (not `raw_output` lines) while the call awaits approval, so the card does not jump when `[Raw]` toggles. |
 | Toggle stability | Toggling `[Raw]` keeps the footer at the same screen position when the content height is equal, and keeps the card top anchored when it differs (transcript scroll anchor on the card top). Focus stays on the card. |
-| `[Raw]` on state | `accent` fill, `accent-foreground` text (10.49 Light, 10.82 Dark), 1 px `ring` outline. Off: ghost with `muted-foreground` text. Exposes pressed state to assistive tech. |
+| `[Raw]` on state | `bubble` fill, `accent-ink` text (6.77 Light, 7.43 Dark), 1 px `accent` outline. Off: ghost with `ink-3` text. Exposes pressed state to assistive tech. |
 | Keys | `r` toggles Raw (unchanged, host owned). With the card focused, `Tab` moves Raw, Copy, Allow once, Deny in that order. `Enter` on Deny denies. `Enter` on Allow once approves only after the card has been focused for 500 ms, so a key held while the card scrolls into focus cannot approve. Events with `key.repeat` set are ignored for both `Enter` and `Mod+Enter`. `Mod+Enter` with the card focused also approves after the same 500 ms. |
 | Same rule for Unknown | The Unknown footer ("This call may have run before the restart.", `Mark as done`, `Run again`) follows the same footer contract and also stays visible with `[Raw]` on. |
 
@@ -1016,14 +906,14 @@ Vocabulary used in the interface: **branch** (a named head), **head** (where the
 
 | Glyph | Meaning | Token |
 |---|---|---|
-| `*` filled dot, solid rail | Node on the active path | `tree-branch-active` |
-| `o` hollow dot, thin rail | Node on another branch | `muted-foreground` |
-| `<>` diamond | Shared ancestor where branches diverge | `tree-branch-ancestor` |
-| `HEAD` pill | Head of the active branch | `primary` outline pill |
-| branch label | Branch whose head is in that subtree, with "N ahead" | `muted-foreground` |
-| `tip (unnamed)` | Leaf no branch points to (left behind by a head move) | `muted-foreground`, `[Name]` turns it into a branch |
+| `*` filled dot, solid rail | Node on the active path | `accent` |
+| `o` hollow dot, thin rail | Node on another branch | `ink-3` |
+| `<>` diamond | Shared ancestor where branches diverge | `ink-3` |
+| `HEAD` pill | Head of the active branch | `accent` outline pill |
+| branch label | Branch whose head is in that subtree, with "N ahead" | `ink-3` |
+| `tip (unnamed)` | Leaf no branch points to (left behind by a head move) | `ink-3`, `[Name]` turns it into a branch |
 
-Rows are 24 px, `sm`, indented 12 px per fork level. Turns collapse to one row per user message by default. `Right` expands a turn to its nodes. Long runs of one branch fold to "8 more" rows. Selection uses `sidebar-accent` with `sidebar-accent-foreground`.
+Rows are 24 px, `sm`, indented 12 px per fork level. Turns collapse to one row per user message by default. `Right` expands a turn to its nodes. Long runs of one branch fold to "8 more" rows. Selection uses `bubble` with `accent-ink`.
 
 #### Actions and their exact effect
 
@@ -1044,7 +934,7 @@ Head conflicts: if the CAS fails because another client moved the branch, the tr
 You                                         < 2 / 3 >  fix-timeout
 ```
 
-Shown on a user message whose parent has more than one user child. `<` and `>` (or `[` and `]` with the message focused) check out the branch whose head descends from the previous or next sibling. If several branches descend from that sibling, a menu lists them with their heads. If none does, the pointer checks out an unnamed tip and offers `[Name]`. Each step is O(1): it changes `active_branch` only. Arrow buttons are 20 px ghost buttons, counter in `muted-foreground` `xs`, branch name in `tree-branch-active`.
+Shown on a user message whose parent has more than one user child. `<` and `>` (or `[` and `]` with the message focused) check out the branch whose head descends from the previous or next sibling. If several branches descend from that sibling, a menu lists them with their heads. If none does, the pointer checks out an unnamed tip and offers `[Name]`. Each step is O(1): it changes `active_branch` only. Arrow buttons are 20 px ghost buttons, counter in `ink-3` `xs`, branch name in `accent`.
 
 #### Head state machine
 
@@ -1061,7 +951,7 @@ Shown on a user message whose parent has more than one user child. `<` and `>` (
                           |
                           | checkout another branch: allowed, run continues on its own branch
                           v
-                       IDLE(other branch) with run chip "main running" in the Ring 0 bar
+                       IDLE(other branch) with the running capsule "main running" in the left host island
 ```
 
 A run belongs to the branch it started on. Its late output is fenced by `run.epoch` and only ever lands on that branch.
@@ -1083,7 +973,7 @@ Scenario: the model called `A`, `B` and `C` in parallel. `A` and `B` returned. T
 | C on the original branch | Row on the new branch | Actions |
 |---|---|---|
 | Done (`exec.state = done`) | "Result ready on main" | `Adopt result` (`a`): appends a `tool_result` from the stored receipt. 0 reruns. Capsule Done plus badge "Adopted from main". `Run here` (`R`): runs C on this branch after the normal approval gates. |
-| Still running | "Running on main" with a spinner in `status-running` | `Run here`. When C finishes on main, the row changes to "Result ready on main" with one 600 ms highlight, and `Adopt result` appears. Nothing is adopted automatically. |
+| Still running | "Running on main" with a spinner in `accent` | `Run here`. When C finishes on main, the row changes to "Result ready on main" with one 600 ms highlight, and `Adopt result` appears. Nothing is adopted automatically. |
 | Failed, denied | "Failed on main" or "Denied on main" in the matching color | `Run here` only. A failed receipt is never adopted. |
 | Not started | "Not run" | `Run here` |
 
@@ -1093,9 +983,9 @@ If the user sends a message while C is unsettled on this branch, the projection 
 |  (-) edit  src/net.rs     Skipped   user branched before execution            |
 ```
 
-Late receipt after skip: if C completes on main afterwards, the skipped row gains a second line in `muted-foreground`: "A result arrived on main after this branch skipped it. [View on main]". The skipped record never changes and the late result never enters this branch.
+Late receipt after skip: if C completes on main afterwards, the skipped row gains a second line in `ink-3`: "A result arrived on main after this branch skipped it. [View on main]". The skipped record never changes and the late result never enters this branch.
 
-Shared rows carry the "shared with main" tag in `muted-foreground` and the `tree-branch-ancestor` diamond in the tree, so the user sees which results both branches reuse.
+Shared rows carry the "shared with main" tag in `ink-3` and the `ink-3` diamond in the tree, so the user sees which results both branches reuse.
 
 #### Shortcuts
 
@@ -1114,14 +1004,18 @@ Shared rows carry the "shared with main" tag in `muted-foreground` and the `tree
 | `Mod+Z` | Tree or transcript | Undo the last head move |
 | `Esc` | Tree | Return focus to the composer |
 
+Branch inspection and comparison in the Tree rail and split compare pane are strictly non-destructive: switching the tree filter (`Turns`, `Forks`, `All`), checking out a branch, or opening a side-by-side comparison never starts a run or moves the active branch head. The split compare header displays the compared branch with a vector chevron selector, ahead/behind counts, and an explicit `Exit compare` control that restores the previous stage layout. Moving the active head on the current branch requires two-step confirmation on an active-path node other than the current head, paired with an inline confirmation prompt and `Mod+Z` undo. When a file rollback preflight reports active runs blocking the workspace, the rollback dialog opens in read-only review mode so the blocking runs remain visible without allowing apply. Built-in `write` receipts render server-provided file diff metadata verbatim and mark missing pre-edit content on legacy records as unavailable rather than synthesizing a newly created file.
+
+Editing a previous user message, either via the `Fork and edit` control on the user message row or by pressing `ArrowUp` with an empty composer draft while the active branch is idle, opens the same edit-fork state in the composer. When the edited message has a parent node, the composer header indicates the parent fork point with a `Cancel` action and the primary button becomes `Fork and send`: submitting forks from that parent node first and sends a single `Prompt` on the newly created sibling branch once loaded. When editing the first message of a session (which has no parent node), the primary button becomes `New session with this draft`, opening a fresh session pre-populated with the edited draft while leaving the original session intact. If forking, session creation, or submission fails, the draft is preserved and the pending edit is never replayed onto another branch.
+
 ### 9.6 Composer (`Host(Composer)`) and `composer.dock`
 
 The composer is a native DOM `<textarea>` that GPUI positions and sizes every frame. GPUI draws the frame, the attachment row and the footer around it.
 
 ```text
-+-- composer.dock (0 px when empty, each strip 28 px, at most 3 visible then "+N") -+
++-- composer island --------------------------------------------------------------+
+| composer.dock (0 px when empty, each row 32 px, at most 3)                         |
 | [plan-verify]  Step 2 of 3: Verify    [Open]                                       |
-+------------------------------------------------------------------------------------+
 | [thumb 64] [thumb 64 uploading 40%] [thumb 64 failed (!) Retry]                    |
 |                                                                                    |
 | Ask, or type / for commands                                                        |
@@ -1133,23 +1027,23 @@ The composer is a native DOM `<textarea>` that GPUI positions and sizes every fr
 
 | Part | Spec |
 |---|---|
-| Frame | `background` fill, 1 px `input` border, radius-lg, margin 3u from the stage bottom. Focus: border `ring` plus 3 px `ring` at 25 percent alpha. |
-| Textarea | Transparent, `base` text, padding 3u, min 3 lines (60 px), grows to 40 percent of the stage height, then scrolls. Placeholder `muted-foreground`. |
-| Attachment row | Shows when attachments exist. 64 px thumbnails, radius `radius`, 1 px `border`, remove button on hover. Uploading: `status-running` progress ring. Failed: `status-error` icon with `Retry`. Non image files: 64 px file tile with extension and size. |
+| Frame | Regular glass island, `radius-overlay`, at most 752 px wide, 16 px from the stage bottom (10 px below 640 px). Focus: 1 px `accent` edge plus 3 px `accent` at 25 percent alpha outside it. |
+| Textarea | Transparent, `base` text, padding 3u, min 3 lines (60 px), grows to 40 percent of the stage height, then scrolls. Placeholder `ink-3`. |
+| Attachment row | Shows when attachments exist. 64 px thumbnails, `radius-block`, 1 px `sep`, remove button on hover. Uploading: `accent` progress ring. Failed: `err` icon with `Retry`. Non image files: 64 px file tile with extension and size. |
 | Footer | 32 px. Left: head chip (branch and "from <node summary>" when the head is not the latest node of the branch). Middle: model menu. Right: Send button (`accent` tone). While a run is active on this branch the button becomes Stop (`danger` tone) with the hint `Esc`. |
-| `composer.dock` | List slot above the frame. Each contribution is one strip, 28 px, `muted` fill, radius `radius`, inline bar layout. Zero height and no gap when empty. Collapses to "+N more" after 3. |
+| `composer.dock` | List slot inside the top of the composer island, 10 px below its top edge and inset by half the corner radius. Each contribution is one 32 px row with inline bar layout, at most 3. Zero height when empty. Safe mode hides it. |
 
 Input rules:
 
 - `Enter` sends. `Shift+Enter` inserts a newline. During IME composition (`isComposing` or key code 229) `Enter` confirms the candidate and never sends.
 - `Esc` stops the run on the active branch (reserved, plugins cannot bind it). With no run, `Esc` clears a pending slash menu, then blurs.
 - `Up` in an empty composer edits the last user message on this branch (section 9.5).
-- `/` at the start opens the command menu. The menu uses `popover`, a 1 px `border`, radius-lg and 4 px inner padding. It sits one spacing unit above the Composer and is as wide as the Composer up to 420 px. It shows up to eight 28 px rows and scrolls when more match. Selection uses `accent`. Command names use `popover-foreground`. Descriptions align to the same baseline and clip at the right edge. The menu stays below Ring 0 and security dialogs.
+- `/` at the start opens the command menu. The menu uses `card-raised`, a 1 px `sep`, `radius-card` and 4 px inner padding. It sits one spacing unit above the Composer and is as wide as the Composer up to 420 px. It shows up to eight 28 px rows and scrolls when more match. Selection uses `bubble` with a radius concentric to the menu. Command names use `ink`. Descriptions align to the same baseline and clip at the right edge. The menu stays below Ring 0 and security dialogs.
 - Built-in commands come first in their existing order. Project commands from the active registration match the prefix without regard to ASCII case, ordered by name and then plugin ID. A built-in name keeps its row. When two plugins use the same name, the first plugin ID supplies the row.
 - Arrow keys move through the matches and keep the selected row visible. `Tab` completes the command name. `Enter` or click on a project command expands its prompt into the focused Composer. Send also expands an exact command name. The text after the command name is available in the template as `$doc.args`. Without a template, selection completes the name. Draft attachments stay attached. The user reviews the expanded text and presses Enter or Send again to submit it through the regular Composer. Expanded text is not interpreted as a second command.
 - A declared shortcut targets a command in the same plugin and opens it in the empty Composer. Ring 0 keys, host shortcuts, text editing and IME composition keep priority. Safe mode, a security dialog, disabling a plugin and changing to an address without its active registration remove access to the affected project commands and shortcuts.
 - Paste or drop of an image creates an upload lease, shows the thumbnail at once and uploads in the background. Send waits for pending uploads and shows "Uploading 1 file" on the button.
-- Drag over the stage shows a drop target: dashed 2 px `ring` border and "Drop to attach" in `foreground` on `accent`.
+- Drag over the stage shows a drop target: dashed 2 px `accent` border and "Drop to attach" in `ink` on `bubble`.
 - The draft survives branch switches, layout changes and slot reloads. It is stored per session and branch.
 - A turn paused for input shows “Paused. Add a message to resume.” in the Composer and replaces Send with Resume. Resume submits the draft and attachments to the parked turn through its resume key. Stop and `Esc` cancel that turn. A turn waiting on tool approval keeps the existing approval controls and does not offer Resume.
 - A pending approval from a child task appears in a host card above the Composer, in the same column. The card identifies the child task and tool, shows the frozen arguments, and uses the existing Raw, Copy frozen arguments, Allow once and Deny controls. It shows the first pending child approval and advances to the next when settled. The card stays out of the branch path and returns after reconnect while its approval remains pending. Cancellation or settlement removes the card.
@@ -1160,9 +1054,35 @@ States:
 |---|---|
 | Idle | Placeholder, Send disabled until text or an attachment exists |
 | Run active | Stop button, footer shows "Running 14 s". Typing is allowed. Sending queues the message after the run with a "Queued" chip that can be removed. |
-| Offline | Send disabled, footer note "Offline. Your draft is kept." in `status-warning` |
+| Offline | Send disabled, footer note "Offline. Your draft is kept." in `warn` |
 | Approval open | Composer stays visible under the overlay and does not take focus |
-| Head not at branch tip | Head chip in `primary`: "Continue from <node>". Sending appends there. |
+| Head not at branch tip | Head chip in `accent`: "Continue from <node>". Sending appends there. |
+
+One submit path handles every message from the Composer. The active run and wait state of the branch pick the command before anything leaves the client: an idle branch starts a prompt with a fresh non-empty `turn_key`, a running branch or one parked on an approval steers with the run's known `turn_key`, and a branch parked for user input replies by steering with its `resume_turn_key`. When a running turn has no known `turn_key`, or when a parent run is parked on a `join` wait for a subtask, the Composer does not offer Steer. A `join` wait shows `Inspect` (which checks out the subtask branch) beside `Stop`. Submitting from the Composer never resolves a pending approval.
+
+The control footer holds the `+` attachment picker and the model selector on the left and the active seat buttons on the right, with a neutral-ink `Stop` button always rightmost while a run is active (`Esc` triggers the same cancel command outside IME composition). When the measured widths of the left controls and the seat buttons do not fit on one row, the footer wraps into two rows so labels and buttons never collide at larger font scales or narrow widths. The head indicator moves to the top strip of the island and appears only when the branch head is behind the tip. Offline state appears in the same top strip.
+
+Above the attachment row and textarea, the Composer island separates two lists per `(session, branch)`: read-only `Sent` rows for steers already submitted to the active run, and editable in-page `Queued` rows for follow-up prompts that stay in browser memory. While a branch is actively running with a known `turn_key`, the seat offers `Queue` (`Alt+Enter`) alongside `Steer` and `Stop`, and each queued row offers `Steer now`, edit, and delete. Queued messages dispatch strictly one at a time after the active run finishes with `Done` while connected. If a run is cancelled or fails, or a queued submission fails, the queue pauses (`Queued, paused`) and switches its row action to `Send now` without auto-sending. Offline and snapshot reloads never guess that an active turn succeeded.
+
+Tool approvals appear in a thick-glass decision card stacked directly above the composer island and below toasts, clamped below the host island safe area so neither overlays nor notifications collide. Each approval card renders the server-reported approval source (branch, principal, and run identifier), a queue counter when multiple approvals are pending, frozen arguments inside a concentric well, and consistent action placement with `Deny` on the left and `Allow once` on the right. While an approval is pending on an active steerable run and the draft is non-empty, the composer exposes an explicit `Deny and steer` button alongside `Steer` and `Stop`, wrapping cleanly on narrow viewports so `Stop` remains pinned in the bottom-right corner. Ordinary `Enter`, IME composition, key repeat, and `Shift+Enter` never resolve an approval. `Deny and steer` binds to the active session, branch, run, turn key, and approval fingerprint with a 500 ms re-arming delay on appearance or rebinding, submits `ResolveApproval(Deny)` first, and sends `Steer` only after denial succeeds on the same run, preserving the draft and reporting an error if either step fails without retargeting another approval or starting a new run.
+
+The composer footer surfaces the active branch's model catalog and reasoning effort selection alongside live token usage. Selecting a model or reasoning effort opens a thick-glass popover anchored above the composer and issues a `SelectModel` command to the kernel. Switches are blocked with a warning toast while a run is active, and changing models clears any cached context-window denominator until the server reports the new model's metadata. The usage chip displays a breakdown popover (used tokens, window capacity when known, input, output, and cache read/write counts) synced from branch snapshots and `UsageUpdated` events, omitting percentage and denominator values whenever the model window size is unknown. Built-in slash commands (`/new`, `/model`, `/rollback`), the command palette (`Mod+K`), session switcher (`Mod+P`), new session (`Mod+N`), and the keyboard shortcuts sheet (`Mod+/`) share the same host action and composer routing path.
+
+Context fullness reads `PathSnapshot.context.used` ahead of historical branch usage so a post-handoff reset is never masked by earlier turn totals. When the active model's window size is known, the composer footer and context popover render a single-tick meter marking only the resolved effective handoff line (defaulting to 60%). When the window size is unknown, the meter omits bars, percentages, and denominators rather than drawing a placeholder limit. The thick-glass context popover surfaces threshold controls (`SetConfig` under the `context` key, queued for the next safe step when a run is active), non-blocking notices when a saved limits file is ignored, and a manual handoff trigger (`/handoff` / `Compact`) available while idle. Failed handoff requests report an error toast while leaving the branch's existing context and timeline nodes untouched. Committed compaction nodes appear as expandable handoff checkpoint cards with pre-handoff input token counts and coverage boundaries, read-only `history` tool calls group into compact expandable work rows, and fork-and-edit banners warn when the target prefix already exceeds the hard context line.
+
+The web client probes prompt cache reuse on demand when the user opens the Context popover. The client posts the branch head query to the context probe endpoint, fences the response against the active session, branch, head node, branch revision, selected model, and authentication stream fence, and discards any stale reply if the branch or model moved while the request was in flight. When the backend returns an estimated reusable token count, the Context popover shows a single concise `Cache reuse` row with token counts and percentage. When cache status is unknown or disabled, the row is omitted altogether and no duration or seconds estimate is displayed.
+
+### 9.7 Read-only member view (`MemberView`)
+
+Inspecting a team member session opens the read-only `MemberView`, reusing the standard transcript and branch tree panes beneath a compact member header strip (back-to-team button, member name, optional Lead badge, status pill, a short linear context bar with the single effective-line tick, and a `Read-only` badge). In `MemberView`, the composer dock and DOM text input are omitted, bubble `Fork and edit` actions, tree `Fork` and `MoveHead` controls, approval prompts, and stop actions are hidden, and keyboard shortcuts or hit actions that would mutate the member session or trigger writes emit no commands.
+
+### 9.8 Team main view and sidebar (`TeamView`)
+
+Opening a team loads the read-only `TeamSnapshot` (`GET /v1/teams/{id}`) and subscribes to `GET /v1/teams/{id}/events?after=…` under the same session authentication and `401`/sign-out stream fencing as branch streams. The main team pane renders only published human posts, posts explicitly addressed to the person, and stopped or failed run notices, never member-to-member messages, tool calls, reasoning, or handoff checkpoints. The right sidebar provides three tabs (`Members`, `Activity`, and `Changes`). `Members` lists each member with its Lead badge, status, short linear single-tick context bar, and cycle-checked explicit wait chain, opening the read-only `MemberView` on click. `Activity` surfaces inter-member posts and live team events. `Changes` summarizes workspace file changes.
+
+The web client provides team creation and live control actions alongside the team feed. From the host menu, users can open the Create team dialog to choose a permission preset (`Read-only`, `Workspace write`, or `Full`), inspect read-only host budget limits, and review an explicit warning before requesting full host and network access. In the team main view, the right sidebar tab is titled `Team`, the header provides an independent external inbox toggle and a group `Stop all` control, each active member row offers an individual `Stop` control targeting only running or parked local runs, and the bottom composer posts or replies directly to the team without session queueing or steering controls.
+
+The team web interface supports cross-team multi-lead messaging and branching from a member's read-only history into an independent fine-grained session. Above the team composer, users can toggle local recipients (`Lead`, `Everyone`) alongside external team leads in the same harness, while each post displays separate per-target delivery receipts (such as `delivered`, `picked_up`, or `refused` with its reason) without exposing any remote stop action. Member handoff entries stay strictly in the sidebar activity feed and never appear in the team main stream. Inside the read-only member detail view, users can trigger a confirmation dialog to copy committed history up to the selected node into a new fine-grained session whose permission mode resets to `Ask`, leaving the source member running untouched on both success and failure.
 
 ## 10. Core OS sandbox denial, elevation modal and runner failure
 
@@ -1204,8 +1124,8 @@ Kernel rules for `protected` and `grant`. The client trusts these fields and nev
 
 | | PolicyDenied | SandboxFailure |
 |---|---|---|
-| Capsule | "(#) Blocked by sandbox", `status-denial`, shield | "(x) Sandbox failed", `status-error`, cross |
-| Left rule | 2 px `status-denial` | 2 px `status-error` |
+| Capsule | "(#) Blocked by sandbox", `deny`, shield | "(x) Sandbox failed", `err`, cross |
+| Left rule | 2 px `deny` | 2 px `err` |
 | Command ran | Partly, up to the refused operation | Unknown when a container, SSH or VM runner loses the outcome. Startup failures prevent execution. |
 | Card actions | `Keep denied`, `Allow once...` (opens 10.3), `Copy details` | `View diagnostics`, `Retry`, `Open recovery` |
 | Elevation | Once, for this call and these exact arguments | Never. No button, no shortcut, no link to a policy setting. |
@@ -1225,13 +1145,13 @@ Kernel rules for `protected` and `grant`. The client trusts these fields and nev
 
 | Part | Spec |
 |---|---|
-| Summary | `base` `card-foreground`. "The sandbox refused 1 operation." or "The sandbox refused 3 operations." |
-| Denial rows | Up to 5 rows, 24 px. Column 1 (64 px): `read`, `write`, `network` or `unknown`, `sm` weight 500 `status-denial`. Column 2: target in mono `sm`, home shown as `~`, middle truncated. Column 3 right aligned: the OS message (`Operation not permitted`, `Permission denied`, `Read-only file system`) in `sm` `muted-foreground`. A protected target adds the tag "protected" in `status-error` `xs` weight 500 before column 3. More than 5 rows collapse into "and 4 more" (`sm`, `primary`). |
-| Policy row | Label "Policy" `sm` `muted-foreground`. Values `sm` `foreground` separated by 3u: mode word (Read only, Workspace write, Full access), "network off" or "network on", "N protected paths". Hover on the last shows the list. |
-| Details | Disclosure, closed by default. Shows backend (Seatbelt or Landlock with seccomp), exit code and each `stderr_excerpt` in `code` (`code-background`, mono `sm`, max 6 lines). |
-| Footer | 40 px, top divider 1 px `border`, buttons 24 px high, radius-sm, `xs` weight 500, gap 2u, right aligned. `Copy details` ghost. `Keep denied` outline (`border`, `foreground`). `Allow once...` `primary` fill. The trailing dots mean it opens a review dialog. It never allows directly. |
-| No grant | When `grant` is absent the footer shows only `Copy details`, and the summary gets a second line "No single permission would fix this, so allow once is not offered." in `sm` `muted-foreground`. |
-| Keep denied | Records the decision, removes `Keep denied` and `Allow once...`, and shows a badge "Kept denied" in `status-skipped` next to the capsule. The capsule stays Blocked by sandbox. |
+| Summary | `base` `ink`. "The sandbox refused 1 operation." or "The sandbox refused 3 operations." |
+| Denial rows | Up to 5 rows, 24 px. Column 1 (64 px): `read`, `write`, `network` or `unknown`, `sm` weight 500 `deny`. Column 2: target in mono `sm`, home shown as `~`, middle truncated. Column 3 right aligned: the OS message (`Operation not permitted`, `Permission denied`, `Read-only file system`) in `sm` `ink-3`. A protected target adds the tag "protected" in `err` `xs` weight 500 before column 3. More than 5 rows collapse into "and 4 more" (`sm`, `accent`). |
+| Policy row | Label "Policy" `sm` `ink-3`. Values `sm` `ink` separated by 3u: mode word (Read only, Workspace write, Full access), "network off" or "network on", "N protected paths". Hover on the last shows the list. |
+| Details | Disclosure, closed by default. Shows backend (Seatbelt or Landlock with seccomp), exit code and each `stderr_excerpt` in `code` (`well`, mono `sm`, max 6 lines). |
+| Footer | 40 px, top divider 1 px `sep`, buttons 24 px high, capsules, `xs` weight 500, gap 2u, right aligned. `Copy details` ghost. `Keep denied` outline (`sep`, `ink`). `Allow once...` `accent` fill. The trailing dots mean it opens a review dialog. It never allows directly. |
+| No grant | When `grant` is absent the footer shows only `Copy details`, and the summary gets a second line "No single permission would fix this, so allow once is not offered." in `sm` `ink-3`. |
+| Keep denied | Records the decision, removes `Keep denied` and `Allow once...`, and shows a badge "Kept denied" in `ink-3` next to the capsule. The capsule stays Blocked by sandbox. |
 
 ### 10.3 Allow once modal
 
@@ -1277,19 +1197,19 @@ Protected read variant:
 
 | Variant | Title | Adds lines | Approving button | Arm delay | Extra gate |
 |---|---|---|---|---|---|
-| Write outside the writable roots | Allow once? | `status-denial` | "Allow once", `primary` | 500 ms | None |
-| Network | Allow network once? | "network on" in `status-denial`, plus "Reaches any host" `sm` `muted-foreground` | "Allow once", `primary` | 500 ms | None |
-| Protected read | Allow reading a protected path? | `status-error` | "Allow read once", `destructive` fill, `destructive-foreground` (4.84 Light, 6.53 Dark) | 1500 ms | Checkbox must be ticked. `Mod+Enter` does nothing until it is. |
+| Write outside the writable roots | Allow once? | `deny` | "Allow once", `accent` | 500 ms | None |
+| Network | Allow network once? | "network on" in `deny`, plus "Reaches any host" `sm` `ink-3` | "Allow once", `accent` | 500 ms | None |
+| Protected read | Allow reading a protected path? | `err` | "Allow read once", `err` fill, `on-accent` (5.33 Light, 6.77 Dark) | 1500 ms | Checkbox must be ticked. `Mod+Enter` does nothing until it is. |
 
 | Part | Spec |
 |---|---|
-| High risk callout | `muted` fill, radius-sm, 2 px left rule `destructive`, padding 2u 3u. First line `sm` weight 600 `status-error` (4.98 Light, 5.96 Dark on `muted`). Body `sm` `foreground`. |
+| High risk callout | `well` fill, `radius-block`, 2 px left rule `err`, padding 2u 3u. First line `sm` weight 600 `err` (4.65 Light, 7.54 Dark on `well`). Body `sm` `ink`. |
 | Grant scope | `Adds` lists exactly `grant.adds`. A write grant is the parent directory of the refused file, never a parent of the workspace and never `~`. A read grant on a protected path is the exact file, never its directory. The kernel computes both. The dialog shows them unedited. |
-| Keeps | What stays restricted, in `muted-foreground`, from `policy`. |
+| Keeps | What stays restricted, in `ink-3`, from `policy`. |
 | Fingerprint | First 16 hex of `grant.fingerprint` in 4 groups. The fingerprint binds the fields in kernel rule 3 (10.1), so the approval is single use. |
-| Checkbox | 16 px box, 1 px `input` outline on Light (3.27). Dark uses `foreground` at 60 percent for the outline (meets 3.0, `input` alone is 2.87 on Dark `surface-elevated`). Label `sm` `foreground`. Tick with `Space` or click. |
+| Checkbox | 16 px box, 1 px `ink-3` outline on Light (5.31 on `card-raised`). Dark uses `ink` at 60 percent for the outline (5.80 on `card-raised`). Label `sm` `ink`. Tick with `Space` or click. |
 | Several denials | One dialog lists every `grant.adds` row. It grants all or none. The most sensitive row picks the variant. |
-| Result | Allow: the call reruns with the grant, the card shows the badge "Allowed once" (`status-denial` text, 1 px outline) and the new outcome. Keep denied, `Esc`, `Enter`: same as the card button. |
+| Result | Allow: the call reruns with the grant, the card shows the badge "Allowed once" (`deny` text, 1 px outline) and the new outcome. Keep denied, `Esc`, `Enter`: same as the card button. |
 
 State machine:
 
@@ -1322,8 +1242,8 @@ For a container, SSH or VM backend, `runner_crashed` means the provider could no
 
 | Rule | Spec |
 |---|---|
-| Text | The outcome message wraps in `base` weight 500 `status-error` (5.24 Light, 6.59 Dark on `card`). Cause and Next use the field grid. |
-| Forbidden | No `Allow once`, no "run without sandbox", no "change policy" link, no `Mod+Enter` binding on this card. A view or plugin cannot add one: U1 `decorate` and `replace` cannot reach the footer, and `tool.card.actions` contributions are hidden while the card is in this state. |
+| Text | The outcome message wraps in `base` weight 500 `err` (4.96 Light, 6.65 Dark on `card`). Cause and Next use the field grid. |
+| Forbidden | No `Allow once`, no "run without sandbox", no "change policy" link, no `Mod+Enter` binding on this card. Card `decorate` and `replace` contributions cannot reach the footer. The host hides `tool.card.actions` contributions while the card is in this state. |
 | View diagnostics | Expands the full `message`, backend and the policy JSON in `code`. |
 | Retry | Reruns with the same policy. Disabled while a run streams on this branch. |
 | Open recovery | Opens `/recovery` in the same tab. |
@@ -1354,17 +1274,12 @@ For a container, SSH or VM backend, `runner_crashed` means the provider could no
 
 Plugin bindings that collide with a reserved key are dropped at load with a `keybinding_conflict` diagnostic naming both sources.
 
-## 12. Design backlog for Phase 1 and Phase 2
+## 12. Surface index
 
-Each item gets a full specification in this document before its code starts.
-
-| Phase | Surface | Design status |
-|---|---|---|
-| 1 | Dev mode bar | Open. Specify placement, time remaining, relaxed checks and exit. |
-| 1 | L4 slot panels | Specified in section 6.3 |
-| 1 | Per slot fallback strip | Specified in section 8.3 |
-| 2 | `stage.main` layout templates | Specified in section 14 |
-| 2 | Controlled file rollback conflict dialog | Specified in section 15 |
+- [L4 slot panels](#63-slot-panels)
+- [Slot fallback strip](#83-slot-error-boundary)
+- [`stage.main` layout templates](#14-stagemain-layout-templates)
+- [Controlled file rollback and conflict dialog](#15-controlled-file-rollback-and-conflict-dialog)
 
 ## 13. Security dialogs and workspace plugin trust
 
@@ -1372,17 +1287,17 @@ Both security dialogs (workspace plugin trust in section 13.1 and sandbox allow 
 
 | Rule | Spec |
 |---|---|
-| Layer | Top layer together with the Ring 0 bar (section 8.1). The `overlay` scrim starts at y = 28 px, so the bar stays visible and clickable for Safe mode and Recovery. Nothing a plugin draws can sit above the dialog. |
-| U4 iframes | On open, every `surface` iframe is hidden (`display: none`, not just covered) and its slot shows the placeholder "Paused while a security dialog is open" (`xs`, `muted-foreground` on `card`). Its `MessagePort` queue is held, not delivered, and is bounded at 64 messages per instance. On overflow the host drops the oldest messages and marks the instance as overflowed. On close, iframes are shown again and the held messages are delivered in order. An overflowed instance first receives one `{"kind": "resync"}` message so it reloads its state from `$doc` instead of trusting a partial stream. |
+| Layer | Top layer together with the host islands (section 8.1). The `scrim` covers the whole viewport and the islands stay above it, so the host menu button stays clickable for Safe mode and Recovery. Nothing a plugin draws can sit above the dialog. |
+| Plugin iframes | On open, every `surface` iframe is hidden (`display: none`, not just covered) and its slot shows the placeholder "Paused while a security dialog is open" (`xs`, `ink-3` on `card`). Its `MessagePort` queue is held, not delivered, and is bounded at 64 messages per instance. On overflow the host drops the oldest messages and marks the instance as overflowed. On close, iframes are shown again and the held messages are delivered in order. An overflowed instance first receives one `{"kind": "resync"}` message so it reloads its state from `$doc` instead of trusting a partial stream. |
 | Plugin input | Plugin keybindings, `ViewSpec` actions and `composer.dock` actions are suspended while open. Host reserved keys still work. |
-| Surface | `surface-elevated`, radius-lg (8 px), width 560 px (min(560, viewport width - 32)), padding 6u (24 px), max height viewport height - 28 - 2 x 48 with the body scrolling and the title and footer fixed. Light elevation `0 8px 24px rgba(11,15,19,0.16)`. |
-| Title | `lg` (15/22), weight 600, `foreground`. |
-| Field grid | Two columns. Label column 96 px, `sm` (12/18) `muted-foreground` (5.14 Light, 4.76 Dark on `surface-elevated`). Value column mono `sm` `foreground`, middle truncated with the full value in a tooltip and in Copy. Row height 24 px, row gap 1u. |
-| Footer | Right aligned buttons, 32 px high, radius-sm, gap 2u, `base` weight 500. Footer top margin 6u. The safe button is on the left of the pair and holds default focus. |
-| Arm delay | The approving button is disabled for 500 ms after open (1500 ms for a protected read, 10.3) and shows a left to right fill sweep of `primary` at 24 percent alpha over the same time. Under `prefers-reduced-motion` the sweep is replaced by the label "Ready in 0.5 s" counting down, the delay stays. |
-| Keys | `Esc` and `Enter` (on the default button or anywhere outside the approving button) choose the safe answer. `Enter` or `Space` on the focused approving button does not approve. It shows the inline hint "Press Mod+Enter to confirm" (`xs`, `muted-foreground`, under the button) for 2 s. Only a pointer click on the armed approving button or `Mod+Enter` after arming approves. Key repeat events are ignored. |
+| Surface | `card-raised`, `radius-overlay`, width 560 px (min(560, viewport width - 32)), padding 6u (24 px), max height viewport height - 56 - 2 x 48 with the body scrolling and the title and footer fixed. Light elevation `0 8px 24px rgba(11,15,19,0.16)`. |
+| Title | `lg` (15/22), weight 600, `ink`. |
+| Field grid | Two columns. Label column 96 px, `sm` (12/18) `ink-3` (5.31 Light, 4.67 Dark on `card-raised`). Value column mono `sm` `ink`, middle truncated with the full value in a tooltip and in Copy. Row height 24 px, row gap 1u. |
+| Footer | Right aligned buttons, 32 px high, capsules, gap 2u, `base` weight 500. Footer top margin 6u. The safe button is on the left of the pair and holds default focus. |
+| Arm delay | The approving button is disabled for 500 ms after open (1500 ms for a protected read, 10.3) and shows a left to right fill sweep of `accent` at 24 percent alpha over the same time. Under `prefers-reduced-motion` the sweep is replaced by the label "Ready in 0.5 s" counting down, the delay stays. |
+| Keys | `Esc` and `Enter` (on the default button or anywhere outside the approving button) choose the safe answer. `Enter` or `Space` on the focused approving button does not approve. It shows the inline hint "Press Mod+Enter to confirm" (`xs`, `ink-3`, under the button) for 2 s. Only a pointer click on the armed approving button or `Mod+Enter` after arming approves. Key repeat events are ignored. |
 | Focus | Focus is trapped inside the dialog. Tab order follows reading order. On close, focus returns to the element that opened the dialog, or to the transcript if that element is gone. |
-| Queue | One dialog at a time. Further requests queue and the title row shows "1 of 3" (`xs`, `muted-foreground`, right aligned). There is no "apply to all" button in either dialog. |
+| Queue | One dialog at a time. Further requests queue and the title row shows "1 of 3" (`xs`, `ink-3`, right aligned). There is no "apply to all" button in either dialog. |
 
 ### 13.1 Workspace plugin trust modal
 
@@ -1396,12 +1311,12 @@ Both security dialogs (workspace plugin trust in section 13.1 and sandbox allow 
 
 Read-only preview shows static `ViewSpec` contributions. Registered project themes, keybindings and slash commands use the active content hash. The host clears them when their registration loses trust, is disabled or is removed. The host also clears them in Safe mode. No process or MCP server starts in preview.
 
-Opening policy: the modal opens on its own once, at session load, for each pending `(plugin_id, content_hash)`. It never opens while a text input has focus and a non empty draft. In that case, and after `Keep read-only preview`, the request stays in the Ring 0 capsule (section 8.2, state "Needs trust") and opens from there. A hash change during a running session (for example the agent edits `.vf/plugins/*`) does not open the modal mid run. It updates the capsule only.
+Opening policy: the modal opens on its own once, at session load, for each pending `(plugin_id, content_hash)`. It never opens while a text input has focus and a non empty draft. In that case, and after `Keep read-only preview`, the request stays in the host menu (section 8.2, group "Needs trust") and opens from there. A hash change during a running session (for example the agent edits `.vf/plugins/*`) does not open the modal mid run. It updates the host menu and its dot only.
 
 #### Layout
 
 ```text
-                      overlay from y = 28 px (Ring 0 bar stays above)
+                      scrim over the whole viewport (host islands stay above)
    +-- Trust this plugin? -------------------------------------------- 1 of 2 --+
    |                                                                            |
    |  repo.check                                                                |
@@ -1443,17 +1358,17 @@ Changed plugin variant inserts a callout under the identity block and changes th
 | Part | Spec |
 |---|---|
 | Title | New: "Trust this plugin?" Changed: "Plugin changed. Trust the new version?" |
-| Plugin id | Mono `base` (13/20) weight 500 `foreground`. Never truncated. Wraps if longer than the dialog. |
-| Manifest path | `sm` `muted-foreground`, relative to the workspace root. |
-| Tier badge | Pill 20 px, radius full, padding 0 2u, `xs` (11/16) weight 500. Tier B "Tier B  JS worker": 1 px `border` outline, `foreground` text. Tier C1 "Tier C1  Project command": 1 px `status-warning` outline and `status-warning` text (5.49 Light, 6.00 Dark on `surface-elevated`). |
-| Capability badges | One pill per declared level, in order `L0`, `L1`, `L2a`, `L2b`, `L3`, `L4`. Pill 20 px, padding 0 1.5u, `xs` weight 500, `secondary` fill and `secondary-foreground` text. Badges are neutral on purpose because levels classify surface area, not privilege ([architecture section 5](vf-harness-architecture.md#5-plugin-declarations-and-publication)). Risk is carried by the permission rows. Hover shows the level name ("L2b  Custom loop driver"). Gap 1u, wraps. |
+| Plugin id | Mono `base` (13/20) weight 500 `ink`. Never truncated. Wraps if longer than the dialog. |
+| Manifest path | `sm` `ink-3`, relative to the workspace root. |
+| Tier badge | Pill 20 px, radius full, padding 0 2u, `xs` (11/16) weight 500. Tier B "Tier B  JS worker": 1 px `sep` outline, `ink` text. Tier C1 "Tier C1  Project command": 1 px `warn` outline and `warn` text (4.98 Light, 7.84 Dark on `card-raised`). |
+| Capability badges | One pill per declared level, in order `L0`, `L1`, `L2a`, `L2b`, `L3`, `L4`. Pill 20 px, padding 0 1.5u, `xs` weight 500, `well` fill and `ink` text. Badges are neutral on purpose because levels classify surface area, not privilege ([architecture section 5](architecture.md#5-plugin-declarations-and-publication)). Risk is carried by the permission rows. Hover shows the level name ("L2b  Custom loop driver"). Gap 1u, wraps. |
 | Fingerprint | Label "Fingerprint". Value "sha256 " plus the first 16 hex digits of `content_hash` in 4 groups of 4, lower case, mono `sm`. `[Copy]` is a 24 px ghost icon button that copies the full 64 digit hash and shows "Copied" for 1.5 s. Tooltip shows the full hash. |
-| Changed callout | `muted` fill, radius-sm, 2 px left rule `status-warning`, padding 2u 3u. Heading "Changed since you trusted it" `sm` weight 500 `status-warning` (4.99 Light, 5.93 Dark on `muted`). Rows use the field grid. `Trusted` shows the previous 16 digit fingerprint and trust date. `Adds` and `Removes` list the capability and permission diff from the reload handshake (stage 2). `Adds` values in `foreground` with the risk tag, `Removes` values in `muted-foreground`. With no permission change the callout says "Same permissions. Only the content changed." |
-| Permissions | Section label "Permissions" `sm` weight 500 `foreground`. One row per manifest entry, 28 px, icon column 16 px, verb column 72 px (`sm` `muted-foreground`), detail in mono `sm` `foreground`, risk tag right aligned. Sorted high, then elevated, then plain. Show at most 8 rows. More collapse behind "Show 5 more" (`sm`, `primary`). |
-| Risk tag | `high`: icon `[!]` and word in `status-error`. `elevated`: icon `[!]` and word in `status-warning`. Plain rows show a `muted-foreground` dot and no word. Color is never the only signal: the word is always present for high and elevated. |
-| Sandbox line | One `sm` `muted-foreground` line under the rows, from the effective `SandboxPolicy` for Tier C1 and the worker caps for Tier B: "Runs inside the OS sandbox. Workspace write. Network off." or "Runs in a JS worker. 64 MB memory, 2 s per call." with the real values from the worker caps, never hardcoded in the client |
-| Scope note | `sm` `muted-foreground`. Fixed copy as in the layout. There is no global or "all workspaces" scope in Phase 1. Trust is the key `(workspace, plugin_id, content_hash)`. |
-| Buttons | Safe: "Keep read-only preview", `secondary` fill, `secondary-foreground`. Approving: "Trust this hash", `primary` fill, `primary-foreground` (6.50 Light, 7.60 Dark), with the key hint "Mod+Enter" in the same button at 70 percent alpha, `xs`. Arm delay 500 ms. |
+| Changed callout | `well` fill, `radius-block`, 2 px left rule `warn`, padding 2u 3u. Heading "Changed since you trusted it" `sm` weight 500 `warn` (4.34 Light, 9.78 Dark on `well`, below 4.5 in Light, see 3.5). Rows use the field grid. `Trusted` shows the previous 16 digit fingerprint and trust date. `Adds` and `Removes` list the capability and permission diff from the reload handshake (stage 2). `Adds` values in `ink` with the risk tag, `Removes` values in `ink-3`. With no permission change the callout says "Same permissions. Only the content changed." |
+| Permissions | Section label "Permissions" `sm` weight 500 `ink`. One row per manifest entry, 28 px, icon column 16 px, verb column 72 px (`sm` `ink-3`), detail in mono `sm` `ink`, risk tag right aligned. Sorted high, then elevated, then plain. Show at most 8 rows. More collapse behind "Show 5 more" (`sm`, `accent`). |
+| Risk tag | `high`: icon `[!]` and word in `err`. `elevated`: icon `[!]` and word in `warn`. Plain rows show an `ink-3` dot and no word. Color is never the only signal: the word is always present for high and elevated. |
+| Sandbox line | One `sm` `ink-3` line under the rows, from the effective `SandboxPolicy` for Tier C1 and the worker caps for Tier B: "Runs inside the OS sandbox. Workspace write. Network off." or "Runs in a JS worker. 64 MB memory, 2 s per call." with the real values from the worker caps, never hardcoded in the client |
+| Scope note | `sm` `ink-3`. Fixed copy as in the layout. Trust applies to one workspace, plugin ID and content hash (`workspace`, `plugin_id`, `content_hash`). |
+| Buttons | Safe: "Keep read-only preview", `well` fill, `ink`. Approving: "Trust this hash", `accent` fill, `on-accent` (5.99 Light, 8.31 Dark), with the key hint "Mod+Enter" in the same button at 70 percent alpha, `xs`. Arm delay 500 ms. |
 
 Risk mapping (computed by the kernel from the manifest, the client only renders it):
 
@@ -1469,19 +1384,19 @@ Risk mapping (computed by the kernel from the manifest, the client only renders 
 | L1 custom tool | Adds | plain |
 | L2a hooks | Hooks | plain |
 | L3 `branch`, `session`, `run` state | Stores | plain |
-| L4 slots (U1 to U4) | Renders | plain |
+| L4 slots | Renders | plain |
 
 #### Outcomes
 
 | Action | Result |
 |---|---|
-| Trust this hash | The host runs the 4 stage `plugin_reload` with the pending trust attached. The trust entry `(workspace, plugin_id, content_hash)` is written in the same transaction as the stage 4 swap and never earlier. A reload that fails or is cancelled leaves no trust entry. The capsule shows the plugin as healthy, or as rolled back if reload fails (section 8.4). The dialog closes or advances to the next queued plugin. |
+| Trust this hash | The host runs the 4 stage `plugin_reload` with the pending trust attached. The trust entry `(workspace, plugin_id, content_hash)` is written in the same transaction as the stage 4 swap and never earlier. A reload that fails or is cancelled leaves no trust entry. The host menu shows the plugin as healthy, or as rolled back if reload fails (section 8.4). The dialog closes or advances to the next queued plugin. |
 | Keep read-only preview, `Esc`, `Enter` | Nothing is written. The plugin stays in preview for this session. The capsule keeps "Needs trust". The modal does not reopen on its own in this session. |
 | Click on the scrim | Ignored. A security dialog never closes from a stray click. |
 
-States: Default, Arming (approving button disabled with sweep), Armed, Applying (approving button shows a 12 px spinner and "Trusting", both buttons disabled, `Esc` still closes and cancels the reload), Error (reload stage error appears as a `status-error` line above the footer with the failed stage, no trust entry is written, the plugin stays in read-only preview, the footer offers "Close" and "Retry", and the capsule keeps Needs trust). `Esc` during Applying cancels the reload before stage 4, so it can never leave a persisted trust entry.
+States: Default, Arming (approving button disabled with sweep), Armed, Applying (approving button shows a 12 px spinner and "Trusting", both buttons disabled, `Esc` still closes and cancels the reload), Error (reload stage error appears as an `err` line above the footer with the failed stage, no trust entry is written, the plugin stays in read-only preview, the footer offers "Close" and "Retry", and the capsule keeps Needs trust). `Esc` during Applying cancels the reload before stage 4, so it can never leave a persisted trust entry.
 
-## 14. `stage.main` layout templates (U3)
+## 14. `stage.main` layout templates
 
 ### 14.1 Templates
 
@@ -1508,7 +1423,6 @@ Scope. The saved choice is one value per workspace for the local user. Every ses
 
 | Entry | Effect |
 |---|---|
-| Layout chip in the stage header row | Ghost chip, 24 px, left of `topbar.items` and right of the branch label: layout icon, then the effective template title, then a 12 px chevron. Label `sm` weight 500 `muted-foreground`, hover `foreground`. Click opens the gallery. When panes are folded (14.7) the chip reads "Workbench, compact". |
 | `Mod+Alt+G` | Opens the gallery. Not reserved. |
 | Command palette | "Change stage layout" opens the gallery. "Reset stage layout" resets. |
 | `Mod+Alt+0` | Reset to default. Reserved (section 11): the host handles it before any plugin keymap and it works while a plugin layout is broken. No dialog. A toast reads "Stage layout reset to Default." with an `Undo` action for 6 s. |
@@ -1545,15 +1459,15 @@ Scope. The saved choice is one value per workspace for the local user. Every ses
 
 | Part | Spec |
 |---|---|
-| Surface | Normal dialog, not a security dialog. `surface-elevated`, radius-lg, width min(720, viewport width - 32), padding 6u, max height viewport height - 28 - 2 x 48 with the grid scrolling. Opens with the 200 ms dialog motion. `overlay` scrim from y = 28 px. Scrim click closes it. |
-| Title | "Stage layout", `lg` weight 600 `foreground`. |
-| Group label | "BUILT IN" and "FROM PLUGINS", `xs` weight 600 `muted-foreground` (5.14 Light, 4.76 Dark on `surface-elevated`), letter spacing 0.04em. The plugin group is absent when no plugin offers a template. |
+| Surface | Normal dialog, not a security dialog. `card-raised`, `radius-overlay`, width min(720, viewport width - 32), padding 6u, max height viewport height - 56 - 2 x 48 with the grid scrolling. Opens with the 200 ms dialog motion. `scrim` over the whole viewport, under the host islands. Scrim click closes it. |
+| Title | "Stage layout", `lg` weight 600 `ink`. |
+| Group label | "BUILT IN" and "FROM PLUGINS", `xs` weight 600 `ink-3` (5.31 Light, 4.67 Dark on `card-raised`), letter spacing 0.04em. The plugin group is absent when no plugin offers a template. |
 | Grid | Cards 208 px wide, gap 3u, 3 columns at the default width, fewer when the dialog is narrower. |
-| Card | Thumbnail 208 by 120, then 2u gap, then title `sm` weight 500 `foreground`, then source line `xs` `muted-foreground`: "Built in", or plugin id and the first 7 hex of `content_hash` in mono. The saved template carries a "Current" badge (`badge`, tone `accent`) after its title. |
-| Thumbnail | `muted` fill, radius `radius`, 1 px `border`, padding 2u. The host draws a schematic from the template tree without evaluating any expression: each `split` keeps its ratio, host widgets are blocks in `accent` fill with an `xs` label in `accent-foreground` (10.49 Light, 10.82 Dark), plugin nodes are blocks in `card` fill with a 1 px `border` and the `xs` label "Plugin view" in `muted-foreground`. A `surface` block shows "Canvas". Nothing from the plugin runs to draw a thumbnail. |
-| Selection | Selected card: 2 px `ring` outline with 2 px offset (4.52 Light, 7.80 Dark on `surface-elevated`). Hover: thumbnail fill 8 percent toward `foreground`. |
-| Disabled card | Thumbnail at 50 percent opacity. A reason line sits under the source line: info icon and the reason in `xs` `muted-foreground` ("Needs a composer", "Needs a transcript", "Can hide the chat", "Plugin is isolated", "Layout is invalid"). The text stays at full opacity. Not selectable for Preview or Apply. Focus still lands on it so the reason is read. |
-| Footer | `Close` (`secondary`), `Preview` (`secondary`), `Apply` (`primary` with the key hint "Mod+Enter" at 70 percent alpha, `xs`). Preview and Apply are disabled while the selected card is the current one or disabled. |
+| Card | Thumbnail 208 by 120, then 2u gap, then title `sm` weight 500 `ink`, then source line `xs` `ink-3`: "Built in", or plugin id and the first 7 hex of `content_hash` in mono. The saved template carries a "Current" badge (`badge`, tone `accent`) after its title. |
+| Thumbnail | `well` fill, `radius-block`, 1 px `sep`, padding 2u. The host draws a schematic from the template tree without evaluating any expression: each `split` keeps its ratio, host widgets are blocks in `bubble` fill with an `xs` label in `accent-ink` (6.77 Light, 7.43 Dark), plugin nodes are blocks in `card` fill with a 1 px `sep` and the `xs` label "Plugin view" in `ink-3`. A `surface` block shows "Canvas". Nothing from the plugin runs to draw a thumbnail. |
+| Selection | Selected card: 2 px `accent` outline with 2 px offset (5.99 Light, 7.42 Dark on `card-raised`). Hover: thumbnail fill 8 percent toward `ink`. |
+| Disabled card | Thumbnail at 50 percent opacity. A reason line sits under the source line: info icon and the reason in `xs` `ink-3` ("Needs a composer", "Needs a transcript", "Can hide the chat", "Plugin is isolated", "Layout is invalid"). The text stays at full opacity. Not selectable for Preview or Apply. Focus still lands on it so the reason is read. |
+| Footer | `Close` (`well` fill), `Preview` (`well` fill), `Apply` (`accent` fill with the key hint "Mod+Enter" at 70 percent alpha, `xs`). Preview and Apply are disabled while the selected card is the current one or disabled. |
 | Keys | Arrow keys move the selection in the grid. `Enter` previews. `Mod+Enter` applies. `Esc` closes. `Tab` leaves the grid for the footer. Initial focus is the current card. |
 
 ### 14.4 Preview
@@ -1566,13 +1480,13 @@ Preview runs the selected template on the real stage before it is saved. The hos
 
 | Part | Spec |
 |---|---|
-| Strip | Top of `stage.main`, below the stage header row, above the reload strip of section 8.4 when both show. Height 32 px, padding 0 3u, `accent` fill, 2 px left rule `primary`, bottom 1 px `border`. Pushes the stage content down by its height. |
-| Text | Icon and "Previewing <title>." `sm` weight 500 `accent-foreground` (10.49 Light, 10.82 Dark). "Not saved yet." `sm` `accent-foreground`. Never `muted-foreground` on `accent` (4.41 Light, 3.71 Dark, fails). |
-| Buttons | 24 px. `Back to gallery` and `Cancel` ghost with `accent-foreground` label. `Apply` `primary`. |
+| Strip | Top of `stage.main`, right below the host islands, above the reload strip of section 8.4 when both show. Height 32 px, padding 0 3u, `bubble` fill, 2 px left rule `accent`, bottom 1 px `sep`. Pushes the stage content down by its height. |
+| Text | Icon and "Previewing <title>." `sm` weight 500 `accent-ink` (6.77 Light, 7.43 Dark). "Not saved yet." `sm` `accent-ink`. Never `ink-3` on `bubble` (4.44 Light, 4.19 Dark, fails). |
+| Buttons | 24 px. `Back to gallery` and `Cancel` ghost with `accent-ink` label. `Apply` `accent`. |
 | Focus | On entry focus moves to `Apply`. `Esc` with focus in the strip cancels the preview. With focus elsewhere `Esc` keeps its reserved meaning (stop a run, close a popover). `Mod+Enter` with focus in the strip applies. |
 | Lifetime | Preview lives in the client only. No timer ends it. A page reload, a session switch or Safe mode ends it and shows the saved layout. Runs, sending and approvals keep working during preview. A security dialog opening during preview keeps the preview under the overlay. |
 | Cancel | Moves the widgets back to the saved layout with the same 14.5 contract. Focus returns to where it was before the gallery opened. |
-| Apply | Sends `set_stage_layout`. The strip shows a 12 px spinner and "Saving" until the harness confirms, then collapses (160 ms). On error the strip stays, turns to a 2 px `status-error` rule on `muted` with "Could not save the layout. It is still previewed." (`status-error` 4.98 Light, 5.96 Dark on `muted`) and `Retry`. |
+| Apply | Sends `set_stage_layout`. The strip shows a 12 px spinner and "Saving" until the harness confirms, then collapses (160 ms). On error the strip stays, turns to a 2 px `err` rule on `well` with "Could not save the layout. It is still previewed." (`err` 4.65 Light, 7.54 Dark on `well`) and `Retry`. |
 
 ### 14.5 Moving host instances
 
@@ -1597,14 +1511,14 @@ Transition:
 | New plugin panes | Show the skeleton, then fade in over 160 ms after their first successful evaluation. |
 | Removed panes | Fade out over 120 ms. |
 | Reduced motion | One frame swap, no animation. |
-| Skeleton | Only for plugin panes. Three bars of `sm` line height (18 px) in `muted` fill, radius-sm, widths 70, 90 and 50 percent, gap 2u, padding 3u. After 300 ms without a result an `xs` `muted-foreground` label "Loading <plugin_id>" appears under the bars. The label sits on the pane fill: 5.14 Light, 5.53 Dark on `background` and 4.92 Light, 5.20 Dark on `card`. A host widget never shows a skeleton because it moves live. |
+| Skeleton | Only for plugin panes. Three bars of `sm` line height (18 px) in `well` fill, capsules, widths 70, 90 and 50 percent, gap 2u, padding 3u. After 300 ms without a result an `xs` `ink-3` label "Loading <plugin_id>" appears under the bars. The label sits on the pane fill: 5.22 Light, 5.55 Dark on `paper` and 4.94 Light, 5.13 Dark on `card`. A host widget never shows a skeleton because it moves live. |
 
 ### 14.6 Host widgets used by the built in templates
 
 | Widget | Spec |
 |---|---|
-| `Host(CompareTranscript)` | Read only transcript of one other branch. Header 32 px: "Compare with" `sm` `muted-foreground`, then a `select` of branches from `PathSnapshot.branches` (active branch excluded). It reads the chosen branch with the existing read only `GET /v1/sessions/{session}/branches/{branch}` snapshot and never sends a command for it. After the select comes the divergence hint "3 ahead, 1 behind" in `xs` `muted-foreground`. Nodes shared with the active branch render folded as "12 shared steps" rows with the `tree-branch-ancestor` diamond. Tool cards are read only: no approval footer, no `Run here`, `[Raw]` works. `Enter` on a node checks out that branch (same as section 9.5). At most one per layout. Allowed only in `stage.main`. Default branch: the most recently active other branch. With no other branch it shows "No other branch to compare. Fork from the tree to create one." in `sm` `muted-foreground`. |
-| `Host(ToolCardDefault)` directly in `stage.main` | Inspector. It shows the tool card of the focused call (focused card in the transcript or selected call node in the tree) without the 16 line height cap of section 9.4. Header 32 px with the tool name and the `[Raw]` toggle. With no focused call it shows "Select a tool call to inspect it." in `sm` `muted-foreground`. Approval footers stay on the transcript card only, so there is one approving control per call. |
+| `Host(CompareTranscript)` | Read only transcript of one other branch. Header 32 px: "Compare with" `sm` `ink-3`, then a `select` of branches from `PathSnapshot.branches` (active branch excluded). It reads the chosen branch with the existing read only `GET /v1/sessions/{session}/branches/{branch}` snapshot and never sends a command for it. After the select comes the divergence hint "3 ahead, 1 behind" in `xs` `ink-3`. Nodes shared with the active branch render folded as "12 shared steps" rows with the `ink-3` diamond. Tool cards are read only: no approval footer, no `Run here`, `[Raw]` works. `Enter` on a node checks out that branch (same as section 9.5). At most one per layout. Allowed only in `stage.main`. Default branch: the most recently active other branch. With no other branch it shows "No other branch to compare. Fork from the tree to create one." in `sm` `ink-3`. |
+| `Host(ToolCardDefault)` directly in `stage.main` | Inspector. It shows the tool card of the focused call (focused card in the transcript or selected call node in the tree) without the 16 line height cap of section 9.4. Header 32 px with the tool name and the `[Raw]` toggle. With no focused call it shows "Select a tool call to inspect it." in `sm` `ink-3`. Approval footers stay on the transcript card only, so there is one approving control per call. |
 
 ### 14.7 Narrow stage
 
@@ -1614,7 +1528,7 @@ The saved template never changes on a narrow screen. The host derives the effect
 |---|---|
 | Pane minimums | The pane that holds `Host(Composer)` needs 480 px. Every other pane needs 280 px. |
 | Folding | While the sum of pane minimums exceeds the stage width and more than one pane shows, the host folds the last pane in document order into a tab strip. Folded panes become tabs. The composer pane is never folded and is always the first tab, named "Chat". |
-| Tab strip | `tabs` primitive at the top of the stage, under the stage header row, 32 px. Tab names: "Chat", "Tree", "Compare", "Inspector", or the plugin view title. Selecting a folded tab shows that pane full width. The composer and its draft stay alive while hidden. |
+| Tab strip | `tabs` primitive at the top of the stage, right below the host islands (y 56), 32 px. Tab names: "Chat", "Tree", "Compare", "Inspector", or the plugin view title. Selecting a folded tab shows that pane full width. The composer and its draft stay alive while hidden. |
 | Order of folding for `workbench` | Inspector folds first (stage under 1040 px), then the tree (stage under 760 px). |
 | `split_compare` | Compare folds under 760 px. |
 | Viewport under 640 px | Every template shows one pane at a time with the tab strip. |
@@ -1667,7 +1581,6 @@ A plugin template that fails validation at load is disabled in the gallery. A pl
 
 | Size | Value |
 |---|---|
-| Stage header layout chip | 24 px high, max width 200 px, label truncates at the end |
 | Gallery card | 208 by 120 thumbnail, 3 columns, gap 3u |
 | Preview strip | 32 px |
 | Folded tab strip | 32 px |
@@ -1715,7 +1628,8 @@ The kernel computes the plan. The client renders it and never classifies files i
 
 | Trigger | Range |
 |---|---|
-| Tool card overflow `[...]` on an `edit` or `write` card: "Roll back files to before this step" | Anchor is the parent of the call node. Tip is the active head. |
+| Roll back in the header of a successful built-in edit or write | The call's parent through the active head. |
+| Roll back files in a turn's file summary | The turn's user message through its last committed step. |
 | `z` with a tool card or a tree node focused | Same as above for that node. On a user node the anchor is its parent. |
 | Tree node menu `[...]`: "Roll back files to before here" | Same. |
 | Toast after Move head (section 9.5) | When calls between the new head and the old tip changed files, the toast becomes "Head moved. 3 files changed after this point are still on disk. [Roll back files]". Anchor is the new head. Tip is the old tip. |
@@ -1727,7 +1641,7 @@ Blocked states. While any run of any session with the same normalized `workspace
 
 ### 15.3 Rollback dialog
 
-The dialog is a Ring 0 security dialog and follows section 13 in full: layer from y = 28 px, iframes hidden, plugin input suspended, safe default focus, arm delay 500 ms, `Mod+Enter` only, no scrim close, focus trap and return. It writes to disk, so it gets the same protection as the other approvals.
+The dialog is a Ring 0 security dialog and follows section 13 in full: scrim over the whole viewport under the host islands, iframes hidden, plugin input suspended, safe default focus, arm delay 500 ms, `Mod+Enter` only, no scrim close, focus trap and return. It writes to disk, so it gets the same protection as the other approvals.
 
 Two sizes. Without conflicts it is the 560 px dialog. With at least one conflict it opens as the compare drawer (15.4).
 
@@ -1760,14 +1674,14 @@ Two sizes. Without conflicts it is the 560 px dialog. With at least one conflict
 | Part | Spec |
 |---|---|
 | Title | "Roll back files?" Queue counter as in section 13. |
-| Lead | `base` `foreground`: "Restore N files to how they were before step K." K is the step index of the anchor child in the transcript. |
-| Field grid | Section 13 grid. `Range`: step count and the summary of the first and last node. `Restore`: counts by change, with the word for what restore does. `Conflicts`: "none", or "2 files changed outside these steps" in `status-warning` (5.49 Light, 6.00 Dark on `surface-elevated`). `Not tracked`: shell, plugin and MCP calls in the range, by tool and summary, up to 3 then "+N". Row absent when there are none. |
-| File list | Rows 28 px. Checkbox 16 px (outline rule of section 10.3: `input` on Light at 3.27, `foreground` at 60 percent on Dark at 6.14). Change letter `M`, `A` or `D` in mono `xs` weight 600 `muted-foreground` in a 16 px column. Path mono `sm` `foreground`, middle truncated. Diff stat mono `xs`: added count in `diff-add-foreground`, removed count in `diff-del-foreground`, both on `surface-elevated` (see 3.5). Action word right aligned `sm` `muted-foreground`: "Restore before", "Delete", "Recreate", or "Keep current" when unchecked. Click on a row opens its diff inline below the row (unified `diff` primitive, current to before, max 240 px with scroll). |
+| Lead | `base` `ink`: "Restore N files to how they were before step K." K is the step index of the anchor child in the transcript. |
+| Field grid | Section 13 grid. `Range`: step count and the summary of the first and last node. `Restore`: counts by change, with the word for what restore does. `Conflicts`: "none", or "2 files changed outside these steps" in `warn` (4.98 Light, 7.84 Dark on `card-raised`). `Not tracked`: shell, plugin and MCP calls in the range, by tool and summary, up to 3 then "+N". Row absent when there are none. |
+| File list | Rows 28 px. Checkbox 16 px (outline rule of section 10.3: `ink-3` on Light at 5.31, `ink` at 60 percent on Dark at 5.80). Change letter `M`, `A` or `D` in mono `xs` weight 600 `ink-3` in a 16 px column. Path mono `sm` `ink`, middle truncated. Diff stat mono `xs`: added count in `diff-add-ink` (6.42 Light, 7.05 Dark), removed count in `diff-del-ink` (6.04 Light, 6.05 Dark), both on `card-raised`. Action word right aligned `sm` `ink-3`: "Restore before", "Delete", "Recreate", or "Keep current" when unchecked. Click on a row opens its diff inline below the row (unified `diff` primitive, current to before, max 240 px with scroll). |
 | Locked rows | `no_saved_copy`: checkbox disabled and unchecked, action word "No saved copy" with an info icon, tooltip "This file was not captured, so it cannot be restored." |
-| Folded rows | `already_restored` rows fold to "> N already match", `sm` `muted-foreground`. They need no write. |
+| Folded rows | `already_restored` rows fold to "> N already match", `sm` `ink-3`. They need no write. |
 | Many files | Above 200 rows the list virtualizes. The body scrolls, the title and footer stay fixed (section 13). |
-| What happens | Section label `sm` weight 500 `foreground`. Lines `sm` `foreground`, built from the plan. Fixed sentences only, chosen by condition (15.6). |
-| Buttons | Safe: "Cancel", `secondary`. Approving: "Roll back N files", `primary`, with "Mod+Enter" at 70 percent alpha. N follows the checked rows. With N = 0 the button is disabled and reads "Nothing to roll back". |
+| What happens | Section label `sm` weight 500 `ink`. Lines `sm` `ink`, built from the plan. Fixed sentences only, chosen by condition (15.6). |
+| Buttons | Safe: "Cancel", `well` fill. Approving: "Roll back N files", `accent` fill, with "Mod+Enter" at 70 percent alpha. N follows the checked rows. With N = 0 the button is disabled and reads "Nothing to roll back". |
 
 ### 15.4 Compare drawer (with conflicts)
 
@@ -1797,14 +1711,14 @@ Two sizes. Without conflicts it is the 560 px dialog. With at least one conflict
 
 | Part | Spec |
 |---|---|
-| Surface | Same layer, scrim, padding and rules as section 13. Width min(1040, viewport width - 32). Height viewport height - 28 - 2 x 32. Title row and footer fixed. |
-| Header | Title "Roll back files?" plus "2 conflicts" in `sm` weight 500 `status-warning`. Lead line as in 15.3 with the conflict sentence in `status-warning`. |
-| File list | Left column 280 px, `card` fill, right 1 px `border`. Groups "CONFLICTS" first, then "READY", then folded "already match" and "No saved copy". Group labels as in 14.3. Rows 28 px: conflict rows carry a `status-warning` triangle and the choice word ("Keep" or "Restore") right aligned in `sm` `muted-foreground` (4.92 Light, 5.20 Dark on `card`). Selected row `accent` fill with `accent-foreground` text. Ready rows keep the checkbox of 15.3. |
-| Compare pane | Right side, `surface-elevated`, padding 3u. File path mono `base` weight 500 with the conflict kind right aligned in `sm` `status-warning`. |
-| Versions row | Three chips, 24 px, `secondary` fill, `secondary-foreground` text (15.89 Light, 13.63 Dark): "Before step K", "After step M", "Now on disk", each with size and the first 8 hex of the content hash in mono `xs`. An absent image reads "None" ("Now on disk  None" for a deleted file). Click on a chip copies its full hash. |
+| Surface | Same layer, scrim, padding and rules as section 13. Width min(1040, viewport width - 32). Height viewport height - 56 - 2 x 32. Title row and footer fixed. |
+| Header | Title "Roll back files?" plus "2 conflicts" in `sm` weight 500 `warn`. Lead line as in 15.3 with the conflict sentence in `warn`. |
+| File list | Left column 280 px, `card` fill, right 1 px `sep`. Groups "CONFLICTS" first, then "READY", then folded "already match" and "No saved copy". Group labels as in 14.3. Rows 28 px: conflict rows carry a `warn` triangle and the choice word ("Keep" or "Restore") right aligned in `sm` `ink-3` (4.94 Light, 5.13 Dark on `card`). Selected row `bubble` fill with `accent-ink` text. Ready rows keep the checkbox of 15.3. |
+| Compare pane | Right side, `card-raised`, padding 3u. File path mono `base` weight 500 with the conflict kind right aligned in `sm` `warn`. |
+| Versions row | Three chips, 24 px capsules, `well` fill, `ink` text (15.28 Light, 16.83 Dark): "Before step K", "After step M", "Now on disk", each with size and the first 8 hex of the content hash in mono `xs`. An absent image reads "None" ("Now on disk  None" for a deleted file). Click on a chip copies its full hash. |
 | Diff tabs | `tabs` primitive. "If restored": `current` to `before`, the exact change the rollback writes. Default tab. "Since the agent": `after` to `current`, what changed outside the steps. "Agent's change": `before` to `after`, what the steps did. Each is the unified `diff` primitive. Side by side is not used in the drawer. |
 | Limits | Text diff for files up to 2 MB and 20,000 lines. Larger or binary files show "No text compare for this file." with the three sizes and hashes only. The choice still works. |
-| Choice | Radio group under the diff, 28 px rows, 16 px radio with the outline rule of the checkbox. Label `base` weight 500 `foreground`, consequence `sm` `muted-foreground` (5.14 Light, 4.76 Dark). The two options are in 15.5. |
+| Choice | Radio group under the diff, 28 px rows, 16 px radio with the outline rule of the checkbox. Label `base` weight 500 `ink`, consequence `sm` `ink-3` (5.31 Light, 4.67 Dark on `card-raised`). The two options are in 15.5. |
 | Summary bar | Footer left: "What happens" plus one sentence with the counts. `Details` expands the full 15.6 sentence list above the footer (160 ms). |
 | Narrow | Under 900 px viewport the drawer fills the width minus 32 px. The file list takes the full width. Selecting a file replaces the list with the compare pane and a `Back` ghost button. |
 | Arm | The approving button arms 500 ms after open. Changing a choice does not re-arm it, because every overwrite is saved (15.5) and the kernel checks the choices against the plan on apply (15.6). |
@@ -1840,7 +1754,7 @@ The atomic operations cover edits that save by renaming directory entries. Each 
 
 The record moves the head forward by one node, the same as a config record. It never moves the head back, never removes nodes and never starts a run.
 
-The `file_rollback` node renders as a host card in the transcript:
+The `file_rollback` node renders as a host card in the transcript. The rollback record uses the same card frame as a tool result. Its header shows the outcome, step and time. The body lists one file per row with its outcome and wraps any recovery details below that row. Undo rollback and Save replaced version as remain in the footer and wrap as the available space narrows.
 
 ```text
 +-- (o) Files rolled back  to before step 3 --------------------------- 12:04 ---+
@@ -1853,8 +1767,8 @@ The `file_rollback` node renders as a host card in the transcript:
 
 | Part | Spec |
 |---|---|
-| Capsule | Done: `(o)` in `status-success`, word "Files rolled back". Partial (any `stale`, `failed` or unknown row): `(!)` in `status-warning`, word "Partly rolled back". |
-| Rows | One per file with its outcome word: `restored`, `deleted`, `recreated`, `kept`, `stale` after a precheck shows that rollback left the file untouched. A `stale` result with an error shows the write conflict and the full recovery detail (`status-warning`), including any staged filename. A `failed` row shows the error (`status-error`), `unknown after a crash` (`status-warning`). Rows come from `file_rollback_file`, which the snapshot carries for each record node. |
+| Capsule | Done: `(o)` in `ok`, word "Files rolled back". Partial (any `stale`, `failed` or unknown row): `(!)` in `warn`, word "Partly rolled back". |
+| Rows | One per file with its outcome word: `restored`, `deleted`, `recreated`, `kept`, `stale` after a precheck shows that rollback left the file untouched. A `stale` result with an error shows the write conflict and the full recovery detail (`warn`), including any staged filename. A `failed` row shows the error (`err`), `unknown after a crash` (`warn`). Rows come from `file_rollback_file`, which the snapshot carries for each record node. |
 | Undo rollback | Opens the same dialog with the reverse plan from the undo preflight: target is the saved current content, `after` is the restored content, `current` is hashed again. Conflicts are detected the same way. Undo appends its own `file_rollback` node. Imported records offer their saved versions for download. |
 | Save replaced version as | Lists the pre-rollback version from `saved_blob_hash` and every version in `preserved`. Each version has its own label, short hash and download action using `GET /blob/{hash}`. The `preserved` list also carries the captured permission bits. |
 | Steps in the range | Their tool cards gain the badge "Files rolled back" (`badge`, tone `muted`) that links to the record. The steps, their results and the tree do not change. |
@@ -1886,10 +1800,12 @@ The `file_rollback` node renders as a host card in the transcript:
 | State | Spec |
 |---|---|
 | Preflight | Spinner chip in the tool card or tree row: "Checking files". Under 300 ms no chip shows. The dialog opens when the plan arrives. |
-| Preflight failed | Toast in `status-error`: "Could not check the files: <message>." with `Retry`. |
-| Plan refused | `plan_expired`, `plan_mismatch`, `run_active` or `rollback_active` on apply: the dialog stays open, shows the reason as a `status-error` line above the footer and offers "Check again", which runs a new preflight. Nothing was written. |
+| Preflight failed | Toast in `err`: "Could not check the files: <message>." with `Retry`. |
+| Plan refused | `plan_expired`, `plan_mismatch`, `run_active` or `rollback_active` on apply: the dialog stays open, shows the reason as an `err` line above the footer and offers "Check again", which runs a new preflight. Nothing was written. |
 | Applying | Approving button shows a 12 px spinner and "Rolling back", both buttons disabled. `Esc` does nothing. Writes are short and each file is atomic, so a half cancelled apply is never offered. |
 | Done, Partial | Dialog closes. Focus goes to the record card. |
+
+A preflight blocked by running work can open a read-only review listing each blocking run's session, branch, run ID and epoch. Close dismisses the review. Check again requests a new preflight. The review cannot write files.
 
 ### 15.8 Data contract
 
@@ -1919,6 +1835,7 @@ The `file_rollback` node renders as a host card in the transcript:
 | `default_choice` | `restore_before` or `keep_current`. Absent for `already_restored`. |
 | `before`, `after`, `current` | Image summary or null when the file does not exist in that version. |
 | `blocked` | Null, `run_active` or `no_tracked_files`. When set, `files` is empty and no dialog opens. |
+| `blockers` | The runs behind `run_active`, ordered by run ID. Each entry has `addr` (`session` and `branch`), `run_id` and `epoch`. Absent when nothing blocks. The apply step checks again and cancels none of them. |
 
 Reads are HTTP queries. They write nothing to `op_receipt` or `change_log`.
 

@@ -1,18 +1,85 @@
-//! `Origin::Core` providers: built-in tools, the core guard and the model backend.
+//! `Origin::Core` providers: built-in tools, team, session and history tools, the core guard and
+//! the model backend.
 
 pub(crate) mod fs_write;
 pub mod guard;
+pub(crate) mod history;
 pub mod llm;
+pub(crate) mod session;
+pub(crate) mod team;
 pub mod tools;
 
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::ext::hooks::CoreCompactor;
-use crate::ext::loop_driver::CoreReactDriver;
-use crate::ext::{Contribution, Item, Origin};
+use serde_json::Value;
 
-/// The built-in tools, guard, compactor and loop driver.
+use crate::ext::loop_driver::CoreReactDriver;
+use crate::ext::{Contribution, Item, Origin, Registry};
+use crate::kernel::model::Model;
+use crate::kernel::{KernelConfig, KernelError, SessionKernel};
+
+/// A core tool call the kernel commits with its receipt. No tool body runs for it.
+pub(crate) enum KernelCall {
+    Send(team::SendArgs),
+    StartMember(team::StartArgs),
+    WaitFor(i64),
+    SetTitle(String),
+}
+
+impl KernelCall {
+    /// Whether the core tool `name` of plugin `plugin_id` is committed by the kernel.
+    pub(crate) fn commits(plugin_id: &str, name: &str) -> bool {
+        matches!(
+            (plugin_id, name),
+            (
+                team::TEAM_TOOLS,
+                team::SEND | team::START_MEMBER | team::WAIT_FOR
+            ) | (session::SESSION_TOOLS, session::SET_TITLE)
+        )
+    }
+
+    /// Reads the frozen arguments of a call that `commits` accepts.
+    pub(crate) fn parse(name: &str, args: &Value) -> Result<Self, String> {
+        match name {
+            team::SEND => team::SendArgs::parse(args).map(Self::Send),
+            team::START_MEMBER => team::StartArgs::parse(args).map(Self::StartMember),
+            team::WAIT_FOR => team::parse_wait(args).map(Self::WaitFor),
+            session::SET_TITLE => session::parse_title(args).map(Self::SetTitle),
+            _ => Err(format!("{name} is not committed by the kernel")),
+        }
+    }
+}
+
+/// The built-in tools, guard and loop driver.
 pub fn core_contributions(mode: guard::PermissionMode) -> Vec<Contribution> {
+    contributions(Arc::new(guard::CoreGuard { mode }))
+}
+
+/// Starts the built-in host and reports the installed core guard in its snapshots.
+/// `streams` bounds the model steps of team runs that run at once, as `KernelConfig::streams`.
+pub fn start_kernel(
+    data_dir: PathBuf,
+    model: Arc<dyn Model>,
+    mode: guard::PermissionMode,
+    streams: Option<NonZeroUsize>,
+) -> Result<SessionKernel, KernelError> {
+    let guard = Arc::new(guard::CoreGuard { mode });
+    let permission_mode = guard.mode;
+    let registry = Arc::new(Registry::new(contributions(guard)));
+    SessionKernel::start_with_permission_mode(
+        KernelConfig {
+            data_dir,
+            model,
+            registry,
+            streams,
+        },
+        Some(permission_mode),
+    )
+}
+
+fn contributions(guard: Arc<guard::CoreGuard>) -> Vec<Contribution> {
     let mut out: Vec<Contribution> = tools::core_tools()
         .into_iter()
         .map(|tool| Contribution {
@@ -24,23 +91,45 @@ pub fn core_contributions(mode: guard::PermissionMode) -> Vec<Contribution> {
         .collect();
     out.push(Contribution {
         origin: Origin::Core,
+        plugin_id: team::TEAM_TOOLS.to_owned(),
+        order: 0,
+        item: Item::Tool(Arc::new(team::Send::new())),
+    });
+    out.push(Contribution {
+        origin: Origin::Core,
+        plugin_id: team::TEAM_TOOLS.to_owned(),
+        order: 0,
+        item: Item::Tool(Arc::new(team::StartMember::new())),
+    });
+    out.push(Contribution {
+        origin: Origin::Core,
+        plugin_id: team::TEAM_TOOLS.to_owned(),
+        order: 0,
+        item: Item::Tool(Arc::new(team::WaitFor::new())),
+    });
+    out.push(Contribution {
+        origin: Origin::Core,
+        plugin_id: session::SESSION_TOOLS.to_owned(),
+        order: 0,
+        item: Item::Tool(Arc::new(session::SetTitle::new())),
+    });
+    out.push(Contribution {
+        origin: Origin::Core,
+        plugin_id: history::HISTORY_TOOLS.to_owned(),
+        order: 0,
+        item: Item::Tool(Arc::new(history::History::new())),
+    });
+    out.push(Contribution {
+        origin: Origin::Core,
         plugin_id: "core.guard".to_owned(),
         order: 0,
-        item: Item::Guard(Arc::new(guard::CoreGuard { mode })),
+        item: Item::Guard(guard),
     });
-    out.extend([
-        Contribution {
-            origin: Origin::Core,
-            plugin_id: "core.compact".to_owned(),
-            order: 0,
-            item: Item::Hook(Arc::new(CoreCompactor)),
-        },
-        Contribution {
-            origin: Origin::Core,
-            plugin_id: "core.driver".to_owned(),
-            order: 0,
-            item: Item::Driver(Arc::new(CoreReactDriver)),
-        },
-    ]);
+    out.push(Contribution {
+        origin: Origin::Core,
+        plugin_id: "core.driver".to_owned(),
+        order: 0,
+        item: Item::Driver(Arc::new(CoreReactDriver)),
+    });
     out
 }

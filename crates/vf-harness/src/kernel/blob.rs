@@ -1,9 +1,12 @@
 //! Content addressed blobs in the shared database through `assetpack`.
 //!
 //! The public handle of a blob is the SHA3-256 of its bytes. `assetpack` maps it to the recipe
-//! that lists the stored chunks. Chunking and hashing run before the write transaction.
+//! that lists the stored chunks. Chunking, hashing and reading an image header run before the
+//! write transaction. `blob_image_size` keeps the display size of each stored image by content
+//! hash, so a client lays an image out before it loads it.
 
 mod archive;
+mod image;
 
 use assetpack::{
     Codec, FastCdcSplitter, FileReadLimits, FileReader, Hash32, ObjectSource, RusqliteStore,
@@ -36,15 +39,17 @@ pub(crate) fn parse_hash(hex: &str) -> Result<Hash32, KernelError> {
     Hash32::from_hex(hex).map_err(|_| KernelError::Invalid(format!("invalid blob hash {hex:?}")))
 }
 
-/// Chunks, hashes and the recipe of one upload, computed without any lock held.
+/// Chunks, hashes, the recipe and the image size of one upload, computed without any lock held.
 pub(crate) struct Prepared<'a> {
     content_hash: Hash32,
     chunks: Vec<(Hash32, &'a [u8])>,
     recipe: Vec<u8>,
     recipe_hash: Hash32,
+    image_size: Option<[u32; 2]>,
 }
 
-/// FastCDC chunking, SHA3-256 hashing and recipe construction. Pure CPU work.
+/// FastCDC chunking, SHA3-256 hashing, recipe construction and a bounded read of an image
+/// header. Pure CPU work.
 pub(crate) fn prepare(bytes: &[u8]) -> Result<Prepared<'_>, KernelError> {
     let content_hash = Hash32::sha3_256(bytes);
     let mut chunks = Vec::new();
@@ -72,6 +77,7 @@ pub(crate) fn prepare(bytes: &[u8]) -> Result<Prepared<'_>, KernelError> {
         chunks,
         recipe,
         recipe_hash,
+        image_size: image::display_size(bytes),
     })
 }
 
@@ -83,7 +89,7 @@ pub(crate) fn put(
     mime: &str,
 ) -> Result<String, KernelError> {
     db::write_tx(conn, |tx| {
-        save(&store(tx)?, prepared)?;
+        save(tx, prepared)?;
         tx.execute(
             "INSERT INTO upload_pin (pin_id, recipe_hash, mime, expires_ms) VALUES (?1, ?2, ?3, ?4)",
             params![
@@ -99,7 +105,16 @@ pub(crate) fn put(
 }
 
 /// Stores content under the caller's transaction. A durable binding needs no upload pin.
-fn save(store: &RusqliteStore<'_>, prepared: &Prepared<'_>) -> Result<(), KernelError> {
+fn save(conn: &Connection, prepared: &Prepared<'_>) -> Result<(), KernelError> {
+    // Content stored before sizes were kept gains its size when it is stored again.
+    if let Some([width, height]) = prepared.image_size {
+        conn.execute(
+            "INSERT OR IGNORE INTO blob_image_size (content_hash, width, height)
+             VALUES (?1, ?2, ?3)",
+            params![prepared.content_hash.as_bytes().as_slice(), width, height],
+        )?;
+    }
+    let store = store(conn)?;
     if let Some(existing) = store
         .recipe_for_file_hash(&prepared.content_hash)
         .map_err(blob_err)?
@@ -222,6 +237,25 @@ pub(crate) fn collect_garbage(conn: &mut Connection) -> Result<assetpack::GcRepo
             }
         }
         tx.execute("DELETE FROM upload_pin WHERE expires_ms <= ?1", [now])?;
-        store.collect_garbage(&live).map_err(blob_err)
+        let report = store.collect_garbage(&live).map_err(blob_err)?;
+        // A size goes with the content it describes.
+        let sized: Vec<Vec<u8>> = tx
+            .prepare("SELECT content_hash FROM blob_image_size")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for hash in sized {
+            let content = Hash32::from_bytes(&hash).map_err(blob_err)?;
+            if store
+                .recipe_for_file_hash(&content)
+                .map_err(blob_err)?
+                .is_none()
+            {
+                tx.execute(
+                    "DELETE FROM blob_image_size WHERE content_hash = ?1",
+                    [hash],
+                )?;
+            }
+        }
+        Ok(report)
     })
 }

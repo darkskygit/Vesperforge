@@ -7,6 +7,7 @@ use tokio::sync::oneshot;
 use vf_harness_proto::tree::{Node, SessionAddr};
 
 use super::driver::RunStart;
+use super::rollback::{RECEIPT_TEXT_LIMIT, ReceiptText, WriteReceipt};
 use super::{Ack, KernelError, SessionKernel, active_run, canonical, lock};
 use crate::ext::ToolOutput;
 use crate::sandbox::{
@@ -203,15 +204,41 @@ pub(super) fn file_exception(
     })
 }
 
+fn line_diff_counts(before: &str, after: &str) -> (usize, usize) {
+    let old_lines: Vec<&str> = before.lines().collect();
+    let new_lines: Vec<&str> = after.lines().collect();
+    let mut prefix = 0;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix + prefix < old_lines.len()
+        && suffix + prefix < new_lines.len()
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    (
+        new_lines.len() - prefix - suffix,
+        old_lines.len() - prefix - suffix,
+    )
+}
+
 pub(super) fn result_details(
     out: &ToolOutput,
     grant: Option<&Grant>,
     name: &str,
     args: &Value,
     allowed: bool,
+    is_core: bool,
+    write_receipt: Option<&WriteReceipt>,
 ) -> Value {
     let mut details = details(out, grant);
-    if !allowed && out.sandbox.is_none() {
+    let builtin_write = is_core && !out.is_error && matches!(name, "write" | "edit");
+    if !allowed && out.sandbox.is_none() && !builtin_write {
         return details;
     }
     if let Some(path) = args["path"].as_str() {
@@ -223,7 +250,7 @@ pub(super) fn result_details(
     if allowed {
         details["sandbox_allowed_once"] = json!(true);
     }
-    if !allowed || out.is_error {
+    if !is_core || out.is_error || (!allowed && !builtin_write) {
         return details;
     }
 
@@ -262,18 +289,66 @@ pub(super) fn result_details(
         }
         "write" => {
             let content = text("content");
-            details["created"] = json!(true);
             details["bytes"] = json!(content.len());
-            details["before"] = json!("");
-            details["after"] = json!(content);
+            let after_text = if content.len() <= RECEIPT_TEXT_LIMIT {
+                details["after"] = json!(content);
+                Some(content)
+            } else {
+                details["after_unavailable"] = json!("too_large");
+                None
+            };
+            match write_receipt {
+                Some(receipt) => {
+                    if let Some(created) = receipt.created {
+                        details["created"] = json!(created);
+                    }
+                    if let Some(bytes) = receipt.before_bytes {
+                        details["before_bytes"] = json!(bytes);
+                    }
+                    if let Some(lines) = receipt.before_lines {
+                        details["before_lines"] = json!(lines);
+                    }
+                    match &receipt.before {
+                        ReceiptText::Text(before) => {
+                            details["before"] = json!(before);
+                            if let Some(after) = after_text {
+                                let (added, removed) = line_diff_counts(before, after);
+                                details["added"] = json!(added);
+                                details["removed"] = json!(removed);
+                            }
+                        }
+                        ReceiptText::TooLarge => {
+                            details["before_unavailable"] = json!("too_large");
+                        }
+                        ReceiptText::Binary => {
+                            details["before_unavailable"] = json!("binary");
+                        }
+                        ReceiptText::Unavailable => {
+                            details["before_unavailable"] = json!("unavailable");
+                        }
+                    }
+                }
+                None => {
+                    details["before_unavailable"] = json!("unavailable");
+                }
+            }
         }
         "edit" => {
             let before = text("old");
             let after = text("new");
-            details["before"] = json!(before);
-            details["after"] = json!(after);
-            details["added"] = json!(after.lines().count());
-            details["removed"] = json!(before.lines().count());
+            if before.len() <= RECEIPT_TEXT_LIMIT {
+                details["before"] = json!(before);
+            } else {
+                details["before_unavailable"] = json!("too_large");
+            }
+            if after.len() <= RECEIPT_TEXT_LIMIT {
+                details["after"] = json!(after);
+            } else {
+                details["after_unavailable"] = json!("too_large");
+            }
+            let (added, removed) = line_diff_counts(before, after);
+            details["added"] = json!(added);
+            details["removed"] = json!(removed);
         }
         _ => {}
     }
@@ -393,5 +468,42 @@ impl SessionKernel {
             run: Some(offer.run.run_id),
             ..Ack::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::result_details;
+    use crate::ext::ToolOutput;
+
+    #[test]
+    fn non_core_write_and_edit_do_not_get_builtin_file_details() {
+        let out = ToolOutput::ok("ok");
+        assert_eq!(
+            result_details(
+                &out,
+                None,
+                "write",
+                &json!({"path": "a.txt", "content": "x"}),
+                false,
+                false,
+                None,
+            ),
+            json!({})
+        );
+        assert_eq!(
+            result_details(
+                &out,
+                None,
+                "edit",
+                &json!({"path": "a.txt", "old": "x", "new": "y"}),
+                false,
+                false,
+                None,
+            ),
+            json!({})
+        );
     }
 }

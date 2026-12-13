@@ -192,6 +192,7 @@ fn start_kernel(data_dir: &Path, model: Arc<dyn Model>) -> SessionKernel {
         data_dir: data_dir.to_path_buf(),
         model,
         registry: Arc::new(Registry::new(contribs)),
+        streams: None,
     })
     .unwrap()
 }

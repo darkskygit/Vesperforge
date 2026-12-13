@@ -1,10 +1,11 @@
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
@@ -15,8 +16,21 @@ use crate::backend::{Asset, Fault, ImageJob, Result, Turn};
 
 type Command = Box<dyn FnOnce(&mut Connection) + Send>;
 
+/// The metadata database. One worker owns the read-write connection. A second worker reads
+/// through its own read-only connection, so a peek never waits behind a write.
 #[derive(Clone)]
-pub struct Store(mpsc::Sender<Command>);
+pub struct Store {
+    writer: mpsc::Sender<Command>,
+    reader: mpsc::Sender<Command>,
+}
+
+/// Whether reading a history chain counts as a use that keeps it from eviction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HistoryAccess {
+    Use,
+    /// Read only on the reader, for a request that asks what it would reuse.
+    Peek,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct StoredTurn {
@@ -52,7 +66,9 @@ fn storage(error: rusqlite::Error) -> Fault {
     Fault::new("storage_unavailable", "Metadata storage is unavailable")
 }
 
-fn open_owned_db(path: &Path) -> Result<(Connection, File)> {
+/// Open the database at the canonical form of `path` and lock it for this process. Return the
+/// connection, the held lock and the canonical path.
+fn open_owned_db(path: &Path) -> Result<(Connection, File, PathBuf)> {
     let fail = |err: std::io::Error| {
         eprintln!("metadata database owner: {err}");
         Fault::new(
@@ -79,8 +95,68 @@ fn open_owned_db(path: &Path) -> Result<(Connection, File)> {
     if unsafe { libc::flock(owner.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(fail(std::io::Error::last_os_error()));
     }
-    let db = Connection::open(path).map_err(storage)?;
-    Ok((db, owner))
+    let db = Connection::open(&path).map_err(storage)?;
+    Ok((db, owner, path))
+}
+
+/// Read a response chain from `id` back to its root, newest first, with the IDs it read.
+fn read_chain(
+    db: &Connection,
+    id: String,
+    model: &str,
+    expected_weights_digest: Option<&str>,
+    bytes: usize,
+) -> Result<(Vec<Turn>, Vec<String>)> {
+    let at = now();
+    let mut next = Some(id);
+    let mut turns = Vec::new();
+    let mut ids = Vec::new();
+    let mut remaining = bytes;
+    let mut query = db
+        .prepare_cached(
+            "SELECT replay, weights_digest FROM responses WHERE id=?1 AND expires>?2",
+        )
+        .map_err(storage)?;
+    while let Some(id) = next {
+        let (data, col_digest): (Vec<u8>, Option<String>) = query
+            .query_row(params![id, at], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .map_err(storage)?
+            .ok_or_else(parent_missing)?;
+        remaining = remaining
+            .checked_sub(data.len())
+            .ok_or_else(history_limit)?;
+        let row: StoredTurn = decode(&data)?;
+        if row.model != model {
+            return Err(Fault::new(
+                "invalid_request",
+                "The parent uses a different model",
+            ));
+        }
+        let stored_digest = col_digest.or(row.weights_digest);
+        if let (Some(expected), Some(actual)) =
+            (expected_weights_digest, stored_digest.as_deref())
+            && expected != actual
+        {
+            return Err(Fault::new(
+                "invalid_request",
+                "The parent response belongs to a different checkpoint digest",
+            ));
+        }
+        next = row.parent;
+        ids.push(id);
+        turns.push(row.turn);
+    }
+    Ok((turns, ids))
+}
+
+/// The device and inode of the file at `path`.
+fn file_identity(path: &Path) -> Result<(u64, u64)> {
+    let meta = std::fs::metadata(path).map_err(|err| {
+        eprintln!("metadata database: {err}");
+        Fault::new("storage_unavailable", "Metadata storage is unavailable")
+    })?;
+    Ok((meta.dev(), meta.ino()))
 }
 
 fn decode<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T> {
@@ -105,7 +181,7 @@ fn response_missing() -> Fault {
 
 impl Store {
     pub(crate) fn ready(&self) -> bool {
-        !self.0.is_closed()
+        !self.writer.is_closed()
     }
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_owned();
@@ -114,8 +190,8 @@ impl Store {
         std::thread::Builder::new()
             .name("vf-metadata".into())
             .spawn(move || {
-                let init = || -> Result<(Connection, File)> {
-                    let (db, owner) = open_owned_db(&path)?;
+                let init = || -> Result<(Connection, File, PathBuf)> {
+                    let (db, owner, path) = open_owned_db(&path)?;
                     db.busy_timeout(Duration::from_secs(5)).map_err(storage)?;
                     let mode: String = db
                         .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
@@ -161,11 +237,11 @@ impl Store {
                     add_column(&db, "assets", "token_expires", "INTEGER")?;
                     db.execute_batch("CREATE INDEX IF NOT EXISTS responses_access ON responses(last_access); COMMIT")
                         .map_err(storage)?;
-                    Ok((db, owner))
+                    Ok((db, owner, path))
                 };
                 match init() {
-                    Ok((mut db, _owner)) => {
-                        let _ = ready_tx.send(Ok(()));
+                    Ok((mut db, _owner, path)) => {
+                        let _ = ready_tx.send(file_identity(&path).map(|identity| (path, identity)));
                         while let Some(command) = rx.blocking_recv() {
                             command(&mut db);
                         }
@@ -176,16 +252,65 @@ impl Store {
                 }
             })
             .map_err(|_| Fault::internal())?;
+        let (path, identity) = ready_rx.await.map_err(|_| Fault::internal())??;
+        let (read_tx, mut read_rx) = mpsc::channel::<Command>(128);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        // The reader holds the writer open until its own connection closes, so the writer
+        // closes last and checkpoints the log.
+        let writer = tx.clone();
+        std::thread::Builder::new()
+            .name("vf-metadata-read".into())
+            .spawn(move || {
+                let init = || -> Result<Connection> {
+                    let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .map_err(storage)?;
+                    db.busy_timeout(Duration::from_secs(5)).map_err(storage)?;
+                    let mode: String = db
+                        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                        .map_err(storage)?;
+                    let file: String = db
+                        .query_row("SELECT file FROM pragma_database_list WHERE name='main'", [], |row| row.get(0))
+                        .map_err(storage)?;
+                    if mode != "wal" || Path::new(&file) != path || file_identity(&path)? != identity {
+                        return Err(Fault::new(
+                            "storage_unavailable",
+                            "The metadata reader opened another database than the writer",
+                        ));
+                    }
+                    Ok(db)
+                };
+                match init() {
+                    Ok(mut db) => {
+                        let _ = ready_tx.send(Ok(()));
+                        while let Some(command) = read_rx.blocking_recv() {
+                            command(&mut db);
+                        }
+                        drop(db);
+                    }
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                    }
+                }
+                drop(writer);
+            })
+            .map_err(|_| Fault::internal())?;
         ready_rx.await.map_err(|_| Fault::internal())??;
-        Ok(Self(tx))
+        Ok(Self { writer: tx, reader: read_tx })
     }
 
     async fn call<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        Self::run(&self.writer, operation).await
+    }
+
+    async fn run<T: Send + 'static>(
+        worker: &mpsc::Sender<Command>,
+        operation: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         let (tx, rx) = oneshot::channel();
-        self.0
+        worker
             .send(Box::new(move |db| {
                 if !tx.is_closed() {
                     let _ = tx.send(operation(db));
@@ -323,58 +448,33 @@ impl Store {
         model: String,
         expected_weights_digest: Option<String>,
         bytes: usize,
+        access: HistoryAccess,
     ) -> Result<Vec<Turn>> {
-        self.call(move |db| {
-            let at = now();
-            let mut next = Some(id);
-            let mut turns = Vec::new();
-            let mut ids = Vec::new();
-            let mut remaining = bytes;
-            let mut query = db
-                .prepare_cached(
-                    "SELECT replay, weights_digest FROM responses WHERE id=?1 AND expires>?2",
-                )
-                .map_err(storage)?;
-            while let Some(id) = next {
-                let (data, col_digest): (Vec<u8>, Option<String>) = query
-                    .query_row(params![id, at], |r| Ok((r.get(0)?, r.get(1)?)))
-                    .optional()
-                    .map_err(storage)?
-                    .ok_or_else(parent_missing)?;
-                remaining = remaining
-                    .checked_sub(data.len())
-                    .ok_or_else(history_limit)?;
-                let row: StoredTurn = decode(&data)?;
-                if row.model != model {
-                    return Err(Fault::new(
-                        "invalid_request",
-                        "The parent uses a different model",
-                    ));
+        let worker = match access {
+            HistoryAccess::Use => &self.writer,
+            HistoryAccess::Peek => &self.reader,
+        };
+        Self::run(worker, move |db| {
+            let digest = expected_weights_digest.as_deref();
+            let (mut turns, ids) = match access {
+                HistoryAccess::Use => read_chain(db, id, &model, digest, bytes)?,
+                // One read transaction sees the whole chain at one point in time.
+                HistoryAccess::Peek => {
+                    let snapshot = db.transaction().map_err(storage)?;
+                    read_chain(&snapshot, id, &model, digest, bytes)?
                 }
-                let stored_digest = col_digest.or(row.weights_digest);
-                if let (Some(expected), Some(actual)) =
-                    (expected_weights_digest.as_deref(), stored_digest.as_deref())
-                    && expected != actual
-                {
-                    return Err(Fault::new(
-                        "invalid_request",
-                        "The parent response belongs to a different checkpoint digest",
-                    ));
+            };
+            if access == HistoryAccess::Use {
+                let access: i64 = db.query_row(
+                    "SELECT coalesce(max(last_access),0)+1 FROM responses", [], |row| row.get(0),
+                ).map_err(storage)?;
+                let tx = db.transaction().map_err(storage)?;
+                for id in ids {
+                    tx.execute("UPDATE responses SET last_access=?2 WHERE id=?1", params![id, access])
+                        .map_err(storage)?;
                 }
-                next = row.parent;
-                ids.push(id);
-                turns.push(row.turn);
+                tx.commit().map_err(storage)?;
             }
-            drop(query);
-            let access: i64 = db.query_row(
-                "SELECT coalesce(max(last_access),0)+1 FROM responses", [], |row| row.get(0),
-            ).map_err(storage)?;
-            let tx = db.transaction().map_err(storage)?;
-            for id in ids {
-                tx.execute("UPDATE responses SET last_access=?2 WHERE id=?1", params![id, access])
-                    .map_err(storage)?;
-            }
-            tx.commit().map_err(storage)?;
             turns.reverse();
             Ok(turns)
         })
@@ -560,6 +660,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cache_probe_history_peek_skips_a_busy_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("peek.db")).await.unwrap();
+        store.put_turn("parent".into(), turn("fixture"), json!({}), Duration::from_secs(60), 1 << 20).await.unwrap();
+        let (entered, busy) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        // The writer holds an open write transaction until the peek is done.
+        let writer = tokio::spawn({
+            let store = store.clone();
+            async move {
+                store.call(move |db| {
+                    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(storage)?;
+                    tx.execute("UPDATE responses SET expires=expires+1", []).map_err(storage)?;
+                    let _ = entered.send(());
+                    let _ = held.recv();
+                    tx.commit().map_err(storage)
+                }).await
+            }
+        });
+        busy.await.unwrap();
+        let peek = store.chain("parent".into(), "fixture".into(), None, 1 << 20, HistoryAccess::Peek);
+        let peek = tokio::time::timeout(Duration::from_secs(10), peek).await.expect("a peek waited for the writer");
+        assert_eq!(peek.unwrap().len(), 1);
+        release.send(()).unwrap();
+        writer.await.unwrap().unwrap();
+    }
+
+    /// The reader opens the database the writer owns, also for a name SQLite treats specially.
+    #[tokio::test]
+    async fn cache_probe_history_peek_reads_the_writer_database() {
+        struct Remove(Vec<PathBuf>);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                for path in &self.0 {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let special = PathBuf::from(":memory:");
+        // SQLite opens `:memory:` as a file in the working directory here. A run that stops before
+        // this guard drops leaves `:memory:`, `:memory:.owner`, `:memory:-wal` and `:memory:-shm` there.
+        let _remove = Remove(["", ".owner", "-wal", "-shm"].iter()
+            .map(|suffix| std::env::current_dir().unwrap().join(format!(":memory:{suffix}")))
+            .collect());
+        for path in [dir.path().join("serve.db"), special] {
+            let store = Store::open(&path).await.unwrap();
+            let mut parent = turn("fixture");
+            store.put_turn("root".into(), parent.clone(), json!({}), Duration::from_secs(60), 1 << 20).await.unwrap();
+            parent.parent = Some("root".into());
+            store.put_turn("parent".into(), parent, json!({}), Duration::from_secs(60), 1 << 20).await.unwrap();
+            let chain = |access| store.chain("parent".into(), "fixture".into(), None, 1 << 20, access);
+            let peek = chain(HistoryAccess::Peek).await.unwrap();
+            let used = chain(HistoryAccess::Use).await.unwrap();
+            assert_eq!(peek.len(), 2, "{}", path.display());
+            assert_eq!(serde_json::to_value(&peek).unwrap(), serde_json::to_value(&used).unwrap());
+        }
+    }
+
+    #[tokio::test]
     async fn legacy_response_rows_are_readable_and_accounted_after_migration() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("serve.sqlite");
@@ -639,6 +799,7 @@ mod tests {
                 "qwen".into(),
                 Some(before.weights_digest.clone()),
                 1024,
+                HistoryAccess::Use,
             )
             .await
             .unwrap();
@@ -655,6 +816,7 @@ mod tests {
                 "qwen".into(),
                 Some(after.weights_digest),
                 1024,
+                HistoryAccess::Use,
             )
             .await
             .unwrap_err();

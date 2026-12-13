@@ -108,6 +108,7 @@ impl Server {
             data_dir: data.path().to_owned(),
             registry: registry.clone(),
             model: Arc::new(NoModel),
+            streams: None,
         };
         let kernel = if let Some(backend) = backend {
             let trust = TrustStore::json_file(data.path().join("plugin-trust.json")).unwrap();

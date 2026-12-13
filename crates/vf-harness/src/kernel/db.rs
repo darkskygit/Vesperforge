@@ -1,27 +1,77 @@
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::KernelError;
 use super::lock::ProcLock;
 
-/// File write lock protocol of this build. Every row this build inserts into `run`, `exec` or
-/// `file_rollback_file` carries it, and `ensure_schema` installs triggers that refuse rows from
-/// an older build. The older build takes file write locks under other keys, so it must not keep
-/// writing once a newer process has opened the database.
-pub const WRITE_LOCK_PROTOCOL: i64 = 2;
+/// Write protocol of this build. Every row this build inserts into `run`, `exec` or
+/// `file_rollback_file` carries it, every write transaction records it in `writer_protocol`, and
+/// the instance lock file carries it as its mark. `ensure_schema` installs triggers that refuse
+/// rows from an older build and writes to member sessions from a build that does not know the
+/// member rules. Protocol 2 changed the file write lock keys. Protocol 3 added teams.
+pub const WRITE_LOCK_PROTOCOL: i64 = 3;
 
-/// Refuses rows from a build with an older file write lock protocol. Rows inserted before the
-/// upgrade keep the column default and stay readable and updatable.
-const LOCK_PROTOCOL_TRIGGERS: &str = r#"
-CREATE TRIGGER IF NOT EXISTS run_lock_protocol BEFORE INSERT ON run
-WHEN NEW.lock_protocol < 2 BEGIN SELECT RAISE(ABORT, 'data directory requires write lock protocol v2'); END;
-CREATE TRIGGER IF NOT EXISTS exec_lock_protocol BEFORE INSERT ON exec
-WHEN NEW.lock_protocol < 2 BEGIN SELECT RAISE(ABORT, 'data directory requires write lock protocol v2'); END;
-CREATE TRIGGER IF NOT EXISTS file_rollback_file_lock_protocol BEFORE INSERT ON file_rollback_file
-WHEN NEW.lock_protocol < 2 BEGIN SELECT RAISE(ABORT, 'data directory requires write lock protocol v2'); END;
-"#;
+/// Tables whose rows belong to one session, with the expression that names the session of the
+/// row `{row}`. A member session changes only in a transaction that records the current write
+/// protocol, so an older build can still use other sessions but never a member session.
+const MEMBER_ROWS: &[(&str, &str)] = &[
+    ("session", "{row}.id"),
+    ("branch", "{row}.session_id"),
+    ("node", "{row}.session_id"),
+    ("run", "{row}.session_id"),
+    (
+        "exec",
+        "(SELECT session_id FROM run WHERE id = {row}.run_id)",
+    ),
+    ("steer_queue", "{row}.session_id"),
+    ("change_log", "{row}.session_id"),
+    ("op_receipt", "{row}.session_id"),
+    ("host_action_pending", "{row}.session_id"),
+    ("session_kv", "{row}.session_id"),
+    ("session_plugin_disabled", "{row}.session_id"),
+];
+
+/// Triggers that depend on the write protocol, as `(name, sql)`. The SQL matches the text SQLite
+/// stores, so `ensure_schema` rebuilds exactly the triggers an older build installed.
+fn protocol_triggers() -> Vec<(String, String)> {
+    let protocol = WRITE_LOCK_PROTOCOL;
+    let mut triggers = Vec::new();
+    // Rows inserted before an upgrade keep their protocol and stay readable and updatable.
+    for table in ["run", "exec", "file_rollback_file"] {
+        let name = format!("{table}_lock_protocol");
+        let sql = format!(
+            "CREATE TRIGGER {name} BEFORE INSERT ON {table}\n\
+             WHEN NEW.lock_protocol < {protocol} BEGIN SELECT RAISE(ABORT, \
+             'data directory requires write lock protocol v{protocol}'); END"
+        );
+        triggers.push((name, sql));
+    }
+    for (table, session) in MEMBER_ROWS {
+        for (op, rows) in [
+            ("insert", &["NEW"][..]),
+            ("update", &["OLD", "NEW"][..]),
+            ("delete", &["OLD"][..]),
+        ] {
+            let sessions = rows
+                .iter()
+                .map(|row| session.replace("{row}", row))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let name = format!("{table}_{op}_member_writer");
+            let sql = format!(
+                "CREATE TRIGGER {name} BEFORE {} ON {table}\n\
+                 WHEN NOT EXISTS (SELECT 1 FROM writer_protocol WHERE protocol >= {protocol})\n\
+                 AND EXISTS (SELECT 1 FROM member WHERE session_id IN ({sessions}))\n\
+                 BEGIN SELECT RAISE(ABORT, 'member sessions require write lock protocol v{protocol}'); END",
+                op.to_uppercase()
+            );
+            triggers.push((name, sql));
+        }
+    }
+    triggers
+}
 
 /// Schema of `harness.sqlite`. `assetpack` keeps its own `ap_` tables in the same file.
 pub const SCHEMA: &str = r#"
@@ -32,7 +82,11 @@ CREATE TABLE IF NOT EXISTS session (
     title           TEXT NOT NULL DEFAULT '',
     active_branch   TEXT NOT NULL DEFAULT 'main',
     created_ms      INTEGER NOT NULL,
-    archived        INTEGER NOT NULL DEFAULT 0
+    archived        INTEGER NOT NULL DEFAULT 0,
+    meta_rev        INTEGER NOT NULL DEFAULT 0,
+    title_source    TEXT NOT NULL DEFAULT 'empty' CHECK (title_source IN ('empty', 'generated', 'agent', 'user')),
+    -- Set once the session claimed its one generated title, so a title is never made twice.
+    title_attempted INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS session_plugin_disabled (
@@ -74,7 +128,8 @@ CREATE TABLE IF NOT EXISTS node (
     CHECK (parent_id IS NULL OR parent_id < id),
     CHECK (call_node_id IS NULL OR call_node_id < id)
 ) STRICT;
-CREATE INDEX IF NOT EXISTS idx_node_session_id ON node(session_id, id);
+-- Unique so a row can name a node together with the session that owns it.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_node_session_id ON node(session_id, id);
 CREATE INDEX IF NOT EXISTS idx_node_parent ON node(parent_id);
 CREATE INDEX IF NOT EXISTS idx_node_gen ON node(gen_id);
 
@@ -209,6 +264,14 @@ CREATE TABLE IF NOT EXISTS node_blob (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_node_blob_content ON node_blob(content_hash);
 
+-- Display size of a stored image, read from its header when the content is stored. Garbage
+-- collection drops it with the content.
+CREATE TABLE IF NOT EXISTS blob_image_size (
+    content_hash    BLOB PRIMARY KEY,
+    width           INTEGER NOT NULL CHECK (width > 0),
+    height          INTEGER NOT NULL CHECK (height > 0)
+) STRICT, WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS upload_pin (
     pin_id          TEXT PRIMARY KEY,
     recipe_hash     BLOB NOT NULL,
@@ -228,6 +291,11 @@ CREATE INDEX IF NOT EXISTS idx_change_log_branch
 CREATE INDEX IF NOT EXISTS idx_change_log_usage
     ON change_log(session_id, json_extract(payload_json, '$.addr.branch'), seq)
     WHERE json_extract(payload_json, '$.ev.type') = 'usage_updated';
+-- Team events by member and team sequence number. A query uses it only when its scope filter is
+-- this predicate word for word.
+CREATE INDEX IF NOT EXISTS idx_change_log_team
+    ON change_log(session_id, json_extract(payload_json, '$.ev.value.seq'))
+    WHERE json_extract(payload_json, '$.ev.scope') IN ('team_mail', 'team_wake', 'team_run');
 
 CREATE TABLE IF NOT EXISTS host_action_pending (
     session_id      INTEGER NOT NULL REFERENCES session(id) ON DELETE CASCADE,
@@ -245,6 +313,86 @@ CREATE TABLE IF NOT EXISTS op_receipt (
     fingerprint     TEXT NOT NULL,
     PRIMARY KEY (session_id, op_id)
 ) STRICT, WITHOUT ROWID;
+
+-- Holds the write protocol of the writer only inside its own write transaction.
+CREATE TABLE IF NOT EXISTS writer_protocol (
+    protocol        INTEGER PRIMARY KEY
+) STRICT;
+
+-- A team. Its lead is a member of it, so the first commit writes both rows.
+CREATE TABLE IF NOT EXISTS team (
+    id               INTEGER PRIMARY KEY,
+    lead_session_id  INTEGER NOT NULL UNIQUE,
+    preset           TEXT NOT NULL,
+    budget           TEXT NOT NULL,
+    receive_external INTEGER NOT NULL DEFAULT 1 CHECK (receive_external IN (0, 1)),
+    seq              INTEGER NOT NULL DEFAULT 0,
+    -- Runs that posts of members started since a person last wrote to the team.
+    wakes            INTEGER NOT NULL DEFAULT 0 CHECK (wakes >= 0),
+    UNIQUE (lead_session_id, id),
+    FOREIGN KEY (lead_session_id, id) REFERENCES member(session_id, team_id)
+        DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+
+-- One row per member session. The row is its identity: only the status and the wait change.
+-- `started_by` is the lead that started the member and `source_node` its call in the lead
+-- session. Both are NULL for the lead.
+CREATE TABLE IF NOT EXISTS member (
+    session_id      INTEGER PRIMARY KEY REFERENCES session(id),
+    team_id         INTEGER NOT NULL REFERENCES team(id),
+    started_by      INTEGER,
+    source_node     INTEGER,
+    status          TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'exited')),
+    wait_for        TEXT,
+    UNIQUE (session_id, team_id),
+    FOREIGN KEY (started_by, team_id) REFERENCES team(lead_session_id, id),
+    FOREIGN KEY (started_by, source_node) REFERENCES node(session_id, id),
+    CHECK ((started_by IS NULL) = (source_node IS NULL))
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_member_team ON member(team_id);
+CREATE TRIGGER IF NOT EXISTS member_identity BEFORE UPDATE OF session_id, team_id, started_by, source_node
+ON member BEGIN SELECT RAISE(ABORT, 'member identity is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS member_kept BEFORE DELETE ON member
+BEGIN SELECT RAISE(ABORT, 'member rows are never deleted'); END;
+CREATE TRIGGER IF NOT EXISTS team_identity BEFORE UPDATE OF id, lead_session_id ON team
+BEGIN SELECT RAISE(ABORT, 'team lead is immutable'); END;
+-- Every run of a member reads its preset from here, so the preset is fixed when the team starts.
+CREATE TRIGGER IF NOT EXISTS team_preset BEFORE UPDATE OF preset ON team
+BEGIN SELECT RAISE(ABORT, 'team preset is immutable'); END;
+
+-- A committed post. `UNIQUE (sender_scope, op)` makes a retry return the first post.
+CREATE TABLE IF NOT EXISTS message (
+    id              INTEGER PRIMARY KEY,
+    sender_scope    TEXT NOT NULL,
+    op              TEXT NOT NULL,
+    body            TEXT NOT NULL,
+    target          TEXT NOT NULL,
+    reply_to        INTEGER REFERENCES message(id),
+    needs_reply     INTEGER NOT NULL DEFAULT 0 CHECK (needs_reply IN (0, 1)),
+    source_node     INTEGER REFERENCES node(id),
+    created_ms      INTEGER NOT NULL,
+    UNIQUE (sender_scope, op)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_message_reply ON message(reply_to) WHERE reply_to IS NOT NULL;
+CREATE TRIGGER IF NOT EXISTS message_sent BEFORE UPDATE ON message
+BEGIN SELECT RAISE(ABORT, 'a committed post is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS message_kept BEFORE DELETE ON message
+BEGIN SELECT RAISE(ABORT, 'a committed post is never deleted'); END;
+
+-- One row per post and member recipient. A post to a person has no delivery. The adopted node
+-- belongs to the recipient session.
+CREATE TABLE IF NOT EXISTS delivery (
+    message_id      INTEGER NOT NULL REFERENCES message(id),
+    recipient       INTEGER NOT NULL REFERENCES member(session_id),
+    status          TEXT NOT NULL CHECK (status IN ('delivered', 'refused', 'picked_up', 'answered')),
+    adopted_node    INTEGER,
+    reason          TEXT,
+    PRIMARY KEY (message_id, recipient),
+    FOREIGN KEY (recipient, adopted_node) REFERENCES node(session_id, id),
+    CHECK ((status IN ('picked_up', 'answered')) = (adopted_node IS NOT NULL)),
+    CHECK ((status = 'refused') = (reason IS NOT NULL))
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_delivery_open ON delivery(recipient, message_id) WHERE status = 'delivered';
 "#;
 
 /// Opens one connection to the shared database with the multi-process settings every connection
@@ -266,7 +414,24 @@ pub fn open(path: &Path) -> Result<Connection, KernelError> {
 /// Runs `body` in one `BEGIN IMMEDIATE` transaction. Every write goes through here so the write
 /// lock is taken up front and a reader never upgrades into `SQLITE_BUSY`. Keep model streams,
 /// tool runs and chunk compression outside `body`.
+///
+/// The transaction records `WRITE_LOCK_PROTOCOL` in `writer_protocol` and removes it before it
+/// commits. Only a transaction that records it can change a member session.
 pub fn write_tx<T>(
+    conn: &mut Connection,
+    body: impl FnOnce(&Transaction<'_>) -> Result<T, KernelError>,
+) -> Result<T, KernelError> {
+    immediate_tx(conn, |tx| {
+        tx.prepare_cached("INSERT INTO writer_protocol (protocol) VALUES (?1)")?
+            .execute([WRITE_LOCK_PROTOCOL])?;
+        let out = body(tx)?;
+        tx.prepare_cached("DELETE FROM writer_protocol")?
+            .execute([])?;
+        Ok(out)
+    })
+}
+
+fn immediate_tx<T>(
     conn: &mut Connection,
     body: impl FnOnce(&Transaction<'_>) -> Result<T, KernelError>,
 ) -> Result<T, KernelError> {
@@ -276,14 +441,13 @@ pub fn write_tx<T>(
     Ok(out)
 }
 
-/// Creates every table and index. Safe to run from several processes at once.
+/// Creates every table, index and trigger, and rebuilds the triggers of an older write protocol.
+/// Safe to run from several processes at once.
 ///
 /// `lock` is the instance lock of this process. Before the transaction that installs the write
 /// lock protocol triggers commits, it confirms that no live process of an older build holds a
 /// lock beside it, and the transaction rolls back if one does.
 pub fn ensure_schema(conn: &mut Connection, lock: &ProcLock) -> Result<(), KernelError> {
-    use rusqlite::OptionalExtension;
-
     // Legacy rename keeps every incoming reference pointed at the replacement table.
     conn.pragma_update(None, "foreign_keys", false)?;
     if let Err(err) = conn.pragma_update(None, "legacy_alter_table", true) {
@@ -291,7 +455,7 @@ pub fn ensure_schema(conn: &mut Connection, lock: &ProcLock) -> Result<(), Kerne
         return Err(err.into());
     }
     let result = (|| -> Result<(), KernelError> {
-        write_tx(conn, |tx| {
+        immediate_tx(conn, |tx| {
             let node_sql: Option<String> = tx
                 .query_row(
                     "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'node'",
@@ -308,6 +472,16 @@ pub fn ensure_schema(conn: &mut Connection, lock: &ProcLock) -> Result<(), Kerne
                      FROM old_node;
                      DROP TABLE old_node;",
                 )?;
+            }
+            let node_session_unique: Option<bool> = tx
+                .query_row(
+                    "SELECT \"unique\" FROM pragma_index_list('node') WHERE name = 'idx_node_session_id'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if node_session_unique == Some(false) {
+                tx.execute_batch("DROP INDEX idx_node_session_id")?;
             }
             tx.execute_batch(SCHEMA)?;
             if !has_column(tx, "exec", "write_target")? {
@@ -329,7 +503,47 @@ pub fn ensure_schema(conn: &mut Connection, lock: &ProcLock) -> Result<(), Kerne
                     ))?;
                 }
             }
-            tx.execute_batch(LOCK_PROTOCOL_TRIGGERS)?;
+            for (name, sql) in protocol_triggers() {
+                let stored: Option<String> = tx
+                    .query_row(
+                        "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = ?1",
+                        [&name],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if stored.as_deref() != Some(sql.as_str()) {
+                    if stored.is_some() {
+                        tx.execute_batch(&format!("DROP TRIGGER {name}"))?;
+                    }
+                    tx.execute_batch(&sql)?;
+                }
+            }
+            if !has_column(tx, "session", "meta_rev")? {
+                // A title from an older build came from a person, so nothing generated replaces
+                // it. The protocol row lets the update reach a team member session.
+                tx.execute_batch(&format!(
+                    "ALTER TABLE session ADD COLUMN meta_rev INTEGER NOT NULL DEFAULT 0;
+                     ALTER TABLE session ADD COLUMN title_source TEXT NOT NULL DEFAULT 'empty'
+                         CHECK (title_source IN ('empty', 'generated', 'agent', 'user'));
+                     INSERT INTO writer_protocol (protocol) VALUES ({WRITE_LOCK_PROTOCOL});
+                     UPDATE session SET title_source = 'user' WHERE title <> '';
+                     DELETE FROM writer_protocol;"
+                ))?;
+            }
+            if !has_column(tx, "team", "wakes")? {
+                tx.execute_batch(
+                    "ALTER TABLE team ADD COLUMN wakes INTEGER NOT NULL DEFAULT 0 CHECK (wakes >= 0);",
+                )?;
+            }
+            if !has_column(tx, "session", "title_attempted")? {
+                // A session with a title needs no generated one.
+                tx.execute_batch(&format!(
+                    "ALTER TABLE session ADD COLUMN title_attempted INTEGER NOT NULL DEFAULT 0;
+                     INSERT INTO writer_protocol (protocol) VALUES ({WRITE_LOCK_PROTOCOL});
+                     UPDATE session SET title_attempted = 1 WHERE title_source <> 'empty';
+                     DELETE FROM writer_protocol;"
+                ))?;
+            }
             if !has_column(tx, "host_action_pending", "state")? {
                 tx.execute_batch(
                     "ALTER TABLE host_action_pending ADD COLUMN state TEXT NOT NULL

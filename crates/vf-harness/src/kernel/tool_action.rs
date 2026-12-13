@@ -460,6 +460,7 @@ mod tests {
                 order: 0,
                 item: Item::Tool(counter.clone()),
             }])),
+            streams: None,
         })
         .unwrap();
         let addr = kernel

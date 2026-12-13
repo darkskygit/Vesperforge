@@ -126,6 +126,37 @@ pub struct ApprovalId {
     pub fingerprint: String,
 }
 
+/// The run that asked for an approval. A subtask approval also shows on its parked ancestors,
+/// so the source names the branch, run and principal of the actual call.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ApprovalSource {
+    pub addr: SessionAddr,
+    pub run_id: i64,
+    pub principal: String,
+}
+
+/// Why a branch's run cannot go on. Each kind comes from a wait the kernel recorded, never from idle time.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitKind {
+    /// The driver parked the run until the user replies.
+    User,
+    /// A tool call waits for a human decision. `request_id` is the call node.
+    Approval,
+    /// The run waits for the subtask on branch `target`.
+    Join,
+}
+
+/// One wait edge from the branch's run. An idle branch has none.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct WaitFor {
+    pub kind: WaitKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<i64>,
+}
+
 /// Human decision on a pending approval.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -183,6 +214,34 @@ host_actions! {
     RetryPlugin => "retry_plugin",
 }
 
+/// The access every run of a team works under. Read-only and workspace write keep the network
+/// off. Full access needs a host that opens it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamPreset {
+    ReadOnly,
+    WorkspaceWrite,
+    Full,
+}
+
+impl TeamPreset {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::WorkspaceWrite => "workspace_write",
+            Self::Full => "full",
+        }
+    }
+}
+
+/// One run a person stops, as the team snapshot showed it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopTarget {
+    pub session: String,
+    pub run: i64,
+    pub epoch: i64,
+}
+
 /// Transport independent command accepted by the session kernel. It carries no credentials.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -214,6 +273,18 @@ pub enum KernelCommand {
     Resolve {
         approval: ApprovalId,
         decision: ApprovalDecision,
+    },
+    /// Picks a model of the launch catalog and a reasoning effort for the next run of an idle
+    /// branch. `effort` names one of the model's efforts or `auto`. Without it a model change
+    /// resets the effort to `auto` and the same model keeps its effort. `expected_head` is the
+    /// head the caller read, so a change made from a stale view fails.
+    SelectModel {
+        addr: SessionAddr,
+        op: OpId,
+        expected_head: Option<i64>,
+        model: String,
+        #[serde(default)]
+        effort: Option<String>,
     },
     Compact {
         addr: SessionAddr,
@@ -251,6 +322,47 @@ pub enum KernelCommand {
         action_id: String,
         #[serde(default)]
         input: Value,
+    },
+    /// Starts a team in `workspace`: its lead, the preset of all its runs and the person's first
+    /// post to the lead, in one commit.
+    CreateTeam {
+        op: OpId,
+        workspace: String,
+        preset: TeamPreset,
+        brief: String,
+    },
+    /// A person's post from the chat of `team`. A target is `lead`, `everyone`, the session of one
+    /// member or the lead session of another team. The recipients are fixed when the post commits,
+    /// and each one gets its own delivery status.
+    Post {
+        op: OpId,
+        team: i64,
+        targets: Vec<String>,
+        body: String,
+        #[serde(default)]
+        reply_to: Option<i64>,
+        #[serde(default)]
+        needs_reply: bool,
+    },
+    /// Stops the runs a person saw in the snapshot of `team`. A target whose run ended or that a
+    /// newer turn replaced is skipped.
+    StopMembers {
+        team: i64,
+        targets: Vec<StopTarget>,
+    },
+    /// Turns on or off whether `team` takes posts from other teams. Setting the same value again
+    /// changes nothing, and the last setting wins.
+    SetExternalInbox {
+        team: i64,
+        enabled: bool,
+    },
+    /// Copies the committed path from the root to `node` on `addr` into a new fine-grained session
+    /// in the workspace `cwd`. The copy holds history only, and the source goes on.
+    CopyPath {
+        addr: SessionAddr,
+        op: OpId,
+        node: i64,
+        cwd: String,
     },
 }
 
@@ -485,6 +597,50 @@ mod tests {
     }
 
     #[test]
+    fn wait_edges_and_approval_source_keep_their_wire_shape() -> Result<(), serde_json::Error> {
+        let edges = vec![
+            WaitFor {
+                kind: WaitKind::User,
+                target: None,
+                request_id: None,
+            },
+            WaitFor {
+                kind: WaitKind::Approval,
+                target: None,
+                request_id: Some(12),
+            },
+            WaitFor {
+                kind: WaitKind::Join,
+                target: Some("b1".to_owned()),
+                request_id: None,
+            },
+        ];
+        let wire = json!([
+            {"kind": "user"},
+            {"kind": "approval", "request_id": 12},
+            {"kind": "join", "target": "b1"},
+        ]);
+        assert_eq!(serde_json::to_value(&edges)?, wire);
+        assert_eq!(serde_json::from_value::<Vec<WaitFor>>(wire)?, edges);
+        let source = ApprovalSource {
+            addr: SessionAddr {
+                session: "s1".to_owned(),
+                branch: "b1".to_owned(),
+            },
+            run_id: 2,
+            principal: "child:1>2".to_owned(),
+        };
+        let wire = json!({
+            "addr": {"session": "s1", "branch": "b1"},
+            "run_id": 2,
+            "principal": "child:1>2",
+        });
+        assert_eq!(serde_json::to_value(&source)?, wire);
+        assert_eq!(serde_json::from_value::<ApprovalSource>(wire)?, source);
+        Ok(())
+    }
+
+    #[test]
     fn kernel_commands_and_envelope_roundtrip_json() {
         let addr = SessionAddr {
             session: "s1".to_owned(),
@@ -529,6 +685,13 @@ mod tests {
                 },
                 decision: ApprovalDecision::Deny,
             },
+            KernelCommand::SelectModel {
+                addr: addr.clone(),
+                op: op(),
+                expected_head: None,
+                model: "org/alternate".to_owned(),
+                effort: Some("high".to_owned()),
+            },
             KernelCommand::Compact {
                 addr: addr.clone(),
                 op: op(),
@@ -552,6 +715,38 @@ mod tests {
                 view_revision: 4,
                 action_id: "rerun".to_owned(),
                 input: json!({}),
+            },
+            KernelCommand::CreateTeam {
+                op: op(),
+                workspace: "/work".to_owned(),
+                preset: TeamPreset::WorkspaceWrite,
+                brief: "plan the release".to_owned(),
+            },
+            KernelCommand::Post {
+                op: op(),
+                team: 1,
+                targets: vec!["lead".to_owned(), "member-1".to_owned()],
+                body: "go on".to_owned(),
+                reply_to: Some(4),
+                needs_reply: false,
+            },
+            KernelCommand::StopMembers {
+                team: 1,
+                targets: vec![StopTarget {
+                    session: "member-1".to_owned(),
+                    run: 7,
+                    epoch: 2,
+                }],
+            },
+            KernelCommand::SetExternalInbox {
+                team: 1,
+                enabled: false,
+            },
+            KernelCommand::CopyPath {
+                addr: addr.clone(),
+                op: op(),
+                node: 9,
+                cwd: "/elsewhere".to_owned(),
             },
         ];
         for cmd in commands {

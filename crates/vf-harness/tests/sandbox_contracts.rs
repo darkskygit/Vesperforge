@@ -4,7 +4,9 @@ use std::path::Path;
 
 use vf_harness::sandbox::linux::{SeccompArch, SockFilter, network_filter};
 use vf_harness::sandbox::seatbelt::{profile, quote_path};
-use vf_harness::sandbox::{DenialEvidence, SandboxError, SandboxKind, SandboxMode, SandboxPolicy};
+use vf_harness::sandbox::{
+    DenialEvidence, RunPolicy, SandboxError, SandboxKind, SandboxMode, SandboxPolicy,
+};
 
 #[test]
 fn seatbelt_profiles_scope_writes_and_network() {
@@ -239,6 +241,7 @@ async fn built_in_file_tools_follow_read_only_and_read_exclusions() {
     std::fs::write(&open, "public").unwrap();
     let ctx = ToolCtx {
         workspace: root.clone(),
+        run: RunPolicy::HOST,
     };
 
     for mode in [SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite] {
@@ -301,7 +304,10 @@ async fn built_in_read_and_write_share_additional_roots() {
         .additional_writable_roots
         .push(extra.to_str().unwrap().into());
     let tools = core_tools_with_sandbox_policy(Some(policy));
-    let ctx = ToolCtx { workspace: root };
+    let ctx = ToolCtx {
+        workspace: root,
+        run: RunPolicy::HOST,
+    };
     let target = extra.join("file.txt");
     let write = tools
         .iter()
@@ -422,7 +428,10 @@ esac
             overlay.denied_read_paths.push("/guest/blocked".into());
             Self {
                 _dir: dir,
-                ctx: ToolCtx { workspace },
+                ctx: ToolCtx {
+                    workspace,
+                    run: RunPolicy::HOST,
+                },
                 runner,
                 policy: base.tighten(&overlay),
             }
@@ -770,6 +779,7 @@ mod native {
             .unwrap();
         let ctx = ToolCtx {
             workspace: workspace.to_owned(),
+            run: RunPolicy::HOST,
         };
         tool.call(json!({ "command": command, "timeout_ms": 10000 }), &ctx)
             .await
@@ -949,7 +959,10 @@ mod native {
             .iter()
             .find(|tool| tool.spec().name == "read")
             .unwrap();
-        let ctx = ToolCtx { workspace: home };
+        let ctx = ToolCtx {
+            workspace: home,
+            run: RunPolicy::HOST,
+        };
         let denied = read.call(json!({ "path": ".ssh/test.txt" }), &ctx).await;
         let evidence = assert_denial(&denied, "filesystem");
         assert_eq!(evidence["target_hint"], path.to_str().unwrap());

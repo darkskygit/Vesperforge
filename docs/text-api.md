@@ -122,6 +122,56 @@ errors) or an `error` chunk followed by `[DONE]` once streaming has started.
 Chat history is supplied through `messages` on each call. The synchronous
 `vesperforge` CLI continues to invoke checkpoint execution directly.
 
+## Cache probe
+
+`POST /vf/v1/cache/probe` estimates how much of a request's prompt a stored
+snapshot would restore if the request ran now. The body is
+`{"api": "responses" | "chat_completions", "request": {...}}`, where `request`
+is the body that would go to `POST /v1/responses` or
+`POST /v1/chat/completions`. The route uses the same authentication and body
+limit as those routes. It parses the request, reads the history that
+`previous_response_id` makes visible and renders the prompt the same way. It
+reads only state the server already holds: the resident model's plan and the
+context store index, plus the small record that locates a shared snapshot
+prefix. It validates a JSON Schema format but does not compile the output
+grammar. It does not load a model, check streamed weight files, read snapshot
+payloads, take a lane or memory grant, mark history or snapshots as used, or
+write either store. It reads the parent chain in one read transaction on a
+separate read-only database connection. Probes take no preparation permit and
+run under their own limit of `max_preparations` concurrent probes. A probe
+beyond that limit returns 429 `queue_full`. Probes still share CPU and the
+blocking thread pool with real requests.
+
+The response is `{"status", "input_tokens", "reusable_tokens"}`:
+
+| `status` | Meaning | `reusable_tokens` |
+|---|---|---|
+| `estimated` | The model is resident and the index holds the snapshot the request would pick now | Tokens that snapshot covers, `0` without a match |
+| `disabled` | No context store is configured or the checkpoint has no snapshot keys | `0` |
+| `unknown` | The model is not resident, so its snapshot keys are not known | `null` |
+
+`input_tokens` counts the rendered prompt. `reusable_tokens` comes from the
+same snapshot choice a running request makes, so it ends at a 256-token
+prefill boundary and includes snapshots that shared cohort prefill wrote in
+`auto` mode. The probe sees only durable snapshots, as an HTTP request does,
+never temporary snapshots of a WebSocket connection.
+
+The result is a hint and not a promise. A real request can still differ:
+
+- The cache, the resident model and its plan can change before the request
+  runs, and the probe reserves nothing.
+- An indexed snapshot can fail to restore, for example when an anchor part
+  is missing, a payload is damaged or the import fails. The request then
+  prefills from zero and reports no cached tokens.
+- Checks that need admission or the weights run only for the real request:
+  model loading and memory limits, a changed checkpoint or streamed weight
+  file, and output grammar compilation. A probe can return `unknown` or an
+  estimate for a request that the real route then rejects.
+
+Read the actual reuse from the response usage:
+`usage.input_tokens_details.cached_tokens` on Responses and
+`usage.prompt_tokens_details.cached_tokens` on Chat Completions.
+
 ## Dialects and replay
 
 The text dialects interpret control tokens by token ID. The active

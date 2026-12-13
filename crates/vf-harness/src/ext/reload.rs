@@ -12,7 +12,9 @@ use serde_json::Value;
 use tokio::process::{Child, Command};
 use vf_harness_proto::ext::{Origin, PluginRunner, SandboxMode};
 
-use crate::sandbox::{SandboxBackend, SandboxKind, SandboxPolicy, default_backend};
+use crate::sandbox::{
+    RunPolicy, SandboxBackend, SandboxKind, SandboxPolicy, default_backend, effective_run_policy,
+};
 
 use super::breaker::{CircuitBreaker, Health};
 use super::decl::{CliTemplateTool, Rules, TryReport};
@@ -107,16 +109,20 @@ impl PluginHost {
         self.trust.previous_version(workspace, id, hash)
     }
 
+    /// The boundary plugin processes of `workspace` run under. It is part of the policy revision.
     pub(crate) fn policy_for(&self, workspace: &Path) -> io::Result<SandboxPolicy> {
-        if let Some(policy) = &self.policy {
-            return Ok(policy.clone());
-        }
-        let root = workspace
-            .canonicalize()?
-            .into_os_string()
-            .into_string()
-            .map_err(|_| io::Error::other("sandbox workspace path must be UTF-8"))?;
-        Ok(SandboxPolicy::workspace_write(root))
+        self.run_boundary(workspace, RunPolicy::HOST)
+    }
+
+    /// The boundary of a run with preset `run` in `workspace`, under the same host ceiling as
+    /// the plugin processes, so the two compare as like for like.
+    pub(crate) fn run_boundary(
+        &self,
+        workspace: &Path,
+        run: RunPolicy,
+    ) -> io::Result<SandboxPolicy> {
+        effective_run_policy(self.policy.as_ref(), run, &workspace.canonicalize()?)
+            .map_err(io::Error::other)
     }
 
     pub fn breaker_for(&self, workspace: &Path) -> io::Result<Arc<CircuitBreaker>> {
@@ -206,6 +212,8 @@ pub(crate) struct PluginGate {
     pub workspace: PathBuf,
     pub plugin_id: String,
     pub hash: String,
+    /// Sandbox boundary the plugin's tools, services and processes were built under.
+    pub boundary: SandboxPolicy,
     directory: PathBuf,
     staging_trust: AtomicBool,
     requires_trust: bool,
@@ -551,6 +559,7 @@ async fn prepare(
         workspace: content.workspace,
         plugin_id: manifest.id.clone(),
         hash: content.hash,
+        boundary: policy.clone(),
         directory: content.directory,
         staging_trust: AtomicBool::new(staging_trust),
         requires_trust: has_surfaces || executable || (!allow_declarative && !is_service),

@@ -12,6 +12,8 @@ const params = new URLSearchParams(window.location.search);
 const safeMode = params.get("safe") === "1";
 const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
 const reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+const reducedTransparencyQuery = window.matchMedia("(prefers-reduced-transparency: reduce)");
+const realNow = Performance.prototype.now.bind(performance);
 const macKeyboard = navigator.platform.includes("Mac");
 
 let client = null;
@@ -27,6 +29,95 @@ let securityDialogOpen = false;
 const MAX_IFRAME_QUEUE = 64;
 const surfaceFrames = new Map();
 const measuredKeys = new Set();
+const MAX_SCENE_IMAGES = 16;
+const MAX_BITMAP_EDGE = 512;
+const INLINE_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const sceneImages = new Map();
+let loadingSceneImages = false;
+let canLoadImages = false;
+let sceneImageRevision = 0;
+let glassMode = "auto";
+let themePreference = "system";
+let glassCache = null;
+
+function effectiveDark() {
+  if (themePreference === "dark") return true;
+  if (themePreference === "light") return false;
+  return darkQuery.matches;
+}
+let glassFrameBudget = null;
+let glassLastCost = 0;
+let autoGlassTooSlow = false;
+const SANS_FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif';
+const MONO_FONT = 'ui-monospace, "SF Mono", Menlo, Consolas, monospace';
+
+function canvasFont(size, mono, weight, italic) {
+  return `${italic ? "italic " : ""}${weight} ${size}px ${mono ? MONO_FONT : SANS_FONT}`;
+}
+
+function seedTextWidths() {
+  const ascii = Array.from({ length: 95 }, (_, index) => String.fromCodePoint(0x20 + index)).join("");
+  const chars = ascii + "…·—–→←↑↓⌘⇧⌥⏎✓×−中😀";
+  const glyphs = [...chars];
+  const size = 100;
+  const faces = [];
+  ctx.save();
+  try {
+    for (const mono of [false, true]) {
+      for (const weight of [400, 500, 600]) {
+        ctx.font = canvasFont(size, mono, weight, false);
+        const advances = glyphs.map(glyph => ctx.measureText(glyph).width);
+        faces.push({ mono, weight, size_px: size, chars, advances });
+      }
+    }
+  } finally {
+    ctx.restore();
+  }
+  client.set_measured_widths_json(jsonBody({ faces }));
+}
+
+// Icon outlines on a 16 px grid as [stroke, fill] SVG path data. The ids match `IconId` in vf-gpui.
+const ICON_PATHS = {
+  sidebar: ["M5 3h6a2.75 2.75 0 0 1 2.75 2.75v4.5a2.75 2.75 0 0 1-2.75 2.75h-6a2.75 2.75 0 0 1-2.75-2.75v-4.5a2.75 2.75 0 0 1 2.75-2.75zM6.25 3v10", ""],
+  inspector: ["M5 3h6a2.75 2.75 0 0 1 2.75 2.75v4.5a2.75 2.75 0 0 1-2.75 2.75h-6a2.75 2.75 0 0 1-2.75-2.75v-4.5a2.75 2.75 0 0 1 2.75-2.75zM9.75 3v10", ""],
+  plus: ["M8 3.5v9M3.5 8h9", ""],
+  compose: ["M13 8.75v2.5A1.75 1.75 0 0 1 11.25 13h-6.5A1.75 1.75 0 0 1 3 11.25v-6.5A1.75 1.75 0 0 1 4.75 3h2.5M10.9 2.6l2.5 2.5-4.9 4.9-2.8.3.3-2.8z", ""],
+  chev_down: ["M4.5 6.25 8 9.75l3.5-3.5", ""],
+  chev_right: ["M6.25 4.5 9.75 8l-3.5 3.5", ""],
+  chev_left: ["M9.75 4.5 6.25 8l3.5 3.5", ""],
+  branch: ["M3.25 3.75a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0zM3.25 12.25a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0zM9.75 5.25a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0zM4.75 5.25v5.5M11.25 6.75c0 2.75-6.5 1.25-6.5 4", ""],
+  fork: ["M3 3.5a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0zM10 3.5a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0zM6.5 12.5a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0zM4.5 5v1c0 2 3.5 1.75 3.5 3.75V11M11.5 5v1c0 2-3.5 1.75-3.5 3.75", ""],
+  check: ["M3.5 8.5l3 3 6-7", ""],
+  check_circle: ["M2.25 8a5.75 5.75 0 1 0 11.5 0a5.75 5.75 0 1 0-11.5 0zM5.5 8.25l1.75 1.75L10.6 6.2", ""],
+  x: ["M4.25 4.25l7.5 7.5M11.75 4.25l-7.5 7.5", ""],
+  shield: ["M8 2.25l4.75 1.75v3.75c0 2.9-2 4.9-4.75 6-2.75-1.1-4.75-3.1-4.75-6V4z", ""],
+  shield_check: ["M8 2.25l4.75 1.75v3.75c0 2.9-2 4.9-4.75 6-2.75-1.1-4.75-3.1-4.75-6V4zM5.9 8l1.5 1.5 2.8-3", ""],
+  lifebuoy: ["M2.25 8a5.75 5.75 0 1 0 11.5 0a5.75 5.75 0 1 0-11.5 0zM5.75 8a2.25 2.25 0 1 0 4.5 0a2.25 2.25 0 1 0-4.5 0zM4 4l2.4 2.4M12 4 9.6 6.4M4 12l2.4-2.4M12 12 9.6 9.6", ""],
+  plugins: ["M3.75 2.5h2a1.25 1.25 0 0 1 1.25 1.25v2a1.25 1.25 0 0 1-1.25 1.25h-2a1.25 1.25 0 0 1-1.25-1.25v-2a1.25 1.25 0 0 1 1.25-1.25zM3.75 9h2a1.25 1.25 0 0 1 1.25 1.25v2a1.25 1.25 0 0 1-1.25 1.25h-2a1.25 1.25 0 0 1-1.25-1.25v-2a1.25 1.25 0 0 1 1.25-1.25zM10.25 9h2a1.25 1.25 0 0 1 1.25 1.25v2a1.25 1.25 0 0 1-1.25 1.25h-2a1.25 1.25 0 0 1-1.25-1.25v-2a1.25 1.25 0 0 1 1.25-1.25zM11.25 2.1l2.65 2.65-2.65 2.65L8.6 4.75z", ""],
+  arrow_down: ["M8 3.25v9.5M4 8.75l4 4 4-4", ""],
+  stop: ["", "M6.25 4.5h3.5a1.75 1.75 0 0 1 1.75 1.75v3.5a1.75 1.75 0 0 1-1.75 1.75h-3.5a1.75 1.75 0 0 1-1.75-1.75v-3.5a1.75 1.75 0 0 1 1.75-1.75z"],
+  terminal: ["M4.5 3h7a2.5 2.5 0 0 1 2.5 2.5v5a2.5 2.5 0 0 1-2.5 2.5h-7a2.5 2.5 0 0 1-2.5-2.5v-5a2.5 2.5 0 0 1 2.5-2.5zM5 6.5 7 8l-2 1.5M8.75 10h2.25", ""],
+  file: ["M4 3.75A1.25 1.25 0 0 1 5.25 2.5H9l3 3v6.75a1.25 1.25 0 0 1-1.25 1.25h-5.5A1.25 1.25 0 0 1 4 12.25zM9 2.5v3h3", ""],
+  file_plus: ["M4 3.75A1.25 1.25 0 0 1 5.25 2.5H9l3 3v6.75a1.25 1.25 0 0 1-1.25 1.25h-5.5A1.25 1.25 0 0 1 4 12.25zM9 2.5v3h3M8 7.75v3.5M6.25 9.5h3.5", ""],
+  pencil: ["M10.6 2.9l2.5 2.5-7.1 7.1-3 .5.5-3zM9.2 4.3l2.5 2.5", ""],
+  eye: ["M1.75 8S4.1 3.75 8 3.75 14.25 8 14.25 8 11.9 12.25 8 12.25 1.75 8 1.75 8zM6.1 8a1.9 1.9 0 1 0 3.8 0a1.9 1.9 0 1 0-3.8 0z", ""],
+  undo: ["M5.5 3.25 2.75 6l2.75 2.75M2.75 6h6.5a3.5 3.5 0 0 1 0 7h-3", ""],
+  copy: ["M7.5 5.5h4a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2zM3 10.25v-6A1.25 1.25 0 0 1 4.25 3h6", ""],
+  more: ["", "M2.4 8a1.1 1.1 0 1 0 2.2 0a1.1 1.1 0 1 0-2.2 0zM6.9 8a1.1 1.1 0 1 0 2.2 0a1.1 1.1 0 1 0-2.2 0zM11.4 8a1.1 1.1 0 1 0 2.2 0a1.1 1.1 0 1 0-2.2 0z"],
+  spark: ["M7.25 2.5l1.3 3.45L12 7.25 8.55 8.55 7.25 12 5.95 8.55 2.5 7.25l3.45-1.3zM12.25 10.5v3M10.75 12h3", ""],
+  chip: ["M6 4h4a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2zM6.25 1.75V4M9.75 1.75V4M6.25 12v2.25M9.75 12v2.25M1.75 6.25H4M1.75 9.75H4M12 6.25h2.25M12 9.75h2.25", ""],
+  logout: ["M6.5 13H4.25A1.25 1.25 0 0 1 3 11.75v-7.5A1.25 1.25 0 0 1 4.25 3H6.5M10 5l3 3-3 3M13 8H6.5", ""],
+  warning: ["M8 2.6 14 13H2zM8 6.5v3.25", "M7.4 11.25a.6 .6 0 1 0 1.2 0a.6 .6 0 1 0-1.2 0z"],
+  clock: ["M2.25 8a5.75 5.75 0 1 0 11.5 0a5.75 5.75 0 1 0-11.5 0zM8 4.75V8l2.1 1.5", ""],
+  sliders: ["M2.5 5h4M9.5 5h4M2.5 11h2M7.5 11h6M6.5 5a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0zM4.5 11a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0z", ""],
+  image: ["M4.75 3h6.5a2.25 2.25 0 0 1 2.25 2.25v5.5a2.25 2.25 0 0 1-2.25 2.25h-6.5a2.25 2.25 0 0 1-2.25-2.25v-5.5a2.25 2.25 0 0 1 2.25-2.25zM5 6.5a1 1 0 1 0 2 0a1 1 0 1 0-2 0zM3 11.5l3.25-3 2.5 2 2-1.5 2.5 2.25", ""],
+  user: ["M5.5 5.5a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0zM3 13.25c.6-2.4 2.6-3.6 5-3.6s4.4 1.2 5 3.6", ""],
+  globe: ["M2.25 8a5.75 5.75 0 1 0 11.5 0a5.75 5.75 0 1 0-11.5 0zM2.25 8h11.5M8 2.25c2 2 2 9.5 0 11.5M8 2.25c-2 2-2 9.5 0 11.5", ""],
+  box: ["M8 2.25l5.25 2.9v5.7L8 13.75l-5.25-2.9v-5.7zM2.75 5.15 8 8l5.25-2.85M8 8v5.75", ""],
+  pause: ["M5.75 4v8M10.25 4v8", ""],
+};
+const icons = new Map(Object.entries(ICON_PATHS).map(([id, [stroke, fill]]) =>
+  [id, { stroke: stroke && new Path2D(stroke), fill: fill && new Path2D(fill) }]));
 
 function createInstanceOpPrefix() {
   if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") {
@@ -118,6 +209,7 @@ function scheduleRender(widthCorrection = false) {
 
 function renderFrame(widthCorrection) {
   if (!client || !ctx) return;
+  const started = realNow();
   const w = window.innerWidth;
   const h = window.innerHeight;
   const dpr = window.devicePixelRatio || 1;
@@ -156,17 +248,22 @@ function renderFrame(widthCorrection) {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
 
+  syncSceneImages(frame.scene.commands);
   const missingWidths = [];
-  for (const cmd of frame.scene.commands) {
-    drawCommand(ctx, cmd, missingWidths);
-  }
+  drawScene(frame.scene.commands, dpr, missingWidths);
   ctx.restore();
+  if (glassMode === "auto" && glassCache) {
+    glassLastCost = realNow() - started;
+    checkGlassBudget();
+  }
 
   if (missingWidths.length > 0) {
     try {
-      client.set_measured_widths_json(jsonBody(missingWidths));
+      client.set_measured_widths_json(jsonBody({ strings: missingWidths }));
       if (!widthCorrection) scheduleRender(true);
-    } catch (_) {}
+    } catch (err) {
+      console.error("set_measured_widths failed", err);
+    }
   }
 
   canvas.style.cursor = frame.scene.cursor || "default";
@@ -176,9 +273,123 @@ function renderFrame(widthCorrection) {
   }
 }
 
-function drawRoundedRect(c, rect, radius) {
+function dropSceneImage(hash, entry) {
+  sceneImages.delete(hash);
+  entry.controller?.abort();
+  entry.bitmap?.close();
+  sceneImageRevision += 1;
+}
+
+function clearSceneImages() {
+  for (const [hash, entry] of sceneImages) dropSceneImage(hash, entry);
+}
+
+function syncSceneImages(commands) {
+  if (!canLoadImages || addressLoad) return;
+  let visible;
+  for (const cmd of commands) {
+    if (cmd.op === "image" && typeof cmd.hash === "string" &&
+        cmd.hash.length === 64 && !/[^0-9a-f]/.test(cmd.hash)) {
+      visible ??= new Set();
+      visible.add(cmd.hash);
+      if (visible.size === MAX_SCENE_IMAGES) break;
+    }
+  }
+  for (const [hash, entry] of sceneImages) {
+    if (!visible?.has(hash)) dropSceneImage(hash, entry);
+  }
+  if (!visible) return;
+  for (const hash of visible) {
+    if (!sceneImages.has(hash)) sceneImages.set(hash, { state: "queued" });
+  }
+  if (sceneImages.size > 0) void loadSceneImages();
+}
+
+async function decodeSceneImage(blob) {
+  const source = await createImageBitmap(blob);
+  const edge = Math.max(source.width, source.height);
+  if (edge <= MAX_BITMAP_EDGE) return source;
+  try {
+    return await createImageBitmap(source, {
+      resizeWidth: Math.max(1, Math.round(source.width * MAX_BITMAP_EDGE / edge)),
+      resizeHeight: Math.max(1, Math.round(source.height * MAX_BITMAP_EDGE / edge)),
+      resizeQuality: "high",
+    });
+  } finally {
+    source.close();
+  }
+}
+
+// Read one blob at a time so only one original is being decoded or resized.
+async function loadSceneImages() {
+  if (loadingSceneImages) return;
+  loadingSceneImages = true;
+  try {
+    for (const [hash, entry] of sceneImages) {
+      if (entry.state !== "queued") continue;
+      entry.state = "loading";
+      const controller = new AbortController();
+      entry.controller = controller;
+      try {
+        const res = await fetch(`/blob/${hash}`, {
+          mode: "same-origin", credentials: "same-origin", redirect: "error", signal: controller.signal,
+        });
+        if (!res.ok || !INLINE_IMAGE_TYPES.has(res.headers.get("content-type"))) {
+          entry.state = "failed";
+          continue;
+        }
+        const blob = await res.blob();
+        if (sceneImages.get(hash) !== entry) continue;
+        const bitmap = await decodeSceneImage(blob);
+        if (sceneImages.get(hash) === entry) {
+          entry.bitmap = bitmap;
+          entry.state = "ready";
+        } else {
+          bitmap.close();
+        }
+      } catch (_) {
+        entry.state = "failed";
+      } finally {
+        entry.controller = null;
+        if (sceneImages.get(hash) === entry) {
+          sceneImageRevision += 1;
+          scheduleRender();
+        }
+      }
+    }
+  } finally {
+    loadingSceneImages = false;
+  }
+}
+
+function drawSceneImage(c, { hash, rect }) {
+  const entry = sceneImages.get(hash);
+  if (entry?.bitmap) {
+    const { bitmap } = entry;
+    const scale = Math.min(rect.w / bitmap.width, rect.h / bitmap.height);
+    const w = bitmap.width * scale;
+    const h = bitmap.height * scale;
+    c.drawImage(bitmap, rect.x + (rect.w - w) / 2, rect.y + (rect.h - h) / 2, w, h);
+    return;
+  }
+  const style = getComputedStyle(canvas);
+  c.save();
+  c.strokeStyle = style.getPropertyValue("--sep").trim();
+  c.lineWidth = 1;
+  drawRoundedRect(c, rect, 8);
+  c.stroke();
+  if (!entry || entry.state === "failed") {
+    const size = Math.min(20, rect.w, rect.h);
+    drawIcon(c, {
+      id: "image", color: style.getPropertyValue("--ink-3").trim(), stroke: 1.5,
+      rect: { x: rect.x + (rect.w - size) / 2, y: rect.y + (rect.h - size) / 2, w: size, h: size },
+    });
+  }
+  c.restore();
+}
+
+function traceRoundedRect(c, rect, radius) {
   const r = Math.min(radius, rect.w * 0.5, rect.h * 0.5);
-  c.beginPath();
   if (r <= 0) {
     c.rect(rect.x, rect.y, rect.w, rect.h);
   } else {
@@ -186,7 +397,270 @@ function drawRoundedRect(c, rect, radius) {
   }
 }
 
-function drawCommand(c, cmd, missingWidths) {
+function drawRoundedRect(c, rect, radius) {
+  c.beginPath();
+  traceRoundedRect(c, rect, radius);
+}
+
+const GLASS_PAD = 22;
+const GLASS_DOWNSAMPLE = 12;
+const GLASS_STYLE = {
+  light: {
+    edge: ["rgba(255, 255, 255, 0.95)", "rgba(255, 255, 255, 0.30)"],
+    saturation: 1.6,
+    regular: [[0.5, 1, 0.10], [4, 14, 0.09]],
+    thick: [[1, 2, 0.10], [14, 40, 0.17]],
+    shadow: "13, 23, 32",
+  },
+  dark: {
+    edge: ["rgba(255, 255, 255, 0.22)", "rgba(255, 255, 255, 0.05)"],
+    saturation: 1.5,
+    regular: [[0.5, 1, 0.40], [6, 18, 0.34]],
+    thick: [[1, 2, 0.40], [16, 44, 0.50]],
+    shadow: "0, 0, 0",
+  },
+};
+
+export function setGlassMode(mode) {
+  if (!["auto", "translucent", "solid"].includes(mode) || mode === glassMode) return;
+  glassMode = mode;
+  autoGlassTooSlow = false;
+  scheduleRender();
+}
+
+function checkGlassBudget() {
+  if (glassFrameBudget === null) {
+    glassFrameBudget = 0;
+    requestAnimationFrame(() => {
+      const first = document.timeline.currentTime;
+      requestAnimationFrame(() => {
+        glassFrameBudget = document.timeline.currentTime - first;
+        checkGlassBudget();
+      });
+    });
+  } else if (glassMode === "auto" && glassCache && !reducedTransparencyQuery.matches &&
+      glassFrameBudget > 0 && glassLastCost > glassFrameBudget && !autoGlassTooSlow) {
+    autoGlassTooSlow = true;
+    scheduleRender();
+  }
+}
+
+function sampleGlass(rect, dpr, saturation) {
+  const x = Math.max(0, Math.floor((rect.x - GLASS_PAD) * dpr));
+  const y = Math.max(0, Math.floor((rect.y - GLASS_PAD) * dpr));
+  const right = Math.min(canvas.width, Math.ceil((rect.x + rect.w + GLASS_PAD) * dpr));
+  const bottom = Math.min(canvas.height, Math.ceil((rect.y + rect.h + GLASS_PAD) * dpr));
+  const w = right - x;
+  const h = bottom - y;
+  if (w <= 0 || h <= 0) return null;
+  const buffer = document.createElement("canvas");
+  buffer.width = Math.ceil(w / dpr / GLASS_DOWNSAMPLE);
+  buffer.height = Math.ceil(h / dpr / GLASS_DOWNSAMPLE);
+  const sample = buffer.getContext("2d", { willReadFrequently: true });
+  sample.imageSmoothingQuality = "high";
+  sample.drawImage(canvas, x, y, w, h, 0, 0, buffer.width, buffer.height);
+  // Adjust saturation on the small sample so the same material works without Canvas filters.
+  const pixels = sample.getImageData(0, 0, buffer.width, buffer.height);
+  const { data } = pixels;
+  for (let i = 0; i < data.length; i += 4) {
+    const gray = data[i] * 0.213 + data[i + 1] * 0.715 + data[i + 2] * 0.072;
+    data[i] = gray + saturation * (data[i] - gray);
+    data[i + 1] = gray + saturation * (data[i + 1] - gray);
+    data[i + 2] = gray + saturation * (data[i + 2] - gray);
+  }
+  sample.putImageData(pixels, 0, 0);
+  return { buffer, x: x / dpr, y: y / dpr, w: w / dpr, h: h / dpr };
+}
+
+// Each glass surface samples the same content before any overlay is painted.
+function drawScene(commands, dpr, missingWidths) {
+  let firstOverlay = 0;
+  for (; firstOverlay < commands.length; firstOverlay += 1) {
+    const cmd = commands[firstOverlay];
+    if (cmd.op === "glass") break;
+    drawCommand(ctx, cmd, missingWidths);
+  }
+  if (firstOverlay === commands.length) {
+    glassCache = null;
+    return;
+  }
+
+  const properties = getComputedStyle(canvas);
+  const darkNow = effectiveDark();
+  const style = GLASS_STYLE[darkNow ? "dark" : "light"];
+  const translucent = glassMode === "translucent" ||
+    (glassMode === "auto" && !reducedTransparencyQuery.matches && !autoGlassTooSlow);
+  const backdrops = new Map();
+  if (translucent) {
+    // The scene keys each surface by the content its sample can see, so content that changes
+    // elsewhere, such as a streamed reply below the islands, keeps the samples.
+    const key = `${canvas.width}x${canvas.height}@${dpr}:${darkNow}:${sceneImageRevision}`;
+    const previous = glassCache?.key === key ? glassCache.backdrops : null;
+    for (let i = firstOverlay; i < commands.length; i += 1) {
+      const cmd = commands[i];
+      if (cmd.op !== "glass") continue;
+      const area = glassArea(cmd);
+      if (!backdrops.has(area)) {
+        backdrops.set(area, previous?.get(area) ?? sampleGlass(cmd.rect, dpr, style.saturation));
+      }
+    }
+    glassCache = { key, backdrops };
+  } else {
+    glassCache = null;
+  }
+  const glass = { properties, style, backdrops, dpr };
+  for (let i = firstOverlay; i < commands.length; i += 1) {
+    drawCommand(ctx, commands[i], missingWidths, glass);
+  }
+}
+
+function glassArea({ rect, backdrop }) {
+  return `${backdrop}:${rect.x},${rect.y},${rect.w},${rect.h}`;
+}
+
+function drawGlass(c, cmd, { properties, style, backdrops, dpr }) {
+  const { rect, radius, tier } = cmd;
+  const backdrop = backdrops.get(glassArea(cmd));
+  // Both materials keep the outside shadow, so a surface keeps its elevation when Auto turns solid.
+  for (const [offset_y, blur, opacity] of style[tier] ?? []) {
+    drawShadow(c, { rect, radius, offset_y, blur, color: `rgba(${style.shadow}, ${opacity})` });
+  }
+  if (!backdrop) {
+    c.save();
+    drawRoundedRect(c, rect, radius);
+    c.fillStyle = properties.getPropertyValue("--card-raised");
+    c.fill();
+    c.clip();
+    c.strokeStyle = properties.getPropertyValue("--sep");
+    c.lineWidth = 2 / dpr;
+    c.stroke();
+    c.restore();
+    return;
+  }
+  c.save();
+  drawRoundedRect(c, rect, radius);
+  c.clip();
+  c.imageSmoothingQuality = "high";
+  c.drawImage(backdrop.buffer, backdrop.x, backdrop.y, backdrop.w, backdrop.h);
+  c.fillStyle = properties.getPropertyValue(`--glass-${tier}`);
+  c.fillRect(rect.x, rect.y, rect.w, rect.h);
+  c.restore();
+  const [top, bottom] = style.edge;
+  drawGradientStroke(c, { rect, radius, top, bottom });
+}
+
+// Canvas shadows ignore the transform, so blur and offsets are scaled to device pixels here.
+function drawShadow(c, { rect, radius, offset_y: offsetY, blur, color }) {
+  const scale = c.getTransform().a;
+  // A Gaussian with sigma = blur / 2 has no visible tail past three sigma.
+  const reach = blur * 1.5 + Math.abs(offsetY) + 1;
+  // Paint the shape outside the clip and move only its shadow back.
+  const shift = rect.w + 2 * reach;
+  c.save();
+  c.beginPath();
+  c.rect(rect.x - reach, rect.y - reach, rect.w + 2 * reach, rect.h + 2 * reach);
+  traceRoundedRect(c, rect, radius);
+  c.clip("evenodd");
+  c.shadowColor = color;
+  c.shadowBlur = blur * scale;
+  c.shadowOffsetX = shift * scale;
+  c.shadowOffsetY = offsetY * scale;
+  c.fillStyle = "#000";
+  drawRoundedRect(c, { ...rect, x: rect.x - shift }, radius);
+  c.fill();
+  c.restore();
+}
+
+function drawGradientFill(c, { rect, top, bottom }) {
+  const gradient = c.createLinearGradient(0, rect.y, 0, rect.y + rect.h);
+  gradient.addColorStop(0, top);
+  gradient.addColorStop(1, bottom);
+  c.fillStyle = gradient;
+  c.fillRect(rect.x, rect.y, rect.w, rect.h);
+}
+
+function drawGradientStroke(c, { rect, radius, top, bottom }) {
+  const gradient = c.createLinearGradient(0, rect.y, 0, rect.y + rect.h);
+  gradient.addColorStop(0, top);
+  gradient.addColorStop(1, bottom);
+  c.fillStyle = gradient;
+  drawRoundedRect(c, rect, radius);
+  if (rect.w > 2 && rect.h > 2) {
+    const inner = { x: rect.x + 1, y: rect.y + 1, w: rect.w - 2, h: rect.h - 2 };
+    traceRoundedRect(c, inner, Math.max(0, radius - 1));
+  }
+  c.fill("evenodd");
+}
+
+function drawIcon(c, { id, rect, color, stroke }) {
+  const paths = icons.get(id);
+  if (!paths) throw new Error(`Unknown icon ${id}`);
+  const scale = Math.min(rect.w, rect.h) / 16;
+  c.save();
+  c.translate(rect.x + (rect.w - 16 * scale) / 2, rect.y + (rect.h - 16 * scale) / 2);
+  c.scale(scale, scale);
+  c.strokeStyle = color;
+  c.fillStyle = color;
+  c.lineWidth = stroke;
+  c.lineCap = "round";
+  c.lineJoin = "round";
+  if (paths.stroke) c.stroke(paths.stroke);
+  if (paths.fill) c.fill(paths.fill);
+  c.restore();
+}
+
+function drawText(c, cmd, missingWidths) {
+  c.font = canvasFont(cmd.size, cmd.mono, cmd.weight, cmd.italic);
+  c.fillStyle = cmd.color;
+  const y = cmd.baseline ?? cmd.y;
+  c.textBaseline = cmd.baseline == null ? "top" : "alphabetic";
+  // Canvas squeezes glyphs to meet a maxWidth argument, so text that does not fit ends in an
+  // ellipsis instead.
+  c.fillText(cmd.max_width == null ? cmd.text : fitText(c, cmd.text, cmd.max_width), cmd.x, y);
+  if (missingWidths.length < 64 && cmd.text.length > 0 && cmd.text.length < 120) {
+    const key = `${cmd.size}|${cmd.mono ? 1 : 0}|${cmd.weight}|${cmd.text}`;
+    if (!measuredKeys.has(key)) {
+      if (measuredKeys.size >= 2048) {
+        measuredKeys.clear();
+      }
+      measuredKeys.add(key);
+      missingWidths.push({
+        text: cmd.text,
+        size_px: cmd.size,
+        mono: cmd.mono,
+        weight: cmd.weight,
+        width: c.measureText(cmd.text).width,
+      });
+    }
+  }
+}
+
+const fittedText = new Map();
+
+// Half a pixel of overflow stays invisible, so such text keeps every character.
+function fitText(c, text, maxWidth) {
+  const key = `${c.font}|${maxWidth}|${text}`;
+  let fitted = fittedText.get(key);
+  if (fitted !== undefined) return fitted;
+  fitted = text;
+  if (c.measureText(text).width > maxWidth + 0.5) {
+    const chars = Array.from(text);
+    const width = count => c.measureText(`${chars.slice(0, count).join("").trimEnd()}…`).width;
+    let low = 0;
+    let high = chars.length - 1;
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      if (width(mid) <= maxWidth) low = mid;
+      else high = mid - 1;
+    }
+    fitted = width(low) <= maxWidth ? `${chars.slice(0, low).join("").trimEnd()}…` : "";
+  }
+  if (fittedText.size >= 2048) fittedText.clear();
+  fittedText.set(key, fitted);
+  return fitted;
+}
+
+function drawCommand(c, cmd, missingWidths, glass) {
   switch (cmd.op) {
     case "push_clip":
       c.save();
@@ -219,36 +693,51 @@ function drawCommand(c, cmd, missingWidths) {
       c.lineTo(cmd.x2, cmd.y2);
       c.stroke();
       break;
-    case "text": {
-      const fam = cmd.mono
-        ? 'ui-monospace, "SF Mono", Menlo, Consolas, monospace'
-        : 'system-ui, -apple-system, "Segoe UI", sans-serif';
-      const style = cmd.italic ? "italic " : "";
-      c.font = `${style}${cmd.weight} ${cmd.size}px ${fam}`;
-      c.fillStyle = cmd.color;
-      c.textBaseline = "top";
-      if (cmd.max_width != null) {
-        c.fillText(cmd.text, cmd.x, cmd.y, cmd.max_width);
-      } else {
-        c.fillText(cmd.text, cmd.x, cmd.y);
+    case "text":
+      drawText(c, cmd, missingWidths);
+      break;
+    case "text_run":
+      if (cmd.background) {
+        c.fillStyle = cmd.background.color;
+        drawRoundedRect(c, cmd.background.rect, 4.0);
+        c.fill();
       }
-      if (missingWidths.length < 64 && cmd.text.length > 0 && cmd.text.length < 120) {
-        const key = `${cmd.size}|${cmd.mono ? 1 : 0}|${cmd.text}`;
-        if (!measuredKeys.has(key)) {
-          if (measuredKeys.size >= 2048) {
-            measuredKeys.clear();
-          }
-          measuredKeys.add(key);
-          missingWidths.push({
-            text: cmd.text,
-            size_px: cmd.size,
-            mono: cmd.mono,
-            width: c.measureText(cmd.text).width,
-          });
-        }
+      drawText(c, cmd, missingWidths);
+      break;
+    case "image":
+      drawSceneImage(c, cmd);
+      break;
+    case "glass":
+      drawGlass(c, cmd, glass);
+      break;
+    case "shadow":
+      drawShadow(c, cmd);
+      break;
+    case "gradient_fill":
+      drawGradientFill(c, cmd);
+      break;
+    case "gradient_stroke":
+      drawGradientStroke(c, cmd);
+      break;
+    case "path": {
+      const path = new Path2D(cmd.d);
+      if (cmd.stroke == null) {
+        c.fillStyle = cmd.color;
+        c.fill(path);
+      } else {
+        c.save();
+        c.strokeStyle = cmd.color;
+        c.lineWidth = cmd.stroke;
+        c.lineCap = "round";
+        c.lineJoin = "round";
+        c.stroke(path);
+        c.restore();
       }
       break;
     }
+    case "icon":
+      drawIcon(c, cmd);
+      break;
     case "spinner": {
       c.save();
       c.strokeStyle = cmd.color;
@@ -305,7 +794,7 @@ function syncDomAnchors(frame) {
     } else if (anchor.kind.kind === "surface_iframe") {
       const ep = anchor.kind.entrypoint;
       if (!isSafeSurfaceEntrypoint(ep)) continue;
-      const top = Math.max(28, anchor.rect.y);
+      const top = Math.max(frame.scene.host.safe_bottom, anchor.rect.y);
       const bottom = anchor.rect.y + anchor.rect.h;
       const height = Math.max(0, bottom - top);
       const visible = anchor.visible && !securityDialogOpen && anchor.rect.w > 0 && height >= 16;
@@ -380,8 +869,8 @@ function syncDomAnchors(frame) {
   }
 
   if (composerAnchor && composerAnchor.visible && !frame.composer_disabled) {
-    const top = Math.max(28, composerAnchor.rect.y);
-    const height = Math.max(0, composerAnchor.rect.y + composerAnchor.rect.h - top);
+    const top = composerAnchor.rect.y;
+    const height = Math.max(0, composerAnchor.rect.h);
     if (height >= 16) {
       textarea.style.display = "block";
       textarea.style.left = `${composerAnchor.rect.x}px`;
@@ -440,8 +929,11 @@ function branchPath(sessionUid, branchId) {
 
 function requireSignIn(generation) {
   if (!client || generation !== addressGeneration) return;
+  addressGeneration += 1;
+  canLoadImages = false;
+  clearSceneImages();
   closeEventStream();
-  client.set_connection_error("Sign in through Recovery. Copy your draft first.");
+  client.set_connection_error("Sign in through Recovery. Your draft is preserved.");
   scheduleRender();
 }
 
@@ -505,6 +997,7 @@ async function sendCommand(command) {
             ok,
             retry_same_op: retrySameOp,
             message,
+            run_id: typeof resp?.run === "number" ? resp.run : null,
           }),
         );
         scheduleRender();
@@ -538,8 +1031,13 @@ async function sendCommand(command) {
 async function loadBranchSnapshot(sessionUid, branchId) {
   if (!client || !sessionUid) return false;
   const branch = branchId || "main";
+  if (sessionUid !== client.active_session_uid()) {
+    canLoadImages = false;
+    clearSceneImages();
+  }
   addressLoad?.abort();
   const load = new AbortController();
+  load.target = { session: sessionUid, branch };
   addressLoad = load;
   addressGeneration += 1;
   closeEventStream();
@@ -561,10 +1059,13 @@ async function loadBranchSnapshot(sessionUid, branchId) {
       }
       const snapshotLastSeq = Math.max(0, Math.floor(Number(snap.last_seq) || 0));
       client.load_snapshot_json(snapText);
+      canLoadImages = true;
       const uid = client.active_session_uid() || sessionUid;
       const bid = client.active_branch_id() || branch;
       syncUrlLocation(uid, bid);
       connectEventStream(uid, bid, snapshotLastSeq);
+      // The next frame reads the session list. Rust keeps one read in flight at a time.
+      dispatchAndExecute({ type: "sessions_stale" });
       scheduleRender();
       return true;
     }
@@ -627,48 +1128,207 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
         await navigator.clipboard.writeText(intent.text).catch(() => {});
       }
       break;
-    case "send_message":
-    case "resume_turn": {
-      const content = [];
-      if (intent.text) {
-        content.push({ type: "text", text: intent.text });
-      }
-      for (const blob of intent.attachment_blobs || []) {
-        if (blob && blob.hash) {
-          content.push({
-            type: "blob",
-            hash: blob.hash,
-            mime: blob.mime || "application/octet-stream",
-          });
-        }
-      }
-      const command = {
-        addr: { session: intent.session_uid, branch: intent.branch_id },
-        op: intent.op_id,
-        content,
-      };
-      if (intent.kind === "resume_turn") {
-        await sendCommand({ ...command, type: "steer", turn_key: intent.turn_key });
-      } else {
-        await sendCommand({ ...command, type: "prompt", expected_head: intent.head_node_id });
+    case "submit":
+      await sendCommand(intent.command);
+      break;
+    case "select_model": {
+      const resp = await sendCommand(intent.command);
+      if (resp && !resp.code && resp.status !== "rejected" && intent.session_uid && intent.branch_id) {
+        await loadBranchSnapshot(intent.session_uid, intent.branch_id);
       }
       break;
     }
+    case "set_context_config": {
+      const resp = await sendCommand(intent.command);
+      if (resp && !resp.code && resp.status !== "rejected" && intent.session_uid && intent.branch_id) {
+        await loadBranchSnapshot(intent.session_uid, intent.branch_id);
+      }
+      break;
+    }
+    case "compact": {
+      const resp = await sendCommand(intent.command);
+      if (resp && !resp.code && resp.status !== "rejected" && intent.session_uid && intent.branch_id) {
+        await loadBranchSnapshot(intent.session_uid, intent.branch_id);
+      }
+      break;
+    }
+    case "set_theme": {
+      if (["system", "light", "dark"].includes(intent.preference)) {
+        themePreference = intent.preference;
+        document.documentElement.style.colorScheme =
+          themePreference === "system" ? "" : themePreference;
+        if (client) {
+          client.set_dark_mode(effectiveDark());
+          scheduleRender();
+        }
+      }
+      break;
+    }
+    case "set_glass": {
+      if (intent.mode === "auto" || intent.mode === "solid") {
+        setGlassMode(intent.mode);
+      }
+      break;
+    }
+    case "sign_out": {
+      addressGeneration += 1;
+      canLoadImages = false;
+      clearSceneImages();
+      closeEventStream();
+      try {
+        await fetch("/auth/logout?app=true", {
+          method: "POST",
+          credentials: "same-origin",
+        });
+      } catch (_) {}
+      if (client) {
+        client.set_connection_error("Signed out. Sign in through Recovery; your draft is preserved.");
+        scheduleRender();
+      }
+      break;
+    }
+    case "reconnect_stream": {
+      const tid = client && client.active_team_id();
+      if (tid != null) {
+        await loadTeamSnapshot(Math.trunc(tid));
+      } else if (activeSid) {
+        await loadBranchSnapshot(activeSid, activeBid);
+      }
+      break;
+    }
+    case "open_team": {
+      if (typeof intent.team_id === "number") {
+        await loadTeamSnapshot(intent.team_id);
+      }
+      break;
+    }
+    case "open_member": {
+      if (intent.session_uid) {
+        await loadBranchSnapshot(intent.session_uid, "main");
+      }
+      break;
+    }
+    case "create_team": {
+      const resp = await sendCommand(intent.command);
+      if (resp && !resp.code && resp.status !== "rejected" && typeof resp.team === "number") {
+        await loadTeamSnapshot(resp.team);
+      }
+      break;
+    }
+    case "team_post":
+    case "team_command": {
+      const resp = await sendCommand(intent.command);
+      if (resp && !resp.code && resp.status !== "rejected" && typeof intent.team_id === "number") {
+        await loadTeamSnapshot(intent.team_id, true);
+      }
+      break;
+    }
+    case "load_member_patch": {
+      if (typeof intent.team_id !== "number" || !intent.session_uid) break;
+      const url = `/v1/teams/${encodeURIComponent(String(intent.team_id))}/members/${encodeURIComponent(intent.session_uid)}/patch`;
+      try {
+        const resp = await fetch(url);
+        const text = await resp.text();
+        if (client) {
+          client.set_team_member_patch(intent.team_id, intent.session_uid, resp.ok, text);
+          scheduleRender();
+        }
+      } catch (err) {
+        if (client) {
+          client.set_team_member_patch(intent.team_id, intent.session_uid, false, String(err));
+          scheduleRender();
+        }
+      }
+      break;
+    }
+    case "copy_path": {
+      const resp = await sendCommand(intent.command);
+      if (resp && !resp.code && resp.status !== "rejected" && typeof resp.session === "string") {
+        const nextBranch = typeof resp.branch === "string" && resp.branch ? resp.branch : "main";
+        await loadBranchSnapshot(resp.session, nextBranch);
+      } else if (client) {
+        const msg = (resp && typeof resp.message === "string" && resp.message)
+          ? resp.message
+          : "Copy path failed.";
+        client.report_copy_path_error(msg);
+        scheduleRender();
+      }
+      break;
+    }
+    case "probe_context_cache": {
+      if (!intent.session_uid || !intent.branch_id) break;
+      const url = `/v1/sessions/${encodeURIComponent(intent.session_uid)}/branches/${encodeURIComponent(intent.branch_id)}/context/probe`;
+      try {
+        const resp = await fetch(url, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(intent.query || { head: null, handoff: false }),
+        });
+        if (resp.ok && client) {
+          const raw = await resp.text();
+          client.handle_context_probe_json(intent.session_uid, intent.branch_id, raw);
+          scheduleRender();
+        }
+      } catch {
+        // Non-fatal on-demand probe failure: omit cache reuse row.
+      }
+      break;
+    }
+    case "pick_attachments":
+      openAttachmentPicker();
+      break;
     case "stop_run":
       await sendCommand({
         type: "cancel",
         addr: { session: intent.session_uid, branch: intent.branch_id },
       });
       break;
-    case "resolve_approval":
-      await sendCommand({
+    case "resolve_approval": {
+      const resp = await sendCommand({
         type: "resolve",
         approval: intent.approval,
         decision: intent.decision,
       });
+      const ok = Boolean(resp && !resp.code && resp.status !== "rejected");
+      const message = !resp
+        ? "Request failed"
+        : resp.message || (resp.code ? `Request failed (${resp.code})` : "");
+      await dispatchAndExecute({
+        type: "approval_resolved",
+        approval: intent.approval,
+        decision: intent.decision,
+        ok,
+        message: message || null,
+      });
       break;
+    }
     case "checkout_branch":
       await loadBranchSnapshot(intent.session_uid, intent.branch_id);
+      break;
+    case "load_sessions":
+      await loadSessionList();
+      break;
+    case "new_session": {
+      const generation = addressGeneration;
+      const { status, data: opened } = await postJsonWithStatus("/v1/sessions", { cwd: intent.cwd });
+      if (generation !== addressGeneration) break;
+      if (status === 401) {
+        requireSignIn(generation);
+      } else if (opened?.session) {
+        await loadBranchSnapshot(opened.session, opened.branch || "main");
+      } else {
+        await dispatchAndExecute({
+          type: "session_create_failed",
+          message: opened?.message || (status ? `HTTP ${status}` : "The session could not be created."),
+        });
+      }
+      break;
+    }
+    case "edit_session_title":
+      editSessionTitle(intent);
+      break;
+    case "update_session":
+      await updateSession(intent);
       break;
     case "fork_branch": {
       if (addressLoad || !client ||
@@ -823,6 +1483,96 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
   }
 }
 
+async function loadSessionList() {
+  const generation = addressGeneration;
+  let page = null;
+  try {
+    const res = await fetch("/v1/sessions?limit=100");
+    if (res.ok) page = await res.json();
+    else if (res.status === 401) requireSignIn(generation);
+  } catch (_) {}
+  await dispatchAndExecute(page
+    ? { type: "sessions_loaded", page, now_ms: Date.now() }
+    : { type: "sessions_failed" });
+}
+
+async function updateSession({ session_uid: sessionUid, expected_meta_rev: expectedMetaRev, title, archived }) {
+  const body = { expected_meta_rev: expectedMetaRev };
+  if (title != null) body.title = title;
+  if (archived != null) body.archived = archived;
+  let res = null;
+  let data = null;
+  try {
+    res = await fetch(`/v1/sessions/${encodeURIComponent(sessionUid)}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: jsonBody(body),
+    });
+    const text = await res.text();
+    data = text ? JSON.parse(text) : null;
+  } catch (_) {}
+  if (res?.ok && data?.uid === sessionUid) {
+    await dispatchAndExecute({ type: "session_updated", summary: data });
+  } else {
+    await dispatchAndExecute({
+      type: "session_update_failed",
+      session_uid: sessionUid,
+      code: data?.code ?? null,
+      message: data?.message || (res ? `HTTP ${res.status}` : "The session could not be changed."),
+    });
+  }
+}
+
+// The rename field sits over the row's title. Enter and leaving the field keep the text, Escape
+// drops it.
+let titleField = null;
+
+function editSessionTitle({ session_uid: sessionUid, rect, title }) {
+  titleField?.finish(false);
+  const input = document.createElement("input");
+  input.type = "text";
+  input.className = "vf-title-field";
+  input.value = title;
+  input.maxLength = 200;
+  input.setAttribute("aria-label", "Session title");
+  Object.assign(input.style, {
+    position: "fixed", zIndex: "20", boxSizing: "border-box", margin: "0", padding: "0 8px",
+    left: `${rect.x}px`, top: `${rect.y}px`, width: `${rect.w}px`, height: `${rect.h}px`,
+    border: "1px solid var(--accent)", borderRadius: "8px", outline: "none",
+    background: "var(--card-raised)", color: "var(--ink)", font: "500 13px/18px var(--font-sans)",
+  });
+  let done = false;
+  const finish = (keep) => {
+    if (done) return;
+    done = true;
+    const value = keep ? input.value : null;
+    titleField = null;
+    input.remove();
+    dispatchAndExecute({ type: "session_title_edited", session_uid: sessionUid, title: value });
+  };
+  input.addEventListener("keydown", (ev) => {
+    ev.stopPropagation();
+    if (ev.isComposing || ev.keyCode === 229) return;
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      finish(true);
+    } else if (ev.key === "Escape") {
+      ev.preventDefault();
+      finish(false);
+    }
+  });
+  input.addEventListener("blur", () => finish(true));
+  titleField = { input, finish };
+  // The click that asked for the field still moves focus when its pointerdown ends, so the field
+  // appears once that has happened.
+  setTimeout(() => {
+    if (done) return;
+    document.body.appendChild(input);
+    input.focus();
+    input.select();
+  }, 0);
+}
+
 async function postJsonWithStatus(url, body) {
   try {
     const res = await fetch(url, {
@@ -856,11 +1606,152 @@ async function postJsonWithStatus(url, body) {
   }
 }
 
+// The address whose stream closed when the page went into the back-forward cache, and whether
+// its snapshot was still loading.
+let cachedAddress = null;
+
+// A cached page keeps its streams open, and each one holds one of the few connections the browser
+// allows per host. Leaving closes the stream and drops a pending address load, so nothing reopens
+// a stream while the page is away.
+function leavePage() {
+  clearSceneImages();
+  if (!client) return;
+  const activeTeam = client.active_team_id();
+  if (addressLoad) {
+    cachedAddress = activeTeam != null
+      ? { team: Math.trunc(activeTeam), load: true }
+      : { ...addressLoad.target, load: true };
+    const load = addressLoad;
+    addressLoad = null;
+    load.abort();
+  } else if (eventSource || reconnectTimer !== null) {
+    cachedAddress = activeTeam != null
+      ? { team: Math.trunc(activeTeam), load: false }
+      : { session: client.active_session_uid(), branch: client.active_branch_id(), load: false };
+  }
+  closeEventStream();
+}
+
+// Back from the cache, the page opens one stream again after the last event it holds.
+function returnToPage() {
+  const address = cachedAddress;
+  cachedAddress = null;
+  if (!client || !address) return;
+  if (typeof address.team === "number") {
+    if (address.load) {
+      loadTeamSnapshot(address.team);
+    } else {
+      connectTeamEventStream(address.team);
+      dispatchAndExecute({ type: "sessions_stale" });
+    }
+    return;
+  }
+  if (!address.session) return;
+  if (address.load) {
+    loadBranchSnapshot(address.session, address.branch);
+  } else {
+    connectEventStream(address.session, address.branch);
+    // Sessions may have changed while the page was away.
+    dispatchAndExecute({ type: "sessions_stale" });
+  }
+}
+
 function closeEventStream() {
   window.clearTimeout(reconnectTimer);
   reconnectTimer = null;
   eventSource?.close();
   eventSource = null;
+}
+
+function connectTeamEventStream(teamId, minAfter = 0) {
+  closeEventStream();
+  const clientSeq = client ? Number(client.team_last_seq()) : 0;
+  const after = clientSeq > 0 ? clientSeq : minAfter;
+  const url = `/v1/teams/${encodeURIComponent(String(teamId))}/events?after=${after}`;
+  const generation = addressGeneration;
+  const source = new EventSource(url);
+  eventSource = source;
+  source.onopen = () => {
+    if (eventSource !== source || generation !== addressGeneration) return;
+    reconnectSeconds = 1;
+    if (client) {
+      client.set_connection_connected();
+      scheduleRender();
+    }
+  };
+  source.onmessage = (ev) => {
+    if (!client || eventSource !== source || generation !== addressGeneration) return;
+    try {
+      const needsRefresh = client.ingest_team_event_json(ev.data);
+      scheduleRender();
+      if (needsRefresh) {
+        loadTeamSnapshot(teamId, true);
+      }
+    } catch (err) {
+      console.error("ingest_team_event failed", err);
+    }
+  };
+  source.onerror = () => {
+    if (eventSource !== source || generation !== addressGeneration) return;
+    source.close();
+    if (!client) return;
+    client.set_connection_reconnecting(reconnectSeconds);
+    scheduleRender();
+    const waitMs = reconnectSeconds * 1000;
+    reconnectSeconds = Math.min(reconnectSeconds * 2, 16);
+    window.clearTimeout(reconnectTimer);
+    reconnectTimer = window.setTimeout(async () => {
+      if (eventSource !== source || generation !== addressGeneration) return;
+      let status = 0;
+      try {
+        const response = await fetch("/recovery/theme.css", {
+          cache: "no-store",
+          credentials: "same-origin",
+          signal: AbortSignal.timeout(5000),
+        });
+        status = response.status;
+      } catch (_) {}
+      if (eventSource !== source || generation !== addressGeneration) return;
+      if (status === 401) {
+        requireSignIn(generation);
+        return;
+      }
+      connectTeamEventStream(teamId, after);
+    }, waitMs);
+  };
+}
+
+async function loadTeamSnapshot(teamId, keepStream = false) {
+  if (!client || teamId == null) return false;
+  if (!keepStream) {
+    addressGeneration += 1;
+    closeEventStream();
+  }
+  const generation = addressGeneration;
+  const { ok, status, text } = await getText(`/v1/teams/${encodeURIComponent(String(teamId))}`);
+  if (generation !== addressGeneration) return false;
+  if (status === 401) {
+    requireSignIn(generation);
+    return false;
+  }
+  if (!ok) {
+    client.set_connection_error(`Team ${teamId}: ${errorMessage(text, status)}`);
+    scheduleRender();
+    return false;
+  }
+  try {
+    client.load_team_snapshot_json(text);
+    const seq = Number(client.team_last_seq()) || 0;
+    if (!keepStream) {
+      connectTeamEventStream(teamId, seq);
+    }
+    scheduleRender();
+    return true;
+  } catch (err) {
+    client.set_connection_error(String(err));
+    scheduleRender();
+    return false;
+  }
 }
 
 function connectEventStream(sessionUid, branchId, minAfter = 0) {
@@ -982,10 +1873,19 @@ async function dispatchShortcutEvent(ev, modPrimary) {
 
 function wireDomListeners() {
   window.addEventListener("resize", () => scheduleRender());
-  darkQuery.addEventListener("change", (ev) => {
-    if (!client) return;
-    client.set_dark_mode(ev.matches);
+  reducedTransparencyQuery.addEventListener("change", () => scheduleRender());
+  window.addEventListener("pagehide", leavePage);
+  window.addEventListener("pageshow", (event) => {
+    if (!event.persisted) return;
+    returnToPage();
     scheduleRender();
+  });
+  darkQuery.addEventListener("change", () => {
+    if (!client) return;
+    if (themePreference === "system") {
+      client.set_dark_mode(effectiveDark());
+      scheduleRender();
+    }
   });
   reducedMotionQuery.addEventListener("change", (ev) => {
     if (!client) return;
@@ -1001,6 +1901,9 @@ function wireDomListeners() {
   });
   window.addEventListener("pointerup", (ev) => {
     dispatchAndExecute({ type: "pointer_up", x: ev.clientX, y: ev.clientY });
+  });
+  document.documentElement.addEventListener("pointerleave", () => {
+    dispatchAndExecute({ type: "pointer_leave" });
   });
   canvas.addEventListener("wheel", (ev) => {
     ev.preventDefault();
@@ -1094,6 +1997,26 @@ function wireDomListeners() {
   });
 }
 
+let attachmentInput = null;
+
+function openAttachmentPicker() {
+  if (!attachmentInput) {
+    attachmentInput = document.createElement("input");
+    attachmentInput.type = "file";
+    attachmentInput.multiple = true;
+    attachmentInput.style.display = "none";
+    attachmentInput.addEventListener("change", () => {
+      const files = Array.from(attachmentInput.files || []);
+      attachmentInput.value = "";
+      if (files.length > 0) {
+        uploadAndAttachFiles(files, "composer_paste_files");
+      }
+    });
+    document.body.appendChild(attachmentInput);
+  }
+  attachmentInput.click();
+}
+
 async function uploadAndAttachFiles(files, eventType) {
   const metas = files.map((file, idx) => ({
     id: `att-${Date.now()}-${idx}`,
@@ -1143,8 +2066,10 @@ async function uploadAndAttachFiles(files, eventType) {
 
 async function boot() {
   try {
-    await init();
+    await Promise.all([init(), document.fonts.ready]);
+    if (!ctx) throw new Error("Canvas 2D is unavailable");
     client = new WasmClient(darkQuery.matches, safeMode);
+    seedTextWidths();
     client.set_control_is_mod(!macKeyboard);
     client.set_op_prefix(instanceOpPrefix);
     client.set_reduced_motion(reducedMotionQuery.matches);
@@ -1154,6 +2079,11 @@ async function boot() {
     }
     wireDomListeners();
 
+    let teamParam = params.get("team");
+    if (teamParam && /^\d+$/.test(teamParam)) {
+      await loadTeamSnapshot(Number(teamParam));
+      return;
+    }
     let sessionParam = params.get("session");
     let branchParam = params.get("branch") || "main";
     if (!sessionParam) {

@@ -56,6 +56,7 @@ impl Model for Script {
                 self.waiting.notify_one();
                 self.resume.notified().await;
             }
+            let held_target = prompt.strip_prefix("hold ").map(str::to_owned);
             let contended_target = prompt.strip_prefix("contended ").map(str::to_owned);
             let oversized = prompt == "oversized";
             let mut requests = self.requests.lock().unwrap();
@@ -69,21 +70,24 @@ impl Model for Script {
                 model: identity.model,
                 ..ModelTurn::default()
             };
-            if self.call_once && requests.len() == 1 {
-                if let Some(target) = contended_target {
-                    for (tool, args) in [
-                        ("lookup", json!({"key":"slow","target":target})),
-                        ("write", json!({"path":target,"content":"stale"})),
-                    ] {
-                        turn.tool_calls.push(ToolCallReq {
-                            call_id: tool.into(),
-                            name: tool.into(),
-                            args,
-                            thought: None,
-                        });
-                    }
+            // One session holds the file lock of a target and another one writes it, so only the
+            // file lock stands between the two calls.
+            let single: [(Option<String>, &str, fn(&str) -> Value); 2] = [
+                (held_target, "lookup", |target| json!({"key":"slow","target":target})),
+                (contended_target, "write", |target| json!({"path":target,"content":"stale"})),
+            ];
+            for (prompted, tool, args) in single {
+                if let Some(target) = prompted {
+                    turn.tool_calls.push(ToolCallReq {
+                        call_id: tool.into(),
+                        name: tool.into(),
+                        args: args(&target),
+                        thought: None,
+                    });
                     return Ok(turn);
                 }
+            }
+            if self.call_once && requests.len() == 1 {
                 if matches!(requests[0].messages.first(), Some(Message::User { text, .. }) if text == "parallel")
                 {
                     for key in ["slow", "fast"] {
@@ -240,6 +244,7 @@ impl Fixture {
             data_dir: dir.path().to_owned(),
             model: script.clone(),
             registry: registry.clone(),
+            streams: None,
         })
         .unwrap();
         let addr = kernel
@@ -1658,11 +1663,30 @@ async fn policy_change_during_the_sandbox_retry_lock_keeps_the_receipt_without_f
     .await;
     let outside = tempfile::tempdir().unwrap();
     let target = outside.path().canonicalize().unwrap().join("shared");
-    f.prompt(&format!("contended {}", target.display())).await;
-    f.phase(RunPhase::Parked).await;
+    // A session in a sibling workspace holds the file lock, so the writer lease of this
+    // workspace never stands between the two calls.
+    let sibling = tempfile::tempdir().unwrap();
+    let holder = f
+        .kernel
+        .open(sibling.path().to_owned(), HostInjection::default())
+        .await
+        .unwrap();
+    let hold = format!("hold {}", target.display());
+    f.kernel
+        .dispatch(KernelCommand::Prompt {
+            addr: holder,
+            op: OpId(hold.clone()),
+            content: vec![ContentPart::Text { text: hold.clone() }],
+            expected_head: None,
+            turn_key: Some(hold),
+        })
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(10), f.lookup.entered.notified())
         .await
         .unwrap();
+    f.prompt(&format!("contended {}", target.display())).await;
+    f.phase(RunPhase::Parked).await;
     let snap = f.kernel.snapshot(&f.addr).unwrap();
     let denied = snap
         .nodes
@@ -1786,6 +1810,7 @@ async fn guard_denial_commits_the_body_before_one_terminal_event_and_survives_re
         data_dir: f.dir.path().to_owned(),
         model: f.script,
         registry: f.registry,
+        streams: None,
     })
     .unwrap();
     let snapshot = reopened.snapshot(&f.addr).unwrap();

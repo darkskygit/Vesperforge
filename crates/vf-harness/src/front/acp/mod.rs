@@ -26,7 +26,7 @@ use vf_harness_proto::events::{
 use vf_harness_proto::ext::{RpcError, RpcResponse};
 use vf_harness_proto::tree::{NodeKind, OpId};
 
-use crate::kernel::model::{Effort, ModelSelection, ModelSetting};
+use crate::kernel::model::{Effort, ModelChoice, ModelSelection};
 use crate::kernel::{Cursor, EventStream, HostInjection, HostOverlay, KernelError, SessionKernel};
 use protocol::{ClientCaps, SystemPrompt, Turn, invalid, kernel_error, params};
 use transport::{Frame, Inbound, METHOD_NOT_FOUND, PARSE_ERROR, Peer, SERVER_ERROR, rpc_error};
@@ -408,19 +408,25 @@ impl Conn {
                 Some(json!({ "kind": "busy" })),
             ));
         }
-        let setting = match key {
-            "model" => ModelSetting::Model(
-                value
-                    .as_str()
-                    .ok_or_else(|| invalid("a model ID must be a string"))?
-                    .to_owned(),
-            ),
-            "thought_level" => ModelSetting::Effort(
-                value
-                    .as_str()
-                    .and_then(Effort::parse)
-                    .ok_or_else(|| invalid("invalid reasoning effort"))?,
-            ),
+        let choice = match key {
+            "model" => ModelChoice {
+                model: Some(
+                    value
+                        .as_str()
+                        .ok_or_else(|| invalid("a model ID must be a string"))?
+                        .to_owned(),
+                ),
+                effort: None,
+            },
+            "thought_level" => ModelChoice {
+                model: None,
+                effort: Some(
+                    value
+                        .as_str()
+                        .and_then(Effort::parse)
+                        .ok_or_else(|| invalid("invalid reasoning effort"))?,
+                ),
+            },
             _ => {
                 return self
                     .kernel
@@ -429,7 +435,7 @@ impl Conn {
             }
         };
         self.kernel
-            .set_model_selection(&slot.overlay, setting)
+            .set_model_selection(&slot.overlay, choice)
             .map(Some)
             .map_err(|e| kernel_error(&e))
     }

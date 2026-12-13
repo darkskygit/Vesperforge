@@ -1260,6 +1260,24 @@ impl ContextStore {
         Some(BlockLease(LeaseSource::Durable(SegmentPin::new(entry))))
     }
 
+    /// Whether a committed record of `key` is indexed. A read-only cache probe uses it so
+    /// that asking what a request could reuse leaves collection unchanged.
+    pub fn indexed(&self, key: BlockKey) -> bool {
+        self.set.lock().unwrap().index.contains_key(&key)
+    }
+
+    /// Read and verify a committed record without touching, pinning or invalidating it.
+    /// A missing or damaged record is `None`. The segment file stays open while the record
+    /// is read, so collection can unlink it meanwhile.
+    pub fn peek(&self, key: BlockKey) -> Option<Payload> {
+        let entry = Arc::clone(self.set.lock().unwrap().index.get(&key)?);
+        if entry.invalidated.load(Acquire) {
+            return None;
+        }
+        let payload = entry.read().ok()?;
+        (!entry.invalidated.load(Acquire)).then_some(payload)
+    }
+
     /// A missing, torn or modified record is a cache miss. Drop the invalid
     /// index entry so callers can capture the recomputed block again.
     pub fn restore(&self, key: BlockKey) -> io::Result<Option<Arc<Payload>>> {
@@ -1441,6 +1459,12 @@ impl EphemeralStore {
             target: Arc::clone(&self.target),
             entry: Arc::downgrade(entry),
         }))
+    }
+
+    /// Read and verify a committed record without invalidating it. A connection lease pins
+    /// nothing. A missing, damaged or disconnected record is `None`.
+    pub fn peek(&self, key: BlockKey) -> Option<Payload> {
+        self.lease(key)?.read().ok()
     }
 
     pub fn restore(&self, key: BlockKey) -> io::Result<Option<Arc<Payload>>> {

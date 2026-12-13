@@ -1,0 +1,938 @@
+//! Posts between the members of a team.
+//!
+//! A `send` call commits its post, every delivery, the team event order and the events of the
+//! recipients in the transaction that records its receipt, so a post exists exactly when its
+//! receipt does. The kernel takes the author, the team and the source call from the call itself.
+//!
+//! A recipient adopts its posts in a second transaction, once its run owns the branch: the post
+//! becomes a node of its path, the head moves and the delivery turns `picked_up` together. A
+//! delivery that is never adopted stays `delivered`, so a crash between the two commits loses
+//! nothing and adopts nothing twice. Adoption sends nothing back to the sender.
+
+use rusqlite::{OptionalExtension, Transaction, params};
+use serde_json::{Value, json};
+use vf_harness_proto::events::{Envelope, ServerEvent};
+use vf_harness_proto::tree::{NodeKind, SessionAddr};
+
+use super::super::driver::{ChainNode, RunStart, append_chain};
+use super::super::{KernelError, db, tree};
+use crate::builtin::team::{SendArgs, TEAM_TOOLS};
+use crate::ext::ToolOutput;
+
+/// Scope of the idempotency key of a post that a model sends. The key is its call node.
+const CALL_SCOPE: &str = "call";
+
+/// One member a post goes to, its team and the reason it was refused.
+struct Recipient {
+    session: i64,
+    uid: String,
+    team: i64,
+    refused: Option<&'static str>,
+}
+
+/// Why the lead of another team refuses a post.
+const NO_EXTERNAL: &str = "the team does not take posts from other teams";
+const WAKES_USED: &str = "the team used its wakes";
+
+/// Commits the post of call `call_node` in the member session `sender`. It returns the receipt
+/// of the call. A post that cannot go out returns an error receipt and writes nothing. A call
+/// that already posted returns its first receipt, and fails when its arguments changed.
+pub(in crate::kernel) fn post_in_tx(
+    tx: &Transaction<'_>,
+    sender: i64,
+    call_node: i64,
+    args: &SendArgs,
+    envs: &mut Vec<Envelope>,
+) -> Result<ToolOutput, KernelError> {
+    let Some(team) = super::member_for(tx, sender)? else {
+        return Ok(ToolOutput::error("only a team member can send"));
+    };
+    let source: Option<i64> = tx
+        .query_row(
+            "SELECT session_id FROM node WHERE id = ?1",
+            [call_node],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if source != Some(sender) {
+        return Err(KernelError::Invalid(format!(
+            "call {call_node} is not in the sending session"
+        )));
+    }
+    let op = call_node.to_string();
+    let sent: Option<(i64, String, String, Option<i64>, bool)> = tx
+        .query_row(
+            "SELECT id, body, target, reply_to, needs_reply FROM message
+             WHERE sender_scope = ?1 AND op = ?2",
+            params![CALL_SCOPE, op],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((id, body, target, reply_to, needs_reply)) = sent {
+        if (body, target, reply_to, needs_reply)
+            != (
+                args.body.clone(),
+                args.to.clone(),
+                args.reply_to,
+                args.needs_reply,
+            )
+        {
+            return Ok(ToolOutput::error(
+                "this call already sent a different message",
+            ));
+        }
+        return receipt(tx, id, &args.to);
+    }
+
+    let recipients = match recipients(tx, team, sender, &args.to, false)? {
+        Ok(recipients) => recipients,
+        Err(reason) => return Ok(ToolOutput::error(reason)),
+    };
+    if let Some(reply_to) = args.reply_to {
+        // A member answers only a post it received or sent.
+        let seen: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM message m WHERE m.id = ?1 AND (
+                EXISTS (SELECT 1 FROM delivery d WHERE d.message_id = m.id AND d.recipient = ?2)
+                OR EXISTS (SELECT 1 FROM node n WHERE n.id = m.source_node AND n.session_id = ?2)))",
+            params![reply_to, sender],
+            |row| row.get(0),
+        )?;
+        if !seen {
+            return Ok(ToolOutput::error(format!(
+                "there is no message {reply_to} to reply to"
+            )));
+        }
+    }
+
+    let message = commit_post(tx, team, Author::Call(call_node), args, &recipients, envs)?;
+    receipt(tx, message, &args.to)
+}
+
+/// Who wrote a post: a call of a member, or a person with the idempotency key of the command.
+#[derive(Clone, Copy)]
+enum Author<'a> {
+    Call(i64),
+    Person { scope: &'a str, op: &'a str },
+}
+
+/// Writes the post of `author` with a delivery to each frozen recipient, the team order and the
+/// events of the recipients. Returns the post.
+fn commit_post(
+    tx: &Transaction<'_>,
+    team: i64,
+    author: Author<'_>,
+    args: &SendArgs,
+    recipients: &[Recipient],
+    envs: &mut Vec<Envelope>,
+) -> Result<i64, KernelError> {
+    let (scope, op, source) = match author {
+        Author::Call(call_node) => (CALL_SCOPE, call_node.to_string(), Some(call_node)),
+        Author::Person { scope, op } => (scope, op.to_owned(), None),
+    };
+    tx.execute(
+        "INSERT INTO message (sender_scope, op, body, target, reply_to, needs_reply, source_node, created_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            scope,
+            op,
+            args.body,
+            args.to,
+            args.reply_to,
+            args.needs_reply,
+            source,
+            db::now_ms()
+        ],
+    )?;
+    let message = tx.last_insert_rowid();
+    let seq = next_seq(tx, team)?;
+    // Each team numbers its own events, so a post to the lead of another team takes the next
+    // number of that team there, once per team.
+    let mut seqs = vec![(team, seq)];
+    let origin = match author {
+        Author::Call(call_node) => json!(tx.query_row(
+            "SELECT s.uid FROM node n JOIN session s ON s.id = n.session_id WHERE n.id = ?1",
+            [call_node],
+            |row| row.get::<_, String>(0),
+        )?),
+        Author::Person { .. } => Value::Null,
+    };
+    for recipient in recipients {
+        let status = if recipient.refused.is_some() {
+            "refused"
+        } else {
+            "delivered"
+        };
+        tx.execute(
+            "INSERT INTO delivery (message_id, recipient, status, reason) VALUES (?1, ?2, ?3, ?4)",
+            params![message, recipient.session, status, recipient.refused],
+        )?;
+        if recipient.refused.is_some() {
+            continue;
+        }
+        let addr = SessionAddr {
+            session: recipient.uid.clone(),
+            branch: "main".to_owned(),
+        };
+        let mut value = json!({ "message": message, "status": status });
+        if recipient.team == team {
+            value["seq"] = json!(seq);
+        } else {
+            let seq = match seqs.iter().find(|(other, _)| *other == recipient.team) {
+                Some((_, seq)) => *seq,
+                None => {
+                    let seq = next_seq(tx, recipient.team)?;
+                    seqs.push((recipient.team, seq));
+                    seq
+                }
+            };
+            // The receiving team learns who sent it and from which team, and nothing else.
+            value["seq"] = json!(seq);
+            value["from"] = origin.clone();
+            value["from_team"] = json!(team);
+        }
+        envs.push(mail_event(tx, recipient.session, &addr, message, value)?);
+    }
+    // The sender's log holds every post it made, so each team sequence number is in some log
+    // even when the post went to the person or reached nobody. A person has no session, so the
+    // lead's log holds the posts of a person.
+    let mut sent = json!({ "seq": seq, "message": message, "status": "sent", "to": args.to });
+    let (sender, uid): (i64, String) = match author {
+        Author::Call(call_node) => tx.query_row(
+            "SELECT s.id, s.uid FROM node n JOIN session s ON s.id = n.session_id WHERE n.id = ?1",
+            [call_node],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?,
+        Author::Person { .. } => {
+            sent["person"] = Value::Bool(true);
+            tx.query_row(
+                "SELECT s.id, s.uid FROM team t JOIN session s ON s.id = t.lead_session_id
+                 WHERE t.id = ?1",
+                [team],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+        }
+    };
+    let addr = SessionAddr {
+        session: uid,
+        branch: "main".to_owned(),
+    };
+    envs.push(mail_event(tx, sender, &addr, message, sent)?);
+    Ok(message)
+}
+
+/// The receipt of a person's post, and whether an earlier command with its key made it.
+pub(in crate::kernel) struct PersonPost {
+    pub message: i64,
+    pub receipt: Value,
+    pub duplicate: bool,
+}
+
+/// Commits the post of a person to `targets` of `team` under the key `(scope, op)`. A target is
+/// `lead`, `everyone`, which takes in the lead, or the session of one member. The recipients
+/// are fixed now, and a recipient that left or was archived refuses the post. A key used before
+/// returns its first receipt, and conflicts when the post differs.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::kernel) fn person_post_in_tx(
+    tx: &Transaction<'_>,
+    team: i64,
+    scope: &str,
+    op: &str,
+    targets: &[String],
+    body: &str,
+    reply_to: Option<i64>,
+    needs_reply: bool,
+    envs: &mut Vec<Envelope>,
+) -> Result<PersonPost, KernelError> {
+    if body.trim().is_empty() {
+        return Err(KernelError::Invalid("the post is empty".to_owned()));
+    }
+    if targets.is_empty() {
+        return Err(KernelError::Invalid(
+            "the post names no recipient".to_owned(),
+        ));
+    }
+    let args = SendArgs {
+        to: targets.join(","),
+        body: body.to_owned(),
+        reply_to,
+        needs_reply,
+    };
+    let sent: Option<(i64, String, String, Option<i64>, bool)> = tx
+        .query_row(
+            "SELECT id, body, target, reply_to, needs_reply FROM message
+             WHERE sender_scope = ?1 AND op = ?2",
+            params![scope, op],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((message, body, target, reply_to, needs_reply)) = sent {
+        if (body, target, reply_to, needs_reply)
+            != (
+                args.body.clone(),
+                args.to.clone(),
+                args.reply_to,
+                args.needs_reply,
+            )
+        {
+            return Err(KernelError::Conflict(format!(
+                "op {op} was used with a different post"
+            )));
+        }
+        return Ok(PersonPost {
+            message,
+            receipt: receipt_value(tx, message)?,
+            duplicate: true,
+        });
+    }
+    if let Some(reply_to) = reply_to {
+        // A person answers a post that a member of this team sent to the person.
+        let asked: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM message m JOIN node n ON n.id = m.source_node
+                JOIN member x ON x.session_id = n.session_id
+                WHERE m.id = ?1 AND m.target = 'user' AND x.team_id = ?2)",
+            params![reply_to, team],
+            |row| row.get(0),
+        )?;
+        if !asked {
+            return Err(KernelError::Invalid(format!(
+                "team {team} sent no message {reply_to} to reply to"
+            )));
+        }
+    }
+    let mut frozen: Vec<Recipient> = Vec::new();
+    for target in targets {
+        if target == "user" {
+            return Err(KernelError::Invalid(
+                "a person posts to members of the team".to_owned(),
+            ));
+        }
+        match recipients(tx, team, 0, target, true)? {
+            Ok(found) => {
+                for recipient in found {
+                    if !frozen.iter().any(|seen| seen.session == recipient.session) {
+                        frozen.push(recipient);
+                    }
+                }
+            }
+            Err(reason) => return Err(KernelError::Invalid(reason)),
+        }
+    }
+    let message = commit_post(tx, team, Author::Person { scope, op }, &args, &frozen, envs)?;
+    Ok(PersonPost {
+        message,
+        receipt: receipt_value(tx, message)?,
+        duplicate: false,
+    })
+}
+
+/// The post a person's command with key `(scope, op)` committed, as `(id, body)`.
+pub(in crate::kernel) fn person_post_of(
+    tx: &Transaction<'_>,
+    scope: &str,
+    op: &str,
+) -> Result<Option<(i64, String)>, KernelError> {
+    Ok(tx
+        .query_row(
+            "SELECT id, body FROM message WHERE sender_scope = ?1 AND op = ?2",
+            params![scope, op],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// Commits the brief that call `call_node` of the lead sends to the new member `member` with
+/// uid `uid`. Returns the post.
+pub(in crate::kernel) fn brief_in_tx(
+    tx: &Transaction<'_>,
+    team: i64,
+    call_node: i64,
+    member: i64,
+    uid: &str,
+    brief: &str,
+    envs: &mut Vec<Envelope>,
+) -> Result<i64, KernelError> {
+    let args = SendArgs {
+        to: uid.to_owned(),
+        body: brief.to_owned(),
+        reply_to: None,
+        needs_reply: false,
+    };
+    let recipient = Recipient {
+        session: member,
+        uid: uid.to_owned(),
+        team,
+        refused: None,
+    };
+    commit_post(tx, team, Author::Call(call_node), &args, &[recipient], envs)
+}
+
+/// The post call `call_node` committed, as `(id, body)`.
+pub(in crate::kernel) fn post_of(
+    tx: &Transaction<'_>,
+    call_node: i64,
+) -> Result<Option<(i64, String)>, KernelError> {
+    Ok(tx
+        .query_row(
+            "SELECT id, body FROM message WHERE sender_scope = ?1 AND op = ?2",
+            params![CALL_SCOPE, call_node.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// Records that member `session` waits for a reply to `message`, a post it sent that asks for
+/// one. The run of the call ends after its batch, and adopting a reply clears the wait.
+pub(in crate::kernel) fn wait_in_tx(
+    tx: &Transaction<'_>,
+    session: i64,
+    addr: &SessionAddr,
+    message: i64,
+    envs: &mut Vec<Envelope>,
+) -> Result<ToolOutput, KernelError> {
+    let Some(team) = super::member_for(tx, session)? else {
+        return Ok(ToolOutput::error("only a team member can wait"));
+    };
+    let post: Option<(String, bool)> = tx
+        .query_row(
+            "SELECT m.target, m.needs_reply FROM message m JOIN node n ON n.id = m.source_node
+             WHERE m.id = ?1 AND n.session_id = ?2",
+            params![message, session],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((target, needs_reply)) = post else {
+        return Ok(ToolOutput::error(format!(
+            "there is no message {message} of yours to wait for"
+        )));
+    };
+    if !needs_reply {
+        return Ok(ToolOutput::error(format!(
+            "message {message} does not ask for a reply"
+        )));
+    }
+    let wait = json!({ "kind": "inbox", "target": target, "request_id": message });
+    tx.execute(
+        "UPDATE member SET wait_for = ?1 WHERE session_id = ?2",
+        params![wait.to_string(), session],
+    )?;
+    let seq = next_seq(tx, team)?;
+    envs.push(tree::log(
+        tx,
+        session,
+        None,
+        addr,
+        None,
+        ServerEvent::DocPatch {
+            session_uid: addr.session.clone(),
+            scope: "team_wake".to_owned(),
+            plugin_id: TEAM_TOOLS.to_owned(),
+            branch_id: Some(addr.branch.clone()),
+            key: Some(addr.session.clone()),
+            value: json!({
+                "seq": seq,
+                "status": "wait",
+                "kind": "inbox",
+                "target": target,
+                "request_id": message,
+            }),
+        },
+    )?);
+    Ok(ToolOutput::ok(
+        json!({ "waiting_for": message }).to_string(),
+    ))
+}
+
+/// Freezes the recipients of a post when it is sent. `Err` carries the reason the post cannot
+/// go out at all.
+///
+/// A target outside the team must be the lead of another team. All teams of one harness database
+/// belong to one host and one person, so each can reach the others unless it turned that off.
+/// The lead refuses a post when its team takes no posts from other teams, when it is archived,
+/// and, for a post of a model, when its team used its wakes. A person's post never counts against
+/// wakes.
+fn recipients(
+    tx: &Transaction<'_>,
+    team: i64,
+    sender: i64,
+    to: &str,
+    from_person: bool,
+) -> Result<Result<Vec<Recipient>, String>, KernelError> {
+    let row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Recipient> {
+        let exited = row.get::<_, String>(2)? != "active";
+        let archived: bool = row.get(3)?;
+        Ok(Recipient {
+            session: row.get(0)?,
+            uid: row.get(1)?,
+            team,
+            refused: if exited {
+                Some("the member left the team")
+            } else if archived {
+                Some(ARCHIVED)
+            } else {
+                None
+            },
+        })
+    };
+    const MEMBERS: &str = "SELECT m.session_id, s.uid, m.status, s.archived
+        FROM member m JOIN session s ON s.id = m.session_id WHERE m.team_id = ?1";
+    let one = match to {
+        "user" => return Ok(Ok(Vec::new())),
+        "everyone" => {
+            // The roster is fixed now: every other member still in the team, idle or not.
+            let mut stmt = tx.prepare_cached(&format!(
+                "{MEMBERS} AND m.session_id != ?2 AND m.status = 'active' AND s.archived = 0
+                 ORDER BY m.session_id"
+            ))?;
+            let everyone = stmt
+                .query_map(params![team, sender], row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if everyone.is_empty() {
+                return Ok(Err("nobody else is in the team".to_owned()));
+            }
+            return Ok(Ok(everyone));
+        }
+        "lead" => tx
+            .query_row(
+                &format!(
+                    "{MEMBERS} AND m.session_id = (SELECT lead_session_id FROM team WHERE id = ?1)"
+                ),
+                [team],
+                row,
+            )
+            .optional()?,
+        uid => tx
+            .query_row(
+                &format!("{MEMBERS} AND s.uid = ?2"),
+                params![team, uid],
+                row,
+            )
+            .optional()?,
+    };
+    let one = match one {
+        Some(recipient) => Some(recipient),
+        None => {
+            let lead: Option<(i64, i64, bool, bool)> = tx
+                .query_row(
+                    "SELECT s.id, t.id, t.receive_external, s.archived
+                     FROM team t JOIN session s ON s.id = t.lead_session_id
+                     WHERE s.uid = ?1 AND t.id <> ?2",
+                    params![to, team],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?;
+            match lead {
+                Some((session, other, open, archived)) => {
+                    let refused = if !open {
+                        Some(NO_EXTERNAL)
+                    } else if archived {
+                        Some(ARCHIVED)
+                    } else if !from_person && super::budget::wakes_used(tx, other)? {
+                        Some(WAKES_USED)
+                    } else {
+                        None
+                    };
+                    Some(Recipient {
+                        session,
+                        uid: to.to_owned(),
+                        team: other,
+                        refused,
+                    })
+                }
+                None => None,
+            }
+        }
+    };
+    Ok(match one {
+        None => Err(format!(
+            "{to} is not a member of this team or the lead of another team"
+        )),
+        Some(recipient) if recipient.session == sender => {
+            Err("a member cannot send to itself".to_owned())
+        }
+        Some(recipient) => Ok(vec![recipient]),
+    })
+}
+
+/// The receipt of post `message`: each recipient with its status, or the person. A recipient
+/// that adopted the post still shows `delivered`, so a replay returns the first receipt and the
+/// sender never learns when its post was read.
+fn receipt(tx: &Transaction<'_>, message: i64, to: &str) -> Result<ToolOutput, KernelError> {
+    if to == "user" {
+        return Ok(ToolOutput::ok(
+            json!({ "message": message, "to": "user", "status": "delivered" }).to_string(),
+        ));
+    }
+    let content = receipt_value(tx, message)?;
+    // Nothing reached anyone, so the call failed even though the post is on record.
+    let refused = content["deliveries"]
+        .as_array()
+        .is_some_and(|deliveries| deliveries.iter().all(|entry| entry["status"] == "refused"));
+    if refused {
+        return Ok(ToolOutput::error(content.to_string()));
+    }
+    Ok(ToolOutput::ok(content.to_string()))
+}
+
+/// The deliveries of post `message` as its sender sees them: `{message, deliveries}`.
+fn receipt_value(tx: &Transaction<'_>, message: i64) -> Result<Value, KernelError> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT s.uid, CASE d.status WHEN 'refused' THEN 'refused' ELSE 'delivered' END, d.reason
+         FROM delivery d JOIN session s ON s.id = d.recipient
+         WHERE d.message_id = ?1 ORDER BY d.recipient",
+    )?;
+    let deliveries = stmt
+        .query_map([message], |row| {
+            let mut entry =
+                json!({ "to": row.get::<_, String>(0)?, "status": row.get::<_, String>(1)? });
+            if let Some(reason) = row.get::<_, Option<String>>(2)? {
+                entry["reason"] = Value::String(reason);
+            }
+            Ok(entry)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(json!({ "message": message, "deliveries": deliveries }))
+}
+
+/// Whether posts wait for the member session `session` to adopt them.
+pub(in crate::kernel) fn waiting(
+    conn: &rusqlite::Connection,
+    session: i64,
+) -> Result<bool, KernelError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM delivery WHERE recipient = ?1 AND status = 'delivered')",
+        [session],
+        |row| row.get(0),
+    )?)
+}
+
+/// A post that waits for its recipient.
+pub(in crate::kernel) struct Waiting {
+    message: i64,
+    body: String,
+    reply_to: Option<i64>,
+    needs_reply: bool,
+    /// The member session that sent it, or `None` for a person.
+    sender: Option<String>,
+}
+
+/// The posts that wait for `session`, in post order.
+pub(in crate::kernel) fn waiting_posts(
+    tx: &Transaction<'_>,
+    session: i64,
+) -> Result<Vec<Waiting>, KernelError> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT m.id, m.body, m.reply_to, m.needs_reply, s.uid FROM delivery d
+         JOIN message m ON m.id = d.message_id
+         LEFT JOIN node n ON n.id = m.source_node LEFT JOIN session s ON s.id = n.session_id
+         WHERE d.recipient = ?1 AND d.status = 'delivered' ORDER BY m.id",
+    )?;
+    Ok(stmt
+        .query_map([session], |row| {
+            Ok(Waiting {
+                message: row.get(0)?,
+                body: row.get(1)?,
+                reply_to: row.get(2)?,
+                needs_reply: row.get(3)?,
+                sender: row.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Adopts every post that waits for the session of the running `start` after its tail. An
+/// archived session refuses the posts instead. Returns the new nodes.
+pub(in crate::kernel) fn adopt_in_tx(
+    tx: &Transaction<'_>,
+    addr: &SessionAddr,
+    start: &RunStart,
+    envs: &mut Vec<Envelope>,
+) -> Result<Vec<i64>, KernelError> {
+    let Some(team) = super::member_for(tx, start.session_id)? else {
+        return Ok(Vec::new());
+    };
+    let posts = waiting_posts(tx, start.session_id)?;
+    if posts.is_empty() {
+        return Ok(Vec::new());
+    }
+    if archived(tx, start.session_id)? {
+        refuse_in_tx(tx, team, start.session_id, addr, ARCHIVED, envs)?;
+        return Ok(Vec::new());
+    }
+    let (ids, fenced) = append_chain(tx, addr, start, post_nodes(&posts), &[], envs)?;
+    if fenced || ids.len() != posts.len() {
+        return Err(KernelError::Stale(
+            "the run lost its branch while adopting posts".into(),
+        ));
+    }
+    adopted_in_tx(tx, team, start.session_id, addr, &posts, &ids, envs)?;
+    Ok(ids)
+}
+
+pub(in crate::kernel) fn archived(
+    conn: &rusqlite::Connection,
+    session: i64,
+) -> Result<bool, KernelError> {
+    Ok(conn.query_row(
+        "SELECT archived FROM session WHERE id = ?1",
+        [session],
+        |row| row.get(0),
+    )?)
+}
+
+impl Waiting {
+    /// Whether a person wrote the post.
+    pub(in crate::kernel) fn from_person(&self) -> bool {
+        self.sender.is_none()
+    }
+}
+
+/// Records on the member's log that its posts wait because the team used its wakes. The posts
+/// stay `delivered`, so a person's post or a higher limit lets them through later.
+pub(in crate::kernel) fn wake_refused_in_tx(
+    tx: &Transaction<'_>,
+    team: i64,
+    session: i64,
+    addr: &SessionAddr,
+    limit: u64,
+    envs: &mut Vec<Envelope>,
+) -> Result<(), KernelError> {
+    let seq = next_seq(tx, team)?;
+    envs.push(tree::log(
+        tx,
+        session,
+        None,
+        addr,
+        None,
+        ServerEvent::DocPatch {
+            session_uid: addr.session.clone(),
+            scope: "team_wake".to_owned(),
+            plugin_id: TEAM_TOOLS.to_owned(),
+            branch_id: Some(addr.branch.clone()),
+            key: Some(addr.session.clone()),
+            value: json!({ "seq": seq, "status": "wake_limit", "limit": limit }),
+        },
+    )?);
+    Ok(())
+}
+
+/// Records on the member's log that the kernel accepted a person's stop of its run `run`. The
+/// run ends after the commit, so the event says `stopping`, as the command's receipt does.
+pub(in crate::kernel) fn stopped_in_tx(
+    tx: &Transaction<'_>,
+    team: i64,
+    session: i64,
+    addr: &SessionAddr,
+    run: i64,
+    envs: &mut Vec<Envelope>,
+) -> Result<(), KernelError> {
+    let seq = next_seq(tx, team)?;
+    envs.push(tree::log(
+        tx,
+        session,
+        None,
+        addr,
+        Some(run),
+        ServerEvent::DocPatch {
+            session_uid: addr.session.clone(),
+            scope: "team_run".to_owned(),
+            plugin_id: TEAM_TOOLS.to_owned(),
+            branch_id: Some(addr.branch.clone()),
+            key: Some(addr.session.clone()),
+            value: json!({ "seq": seq, "status": "stopping", "run": run }),
+        },
+    )?);
+    Ok(())
+}
+
+/// Records on the member's log that its run `run` ended with terminal `status`.
+pub(in crate::kernel) fn run_closed_in_tx(
+    tx: &Transaction<'_>,
+    team: i64,
+    session: i64,
+    addr: &SessionAddr,
+    run: i64,
+    status: &str,
+    envs: &mut Vec<Envelope>,
+) -> Result<(), KernelError> {
+    let seq = next_seq(tx, team)?;
+    envs.push(tree::log(
+        tx,
+        session,
+        None,
+        addr,
+        Some(run),
+        ServerEvent::DocPatch {
+            session_uid: addr.session.clone(),
+            scope: "team_run".to_owned(),
+            plugin_id: TEAM_TOOLS.to_owned(),
+            branch_id: Some(addr.branch.clone()),
+            key: Some(addr.session.clone()),
+            value: json!({
+                "seq": seq,
+                "status": "run_closed",
+                "run": run,
+                "run_status": status,
+            }),
+        },
+    )?);
+    Ok(())
+}
+
+/// Turns the delivery of each post `picked_up` with the node `ids` holds for it. A post from a
+/// member became an `inject` node that names its sender, and a post from a person a `user`
+/// node. A delivery turns `picked_up` once, so a post is never adopted twice.
+pub(in crate::kernel) fn adopted_in_tx(
+    tx: &Transaction<'_>,
+    team: i64,
+    session: i64,
+    addr: &SessionAddr,
+    posts: &[Waiting],
+    ids: &[i64],
+    envs: &mut Vec<Envelope>,
+) -> Result<(), KernelError> {
+    for (post, id) in posts.iter().zip(ids) {
+        let adopted = tx.execute(
+            "UPDATE delivery SET status = 'picked_up', adopted_node = ?1
+             WHERE message_id = ?2 AND recipient = ?3 AND status = 'delivered'",
+            params![id, post.message, session],
+        )?;
+        if adopted != 1 {
+            return Err(KernelError::Stale(format!(
+                "post {} was adopted twice",
+                post.message
+            )));
+        }
+        let seq = next_seq(tx, team)?;
+        envs.push(mail_event(
+            tx,
+            session,
+            addr,
+            post.message,
+            json!({ "seq": seq, "message": post.message, "status": "picked_up", "node": id }),
+        )?);
+        // A reply ends the wait for the post it answers.
+        if let Some(reply_to) = post.reply_to {
+            tx.execute(
+                "UPDATE member SET wait_for = NULL
+                 WHERE session_id = ?1 AND json_extract(wait_for, '$.request_id') = ?2",
+                params![session, reply_to],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Why an archived member refuses a post.
+pub(in crate::kernel) const ARCHIVED: &str = "the member session is archived";
+
+/// Refuses every post that waits for `session` with `reason`.
+pub(in crate::kernel) fn refuse_in_tx(
+    tx: &Transaction<'_>,
+    team: i64,
+    session: i64,
+    addr: &SessionAddr,
+    reason: &str,
+    envs: &mut Vec<Envelope>,
+) -> Result<(), KernelError> {
+    let refused = {
+        let mut stmt = tx.prepare_cached(
+            "UPDATE delivery SET status = 'refused', reason = ?2
+             WHERE recipient = ?1 AND status = 'delivered' RETURNING message_id",
+        )?;
+        stmt.query_map(params![session, reason], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for message in refused {
+        let seq = next_seq(tx, team)?;
+        envs.push(mail_event(
+            tx,
+            session,
+            addr,
+            message,
+            json!({ "seq": seq, "message": message, "status": "refused", "reason": reason }),
+        )?);
+    }
+    Ok(())
+}
+
+/// The nodes the posts become. The kernel writes who sent each in front of its text.
+pub(in crate::kernel) fn post_nodes(posts: &[Waiting]) -> Vec<ChainNode> {
+    posts.iter().map(node).collect()
+}
+
+fn node(post: &Waiting) -> ChainNode {
+    let Some(sender) = &post.sender else {
+        let meta = json!({ "message": post.message });
+        return (
+            NodeKind::User,
+            None,
+            None,
+            None,
+            post.body.clone(),
+            Some(meta),
+        );
+    };
+    let mut header = format!("Message {} from {sender}", post.message);
+    if let Some(reply_to) = post.reply_to {
+        header.push_str(&format!(", in reply to {reply_to}"));
+    }
+    if post.needs_reply {
+        header.push_str(", needs a reply");
+    }
+    let meta = json!({
+        "message": post.message,
+        "from": sender,
+        "reply_to": post.reply_to,
+        "needs_reply": post.needs_reply,
+    });
+    let body = format!("{header}:\n{}", post.body);
+    (NodeKind::Inject, None, None, None, body, Some(meta))
+}
+
+fn next_seq(tx: &Transaction<'_>, team: i64) -> Result<i64, KernelError> {
+    Ok(tx.query_row(
+        "UPDATE team SET seq = seq + 1 WHERE id = ?1 RETURNING seq",
+        [team],
+        |row| row.get(0),
+    )?)
+}
+
+fn mail_event(
+    tx: &Transaction<'_>,
+    session: i64,
+    addr: &SessionAddr,
+    message: i64,
+    value: Value,
+) -> Result<Envelope, KernelError> {
+    tree::log(
+        tx,
+        session,
+        None,
+        addr,
+        None,
+        ServerEvent::DocPatch {
+            session_uid: addr.session.clone(),
+            scope: "team_mail".to_owned(),
+            plugin_id: TEAM_TOOLS.to_owned(),
+            branch_id: Some(addr.branch.clone()),
+            key: Some(message.to_string()),
+            value,
+        },
+    )
+}

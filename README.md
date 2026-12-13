@@ -398,7 +398,10 @@ on macOS 26.2 or newer. Verify its companion `.tar.gz.sha256` and unpack it
 to get `bin/vesperforge-harness`. The executable serves the bundled Web
 client and Recovery and also supports ACP and JavaScript worker mode.
 It runs without Apple MLX and connects to a model endpoint you provide.
-See the [harness startup and source build instructions](docs/vf-harness-architecture.md#12-distribution-and-source-builds).
+If that endpoint serves one request at a time, pass `--streams N` to `serve` or
+`acp` so team runs share `N` model streams fairly. Without it, team model steps
+go to the endpoint as they come.
+See the [harness startup and source build instructions](docs/harness/architecture.md#12-distribution-and-source-builds).
 
 ### From source
 

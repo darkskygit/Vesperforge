@@ -99,6 +99,9 @@ pub enum HostAction {
     NextUserTurn,
     JumpToLatest,
     UndoHeadMove,
+    NewSession,
+    NewTeam,
+    KeyboardShortcuts,
 }
 
 /// Routing result for a key press.
@@ -270,6 +273,15 @@ fn match_host_action(norm: &KeyChord, ctx: KeyContext) -> Option<HostAction> {
     }
     if norm.mod_primary && !norm.alt && !norm.shift && norm.key == "p" {
         return Some(HostAction::SessionSwitcher);
+    }
+    if norm.mod_primary && !norm.alt && !norm.shift && norm.key == "n" {
+        return Some(HostAction::NewSession);
+    }
+    if norm.mod_primary && !norm.alt && norm.shift && norm.key == "n" {
+        return Some(HostAction::NewTeam);
+    }
+    if norm.mod_primary && !norm.alt && !norm.shift && norm.key == "/" {
+        return Some(HostAction::KeyboardShortcuts);
     }
     if norm.mod_primary && !norm.alt && norm.shift && norm.key == "b" {
         return Some(HostAction::BranchMenu);

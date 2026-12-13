@@ -5,15 +5,15 @@
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use vf_harness::builtin::{self, guard::PermissionMode, llm::AdapterModel};
-use vf_harness::ext::Registry;
 use vf_harness::front::web::AccessToken;
-use vf_harness::kernel::{KernelConfig, Secret, SessionKernel};
+use vf_harness::kernel::{Secret, SessionKernel};
 
 const USAGE: &str = "usage: vesperforge-harness <serve | acp | js-worker> [options]
        vesperforge-harness --version
@@ -21,9 +21,12 @@ const USAGE: &str = "usage: vesperforge-harness <serve | acp | js-worker> [optio
 serve and acp options:
   --data-dir DIR            database and lock directory (default ~/.vf)
   --base-url URL            model endpoint, such as a local vesperforge-serve (required)
-  --model NAME              model ID (required, repeat in acp for selectable IDs)
+  --model NAME              model ID (required, repeat for selectable IDs, the first is the default)
   --protocol NAME           responses, chat, anthropic or gemini (default responses)
   --permission-mode MODE    ask or full-access (default ask)
+  --streams N               model steps of team runs that run at once, shared fairly between
+                            teams (default unbounded, for a backend that batches concurrent
+                            streams)
 
 serve options:
   --listen ADDR             listen address (default 127.0.0.1:7878)
@@ -107,6 +110,7 @@ struct Args {
     models: Vec<String>,
     protocol: String,
     permission: PermissionMode,
+    streams: Option<NonZeroUsize>,
 }
 
 impl Args {
@@ -118,6 +122,7 @@ impl Args {
         let mut models = Vec::new();
         let mut protocol = "responses".to_owned();
         let mut permission = PermissionMode::Ask;
+        let mut streams = None;
         let mut iter = args.into_iter();
         while let Some(flag) = iter.next() {
             let flag = flag
@@ -135,9 +140,6 @@ impl Args {
                 "--data-dir" => data_dir = Some(PathBuf::from(value()?)),
                 "--base-url" => base_url = Some(value()?),
                 "--model" => {
-                    if serve && !models.is_empty() {
-                        return Err("serve accepts only one --model".to_owned());
-                    }
                     let model = iter
                         .next()
                         .ok_or("--model needs a value")?
@@ -152,6 +154,13 @@ impl Args {
                         "full-access" => PermissionMode::FullAccess,
                         other => return Err(format!("unknown permission mode {other}")),
                     }
+                }
+                "--streams" => {
+                    streams = Some(
+                        value()?
+                            .parse::<NonZeroUsize>()
+                            .map_err(|_| "--streams needs a positive count")?,
+                    );
                 }
                 other => return Err(format!("unknown option {other}")),
             }
@@ -174,6 +183,7 @@ impl Args {
             models,
             protocol,
             permission,
+            streams,
         })
     }
 
@@ -189,12 +199,12 @@ impl Args {
             api_key,
             reqwest::Client::new(),
         )?;
-        let registry = Arc::new(Registry::new(builtin::core_contributions(self.permission)));
-        let kernel = SessionKernel::start(KernelConfig {
-            data_dir: self.data_dir,
-            model: Arc::new(model),
-            registry,
-        })
+        let kernel = builtin::start_kernel(
+            self.data_dir,
+            Arc::new(model),
+            self.permission,
+            self.streams,
+        )
         .map_err(|err| err.to_string())?;
         Ok((kernel, self.listen))
     }

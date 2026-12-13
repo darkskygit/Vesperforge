@@ -220,6 +220,58 @@ impl SandboxBackend for UnsupportedBackend {
     }
 }
 
+/// Access preset of one run. It can only narrow the host ceiling, never widen it.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct RunPolicy {
+    pub access: SandboxMode,
+    pub network: bool,
+}
+
+impl RunPolicy {
+    /// The preset that keeps the host ceiling as it is.
+    pub const HOST: Self = Self {
+        access: SandboxMode::DangerFullAccess,
+        network: true,
+    };
+}
+
+/// The sandbox boundary of one run in `workspace`. `host` is the ceiling the host configured.
+/// Without one the ceiling is workspace write at `workspace`. Access and network take the
+/// stricter of the ceiling and `run`. A narrowed run never gains a root the ceiling lacks.
+pub(crate) fn effective_run_policy(
+    host: Option<&SandboxPolicy>,
+    run: RunPolicy,
+    workspace: &Path,
+) -> Result<SandboxPolicy, SandboxError> {
+    if run.access == SandboxMode::DangerFullAccess && !run.network {
+        return Err(SandboxError::PolicyInvalid(
+            "danger-full-access cannot turn the network off".into(),
+        ));
+    }
+    let workspace_root = || {
+        let workspace = std::path::absolute(workspace)
+            .map_err(|err| SandboxError::PolicyInvalid(format!("workspace: {err}")))?;
+        workspace
+            .into_os_string()
+            .into_string()
+            .map_err(|_| SandboxError::PolicyInvalid("workspace must be UTF-8".into()))
+    };
+    let mut policy = match host {
+        Some(policy) => policy.clone(),
+        None => SandboxPolicy::workspace_write(workspace_root()?),
+    };
+    if run.access < policy.mode {
+        policy.workspace_root = match run.access {
+            SandboxMode::WorkspaceWrite => Some(workspace_root()?),
+            _ => None,
+        };
+        policy.mode = run.access;
+        policy.additional_writable_roots.clear();
+    }
+    policy.allow_network &= run.network;
+    Ok(policy)
+}
+
 pub(crate) fn unrestricted(policy: &SandboxPolicy) -> Result<bool, SandboxError> {
     if policy.mode != SandboxMode::DangerFullAccess {
         return Ok(false);
@@ -461,5 +513,99 @@ impl DenialEvidence {
             exit_code,
             stderr_excerpt: excerpt,
         })
+    }
+}
+
+/// True when `inner` grants nothing that `outer` withholds.
+pub(crate) fn within(inner: &SandboxPolicy, outer: &SandboxPolicy) -> bool {
+    let roots = |policy: &SandboxPolicy| -> Vec<String> {
+        policy
+            .workspace_root
+            .iter()
+            .chain(&policy.additional_writable_roots)
+            .cloned()
+            .collect()
+    };
+    let writes_within = match (inner.mode, outer.mode) {
+        (SandboxMode::ReadOnly, _) => roots(inner).is_empty(),
+        (_, SandboxMode::DangerFullAccess) => true,
+        (SandboxMode::WorkspaceWrite, SandboxMode::WorkspaceWrite) => {
+            let allowed = roots(outer);
+            roots(inner).iter().all(|root| allowed.contains(root))
+        }
+        _ => false,
+    };
+    inner.mode <= outer.mode
+        && (outer.allow_network || !inner.allow_network)
+        && outer
+            .denied_read_paths
+            .iter()
+            .all(|path| inner.denied_read_paths.contains(path))
+        && writes_within
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_policy_never_relaxes_host() {
+        let workspace = "/fictional/workspace";
+        let mut networked = SandboxPolicy::workspace_write("/fictional/host-root");
+        networked.allow_network = true;
+        networked
+            .additional_writable_roots
+            .push("/fictional/cache".into());
+        networked.denied_read_paths.push("/fictional/secret".into());
+        let hosts = [
+            None,
+            Some(SandboxPolicy::read_only()),
+            Some(networked),
+            Some(SandboxPolicy::danger_full_access()),
+        ];
+        let modes = [
+            SandboxMode::ReadOnly,
+            SandboxMode::WorkspaceWrite,
+            SandboxMode::DangerFullAccess,
+        ];
+        let mut checked = 0;
+        for host in &hosts {
+            let ceiling = host
+                .clone()
+                .unwrap_or_else(|| SandboxPolicy::workspace_write(workspace));
+            assert_eq!(
+                effective_run_policy(host.as_ref(), RunPolicy::HOST, Path::new(workspace))
+                    .unwrap(),
+                ceiling,
+                "the host preset keeps the ceiling"
+            );
+            for access in modes {
+                for network in [false, true] {
+                    let run = RunPolicy { access, network };
+                    let effective =
+                        effective_run_policy(host.as_ref(), run, Path::new(workspace));
+                    if access == SandboxMode::DangerFullAccess && !network {
+                        assert!(
+                            matches!(effective, Err(SandboxError::PolicyInvalid(_))),
+                            "{run:?}"
+                        );
+                        continue;
+                    }
+                    let effective = effective.unwrap();
+                    assert!(
+                        within(&effective, &ceiling),
+                        "{run:?} under {ceiling:?} gave {effective:?}"
+                    );
+                    assert_eq!(effective.mode, access.tighten(ceiling.mode));
+                    assert_eq!(effective.allow_network, network && ceiling.allow_network);
+                    if effective.mode == SandboxMode::WorkspaceWrite && access < ceiling.mode {
+                        assert_eq!(effective.workspace_root.as_deref(), Some(workspace));
+                        assert!(effective.additional_writable_roots.is_empty());
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, hosts.len() * 5);
     }
 }

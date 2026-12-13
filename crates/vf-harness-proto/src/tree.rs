@@ -115,6 +115,10 @@ pub struct BlobRef {
     pub content_hash: String,
     pub mime: String,
     pub byte_len: u64,
+    /// Width and height in pixels as a browser shows the image, after its EXIF orientation.
+    /// `None` when the content is not a readable image or was stored before sizes were kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_size: Option<[u32; 2]>,
 }
 
 /// Immutable node entry in a session tree.
@@ -279,11 +283,25 @@ mod tests {
                 content_hash: "bb".repeat(32),
                 mime: "image/png".to_owned(),
                 byte_len: 1024,
+                image_size: Some([640, 480]),
             }],
             created_ms: 1_700_000_002_000,
         };
         let node_back: Node = must(serde_json::from_str(&must(serde_json::to_string(&node))));
         assert_eq!(node, node_back);
+        // A blob without a size leaves the field out, and JSON from before the field reads as
+        // no size.
+        let mut sizeless = node.blobs[0].clone();
+        sizeless.image_size = None;
+        let wire = must(serde_json::to_value(&sizeless));
+        assert!(wire.get("image_size").is_none(), "{wire}");
+        assert_eq!(wire["byte_len"], 1024);
+        let old: BlobRef = must(serde_json::from_value(wire));
+        assert_eq!(old, sizeless);
+        assert_eq!(
+            must(serde_json::to_value(&node.blobs[0]))["image_size"],
+            json!([640, 480])
+        );
 
         let exec = ExecRecord {
             call_node_id: 40,

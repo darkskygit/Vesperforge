@@ -2,25 +2,30 @@
 //! blob store through the projector to each wire protocol.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::http::header::CONTENT_TYPE;
 use axum::response::IntoResponse;
+use axum::routing::{get, post};
 use rusqlite::params;
 use serde_json::{Value, json};
+use tokio::sync::{Notify, mpsc};
 use vf_harness::builtin::llm::AdapterModel;
 use vf_harness::ext::{
     BoxFuture, Contribution, Item, Origin, Registry, Tool, ToolCtx, ToolOutput, ToolSpec,
 };
 use vf_harness::kernel::model::{
-    Delta, ImagePart, Message, Model, ModelError, ModelRequest, ModelTurn, Usage,
+    Delta, ImagePart, Message, Model, ModelCatalog, ModelError, ModelRequest, ModelTurn,
+    ModelWindows, Usage,
 };
 use vf_harness::kernel::{
-    Cursor, EventStream, HostInjection, KernelConfig, Secret, SessionKernel, db,
+    Cursor, EventStream, HostInjection, KernelConfig, Secret, SessionKernel, WindowSource, db,
 };
 use vf_harness_proto::events::{ContentPart, Envelope, KernelCommand, RunPhase, ServerEvent};
 use vf_harness_proto::tree::{ExecClass, OpId, SessionAddr};
@@ -73,6 +78,7 @@ fn start(dir: &Path) -> (SessionKernel, Arc<Recorder>) {
         data_dir: dir.to_path_buf(),
         model: model.clone(),
         registry: Arc::new(Registry::new(Vec::new())),
+        streams: None,
     })
     .unwrap();
     (kernel, model)
@@ -513,6 +519,255 @@ async fn answer(State(wire): State<Wire>, body: Bytes) -> impl IntoResponse {
         .unwrap()
         .push(serde_json::from_slice(&body).unwrap());
     ([(CONTENT_TYPE, "text/event-stream")], wire.answer)
+}
+
+#[tokio::test]
+async fn usage_preserves_cached_input_once() {
+    #[derive(Debug, PartialEq, Eq)]
+    enum ProbeStage {
+        Failed,
+        Ready,
+        Returning,
+    }
+
+    struct GatedWindows {
+        adapter: AdapterModel,
+        probe: mpsc::UnboundedSender<ProbeStage>,
+        release: Notify,
+    }
+
+    impl Model for GatedWindows {
+        fn family(&self) -> &str {
+            self.adapter.family()
+        }
+
+        fn catalog(&self) -> Option<&ModelCatalog> {
+            self.adapter.catalog()
+        }
+
+        fn model_windows(&self) -> BoxFuture<'_, Option<ModelWindows>> {
+            Box::pin(async {
+                let windows = self.adapter.model_windows().await;
+                if windows.is_some() {
+                    self.probe.send(ProbeStage::Ready).unwrap();
+                    self.release.notified().await;
+                    // This test runs on one thread. The worker stores the returned map before yielding.
+                    self.probe.send(ProbeStage::Returning).unwrap();
+                } else {
+                    self.probe.send(ProbeStage::Failed).unwrap();
+                }
+                windows
+            })
+        }
+
+        fn complete<'a>(
+            &'a self,
+            request: ModelRequest,
+            sink: &'a (dyn Fn(Delta) + Send + Sync),
+        ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
+            self.adapter.complete(request, sink)
+        }
+    }
+
+    async fn next_probe(probes: &mut mpsc::UnboundedReceiver<ProbeStage>) -> ProbeStage {
+        tokio::time::timeout(Duration::from_secs(30), probes.recv())
+            .await
+            .expect("window lookup did not report progress")
+            .expect("window lookup closed")
+    }
+
+    const SPLIT_USAGE: &str = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":33}}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens_details\":{\"cached_tokens\":20}}}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens_details\":{\"cache_write_tokens\":10}}}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"completion_tokens\":7,\"completion_tokens_details\":{\"reasoning_tokens\":2}}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    const NO_CACHE_USAGE: &str = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":33,\"completion_tokens\":7}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let app = Router::new()
+        .route(
+            "/v1/models",
+            get(|State(first): State<Arc<AtomicBool>>| async move {
+                if first.swap(false, Ordering::Relaxed) {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+                axum::Json(json!({"data": [
+                    {"id": "fixture-a", "max_position_embeddings": 65_536},
+                    {"id": "fixture-b", "max_position_embeddings": 131_072},
+                    {"id": "fixture-unknown"},
+                ]}))
+                .into_response()
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(|body: Bytes| async move {
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let sse = match request["model"].as_str() {
+                    Some("fixture-a") => SPLIT_USAGE,
+                    Some("fixture-b") => NO_CACHE_USAGE,
+                    other => panic!("unexpected fixture model {other:?}"),
+                };
+                ([(CONTENT_TYPE, "text/event-stream")], sse)
+            }),
+        )
+        .with_state(Arc::new(AtomicBool::new(true)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let adapter = AdapterModel::new(
+        AdapterModel::protocol("chat").unwrap(),
+        base_url,
+        ["fixture-a", "fixture-b", "fixture-unknown"]
+            .map(str::to_owned)
+            .into(),
+        Secret::new(String::new()),
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+    )
+    .unwrap();
+    let (probe, mut probes) = mpsc::unbounded_channel();
+    let model = Arc::new(GatedWindows {
+        adapter,
+        probe,
+        release: Notify::new(),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let kernel = SessionKernel::start(KernelConfig {
+        data_dir: dir.path().to_owned(),
+        model: model.clone(),
+        registry: Arc::new(Registry::new(Vec::new())),
+        streams: None,
+    })
+    .unwrap();
+    let addr = kernel
+        .open(dir.path().to_owned(), HostInjection::default())
+        .await
+        .unwrap();
+    let mut events = kernel.subscribe(&addr, Cursor::Live).unwrap();
+    let select = |model: &str| KernelCommand::SelectModel {
+        addr: addr.clone(),
+        op: OpId(format!("select-{model}")),
+        expected_head: kernel.snapshot(&addr).unwrap().head,
+        model: model.to_owned(),
+        effort: None,
+    };
+
+    assert_eq!(next_probe(&mut probes).await, ProbeStage::Failed);
+    assert_eq!(next_probe(&mut probes).await, ProbeStage::Ready);
+    // The recovered query stays pending until after the live event reaches the subscriber.
+    kernel
+        .dispatch(prompt(&addr, "no-window-yet", vec![text("count this")]))
+        .await
+        .unwrap();
+    let event = until(&mut events, |env| {
+        matches!(env.ev, ServerEvent::UsageUpdated { .. })
+    })
+    .await;
+    assert!(matches!(
+        event.ev,
+        ServerEvent::UsageUpdated {
+            used: 40,
+            size: None,
+            ..
+        }
+    ));
+    let usage = kernel.snapshot(&addr).unwrap().usage.unwrap();
+    assert_eq!(
+        (usage.size, usage.window_source),
+        (None, WindowSource::Unknown)
+    );
+    until(&mut events, is_done).await;
+
+    model.release.notify_one();
+    assert_eq!(next_probe(&mut probes).await, ProbeStage::Returning);
+    let usage = kernel.snapshot(&addr).unwrap().usage.unwrap();
+    assert_eq!(
+        (usage.size, usage.window_source),
+        (Some(65_536), WindowSource::ModelMetadata)
+    );
+
+    for (model, size, counts) in [
+        ("fixture-a", 65_536, (Some(3), Some(7), Some(20), Some(10))),
+        ("fixture-b", 131_072, (Some(33), Some(7), None, None)),
+    ] {
+        if model == "fixture-b" {
+            kernel.dispatch(select(model)).await.unwrap();
+            assert_eq!(
+                kernel.snapshot(&addr).unwrap().usage.unwrap().size,
+                Some(size)
+            );
+        }
+        kernel
+            .dispatch(prompt(&addr, model, vec![text("count this")]))
+            .await
+            .unwrap();
+        let event = until(&mut events, |env| {
+            matches!(env.ev, ServerEvent::UsageUpdated { .. })
+        })
+        .await;
+        let ServerEvent::UsageUpdated {
+            used,
+            size: event_size,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            ..
+        } = event.ev
+        else {
+            unreachable!()
+        };
+        assert_eq!(used, 40);
+        assert_eq!(event_size, Some(size));
+        assert_eq!(
+            (
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens
+            ),
+            counts
+        );
+        until(&mut events, is_done).await;
+
+        let usage = kernel.snapshot(&addr).unwrap().usage.unwrap();
+        assert_eq!(usage.used, used);
+        assert_eq!(usage.size, event_size);
+        assert_eq!(
+            (
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cache_read_tokens,
+                usage.cache_write_tokens
+            ),
+            counts
+        );
+        assert_eq!(usage.window_source, WindowSource::ModelMetadata);
+    }
+
+    kernel.dispatch(select("fixture-unknown")).await.unwrap();
+    let usage = kernel.snapshot(&addr).unwrap().usage.unwrap();
+    assert_eq!(
+        (usage.size, usage.window_source),
+        (None, WindowSource::Unknown)
+    );
+    let mut replay = kernel.subscribe(&addr, Cursor::After(0)).unwrap();
+    let first = until(&mut replay, |env| {
+        matches!(env.ev, ServerEvent::UsageUpdated { .. })
+    })
+    .await;
+    assert!(matches!(
+        first.ev,
+        ServerEvent::UsageUpdated {
+            size: Some(65_536),
+            used: 40,
+            ..
+        }
+    ));
+    server.abort();
 }
 
 /// Every object in `value` that `pred` accepts, depth first.

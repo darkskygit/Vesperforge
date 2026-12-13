@@ -1,9 +1,11 @@
 //! The exposed web routes and command wire names form a two-way contract.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use axum::Router;
+use axum::http::{Method, StatusCode, header};
 use serde_json::json;
 use syn::visit::{self, Visit};
 use syn::{Expr, ExprMethodCall, Lit};
@@ -44,6 +46,7 @@ macro_rules! routes {
     };
 }
 
+// List one entry per registered method. Entries for one path use the same sample.
 const ROUTES: &[ExpectedRoute] = routes![
     (
         "mod",
@@ -119,6 +122,22 @@ const ROUTES: &[ExpectedRoute] = routes![
     ),
     (
         "mod",
+        "GET",
+        "/v1/sessions",
+        "list_sessions",
+        "/v1/sessions",
+        Always
+    ),
+    (
+        "mod",
+        "PATCH",
+        "/v1/sessions/{session}",
+        "update_session",
+        "/v1/sessions/s",
+        Always
+    ),
+    (
+        "mod",
         "POST",
         "/v1/commands",
         "command",
@@ -163,6 +182,38 @@ const ROUTES: &[ExpectedRoute] = routes![
         "/v1/sessions/{session}/branches/{branch}/events",
         "events",
         "/v1/sessions/s/branches/b/events",
+        Always
+    ),
+    (
+        "mod",
+        "POST",
+        "/v1/sessions/{session}/branches/{branch}/context/probe",
+        "context_probe",
+        "/v1/sessions/s/branches/b/context/probe",
+        Always
+    ),
+    (
+        "mod",
+        "GET",
+        "/v1/teams/{team}",
+        "team_snapshot",
+        "/v1/teams/1",
+        Always
+    ),
+    (
+        "mod",
+        "GET",
+        "/v1/teams/{team}/events",
+        "team_events",
+        "/v1/teams/1/events",
+        Always
+    ),
+    (
+        "mod",
+        "GET",
+        "/v1/teams/{team}/members/{session}/patch",
+        "team_member_patch",
+        "/v1/teams/1/members/s/patch",
         Always
     ),
     ("mod", "POST", "/blob", "put_blob", "/blob", Always),
@@ -275,6 +326,34 @@ struct RouteScan<'a> {
     merges: Vec<String>,
 }
 
+impl RouteScan<'_> {
+    fn scan_methods(&mut self, path: &str, method: &Expr) {
+        let (name, args) = match method {
+            Expr::Call(call) => (path_name(&call.func), &call.args),
+            Expr::MethodCall(call) => {
+                self.scan_methods(path, &call.receiver);
+                if call.method == "layer" {
+                    assert_eq!(call.args.len(), 1, "expected one layer on {path}");
+                    return;
+                }
+                (call.method.to_string(), &call.args)
+            }
+            _ => panic!("expected a direct method router on {path}"),
+        };
+        assert!(
+            matches!(name.as_str(), "get" | "post" | "delete" | "patch"),
+            "unknown method {name} on {path}"
+        );
+        assert_eq!(args.len(), 1, "expected one handler for {name} on {path}");
+        self.routes.push((
+            self.module.to_owned(),
+            name.to_uppercase(),
+            path.to_owned(),
+            path_name(args.first().unwrap()),
+        ));
+    }
+}
+
 impl<'ast> Visit<'ast> for RouteScan<'_> {
     fn visit_expr_method_call(&mut self, expr: &'ast ExprMethodCall) {
         match expr.method.to_string().as_str() {
@@ -291,24 +370,7 @@ impl<'ast> Visit<'ast> for RouteScan<'_> {
                 } else {
                     literal(path)
                 };
-                let method = match method {
-                    Expr::MethodCall(layer) if layer.method == "layer" && layer.args.len() == 1 => {
-                        layer.receiver.as_ref()
-                    }
-                    method => method,
-                };
-                let Expr::Call(method) = method else {
-                    panic!("route {path} requires one direct method and handler");
-                };
-                let name = path_name(&method.func);
-                assert!(
-                    matches!(name.as_str(), "get" | "post" | "delete"),
-                    "unknown method {name} on {path}"
-                );
-                assert_eq!(method.args.len(), 1, "expected one handler on {path}");
-                let handler = path_name(method.args.first().unwrap());
-                self.routes
-                    .push((self.module.to_owned(), name.to_uppercase(), path, handler));
+                self.scan_methods(&path, method);
             }
             "merge" => {
                 assert_eq!(self.module, "mod", "unexpected router merge");
@@ -346,6 +408,46 @@ impl<'ast> Visit<'ast> for RouteScan<'_> {
         }
         visit::visit_expr_method_call(self, expr);
     }
+}
+
+#[test]
+fn route_scan_reads_chained_and_separate_methods_on_one_path() {
+    let source = syn::parse_file(
+        r#"fn routes() {
+            Router::new()
+                .route("/example/{id}", get(read).post(create).layer(limit))
+                .route("/example/{id}", patch(update));
+        }"#,
+    )
+    .unwrap();
+    let mut scan = RouteScan {
+        module: "fixture",
+        asset_route: "",
+        routes: Vec::new(),
+        merges: Vec::new(),
+    };
+    scan.visit_file(&source);
+    let mut methods: Vec<_> = scan
+        .routes
+        .iter()
+        .map(|(module, method, path, handler)| {
+            (
+                module.as_str(),
+                method.as_str(),
+                path.as_str(),
+                handler.as_str(),
+            )
+        })
+        .collect();
+    methods.sort_unstable();
+    assert_eq!(
+        methods,
+        [
+            ("fixture", "GET", "/example/{id}", "read"),
+            ("fixture", "PATCH", "/example/{id}", "update"),
+            ("fixture", "POST", "/example/{id}", "create"),
+        ]
+    );
 }
 
 fn web_sources(dir: &Path, modules: &mut Vec<(String, syn::File)>) {
@@ -456,18 +558,86 @@ impl Model for UnusedModel {
     }
 }
 
+const TOKEN: &str = "route-contract-test";
+
+async fn check_allowed_methods(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    routes: &[ExpectedRoute],
+    protected: bool,
+    with_assets: bool,
+) {
+    let mut paths = BTreeMap::new();
+    for entry in routes {
+        let (sample, methods) = paths
+            .entry(entry.route.path)
+            .or_insert_with(|| (entry.sample, BTreeSet::new()));
+        assert_eq!(
+            *sample, entry.sample,
+            "different samples for {}",
+            entry.route.path
+        );
+        let enabled = match entry.mode {
+            Mode::Always => true,
+            Mode::Protected => protected,
+            Mode::Assets => with_assets,
+        };
+        if enabled {
+            methods.insert(entry.route.method);
+            if entry.route.method == "GET" {
+                methods.insert("HEAD");
+            }
+        }
+    }
+
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::new();
+    // The scanned Axum method constructors cannot register this extension method.
+    let unregistered = Method::from_bytes(b"VF-CONTRACT-PROBE").unwrap();
+    for (sample, expected) in paths
+        .into_values()
+        .chain([("/v1/unregistered", BTreeSet::new())])
+    {
+        let response = client
+            .request(unregistered.clone(), format!("http://{addr}{sample}"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .unwrap();
+        let context = format!("{sample} (protected={protected}, assets={with_assets})");
+        if expected.is_empty() {
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{context}");
+            continue;
+        }
+        assert_eq!(
+            response.status(),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "{context}"
+        );
+        let allow: BTreeSet<_> = response.headers()[header::ALLOW]
+            .to_str()
+            .unwrap()
+            .split(',')
+            .map(str::trim)
+            .collect();
+        assert_eq!(allow, expected, "{context}");
+    }
+    server.abort();
+}
+
 #[tokio::test]
 async fn configured_routes_report_their_allowed_methods() {
-    const TOKEN: &str = "route-contract-test";
     let store = tempfile::tempdir().unwrap();
     let assets = tempfile::tempdir().unwrap();
     let kernel = SessionKernel::start(KernelConfig {
         data_dir: store.path().to_path_buf(),
         registry: Arc::new(Registry::new(Vec::new())),
         model: Arc::new(UnusedModel),
+        streams: None,
     })
     .unwrap();
-    for (protected, with_assets) in [(true, true), (false, false)] {
+    for (protected, with_assets) in [(true, true), (true, false), (false, true), (false, false)] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let token = protected.then(|| AccessToken::new(Secret::new(TOKEN.to_owned())).unwrap());
@@ -480,44 +650,47 @@ async fn configured_routes_report_their_allowed_methods() {
             token,
         )
         .unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = reqwest::Client::new();
-        for entry in ROUTES {
-            let response = client
-                .patch(format!("http://{addr}{}", entry.sample))
-                .bearer_auth(TOKEN)
-                .send()
-                .await
-                .unwrap();
-            if !match entry.mode {
-                Mode::Always => true,
-                Mode::Protected => protected,
-                Mode::Assets => with_assets,
-            } {
-                assert_eq!(response.status(), 404, "{}", entry.sample);
-                continue;
-            }
-            assert_eq!(response.status(), 405, "{}", entry.sample);
-            let allow: BTreeSet<_> = response.headers()["allow"]
-                .to_str()
-                .unwrap()
-                .split(',')
-                .map(str::trim)
-                .collect();
-            let mut expected = BTreeSet::from([entry.route.method]);
-            if entry.route.method == "GET" {
-                expected.insert("HEAD");
-            }
-            assert_eq!(allow, expected, "{}", entry.sample);
+        check_allowed_methods(listener, app, ROUTES, protected, with_assets).await;
+    }
+}
+
+#[tokio::test]
+async fn shared_path_reports_the_union_of_enabled_methods() {
+    use axum::routing::{get, patch};
+
+    const FIXTURE_ROUTES: &[ExpectedRoute] = routes![
+        (
+            "fixture",
+            "GET",
+            "/example/{id}",
+            "read",
+            "/example/1",
+            Always
+        ),
+        (
+            "fixture",
+            "POST",
+            "/example/{id}",
+            "create",
+            "/example/1",
+            Always
+        ),
+        (
+            "fixture",
+            "PATCH",
+            "/example/{id}",
+            "update",
+            "/example/1",
+            Protected
+        ),
+    ];
+    for protected in [true, false] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut app = Router::new().route("/example/{id}", get(|| async {}).post(|| async {}));
+        if protected {
+            app = app.route("/example/{id}", patch(|| async {}));
         }
-        let response = client
-            .patch(format!("http://{addr}/v1/unregistered"))
-            .bearer_auth(TOKEN)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 404);
-        server.abort();
+        check_allowed_methods(listener, app, FIXTURE_ROUTES, protected, false).await;
     }
 }
 
@@ -528,12 +701,18 @@ fn command_variant(command: &KernelCommand) -> &'static str {
         KernelCommand::Cancel { .. } => "Cancel",
         KernelCommand::SetConfig { .. } => "SetConfig",
         KernelCommand::Resolve { .. } => "Resolve",
+        KernelCommand::SelectModel { .. } => "SelectModel",
         KernelCommand::Compact { .. } => "Compact",
         KernelCommand::Fork { .. } => "Fork",
         KernelCommand::MoveHead { .. } => "MoveHead",
         KernelCommand::SetStageLayout { .. } => "SetStageLayout",
         KernelCommand::FileRollback { .. } => "FileRollback",
         KernelCommand::Action { .. } => "Action",
+        KernelCommand::CreateTeam { .. } => "CreateTeam",
+        KernelCommand::Post { .. } => "Post",
+        KernelCommand::StopMembers { .. } => "StopMembers",
+        KernelCommand::SetExternalInbox { .. } => "SetExternalInbox",
+        KernelCommand::CopyPath { .. } => "CopyPath",
     }
 }
 
@@ -562,6 +741,11 @@ fn command_examples_cover_every_kernel_variant_and_wire_name() {
             "resolve",
             json!({"approval": {"call_node_id": 1, "fingerprint": "fp"}, "decision": "deny"}),
         ),
+        (
+            "SelectModel",
+            "select_model",
+            json!({"addr": addr, "op": "sm", "expected_head": 3, "model": "org/alternate", "effort": "high"}),
+        ),
         ("Compact", "compact", json!({"addr": addr, "op": "cp"})),
         (
             "Fork",
@@ -587,6 +771,31 @@ fn command_examples_cover_every_kernel_variant_and_wire_name() {
             "Action",
             "action",
             json!({"addr": addr, "op": "a", "instance": "host", "view_revision": 2, "action_id": "mark_tool_skipped", "input": {"call_node_id": 1}}),
+        ),
+        (
+            "CreateTeam",
+            "create_team",
+            json!({"op": "t", "workspace": "/work", "preset": "workspace_write", "brief": "plan"}),
+        ),
+        (
+            "Post",
+            "post",
+            json!({"op": "po", "team": 1, "targets": ["lead"], "body": "go on", "reply_to": null, "needs_reply": false}),
+        ),
+        (
+            "StopMembers",
+            "stop_members",
+            json!({"team": 1, "targets": [{"session": "member", "run": 3, "epoch": 1}]}),
+        ),
+        (
+            "SetExternalInbox",
+            "set_external_inbox",
+            json!({"team": 1, "enabled": false}),
+        ),
+        (
+            "CopyPath",
+            "copy_path",
+            json!({"addr": addr, "op": "copy", "node": 3, "cwd": "/elsewhere"}),
         ),
     ];
     let mut covered = BTreeSet::new();
@@ -617,4 +826,233 @@ fn command_examples_cover_every_kernel_variant_and_wire_name() {
         })
         .expect("KernelCommand enum");
     assert_eq!(covered, declared);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn context_probe_route_forwards_projection_and_degrades_gently() {
+    use std::sync::Mutex;
+
+    use axum::extract::State;
+    use axum::response::{IntoResponse, Json};
+    use axum::routing::post;
+    use serde_json::Value;
+    use vf_harness::builtin::llm::AdapterModel;
+    use vf_harness::kernel::HostInjection;
+    use vf_harness_proto::tree::OpId;
+
+    #[derive(Clone)]
+    struct MockProbeState {
+        reply: Arc<Mutex<(StatusCode, Value)>>,
+        seen: Arc<Mutex<Vec<Value>>>,
+    }
+
+    async fn mock_probe(
+        State(state): State<MockProbeState>,
+        Json(body): Json<Value>,
+    ) -> impl IntoResponse {
+        state.seen.lock().unwrap().push(body);
+        let (status, payload) = state.reply.lock().unwrap().clone();
+        (status, Json(payload))
+    }
+
+    let mock_state = MockProbeState {
+        reply: Arc::new(Mutex::new((
+            StatusCode::OK,
+            json!({
+                "status": "estimated",
+                "input_tokens": 4200,
+                "reusable_tokens": 3072
+            }),
+        ))),
+        seen: Arc::new(Mutex::new(Vec::new())),
+    };
+    let mock_app = Router::new()
+        .route("/vf/v1/cache/probe", post(mock_probe))
+        .with_state(mock_state.clone());
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_server = tokio::spawn(async move { axum::serve(mock_listener, mock_app).await.unwrap() });
+
+    let store = tempfile::tempdir().unwrap();
+    let workspace = store.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let adapter = AdapterModel::new(
+        AdapterModel::protocol("responses").unwrap(),
+        format!("http://{mock_addr}/v1"),
+        vec!["org/model".to_owned()],
+        Secret::new("upstream-key".to_owned()),
+        reqwest::Client::new(),
+    )
+    .unwrap();
+    let kernel = SessionKernel::start(KernelConfig {
+        data_dir: store.path().to_path_buf(),
+        registry: Arc::new(Registry::new(Vec::new())),
+        model: Arc::new(adapter),
+        streams: None,
+    })
+    .unwrap();
+    let addr = kernel
+        .open(
+            workspace,
+            HostInjection {
+                system_prompt: Some("You are concise.".to_owned()),
+                contributions: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    kernel
+        .dispatch(KernelCommand::SetConfig {
+            addr: addr.clone(),
+            op: OpId("cfg-1".to_owned()),
+            key: "context".to_owned(),
+            value: json!({ "ratio": 50 }),
+        })
+        .await
+        .unwrap();
+    let before = kernel.snapshot(&addr).unwrap();
+    let first_node = before.nodes.first().unwrap().id;
+    let head = before.head.unwrap();
+
+    let web_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let web_addr = web_listener.local_addr().unwrap();
+    let token = AccessToken::new(Secret::new(TOKEN.to_owned())).unwrap();
+    let web_app = guard(router_with_web_dir(kernel.clone(), None), web_addr, Some(token)).unwrap();
+    let web_server = tokio::spawn(async move { axum::serve(web_listener, web_app).await.unwrap() });
+
+    let client = reqwest::Client::new();
+    let url = format!(
+        "http://{web_addr}/v1/sessions/{}/branches/{}/context/probe",
+        addr.session, addr.branch
+    );
+    let post_json = |payload: Value| {
+        client
+            .post(&url)
+            .bearer_auth(TOKEN)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(payload.to_string())
+    };
+    let read_json = |resp: reqwest::Response| async move {
+        let bytes = resp.bytes().await.unwrap();
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+
+    // Unauthenticated probes are rejected by the existing bearer guard.
+    let unauth = client
+        .post(&url)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Unknown body fields are rejected with 400.
+    let bad = post_json(json!({ "unknown": true })).send().await.unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // A node outside the branch path is rejected with 404.
+    let missing = post_json(json!({ "head": 999_999 })).send().await.unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    // Estimated probe forwards the exact Responses request and tags branch version metadata.
+    let resp = post_json(json!({})).send().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+    let body = read_json(resp).await;
+    assert_eq!(
+        body,
+        json!({
+            "status": "estimated",
+            "input_tokens": 4200,
+            "reusable_tokens": 3072,
+            "head_node_id": head,
+            "branch_rev": before.rev,
+            "model": "org/model",
+        })
+    );
+    let recorded = mock_state.seen.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(recorded["api"], "responses");
+    assert_eq!(recorded["request"]["model"], "org/model");
+
+    // Handoff preview clears tools and appends the handoff instruction.
+    let resp = post_json(json!({ "head": first_node, "handoff": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = read_json(resp).await;
+    assert_eq!(body["head_node_id"], first_node);
+    assert_eq!(body["branch_rev"], before.rev);
+    let handoff_req = mock_state.seen.lock().unwrap().last().cloned().unwrap();
+    assert!(
+        handoff_req["request"].to_string().contains("## Do not redo"),
+        "expected handoff instruction in probe payload: {handoff_req}"
+    );
+
+    // Disabled and unknown responses pass through cleanly with null unknown counts.
+    for (upstream, expected_status, expected_in, expected_reuse) in [
+        (
+            (
+                StatusCode::OK,
+                json!({ "status": "disabled", "input_tokens": 1200, "reusable_tokens": 0 }),
+            ),
+            "disabled",
+            json!(1200),
+            json!(0),
+        ),
+        (
+            (
+                StatusCode::OK,
+                json!({ "status": "unknown", "input_tokens": null, "reusable_tokens": null }),
+            ),
+            "unknown",
+            Value::Null,
+            Value::Null,
+        ),
+        (
+            (StatusCode::NOT_FOUND, json!({ "error": "not found" })),
+            "unknown",
+            Value::Null,
+            Value::Null,
+        ),
+        (
+            (StatusCode::METHOD_NOT_ALLOWED, json!({ "error": "no" })),
+            "unknown",
+            Value::Null,
+            Value::Null,
+        ),
+    ] {
+        *mock_state.reply.lock().unwrap() = upstream;
+        let resp = client
+            .post(&url)
+            .bearer_auth(TOKEN)
+            .body("")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_json(resp).await;
+        assert_eq!(
+            body,
+            json!({
+                "status": expected_status,
+                "input_tokens": expected_in,
+                "reusable_tokens": expected_reuse,
+                "head_node_id": head,
+                "branch_rev": before.rev,
+                "model": "org/model",
+            })
+        );
+    }
+
+    // Probing never mutates the session or branch state.
+    let after = kernel.snapshot(&addr).unwrap();
+    assert_eq!(
+        (after.head, after.rev, after.last_seq, after.nodes.len()),
+        (before.head, before.rev, before.last_seq, before.nodes.len())
+    );
+
+    web_server.abort();
+    mock_server.abort();
 }

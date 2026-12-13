@@ -21,8 +21,8 @@ use vf_harness::kernel::model::{
 };
 use vf_harness::kernel::{Cursor, EventStream, HostInjection, KernelConfig, SessionKernel};
 use vf_harness::sandbox::{
-    ProviderBackend, ProviderLaunch, ProviderRequest, SandboxError, SandboxKind, SandboxMode,
-    SandboxPolicy, SandboxProvider, ToolSandbox, default_denied_read_paths,
+    ProviderBackend, ProviderLaunch, ProviderRequest, RunPolicy, SandboxError, SandboxKind,
+    SandboxMode, SandboxPolicy, SandboxProvider, ToolSandbox, default_denied_read_paths,
 };
 use vf_harness_proto::events::{
     ApprovalDecision, ContentPart, KernelCommand, RunPhase, ServerEvent,
@@ -241,6 +241,7 @@ async fn approved_print(host: PluginHost) -> Node {
             data_dir: data.path().into(),
             model: Arc::new(PrintModel),
             registry,
+            streams: None,
         },
         Arc::new(host),
     )
@@ -378,6 +379,7 @@ async fn read_only_policy_confines_a_trusted_cli_template() {
         .unwrap();
     let ctx = ToolCtx {
         workspace: workspace.clone(),
+        run: RunPolicy::HOST,
     };
     let args = tool
         .freeze_args(json!({"output": "forbidden.txt"}))

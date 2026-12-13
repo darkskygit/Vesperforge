@@ -2,34 +2,42 @@
 
 pub mod loop_driver;
 pub(super) mod subtask;
+mod writers;
 use super::hooks::{Effects, Hooks};
 use crate::ext::hooks::HookPoint;
 use crate::ext::loop_driver::{Directive, DriverInput, DriverPhase, LoopDriver};
 use loop_driver::{CheckedDirective, Driver, RunBudget};
-use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use writers::{WriterBatch, WriterTurn};
 
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Transaction, params};
 use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 use vf_harness_proto::events::{
     ApprovalDecision, ApprovalId, ContentPart, Envelope, RunPhase, ServerEvent,
 };
+use vf_harness_proto::ext::{SandboxMode, SandboxPolicy};
 use vf_harness_proto::tree::{ExecClass, ExecStatus, NodeKind, SessionAddr};
 
-use super::model::{
-    Delta, ModelRequest, ModelSelection, ModelTurn, ProjectionInput, ToolCallReq, Usage,
-    live_images, project,
-};
+use super::context;
+use super::model::{Delta, ModelRequest, ModelSelection, ModelTurn, ToolCallReq, Usage};
 use super::sandbox_action::{self, Grant, Offer};
+use super::team;
+use super::team::budget::{self, RunLane, StreamPermit};
 use super::tree::{self, NewNode};
-use super::{KernelError, SessionKernel, blob, branch_moved, db, fingerprint, lock, run_state};
+use super::{KernelError, SessionKernel, branch_moved, db, fingerprint, lock, run_state};
+use crate::builtin::KernelCall;
+use crate::builtin::history::HISTORY_TOOLS;
+use crate::builtin::session::SET_TITLE;
+use crate::builtin::team::{SEND, START_MEMBER, WAIT_FOR};
+use crate::ext::state::StatePatch;
 use crate::ext::{
     GuardInput, Origin, Principal, RegistrySnapshot, ToolCtx, ToolDecision, ToolOutput,
 };
+use crate::sandbox::RunPolicy;
 
 /// How often a streaming draft is written to `run.draft_json` for crash recovery.
 const DRAFT_INTERVAL: Duration = Duration::from_millis(500);
@@ -50,6 +58,19 @@ const ROLLBACK_BUSY: &str = "a file rollback is active for this target";
 enum Denial<'a> {
     Guard(ExecClass, &'a str),
     Rejected,
+}
+
+/// What a committed call produced: the output of its tool body, or the change of a core tool the
+/// kernel commits with the receipt.
+#[derive(Clone, Copy)]
+enum Outcome<'a> {
+    Ran(&'a ToolOutput),
+    Commit(
+        &'a KernelCall,
+        ExecClass,
+        &'a str,
+        Option<&'a Result<team::PreparedCopy, String>>,
+    ),
 }
 
 enum Admission<'a> {
@@ -105,6 +126,7 @@ async fn finish_drive(
     start: &RunStart,
     outcome: Result<End, KernelError>,
 ) {
+    let done = matches!(outcome, Ok(End::Done));
     let (status, reason, error) = match outcome {
         Ok(End::Done) => (None, None, None),
         Ok(End::Fenced) => (Some("interrupted"), Some("forked"), None),
@@ -137,7 +159,13 @@ async fn finish_drive(
         }
     }
     lock(&kernel.inner.live).remove(&start.run_id);
-    if let Ok(snap) = kernel.pin_workspace(addr)
+    // A finished turn may be the one that earns the session its generated title.
+    if done {
+        kernel.offer_title(addr, start.session_id, start.selection.as_ref());
+    }
+    if let Ok(snap) = kernel
+        .pin_workspace(addr)
+        .and_then(|snap| kernel.confine(start, snap))
         && snap.hooks(HookPoint::AfterRun).next().is_some()
         && let Ok(status) = kernel.with_db(|conn| {
             Ok(
@@ -176,7 +204,8 @@ impl SessionKernel {
         tokio::spawn(async move {
             let outcome = async {
                 kernel.refresh_plugins(&addr, &start.workspace).await?;
-                let snapshot = kernel.pin_workspace(&addr)?;
+                let snapshot = kernel.confine(&start, kernel.pin_workspace(&addr)?)?;
+                let batch = WriterBatch::new(start.workspace.clone(), 1);
                 let fenced = run_tool(
                     kernel.clone(),
                     addr.clone(),
@@ -185,9 +214,14 @@ impl SessionKernel {
                     snapshot,
                     call_node,
                     call,
+                    batch.turn(0),
+                    kernel
+                        .team_budget(start.session_id)?
+                        .map(|budget| Arc::new(SessionKernel::run_lane(&budget))),
                     rx.clone(),
                 )
                 .await?;
+                drop(batch);
                 if *rx.borrow() {
                     Ok(End::Cancelled)
                 } else if fenced || !kernel.finish_if_idle(&addr, &start, None)? {
@@ -253,7 +287,7 @@ async fn pin_driver(
     budget: Option<RunBudget>,
 ) -> Result<Driver, KernelError> {
     kernel.refresh_plugins(addr, &start.workspace).await?;
-    let snap = kernel.pin_workspace(addr)?;
+    let snap = kernel.confine(start, kernel.pin_workspace(addr)?)?;
     let alternate = snap
         .alternate_driver_with_origin()
         .and_then(|(id, origin, provider)| {
@@ -290,6 +324,78 @@ pub(super) fn owns_head(
         params![start.run_id, start.epoch, owner, start.session_id, addr.branch], |r|r.get(0))?)
 }
 
+/// What the automatic handoff of a root run carries from one safe step to the next.
+#[derive(Default)]
+struct Handoffs {
+    /// A handoff of this run failed. The run never tries again.
+    failed: bool,
+    /// The stream a team run took for a handoff, kept for the model step that follows it.
+    permit: Option<StreamPermit>,
+}
+
+/// The safe step of a root run: its calls have settled and it has not adopted new input. Limits
+/// set while it worked land first. Then a handoff checkpoint is written when the next request
+/// reaches the effective line, and the run stops when it is past the hard line and no handoff
+/// brings it under.
+async fn safe_step(
+    kernel: &SessionKernel,
+    addr: &SessionAddr,
+    start: &RunStart,
+    snap: &RegistrySnapshot,
+    handoffs: &mut Handoffs,
+) -> Result<(), KernelError> {
+    kernel.land_pending_limits(addr, start)?;
+    let Some(gauge) = kernel.gauge(addr, start)? else {
+        return Ok(());
+    };
+    let mut step = context::next_step(gauge.lines, gauge.used, gauge.floor, handoffs.failed);
+    if step == context::Step::HandOff {
+        let used = gauge.used.unwrap_or_default();
+        let budget = kernel.team_budget(start.session_id)?;
+        if let Some(budget) = &budget
+            && handoffs.permit.is_none()
+        {
+            handoffs.permit = kernel.teams().stream_turn(budget.team).await;
+        }
+        let written = kernel
+            .hand_off_in_run(addr, start, snap, used, handoffs.permit.as_ref())
+            .await;
+        step = match written {
+            Ok(()) => match kernel.gauge(addr, start)? {
+                Some(after) => context::next_step(after.lines, after.used, after.floor, true),
+                None => context::Step::Continue,
+            },
+            Err(err) => {
+                handoffs.failed = true;
+                // The run goes on below the hard line, so the failure is only reported.
+                let envs = kernel.write(|tx| {
+                    Ok(vec![tree::log(
+                        tx,
+                        start.session_id,
+                        None,
+                        addr,
+                        Some(start.run_id),
+                        ServerEvent::Error {
+                            code: "handoff".to_owned(),
+                            message: format!("{}: {err}", err.code()),
+                            pointer: None,
+                        },
+                    )?])
+                })?;
+                kernel.emit(envs);
+                context::next_step(gauge.lines, gauge.used, gauge.floor, true)
+            }
+        };
+    }
+    if step == context::Step::Stop {
+        return Err(KernelError::Rejected {
+            code: "context_full",
+            message: "the next request is past the hard context line and a handoff cannot bring it under",
+        });
+    }
+    Ok(())
+}
+
 async fn prepare_step(
     kernel: &SessionKernel,
     addr: &SessionAddr,
@@ -297,12 +403,20 @@ async fn prepare_step(
     snap: &mut RegistrySnapshot,
     first: bool,
     initial: bool,
+    handoffs: Option<&mut Handoffs>,
 ) -> Result<bool, KernelError> {
     if !first {
         kernel.refresh_plugins(addr, &start.workspace).await?;
-        *snap = kernel
-            .pin_workspace(addr)?
-            .with_session_guards(&start.inherited_guards);
+        *snap = kernel.confine(
+            start,
+            kernel
+                .pin_workspace(addr)?
+                .with_session_guards(&start.inherited_guards),
+        )?;
+    }
+    // New input waits until a handoff it would crowd out is written.
+    if let Some(handoffs) = handoffs {
+        safe_step(kernel, addr, start, snap, handoffs).await?;
     }
     let mut inputs = Vec::new();
     if initial && snap.hooks(HookPoint::OnInput).next().is_some() {
@@ -315,7 +429,9 @@ async fn prepare_step(
             .map_err(Into::into)
         })?);
     }
-    let steered = kernel.consume_steer(addr, start)?;
+    let mut steered = kernel.consume_steer(addr, start)?;
+    // Posts that arrived while the run worked join it here, before the next model step.
+    steered.extend(kernel.adopt_posts(addr, start)?);
     let has_steer = !steered.is_empty();
     inputs.extend(steered);
     if snap.hooks(HookPoint::OnInput).next().is_some() {
@@ -351,9 +467,18 @@ async fn step_loop(
     let mut calls: Vec<(i64, ToolCallReq)> = Vec::new();
     let mut step = 0_u64;
     let mut first = true;
-    let mut snap = kernel
-        .pin_workspace(addr)?
-        .with_session_guards(&start.inherited_guards);
+    // The lane of a team member, found on its first piece of work, and the tokens its last
+    // model step used.
+    let mut lane: Option<Arc<RunLane>> = None;
+    let mut estimate = 0_u64;
+    // Only the root run hands off. A subtask works on its own branch inside the parent's turn.
+    let mut handoffs = principal.is_root().then(Handoffs::default);
+    let mut snap = kernel.confine(
+        start,
+        kernel
+            .pin_workspace(addr)?
+            .with_session_guards(&start.inherited_guards),
+    )?;
     loop {
         if *cancel.borrow() {
             return Ok(End::Cancelled);
@@ -365,7 +490,7 @@ async fn step_loop(
             tokio::select! {
                 biased;
                 () = cancelled(cancel) => return Ok(End::Cancelled),
-                steered = prepare_step(kernel, addr, start, &mut snap, first, first && principal.is_root()) => {
+                steered = prepare_step(kernel, addr, start, &mut snap, first, first && principal.is_root(), handoffs.as_mut()) => {
                     if steered? {flow=None;}
                 }
             }
@@ -398,7 +523,7 @@ async fn step_loop(
             let steered = tokio::select! {
                 biased;
                 () = cancelled(cancel) => return Ok(End::Cancelled),
-                result = prepare_step(kernel, addr, start, &mut snap, false, false) => result?,
+                result = prepare_step(kernel, addr, start, &mut snap, false, false, handoffs.as_mut()) => result?,
             };
             // A steer supplies its own reason to continue. Otherwise an expired
             // hook restores the pending driver decision, which may itself be stale.
@@ -415,7 +540,10 @@ async fn step_loop(
                 return Ok(End::Fenced);
             }
         }
-        if !start.interactive && matches!(next, CheckedDirective::Park) {
+        // A member never waits for a person, whatever host started its run.
+        if matches!(next, CheckedDirective::Park)
+            && (!start.interactive || kernel.is_member(start.session_id)?)
+        {
             driver.disable_alternate();
             next = tokio::select! {
                 biased;
@@ -439,6 +567,10 @@ async fn step_loop(
         };
         driver.charge(&next, pending)?;
         phase = DriverPhase::Ready;
+        // A stream taken for a handoff serves only the model step right after it.
+        let handoff_stream = handoffs
+            .as_mut()
+            .and_then(|handoffs| handoffs.permit.take());
         match next {
             CheckedDirective::CallModel => {
                 step += 1;
@@ -451,6 +583,35 @@ async fn step_loop(
                 if !kernel.owns_run(addr, start)? {
                     return Ok(End::Fenced);
                 }
+                // A team member works in a lane of its team, holds the step's tokens and, when the
+                // host bounds the streams, waits for one. A cancel or a failure gives all back.
+                let budget = kernel.team_budget(start.session_id)?;
+                if lane.is_none() {
+                    lane = budget
+                        .as_ref()
+                        .map(|budget| Arc::new(SessionKernel::run_lane(budget)));
+                }
+                let _work = match &lane {
+                    Some(lane) => Some(tokio::select! {
+                        biased;
+                        () = cancelled(cancel) => return Ok(End::Cancelled),
+                        work = lane.enter(kernel.teams()) => work,
+                    }),
+                    None => None,
+                };
+                let hold = budget
+                    .as_ref()
+                    .map(|budget| kernel.hold_tokens(budget, estimate))
+                    .transpose()?;
+                let _stream = match (&budget, handoff_stream) {
+                    (Some(_), Some(permit)) => Some(permit),
+                    (Some(budget), None) => tokio::select! {
+                        biased;
+                        () = cancelled(cancel) => return Ok(End::Cancelled),
+                        permit = kernel.teams().stream_turn(budget.team) => permit,
+                    },
+                    (None, _) => None,
+                };
                 let (req, step_base_seq) = kernel.build_request(addr, start, &snap)?;
                 let draft = Mutex::new(Draft::default());
                 let sink =
@@ -465,6 +626,9 @@ async fn step_loop(
                     message: err.message,
                 })?;
                 let (committed, fenced) = kernel.commit_turn(addr, start, &snap, &turn)?;
+                if let Some(hold) = hold {
+                    estimate = hold.settle(budget::spent_tokens(&turn.usage));
+                }
                 if fenced {
                     return Ok(End::Fenced);
                 }
@@ -484,8 +648,14 @@ async fn step_loop(
             CheckedDirective::RunTools => {
                 let mut tasks = JoinSet::new();
                 let mut batch = Vec::with_capacity(pending);
-                for (call_node, call) in calls.drain(..) {
+                let writers = WriterBatch::new(start.workspace.clone(), pending);
+                for (index, (call_node, call)) in calls.drain(..).enumerate() {
                     batch.push((call_node, call.call_id.clone(), call.name.clone()));
+                    if lane.is_none() {
+                        lane = kernel
+                            .team_budget(start.session_id)?
+                            .map(|budget| Arc::new(SessionKernel::run_lane(&budget)));
+                    }
                     tasks.spawn(run_tool(
                         kernel.clone(),
                         addr.clone(),
@@ -494,6 +664,8 @@ async fn step_loop(
                         snap.clone(),
                         call_node,
                         call,
+                        writers.turn(index),
+                        lane.clone(),
                         cancel.clone(),
                     ));
                 }
@@ -505,12 +677,20 @@ async fn step_loop(
                         KernelError::Invalid(format!("tool task failed: {err}"))
                     })??;
                 }
+                // The batch has ended, so its writer lease goes before any hook, model step or
+                // subtask can make the run wait.
+                drop(writers);
                 if *cancel.borrow() {
                     return Ok(End::Cancelled);
                 }
                 if fenced || !kernel.owns_run(addr, start)? {
                     return Ok(End::Fenced);
                 }
+                let waits: Vec<i64> = batch
+                    .iter()
+                    .filter(|(_, _, name)| name == WAIT_FOR)
+                    .map(|(call_node, _, _)| *call_node)
+                    .collect();
                 if snap.hooks(HookPoint::AfterTools).next().is_some() {
                     let results = kernel.batch_results(addr, start, batch)?;
                     tokio::select! {
@@ -518,6 +698,10 @@ async fn step_loop(
                         () = cancelled(cancel) => return Ok(End::Cancelled),
                         outcome = hooks.boundary(HookPoint::AfterTools, results, None) => flow = outcome?,
                     }
+                }
+                // A member that asked to wait ends its turn here, unless a post already came.
+                if kernel.waited(&waits)? && kernel.finish_if_idle(addr, start, None)? {
+                    return Ok(End::Done);
                 }
             }
             CheckedDirective::Park => {
@@ -545,7 +729,119 @@ async fn step_loop(
     }
 }
 
+/// The context of the next request of a run: its lines, its estimated input and the input a
+/// handoff cannot go below.
+struct Gauge {
+    lines: context::Lines,
+    used: Option<u64>,
+    floor: Option<u64>,
+}
+
+/// The preset a team run works under and the sandbox boundary it gives in the run's workspace.
+struct TeamRun {
+    preset: RunPolicy,
+    boundary: SandboxPolicy,
+}
+
 impl SessionKernel {
+    /// Measures the next request of the run `start` on its model path. A reported input counts
+    /// only from the generation of a model step on that path, so a checkpoint resets it, and the
+    /// text after that step adds its estimate. Before any step on the path the whole text is the
+    /// estimate. `None` without a selected model.
+    fn gauge(&self, addr: &SessionAddr, start: &RunStart) -> Result<Option<Gauge>, KernelError> {
+        let Some(selection) = &start.selection else {
+            return Ok(None);
+        };
+        let (user, _) = self.user_limits(&selection.model);
+        let window = self
+            .cached_model_windows()
+            .and_then(|windows| windows.get(&selection.model).copied().flatten());
+        self.with_db(|conn| {
+            let tail: Option<i64> = conn.query_row(
+                "SELECT tail_node_id FROM run WHERE id = ?1",
+                [start.run_id],
+                |row| row.get(0),
+            )?;
+            let full = tree::path(conn, &addr.session, tail)?;
+            let policy = context::resolve_policy(&[
+                (context::LimitSource::User, user),
+                (context::LimitSource::Branch, super::branch_limits(&full)),
+            ]);
+            let (used, floor) = super::path_input(conn, addr, tail)?;
+            Ok(Some(Gauge {
+                lines: context::lines(window, policy.cap, policy.ratio, policy.reserve),
+                used,
+                floor,
+            }))
+        })
+    }
+
+    /// Appends the context limits set while the run worked as a setting after its tail, so the
+    /// steps that follow use them. Most steps find none, and those only read, so a step never
+    /// queues for the write lock without a setting to land.
+    fn land_pending_limits(&self, addr: &SessionAddr, start: &RunStart) -> Result<(), KernelError> {
+        let waiting = self.with_db(|conn| {
+            super::pending_limits(conn, start.session_id, &addr.branch).map(|p| p.is_some())
+        })?;
+        if !waiting {
+            return Ok(());
+        }
+        let envs = self.write(|tx| {
+            let mut envs = Vec::new();
+            if !owns_head(tx, self.owner(), addr, start)? {
+                return Ok(envs);
+            }
+            let Some(pending) = super::pending_limits(tx, start.session_id, &addr.branch)? else {
+                return Ok(envs);
+            };
+            super::set_pending_limits(tx, start.session_id, &addr.branch, None)?;
+            let (tail, _) = run_tail(tx, start.run_id)?;
+            let path = tree::path(tx, &addr.session, tail)?;
+            let meta = json!({
+                "source": super::CONTEXT_KEY,
+                "limits": super::branch_limits(&path).merged(pending),
+            });
+            let setting = (
+                NodeKind::Config,
+                None,
+                None,
+                None,
+                super::CONTEXT_KEY.to_owned(),
+                Some(meta),
+            );
+            append_chain(tx, addr, start, vec![setting], &[], &mut envs)?;
+            Ok(envs)
+        })?;
+        self.emit(envs);
+        Ok(())
+    }
+
+    /// Reads the preset of the run's session. Membership and its team never change, so every
+    /// read during the run returns the preset the run started with.
+    fn team_run(&self, start: &RunStart) -> Result<Option<TeamRun>, KernelError> {
+        let Some(preset) = self.with_db(|conn| team::run_policy(conn, start.session_id))? else {
+            return Ok(None);
+        };
+        let boundary = self
+            .inner
+            .plugin_host
+            .run_boundary(&start.workspace, preset)?;
+        Ok(Some(TeamRun { preset, boundary }))
+    }
+
+    /// Confines a snapshot to the run. A team run never borrows a plugin published under a
+    /// wider boundary than its own.
+    fn confine(
+        &self,
+        start: &RunStart,
+        snap: RegistrySnapshot,
+    ) -> Result<RegistrySnapshot, KernelError> {
+        Ok(match self.team_run(start)? {
+            Some(team) => snap.for_run(&team.boundary),
+            None => snap,
+        })
+    }
+
     fn owns_run(&self, addr: &SessionAddr, start: &RunStart) -> Result<bool, KernelError> {
         self.with_db(|conn| owns_head(conn, self.owner(), addr, start))
     }
@@ -654,6 +950,8 @@ async fn run_tool(
     snap: RegistrySnapshot,
     call_node: i64,
     call: ToolCallReq,
+    turn: WriterTurn,
+    lane: Option<Arc<RunLane>>,
     mut cancel: watch::Receiver<bool>,
 ) -> Result<bool, KernelError> {
     let hooks = Hooks {
@@ -676,8 +974,40 @@ async fn run_tool(
         );
     };
     let class = tool.spec().class;
+    let team = kernel.team_run(&start)?;
+    let commits = origin == Origin::Core && KernelCall::commits(tool_id, &call.name);
+    let refused = match call.name.as_str() {
+        SEND if commits && team.is_none() => Some("only a team member can send"),
+        WAIT_FOR if commits && team.is_none() => Some("only a team member can wait"),
+        START_MEMBER
+            if commits && !kernel.with_db(|conn| team::leads(conn, start.session_id))? =>
+        {
+            Some("only the lead of a team starts members")
+        }
+        // A synchronous call works for its parent, so it never names the parent's session.
+        SET_TITLE if commits && !principal.is_root() => Some("a subtask cannot rename its session"),
+        _ => None,
+    };
+    if let Some(reason) = refused {
+        return kernel.commit_result(
+            &addr,
+            &start,
+            call_node,
+            &call,
+            ToolOutput::error(reason),
+            None,
+        );
+    }
+    // A call that will not write lets later calls of its batch write at once. A read-only
+    // boundary confines a command to reads, so it does not take the write lease either.
+    let turn = (writers::writes(class)
+        && team
+            .as_ref()
+            .is_none_or(|team| team.boundary.mode != SandboxMode::ReadOnly))
+    .then_some(turn);
     let ctx = ToolCtx {
         workspace: start.workspace.clone(),
+        run: team.as_ref().map_or(RunPolicy::HOST, |team| team.preset),
     };
     let mut effects = Effects::default();
     let tool_grant = if origin == Origin::Project {
@@ -751,12 +1081,18 @@ async fn run_tool(
             Some(Denial::Rejected),
         );
     }
-    let verdict = snap.decide(&GuardInput {
+    let mut verdict = snap.decide(&GuardInput {
         principal: &principal,
         tool: &call.name,
         class,
         args: &args,
+        preset: team.as_ref().map(|team| team.preset),
     });
+    // A team run never waits for a person, so a final ask denies the call.
+    if team.is_some() && verdict.decision == ToolDecision::AskHuman {
+        verdict.decision = ToolDecision::Deny;
+        verdict.reason = format!("a team run cannot ask for approval: {}", verdict.reason);
+    }
     if *cancel.borrow() || !kernel.owns_run(&addr, &start)? {
         return Ok(true);
     }
@@ -805,14 +1141,79 @@ async fn run_tool(
         }
         ToolDecision::Allow => {}
     }
+    if commits {
+        // The kernel writes what the call does in the transaction of its receipt, so the call
+        // needs no lease, no intent and no tool body.
+        let committed = KernelCall::parse(&call.name, &args).map_err(KernelError::Invalid)?;
+        let prepared_copy = if let KernelCall::StartMember(ref start_args) = committed
+            && start_args.copy
+        {
+            match kernel
+                .prepare_member_copy(start.session_id, call_node)
+                .await?
+            {
+                team::CopyPrep::Skip => None,
+                team::CopyPrep::Prepared(copy) => Some(Ok(copy)),
+                team::CopyPrep::Failed(message) => Some(Err(message)),
+            }
+        } else {
+            None
+        };
+        if *cancel.borrow() {
+            if let Some(Ok(copy)) = &prepared_copy {
+                let _ = kernel.remove_copy(&copy.uid);
+            }
+            return Ok(false);
+        }
+        let _work = match &lane {
+            Some(lane) => Some(tokio::select! {
+                biased;
+                () = cancelled(&mut cancel) => {
+                    if let Some(Ok(copy)) = &prepared_copy {
+                        let _ = kernel.remove_copy(&copy.uid);
+                    }
+                    return Ok(false);
+                }
+                work = lane.enter(kernel.teams()) => work,
+            }),
+            None => None,
+        };
+        return kernel.commit_tool_output(
+            &addr,
+            &start,
+            call_node,
+            &call,
+            Outcome::Commit(&committed, class, &fp, prepared_copy.as_ref()),
+            None,
+            json!({}),
+            false,
+            Effects::default(),
+        );
+    }
     let target = (class == ExecClass::FsWrite)
         .then(|| tool.file_write_target(&args, &ctx))
         .flatten();
+    if let Some(turn) = &turn {
+        tokio::select! {
+            biased;
+            () = cancelled(&mut cancel) => return Ok(false),
+            leased = turn.write(&kernel) => leased?,
+        }
+    }
     let write_gate = match &target {
         Some(target) => Some(tokio::select! {
             biased;
             () = cancelled(&mut cancel) => return Ok(false),
             guard = kernel.lock_tool_write(target) => guard?,
+        }),
+        None => None,
+    };
+    // Only now the call works, so a member waiting for the write lease leaves its lane free.
+    let _work = match &lane {
+        Some(lane) => Some(tokio::select! {
+            biased;
+            () = cancelled(&mut cancel) => return Ok(false),
+            work = lane.enter(kernel.teams()) => work,
         }),
         None => None,
     };
@@ -825,6 +1226,9 @@ async fn run_tool(
     let capture = target
         .as_deref()
         .and_then(|target| super::rollback::begin_capture(&start.workspace, target));
+    let external_before = (capture.is_none() && origin == Origin::Core && call.name == "write")
+        .then(|| target.as_deref().map(super::rollback::probe_write_before))
+        .flatten();
     if !current()? || !effects.current(&hooks) {
         return kernel.commit_result(
             &addr,
@@ -879,10 +1283,16 @@ async fn run_tool(
         }
         Err(err) => return Err(err),
     };
-    let (out, patch) = tokio::select! {
-        biased;
-        result = tool.call_with_state(args.clone(), &ctx, state.as_ref()) => result,
-        () = cancelled(&mut cancel) => return Ok(false),
+    let (out, patch) = if origin == Origin::Core && tool_id == HISTORY_TOOLS {
+        // Only the kernel knows the path of the call, so it reads the page itself.
+        let out = kernel.history(&addr.session, call_node, &args)?;
+        (out, StatePatch::default())
+    } else {
+        tokio::select! {
+            biased;
+            result = tool.call_with_state(args.clone(), &ctx, state.as_ref()) => result,
+            () = cancelled(&mut cancel) => return Ok(false),
+        }
     };
     let mut effects = Effects::default();
     if !out.is_error
@@ -890,9 +1300,14 @@ async fn run_tool(
     {
         effects.patch(id, tool_grant, seen, patch);
     }
-    if let Some(capture) = capture {
-        kernel.finish_capture(call_node, capture, out.file_path.as_deref(), !out.is_error)?;
-    }
+    let write_receipt = match capture {
+        Some(capture) => {
+            kernel.finish_capture(call_node, capture, out.file_path.as_deref(), !out.is_error)?
+        }
+        None => external_before.filter(|_| {
+            out.file_path.as_deref() == target.as_deref().and_then(|path| path.to_str())
+        }),
+    };
     drop(write_gate);
     if kernel.owns_run(&addr, &start)? && current()? {
         hooks
@@ -903,14 +1318,25 @@ async fn run_tool(
         effects = Effects::default();
     }
     let sandbox = out.sandbox.as_deref();
+    // A team run takes no temporary sandbox exception: its preset is the whole boundary.
     let exception = sandbox
-        .filter(|_| kernel.sandbox_grants)
+        .filter(|_| kernel.sandbox_grants && team.is_none())
         .and_then(|outcome| {
             sandbox_action::file_exception(outcome, &start.workspace, &call.name, &args)
         });
     let Some(exception) = exception.filter(|_| !*cancel.borrow()) else {
-        return kernel
-            .commit_sandbox_result(&addr, &start, call_node, &call, &out, None, false, effects);
+        return kernel.commit_sandbox_result(
+            &addr,
+            &start,
+            call_node,
+            &call,
+            &out,
+            None,
+            false,
+            origin == Origin::Core,
+            effects,
+            write_receipt.as_ref(),
+        );
     };
     if !kernel.owns_run(&addr, &start)? || !current()? {
         return kernel.commit_sandbox_result(
@@ -921,7 +1347,9 @@ async fn run_tool(
             &out,
             None,
             false,
+            origin == Origin::Core,
             Effects::default(),
+            None,
         );
     }
     let grant = exception.grant(
@@ -954,9 +1382,15 @@ async fn run_tool(
         &out,
         Some(&grant),
         false,
+        origin == Origin::Core,
         effects,
+        None,
     )? {
         return Ok(true);
+    }
+    // The person may take any time to answer, so the run waits without the lease.
+    if let Some(turn) = &turn {
+        turn.pause();
     }
     let allow = tokio::select! {
         biased;
@@ -979,9 +1413,12 @@ async fn run_tool(
         return Ok(false);
     }
 
-    let current = kernel
-        .pin_workspace(&addr)?
-        .with_session_guards(&start.inherited_guards);
+    let current = kernel.confine(
+        &start,
+        kernel
+            .pin_workspace(&addr)?
+            .with_session_guards(&start.inherited_guards),
+    )?;
     let refreshed = sandbox.and_then(|outcome| {
         sandbox_action::file_exception(outcome, &start.workspace, &call.name, &args)
     });
@@ -1002,6 +1439,7 @@ async fn run_tool(
         tool: &call.name,
         class,
         args: &args,
+        preset: None,
     });
     let Some(valid) = valid.filter(|_| {
         guard.decision == ToolDecision::Allow
@@ -1012,6 +1450,13 @@ async fn run_tool(
     };
     if current.policy_revision() != current_revision {
         return Ok(false);
+    }
+    if let Some(turn) = &turn {
+        tokio::select! {
+            biased;
+            () = cancelled(&mut cancel) => return Ok(false),
+            leased = turn.write(&kernel) => leased?,
+        }
     }
     let write_gate = if class == ExecClass::FsWrite {
         Some(tokio::select! {
@@ -1036,6 +1481,8 @@ async fn run_tool(
     let capture = (class == ExecClass::FsWrite)
         .then(|| super::rollback::begin_capture(&start.workspace, &valid.target))
         .flatten();
+    let external_before = (capture.is_none() && origin == Origin::Core && call.name == "write")
+        .then(|| super::rollback::probe_write_before(&valid.target));
     match kernel.launch(
         &addr,
         &start,
@@ -1062,7 +1509,9 @@ async fn run_tool(
                 &ToolOutput::error(ROLLBACK_BUSY),
                 None,
                 true,
+                origin == Origin::Core,
                 Effects::default(),
+                None,
             );
         }
         Ok(Launch::Started(_)) => {}
@@ -1082,9 +1531,12 @@ async fn run_tool(
     ) => output.unwrap_or_else(|_| ToolOutput::error("confined file operation timed out")),
         () = cancelled(&mut cancel) => return Ok(false),
     };
-    if let Some(capture) = capture {
-        kernel.finish_capture(call_node, capture, out.file_path.as_deref(), !out.is_error)?;
-    }
+    let write_receipt = match capture {
+        Some(capture) => {
+            kernel.finish_capture(call_node, capture, out.file_path.as_deref(), !out.is_error)?
+        }
+        None => external_before.filter(|_| out.file_path.as_deref() == valid.target.to_str()),
+    };
     drop(write_gate);
     let mut effects = Effects::default();
     if kernel.owns_run(&addr, &start)?
@@ -1094,7 +1546,18 @@ async fn run_tool(
             .decorate(&call, &out, &mut effects, &mut cancel)
             .await?;
     }
-    kernel.commit_sandbox_result(&addr, &start, call_node, &call, &out, None, true, effects)
+    kernel.commit_sandbox_result(
+        &addr,
+        &start,
+        call_node,
+        &call,
+        &out,
+        None,
+        true,
+        origin == Origin::Core,
+        effects,
+        write_receipt.as_ref(),
+    )
 }
 
 impl<'a> Hooks<'a> {
@@ -1323,60 +1786,46 @@ impl SessionKernel {
         let family = self.inner.model.family().to_owned();
         let identity = self.inner.model.identity(start.selection.as_ref());
         let sections = snap.sections();
-        let tools = snap.tools();
+        let mut tools = snap.tools();
+        // Only a team member sends and waits, only a lead starts members, and only a session
+        // outside a team or a lead names itself, so a run never sees a tool it cannot use.
+        let (member, leads, names) = self.with_db(|conn| {
+            Ok((
+                team::member_for(conn, start.session_id)?.is_some(),
+                team::leads(conn, start.session_id)?,
+                super::sessions::names_itself(conn, start.session_id)?,
+            ))
+        })?;
+        tools.retain(|tool| match tool.name.as_str() {
+            SEND | WAIT_FOR => member,
+            START_MEMBER => leads,
+            SET_TITLE => names,
+            _ => true,
+        });
         self.with_db(|conn| {
             let step_base_seq = tree::last_seq(conn, start.session_id, &addr.branch)?;
-            let tail: Option<i64> = conn.query_row("SELECT tail_node_id FROM run WHERE id = ?1", [start.run_id], |row| row.get(0))?;
-            let mut path = tree::model_path(conn, addr, tail)?;
-            super::rollback::project_records(conn, &mut path)?;
-            let mut opaque = HashMap::new();
-            let mut replayable = HashSet::new();
-            if let Some(target) = identity.filter(|target| {
-                !target.provider.is_empty() && !target.protocol.is_empty() && !target.model.is_empty()
-            }) {
-                let mut generation_counts = HashMap::<i64, i64>::new();
-                for generation in path.iter().filter_map(|node| node.gen_id) {
-                    *generation_counts.entry(generation).or_default() += 1;
-                }
-                let mut generation = conn.prepare_cached(
-                    "SELECT (SELECT COUNT(*) FROM node WHERE gen_id = g.id)
-                     FROM generation g WHERE g.id = ?1 AND g.session_id = ?2
-                     AND g.provider = ?3 AND g.protocol = ?4 AND g.model = ?5",
-                )?;
-                for (id, count) in generation_counts {
-                    let stored = generation.query_row(
-                        params![id, start.session_id, target.provider, target.protocol, target.model],
-                        |row| row.get::<_, i64>(0),
-                    ).optional()?;
-                    if stored == Some(count) {
-                        replayable.insert(id);
-                    }
-                }
-                let mut signature = conn.prepare_cached(
-                    "SELECT opaque_blob FROM provider_opaque WHERE node_id = ?1 AND provider_family = ?2",
-                )?;
-                for node in path.iter().filter(|node| {
-                    node.kind == NodeKind::Reasoning
-                        && node.gen_id.is_some_and(|id| replayable.contains(&id))
-                }) {
-                    if let Some(bytes) = signature
-                        .query_row(params![node.id, family], |row| row.get(0))
-                        .optional()?
-                    {
-                        opaque.insert(node.id, bytes);
-                    }
-                }
-            }
-            let mut images: HashMap<String, Arc<[u8]>> = HashMap::new();
-            for image in live_images(&path) {
-                if !images.contains_key(&image.content_hash) {
-                    let (bytes, _) = blob::get(conn, &image.content_hash)?
-                        .ok_or_else(|| KernelError::Blob(format!("blob {} is missing", image.content_hash)))?;
-                    images.insert(image.content_hash.clone(), Arc::from(bytes));
-                }
-            }
-            let messages = project(&ProjectionInput { path: &path, opaque: &opaque, replayable: &replayable, sections: &sections, images: &images });
-            Ok((ModelRequest { selection: start.selection.clone(), messages, tools, cache_key: Some(addr.session.clone()) }, step_base_seq))
+            let tail: Option<i64> = conn.query_row(
+                "SELECT tail_node_id FROM run WHERE id = ?1",
+                [start.run_id],
+                |row| row.get(0),
+            )?;
+            let messages = Self::project_path(
+                conn,
+                addr,
+                start.session_id,
+                tail,
+                (&family, identity),
+                &sections,
+            )?;
+            Ok((
+                ModelRequest {
+                    selection: start.selection.clone(),
+                    messages,
+                    tools,
+                    cache_key: Some(addr.session.clone()),
+                },
+                step_base_seq,
+            ))
         })
     }
 
@@ -1423,8 +1872,121 @@ impl SessionKernel {
         Ok(ids)
     }
 
-    /// Ends the run as `done` unless steer arrived since the last boundary. Steer and finish
-    /// serialize on the write lock, so an entry is either consumed or refused, never lost.
+    /// Whether one of the `wait_for` calls `calls` recorded its wait.
+    fn waited(&self, calls: &[i64]) -> Result<bool, KernelError> {
+        if calls.is_empty() {
+            return Ok(false);
+        }
+        self.with_db(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM exec WHERE call_node_id = ?1 AND state = 'done')",
+            )?;
+            for call in calls {
+                if stmt.query_row([call], |row| row.get::<_, bool>(0))? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
+    /// Adopts the posts that wait for the session of a team run into it.
+    fn adopt_posts(&self, addr: &SessionAddr, start: &RunStart) -> Result<Vec<i64>, KernelError> {
+        if !self.with_db(|conn| team::mail::waiting(conn, start.session_id))? {
+            return Ok(Vec::new());
+        }
+        let (ids, envs) = self.write(|tx| {
+            if !owns_head(tx, self.owner(), addr, start)? {
+                return Ok((Vec::new(), Vec::new()));
+            }
+            let mut envs = Vec::new();
+            let ids = team::mail::adopt_in_tx(tx, addr, start, &mut envs)?;
+            Ok((ids, envs))
+        })?;
+        self.emit(envs);
+        Ok(ids)
+    }
+
+    /// Starts a run for each idle member that has posts waiting for it: in the team of `session`,
+    /// and the leads of other teams this team posted to. A member that works adopts them at its
+    /// next step instead, and its run checks for them again before it ends. Without a tokio
+    /// runtime no run can start, so the posts wait for the next wake. A failure only delays the
+    /// posts, so it is logged and never fails the caller.
+    pub(in crate::kernel) fn wake_team(&self, session: i64) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let waiting = self.with_db(|conn| team::members_to_wake(conn, session));
+        let members = match waiting {
+            Ok(members) => members,
+            Err(err) => {
+                eprintln!("vf-harness: could not find members with waiting posts: {err}");
+                return;
+            }
+        };
+        for member in members {
+            if let Err(err) = self.wake(&member) {
+                eprintln!("vf-harness: could not start the run of member {member}: {err}");
+            }
+        }
+    }
+
+    /// Opens a turn of an idle member whose inputs are its waiting posts, and adopts them in the
+    /// same transaction.
+    fn wake(&self, member: &str) -> Result<(), KernelError> {
+        let addr = SessionAddr {
+            session: member.to_owned(),
+            branch: "main".to_owned(),
+        };
+        let (start, envs) = self.write(|tx| {
+            let s = tree::session(tx, &addr.session)?;
+            let mut envs = Vec::new();
+            let Some(team_id) = team::member_for(tx, s.id)? else {
+                return Ok((None, envs));
+            };
+            if super::active_run(tx, s.id, &addr.branch)?.is_some() {
+                return Ok((None, envs));
+            }
+            let posts = team::mail::waiting_posts(tx, s.id)?;
+            if posts.is_empty() {
+                return Ok((None, envs));
+            }
+            if team::mail::archived(tx, s.id)? {
+                team::mail::refuse_in_tx(
+                    tx,
+                    team_id,
+                    s.id,
+                    &addr,
+                    team::mail::ARCHIVED,
+                    &mut envs,
+                )?;
+                return Ok((None, envs));
+            }
+            // A person's post starts the run like a prompt and lets the members wake each other
+            // again. Only posts of members count against the team's wakes.
+            if posts.iter().any(team::mail::Waiting::from_person) {
+                team::budget::reset_wakes(tx, team_id)?;
+            } else if let Err(limit) = team::budget::charge_wake(tx, team_id)? {
+                team::mail::wake_refused_in_tx(tx, team_id, s.id, &addr, limit, &mut envs)?;
+                return Ok((None, envs));
+            }
+            let b = tree::branch(tx, s.id, &addr)?;
+            let inputs = team::mail::post_nodes(&posts);
+            let (start, ids, _) =
+                self.open_turn_in_tx(tx, &s, &addr, &b, inputs, &[], None, None, false, &mut envs)?;
+            team::mail::adopted_in_tx(tx, team_id, s.id, &addr, &posts, &ids, &mut envs)?;
+            Ok((Some(start), envs))
+        })?;
+        self.emit(envs);
+        if let Some(start) = start {
+            self.start_driver(addr, start);
+        }
+        Ok(())
+    }
+
+    /// Ends the run as `done` unless steer or a post arrived since the last boundary. Both
+    /// serialize with finish on the write lock, so an entry is either consumed or refused, never
+    /// lost.
     fn finish_if_idle(
         &self,
         addr: &SessionAddr,
@@ -1440,7 +2002,7 @@ impl SessionKernel {
                 [start.run_id],
                 |row| row.get(0),
             )?;
-            if queued > 0 {
+            if queued > 0 || team::mail::waiting(tx, start.session_id)? {
                 return Ok((false, Vec::new()));
             }
             let mut envs = Vec::new();
@@ -1690,15 +2252,25 @@ impl SessionKernel {
         out: &ToolOutput,
         grant: Option<&Grant>,
         allowed: bool,
+        is_core: bool,
         effects: Effects<'_>,
+        write_receipt: Option<&super::rollback::WriteReceipt>,
     ) -> Result<bool, KernelError> {
-        let details = sandbox_action::result_details(out, grant, &call.name, &call.args, allowed);
+        let details = sandbox_action::result_details(
+            out,
+            grant,
+            &call.name,
+            &call.args,
+            allowed,
+            is_core,
+            write_receipt,
+        );
         self.commit_tool_output(
             addr,
             start,
             call_node,
             call,
-            out,
+            Outcome::Ran(out),
             None,
             details,
             grant.is_some(),
@@ -1717,13 +2289,14 @@ impl SessionKernel {
         out: ToolOutput,
         denial: Option<Denial<'_>>,
     ) -> Result<bool, KernelError> {
-        let details = sandbox_action::result_details(&out, None, &call.name, &call.args, false);
+        let details =
+            sandbox_action::result_details(&out, None, &call.name, &call.args, false, false, None);
         self.commit_tool_output(
             addr,
             start,
             call_node,
             call,
-            &out,
+            Outcome::Ran(&out),
             denial,
             details,
             false,
@@ -1738,25 +2311,81 @@ impl SessionKernel {
         start: &RunStart,
         call_node: i64,
         call: &ToolCallReq,
-        out: &ToolOutput,
+        outcome: Outcome<'_>,
         denial: Option<Denial<'_>>,
         mut details: Value,
         awaiting_grant: bool,
         effects: Effects<'_>,
     ) -> Result<bool, KernelError> {
-        let state = if denial.is_some() {
-            ExecStatus::Denied
-        } else if out.is_error {
-            ExecStatus::Failed
-        } else {
-            ExecStatus::Done
+        let sends = matches!(
+            outcome,
+            Outcome::Commit(KernelCall::Send(_) | KernelCall::StartMember(_), ..)
+        );
+        let prepared_uid = match outcome {
+            Outcome::Commit(_, _, _, Some(Ok(copy))) => Some(copy.uid.as_str()),
+            _ => None,
         };
-        let (fenced, envs) = self.write(|tx| {
+        let written = self.write(|tx| {
             let mut envs = Vec::new();
             let active = owns_head(tx,self.owner(),addr,start)?;
-            if !active && denial.is_some() {
-                return Ok((true,envs));
+            // A kernel change commits only while its run still owns the branch.
+            if !active && (denial.is_some() || matches!(outcome, Outcome::Commit(..))) {
+                return Ok((true, envs, false));
             }
+            let mut used_copy = false;
+            let committed;
+            let out = match outcome {
+                Outcome::Ran(out) => out,
+                Outcome::Commit(KernelCall::Send(args), ..) => {
+                    committed = team::mail::post_in_tx(tx, start.session_id, call_node, args, &mut envs)?;
+                    &committed
+                }
+                Outcome::Commit(KernelCall::StartMember(args), _, _, prepared) => {
+                    committed = match prepared {
+                        Some(Err(message)) => ToolOutput::error(message.clone()),
+                        Some(Ok(copy)) => {
+                            let (out, used) = team::start_member_in_tx(
+                                tx,
+                                start.session_id,
+                                call_node,
+                                args,
+                                Some(copy),
+                                &mut envs,
+                            )?;
+                            used_copy = used;
+                            out
+                        }
+                        None => {
+                            let (out, _) = team::start_member_in_tx(
+                                tx,
+                                start.session_id,
+                                call_node,
+                                args,
+                                None,
+                                &mut envs,
+                            )?;
+                            out
+                        }
+                    };
+                    &committed
+                }
+                Outcome::Commit(KernelCall::WaitFor(message), ..) => {
+                    committed =
+                        team::mail::wait_in_tx(tx, start.session_id, addr, *message, &mut envs)?;
+                    &committed
+                }
+                Outcome::Commit(KernelCall::SetTitle(title), ..) => {
+                    committed = super::sessions::title_in_tx(tx, start.session_id, addr, title, &mut envs)?;
+                    &committed
+                }
+            };
+            let state = if denial.is_some() {
+                ExecStatus::Denied
+            } else if out.is_error {
+                ExecStatus::Failed
+            } else {
+                ExecStatus::Done
+            };
             if active {
                 let effects=effects.apply(self,tx,addr,start,HookPoint::PostTool,&mut envs)?;
                 if !effects.details.is_empty() {
@@ -1778,13 +2407,19 @@ impl SessionKernel {
             let (ids, fenced) = append_chain(tx, addr, start, vec![node], &[], &mut envs)?;
             if ids.is_empty() {
                 // Another owner already closed this run. No receipt means no completion event.
-                return Ok((true, envs));
+                return Ok((true, envs, false));
             }
             if let Some(Denial::Guard(class,fp))=denial {
                 tx.execute(
                     "INSERT INTO exec (call_node_id, run_id, class, state, final_args_json, approval_fp, lock_protocol)
                      VALUES (?1, ?2, ?3, 'denied', ?4, ?5, ?6)",
                     params![call_node,start.run_id,class.as_str(),call.args.to_string(),fp,db::WRITE_LOCK_PROTOCOL],
+                )?;
+            } else if let Outcome::Commit(_, class, fp, _) = outcome {
+                tx.execute(
+                    "INSERT INTO exec (call_node_id, run_id, class, state, final_args_json, approval_fp, lock_protocol)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![call_node,start.run_id,class.as_str(),state.as_str(),call.args.to_string(),fp,db::WRITE_LOCK_PROTOCOL],
                 )?;
             } else {
                 tx.execute(
@@ -1806,9 +2441,24 @@ impl SessionKernel {
                     )?);
                 }
             }
-            Ok((fenced, envs))
-        })?;
+            Ok((fenced, envs, used_copy))
+        });
+        let (fenced, envs, used_copy) = match written {
+            Ok(value) => value,
+            Err(err) => {
+                if let Some(uid) = prepared_uid {
+                    let _ = self.remove_copy(uid);
+                }
+                return Err(err);
+            }
+        };
+        if !used_copy && let Some(uid) = prepared_uid {
+            let _ = self.remove_copy(uid);
+        }
         self.emit(envs);
+        if sends && !fenced {
+            self.wake_team(start.session_id);
+        }
         Ok(fenced)
     }
 }
@@ -1827,5 +2477,63 @@ fn tool_event(
         call_node_id: call_node,
         tool: tool.to_owned(),
         status,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::RunStart;
+    use crate::builtin::{self, guard::PermissionMode};
+    use crate::ext::BoxFuture;
+    use crate::kernel::model::{Delta, Model, ModelError, ModelRequest, ModelTurn};
+    use crate::kernel::{HostInjection, db, tree};
+
+    struct Silent;
+
+    impl Model for Silent {
+        fn family(&self) -> &str {
+            "silent"
+        }
+
+        fn complete<'a>(
+            &'a self,
+            _: ModelRequest,
+            _: &'a (dyn Fn(Delta) + Send + Sync),
+        ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
+            Box::pin(async { Ok(ModelTurn::default()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn safe_steps_without_pending_limits_take_no_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let data = dir.path().join("data");
+        let kernel =
+            builtin::start_kernel(data.clone(), Arc::new(Silent), PermissionMode::Ask, None)
+                .unwrap();
+        let addr = kernel
+            .open(workspace.clone(), HostInjection::default())
+            .await
+            .unwrap();
+        let other = db::open(&data.join("harness.sqlite")).unwrap();
+        let session = tree::session(&other, &addr.session).unwrap().id;
+        let start = RunStart {
+            run_id: 0,
+            epoch: 0,
+            session_id: session,
+            workspace,
+            selection: None,
+            interactive: true,
+            inherited_guards: Vec::new(),
+        };
+        // Another process holds the write lock. A step with no setting to land only reads, so
+        // it neither waits for the lock nor fails with a busy database.
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        kernel.land_pending_limits(&addr, &start).unwrap();
+        other.execute_batch("ROLLBACK").unwrap();
     }
 }

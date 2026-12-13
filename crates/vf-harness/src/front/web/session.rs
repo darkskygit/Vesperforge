@@ -35,6 +35,10 @@ pub(super) enum AuthSource {
 }
 
 impl AuthSource {
+    pub(super) fn can_sign_out(&self) -> bool {
+        matches!(self, Self::Browser(_))
+    }
+
     pub(super) fn identity(&self) -> Identity {
         match self {
             Self::Bearer => Identity::Bearer,

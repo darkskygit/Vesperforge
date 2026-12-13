@@ -69,27 +69,27 @@ impl Nonces {
 const THEME: &str = include_str!("../../../assets/recovery-theme.css");
 
 const STYLE: &str = r#"
-body { margin: 0; background: var(--background); color: var(--foreground); font: var(--text-base)/1.5 var(--font-sans); }
-.bar { height: var(--ring0-bar-height); display: flex; align-items: center; gap: 16px; padding: 0 12px;
-       background: var(--ring0-bar); color: var(--ring0-bar-foreground); border-bottom: 1px solid var(--ring0-bar-border); }
+body { margin: 0; background: var(--paper); color: var(--ink); font: var(--text-base)/1.5 var(--font-sans); }
+.bar { height: var(--host-island-height); display: flex; align-items: center; gap: 16px; padding: 0 12px;
+       background: var(--ring0-surface); color: var(--ring0-ink); border-bottom: 1px solid var(--ring0-accent); }
 .bar .title { flex: 1; font-weight: 600; }
-.bar a { color: var(--ring0-bar-foreground); }
+.bar a { color: var(--ring0-ink); }
 main { max-width: 880px; margin: 0 auto; padding: 24px; }
 h1 { font-size: 20px; font-weight: 600; margin: 0 0 4px; }
-.muted { color: var(--muted-foreground); }
-section { background: var(--card); color: var(--card-foreground); border: 1px solid var(--border);
-          border-radius: calc(var(--radius) + 2px); padding: 16px; margin-top: 16px; }
+.muted { color: var(--ink-3); }
+section { background: var(--card); color: var(--ink); border: 1px solid var(--sep);
+          border-radius: var(--radius-card); padding: 16px; margin-top: 16px; }
 section h2 { font-size: 16px; font-weight: 600; margin: 0 0 8px; }
 section li code { overflow-wrap: anywhere; }
 .breaker-log { margin: 0; overflow-x: auto; }
 .breaker-log code { font-family: var(--font-mono); }
 .row { display: flex; gap: 16px; }
-.row .label { width: 120px; color: var(--muted-foreground); }
-.ok { color: var(--status-success); }
-.err { color: var(--status-error); }
-button { font: inherit; padding: 6px 12px; border-radius: var(--radius); border: 1px solid var(--primary);
-         background: var(--primary); color: var(--primary-foreground); cursor: pointer; }
-a:focus-visible, button:focus-visible, .breaker-log:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.row .label { width: 120px; color: var(--ink-3); }
+.ok { color: var(--ok); }
+.err { color: var(--err); }
+button { font: inherit; padding: 6px 12px; border-radius: 999px; border: 1px solid var(--accent);
+         background: var(--accent); color: var(--on-accent); cursor: pointer; }
+a:focus-visible, button:focus-visible, .breaker-log:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 "#;
 
 fn uptime(secs: u64) -> String {

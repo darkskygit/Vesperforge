@@ -43,14 +43,16 @@ pub fn validate_static_recovery_assets(html: &str, css: &str) -> Result<(), Stri
         }
     }
     for required_var in [
-        "--ring0-bar:",
-        "--ring0-bar-foreground:",
-        "--ring0-bar-border:",
-        "--ring0-bar-height: 28px",
-        "--background:",
-        "--foreground:",
-        "--primary:",
-        "--status-error:",
+        "--ring0-surface:",
+        "--ring0-ink:",
+        "--ring0-accent:",
+        "--host-island-height: 36px",
+        "--paper:",
+        "--ink:",
+        "--accent:",
+        "--err:",
+        "--sep:",
+        "--scrim:",
     ] {
         if !css.contains(required_var) {
             return Err(format!(
@@ -65,8 +67,19 @@ pub fn validate_static_recovery_assets(html: &str, css: &str) -> Result<(), Stri
 mod tests {
     use super::*;
 
+    use vf_gpui::theme::{ThemeMode, ThemeTokenStore};
+
     const RECOVERY_HTML: &str = include_str!("../../../recovery.html");
+    const INDEX_HTML: &str = include_str!("../../../index.html");
     const RECOVERY_CSS: &str = include_str!("../../../assets/recovery-theme.css");
+
+    fn used_vars(source: &str) -> Vec<&str> {
+        source
+            .split("var(--")
+            .skip(1)
+            .filter_map(|rest| rest.split(')').next())
+            .collect()
+    }
 
     #[test]
     fn recovery_page_links_theme_css_and_works_without_javascript() {
@@ -74,5 +87,40 @@ mod tests {
             validate_static_recovery_assets(RECOVERY_HTML, RECOVERY_CSS),
             Ok(())
         );
+        let (light, dark) = RECOVERY_CSS
+            .split_once("@media (prefers-color-scheme: dark)")
+            .expect("dark block");
+        let store = ThemeTokenStore::from_embedded();
+        for name in store.semantic_token_names() {
+            for (block, mode) in [(light, ThemeMode::Light), (dark, ThemeMode::Dark)] {
+                let decl = format!("--{name}: {};", store.color(mode, name).to_css());
+                assert!(block.contains(&decl), "{} lacks {decl}", mode.as_str());
+            }
+        }
+        for (block, mode) in [(light, ThemeMode::Light), (dark, ThemeMode::Dark)] {
+            let decl = format!("--scrim: {};", store.scrim(mode).to_css());
+            assert!(block.contains(&decl), "{} lacks {decl}", mode.as_str());
+        }
+        for (var, token) in [
+            ("surface", "card-raised"),
+            ("ink", "ink"),
+            ("accent", "accent"),
+            ("on-accent", "on-accent"),
+        ] {
+            let decl = format!(
+                "--ring0-{var}: {};",
+                store.default_color(ThemeMode::Dark, token).to_css()
+            );
+            assert!(light.contains(&decl) && !dark.contains(&format!("--ring0-{var}:")));
+        }
+        for var in used_vars(RECOVERY_HTML)
+            .into_iter()
+            .chain(used_vars(INDEX_HTML))
+        {
+            assert!(
+                RECOVERY_CSS.contains(&format!("--{var}:")),
+                "undefined --{var}"
+            );
+        }
     }
 }

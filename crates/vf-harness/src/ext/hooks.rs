@@ -3,7 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::state::{StatePatch, StateSnapshot};
 use super::{BoxFuture, Origin};
@@ -175,55 +175,5 @@ impl HookBinding<'_> {
             _ => {}
         }
         outcome
-    }
-}
-
-/// Keeps the newest conversation text within a small, deterministic compaction budget.
-pub(crate) struct CoreCompactor;
-
-impl LifecycleHook for CoreCompactor {
-    fn point(&self) -> HookPoint {
-        HookPoint::Compact
-    }
-
-    fn call<'a>(
-        &'a self,
-        input: Value,
-        _state: Option<&'a StateSnapshot>,
-    ) -> BoxFuture<'a, Result<Value, HookFailure>> {
-        Box::pin(async move {
-            const MAX_SUMMARY_BYTES: usize = 4096;
-            let messages = input["messages"].as_array().ok_or_else(|| {
-                HookFailure::Execution("compaction requires a messages array".into())
-            })?;
-            let mut parts = Vec::new();
-            let mut left = MAX_SUMMARY_BYTES;
-            for text in messages
-                .iter()
-                .rev()
-                .filter_map(|message| message["text"].as_str())
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-            {
-                let available = left.saturating_sub(usize::from(!parts.is_empty()));
-                if available == 0 {
-                    break;
-                }
-                let start = text.ceil_char_boundary(text.len().saturating_sub(available));
-                if start == text.len() {
-                    break;
-                }
-                parts.push(&text[start..]);
-                left = available - (text.len() - start);
-                if start != 0 {
-                    break;
-                }
-            }
-            if parts.is_empty() {
-                return Ok(json!({}));
-            }
-            parts.reverse();
-            Ok(json!({"summary": parts.join("\n")}))
-        })
     }
 }

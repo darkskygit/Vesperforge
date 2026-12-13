@@ -13,8 +13,8 @@
       width: 100%;
       height: 100%;
       overflow: hidden;
-      background: var(--background);
-      color: var(--foreground);
+      background: var(--paper);
+      color: var(--ink);
       font-family: var(--font-sans);
     }
     #vf-boot-ring0 {
@@ -22,10 +22,10 @@
       top: 0;
       left: 0;
       right: 0;
-      height: var(--ring0-bar-height);
-      background: var(--ring0-bar);
-      color: var(--ring0-bar-foreground);
-      border-bottom: 1px solid var(--ring0-bar-border);
+      height: var(--host-island-height);
+      background: var(--ring0-surface);
+      color: var(--ring0-ink);
+      border-bottom: 1px solid var(--ring0-accent);
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -35,7 +35,7 @@
       z-index: 50;
     }
     #vf-boot-ring0 a {
-      color: var(--ring0-bar-border);
+      color: var(--ring0-accent);
       text-decoration: none;
       margin-left: 12px;
     }
@@ -53,7 +53,7 @@
       outline: 0;
       resize: none;
       background: transparent;
-      color: var(--foreground);
+      color: var(--ink);
       font-family: var(--font-sans);
       font-size: var(--text-base);
       line-height: 20px;
@@ -62,7 +62,7 @@
       display: none;
     }
     #vf-composer::placeholder {
-      color: var(--muted-foreground);
+      color: var(--ink-3);
     }
     #vf-surfaces {
       position: fixed;

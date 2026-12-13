@@ -37,6 +37,7 @@ pub(super) fn references(
         ("/target", Some(NodeKind::ToolResult)),
         ("/retry_of", Some(NodeKind::ToolCall)),
         ("/covered_through", None),
+        ("/refs/last_user", Some(NodeKind::User)),
     ] {
         if let Some(value) = meta.pointer_mut(path)
             && !value.is_null()

@@ -62,6 +62,8 @@ pub struct App {
     tasks: TaskTracker,
     sockets: Arc<Semaphore>,
     preparations: Arc<Semaphore>,
+    /// Cache probes run beside real requests under their own limit and never queue.
+    probes: Arc<Semaphore>,
     jobs: images::Jobs,
 }
 
@@ -122,6 +124,7 @@ impl App {
         Ok(Arc::new(Self {
             sockets: Arc::new(Semaphore::new(config.max_connections)),
             preparations: Arc::new(Semaphore::new(config.max_preparations)),
+            probes: Arc::new(Semaphore::new(config.max_preparations)),
             public_base_url: config.normalized_public_base()?,
             started_at: store::now(),
             config,
@@ -149,6 +152,7 @@ impl App {
                 post(text_api::responses).get(socket::upgrade),
             )
             .route("/v1/chat/completions", post(text_api::chat))
+            .route("/vf/v1/cache/probe", post(text_api::cache_probe))
             .route("/v1/models", get(models))
             .route("/v1/models/{id}", get(model))
             .route("/v1/responses/{id}", get(text_api::retrieve).delete(text_api::delete))

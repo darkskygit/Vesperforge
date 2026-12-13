@@ -1,6 +1,6 @@
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, SceneBuilder};
+use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
 use vf_gpui::text::{TextMeasurer, TypeMetrics};
 use vf_gpui::theme::{Color, ThemeMode, ThemeTokenStore};
 
@@ -12,6 +12,59 @@ pub enum ButtonKind {
     Ghost,
     /// Ghost button whose label sits on an `accent` fill.
     GhostOnAccent,
+}
+
+/// Content selected by the host. Text always remains literal.
+pub enum ControlLabel {
+    Text(String),
+    Icon(IconId),
+}
+
+impl From<&str> for ControlLabel {
+    fn from(text: &str) -> Self {
+        Self::Text(text.to_owned())
+    }
+}
+
+impl From<String> for ControlLabel {
+    fn from(text: String) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl From<&String> for ControlLabel {
+    fn from(text: &String) -> Self {
+        Self::Text(text.clone())
+    }
+}
+
+impl From<IconId> for ControlLabel {
+    fn from(icon: IconId) -> Self {
+        Self::Icon(icon)
+    }
+}
+
+pub(crate) const CONTROL_ICON_SIZE: f32 = 16.0;
+
+fn icon_on_line(
+    scene: &mut SceneBuilder,
+    id: IconId,
+    x: f32,
+    y: f32,
+    line_height: f32,
+    color: Color,
+) {
+    scene.icon(
+        id,
+        Rect::new(
+            x,
+            y + (line_height - CONTROL_ICON_SIZE) * 0.5,
+            CONTROL_ICON_SIZE,
+            CONTROL_ICON_SIZE,
+        ),
+        color,
+        ICON_STROKE,
+    );
 }
 
 /// Draws one line of text.
@@ -40,30 +93,36 @@ pub fn label(
     );
 }
 
-/// Draws one line of monospaced text.
+/// Draws one line of monospaced text or an explicit vector icon.
 #[allow(clippy::too_many_arguments)]
 pub fn mono_label(
     scene: &mut SceneBuilder,
     x: f32,
     y: f32,
-    text: impl Into<String>,
+    content: impl Into<ControlLabel>,
     color: Color,
     tm: TypeMetrics,
     weight: FontWeight,
     max_w: f32,
 ) {
-    scene.text(
-        x,
-        y,
-        text,
-        color,
-        tm.size,
-        tm.line_height,
-        true,
-        weight,
-        false,
-        Some(max_w.max(0.0)),
-    );
+    match content.into() {
+        ControlLabel::Text(text) => scene.text(
+            x,
+            y,
+            text,
+            color,
+            tm.size,
+            tm.line_height,
+            true,
+            weight,
+            false,
+            Some(max_w.max(0.0)),
+        ),
+        ControlLabel::Icon(id) if max_w >= CONTROL_ICON_SIZE => {
+            icon_on_line(scene, id, x, y, tm.line_height, color);
+        }
+        ControlLabel::Icon(_) => {}
+    }
 }
 
 /// Registers a clickable region.
@@ -91,19 +150,19 @@ pub fn block_hits(scene: &mut SceneBuilder, rect: Rect, action: &str) {
 
 /// Draws a focus ring 2 px outside `rect` with a 1 px gap.
 pub fn focus_ring(scene: &mut SceneBuilder, theme: &ThemeTokenStore, mode: ThemeMode, rect: Rect) {
-    let radius = theme.geometry().radius_sm() + 2.0;
+    let radius = theme.geometry().capsule(rect.h + 6.0);
     scene.stroke_rect(
         Rect::new(rect.x - 3.0, rect.y - 3.0, rect.w + 6.0, rect.h + 6.0),
-        theme.color(mode, "ring"),
+        theme.color(mode, "accent"),
         2.0,
         radius,
         false,
     );
 }
 
-/// Width of a button with `text` at `tm` and horizontal padding of 2.5u.
+/// Width of a button with `text` at `tm` and horizontal padding of 2.5u. Labels are medium weight.
 pub fn button_width(measurer: &dyn TextMeasurer, text: &str, tm: TypeMetrics, u: f32) -> f32 {
-    measurer.measure_width(text, tm.size, false) + 5.0 * u
+    measurer.measure_weighted(text, tm.size, false, FontWeight::Medium) + 5.0 * u
 }
 
 /// Draws a host button and returns its rect.
@@ -113,7 +172,7 @@ pub fn button(
     theme: &ThemeTokenStore,
     mode: ThemeMode,
     rect: Rect,
-    text: &str,
+    content: impl Into<ControlLabel>,
     tm: TypeMetrics,
     kind: ButtonKind,
     focused: bool,
@@ -123,26 +182,23 @@ pub fn button(
     let u = geom.space_unit;
     let (fill, fg) = match kind {
         ButtonKind::Primary => (
-            Some(theme.color(mode, "primary")),
-            theme.color(mode, "primary-foreground"),
+            Some(theme.color(mode, "accent")),
+            theme.color(mode, "on-accent"),
         ),
-        ButtonKind::Secondary => (
-            Some(theme.color(mode, "secondary")),
-            theme.color(mode, "secondary-foreground"),
-        ),
-        ButtonKind::Ghost => (None, theme.color(mode, "muted-foreground")),
-        ButtonKind::GhostOnAccent => (None, theme.color(mode, "accent-foreground")),
+        ButtonKind::Secondary => (Some(theme.color(mode, "well")), theme.color(mode, "ink")),
+        ButtonKind::Ghost => (None, theme.color(mode, "ink-3")),
+        ButtonKind::GhostOnAccent => (None, theme.color(mode, "accent-ink")),
     };
     let alpha = if disabled { 0.5 } else { 1.0 };
     if let Some(fill) = fill {
-        scene.fill_rect(rect, fill.with_alpha(alpha), geom.radius_sm());
+        scene.fill_rect(rect, fill.faded(alpha), geom.capsule(rect.h));
     }
     if kind == ButtonKind::Secondary {
         scene.stroke_rect(
             rect,
-            theme.color(mode, "border").with_alpha(alpha),
+            theme.color(mode, "sep").faded(alpha),
             1.0,
-            geom.radius_sm(),
+            geom.capsule(rect.h),
             false,
         );
     }
@@ -150,16 +206,23 @@ pub fn button(
         focus_ring(scene, theme, mode, rect);
     }
     let ty = rect.y + ((rect.h - tm.line_height) * 0.5).max(0.0);
-    label(
-        scene,
-        rect.x + 2.5 * u,
-        ty,
-        text,
-        fg.with_alpha(alpha),
-        tm,
-        FontWeight::Medium,
-        rect.w - 4.0 * u,
-    );
+    match content.into() {
+        ControlLabel::Text(text) => label(
+            scene,
+            rect.x + 2.5 * u,
+            ty,
+            text,
+            fg.faded(alpha),
+            tm,
+            FontWeight::Medium,
+            rect.w - 4.0 * u,
+        ),
+        ControlLabel::Icon(id) if rect.w.min(rect.h) >= CONTROL_ICON_SIZE => {
+            let x = rect.x + (rect.w - CONTROL_ICON_SIZE) * 0.5;
+            icon_on_line(scene, id, x, rect.y, rect.h, fg.faded(alpha));
+        }
+        ControlLabel::Icon(_) => {}
+    }
     rect
 }
 

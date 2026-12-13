@@ -17,13 +17,13 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     App,
     backend::{
-        ContextScope, Fault, LaneBudget, Memory, PreparedText, Result, TextRequest, TextRun,
+        CacheProbe, ContextScope, Fault, LaneBudget, Memory, PreparedText, Result, TextRequest, TextRun,
         TextStep, Turn,
     },
     coordinator::{CancelOnDrop, Lease},
     governor::WorkClass,
     protocol::{OutputContract, SamplingSpec, SemanticEvent, StopReason},
-    store::{StoredTurn, history_limit, now},
+    store::{HistoryAccess, StoredTurn, history_limit, now},
 };
 use vesperforge::text_engine::{self, Device, LaneId, Opened, TextEngine};
 
@@ -799,26 +799,35 @@ fn validate_reasoning_effort(app: &App, model: &str, effort: &Value) -> Result<(
     Err(invalid("Unsupported reasoning_effort"))
 }
 
-pub(crate) async fn start(
-    app: Arc<App>,
-    mut request: Create,
-    last: Option<Arc<Ephemeral>>,
-    token: CancellationToken,
-    socket_scope: Option<Arc<crate::EphemeralScope>>,
-) -> Result<Execution> {
+/// Check the request fields that need no model and resolve its text model.
+fn select_model(app: &App, request: &mut Create) -> Result<(String, Option<StopSequences>)> {
     validate_choices(request.n, request.logprobs)?;
     let stops = StopSequences::new(request.stop.take())?;
-    let model_id = text_model(&app, request.model.take())?;
-    validate_reasoning_effort(&app, &model_id, &request.reasoning["effort"])?;
+    let model_id = text_model(app, request.model.take())?;
+    validate_reasoning_effort(app, &model_id, &request.reasoning["effort"])?;
     request.model = Some(model_id.clone());
-    let guard = CancelOnDrop(token.clone());
-    let admission = app.acquire_preparation(&token).await?;
-    let revision = app.text.checkpoint_revision(&model_id);
-    if revision.is_some() {
-        app.device
-            .validate_model_request(model_id.clone(), Memory::default())
-            .await?;
-    }
+    Ok((model_id, stops))
+}
+
+/// A request checked and joined with its visible history, ready for preparation in the
+/// durable context scope.
+struct Resolved {
+    text: TextRequest,
+    weights_digest: Option<String>,
+    previous_ephemeral: Option<Arc<Ephemeral>>,
+    history_bytes: usize,
+    input_bytes: usize,
+}
+
+/// Check a request against its model and read the history its parent makes visible. A
+/// request that only asks leaves the stored history as it was.
+async fn resolve(
+    app: &App,
+    request: &mut Create,
+    model_id: &str,
+    last: Option<Arc<Ephemeral>>,
+    access: HistoryAccess,
+) -> Result<Resolved> {
     let model = match app
         .text
         .models()
@@ -920,7 +929,7 @@ pub(crate) async fn start(
         .ok_or_else(history_limit)?;
     let mut history = if let Some(parent) = durable_parent {
         app.store
-            .chain(parent, model.id.clone(), weights_digest.clone(), available)
+            .chain(parent, model.id.clone(), weights_digest.clone(), available, access)
             .await?
     } else {
         Vec::new()
@@ -934,20 +943,12 @@ pub(crate) async fn start(
     if history_bytes.saturating_add(input_bytes) > capacity {
         return Err(history_limit());
     }
-    let id = crate::id("resp");
-    let scope = (!request.store)
-        .then(|| socket_scope.unwrap_or_else(|| Arc::new(crate::EphemeralScope::new(&app))));
-    let model_id = model.id.clone();
-    let ctx_scope = scope
-        .as_ref()
-        .map_or(ContextScope::Durable, |scope| scope.1.clone());
-    let max_context = model.max_position_embeddings;
-    let core_request = TextRequest {
-        scope: ctx_scope.clone(),
+    let text = TextRequest {
+        scope: ContextScope::Durable,
         context_store: app.context_store.clone(),
-        id: id.clone(),
+        id: crate::id("resp"),
         model,
-        input: input.clone(),
+        input,
         history,
         sampling,
         instructions: request.instructions.clone(),
@@ -957,6 +958,37 @@ pub(crate) async fn start(
         parallel_tool_calls: request.parallel_tool_calls,
         generate: request.generate,
     };
+    Ok(Resolved { text, weights_digest, previous_ephemeral, history_bytes, input_bytes })
+}
+
+pub(crate) async fn start(
+    app: Arc<App>,
+    mut request: Create,
+    last: Option<Arc<Ephemeral>>,
+    token: CancellationToken,
+    socket_scope: Option<Arc<crate::EphemeralScope>>,
+) -> Result<Execution> {
+    let (model_id, stops) = select_model(&app, &mut request)?;
+    let guard = CancelOnDrop(token.clone());
+    let admission = app.acquire_preparation(&token).await?;
+    let revision = app.text.checkpoint_revision(&model_id);
+    if revision.is_some() {
+        app.device
+            .validate_model_request(model_id.clone(), Memory::default())
+            .await?;
+    }
+    let Resolved { text: mut core_request, weights_digest, previous_ephemeral, history_bytes, input_bytes } =
+        resolve(&app, &mut request, &model_id, last, HistoryAccess::Use).await?;
+    let id = core_request.id.clone();
+    let input = core_request.input.clone();
+    let scope = (!request.store)
+        .then(|| socket_scope.unwrap_or_else(|| Arc::new(crate::EphemeralScope::new(&app))));
+    if let Some(scope) = &scope {
+        core_request.scope = scope.1.clone();
+    }
+    let ctx_scope = core_request.scope.clone();
+    let model_id = core_request.model.id.clone();
+    let max_context = core_request.model.max_position_embeddings;
     let backend = app.text.clone();
     let tracked = app.tasks.token();
     let format = request.text["format"].clone();
@@ -1268,7 +1300,7 @@ pub(crate) async fn stream_test_response(events: Vec<SemanticEvent>, terminal: S
         .filter_map(|line| line.strip_prefix("data: "))
         .map(|data| serde_json::from_str(data).unwrap())
         .collect();
-    let chain = app.store.chain("test".into(), "test".into(), None, 4096).await;
+    let chain = app.store.chain("test".into(), "test".into(), None, 4096, HistoryAccess::Use).await;
     if stored {
         assert_eq!(chain.unwrap().len(), 1);
     } else {
@@ -1596,6 +1628,61 @@ pub(crate) async fn responses(
         .ok_or_else(Fault::internal)
 }
 
+/// A request to probe: the body that would be sent to one of the text routes.
+#[derive(Deserialize)]
+#[serde(tag = "api", content = "request", rename_all = "snake_case")]
+pub(crate) enum CacheProbeRequest {
+    Responses(Create),
+    ChatCompletions(Chat),
+}
+
+pub(crate) async fn cache_probe(
+    State(app): State<Arc<App>>,
+    request: std::result::Result<Json<CacheProbeRequest>, JsonRejection>,
+) -> Result<Json<CacheProbe>> {
+    let Json(request) = request.map_err(crate::json_rejection)?;
+    let request = match request {
+        CacheProbeRequest::Responses(request) if !request.generate => {
+            return Err(invalid("generate:false requires WebSocket transport"));
+        }
+        CacheProbeRequest::Responses(request) => request,
+        CacheProbeRequest::ChatCompletions(chat) => chat_request(&app, chat)?,
+    };
+    probe(app, request).await.map(Json)
+}
+
+/// Estimate the snapshot reuse of an HTTP request with the checks and history of a real one.
+/// It holds a probe permit, not a preparation permit, so it never waits for a real
+/// preparation. It never loads a model, takes a lane or enters admission, and it writes
+/// neither history nor the context store. A full probe limit rejects the probe instead of
+/// queueing it.
+async fn probe(app: Arc<App>, mut request: Create) -> Result<CacheProbe> {
+    let (model_id, _) = select_model(&app, &mut request)?;
+    let permit = app.probes.clone().try_acquire_owned()
+        .map_err(|_| Fault::new("queue_full", "Too many cache probes are running"))?;
+    // A client that leaves cancels the probe before its blocking part starts.
+    let guard = CancelOnDrop(app.abort_inflight.child_token());
+    // An HTTP request reads only durable snapshots: a store:false request gets a new,
+    // empty scope of its own. The resolved request keeps the durable scope.
+    let Resolved { text: mut core_request, .. } =
+        resolve(&app, &mut request, &model_id, None, HistoryAccess::Peek).await?;
+    let backend = app.text.clone();
+    let tracked = app.tasks.token();
+    let format = request.text["format"].clone();
+    let cancel = guard.0.clone();
+    tokio::task::spawn_blocking(move || {
+        let _tracked = tracked;
+        let _permit = permit;
+        if cancel.is_cancelled() {
+            return Err(Fault::new("request_cancelled", "The request was cancelled"));
+        }
+        core_request.sampling.contract = contract(&format)?;
+        backend.probe_cache(&core_request)
+    })
+    .await
+    .map_err(|_| Fault::internal())?
+}
+
 fn responses_sse(execution: Execution) -> Response {
     let stream = execution.frames(false).map(|frame| {
         Ok::<_, std::convert::Infallible>(
@@ -1662,20 +1749,17 @@ impl Chat {
     }
 }
 
-pub(crate) async fn chat(
-    State(app): State<Arc<App>>,
-    request: std::result::Result<Json<Chat>, JsonRejection>,
-) -> Result<Response> {
-    let Json(chat) = request.map_err(crate::json_rejection)?;
+/// Map a Chat Completions request to the text request it runs.
+fn chat_request(app: &App, chat: Chat) -> Result<Create> {
     if chat.messages.is_empty() {
         return Err(invalid("messages must not be empty"));
     }
-    let model = text_model(&app, chat.model.clone())?;
+    let model = text_model(app, chat.model.clone())?;
     if let Some(reasoning) = &chat.reasoning {
-        validate_reasoning_effort(&app, &model, &reasoning["effort"])?;
+        validate_reasoning_effort(app, &model, &reasoning["effort"])?;
     }
     if let Some(effort) = &chat.reasoning_effort {
-        validate_reasoning_effort(&app, &model, &json!(effort))?;
+        validate_reasoning_effort(app, &model, &json!(effort))?;
     }
     let reasoning = chat.reasoning();
     let mut tools = Vec::with_capacity(chat.tools.len());
@@ -1760,7 +1844,7 @@ pub(crate) async fn chat(
             _ => return Err(invalid("Unsupported message role")),
         }
     }
-    let request = Create {
+    Ok(Create {
         model: Some(model.clone()),
         input: json!(messages),
         instructions: None,
@@ -1782,13 +1866,23 @@ pub(crate) async fn chat(
         stop_token_ids: chat.stop_token_ids,
         logprobs: chat.logprobs,
         reasoning,
-    };
+    })
+}
+
+pub(crate) async fn chat(
+    State(app): State<Arc<App>>,
+    request: std::result::Result<Json<Chat>, JsonRejection>,
+) -> Result<Response> {
+    let Json(chat) = request.map_err(crate::json_rejection)?;
+    let include_usage = chat.stream_options["include_usage"] == true;
+    let request = chat_request(&app, chat)?;
+    let stream = request.stream;
+    let model = request.model.clone().expect("resolved text model");
     let execution = start(app.clone(), request, None, app.abort_inflight.child_token(), None).await?;
     let id = execution.id.replacen("resp_", "chatcmpl-", 1);
     let created = now();
     let frames = execution.frames(false);
-    if chat.stream {
-        let include_usage = chat.stream_options["include_usage"] == true;
+    if stream {
         let stream = async_stream::stream! {
             pin_mut!(frames);
             let mut tools = std::collections::BTreeMap::new();

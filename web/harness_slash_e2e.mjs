@@ -2,43 +2,20 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { parseArgs } from "node:util";
+import {
+  capture, chromePort, closeChrome, configureReplay, findChrome, fixtureOptions, launchChrome,
+  pressKey, replayFrameText, writeReplayFrame,
+} from "../tools/harness_web_e2e.mjs";
 
-const { values } = parseArgs({ options: {
-  "harness-bin": { type: "string" },
-  "web-dir": { type: "string" },
-  "screenshots-dir": { type: "string" },
-} });
-assert(values["harness-bin"],
-  "Usage: node web/harness_slash_e2e.mjs --harness-bin PATH [--web-dir PATH]");
-const harnessBin = resolve(values["harness-bin"]);
-const webDir = values["web-dir"] === undefined ? null : resolve(values["web-dir"]);
-const projectBackground = "#FFF8FD";
-if (webDir !== null) {
-  await Promise.all(["boot.js", "pkg/vf_web.js", "pkg/vf_web_bg.wasm"].map(path => access(join(webDir, path))));
-}
-
-async function chromeBinary() {
-  const candidates = process.env.CHROME_BIN ? [process.env.CHROME_BIN] : [
-    "/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome",
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-  ];
-  for (const candidate of candidates) {
-    try {
-      await access(candidate);
-      return candidate;
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
-    }
-  }
-  throw new Error("Set CHROME_BIN to a Chromium executable");
-}
+const { harnessBin, webDir, screenshotsDir, replay } = await fixtureOptions("web/harness_slash_e2e.mjs", {
+  slash: "1200x757", stream: "1200x757",
+});
+const projectBackground = replay?.theme === "dark" ? "#21202C" : "#FFF8FD";
 
 function launch(bin, args, announcement, env) {
   const child = spawn(bin, args, { env, stdio: ["ignore", "ignore", "pipe"] });
@@ -139,7 +116,7 @@ async function connectCdp(url) {
   };
 }
 
-const chrome = await chromeBinary();
+const chrome = await findChrome();
 const tmp = await mkdtemp(join(tmpdir(), "vf-slash-e2e-"));
 const workspace = join(tmp, "workspace");
 const otherWorkspace = join(tmp, "other-workspace");
@@ -152,16 +129,21 @@ const mock = createServer(async (req, res) => {
   }
   for await (const _chunk of req) { /* consume the request */ }
   res.writeHead(200, { "content-type": "text/event-stream" });
-  res.end(`data: ${JSON.stringify({
+  const chunk = (delta, finish_reason) => `data: ${JSON.stringify({
     id: "slash-fixture", object: "chat.completion.chunk", model: "slash-fixture",
-    choices: [{ index: 0, delta: { role: "assistant", content: "Fixture reply" }, finish_reason: "stop" }],
-  })}\n\ndata: [DONE]\n\n`);
+    choices: [{ index: 0, delta, finish_reason }],
+  })}\n\n`;
+  if (replay?.scene === "stream") {
+    writeReplayFrame(delta => res.write(chunk(delta, null)), replay.streamFrame);
+    return;
+  }
+  res.end(chunk({ role: "assistant", content: "Fixture reply" }, "stop") + "data: [DONE]\n\n");
 });
 
 let harness;
 let browser;
 let cdp;
-try {
+async function runSlash() {
   await Promise.all([mkdir(pluginDir, { recursive: true }), mkdir(otherWorkspace)]);
   await writeFile(manifestPath, `
 id = "repo.slash"
@@ -182,7 +164,7 @@ chord = "Mod+Alt+J"
 command = "review"
 
 [theme.colors]
-background = "${projectBackground}"
+paper = "${projectBackground}"
 `);
 
   mock.listen(0, "127.0.0.1");
@@ -194,27 +176,32 @@ background = "${projectBackground}"
     "--base-url", `http://127.0.0.1:${mock.address().port}/v1`,
     "--data-dir", join(tmp, "data"), ...(webDir === null ? [] : ["--web-dir", webDir]),
   ], /listening on (http:\/\/127\.0\.0\.1:\d+)/, env);
-  browser = launch(chrome, [
-    "--headless=new", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=0",
-    "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
-    "--window-size=1200,900", `--user-data-dir=${join(tmp, "chrome")}`, "about:blank",
-  ], /DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)/);
-  const [base, port] = await Promise.all([harness.ready, browser.ready]);
+  browser = launchChrome(chrome, join(tmp, "chrome"), "1200,900");
+  const [base, port] = await Promise.all([harness.ready, chromePort(browser)]);
   const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(5000) })).json();
   const tab = targets.find(target => target.type === "page");
   assert(tab, "Chromium started without a page");
   cdp = await connectCdp(tab.webSocketDebuggerUrl);
   await Promise.all(["Page", "Runtime", "Network"].map(domain => cdp.send(`${domain}.enable`)));
   await cdp.send("Network.setCacheDisabled", { cacheDisabled: true });
-  await cdp.send("Emulation.setEmulatedMedia", {
-    features: [{ name: "prefers-color-scheme", value: "light" }],
-  });
+  if (replay) {
+    await configureReplay(cdp, replay);
+  } else {
+    await cdp.send("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-color-scheme", value: "light" }],
+    });
+  }
   await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `
     globalThis.slashFixture = { frame: null, events: [], forkReplies: [] };
     const fixtureParse = JSON.parse;
     JSON.parse = function (...args) {
       const out = fixtureParse.apply(this, args);
       if (out?.scene?.hit_regions) slashFixture.frame = out;
+      // The first frame that lists Recovery has only the startup width table, not its exact width.
+      if (out?.scene?.commands?.some(item => item.op === "text" && item.text === "/recovery")) {
+        slashFixture.firstRecoveryFrame ??= out;
+        slashFixture.recoveryFrames = (slashFixture.recoveryFrames ?? 0) + 1;
+      }
       if (out?.ev?.type) slashFixture.events.push(out.ev);
       if ((typeof out?.branch === "string" && Number.isSafeInteger(out.node) && Number.isSafeInteger(out.seq)) ||
           (out?.code === "invalid" && typeof out.message === "string" && out.message.includes("branch name is empty"))) {
@@ -244,11 +231,11 @@ background = "${projectBackground}"
 
   async function visible(description, expression) {
     return evaluate(`new Promise((fulfill, reject) => {
-      const start = performance.now();
+      const start = document.timeline.currentTime;
       function check() {
         const observed = (${expression});
         if (observed) fulfill(observed);
-        else if (performance.now() - start > 15000) reject(Error(${JSON.stringify(`Missing ${description}`)}));
+        else if (document.timeline.currentTime - start > 15000) reject(Error(${JSON.stringify(`Missing ${description}`)}));
         else requestAnimationFrame(check);
       }
       check();
@@ -261,8 +248,13 @@ background = "${projectBackground}"
   const branchPath = addr => `/v1/sessions/${encodeURIComponent(addr.session)}/branches/${encodeURIComponent(addr.branch)}`;
   const activeAddress = `(() => {
     const query = new URL(location.href).searchParams;
-    const active = (${hitId("ring0:branch_chip")});
-    return { session: query.get("session"), branch: query.get("branch") || "main", renderedBranch: active?.payload };
+    // The left island names the branch once a session has more than one. A session with one
+    // branch has only main.
+    const active = (${hitId("ring0:branch")});
+    return {
+      session: query.get("session"), branch: query.get("branch") || "main",
+      renderedBranch: active ? active.payload : "main",
+    };
   })()`;
   const matchingAddress = address => `(() => {
     const active = ${activeAddress};
@@ -274,7 +266,7 @@ background = "${projectBackground}"
     return commands.find(item => item.op === "fill_rect" && item.rect.x === 0 && item.rect.y === 0 &&
       item.rect.w === width && item.rect.h === height)?.color;
   })()`;
-  const defaultBackground = (await api("/assets/theme-tokens.json")).themes.light.background.hex;
+  const defaultBackground = (await api("/assets/theme-tokens.json")).themes[replay?.theme ?? "light"].paper.hex;
   assert.notEqual(projectBackground, defaultBackground);
   const addr = await api("/v1/sessions", { cwd: workspace });
   const other = await api("/v1/sessions", { cwd: otherWorkspace });
@@ -299,7 +291,8 @@ background = "${projectBackground}"
   }
 
   async function toggleSafeMode(address, safe) {
-    const toggle = await visible("Safe Mode switch", hitId("ring0:safe_mode"));
+    await click((await visible("host menu button", hitId("ring0:menu"))).rect);
+    const toggle = await visible("Safe Mode row", hitId("host_menu:safe_mode"));
     const responseStart = cdp.responses.length;
     await Promise.all([
       once(cdp.events, "Page.loadEventFired", { signal: AbortSignal.timeout(15000) }),
@@ -321,19 +314,7 @@ background = "${projectBackground}"
     await cdp.send("Input.insertText", { text });
   }
 
-  async function key(key, windowsVirtualKeyCode) {
-    const event = { key, code: key, windowsVirtualKeyCode };
-    await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...event });
-    await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", ...event });
-  }
-
-  async function capture(name) {
-    const directory = values["screenshots-dir"];
-    if (!directory) return;
-    await mkdir(directory, { recursive: true });
-    const { data } = await cdp.send("Page.captureScreenshot", { format: "png" });
-    await writeFile(join(directory, `${name}.png`), Buffer.from(data, "base64"));
-  }
+  const key = (name, code) => pressKey(cdp, name, code);
 
   async function confirmExpansion(sent) {
     await visible("expanded draft with focus", `
@@ -369,6 +350,23 @@ background = "${projectBackground}"
   }
 
   await navigate(addr);
+  if (replay) {
+    if (replay.scene === "stream") {
+      await type("What changed?");
+      await key("Enter", 13);
+      const answer = replayFrameText(replay.streamFrame);
+      await visible(answer, `slashFixture.frame?.scene.commands.some(item =>
+        item.op === "text" && item.text.includes(${JSON.stringify(answer)}))`);
+      assert((await api(branchPath(addr))).run, "The captured stream must still be running");
+    } else {
+      await type("/");
+      await visible("project command and built-in tree", `(${hit("/review")}) && (${hit("/tree")})`);
+    }
+    await capture(cdp, screenshotsDir, replay.scene, replay, addr.session);
+    assert.deepEqual(cdp.errors, []);
+    console.log(`PASS scene ${replay.scene}`);
+    return;
+  }
   await assertBackground(projectBackground);
   await type("/revi");
   await visible("project command and description", `(${hit("/review")}) &&
@@ -399,20 +397,32 @@ background = "${projectBackground}"
   await visible("built-in tree command", hit("/tree"));
   assert.equal(await evaluate(`slashFixture.frame.scene.commands.some(item =>
     item.op === "text" && item.text.includes("Shadowed tree"))`), false);
-  await visible("unclipped Recovery command after measuring its label", `(() => {
-    const commands = slashFixture.frame.scene.commands;
-    const index = commands.findIndex(item => item.op === "text" && item.text === "/recovery");
-    const clip = commands[index - 1];
-    if (clip?.op !== "push_clip") return false;
-    const label = commands[index];
+  // Every command name keeps its drawn glyphs inside each enclosing clip, on the first frame that
+  // lists Recovery and on the frame after its exact width came back.
+  await visible("unclipped command names before and after measuring their labels", `(() => {
+    if (!(slashFixture.recoveryFrames >= 2)) return false;
     const ctx = document.getElementById("vf-stage").getContext("2d");
-    ctx.save();
-    ctx.font = label.weight + " " + label.size + 'px system-ui, -apple-system, "Segoe UI", sans-serif';
-    const right = ctx.measureText(label.text).actualBoundingBoxRight;
-    ctx.restore();
-    return clip.rect.x + clip.rect.w >= label.x + right;
+    const whole = frame => {
+      const clips = [];
+      const names = [];
+      for (const item of frame.scene.commands) {
+        if (item.op === "push_clip") clips.push(item.rect);
+        else if (item.op === "pop_clip") clips.pop();
+        else if (item.op === "text" && item.text.startsWith("/") &&
+          /^[a-z][a-z0-9_-]*$/i.test(item.text.slice(1))) {
+          ctx.save();
+          ctx.font = item.weight + " " + item.size + 'px system-ui, -apple-system, "Segoe UI", sans-serif';
+          const right = item.x + ctx.measureText(item.text).actualBoundingBoxRight;
+          ctx.restore();
+          if (clips.some(clip => clip.x > item.x || clip.x + clip.w < right)) return null;
+          names.push(item.text);
+        }
+      }
+      return names.includes("/recovery") && names.includes("/tree") ? names : null;
+    };
+    return whole(slashFixture.firstRecoveryFrame) && whole(slashFixture.frame);
   })()`);
-  await capture("slash-project-command");
+  await capture(cdp, screenshotsDir, "slash-project-command");
   const snapshot = await api(branchPath(addr));
   await api("/v1/commands", {
     type: "action", addr, instance: "host", op: "slash-fixture-disable",
@@ -423,7 +433,7 @@ background = "${projectBackground}"
     slashFixture.events.some(event => event.type === "doc_patch" && event.value?.disabled &&
       event.plugin_id === "repo.slash") && (${hit("/tree")}) && !(${hit("/review")})`);
   await assertBackground(defaultBackground);
-  await capture("slash-builtins-only");
+  await capture(cdp, screenshotsDir, "slash-builtins-only");
   await navigate(other);
   await assertBuiltinsOnly();
   await assertBackground(defaultBackground);
@@ -527,7 +537,7 @@ background = "${projectBackground}"
   assert.equal((await api(branchPath(forked))).head, source.head);
 
   const stale = await pauseFork(forked, source.head);
-  const checkout = await visible("checkout of the original branch", hitId(`sidebar:branch:${addr.branch}`));
+  const checkout = await visible("checkout of the original branch", hitId(`tree:checkout:${addr.branch}`));
   await click(checkout.rect);
   await visible("original branch active while Fork waits", matchingAddress(addr));
   await cdp.send("Fetch.continueRequest", { requestId: stale.requestId });
@@ -541,10 +551,16 @@ background = "${projectBackground}"
   await cdp.send("Fetch.disable");
   assert.deepEqual(cdp.errors, []);
   console.log("PASS Wasm slash actions, rendered theme transitions, and delayed fork navigation");
+}
+
+try {
+  await runSlash();
 } finally {
-  cdp?.close();
-  await Promise.all([browser?.stop(), harness?.stop()]);
+  const stopped = await Promise.allSettled([closeChrome(browser, cdp), harness?.stop()]);
   mock.closeAllConnections();
   await new Promise(fulfill => mock.close(fulfill));
+  for (const result of stopped) {
+    if (result.status === "rejected") throw result.reason;
+  }
   await rm(tmp, { recursive: true, force: true });
 }

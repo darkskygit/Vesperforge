@@ -1,0 +1,488 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use rusqlite::{Connection, Transaction, params};
+use serde_json::{Value, json};
+
+use vf_harness_proto::tree::SessionAddr;
+
+use super::feed::{EVENTS, MainEntry, TeamEvent, TeamStream};
+use super::mail::{ARCHIVED, post_in_tx};
+use crate::builtin::team::SendArgs;
+use crate::builtin::{self, guard::PermissionMode};
+use crate::ext::BoxFuture;
+use crate::kernel::model::{Delta, Model, ModelError, ModelRequest, ModelTurn};
+use crate::kernel::{HostInjection, SessionKernel, db};
+
+struct NoModel;
+
+impl Model for NoModel {
+    fn family(&self) -> &str {
+        "none"
+    }
+
+    fn complete<'a>(
+        &'a self,
+        _: ModelRequest,
+        _: &'a (dyn Fn(Delta) + Send + Sync),
+    ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// Text that only lives in the member's own session and never leaves it.
+const PRIVATE: [&str; 4] = [
+    "secret thoughts",
+    "secret args",
+    "secret output",
+    "unsent draft",
+];
+
+fn id_of(conn: &Connection, uid: &str) -> i64 {
+    conn.query_row("SELECT id FROM session WHERE uid = ?1", [uid], |row| {
+        row.get(0)
+    })
+    .unwrap()
+}
+
+/// Appends a node to `session` after its head and returns it.
+fn append(conn: &mut Connection, session: i64, kind: &str, body: &str, meta: Value) -> i64 {
+    db::write_tx(conn, |tx| {
+        let head: Option<i64> = tx.query_row(
+            "SELECT head_node_id FROM branch WHERE session_id = ?1",
+            [session],
+            |row| row.get(0),
+        )?;
+        let call_id = (kind == "tool_call" || kind == "tool_result").then_some("call");
+        tx.execute(
+            "INSERT INTO node (session_id, parent_id, kind, call_id, body, meta_json, created_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
+            params![session, head, kind, call_id, body, meta.to_string()],
+        )?;
+        let node = tx.last_insert_rowid();
+        tx.execute(
+            "UPDATE branch SET head_node_id = ?1, rev = rev + 1 WHERE session_id = ?2",
+            params![node, session],
+        )?;
+        Ok(node)
+    })
+    .unwrap()
+}
+
+fn post(conn: &mut Connection, sender: i64, call: i64, to: &str, body: &str) -> Value {
+    let args = SendArgs {
+        to: to.to_owned(),
+        body: body.to_owned(),
+        reply_to: None,
+        needs_reply: true,
+    };
+    let out = db::write_tx(conn, |tx| {
+        post_in_tx(tx, sender, call, &args, &mut Vec::new())
+    })
+    .unwrap();
+    assert!(!out.is_error, "{}", out.content);
+    serde_json::from_str(&out.content).unwrap()
+}
+
+/// A kernel whose model never answers, `count` sessions in one workspace and a connection to
+/// its database.
+async fn sessions(
+    dir: &std::path::Path,
+    count: usize,
+) -> (SessionKernel, Vec<SessionAddr>, Connection) {
+    let workspace = dir.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let kernel = builtin::start_kernel(
+        dir.join("data"),
+        Arc::new(NoModel),
+        PermissionMode::Ask,
+        None,
+    )
+    .unwrap();
+    let mut addrs = Vec::new();
+    for _ in 0..count {
+        addrs.push(
+            kernel
+                .open(workspace.clone(), HostInjection::default())
+                .await
+                .unwrap(),
+        );
+    }
+    let conn = db::open(&dir.join("data/harness.sqlite")).unwrap();
+    (kernel, addrs, conn)
+}
+
+async fn next(stream: &mut TeamStream) -> TeamEvent {
+    tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("no team event within 10 s")
+        .expect("the team stream ended")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_excludes_private_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let (kernel, addrs, mut conn) = sessions(dir.path(), 3).await;
+    let [lead, member, other] = [0, 1, 2].map(|index| id_of(&conn, &addrs[index].session));
+
+    // The member works: it thinks, calls a tool, drafts an answer and sends twice.
+    let start = append(
+        &mut conn,
+        lead,
+        "tool_call",
+        "",
+        json!({"tool": "start_member"}),
+    );
+    append(&mut conn, member, "reasoning", PRIVATE[0], json!({}));
+    append(
+        &mut conn,
+        member,
+        "tool_call",
+        "",
+        json!({"tool": "read", "args": {"path": PRIVATE[1]}}),
+    );
+    append(&mut conn, member, "tool_result", PRIVATE[2], json!({}));
+    append(&mut conn, member, "assistant", PRIVATE[3], json!({}));
+    let report = append(&mut conn, member, "tool_call", "", json!({"tool": "send"}));
+    let status = append(&mut conn, member, "tool_call", "", json!({"tool": "send"}));
+    // `other` leads a team of its own, which never shows here.
+    db::write_tx(&mut conn, |tx| {
+        tx.execute(
+            "INSERT INTO team (id, lead_session_id, preset, budget) VALUES
+                (1, ?1, 'workspace_write', '{}'), (2, ?2, 'workspace_write', '{}')",
+            params![lead, other],
+        )?;
+        tx.execute(
+            "INSERT INTO member (session_id, team_id) VALUES (?1, 1), (?2, 2)",
+            params![lead, other],
+        )?;
+        tx.execute(
+            "INSERT INTO member (session_id, team_id, started_by, source_node) VALUES (?1, 1, ?2, ?3)",
+            params![member, lead, start],
+        )?;
+        tx.execute(
+            r#"UPDATE member SET wait_for = '{"kind":"inbox","target":"lead","request_id":7}'
+               WHERE session_id = ?1"#,
+            [member],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let outside = append(&mut conn, other, "tool_call", "", json!({"tool": "send"}));
+    post(&mut conn, other, outside, "user", "another team");
+    let to_user = post(&mut conn, member, report, "user", "public report");
+    let to_lead = post(&mut conn, member, status, "lead", "status");
+
+    // The lead's page shows each post where it belongs, the member's wait and nothing else.
+    let view = kernel.team_snapshot(1).unwrap();
+    assert_eq!(view.last_seq, 2);
+    assert_eq!(view.lead, addrs[0].session);
+    let names: Vec<_> = view
+        .members
+        .iter()
+        .map(|member| (member.session.clone(), member.lead))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            (addrs[0].session.clone(), true),
+            (addrs[1].session.clone(), false)
+        ]
+    );
+    assert_eq!(view.wait_for.len(), 1);
+    assert_eq!(
+        (
+            view.wait_for[0].member.as_str(),
+            view.wait_for[0].kind.as_str(),
+            view.wait_for[0].request_id
+        ),
+        (addrs[1].session.as_str(), "inbox", Some(7))
+    );
+    let [MainEntry::Post(main)] = view.main.as_slice() else {
+        panic!("one post to the person: {:?}", view.main);
+    };
+    assert_eq!(
+        (main.message, main.body.as_str()),
+        (to_user["message"].as_i64().unwrap(), "public report")
+    );
+    assert_eq!(view.activity.len(), 1);
+    let activity = &view.activity[0];
+    assert_eq!(
+        (activity.message, activity.body.as_str()),
+        (to_lead["message"].as_i64().unwrap(), "status")
+    );
+    assert_eq!(activity.deliveries[0].to, addrs[0].session);
+    assert_eq!(activity.deliveries[0].status, "delivered");
+    let page = serde_json::to_string(&view).unwrap();
+    for text in PRIVATE.iter().chain(&["another team"]) {
+        assert!(!page.contains(text), "{text} in {page}");
+    }
+
+    // The events name each post and its recipients without a body, and a resume starts after
+    // its cursor.
+    let mut stream = kernel.subscribe_team(1, 0).unwrap();
+    let first = next(&mut stream).await;
+    let second = next(&mut stream).await;
+    assert_eq!((first.seq, first.kind.as_str()), (1, "post"));
+    assert_eq!(
+        first.subject,
+        json!({ "from": addrs[1].session, "to": "user", "message": to_user["message"], "delivered": [] })
+    );
+    assert_eq!((second.seq, second.kind.as_str()), (2, "post"));
+    assert_eq!(second.subject["delivered"], json!([addrs[0].session]));
+    let mut resumed = kernel.subscribe_team(1, 1).unwrap();
+    assert_eq!(next(&mut resumed).await, second);
+
+    // A new post reaches both open streams, and no event ever carries text.
+    let late = append(&mut conn, member, "tool_call", "", json!({"tool": "send"}));
+    post(&mut conn, member, late, "user", "late report");
+    let third = next(&mut stream).await;
+    assert_eq!(next(&mut resumed).await, third);
+    assert_eq!((third.seq, third.kind.as_str()), (3, "post"));
+    let events = serde_json::to_string(&[first, second, third]).unwrap();
+    for text in PRIVATE
+        .iter()
+        .chain(&["public report", "status", "late report", "another team"])
+    {
+        assert!(!events.contains(text), "{text} in {events}");
+    }
+    assert!(kernel.team_snapshot(9).is_err());
+    assert!(kernel.subscribe_team(9, 0).is_err());
+}
+
+#[test]
+fn team_events_read_the_team_index_only() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(db::SCHEMA).unwrap();
+    let mut stmt = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {EVENTS}"))
+        .unwrap();
+    let plan: Vec<String> = stmt
+        .query_map(params![1, 0], |row| row.get(3))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let plan = plan.join("\n");
+    assert!(
+        plan.contains("SEARCH c USING INDEX idx_change_log_team"),
+        "{plan}"
+    );
+    assert!(!plan.contains("SCAN"), "{plan}");
+}
+
+/// Sets up what a member does with a waiting post, in a write of the member's session id.
+type Setup = fn(&Transaction<'_>, i64) -> rusqlite::Result<usize>;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delivery_events_name_ids_and_states_only() {
+    let cases: [(&str, Setup); 3] = [
+        ("picked_up", |_, _| Ok(0)),
+        ("refused", |tx, member| {
+            tx.execute("UPDATE session SET archived = 1 WHERE id = ?1", [member])
+        }),
+        ("wake_limit", |tx, _| {
+            tx.execute(
+                r#"UPDATE team SET budget = '{"wakes": 0}' WHERE id = 1"#,
+                [],
+            )
+        }),
+    ];
+    for (kind, setup) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let (kernel, addrs, mut conn) = sessions(dir.path(), 2).await;
+        let [lead, member] = [0, 1].map(|index| id_of(&conn, &addrs[index].session));
+        let start = append(
+            &mut conn,
+            lead,
+            "tool_call",
+            "",
+            json!({"tool": "start_member"}),
+        );
+        db::write_tx(&mut conn, |tx| {
+            tx.execute(
+                "INSERT INTO team (id, lead_session_id, preset, budget) VALUES
+                    (1, ?1, 'workspace_write', '{}')",
+                [lead],
+            )?;
+            tx.execute("INSERT INTO member (session_id, team_id) VALUES (?1, 1)", [lead])?;
+            tx.execute(
+                "INSERT INTO member (session_id, team_id, started_by, source_node) VALUES (?1, 1, ?2, ?3)",
+                params![member, lead, start],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let call = append(&mut conn, lead, "tool_call", "", json!({"tool": "send"}));
+        let sent = post(&mut conn, lead, call, &addrs[1].session, "private brief");
+        db::write_tx(&mut conn, |tx| Ok(setup(tx, member)?)).unwrap();
+        kernel.wake_team(lead);
+
+        let message = sent["message"].clone();
+        let node: Option<i64> = conn
+            .query_row(
+                "SELECT adopted_node FROM delivery WHERE recipient = ?1",
+                [member],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let subject = match kind {
+            "picked_up" => {
+                json!({ "member": addrs[1].session, "message": message, "node": node.unwrap() })
+            }
+            "refused" => {
+                json!({ "member": addrs[1].session, "message": message, "reason": ARCHIVED })
+            }
+            _ => json!({ "member": addrs[1].session, "limit": 0 }),
+        };
+        let mut stream = kernel.subscribe_team(1, 1).unwrap();
+        let event = next(&mut stream).await;
+        assert_eq!(
+            (event.seq, event.kind.as_str(), &event.subject),
+            (2, kind, &subject)
+        );
+        let text = serde_json::to_string(&event).unwrap();
+        assert!(!text.contains("private brief"), "{text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn team_snapshot_projects_handoffs_changes_external_leads_and_wait_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let (kernel, addrs, mut conn) = sessions(dir.path(), 3).await;
+    let [lead, member, other_lead] = [0, 1, 2].map(|index| id_of(&conn, &addrs[index].session));
+    let start = append(
+        &mut conn,
+        lead,
+        "tool_call",
+        "",
+        json!({"tool": "start_member"}),
+    );
+    db::write_tx(&mut conn, |tx| {
+        tx.execute(
+            "UPDATE session SET title = 'Core Team' WHERE id = ?1",
+            [lead],
+        )?;
+        tx.execute(
+            "UPDATE session SET title = 'Worker' WHERE id = ?1",
+            [member],
+        )?;
+        tx.execute(
+            "UPDATE session SET title = 'Docs Team' WHERE id = ?1",
+            [other_lead],
+        )?;
+        tx.execute(
+            "INSERT INTO team (id, lead_session_id, preset, budget) VALUES
+                (1, ?1, 'workspace_write', '{}'),
+                (2, ?2, 'workspace_write', '{}')",
+            params![lead, other_lead],
+        )?;
+        tx.execute("INSERT INTO member (session_id, team_id) VALUES (?1, 1)", [lead])?;
+        tx.execute(
+            "INSERT INTO member (session_id, team_id, started_by, source_node) VALUES (?1, 1, ?2, ?3)",
+            params![member, lead, start],
+        )?;
+        tx.execute("INSERT INTO member (session_id, team_id) VALUES (?1, 2)", [other_lead])?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Member handoff compaction node projects into activity (kind = "handoff"), never main.
+    let handoff_node = append(
+        &mut conn,
+        member,
+        "compaction",
+        "member handoff summary",
+        json!({"source": "handoff"}),
+    );
+    // Committed write in fs_write_file projects into changes.
+    let write_call = append(&mut conn, member, "tool_call", "", json!({"tool": "write"}));
+    db::write_tx(&mut conn, |tx| {
+        tx.execute(
+            "INSERT INTO run (id, session_id, branch_id, owner, epoch, status, updated_ms, lock_protocol)
+             VALUES (10, ?1, 'main', 'test', 1, 'done', 1, ?2)",
+            params![member, db::WRITE_LOCK_PROTOCOL],
+        )?;
+        tx.execute(
+            "INSERT INTO exec (call_node_id, run_id, class, state, lock_protocol)
+             VALUES (?1, 10, 'fs_write', 'done', ?2)",
+            params![write_call, db::WRITE_LOCK_PROTOCOL],
+        )?;
+        tx.execute(
+            "INSERT INTO fs_write_file (call_node_id, file_path, before_blob_hash, after_blob_hash, before_json, after_json)
+             VALUES (?1, 'src/main.rs', NULL, 'abc123', '{}', '{}')",
+            [write_call],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Send a needs_reply post and register wait_in_tx to verify the team_wake wait event.
+    let ask_call = append(&mut conn, member, "tool_call", "", json!({"tool": "send"}));
+    let msg_id: i64 = db::write_tx(&mut conn, |tx| {
+        let mut envs = Vec::new();
+        let out = super::mail::post_in_tx(
+            tx,
+            member,
+            ask_call,
+            &SendArgs {
+                to: "lead".to_owned(),
+                body: "need review".to_owned(),
+                reply_to: None,
+                needs_reply: true,
+            },
+            &mut envs,
+        )?;
+        assert!(!out.is_error, "{}", out.content);
+        let parsed: Value = serde_json::from_str(&out.content).unwrap();
+        let msg = parsed["message"].as_i64().unwrap();
+        let wait_out = super::mail::wait_in_tx(
+            tx,
+            member,
+            &addrs[1],
+            msg,
+            &mut envs,
+        )?;
+        assert!(!wait_out.is_error, "{}", wait_out.content);
+        Ok(msg)
+    })
+    .unwrap();
+
+    let snap = kernel.team_snapshot(1).unwrap();
+    assert_eq!(snap.name.as_deref(), Some("Core Team"));
+    assert_eq!(snap.external_leads.len(), 1);
+    assert_eq!(snap.external_leads[0].team, 2);
+    assert_eq!(snap.external_leads[0].name, "Docs Team");
+    assert_eq!(snap.external_leads[0].lead_session, addrs[2].session);
+    assert!(snap.external_leads[0].receive_external);
+
+    assert!(snap.main.is_empty(), "handoff must never leak into main");
+    let handoff = snap
+        .activity
+        .iter()
+        .find(|p| p.kind.as_deref() == Some("handoff"))
+        .expect("handoff entry in activity");
+    assert_eq!(handoff.message, handoff_node);
+    assert_eq!(handoff.from.as_deref(), Some(addrs[1].session.as_str()));
+    assert_eq!(handoff.to, "handoff");
+    assert_eq!(handoff.body, "member handoff summary");
+
+    assert_eq!(snap.changes.len(), 1);
+    assert_eq!(snap.changes[0].path, "src/main.rs");
+    assert_eq!(snap.changes[0].kind, "added");
+    assert_eq!(snap.changes[0].member.as_deref(), Some("Worker"));
+
+    let mut stream = kernel.subscribe_team(1, 0).unwrap();
+    let ev1 = next(&mut stream).await;
+    let ev2 = next(&mut stream).await;
+    assert_eq!((ev1.seq, ev1.kind.as_str()), (1, "post"));
+    assert_eq!((ev2.seq, ev2.kind.as_str()), (2, "wait"));
+    assert_eq!(
+        ev2.subject,
+        json!({
+            "member": addrs[1].session,
+            "kind": "inbox",
+            "target": "lead",
+            "request_id": msg_id,
+        })
+    );
+}

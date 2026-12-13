@@ -109,6 +109,8 @@ pub struct CacheScope {
     ephemeral: Option<Arc<EphemeralStore>>,
     /// Wait for ring space instead of skipping a record.
     wait_for_ring: bool,
+    /// Probe without touching, pinning or invalidating records.
+    read_only: bool,
 }
 
 /// Keys of one checkpoint and one session identity.
@@ -310,17 +312,26 @@ pub(crate) unsafe extern "C" fn drop_snapshot_context(context: *mut c_void) {
 
 impl CacheScope {
     pub fn durable(cache: Arc<SessionCache>) -> Self {
-        Self { cache, ephemeral: None, wait_for_ring: false }
+        Self { cache, ephemeral: None, wait_for_ring: false, read_only: false }
     }
 
     pub fn ephemeral(cache: Arc<SessionCache>, store: Arc<EphemeralStore>) -> Self {
-        Self { cache, ephemeral: Some(store), wait_for_ring: false }
+        Self { cache, ephemeral: Some(store), wait_for_ring: false, read_only: false }
     }
 
     /// Wait for the writer to free ring space instead of skipping a record, so an offline
     /// run keeps every snapshot it exports. A server scope never waits.
     pub fn waiting_for_ring(mut self) -> Self {
         self.wait_for_ring = true;
+        self
+    }
+
+    /// Locate snapshots without touching, pinning or invalidating any record, so a request
+    /// that only asks what it could reuse leaves collection and later restores unchanged.
+    /// [`probe`](Self::probe) and [`probe_ragged`](Self::probe_ragged) choose the same plan
+    /// as on a normal scope. A damaged record reads as a miss and stays indexed.
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
         self
     }
 
@@ -396,10 +407,16 @@ impl CacheScope {
     }
 
     fn present(&self, key: BlockKey) -> bool {
-        self.ephemeral.as_ref().is_some_and(|store| store.contains(key)) || self.cache.store.contains(key)
+        self.ephemeral.as_ref().is_some_and(|store| store.contains(key))
+            || if self.read_only { self.cache.store.indexed(key) } else { self.cache.store.contains(key) }
     }
 
     fn read(&self, key: BlockKey) -> Option<Arc<Payload>> {
+        if self.read_only {
+            return self.ephemeral.as_ref().and_then(|store| store.peek(key))
+                .or_else(|| self.cache.store.peek(key))
+                .map(Arc::new);
+        }
         if let Some(store) = &self.ephemeral
             && let Ok(Some(payload)) = store.restore(key)
         {
@@ -1753,6 +1770,106 @@ mod tests {
         drop(scope);
         Arc::into_inner(cache).unwrap().finish().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_probe_keeps_files_collection_and_damaged_records() {
+        use crate::context_store::gc::Watermarks;
+        use crate::context_store::segment::PAGE_BYTES;
+
+        let canonical = Domain::new([7; 32], vec![0]);
+        let ragged = Domain::new([7; 32], vec![0, 1]);
+        let tokens: Vec<u32> = (0..2048).collect();
+        let boundaries = [256, 512, 768, 1024, 1280, 1536, 1792, 2048];
+        let export = |anchor: &'static [u8], at: usize| move |missing: &[u64], sink: &mut dyn FnMut(SnapshotRecord<'_>) -> bool| {
+            missing.iter().all(|&end| {
+                sink(SnapshotRecord::Block { end: end as usize, bytes: &[(end / 256) as u8; 16], cells: 0 })
+            }) && sink(SnapshotRecord::Anchor { end: at, bytes: anchor })
+        };
+        // A canonical snapshot at 1024 and a ragged one at 1536 that reuses its blocks,
+        // reopened one collection generation later so no record carries the current one.
+        let open = |name: &str| {
+            let dir = std::env::temp_dir().join(format!("vf-read-only-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let cache = Arc::new(SessionCache::open(&dir).unwrap());
+            let scope = CacheScope::durable(cache.clone());
+            scope.store(&canonical, &tokens, 1024, export(b"canonical", 1024)).unwrap();
+            scope.store_ragged(&canonical, &ragged, 1024, &tokens, 1536, export(b"ragged", 1536)).unwrap();
+            drop(scope);
+            Arc::into_inner(cache).unwrap().finish().unwrap();
+            let cache = Arc::new(SessionCache::open(&dir).unwrap());
+            let keep_all = Watermarks { high_bytes: u64::MAX, low_bytes: u64::MAX, keep_generations: 2 };
+            cache.store().collect_maintenance(keep_all).unwrap();
+            (dir, cache)
+        };
+        let collect = |cache: &SessionCache| {
+            let evict = Watermarks { high_bytes: 0, low_bytes: 0, keep_generations: 2 };
+            cache.store().collect_maintenance(evict).unwrap();
+        };
+        let plans = |scope: &CacheScope| (
+            scope.probe(&canonical, &tokens, &boundaries).map(|plan| (plan.end, plan.canonical_prefix)),
+            scope.probe_ragged(&canonical, &ragged, &tokens, &boundaries).map(|plan| (plan.end, plan.canonical_prefix)),
+        );
+        // Sizes, modification times and the written head of every file in the store.
+        let files = |dir: &Path| {
+            let mut files: Vec<_> = fs::read_dir(dir).unwrap().map(|entry| {
+                let path = entry.unwrap().path();
+                let meta = fs::metadata(&path).unwrap();
+                let mut head = vec![0; (meta.len() as usize).min(256 * PAGE_BYTES)];
+                File::open(&path).unwrap().read_exact_at(&mut head, 0).unwrap();
+                (path, meta.len(), meta.modified().unwrap(), head)
+            }).collect();
+            files.sort();
+            files
+        };
+        let close = |dir: PathBuf, cache: Arc<SessionCache>| {
+            Arc::into_inner(cache).unwrap().finish().unwrap();
+            fs::remove_dir_all(dir).unwrap();
+        };
+        let found = (Some((1024, 1024)), Some((1536, 1024)));
+
+        // Collection without any probe drops every record of the earlier generation.
+        let (dir, cache) = open("none");
+        collect(&cache);
+        assert_eq!(plans(&CacheScope::durable(cache.clone())), (None, None));
+        close(dir, cache);
+
+        // A read-only probe finds the same plans, writes nothing and leaves collection as is.
+        let (dir, cache) = open("peek");
+        let before = (files(&dir), cache.store().io_counters().written_bytes);
+        assert_eq!(plans(&CacheScope::durable(cache.clone()).read_only()), found);
+        assert!(before == (files(&dir), cache.store().io_counters().written_bytes));
+        collect(&cache);
+        assert_eq!(plans(&CacheScope::durable(cache.clone())), (None, None));
+        close(dir, cache);
+
+        // A normal probe finds the same plans and touches them, so collection keeps them.
+        let (dir, cache) = open("touch");
+        assert_eq!(plans(&CacheScope::durable(cache.clone())), found);
+        collect(&cache);
+        assert_eq!(plans(&CacheScope::durable(cache.clone())), found);
+        close(dir, cache);
+
+        // A damaged ragged prefix record is a miss that only a normal read invalidates.
+        let (dir, cache) = open("damage");
+        let parent = ragged.blocks(&tokens, 1536)[5].key;
+        let meta = ragged.anchor(parent, 1536, RAGGED_META_PART).key;
+        let segment = fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "seg")).unwrap();
+        let (_, _, _, head) = files(&dir).into_iter().find(|file| file.0 == segment).unwrap();
+        let pages: Vec<_> = head.chunks_exact(PAGE_BYTES).enumerate().filter(|(_, page)| {
+            page[..RAGGED_META_BYTES] == 1024u64.to_le_bytes() && page[RAGGED_META_BYTES..].iter().all(|&byte| byte == 0)
+        }).map(|(index, _)| index).collect();
+        assert_eq!(pages.len(), 1, "one page holds the ragged prefix record");
+        File::options().write(true).open(&segment).unwrap()
+            .write_all_at(&[0xff], (pages[0] * PAGE_BYTES) as u64).unwrap();
+        let peek = CacheScope::durable(cache.clone()).read_only();
+        assert_eq!(plans(&peek), (Some((1024, 1024)), None));
+        assert!(cache.store().indexed(meta));
+        assert_eq!(plans(&CacheScope::durable(cache.clone())), (Some((1024, 1024)), None));
+        assert!(!cache.store().indexed(meta));
+        drop(peek);
+        close(dir, cache);
     }
 
     #[test]

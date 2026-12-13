@@ -51,7 +51,7 @@ use vesperforge::{
 
 use crate::{
     backend::{
-        Asset, ContextScope, ContextStoreBackend, Fault, HandoffFrame, HandoffPixels, ImageDevice,
+        Asset, CacheProbe, ContextScope, ContextStoreBackend, Fault, HandoffFrame, HandoffPixels, ImageDevice,
         ImageEngineBackend, ImageJob, ImageRun, ImageStageOutput, LaneBudget, Memory, Model,
         NoContextStore, Prepared, PreparedImage, PreparedPipeline, PreparedStage, PreparedText,
         PreparedUpscaleStage, Result, TextEngineBackend, TextRequest, TextRun, TextStep, Turn,
@@ -423,6 +423,15 @@ impl TextEngineBackend for NativeMultiText {
             ));
         };
         model.finalize_loaded(model_id, scope, context_store, prepared)
+    }
+
+    fn probe_cache(&self, request: &TextRequest) -> Result<CacheProbe> {
+        self.get(&request.model.id)
+            .ok_or_else(|| Fault::new(
+                "model_not_found",
+                format!("Text model `{}` is unavailable", request.model.id),
+            ))?
+            .probe_cache(request)
     }
 }
 
@@ -1612,6 +1621,203 @@ impl TextEngineBackend for NativeText {
     }
 
     fn prepare_retained(&self, request: &TextRequest) -> Result<PreparedText> {
+        let Rendered { ids, count, limit, size, tools, tools_enabled, strict_tools, starts_in_reasoning, reasoning_prefix } =
+            self.render(request)?;
+
+        let think_ids = (self.chat.tokenizer.token_to_id(THINK_OPEN), self.chat.tokenizer.token_to_id(THINK_CLOSE));
+        let generic_thinking = self.dialect.is_none()
+            && (matches!(think_ids, (Some(_), Some(_)))
+                || self.chat.template_source().is_some_and(|template| template.contains(THINK_OPEN) && template.contains(THINK_CLOSE)));
+        let generic_prefix = generic_thinking && self.chat.tokenizer.decode(&ids[ids.len().saturating_sub(32)..], false)
+            .is_ok_and(|text| text.trim_end().ends_with(THINK_OPEN));
+        let json_reasoning = if generic_thinking {
+            JsonReasoning::ThinkTags { starts_in_reasoning: generic_prefix, open: think_ids.0, close: think_ids.1 }
+        } else if starts_in_reasoning {
+            JsonReasoning::DialectPrefix
+        } else {
+            JsonReasoning::None
+        };
+
+        let stop_rules = StopRules::from_spec(&request.sampling, &self.chat.eos_token_ids);
+        let terminal = stop_rules.terminal_ids();
+        let grammar_spec = grammar_spec(request, &tools, strict_tools, starts_in_reasoning)?;
+        let grammar = grammar_spec
+            .map(|spec| {
+                Grammar::compile_with_reasoning(&spec, self.dialect.as_ref(), self.vocabulary(), &terminal, json_reasoning)
+                    .map(Arc::new)
+            })
+            .transpose()
+            .map_err(|e| crate::text_api::invalid(e.to_string()))?;
+        let greedy = request.sampling.is_greedy_unconstrained() && grammar.is_none();
+        let reasoning_prefix_tokens = reasoning_prefix.len() as u64;
+        let parser = self.dialect.as_ref().map(|dialect| {
+            StreamParser::new(ParserConfig {
+                dialect: dialect.clone(),
+                tools,
+                starts_in_reasoning,
+                reasoning_prefix,
+                parallel_tool_calls: request.parallel_tool_calls,
+                tools_enabled,
+                call_id_prefix: tool_call_prefix(),
+            })
+        });
+
+        let loaded_snapshot = self.loaded_lane();
+        let budget = self.lane_budget(loaded_snapshot.as_ref().map(|(layout, _, _)| *layout), size);
+        let (plan, mtp, snapshots) =
+            if let Some((layout, width, streaming)) = loaded_snapshot {
+                let (plan, mtp) = self.lane_plan(layout, width, &budget, greedy)?;
+                // A changed checkpoint is an error here, never a snapshot miss.
+                streaming.verify().map_err(|error| weights_changed(&error))?;
+                let cache = request.context_store.session_scope(&request.scope);
+                let snapshots = self.pick_snapshot(layout, &streaming, plan, mtp, &ids, cache);
+                (plan, mtp, snapshots)
+            } else {
+                // Model is currently Cold in Phase A. Defer layout/plan/MTP/snapshot
+                // binding to Phase C `finalize_loaded` after admission loads the model.
+                (vesperforge::precision::Plan::EXACT, false, None)
+            };
+        let constraint = grammar.map(Constraint::new);
+        let readout = Readout {
+            mask: constraint.as_ref().map(Constraint::mask),
+            spec: request.sampling.clone(),
+        };
+        let chat = self.chat.clone();
+        let decoder = Decoder::new(chat.clone(), |chat| {
+            let mut decoder = chat.tokenizer.decode_stream(true);
+            Box::new(move |id| decoder.step(id))
+        });
+        Ok(PreparedText {
+            lane: LaneSpec {
+                open: SessionOpen {
+                    prompt: ids,
+                    context: Some(budget.reserve(count) as usize),
+                    stop_ids: terminal,
+                    mode: self.precision,
+                    plan,
+                    mtp,
+                    snapshots,
+                },
+                readout,
+                limit,
+            },
+            budget,
+            run: Box::new(NativeRun {
+                revision: self.revision,
+                chat,
+                decoder,
+                parser,
+                think_parser: generic_thinking.then(|| (ThinkParser::new(generic_prefix), think_ids)),
+                reasoning_prefix_tokens,
+                inkling_controls: self.dialect.as_ref()
+                    .filter(|dialect| dialect.kind == DialectKind::Inkling2)
+                    .map(|dialect| dialect.ids.clone()),
+                constraint,
+                stop_rules,
+                id: request.id.clone(),
+                input_tokens: count,
+                cached_tokens: 0,
+                tip: None,
+                limit,
+                tokens: Vec::new(),
+                text: String::new(),
+            }),
+        })
+    }
+
+    fn finalize_loaded(
+        &self,
+        _model_id: &str,
+        scope: &ContextScope,
+        context_store: &dyn ContextStoreBackend,
+        prepared: &mut PreparedText,
+    ) -> Result<()> {
+        let (layout, width, streaming) = self.loaded_lane().ok_or_else(unavailable)?;
+        streaming.verify().map_err(|error| weights_changed(&error))?;
+        let greedy = prepared.lane.readout.spec.is_greedy_unconstrained()
+            && prepared.lane.readout.mask.is_none();
+        let (plan, mtp) = self.lane_plan(layout, width, &prepared.budget, greedy)?;
+        prepared.lane.open.plan = plan;
+        prepared.lane.open.mtp = mtp;
+        let cache = context_store.session_scope(scope);
+        prepared.lane.open.snapshots =
+            self.pick_snapshot(layout, &streaming, plan, mtp, &prepared.lane.open.prompt, cache);
+        Ok(())
+    }
+
+    fn probe_cache(&self, request: &TextRequest) -> Result<CacheProbe> {
+        // Render and check the request like a real one, but read only known state: no
+        // weight check, grammar compile or snapshot payload, and no record touched.
+        let rendered = self.render(request)?;
+        let greedy = request.sampling.is_greedy_unconstrained()
+            && grammar_spec(request, &rendered.tools, rendered.strict_tools, rendered.starts_in_reasoning)?.is_none();
+        let Some(cache) = request.context_store.session_scope(&request.scope) else {
+            return Ok(CacheProbe::disabled(rendered.count));
+        };
+        let Some((layout, width, streaming)) = self.loaded_lane() else {
+            return Ok(CacheProbe::unknown(rendered.count));
+        };
+        let budget = self.lane_budget(Some(layout), rendered.size);
+        let (plan, mtp) = self.lane_plan(layout, width, &budget, greedy)?;
+        let snapshots =
+            self.pick_snapshot(layout, &streaming, plan, mtp, &rendered.ids, Some(cache.read_only()));
+        Ok(match snapshots {
+            Some(snapshots) => CacheProbe::estimated(
+                rendered.count,
+                snapshots.plan.map_or(0, |(plan, _)| plan.end as u64),
+            ),
+            None => CacheProbe::disabled(rendered.count),
+        })
+    }
+}
+
+/// A request rendered to prompt tokens and checked against the context window.
+struct Rendered {
+    ids: Vec<u32>,
+    count: u64,
+    limit: u64,
+    size: u64,
+    tools: Vec<ToolDef>,
+    tools_enabled: bool,
+    strict_tools: bool,
+    starts_in_reasoning: bool,
+    reasoning_prefix: Vec<u32>,
+}
+
+/// The output grammar a request needs, if any.
+fn grammar_spec(
+    request: &TextRequest,
+    tools: &[ToolDef],
+    strict_tools: bool,
+    starts_in_reasoning: bool,
+) -> Result<Option<GrammarSpec>> {
+    Ok(match &request.sampling.contract {
+        OutputContract::Unconstrained if strict_tools => Some(GrammarSpec::ToolCalls {
+            tools: tools.to_vec(),
+            parallel: request.parallel_tool_calls,
+            starts_in_reasoning,
+        }),
+        OutputContract::Unconstrained => None,
+        OutputContract::JsonObject => Some(GrammarSpec::Json {
+            schema: None,
+            strict: true,
+        }),
+        OutputContract::JsonSchema {
+            canonical_schema_json,
+            strict,
+            ..
+        } => Some(GrammarSpec::Json {
+            schema: Some(
+                serde_json::from_str(canonical_schema_json)
+                    .map_err(|_| crate::text_api::invalid("Invalid JSON Schema"))?,
+            ),
+            strict: *strict,
+        }),
+    })
+}
+
+impl NativeText {
+    fn render(&self, request: &TextRequest) -> Result<Rendered> {
         let parsed_tools = dialect::canonical_tools(&request.tools)
             .map_err(|e| crate::text_api::invalid(e.to_string()))?;
         let (tools, tools_enabled, strict_tools) =
@@ -1677,225 +1883,90 @@ impl TextEngineBackend for NativeText {
         if count == 0 || request.generate && limit == 0 {
             return Err(crate::backend::context_length_exceeded());
         }
-
-        let think_ids = (self.chat.tokenizer.token_to_id(THINK_OPEN), self.chat.tokenizer.token_to_id(THINK_CLOSE));
-        let generic_thinking = self.dialect.is_none()
-            && (matches!(think_ids, (Some(_), Some(_)))
-                || self.chat.template_source().is_some_and(|template| template.contains(THINK_OPEN) && template.contains(THINK_CLOSE)));
-        let generic_prefix = generic_thinking && self.chat.tokenizer.decode(&ids[ids.len().saturating_sub(32)..], false)
-            .is_ok_and(|text| text.trim_end().ends_with(THINK_OPEN));
-        let json_reasoning = if generic_thinking {
-            JsonReasoning::ThinkTags { starts_in_reasoning: generic_prefix, open: think_ids.0, close: think_ids.1 }
-        } else if starts_in_reasoning {
-            JsonReasoning::DialectPrefix
-        } else {
-            JsonReasoning::None
-        };
-
-        let stop_rules = StopRules::from_spec(&request.sampling, &self.chat.eos_token_ids);
-        let terminal = stop_rules.terminal_ids();
-        let grammar_spec = match &request.sampling.contract {
-            OutputContract::Unconstrained if strict_tools => Some(GrammarSpec::ToolCalls {
-                tools: tools.clone(),
-                parallel: request.parallel_tool_calls,
-                starts_in_reasoning,
-            }),
-            OutputContract::Unconstrained => None,
-            OutputContract::JsonObject => Some(GrammarSpec::Json {
-                schema: None,
-                strict: true,
-            }),
-            OutputContract::JsonSchema {
-                canonical_schema_json,
-                strict,
-                ..
-            } => Some(GrammarSpec::Json {
-                schema: Some(
-                    serde_json::from_str(canonical_schema_json)
-                        .map_err(|_| crate::text_api::invalid("Invalid JSON Schema"))?,
-                ),
-                strict: *strict,
-            }),
-        };
-        let grammar = grammar_spec
-            .map(|spec| {
-                Grammar::compile_with_reasoning(&spec, self.dialect.as_ref(), self.vocabulary(), &terminal, json_reasoning)
-                    .map(Arc::new)
-            })
-            .transpose()
-            .map_err(|e| crate::text_api::invalid(e.to_string()))?;
-        let greedy = request.sampling.is_greedy_unconstrained() && grammar.is_none();
-        let reasoning_prefix_tokens = reasoning_prefix.len() as u64;
-        let parser = self.dialect.as_ref().map(|dialect| {
-            StreamParser::new(ParserConfig {
-                dialect: dialect.clone(),
-                tools,
-                starts_in_reasoning,
-                reasoning_prefix,
-                parallel_tool_calls: request.parallel_tool_calls,
-                tools_enabled,
-                call_id_prefix: tool_call_prefix(),
-            })
-        });
-
-        let loaded_snapshot = self
-            .loaded
-            .read()
-            .unwrap()
-            .1
-            .as_ref()
-            .map(|meta| (meta.layout, meta.width, meta.streaming_weights.clone()));
-
-        let (lane_base_bytes, lane_bytes_per_token) = match &loaded_snapshot {
-            Some((layout, _, _)) => self
-                .inkling2_plain_lane_memory
-                .filter(|_| !layout.mtp_loaded())
-                .unwrap_or((self.lane_base_bytes, self.lane_bytes_per_token)),
-            None => (self.lane_base_bytes, self.lane_bytes_per_token),
-        };
-        let budget = LaneBudget {
-            base: lane_base_bytes,
-            per_token: lane_bytes_per_token,
-            step_tokens: self.lane_reserve_tokens,
-            max_tokens: size,
-            deepseek41: self.deepseek41_lane_memory,
-        };
-        let (plan, mtp, snapshots) =
-            if let Some((layout, width, streaming)) = loaded_snapshot {
-                let plan = request_lane_plan(layout.kind(), self.precision, &budget, width, greedy)?;
-                let mtp = !matches!(
-                    layout.kind(),
-                    vesperforge::precision::ModelKind::Inkling2
-                        | vesperforge::precision::ModelKind::Ernie55
-                ) && text_engine::session_mtp(layout.kind(), layout.mtp_loaded(), plan, greedy);
-                // A changed checkpoint is an error here, never a snapshot miss.
-                streaming.verify().map_err(|error| weights_changed(&error))?;
-                let snapshots = layout
-                    .source_weight_fingerprint()
-                    .zip(request.context_store.session_scope(&request.scope))
-                    .map(|(weights, scope)| {
-                        let canonical = layout.session_cache_domain(weights, plan, mtp, false);
-                        let ragged = layout.session_cache_domain(weights, plan, mtp, true);
-                        let boundaries = layout.prefill_boundaries(ids.len());
-                        let plan = text_engine::pick_snapshot(
-                            self.precision,
-                            scope.probe(&canonical, &ids, &boundaries),
-                            || scope.probe_ragged(&canonical, &ragged, &ids, &boundaries),
-                            |plan| plan.end,
-                        );
-                        Snapshots {
-                            scope,
-                            canonical,
-                            ragged,
-                            plan,
-                            restored: None,
-                            weights: streaming.clone(),
-                        }
-                    });
-                (plan, mtp, snapshots)
-            } else {
-                // Model is currently Cold in Phase A. Defer layout/plan/MTP/snapshot
-                // binding to Phase C `finalize_loaded` after admission loads the model.
-                (vesperforge::precision::Plan::EXACT, false, None)
-            };
-        let constraint = grammar.map(Constraint::new);
-        let readout = Readout {
-            mask: constraint.as_ref().map(Constraint::mask),
-            spec: request.sampling.clone(),
-        };
-        let chat = self.chat.clone();
-        let decoder = Decoder::new(chat.clone(), |chat| {
-            let mut decoder = chat.tokenizer.decode_stream(true);
-            Box::new(move |id| decoder.step(id))
-        });
-        Ok(PreparedText {
-            lane: LaneSpec {
-                open: SessionOpen {
-                    prompt: ids,
-                    context: Some(budget.reserve(count) as usize),
-                    stop_ids: terminal,
-                    mode: self.precision,
-                    plan,
-                    mtp,
-                    snapshots,
-                },
-                readout,
-                limit,
-            },
-            budget,
-            run: Box::new(NativeRun {
-                revision: self.revision,
-                chat,
-                decoder,
-                parser,
-                think_parser: generic_thinking.then(|| (ThinkParser::new(generic_prefix), think_ids)),
-                reasoning_prefix_tokens,
-                inkling_controls: self.dialect.as_ref()
-                    .filter(|dialect| dialect.kind == DialectKind::Inkling2)
-                    .map(|dialect| dialect.ids.clone()),
-                constraint,
-                stop_rules,
-                id: request.id.clone(),
-                input_tokens: count,
-                cached_tokens: 0,
-                tip: None,
-                limit,
-                tokens: Vec::new(),
-                text: String::new(),
-            }),
+        Ok(Rendered {
+            ids,
+            count,
+            limit,
+            size,
+            tools,
+            tools_enabled,
+            strict_tools,
+            starts_in_reasoning,
+            reasoning_prefix,
         })
     }
 
-    fn finalize_loaded(
-        &self,
-        _model_id: &str,
-        scope: &ContextScope,
-        context_store: &dyn ContextStoreBackend,
-        prepared: &mut PreparedText,
-    ) -> Result<()> {
-        let (layout, width, streaming) = self
-            .loaded
+    fn loaded_lane(&self) -> Option<(TextLayout, usize, StreamingWeights)> {
+        self.loaded
             .read()
             .unwrap()
             .1
             .as_ref()
             .map(|meta| (meta.layout, meta.width, meta.streaming_weights.clone()))
-            .ok_or_else(unavailable)?;
-        streaming.verify().map_err(|error| weights_changed(&error))?;
-        let greedy = prepared.lane.readout.spec.is_greedy_unconstrained()
-            && prepared.lane.readout.mask.is_none();
-        let plan = request_lane_plan(layout.kind(), self.precision, &prepared.budget, width, greedy)?;
+    }
+
+    /// Memory of one lane of `size` tokens, on the loaded layout when there is one.
+    fn lane_budget(&self, layout: Option<TextLayout>, size: u64) -> LaneBudget {
+        let (lane_base_bytes, lane_bytes_per_token) = match layout {
+            Some(layout) => self
+                .inkling2_plain_lane_memory
+                .filter(|_| !layout.mtp_loaded())
+                .unwrap_or((self.lane_base_bytes, self.lane_bytes_per_token)),
+            None => (self.lane_base_bytes, self.lane_bytes_per_token),
+        };
+        LaneBudget {
+            base: lane_base_bytes,
+            per_token: lane_bytes_per_token,
+            step_tokens: self.lane_reserve_tokens,
+            max_tokens: size,
+            deepseek41: self.deepseek41_lane_memory,
+        }
+    }
+
+    /// Precision plan and MTP of a lane on the loaded layout.
+    fn lane_plan(&self, layout: TextLayout, width: usize, budget: &LaneBudget, greedy: bool) -> Result<(Plan, bool)> {
+        let plan = request_lane_plan(layout.kind(), self.precision, budget, width, greedy)?;
         let mtp = !matches!(
             layout.kind(),
             vesperforge::precision::ModelKind::Inkling2
                 | vesperforge::precision::ModelKind::Ernie55
         ) && text_engine::session_mtp(layout.kind(), layout.mtp_loaded(), plan, greedy);
-        prepared.lane.open.plan = plan;
-        prepared.lane.open.mtp = mtp;
-        let ids = &prepared.lane.open.prompt;
-        prepared.lane.open.snapshots = layout
+        Ok((plan, mtp))
+    }
+
+    /// Snapshot keys of a lane and the snapshot `cache` holds for its prompt. It reads only the
+    /// cache index and checks no weights.
+    fn pick_snapshot(
+        &self,
+        layout: TextLayout,
+        streaming: &StreamingWeights,
+        plan: Plan,
+        mtp: bool,
+        ids: &[u32],
+        cache: Option<CacheScope>,
+    ) -> Option<Snapshots> {
+        layout
             .source_weight_fingerprint()
-            .zip(context_store.session_scope(scope))
-            .map(|(weights, cache_scope)| {
+            .zip(cache)
+            .map(|(weights, scope)| {
                 let canonical = layout.session_cache_domain(weights, plan, mtp, false);
                 let ragged = layout.session_cache_domain(weights, plan, mtp, true);
                 let boundaries = layout.prefill_boundaries(ids.len());
                 let picked = text_engine::pick_snapshot(
                     self.precision,
-                    cache_scope.probe(&canonical, ids, &boundaries),
-                    || cache_scope.probe_ragged(&canonical, &ragged, ids, &boundaries),
+                    scope.probe(&canonical, ids, &boundaries),
+                    || scope.probe_ragged(&canonical, &ragged, ids, &boundaries),
                     |plan| plan.end,
                 );
                 Snapshots {
-                    scope: cache_scope,
+                    scope,
                     canonical,
                     ragged,
                     plan: picked,
                     restored: None,
                     weights: streaming.clone(),
                 }
-            });
-        Ok(())
+            })
     }
 }
 
@@ -5806,4 +5877,456 @@ fn inkling_reasoning_usage_counts_unterminated_reasoning_text() {
         assistant, controls.think_open, 3, 4,
     ];
     assert_eq!(inkling_reasoning_tokens(&generated, &controls), 3);
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../../tests/support/deepseek41.rs"]
+mod deepseek41_fixture;
+
+#[cfg(test)]
+mod cache_probe_tests {
+    use super::*;
+    use crate::{App, config::Config, coordinator::Coordinator, store::{HistoryAccess, StoredTurn}};
+    use std::{fs::File, os::unix::fs::FileExt};
+    use vesperforge::{protocol::SamplingSpec, session_cache::Domain, text::SnapshotRecord};
+
+    const TOKEN: &str = "probe-token";
+
+    fn load(checkpoint: &Path, precision: PrecisionMode) -> NativeText {
+        NativeText::load(TextModelConfig {
+            id: "probe".into(),
+            checkpoint: checkpoint.into(),
+            lane_base_bytes: 1,
+            lane_bytes_per_token: 1,
+            lane_reserve_tokens: 32,
+            precision,
+            convert_target: None,
+            quant_cache_dir: Some(checkpoint.join("cache")),
+        }).unwrap()
+    }
+
+    fn prompt() -> String {
+        (0..1100).map(|i| format!("token{}", 9 + i % 200)).collect::<Vec<_>>().join(" ")
+    }
+
+    /// The text request that an HTTP body of `prompt()` with `max_output_tokens: 8` resolves to.
+    fn request(native: &NativeText, context_store: Arc<dyn ContextStoreBackend>) -> TextRequest {
+        TextRequest {
+            scope: ContextScope::Durable,
+            context_store,
+            id: "probe".into(),
+            model: native.models().remove(0),
+            input: json!(prompt()),
+            instructions: None,
+            reasoning: Value::Null,
+            history: Vec::new(),
+            tools: Vec::new(),
+            tool_choice: json!("auto"),
+            parallel_tool_calls: true,
+            sampling: SamplingSpec { max_output_tokens: Some(8), ..Default::default() },
+            generate: true,
+        }
+    }
+
+    /// The prompt, snapshot domains and restore boundaries of `request` on the loaded model.
+    fn keys(native: &NativeText, scope: CacheScope) -> (Vec<u32>, Domain, Domain, Vec<usize>) {
+        let prepared = native.prepare(request(native, Arc::new(NoContextStore))).unwrap();
+        let ids = prepared.lane.open.prompt.clone();
+        let greedy = prepared.lane.readout.spec.is_greedy_unconstrained() && prepared.lane.readout.mask.is_none();
+        let (layout, width, streaming) = native.loaded_lane().unwrap();
+        let boundaries = layout.prefill_boundaries(ids.len());
+        assert!(boundaries.len() >= 3, "{boundaries:?}");
+        let (plan, mtp) = native.lane_plan(layout, width, &prepared.budget, greedy).unwrap();
+        let snapshots = native.pick_snapshot(layout, &streaming, plan, mtp, &ids, Some(scope))
+            .expect("the checkpoint keys its snapshots");
+        (ids, snapshots.canonical, snapshots.ragged, boundaries)
+    }
+
+    fn export(at: usize) -> impl FnOnce(&[u64], &mut dyn FnMut(SnapshotRecord<'_>) -> bool) -> bool {
+        move |missing, sink| {
+            missing.iter().all(|&end| sink(SnapshotRecord::Block { end: end as usize, bytes: b"block", cells: 0 }))
+                && sink(SnapshotRecord::Anchor { end: at, bytes: b"anchor" })
+        }
+    }
+
+    /// Wait until the writer has indexed every queued record.
+    fn settle(cache: &SessionCache) {
+        let ring = cache.ring();
+        assert!(ring.wait_for_space(ring.capacity_bytes() as usize));
+    }
+
+    /// The reuse the request gets once admitted: Phase C binds its plan in `scope`.
+    fn ready_reuse(native: &NativeText, scope: &ContextScope, store: &dyn ContextStoreBackend) -> u64 {
+        let mut ready = native.prepare(request(native, Arc::new(NoContextStore))).unwrap();
+        native.finalize_loaded("probe", scope, store, &mut ready).unwrap();
+        ready.lane.open.snapshots.unwrap().plan.map_or(0, |(plan, _)| plan.end as u64)
+    }
+
+    async fn serve(native: Arc<NativeText>, ctx: Arc<NativeContextStore>, dir: &Path) -> (Arc<App>, String) {
+        let device = Coordinator::new(
+            DualGateBudget::for_host_memory(64 << 30),
+            Duration::from_secs(1),
+            || 64 << 30,
+        ).unwrap();
+        serve_with(native, ctx, dir, device, Config::default()).await
+    }
+
+    async fn serve_with(
+        native: Arc<NativeText>,
+        ctx: Arc<NativeContextStore>,
+        dir: &Path,
+        device: Coordinator,
+        config: Config,
+    ) -> (Arc<App>, String) {
+        let config = Config { database: dir.join("probe.db"), ..config };
+        let app = App::with_context(config, Some(TOKEN), native, Arc::new(NoImages), device, ctx).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/vf/v1/cache/probe", listener.local_addr().unwrap());
+        let router = app.router();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (app, url)
+    }
+
+    async fn post(url: &str, token: Option<&str>, body: Value) -> (u16, Value) {
+        let mut request = reqwest::Client::new().post(url).json(&body);
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.unwrap();
+        (response.status().as_u16(), response.json().await.unwrap())
+    }
+
+    #[test]
+    fn cache_probe_matches_ready_plan() {
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        // Boundary indexes of a stored canonical and ragged snapshot.
+        let cases = [(None, None), (Some(1), None), (Some(0), Some(2)), (None, Some(1)), (Some(2), Some(0))];
+        for precision in [PrecisionMode::Exact, PrecisionMode::Auto] {
+            let native = load(&fixture.0, precision);
+            let _device = native.start_device(None, Some(8 << 20), 1).unwrap();
+            for (canonical_at, ragged_at) in cases {
+                let dir = tempfile::tempdir().unwrap();
+                let ctx = Arc::new(NativeContextStore::open(dir.path(), false).unwrap());
+                let scope = CacheScope::durable(ctx.cache.clone());
+                let (ids, canonical, ragged, boundaries) = keys(&native, scope.clone());
+                let canonical_end = canonical_at.map(|at: usize| boundaries[at]);
+                let ragged_end = ragged_at.map(|at: usize| boundaries[at]);
+                if let Some(end) = canonical_end {
+                    assert!(scope.store(&canonical, &ids, end, export(end)).is_some());
+                }
+                if let Some(end) = ragged_end {
+                    let prefix = canonical_end.filter(|&prefix| prefix < end).unwrap_or(0);
+                    assert!(scope.store_ragged(&canonical, &ragged, prefix, &ids, end, export(end)).is_some());
+                }
+                settle(&ctx.cache);
+                let store: Arc<dyn ContextStoreBackend> = ctx.clone();
+                let expected = match precision {
+                    PrecisionMode::Exact => canonical_end,
+                    _ => canonical_end.max(ragged_end),
+                }.unwrap_or(0) as u64;
+                let case = format!("{precision:?} canonical {canonical_end:?} ragged {ragged_end:?}");
+                let probe = native.probe_cache(&request(&native, store.clone())).unwrap();
+                assert_eq!(probe, CacheProbe::estimated(ids.len() as u64, expected), "{case}");
+                assert_eq!(ready_reuse(&native, &ContextScope::Durable, store.as_ref()), expected, "{case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_probe_cold_has_no_side_effects() {
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        let native = Arc::new(load(&fixture.0, PrecisionMode::Auto));
+        let dir = tempfile::tempdir().unwrap();
+        let kv = dir.path().join("kv");
+        let ctx = Arc::new(NativeContextStore::open(&kv, false).unwrap());
+        let (app, url) = serve(native.clone(), ctx.clone(), dir.path()).await;
+        let turn = Turn {
+            input: json!([{"type":"message", "role":"user", "content":"token10"}]),
+            output: vec![json!({"type":"function_call", "call_id":"lookup-1", "name":"lookup", "arguments":"{}"})],
+            replay: Vec::new(),
+            tip: None,
+        };
+        let stored = StoredTurn { model: "probe".into(), parent: None, weights_digest: None, turn };
+        app.store.put_turn("resp_parent".into(), stored, json!({"id":"resp_parent"}), Duration::from_secs(60), 1 << 20)
+            .await.unwrap();
+        let rows = || {
+            let db = rusqlite::Connection::open(dir.path().join("probe.db")).unwrap();
+            let mut query = db.prepare("SELECT id, last_access, expires FROM responses ORDER BY id").unwrap();
+            query.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)))
+                .unwrap().collect::<std::result::Result<Vec<_>, _>>().unwrap()
+        };
+        let files = || {
+            let mut files: Vec<_> = std::fs::read_dir(&kv).unwrap().map(|entry| {
+                let entry = entry.unwrap();
+                let meta = entry.metadata().unwrap();
+                (entry.file_name(), meta.len(), meta.modified().unwrap())
+            }).collect();
+            files.sort();
+            files
+        };
+        let state = || (
+            rows(),
+            files(),
+            ctx.ephemeral.lock().unwrap().len(),
+            native.loaded.read().map(|loaded| (loaded.0, loaded.1.is_some())).unwrap(),
+            app.device.ticks(),
+            app.device.active_lanes(),
+            app.preparations.available_permits(),
+            app.probes.available_permits(),
+        );
+        let before = state();
+        assert!(!before.3.1, "the model starts cold");
+
+        let body = json!({"api":"responses", "request":{
+            "model":"probe", "previous_response_id":"resp_parent", "max_output_tokens":8,
+            "input":[{"type":"function_call_output", "call_id":"lookup-1", "output":"token12"}],
+            "tools":[{"type":"function", "name":"lookup", "parameters":{"type":"object", "properties":{}}}],
+        }});
+        let (status, probe) = post(&url, Some(TOKEN), body).await;
+        assert_eq!(status, 200, "{probe}");
+        assert_eq!(probe["status"], "unknown");
+        assert!(probe["input_tokens"].as_u64().is_some_and(|tokens| tokens > 0), "{probe}");
+        assert!(probe["reusable_tokens"].is_null());
+        assert!(before == state(), "a cold probe changed the server state");
+
+        // A real request reads the same chain as a use, so the history check above can fail.
+        app.store.chain("resp_parent".into(), "probe".into(), None, 1 << 20, HistoryAccess::Use).await.unwrap();
+        assert_ne!(rows(), before.0);
+    }
+
+    #[tokio::test]
+    async fn cache_probe_scope_isolation() {
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        let native = Arc::new(load(&fixture.0, PrecisionMode::Exact));
+        let _device = native.start_device(None, Some(8 << 20), 1).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        // Temporary scopes spill to encrypted files, so a connection can store a snapshot.
+        let ctx = Arc::new(NativeContextStore::open(&dir.path().join("kv"), true).unwrap());
+        // A connection stores a snapshot in its own temporary scope.
+        let connection = ContextScope::Ephemeral("connection".into());
+        let ContextScope::Ephemeral(id) = &connection else { unreachable!() };
+        let temporary = CacheScope::ephemeral(ctx.cache.clone(), ctx.scope_ephemeral(id).unwrap());
+        let (ids, canonical, _, boundaries) = keys(&native, temporary.clone());
+        assert!(temporary.store(&canonical, &ids, boundaries[1], export(boundaries[1])).is_some());
+        settle(&ctx.cache);
+        assert_eq!(ready_reuse(&native, &connection, ctx.as_ref()), boundaries[1] as u64);
+
+        let (_app, url) = serve(native.clone(), ctx.clone(), dir.path()).await;
+        let responses = |store: bool| json!({"api":"responses", "request":{
+            "model":"probe", "input":prompt(), "max_output_tokens":8, "store":store,
+        }});
+        let chat = json!({"api":"chat_completions", "request":{
+            "model":"probe", "messages":[{"role":"user", "content":prompt()}], "max_tokens":8,
+        }});
+        let estimated = |reusable: usize| json!({
+            "status":"estimated", "input_tokens":ids.len(), "reusable_tokens":reusable,
+        });
+        // An HTTP probe sees only durable records, never another connection's temporary ones.
+        for store in [true, false] {
+            assert_eq!(post(&url, Some(TOKEN), responses(store)).await, (200, estimated(0)));
+        }
+        assert_eq!(ctx.ephemeral.lock().unwrap().keys().collect::<Vec<_>>(), [id]);
+
+        let durable = CacheScope::durable(ctx.cache.clone());
+        assert!(durable.store(&canonical, &ids, boundaries[0], export(boundaries[0])).is_some());
+        settle(&ctx.cache);
+        for body in [responses(true), responses(false), chat] {
+            let (status, probe) = post(&url, Some(TOKEN), body).await;
+            assert_eq!(status, 200, "{probe}");
+            assert_eq!(probe["status"], "estimated");
+            assert_eq!(probe["reusable_tokens"], boundaries[0]);
+        }
+        assert_eq!(ready_reuse(&native, &ContextScope::Durable, ctx.as_ref()), boundaries[0] as u64);
+
+        // Authentication and history visibility match a real request.
+        let (status, error) = post(&url, None, responses(true)).await;
+        assert_eq!((status, &error["error"]["code"]), (401, &json!("invalid_api_key")));
+        let temporary_parent = json!({"api":"responses", "request":{
+            "model":"probe", "input":"token9", "store":false, "previous_response_id":"resp_temporary",
+        }});
+        let (status, error) = post(&url, Some(TOKEN), temporary_parent).await;
+        assert_eq!((status, &error["error"]["code"]), (400, &json!("previous_response_not_found")));
+    }
+
+    /// A real request keeps its check order: a changed streamed shard fails it before it
+    /// opens a temporary cache scope.
+    #[test]
+    fn cache_probe_keeps_real_request_check_order() {
+        let (fixture, offset) = deepseek41_fixture::Fixture::new();
+        let native = load(&fixture.0, PrecisionMode::Exact);
+        let _device = native.start_device(None, Some(8 << 20), 1).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(NativeContextStore::open(dir.path(), true).unwrap());
+        let temporary = |id: &str| TextRequest {
+            scope: ContextScope::Ephemeral(id.into()),
+            ..request(&native, ctx.clone())
+        };
+        assert!(native.prepare(temporary("before")).is_ok());
+        let mut admitted = native.prepare(request(&native, Arc::new(NoContextStore))).unwrap();
+        File::options().write(true).open(fixture.0.join("engram/1.safetensors")).unwrap()
+            .write_all_at(&[0x5a], offset).unwrap();
+        let fault = native.prepare(temporary("after")).err().expect("a changed shard");
+        assert_eq!(fault.code, "device_unavailable");
+        // Phase C of an admitted request checks the weights before it opens its scope too.
+        let finalizing = ContextScope::Ephemeral("finalize".into());
+        let fault = native.finalize_loaded("probe", &finalizing, ctx.as_ref(), &mut admitted)
+            .err().expect("a changed shard");
+        assert_eq!(fault.code, "device_unavailable");
+        let scopes = ctx.ephemeral.lock().unwrap();
+        assert!(!scopes.contains_key("after") && !scopes.contains_key("finalize"));
+    }
+
+    /// A probe never compiles an output grammar, so it leaves the shared vocabulary unbuilt.
+    #[test]
+    fn cache_probe_compiles_no_output_grammar() {
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        let native = load(&fixture.0, PrecisionMode::Exact);
+        let _device = native.start_device(None, Some(8 << 20), 1).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx: Arc<dyn ContextStoreBackend> = Arc::new(NativeContextStore::open(dir.path(), false).unwrap());
+        let json = || {
+            let mut request = request(&native, ctx.clone());
+            request.sampling.contract = OutputContract::JsonObject;
+            request
+        };
+        assert_eq!(native.probe_cache(&json()).unwrap().status, crate::backend::CacheStatus::Estimated);
+        assert!(native.vocab.get().is_none());
+        assert!(native.prepare(json()).is_ok());
+        assert!(native.vocab.get().is_some());
+    }
+
+    /// A cancelled probe stops before its blocking part.
+    #[tokio::test]
+    async fn cache_probe_stops_when_cancelled() {
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        let native = Arc::new(load(&fixture.0, PrecisionMode::Exact));
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(NativeContextStore::open(&dir.path().join("kv"), false).unwrap());
+        let (app, url) = serve(native, ctx, dir.path()).await;
+        app.abort_inflight.cancel();
+        let body = json!({"api":"responses", "request":{"model":"probe", "input":prompt(), "max_output_tokens":8}});
+        let (status, error) = post(&url, Some(TOKEN), body).await;
+        assert_eq!((status, &error["error"]["code"]), (409, &json!("request_cancelled")));
+        assert_eq!(app.probes.available_permits(), app.config.max_preparations);
+    }
+
+    /// A probe never checks streamed weight files, so it neither latches a change nor fails on
+    /// one. The real request that follows still finds the change and fails.
+    #[test]
+    fn cache_probe_leaves_streamed_weight_checks_to_real_requests() {
+        let (fixture, offset) = deepseek41_fixture::Fixture::new();
+        let native = load(&fixture.0, PrecisionMode::Exact);
+        let _device = native.start_device(None, Some(8 << 20), 1).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx: Arc<dyn ContextStoreBackend> = Arc::new(NativeContextStore::open(dir.path(), false).unwrap());
+        assert!(native.prepare(request(&native, ctx.clone())).is_ok());
+        File::options().write(true).open(fixture.0.join("engram/1.safetensors")).unwrap()
+            .write_all_at(&[0x5a], offset).unwrap();
+        let probe = native.probe_cache(&request(&native, ctx.clone())).unwrap();
+        assert_eq!(probe.status, crate::backend::CacheStatus::Estimated);
+        let fault = native.prepare(request(&native, ctx)).err().expect("a changed shard");
+        assert_eq!(fault.code, "device_unavailable");
+    }
+
+    /// Probes have their own limit: they neither wait for real preparations nor take one, and
+    /// a full probe limit rejects at once.
+    #[tokio::test]
+    async fn cache_probe_runs_beside_real_preparations() {
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        let native = Arc::new(load(&fixture.0, PrecisionMode::Exact));
+        let _device = native.start_device(None, Some(8 << 20), 1).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(NativeContextStore::open(&dir.path().join("kv"), false).unwrap());
+        let device = Coordinator::new(
+            DualGateBudget::for_host_memory(64 << 30),
+            Duration::from_secs(1),
+            || 64 << 30,
+        ).unwrap();
+        let config = Config { max_preparations: 1, ..Config::default() };
+        let (app, url) = serve_with(native.clone(), ctx, dir.path(), device, config).await;
+        let body = json!({"api":"responses", "request":{"model":"probe", "input":prompt(), "max_output_tokens":8}});
+
+        let preparing = app.preparations.clone().try_acquire_owned().unwrap();
+        let probe = tokio::time::timeout(Duration::from_secs(10), post(&url, Some(TOKEN), body.clone())).await
+            .expect("a probe waited for a real preparation");
+        assert_eq!(probe.0, 200, "{}", probe.1);
+        drop(preparing);
+
+        let probing = app.probes.clone().try_acquire_owned().unwrap();
+        let (status, error) = tokio::time::timeout(Duration::from_secs(10), post(&url, Some(TOKEN), body)).await
+            .expect("a full probe limit must reject at once");
+        assert_eq!((status, &error["error"]["code"]), (429, &json!("queue_full")));
+        assert!(app.preparations.clone().try_acquire_owned().is_ok());
+        drop(probing);
+    }
+
+    /// A probe of a real captured snapshot equals the reuse a later request reports, and an
+    /// unreadable snapshot that is still indexed makes that request fall back to zero.
+    #[tokio::test]
+    async fn cache_probe_matches_captured_reuse_and_falls_back() {
+        use crate::coordinator::TextOptions;
+
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        let native = Arc::new(load(&fixture.0, PrecisionMode::Exact));
+        let dir = tempfile::tempdir().unwrap();
+        let kv = dir.path().join("kv");
+        let ctx = Arc::new(NativeContextStore::open(&kv, false).unwrap());
+        let init = native.clone();
+        let device = Coordinator::with_text(
+            DualGateBudget {
+                metal_cap_bytes: 512 << 30,
+                policy_cap_bytes: 512 << 30,
+                os_reserve_bytes: 0,
+                max_active_lanes: 4,
+            },
+            Duration::from_millis(200),
+            || 512 << 30,
+            native.resident_memory(),
+            native.minimum_resident_memory(),
+            TextOptions { stall_limit: Duration::from_secs(30) },
+            move || init.start_device(None, Some(8 << 20), 4),
+        ).unwrap();
+        let (_app, url) = serve_with(native.clone(), ctx.clone(), dir.path(), device, Config::default()).await;
+        let respond = |url: String| async move {
+            let url = url.replace("/vf/v1/cache/probe", "/v1/responses");
+            let (status, response) = post(&url, Some(TOKEN), json!({
+                "model":"probe", "input":prompt(), "max_output_tokens":1,
+            })).await;
+            assert_eq!(status, 200, "{response}");
+            response["usage"]["input_tokens_details"]["cached_tokens"].as_u64().unwrap()
+        };
+        let probe = |url: String| async move {
+            let (status, probe) = post(&url, Some(TOKEN), json!({"api":"responses", "request":{
+                "model":"probe", "input":prompt(), "max_output_tokens":1,
+            }})).await;
+            assert_eq!(status, 200, "{probe}");
+            assert_eq!(probe["status"], "estimated");
+            probe["reusable_tokens"].as_u64().unwrap()
+        };
+
+        assert_eq!(respond(url.clone()).await, 0);
+        settle(&ctx.cache);
+        let estimate = probe(url.clone()).await;
+        assert!(estimate > 0);
+        assert_eq!(respond(url.clone()).await, estimate);
+
+        // Damage every stored record but keep the index: the probe still finds the snapshot,
+        // and the request that reads it restores nothing.
+        settle(&ctx.cache);
+        for entry in std::fs::read_dir(&kv).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|ext| ext != "seg") {
+                continue;
+            }
+            let file = File::options().write(true).open(&path).unwrap();
+            let len = file.metadata().unwrap().len().min(64 << 20);
+            let page = vesperforge::context_store::segment::PAGE_BYTES as u64;
+            for at in (page..len).step_by(page as usize) {
+                file.write_all_at(&[0xa5], at).unwrap();
+            }
+        }
+        assert_eq!(probe(url.clone()).await, estimate);
+        assert_eq!(respond(url).await, 0);
+    }
 }

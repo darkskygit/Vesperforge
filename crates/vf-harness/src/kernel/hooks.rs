@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{Value, json};
 use vf_harness_proto::events::Envelope;
 use vf_harness_proto::tree::{NodeKind, OpId, SessionAddr};
@@ -450,6 +450,74 @@ impl<'a> Hooks<'a> {
     }
 }
 
+/// What a handoff starts from, read in one transaction: an idle branch, or a run at a safe step.
+struct HandoffBase {
+    session: i64,
+    head: Option<i64>,
+    rev: u64,
+    /// The newest conversation text, as a project compactor receives it.
+    messages: Vec<Value>,
+    selection: Option<super::model::ModelSelection>,
+    /// The latest user instruction the note replaces.
+    last_user: Option<i64>,
+    /// The input of the last reported model call, before the history gets shorter.
+    before: Option<u64>,
+    /// The wait a member recorded, which the history after the checkpoint no longer shows.
+    wait_for: Option<Value>,
+}
+
+/// A note and who wrote it: a project compactor with its grant, or the current model.
+struct HandoffNote<'a> {
+    author: Value,
+    body: String,
+    provider: Option<(HookBinding<'a>, u64)>,
+    /// The generation that records the model's request.
+    gen_id: Option<i64>,
+}
+
+/// The newest user, assistant and checkpoint text of `path` within the compactor budget.
+fn compactor_input(path: &[vf_harness_proto::tree::Node]) -> Vec<Value> {
+    let mut budget = TEXT_LIMIT;
+    let mut messages = Vec::new();
+    for node in path.iter().rev().filter(|node| {
+        matches!(
+            node.kind,
+            NodeKind::User
+                | NodeKind::Assistant
+                | NodeKind::Inject
+                | NodeKind::Compaction
+                | NodeKind::Summary
+        )
+    }) {
+        let from = node
+            .body
+            .ceil_char_boundary(node.body.len().saturating_sub(budget));
+        let text = &node.body[from..];
+        if !text.is_empty() {
+            messages.push(json!({"kind":node.kind.as_str(), "text":text}));
+            budget -= text.len();
+        }
+        if budget == 0 || messages.len() >= 256 {
+            break;
+        }
+    }
+    messages.reverse();
+    messages
+}
+
+/// The meta of a checkpoint: its author, the last node it covers, the input before it and the
+/// records the history after it no longer shows.
+fn checkpoint_meta(base: &HandoffBase, note: &HandoffNote<'_>) -> Value {
+    let mut meta = note.author.clone();
+    meta["covered_through"] = json!(base.head);
+    meta["before"] = json!(base.before);
+    meta["refs"] = json!({ "last_user": base.last_user });
+    if let Some(wait) = &base.wait_for {
+        meta["refs"]["wait_for"] = wait.clone();
+    }
+    meta
+}
+
 impl SessionKernel {
     // Pin with the caller's connection so a queued writer sees changes made
     // while it waited. Checking identity must not invoke the provider.
@@ -475,14 +543,20 @@ impl SessionKernel {
             .ok()
     }
 
+    /// Writes a handoff checkpoint on an idle branch whose calls have settled. A trusted
+    /// compactor writes it when one answers. Otherwise the current model writes a note in
+    /// its own context with a request that offers no tools. A note that fails its check, or a
+    /// branch that changed meanwhile, leaves the branch as it was.
     pub(super) async fn compact(&self, addr: &SessionAddr, op: &OpId) -> Result<Ack, KernelError> {
         let fingerprint = op_fingerprint("compact", json!(addr));
-        let (session, branch, duplicate, mut messages) = self.with_db(|conn| {
+        let base = self.with_db(|conn| {
             let tx = conn.transaction()?;
             let session = tree::session(&tx, &addr.session)?.id;
+            // A member compacts only by the automatic handoff inside its own run.
+            super::team::admit_write(&tx, session)?;
             let branch = tree::branch(&tx, session, addr)?;
             if let Some(env) = tree::find_op(&tx, session, &op.0, &fingerprint)? {
-                return Ok((session, branch, Some(duplicate_ack(&env)), Vec::new()));
+                return Ok(Err(duplicate_ack(&env)));
             }
             if active_run(&tx, session, &addr.branch)?.is_some() {
                 return Err(KernelError::Busy("cannot compact an active branch".into()));
@@ -493,43 +567,153 @@ impl SessionKernel {
                     "settle pending calls before compaction".into(),
                 ));
             }
-            let mut budget = TEXT_LIMIT;
-            let mut messages = Vec::new();
-            for node in path.iter().rev().filter(|node| {
-                matches!(
-                    node.kind,
-                    NodeKind::User
-                        | NodeKind::Assistant
-                        | NodeKind::Inject
-                        | NodeKind::Compaction
-                        | NodeKind::Summary
-                )
-            }) {
-                let from = node
-                    .body
-                    .ceil_char_boundary(node.body.len().saturating_sub(budget));
-                let text = &node.body[from..];
-                if !text.is_empty() {
-                    messages.push(json!({"kind":node.kind.as_str(), "text":text}));
-                    budget -= text.len();
-                }
-                if budget == 0 || messages.len() >= 256 {
-                    break;
-                }
-            }
-            Ok((session, branch, None, messages))
+            let full = tree::path(&tx, &addr.session, branch.head)?;
+            Ok(Ok(HandoffBase {
+                session,
+                head: branch.head,
+                rev: branch.rev,
+                messages: compactor_input(&path),
+                selection: self.model_selection(&full)?,
+                last_user: full
+                    .iter()
+                    .rev()
+                    .find(|node| node.kind == NodeKind::User)
+                    .map(|node| node.id),
+                before: tree::latest_usage(&tx, session, &addr.branch)?.map(|usage| usage.used),
+                wait_for: None,
+            }))
         })?;
-        if let Some(ack) = duplicate {
-            return Ok(ack);
-        }
-        messages.reverse();
+        let base = match base {
+            Ok(base) => base,
+            Err(ack) => return Ok(ack),
+        };
         self.refresh_workspace_plugins(addr).await?;
         let snap = self.pin_workspace(addr)?;
-        let input = json!({"messages":messages});
-        let mut providers: Vec<_> = snap.hooks(HookPoint::Compact).collect();
-        providers.sort_by_key(|binding| binding.origin() == Origin::Core);
-        let mut selected = None;
-        for binding in providers {
+        let note = self.generate_handoff(addr, &snap, &base, None).await?;
+        let (ack, envs) = self.write(|tx| {
+            if let Some(env) = tree::claim_op(tx, base.session, &op.0, &fingerprint)? {
+                return Ok((duplicate_ack(&env), Vec::new()));
+            }
+            if let Some((provider, grant)) = &note.provider
+                && self.hook_grant_in(tx, addr, provider).ok() != Some(*grant)
+            {
+                return Err(KernelError::Stale(
+                    "compaction provider grant changed".into(),
+                ));
+            }
+            if base.head.is_none()
+                || tree::branch(tx, base.session, addr)?.rev != base.rev
+                || active_run(tx, base.session, &addr.branch)?.is_some()
+            {
+                return Err(KernelError::Stale(
+                    "compaction needs an unchanged idle branch".into(),
+                ));
+            }
+            Self::commit_handoff(tx, addr, Some(op), &base, &note)
+        })?;
+        self.emit(envs);
+        Ok(ack)
+    }
+
+    /// Writes a handoff checkpoint in the run `start` at a safe step: its calls have settled and
+    /// it has not adopted new input yet. `used` is the input estimate that called for it. The note
+    /// comes as in `compact`, under the run's own registry, and in a team it uses the stream
+    /// `held` the run took for its next step. The checkpoint moves the run tail with the head, and
+    /// only when the run still owns an unchanged branch. A member hands off this way only.
+    pub(super) async fn hand_off_in_run(
+        &self,
+        addr: &SessionAddr,
+        start: &RunStart,
+        snap: &RegistrySnapshot,
+        used: u64,
+        held: Option<&super::team::budget::StreamPermit>,
+    ) -> Result<(), KernelError> {
+        let base = self.with_db(|conn| {
+            let tx = conn.transaction()?;
+            if !owns_head(&tx, self.owner(), addr, start)? {
+                return Err(KernelError::Stale("the run lost its branch".into()));
+            }
+            let branch = tree::branch(&tx, start.session_id, addr)?;
+            let path = tree::model_path(&tx, addr, branch.head)?;
+            if !tree::dangling_calls(&tx, &path)?.is_empty() {
+                return Err(KernelError::Conflict(
+                    "a handoff waits for pending calls".into(),
+                ));
+            }
+            let full = tree::path(&tx, &addr.session, branch.head)?;
+            let wait_for: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT wait_for FROM member WHERE session_id = ?1",
+                    [start.session_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(HandoffBase {
+                session: start.session_id,
+                head: branch.head,
+                rev: branch.rev,
+                messages: compactor_input(&path),
+                selection: start.selection.clone(),
+                last_user: full
+                    .iter()
+                    .rev()
+                    .find(|node| node.kind == NodeKind::User)
+                    .map(|node| node.id),
+                before: Some(used),
+                wait_for: wait_for
+                    .flatten()
+                    .and_then(|raw| serde_json::from_str(&raw).ok()),
+            })
+        })?;
+        let note = self.generate_handoff(addr, snap, &base, held).await?;
+        let envs = self.write(|tx| {
+            if let Some((provider, grant)) = &note.provider
+                && self.hook_grant_in(tx, addr, provider).ok() != Some(*grant)
+            {
+                return Err(KernelError::Stale(
+                    "compaction provider grant changed".into(),
+                ));
+            }
+            if !owns_head(tx, self.owner(), addr, start)?
+                || tree::branch(tx, base.session, addr)?.rev != base.rev
+            {
+                return Err(KernelError::Stale(
+                    "the branch changed during the handoff".into(),
+                ));
+            }
+            let mut envs = Vec::new();
+            let checkpoint = (
+                NodeKind::Compaction,
+                note.gen_id,
+                None,
+                None,
+                note.body.clone(),
+                Some(checkpoint_meta(&base, &note)),
+            );
+            let (ids, fenced) = append_chain(tx, addr, start, vec![checkpoint], &[], &mut envs)?;
+            if fenced || ids.is_empty() {
+                return Err(KernelError::Stale(
+                    "the run lost its branch during the handoff".into(),
+                ));
+            }
+            Ok(envs)
+        })?;
+        self.emit(envs);
+        Ok(())
+    }
+
+    /// Asks a trusted compactor, then the current model, for the note of `base`. A failed note
+    /// fails the handoff, nothing stands in for it. A team request uses the stream `held` when
+    /// the caller holds one.
+    async fn generate_handoff<'a>(
+        &self,
+        addr: &SessionAddr,
+        snap: &'a RegistrySnapshot,
+        base: &HandoffBase,
+        held: Option<&super::team::budget::StreamPermit>,
+    ) -> Result<HandoffNote<'a>, KernelError> {
+        let input = json!({ "messages": base.messages });
+        for binding in snap.hooks(HookPoint::Compact) {
             let Some(grant) = self.hook_grant(addr, &binding) else {
                 continue;
             };
@@ -539,74 +723,164 @@ impl SessionKernel {
                 && let Some(summary) = value["summary"].as_str()
                 && self.hook_grant(addr, &binding) == Some(grant)
             {
-                selected = Some((binding, grant, summary.to_owned()));
-                break;
+                return Ok(HandoffNote {
+                    author: json!({ "plugin_id": binding.plugin_id() }),
+                    body: summary.to_owned(),
+                    provider: Some((binding, grant)),
+                    gen_id: None,
+                });
             }
         }
-        let (provider, grant, body) = selected
-            .ok_or_else(|| KernelError::Unsupported("no compactor returned a summary".into()))?;
-        let (ack, envs) = self.write(|tx| {
-            if let Some(env) = tree::claim_op(tx, session, &op.0, &fingerprint)? {
-                return Ok((duplicate_ack(&env), Vec::new()));
-            }
-            if self.hook_grant_in(tx, addr, &provider).ok() != Some(grant) {
-                return Err(KernelError::Stale(
-                    "compaction provider grant changed".into(),
-                ));
-            }
-            if branch.head.is_none()
-                || tree::branch(tx, session, addr)?.rev != branch.rev
-                || active_run(tx, session, &addr.branch)?.is_some()
-            {
-                return Err(KernelError::Stale(
-                    "compaction needs an unchanged idle branch".into(),
-                ));
-            }
-            let id = tree::insert_node(
-                tx,
-                session,
-                tree::NewNode {
-                    parent: branch.head,
-                    gen_id: None,
-                    kind: NodeKind::Compaction,
-                    call_node_id: None,
-                    call_id: None,
-                    body: &body,
-                    meta: Some(
-                        json!({"plugin_id":provider.plugin_id(), "covered_through":branch.head}),
-                    ),
-                },
-            )?;
-            if !tree::cas_head(tx, session, &addr.branch, branch.head, id)? {
-                return Err(KernelError::Stale("branch moved during compaction".into()));
-            }
-            let event = tree::log(
-                tx,
-                session,
-                Some(&op.0),
+        let selection = base.selection.clone();
+        let family = self.inner.model.family().to_owned();
+        let identity = self.inner.model.identity(selection.as_ref());
+        let sections = snap.sections();
+        let messages = self.with_db(|conn| {
+            Self::project_path(
+                conn,
                 addr,
-                None,
-                tree::node_event(addr, tree::node(tx, &addr.session, id)?),
-            )?;
-            let moved = tree::log(
-                tx,
-                session,
-                None,
-                addr,
-                None,
-                branch_moved(addr, Some(id), branch.rev + 1),
-            )?;
-            Ok((
-                Ack {
-                    seq: event.seq,
-                    node: Some(id),
-                    branch: Some(addr.branch.clone()),
-                    ..Ack::default()
-                },
-                vec![event, moved],
-            ))
+                base.session,
+                base.head,
+                (&family, identity),
+                &sections,
+            )
         })?;
-        self.emit(envs);
-        Ok(ack)
+        let request = super::handoff::build_handoff(super::model::ModelRequest {
+            selection: selection.clone(),
+            messages,
+            tools: Vec::new(),
+            cache_key: Some(addr.session.clone()),
+        });
+        let (turn, gen_id) = self
+            .side_request(
+                base.session,
+                snap.rev,
+                base.before.unwrap_or_default(),
+                held,
+                self.inner.model.complete(request, &|_| {}),
+            )
+            .await?;
+        // A model that cannot write a usable note fails the handoff instead of an excerpt.
+        super::handoff::validate_note(&turn.text).map_err(|reason| KernelError::Model {
+            kind: "handoff".to_owned(),
+            message: reason,
+        })?;
+        Ok(HandoffNote {
+            author: json!({
+                "model": selection.as_ref().map(|selection| &selection.model),
+                "effort": selection.as_ref().map(|selection| selection.effort),
+            }),
+            body: turn.text,
+            provider: None,
+            gen_id: Some(gen_id),
+        })
+    }
+
+    /// Runs `call`, a model request outside a run's model step such as a handoff or a title, and
+    /// records it as a generation of `session`. `registry_rev` is the registry revision the
+    /// request saw, or 0 when it used none. The generation counts toward usage and toward the
+    /// tokens of a team. No usage update goes out, since that reports the context of the run's
+    /// own steps. In a team the request holds its tokens first and fails when the team spent
+    /// them. It waits for a stream when the host bounds them, unless the caller passes the one it
+    /// holds. It never takes a run lane.
+    pub(super) async fn side_request(
+        &self,
+        session: i64,
+        registry_rev: u64,
+        estimate: u64,
+        held: Option<&super::team::budget::StreamPermit>,
+        call: crate::ext::BoxFuture<'_, Result<super::model::ModelTurn, super::model::ModelError>>,
+    ) -> Result<(super::model::ModelTurn, i64), KernelError> {
+        let budget = self.team_budget(session)?;
+        let hold = budget
+            .as_ref()
+            .map(|budget| self.hold_tokens(budget, estimate))
+            .transpose()?;
+        let _stream = match &budget {
+            Some(budget) if held.is_none() => self.teams().stream_turn(budget.team).await,
+            _ => None,
+        };
+        let turn = call.await.map_err(|err| KernelError::Model {
+            kind: err.kind,
+            message: err.message,
+        })?;
+        let usage = &turn.usage;
+        let gen_id = self.write(|tx| {
+            tx.execute(
+                "INSERT INTO generation (session_id, registry_rev, provider, protocol, model,
+                     response_id, tokens_in, tokens_out, cache_read, cache_write)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                rusqlite::params![
+                    session,
+                    i64::try_from(registry_rev).unwrap_or(i64::MAX),
+                    turn.provider,
+                    turn.protocol,
+                    turn.model,
+                    turn.response_id,
+                    usage.input.and_then(|v| i64::try_from(v).ok()),
+                    usage.output.and_then(|v| i64::try_from(v).ok()),
+                    usage.cache_read.and_then(|v| i64::try_from(v).ok()),
+                    usage.cache_write.and_then(|v| i64::try_from(v).ok()),
+                ],
+            )?;
+            Ok(tx.last_insert_rowid())
+        })?;
+        if let Some(hold) = hold {
+            hold.settle(super::team::budget::spent_tokens(usage));
+        }
+        Ok((turn, gen_id))
+    }
+
+    /// Appends the checkpoint of `note` after the head `base` read and moves the head to it. The
+    /// caller has checked that the branch did not change.
+    fn commit_handoff(
+        tx: &Transaction<'_>,
+        addr: &SessionAddr,
+        op: Option<&OpId>,
+        base: &HandoffBase,
+        note: &HandoffNote<'_>,
+    ) -> Result<(Ack, Vec<Envelope>), KernelError> {
+        let meta = checkpoint_meta(base, note);
+        let id = tree::insert_node(
+            tx,
+            base.session,
+            tree::NewNode {
+                parent: base.head,
+                gen_id: note.gen_id,
+                kind: NodeKind::Compaction,
+                call_node_id: None,
+                call_id: None,
+                body: &note.body,
+                meta: Some(meta),
+            },
+        )?;
+        if !tree::cas_head(tx, base.session, &addr.branch, base.head, id)? {
+            return Err(KernelError::Stale("branch moved during compaction".into()));
+        }
+        let event = tree::log(
+            tx,
+            base.session,
+            op.map(|op| op.0.as_str()),
+            addr,
+            None,
+            tree::node_event(addr, tree::node(tx, &addr.session, id)?),
+        )?;
+        let moved = tree::log(
+            tx,
+            base.session,
+            None,
+            addr,
+            None,
+            branch_moved(addr, Some(id), base.rev + 1),
+        )?;
+        Ok((
+            Ack {
+                seq: event.seq,
+                node: Some(id),
+                branch: Some(addr.branch.clone()),
+                ..Ack::default()
+            },
+            vec![event, moved],
+        ))
     }
 }

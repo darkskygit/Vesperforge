@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use vf_gpui::layout::{Rect, layout_split_panes};
-use vf_gpui::scene::{FontWeight, SceneBuilder};
+use vf_gpui::scene::{FontWeight, HOST_SAFE_BOTTOM, SceneBuilder};
 use vf_gpui::text::{TextMeasurer, TypeStep, type_metrics};
 use vf_gpui::theme::{ThemeMode, ThemeTokenStore};
 use vf_harness_proto::layout::{
@@ -574,10 +574,45 @@ impl StageSolve {
     }
 }
 
-/// Lays out `template` in `area`. `composer_h` is the natural height of the composer.
+/// Lays out `template` in `area`. `composer_h` is the natural height of the composer and its gap
+/// to the stage bottom. The transcript runs the full height and the composer floats over its
+/// bottom. Every other pane, the fold tabs and every plugin leaf start at `safe_top`.
 pub fn solve_stage(
     template: &ResolvedTemplate,
     area: Rect,
+    safe_top: f32,
+    viewport_w: f32,
+    composer_h: f32,
+    active_tab: &str,
+    overrides: &BTreeMap<String, f32>,
+) -> StageSolve {
+    let mut solve = solve_panes(
+        template, area, safe_top, viewport_w, composer_h, active_tab, overrides,
+    );
+    let below = |rect: &mut Rect| {
+        if rect.y < safe_top {
+            rect.h = (rect.h - (safe_top - rect.y)).max(0.0);
+            rect.y = safe_top;
+        }
+    };
+    for (slot, rect) in &mut solve.hosts {
+        if !matches!(slot, HostSlot::Transcript | HostSlot::Composer) {
+            below(rect);
+        }
+    }
+    for leaf in &mut solve.plugin_leaves {
+        below(&mut leaf.rect);
+    }
+    for divider in &mut solve.dividers {
+        below(&mut divider.rect);
+    }
+    solve
+}
+
+fn solve_panes(
+    template: &ResolvedTemplate,
+    area: Rect,
+    safe_top: f32,
     viewport_w: f32,
     composer_h: f32,
     active_tab: &str,
@@ -596,8 +631,14 @@ pub fn solve_stage(
     };
     let mut content = area;
     if !solve.folded.is_empty() {
-        solve.tab_strip = Some(Rect::new(area.x, area.y, area.w, 32.0));
-        content = Rect::new(area.x, area.y + 32.0, area.w, (area.h - 32.0).max(0.0));
+        let strip_y = area.y.max(safe_top);
+        solve.tab_strip = Some(Rect::new(area.x, strip_y, area.w, 32.0));
+        content = Rect::new(
+            area.x,
+            strip_y + 32.0,
+            area.w,
+            (area.y + area.h - strip_y - 32.0).max(0.0),
+        );
         if solve.folded.iter().any(|(n, _)| n == active_tab) {
             solve.active_tab = active_tab.to_owned();
         }
@@ -679,6 +720,15 @@ fn place_node(node: &ViewNode, rect: Rect, composer_h: f32, path: &str, solve: &
         {
             let horizontal = matches!(node, ViewNode::Row { .. });
             let total = if horizontal { rect.w } else { rect.h };
+            // A composer below the transcript in one column floats over the transcript's bottom.
+            let floats = !horizontal
+                && children
+                    .iter()
+                    .any(|child| reaches_widget(child, HostWidget::Transcript))
+                && children.iter().any(|child| {
+                    reaches_widget(child, HostWidget::Composer)
+                        && !reaches_widget(child, HostWidget::Transcript)
+                });
             let fixed: Vec<Option<f32>> = children
                 .iter()
                 .map(|child| {
@@ -697,7 +747,7 @@ fn place_node(node: &ViewNode, rect: Rect, composer_h: f32, path: &str, solve: &
                     } else if reaches_widget(child, HostWidget::Composer)
                         && !reaches_widget(child, HostWidget::Transcript)
                     {
-                        Some(composer_h)
+                        Some(if floats { 0.0 } else { composer_h })
                     } else {
                         None
                     }
@@ -731,6 +781,10 @@ fn place_node(node: &ViewNode, rect: Rect, composer_h: f32, path: &str, solve: &
                     solve,
                 );
                 cursor += len;
+            }
+            if floats && let Some(composer) = solve.hosts.get_mut(&HostSlot::Composer) {
+                let h = composer_h.min(rect.h);
+                *composer = Rect::new(rect.x, rect.y + rect.h - h, rect.w, h);
             }
         }
         ViewNode::Split {
@@ -905,15 +959,15 @@ fn draw_schematic(
         if host {
             scene.fill_rect(
                 rect,
-                theme.color(mode, "accent").with_alpha(alpha),
-                geom.radius_sm(),
+                theme.color(mode, "bubble").faded(alpha),
+                geom.concentric(geom.radius_block, 2.0 * geom.space_unit),
             );
             label(
                 scene,
                 rect.x + 3.0,
                 rect.y + 2.0,
                 text,
-                theme.color(mode, "accent-foreground").with_alpha(alpha),
+                theme.color(mode, "accent-ink").faded(alpha),
                 xs,
                 FontWeight::Medium,
                 rect.w - 6.0,
@@ -921,14 +975,14 @@ fn draw_schematic(
         } else {
             scene.fill_rect(
                 rect,
-                theme.color(mode, "card").with_alpha(alpha),
-                geom.radius_sm(),
+                theme.color(mode, "card").faded(alpha),
+                geom.concentric(geom.radius_block, 2.0 * geom.space_unit),
             );
             scene.stroke_rect(
                 rect,
-                theme.color(mode, "border").with_alpha(alpha),
+                theme.color(mode, "sep").faded(alpha),
                 1.0,
-                geom.radius_sm(),
+                geom.concentric(geom.radius_block, 2.0 * geom.space_unit),
                 false,
             );
             label(
@@ -936,7 +990,7 @@ fn draw_schematic(
                 rect.x + 3.0,
                 rect.y + 2.0,
                 text,
-                theme.color(mode, "muted-foreground").with_alpha(alpha),
+                theme.color(mode, "ink-3").faded(alpha),
                 xs,
                 FontWeight::Regular,
                 rect.w - 6.0,
@@ -1060,14 +1114,14 @@ pub fn draw_thumbnail(
     let alpha = if disabled { 0.5 } else { 1.0 };
     scene.fill_rect(
         rect,
-        theme.color(mode, "muted").with_alpha(alpha),
-        geom.radius,
+        theme.color(mode, "well").faded(alpha),
+        geom.radius_block,
     );
     scene.stroke_rect(
         rect,
-        theme.color(mode, "border").with_alpha(alpha),
+        theme.color(mode, "sep").faded(alpha),
         1.0,
-        geom.radius,
+        geom.radius_block,
         false,
     );
     let inner = rect.inset(2.0 * geom.space_unit, 2.0 * geom.space_unit);
@@ -1098,15 +1152,15 @@ pub fn render_gallery(
 ) {
     let geom = theme.geometry().clone();
     let u = geom.space_unit;
-    let bar_h = geom.ring0_bar_height;
+    let safe_top = HOST_SAFE_BOTTOM;
     let pad = 6.0 * u;
     let lg = type_metrics(geom.text_base, TypeStep::Lg);
     let base = type_metrics(geom.text_base, TypeStep::Base);
     let sm = type_metrics(geom.text_base, TypeStep::Sm);
     let xs = type_metrics(geom.text_base, TypeStep::Xs);
 
-    let scrim = Rect::new(0.0, bar_h, viewport_w, (viewport_h - bar_h).max(0.0));
-    scene.fill_rect(scrim, theme.color(mode, "overlay"), 0.0);
+    let scrim = Rect::new(0.0, 0.0, viewport_w, viewport_h);
+    scene.fill_rect(scrim, theme.scrim(mode), 0.0);
     hit(scene, scrim, "gallery:close", "");
 
     let dlg_w = 720.0_f32.min((viewport_w - 32.0).max(240.0));
@@ -1125,14 +1179,14 @@ pub fn render_gallery(
     }
     let title_h = lg.line_height + 4.0 * u;
     let footer_h = 32.0 + 6.0 * u;
-    let max_h = (viewport_h - bar_h - 96.0).max(200.0);
+    let max_h = (viewport_h - safe_top - 96.0).max(200.0);
     let dlg_h = (2.0 * pad + title_h + content_h + footer_h).min(max_h);
     let body_h = (dlg_h - 2.0 * pad - title_h - footer_h).max(40.0);
     gallery.max_scroll_y = (content_h - body_h).max(0.0);
     gallery.scroll_y = gallery.scroll_y.clamp(0.0, gallery.max_scroll_y);
     let dlg = Rect::new(
         ((viewport_w - dlg_w) * 0.5).max(8.0),
-        bar_h + ((viewport_h - bar_h - dlg_h) * 0.5).max(16.0),
+        safe_top + ((viewport_h - safe_top - dlg_h) * 0.5).max(16.0),
         dlg_w,
         dlg_h,
     );
@@ -1140,15 +1194,15 @@ pub fn render_gallery(
         scene.fill_rect(
             Rect::new(dlg.x, dlg.y + 4.0, dlg.w, dlg.h),
             vf_gpui::theme::Color::rgba(11, 15, 19, 41),
-            geom.radius_lg(),
+            geom.radius_overlay,
         );
     }
-    scene.fill_rect(dlg, theme.color(mode, "surface-elevated"), geom.radius_lg());
+    scene.fill_rect(dlg, theme.color(mode, "card-raised"), geom.radius_overlay);
     scene.stroke_rect(
         dlg,
-        theme.color(mode, "border"),
+        theme.color(mode, "sep"),
         1.0,
-        geom.radius_lg(),
+        geom.radius_overlay,
         false,
     );
     block_hits(scene, dlg, "gallery:noop");
@@ -1157,7 +1211,7 @@ pub fn render_gallery(
         dlg.x + pad,
         dlg.y + pad,
         "Stage layout",
-        theme.color(mode, "foreground"),
+        theme.color(mode, "ink"),
         lg,
         FontWeight::Semibold,
         inner_w,
@@ -1173,7 +1227,7 @@ pub fn render_gallery(
                 body.x,
                 *y,
                 group,
-                theme.color(mode, "muted-foreground"),
+                theme.color(mode, "ink-3"),
                 xs,
                 FontWeight::Semibold,
                 body.w,
@@ -1192,9 +1246,9 @@ pub fn render_gallery(
                 if gallery.selected == idx {
                     scene.stroke_rect(
                         Rect::new(thumb.x - 4.0, thumb.y - 4.0, thumb.w + 8.0, thumb.h + 8.0),
-                        theme.color(mode, "ring"),
+                        theme.color(mode, "accent"),
                         2.0,
-                        geom.radius + 4.0,
+                        geom.radius_block + 4.0,
                         false,
                     );
                 }
@@ -1206,7 +1260,7 @@ pub fn render_gallery(
                     cx,
                     ty,
                     t.title.clone(),
-                    theme.color(mode, "foreground"),
+                    theme.color(mode, "ink"),
                     sm,
                     FontWeight::Medium,
                     CARD_W,
@@ -1216,13 +1270,13 @@ pub fn render_gallery(
                     let badge =
                         Rect::new((cx + title_w + 2.0 * u).min(cx + CARD_W - bw), ty, bw, 18.0);
                     scene.fill_rect(badge, theme.color(mode, "card"), 9.0);
-                    scene.stroke_rect(badge, theme.color(mode, "primary"), 1.0, 9.0, false);
+                    scene.stroke_rect(badge, theme.color(mode, "accent"), 1.0, 9.0, false);
                     label(
                         scene,
                         badge.x + 1.5 * u,
                         badge.y + 1.0,
                         "Current",
-                        theme.color(mode, "primary"),
+                        theme.color(mode, "accent"),
                         xs,
                         FontWeight::Medium,
                         bw,
@@ -1235,7 +1289,7 @@ pub fn render_gallery(
                         cx,
                         sy,
                         "Built in",
-                        theme.color(mode, "muted-foreground"),
+                        theme.color(mode, "ink-3"),
                         xs,
                         FontWeight::Regular,
                         CARD_W,
@@ -1249,7 +1303,7 @@ pub fn render_gallery(
                             o.plugin_id,
                             crate::ui::short_hash(&o.content_hash, 7)
                         ),
-                        theme.color(mode, "muted-foreground"),
+                        theme.color(mode, "ink-3"),
                         xs,
                         FontWeight::Regular,
                         CARD_W,
@@ -1268,7 +1322,7 @@ pub fn render_gallery(
                                 reason_text(reason)
                             }
                         ),
-                        theme.color(mode, "muted-foreground"),
+                        theme.color(mode, "ink-3"),
                         xs,
                         FontWeight::Regular,
                         CARD_W,
@@ -1339,8 +1393,8 @@ pub fn render_gallery(
         apply.y + (32.0 - xs.line_height) * 0.5,
         hint,
         theme
-            .color(mode, "primary-foreground")
-            .with_alpha(if enabled { 0.7 } else { 0.35 }),
+            .color(mode, "on-accent")
+            .faded(if enabled { 0.7 } else { 0.35 }),
         xs,
         FontWeight::Regular,
         hint_w,
@@ -1370,10 +1424,10 @@ pub fn render_preview_strip(
     let ty = rect.y + (rect.h - sm.line_height) * 0.5;
     let by = rect.y + 4.0;
     if preview.failed {
-        scene.fill_rect(rect, theme.color(mode, "muted"), 0.0);
+        scene.fill_rect(rect, theme.color(mode, "well"), 0.0);
         scene.fill_rect(
             Rect::new(rect.x, rect.y, 2.0, rect.h),
-            theme.color(mode, "status-error"),
+            theme.color(mode, "err"),
             0.0,
         );
         let cancel_w = button_width(measurer, "Cancel", sm, u);
@@ -1385,7 +1439,7 @@ pub fn render_preview_strip(
             rect.x + 3.0 * u,
             ty,
             "Could not save the layout. It is still previewed.",
-            theme.color(mode, "status-error"),
+            theme.color(mode, "err"),
             sm,
             FontWeight::Medium,
             cancel.x - rect.x - 5.0 * u,
@@ -1415,13 +1469,13 @@ pub fn render_preview_strip(
         hit(scene, cancel, "preview:cancel", "");
         hit(scene, retry, "preview:apply", "");
     } else {
-        scene.fill_rect(rect, theme.color(mode, "accent"), 0.0);
+        scene.fill_rect(rect, theme.color(mode, "bubble"), 0.0);
         scene.fill_rect(
             Rect::new(rect.x, rect.y, 2.0, rect.h),
-            theme.color(mode, "primary"),
+            theme.color(mode, "accent"),
             0.0,
         );
-        let fg = theme.color(mode, "accent-foreground");
+        let fg = theme.color(mode, "accent-ink");
         if preview.is_saving() {
             let phase = if reduced_motion {
                 0.0
@@ -1517,7 +1571,7 @@ pub fn render_preview_strip(
                 apply.x + apply.w - hint_w,
                 apply.y + (24.0 - xs.line_height) * 0.5,
                 hint,
-                theme.color(mode, "primary-foreground").with_alpha(0.7),
+                theme.color(mode, "on-accent").faded(0.7),
                 xs,
                 FontWeight::Regular,
                 hint_w,
@@ -1532,83 +1586,9 @@ pub fn render_preview_strip(
         rect.y + rect.h - 0.5,
         rect.x + rect.w,
         rect.y + rect.h - 0.5,
-        theme.color(mode, "border"),
+        theme.color(mode, "sep"),
         1.0,
     );
-}
-
-/// Renders the layout chip of the stage header row and returns its rect.
-#[allow(clippy::too_many_arguments)]
-pub fn render_layout_chip(
-    x: f32,
-    y: f32,
-    title: &str,
-    compact: bool,
-    hovered: bool,
-    theme: &ThemeTokenStore,
-    mode: ThemeMode,
-    measurer: &dyn TextMeasurer,
-    scene: &mut SceneBuilder,
-) -> Rect {
-    let geom = theme.geometry();
-    let u = geom.space_unit;
-    let sm = type_metrics(geom.text_base, TypeStep::Sm);
-    let text = chip_label(title, compact);
-    let text_w = measurer.measure_width(&text, sm.size, false);
-    let w = (text_w + 16.0 + 12.0 + 4.0 * u).min(200.0);
-    let rect = Rect::new(x, y, w, 24.0);
-    let fg = theme.color(
-        mode,
-        if hovered {
-            "foreground"
-        } else {
-            "muted-foreground"
-        },
-    );
-    if hovered {
-        scene.fill_rect(rect, theme.color(mode, "muted"), geom.radius_sm());
-    }
-    label(
-        scene,
-        rect.x + u,
-        rect.y + 3.0,
-        "[=]",
-        fg,
-        sm,
-        FontWeight::Medium,
-        16.0,
-    );
-    label(
-        scene,
-        rect.x + u + 18.0,
-        rect.y + 3.0,
-        text,
-        fg,
-        sm,
-        FontWeight::Medium,
-        (w - 18.0 - 12.0 - 2.0 * u).max(0.0),
-    );
-    label(
-        scene,
-        rect.x + w - u - 10.0,
-        rect.y + 3.0,
-        "v",
-        fg,
-        sm,
-        FontWeight::Regular,
-        12.0,
-    );
-    hit(scene, rect, "layout:open_gallery", "");
-    rect
-}
-
-/// Chip text. Folded panes add ", compact".
-pub fn chip_label(title: &str, compact: bool) -> String {
-    if compact {
-        format!("{title}, compact")
-    } else {
-        title.to_owned()
-    }
 }
 
 /// Renders the 32 px tab strip of folded panes. "Chat" is always the first tab.
@@ -1626,13 +1606,13 @@ pub fn render_fold_tabs(
     let geom = theme.geometry();
     let u = geom.space_unit;
     let sm = type_metrics(geom.text_base, TypeStep::Sm);
-    scene.fill_rect(rect, theme.color(mode, "background"), 0.0);
+    scene.fill_rect(rect, theme.color(mode, "paper"), 0.0);
     scene.line(
         rect.x,
         rect.y + rect.h - 0.5,
         rect.x + rect.w,
         rect.y + rect.h - 0.5,
-        theme.color(mode, "border"),
+        theme.color(mode, "sep"),
         1.0,
     );
     let mut x = rect.x + 2.0 * u;
@@ -1647,14 +1627,7 @@ pub fn render_fold_tabs(
             tab.x + 3.0 * u,
             tab.y + (rect.h - sm.line_height) * 0.5,
             title,
-            theme.color(
-                mode,
-                if is_active {
-                    "foreground"
-                } else {
-                    "muted-foreground"
-                },
-            ),
+            theme.color(mode, if is_active { "ink" } else { "ink-3" }),
             sm,
             FontWeight::Medium,
             w,
@@ -1662,7 +1635,7 @@ pub fn render_fold_tabs(
         if is_active {
             scene.fill_rect(
                 Rect::new(tab.x, tab.y + tab.h - 2.0, tab.w, 2.0),
-                theme.color(mode, "primary"),
+                theme.color(mode, "accent"),
                 0.0,
             );
             if focused {
@@ -1861,7 +1834,7 @@ mod tests {
         let wb = ResolvedTemplate::builtin(BuiltinStageLayout::Workbench);
         let area = Rect::new(0.0, 60.0, 1400.0, 700.0);
         let no_drag = BTreeMap::new();
-        let solve = solve_stage(&wb, area, 1800.0, 120.0, CHAT_TAB, &no_drag);
+        let solve = solve_stage(&wb, area, 56.0, 1800.0, 120.0, CHAT_TAB, &no_drag);
         let tree = solve.host(HostSlot::TreeNav).unwrap_or_default();
         let inspector = solve.host(HostSlot::Inspector).unwrap_or_default();
         let transcript = solve.host(HostSlot::Transcript).unwrap_or_default();
@@ -1869,13 +1842,16 @@ mod tests {
         assert_eq!(tree.w, TREE_PANE_W);
         assert_eq!(inspector.w, INSPECTOR_PANE_W);
         assert_eq!(composer.h, 120.0);
-        assert_eq!(transcript.h + composer.h, 700.0);
+        assert_eq!(transcript.h, 700.0);
+        assert_eq!(composer.y + composer.h, transcript.y + transcript.h);
+        assert_eq!(composer.x, transcript.x);
         assert_eq!(solve.dividers.len(), 2);
         assert!(solve.tab_strip.is_none());
 
         let narrow = solve_stage(
             &wb,
             Rect::new(0.0, 60.0, 900.0, 700.0),
+            56.0,
             1200.0,
             120.0,
             CHAT_TAB,
@@ -1892,6 +1868,7 @@ mod tests {
         let on_tab = solve_stage(
             &wb,
             Rect::new(0.0, 60.0, 900.0, 700.0),
+            56.0,
             1200.0,
             120.0,
             "inspector",
@@ -1914,8 +1891,29 @@ mod tests {
         });
         assert_eq!(moved, Some(true));
         assert_eq!(drag.get("inspector").copied(), Some(400.0));
-        let resized = solve_stage(&wb, area, 1800.0, 120.0, CHAT_TAB, &drag);
+        let resized = solve_stage(&wb, area, 56.0, 1800.0, 120.0, CHAT_TAB, &drag);
         assert_eq!(resized.host(HostSlot::Inspector).map(|r| r.w), Some(400.0));
+
+        // From the top of the viewport only the transcript passes under the islands.
+        let full = solve_stage(
+            &wb,
+            Rect::new(0.0, 0.0, 1400.0, 760.0),
+            56.0,
+            1800.0,
+            120.0,
+            CHAT_TAB,
+            &no_drag,
+        );
+        assert_eq!(
+            full.host(HostSlot::Transcript).map(|r| (r.y, r.h)),
+            Some((0.0, 760.0))
+        );
+        assert_eq!(
+            full.host(HostSlot::TreeNav).map(|r| (r.y, r.h)),
+            Some((56.0, 704.0))
+        );
+        assert_eq!(full.host(HostSlot::Inspector).map(|r| r.y), Some(56.0));
+        assert!(full.dividers.iter().all(|d| d.rect.y == 56.0));
     }
 
     #[test]
@@ -1938,7 +1936,6 @@ mod tests {
         assert!(!can_preview(&templates, 4, &current));
         g.move_selection("ArrowUp", templates.len());
         assert_eq!(g.selected, 1);
-        assert_eq!(chip_label("Workbench", true), "Workbench, compact");
     }
 
     #[test]
@@ -1959,6 +1956,7 @@ mod tests {
         let wide = solve_stage(
             &template,
             Rect::new(0.0, 0.0, 1400.0, 700.0),
+            56.0,
             1600.0,
             120.0,
             CHAT_TAB,
@@ -1970,6 +1968,7 @@ mod tests {
         let narrow = solve_stage(
             &template,
             Rect::new(0.0, 0.0, 700.0, 700.0),
+            56.0,
             900.0,
             120.0,
             CHAT_TAB,

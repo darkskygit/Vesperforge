@@ -1,0 +1,892 @@
+# Vesperforge Native Harness Architecture
+
+## 1. Kernel and Extension Boundaries
+
+The harness owns session history, tool execution and approvals. The configured model backend
+executes inference and manages its caches. The browser and ACP front ends translate between their
+protocols and kernel commands and events.
+
+1. The registry gives built-in contributions the `Origin::Core` identity. Core supplies the default
+   driver, tools and approval guard. The kernel owns the executor and checks every
+   requested action, including actions from the Core driver.
+2. A plugin process answers host requests on stdio. The host owns SQLite, locks, identities,
+   approvals and the commit of accepted text, state or display effects. ACP MCP session tools
+   are host contributions with a separate transport and lifecycle.
+3. Hooks run at decision and commit boundaries. Token streaming, keyboard input and rendering do
+   not call plugin processes. The browser evaluates declarative view interactions locally.
+
+## 2. Workspace Layout and Process Topology
+
+The harness builds independently of the inference engine. The excluded browser Wasm workspace
+keeps its build profile and lockfile separate from server builds.
+
+```text
+Vesperforge/
+├── Cargo.toml                  # members = [".", "crates/vf-serve", "crates/vf-harness-proto", "crates/vf-harness"]
+│                               # default-members = ["."]
+│                               # exclude = ["web"]
+├── crates/
+│   ├── vf-serve/               # Inference daemon (uses rusqlite 0.39 bundled)
+│   ├── vf-harness-proto/       # Zero-IO shared DTOs, commands, JSON-RPC frames, ViewSpec validator, bounded evaluator, declarative theme evaluation with web/assets/theme-tokens.json embedded at compile time
+│   └── vf-harness/             # One binary `vesperforge-harness` (serve, acp, js-worker), zero dependency on root `vesperforge`
+│       └── src/
+│           ├── kernel/         # Ring 0: SQLite/assetpack, immutable node tree, run fencing, steer queue, approvals, instance locks
+│           ├── ext/            # Registry, session overlays, plugin carriers, guards, hooks and drivers
+│           ├── builtin/        # Core tools, approval guard, driver and model adapter
+│           ├── sandbox/        # SandboxPolicy and SandboxBackend seam
+│           └── front/
+│               ├── web/        # HTTP POST commands, Server-Sent Events, /blob/{hash}, static /recovery
+│               └── acp/        # Agent Client Protocol over stdio JSON-RPC 2.0
+└── web/                        # Excluded Wasm sub-workspace (`vf-gpui`, `vf-web`)
+```
+
+The harness can use a running `vesperforge-serve` over loopback HTTP `/v1/responses`, keeping
+model weights and inference scheduling in the daemon. A host fixes the endpoint, credentials and
+protocol (`responses`, `chat`, `anthropic` or `gemini`) at startup. Both `serve` and `acp` take an
+ordered list of model IDs on the same endpoint. Repeat `--model` to declare them. The first ID is
+the default and duplicates are removed in input order. The kernel projects history and tool
+definitions into a model request, stores continuation state and records usage. The host adapter
+uses `llm_adapter` to encode requests and decode streams, and owns the provider HTTP client and
+credentials. Plugin processes receive only their documented point inputs.
+
+For Responses and Chat Completions endpoints, the model adapter reads context windows from
+`GET {base_url}/models`. It uses the configured endpoint credentials and associates each positive
+integer `max_position_embeddings` with the matching public catalog ID. The configured catalog
+determines which models the harness can select. The metadata request does not load a model. A
+catalog entry has an unknown window when its metadata is missing, invalid or unavailable.
+
+## 3. Tree-Native Session Model and Run Fencing
+
+Conversation history is stored as an append-only causal tree (`node`) indexed by named branch pointers (`branch`), paired with an intent ledger (`exec`) and fenced runs (`run`) in a single WAL-mode SQLite database (`STRICT`, `foreign_keys = ON`) shared with `assetpack::RusqliteStore`.
+
+### Core Tables
+
+| Table | Role | Key Invariants |
+| --- | --- | --- |
+| `session` | Session identity and active branch | Stores `uid` (UUIDv7), `workspace_root`, `title`, `active_branch`, `created_ms`, and `archived`. `meta_rev` versions the title and the archive flag. `title_source` is `empty`, `generated`, `agent` or `user`. A title a person sets is `user` and nothing generated replaces it. Titles from a build before these columns count as `user`. `title_attempted` is set once the session claimed its one generated title. Sessions with a title from an older build count as claimed |
+| `node` | Append-only immutable causal entries | `CHECK (parent_id IS NULL OR parent_id < id)` and `CHECK (call_node_id IS NULL OR call_node_id < id)`. Never updated in place |
+| `branch` | Named branch heads (`(session_id, id)`) | `head_node_id` moves in $O(1)$ with optimistic CAS `rev`. A fork creates a branch pointer. Moving a head can also interrupt active work. |
+| `generation` | Per-generation model and cache provenance | Records `registry_rev`, `provider`, `protocol`, `model`, `response_id` and token usage |
+| `provider_opaque` | Provider continuation signatures | Stores provider continuation data keyed by `(node_id, provider_family)` |
+| `run` | Active run fencing and crash drafts | Names its `owner` process and carries a monotonic `epoch`. A partial unique index allows at most one `running` or `parked` run per `(session_id, branch_id)`. A `fenced` run releases the active slot and can still append receipts for admitted calls to its own tail. Stale outputs never advance a moved branch head. Buffers `draft_json` without mutating `node` |
+| `steer_queue` | Durable mid-turn user input | Deduplicates by `(session_id, op_id)`. Entries become `User(steered)` nodes at a step boundary or end `unapplied` with a reason |
+| `exec` | Tool intent, approval and file image ledger | Records `awaiting`, `approved` or `intent` before external side effects, freezes `final_args_json` with its approval fingerprint, and tracks `before_recipe`, `after_recipe`, and `receipt_recipe` |
+| `plugin_state_patch` | Branch-scoped `asOf` plugin state | Attached only to newly appended `node_id` rows (`NULL` value represents tombstone). Never upserted onto shared ancestors |
+| `session_kv` | Session-scoped mutable plugin KV | Keyed by `(session_id, plugin_id, state_key)` shared by all branches of the session. The owner `core` keeps context limits that wait for a running branch, keyed `context:<branch>`. |
+| `node_blob` | Content-addressed blob bindings | Links `(node_id, slot)` to `assetpack` `recipe_hash`, raw SHA3-256 `content_hash`, `mime`, and `byte_len` |
+| `blob_image_size` | Display size of a stored image | Keyed by content hash with `width` and `height` in pixels after the EXIF orientation. It is written with the content and dropped with it by garbage collection. Content stored before the table has no row until it is stored again |
+| `upload_pin` | Short-lived upload GC leases | Protects uploaded blobs (`expires_ms`) before attachment to a committed node |
+| `change_log` | Ordered event cursor and idempotency | Deduplicates client commands via `UNIQUE (session_id, op_id)` and backs SSE cursor replay |
+| `team` | One team and its run limits | `lead_session_id` names the only lead. A deferred key makes the lead a member of the same team. `seq` orders team events |
+| `member` | Identity of one member session | Its key is the session. The team, starter and source call never change and the row is never deleted. Only `status` and `wait_for` change. A session without a row is a fine-grained session |
+| `message` | One committed post | `UNIQUE (sender_scope, op)` makes a retry return the first post. A post never changes |
+| `delivery` | One post for one member recipient | The adopted node belongs to the recipient session. A post to a person has no delivery |
+| `writer_protocol` | Write protocol of the open write transaction | `write_tx` inserts it at the start and deletes it before commit |
+
+### Deterministic Boundary Contracts
+
+1. **Moving a head mid-batch**. A head move changes the branch pointer. An
+   explicit action can adopt a completed receipt from another branch. A new prompt settles
+   unresolved calls with `skipped_tool_result` nodes before appending the user input. Late
+   receipts from a fenced run extend its own tail.
+2. **History edits**. A text override is an immutable node that targets an ancestor. Projection
+   applies the override on that path. Moving the head back restores the earlier view of history.
+3. **Crash recovery across processes**. Each process holds an OS lock on
+   `<data-dir>/locks/proc-<owner>.lock` for its lifetime. At startup the kernel recovers runs
+   whose owner lock it can take. A protocol handoff lock, the instance lock mark (`v3`) and
+   insert triggers enforce the current write protocol (`3`). A live process of an older build
+   blocks the start, and an older build refuses to start beside a live current process. Rows
+   from an older build cannot start runs, tool intents or rollback intents. Every write
+   transaction records the write protocol in `writer_protocol`, and triggers refuse any change
+   to a member session from a transaction that does not, so an older build can still use
+   fine-grained sessions but never changes a member. Recovery seals uncommitted text
+   and reasoning into interrupted nodes, drops unfinished tool call drafts and records unresolved
+   intents as `unknown` for inspection. It marks queued steering `unapplied(crashed)`. The kernel
+   uses WAL, `busy_timeout = 5000`, foreign keys and `BEGIN IMMEDIATE` for writes. It keeps model
+   streams and tool calls outside the write transaction.
+4. **Provider continuation**. A generation can replay opaque assistant content and tool-call
+   thought signatures only when all its nodes are on the projected path and its session, provider,
+   protocol and model match the current request. The adapter records a versioned hash of the
+   configured endpoint as provider identity and hashes private model IDs before storing them.
+   Other generations use reconstructed messages with text, tool calls and results. Requests
+   carry prompt cache breakpoints and a session cache key. A multi-model endpoint partitions
+   the cache key by provider, protocol and model.
+5. **Model selection**. An idle branch can append a `config` node with source `model_selection`
+   and the complete model ID and effort. Forking or moving the head restores the selection at that
+   point. A new run reads the full ancestor path before committing the prompt and freezes the
+   selection for every step and subtask, even when compaction trims the projected history.
+   Paths without a selection use the current launch default and automatic effort.
+   The web client changes the selection with `SelectModel {addr, op, expected_head, model, effort}`.
+   `effort` names one of the model's efforts or `auto`, and a model change without it resets the
+   effort to `auto`. The command fails with `stale` when the head moved, `busy` when a run is
+   active or parked, `invalid` for a model or effort outside the launch catalog and
+   `member_session` for a team member. ACP hosts and the web command share one transaction. The
+   path snapshot lists the launch catalog in `models`, with the named efforts of each model, and
+   the next run's choice in `selection`.
+6. **Context lines**. The path snapshot reports `context` for the selected model: `used`, `window`, the soft line
+   (`soft`, the smaller of `cap` and `ratio` percent of the window, 60 by default), the hard line (`hard`, the window
+   minus `reserve`), `effective` (the smaller of the two), the limits and their `source`. A value that depends on an
+   unknown window stays `null`. Limits come from the defaults, then from `context-limits.json` in the data directory
+   keyed by model ID, then from the latest `context` setting on the branch path, field by field. `SetConfig` with key
+   `context` records the merged branch limits as a `config` node. While a run works, the setting waits in
+   `pending`, and the run records it at its next safe step or when it ends. When the saved file cannot be read or is invalid, the
+   snapshot still returns, `limits_error` names the file and the reason without its contents, and the lines leave the
+   file out. `context.used` in a path snapshot and the run driver's step gauge share the same model-path measurement
+   (`kernel::path_input` over `kernel::context::measure`). Starting from the latest compaction checkpoint on the path,
+   it takes the token total reported by the latest model step generation on that path and adds a byte estimate
+   (`ceil(bytes / 4)`) for nodes committed after that step. Before any model step has run on the path, or right after
+   a compaction checkpoint, `context.used` reports the byte estimate of the path nodes (zero on an empty branch). Once
+   a step completes, its `UsageUpdated.used` event and the snapshot's `context.used` report the same count.
+7. **Member admission**. A session is a team member when the `member` table names it. The row
+   is written with the session and never changes, so the kernel reads the identity from the
+   database and never from a request. Every change a person or a host asks for passes
+   `team::admit_write` in its write transaction: prompts, steering, cancel, configuration and
+   model selection, approvals (looked up from the call's own session), forks, head moves, stage
+   layouts, file rollbacks, manual compaction, attach and every host action, including tool
+   retries, adopted receipts and sandbox decisions. A member, the lead included, rejects all of
+   them with `member_session` (HTTP 409). Reads such as snapshots, subscriptions and exports stay
+   open. Safe mode without an explicit session picks the newest session outside a team.
+8. **Member line**. A member session keeps one line of work. Each path that could leave it reads
+   the member identity again from the database: a subtask spawn and a manual compaction fail with
+   `member_session`, a configuration append and every rollback plan or rollback refuse a member,
+   and a driver that asks to park a member's run falls back to the core driver, because a member
+   never waits for a person. Crash recovery seals the draft of a member's run on `main` like any
+   other run, and since only that run moves the head, the sealed nodes extend the same line.
+9. **Team posts**. A member posts with the core `send` tool. The kernel never runs a tool body
+   for it: once the guards allow the call, the transaction that records the receipt also writes
+   the `message`, one `delivery` per member recipient, the next `team.seq` and a `team_mail`
+   event in each recipient's log, so a post exists exactly when its receipt does. The kernel
+   takes the author, the team and the source call from the run itself, and the call node must
+   belong to the sending session. `everyone` freezes the roster at the send: every other active,
+   unarchived member, idle or not. A named member who left or whose session is archived gets a
+   refused delivery with a short reason, and a post that reaches nobody shows an error receipt.
+   A call posts once: a replay returns its first receipt and a changed payload fails. Sessions
+   outside a team never see the tool. `team.preset` cannot change once the team exists.
+
+A branch move changes conversation history. File restoration is a separate preflight and commit.
+The browser can request a rollback plan and diff for tracked writes, choose `keep_current` or
+`restore_before`, then submit `FileRollback` with the plan ID and fingerprint. The kernel checks the branch
+range, file fingerprints and conflicts against the captured images, and records per-file outcomes.
+Undo uses its own preflight and checks. A preflight that a run blocks names each blocking run by
+session address, run ID and epoch. A run blocks when its workspace is the same as, inside or around
+the rollback workspace, or when it is writing one of the files the rollback would restore.
+Preflight, undo preflight and apply share this check. Apply checks again in its write transaction
+and never cancels a run. Arbitrary shell and other untracked side effects have no restoration image.
+
+## 4. Single-Database `assetpack` Storage
+
+Binary attachments and tool file snapshots share `harness.sqlite` with `assetpack::RusqliteStore`.
+
+- Content hashing and FastCDC chunk compression for uploads run before the SQLite write. Asset
+  recipes and their references use the same database.
+- Garbage collection gathers live recipes from node attachments, tool receipts, file write and
+  rollback images, and unexpired upload pins in one transaction.
+- Tree nodes and SSE events carry blob handles. `GET /blob/{hash}` uses private immutable caching,
+  `nosniff` and a sandboxing content security policy. PNG, JPEG, WebP and GIF can render inline.
+  Other types are served as attachments.
+- The projector reads live image bytes from the blob store and the model adapter serializes them
+  for the configured protocol. Compaction can replace a covered prefix in the model projection
+  while preserving its attachments in the session tree.
+
+## 5. Plugin Declarations and Publication
+
+The harness discovers `plugin.toml` in `.vf/` and in immediate subdirectories of `.vf/` or
+`.vf/plugins/`. Every manifest supplies `id` and `version`. The `[capabilities]` table declares
+`levels`, executable `points` and `tools`, and an optional `sandbox` mode. A manifest with no
+capability declaration defaults to L0. A mixed manifest declares every level its contributions
+require. A capability declaration describes an interface. The host grants execution separately.
+
+| Level | Surface |
+| --- | --- |
+| L0 | `[[rule]]`, `[[command]]`, `[[cli_tool]]`, `[[section]]`, `[[view]]`, `[theme.colors]`, `[theme.geometry]`, and `[[keybinding]]`. Only invoking a CLI template launches a program. |
+| L1 | Named process tools and the `pre_tool`, `tool_guard`, `on_input`, `pre_request`, `prepare_tool_args`, `post_tool` and `compact` executable points. |
+| L2 | `on_yield`, `after_tools`, `after_run` and `park` lifecycle hooks, and the exclusive `driver` point. |
+| L3 | Private `branch` and `session` storage for eligible tool and hook calls. See [plugin state](#7-plugin-state). |
+| L4 | Host-rendered cards and layout slots, and separately trusted iframe surfaces. See the [design system](design-system.md) for slot and token rules. |
+
+A declarative guard rule uses `point = "pre_tool"` or `point = "tool_guard"`, a bounded
+`when` expression and `decision = "allow"`, `"ask_human"` or `"deny"`. An optional `tool`
+scopes the match and `reason` supplies a display explanation. The evaluator takes the frozen
+arguments as `$doc`. A false predicate abstains. A failing predicate denies the call.
+
+### Design and Ring 0
+
+See the [design system](design-system.md) for the specification requirements for new interfaces.
+
+- SQLite recovery and the HTTP/SSE front end initialize before project plugins load.
+  The plain HTML `/recovery` page works with scripts and Wasm disabled. The host keeps
+  Recovery and Safe Mode reachable and handles reserved shortcuts before plugin bindings.
+  See the [keyboard map](design-system.md#11-keyboard-map).
+- The Ring 0 host islands and security dialogs occupy the top layer. With a security dialog
+  open, the host hides plugin iframes and suspends plugin input. The host owns the failure,
+  denial and interruption indicators and keeps them visible and authoritative on custom cards.
+- Plugin environments and RPC payloads exclude provider API keys, OAuth tokens and host
+  bearer tokens.
+- Historical `node` rows and `plugin_state_patch` entries on shared ancestors are append-only.
+  The kernel records plugin changes to model prompts in `config`, `inject` or `override` nodes.
+  Core records `exec(intent)` before tool side effects. Custom drivers use the same argument
+  rewriting, guard checks and sandbox as Core. Project rules can only tighten host policy.
+
+### Declarative commands and CLI tools
+
+Save this example as `.vf/plugin.toml` to declare the browser command `/review` and the
+model tool `print_text`. The manifest uses the default L0 capability level. Write command
+names and shortcut targets without the leading slash.
+
+```toml
+id = "example.review"
+version = "1"
+
+[[command]]
+name = "review"
+description = "Review a topic"
+template = 'Review ${$doc.args}'
+
+[[keybinding]]
+chord = "Mod+Alt+J"
+command = "review"
+
+[[cli_tool]]
+name = "print_text"
+description = "Print exactly one text argument"
+argv = ["/usr/bin/printf", "%s", { param = "text" }]
+```
+
+The browser evaluates the template with the command's argument text in `$doc.args`.
+For example, `/review error handling` expands to `Review error handling`. The first
+Enter, click or Send expands it into the current draft, preserving attachments. A second submit
+sends the draft as a normal prompt. A command with no template provides completion. Built-in
+commands take precedence. A plugin shortcut expands from an empty draft.
+
+A CLI template derives an object schema from the named placeholders. Each value is a required
+string and unknown keys are rejected. A literal or placeholder occupies one whole argument.
+The first argument is a fixed, protected system executable from the host's supported set. The host
+rejects project executables, interpreters, command dispatchers and set-ID binaries for this carrier.
+An `argv` has at most 64 entries. Each argument is at most 8 KiB with no NUL, and the expanded
+array fits in 64 KiB including each argument's terminator. The tool uses an argument vector in
+a read-only, network-disabled sandbox. It clears the inherited environment and sets
+`PATH=/usr/bin:/bin`.
+
+For input `{"text":"hello"}`, the guard and approval see this frozen value. `hash` is the published
+plugin content hash.
+
+```json
+{
+  "input": {"text": "hello"},
+  "argv": ["/usr/bin/printf", "%s", "hello"],
+  "hash": "<plugin content hash>"
+}
+```
+
+The intent ledger and result metadata retain the final arguments. Execution uses the approved
+vector directly after checking source and trust at launch. CLI templates are exclusive with
+`run`, `entry` and user services in the same manifest.
+
+### Process and JavaScript carriers
+
+A command carrier declares `run = ["./worker", "fixed-argument"]` with an executable inside the
+plugin directory. A JavaScript carrier declares `entry = "plugin.js"`. The host starts a fresh
+child per RPC against a staged copy of the approved entry bytes. A command tool can request
+`sandbox = "workspace-write"` within host policy. JavaScript and probe, guard, hook and driver
+requests use a read-only, network-disabled policy.
+
+Each process exchange is JSON-RPC 2.0 on stdio with one newline-delimited JSON request and reply,
+a 256 KiB frame budget and a default two-second host deadline. Stdout carries the RPC reply. The
+JavaScript worker sends console output to stderr and evaluates a classic script with synchronous exports from `module.exports` or `exports`.
+It exposes computation and JSON, with a 64 MiB heap, a 1 MiB stack and a deadline interrupt.
+The VM has no filesystem, network or module loader APIs, and disables dynamic code generation.
+
+| RPC | Parameters | JavaScript export | Result |
+| --- | --- | --- | --- |
+| `initialize` | `{}` | `capabilities` and `tools` data | `{capabilities, tools}`. Each advertised tool supplies `name`, `description` and an object schema in `parameters`. |
+| `tool.invoke` | `{name, input, state?}` | `invoke(name, input, state?)` | `{content, is_error?, state_patch?}`, where `content` is a string. |
+| `guard.decide` | `{point, principal, tool, class, args}` | `guard(input)` | `{decision, reason?}`. The decision is `allow`, `ask_human` or `deny`. |
+| `hook.invoke` | `{point, input, state?}` | `hook(point, input, state?)` | The fields allowed for that point and an eligible `state_patch`. |
+| `driver.next` | `DriverInput` directly | `driver(input)` | A checked directive object. |
+
+Initialization checks the advertised capabilities and tool names against the manifest. The
+JavaScript worker checks for a callable `hook` export when the advertised points include a
+lifecycle hook and a callable `driver` export when they include `driver`.
+
+Save this example as `.vf/plugins/citations/plugin.toml` with `plugin.js` in the same
+directory. The hook uses the one-based `step` in the request to inject a short instruction
+before the first model request of each run.
+
+```toml
+id = "example.citations"
+version = "1"
+entry = "plugin.js"
+
+[capabilities]
+levels = ["L1"]
+points = ["pre_request"]
+```
+
+```js
+exports.capabilities = { points: ["pre_request"] };
+exports.tools = [];
+
+exports.hook = (point, input) => {
+  if (point === "pre_request" && input.step === 1) {
+    return { inject: "Cite the source files for factual claims." };
+  }
+  return {};
+};
+```
+
+### Trust, reload and browser publication
+
+Command and JavaScript carriers, CLI templates and surfaces require workspace trust pinned to the
+workspace, plugin ID and content hash. The host can inspect declarations before granting execution.
+User services use a separate installation grant. A service plugin with a surface still needs
+workspace trust for that surface.
+
+Reload validates the manifest with JSON Pointer diagnostics, prepares the carrier, checks its
+handshake and runs declared fixtures in isolation before publishing a new registry snapshot. A
+failed candidate leaves the previous snapshot in place subject to its current trust and source
+checks. `plugin_doc` reports the published declaration. The Rust `plugin_try` helper evaluates
+declarative guard rules. Reload does not simulate arbitrary hook or driver actions. Three
+consecutive plugin execution failures quarantine that content hash. A successful exchange clears
+prior strikes before quarantine. Revocation, cancellation, an oversized host request and runner
+setup failure do not count as ordinary plugin execution failures.
+
+Browser commands, key bindings and theme values follow the published hash in the session snapshot
+and `DocPatch` events. Disabled or revoked registrations and Safe Mode suppress their contributions.
+The host enforces the design system's locked tokens and override limits. Check each plugin's
+theme overrides independently against the default light and dark themes, and report the
+static diagnostics in `/recovery`. The browser resolves combined overrides and geometry for
+the actual viewport.
+
+The browser renders `ViewSpec` with the shared bounded expression evaluator. Local values such
+as a collapsed card or typed filter stay in browser memory.
+The validator limits a view to 16 levels and 2,000 nodes and checks primitive placement by slot.
+The stage layout refers to the host transcript, composer and tree navigation by handle. Host
+actions use a fixed set of names and carry the exact branch address, view revision and
+operation ID. The Web client builds the full command before sending it to `POST /v1/commands`.
+The kernel checks for a prior receipt before it rejects a stale revision as `stale_view`.
+Other instances keep open action IDs and currently return `unsupported`.
+
+## 6. Hooks, Tool Execution and Drivers
+
+### Lifecycle hooks
+
+The kernel calls hooks in registry order by origin, order and plugin ID. Each input below also
+contains `run_id`, except for `compact`. Each reply is an object. Listed reply fields are optional
+and `{}` has no effect. Text effects must contain non-whitespace text and fit in 32 KiB of UTF-8.
+The host checks the selected provider and grant before calling and again before accepting a reply.
+
+| Point | Input fields | Reply fields and effect |
+| --- | --- | --- |
+| `on_input` | `text`, `steered` | `text` appends an `override` targeting the committed user node. |
+| `pre_request` | `step` (one-based model call number) | `inject` appends an `inject` node before the request is projected. |
+| `prepare_tool_args` | `tool`, `args` | `args` replaces arguments for the next rewrite or validation. |
+| `post_tool` | `tool`, `args`, `content`, `is_error` | `ui_details` contributes an object under `ui_details.plugins[plugin_id]` on the result. Host fields and model content stay host-owned. |
+| `on_yield` | `text` | `flow` and `inject` apply after a committed model generation with no pending calls. |
+| `after_tools` | `results`, an array of `{tool, call_id, content, is_error}` in original call order | `flow` and `inject` apply after the committed batch settles. |
+| `park` | `turn_key` | `{}`. Notifies the plugin after a driver park is persisted. |
+| `after_run` | `status` | `{}`. Reports a driven run's terminal state once during normal settlement. The status is `done`, `failed`, `interrupted` or `aborted`. |
+| `compact` | `messages`, an array of `{kind, text}` | `summary` proposes the text for a compaction node. |
+
+For `on_yield` and `after_tools`, the first eligible `flow` wins. The values are `continue`,
+`park` and `finish`. `continue` requests another model call. The kernel checks the flow against
+the same phase and budget as driver decisions. Accepted injections are durable nodes. An invalid,
+failed or revoked argument rewrite refuses that tool call. Other invalid hook replies contribute
+no effect. Hooks and tools refresh at step boundaries. A pending call retains its pinned tool
+binding through settlement, subject to live authorization checks.
+
+### Tool gates and receipts
+
+The executor applies the rewrite chain, validates any replacement against the schema constraints it
+supports, and freezes the final arguments. It checks declarative and executable guard votes using
+the same frozen value. Votes merge as `deny > ask_human > allow`. A guard failure denies the call. The kernel constructs each principal from the run and its lineage.
+The kernel binds an approval to the principal, tool, frozen arguments, run, epoch and effective
+policy. It rechecks ownership, the live branch head and authorization before recording intent and
+launching side effects. Trusted local file writers acquire their path lock before intent and
+keep it through file-image capture. A fenced run can retain receipts for completed work but cannot advance
+the branch or commit plugin state.
+
+### Driver decisions and subtasks
+
+One optional alternate driver is pinned when the run starts. If it fails, returns an illegal
+directive or loses authorization, the run uses Core for its remaining decisions. Core requests
+a model call in `ready`, settles tools in `tools_pending`, and finishes in `model_complete`.
+
+`DriverInput` carries `phase` (one of the three states above), `pending_tools`,
+`model_calls_left`, `tool_calls_left`, `subtasks_left` and `depth` (zero for a root run).
+The reply is a JSON object with a `kind` discriminator.
+
+| Kind | Additional field | Effect |
+| --- | --- | --- |
+| `call_model` | | Project the branch and call the model. |
+| `run_tools` | | Settle the entire already committed batch. A pending batch requires this directive. |
+| `park` | | Hold an interactive root run for more input. |
+| `await_user` | `question` | Append the question and finish the current run. The next prompt starts a new run on that history. |
+| `spawn_subtask` | `prompt` | Run a child on a fresh branch in the same session. |
+| `finish` | | End the host turn after settling queued input. |
+
+The kernel rejects unknown fields. A question fits in 4 KiB and a prompt in 16 KiB of UTF-8.
+Both must contain non-whitespace text. A run tree shares a budget of 64 model calls, 256 logical
+tool calls and 32 subtask starts. Child depth is at most four. The executor charges a tool batch
+as a unit before any member starts and reports `driver_budget` on exhaustion.
+
+A driver park records `resume_turn_key` in the `RunState` event and `snapshot.run`. Send
+`Steer` with that value as `turn_key` to continue the same run. Approval waits and parent waits
+for subtasks have no resume key. Cancellation, a head move away from the run tail or an owner
+crash interrupts the wait. A noninteractive host cannot wait for a driver park.
+
+The parent records the child branch in a `config` node and the child begins with an `inject`
+node containing its prompt. The child shares the parent's budget and receives its cancellation.
+The kernel carries the parent lineage into the child's principal and applies the strictest guard
+vote over that lineage. Children inherit session guards. Session-mounted tools and one-time sandbox
+elevation are unavailable in a child. Child approval events and pending approvals reach the parent's
+subscription and snapshot with the child identity intact. A successful child joins the waiting
+parent through an `inject` node that records `subtask_branch` and `status`. Interruption leaves
+the child's committed history and settles pending approvals without a success injection.
+
+### Handoff checkpoints
+
+`Compact` writes a handoff checkpoint on an idle branch with a settled tool history. A registered compactor answers
+first. It receives the newest eligible text in chronological order, up to 256 messages and 32 KiB of UTF-8 total,
+from `user`, `assistant`, `inject`, `compaction` and `summary` nodes. Without a compactor that answers, the current
+model writes the note in its own context. The kernel sends the request of the next step without tools and adds an
+instruction that asks for seven headings: goal and acceptance, corrections in force, done and evidence, files and
+side effects, open items and waits, next step, and do not redo. A note that misses a heading or exceeds 32 KiB fails
+with `model` and writes nothing. No excerpt stands in for it. The note is generated outside the database lock. The
+commit checks that the branch revision did not change and that no run started, or fails with `stale`. The checkpoint
+records the old head as `covered_through`, the author (`plugin_id`, or the model and effort of the request),
+the generation of a model note as `gen_id`, the last reported input as `before` and the latest user instruction as `refs.last_user`. Model projection starts at
+the checkpoint while the original nodes and attachments stay in the tree, and archives keep the links.
+
+**Automatic handoff.** A root run checks its context at each safe step: after a tool batch joins, before a continued model step and before its first step, always before it adopts steer or posts. Context limits set while it worked land there first as a `context` setting after the run tail. The kernel then estimates the next request from the last model step on the model path: the four token counts of its generation plus the bytes after it divided by four. Before any step on that path the whole text is the estimate. At the effective line the run writes a checkpoint with the same note request and author rules as `Compact`, under the run's own registry and model, and in a team with the stream it then keeps for its next step. The commit checks that the run still owns an unchanged branch and moves the run tail with the head. Steer and posts that came meanwhile follow the checkpoint word for word, and a member's recorded wait stays in place and is named in `refs.wait_for`. A note request carries each tool result of up to 16 KiB whole and keeps only the start and the end of a larger one, with a line that names its call. A run tries one failed handoff only once and reports it with an `Error` event of code `handoff`. It does not hand off when the first step after the latest checkpoint was already at the line. When the next request is past the hard line and no handoff brings it under, the run fails with `context_full` and sends no further model step.
+
+**Side model requests.** A handoff note and a generated title are model requests outside a run step. Both go through `side_request`, which admits, calls and records them in one place. In a team the request holds its token estimate against the team budget and settles it with the real usage. It takes a stream unless the caller already holds one, and it never takes a lane. Every side request writes a `generation` row with its provider, protocol, model and four token counts, so the team budget and the cumulative usage include it. It sends no `UsageUpdated`, so the context usage of a branch stays the value of its last run step. A handoff checkpoint names its generation in `gen_id`, and its meta keeps only the author model and effort. A title in a team runs only when a stream is free and no step waits for one. Otherwise it is skipped, and the claim still counts as the one attempt. `TitleGenerator::generate` returns the whole `ModelTurn`, and the kernel cleans its text before it commits the title.
+
+## 7. Plugin State
+
+An L3 tool or eligible lifecycle hook receives the plugin's own state in
+`state: {branch: {...}, session: {...}}` alongside its method parameters. The eligible hooks are
+`on_input`, `pre_request`, `prepare_tool_args`, `post_tool`, `on_yield` and `after_tools`.
+Initialize, previews, self-tests, guards, driver decisions, compaction, park and terminal
+notifications have no state access. The storage API exposes exactly two scopes, backed by
+two SQLite tables.
+
+- `branch` reads `plugin_state_patch` along the run tail's ancestry and takes the latest
+  value of each key. Moving a head or forking changes the inherited view. Each branch mutation
+  belongs to a freshly appended node.
+- `session` reads the current `session_kv` snapshot. Branches of a session share this map.
+  Moving a branch head leaves the map as it is.
+
+A successful reply can propose both a set and a deletion in the same patch.
+
+```json
+{
+  "state_patch": [
+    {"scope": "branch", "key": "review", "op": "set", "value": null},
+    {"scope": "session", "key": "draft", "op": "delete"}
+  ]
+}
+```
+
+A set requires `value` and can store JSON null. A delete removes the key and takes no value.
+Keys contain 1 to 128 UTF-8 bytes with no control characters. A patch may address a given
+scope and key once. Each plugin's visible object in each scope is limited to 32 KiB of compact
+JSON, including keys and escaping.
+
+The host chooses the plugin ID and validates the patch against the actual append parent and
+current session values in one SQLite write transaction. Changes to different keys can merge.
+A change to a key since the invocation snapshot rejects the patch as `state_conflict`.
+An oversized merged object rejects it as `state_limit`. The host commits accepted state at
+a fresh causal node. A rejected hook patch also discards the effects from that reply. If the
+reply is part of an argument rewrite chain, its failure prevents launch. Already completed
+tool receipts remain available.
+
+## 8. User Services and the Read-Only Data Proxy
+
+A project references a service by `uses = "metrics@1"` or by
+`[capabilities] uses_services = ["metrics@1"]`. Use a single reference. A bare name resolves
+to its exact directory and never selects a version automatically. If both forms appear they must
+agree. Service manifests cannot declare a project executable, CLI tools, process tools, points or
+a writable sandbox.
+
+The user installs `daemon` and `service.toml` under `<data-dir>/services/metrics@1/`. The default
+data directory is `~/.vf`. The service installation and project workspace must be disjoint.
+The service files are opened without following links. Set `sha256` to the lowercase digest of
+the daemon bytes, and list explicit grants in `service.toml`.
+
+```toml
+sha256 = "<64 lowercase hex digits for daemon>"
+
+[[grant]]
+workspace = "/home/example/review"
+plugin_id = "example.metrics"
+content_hash = "<plugin preview content hash>"
+```
+
+Use the canonical workspace path and the preview hash for the exact project plugin. The
+installation grant authorizes a service-only registration without a second project execution
+prompt. An independent surface grant is still required for a plugin iframe.
+
+| Authenticated HTTP request | Result |
+| --- | --- |
+| `POST /v1/sessions/{session}/branches/{branch}/plugins/{id}/data-token` with JSON `{}` | `{"token":"..."}` for this plugin and session branch. |
+| `GET /plugin-data/{token}/{path}` | The daemon's JSON result for that path. |
+| `DELETE /plugin-data/{token}` | Revokes the ticket and waits for its peer to exit, then returns HTTP 204. |
+
+The proxy accepts only GET reads with a path of at most 1024 bytes. Each nonempty segment uses ASCII
+letters, digits, `.`, `_`, `-` or `~`. It rejects dot segments, query strings and percent
+encoding. The host binds the ticket to the live session, branch, plugin hash and grant generation.
+Disable and re-enable cannot revive the ticket. The host revalidates before launch and before
+returning data. Changes to installation files are checked at access time. There are at most 32
+active tickets per server instance, each with a queue of eight requests and a five-minute lifetime.
+
+On the first read the host lazily launches a dedicated persistent peer for the ticket. It starts
+from the pinned daemon bytes with a cleared environment and system `PATH`, applies read-only and
+network-disabled policy, and denies reads of the workspace and host data directory. The only RPC
+is `data.get` with `{"path":"series/latest"}`. The daemon answers a numbered JSON-RPC 2.0 request
+with a matching ID and `result` in one newline-delimited frame of at most 256 KiB. Each exchange
+uses the host deadline, two seconds by default. The peer has no
+initialization handshake. A failed exchange closes the ticket and process without replay. The data
+proxy requires normal host authentication. The browser shell has no automatic service ticket mount.
+
+## 9. Sandbox Backends
+
+Core derives the effective `SandboxPolicy` and owns its monotonic `tighten()` composition.
+The policy carries a mode (`ReadOnly`, `WorkspaceWrite` or `DangerFullAccess`), writable roots,
+denied reads and a network flag. A workspace-write policy without a primary root does not gain
+one during command preparation. The shipped binary selects native macOS Seatbelt or Linux
+Landlock/seccomp. Built-in file tools and exact-read grants use local file operations.
+
+Each run gets one sandbox boundary from `effective_run_policy`. It starts from the host ceiling,
+which is the configured sandbox policy, or workspace write at the session workspace when the host
+sets none. The run preset can narrow access and network. It can never widen them. A run narrowed
+from full access to workspace write writes only its own workspace. A full access preset cannot
+turn the network off. Built-in tools, command templates, services and plugin processes all take
+their boundary from this function. A published plugin records the boundary it was built under,
+and the policy revision includes it, so an approval made under one boundary does not carry over
+to another.
+
+**Shared workspace writes.** One run at a time runs writable tool calls in a set of overlapping
+workspace roots, across harness processes. A call waits for the lease after approval and before
+its intent, its file lock and its execution. Calls of one batch write one at a time in call order.
+The batch keeps the lease while its writable calls follow one another, and releases it as soon as
+no call writes and the next call is not already waiting. A call also releases it before it waits
+for a person, such as a sandbox exception, and queues again after the answer. So a run never
+holds the lease during an approval, a sandbox exception, a subtask, a model step or the next
+batch. Every class except built-in reads counts as a write, shell commands included. The lease is
+an exclusive OS lock on the workspace root plus shared locks on each ancestor, taken from the top
+down, so nested and enclosing roots exclude each other while sibling roots do not. The OS
+releases the locks of a process that exits. File write locks still apply to each written file.
+The lease does not stop other processes or full access commands from writing the same roots.
+
+**Team presets.** A team fixes one preset for every member, the lead included: read-only,
+workspace write (the default) or full access, which a host must open explicitly. Read-only and
+workspace write keep the network off, and full access cannot claim to. The kernel reads the preset
+from the immutable membership of the run's session and narrows the host ceiling with it, so a
+preset never grants what the host withholds. Tools receive the preset in `ToolCtx.run` and narrow
+their own sandbox with it, and `GuardInput.preset` lets the core guard vote by the run instead of
+the launch mode. A team run never waits for a person: a final ask counts as a deny, a read-only
+preset denies file writes as its sandbox would, and no temporary sandbox exception is offered.
+Trust and grant checks still run. A plugin published under a wider boundary than the run is never
+borrowed: its tools, hooks and driver stay hidden from that run and its guards vote deny. A
+command in a read-only boundary does not take the shared write lease. Fine-grained sessions keep
+the host defaults.
+
+**Member copies.** A team can give each member its own copy of the shared workspace instead of
+one writer at a time. `prepare_copy` runs before the member starts. It holds the shared root's
+writer lease while it copies the tree into the data directory, as `base` (the baseline) and
+`root` (where the member works), and moves the finished copy into place in one rename. It refuses
+a shared root that contains the data directory or lies inside it, and on any failure it removes
+what it made and returns the error, so a member never falls back to the shared root.
+`export_patch` returns the member's changes against `base` as a Git style unified diff, and a
+person or the lead applies it in the shared root with ordinary tools. It compares files of equal
+length in chunks and never holds a whole tree in memory. A binary change, or a text change over
+4 MiB on either side, is named but not encoded. A copy separates work only: it adds no sandbox,
+full access still reaches other directories and links keep their targets.
+
+**Member copy startup and patch export.** The lead's `start_member` tool accepts an optional boolean `copy` parameter (default `false`). When `copy` is `true`, the kernel allocates the member's session UID and calls `prepare_copy` against the lead's shared workspace before opening the database transaction that inserts the member session and its initial brief, recording the copy's `root` directory as the member's `workspace_root`. If `prepare_copy` fails, the tool call records an error and creates no member session rather than falling back to the shared root. If the subsequent commit fails, is fenced, or is cancelled before committing, the kernel removes the prepared copy directory. To inspect a member's changes, `GET /v1/teams/{team}/members/{session}/patch` verifies in SQLite that `session` belongs to `team` (returning `404` otherwise), invokes `export_patch`, and returns the Git-style unified diff against `base` as `text/plain; charset=utf-8` (`404` when the member has no copy).
+
+**Team budgets.** `team.budget` sets three optional limits, `concurrency`, `tokens` and `wakes`. A member
+holds a lane of its team only while it works: during a model step and while a tool runs after it
+got the write lease. Waiting for the lease, for a post or after a cancel frees the lane, and the
+model step and the tools of one run share one lane. Before each model step a team run holds what
+its previous step used, at least one token, and settles the hold with the step's usage, so a team
+that spent its tokens starts no further step. What a team spent is the sum of its members'
+generations, so a restart keeps it. When the host sets `--streams N`, model steps of team runs
+take one of `N` streams, and a freed stream goes to the next team in turn. Without it, team steps
+go to the model as they come. The per-run limits of the host still apply on top, and
+fine-grained sessions take no lane, hold or stream.
+
+**Adopting posts.** A recipient adopts a post in a second transaction once its run owns the branch. The post becomes an `inject` node with a kernel-written header that names the sender (a post from a person becomes a `user` node), the head moves, and the delivery turns `picked_up` with that node. A delivery turns `picked_up` once, so a crash between the two commits adopts it once later and never twice. A person's prompt and a member's wake open their turns through the same transaction. After a `send` commits, each idle member with waiting posts gets a run that adopts them as it opens. A busy member adopts them before its next model step, and a run never ends while a post waits for it. Recovery of a dead owner wakes the members of its teams. An archived member refuses waiting posts. The sender's receipt keeps showing `delivered`, so nothing about adoption goes back to the sender.
+
+**Wakes.** `team.wakes` counts the runs that posts of members opened since a person last wrote to the team, and `team.budget` may set a `wakes` limit. The count moves in the transaction that opens the run, so a restart keeps it. At the limit no run opens, the posts stay `delivered` and the member's log records a `team_wake` event. A run that adopts a post from a person counts nothing and resets the count, and adopting posts at a step boundary of a busy run never counts.
+
+**Members.** Only a lead calls `start_member(name, brief)`. The transaction of the call's receipt creates the member's session and `main` branch, its member row with the lead and the call that started it, and the brief as the member's first post. The member then wakes like any recipient and starts with the brief alone, with nothing of the lead's history. A replay of the call returns its first receipt. A member that asked something with `needs_reply` may call `wait_for(message)`: its run ends after that tool batch unless a post already waits, and adopting a reply to that message clears the wait. `history` with `message` lists the posts a session adopted and the `send` calls that went out.
+
+**Team view.** `GET /v1/teams/{team}` returns a read-only snapshot for the person: the members with their run state, the waits members asked for, the main view (posts from or to the person, and member runs that were stopped or failed) and the activity (posts between members). A post shows its committed body and the status of each delivery. A member's drafts, reasoning, tool calls and tool output never show here. `GET /v1/teams/{team}/events?after=seq` streams one event per team sequence number from the members' committed logs: a post with its recipients, a delivery that was picked up or refused, a wake the limit refused, or a stop a person asked for. An event names ids and states and never a body, so a reader takes bodies from the snapshot. Every post leaves an entry on its sender's log, so each sequence number can be read again after a reconnect. Both routes stay inside one team and use the same authentication as the branch routes, and a revoked browser session ends the stream.
+
+`GET /v1/sessions/{session}/branches/{branch}` includes `member` (`team_id`, `team_name`, `session_uid`, `name`, `lead`, `status`) whenever the session belongs to a team so clients open member sessions in read-only mode, and reports `permissions.has_wider_project_guards` when any active project guard plugin is published under a sandbox boundary wider than the read-only team preset.
+
+`GET /v1/teams/{id}` returns `name`, `external_leads` (`team`, `name`, `lead_session`, `receive_external`), `changes` (`path`, `kind`, `member`), per-member `context_used`, `context_window`, and `context_effective`, and projects member handoff checkpoints (`kind: "handoff"`) into `activity` without exposing them in `main`.
+
+`GET /v1/teams/{id}/events` emits `run_closed` (`{ member, run, status }`) when a member run closes and `wait` (`{ member, kind, target, request_id }`) when a member waits for an inbox reply. `PATCH /v1/sessions/{uid}` records and broadcasts a `session_meta` `DocPatch` event (`{ title, title_source, archived, meta_rev }`).
+
+**Team commands.** A person drives a team with three commands. `CreateTeam {op, workspace, preset, brief}` commits the lead session, its `main` branch, the team with its preset, the lead's member row and the person's first post to the lead in one transaction, and the lead's first turn starts after the commit. The brief's own idempotency key names the team, so a replayed `op` returns the same team. `full` is accepted only when the host opens full access. `Post {op, team, targets, body, reply_to?, needs_reply}` posts to `lead`, `everyone` (the lead included) or member sessions. The recipients are fixed at commit, and the post leaves an entry with its team sequence number on the lead's log, marked as a person's, so the team event stream shows it with no sender. A reply names a post a member sent to the person, and adopting it ends that member's wait. `StopMembers {team, targets: [{session, run, epoch}]}` stops runs a person picked from the team snapshot. Every target must belong to the team. A target whose run ended, was replaced by a newer turn, has another epoch or belongs to another process is skipped with its reason. Each accepted stop gets a `stopping` team event under its own scope, `team_run`, and the run ends after the commit. In the session list a team shows as its lead's row, with its member count, a status and time over all members, and the newest post of the main view as its preview, never a member's own output. A person renames a team by setting the title of its lead, and no generated title or `set_title` call replaces it. A team session is never archived on its own.
+
+**Posts between teams.** All teams of one harness database belong to one host and one person, so each team can reach the leads of the others. A target of `Post` or `send` that is not in the sender's team must be the lead session of another team. The recipients are fixed when the post commits, and each one gets its own delivery status. The lead of another team refuses a post when its team turned off posts from other teams (`SetExternalInbox {team, enabled}`, a plain switch where the last setting wins), when the lead is archived, and, for a post of a model, when its team already used its wakes. A person's post never counts against wakes and, as in a team, lets its members wake each other again. The receiving team runs under its own preset, and a post carries only text. Each team numbers its own events: a post to another team takes the next sequence number of that team, and its delivery there names the sender and the team it came from. A team that a post came to sees only its own recipients and deliveries, never the rest of the list. A post of a model from another team shows in its activity, and a person's post shows in its main view. The sending team sees the status of each target.
+
+**New session from a path.** `CopyPath {addr, op, node, cwd}` copies the committed path from the root to `node` on `addr`, a member's path included, into a new fine-grained session in the absolute workspace `cwd`. One transaction claims the op on the source session, writes the copy and records on the source log which session the op made, so a replay returns the same copy and the same op with another request conflicts. The node must be on the committed path of `addr`. The copy holds history only: it has no member row, inbox, wait, run, approval, grant or session state, so no team preset or full access reaches it. Its runs follow the launch permission mode like every fine-grained session. The source goes on unchanged, and no workspace file is copied or rolled back.
+
+An embedding Rust host can register `ProviderBackend::new(kind, provider)` with
+`SandboxKind::Container`, `Ssh` or `Vm` and wrap it in an `Arc<dyn SandboxBackend>`.
+Pass that backend to `core_tools_with_sandbox_backend` for Core Bash and to
+`PluginHost::with_sandbox_backend` for process plugins, JavaScript workers, CLI templates and
+service daemons. The wire kinds are `container`, `ssh` and `vm`. These are embedding APIs.
+The binary supplies no runtime selector or container, SSH or VM implementation.
+
+`SandboxProvider::prepare` receives the program, arguments, working directory and effective
+policy in the host path namespace. It returns the local runner executable and arguments with the
+exact policy it will enforce. Core validates the backend kind and binding, starts the local
+process with constrained environment and stdio, and controls the deadline and output. Core
+can stop the local process group while it still owns the group leader. After reaping the
+leader, Core must stop using the old process group ID because the OS can reuse it.
+
+The provider implements runtime path mapping, confinement and network enforcement. Its runner
+forwards stdio and exit status and stops guest work when Core closes or kills the invocation.
+Before it exits, the runner must ensure every helper process it starts has exited and reap each
+one. A provider must refuse preparation if it cannot enforce the requested policy or meet these
+lifecycle requirements.
+Exit status 125 is reserved for runner failures. Core reports runner failure without retrying or
+switching backends. A runner failure cannot establish whether guest side effects already occurred.
+
+## 10. Portable Session Archives
+
+The synchronous Rust API exports an idle session and imports it as a new session in a caller-chosen
+workspace. There is no archive command in the binary or in the web or ACP protocol.
+
+```rust
+let archive = kernel.export_session(&source.session)?;
+let imported = kernel.import_session(destination_workspace, &archive)?;
+```
+
+The export includes all committed branches and detached nodes, generation metadata and usage,
+attachments, plugin state and historical file images. Active work and unresolved execution or
+rollback intents must settle first. Export converts execution and rollback history to inert node
+metadata and blob bindings. An unknown call remains visible in history. Imported history cannot
+supply a live execution or rollback target.
+
+The archive limit is 512 MiB, with a 16 MiB JSON manifest and 100,000 combined branch, node,
+generation and state rows. Version 1 uses the eight bytes `VFSESS\0\x01`, a little-endian
+`u64` manifest length, the JSON manifest, deduplicated file contents in ascending SHA3-256 hash
+order, and a 32-byte SHA3-256 checksum of the preceding bytes. It contains private history and file
+contents in cleartext. The checksum checks integrity against corruption.
+
+Import validates the graph, causal references, scoped state, and file content and recipe hashes.
+Structured file-write and rollback paths must be relative and use normal path components. Import
+binds a fresh session to the normalized UTF-8 destination and inserts the remapped history, state
+and blobs in one transaction. Plugin JSON stays opaque. Import creates no workspace files and
+restores no live approvals, runs, mounts, plugin grants or provider continuations. Export
+converts model selections to inert history and drops their model and effort fields. Import
+rejects active selection records. A host can attach explicitly after import.
+
+`copy_path` copies the committed path from the root to one node into a new session in a
+workspace the caller picks. It reads and writes in one transaction, so it works while the source
+runs, while a whole `.vfsess` export still needs an idle session. The copy gets new node and
+generation IDs and shares attachment content by hash. It holds history only: no run, approval,
+sandbox grant, file write record, team membership, inbox, session plugin state, host mount or
+model selection. A call that may have started is kept as unknown and a call that never started
+as pending. The next input closes both without running them, and only the copy's own writes can
+enter its rollback plans.
+
+## 11. Session Kernel and Front Ends
+
+The kernel never holds a transport handle. Front ends translate their wire protocols into
+`KernelCommand` and render `Envelope` events from `vf-harness-proto`. ACP uses the kernel's
+scoped host entry points for prompts and model selection. The kernel and extension registry
+stay independent of HTTP and ACP.
+
+| Kernel surface | Contract |
+| --- | --- |
+| `open(cwd, host)` | Publishes the host overlay first, then creates the session and its `main` branch. A failed injection leaves no session row |
+| `attach(addr, host)` | Republishes the overlay and records a changed injection as a `config` node when the branch is idle |
+| `dispatch(KernelCommand)` | Applies branch commands, tool recovery, project plugin controls, stage layouts, explicit compaction and controlled file rollback. Host actions validate the durable view revision and return the first receipt for an identical operation ID. |
+| `subscribe(addr, cursor)` | Replays durable events after a change log sequence, then streams live events. Events with `seq = None` are volatile drafts that a slow reader may drop |
+| `snapshot(addr)` | Committed path, active run, pending approvals, wait edges and steer receipts |
+
+- **Durable approvals**. A guard vote of `AskHuman` writes `exec.state = 'awaiting'`, parks the run and emits `ApprovalRequested`. `Resolve` compares the stored fingerprint and settles the approval once, in the process driving the run. `Allow` changes `awaiting` to `approved`. Launch and its intent check follow separately.
+- **Wait edges and approval sources**. A path snapshot carries `wait_for`, the wait edges of the branch's active run. An edge exists only while the run is parked on a wait the kernel recorded: `user` when the driver parked for input (the run keeps its `resume_turn_key`), `approval` for each tool call that waits for a human decision (`request_id` is the call node, and a sandbox exception offer counts in the process that holds it), and `join` for the subtask the run waits on (`target` is the subtask branch). A running run or an idle branch has no edges. Each pending approval names its `source`: the branch and run of the call that asked, and the principal the guard saw, so a subtask approval shown on a parked ancestor still points at the subtask. `run.principal` is the same principal for the run itself. All of these come from committed rows, so a reload shows the same values.
+- **Moving a head during an active turn**. `MoveHead` away from the active run's tail frees the
+  branch at once. A `running` run becomes `fenced`. For a `parked` run, the kernel applies
+  interruption to its linked descendants first, then to the run itself. In the same transaction,
+  it denies outstanding approvals, fences runs with an unresolved tool intent, and closes runs
+  without an intent as `interrupted`. A fenced run can append late receipts to its old tail
+  before closing as `interrupted`, leaving the new branch head in place. Closing a run
+  interrupted by the move marks queued steer entries `unapplied(forked)`.
+- **Session overlay**. `publish_overlay(addr, contribs)` stores host tools and prompt sections in memory as `Origin::Session`. `pin_workspace(addr)` merges the global snapshot, the host overlay and the project plugins enabled for the session in SQLite. A session tool may not shadow a registered tool.
+- **Steer**. `Steer` accepts input for an active turn by `turn_key`. The same `op_id` with the same content returns the original receipt and different content is a conflict. Entries become `User(steered)` nodes after a tool batch commits and before the next model call.
+  Normal completion waits for queued input to settle. Cancellation and owner crash also mark
+  queued entries `unapplied` with a reason.
+- **Credentials and child processes**. `Secret` implements neither `Serialize`, `Debug` nor `Display` and zeroes its bytes on drop. Child processes get `Stdio::null()` or `Stdio::piped()`, never inherited stdio.
+  With a native sandbox backend, `bash` runs each command in its own process group and kills
+  the group when the call ends, times out or is cancelled. External runners follow the
+  [provider cleanup contract](#9-sandbox-backends).
+  Built-in file tools refuse paths that leave the workspace through `..`, through a symlink or through a symlink whose target does not exist yet. Library code writes logs to stderr only, so stdout stays free for the protocol of the mode.
+- **One binary, three modes**. `vesperforge-harness serve` runs the HTTP front end (`POST /v1/commands`, Server-Sent Events, `GET /blob/{hash}` with immutable caching, and the zero-Wasm `/recovery` page built from plain HTML forms). `vesperforge-harness acp` runs the Agent Client Protocol front end over stdio and reaches the same kernel in process. `vesperforge-harness js-worker` runs JavaScript plugins. When `VF_HARNESS_TOKEN` is set, the HTTP listener authenticates API and browser requests. `--streams N` bounds the model steps of team runs that run at once and shares them fairly between teams, for a backend that serves one request at a time. Without it, team steps go to the model as they come, so a backend that batches concurrent streams keeps doing so.
+- **Standalone distribution**. The harness release embeds the browser shell in the same executable as all three modes. The harness and inference archives build independently.
+- **Glass**. A `glass` command gives a rectangle, corner radius and material tier. Place all backdrop content before the first glass command and each surface's children directly after that surface. The Canvas host samples every glass backdrop before painting any overlay. It downsamples and saturates the backdrop, scales it into the rounded clip and paints the tint, highlight and outside shadow. It reuses the sample when the backdrop and its rectangle match. Auto mode uses a solid fill and hairline with the same outside shadow when the browser prefers reduced transparency or drawing exceeds its frame interval. A `glass` command also carries `backdrop`, a hash of the content commands whose paint area reaches the surface plus its 22 px sample margin. A command without a bounded area, such as a path, always counts. The Canvas host reuses a sample while the surface's `backdrop`, its rectangle, the canvas size, the theme and the bitmap set stay the same, so content that changes away from the islands and the composer, such as a reply streaming below them, does not resample them.
+- **Images on the canvas**. An `image` command carries a lowercase SHA3-256 content hash and a target rectangle. The Canvas host fetches raster bytes only from its own `/blob/{hash}` endpoint and rejects redirects. It fits the bitmap inside the rectangle and draws a placeholder if loading or decoding fails. The cache accepts up to 16 distinct hashes in the current scene and keeps bitmaps with a longest edge of at most 512 pixels. The host closes discarded bitmaps and clears the cache when the session changes, the browser signs out, or the page is hidden for navigation.
+- **Back-forward cache**. A page holds one branch event stream. When the browser keeps the page in its back-forward cache, the page closes the stream and drops a pending snapshot load. Back from the cache it opens one stream after the last event it holds, or loads the snapshot again, and marks the session list stale.
+- **Image sizes**. When content is stored, the kernel reads the header of a PNG, JPEG, WebP or GIF image within its first 512 KiB, outside any lock and without decoding pixels, and keeps the size a browser decodes. In a JPEG or a PNG an EXIF orientation that turns the image a quarter swaps width and height. A WebP keeps its encoded size, because a browser decodes it without applying its EXIF orientation. Each `BlobRef` carries it as `image_size: [width, height]`, and leaves the field out when the content is not a readable image or was stored before sizes were kept. Uploads, file rollback images and archive imports share this one path. Storing the same content again fills in a missing size without a second copy. A `.vfsess` archive stays version 1 and carries no sizes, so an import reads them from the bytes, and a path copy shares the stored size by hash.
+- **Write and edit receipts**. Successful built-in `write` and `edit` calls record their card details in `meta.ui_details` inside the `ToolResult` commit transaction, using the same code path for normal runs and single-use sandbox exceptions. For an in-workspace `write`, the kernel reuses the in-memory prior image captured for file rollback without reading the file twice. For an outside-workspace `write`, it checks `symlink_metadata` for a regular file and opens it with `O_NOFOLLOW` and `O_NONBLOCK` to read at most 64 KiB + 1 bytes. Both `before` and `after` are embedded only when they are valid UTF-8 without NUL bytes and fit within 64 KiB. Otherwise the field is omitted and `before_unavailable` or `after_unavailable` names the reason (`too_large`, `binary`, or `unavailable`), and `created` is omitted when prior existence could not be confirmed. Line counts (`added` and `removed`) strip matching prefix and suffix lines.
+- **Text measurement**. Before the first frame the web client waits for the document fonts, then measures one advance table per family (sans or mono) and weight (400, 500, 600) with the same canvas fonts it draws with, and sends the tables with `set_measured_widths_json({faces})`. After each frame it sends the exact widths of newly drawn strings as `{strings}`, keyed by size, family and weight, and draws one corrective frame. Layout uses an exact string width first, then the face table, and a fixed estimate only when neither exists. A batch applies whole or not at all.
+- **Styled text**. Styled text uses the same word and character breaks as plain text. A run specifies its type metrics, weight, color and optional background. The layout measures each fragment and places mixed sizes on a common baseline. The Canvas host paints the background and returns new string widths through the shared measurement cache. Resolve syntax colors through the theme store.
+- **Permissions in the snapshot**. The built-in host reports its launch approval mode and the base workspace sandbox in the path snapshot's read-only `permissions` field. The object contains `mode` (`ask` or `full-access`), `sandbox` and `allow_network`. The approval mode controls the Core guard's vote. Workspace sandbox restrictions apply independently. The field is `null` when the host cannot describe its policy. Session commands leave these host settings unchanged.
+- **Web client drawing**. The web client draws each frame on a Canvas from the scene commands that the Wasm view returns. Besides rectangles, lines, text, the spinner and clips, the host draws four kinds of command. `shadow` paints one blurred layer only outside a rounded rectangle, so a translucent shape keeps its own interior. Its `blur` follows the CSS `box-shadow` blur radius. `gradient_stroke` paints a 1 px edge inside a rounded rectangle, shaded from `top` to `bottom`. `path` takes SVG path data in CSS pixels and strokes it with round caps and joins, or fills it when `stroke` is null. `icon` names an entry of the host path table in `web/boot.js`. Each icon is drawn on a 16 px grid, scaled to the largest centered square of its rectangle, with a line width in grid units (1.5 by default). `IconId` in `vf-gpui` lists the same ids, and a unit test keeps the two in step. Scenes carry no image or font URLs.
+- **Tree panel**. The Tree panel projects the nodes known to the client. Turns groups a user's turn and preserves the nodes in each row, splitting at branch points and named heads. Forks shows branch points and endpoints. All shows each node in causal order, including every tool receipt. A receipt stays associated with the generation of its tool call. The active path stays on one rail, with separate rails for divergent paths.
+- **ACP model and effort options**. New, load, resume and successful config changes return
+  the full `configOptions` list. In both modes, repeat `--model` to declare the allowed IDs. The first ID is the
+  default and duplicates are removed in input order. Matching is case-sensitive. IDs can use
+  `namespace/name`. A single local path stays callable and returns an empty options list.
+  Startup rejects a list containing a private ID. The list involves no network discovery.
+  A model change resets `thought_level` to `auto`. Responses and Chat Completions offer named
+  efforts that the adapter can encode exactly for the chosen model. `auto` leaves the request's
+  effort unset. An idle request for the current value adds no history. Running or parked branches
+  reject changes with `busy`. An explicit saved selection that the launch list or protocol can
+  no longer honor returns `model_config_unavailable` on attach or prompt. Other config keys
+  use the normal config command.
+- **ACP client behavior**. The harness applies selection requests in wire order. A host that
+  reuses a running ACP process needs to send `session/set_config_option` to change its selection.
+  Reattaching with the same launch arguments preserves explicit selections on the saved branch.
+
+  ```sh
+  vesperforge-harness acp --base-url http://127.0.0.1:8080/v1 --model default --model org/alternate
+  ```
+
+- **ACP session tools**. The stdio front end accepts Streamable HTTP MCP endpoints supplied on session new, load and resume. It discovers their tools as `mcp__<server>__<tool>` and runs them through the normal tool guard. The HTTP connect, initialize and list requests have a 30-second limit, the initialized notification has a 5-second limit and discovery as a whole has a 60-second limit. Each tool call has a 900-second total limit that includes reading the response body. Turn cancellation stops in-flight tool calls. Disconnect and overlay replacement close the previous mount and cancel its requests.
+- **MCP responses**. SSE accepts explicit and default `message` events, joins their `data` lines and ignores other event types. JSON-RPC errors report the remote code and up to 256 characters of sanitized message. The harness drops the message when it detects a transport dump and omits JSON-RPC error data. It scrubs known credentials and session IDs from diagnostics and tool output, including decoded and escaped query credentials. Short values match as whole tokens.
+- **ACP turn usage**. The prompt result sums input, output, cache reads and cache writes over the root run and its descendant runs. Current context usage remains tied to the root's last model call. Input counts only uncached tokens. When the model provides usage, the total includes all four categories.
+- **Usage in the snapshot**. The path snapshot's `usage` object keeps the latest reported input, output, cache read and cache write counts. Input counts uncached prompt tokens. The collector merges the reports for a model call and subtracts cache reads and writes from its prompt total once. Missing counts stay unknown. The snapshot uses the selected model's window for `size` and reports `model_metadata` or `unknown` in `window_source`. A subscription's `UsageUpdated.size` uses the model that produced that event, including in replay. A background task refreshes successful model lists and retries failed requests. Snapshots and usage events use available metadata without waiting for a request.
+- **Layering checks**. `crates/vf-harness/tests/architecture.rs` fails when `src/kernel/` or `src/ext/` references a front end or an HTTP crate, when `vf-harness-proto` contains a transport word, when a child inherits stdio or when `Secret` gains a printable or serializable trait.
+- **Session list**. `GET /v1/sessions?archived=&limit=&after=` returns `{sessions, next}`. Each row has `uid`, `workspace`, `title`, `archived`, `meta_rev`, `branch_count`, `preview`, `status` (`asks_you`, `running`, `failed` or `idle`), `updated_ms` and, for a team, `team` (`{id, members, last_from?}`). Rows sort by the last time a branch moved, then by session, and `next` continues a page. A row without a title a person set shows the start of the first user message, and an empty title means the session has no messages. A team shows up once, as its lead. Its status and time cover every member, `asks_you` includes a post to the person that asks for a reply nobody gave, its preview is the newest post of the main view and never a member's own output, and without a title it shows the brief. `PATCH /v1/sessions/{session}` takes `{expected_meta_rev, title?, archived?}` and nothing else. It fails with `session_meta_stale` when the metadata changed since it was read, with `run_active` when a session to archive has a live run, and with `member_session` for a team session, except a title set on a lead, which renames the team. No generated title or `set_title` call replaces it. A title or an archive flag never moves a head, a branch revision or the sort time.
+- **Agent titles**. A run names its own session with the core `set_title` tool. The kernel commits the title in the transaction of the call's receipt: it trims and checks the title as for a person's rename, sets `title_source` to `agent`, bumps `meta_rev` and logs a `session_meta` document patch so lists refresh at once. It never moves a head, a branch revision or the time the list sorts by. A title a person set stays, an archived session keeps its title, and a synchronous subtask never names its parent. In a team only the lead names the team, and other members never see the tool. The call only names the session, so it never asks for approval.
+- **Generated titles**. When a root run ends done and its session completed three user turns, the kernel claims the one generated title of a session nobody named. The claim sets `title_attempted` in a short transaction, so a crash, a failed request or a later turn never makes a second request, and a team member never claims one. The title is made in the background, outside every lease and transaction, through `TitleGenerator`, the one place a title request starts. The built-in adapter sends one plain request on the run's model with no tools, no cache key and no earlier response to continue. The request carries the first three turns as the person saw them: each user message and the answers to it, clipped to 400 characters. It never carries reasoning, tool calls or results, attachments or host sections, and a team lead contributes only what it sends to the person. The kernel keeps the first line of the reply without a label, quotes or markup, at most 80 characters. It commits the title as `generated` only while the session is still untitled, unarchived and at the `meta_rev` of the claim, and logs a `session_meta` document patch. A title a person sets always wins, a run's `set_title` can still replace a generated title, and a failed request leaves the session untitled, so the list keeps showing the first user message.
+- **History**. The core `history(kinds?, query?, node?, before?, limit?)` tool reads earlier steps of the caller's own conversation. The kernel reads the committed path from the call's parent node up to the root of the session, past checkpoints, and never a sibling branch, another session or a draft. A `node` or a cursor off that path fails as not on this path. Each node first passes the kind filter and becomes its visible text, and only then does `query` match it literally. The kinds are `user`, `assistant`, `tool_call`, `tool_result`, `message` and `checkpoint` by default. A `message` entry is a post the session adopted (`in`) or a `send` that went out (`out`, with `to`), and a successful `send` shows as a `message` instead of a `tool_call`. `reasoning` shows only when a call names it and only as its visible body. A reasoning block kept only as provider data is unavailable, and provider opaque data and call signatures never show. An override shows beside the text it revises, and the revised node names it. The result of an earlier `history` call shows as a placeholder, so reading it again never brings back what an earlier filter allowed. A page lists at most `limit` entries (8 by default, 20 at most) newest first, each with a node id, its kind and an excerpt of at most 512 bytes, and the whole page stays within 8 KiB. `node` reads one entry in full, in pieces that each fit a page. The `next` cursor binds the kinds, the query, the node and the path, and a cursor from another filter or branch fails.
+- **Web route contract**. `crates/vf-harness/tests/web_contract.rs` compares the contract table with the router declarations in both directions, with one entry per path and method. For each authentication and static asset configuration, it sends an unregistered method to each sample path and checks for a 405 response whose `Allow` header lists all enabled methods. GET also allows HEAD. Unknown paths and paths with no enabled methods return 404.
+- **Context cache probe**. `POST /v1/sessions/{session}/branches/{branch}/context/probe` estimates prompt cache reuse for a branch without running inference or mutating session state. The route sits behind the web authentication and same-origin guard, accepts an optional JSON body `{"head": <node_id>, "handoff": <bool>}` within a 16 KiB body limit, and enforces a router-wide concurrency cap of 8 in-flight probes (returning HTTP 429 when full). When `head` is given, the kernel verifies that the node lies on the branch path before projecting the prefix. When `handoff` is true, it projects the same tool-free handoff request compaction would send. `AdapterModel::probe_context` encodes the request with the same codec as a real turn and posts `{"api", "request"}` to the upstream `/vf/v1/cache/probe` endpoint. Unsupported protocols, HTTP 404/405 or non-2xx replies, network errors, and non-serve endpoints degrade to `status: "unknown"` with `null` counts. The response returns `{"status", "input_tokens", "reusable_tokens", "head_node_id", "branch_rev", "model"}` with `Cache-Control: no-store` so clients can discard stale estimates whenever the branch moves or the model changes.
+
+## 12. Distribution and Source Builds
+
+The release workflow builds a standalone harness archive for Apple silicon on
+macOS 26.2 or newer. Download `vesperforge-harness-<version>-aarch64-apple-darwin.tar.gz`
+and its `.tar.gz.sha256` from the same GitHub release and verify the checksum
+with `shasum -a 256 -c`. Unpack the archive and run `bin/vesperforge-harness`
+from any directory. The archive contains the executable, license and
+third-party notices. The Web client is compiled into the executable. The
+harness connects to a model endpoint you provide and needs no local MLX
+installation. The inference archive and its Homebrew formula continue to
+distribute the inference and benchmark binaries with Apple MLX.
+
+```sh
+bin/vesperforge-harness --version
+bin/vesperforge-harness serve --base-url http://127.0.0.1:8080/v1 --model default
+```
+
+The default listen address is `127.0.0.1:7878`. Set `VF_HARNESS_TOKEN` for a
+non-loopback listener. API clients then send `Authorization: Bearer <token>`.
+The browser sign-in form sets an `HttpOnly`, `SameSite=Strict` session cookie
+for the app, live events and Recovery. Each protected listener keeps up to 128
+browser sessions. A session expires one hour after sign-in, and a restart
+requires sign-in again. Signing in with a current cookie replaces that session.
+
+The Web branch snapshot sets `can_sign_out` to true for a request authenticated
+by a browser session cookie and false for Bearer or tokenless requests. To sign
+out from the app, submit a same-origin browser form to `POST /auth/logout?app=true`.
+The listener revokes the current browser session, closes its event streams,
+clears its cookie and redirects to the sign-in form at `/`. The Recovery form
+submits `POST /auth/logout` and returns to `/recovery`.
+
+In Recovery, **Sign out** ends the current browser session. **Revoke all
+sessions** ends all browser sessions on the listener and asks each browser to
+sign in again. Both actions close the affected event streams. Session revocation
+preserves workspaces, conversations, root Bearer access and plugin asset tickets.
+Use a trusted HTTPS entry point for remote browsers. A listener without a token
+accepts only loopback connections and omits the browser session controls.
+
+`serve` uses an explicit `--web-dir DIR` when supplied. It reads that
+directory live and returns 404 for missing files. Without an override, an
+`embed-web` build serves the bundled client. Other builds serve the API and
+`/recovery`. Every build serves Recovery through the same authentication
+guard and keeps it independent of Wasm. Embedded files carry content-based
+ETags and require cache revalidation.
+
+Project plugin surfaces and their packaged assets are bound to the workspace
+trust hash. The browser opens each surface in an opaque-origin frame. An
+authenticated entry URL redirects to a session and plugin scoped asset path.
+The asset ticket authorizes only that plugin's static resources and lets
+relative imports work inside the frame. Recovery preserves the open session
+and branch and can disable the project's plugins for that session.
+
+### Source development
+
+A default harness build requires Rust and has no Wasm build step. To run the
+Web client from a checkout, install the `wasm-bindgen-cli` version locked in
+`web/Cargo.lock` (currently `0.2.130`) and generate the browser package.
+
+```sh
+cargo build -p vf-harness --release --locked
+rustup target add wasm32-unknown-unknown
+cargo build --manifest-path web/Cargo.toml -p vf-web --target wasm32-unknown-unknown --release --locked
+wasm-bindgen --target web --out-dir web/pkg web/target/wasm32-unknown-unknown/release/vf_web.wasm
+target/release/vesperforge-harness serve --base-url http://127.0.0.1:8080/v1 --model default --web-dir web
+```
+
+### Building a standalone executable
+
+Generate the browser package into a fresh directory and stage the six
+allowlisted files. Builds that enable `embed-web`, including harness
+`--all-features` builds, require the absolute path to this staging directory
+at compile time.
+
+```sh
+assets=$(mktemp -d)
+wasm-bindgen --target web --out-dir "$assets/bindgen" web/target/wasm32-unknown-unknown/release/vf_web.wasm
+tools/release.sh stage-harness-web "$assets/bindgen" "$assets/stage"
+VF_HARNESS_EMBED_WEB_DIR="$assets/stage" \
+  cargo build -p vf-harness --bin vesperforge-harness --features embed-web --release --locked
+```
+
+Run the browser checks with Node 24 and headless Chromium. These commands
+exercise the embedded client. Add `--web-dir web` to exercise the client
+from the checkout instead.
+
+```sh
+node tools/harness_web_e2e.mjs --harness-bin target/release/vesperforge-harness
+node web/harness_slash_e2e.mjs --harness-bin target/release/vesperforge-harness
+```
+
+Add `--screenshots-dir DIR` to either check to save PNGs of the session or
+slash menu. Set `TMPDIR=/tmp` if Chromium needs a shorter Unix socket path.
+
+Select a screenshot scene with `--scene ID --screenshots-dir DIR`. The
+session script offers `session`, `drawer`, `stream`, `primitives`, `rich-text`, `dock`, `images`, `glass`, `stream-glass`, `sessions-scroll`, `sessions-rename` and `long-title`. The slash script
+offers `slash` and `stream`. The script writes `ID.png`. Set
+`--viewport WIDTHxHEIGHT` in CSS pixels, `--dpr NUMBER` and `--theme light|dark`.
+Use 1440x857 for the session, 1200x757 for the slash menu, 1024x768 for the
+Tree drawer, and 390x844 or 320x700 for narrow layouts. Replay defaults to light
+mode and a device pixel ratio of 2.
+
+`--clock-ms MS` sets the initial page clock, in milliseconds, and
+`--spinner-phase DEGREES` fixes the spinner angle. The defaults are 1000 ms
+and 90 degrees. In the `stream` scene, `--stream-frame 1|2|3` selects how many
+response chunks reach the browser. Frame 2 is the default. The browser
+captures the partial reply while the run is still active.
+
+The `primitives` scene replaces every frame with a fixed sample of the host
+drawing commands, so it needs no product route. The script then checks the
+canvas pixels: no shadow inside a translucent shape, a shadow below it, a
+lighter top edge, and every icon inside its own cell. Use 1200x757 for it.
+
+The session script accepts `--font-scale` from 1.0 to 1.5 for replay scenes.
+The scale applies during Wasm layout, so it affects line breaks and hit
+regions. The `rich-text` scene accepts `--text-run-sample` with a frame
+produced by the styled text layout test. Set `VF_TEXT_RUN_SAMPLE_DIR` when you
+run `rich_runs_wrap_preserving_style` to write the light and dark frames.

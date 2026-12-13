@@ -20,7 +20,7 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
 - `crates/vf-harness/`: the `vf-harness` crate. It builds `vesperforge-harness` with the `serve`, `acp` and
   `js-worker` modes. It never depends on the root `vesperforge` crate. `src/kernel/` and `src/ext/` must not reference
   `src/front/` or an HTTP crate, which `tests/architecture.rs` checks. Its contract is
-  `docs/vf-harness-architecture.md`.
+  `docs/harness/architecture.md`.
 - `native/`: C++20 model graphs and Metal kernels on Apple MLX, behind a small C ABI (`native/mlx_ffi.cpp`).
   `build.rs` compiles the translation units it lists and links MLX from `MLX_ROOT`.
 - `native/vendor/`: adapted third-party Metal kernels. Each file keeps its upstream license.

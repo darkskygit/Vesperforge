@@ -386,7 +386,7 @@ impl SessionKernel {
         ))
     }
 
-    /// Selects an explicit session or the most recently opened active workspace.
+    /// Selects an explicit session or the most recently opened active session outside a team.
     pub fn recovery_address(
         &self,
         session: Option<&str>,
@@ -395,7 +395,8 @@ impl SessionKernel {
         self.with_db(|conn| {
             let uid = match session {
                 Some(uid) => Some(uid.to_owned()),
-                None => conn.query_row("SELECT uid FROM session WHERE archived = 0 ORDER BY created_ms DESC, id DESC LIMIT 1", [], |row| row.get(0)).optional()?,
+                None => conn.query_row("SELECT uid FROM session WHERE archived = 0 AND id NOT IN (SELECT session_id FROM member)
+                    ORDER BY created_ms DESC, id DESC LIMIT 1", [], |row| row.get(0)).optional()?,
             };
             let Some(session) = uid else { return Ok(None) };
             let addr = SessionAddr { session, branch: branch.unwrap_or("main").to_owned() };
@@ -897,6 +898,7 @@ impl SessionKernel {
             .collect();
         let envs = self.write(|tx| {
             let session = tree::session(tx, &addr.session)?;
+            super::team::admit_write(tx, session.id)?;
             let mut envs = Vec::new();
             for id in ids {
                 if !disabled_plugins(tx, session.id)?.contains(&id) {
@@ -925,6 +927,7 @@ impl SessionKernel {
         let parsed = HostAction::parse(action);
         let (session, ack, envs, retry) = self.write(|tx| {
             let session = tree::session(tx, &addr.session)?;
+            super::team::admit_write(tx, session.id)?;
             if let Some(receipt) = tree::find_op(tx, session.id, &op.0, &fingerprint)? {
                 return Ok((session.id, Some(receipt_ack(&receipt, true)), Vec::new(), None));
             }
@@ -1379,6 +1382,7 @@ template = "Review these changes"
             data_dir: data.path().to_owned(),
             model: Arc::new(IdleModel),
             registry: Arc::new(Registry::new(Vec::new())),
+            streams: None,
         })
         .unwrap();
         let addr = kernel

@@ -18,7 +18,7 @@ use vf_harness::ext::{
     BoxFuture, Contribution, Item, Origin, Registry, Tool, ToolCtx, ToolDecision, ToolOutput,
     ToolSpec,
 };
-use vf_harness::sandbox::{SandboxMode, SandboxPolicy};
+use vf_harness::sandbox::{RunPolicy, SandboxMode, SandboxPolicy};
 use vf_harness_proto::tree::SessionAddr;
 
 const DECLARATIVE: &str = r#"
@@ -606,6 +606,7 @@ async fn process_contract() {
     ));
     let ctx = ToolCtx {
         workspace: workspace.path().into(),
+        run: RunPolicy::HOST,
     };
     let success = tool.call(json!({}), &ctx).await;
     assert!(!success.is_error, "{}", success.content);
@@ -717,6 +718,7 @@ async fn command_tool_writes_only_under_the_effective_workspace_policy() {
                 json!({}),
                 &ToolCtx {
                     workspace: workspace.path().into(),
+                    run: RunPolicy::HOST,
                 },
             )
             .await;

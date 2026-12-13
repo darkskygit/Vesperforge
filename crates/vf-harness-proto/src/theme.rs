@@ -42,9 +42,10 @@ impl Color {
         Self { r, g, b, a }
     }
 
-    pub fn with_alpha(self, alpha: f32) -> Self {
-        let clamped = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
-        Self { a: clamped, ..self }
+    /// Multiplies the alpha channel by `factor` in `[0.0, 1.0]`, so a translucent token stays translucent.
+    pub fn faded(self, factor: f32) -> Self {
+        let a = (f32::from(self.a) * factor.clamp(0.0, 1.0)).round() as u8;
+        Self { a, ..self }
     }
 
     pub fn to_hex(self) -> String {
@@ -151,27 +152,42 @@ impl Oklch {
     }
 }
 
+/// Plugin surfaces, drawers, dialogs and the bottom panel stay at or below this line, under the
+/// host islands.
+pub const HOST_SAFE_BOTTOM: f32 = 56.0;
+
+/// Bounds of `ThemeTokenStore::set_font_scale`. The scale only enlarges text.
+pub const FONT_SCALE_RANGE: std::ops::RangeInclusive<f32> = 1.0..=1.5;
+
 /// Geometry token bundle resolved and clamped for the active frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GeometryTokens {
-    pub radius: f32,
+    /// Dialogs, decision cards, drawers and the composer island.
+    pub radius_overlay: f32,
+    /// Cards and menus.
+    pub radius_card: f32,
+    /// Code blocks, diffs and tiles inside a card.
+    pub radius_block: f32,
     pub space_unit: f32,
     pub font_sans: String,
     pub font_mono: String,
     pub text_base: f32,
-    pub ring0_bar_height: f32,
+    /// Height of the two host islands. Locked for every origin.
+    pub host_island_height: f32,
     pub sidebar_left_width: f32,
     pub sidebar_right_width: f32,
     pub panel_bottom_height: f32,
 }
 
 impl GeometryTokens {
-    pub fn radius_sm(&self) -> f32 {
-        (self.radius - 2.0).max(0.0)
+    /// Corner radius of a control `height` px tall. Controls are capsules.
+    pub fn capsule(&self, height: f32) -> f32 {
+        (height * 0.5).max(0.0)
     }
 
-    pub fn radius_lg(&self) -> f32 {
-        self.radius + 2.0
+    /// Radius of a shape `inset` px inside a container with radius `outer`, so both corners share one center.
+    pub fn concentric(&self, outer: f32, inset: f32) -> f32 {
+        (outer - inset).max(0.0)
     }
 
     pub fn u(&self, units: f32) -> f32 {
@@ -179,7 +195,7 @@ impl GeometryTokens {
     }
 }
 
-/// Structured U0 theme override diagnostic.
+/// Structured theme override diagnostic.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ThemeDiagnostic {
     pub code: String,
@@ -196,7 +212,7 @@ pub struct ThemeDiagnostic {
     pub plugin_id: String,
 }
 
-/// Override payload submitted by a plugin or user theme under U0.
+/// Override payload submitted by a plugin or user theme.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ThemeOverrideRequest {
     pub plugin_id: String,
@@ -253,14 +269,20 @@ pub struct ThemeTokenStore {
     active_dark: BTreeMap<String, Color>,
     syntax_light: BTreeMap<String, Color>,
     syntax_dark: BTreeMap<String, Color>,
-    ring0_lights: BTreeMap<String, Color>,
+    scrim_light: Color,
+    scrim_dark: Color,
     tone_map: BTreeMap<String, String>,
     default_geometry: GeometryTokens,
     active_geometry: GeometryTokens,
+    /// `active_geometry` with `text_base` multiplied by `font_scale`. Frames lay out with it.
+    frame_geometry: GeometryTokens,
+    font_scale: f32,
+    geometry_count: usize,
     geometry_bounds: BTreeMap<String, (f32, Option<f32>)>,
     locked_all: BTreeSet<String>,
     locked_project_session: BTreeSet<String>,
     user_global_hue_band_deg: f64,
+    alpha_min: BTreeMap<String, f32>,
     constraints: BTreeMap<String, Vec<ContrastConstraint>>,
     cached_overrides: Vec<(Origin, f32, ThemeOverrideRequest)>,
     pub diagnostics: Vec<ThemeDiagnostic>,
@@ -294,15 +316,13 @@ impl ThemeTokenStore {
 
         let mut defaults_light = BTreeMap::new();
         for (k, entry) in &doc.themes.light {
-            let allow_alpha = k == "overlay";
-            let color = parse_raw_color_entry(entry, allow_alpha)?;
+            let color = parse_raw_color_entry(entry, token_allows_alpha(k))?;
             defaults_light.insert(k.clone(), color);
         }
 
         let mut defaults_dark = BTreeMap::new();
         for (k, entry) in &doc.themes.dark {
-            let allow_alpha = k == "overlay";
-            let color = parse_raw_color_entry(entry, allow_alpha)?;
+            let color = parse_raw_color_entry(entry, token_allows_alpha(k))?;
             defaults_dark.insert(k.clone(), color);
         }
 
@@ -316,10 +336,8 @@ impl ThemeTokenStore {
             syntax_dark.insert(k.clone(), parse_raw_color_entry(entry, false)?);
         }
 
-        let mut ring0_lights = BTreeMap::new();
-        for (k, entry) in &doc.ring0_scope.health_lights {
-            ring0_lights.insert(k.clone(), parse_raw_color_entry(entry, false)?);
-        }
+        let scrim_light = parse_raw_color_entry(&doc.materials.scrim.light, true)?;
+        let scrim_dark = parse_raw_color_entry(&doc.materials.scrim.dark, true)?;
 
         let mut geometry_bounds = BTreeMap::new();
         for (k, g) in &doc.geometry {
@@ -342,13 +360,15 @@ impl ThemeTokenStore {
         };
 
         let default_geometry = GeometryTokens {
-            radius: geom_num("radius", 6.0),
+            radius_overlay: geom_num("radius-overlay", 24.0),
+            radius_card: geom_num("radius-card", 16.0),
+            radius_block: geom_num("radius-block", 10.0),
             space_unit: geom_num("space-unit", 4.0),
             font_sans: geom_str("font-sans", "system-ui, -apple-system, sans-serif"),
             font_mono: geom_str("font-mono", "ui-monospace, monospace"),
             text_base: geom_num("text-base", 13.0),
-            ring0_bar_height: geom_num("ring0-bar-height", 28.0),
-            sidebar_left_width: geom_num("sidebar-left-width", 260.0),
+            host_island_height: geom_num("host-island-height", 36.0),
+            sidebar_left_width: geom_num("sidebar-left-width", 264.0),
             sidebar_right_width: geom_num("sidebar-right-width", 320.0),
             panel_bottom_height: geom_num("panel-bottom-height", 220.0),
         };
@@ -374,10 +394,14 @@ impl ThemeTokenStore {
             defaults_dark,
             syntax_light,
             syntax_dark,
-            ring0_lights,
+            scrim_light,
+            scrim_dark,
             tone_map: doc.tone_map,
             active_geometry: default_geometry.clone(),
+            frame_geometry: default_geometry.clone(),
+            font_scale: 1.0,
             default_geometry,
+            geometry_count: doc.geometry.len(),
             geometry_bounds,
             locked_all: doc.override_clamp.locked.all_origins.into_iter().collect(),
             locked_project_session: doc
@@ -387,6 +411,7 @@ impl ThemeTokenStore {
                 .into_iter()
                 .collect(),
             user_global_hue_band_deg: doc.override_clamp.locked.user_global_hue_band_deg,
+            alpha_min: doc.override_clamp.color.alpha_min,
             constraints,
             cached_overrides: Vec::new(),
             diagnostics: Vec::new(),
@@ -402,11 +427,30 @@ impl ThemeTokenStore {
     }
 
     pub fn total_token_count(&self) -> usize {
-        self.semantic_order.len() + 9
+        self.semantic_order.len() + self.geometry_count
     }
 
+    /// Geometry for layout, with the font scale applied to `text_base`.
     pub fn geometry(&self) -> &GeometryTokens {
-        &self.active_geometry
+        &self.frame_geometry
+    }
+
+    /// Multiplies `text_base` after the override clamp, so a larger reading size reaches every
+    /// layout without lifting the cap on theme overrides. The scale is clamped to
+    /// `FONT_SCALE_RANGE` and survives override changes. Returns the scale in effect.
+    pub fn set_font_scale(&mut self, scale: f32) -> f32 {
+        self.font_scale = if scale.is_finite() {
+            scale.clamp(*FONT_SCALE_RANGE.start(), *FONT_SCALE_RANGE.end())
+        } else {
+            1.0
+        };
+        self.sync_frame_geometry();
+        self.font_scale
+    }
+
+    fn sync_frame_geometry(&mut self) {
+        self.frame_geometry = self.active_geometry.clone();
+        self.frame_geometry.text_base *= self.font_scale;
     }
 
     pub fn color(&self, mode: ThemeMode, token: &str) -> Color {
@@ -426,14 +470,15 @@ impl ThemeTokenStore {
         };
         map.get(role)
             .copied()
-            .unwrap_or_else(|| self.color(mode, "code-foreground"))
+            .unwrap_or_else(|| self.color(mode, "ink"))
     }
 
-    pub fn ring0_health_color(&self, state: &str) -> Color {
-        self.ring0_lights
-            .get(state)
-            .copied()
-            .unwrap_or_else(|| Color::rgb(86, 175, 109))
+    /// Translucent fill that dims the stage under a modal. Host only, so overrides never reach it.
+    pub fn scrim(&self, mode: ThemeMode) -> Color {
+        match mode {
+            ThemeMode::Light => self.scrim_light,
+            ThemeMode::Dark => self.scrim_dark,
+        }
     }
 
     /// Maps a `ViewSpec` `Tone` to the host semantic color token.
@@ -446,7 +491,7 @@ impl ThemeTokenStore {
             Tone::Warning => "warning",
             Tone::Danger => "danger",
         };
-        let token = self.tone_map.get(key).map_or("foreground", String::as_str);
+        let token = self.tone_map.get(key).map_or("ink", String::as_str);
         self.color(mode, token)
     }
 
@@ -455,6 +500,7 @@ impl ThemeTokenStore {
         self.active_light = self.defaults_light.clone();
         self.active_dark = self.defaults_dark.clone();
         self.active_geometry = self.default_geometry.clone();
+        self.sync_frame_geometry();
         self.cached_overrides.clear();
         self.diagnostics.clear();
     }
@@ -489,9 +535,10 @@ impl ThemeTokenStore {
         for (origin, viewport_h, req) in &cached {
             self.apply_overrides_inner(*origin, mode, *viewport_h, req);
         }
+        self.sync_frame_geometry();
     }
 
-    /// Applies U0 color and geometry overrides in one deterministic clamping pass.
+    /// Applies color and geometry overrides in one deterministic clamping pass.
     pub fn apply_overrides(
         &mut self,
         origin: Origin,
@@ -502,6 +549,7 @@ impl ThemeTokenStore {
         self.cached_overrides
             .push((origin, viewport_height, req.clone()));
         self.apply_overrides_inner(origin, mode, viewport_height, req);
+        self.sync_frame_geometry();
     }
 
     fn apply_overrides_inner(
@@ -531,8 +579,8 @@ impl ThemeTokenStore {
                 });
                 continue;
             }
-            let parsed = match parse_override_color(raw_val) {
-                Ok(c) => c,
+            let parsed = match parse_override_color(raw_val, token_allows_alpha(token)) {
+                Ok(c) => self.clamp_alpha(mode, req, token, raw_val, c),
                 Err(code) => {
                     self.diagnostics.push(ThemeDiagnostic {
                         code: code.to_owned(),
@@ -613,7 +661,7 @@ impl ThemeTokenStore {
                 continue;
             }
             let (min_v, max_v) = if token == "panel-bottom-height" {
-                let max_panel = (0.6 * (viewport_height - 28.0)).max(120.0);
+                let max_panel = (0.6 * (viewport_height - HOST_SAFE_BOTTOM)).max(120.0);
                 (120.0, max_panel)
             } else if let Some(&(lo, Some(hi))) = self.geometry_bounds.get(token) {
                 (lo, hi)
@@ -635,7 +683,9 @@ impl ThemeTokenStore {
                 });
             }
             match token.as_str() {
-                "radius" => self.active_geometry.radius = clamped,
+                "radius-overlay" => self.active_geometry.radius_overlay = clamped,
+                "radius-card" => self.active_geometry.radius_card = clamped,
+                "radius-block" => self.active_geometry.radius_block = clamped,
                 "space-unit" => self.active_geometry.space_unit = clamped,
                 "text-base" => self.active_geometry.text_base = clamped,
                 "sidebar-left-width" => self.active_geometry.sidebar_left_width = clamped,
@@ -676,7 +726,39 @@ impl ThemeTokenStore {
         });
     }
 
-    fn default_color(&self, mode: ThemeMode, token: &str) -> Color {
+    /// Raises the alpha of a translucent override to the token's floor and records `alpha_clamped`.
+    fn clamp_alpha(
+        &mut self,
+        mode: ThemeMode,
+        req: &ThemeOverrideRequest,
+        token: &str,
+        raw_val: &str,
+        color: Color,
+    ) -> Color {
+        let Some(&min) = self.alpha_min.get(token) else {
+            return color;
+        };
+        let floor = (min.clamp(0.0, 1.0) * 255.0).round() as u8;
+        if color.a >= floor {
+            return color;
+        }
+        let applied = Color { a: floor, ..color };
+        self.diagnostics.push(ThemeDiagnostic {
+            code: "alpha_clamped".to_owned(),
+            token: token.to_owned(),
+            theme: mode.as_str().to_owned(),
+            requested: raw_val.to_owned(),
+            applied: applied.to_css(),
+            pair: None,
+            ratio_before: None,
+            ratio_after: None,
+            plugin_id: req.plugin_id.clone(),
+        });
+        applied
+    }
+
+    /// Built-in value of `token` in `mode`. Overrides never reach it, so the host islands read it.
+    pub fn default_color(&self, mode: ThemeMode, token: &str) -> Color {
         let map = match mode {
             ThemeMode::Light => &self.defaults_light,
             ThemeMode::Dark => &self.defaults_dark,
@@ -701,10 +783,12 @@ impl ThemeTokenStore {
 
     fn geometry_current_value(&self, token: &str) -> Option<f32> {
         match token {
-            "radius" => Some(self.active_geometry.radius),
+            "radius-overlay" => Some(self.active_geometry.radius_overlay),
+            "radius-card" => Some(self.active_geometry.radius_card),
+            "radius-block" => Some(self.active_geometry.radius_block),
             "space-unit" => Some(self.active_geometry.space_unit),
             "text-base" => Some(self.active_geometry.text_base),
-            "ring0-bar-height" => Some(self.active_geometry.ring0_bar_height),
+            "host-island-height" => Some(self.active_geometry.host_island_height),
             "sidebar-left-width" => Some(self.active_geometry.sidebar_left_width),
             "sidebar-right-width" => Some(self.active_geometry.sidebar_right_width),
             "panel-bottom-height" => Some(self.active_geometry.panel_bottom_height),
@@ -797,14 +881,26 @@ impl ThemeTokenStore {
 
     fn minimal_fallback() -> Self {
         let mut light = BTreeMap::new();
-        light.insert("background".to_owned(), Color::rgb(255, 255, 255));
-        light.insert("foreground".to_owned(), Color::rgb(11, 15, 19));
-        light.insert("ring0-bar".to_owned(), Color::rgb(10, 36, 60));
-        light.insert("ring0-bar-foreground".to_owned(), Color::rgb(241, 248, 255));
-        light.insert("ring0-bar-border".to_owned(), Color::rgb(155, 183, 212));
-        let mut dark = light.clone();
-        dark.insert("background".to_owned(), Color::rgb(14, 18, 22));
-        dark.insert("foreground".to_owned(), Color::rgb(241, 244, 246));
+        light.insert("paper".to_owned(), Color::rgb(252, 253, 254));
+        light.insert("ink".to_owned(), Color::rgb(21, 26, 31));
+        let mut dark = BTreeMap::new();
+        dark.insert("paper".to_owned(), Color::rgb(18, 21, 24));
+        dark.insert("ink".to_owned(), Color::rgb(238, 240, 243));
+        dark.insert("card-raised".to_owned(), Color::rgb(33, 37, 42));
+        dark.insert("accent".to_owned(), Color::rgb(155, 183, 212));
+        let geometry = GeometryTokens {
+            radius_overlay: 24.0,
+            radius_card: 16.0,
+            radius_block: 10.0,
+            space_unit: 4.0,
+            font_sans: "system-ui, sans-serif".to_owned(),
+            font_mono: "ui-monospace, monospace".to_owned(),
+            text_base: 13.0,
+            host_island_height: 36.0,
+            sidebar_left_width: 264.0,
+            sidebar_right_width: 320.0,
+            panel_bottom_height: 220.0,
+        };
         Self {
             anchor_hex: "#9BB7D4".to_owned(),
             semantic_order: Vec::new(),
@@ -814,34 +910,19 @@ impl ThemeTokenStore {
             active_dark: dark,
             syntax_light: BTreeMap::new(),
             syntax_dark: BTreeMap::new(),
-            ring0_lights: BTreeMap::new(),
+            scrim_light: Color::rgba(15, 23, 31, 71),
+            scrim_dark: Color::rgba(0, 0, 0, 128),
             tone_map: BTreeMap::new(),
-            default_geometry: GeometryTokens {
-                radius: 6.0,
-                space_unit: 4.0,
-                font_sans: "system-ui, sans-serif".to_owned(),
-                font_mono: "ui-monospace, monospace".to_owned(),
-                text_base: 13.0,
-                ring0_bar_height: 28.0,
-                sidebar_left_width: 260.0,
-                sidebar_right_width: 320.0,
-                panel_bottom_height: 220.0,
-            },
-            active_geometry: GeometryTokens {
-                radius: 6.0,
-                space_unit: 4.0,
-                font_sans: "system-ui, sans-serif".to_owned(),
-                font_mono: "ui-monospace, monospace".to_owned(),
-                text_base: 13.0,
-                ring0_bar_height: 28.0,
-                sidebar_left_width: 260.0,
-                sidebar_right_width: 320.0,
-                panel_bottom_height: 220.0,
-            },
+            default_geometry: geometry.clone(),
+            frame_geometry: geometry.clone(),
+            font_scale: 1.0,
+            active_geometry: geometry,
+            geometry_count: 0,
             geometry_bounds: BTreeMap::new(),
             locked_all: BTreeSet::new(),
             locked_project_session: BTreeSet::new(),
             user_global_hue_band_deg: 20.0,
+            alpha_min: BTreeMap::new(),
             constraints: BTreeMap::new(),
             cached_overrides: Vec::new(),
             diagnostics: Vec::new(),
@@ -968,12 +1049,17 @@ fn parse_raw_color_entry(entry: &RawColorEntry, allow_alpha: bool) -> Result<Col
     }
 }
 
-fn parse_override_color(raw: &str) -> Result<Color, &'static str> {
+/// Only glass and separator tokens may carry alpha. Every other token is opaque.
+fn token_allows_alpha(token: &str) -> bool {
+    token.starts_with("glass-") || token == "sep" || token.starts_with("sep-")
+}
+
+fn parse_override_color(raw: &str, allow_alpha: bool) -> Result<Color, &'static str> {
     let trimmed = raw.trim();
     if trimmed.starts_with('#') {
-        parse_hex(trimmed, false)
+        parse_hex(trimmed, allow_alpha)
     } else if trimmed.starts_with("oklch(") {
-        parse_oklch(trimmed, false)
+        parse_oklch(trimmed, allow_alpha)
     } else {
         Err("invalid_color")
     }
@@ -1038,7 +1124,7 @@ fn parse_rgba(raw: &str, allow_alpha: bool) -> Result<Color, &'static str> {
     if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) || (!allow_alpha && alpha < 1.0) {
         return Err("invalid_color");
     }
-    Ok(Color::rgb(r, g, b).with_alpha(alpha))
+    Ok(Color::rgb(r, g, b).faded(alpha))
 }
 
 fn parse_oklch(raw: &str, allow_alpha: bool) -> Result<Color, &'static str> {
@@ -1078,7 +1164,7 @@ fn parse_oklch(raw: &str, allow_alpha: bool) -> Result<Color, &'static str> {
         return Err("invalid_color");
     }
     let color = Oklch { l, c, h }.to_srgb_gamut();
-    Ok(color.with_alpha(alpha as f32))
+    Ok(color.faded(alpha as f32))
 }
 
 #[derive(Deserialize)]
@@ -1086,7 +1172,7 @@ struct RawThemeFile {
     anchor: RawAnchor,
     semantic_order: Vec<String>,
     themes: RawThemes,
-    ring0_scope: RawRing0Scope,
+    materials: RawMaterials,
     tone_map: BTreeMap<String, String>,
     syntax: RawThemes,
     geometry: BTreeMap<String, RawGeometryEntry>,
@@ -1112,8 +1198,14 @@ struct RawColorEntry {
 }
 
 #[derive(Deserialize)]
-struct RawRing0Scope {
-    health_lights: BTreeMap<String, RawColorEntry>,
+struct RawMaterials {
+    scrim: RawModeColor,
+}
+
+#[derive(Deserialize)]
+struct RawModeColor {
+    light: RawColorEntry,
+    dark: RawColorEntry,
 }
 
 #[derive(Deserialize)]
@@ -1138,6 +1230,7 @@ struct RawLocked {
 
 #[derive(Deserialize)]
 struct RawColorClamp {
+    alpha_min: BTreeMap<String, f32>,
     constraints: BTreeMap<String, Vec<RawConstraint>>,
 }
 
@@ -1151,33 +1244,94 @@ struct RawConstraint {
 mod tests {
     use super::*;
 
+    fn request(
+        plugin_id: &str,
+        colors: &[(&str, &str)],
+        geometry: &[(&str, f32)],
+    ) -> ThemeOverrideRequest {
+        ThemeOverrideRequest {
+            plugin_id: plugin_id.to_owned(),
+            colors: colors
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            geometry: geometry
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), *v))
+                .collect(),
+        }
+    }
+
+    fn has_diag(store: &ThemeTokenStore, code: &str, token: &str) -> bool {
+        store
+            .diagnostics
+            .iter()
+            .any(|d| d.code == code && d.token == token)
+    }
+
     #[test]
-    fn loads_all_55_tokens_and_cerulean_anchor() {
+    fn font_scale_multiplies_text_base_after_the_override_clamp() {
+        let mut store = ThemeTokenStore::from_embedded();
+        let defaults = store.geometry().clone();
+        assert_eq!(store.set_font_scale(1.0), 1.0);
+        assert_eq!(store.geometry(), &defaults);
+        assert_eq!(store.set_font_scale(3.0), *FONT_SCALE_RANGE.end());
+        assert_eq!(store.set_font_scale(0.5), *FONT_SCALE_RANGE.start());
+        assert_eq!(store.set_font_scale(f32::INFINITY), 1.0);
+
+        store.set_font_scale(1.3);
+        assert!((store.geometry().text_base - 16.9).abs() < 1e-4);
+        assert_eq!(store.geometry().space_unit, defaults.space_unit);
+        // An override stays under its own cap and the scale applies on top of it.
+        let big = request("example.theme", &[], &[("text-base", 40.0)]);
+        store.apply_overrides(Origin::Project, ThemeMode::Light, 900.0, &big);
+        assert!(has_diag(&store, "geometry_clamped", "text-base"));
+        assert!((store.geometry().text_base - 16.0 * 1.3).abs() < 1e-4);
+        store.replay_overrides_for_mode(ThemeMode::Dark);
+        assert!((store.geometry().text_base - 16.0 * 1.3).abs() < 1e-4);
+        store.reset_overrides();
+        assert!((store.geometry().text_base - 16.9).abs() < 1e-4);
+        store.set_font_scale(1.0);
+        assert_eq!(store.geometry(), &defaults);
+    }
+
+    #[test]
+    fn loads_semantic_tokens_radius_ladder_and_cerulean_anchor() {
         let store = ThemeTokenStore::from_embedded();
         assert_eq!(store.anchor_hex(), "#9BB7D4");
-        assert_eq!(store.semantic_token_names().len(), 46);
-        assert_eq!(store.total_token_count(), 55);
-        assert_eq!(store.color(ThemeMode::Dark, "primary").to_hex(), "#9BB7D4");
-        assert_eq!(store.color(ThemeMode::Light, "primary").to_hex(), "#2C6192");
+        assert_eq!(store.semantic_token_names().len(), 25);
+        assert_eq!(store.total_token_count(), 36);
+        assert_eq!(store.color(ThemeMode::Dark, "accent").to_hex(), "#9BB7D4");
+        assert_eq!(store.color(ThemeMode::Light, "accent").to_hex(), "#2666A2");
+        assert_eq!(store.color(ThemeMode::Light, "paper").to_hex(), "#FCFDFE");
+        assert_eq!(store.color(ThemeMode::Dark, "canvas").to_hex(), "#0A0D10");
+        let geom = store.geometry();
         assert_eq!(
-            store.color(ThemeMode::Light, "ring0-bar").to_hex(),
-            "#0A243C"
+            (geom.radius_overlay, geom.radius_card, geom.radius_block),
+            (24.0, 16.0, 10.0)
         );
-        assert_eq!(
-            store.color(ThemeMode::Dark, "ring0-bar").to_hex(),
-            "#0A243C"
-        );
-        assert_eq!(store.geometry().ring0_bar_height, 28.0);
+        assert_eq!(geom.capsule(28.0), 14.0);
+        assert_eq!(geom.concentric(geom.radius_overlay, 10.0), 14.0);
+        assert_eq!(geom.host_island_height, 36.0);
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            for name in store.semantic_token_names() {
+                let translucent = token_allows_alpha(name);
+                assert_eq!(store.color(mode, name).a < 255, translucent, "{name}");
+            }
+            assert!(store.scrim(mode).a < 255);
+        }
     }
 
     #[test]
     fn all_default_contrast_constraints_pass_in_both_themes() {
         let store = ThemeTokenStore::from_embedded();
+        assert!(!store.constraints.is_empty());
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
             for (fg_tok, list) in &store.constraints {
                 let fg = store.color(mode, fg_tok);
                 for c in list {
                     let bg = store.color(mode, &c.against);
+                    assert!(fg.a == 255 && bg.a == 255, "{fg_tok} on {}", c.against);
                     let ratio = fg.contrast_ratio(bg);
                     assert!(
                         ratio >= c.min,
@@ -1192,140 +1346,122 @@ mod tests {
     }
 
     #[test]
-    fn ring0_locks_reject_overrides_and_contrast_clamp_terminates() {
-        let mut store = ThemeTokenStore::from_embedded();
-        let mut colors = BTreeMap::new();
-        colors.insert("ring0-bar".to_owned(), "#FFFFFF".to_owned());
-        colors.insert("overlay".to_owned(), "#000000".to_owned());
-        colors.insert("status-error".to_owned(), "#00FF00".to_owned());
-        colors.insert("muted-foreground".to_owned(), "#4A5056".to_owned());
-
-        let mut geometry = BTreeMap::new();
-        geometry.insert("ring0-bar-height".to_owned(), 64.0);
-        geometry.insert("sidebar-left-width".to_owned(), 999.0);
-
-        store.apply_overrides(
-            Origin::Project,
-            ThemeMode::Dark,
-            900.0,
-            &ThemeOverrideRequest {
-                plugin_id: "example.theme".to_owned(),
-                colors,
-                geometry,
-            },
-        );
-
-        assert_eq!(
-            store.color(ThemeMode::Dark, "ring0-bar").to_hex(),
-            "#0A243C"
-        );
-        assert_eq!(store.geometry().ring0_bar_height, 28.0);
-        assert_eq!(store.geometry().sidebar_left_width, 420.0);
-
-        let clamped_fg = store.color(ThemeMode::Dark, "muted-foreground");
-        let card = store.color(ThemeMode::Dark, "card");
-        assert!(clamped_fg.contrast_ratio(card) >= 4.5);
-        assert!(store.diagnostics.iter().any(|d| d.code == "token_locked"));
-        assert!(
-            store
-                .diagnostics
-                .iter()
-                .any(|d| d.code == "contrast_clamped")
-        );
-        assert!(
-            store
-                .diagnostics
-                .iter()
-                .any(|d| d.code == "geometry_clamped")
-        );
-    }
-
-    #[test]
-    fn rejects_non_opaque_override_colors_with_invalid_color() {
-        let mut store = ThemeTokenStore::from_embedded();
-        let mut colors = BTreeMap::new();
-        colors.insert(
-            "background".to_owned(),
-            "oklch(0.95 0.01 240 / 0.5)".to_owned(),
-        );
-        store.apply_overrides(
-            Origin::UserGlobal,
-            ThemeMode::Light,
-            800.0,
-            &ThemeOverrideRequest {
-                plugin_id: "alpha.theme".to_owned(),
-                colors,
-                geometry: BTreeMap::new(),
-            },
-        );
-        assert_eq!(
-            store.color(ThemeMode::Light, "background").to_hex(),
-            "#FFFFFF"
-        );
-        assert!(store.diagnostics.iter().any(|d| d.code == "invalid_color"));
+    fn theme_semantic_tokens_clamp_both_modes() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let mut store = ThemeTokenStore::from_embedded();
+            let host_ink = store.default_color(mode, "ink");
+            store.apply_overrides(
+                Origin::Project,
+                mode,
+                900.0,
+                &request(
+                    "example.theme",
+                    &[
+                        ("ink", "#7F7F7F"),
+                        ("ink-3", "#7F8388"),
+                        ("err", "#00FF00"),
+                        ("paper", "#FCFDFE80"),
+                        ("glass-thick", "oklch(0.5 0.01 250 / 0.3)"),
+                        ("sep", "#11223340"),
+                        ("background", "#FFFFFF"),
+                    ],
+                    &[
+                        ("host-island-height", 64.0),
+                        ("radius-overlay", 4.0),
+                        ("radius-card", 40.0),
+                        ("radius-block", 8.0),
+                        ("sidebar-left-width", 999.0),
+                    ],
+                ),
+            );
+            let m = mode.as_str();
+            for bg in ["canvas", "paper", "card", "card-raised", "well"] {
+                for fg in ["ink", "ink-3"] {
+                    let ratio = store.color(mode, fg).contrast_ratio(store.color(mode, bg));
+                    assert!(ratio >= 4.5, "{m} {fg} on {bg} got {ratio:.2}");
+                }
+            }
+            assert!(has_diag(&store, "contrast_clamped", "ink"), "{m}");
+            assert!(has_diag(&store, "contrast_clamped", "ink-3"), "{m}");
+            assert!(has_diag(&store, "token_locked", "err"), "{m}");
+            assert!(has_diag(&store, "invalid_color", "paper"), "{m}");
+            assert!(has_diag(&store, "alpha_clamped", "glass-thick"), "{m}");
+            assert!(has_diag(&store, "unknown_token", "background"), "{m}");
+            assert!(
+                has_diag(&store, "token_locked", "host-island-height"),
+                "{m}"
+            );
+            assert_eq!(store.color(mode, "err"), store.default_color(mode, "err"));
+            assert_eq!(
+                store.color(mode, "paper"),
+                store.default_color(mode, "paper")
+            );
+            assert_eq!(store.color(mode, "glass-thick").a, 204, "{m}");
+            assert_eq!(
+                store.color(mode, "sep"),
+                Color::rgba(0x11, 0x22, 0x33, 0x40)
+            );
+            assert_eq!(store.default_color(mode, "ink"), host_ink);
+            let geom = store.geometry();
+            assert_eq!(
+                (
+                    geom.radius_overlay,
+                    geom.radius_card,
+                    geom.radius_block,
+                    geom.host_island_height,
+                    geom.sidebar_left_width
+                ),
+                (20.0, 20.0, 8.0, 36.0, 420.0),
+                "{m}"
+            );
+        }
     }
 
     #[test]
     fn user_global_rejects_achromatic_status_override_and_replays_on_mode_switch() {
         let mut store = ThemeTokenStore::from_embedded();
-        let mut colors = BTreeMap::new();
-        colors.insert("status-error".to_owned(), "#808080".to_owned());
-        colors.insert("primary".to_owned(), "#1A4A76".to_owned());
         store.apply_overrides(
             Origin::UserGlobal,
             ThemeMode::Light,
             800.0,
-            &ThemeOverrideRequest {
-                plugin_id: "user.custom".to_owned(),
-                colors,
-                geometry: BTreeMap::new(),
-            },
+            &request(
+                "user.custom",
+                &[("err", "#808080"), ("accent", "#1A4A76")],
+                &[],
+            ),
         );
-        assert_eq!(
-            store.color(ThemeMode::Light, "status-error").to_hex(),
-            "#BE3939"
-        );
-        assert!(
-            store
-                .diagnostics
-                .iter()
-                .any(|d| d.code == "token_locked" && d.token == "status-error")
-        );
-        assert_eq!(store.color(ThemeMode::Light, "primary").to_hex(), "#1A4A76");
+        assert_eq!(store.color(ThemeMode::Light, "err").to_hex(), "#C92F33");
+        assert!(has_diag(&store, "token_locked", "err"));
+        assert_eq!(store.color(ThemeMode::Light, "accent").to_hex(), "#1A4A76");
 
         store.replay_overrides_for_mode(ThemeMode::Dark);
-        let dark_primary = store.color(ThemeMode::Dark, "primary");
-        let dark_bg = store.color(ThemeMode::Dark, "background");
-        assert!(dark_primary.contrast_ratio(dark_bg) >= 4.5);
+        let dark_accent = store.color(ThemeMode::Dark, "accent");
+        let dark_paper = store.color(ThemeMode::Dark, "paper");
+        assert!(dark_accent.contrast_ratio(dark_paper) >= 4.5);
     }
 
     #[test]
     fn background_contrast_adjustment_rechecks_other_foregrounds_on_same_bg() {
         let mut store = ThemeTokenStore::from_embedded();
-        let mut colors = BTreeMap::new();
-        colors.insert("card".to_owned(), "#7A7E85".to_owned());
         store.apply_overrides(
             Origin::Project,
             ThemeMode::Light,
             800.0,
-            &ThemeOverrideRequest {
-                plugin_id: "bg.theme".to_owned(),
-                colors,
-                geometry: BTreeMap::new(),
-            },
+            &request("bg.theme", &[("card", "#7A7E85")], &[]),
         );
         let card = store.color(ThemeMode::Light, "card");
-        assert!(
-            store
-                .color(ThemeMode::Light, "foreground")
-                .contrast_ratio(card)
-                >= 4.5
-        );
-        assert!(
-            store
-                .color(ThemeMode::Light, "muted-foreground")
-                .contrast_ratio(card)
-                >= 4.5
-        );
+        for fg in ["ink", "ink-2", "ink-3", "accent-ink"] {
+            assert!(
+                store.color(ThemeMode::Light, fg).contrast_ratio(card) >= 4.5,
+                "{fg}"
+            );
+        }
+    }
+
+    #[test]
+    fn faded_scales_existing_alpha() {
+        assert_eq!(Color::rgb(1, 2, 3).faded(0.5).a, 128);
+        assert_eq!(Color::rgba(1, 2, 3, 100).faded(0.5).a, 50);
+        assert_eq!(Color::rgba(1, 2, 3, 100).faded(2.0).a, 100);
     }
 }

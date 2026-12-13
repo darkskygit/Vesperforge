@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-/// Health classification shown by the Ring 0 capsule and plugin popover.
+/// Health classification shown by the host menu and its button.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginHealthState {
@@ -99,7 +99,7 @@ impl PluginHealthRecord {
     }
 }
 
-/// Aggregated counts displayed in the 28 px Ring 0 bar.
+/// Counts of plugins in each health state.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthSummary {
     pub healthy: usize,

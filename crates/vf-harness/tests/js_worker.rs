@@ -15,7 +15,7 @@ use vf_harness::ext::breaker::Health;
 use vf_harness::ext::reload::{PluginHost, PluginPreview, ReloadStage};
 use vf_harness::ext::trust::TrustStore;
 use vf_harness::ext::{Registry, ToolCtx, ToolOutput};
-use vf_harness::sandbox::{SandboxKind, SandboxPolicy, default_backend};
+use vf_harness::sandbox::{RunPolicy, SandboxKind, SandboxPolicy, default_backend};
 use vf_harness_proto::tree::SessionAddr;
 
 const BIN: &str = env!("CARGO_BIN_EXE_vesperforge-harness");
@@ -155,8 +155,14 @@ async fn failed_js_self_test_retains_the_previous_revision() {
         .tool("test.echo")
         .unwrap();
     assert_eq!(
-        tool.call(json!({"value": "retained"}), &ToolCtx { workspace })
-            .await,
+        tool.call(
+            json!({"value": "retained"}),
+            &ToolCtx {
+                workspace,
+                run: RunPolicy::HOST
+            }
+        )
+        .await,
         ToolOutput::ok("test.echo:retained"),
     );
 }
@@ -184,6 +190,7 @@ async fn js_execution_limits_count_toward_the_circuit_breaker() {
             .unwrap();
         let ctx = ToolCtx {
             workspace: workspace.clone(),
+            run: RunPolicy::HOST,
         };
         let breaker = host.breaker_for(&workspace).unwrap();
         for strike in 1..=3 {
@@ -272,8 +279,14 @@ async fn js_worker_inherits_the_core_os_sandbox_and_workspace_scope() {
         .tool("test.echo")
         .unwrap();
     assert_eq!(
-        tool.call(json!({"value": "scoped"}), &ToolCtx { workspace })
-            .await,
+        tool.call(
+            json!({"value": "scoped"}),
+            &ToolCtx {
+                workspace,
+                run: RunPolicy::HOST
+            }
+        )
+        .await,
         ToolOutput::ok("test.echo:scoped"),
     );
     assert!(!output_path.exists());
@@ -289,9 +302,15 @@ async fn js_worker_inherits_the_core_os_sandbox_and_workspace_scope() {
             .is_none()
     );
     assert!(
-        tool.call(json!({}), &ToolCtx { workspace: other })
-            .await
-            .is_error
+        tool.call(
+            json!({}),
+            &ToolCtx {
+                workspace: other,
+                run: RunPolicy::HOST
+            }
+        )
+        .await
+        .is_error
     );
 }
 

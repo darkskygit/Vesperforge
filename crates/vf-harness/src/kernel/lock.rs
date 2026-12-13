@@ -1,11 +1,17 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-/// First bytes of the lock file of a process that speaks the current file write lock protocol.
-/// An older build leaves its lock file empty.
-const PROTOCOL_MARK: &[u8] = b"v2\n";
 const HANDOFF: &str = "protocol-handoff.lock";
+
+/// First bytes of the lock file of a process that speaks the current write protocol
+/// (`db::WRITE_LOCK_PROTOCOL`). The first build leaves its lock file empty. A later build that
+/// marks its lock with another protocol treats every other mark as an older build, so a process
+/// on either side refuses to start while the other lives.
+fn protocol_mark() -> Vec<u8> {
+    format!("v{}\n", super::db::WRITE_LOCK_PROTOCOL).into_bytes()
+}
 
 /// An exclusive OS file lock on `proc-<owner>.lock`.
 ///
@@ -22,9 +28,10 @@ impl ProcLock {
     /// Takes the lock for this process. Fails if another holder has it, or if a live process of
     /// an older build holds a lock in `locks_dir`.
     ///
-    /// The older build takes file write locks under other keys, so the two cannot share a data
-    /// directory. The protocol mark is written and the other holders are checked under the
-    /// handoff lock, so two current processes that start together always see each other's mark.
+    /// An older build takes file write locks under other keys and does not know the member rules,
+    /// so the two cannot share a data directory. The protocol mark is written and the other
+    /// holders are checked under the handoff lock, so two current processes that start together
+    /// always see each other's mark.
     pub fn acquire(locks_dir: &Path, owner: &str) -> io::Result<Self> {
         let _handoff = handoff(locks_dir)?;
         let Some(mut lock) = Self::try_take(locks_dir, owner, true)? else {
@@ -65,7 +72,7 @@ impl ProcLock {
             return Ok(());
         };
         file.set_len(0)?;
-        file.write_all(PROTOCOL_MARK)?;
+        file.write_all(&protocol_mark())?;
         file.flush()
     }
 
@@ -128,6 +135,49 @@ impl ProcLock {
     }
 }
 
+/// Waits on a helper thread for an OS lock on `path`, shared or exclusive, and returns the open
+/// file that holds it. Dropping the future stops the wait. The lock file keeps its inode across
+/// holders, and the OS releases the lock when its holder exits.
+pub(crate) async fn wait_for_lock(path: PathBuf, shared: bool) -> io::Result<File> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("vf-file-lock".to_owned())
+        .spawn(move || {
+            let result = (|| {
+                if let Some(dir) = path.parent() {
+                    fs::create_dir_all(dir)?;
+                }
+                let file = OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(&path)?;
+                while !send.is_closed() {
+                    let taken = if shared {
+                        file.try_lock_shared()
+                    } else {
+                        file.try_lock()
+                    };
+                    match taken {
+                        Ok(()) => return Ok(file),
+                        Err(TryLockError::WouldBlock) => {
+                            std::thread::park_timeout(Duration::from_millis(10));
+                        }
+                        Err(TryLockError::Error(err))
+                            if err.kind() == io::ErrorKind::Interrupted => {}
+                        Err(TryLockError::Error(err)) => return Err(err),
+                    }
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "file lock request cancelled",
+                ))
+            })();
+            let _ = send.send(result);
+        })?;
+    receive.await.map_err(io::Error::other)?
+}
+
 /// Holds the handoff lock until the returned file is dropped.
 fn handoff(locks_dir: &Path) -> io::Result<File> {
     fs::create_dir_all(locks_dir)?;
@@ -140,8 +190,9 @@ fn handoff(locks_dir: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// Fails when a live process holds a `proc-*.lock` without the protocol mark.
+/// Fails when a live process holds a `proc-*.lock` without the current protocol mark.
 fn reject_legacy_holders(locks_dir: &Path, own: &Path) -> io::Result<()> {
+    let mark = protocol_mark();
     for entry in fs::read_dir(locks_dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -161,10 +212,9 @@ fn reject_legacy_holders(locks_dir: &Path, own: &Path) -> io::Result<()> {
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(err)) => return Err(err),
         }
-        let mut head = Vec::with_capacity(PROTOCOL_MARK.len());
-        file.take(PROTOCOL_MARK.len() as u64)
-            .read_to_end(&mut head)?;
-        if head != PROTOCOL_MARK {
+        let mut head = Vec::with_capacity(mark.len());
+        file.take(mark.len() as u64).read_to_end(&mut head)?;
+        if head != mark {
             return Err(io::Error::other(format!(
                 "a running process of an older build holds {name}. Stop it before starting this build on the same data directory"
             )));
@@ -213,22 +263,24 @@ mod tests {
     }
 
     #[test]
-    fn live_unmarked_lock_blocks_start_and_marked_locks_coexist() {
+    fn live_older_lock_blocks_start_and_current_marks_coexist() {
         let dir = tempfile::tempdir().unwrap_or_else(|err| panic!("tempdir: {err}"));
         let legacy_path = dir.path().join("proc-legacy.lock");
-        let legacy =
-            std::fs::File::create(&legacy_path).unwrap_or_else(|err| panic!("create: {err}"));
-        legacy.lock().unwrap_or_else(|err| panic!("lock: {err}"));
-        let refused = ProcLock::acquire(dir.path(), "current-1").err();
-        assert!(refused.is_some_and(|err| err.to_string().contains("older build")));
-        assert!(!dir.path().join("proc-current-1.lock").exists());
-        drop(legacy);
+        for older in [&b""[..], b"v2\n"] {
+            std::fs::write(&legacy_path, older).unwrap_or_else(|err| panic!("write: {err}"));
+            let legacy =
+                std::fs::File::open(&legacy_path).unwrap_or_else(|err| panic!("open: {err}"));
+            legacy.lock().unwrap_or_else(|err| panic!("lock: {err}"));
+            let refused = ProcLock::acquire(dir.path(), "current-1").err();
+            assert!(refused.is_some_and(|err| err.to_string().contains("older build")));
+            assert!(!dir.path().join("proc-current-1.lock").exists());
+        }
         let first =
             ProcLock::acquire(dir.path(), "current-1").unwrap_or_else(|err| panic!("{err}"));
         let second =
             ProcLock::acquire(dir.path(), "current-2").unwrap_or_else(|err| panic!("{err}"));
         let mark = std::fs::read(dir.path().join("proc-current-2.lock")).unwrap_or_default();
-        assert_eq!(mark, b"v2\n");
+        assert_eq!(mark, b"v3\n");
         let claimed =
             ProcLock::claim_dead(dir.path(), "legacy").unwrap_or_else(|err| panic!("{err}"));
         assert!(

@@ -19,7 +19,8 @@ use vf_harness::kernel::model::{
 };
 use vf_harness::kernel::{Cursor, EventStream, HostInjection, KernelConfig, SessionKernel, db};
 use vf_harness_proto::events::{
-    ApprovalDecision, ApprovalId, ContentPart, Envelope, KernelCommand, RunPhase, ServerEvent,
+    ApprovalDecision, ApprovalId, ApprovalSource, ContentPart, Envelope, KernelCommand, RunPhase,
+    ServerEvent, WaitFor, WaitKind,
 };
 use vf_harness_proto::tree::{ExecClass, NodeKind, OpId, SessionAddr};
 
@@ -33,6 +34,7 @@ enum Mode {
     HoldPostTool,
     ExhaustSpawns,
     ExhaustTools,
+    Park,
 }
 
 struct Script {
@@ -112,6 +114,7 @@ impl LoopDriver for Script {
                 first
             };
             Ok(match input.phase {
+                DriverPhase::Ready if self.mode == Mode::Park => Directive::Park {},
                 DriverPhase::Ready if self.mode == Mode::ExhaustSpawns && input.depth > 0 => {
                     Directive::Finish {}
                 }
@@ -249,6 +252,7 @@ fn open(dir: &Path, script: &Arc<Script>) -> SessionKernel {
         data_dir: dir.into(),
         model: script.clone(),
         registry: Arc::new(Registry::new(items)),
+        streams: None,
     })
     .unwrap()
 }
@@ -342,7 +346,7 @@ impl Turn {
         assert_eq!(parent.approvals, child_view.approvals);
         assert_eq!(parent.approvals.len(), 1);
         assert_eq!(parent.approvals[0].approval, approval);
-        assert_eq!(parent.approvals[0].run_id, run_id);
+        assert_eq!(parent.approvals[0].source.run_id, run_id);
         assert!(
             self.kernel
                 .attach(&child, HostInjection::default())
@@ -495,6 +499,124 @@ async fn child_uses_parent_guards_and_delivers_one_durable_result() {
         assert_eq!(resumed.tool_calls_left, inputs[0].tool_calls_left - 1);
         assert_eq!(resumed.subtasks_left, inputs[0].subtasks_left - 1);
     }
+}
+
+#[tokio::test]
+async fn approval_source_and_wait_survive_reload() {
+    for depth in [1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut turn = Turn::start(dir.path(), ToolDecision::AskHuman, depth, Mode::Normal).await;
+        let env = turn
+            .until(|e| matches!(e, ServerEvent::ApprovalRequested { .. }))
+            .await;
+        let ServerEvent::ApprovalRequested {
+            approval,
+            run_id,
+            branch_id,
+            principal,
+            ..
+        } = env.ev
+        else {
+            unreachable!()
+        };
+        let source = ApprovalSource {
+            addr: SessionAddr {
+                branch: branch_id,
+                ..turn.addr.clone()
+            },
+            run_id,
+            principal,
+        };
+        // A second kernel on the same database sees only what was committed.
+        let reloaded = open(dir.path(), &turn.script);
+        let mut addr = turn.addr.clone();
+        let mut lineage = Vec::new();
+        loop {
+            let view = turn.kernel.snapshot(&addr).unwrap();
+            assert_eq!(view, reloaded.snapshot(&addr).unwrap());
+            let run = view.run.as_ref().unwrap();
+            assert_eq!(run.status, "parked");
+            lineage.push(run.id.to_string());
+            let role = if lineage.len() == 1 { "root" } else { "child" };
+            assert_eq!(run.principal, format!("{role}:{}", lineage.join(">")));
+            assert_eq!(view.approvals.len(), 1);
+            assert_eq!(view.approvals[0].approval, approval);
+            assert_eq!(view.approvals[0].source, source);
+            if addr == source.addr {
+                assert_eq!(run.principal, source.principal);
+                let edge = WaitFor {
+                    kind: WaitKind::Approval,
+                    target: None,
+                    request_id: Some(approval.call_node_id),
+                };
+                assert_eq!(view.wait_for, vec![edge]);
+                break;
+            }
+            let [
+                WaitFor {
+                    kind: WaitKind::Join,
+                    target: Some(child),
+                    request_id: None,
+                },
+            ] = view.wait_for.as_slice()
+            else {
+                panic!("expected one join edge, got {:?}", view.wait_for);
+            };
+            addr.branch.clone_from(child);
+        }
+        assert_eq!(lineage.len(), usize::from(depth) + 1);
+        turn.kernel
+            .dispatch(resolve(&approval, ApprovalDecision::Allow))
+            .await
+            .unwrap();
+        turn.terminal(RunPhase::Done).await;
+        let branches = turn.kernel.snapshot(&turn.addr).unwrap().branches;
+        assert_eq!(branches.len(), usize::from(depth) + 1);
+        for branch in branches {
+            let addr = SessionAddr {
+                branch: branch.id,
+                ..turn.addr.clone()
+            };
+            for kernel in [&turn.kernel, &reloaded] {
+                let idle = kernel.snapshot(&addr).unwrap();
+                assert!(idle.run.is_none() && idle.approvals.is_empty());
+                assert!(idle.wait_for.is_empty());
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut turn = Turn::start(dir.path(), ToolDecision::Allow, 0, Mode::Park).await;
+    turn.until(|e| {
+        matches!(
+            e,
+            ServerEvent::RunState {
+                phase: RunPhase::Parked,
+                resume_turn_key: Some(_),
+                ..
+            }
+        )
+    })
+    .await;
+    let reloaded = open(dir.path(), &turn.script);
+    let view = turn.kernel.snapshot(&turn.addr).unwrap();
+    assert_eq!(view, reloaded.snapshot(&turn.addr).unwrap());
+    assert_eq!(view.run.unwrap().principal, format!("root:{}", turn.root));
+    assert!(view.approvals.is_empty());
+    let edge = WaitFor {
+        kind: WaitKind::User,
+        target: None,
+        request_id: None,
+    };
+    assert_eq!(view.wait_for, vec![edge]);
+    turn.kernel
+        .dispatch(KernelCommand::Cancel {
+            addr: turn.addr.clone(),
+        })
+        .await
+        .unwrap();
+    turn.terminal(RunPhase::Aborted).await;
+    assert!(reloaded.snapshot(&turn.addr).unwrap().wait_for.is_empty());
 }
 
 fn forwarded_updates(dir: &Path) -> i64 {
@@ -1015,6 +1137,7 @@ async fn mixed_host_injection_passes_only_guards_to_children_and_grandchildren()
                 contribution(Item::Guard(core.clone())),
                 contribution(Item::Tool(core.clone())),
             ])),
+            streams: None,
         })
         .unwrap();
         let addr = kernel

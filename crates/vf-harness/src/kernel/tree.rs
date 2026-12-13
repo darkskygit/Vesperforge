@@ -5,7 +5,7 @@ use serde_json::Value;
 use vf_harness_proto::events::{Envelope, ServerEvent};
 use vf_harness_proto::tree::{BlobRef, Branch, Node, NodeKind, SessionAddr};
 
-use super::{KernelError, db};
+use super::{KernelError, UsageView, WindowSource, db};
 
 pub(crate) struct SessionRow {
     pub id: i64,
@@ -145,16 +145,27 @@ fn node_from_row(row: &rusqlite::Row<'_>, session_uid: &str) -> rusqlite::Result
 }
 
 fn attach_blobs(conn: &Connection, node: &mut Node) -> Result<(), KernelError> {
+    // Content stored before sizes were kept has none.
     let mut stmt = conn.prepare_cached(
-        "SELECT slot, recipe_hash, content_hash, mime, byte_len FROM node_blob WHERE node_id = ?1 ORDER BY slot",
+        "SELECT b.slot, b.recipe_hash, b.content_hash, b.mime, b.byte_len, s.width, s.height
+         FROM node_blob b LEFT JOIN blob_image_size s ON s.content_hash = b.content_hash
+         WHERE b.node_id = ?1 ORDER BY b.slot",
     )?;
     let rows = stmt.query_map([node.id], |row| {
+        let size = |index| -> rusqlite::Result<Option<u32>> {
+            Ok(row
+                .get::<_, Option<i64>>(index)?
+                .and_then(|value| u32::try_from(value).ok()))
+        };
         Ok(BlobRef {
             slot: row.get(0)?,
             recipe_hash: hex(&row.get::<_, Vec<u8>>(1)?),
             content_hash: hex(&row.get::<_, Vec<u8>>(2)?),
             mime: row.get(3)?,
             byte_len: row.get::<_, i64>(4)?.max(0) as u64,
+            image_size: size(5)?
+                .zip(size(6)?)
+                .map(|(width, height)| [width, height]),
         })
     })?;
     for blob in rows {
@@ -205,6 +216,28 @@ pub(crate) fn path(
         attach_blobs(conn, node)?;
     }
     Ok(nodes)
+}
+
+/// Ids and kinds of every node from the root to `head`, oldest first. It reads no node body.
+pub(crate) fn path_kinds(
+    conn: &Connection,
+    head: i64,
+) -> Result<Vec<(i64, NodeKind)>, KernelError> {
+    let mut stmt = conn.prepare_cached(
+        "WITH RECURSIVE up(id) AS (
+             SELECT ?1
+             UNION ALL SELECT node.parent_id FROM node JOIN up ON node.id = up.id WHERE node.parent_id IS NOT NULL
+         )
+         SELECT n.id, n.kind FROM node n JOIN up ON n.id = up.id ORDER BY n.id",
+    )?;
+    let rows = stmt.query_map([head], |row| {
+        let kind: String = row.get(1)?;
+        Ok((
+            row.get(0)?,
+            NodeKind::parse(&kind).unwrap_or(NodeKind::System),
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Materialize only the text edits and covered history on this path. Keep the
@@ -473,7 +506,7 @@ pub(crate) fn latest_usage(
     conn: &Connection,
     session_id: i64,
     branch: &str,
-) -> Result<Option<super::UsageView>, KernelError> {
+) -> Result<Option<UsageView>, KernelError> {
     let raw = conn
         .query_row(
             "SELECT payload_json FROM change_log WHERE session_id = ?1
@@ -485,12 +518,54 @@ pub(crate) fn latest_usage(
         )
         .optional()?;
     let Some(raw) = raw else { return Ok(None) };
-    let ServerEvent::UsageUpdated { used, size, .. } = envelope(0, &raw)?.ev else {
+    let ServerEvent::UsageUpdated {
+        used,
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        ..
+    } = envelope(0, &raw)?.ev
+    else {
         return Err(KernelError::Invalid(
             "invalid stored usage update".to_owned(),
         ));
     };
-    Ok(Some(super::UsageView { used, size }))
+    Ok(Some(UsageView {
+        used,
+        size: None,
+        window_source: WindowSource::Unknown,
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+    }))
+}
+
+/// A usage event follows its generation's node events in the same commit.
+pub(super) fn usage_model(
+    conn: &Connection,
+    session_id: i64,
+    branch: &str,
+    run: i64,
+    seq: u64,
+) -> Result<Option<String>, KernelError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT model FROM generation WHERE session_id = ?1 AND id = (
+             SELECT json_extract(payload_json, '$.ev.node.gen_id') FROM change_log
+             WHERE session_id = ?1 AND json_extract(payload_json, '$.addr.branch') = ?2
+                 AND json_extract(payload_json, '$.run') = ?3 AND seq < ?4
+                 AND json_extract(payload_json, '$.ev.type') = 'node_committed'
+                 AND json_type(payload_json, '$.ev.node.gen_id') = 'integer'
+             ORDER BY seq DESC LIMIT 1
+         )",
+    )?;
+    Ok(stmt
+        .query_row(
+            params![session_id, branch, run, i64::try_from(seq).unwrap_or(i64::MAX)],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 pub(crate) fn node_event(addr: &SessionAddr, node: Node) -> ServerEvent {

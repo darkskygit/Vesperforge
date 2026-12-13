@@ -63,6 +63,7 @@ mod rpc {
                 data_dir: data.to_owned(),
                 model: Arc::new(OneTool),
                 registry: Arc::new(registry),
+                streams: None,
             },
             Arc::new(host),
         )

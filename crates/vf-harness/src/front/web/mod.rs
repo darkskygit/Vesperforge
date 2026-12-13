@@ -19,9 +19,9 @@ use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Json, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::{Extension, Router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use vf_harness_proto::events::{ActionResponse, KernelCommand};
@@ -31,10 +31,16 @@ use vf_harness_proto::rollback::{
 use vf_harness_proto::tree::SessionAddr;
 
 use self::session::{AuthSource, COOKIE_NAME, Sessions};
-use crate::kernel::{Cursor, HostInjection, KernelError, Secret, SessionKernel};
+use crate::kernel::model::ContextProbeQuery;
+use crate::kernel::sessions::{SessionQuery, SessionUpdate};
+use crate::kernel::{Cursor, HostInjection, KernelError, PathSnapshot, Secret, SessionKernel};
 
 /// Largest accepted upload.
 const MAX_BLOB_BYTES: usize = 64 * 1024 * 1024;
+/// Largest accepted context probe JSON body.
+const MAX_PROBE_BODY_BYTES: usize = 16 * 1024;
+/// Maximum concurrent read-only context probes served by one web router.
+const MAX_CONCURRENT_PROBES: usize = 8;
 
 /// Types a browser may render inline. Every other type, HTML and SVG included, is served as an
 /// opaque download so stored bytes never run as script on this origin.
@@ -47,6 +53,7 @@ struct AppState {
     web_assets: assets::Source,
     data_tickets: plugin_data::Tickets,
     recovery_nonces: std::sync::Arc<std::sync::Mutex<recovery::Nonces>>,
+    probe_slots: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 /// Bearer token that a listener asks of every request. It keeps only the SHA-256 of the token,
@@ -187,16 +194,28 @@ fn cookie_redirect(next: &str, ticket: Option<&str>, uri: &Uri, headers: &Header
         .into_response()
 }
 
+#[derive(Deserialize)]
+struct LogoutQuery {
+    #[serde(default)]
+    app: bool,
+}
+
 async fn logout(
     Extension(sessions): Extension<Sessions>,
+    Extension(source): Extension<AuthSource>,
     OriginalUri(uri): OriginalUri,
+    Query(query): Query<LogoutQuery>,
     headers: HeaderMap,
 ) -> Response {
     if !recovery::same_origin(&uri, &headers) {
         return auth_status(StatusCode::FORBIDDEN);
     }
+    if query.app && !source.can_sign_out() {
+        return auth_status(StatusCode::UNAUTHORIZED);
+    }
+    let next = if query.app { "/" } else { "/recovery" };
     match sessions.revoke(&headers) {
-        Ok(()) => cookie_redirect("/recovery", None, &uri, &headers),
+        Ok(()) => cookie_redirect(next, None, &uri, &headers),
         Err(status) => auth_status(status),
     }
 }
@@ -323,6 +342,7 @@ fn router_with_assets(kernel: SessionKernel, web_assets: assets::Source) -> Rout
         web_assets,
         recovery_nonces: Default::default(),
         data_tickets: Default::default(),
+        probe_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PROBES)),
     };
     let mut app = Router::new()
         .route("/recovery", get(recovery::page))
@@ -351,12 +371,23 @@ fn router_with_assets(kernel: SessionKernel, web_assets: assets::Source) -> Rout
             "/v1/sessions/{session}/branches/{branch}/rollback/undo-preflight",
             get(rollback_undo_preflight),
         )
-        .route("/v1/sessions", post(open_session))
+        .route("/v1/sessions", get(list_sessions).post(open_session))
+        .route("/v1/sessions/{session}", patch(update_session))
         .route("/v1/commands", post(command))
         .route("/v1/sessions/{session}/branches/{branch}", get(snapshot))
         .route(
             "/v1/sessions/{session}/branches/{branch}/events",
             get(events),
+        )
+        .route(
+            "/v1/sessions/{session}/branches/{branch}/context/probe",
+            post(context_probe).layer(DefaultBodyLimit::max(MAX_PROBE_BODY_BYTES)),
+        )
+        .route("/v1/teams/{team}", get(team_snapshot))
+        .route("/v1/teams/{team}/events", get(team_events))
+        .route(
+            "/v1/teams/{team}/members/{session}/patch",
+            get(team_member_patch),
         )
         .route(
             "/blob",
@@ -422,6 +453,31 @@ async fn open_session(State(state): State<AppState>, Json(body): Json<OpenBody>)
     }
 }
 
+async fn list_sessions(
+    State(state): State<AppState>,
+    query: Result<Query<SessionQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(err) => return error(KernelError::Invalid(err.body_text())),
+    };
+    blocking_query(move || state.kernel.list_sessions(&query)).await
+}
+
+/// Changes only the title and the archive flag. Any other field, a path or a grant among them,
+/// fails the request.
+async fn update_session(
+    State(state): State<AppState>,
+    Path(session): Path<String>,
+    body: Result<Json<SessionUpdate>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Json(update) = match body {
+        Ok(body) => body,
+        Err(err) => return error(KernelError::Invalid(err.body_text())),
+    };
+    blocking_query(move || state.kernel.update_session(&session, update)).await
+}
+
 async fn command(State(state): State<AppState>, Json(cmd): Json<KernelCommand>) -> Response {
     if let KernelCommand::Action { op, .. } = &cmd {
         let op_id = op.0.clone();
@@ -457,7 +513,7 @@ async fn command(State(state): State<AppState>, Json(cmd): Json<KernelCommand>) 
     }
 }
 
-async fn rollback_query<T: serde::Serialize + Send + 'static>(
+async fn blocking_query<T: serde::Serialize + Send + 'static>(
     query: impl FnOnce() -> Result<T, KernelError> + Send + 'static,
 ) -> Response {
     match tokio::task::spawn_blocking(query).await {
@@ -472,7 +528,7 @@ async fn rollback_preflight(
     Path((session, branch)): Path<(String, String)>,
     Query(query): Query<FileRollbackPreflight>,
 ) -> Response {
-    rollback_query(move || {
+    blocking_query(move || {
         state
             .kernel
             .rollback_preflight(&SessionAddr { session, branch }, query)
@@ -485,7 +541,7 @@ async fn rollback_diff(
     Path((session, branch)): Path<(String, String)>,
     Query(query): Query<FileRollbackDiffRequest>,
 ) -> Response {
-    rollback_query(move || {
+    blocking_query(move || {
         state
             .kernel
             .rollback_diff(&SessionAddr { session, branch }, query)
@@ -498,7 +554,7 @@ async fn rollback_undo_preflight(
     Path((session, branch)): Path<(String, String)>,
     Query(query): Query<FileRollbackUndoPreflight>,
 ) -> Response {
-    rollback_query(move || {
+    blocking_query(move || {
         state
             .kernel
             .rollback_undo_preflight(&SessionAddr { session, branch }, query)
@@ -506,9 +562,17 @@ async fn rollback_undo_preflight(
     .await
 }
 
+#[derive(Serialize)]
+struct WebSnapshot {
+    #[serde(flatten)]
+    path: PathSnapshot,
+    can_sign_out: bool,
+}
+
 async fn snapshot(
     State(state): State<AppState>,
     Path((session, branch)): Path<(String, String)>,
+    auth: Option<Extension<AuthSource>>,
 ) -> Response {
     let addr = SessionAddr { session, branch };
     if let Err(err) = state.kernel.restore_host_overlay(&addr) {
@@ -518,7 +582,49 @@ async fn snapshot(
         return error(err);
     }
     match state.kernel.snapshot(&addr) {
-        Ok(snap) => Json(snap).into_response(),
+        Ok(path) => (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(WebSnapshot {
+                path,
+                can_sign_out: auth.is_some_and(|Extension(source)| source.can_sign_out()),
+            }),
+        )
+            .into_response(),
+        Err(err) => error(err),
+    }
+}
+
+async fn context_probe(
+    State(state): State<AppState>,
+    Path((session, branch)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let query = if body.is_empty() {
+        ContextProbeQuery::default()
+    } else {
+        match serde_json::from_slice::<ContextProbeQuery>(&body) {
+            Ok(query) => query,
+            Err(err) => {
+                return error(KernelError::Invalid(format!(
+                    "invalid probe request: {err}"
+                )));
+            }
+        }
+    };
+    let Ok(_permit) = state.probe_slots.clone().try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({
+                "code": "rate_limit",
+                "message": "too many concurrent context probes",
+            })),
+        )
+            .into_response();
+    };
+    let addr = SessionAddr { session, branch };
+    match state.kernel.probe_context(&addr, query).await {
+        Ok(probe) => ([(header::CACHE_CONTROL, "no-store")], Json(probe)).into_response(),
         Err(err) => error(err),
     }
 }
@@ -564,6 +670,82 @@ async fn events(
                     event = event.id(seq.to_string());
                 }
                 Some(event)
+            };
+            let event = match lease.as_mut() {
+                Some(lease) => lease.next(next_event).await?,
+                None => next_event.await?,
+            };
+            Some((Ok::<Event, Infallible>(event), (stream, lease)))
+        });
+    Sse::new(body)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+/// Exports a team member's workspace copy patch against its base as a unified diff.
+async fn team_member_patch(
+    State(state): State<AppState>,
+    Path((team, session)): Path<(i64, String)>,
+) -> Response {
+    match tokio::task::spawn_blocking(move || state.kernel.export_team_member_patch(team, &session))
+        .await
+    {
+        Ok(Ok(patch)) => (
+            [
+                (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            patch,
+        )
+            .into_response(),
+        Ok(Err(err)) => error(err),
+        Err(err) => error(KernelError::Io(std::io::Error::other(err))),
+    }
+}
+
+/// The read-only view of one team for its lead's page. It holds committed posts and states only.
+async fn team_snapshot(State(state): State<AppState>, Path(team): Path<i64>) -> Response {
+    match tokio::task::spawn_blocking(move || state.kernel.team_snapshot(team)).await {
+        Ok(Ok(view)) => ([(header::CACHE_CONTROL, "no-store")], Json(view)).into_response(),
+        Ok(Err(err)) => error(err),
+        Err(err) => error(KernelError::Io(std::io::Error::other(err))),
+    }
+}
+
+/// The events of one team after `after`, or after `Last-Event-ID` on a reconnect. An event
+/// names ids and states only, so a reader takes bodies from the snapshot. A revoked browser
+/// session closes the stream.
+async fn team_events(
+    State(state): State<AppState>,
+    Path(team): Path<i64>,
+    Query(query): Query<EventsQuery>,
+    headers: HeaderMap,
+    auth: Option<Extension<AuthSource>>,
+) -> Response {
+    let resume = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    let stream = match state
+        .kernel
+        .subscribe_team(team, resume.or(query.after).unwrap_or_default())
+    {
+        Ok(stream) => stream,
+        Err(err) => return error(err),
+    };
+    let lease = match auth {
+        Some(Extension(AuthSource::Browser(lease))) => Some(lease),
+        Some(Extension(AuthSource::Bearer)) | None => None,
+    };
+    let body =
+        futures_util::stream::unfold((stream, lease), |(mut stream, mut lease)| async move {
+            let next_event = async {
+                let event = stream.next().await?;
+                Some(
+                    Event::default()
+                        .id(event.seq.to_string())
+                        .data(serde_json::to_string(&event).unwrap_or_default()),
+                )
             };
             let event = match lease.as_mut() {
                 Some(lease) => lease.next(next_event).await?,

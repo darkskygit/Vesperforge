@@ -1,13 +1,18 @@
 //! Transport independent model contract and the pure context projector.
 
-use std::collections::{HashMap, HashSet};
+pub(crate) mod usage;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vf_harness_proto::tree::{BlobRef, Node, NodeKind};
 
 use super::{KernelError, SessionKernel};
+use crate::builtin::session::SET_TITLE;
+use crate::builtin::team::{SEND, START_MEMBER, WAIT_FOR};
 use crate::ext::{BoxFuture, ToolSpec};
 
 /// One projected conversation message.
@@ -107,17 +112,39 @@ pub struct ModelSelection {
     pub effort: Effort,
 }
 
-pub(crate) enum ModelSetting {
-    Model(String),
-    Effort(Effort),
+/// A requested change of the selection. A model change without an effort resets it to `Auto`.
+/// An effort without a model change keeps the current model.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ModelChoice {
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
 }
 
 pub(crate) const MODEL_SELECTION_SOURCE: &str = "model_selection";
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ModelOption {
     pub id: String,
     /// Encodable named values. A nonempty list also permits Auto.
     pub efforts: Vec<Effort>,
+}
+
+/// Advertised context windows in tokens, keyed by public catalog ID.
+pub type ModelWindows = BTreeMap<String, Option<u64>>;
+
+/// Published model metadata and its background fetch, shared by kernel clones.
+#[derive(Default)]
+pub(super) struct ModelWindowCache {
+    windows: Option<Arc<ModelWindows>>,
+    worker: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for ModelWindowCache {
+    fn drop(&mut self) {
+        if let Some(worker) = &self.worker {
+            worker.abort();
+        }
+    }
 }
 
 /// Immutable startup choices, validated once before any client can read or change them.
@@ -158,6 +185,17 @@ impl ModelCatalog {
 
     pub fn options(&self) -> &[ModelOption] {
         if self.public { &self.models } else { &[] }
+    }
+
+    /// Projects endpoint metadata onto the public catalog, retaining unknown windows.
+    pub fn model_windows(
+        &self,
+        mut reported_window: impl FnMut(&str) -> Option<u64>,
+    ) -> ModelWindows {
+        self.options()
+            .iter()
+            .map(|option| (option.id.clone(), reported_window(&option.id)))
+            .collect()
     }
 
     pub fn default_selection(&self) -> ModelSelection {
@@ -258,6 +296,57 @@ pub struct ModelError {
     pub message: String,
 }
 
+/// Result status of a read-only prompt cache probe.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheProbeStatus {
+    Estimated,
+    Disabled,
+    #[default]
+    Unknown,
+}
+
+/// Read-only prompt cache estimate returned by a model backend.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CacheProbe {
+    pub status: CacheProbeStatus,
+    pub input_tokens: Option<u64>,
+    pub reusable_tokens: Option<u64>,
+}
+
+impl CacheProbe {
+    pub const fn unknown() -> Self {
+        Self {
+            status: CacheProbeStatus::Unknown,
+            input_tokens: None,
+            reusable_tokens: None,
+        }
+    }
+}
+
+/// Optional preview target for a read-only context cache probe.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ContextProbeQuery {
+    /// Preview a fork or rollback ending at this node on the branch path.
+    pub head: Option<i64>,
+    /// Preview the handoff request that compaction would send from the target head.
+    #[serde(default)]
+    pub handoff: bool,
+}
+
+/// Read-only cache probe result tagged with the branch state it measured, so a client can
+/// discard stale answers when the branch moves or the model changes.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ContextProbe {
+    pub status: CacheProbeStatus,
+    pub input_tokens: Option<u64>,
+    pub reusable_tokens: Option<u64>,
+    pub head_node_id: Option<i64>,
+    pub branch_rev: u64,
+    pub model: Option<String>,
+}
+
 /// A model backend. It owns its transport. The kernel only sees requests, deltas and turns.
 pub trait Model: Send + Sync {
     /// Provider family whose opaque continuation state this backend accepts.
@@ -265,6 +354,16 @@ pub trait Model: Send + Sync {
 
     fn catalog(&self) -> Option<&ModelCatalog> {
         None
+    }
+
+    /// Queries window metadata. `None` means the lookup failed and can be retried.
+    fn model_windows(&self) -> BoxFuture<'_, Option<ModelWindows>> {
+        Box::pin(async {
+            Some(
+                self.catalog()
+                    .map_or_else(ModelWindows::new, |catalog| catalog.model_windows(|_| None)),
+            )
+        })
     }
 
     /// Backends without an identity do not receive stored signatures.
@@ -277,11 +376,108 @@ pub trait Model: Send + Sync {
         req: ModelRequest,
         sink: &'a (dyn Fn(Delta) + Send + Sync),
     ) -> BoxFuture<'a, Result<ModelTurn, ModelError>>;
+
+    /// The backend that names sessions, or `None` when it cannot.
+    fn titles(&self) -> Option<&dyn TitleGenerator> {
+        None
+    }
+
+    /// Estimates prompt cache reuse for `req` without running inference or mutating server state.
+    /// Backends without a probe route return `CacheProbe::unknown()`.
+    fn probe_context<'a>(&'a self, _req: ModelRequest) -> BoxFuture<'a, CacheProbe> {
+        Box::pin(async { CacheProbe::unknown() })
+    }
+}
+
+/// One question of a conversation and the answer the person saw.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TitleTurn {
+    pub question: String,
+    pub answer: String,
+}
+
+/// The visible start of a conversation a title is made from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TitleInput {
+    pub turns: Vec<TitleTurn>,
+}
+
+/// Makes the title of a session from the visible start of its conversation. It is the one place
+/// a title request starts, so a host can swap it.
+pub trait TitleGenerator: Send + Sync {
+    /// Returns the whole turn of the request. The kernel cleans its text before it commits the
+    /// title, and records the provider, model and usage like any other model call. The future
+    /// sends nothing before it is first polled, since the kernel admits the request first.
+    fn generate<'a>(
+        &'a self,
+        selection: Option<&'a ModelSelection>,
+        input: &'a TitleInput,
+    ) -> BoxFuture<'a, Result<ModelTurn, ModelError>>;
+}
+
+/// The system instruction of a title request.
+pub const TITLE_INSTRUCTION: &str = "Write a short title for the conversation the user shows you, \
+    in at most eight words and in the language of the person. Reply with the title only.";
+
+/// The messages of a plain title request: an instruction and the start of the conversation, with
+/// no tools and no earlier response to continue.
+pub fn title_messages(input: &TitleInput) -> Vec<Message> {
+    let mut conversation = String::new();
+    for turn in &input.turns {
+        conversation.push_str("Person: ");
+        conversation.push_str(&turn.question);
+        conversation.push_str("\nAssistant: ");
+        conversation.push_str(&turn.answer);
+        conversation.push_str("\n\n");
+    }
+    vec![
+        Message::System {
+            text: TITLE_INSTRUCTION.to_owned(),
+        },
+        Message::User {
+            text: conversation.trim_end().to_owned(),
+            steered: false,
+            images: Vec::new(),
+        },
+    ]
 }
 
 impl SessionKernel {
     pub(crate) fn model_catalog(&self) -> Option<&ModelCatalog> {
         self.inner.model.catalog()
+    }
+
+    /// Reads published windows and starts the background query when a runtime is available.
+    pub(super) fn cached_model_windows(&self) -> Option<Arc<ModelWindows>> {
+        if !self.model_catalog().is_some_and(ModelCatalog::is_public) {
+            return None;
+        }
+        let mut cache = super::lock(&self.model_windows);
+        if cache
+            .worker
+            .as_ref()
+            .is_none_or(tokio::task::JoinHandle::is_finished)
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let model = self.inner.model.clone();
+            let cache_ref = Arc::downgrade(&self.model_windows);
+            cache.worker = Some(runtime.spawn(async move {
+                loop {
+                    let windows = model.model_windows().await;
+                    let interval = if windows.is_some() {
+                        Duration::from_secs(60)
+                    } else {
+                        Duration::from_secs(5)
+                    };
+                    {
+                        let Some(cache) = cache_ref.upgrade() else { return };
+                        super::lock(&cache).windows = windows.map(Arc::new);
+                    }
+                    tokio::time::sleep(interval).await;
+                }
+            }));
+        }
+        cache.windows.clone()
     }
 
     pub(crate) fn model_selection(
@@ -313,6 +509,184 @@ impl SessionKernel {
                 });
         }
         Ok(catalog.map(ModelCatalog::default_selection))
+    }
+}
+
+impl SessionKernel {
+    /// The messages a model sees for the committed path that ends at `tail`, built the same way
+    /// for a run step and for a handoff note. Signatures and continuation state go only to the
+    /// model identity that produced them. The caller asks the backend for `family` and
+    /// `identity` before it takes the database lock.
+    pub(super) fn project_path(
+        conn: &rusqlite::Connection,
+        addr: &vf_harness_proto::tree::SessionAddr,
+        session_id: i64,
+        tail: Option<i64>,
+        (family, identity): (&str, Option<ModelIdentity>),
+        sections: &[(String, String)],
+    ) -> Result<Vec<Message>, KernelError> {
+        use rusqlite::{OptionalExtension, params};
+
+        let mut path = super::tree::model_path(conn, addr, tail)?;
+        super::rollback::project_records(conn, &mut path)?;
+        let mut opaque = HashMap::new();
+        let mut replayable = HashSet::new();
+        if let Some(target) = identity.filter(|target| {
+            !target.provider.is_empty() && !target.protocol.is_empty() && !target.model.is_empty()
+        }) {
+            let mut generation_counts = HashMap::<i64, i64>::new();
+            for generation in path.iter().filter_map(|node| node.gen_id) {
+                *generation_counts.entry(generation).or_default() += 1;
+            }
+            let mut generation = conn.prepare_cached(
+                "SELECT (SELECT COUNT(*) FROM node WHERE gen_id = g.id)
+                 FROM generation g WHERE g.id = ?1 AND g.session_id = ?2
+                 AND g.provider = ?3 AND g.protocol = ?4 AND g.model = ?5",
+            )?;
+            for (id, count) in generation_counts {
+                let stored = generation
+                    .query_row(
+                        params![
+                            id,
+                            session_id,
+                            target.provider,
+                            target.protocol,
+                            target.model
+                        ],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .optional()?;
+                if stored == Some(count) {
+                    replayable.insert(id);
+                }
+            }
+            let mut signature = conn.prepare_cached(
+                "SELECT opaque_blob FROM provider_opaque WHERE node_id = ?1 AND provider_family = ?2",
+            )?;
+            for node in path.iter().filter(|node| {
+                node.kind == NodeKind::Reasoning
+                    && node.gen_id.is_some_and(|id| replayable.contains(&id))
+            }) {
+                if let Some(bytes) = signature
+                    .query_row(params![node.id, family], |row| row.get(0))
+                    .optional()?
+                {
+                    opaque.insert(node.id, bytes);
+                }
+            }
+        }
+        let mut images: HashMap<String, Arc<[u8]>> = HashMap::new();
+        for image in live_images(&path) {
+            if !images.contains_key(&image.content_hash) {
+                let (bytes, _) = super::blob::get(conn, &image.content_hash)?.ok_or_else(|| {
+                    KernelError::Blob(format!("blob {} is missing", image.content_hash))
+                })?;
+                images.insert(image.content_hash.clone(), Arc::from(bytes));
+            }
+        }
+        Ok(project(&ProjectionInput {
+            path: &path,
+            opaque: &opaque,
+            replayable: &replayable,
+            sections,
+            images: &images,
+        }))
+    }
+
+    /// Probes the model backend's prompt cache for the authorized projection of `addr` at the
+    /// current head or an optional ancestor node on the same branch. Reads only committed state
+    /// and never mutates the session or branch.
+    pub async fn probe_context(
+        &self,
+        addr: &vf_harness_proto::tree::SessionAddr,
+        query: ContextProbeQuery,
+    ) -> Result<ContextProbe, KernelError> {
+        let family = self.inner.model.family().to_owned();
+        let (session_id, target_head, branch_rev, selection, snap, member, leads, names) =
+            self.with_db(|conn| {
+                let session = super::tree::session(conn, &addr.session)?;
+                let branch = super::tree::branch(conn, session.id, addr)?;
+                let mut full = super::tree::path(conn, &addr.session, branch.head)?;
+                let target_head = match query.head {
+                    Some(at) => {
+                        let pos = full
+                            .iter()
+                            .position(|node| node.id == at)
+                            .ok_or_else(|| {
+                                KernelError::NotFound(format!(
+                                    "node {at} is not on branch {}",
+                                    addr.branch
+                                ))
+                            })?;
+                        full.truncate(pos + 1);
+                        Some(at)
+                    }
+                    None => branch.head,
+                };
+                let selection = self.model_selection(&full).ok().flatten();
+                let snap = self.pin_workspace_in(conn, addr)?;
+                let member = super::team::member_for(conn, session.id)?.is_some();
+                let leads = super::team::leads(conn, session.id)?;
+                let names = super::sessions::names_itself(conn, session.id)?;
+                Ok((
+                    session.id,
+                    target_head,
+                    branch.rev,
+                    selection,
+                    snap,
+                    member,
+                    leads,
+                    names,
+                ))
+            })?;
+        let model = selection.as_ref().map(|selected| selected.model.clone());
+        if self.model_catalog().is_some() && selection.is_none() {
+            return Ok(ContextProbe {
+                status: CacheProbeStatus::Unknown,
+                input_tokens: None,
+                reusable_tokens: None,
+                head_node_id: target_head,
+                branch_rev,
+                model: None,
+            });
+        }
+        let identity = self.inner.model.identity(selection.as_ref());
+        let sections = snap.sections();
+        let mut tools = snap.tools();
+        tools.retain(|tool| match tool.name.as_str() {
+            SEND | WAIT_FOR => member,
+            START_MEMBER => leads,
+            SET_TITLE => names,
+            _ => true,
+        });
+        let messages = self.with_db(|conn| {
+            Self::project_path(
+                conn,
+                addr,
+                session_id,
+                target_head,
+                (&family, identity),
+                &sections,
+            )
+        })?;
+        let mut request = ModelRequest {
+            selection,
+            messages,
+            tools,
+            cache_key: Some(addr.session.clone()),
+        };
+        if query.handoff {
+            request = super::handoff::build_handoff(request);
+        }
+        let probe = self.inner.model.probe_context(request).await;
+        Ok(ContextProbe {
+            status: probe.status,
+            input_tokens: probe.input_tokens,
+            reusable_tokens: probe.reusable_tokens,
+            head_node_id: target_head,
+            branch_rev,
+            model,
+        })
     }
 }
 
@@ -620,6 +994,7 @@ mod tests {
             content_hash: hash.to_owned(),
             mime: mime.to_owned(),
             byte_len: 1,
+            image_size: None,
         }
     }
 

@@ -12,8 +12,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::TcpListener;
 use tokio::process::{Child, ChildStdout, Command};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use vf_harness::kernel::db;
+use vf_harness::kernel::model::TITLE_INSTRUCTION;
 
 struct Acp {
     child: Child,
@@ -234,12 +235,32 @@ const RESPONSE_ID: &str = "synthetic-response-id";
 const UPSTREAM_DETAIL: &str = "https://example.invalid/private?key=fixture-secret";
 type Recorded = Arc<Mutex<Vec<Value>>>;
 
-async fn selection_endpoint(State(recorded): State<Recorded>, Json(body): Json<Value>) -> Response {
-    recorded.lock().unwrap().push(body.clone());
+/// What an endpoint received: the requests of runs, and apart from them the title requests the
+/// harness makes in the background.
+#[derive(Clone)]
+struct Recorder {
+    runs: Recorded,
+    titles: Arc<watch::Sender<Vec<Value>>>,
+}
+
+async fn selection_endpoint(State(recorder): State<Recorder>, Json(body): Json<Value>) -> Response {
+    // A title request answers with plain text, so its own prompt never steers the reply.
+    let title = body.to_string().contains(TITLE_INSTRUCTION);
+    if title {
+        recorder
+            .titles
+            .send_modify(|titles| titles.push(body.clone()));
+    } else {
+        recorder.runs.lock().unwrap().push(body.clone());
+    }
     let model = body["model"].as_str().unwrap();
     let requests = body.get("messages").or_else(|| body.get("input")).unwrap();
     let last = requests.as_array().unwrap().last().unwrap();
-    let prompt = last["content"].to_string();
+    let prompt = if title {
+        String::new()
+    } else {
+        last["content"].to_string()
+    };
     if prompt.contains("http failure") {
         return (StatusCode::UNAUTHORIZED, UPSTREAM_DETAIL).into_response();
     }
@@ -287,15 +308,24 @@ async fn selection_endpoint(State(recorded): State<Recorded>, Json(body): Json<V
     ([(header::CONTENT_TYPE, "text/event-stream")], stream).into_response()
 }
 
-async fn record_requests() -> (String, Recorded, tokio::task::JoinHandle<()>) {
+async fn record_requests() -> (
+    String,
+    Recorded,
+    watch::Receiver<Vec<Value>>,
+    tokio::task::JoinHandle<()>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
-    let recorded = Recorded::default();
+    let (titles, seen) = watch::channel(Vec::new());
+    let recorder = Recorder {
+        runs: Recorded::default(),
+        titles: Arc::new(titles),
+    };
     let app = Router::new()
         .fallback(selection_endpoint)
-        .with_state(recorded.clone());
+        .with_state(recorder.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (base, recorded, server)
+    (base, recorder.runs, seen, server)
 }
 
 async fn set(acp: &mut Acp, id: &Value, config: &str, value: Value) -> Value {
@@ -315,12 +345,12 @@ async fn ask(acp: &mut Acp, id: &Value, prompt: &str) -> Value {
 }
 
 #[tokio::test]
-async fn repeated_model_arguments_reject_private_lists_and_serve_duplicates() {
+async fn repeated_model_arguments_reject_private_lists_in_both_modes() {
     let dir = tempfile::tempdir().unwrap();
     for (mode, models) in [
         ("acp", vec![A, PRIVATE]),
         ("acp", vec![PRIVATE, PRIVATE]),
-        ("serve", vec![A, A]),
+        ("serve", vec![A, PRIVATE]),
     ] {
         let out = Acp::command(dir.path(), &models, "http://127.0.0.1:1/v1", "chat", mode)
             .output()
@@ -331,11 +361,7 @@ async fn repeated_model_arguments_reject_private_lists_and_serve_duplicates() {
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(!stderr.contains(PRIVATE), "{stderr}");
         assert!(
-            stderr.contains(if mode == "acp" {
-                "multiple models require public model IDs"
-            } else {
-                "serve accepts only one --model"
-            }),
+            stderr.contains("multiple models require public model IDs"),
             "{stderr}"
         );
     }
@@ -345,7 +371,7 @@ async fn repeated_model_arguments_reject_private_lists_and_serve_duplicates() {
 async fn real_process_switches_models_and_replays_signatures_only_to_their_identity() {
     for protocol in ["responses", "chat"] {
         let dir = tempfile::tempdir().unwrap();
-        let (base, recorded, server) = record_requests().await;
+        let (base, recorded, mut titles, server) = record_requests().await;
         let mut acp = Acp::start_models(dir.path(), &[A, B, A, "fixture-a"], &base, protocol);
         acp.result("initialize", json!({"protocolVersion":1})).await;
         let opened = acp.result("session/new", json!({"cwd":dir.path()})).await;
@@ -396,6 +422,25 @@ async fn real_process_switches_models_and_replays_signatures_only_to_their_ident
         );
         let result = ask(&mut acp, id, "switch back").await;
         assert_eq!(result["result"]["stopReason"], "end_turn", "{result}");
+        // The third turn earns the session its one title, a plain request on the current model.
+        let title = tokio::time::timeout(
+            Duration::from_secs(30),
+            titles.wait_for(|titles| !titles.is_empty()),
+        )
+        .await
+        .expect("no title request within 30 s")
+        .unwrap()[0]
+            .clone();
+        assert_eq!(title["model"], A);
+        assert!(
+            title["tools"].as_array().is_none_or(Vec::is_empty),
+            "{title}"
+        );
+        for field in ["prompt_cache_key", "previous_response_id"] {
+            assert!(title.get(field).is_none(), "{title}");
+        }
+        assert!(!title.to_string().contains("opaque-"), "{title}");
+        assert!(!title.to_string().contains("thought-"), "{title}");
         {
             let bodies = recorded.lock().unwrap();
             let b = &bodies[before_b];
@@ -461,7 +506,7 @@ async fn real_process_switches_models_and_replays_signatures_only_to_their_ident
         assert!(!missing.to_string().contains(A));
         acp.close().await;
 
-        let (other_base, other_requests, other_server) = record_requests().await;
+        let (other_base, other_requests, other_titles, other_server) = record_requests().await;
         let mut acp = Acp::start_models(dir.path(), &[A, B], &other_base, protocol);
         acp.result("session/resume", json!({"sessionId":id})).await;
         let result = ask(&mut acp, id, "new endpoint").await;
@@ -472,6 +517,9 @@ async fn real_process_switches_models_and_replays_signatures_only_to_their_ident
             "{other}"
         );
         acp.close().await;
+        // Later turns, failures and a restart never ask for a second title.
+        assert_eq!(titles.borrow().len(), 1);
+        assert!(other_titles.borrow().is_empty());
         other_server.abort();
         server.abort();
         eprintln!(

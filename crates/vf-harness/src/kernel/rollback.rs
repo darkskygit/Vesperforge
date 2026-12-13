@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -43,10 +43,41 @@ pub(super) struct CachedPlan {
     current: BTreeMap<String, SavedImage>,
 }
 
+/// Largest before or after file text embedded directly in a tool receipt.
+pub(super) const RECEIPT_TEXT_LIMIT: usize = 64 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ReceiptText {
+    Text(String),
+    TooLarge,
+    Binary,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct WriteReceipt {
+    pub created: Option<bool>,
+    pub before: ReceiptText,
+    pub before_bytes: Option<u64>,
+    pub before_lines: Option<u64>,
+}
+
+impl WriteReceipt {
+    pub(super) fn unavailable() -> Self {
+        Self {
+            created: None,
+            before: ReceiptText::Unavailable,
+            before_bytes: None,
+            before_lines: None,
+        }
+    }
+}
+
 pub(super) struct WriteCapture {
     relative: String,
     root: PathBuf,
     before: Image<FileImage>,
+    before_existing_file: Option<u64>,
 }
 
 fn encode(value: &impl Serialize) -> Result<String, KernelError> {
@@ -212,36 +243,52 @@ fn rollback_intent_conflicts(
     Ok(false)
 }
 
-fn workspace_has_run(
+/// Active runs whose workspace overlaps `root`, or that are writing one of `targets`, by run ID.
+fn workspace_runs(
     conn: &Connection,
     root: &Path,
     targets: &[FileIdentity],
-) -> Result<bool, KernelError> {
+) -> Result<Vec<FileRollbackBlocker>, KernelError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT DISTINCT s.workspace_root, e.write_target, e.write_inode
+        "SELECT DISTINCT r.id, r.epoch, s.uid, r.branch_id, s.workspace_root, e.write_target, e.write_inode
          FROM run r JOIN session s ON s.id = r.session_id
          LEFT JOIN exec e ON e.run_id = r.id AND e.class = 'fs_write' AND e.state = 'intent'
-         WHERE r.status IN ('running', 'parked') OR (r.status = 'fenced' AND e.call_node_id IS NOT NULL)",
+         WHERE r.status IN ('running', 'parked') OR (r.status = 'fenced' AND e.call_node_id IS NOT NULL)
+         ORDER BY r.id",
     )?;
     let mut rows = stmt.query([])?;
+    let mut blockers: Vec<FileRollbackBlocker> = Vec::new();
     while let Some(row) = rows.next()? {
-        let other: String = row.get(0)?;
-        if overlapping_workspace(root, &other) {
-            return Ok(true);
+        let run_id: i64 = row.get(0)?;
+        if blockers.last().is_some_and(|last| last.run_id == run_id) {
+            continue;
         }
-        let path: Option<String> = row.get(1)?;
-        if let Some(path) = path {
-            let active = FileIdentity::keyed(path.into(), row.get(2)?);
-            if targets.iter().any(|target| target.overlaps(&active))
-                || (!targets.is_empty()
-                    && FileIdentity::read(&active.path)
-                        .is_ok_and(|live| targets.iter().any(|target| target.overlaps(&live))))
-            {
-                return Ok(true);
-            }
+        let other: String = row.get(4)?;
+        let writing: Option<String> = row.get(5)?;
+        let blocks = overlapping_workspace(root, &other)
+            || match writing {
+                Some(path) => {
+                    let active = FileIdentity::keyed(path.into(), row.get(6)?);
+                    targets.iter().any(|target| target.overlaps(&active))
+                        || (!targets.is_empty()
+                            && FileIdentity::read(&active.path).is_ok_and(|live| {
+                                targets.iter().any(|target| target.overlaps(&live))
+                            }))
+                }
+                None => false,
+            };
+        if blocks {
+            blockers.push(FileRollbackBlocker {
+                addr: SessionAddr {
+                    session: row.get(2)?,
+                    branch: row.get(3)?,
+                },
+                run_id,
+                epoch: row.get::<_, i64>(1)?.max(0) as u64,
+            });
         }
     }
-    Ok(false)
+    Ok(blockers)
 }
 
 fn rollback_targets<'a>(
@@ -375,11 +422,139 @@ pub(super) fn begin_capture(workspace: &Path, target: &Path) -> Option<WriteCapt
     let root = layout::normalized_workspace(workspace).ok()?;
     let relative = relative_to(&root, target)?;
     let before = fs_write::capture(&root, Path::new(&relative));
+    let before_existing_file = if matches!(before, Image::Unavailable) {
+        std::fs::symlink_metadata(root.join(&relative))
+            .ok()
+            .filter(|meta| meta.is_file())
+            .map(|meta| meta.len())
+    } else {
+        None
+    };
     Some(WriteCapture {
         relative,
         root,
         before,
+        before_existing_file,
     })
+}
+
+/// Inspect a write target outside the workspace without following links or blocking on special files.
+pub(super) fn probe_write_before(target: &Path) -> WriteReceipt {
+    let meta = match std::fs::symlink_metadata(target) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return WriteReceipt {
+                created: Some(true),
+                before: ReceiptText::Text(String::new()),
+                before_bytes: None,
+                before_lines: None,
+            };
+        }
+        Err(_) => return WriteReceipt::unavailable(),
+    };
+    if !meta.is_file() {
+        return WriteReceipt::unavailable();
+    }
+    if meta.len() > RECEIPT_TEXT_LIMIT as u64 {
+        return WriteReceipt {
+            created: Some(false),
+            before: ReceiptText::TooLarge,
+            before_bytes: Some(meta.len()),
+            before_lines: None,
+        };
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let Ok(file) = options.open(target) else {
+        return WriteReceipt::unavailable();
+    };
+    let Ok(fd_meta) = file.metadata() else {
+        return WriteReceipt::unavailable();
+    };
+    if !fd_meta.is_file() {
+        return WriteReceipt::unavailable();
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take((RECEIPT_TEXT_LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return WriteReceipt {
+            created: Some(false),
+            before: ReceiptText::Unavailable,
+            before_bytes: Some(fd_meta.len()),
+            before_lines: None,
+        };
+    }
+    if bytes.len() > RECEIPT_TEXT_LIMIT {
+        return WriteReceipt {
+            created: Some(false),
+            before: ReceiptText::TooLarge,
+            before_bytes: Some(fd_meta.len()),
+            before_lines: None,
+        };
+    }
+    receipt_from_bytes(&bytes)
+}
+
+fn receipt_from_bytes(bytes: &[u8]) -> WriteReceipt {
+    let len = bytes.len() as u64;
+    match std::str::from_utf8(bytes)
+        .ok()
+        .filter(|text| !text.contains('\0'))
+    {
+        None => WriteReceipt {
+            created: Some(false),
+            before: ReceiptText::Binary,
+            before_bytes: Some(len),
+            before_lines: None,
+        },
+        Some(text) => {
+            let lines = Some(text.lines().count() as u64);
+            let before = if bytes.len() <= RECEIPT_TEXT_LIMIT {
+                ReceiptText::Text(text.to_owned())
+            } else {
+                ReceiptText::TooLarge
+            };
+            WriteReceipt {
+                created: Some(false),
+                before,
+                before_bytes: Some(len),
+                before_lines: lines,
+            }
+        }
+    }
+}
+
+fn receipt_from_capture(before: &Image<FileImage>, existing_file_len: Option<u64>) -> WriteReceipt {
+    match before {
+        Image::Missing => WriteReceipt {
+            created: Some(true),
+            before: ReceiptText::Text(String::new()),
+            before_bytes: None,
+            before_lines: None,
+        },
+        Image::Present(image) => receipt_from_bytes(&image.bytes),
+        Image::Unavailable => match existing_file_len {
+            Some(len) => WriteReceipt {
+                created: Some(false),
+                before: if len > RECEIPT_TEXT_LIMIT as u64 {
+                    ReceiptText::TooLarge
+                } else {
+                    ReceiptText::Unavailable
+                },
+                before_bytes: Some(len),
+                before_lines: None,
+            },
+            None => WriteReceipt::unavailable(),
+        },
+    }
 }
 
 struct FileIdentity {
@@ -629,41 +804,6 @@ pub(super) struct FileWriteGuard {
     _locks: Vec<(File, tokio::sync::OwnedMutexGuard<()>)>,
 }
 
-async fn open_write_lock(dir: PathBuf, key: &str) -> io::Result<File> {
-    let path = dir.join(format!("{key}.lock"));
-    let (send, receive) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("vf-file-lock".to_owned())
-        .spawn(move || {
-            let result = (|| {
-                std::fs::create_dir_all(dir)?;
-                // A lock file stays at the same inode across holders.
-                let file = OpenOptions::new()
-                    .create(true)
-                    .truncate(false)
-                    .write(true)
-                    .open(path)?;
-                while !send.is_closed() {
-                    match file.try_lock() {
-                        Ok(()) => return Ok(file),
-                        Err(std::fs::TryLockError::WouldBlock) => {
-                            std::thread::park_timeout(Duration::from_millis(10));
-                        }
-                        Err(std::fs::TryLockError::Error(err))
-                            if err.kind() == io::ErrorKind::Interrupted => {}
-                        Err(std::fs::TryLockError::Error(err)) => return Err(err),
-                    }
-                }
-                Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "file lock request cancelled",
-                ))
-            })();
-            let _ = send.send(result);
-        })?;
-    receive.await.map_err(io::Error::other)?
-}
-
 impl SessionKernel {
     pub(super) async fn lock_tool_write(
         &self,
@@ -717,7 +857,11 @@ impl SessionKernel {
                     }
                 };
                 let local = gate.lock_owned().await;
-                let file = open_write_lock(self.inner.file_locks_dir.clone(), &key).await?;
+                let file = super::lock::wait_for_lock(
+                    self.inner.file_locks_dir.join(format!("{key}.lock")),
+                    false,
+                )
+                .await?;
                 locks.push((file, local));
             }
             identities = write_identities(target, follow_final_link)?;
@@ -740,15 +884,16 @@ impl SessionKernel {
         capture: WriteCapture,
         actual_path: Option<&str>,
         succeeded: bool,
-    ) -> Result<(), KernelError> {
+    ) -> Result<Option<WriteReceipt>, KernelError> {
         if actual_path != capture.root.join(&capture.relative).to_str() {
-            return Ok(());
+            return Ok(None);
         }
+        let receipt = receipt_from_capture(&capture.before, capture.before_existing_file);
         let after = fs_write::capture(&capture.root, Path::new(&capture.relative));
         let before = self.save_image(capture.before)?;
         let after = self.save_image(after)?;
         if !succeeded && same(&before, &after) {
-            return Ok(());
+            return Ok(Some(receipt));
         }
         self.write(|tx| {
             tx.execute(
@@ -760,7 +905,8 @@ impl SessionKernel {
                     projection(&after).map(|image| &image.hash), encode(&before)?, encode(&after)?],
             )?;
             Ok(())
-        })
+        })?;
+        Ok(Some(receipt))
     }
 
     fn save_image(&self, image: Image<FileImage>) -> Result<SavedImage, KernelError> {
@@ -960,9 +1106,10 @@ impl SessionKernel {
         addr: &SessionAddr,
         query: FileRollbackPreflight,
     ) -> Result<FileRollbackPlan, KernelError> {
-        let (root, head, range, originals, untracked, busy) = self.with_db(|conn| {
+        let (root, head, range, originals, untracked, blockers) = self.with_db(|conn| {
             let tx = conn.transaction()?;
             let session = tree::session(&tx, &addr.session)?;
+            super::team::admit_write(&tx, session.id)?;
             let branch = tree::branch(&tx, session.id, addr)?;
             let root = layout::normalized_workspace(Path::new(&session.workspace_root))?;
             branch_tip(&tx, addr, session.id, branch.head, query.tip)?;
@@ -983,14 +1130,14 @@ impl SessionKernel {
                 first_step: start as u64 + 1,
             };
             let (mut originals, mut untracked) = tracked_range(&tx, &root, &path[start..])?;
-            let busy = workspace_has_run(&tx, &root, &rollback_targets(&root, originals.keys()))?;
-            if busy {
+            let blockers = workspace_runs(&tx, &root, &rollback_targets(&root, originals.keys()))?;
+            if !blockers.is_empty() {
                 originals.clear();
                 untracked.clear();
             }
-            Ok((root, branch.head, range, originals, untracked, busy))
+            Ok((root, branch.head, range, originals, untracked, blockers))
         })?;
-        self.cache_plan(addr, root, head, range, originals, untracked, busy)
+        self.cache_plan(addr, root, head, range, originals, untracked, blockers)
     }
 
     pub fn rollback_undo_preflight(
@@ -998,9 +1145,10 @@ impl SessionKernel {
         addr: &SessionAddr,
         query: FileRollbackUndoPreflight,
     ) -> Result<FileRollbackPlan, KernelError> {
-        let (root, head, range, originals, busy) = self.with_db(|conn| {
+        let (root, head, range, originals, blockers) = self.with_db(|conn| {
             let tx = conn.transaction()?;
             let session = tree::session(&tx, &addr.session)?;
+            super::team::admit_write(&tx, session.id)?;
             let branch = tree::branch(&tx, session.id, addr)?;
             let root = layout::normalized_workspace(Path::new(&session.workspace_root))?;
             let path = tree::path(&tx, &addr.session, branch.head)?;
@@ -1038,13 +1186,13 @@ impl SessionKernel {
                     originals.insert(path, FileRange { before, after, calls: Vec::new(), edited_between: false });
                 }
             }
-            let busy = workspace_has_run(&tx, &root, &rollback_targets(&root, originals.keys()))?;
-            if busy {
+            let blockers = workspace_runs(&tx, &root, &rollback_targets(&root, originals.keys()))?;
+            if !blockers.is_empty() {
                 originals.clear();
             }
-            Ok((root, branch.head, range, originals, busy))
+            Ok((root, branch.head, range, originals, blockers))
         })?;
-        self.cache_plan(addr, root, head, range, originals, Vec::new(), busy)
+        self.cache_plan(addr, root, head, range, originals, Vec::new(), blockers)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1056,9 +1204,9 @@ impl SessionKernel {
         range: FileRollbackRange,
         originals: BTreeMap<String, FileRange>,
         untracked: Vec<FileRollbackUntrackedCall>,
-        busy: bool,
+        blockers: Vec<FileRollbackBlocker>,
     ) -> Result<FileRollbackPlan, KernelError> {
-        let blocked = if busy {
+        let blocked = if !blockers.is_empty() {
             Some(FileRollbackBlocked::RunActive)
         } else if originals.is_empty() {
             Some(FileRollbackBlocked::NoTrackedFiles)
@@ -1098,6 +1246,7 @@ impl SessionKernel {
             files,
             untracked,
             blocked,
+            blockers,
         };
         if blocked != Some(FileRollbackBlocked::NoTrackedFiles) {
             let mut plans = lock(&self.inner.rollback_plans);
@@ -1229,6 +1378,7 @@ impl SessionKernel {
         let mut plans = lock(&self.inner.rollback_plans);
         let existing = self.with_db(|conn| {
             let session = tree::session(conn, &addr.session)?;
+            super::team::admit_write(conn, session.id)?;
             tree::find_op(conn, session.id, &op.0, &request)?
                 .map(|env| initial_ack(conn, &env))
                 .transpose()
@@ -1319,7 +1469,7 @@ impl SessionKernel {
                 return Err(plan_mismatch());
             }
             let targets = rollback_targets(&cached.workspace, cached.originals.keys());
-            if workspace_has_run(tx, &cached.workspace, &targets)? {
+            if !workspace_runs(tx, &cached.workspace, &targets)?.is_empty() {
                 return Err(run_active());
             }
             if rollback_intent_conflicts(tx, &cached.workspace, &targets)? {
@@ -1623,6 +1773,7 @@ fn diff_lines(from: &str, to: &str) -> Vec<FileRollbackDiffLine> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::OpenOptions;
     use std::future::{Future, poll_fn};
     use std::pin::pin;
     use std::sync::Arc;
@@ -1654,6 +1805,7 @@ mod tests {
             data_dir: data.to_owned(),
             model: Arc::new(NoModel),
             registry: Arc::new(Registry::new(Vec::new())),
+            streams: None,
         })
         .unwrap()
     }
@@ -1675,12 +1827,12 @@ mod tests {
                     (13,1,12,'tool_call','d','{"tool":"bash","args":{"command":"echo legacy"}}',4);
                 UPDATE branch SET head_node_id = 13;
                 INSERT INTO run (id, session_id, branch_id, owner, epoch, status, updated_ms, lock_protocol)
-                    VALUES (1,1,'main','fixture',1,'done',5,2);
+                    VALUES (1,1,'main','fixture',1,'done',5,3);
                 INSERT INTO exec (call_node_id,run_id,class,state,approval_fp,final_args_json,lock_protocol) VALUES
-                    (10,1,'shell','done','a','{"command":"echo approved"}',2),
-                    (11,1,'fs_write','unknown','b','{"path":"approved.txt"}',2),
-                    (12,1,'plugin','failed','c','{}',2),
-                    (13,1,'shell','done',NULL,NULL,2);
+                    (10,1,'shell','done','a','{"command":"echo approved"}',3),
+                    (11,1,'fs_write','unknown','b','{"path":"approved.txt"}',3),
+                    (12,1,'plugin','failed','c','{}',3),
+                    (13,1,'shell','done',NULL,NULL,3);
             "#)?;
             Ok(())
         }).unwrap();
@@ -1852,5 +2004,76 @@ mod tests {
         });
         runtime.shutdown_timeout(Duration::from_secs(1));
         result.expect("file writes and lock acquisition must finish with one blocking thread");
+    }
+
+    #[test]
+    fn probe_write_before_skips_links_directories_and_fifos() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.txt");
+        assert_eq!(
+            probe_write_before(&missing),
+            WriteReceipt {
+                created: Some(true),
+                before: ReceiptText::Text(String::new()),
+                before_bytes: None,
+                before_lines: None,
+            }
+        );
+
+        let text = dir.path().join("note.txt");
+        std::fs::write(&text, "a\nb\n").unwrap();
+        assert_eq!(
+            probe_write_before(&text),
+            WriteReceipt {
+                created: Some(false),
+                before: ReceiptText::Text("a\nb\n".to_owned()),
+                before_bytes: Some(4),
+                before_lines: Some(2),
+            }
+        );
+
+        let big = dir.path().join("big.txt");
+        let big_bytes = vec![b'x'; RECEIPT_TEXT_LIMIT + 1];
+        std::fs::write(&big, &big_bytes).unwrap();
+        assert_eq!(
+            probe_write_before(&big),
+            WriteReceipt {
+                created: Some(false),
+                before: ReceiptText::TooLarge,
+                before_bytes: Some((RECEIPT_TEXT_LIMIT + 1) as u64),
+                before_lines: None,
+            }
+        );
+
+        let bin = dir.path().join("bin.dat");
+        std::fs::write(&bin, [0xff, 0x00, 0xfe]).unwrap();
+        assert_eq!(
+            probe_write_before(&bin),
+            WriteReceipt {
+                created: Some(false),
+                before: ReceiptText::Binary,
+                before_bytes: Some(3),
+                before_lines: None,
+            }
+        );
+
+        assert_eq!(probe_write_before(dir.path()), WriteReceipt::unavailable());
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::symlink;
+
+            let link = dir.path().join("link.txt");
+            symlink(&text, &link).unwrap();
+            assert_eq!(probe_write_before(&link), WriteReceipt::unavailable());
+
+            let fifo = dir.path().join("pipe.fifo");
+            let raw = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `raw` is a valid NUL-terminated path in the temporary directory.
+            assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+            assert_eq!(probe_write_before(&fifo), WriteReceipt::unavailable());
+        }
     }
 }

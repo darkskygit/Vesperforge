@@ -13,7 +13,8 @@ use vf_harness::kernel::model::{
 use vf_harness::kernel::{Cursor, HostInjection, KernelConfig, SessionKernel, db};
 use vf_harness_proto::events::{ContentPart, KernelCommand, RunPhase, ServerEvent};
 use vf_harness_proto::rollback::{
-    FileRollbackBlocked, FileRollbackFileState, FileRollbackOutcome, FileRollbackUndoPreflight,
+    FileRollbackBlocked, FileRollbackFileState, FileRollbackOutcome, FileRollbackPreflight,
+    FileRollbackUndoPreflight,
 };
 use vf_harness_proto::tree::{OpId, SessionAddr};
 
@@ -62,6 +63,7 @@ fn start_with(dir: &Path, model: Arc<Answer>) -> (SessionKernel, Connection) {
         data_dir: dir.to_owned(),
         model,
         registry: Arc::new(Registry::new(vec![])),
+        streams: None,
     })
     .unwrap();
     (kernel, db::open(&dir.join("harness.sqlite")).unwrap())
@@ -257,6 +259,13 @@ async fn round_trip_keeps_shared_history_detached_nodes_and_deduplicated_attachm
         2
     );
     assert_eq!(count(&db, "session WHERE title = 'history'"), 2);
+    assert_eq!(
+        count(
+            &db,
+            "session WHERE title = 'history' AND title_source = 'user' AND title_attempted = 1"
+        ),
+        2
+    );
     let root: String = db
         .query_row("SELECT workspace_root FROM session LIMIT 1", [], |r| {
             r.get(0)
@@ -350,9 +359,9 @@ async fn tool_links_remap_without_replaying_approvals_or_sandbox_grants() {
             (13,1,12,'tool_call',NULL,'two','{"tool":"example","args":{},"retry_of":10}',4);
         UPDATE branch SET head_node_id = 13;
         INSERT INTO run (id, session_id, branch_id, owner, epoch, tail_node_id, status, draft_json, updated_ms, lock_protocol)
-            VALUES (1,1,'main','fixture',1,13,'parked','{"text":"private-draft"}',5,2);
+            VALUES (1,1,'main','fixture',1,13,'parked','{"text":"private-draft"}',5,3);
         INSERT INTO exec (call_node_id, run_id, class, state, approval_fp, lock_protocol)
-            VALUES (13,1,'shell','awaiting','private-approval',2);
+            VALUES (13,1,'shell','awaiting','private-approval',3);
         INSERT INTO steer_queue (session_id,run_id,op_id,payload_json,status,created_ms)
             VALUES (1,1,'pending','"private-steer"','queued',6);
     "#).unwrap();
@@ -636,21 +645,21 @@ async fn host_prompts_and_file_history_remain_read_only_across_another_export() 
           (12,1,11,'compaction',NULL,'{{"covered_through":11}}',4);
         UPDATE branch SET head_node_id = 12;
         INSERT INTO run (session_id,branch_id,owner,epoch,status,updated_ms,lock_protocol)
-          VALUES (1,'main','fixture',1,'done',4,2);
+          VALUES (1,'main','fixture',1,'done',4,3);
         INSERT INTO exec (call_node_id,run_id,class,state,lock_protocol)
-          VALUES (10,1,'fs_write','done',2);
+          VALUES (10,1,'fs_write','done',3);
         INSERT INTO fs_write_file VALUES (10,'demo','{before}','{after}',
             '{{"Present":{{"hash":"{before}","bytes":6,"lines":1}}}}',
             '{{"Present":{{"hash":"{after}","bytes":5,"lines":1}}}}');
         INSERT INTO file_rollback_file (node_id,file_path,owner,workspace_root,state,outcome,
             initial_outcome,saved_blob_hash,preserved_json,updated_ms,restore_json,lock_protocol)
           VALUES (11,'demo','fixture','/old-root','done','restored','pending','{saved}',
-            '[{{"hash":"{preserved}","bytes":9,"lines":1}}]',3,'{{"Present":{{"hash":"{before}","bytes":6,"lines":1}}}}',2);
+            '[{{"hash":"{preserved}","bytes":9,"lines":1}}]',3,'{{"Present":{{"hash":"{before}","bytes":6,"lines":1}}}}',3);
         INSERT INTO file_rollback_file (node_id,file_path,owner,workspace_root,state,initial_outcome,updated_ms,restore_json,lock_protocol)
-          VALUES (11,'lost','fixture','/old-root','unknown','pending',3,'"Missing"',2);
+          VALUES (11,'lost','fixture','/old-root','unknown','pending',3,'"Missing"',3);
         INSERT INTO file_rollback_file (node_id,file_path,owner,workspace_root,state,outcome,
             initial_outcome,updated_ms,restore_json,lock_protocol)
-          VALUES (11,'untouched','fixture','/old-root','done','kept','kept',3,'"Missing"',2);
+          VALUES (11,'untouched','fixture','/old-root','done','kept','kept',3,'"Missing"',3);
         INSERT INTO plugin_state_patch VALUES (10,'sample','key','{{"target":10}}'),(11,'sample','key',NULL);
         INSERT INTO session_kv VALUES (1,'sample','key','null');
     "#)).unwrap();
@@ -921,9 +930,9 @@ async fn archived_unknown_call_keeps_its_uncertainty_when_the_conversation_conti
             VALUES (10,1,'tool_call','write-one','{"tool":"write","args":{}}',1);
         UPDATE branch SET head_node_id = 10;
         INSERT INTO run (id, session_id, branch_id, owner, epoch, tail_node_id, status, updated_ms, lock_protocol)
-            VALUES (1,1,'main','fixture',1,10,'interrupted',2,2);
+            VALUES (1,1,'main','fixture',1,10,'interrupted',2,3);
         INSERT INTO exec (call_node_id, run_id, class, state, lock_protocol)
-            VALUES (10,1,'fs_write','unknown',2);
+            VALUES (10,1,'fs_write','unknown',3);
     "#).unwrap();
     let bytes = kernel.export_session(&addr.session).unwrap();
     let dest = tempfile::tempdir().unwrap();
@@ -968,9 +977,9 @@ async fn archive_preserves_the_distinction_between_unknown_and_skipped_results()
             (11,1,10,'tool_call','write-two','{"tool":"write","args":{}}',2);
         UPDATE branch SET head_node_id = 11;
         INSERT INTO run (id, session_id, branch_id, owner, epoch, tail_node_id, status, updated_ms, lock_protocol)
-            VALUES (1,1,'main','fixture',1,11,'interrupted',3,2);
+            VALUES (1,1,'main','fixture',1,11,'interrupted',3,3);
         INSERT INTO exec (call_node_id, run_id, class, state, approval_fp, lock_protocol)
-            VALUES (10,1,'fs_write','unknown','old-approval',2);
+            VALUES (10,1,'fs_write','unknown','old-approval',3);
     "#).unwrap();
 
     // The prompt closes the live record. Only the result can now explain the uncertainty.
@@ -1028,4 +1037,321 @@ async fn archive_preserves_the_distinction_between_unknown_and_skipped_results()
         })
         .collect();
     assert_eq!(results, expected);
+}
+
+#[tokio::test]
+async fn copy_path_does_not_grant_rollback() {
+    use vf_harness::kernel::model::{SKIPPED_TEXT, UNKNOWN_TEXT};
+    use vf_harness_proto::tree::NodeKind;
+
+    let source = tempfile::tempdir().unwrap();
+    let model = Arc::new(Answer::default());
+    let (kernel, mut sql) = start_with(source.path(), model.clone());
+    let addr = kernel
+        .open(
+            source.path().into(),
+            HostInjection {
+                system_prompt: Some("old host".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let before = kernel.blobs().put(b"before", "application/octet-stream").unwrap();
+    let after = kernel.blobs().put(b"after", "application/octet-stream").unwrap();
+    // The source still runs: call b is in flight and call c waits for approval. The
+    // side branch, the session state and the team rows must stay behind.
+    let fixture = format!(r#"
+        INSERT INTO node (id,session_id,parent_id,kind,call_node_id,call_id,body,meta_json,created_ms) VALUES
+          (10,1,1,'tool_call',NULL,'a','','{{"tool":"write","args":{{}}}}',2),
+          (11,1,10,'tool_result',10,'a','written',NULL,3),
+          (12,1,11,'tool_call',NULL,'b','','{{"tool":"write","args":{{}}}}',4),
+          (13,1,12,'tool_call',NULL,'c','','{{"tool":"bash","args":{{}}}}',5),
+          (14,1,11,'user',NULL,NULL,'elsewhere',NULL,6);
+        UPDATE branch SET head_node_id = 13, rev = 4 WHERE id = 'main';
+        INSERT INTO branch (session_id,id,name,head_node_id,rev,updated_ms) VALUES (1,'side','side',14,1,6);
+        INSERT INTO run (id,session_id,branch_id,owner,epoch,tail_node_id,status,updated_ms,lock_protocol)
+          VALUES (1,1,'main','fixture',1,13,'running',7,3);
+        INSERT INTO exec (call_node_id,run_id,class,state,lock_protocol) VALUES
+          (10,1,'fs_write','done',3),(12,1,'fs_write','intent',3);
+        INSERT INTO exec (call_node_id,run_id,class,state,approval_fp,lock_protocol)
+          VALUES (13,1,'shell','awaiting','private-approval',3);
+        INSERT INTO fs_write_file VALUES (10,'demo','{before}','{after}',
+            '{{"Present":{{"hash":"{before}","bytes":6,"lines":1}}}}',
+            '{{"Present":{{"hash":"{after}","bytes":5,"lines":1}}}}');
+        INSERT INTO steer_queue (session_id,run_id,op_id,payload_json,status,created_ms)
+          VALUES (1,1,'pending','"private-steer"','queued',8);
+        INSERT INTO session_kv VALUES (1,'sample','key','"private-kv"');
+        INSERT INTO plugin_state_patch VALUES (10,'sample','key','{{"target":10}}'),(14,'sample','key','"side"');
+        INSERT INTO team (id, lead_session_id, preset, budget) VALUES (1, 1, 'workspace_write', '{{}}');
+        INSERT INTO member (session_id, team_id) VALUES (1, 1);
+    "#);
+    db::write_tx(&mut sql, |tx| Ok(tx.execute_batch(&fixture)?)).unwrap();
+    assert_eq!(
+        kernel.export_session(&addr.session).unwrap_err().code(),
+        "busy"
+    );
+    let dest = tempfile::tempdir().unwrap();
+    assert_eq!(
+        kernel
+            .copy_path(&addr, 14, dest.path().into())
+            .unwrap_err()
+            .code(),
+        "not_found"
+    );
+    let objects = object_counts(&sql);
+    let copy = kernel.copy_path(&addr, 13, dest.path().into()).unwrap();
+    assert_eq!(object_counts(&sql), objects);
+    assert_ne!(copy.session, addr.session);
+    assert_eq!(copy.branch, "main");
+
+    let view = kernel.snapshot(&copy).unwrap();
+    assert!(view.run.is_none() && view.approvals.is_empty() && view.steer.is_empty());
+    assert!(view.wait_for.is_empty() && view.file_rollback_files.is_empty());
+    assert_eq!(view.branches.len(), 1);
+    assert!(kernel.pin_workspace(&copy).unwrap().sections().is_empty());
+    let n = &view.nodes;
+    let kinds: Vec<_> = n.iter().map(|node| node.kind).collect();
+    use NodeKind::{Config, ToolCall, ToolResult};
+    assert_eq!(kinds, [Config, ToolCall, ToolResult, ToolCall, ToolCall]);
+    assert!(n.iter().all(|node| node.id > 14 && node.session_uid == copy.session));
+    assert_eq!(view.head, Some(n[4].id));
+    assert_eq!(n[0].meta.as_ref().unwrap()["source"], "archived_host");
+    assert_eq!(n[2].call_node_id, Some(n[1].id));
+    let receipt = &n[1].meta.as_ref().unwrap()["archived_exec"];
+    assert_eq!(receipt["state"], "done");
+    assert!(n[1].blobs.iter().any(|b| b.slot == "write:before:demo" && b.content_hash == before));
+    assert_eq!(n[3].meta.as_ref().unwrap()["archived_exec"]["state"], "unknown");
+    assert!(n[4].meta.as_ref().unwrap().get("archived_exec").is_none());
+
+    let copied = |table: &str| {
+        count(
+            &sql,
+            &format!("{table} WHERE session_id = (SELECT id FROM session WHERE uid = '{}')", copy.session),
+        )
+    };
+    for table in ["run", "steer_queue", "session_kv", "member", "host_action_pending"] {
+        assert_eq!(copied(table), 0, "{table}");
+    }
+    assert_eq!(count(&sql, "team"), 1);
+    assert_eq!(count(&sql, "exec"), 3);
+    assert_eq!(count(&sql, "fs_write_file"), 1);
+    assert_eq!(count(&sql, r#"plugin_state_patch WHERE value_json = '{"target":10}'"#), 2);
+    assert_eq!(count(&sql, r#"plugin_state_patch WHERE value_json = '"side"'"#), 1);
+    let root: String = sql
+        .query_row("SELECT workspace_root FROM session WHERE uid = ?1", [&copy.session], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        Path::new(&root).canonicalize().unwrap(),
+        dest.path().canonicalize().unwrap()
+    );
+
+    // The source write stays the source's. The copy has nothing to restore.
+    let plan = kernel
+        .rollback_preflight(&copy, FileRollbackPreflight { anchor: None, tip: n[4].id })
+        .unwrap();
+    assert!(plan.files.is_empty() && plan.untracked.is_empty());
+    assert_eq!(plan.blocked, Some(FileRollbackBlocked::NoTrackedFiles));
+
+    // The next input closes the open calls without running them. The source run goes on.
+    prompt(&kernel, &copy).await;
+    let continued = kernel.snapshot(&copy).unwrap();
+    let closed: Vec<_> = continued
+        .nodes
+        .iter()
+        .filter(|node| node.kind == NodeKind::SkippedToolResult)
+        .map(|node| (node.call_node_id, node.body.as_str()))
+        .collect();
+    assert_eq!(
+        closed,
+        [(Some(n[3].id), UNKNOWN_TEXT), (Some(n[4].id), SKIPPED_TEXT)]
+    );
+    assert_eq!(copied("run"), 1);
+    assert_eq!(count(&sql, "exec"), 3);
+    assert_eq!(count(&sql, "run WHERE id = 1 AND status = 'running'"), 1);
+    assert_eq!(count(&sql, "exec WHERE call_node_id = 13 AND state = 'awaiting'"), 1);
+    assert_eq!(kernel.snapshot(&addr).unwrap().head, Some(13));
+    assert_eq!(model.0.lock().unwrap().len(), 1);
+
+    // Once idle, the source keeps its own write record and exports as a whole. It is a team
+    // member, so it rolls back only through its team.
+    let idle = "UPDATE run SET status = 'interrupted' WHERE id = 1;
+         UPDATE exec SET state = 'unknown' WHERE state = 'intent';
+         UPDATE exec SET state = 'denied' WHERE state = 'awaiting';
+         UPDATE steer_queue SET status = 'unapplied';";
+    db::write_tx(&mut sql, |tx| Ok(tx.execute_batch(idle)?)).unwrap();
+    assert_eq!(count(&sql, "fs_write_file WHERE call_node_id = 10"), 1);
+    assert!(matches!(
+        kernel.rollback_preflight(&addr, FileRollbackPreflight { anchor: None, tip: 13 }),
+        Err(vf_harness::kernel::KernelError::Rejected { code: "member_session", .. })
+    ));
+    kernel.export_session(&addr.session).unwrap();
+}
+
+/// A PNG with only the chunks a header reader needs.
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    for (kind, data) in [
+        (
+            b"IHDR",
+            [
+                width.to_be_bytes().as_slice(),
+                &height.to_be_bytes(),
+                &[8, 6, 0, 0, 0],
+            ]
+            .concat(),
+        ),
+        (b"IEND", Vec::new()),
+    ] {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(&data);
+        out.extend_from_slice(&[0; 4]);
+    }
+    out
+}
+
+/// A JPEG stored `width` by `height` whose EXIF orientation turns it a quarter.
+fn turned_jpeg(width: u16, height: u16) -> Vec<u8> {
+    let tiff = [
+        b"MM\0*".as_slice(),
+        &8u32.to_be_bytes(),
+        &1u16.to_be_bytes(),
+        &0x0112u16.to_be_bytes(),
+        &3u16.to_be_bytes(),
+        &1u32.to_be_bytes(),
+        &6u16.to_be_bytes(),
+        &[0, 0, 0, 0, 0, 0],
+    ]
+    .concat();
+    let app1 = [b"Exif\0\0".as_slice(), &tiff].concat();
+    [
+        [0xff, 0xd8, 0xff, 0xe1].as_slice(),
+        &((app1.len() + 2) as u16).to_be_bytes(),
+        &app1,
+        &[0xff, 0xc0, 0, 11, 8],
+        &height.to_be_bytes(),
+        &width.to_be_bytes(),
+        &[1, 1, 0x11, 0, 0xff, 0xd9],
+    ]
+    .concat()
+}
+
+/// The raw bytes of a hex content hash, as `blob_image_size` keys it.
+fn raw(hex: &str) -> Vec<u8> {
+    (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+        .collect()
+}
+
+/// The attachment sizes of the newest user node with attachments on `addr`.
+fn attached_sizes(kernel: &SessionKernel, addr: &SessionAddr) -> Vec<Option<[u32; 2]>> {
+    kernel
+        .snapshot(addr)
+        .unwrap()
+        .nodes
+        .into_iter()
+        .rev()
+        .find(|node| !node.blobs.is_empty())
+        .expect("a node with attachments")
+        .blobs
+        .into_iter()
+        .map(|blob| blob.image_size)
+        .collect()
+}
+
+#[tokio::test]
+async fn image_sizes_follow_stored_content() {
+    let source = tempfile::tempdir().unwrap();
+    let (kernel, sql) = start(source.path());
+    let addr = kernel
+        .open(source.path().into(), HostInjection::default())
+        .await
+        .unwrap();
+    let files: [(Vec<u8>, &str); 3] = [
+        (png(30, 40), "image/png"),
+        (turned_jpeg(40, 30), "image/jpeg"),
+        (b"not an image".to_vec(), "text/plain"),
+    ];
+    let hashes: Vec<String> = files
+        .iter()
+        .map(|(bytes, mime)| kernel.blobs().put(bytes, mime).unwrap())
+        .collect();
+    let mut events = kernel.subscribe(&addr, Cursor::Live).unwrap();
+    kernel
+        .dispatch(KernelCommand::Prompt {
+            addr: addr.clone(),
+            op: OpId("images".into()),
+            content: files
+                .iter()
+                .zip(&hashes)
+                .map(|((_, mime), hash)| ContentPart::Blob {
+                    hash: hash.clone(),
+                    mime: (*mime).into(),
+                })
+                .collect(),
+            expected_head: None,
+            turn_key: None,
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = events.next().await {
+            if let ServerEvent::RunState { phase, .. } = event.ev
+                && phase != RunPhase::Running
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    // A portrait image keeps its size, a turned JPEG shows turned, and other content has none.
+    let sized = vec![Some([30, 40]), Some([30, 40]), None];
+    assert_eq!(attached_sizes(&kernel, &addr), sized);
+
+    // Content stored before sizes were kept gains its size when it is stored again, without a
+    // second copy of the content.
+    sql.execute(
+        "DELETE FROM blob_image_size WHERE content_hash = ?1",
+        [raw(&hashes[0])],
+    )
+    .unwrap();
+    assert_eq!(attached_sizes(&kernel, &addr), [None, Some([30, 40]), None]);
+    let objects = object_counts(&sql);
+    assert_eq!(
+        kernel.blobs().put(&files[0].0, "image/png").unwrap(),
+        hashes[0]
+    );
+    assert_eq!(object_counts(&sql), objects);
+    assert_eq!(attached_sizes(&kernel, &addr), sized);
+
+    // A path copy shares the stored content and its size by hash.
+    let head = kernel.snapshot(&addr).unwrap().head.unwrap();
+    let copy = kernel.copy_path(&addr, head, source.path().into()).unwrap();
+    assert_eq!(attached_sizes(&kernel, &copy), sized);
+    assert_eq!(object_counts(&sql), objects);
+    assert_eq!(count(&sql, "blob_image_size"), 2);
+
+    // An archive carries no sizes, so an archive from before them imports alike. The
+    // destination reads them from the bytes.
+    let bytes = kernel.export_session(&addr.session).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("image_size"));
+    let dest = tempfile::tempdir().unwrap();
+    let (target, target_sql) = start(dest.path());
+    let imported = target.import_session(dest.path().into(), &bytes).unwrap();
+    assert_eq!(attached_sizes(&target, &imported), sized);
+    assert_eq!(count(&target_sql, "blob_image_size"), 2);
+
+    // Collecting content drops its size. Referenced content keeps its own.
+    let gif = [b"GIF89a".as_slice(), &[12, 0, 34, 0, 0, 0, 0, b';']].concat();
+    let loose = kernel.blobs().put(&gif, "image/gif").unwrap();
+    assert_eq!(count(&sql, "blob_image_size"), 3);
+    sql.execute("UPDATE upload_pin SET expires_ms = 0", [])
+        .unwrap();
+    kernel.blobs().collect_garbage().unwrap();
+    assert!(kernel.blobs().get(&loose).unwrap().is_none());
+    assert_eq!(count(&sql, "blob_image_size"), 2);
+    assert_eq!(attached_sizes(&kernel, &addr), sized);
 }

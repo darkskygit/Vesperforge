@@ -3,7 +3,8 @@
 //! `llm_adapter` builds the request and parses the stream. This module only moves bytes, so a
 //! cancelled run drops the response future and the connection closes at once.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
 
 use llm_adapter::backend::{
     BackendConfig, ChatProtocol, HttpBody, HttpRequest, IncrementalStreamParser, SensitiveString,
@@ -21,9 +22,11 @@ use sha2::{Digest, Sha256};
 
 use crate::ext::BoxFuture;
 use crate::kernel::Secret;
+use crate::kernel::model::usage::uncached_prompt_tokens;
 use crate::kernel::model::{
-    Delta, Effort, Message, Model, ModelCatalog, ModelError, ModelIdentity, ModelRequest,
-    ModelSelection, ModelTurn, ToolCallReq, Usage,
+    CacheProbe, CacheProbeStatus, Delta, Effort, Message, Model, ModelCatalog, ModelError,
+    ModelIdentity, ModelRequest, ModelSelection, ModelTurn, ModelWindows, TitleGenerator,
+    TitleInput, ToolCallReq, Usage, title_messages,
 };
 
 /// One configured chat endpoint, such as a local `vesperforge-serve` or a remote API.
@@ -75,6 +78,76 @@ impl AdapterModel {
             ChatProtocol::OpenaiChatCompletions => "chat",
             ChatProtocol::AnthropicMessages => "anthropic",
             ChatProtocol::GeminiGenerateContent => "gemini",
+        }
+    }
+
+    async fn fetch_model_list(&self) -> Option<Value> {
+        let url = format!("{}/models", self.base_url.trim_end_matches('/'));
+        let mut request = self.client.get(url).timeout(Duration::from_secs(5));
+        let token = self.api_key.expose();
+        if !token.is_empty() {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let body = response.bytes().await.ok()?;
+        serde_json::from_slice(&body).ok()
+    }
+
+    async fn probe(&self, req: ModelRequest) -> CacheProbe {
+        let api = match self.protocol {
+            ChatProtocol::OpenaiResponses => "responses",
+            ChatProtocol::OpenaiChatCompletions => "chat_completions",
+            ChatProtocol::AnthropicMessages | ChatProtocol::GeminiGenerateContent => {
+                return CacheProbe::unknown();
+            }
+        };
+        let selected = req
+            .selection
+            .clone()
+            .unwrap_or_else(|| self.catalog.default_selection());
+        let Ok(http) = self.encode(&req, &selected) else {
+            return CacheProbe::unknown();
+        };
+        let HttpBody::Json(request_body) = &http.body else {
+            return CacheProbe::unknown();
+        };
+        let payload = json!({
+            "api": api,
+            "request": request_body,
+        });
+        let mut builder = self
+            .client
+            .post(cache_probe_url(&self.base_url))
+            .timeout(Duration::from_secs(5))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(payload.to_string());
+        let token = self.api_key.expose();
+        if !token.is_empty() {
+            builder = builder.bearer_auth(token);
+        }
+        let Ok(response) = builder.send().await else {
+            return CacheProbe::unknown();
+        };
+        if !response.status().is_success() {
+            return CacheProbe::unknown();
+        }
+        let Ok(bytes) = response.bytes().await else {
+            return CacheProbe::unknown();
+        };
+        let Ok(parsed) = serde_json::from_slice::<CacheProbe>(&bytes) else {
+            return CacheProbe::unknown();
+        };
+        match parsed.status {
+            CacheProbeStatus::Unknown => CacheProbe::unknown(),
+            CacheProbeStatus::Disabled => CacheProbe {
+                status: CacheProbeStatus::Disabled,
+                input_tokens: parsed.input_tokens,
+                reusable_tokens: Some(parsed.reusable_tokens.unwrap_or(0)),
+            },
+            CacheProbeStatus::Estimated => parsed,
         }
     }
 
@@ -303,6 +376,12 @@ fn identity_hash(kind: &str, bytes: &[u8]) -> String {
     format!("{kind}-sha256-v1:{:x}", Sha256::digest(bytes))
 }
 
+fn cache_probe_url(base_url: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+    format!("{root}/vf/v1/cache/probe")
+}
+
 fn backend_config(base_url: &str, api_key: &str) -> BackendConfig {
     BackendConfig {
         base_url: base_url.to_owned(),
@@ -409,6 +488,7 @@ fn decode_utf8(pending: &mut Vec<u8>, eof: bool) -> String {
 /// signed reasoning blocks, including several per turn, go back to the provider verbatim.
 struct Collector {
     turn: ModelTurn,
+    usage: CoreUsage,
     content: Vec<CoreContent>,
     /// Byte offset in `turn.reasoning` where the reasoning not yet closed by a signature starts.
     open: usize,
@@ -419,6 +499,7 @@ impl Collector {
     fn new(turn: ModelTurn) -> Self {
         Self {
             turn,
+            usage: CoreUsage::default(),
             content: Vec::new(),
             open: 0,
             signed: false,
@@ -518,7 +599,7 @@ impl Collector {
                 StreamEvent::Usage { usage }
                 | StreamEvent::Done {
                     usage: Some(usage), ..
-                } => merge_usage(&mut self.turn.usage, &usage),
+                } => merge_usage(&mut self.usage, &usage),
                 StreamEvent::Error { code, .. } => {
                     let kind = match code.as_deref() {
                         Some("rate_limit" | "rate_limit_exceeded" | "too_many_requests") => {
@@ -552,35 +633,29 @@ impl Collector {
         if self.signed {
             self.turn.opaque = serde_json::to_vec(&self.content).ok();
         }
+        self.turn.usage = Usage {
+            input: uncached_prompt_tokens(&self.usage),
+            output: (self.usage.completion_tokens != 0)
+                .then(|| u64::from(self.usage.completion_tokens)),
+            cache_read: self.usage.cached_tokens.map(u64::from),
+            cache_write: self.usage.cache_write_tokens.map(u64::from),
+            reasoning: self.usage.reasoning_tokens.map(u64::from),
+        };
         self.turn
     }
 }
 
-/// Merges one usage report. A later report that omits a count keeps the earlier value.
-/// `CoreUsage::prompt_tokens` counts cached tokens, `Usage::input` does not, so the cache
-/// counts merged so far come off the prompt.
-fn merge_usage(into: &mut Usage, usage: &CoreUsage) {
-    if let Some(cached) = usage.cached_tokens {
-        into.cache_read = Some(u64::from(cached));
+/// Retains each reported count until the complete turn can be split into usage categories.
+fn merge_usage(into: &mut CoreUsage, usage: &CoreUsage) {
+    if usage.prompt_tokens != 0 {
+        into.prompt_tokens = usage.prompt_tokens;
     }
-    if let Some(written) = usage.cache_write_tokens {
-        into.cache_write = Some(u64::from(written));
+    if usage.completion_tokens != 0 {
+        into.completion_tokens = usage.completion_tokens;
     }
-    if let Some(reasoning) = usage.reasoning_tokens {
-        into.reasoning = Some(u64::from(reasoning));
-    }
-    if usage.prompt_tokens > 0 {
-        let cached = into.cache_read.unwrap_or(0);
-        let written = into.cache_write.unwrap_or(0);
-        into.input = Some(
-            u64::from(usage.prompt_tokens)
-                .saturating_sub(cached)
-                .saturating_sub(written),
-        );
-    }
-    if usage.completion_tokens > 0 {
-        into.output = Some(u64::from(usage.completion_tokens));
-    }
+    into.cached_tokens = usage.cached_tokens.or(into.cached_tokens);
+    into.cache_write_tokens = usage.cache_write_tokens.or(into.cache_write_tokens);
+    into.reasoning_tokens = usage.reasoning_tokens.or(into.reasoning_tokens);
 }
 
 /// The `type/subtype` part of a stored MIME type, lower case, without parameters.
@@ -623,6 +698,29 @@ impl Model for AdapterModel {
         Some(&self.catalog)
     }
 
+    fn model_windows(&self) -> BoxFuture<'_, Option<ModelWindows>> {
+        Box::pin(async {
+            if !matches!(
+                self.protocol,
+                ChatProtocol::OpenaiResponses | ChatProtocol::OpenaiChatCompletions
+            ) || self.catalog.options().is_empty()
+            {
+                return Some(self.catalog.model_windows(|_| None));
+            }
+            let list = self.fetch_model_list().await?;
+            let mut windows = HashMap::new();
+            for entry in list["data"].as_array()? {
+                if let (Some(id), Some(window)) = (
+                    entry["id"].as_str(),
+                    entry["max_position_embeddings"].as_u64().filter(|&window| window > 0),
+                ) {
+                    windows.insert(id, window);
+                }
+            }
+            Some(self.catalog.model_windows(|id| windows.get(id).copied()))
+        })
+    }
+
     fn identity(&self, selection: Option<&ModelSelection>) -> Option<ModelIdentity> {
         selection.map(|selection| self.model_identity(selection))
     }
@@ -634,6 +732,35 @@ impl Model for AdapterModel {
     ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
         Box::pin(self.run(req, sink))
     }
+
+    fn titles(&self) -> Option<&dyn TitleGenerator> {
+        Some(self)
+    }
+
+    fn probe_context<'a>(&'a self, req: ModelRequest) -> BoxFuture<'a, CacheProbe> {
+        Box::pin(self.probe(req))
+    }
+}
+
+impl TitleGenerator for AdapterModel {
+    /// One plain request on the endpoint the session uses: no tools, no cache key and no
+    /// earlier response to continue.
+    fn generate<'a>(
+        &'a self,
+        selection: Option<&'a ModelSelection>,
+        input: &'a TitleInput,
+    ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
+        Box::pin(async move { self.run(title_request(selection, input), &|_| {}).await })
+    }
+}
+
+fn title_request(selection: Option<&ModelSelection>, input: &TitleInput) -> ModelRequest {
+    ModelRequest {
+        selection: selection.cloned(),
+        messages: title_messages(input),
+        tools: Vec::new(),
+        cache_key: None,
+    }
 }
 
 #[cfg(test)]
@@ -641,6 +768,111 @@ mod tests {
     use super::*;
     use crate::kernel::model::ImagePart;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn model_windows_ignore_unlisted_or_missing() {
+        use axum::{Json, Router, http::HeaderMap, routing::get};
+
+        let app = Router::new().route(
+            "/v1/models",
+            get(|headers: HeaderMap| async move {
+                assert_eq!(headers["authorization"], "Bearer fixture-token");
+                Json(json!({"data": [
+                    {"id": "fixture-known", "max_position_embeddings": 2_097_152},
+                    {"id": "fixture-missing", "context_length": 8192},
+                    {"id": "fixture-invalid", "max_position_embeddings": "32768"},
+                    {"id": "fixture-zero", "max_position_embeddings": 0},
+                    {"id": "fixture-unlisted", "max_position_embeddings": 4096},
+                ]}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let model = |protocol, path| {
+            AdapterModel::new(
+                protocol,
+                format!("http://{addr}{path}"),
+                [
+                    "fixture-known",
+                    "fixture-missing",
+                    "fixture-invalid",
+                    "fixture-zero",
+                    "fixture-absent",
+                ]
+                .map(str::to_owned)
+                .into(),
+                Secret::new("fixture-token".to_owned()),
+                reqwest::Client::builder().no_proxy().build().unwrap(),
+            )
+            .unwrap()
+        };
+
+        let mut expected = ModelWindows::from([
+            ("fixture-known".to_owned(), Some(2_097_152)),
+            ("fixture-missing".to_owned(), None),
+            ("fixture-invalid".to_owned(), None),
+            ("fixture-zero".to_owned(), None),
+            ("fixture-absent".to_owned(), None),
+        ]);
+        for protocol in [
+            ChatProtocol::OpenaiResponses,
+            ChatProtocol::OpenaiChatCompletions,
+        ] {
+            let adapter = model(protocol, "/v1/");
+            let backend: &dyn Model = &adapter;
+            assert_eq!(backend.model_windows().await, Some(expected.clone()));
+        }
+        expected.insert("fixture-known".to_owned(), None);
+        let unavailable = model(ChatProtocol::OpenaiResponses, "/missing/v1");
+        assert_eq!(unavailable.model_windows().await, None);
+        let unsupported = model(ChatProtocol::AnthropicMessages, "/v1");
+        assert_eq!(unsupported.model_windows().await, Some(expected));
+        server.abort();
+    }
+
+    #[test]
+    fn title_request_is_plain() {
+        let input = TitleInput {
+            turns: vec![crate::kernel::model::TitleTurn {
+                question: "Plan the trip".to_owned(),
+                answer: "Here is a plan".to_owned(),
+            }],
+        };
+        for protocol in [
+            ChatProtocol::OpenaiResponses,
+            ChatProtocol::OpenaiChatCompletions,
+        ] {
+            let adapter = AdapterModel::new(
+                protocol,
+                "http://127.0.0.1:9/v1".to_owned(),
+                vec!["fixture".to_owned()],
+                Secret::new(String::new()),
+                reqwest::Client::new(),
+            )
+            .unwrap();
+            let request = title_request(None, &input);
+            let http = adapter
+                .encode(&request, &adapter.catalog.default_selection())
+                .unwrap();
+            let HttpBody::Json(body) = &http.body else {
+                panic!("a title request is JSON");
+            };
+            assert!(
+                body.get("tools")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty),
+                "{body}"
+            );
+            assert!(body.get("previous_response_id").is_none(), "{body}");
+            assert!(body.get("prompt_cache_key").is_none(), "{body}");
+            assert!(
+                body.to_string()
+                    .contains("Person: Plan the trip\\nAssistant: Here is a plan"),
+                "{body}"
+            );
+        }
+    }
 
     #[test]
     fn decode_utf8_replaces_bad_bytes_and_waits_for_split_sequences() {
@@ -905,5 +1137,54 @@ mod tests {
             (cache.key.as_deref(), cache.breakpoints),
             (Some("s"), vec![1])
         );
+    }
+
+    #[tokio::test]
+    async fn cache_probe_url_and_unsupported_backends_return_unknown() {
+        assert_eq!(
+            cache_probe_url("http://127.0.0.1:8080/v1"),
+            "http://127.0.0.1:8080/vf/v1/cache/probe"
+        );
+        assert_eq!(
+            cache_probe_url("http://127.0.0.1:8080/v1/"),
+            "http://127.0.0.1:8080/vf/v1/cache/probe"
+        );
+        assert_eq!(
+            cache_probe_url("http://127.0.0.1:8080/prefix/v1"),
+            "http://127.0.0.1:8080/prefix/vf/v1/cache/probe"
+        );
+        assert_eq!(
+            cache_probe_url("http://127.0.0.1:8080"),
+            "http://127.0.0.1:8080/vf/v1/cache/probe"
+        );
+        let req = ModelRequest {
+            selection: None,
+            messages: vec![Message::User {
+                text: "hi".to_owned(),
+                steered: false,
+                images: Vec::new(),
+            }],
+            tools: Vec::new(),
+            cache_key: Some("s".to_owned()),
+        };
+        let anthropic = AdapterModel::new(
+            ChatProtocol::AnthropicMessages,
+            "http://127.0.0.1:1/v1".to_owned(),
+            vec!["org/model".to_owned()],
+            Secret::new(String::new()),
+            reqwest::Client::new(),
+        )
+        .unwrap();
+        assert_eq!(anthropic.probe_context(req.clone()).await, CacheProbe::unknown());
+
+        let unreachable = AdapterModel::new(
+            ChatProtocol::OpenaiChatCompletions,
+            "http://127.0.0.1:1/v1".to_owned(),
+            vec!["org/model".to_owned()],
+            Secret::new(String::new()),
+            reqwest::Client::new(),
+        )
+        .unwrap();
+        assert_eq!(unreachable.probe_context(req).await, CacheProbe::unknown());
     }
 }

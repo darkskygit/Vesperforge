@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use vf_gpui::boundary::{ReloadReport, SlotBoundaryRegistry, SlotDiagnostic};
 use vf_harness_proto::events::{
-    ActionRequest, ActionResponse, ApprovalDecision, ApprovalId, RunPhase, ServerEvent,
-    ServerEventEnvelope,
+    ActionRequest, ActionResponse, ApprovalDecision, ApprovalId, ApprovalSource, RunPhase,
+    ServerEvent, ServerEventEnvelope, WaitFor, WaitKind,
 };
 use vf_harness_proto::ext::{Origin, SandboxMode, SandboxPolicy};
 use vf_harness_proto::layout::StageLayoutRef;
@@ -48,12 +48,25 @@ pub struct ToastMessage {
     pub tone: Tone,
 }
 
+/// What a parked run waits for, as the Composer needs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunWait {
+    /// The driver parked for a reply. `Steer` with this key continues the run.
+    User { resume_turn_key: String },
+    /// A tool call waits for a human decision.
+    Approval,
+    /// The run waits for the subtask on `branch`.
+    Join { branch: String },
+}
+
 /// Active or recently stopped run fenced by `(run_id, epoch)` on one branch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveRunState {
     pub run_id: i64,
     pub epoch: u64,
     pub phase: RunPhase,
+    /// The key the run was started with, when this client knows it. Only a known key can steer.
+    pub turn_key: Option<String>,
     pub resume_turn_key: Option<String>,
     pub started_ms: i64,
     pub elapsed_s: u32,
@@ -251,6 +264,7 @@ pub struct ExecOverlay {
     pub interrupted: bool,
     pub adopted_from_branch: Option<String>,
     pub pending_approval: Option<ApprovalId>,
+    pub approval_source: Option<ApprovalSource>,
 }
 
 /// Status of an unsettled parallel tool call relative to other branches.
@@ -315,6 +329,9 @@ pub struct PathSnapshot {
     pub run: Option<PathRunView>,
     #[serde(default)]
     pub approvals: Vec<PathApprovalView>,
+    /// What the active run waits for while it is parked.
+    #[serde(default)]
+    pub wait_for: Vec<WaitFor>,
     #[serde(default)]
     pub plugins: Vec<PluginRegistration>,
     #[serde(default)]
@@ -325,14 +342,155 @@ pub struct PathSnapshot {
     pub file_rollback_files: Vec<FileRollbackFileRow>,
     #[serde(default)]
     pub usage: Option<PathUsage>,
+    #[serde(default)]
+    pub permissions: Option<PermissionsView>,
+    #[serde(default)]
+    pub models: Vec<PathModelOption>,
+    #[serde(default)]
+    pub selection: Option<PathModelSelection>,
+    #[serde(default)]
+    pub context: Option<PathContext>,
+    #[serde(default)]
+    pub can_sign_out: bool,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub member: Option<MemberDetailMeta>,
+}
+
+/// Read-only metadata for inspecting a single team member session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberDetailMeta {
+    #[serde(default)]
+    pub team_id: Option<i64>,
+    #[serde(default)]
+    pub team_name: Option<String>,
+    pub session_uid: String,
+    pub name: String,
+    #[serde(default)]
+    pub lead: bool,
+    /// `active`, `running`, `parked`, or `exited`.
+    #[serde(default)]
+    pub status: String,
+}
+
+/// User-selected theme preference in the host menu.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// User-selected glass rendering preference in the host menu.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GlassPreference {
+    #[default]
+    Auto,
+    Solid,
+}
+
+fn default_context_ratio() -> u8 {
+    60
+}
+
+fn default_context_reserve() -> u64 {
+    16_384
+}
+
+/// Optional per-layer context threshold overrides (`key = "context"`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathContextLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratio: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserve: Option<u64>,
+}
+
+/// Resolved context fullness and threshold lines for the active branch model.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathContext {
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub used: Option<u64>,
+    #[serde(default)]
+    pub window: Option<u64>,
+    #[serde(default)]
+    pub soft: Option<u64>,
+    #[serde(default)]
+    pub hard: Option<u64>,
+    #[serde(default)]
+    pub effective: Option<u64>,
+    #[serde(default)]
+    pub cap: Option<u64>,
+    #[serde(default = "default_context_ratio")]
+    pub ratio: u8,
+    #[serde(default = "default_context_reserve")]
+    pub reserve: u64,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub pending: Option<PathContextLimits>,
+    #[serde(default)]
+    pub limits_error: Option<String>,
+}
+
+/// One launch-catalog model and its supported named reasoning efforts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathModelOption {
+    pub id: String,
+    #[serde(default)]
+    pub efforts: Vec<String>,
+}
+
+/// Active model and reasoning effort selected for the next run of a branch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathModelSelection {
+    pub model: String,
+    #[serde(default)]
+    pub effort: String,
+}
+
+/// Approval mode a run was launched with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PermissionMode {
+    Ask,
+    FullAccess,
+}
+
+/// The host's approval mode and the workspace sandbox, read only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionsView {
+    pub mode: PermissionMode,
+    pub sandbox: SandboxMode,
+    pub allow_network: bool,
+    #[serde(default)]
+    pub has_wider_project_guards: bool,
 }
 
 /// Context usage carried by a path snapshot so a reload shows the same figure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PathUsage {
     pub used: u64,
     #[serde(default)]
     pub size: Option<u64>,
+    #[serde(default)]
+    pub window_source: Option<String>,
+    #[serde(default)]
+    pub input_tokens: Option<u64>,
+    #[serde(default)]
+    pub output_tokens: Option<u64>,
+    #[serde(default)]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(default)]
+    pub cache_write_tokens: Option<u64>,
 }
 
 /// Run ids kept after a terminal state so a late delta cannot revive the run.
@@ -344,16 +502,18 @@ pub struct PathRunView {
     pub epoch: i64,
     pub status: String,
     #[serde(default)]
+    pub turn_key: Option<String>,
+    #[serde(default)]
     pub resume_turn_key: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PathApprovalView {
     pub approval: ApprovalId,
-    pub run_id: i64,
     pub tool: String,
     #[serde(default)]
     pub args: Value,
+    pub source: ApprovalSource,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -481,28 +641,78 @@ impl Default for PluginRegistration {
     }
 }
 
+/// What a session row shows at its end, strongest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStatus {
+    AsksYou,
+    Running,
+    Failed,
+    Idle,
+}
+
+/// Team metadata attached to a team row in `GET /v1/sessions`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamListing {
+    pub id: i64,
+    pub members: u64,
+    #[serde(default)]
+    pub last_from: Option<String>,
+}
+
+/// One row of `GET /v1/sessions`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub uid: String,
+    pub workspace: String,
+    /// The title the session has, else the start of its first user message, else empty.
+    pub title: String,
+    pub archived: bool,
+    pub meta_rev: u64,
+    pub branch_count: u64,
+    pub preview: String,
+    pub status: SessionStatus,
+    pub updated_ms: i64,
+    #[serde(default)]
+    pub team: Option<TeamListing>,
+}
+
+/// One page of the session list, newest first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPage {
+    pub sessions: Vec<SessionSummary>,
+    #[serde(default)]
+    pub next: Option<String>,
+}
+
+/// Kernel command a Composer send becomes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubmitKind {
+    Prompt,
+    Steer,
+}
+
 /// Outbound command emitted by UI interactions for `boot.js` or server transport.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ClientIntent {
     FocusComposer,
-    SendMessage {
+    /// One message from the Composer. `submit` picks the kernel command. Every send carries a
+    /// nonempty `turn_key`: a new key starts a turn, the run's key steers it.
+    Submit {
         session_uid: String,
         branch_id: String,
+        submit: SubmitKind,
+        turn_key: String,
+        /// The head a new turn appends to. A steer does not move the head.
         head_node_id: Option<i64>,
         text: String,
-        model: String,
         attachment_blobs: Vec<AttachmentBlobRef>,
         op_id: String,
     },
-    ResumeTurn {
-        session_uid: String,
-        branch_id: String,
-        turn_key: String,
-        text: String,
-        attachment_blobs: Vec<AttachmentBlobRef>,
-        op_id: String,
-    },
+    /// Opens the file picker for Composer attachments.
+    PickAttachments,
     StopRun {
         session_uid: String,
         branch_id: String,
@@ -511,6 +721,25 @@ pub enum ClientIntent {
     CheckoutBranch {
         session_uid: String,
         branch_id: String,
+    },
+    /// Reads the first page of the session list.
+    LoadSessions,
+    /// Opens a new session in `cwd` and switches to it.
+    NewSession {
+        cwd: String,
+    },
+    /// Shows a title field over `rect`, filled with `title`.
+    EditSessionTitle {
+        session_uid: String,
+        rect: vf_gpui::layout::Rect,
+        title: String,
+    },
+    /// Sends `PATCH /v1/sessions/{session_uid}`.
+    UpdateSession {
+        session_uid: String,
+        expected_meta_rev: u64,
+        title: Option<String>,
+        archived: Option<bool>,
     },
     ForkBranch {
         session_uid: String,
@@ -645,15 +874,377 @@ pub enum ClientIntent {
         hash: String,
         file_name: String,
     },
+    SelectModel {
+        session_uid: String,
+        branch_id: String,
+        expected_head: Option<i64>,
+        model: String,
+        effort: Option<String>,
+        op_id: String,
+    },
+    SetContextConfig {
+        session_uid: String,
+        branch_id: String,
+        limits: PathContextLimits,
+        op_id: String,
+    },
+    Compact {
+        session_uid: String,
+        branch_id: String,
+        op_id: String,
+    },
+    SetTheme {
+        preference: ThemePreference,
+    },
+    SetGlass {
+        mode: GlassPreference,
+    },
+    SignOut,
+    ReconnectStream,
+    OpenTeam {
+        team_id: i64,
+    },
+    OpenMember {
+        team_id: i64,
+        session_uid: String,
+    },
+    CreateTeam {
+        op_id: String,
+        workspace: String,
+        preset: vf_harness_proto::events::TeamPreset,
+        brief: String,
+    },
+    TeamPost {
+        op_id: String,
+        team_id: i64,
+        targets: Vec<String>,
+        body: String,
+        reply_to: Option<i64>,
+        needs_reply: bool,
+    },
+    StopTeamMembers {
+        team_id: i64,
+        targets: Vec<vf_harness_proto::events::StopTarget>,
+    },
+    SetTeamExternalInbox {
+        team_id: i64,
+        enabled: bool,
+    },
+    CopyPath {
+        session_uid: String,
+        branch_id: String,
+        op_id: String,
+        node: i64,
+        cwd: String,
+    },
+    LoadMemberPatch {
+        team_id: i64,
+        session_uid: String,
+    },
+    ProbeContextCache {
+        session_uid: String,
+        branch_id: String,
+        head_node_id: Option<i64>,
+        handoff: bool,
+    },
+}
+
+/// Result status of a read-only context cache probe.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheProbeStatus {
+    Estimated,
+    Disabled,
+    #[default]
+    Unknown,
+}
+
+/// Read-only context cache probe response returned by `POST /v1/sessions/{s}/branches/{b}/context/probe`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextProbeResult {
+    pub status: CacheProbeStatus,
+    #[serde(default)]
+    pub input_tokens: Option<u64>,
+    #[serde(default)]
+    pub reusable_tokens: Option<u64>,
+    #[serde(default)]
+    pub head_node_id: Option<i64>,
+    #[serde(default)]
+    pub branch_rev: u64,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// Version fence binding a context cache probe to one exact `(session, branch, head, rev, model)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextProbeFence {
+    pub session_uid: String,
+    pub branch_id: String,
+    pub head_node_id: Option<i64>,
+    pub branch_rev: u64,
+    pub model: Option<String>,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
 impl ClientIntent {
     pub(crate) fn project(&self, state: &mut ClientState) -> serde_json::Result<Value> {
-        use vf_harness_proto::events::{HostAction, KernelCommand};
+        use vf_harness_proto::events::{ContentPart, HostAction, KernelCommand};
         use vf_harness_proto::tree::OpId;
 
         let (action, target, op) = match self {
+            Self::Submit {
+                session_uid,
+                branch_id,
+                submit,
+                turn_key,
+                head_node_id,
+                text,
+                attachment_blobs,
+                op_id,
+            } => {
+                let addr = SessionAddr {
+                    session: session_uid.clone(),
+                    branch: branch_id.clone(),
+                };
+                let mut content = Vec::new();
+                if !text.is_empty() {
+                    content.push(ContentPart::Text { text: text.clone() });
+                }
+                content.extend(attachment_blobs.iter().map(|blob| ContentPart::Blob {
+                    hash: blob.hash.clone(),
+                    mime: blob.mime.clone(),
+                }));
+                let op = OpId(op_id.clone());
+                let command = match submit {
+                    SubmitKind::Prompt => KernelCommand::Prompt {
+                        addr,
+                        op,
+                        content,
+                        expected_head: *head_node_id,
+                        turn_key: Some(turn_key.clone()),
+                    },
+                    SubmitKind::Steer => KernelCommand::Steer {
+                        addr,
+                        op,
+                        turn_key: turn_key.clone(),
+                        content,
+                    },
+                };
+                return Ok(json!({ "kind": "submit", "command": command }));
+            }
+            Self::SelectModel {
+                session_uid,
+                branch_id,
+                expected_head,
+                model,
+                effort,
+                op_id,
+            } => {
+                let command = KernelCommand::SelectModel {
+                    addr: SessionAddr {
+                        session: session_uid.clone(),
+                        branch: branch_id.clone(),
+                    },
+                    op: OpId(op_id.clone()),
+                    expected_head: *expected_head,
+                    model: model.clone(),
+                    effort: effort.clone(),
+                };
+                return Ok(json!({
+                    "kind": "select_model",
+                    "session_uid": session_uid,
+                    "branch_id": branch_id,
+                    "command": command,
+                }));
+            }
+            Self::SetContextConfig {
+                session_uid,
+                branch_id,
+                limits,
+                op_id,
+            } => {
+                let value = serde_json::to_value(limits)?;
+                let command = KernelCommand::SetConfig {
+                    addr: SessionAddr {
+                        session: session_uid.clone(),
+                        branch: branch_id.clone(),
+                    },
+                    op: OpId(op_id.clone()),
+                    key: "context".to_owned(),
+                    value,
+                };
+                return Ok(json!({
+                    "kind": "set_context_config",
+                    "session_uid": session_uid,
+                    "branch_id": branch_id,
+                    "command": command,
+                }));
+            }
+            Self::Compact {
+                session_uid,
+                branch_id,
+                op_id,
+            } => {
+                let command = KernelCommand::Compact {
+                    addr: SessionAddr {
+                        session: session_uid.clone(),
+                        branch: branch_id.clone(),
+                    },
+                    op: OpId(op_id.clone()),
+                };
+                return Ok(json!({
+                    "kind": "compact",
+                    "session_uid": session_uid,
+                    "branch_id": branch_id,
+                    "command": command,
+                }));
+            }
+            Self::SetTheme { preference } => {
+                return Ok(json!({
+                    "kind": "set_theme",
+                    "preference": preference,
+                }));
+            }
+            Self::SetGlass { mode } => {
+                return Ok(json!({
+                    "kind": "set_glass",
+                    "mode": mode,
+                }));
+            }
+            Self::SignOut => {
+                return Ok(json!({
+                    "kind": "sign_out",
+                }));
+            }
+            Self::ReconnectStream => {
+                return Ok(json!({
+                    "kind": "reconnect_stream",
+                }));
+            }
+            Self::OpenTeam { team_id } => {
+                return Ok(json!({
+                    "kind": "open_team",
+                    "team_id": team_id,
+                }));
+            }
+            Self::OpenMember {
+                team_id,
+                session_uid,
+            } => {
+                return Ok(json!({
+                    "kind": "open_member",
+                    "team_id": team_id,
+                    "session_uid": session_uid,
+                }));
+            }
+            Self::CreateTeam {
+                op_id,
+                workspace,
+                preset,
+                brief,
+            } => {
+                let command = KernelCommand::CreateTeam {
+                    op: OpId(op_id.clone()),
+                    workspace: workspace.clone(),
+                    preset: *preset,
+                    brief: brief.clone(),
+                };
+                return Ok(json!({
+                    "kind": "create_team",
+                    "command": command,
+                }));
+            }
+            Self::TeamPost {
+                op_id,
+                team_id,
+                targets,
+                body,
+                reply_to,
+                needs_reply,
+            } => {
+                let command = KernelCommand::Post {
+                    op: OpId(op_id.clone()),
+                    team: *team_id,
+                    targets: targets.clone(),
+                    body: body.clone(),
+                    reply_to: *reply_to,
+                    needs_reply: *needs_reply,
+                };
+                return Ok(json!({
+                    "kind": "team_post",
+                    "team_id": team_id,
+                    "command": command,
+                }));
+            }
+            Self::StopTeamMembers { team_id, targets } => {
+                let command = KernelCommand::StopMembers {
+                    team: *team_id,
+                    targets: targets.clone(),
+                };
+                return Ok(json!({
+                    "kind": "team_command",
+                    "team_id": team_id,
+                    "command": command,
+                }));
+            }
+            Self::SetTeamExternalInbox { team_id, enabled } => {
+                let command = KernelCommand::SetExternalInbox {
+                    team: *team_id,
+                    enabled: *enabled,
+                };
+                return Ok(json!({
+                    "kind": "team_command",
+                    "team_id": team_id,
+                    "command": command,
+                }));
+            }
+            Self::CopyPath {
+                session_uid,
+                branch_id,
+                op_id,
+                node,
+                cwd,
+            } => {
+                let command = KernelCommand::CopyPath {
+                    addr: SessionAddr {
+                        session: session_uid.clone(),
+                        branch: branch_id.clone(),
+                    },
+                    op: OpId(op_id.clone()),
+                    node: *node,
+                    cwd: cwd.clone(),
+                };
+                return Ok(json!({
+                    "kind": "copy_path",
+                    "command": command,
+                }));
+            }
+            Self::LoadMemberPatch {
+                team_id,
+                session_uid,
+            } => {
+                return Ok(json!({
+                    "kind": "load_member_patch",
+                    "team_id": team_id,
+                    "session_uid": session_uid,
+                }));
+            }
+            Self::ProbeContextCache {
+                session_uid,
+                branch_id,
+                head_node_id,
+                handoff,
+            } => {
+                return Ok(json!({
+                    "kind": "probe_context_cache",
+                    "session_uid": session_uid,
+                    "branch_id": branch_id,
+                    "query": {
+                        "head": head_node_id,
+                        "handoff": handoff,
+                    },
+                }));
+            }
             Self::AdoptReceipt {
                 session_uid,
                 branch_id,
@@ -720,10 +1311,13 @@ impl ClientIntent {
             Self::CancelPluginTrust { .. } => (HostAction::CancelPluginTrust, None, None),
             Self::ReloadPlugin { op_id, .. } => (HostAction::ReloadPlugin, None, Some(op_id)),
             Self::FocusComposer
-            | Self::SendMessage { .. }
-            | Self::ResumeTurn { .. }
+            | Self::PickAttachments
             | Self::StopRun { .. }
             | Self::CheckoutBranch { .. }
+            | Self::LoadSessions
+            | Self::NewSession { .. }
+            | Self::EditSessionTitle { .. }
+            | Self::UpdateSession { .. }
             | Self::ForkBranch { .. }
             | Self::MoveHead { .. }
             | Self::ResolveApproval { .. }
@@ -770,9 +1364,14 @@ pub struct ClientState {
     pub session: Option<SessionMeta>,
     pub branches: BTreeMap<String, Branch>,
     pub nodes: BTreeMap<i64, Node>,
+    pub(crate) markdown_cache: crate::transcript::MarkdownCache,
     pub execs: BTreeMap<i64, ExecOverlay>,
     external_approval_call: Option<i64>,
     pub active_runs: BTreeMap<String, ActiveRunState>,
+    /// Wait edges of the run the last snapshot showed, by run id.
+    pub wait_for: Option<(i64, Vec<WaitFor>)>,
+    /// Turn keys of runs this client started, from the prompt acknowledgement.
+    pub run_turn_keys: BTreeMap<i64, String>,
     pub plugin_docs: BTreeMap<(String, String, Option<String>, Option<String>), Value>,
     pub plugin_views: BTreeMap<String, Vec<RegisteredViewSpec>>,
     pub local_states: BTreeMap<String, Value>,
@@ -783,6 +1382,18 @@ pub struct ClientState {
     pub last_seq: u64,
     pub view_revision: u64,
     pub usage: Option<(u64, Option<u64>)>,
+    pub usage_detail: Option<PathUsage>,
+    pub context: Option<PathContext>,
+    pub context_probe: Option<(ContextProbeFence, ContextProbeResult)>,
+    pub expanded_compactions: BTreeSet<i64>,
+    pub models: Vec<PathModelOption>,
+    pub model_selection: Option<PathModelSelection>,
+    pub permissions: Option<PermissionsView>,
+    pub can_sign_out: bool,
+    pub member_view: Option<MemberDetailMeta>,
+    pub theme_preference: ThemePreference,
+    pub glass_preference: GlassPreference,
+    pub stream_fenced: bool,
     pub connection: ConnectionStatus,
     pub head_state: HeadState,
     pub undo_head_stack: Vec<HeadUndoEntry>,
@@ -848,9 +1459,12 @@ impl ClientState {
             session: None,
             branches: BTreeMap::new(),
             nodes: BTreeMap::new(),
+            markdown_cache: crate::transcript::MarkdownCache::default(),
             execs: BTreeMap::new(),
             external_approval_call: None,
             active_runs: BTreeMap::new(),
+            wait_for: None,
+            run_turn_keys: BTreeMap::new(),
             plugin_docs: BTreeMap::new(),
             plugin_views: BTreeMap::new(),
             local_states: BTreeMap::new(),
@@ -861,6 +1475,18 @@ impl ClientState {
             last_seq: 0,
             view_revision: 1,
             usage: None,
+            usage_detail: None,
+            context: None,
+            context_probe: None,
+            expanded_compactions: BTreeSet::new(),
+            models: Vec::new(),
+            model_selection: None,
+            permissions: None,
+            can_sign_out: false,
+            member_view: None,
+            theme_preference: ThemePreference::System,
+            glass_preference: GlassPreference::Auto,
+            stream_fenced: false,
             connection: ConnectionStatus::LoadingHistory,
             head_state: HeadState::Idle,
             undo_head_stack: Vec::new(),
@@ -919,6 +1545,13 @@ impl ClientState {
         format!("op-{}-{id}", self.op_prefix)
     }
 
+    /// Generates a fresh, non-empty key for a new turn started from the Composer.
+    pub fn next_turn_key(&mut self) -> String {
+        let id = self.next_op_counter;
+        self.next_op_counter = self.next_op_counter.saturating_add(1);
+        format!("turn-{}-{id}", self.op_prefix)
+    }
+
     pub fn active_branch_id(&self) -> Option<&str> {
         self.session.as_ref().map(|s| s.active_branch.as_str())
     }
@@ -952,6 +1585,7 @@ impl ClientState {
             .map(|b| (b.id.clone(), b))
             .collect();
         self.nodes.clear();
+        self.wait_for = None;
         self.execs.clear();
         self.external_approval_call = None;
         self.active_runs.clear();
@@ -963,6 +1597,15 @@ impl ClientState {
         self.show_original_overrides.clear();
         self.undo_head_stack.clear();
         self.usage = None;
+        self.usage_detail = None;
+        self.context = None;
+        self.expanded_compactions.clear();
+        self.models.clear();
+        self.model_selection = None;
+        self.permissions = None;
+        self.can_sign_out = false;
+        self.member_view = None;
+        self.stream_fenced = false;
         self.toast = None;
         self.boundary = SlotBoundaryRegistry::new();
         self.plugin_registrations.clear();
@@ -1155,10 +1798,17 @@ impl ClientState {
         let stage_layout = snap.stage_layout;
         let rollback_files = snap.file_rollback_files;
         let usage = snap.usage;
+        let context = snap.context;
+        let permissions = snap.permissions;
+        let can_sign_out = snap.can_sign_out;
+        let workspace_root = snap.workspace.unwrap_or_default();
+        let member = snap.member;
+        let models = snap.models;
+        let selection = snap.selection;
         self.load_snapshot(SessionSnapshot {
             session: SessionMeta {
                 uid: session_uid.clone(),
-                workspace_root: String::new(),
+                workspace_root,
                 title: session_uid.clone(),
                 active_branch: branch_id.clone(),
                 created_ms: 0,
@@ -1173,10 +1823,22 @@ impl ClientState {
             models: Vec::new(),
         });
         self.stage_layout_saved = stage_layout;
-        self.usage = usage.map(|u| (u.used, u.size));
+        self.usage = context
+            .as_ref()
+            .and_then(|ctx| ctx.used.map(|used| (used, ctx.window)))
+            .or_else(|| usage.as_ref().map(|u| (u.used, u.size)));
+        self.usage_detail = usage;
+        self.context = context;
+        self.models = models;
+        self.model_selection = selection;
+        self.permissions = permissions;
+        self.can_sign_out = can_sign_out;
+        self.member_view = member;
+        self.stream_fenced = false;
         for row in rollback_files {
             self.rollback_rows.entry(row.node_id).or_default().push(row);
         }
+        self.wait_for = snap.run.as_ref().map(|run| (run.id, snap.wait_for.clone()));
         if let Some(run) = snap.run {
             let phase = match run.status.as_str() {
                 "running" => RunPhase::Running,
@@ -1197,6 +1859,7 @@ impl ClientState {
                         run_id: run.id,
                         epoch: run.epoch.max(0) as u64,
                         phase,
+                        turn_key: run.turn_key,
                         resume_turn_key: run.resume_turn_key,
                         started_ms: 0,
                         elapsed_s: 0,
@@ -1209,12 +1872,15 @@ impl ClientState {
             }
         }
         for av in snap.approvals {
-            self.register_approval(av.run_id, av.approval, av.tool, av.args);
+            self.register_approval(av.source, av.approval, av.tool, av.args);
         }
     }
 
     /// Applies an ordered `ServerEventEnvelope` with epoch fencing and zero panics.
     pub fn apply_server_event(&mut self, env: ServerEventEnvelope) {
+        if self.stream_fenced {
+            return;
+        }
         if env.seq > 0 && env.seq <= self.last_seq {
             return;
         }
@@ -1389,6 +2055,7 @@ impl ClientState {
                 if terminal {
                     self.mark_run_terminal(run_id);
                 }
+                let mut cleared_wait = false;
                 if let Some(active) = self.ensure_run_epoch(&branch_id, run_id, epoch) {
                     active.phase = phase;
                     active.resume_turn_key = if phase == RunPhase::Parked {
@@ -1396,12 +2063,16 @@ impl ClientState {
                     } else {
                         None
                     };
+                    cleared_wait = phase != RunPhase::Parked;
                     if matches!(phase, RunPhase::Done | RunPhase::Failed | RunPhase::Fenced) {
                         active.streaming_text.clear();
                         active.streaming_reasoning.clear();
                     } else if matches!(phase, RunPhase::Aborted | RunPhase::Interrupted) {
                         active.streaming_reasoning.clear();
                     }
+                }
+                if cleared_wait && self.wait_for.as_ref().is_some_and(|(id, _)| *id == run_id) {
+                    self.wait_for = None;
                 }
                 if matches!(
                     phase,
@@ -1482,6 +2153,7 @@ impl ClientState {
                         interrupted: false,
                         adopted_from_branch: None,
                         pending_approval: None,
+                        approval_source: None,
                     });
                 overlay.tool_name = tool;
                 overlay.record.run_id = run_id;
@@ -1498,29 +2170,54 @@ impl ClientState {
             }
             ServerEvent::UsageUpdated {
                 session_uid,
-                branch_id: _,
+                branch_id,
                 used,
                 size,
-                ..
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
             } => {
-                if !self.matches_session(&session_uid) {
+                if !self.matches_session(&session_uid)
+                    || self.active_branch_id() != Some(branch_id.as_str())
+                {
                     return;
                 }
                 self.usage = Some((used, size));
+                self.usage_detail = Some(PathUsage {
+                    used,
+                    size,
+                    window_source: self
+                        .usage_detail
+                        .as_ref()
+                        .and_then(|u| u.window_source.clone()),
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    cache_write_tokens,
+                });
             }
             ServerEvent::ApprovalRequested {
                 session_uid,
-                branch_id: _,
+                branch_id,
                 run_id,
                 approval,
                 tool,
                 args,
-                principal: _,
+                principal,
             } => {
                 if !self.matches_session(&session_uid) {
                     return;
                 }
-                self.register_approval(run_id, approval, tool, args);
+                let source = ApprovalSource {
+                    addr: SessionAddr {
+                        session: session_uid,
+                        branch: branch_id,
+                    },
+                    run_id,
+                    principal,
+                };
+                self.register_approval(source, approval, tool, args);
             }
             ServerEvent::FileRollbackSettled {
                 session_uid,
@@ -1934,6 +2631,289 @@ impl ClientState {
         Some((pos + 1, siblings.len(), siblings))
     }
 
+    /// True when the client is inspecting a team member session in strictly read-only mode.
+    pub fn is_read_only_member(&self) -> bool {
+        self.member_view.is_some()
+    }
+
+    /// Opens the read-only member detail view for a team member session.
+    pub fn open_member_view(&mut self, meta: MemberDetailMeta) {
+        self.member_view = Some(meta);
+    }
+
+    /// Exits the read-only member detail view back to the team or normal view.
+    pub fn close_member_view(&mut self) {
+        self.member_view = None;
+    }
+
+    /// True when the active branch is idle and ready for fork-and-edit actions.
+    pub fn can_fork_edit(&self) -> bool {
+        if self.is_read_only_member() {
+            return false;
+        }
+        let Some(branch_id) = self.active_branch_id() else {
+            return false;
+        };
+        !self.active_runs.contains_key(branch_id)
+            && self
+                .wait_for
+                .as_ref()
+                .is_none_or(|(_, items)| items.is_empty())
+            && self.active_approval().is_none()
+    }
+
+    /// Requests a model or reasoning-effort change for the next run of an idle branch.
+    /// Switching to a different model clears any cached context window denominator so the UI
+    /// never displays the previous model's window size.
+    pub fn select_model(&mut self, model: String, effort: Option<String>) -> Option<ClientIntent> {
+        let session_uid = self.session.as_ref()?.uid.clone();
+        let branch_id = self.active_branch_id()?.to_owned();
+        if self.active_runs.contains_key(&branch_id) {
+            self.toast = Some(ToastMessage {
+                text: "Wait for the current run to finish before switching models.".to_owned(),
+                tone: Tone::Warning,
+            });
+            return None;
+        }
+        let expected_head = self.branches.get(&branch_id).and_then(|b| b.head_node_id);
+        let model_changed = self
+            .model_selection
+            .as_ref()
+            .is_none_or(|sel| sel.model != model);
+        if model_changed {
+            self.usage = self.usage.map(|(used, _)| (used, None));
+            if let Some(detail) = self.usage_detail.as_mut() {
+                detail.size = None;
+                detail.window_source = None;
+            }
+            if let Some(ctx) = self.context.as_mut() {
+                ctx.window = None;
+                ctx.soft = None;
+                ctx.hard = None;
+                ctx.effective = None;
+            }
+        }
+        let op_id = self.next_op_id();
+        Some(ClientIntent::SelectModel {
+            session_uid,
+            branch_id,
+            expected_head,
+            model,
+            effort,
+            op_id,
+        })
+    }
+
+    /// Returns `(used, window, effective_line)` preferring `context.used` over branch `usage.used`
+    /// so a post-handoff reset is never masked by older usage records.
+    pub fn effective_context_meter(&self) -> Option<(u64, Option<u64>, Option<u64>)> {
+        if let Some(ctx) = &self.context {
+            if let Some(used) = ctx.used {
+                let effective = ctx.effective.or_else(|| {
+                    ctx.window.map(|w| {
+                        u64::try_from(u128::from(w) * u128::from(ctx.ratio.min(100)) / 100)
+                            .unwrap_or(w)
+                    })
+                });
+                return Some((used, ctx.window, effective));
+            }
+        }
+        self.usage.map(|(used, size)| (used, size, None))
+    }
+
+    /// Updates the branch context threshold policy via `KernelCommand::SetConfig("context")`.
+    /// When a run is active, the kernel queues the limits for the next safe step.
+    pub fn set_context_limits(&mut self, limits: PathContextLimits) -> Option<ClientIntent> {
+        if let Some(ratio) = limits.ratio {
+            if !(1..=100).contains(&ratio) {
+                self.toast = Some(ToastMessage {
+                    text: "Context threshold ratio must be between 1% and 100%.".to_owned(),
+                    tone: Tone::Warning,
+                });
+                return None;
+            }
+        }
+        if limits.cap == Some(0) {
+            self.toast = Some(ToastMessage {
+                text: "Context token cap must be greater than zero.".to_owned(),
+                tone: Tone::Warning,
+            });
+            return None;
+        }
+        let session_uid = self.session.as_ref()?.uid.clone();
+        let branch_id = self.active_branch_id()?.to_owned();
+        if self.active_runs.contains_key(&branch_id) {
+            if let Some(ctx) = self.context.as_mut() {
+                let prev = ctx.pending.clone().unwrap_or_default();
+                ctx.pending = Some(PathContextLimits {
+                    cap: limits.cap.or(prev.cap),
+                    ratio: limits.ratio.or(prev.ratio),
+                    reserve: limits.reserve.or(prev.reserve),
+                });
+            }
+            self.toast = Some(ToastMessage {
+                text: "Context threshold queued for the next safe step.".to_owned(),
+                tone: Tone::Default,
+            });
+        }
+        let op_id = self.next_op_id();
+        Some(ClientIntent::SetContextConfig {
+            session_uid,
+            branch_id,
+            limits,
+            op_id,
+        })
+    }
+
+    /// Requests a manual handoff compaction checkpoint on an idle branch.
+    pub fn request_handoff(&mut self) -> Option<ClientIntent> {
+        let session_uid = self.session.as_ref()?.uid.clone();
+        let branch_id = self.active_branch_id()?.to_owned();
+        if self.active_runs.contains_key(&branch_id) {
+            self.toast = Some(ToastMessage {
+                text: "Wait for the current run to finish before handing off.".to_owned(),
+                tone: Tone::Warning,
+            });
+            return None;
+        }
+        let op_id = self.next_op_id();
+        Some(ClientIntent::Compact {
+            session_uid,
+            branch_id,
+            op_id,
+        })
+    }
+
+    /// Fences the active SSE stream on 401 or explicit sign-out so stale events can no longer
+    /// mutate state while preserving any in-progress composer drafts.
+    pub fn fence_stream_for_sign_in(&mut self, message: impl Into<String>) {
+        self.stream_fenced = true;
+        self.context_probe = None;
+        self.connection = ConnectionStatus::LoadError {
+            message: message.into(),
+        };
+    }
+
+    /// Captures the current `(session, branch, head, rev, model)` version fence for context probing.
+    pub fn current_probe_fence(&self) -> Option<ContextProbeFence> {
+        let session_uid = self.session.as_ref()?.uid.clone();
+        let branch = self.active_branch()?;
+        let model = self
+            .model_selection
+            .as_ref()
+            .map(|m| m.model.clone())
+            .or_else(|| self.context.as_ref().map(|c| c.model.clone()))
+            .filter(|m| !m.is_empty());
+        Some(ContextProbeFence {
+            session_uid,
+            branch_id: branch.id.clone(),
+            head_node_id: branch.head_node_id,
+            branch_rev: branch.rev,
+            model,
+        })
+    }
+
+    /// Applies an on-demand context cache probe response only when the active session, branch,
+    /// head node, branch revision, and selected model still match and the stream is not fenced.
+    pub fn apply_context_probe(
+        &mut self,
+        session_uid: &str,
+        branch_id: &str,
+        probe: ContextProbeResult,
+    ) -> bool {
+        if self.stream_fenced {
+            return false;
+        }
+        let Some(cur) = self.current_probe_fence() else {
+            return false;
+        };
+        if cur.session_uid != session_uid
+            || cur.branch_id != branch_id
+            || cur.head_node_id != probe.head_node_id
+            || cur.branch_rev != probe.branch_rev
+        {
+            return false;
+        }
+        if let Some(expected_model) = cur.model.as_deref()
+            && probe.model.as_deref() != Some(expected_model)
+        {
+            return false;
+        }
+        self.context_probe = Some((cur, probe));
+        true
+    }
+
+    /// Returns the cached probe result only when it is still valid for the current fence and
+    /// carries an explicit `Estimated` reusable token count (unknown/disabled results are omitted).
+    pub fn visible_context_probe(&self) -> Option<&ContextProbeResult> {
+        if self.stream_fenced {
+            return None;
+        }
+        let (fence, probe) = self.context_probe.as_ref()?;
+        if self.current_probe_fence().as_ref() != Some(fence) {
+            return None;
+        }
+        if probe.status != CacheProbeStatus::Estimated || probe.reusable_tokens.is_none() {
+            return None;
+        }
+        Some(probe)
+    }
+
+    /// Reports a failed handoff compaction while keeping the branch's existing context, usage,
+    /// and timeline nodes intact.
+    pub fn report_handoff_failure(&mut self, message: &str) {
+        let detail = if message.trim().is_empty() {
+            "Handoff failed; existing context kept.".to_owned()
+        } else {
+            format!("Handoff failed ({message}); existing context kept.")
+        };
+        self.toast = Some(ToastMessage {
+            text: detail,
+            tone: Tone::Danger,
+        });
+    }
+
+    /// Returns true when the ancestor prefix up to `parent_node_id` already reaches or exceeds
+    /// the resolved hard context line, so fork-and-edit can warn before submitting.
+    pub fn prefix_exceeds_hard_line(&self, parent_node_id: Option<i64>) -> bool {
+        let Some(ctx) = &self.context else {
+            return false;
+        };
+        let Some(hard) = ctx.hard.filter(|&h| h > 0) else {
+            return false;
+        };
+        let Some(target) = parent_node_id else {
+            return false;
+        };
+        let active_head = self
+            .active_branch_id()
+            .and_then(|bid| self.branches.get(bid))
+            .and_then(|b| b.head_node_id);
+        if active_head == Some(target) {
+            if let Some(used) = ctx.used {
+                return used >= hard;
+            }
+        }
+        let mut cursor = Some(target);
+        let mut bytes: u64 = 0;
+        let mut hops = 0usize;
+        while let Some(id) = cursor {
+            if hops > 4096 {
+                break;
+            }
+            hops += 1;
+            let Some(node) = self.nodes.get(&id) else {
+                break;
+            };
+            bytes = bytes.saturating_add(node.body.len() as u64);
+            if node.kind == NodeKind::Compaction {
+                break;
+            }
+            cursor = node.parent_id;
+        }
+        bytes.div_ceil(4) >= hard
+    }
+
     /// Finds a branch whose causal path contains `target_node_id` and checks it out.
     pub fn checkout_branch_containing_node(&mut self, target_node_id: i64) -> Option<ClientIntent> {
         let matching_id = self
@@ -2173,6 +3153,7 @@ impl ClientState {
                 run_id,
                 epoch,
                 phase: RunPhase::Running,
+                turn_key: None,
                 resume_turn_key: None,
                 started_ms: 0,
                 elapsed_s: 0,
@@ -2182,6 +3163,9 @@ impl ClientState {
                 active_tool_count: 0,
             });
         if epoch > entry.epoch || run_id != entry.run_id {
+            if run_id != entry.run_id {
+                entry.turn_key = None;
+            }
             entry.run_id = run_id;
             entry.epoch = epoch;
             entry.phase = RunPhase::Running;
@@ -2194,8 +3178,15 @@ impl ClientState {
     }
 
     /// Applies the actionable values carried by a live or restored approval receipt.
-    fn register_approval(&mut self, run_id: i64, approval: ApprovalId, tool: String, args: Value) {
+    fn register_approval(
+        &mut self,
+        source: ApprovalSource,
+        approval: ApprovalId,
+        tool: String,
+        args: Value,
+    ) {
         let call_id = approval.call_node_id;
+        let run_id = source.run_id;
         let class = infer_exec_class(&tool);
         let file_path = args.get("path").and_then(Value::as_str).map(str::to_owned);
         if !self.execs.contains_key(&call_id) {
@@ -2220,6 +3211,7 @@ impl ClientState {
             overlay.needs_approval = true;
             overlay.had_approval = true;
             overlay.pending_approval = Some(approval);
+            overlay.approval_source = Some(source);
             overlay.is_error = false;
             overlay.ui_details = synthesize_tool_ui_details(
                 &overlay.tool_name,
@@ -2232,7 +3224,36 @@ impl ClientState {
         }
     }
 
+    /// All currently awaiting approvals across the active branch and its child tasks.
+    pub fn pending_approvals(&self) -> Vec<(i64, &ExecOverlay)> {
+        self.execs
+            .iter()
+            .filter_map(|(&call_id, overlay)| {
+                (overlay.needs_approval && overlay.pending_approval.is_some())
+                    .then_some((call_id, overlay))
+            })
+            .collect()
+    }
+
+    /// The primary pending approval targeted by composer actions such as `Deny and steer`.
+    pub fn active_approval(&self) -> Option<(i64, &ExecOverlay)> {
+        if self.is_read_only_member() {
+            return None;
+        }
+        self.external_approval().or_else(|| {
+            self.execs.iter().find_map(|(&call_id, overlay)| {
+                (overlay.needs_approval
+                    && overlay.pending_approval.is_some()
+                    && self.nodes.contains_key(&call_id))
+                .then_some((call_id, overlay))
+            })
+        })
+    }
+
     pub fn external_approval(&self) -> Option<(i64, &ExecOverlay)> {
+        if self.is_read_only_member() {
+            return None;
+        }
         if let Some(call_id) = self.external_approval_call
             && let Some(overlay) = self.execs.get(&call_id)
             && self.is_external_approval(call_id, overlay)
@@ -2267,6 +3288,85 @@ impl ClientState {
             return None;
         }
         overlay.pending_approval.as_ref()
+    }
+
+    /// The key that steers the active run of `branch_id`. `None` when this client does not know
+    /// how the run was started, so nothing guesses a key.
+    pub fn run_turn_key(&self, branch_id: &str) -> Option<&str> {
+        let run = self.active_runs.get(branch_id)?;
+        run.turn_key
+            .as_deref()
+            .or_else(|| self.run_turn_keys.get(&run.run_id).map(String::as_str))
+    }
+
+    /// Records the key of a run this client started.
+    pub fn remember_run_turn_key(&mut self, run_id: i64, turn_key: String) {
+        if self.run_turn_keys.len() >= TERMINAL_RUNS_KEPT {
+            self.run_turn_keys.pop_first();
+        }
+        self.run_turn_keys.insert(run_id, turn_key);
+    }
+
+    /// What the parked run of `branch_id` waits for. A driver park carries its resume key. Other
+    /// waits come from the snapshot's edges for the same run, or from a subtask on the path that
+    /// has not reported back.
+    pub fn run_wait(&self, branch_id: &str) -> Option<RunWait> {
+        let run = self
+            .active_runs
+            .get(branch_id)
+            .filter(|run| run.phase == RunPhase::Parked)?;
+        if let Some(key) = run.resume_turn_key.clone() {
+            return Some(RunWait::User {
+                resume_turn_key: key,
+            });
+        }
+        let edges = self
+            .wait_for
+            .as_ref()
+            .filter(|(id, _)| *id == run.run_id)
+            .map(|(_, edges)| edges.as_slice())
+            .unwrap_or_default();
+        if let Some(target) = edges
+            .iter()
+            .find(|edge| edge.kind == WaitKind::Join)
+            .and_then(|edge| edge.target.clone())
+            .or_else(|| self.open_subtask_branch(branch_id))
+        {
+            return Some(RunWait::Join { branch: target });
+        }
+        if edges.iter().any(|edge| edge.kind == WaitKind::Approval) || self.has_pending_approval() {
+            return Some(RunWait::Approval);
+        }
+        None
+    }
+
+    /// The newest subtask on `branch_id`'s path that has not reported a result.
+    fn open_subtask_branch(&self, branch_id: &str) -> Option<String> {
+        let path = self.branch_path(branch_id);
+        let mut done = BTreeSet::new();
+        let mut open = None;
+        for node in path {
+            let Some(meta) = node.meta.as_ref() else {
+                continue;
+            };
+            let Some(branch) = meta.get("subtask_branch").and_then(Value::as_str) else {
+                continue;
+            };
+            if meta.get("status").and_then(Value::as_str).is_some() {
+                done.insert(branch.to_owned());
+            } else {
+                open = Some(branch.to_owned());
+            }
+        }
+        open.filter(|branch| !done.contains(branch))
+    }
+
+    /// Whether `branch_id`'s head has no child nodes in the loaded tree.
+    pub fn head_is_at_tip(&self, branch_id: &str) -> bool {
+        let Some(head_id) = self.branches.get(branch_id).and_then(|b| b.head_node_id) else {
+            return true;
+        };
+        !self.nodes.values().any(|n| n.parent_id == Some(head_id))
     }
 
     pub fn resume_turn_key(&self, branch_id: &str) -> Option<&str> {
@@ -2330,6 +3430,7 @@ impl ClientState {
             interrupted: false,
             adopted_from_branch: None,
             pending_approval: None,
+            approval_source: None,
         });
         entry.record = rec;
     }
@@ -2429,6 +3530,7 @@ impl ClientState {
                         .and_then(Value::as_str)
                         .map(ToOwned::to_owned),
                     pending_approval: None,
+                    approval_source: None,
                 });
                 entry.tool_name = tool_name;
                 entry.record.status = status;
@@ -2484,6 +3586,7 @@ impl ClientState {
                     interrupted: false,
                     adopted_from_branch: None,
                     pending_approval: None,
+                    approval_source: None,
                 });
                 if overlay.tool_name == "tool"
                     && let Some(t) = meta_tool
@@ -2682,10 +3785,9 @@ fn synthesize_tool_ui_details(
             json!({
                 "path": path,
                 "language": infer_language_from_path(path),
-                "created": true,
                 "bytes": after.len(),
-                "before": "",
-                "after": after
+                "after": after,
+                "before_unavailable": true
             })
         }
         "edit" => {
@@ -3293,14 +4395,23 @@ mod tests {
                 id: 7,
                 epoch: 2,
                 status: "running".to_owned(),
+                turn_key: None,
                 resume_turn_key: None,
             }),
             approvals: Vec::new(),
+            wait_for: Vec::new(),
             plugins: Vec::new(),
             branches: Vec::new(),
             stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
             file_rollback_files: Vec::new(),
             usage: None,
+            permissions: None,
+            models: Vec::new(),
+            selection: None,
+            context: None,
+            can_sign_out: false,
+            workspace: None,
+            member: None,
         });
         assert_eq!(
             st.active_runs.get("main").map(|r| r.phase),
@@ -3441,9 +4552,13 @@ mod tests {
             "run": { "id": 1, "epoch": 1, "status": "parked", "turn_key": "t1", "owner": "proc1" },
             "approvals": [{
                 "approval": { "call_node_id": 2, "fingerprint": "ab" },
-                "run_id": 1,
                 "tool": "write",
-                "args": { "path": "note.txt", "content": "hi" }
+                "args": { "path": "note.txt", "content": "hi" },
+                "source": {
+                    "addr": { "session": "s1", "branch": "main" },
+                    "run_id": 1,
+                    "principal": "main"
+                }
             }],
             "steer": []
         });
@@ -3505,11 +4620,19 @@ mod tests {
             nodes: Vec::new(),
             run: None,
             approvals: Vec::new(),
+            wait_for: Vec::new(),
             plugins: Vec::new(),
             branches: Vec::new(),
             stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
             file_rollback_files: Vec::new(),
             usage: None,
+            permissions: None,
+            models: Vec::new(),
+            selection: None,
+            context: None,
+            can_sign_out: false,
+            workspace: None,
+            member: None,
         });
 
         st.apply_server_event(ServerEventEnvelope {
@@ -3675,11 +4798,19 @@ mod tests {
             nodes: Vec::new(),
             run: None,
             approvals: Vec::new(),
+            wait_for: Vec::new(),
             plugins: Vec::new(),
             branches: Vec::new(),
             stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
             file_rollback_files: Vec::new(),
             usage: None,
+            permissions: None,
+            models: Vec::new(),
+            selection: None,
+            context: None,
+            can_sign_out: false,
+            workspace: None,
+            member: None,
         });
 
         let view_json = json!({"id": "bar", "title": "Bar", "spec": {

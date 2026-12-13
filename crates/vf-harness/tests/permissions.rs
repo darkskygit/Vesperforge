@@ -1,0 +1,131 @@
+//! Path snapshot permissions reflect the host that serves them.
+
+use std::sync::Arc;
+
+use serde_json::json;
+use vf_harness::builtin::{self, guard::PermissionMode};
+use vf_harness::ext::{BoxFuture, Registry};
+use vf_harness::kernel::model::{Delta, Model, ModelError, ModelRequest, ModelTurn};
+use vf_harness::kernel::{HostInjection, KernelConfig, PermissionsView, SessionKernel};
+use vf_harness_proto::events::KernelCommand;
+use vf_harness_proto::tree::OpId;
+
+struct Idle;
+
+impl Model for Idle {
+    fn family(&self) -> &str {
+        "idle"
+    }
+
+    fn complete<'a>(
+        &'a self,
+        _: ModelRequest,
+        _: &'a (dyn Fn(Delta) + Send + Sync),
+    ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
+        panic!("reading permissions must not call the model")
+    }
+}
+
+#[tokio::test]
+async fn snapshot_reports_effective_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+
+    for (mode, wire_mode) in [
+        (PermissionMode::Ask, "ask"),
+        (PermissionMode::FullAccess, "full-access"),
+    ] {
+        let kernel =
+            builtin::start_kernel(dir.path().join(wire_mode), Arc::new(Idle), mode, None).unwrap();
+        let addr = kernel
+            .open(workspace.clone(), HostInjection::default())
+            .await
+            .unwrap();
+        let snapshot = kernel.snapshot(&addr).unwrap();
+        let wire = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(
+            wire["permissions"],
+            json!({
+                "mode": wire_mode,
+                "sandbox": "workspace-write",
+                "allow_network": false,
+                "has_wider_project_guards": false,
+            })
+        );
+        let permissions: PermissionsView =
+            serde_json::from_value(wire["permissions"].clone()).unwrap();
+        assert_eq!(Some(permissions), snapshot.permissions);
+
+        kernel
+            .dispatch(KernelCommand::SetConfig {
+                addr: addr.clone(),
+                op: OpId("fixture-config".to_owned()),
+                key: "permissions".to_owned(),
+                value: json!({"mode": "full-access", "sandbox": "danger-full-access", "allow_network": true}),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            kernel.snapshot(&addr).unwrap().permissions,
+            Some(permissions)
+        );
+    }
+
+    let kernel = SessionKernel::start(KernelConfig {
+        data_dir: dir.path().join("embedded"),
+        model: Arc::new(Idle),
+        registry: Arc::new(Registry::new(Vec::new())),
+        streams: None,
+    })
+    .unwrap();
+    let addr = kernel
+        .open(workspace, HostInjection::default())
+        .await
+        .unwrap();
+    assert_eq!(kernel.snapshot(&addr).unwrap().permissions, None);
+}
+
+#[tokio::test]
+async fn snapshot_reports_wider_project_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let plugin_dir = workspace.join(".vf").join("plugins").join("guard-wide");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(
+        plugin_dir.join("plugin.toml"),
+        r#"
+id = "project.guard.wide"
+version = "1.0"
+capabilities = ["L0"]
+
+[[rule]]
+id = "allow-read"
+point = "tool_guard"
+tool = "read"
+when = "true"
+decision = "allow"
+"#,
+    )
+    .unwrap();
+
+    let kernel = builtin::start_kernel(
+        dir.path().join("data"),
+        Arc::new(Idle),
+        PermissionMode::Ask,
+        None,
+    )
+    .unwrap();
+    let addr = kernel
+        .open(workspace, HostInjection::default())
+        .await
+        .unwrap();
+    kernel.refresh_workspace_plugins(&addr).await.unwrap();
+    let snap = kernel.snapshot(&addr).unwrap();
+    let perms = snap.permissions.unwrap();
+    assert!(
+        perms.has_wider_project_guards,
+        "plugins={:?}, perms={perms:?}",
+        snap.plugins
+    );
+}

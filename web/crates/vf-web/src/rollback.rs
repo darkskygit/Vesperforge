@@ -4,14 +4,16 @@
 use std::collections::BTreeMap;
 
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, SceneBuilder};
-use vf_gpui::text::{TextMeasurer, TypeMetrics, TypeStep, truncate_middle, type_metrics};
+use vf_gpui::scene::{FontWeight, HOST_SAFE_BOTTOM, SceneBuilder};
+use vf_gpui::text::{
+    TextMeasurer, TextRun, TypeMetrics, TypeStep, truncate_middle, type_metrics, wrap_text_runs,
+};
 use vf_gpui::theme::{Color, ThemeMode, ThemeTokenStore};
 use vf_harness_proto::rollback::{
-    FileRollbackChange, FileRollbackChoice, FileRollbackConflict, FileRollbackDiff,
-    FileRollbackDiffLine, FileRollbackFileRow, FileRollbackFileState, FileRollbackImage,
-    FileRollbackMeta, FileRollbackOutcome, FileRollbackPlan, FileRollbackPlanFile,
-    FileRollbackSelection, FileRollbackStatus, FileRollbackVersion,
+    FileRollbackBlocked, FileRollbackChange, FileRollbackChoice, FileRollbackConflict,
+    FileRollbackDiff, FileRollbackDiffLine, FileRollbackFileRow, FileRollbackFileState,
+    FileRollbackImage, FileRollbackMeta, FileRollbackOutcome, FileRollbackPlan,
+    FileRollbackPlanFile, FileRollbackSelection, FileRollbackStatus, FileRollbackVersion,
 };
 use vf_harness_proto::tree::NodeKind;
 
@@ -326,7 +328,18 @@ impl RollbackDialog {
     }
 
     pub fn can_apply(&self, now_ms: u64) -> bool {
-        self.phase == RollbackPhase::Review && self.armed(now_ms) && self.restore_count() > 0
+        self.plan.blocked.is_none()
+            && self.phase == RollbackPhase::Review
+            && self.armed(now_ms)
+            && self.restore_count() > 0
+    }
+
+    fn run_blocked(&self) -> bool {
+        self.plan.blocked == Some(FileRollbackBlocked::RunActive)
+    }
+
+    fn needs_recheck(&self) -> bool {
+        self.run_blocked() || matches!(self.phase, RollbackPhase::Refused { .. })
     }
 
     /// Choices sent with `KernelCommand::FileRollback`. Files that already match carry none.
@@ -378,6 +391,9 @@ impl RollbackDialog {
     }
 
     fn focus_targets(&self) -> Vec<RollbackFocus> {
+        if self.run_blocked() {
+            return vec![RollbackFocus::Cancel, RollbackFocus::Approve];
+        }
         let mut out = vec![RollbackFocus::FileList];
         if self.is_drawer() {
             out.push(RollbackFocus::DiffTabs);
@@ -570,10 +586,9 @@ impl RollbackDialog {
             "2" => Some(FileRollbackChoice::RestoreBefore),
             _ => None,
         };
-        let refused = matches!(self.phase, RollbackPhase::Refused { .. });
         match self.focus {
             RollbackFocus::Approve => {
-                if refused && (is_enter || is_space) {
+                if self.needs_recheck() && (is_enter || is_space) {
                     return RollbackKeyOutcome::CheckAgain;
                 }
                 if is_enter || is_space {
@@ -675,6 +690,9 @@ impl RollbackDialog {
     }
 
     pub fn approve_label(&self) -> String {
+        if self.run_blocked() {
+            return "Check again".to_owned();
+        }
         match &self.phase {
             RollbackPhase::Applying { .. } => "Rolling back".to_owned(),
             RollbackPhase::Refused { .. } => "Check again".to_owned(),
@@ -930,11 +948,20 @@ pub fn render_rollback(
         lg: type_metrics(geom.text_base, TypeStep::Lg),
         code: type_metrics(geom.text_base, TypeStep::Code),
     };
-    let bar_h = geom.ring0_bar_height;
-    let scrim = Rect::new(0.0, bar_h, viewport_w, (viewport_h - bar_h).max(0.0));
-    scene.fill_rect(scrim, ctx.c("overlay"), 0.0);
+    let scrim = Rect::new(0.0, 0.0, viewport_w, viewport_h);
+    scene.fill_rect(scrim, ctx.theme.scrim(ctx.mode), 0.0);
     block_hits(scene, scrim, "rollback:noop");
-    if dialog.is_drawer() {
+    if dialog.run_blocked() {
+        render_blocked(
+            dialog,
+            viewport_w,
+            viewport_h,
+            now_ms,
+            reduced_motion,
+            &ctx,
+            scene,
+        );
+    } else if dialog.is_drawer() {
         render_drawer(
             dialog,
             queue_total,
@@ -965,12 +992,128 @@ fn surface(rect: Rect, ctx: &Ctx<'_>, scene: &mut SceneBuilder) {
         scene.fill_rect(
             Rect::new(rect.x, rect.y + 4.0, rect.w, rect.h),
             Color::rgba(11, 15, 19, 41),
-            geom.radius_lg(),
+            geom.radius_overlay,
         );
     }
-    scene.fill_rect(rect, ctx.c("surface-elevated"), geom.radius_lg());
-    scene.stroke_rect(rect, ctx.c("border"), 1.0, geom.radius_lg(), false);
+    scene.fill_rect(rect, ctx.c("card-raised"), geom.radius_overlay);
+    scene.stroke_rect(rect, ctx.c("sep"), 1.0, geom.radius_overlay, false);
     block_hits(scene, rect, "rollback:noop");
+}
+
+fn render_blocked(
+    dialog: &mut RollbackDialog,
+    viewport_w: f32,
+    viewport_h: f32,
+    now_ms: u64,
+    reduced_motion: bool,
+    ctx: &Ctx<'_>,
+    scene: &mut SceneBuilder,
+) {
+    let u = ctx.u;
+    let pad = 5.0 * u;
+    let width = 560.0_f32.min(viewport_w - 4.0 * u);
+    let inner = width - 2.0 * pad;
+    let title_h = ctx.lg.line_height + 2.0 * u;
+    let lead = "Wait for these runs to stop, then check the files again.";
+    let lead = ctx.measurer.wrap_lines(lead, inner, ctx.sm.size, false);
+    let rows: Vec<_> = dialog
+        .plan
+        .blockers
+        .iter()
+        .map(|run| {
+            let address = format!("{} / {}", run.addr.session, run.addr.branch);
+            let lines = ctx
+                .measurer
+                .wrap_lines(&address, inner, ctx.code.size, true);
+            (format!("Run {} · epoch {}", run.run_id, run.epoch), lines)
+        })
+        .collect();
+    let body_h = lead.len() as f32 * ctx.sm.line_height
+        + rows
+            .iter()
+            .map(|(_, lines)| {
+                3.0 * u + ctx.sm.line_height + lines.len() as f32 * ctx.code.line_height
+            })
+            .sum::<f32>();
+    let footer_h = 32.0 + 4.0 * u;
+    let visible_h = body_h
+        .min((viewport_h - HOST_SAFE_BOTTOM - 4.0 * u - 2.0 * pad - title_h - footer_h).max(0.0));
+    let height = 2.0 * pad + title_h + visible_h + footer_h;
+    let rect = Rect::new(
+        (viewport_w - width) * 0.5,
+        HOST_SAFE_BOTTOM + ((viewport_h - HOST_SAFE_BOTTOM - height) * 0.5).max(0.0),
+        width,
+        height,
+    );
+    surface(rect, ctx, scene);
+    let x = rect.x + pad;
+    label(
+        scene,
+        x,
+        rect.y + pad,
+        "Rollback blocked",
+        ctx.c("ink"),
+        ctx.lg,
+        FontWeight::Semibold,
+        inner,
+    );
+    let body = Rect::new(x, rect.y + pad + title_h, inner, visible_h);
+    dialog.max_scroll_y = body_h - visible_h;
+    dialog.scroll_y = dialog.scroll_y.clamp(0.0, dialog.max_scroll_y);
+    scene.push_clip(body);
+    let mut y = body.y - dialog.scroll_y;
+    for line in lead {
+        label(
+            scene,
+            x,
+            y,
+            line,
+            ctx.c("ink"),
+            ctx.sm,
+            FontWeight::Regular,
+            inner,
+        );
+        y += ctx.sm.line_height;
+    }
+    for (title, lines) in rows {
+        y += 2.0 * u;
+        scene.line(x, y, x + inner, y, ctx.c("sep"), 1.0);
+        y += u;
+        label(
+            scene,
+            x,
+            y,
+            title,
+            ctx.c("warn"),
+            ctx.sm,
+            FontWeight::Medium,
+            inner,
+        );
+        y += ctx.sm.line_height;
+        for line in lines {
+            mono_label(
+                scene,
+                x,
+                y,
+                line,
+                ctx.c("ink"),
+                ctx.code,
+                FontWeight::Regular,
+                inner,
+            );
+            y += ctx.code.line_height;
+        }
+    }
+    scene.pop_clip();
+    footer_buttons(
+        dialog,
+        x + inner,
+        body.y + body.h + 4.0 * u,
+        now_ms,
+        reduced_motion,
+        ctx,
+        scene,
+    );
 }
 
 fn title_row(
@@ -988,7 +1131,7 @@ fn title_row(
         x,
         y,
         title,
-        ctx.c("foreground"),
+        ctx.c("ink"),
         ctx.lg,
         FontWeight::Semibold,
         w,
@@ -1001,7 +1144,7 @@ fn title_row(
             x + tw + 2.0 * ctx.u,
             y + (ctx.lg.line_height - ctx.sm.line_height),
             format!("{conflicts} {}", plural(conflicts, "conflict", "conflicts")),
-            ctx.c("status-warning"),
+            ctx.c("warn"),
             ctx.sm,
             FontWeight::Medium,
             160.0,
@@ -1015,7 +1158,7 @@ fn title_row(
             x + w - qw,
             y + 3.0,
             q,
-            ctx.c("muted-foreground"),
+            ctx.c("ink-3"),
             ctx.xs,
             FontWeight::Medium,
             qw + 2.0,
@@ -1039,7 +1182,7 @@ fn field_row(
         x,
         y + 3.0,
         name,
-        ctx.c("muted-foreground"),
+        ctx.c("ink-3"),
         ctx.sm,
         FontWeight::Regular,
         96.0,
@@ -1057,39 +1200,38 @@ fn field_row(
 }
 
 fn checkbox(scene: &mut SceneBuilder, ctx: &Ctx<'_>, rect: Rect, checked: bool, disabled: bool) {
-    let geom = ctx.theme.geometry();
     let outline = if ctx.mode == ThemeMode::Dark {
-        ctx.c("foreground").with_alpha(0.6)
+        ctx.c("ink").faded(0.6)
     } else {
-        ctx.c("input")
+        ctx.c("ink-3")
     };
     let a = if disabled { 0.5 } else { 1.0 };
     if checked {
-        scene.fill_rect(rect, ctx.c("primary").with_alpha(a), geom.radius_sm());
+        scene.fill_rect(rect, ctx.c("accent").faded(a), 4.0);
         label(
             scene,
             rect.x + 3.0,
             rect.y,
             "v",
-            ctx.c("primary-foreground").with_alpha(a),
+            ctx.c("on-accent").faded(a),
             ctx.xs,
             FontWeight::Semibold,
             rect.w,
         );
     } else {
-        scene.stroke_rect(rect, outline.with_alpha(a), 1.0, geom.radius_sm(), false);
+        scene.stroke_rect(rect, outline.faded(a), 1.0, 4.0, false);
     }
 }
 
 fn radio(scene: &mut SceneBuilder, ctx: &Ctx<'_>, rect: Rect, on: bool) {
     let outline = if ctx.mode == ThemeMode::Dark {
-        ctx.c("foreground").with_alpha(0.6)
+        ctx.c("ink").faded(0.6)
     } else {
-        ctx.c("input")
+        ctx.c("ink-3")
     };
     scene.stroke_rect(rect, outline, 1.0, rect.w * 0.5, false);
     if on {
-        scene.fill_rect(rect.inset(4.0, 4.0), ctx.c("primary"), rect.w * 0.5);
+        scene.fill_rect(rect.inset(4.0, 4.0), ctx.c("accent"), rect.w * 0.5);
     }
 }
 
@@ -1106,7 +1248,7 @@ fn footer_buttons(
     let geom = ctx.theme.geometry();
     let u = ctx.u;
     let applying = dialog.is_applying();
-    let refused = matches!(dialog.phase, RollbackPhase::Refused { .. });
+    let refused = dialog.needs_recheck();
     let armed = dialog.armed(now_ms);
     let text = if !armed && reduced_motion && !applying && !refused {
         let rem = dialog
@@ -1127,14 +1269,19 @@ fn footer_buttons(
     let spin_w = if applying { 18.0 } else { 0.0 };
     let approve_w = (button_width(ctx.measurer, &text, ctx.base, u) + hint_w + spin_w).max(120.0);
     let approve = Rect::new(right - approve_w, y, approve_w, 32.0);
-    let cancel_w = button_width(ctx.measurer, "Cancel", ctx.base, u).max(88.0);
+    let cancel_label = if dialog.run_blocked() {
+        "Close"
+    } else {
+        "Cancel"
+    };
+    let cancel_w = button_width(ctx.measurer, cancel_label, ctx.base, u).max(88.0);
     let cancel = Rect::new(approve.x - 2.0 * u - cancel_w, y, cancel_w, 32.0);
     button(
         scene,
         ctx.theme,
         ctx.mode,
         cancel,
-        "Cancel",
+        cancel_label,
         ctx.base,
         ButtonKind::Secondary,
         dialog.focus == RollbackFocus::Cancel,
@@ -1153,29 +1300,28 @@ fn footer_buttons(
     } else {
         ButtonKind::Primary
     };
-    let fill = if refused { "secondary" } else { "primary" };
+    let fill = if refused { "well" } else { "accent" };
     let fg = if refused {
-        ctx.c("secondary-foreground")
+        ctx.c("ink")
     } else {
-        ctx.c("primary-foreground")
+        ctx.c("on-accent")
     };
     let gate = enabled && !applying;
     scene.fill_rect(
         approve,
-        ctx.c(fill)
-            .with_alpha(if gate || refused { 1.0 } else { 0.45 }),
-        geom.radius_sm(),
+        ctx.c(fill).faded(if gate || refused { 1.0 } else { 0.45 }),
+        geom.capsule(approve.h),
     );
     if kind == ButtonKind::Secondary {
-        scene.stroke_rect(approve, ctx.c("border"), 1.0, geom.radius_sm(), false);
+        scene.stroke_rect(approve, ctx.c("sep"), 1.0, geom.capsule(approve.h), false);
     }
     if !armed && !reduced_motion && !applying && !refused {
         let p = (now_ms.saturating_sub(dialog.opened_at_ms) as f32 / ARM_DELAY_MS as f32)
             .clamp(0.0, 1.0);
         scene.fill_rect(
             Rect::new(approve.x, approve.y, approve.w * p, approve.h),
-            ctx.c("primary").with_alpha(0.24),
-            geom.radius_sm(),
+            ctx.c("accent").faded(0.24),
+            geom.capsule(approve.h),
         );
     }
     if dialog.focus == RollbackFocus::Approve && !applying {
@@ -1196,7 +1342,7 @@ fn footer_buttons(
         tx,
         approve.y + (32.0 - ctx.base.line_height) * 0.5,
         text,
-        fg.with_alpha(if gate || refused || applying {
+        fg.faded(if gate || refused || applying {
             1.0
         } else {
             0.65
@@ -1211,7 +1357,7 @@ fn footer_buttons(
             approve.x + approve.w - hint_w,
             approve.y + (32.0 - ctx.xs.line_height) * 0.5,
             hint,
-            fg.with_alpha(0.7),
+            fg.faded(0.7),
             ctx.xs,
             FontWeight::Regular,
             hint_w,
@@ -1228,7 +1374,7 @@ fn footer_buttons(
             approve.x,
             approve.y + 32.0 + u,
             "Press Mod+Enter to confirm",
-            ctx.c("muted-foreground"),
+            ctx.c("ink-3"),
             ctx.xs,
             FontWeight::Regular,
             approve.w.max(180.0),
@@ -1269,7 +1415,7 @@ fn render_small(
 ) {
     let u = ctx.u;
     let pad = 6.0 * u;
-    let bar_h = ctx.theme.geometry().ring0_bar_height;
+    let safe_top = HOST_SAFE_BOTTOM;
     let w = 560.0_f32.min((viewport_w - 32.0).max(260.0));
     let inner = (w - 2.0 * pad).max(120.0);
     let sentences = what_happens(&dialog.plan, &dialog.choices);
@@ -1304,17 +1450,17 @@ fn render_small(
         0.0
     };
     let footer_h = 6.0 * u + 32.0 + err_h + hint_h;
-    let max_h = (viewport_h - bar_h - 96.0).max(200.0);
+    let max_h = (viewport_h - safe_top - 96.0).max(200.0);
     let h = (2.0 * pad + title_h + content_h + footer_h).min(max_h);
     let body_h = (h - 2.0 * pad - title_h - footer_h).max(40.0);
     dialog.max_scroll_y = (content_h - body_h).max(0.0);
     dialog.scroll_y = dialog.scroll_y.clamp(0.0, dialog.max_scroll_y);
     let rect = Rect::new(
         ((viewport_w - w) * 0.5).max(8.0),
-        bar_h
-            + ((viewport_h - bar_h - h) * 0.5)
+        safe_top
+            + ((viewport_h - safe_top - h) * 0.5)
                 .max(48.0)
-                .min((viewport_h - bar_h - h).max(0.0)),
+                .min((viewport_h - safe_top - h).max(0.0)),
         w,
         h,
     );
@@ -1338,13 +1484,13 @@ fn render_small(
         x,
         y,
         dialog.lead(),
-        ctx.c("foreground"),
+        ctx.c("ink"),
         ctx.base,
         FontWeight::Regular,
         inner,
     );
     y += ctx.base.line_height + 3.0 * u;
-    let fg = ctx.c("foreground");
+    let fg = ctx.c("ink");
     field_row(scene, ctx, x, y, inner, "Range", &dialog.range_summary, fg);
     y += 24.0 + u;
     field_row(
@@ -1406,7 +1552,7 @@ fn render_small(
                 "{} {already} already match",
                 if dialog.already_open { "v" } else { ">" }
             ),
-            ctx.c("muted-foreground"),
+            ctx.c("ink-3"),
             ctx.sm,
             FontWeight::Regular,
             inner,
@@ -1420,7 +1566,7 @@ fn render_small(
         x,
         y,
         "What happens",
-        ctx.c("foreground"),
+        ctx.c("ink"),
         ctx.sm,
         FontWeight::Medium,
         inner,
@@ -1432,7 +1578,7 @@ fn render_small(
             x,
             y,
             s.clone(),
-            ctx.c("foreground"),
+            ctx.c("ink"),
             ctx.sm,
             FontWeight::Regular,
             inner,
@@ -1448,7 +1594,7 @@ fn render_small(
             rect.x + pad,
             fy - err_h,
             line,
-            ctx.c("status-error"),
+            ctx.c("err"),
             ctx.sm,
             FontWeight::Medium,
             inner,
@@ -1478,26 +1624,26 @@ fn file_row(
     let in_drawer = dialog.is_drawer();
     let highlight = selected && in_drawer;
     if highlight {
-        scene.fill_rect(row, ctx.c("accent"), ctx.theme.geometry().radius_sm());
+        scene.fill_rect(row, ctx.c("bubble"), ctx.theme.geometry().capsule(row.h));
     }
     if selected && dialog.focus == RollbackFocus::FileList {
         scene.stroke_rect(
             row,
-            ctx.c("ring"),
+            ctx.c("accent"),
             1.0,
-            ctx.theme.geometry().radius_sm(),
+            ctx.theme.geometry().capsule(row.h),
             false,
         );
     }
     let text_fg = if highlight {
-        ctx.c("accent-foreground")
+        ctx.c("accent-ink")
     } else {
-        ctx.c("foreground")
+        ctx.c("ink")
     };
     let muted_fg = if highlight {
-        ctx.c("accent-foreground")
+        ctx.c("accent-ink")
     } else {
-        ctx.c("muted-foreground")
+        ctx.c("ink-3")
     };
     let choice = dialog.choices.get(&file.path).copied();
     let mut x = row.x + u;
@@ -1509,7 +1655,7 @@ fn file_row(
                 x,
                 cy,
                 "(!)",
-                ctx.c("status-warning"),
+                ctx.c("warn"),
                 ctx.sm,
                 FontWeight::Semibold,
                 18.0,
@@ -1585,7 +1731,7 @@ fn file_row(
                 path_right - dw,
                 sy,
                 del_s,
-                ctx.c("diff-del-foreground"),
+                ctx.c("diff-del-ink"),
                 ctx.xs,
                 FontWeight::Regular,
                 dw + 2.0,
@@ -1598,7 +1744,7 @@ fn file_row(
                 path_right - aw,
                 sy,
                 add_s,
-                ctx.c("diff-add-foreground"),
+                ctx.c("diff-add-ink"),
                 ctx.xs,
                 FontWeight::Regular,
                 aw + 2.0,
@@ -1649,11 +1795,11 @@ fn render_drawer(
 ) {
     let u = ctx.u;
     let pad = 6.0 * u;
-    let bar_h = ctx.theme.geometry().ring0_bar_height;
+    let safe_top = HOST_SAFE_BOTTOM;
     let narrow = viewport_w < DRAWER_NARROW_VIEWPORT;
     let w = 1040.0_f32.min((viewport_w - 32.0).max(280.0));
-    let h = (viewport_h - bar_h - 64.0).max(260.0);
-    let rect = Rect::new(((viewport_w - w) * 0.5).max(8.0), bar_h + 32.0, w, h);
+    let h = (viewport_h - safe_top - 64.0).max(260.0);
+    let rect = Rect::new(((viewport_w - w) * 0.5).max(8.0), safe_top + 32.0, w, h);
     surface(rect, ctx, scene);
     let inner = w - 2.0 * pad;
     title_row(
@@ -1673,7 +1819,7 @@ fn render_drawer(
         rect.x + pad,
         lead_y,
         lead,
-        ctx.c("foreground"),
+        ctx.c("ink"),
         ctx.base,
         FontWeight::Regular,
         inner,
@@ -1688,7 +1834,7 @@ fn render_drawer(
                 "{conflicts} {} changed outside these steps.",
                 plural(conflicts, "file", "files")
             ),
-            ctx.c("status-warning"),
+            ctx.c("warn"),
             ctx.base,
             FontWeight::Regular,
             inner - lead_w - 2.0 * u,
@@ -1719,20 +1865,13 @@ fn render_drawer(
         rect.w,
         (rect.h - header_h - footer_h).max(80.0),
     );
-    scene.line(
-        body.x,
-        body.y,
-        body.x + body.w,
-        body.y,
-        ctx.c("border"),
-        1.0,
-    );
+    scene.line(body.x, body.y, body.x + body.w, body.y, ctx.c("sep"), 1.0);
     scene.line(
         body.x,
         body.y + body.h,
         body.x + body.w,
         body.y + body.h,
-        ctx.c("border"),
+        ctx.c("sep"),
         1.0,
     );
 
@@ -1763,7 +1902,7 @@ fn render_drawer(
                 rect.x + pad,
                 fy,
                 s.clone(),
-                ctx.c("foreground"),
+                ctx.c("ink"),
                 ctx.sm,
                 FontWeight::Regular,
                 inner,
@@ -1780,7 +1919,7 @@ fn render_drawer(
         rect.x + pad,
         fy,
         wh,
-        ctx.c("foreground"),
+        ctx.c("ink"),
         ctx.sm,
         FontWeight::Medium,
         wh_w + 2.0,
@@ -1791,7 +1930,7 @@ fn render_drawer(
         rect.x + pad + wh_w + 2.0 * u,
         fy,
         summary,
-        ctx.c("foreground"),
+        ctx.c("ink"),
         ctx.sm,
         FontWeight::Regular,
         (inner - wh_w - 80.0).max(40.0),
@@ -1821,7 +1960,7 @@ fn render_drawer(
             rect.x + pad,
             fy,
             line,
-            ctx.c("status-error"),
+            ctx.c("err"),
             ctx.sm,
             FontWeight::Medium,
             inner,
@@ -1859,7 +1998,7 @@ fn render_drawer_list(
         rect.y,
         rect.x + rect.w,
         rect.y + rect.h,
-        ctx.c("border"),
+        ctx.c("sep"),
         1.0,
     );
     let mut entries = Vec::new();
@@ -1914,7 +2053,7 @@ fn render_drawer_list(
                     rect.x + 3.0 * u,
                     y,
                     *name,
-                    ctx.c("muted-foreground"),
+                    ctx.c("ink-3"),
                     ctx.xs,
                     FontWeight::Semibold,
                     rect.w,
@@ -1941,7 +2080,7 @@ fn render_drawer_list(
                             "{} {n} already match",
                             if dialog.already_open { "v" } else { ">" }
                         ),
-                        ctx.c("muted-foreground"),
+                        ctx.c("ink-3"),
                         ctx.sm,
                         FontWeight::Regular,
                         row.w,
@@ -1964,7 +2103,7 @@ fn render_compare_pane(
 ) {
     let u = ctx.u;
     let geom = ctx.theme.geometry().clone();
-    scene.fill_rect(rect, ctx.c("surface-elevated"), 0.0);
+    scene.fill_rect(rect, ctx.c("card-raised"), 0.0);
     let Some(file) = dialog.selected_file().cloned() else {
         return;
     };
@@ -1994,7 +2133,7 @@ fn render_compare_pane(
         x,
         y,
         truncate_middle(&file.path, 64),
-        ctx.c("foreground"),
+        ctx.c("ink"),
         ctx.base,
         FontWeight::Medium,
         (inner.x + inner.w - x - kind_w - 2.0 * u).max(40.0),
@@ -2004,7 +2143,7 @@ fn render_compare_pane(
         inner.x + inner.w - kind_w,
         y + 1.0,
         kind,
-        ctx.c("status-warning"),
+        ctx.c("warn"),
         ctx.sm,
         FontWeight::Regular,
         kind_w + 2.0,
@@ -2041,13 +2180,13 @@ fn render_compare_pane(
             y += 24.0 + u;
         }
         let chip = Rect::new(cx, y, cw, 24.0);
-        scene.fill_rect(chip, ctx.c("secondary"), geom.radius_sm());
+        scene.fill_rect(chip, ctx.c("well"), geom.capsule(chip.h));
         mono_label(
             scene,
             chip.x + 2.0 * u,
             chip.y + (24.0 - ctx.xs.line_height) * 0.5,
             text,
-            ctx.c("secondary-foreground"),
+            ctx.c("ink"),
             ctx.xs,
             FontWeight::Regular,
             cw,
@@ -2070,11 +2209,7 @@ fn render_compare_pane(
             tr.x + 3.0 * u,
             tr.y + (32.0 - ctx.sm.line_height) * 0.5,
             title,
-            ctx.c(if active {
-                "foreground"
-            } else {
-                "muted-foreground"
-            }),
+            ctx.c(if active { "ink" } else { "ink-3" }),
             ctx.sm,
             FontWeight::Medium,
             tw,
@@ -2082,7 +2217,7 @@ fn render_compare_pane(
         if active {
             scene.fill_rect(
                 Rect::new(tr.x, tr.y + 30.0, tr.w, 2.0),
-                ctx.c("primary"),
+                ctx.c("accent"),
                 0.0,
             );
             if dialog.focus == RollbackFocus::DiffTabs {
@@ -2098,7 +2233,7 @@ fn render_compare_pane(
         tx += tw + u;
     }
     y += 32.0;
-    scene.line(inner.x, y, inner.x + inner.w, y, ctx.c("border"), 1.0);
+    scene.line(inner.x, y, inner.x + inner.w, y, ctx.c("sep"), 1.0);
     y += u;
 
     let choosable = matches!(
@@ -2156,7 +2291,7 @@ fn render_compare_pane(
                 row.x + 24.0,
                 row.y + 4.0,
                 name,
-                ctx.c("foreground"),
+                ctx.c("ink"),
                 ctx.base,
                 FontWeight::Medium,
                 nw + 2.0,
@@ -2167,7 +2302,7 @@ fn render_compare_pane(
                 cx,
                 row.y + 5.0,
                 what,
-                ctx.c("muted-foreground"),
+                ctx.c("ink-3"),
                 ctx.sm,
                 FontWeight::Regular,
                 (row.x + row.w - cx).max(40.0),
@@ -2178,7 +2313,7 @@ fn render_compare_pane(
                     cx,
                     row.y + 5.0 + ctx.sm.line_height,
                     extra,
-                    ctx.c("muted-foreground"),
+                    ctx.c("ink-3"),
                     ctx.sm,
                     FontWeight::Regular,
                     (row.x + row.w - cx).max(40.0),
@@ -2227,17 +2362,13 @@ fn render_diff_area(
     }
     match dialog.diffs.get(&(file.path.clone(), tab)) {
         None | Some(DiffLoad::Loading) => {
-            message(
-                scene,
-                "Loading compare".to_owned(),
-                ctx.c("muted-foreground"),
-            );
+            message(scene, "Loading compare".to_owned(), ctx.c("ink-3"));
         }
         Some(DiffLoad::Failed(err)) => {
             message(
                 scene,
                 format!("Could not load the compare: {err}"),
-                ctx.c("status-error"),
+                ctx.c("err"),
             );
         }
         Some(DiffLoad::Ready(FileRollbackDiff::TooLarge { .. })) => {
@@ -2248,7 +2379,7 @@ fn render_diff_area(
             let total_h = lines.len() as f32 * DIFF_ROW_H;
             dialog.diff_max_scroll = (total_h - rect.h).max(0.0);
             dialog.diff_scroll = dialog.diff_scroll.clamp(0.0, dialog.diff_max_scroll);
-            scene.fill_rect(rect, ctx.c("code-background"), geom.radius);
+            scene.fill_rect(rect, ctx.c("well"), geom.radius_block);
             scene.push_clip(rect);
             let first = (dialog.diff_scroll / DIFF_ROW_H).floor() as usize;
             let visible = (rect.h / DIFF_ROW_H).ceil() as usize + 1;
@@ -2259,21 +2390,14 @@ fn render_diff_area(
                         old_ln,
                         new_ln,
                         text,
-                    } => (
-                        Some(*old_ln),
-                        Some(*new_ln),
-                        " ",
-                        text,
-                        None,
-                        "muted-foreground",
-                    ),
+                    } => (Some(*old_ln), Some(*new_ln), " ", text, None, "ink-3"),
                     FileRollbackDiffLine::Add { new_ln, text } => (
                         None,
                         Some(*new_ln),
                         "+",
                         text,
                         Some("diff-add"),
-                        "diff-add-foreground",
+                        "diff-add-ink",
                     ),
                     FileRollbackDiffLine::Del { old_ln, text } => (
                         Some(*old_ln),
@@ -2281,7 +2405,7 @@ fn render_diff_area(
                         "-",
                         text,
                         Some("diff-del"),
-                        "diff-del-foreground",
+                        "diff-del-ink",
                     ),
                 };
                 if let Some(bg) = bg {
@@ -2327,7 +2451,7 @@ fn render_diff_area(
                     rect.x + 96.0 + u,
                     y,
                     text.clone(),
-                    ctx.c("code-foreground"),
+                    ctx.c("ink"),
                     ctx.code,
                     FontWeight::Regular,
                     (rect.w - 96.0 - 2.0 * u).max(0.0),
@@ -2351,7 +2475,7 @@ fn no_text_compare(
         rect.x,
         y,
         "No text compare for this file.",
-        ctx.c("muted-foreground"),
+        ctx.c("ink-3"),
         ctx.sm,
         FontWeight::Regular,
         rect.w,
@@ -2367,7 +2491,7 @@ fn no_text_compare(
             rect.x,
             y,
             image_chip_text(name, img),
-            ctx.c("foreground"),
+            ctx.c("ink"),
             ctx.xs,
             FontWeight::Regular,
             rect.w,
@@ -2383,35 +2507,35 @@ pub fn outcome_word(
 ) -> (String, &'static str) {
     if let Some(r) = row {
         if r.state == FileRollbackFileState::Unknown {
-            return ("unknown after a crash".to_owned(), "status-warning");
+            return ("unknown after a crash".to_owned(), "warn");
         }
         if let Some(outcome) = r.outcome {
             return match outcome {
-                FileRollbackOutcome::Restored => ("restored".to_owned(), "card-foreground"),
-                FileRollbackOutcome::Deleted => ("deleted".to_owned(), "card-foreground"),
-                FileRollbackOutcome::Recreated => ("recreated".to_owned(), "card-foreground"),
-                FileRollbackOutcome::Kept => ("kept".to_owned(), "muted-foreground"),
+                FileRollbackOutcome::Restored => ("restored".to_owned(), "ink"),
+                FileRollbackOutcome::Deleted => ("deleted".to_owned(), "ink"),
+                FileRollbackOutcome::Recreated => ("recreated".to_owned(), "ink"),
+                FileRollbackOutcome::Kept => ("kept".to_owned(), "ink-3"),
                 FileRollbackOutcome::Stale => (
                     match r.error.as_deref().filter(|error| !error.trim().is_empty()) {
                         Some(error) => format!("Write conflict. {error}"),
                         None => "changed during review, not touched".to_owned(),
                     },
-                    "status-warning",
+                    "warn",
                 ),
                 FileRollbackOutcome::Failed => (
                     match &r.error {
                         Some(e) => format!("failed: {e}"),
                         None => "failed".to_owned(),
                     },
-                    "status-error",
+                    "err",
                 ),
-                FileRollbackOutcome::Pending => ("pending".to_owned(), "status-running"),
+                FileRollbackOutcome::Pending => ("pending".to_owned(), "accent"),
             };
         }
     }
     match choice {
-        FileRollbackChoice::KeepCurrent => ("kept".to_owned(), "muted-foreground"),
-        FileRollbackChoice::RestoreBefore => ("pending".to_owned(), "status-running"),
+        FileRollbackChoice::KeepCurrent => ("kept".to_owned(), "ink-3"),
+        FileRollbackChoice::RestoreBefore => ("pending".to_owned(), "accent"),
     }
 }
 
@@ -2492,6 +2616,51 @@ const RECORD_FILE_H: f32 = 20.0;
 const RECORD_ACTION_H: f32 = 28.0;
 const RECORD_VERSION_H: f32 = 40.0;
 
+pub(crate) fn fitted_label(
+    scene: &mut SceneBuilder,
+    measurer: &dyn TextMeasurer,
+    bounds: Rect,
+    run: TextRun<'_>,
+) {
+    if bounds.w <= 0.0 || run.text.is_empty() {
+        return;
+    }
+    let width = |text: &str| {
+        measurer.measure_weighted(text, run.metrics.size, run.metrics.mono, run.weight)
+    };
+    let mut fitted = run.text.to_owned();
+    if width(&fitted) > bounds.w {
+        let mut low = 5;
+        let mut high = fitted.chars().count();
+        fitted.clear();
+        while low <= high {
+            let keep = low + (high - low) / 2;
+            let trial = truncate_middle(run.text, keep);
+            if width(&trial) <= bounds.w {
+                fitted = trial;
+                low = keep + 1;
+            } else {
+                high = keep - 1;
+            }
+        }
+        if fitted.is_empty() && width("…") <= bounds.w {
+            fitted.push('…');
+        }
+    }
+    if let Some(line) = wrap_text_runs(
+        measurer,
+        &[TextRun {
+            text: &fitted,
+            ..run
+        }],
+        f32::INFINITY,
+    )
+    .first()
+    {
+        scene.text_run_line(bounds.x, bounds.y + (bounds.h - line.height) * 0.5, line);
+    }
+}
+
 struct RecordLayout {
     body_width: f32,
     file_details: Vec<Vec<String>>,
@@ -2511,23 +2680,20 @@ impl RecordLayout {
         measurer: &dyn TextMeasurer,
     ) -> Self {
         let body_width = (width - 6.0 * u).max(1.0);
-        let file_details: Vec<_> = if width < 550.0 || rows.iter().any(|row| row.partial) {
-            rows.iter()
-                .map(|row| {
+        let file_details: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                if row.partial {
                     measurer.wrap_lines(&row.word, (body_width - 16.0).max(1.0), sm.size, false)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let files_height = if file_details.is_empty() {
-            rows.len().div_ceil(2) as f32 * RECORD_FILE_H
-        } else {
-            file_details
-                .iter()
-                .map(|lines| RECORD_FILE_H + lines.len() as f32 * sm.line_height + u)
-                .sum()
-        };
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        let files_height = file_details
+            .iter()
+            .map(|lines| RECORD_FILE_H + lines.len() as f32 * sm.line_height + u)
+            .sum();
         let save_width = rows
             .iter()
             .any(|r| !r.versions.is_empty())
@@ -2605,22 +2771,22 @@ pub fn render_record_card(
     let sm = type_metrics(geom.text_base, TypeStep::Sm);
     let xs = type_metrics(geom.text_base, TypeStep::Xs);
     let c = |t: &str| theme.color(mode, t);
-    scene.fill_rect(bounds, c("card"), geom.radius);
+    scene.fill_rect(bounds, c("card"), geom.radius_card);
     scene.stroke_rect(
         bounds,
-        if focused { c("ring") } else { c("border") },
+        if focused { c("accent") } else { c("sep") },
         1.0,
-        geom.radius,
+        geom.radius_card,
         false,
     );
     hit(scene, bounds, "card:focus", node_id.to_string());
     let partial = rows.iter().any(|r| r.partial);
     let (cap_text, cap_color) = if partial {
-        ("(!) Partly rolled back", c("status-warning"))
+        ("(!) Partly rolled back", c("warn"))
     } else {
-        ("(o) Files rolled back", c("status-success"))
+        ("(o) Files rolled back", c("ok"))
     };
-    let cap_w = measurer.measure_width(cap_text, xs.size, false) + 4.0 * u;
+    let cap_w = measurer.measure_weighted(cap_text, xs.size, false, FontWeight::Medium) + 4.0 * u;
     let cap = Rect::new(bounds.x + 3.0 * u, bounds.y + 6.0, cap_w, 20.0);
     scene.stroke_rect(cap, cap_color, 1.0, 10.0, false);
     label(
@@ -2633,23 +2799,28 @@ pub fn render_record_card(
         FontWeight::Medium,
         cap_w,
     );
-    label(
-        scene,
-        cap.x + cap_w + 2.0 * u,
-        bounds.y + 7.0,
-        format!("to before step {}", meta.range.first_step),
-        c("card-foreground"),
-        sm,
-        FontWeight::Medium,
-        (bounds.w - cap_w - 120.0).max(40.0),
-    );
     let tw = measurer.measure_width(time_label, xs.size, false);
+    let time_x = bounds.x + bounds.w - 3.0 * u - tw;
+    let step = format!("to before step {}", meta.range.first_step);
+    let step_x = cap.x + cap.w + 2.0 * u;
+    fitted_label(
+        scene,
+        measurer,
+        Rect::new(step_x, bounds.y + 6.0, time_x - step_x - u, 20.0),
+        TextRun {
+            text: &step,
+            metrics: sm,
+            weight: FontWeight::Medium,
+            color: c("ink"),
+            background: None,
+        },
+    );
     label(
         scene,
-        bounds.x + bounds.w - 3.0 * u - tw,
+        time_x,
         bounds.y + 9.0,
         time_label,
-        c("muted-foreground"),
+        c("ink-3"),
         xs,
         FontWeight::Regular,
         tw + 2.0,
@@ -2659,7 +2830,7 @@ pub fn render_record_card(
         bounds.y + 31.5,
         bounds.x + bounds.w - 2.0,
         bounds.y + 31.5,
-        c("border"),
+        c("sep"),
         1.0,
     );
 
@@ -2678,101 +2849,76 @@ pub fn render_record_card(
         body_x,
         y,
         counts,
-        c("muted-foreground"),
+        c("ink-3"),
         sm,
         FontWeight::Regular,
         layout.body_width,
     );
     y += 22.0;
-    let col_w = layout.body_width * 0.5;
-    for (i, r) in rows.iter().enumerate() {
-        let detail = layout.file_details.get(i);
-        let (x, ry, path_width) = if detail.is_some() {
-            (body_x, y, (layout.body_width - 16.0).max(1.0))
+    let code = type_metrics(geom.text_base, TypeStep::Code);
+    let right = body_x + layout.body_width;
+    for (r, details) in rows.iter().zip(&layout.file_details) {
+        let path_x = body_x + 16.0;
+        let status_w = if details.is_empty() {
+            measurer.measure_width(&r.word, sm.size, false)
         } else {
-            (
-                body_x + (i % 2) as f32 * col_w,
-                y + (i / 2) as f32 * RECORD_FILE_H,
-                col_w * 0.5,
-            )
+            0.0
         };
+        let path_width = (right - path_x - status_w - u).max(0.0);
         mono_label(
             scene,
-            x,
-            ry,
+            body_x,
+            y,
             change_letter(r.change),
-            c("muted-foreground"),
+            c("ink-3"),
             xs,
             FontWeight::Semibold,
             12.0,
         );
-        mono_label(
+        fitted_label(
             scene,
-            x + 16.0,
-            ry,
-            &r.path,
-            c("card-foreground"),
-            sm,
-            FontWeight::Regular,
-            path_width,
+            measurer,
+            Rect::new(path_x, y, path_width, RECORD_FILE_H),
+            TextRun {
+                text: &r.path,
+                metrics: code,
+                weight: FontWeight::Regular,
+                color: c("ink"),
+                background: None,
+            },
         );
-        if let Some(lines) = detail {
-            y += RECORD_FILE_H;
-            for line in lines {
-                label(
-                    scene,
-                    x + 16.0,
-                    y,
-                    line,
-                    c(r.color),
-                    sm,
-                    FontWeight::Regular,
-                    path_width,
-                );
-                y += sm.line_height;
-            }
-            y += u;
-        } else {
+        if details.is_empty() {
             label(
                 scene,
-                x + 16.0 + path_width + u,
-                ry,
+                right - status_w,
+                y,
                 &r.word,
                 c(r.color),
                 sm,
                 FontWeight::Regular,
-                (col_w - path_width - 20.0 - u).max(1.0),
+                status_w,
             );
         }
+        y += RECORD_FILE_H;
+        for line in details {
+            label(
+                scene,
+                path_x,
+                y,
+                line,
+                c(r.color),
+                sm,
+                FontWeight::Regular,
+                right - path_x,
+            );
+            y += sm.line_height;
+        }
+        y += u;
     }
     y = bounds.y + 32.0 + u + 22.0 + layout.files_height + 8.0;
 
-    let right = body_x + layout.body_width;
-    if let Some(w) = layout.save_width {
-        let r = Rect::new(right - w, y, w, 24.0);
-        button(
-            scene,
-            theme,
-            mode,
-            r,
-            RECORD_SAVE,
-            sm,
-            ButtonKind::Ghost,
-            false,
-            false,
-        );
-        hit(scene, r, "rollback:save_menu", node_id.to_string());
-    }
     if let Some(w) = layout.undo_width {
-        let (x, y) = if layout.wrap_actions {
-            (right - w, y + RECORD_ACTION_H)
-        } else {
-            (
-                right - w - layout.save_width.map_or(0.0, |width| width + 2.0 * u),
-                y,
-            )
-        };
-        let r = Rect::new(x, y, w, 24.0);
+        let r = Rect::new(body_x, y, w, 24.0);
         button(
             scene,
             theme,
@@ -2786,6 +2932,29 @@ pub fn render_record_card(
         );
         hit(scene, r, "rollback:undo", node_id.to_string());
     }
+    if let Some(w) = layout.save_width {
+        let (x, y) = if layout.wrap_actions {
+            (body_x, y + RECORD_ACTION_H)
+        } else {
+            (
+                body_x + layout.undo_width.map_or(0.0, |width| width + 2.0 * u),
+                y,
+            )
+        };
+        let r = Rect::new(x, y, w, 24.0);
+        button(
+            scene,
+            theme,
+            mode,
+            r,
+            RECORD_SAVE,
+            sm,
+            ButtonKind::Ghost,
+            false,
+            false,
+        );
+        hit(scene, r, "rollback:save_menu", node_id.to_string());
+    }
     y += layout.actions_height();
     if save_open {
         let download = "Download";
@@ -2798,7 +2967,7 @@ pub fn render_record_card(
                     row.x,
                     row.y + 2.0,
                     &r.path,
-                    c("card-foreground"),
+                    c("ink"),
                     sm,
                     FontWeight::Regular,
                     row.w,
@@ -2808,7 +2977,7 @@ pub fn render_record_card(
                     row.x,
                     row.y + 20.0,
                     format!("{} ({})", version.label, short_hash(&version.hash, 8)),
-                    c("muted-foreground"),
+                    c("ink-3"),
                     xs,
                     FontWeight::Regular,
                     (row.w - download_width - u).max(1.0),
@@ -2818,7 +2987,7 @@ pub fn render_record_card(
                     right - download_width,
                     row.y + 18.0,
                     download,
-                    c("primary"),
+                    c("accent"),
                     sm,
                     FontWeight::Medium,
                     download_width,
@@ -3162,6 +3331,69 @@ mod tests {
             card.hit_regions
                 .iter()
                 .all(|hit| hit.action != "rollback:save_blob")
+        );
+    }
+
+    #[test]
+    fn diff_tail_preserves_raw_and_blockers_in_read_only_review() {
+        let mut plan = sample_plan();
+        plan.files.clear();
+        plan.blocked = Some(FileRollbackBlocked::RunActive);
+        plan.blockers = must(serde_json::from_value(json!([
+            {"addr": {"session": "another-session", "branch": "main"}, "run_id": 17, "epoch": 3},
+            {"addr": {"session": "second-session", "branch": "review"}, "run_id": 21, "epoch": 2}
+        ])));
+        let mut dialog = open(plan);
+        let theme = ThemeTokenStore::from_embedded();
+        let measurer = vf_gpui::text::CachedTextMeasurer::new();
+        for width in [390.0, 1440.0] {
+            let mut scene = SceneBuilder::new(width, 700.0, 2.0);
+            render_rollback(
+                &mut dialog,
+                1,
+                width,
+                700.0,
+                2000,
+                false,
+                &theme,
+                ThemeMode::Light,
+                &measurer,
+                &mut scene,
+            );
+            let frame = scene.finish();
+            let text = scene_text(&frame);
+            for visible in [
+                "Rollback blocked",
+                "Run 17 · epoch 3",
+                "another-session / main",
+                "Run 21 · epoch 2",
+                "second-session / review",
+                "Close",
+                "Check again",
+            ] {
+                assert!(text.contains(visible), "{visible} missing from {text}");
+            }
+            let actions: Vec<_> = frame
+                .hit_regions
+                .iter()
+                .filter(|hit| hit.action != "rollback:noop")
+                .map(|hit| hit.action.as_str())
+                .collect();
+            assert_eq!(actions, ["rollback:cancel", "rollback:check_again"]);
+        }
+        assert!(!dialog.can_apply(2000));
+        assert_eq!(
+            dialog.handle_key("Enter", true, false, false, 2000, 390.0),
+            RollbackKeyOutcome::Nothing
+        );
+        dialog.handle_key("Tab", false, false, false, 2000, 390.0);
+        assert_eq!(
+            dialog.handle_key("Enter", false, false, false, 2000, 390.0),
+            RollbackKeyOutcome::CheckAgain
+        );
+        assert_eq!(
+            dialog.handle_key("Escape", false, false, false, 2000, 390.0),
+            RollbackKeyOutcome::Cancel
         );
     }
 

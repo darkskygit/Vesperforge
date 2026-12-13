@@ -8,7 +8,7 @@ use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::{
     EdgeInsets, FlexDirection, FlexItemSpec, Rect, layout_flex_items, layout_split_panes,
 };
-use vf_gpui::scene::{FontWeight, SceneBuilder};
+use vf_gpui::scene::{FontWeight, IconId, SceneBuilder};
 use vf_gpui::text::{TextMeasurer, TypeStep, type_metrics};
 use vf_gpui::theme::{Color, ThemeMode, ThemeTokenStore};
 use vf_harness_proto::expr::{EvalBudget, EvalContext, EvalError, eval_expr, eval_template};
@@ -16,6 +16,8 @@ use vf_harness_proto::ext::Origin;
 use vf_harness_proto::view::{
     Align, HostWidget, SplitDirection, Tone, ViewAction, ViewNode, ViewSpec, validate_view_spec,
 };
+
+use crate::ui::{ButtonKind, CONTROL_ICON_SIZE, button, mono_label};
 
 /// Action emitted when a `ViewSpec` interactive control activates.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -356,7 +358,7 @@ fn measure_node(
             Ok((lines.len().max(1) as f32) * base_tm.line_height)
         }
         ViewNode::Badge { .. } => Ok(18.0),
-        ViewNode::Icon { .. } => Ok(16.0),
+        ViewNode::Icon { .. } => Ok(CONTROL_ICON_SIZE),
         ViewNode::Button { .. }
         | ViewNode::Toggle { .. }
         | ViewNode::Input { .. }
@@ -459,7 +461,25 @@ fn render_node(
                 EdgeInsets::default(),
                 &specs,
             );
-            for (child, rect) in children.iter().zip(rects) {
+            for (index, (child, mut rect)) in children.iter().zip(rects.iter().copied()).enumerate()
+            {
+                if matches!(child, ViewNode::Icon { .. })
+                    && let Some((next, next_rect)) =
+                        children.get(index + 1).zip(rects.get(index + 1))
+                    && next_rect.h > 0.0
+                {
+                    let first_line_y = match next {
+                        ViewNode::Button { .. } => {
+                            Some(next_rect.y + (next_rect.h - 28.0).max(0.0) * 0.5 + 4.0)
+                        }
+                        ViewNode::Text { .. } => Some(next_rect.y),
+                        _ => None,
+                    };
+                    if let Some(y) = first_line_y {
+                        rect.y = y + (base_tm.line_height - CONTROL_ICON_SIZE) * 0.5;
+                        rect.h = CONTROL_ICON_SIZE;
+                    }
+                }
                 render_node(child, rect, ctx, budget, env, scene)?;
             }
         }
@@ -512,7 +532,7 @@ fn render_node(
             let horizontal = matches!(direction, SplitDirection::Horizontal);
             let (r1, div, r2) = layout_split_panes(bounds, horizontal, ratio.unwrap_or(0.5), 160.0);
             render_node(first, r1, ctx, budget, env, scene)?;
-            scene.fill_rect(div, env.theme.color(mode, "border"), 0.0);
+            scene.fill_rect(div, env.theme.color(mode, "sep"), 0.0);
             render_node(second, r2, ctx, budget, env, scene)?;
         }
         ViewNode::Tabs {
@@ -528,7 +548,7 @@ fn render_node(
                 bar_rect.y + 31.0,
                 bar_rect.x + bar_rect.w,
                 bar_rect.y + 31.0,
-                env.theme.color(mode, "border"),
+                env.theme.color(mode, "sep"),
                 1.0,
             );
             let mut tab_x = bar_rect.x;
@@ -538,9 +558,9 @@ fn render_node(
                 let trect = Rect::new(tab_x, bar_rect.y, tw, 32.0);
                 let is_active = tab.id == active_id;
                 let color = if is_active {
-                    env.theme.color(mode, "foreground")
+                    env.theme.color(mode, "ink")
                 } else {
-                    env.theme.color(mode, "muted-foreground")
+                    env.theme.color(mode, "ink-3")
                 };
                 scene.text(
                     trect.x + 3.0 * u,
@@ -557,7 +577,7 @@ fn render_node(
                 if is_active {
                     scene.fill_rect(
                         Rect::new(trect.x, trect.y + 30.0, trect.w, 2.0),
-                        env.theme.color(mode, "primary"),
+                        env.theme.color(mode, "accent"),
                         0.0,
                     );
                 }
@@ -683,24 +703,27 @@ fn render_node(
             let open = local_bool(ctx.local, bind_local, *default_open);
             let title_text = eval_tmpl(title, ctx, budget)?;
             let header = Rect::new(bounds.x, bounds.y, bounds.w, 28.0);
-            let glyph = if open { "v" } else { ">" };
-            scene.text(
+            let icon = if open {
+                IconId::ChevDown
+            } else {
+                IconId::ChevRight
+            };
+            let title_y = header.y + 4.0;
+            mono_label(
+                scene,
                 header.x + 2.0 * u,
-                header.y + 5.0,
-                glyph,
-                env.theme.color(mode, "muted-foreground"),
-                sm_tm.size,
-                sm_tm.line_height,
-                true,
+                title_y,
+                icon,
+                env.theme.color(mode, "ink-3"),
+                base_tm,
                 FontWeight::Medium,
-                false,
-                None,
+                (header.w - 4.0 * u).max(0.0),
             );
             scene.text(
                 header.x + 2.0 * u + 16.0,
-                header.y + 4.0,
+                title_y,
                 title_text,
-                env.theme.color(mode, "foreground"),
+                env.theme.color(mode, "ink"),
                 base_tm.size,
                 base_tm.line_height,
                 false,
@@ -779,18 +802,15 @@ fn render_node(
         }
         ViewNode::Icon { name, tone, .. } => {
             let color = env.theme.tone_color(mode, *tone);
-            let glyph = icon_glyph(name);
-            scene.text(
+            mono_label(
+                scene,
                 bounds.x,
-                bounds.y + ((bounds.h - 16.0).max(0.0) * 0.5),
-                glyph,
+                bounds.y + (bounds.h - base_tm.line_height) * 0.5,
+                icon_id(name),
                 color,
-                sm_tm.size,
-                16.0,
-                true,
+                base_tm,
                 FontWeight::Medium,
-                false,
-                Some(18.0),
+                bounds.w,
             );
         }
         ViewNode::Button {
@@ -820,10 +840,10 @@ fn render_node(
             let (fill, fg, outline) =
                 button_colors(env.theme, mode, tone.unwrap_or(Tone::Default), disabled);
             if let Some(bg) = fill {
-                scene.fill_rect(brect, bg, geom.radius);
+                scene.fill_rect(brect, bg, geom.capsule(brect.h));
             }
             if let Some(border) = outline {
-                scene.stroke_rect(brect, border, 1.0, geom.radius, false);
+                scene.stroke_rect(brect, border, 1.0, geom.capsule(brect.h), false);
             }
             scene.text(
                 brect.x + 2.5 * u,
@@ -865,16 +885,16 @@ fn render_node(
             let text = eval_tmpl(label, ctx, budget)?;
             let track = Rect::new(bounds.x, bounds.y + 6.0, 28.0, 16.0);
             let track_color = if on {
-                env.theme.color(mode, "primary")
+                env.theme.color(mode, "accent")
             } else {
-                env.theme.color(mode, "input")
+                env.theme.color(mode, "ink-3")
             };
             scene.fill_rect(track, track_color, 8.0);
             let knob_x = if on { track.x + 14.0 } else { track.x + 2.0 };
             let knob_color = if on {
-                env.theme.color(mode, "primary-foreground")
+                env.theme.color(mode, "on-accent")
             } else {
-                env.theme.color(mode, "background")
+                env.theme.color(mode, "paper")
             };
             scene.fill_rect(
                 Rect::new(knob_x, track.y + 2.0, 12.0, 12.0),
@@ -885,7 +905,7 @@ fn render_node(
                 bounds.x + 28.0 + 2.0 * u,
                 bounds.y + 4.0,
                 text,
-                env.theme.color(mode, "foreground"),
+                env.theme.color(mode, "ink"),
                 base_tm.size,
                 base_tm.line_height,
                 false,
@@ -929,12 +949,16 @@ fn render_node(
         } => {
             let val = local_str(ctx.local, bind_local).unwrap_or("");
             let box_rect = Rect::new(bounds.x, bounds.y, bounds.w, 28.0);
-            scene.fill_rect(box_rect, env.theme.color(mode, "background"), geom.radius);
+            scene.fill_rect(
+                box_rect,
+                env.theme.color(mode, "paper"),
+                geom.capsule(box_rect.h),
+            );
             scene.stroke_rect(
                 box_rect,
-                env.theme.color(mode, "input"),
+                env.theme.color(mode, "sep-strong"),
                 1.0,
-                geom.radius,
+                geom.capsule(box_rect.h),
                 false,
             );
             let (shown, color) = if val.is_empty() {
@@ -942,9 +966,9 @@ fn render_node(
                     Some(p) => eval_tmpl(p, ctx, budget)?,
                     None => String::new(),
                 };
-                (ph, env.theme.color(mode, "muted-foreground"))
+                (ph, env.theme.color(mode, "ink-3"))
             } else {
-                (val.to_owned(), env.theme.color(mode, "foreground"))
+                (val.to_owned(), env.theme.color(mode, "ink"))
             };
             scene.text(
                 box_rect.x + 2.0 * u,
@@ -988,37 +1012,47 @@ fn render_node(
                 .map_or("", |o| o.label.as_str());
             let label = eval_tmpl(selected_label, ctx, budget)?;
             let box_rect = Rect::new(bounds.x, bounds.y, bounds.w.min(220.0), 28.0);
-            scene.fill_rect(box_rect, env.theme.color(mode, "background"), geom.radius);
+            scene.fill_rect(
+                box_rect,
+                env.theme.color(mode, "paper"),
+                geom.capsule(box_rect.h),
+            );
             scene.stroke_rect(
                 box_rect,
-                env.theme.color(mode, "input"),
+                env.theme.color(mode, "sep-strong"),
                 1.0,
-                geom.radius,
+                geom.capsule(box_rect.h),
                 false,
             );
+            let indicator = Rect::new(
+                box_rect.x + (box_rect.w - 20.0).max(0.0),
+                box_rect.y + 3.0,
+                box_rect.w.min(20.0),
+                20.0,
+            );
+            let label_x = box_rect.x + 2.0 * u;
             scene.text(
-                box_rect.x + 2.0 * u,
+                label_x,
                 box_rect.y + 4.0,
                 label,
-                env.theme.color(mode, "foreground"),
+                env.theme.color(mode, "ink"),
                 base_tm.size,
                 base_tm.line_height,
                 false,
                 FontWeight::Regular,
                 false,
-                Some((box_rect.w - 24.0).max(0.0)),
+                Some((indicator.x - label_x - 2.0).max(0.0)),
             );
-            scene.text(
-                box_rect.x + box_rect.w - 16.0,
-                box_rect.y + 4.0,
-                "v",
-                env.theme.color(mode, "muted-foreground"),
-                xs_tm.size,
-                xs_tm.line_height,
-                true,
-                FontWeight::Regular,
+            button(
+                scene,
+                env.theme,
+                mode,
+                indicator,
+                IconId::ChevDown,
+                base_tm,
+                ButtonKind::Ghost,
                 false,
-                None,
+                false,
             );
             let action_idx = on_change.as_ref().map(|act| {
                 let idx = env.action_sink.len();
@@ -1073,7 +1107,7 @@ fn render_node(
                     bounds.x,
                     bounds.y + 1.0,
                     text,
-                    env.theme.color(mode, "muted-foreground"),
+                    env.theme.color(mode, "ink-3"),
                     xs_tm.size,
                     xs_tm.line_height,
                     false,
@@ -1085,14 +1119,14 @@ fn render_node(
             }
             let track_w = (bounds.x + bounds.w - track_x).max(64.0);
             let track = Rect::new(track_x, bounds.y + 7.0, track_w, 4.0);
-            scene.fill_rect(track, env.theme.color(mode, "muted"), 2.0);
+            scene.fill_rect(track, env.theme.color(mode, "well"), 2.0);
             let ratio = match (val.as_f64(), max_val.and_then(|m| m.as_f64())) {
                 (Some(v), Some(m)) if m > 0.0 => (v / m).clamp(0.0, 1.0) as f32,
                 _ => 0.30,
             };
             scene.fill_rect(
                 Rect::new(track.x, track.y, track.w * ratio, track.h),
-                env.theme.color(mode, "primary"),
+                env.theme.color(mode, "accent"),
                 2.0,
             );
         }
@@ -1113,7 +1147,7 @@ fn render_node(
                     bounds.x,
                     bounds.y + (idx as f32) * base_tm.line_height,
                     line.trim_start_matches("# "),
-                    env.theme.color(mode, "foreground"),
+                    env.theme.color(mode, "ink"),
                     sz,
                     lh,
                     false,
@@ -1125,16 +1159,12 @@ fn render_node(
         }
         ViewNode::Code { content, .. } => {
             let text = eval_tmpl(content, ctx, budget)?;
-            scene.fill_rect(
-                bounds,
-                env.theme.color(mode, "code-background"),
-                geom.radius,
-            );
+            scene.fill_rect(bounds, env.theme.color(mode, "well"), geom.radius_block);
             let lines: Vec<&str> = text.lines().collect();
             let show_nums = lines.len() > 3;
             let gutter_w = if show_nums { 36.0 } else { 0.0 };
-            let fg = env.theme.color(mode, "code-foreground");
-            let muted = env.theme.color(mode, "muted-foreground");
+            let fg = env.theme.color(mode, "ink");
+            let muted = env.theme.color(mode, "ink-3");
             for (idx, line) in lines.iter().enumerate() {
                 let ly = bounds.y + 2.0 * u + (idx as f32) * code_tm.line_height;
                 if ly > bounds.y + bounds.h {
@@ -1180,12 +1210,12 @@ fn render_node(
             if let Some(p_tmpl) = path {
                 let p_text = eval_tmpl(p_tmpl, ctx, budget)?;
                 let hdr = Rect::new(bounds.x, y, bounds.w, 24.0);
-                scene.fill_rect(hdr, env.theme.color(mode, "muted"), geom.radius_sm());
+                scene.fill_rect(hdr, env.theme.color(mode, "well"), geom.radius_block);
                 scene.text(
                     hdr.x + 2.0 * u,
                     hdr.y + 3.0,
                     p_text,
-                    env.theme.color(mode, "foreground"),
+                    env.theme.color(mode, "ink"),
                     sm_tm.size,
                     sm_tm.line_height,
                     true,
@@ -1208,7 +1238,7 @@ fn render_node(
                             r.x + 44.0,
                             r.y,
                             format!("{new_ln:>4} +"),
-                            env.theme.color(mode, "diff-add-foreground"),
+                            env.theme.color(mode, "diff-add-ink"),
                             code_tm.size,
                             18.0,
                             true,
@@ -1220,7 +1250,7 @@ fn render_node(
                             r.x + 104.0,
                             r.y,
                             text,
-                            env.theme.color(mode, "code-foreground"),
+                            env.theme.color(mode, "ink"),
                             code_tm.size,
                             18.0,
                             true,
@@ -1235,7 +1265,7 @@ fn render_node(
                             r.x + 4.0,
                             r.y,
                             format!("{old_ln:>4} -"),
-                            env.theme.color(mode, "diff-del-foreground"),
+                            env.theme.color(mode, "diff-del-ink"),
                             code_tm.size,
                             18.0,
                             true,
@@ -1247,7 +1277,7 @@ fn render_node(
                             r.x + 104.0,
                             r.y,
                             text,
-                            env.theme.color(mode, "code-foreground"),
+                            env.theme.color(mode, "ink"),
                             code_tm.size,
                             18.0,
                             true,
@@ -1265,7 +1295,7 @@ fn render_node(
                             r.x + 4.0,
                             r.y,
                             format!("{old_ln:>4} {new_ln:>4}"),
-                            env.theme.color(mode, "muted-foreground"),
+                            env.theme.color(mode, "ink-3"),
                             code_tm.size,
                             18.0,
                             true,
@@ -1277,7 +1307,7 @@ fn render_node(
                             r.x + 104.0,
                             r.y,
                             text,
-                            env.theme.color(mode, "code-foreground"),
+                            env.theme.color(mode, "ink"),
                             code_tm.size,
                             18.0,
                             true,
@@ -1287,12 +1317,12 @@ fn render_node(
                         );
                     }
                     DiffRow::Folded { count } => {
-                        scene.fill_rect(r, env.theme.color(mode, "muted"), 0.0);
+                        scene.fill_rect(r, env.theme.color(mode, "well"), 0.0);
                         scene.text(
                             r.x + 16.0,
                             r.y,
                             format!("{count} unchanged lines"),
-                            env.theme.color(mode, "muted-foreground"),
+                            env.theme.color(mode, "ink-3"),
                             xs_tm.size,
                             18.0,
                             false,
@@ -1315,12 +1345,12 @@ fn render_node(
             let mw = max_width.map_or(bounds.w, |v| (v as f32).clamp(16.0, bounds.w.max(16.0)));
             let mh = max_height.map_or(bounds.h, |v| (v as f32).clamp(16.0, 1600.0));
             let img_rect = Rect::new(bounds.x, bounds.y, bounds.w.min(mw), bounds.h.min(mh));
-            scene.fill_rect(img_rect, env.theme.color(mode, "muted"), geom.radius);
+            scene.fill_rect(img_rect, env.theme.color(mode, "well"), geom.radius_block);
             scene.stroke_rect(
                 img_rect,
-                env.theme.color(mode, "border"),
+                env.theme.color(mode, "sep"),
                 1.0,
-                geom.radius,
+                geom.radius_block,
                 false,
             );
             let label = match alt {
@@ -1331,7 +1361,7 @@ fn render_node(
                 img_rect.x + 2.0 * u,
                 img_rect.y + 2.0 * u,
                 label,
-                env.theme.color(mode, "muted-foreground"),
+                env.theme.color(mode, "ink-3"),
                 xs_tm.size,
                 xs_tm.line_height,
                 false,
@@ -1353,7 +1383,7 @@ fn render_node(
                 bounds.x,
                 bounds.y,
                 tag,
-                env.theme.color(mode, "muted-foreground"),
+                env.theme.color(mode, "ink-3"),
                 xs_tm.size,
                 xs_tm.line_height,
                 true,
@@ -1388,13 +1418,13 @@ fn render_node(
                 env.approval_open,
             )
             .with_inert(env.popover_inert);
-            let bg_token = if env.approval_open { "card" } else { "muted" };
-            scene.fill_rect(srect, env.theme.color(mode, bg_token), geom.radius);
+            let bg_token = if env.approval_open { "card" } else { "well" };
+            scene.fill_rect(srect, env.theme.color(mode, bg_token), geom.radius_block);
             scene.stroke_rect(
                 srect,
-                env.theme.color(mode, "border"),
+                env.theme.color(mode, "sep"),
                 1.0,
-                geom.radius,
+                geom.radius_block,
                 false,
             );
             if let Some(reason) = &anchor.placeholder_reason {
@@ -1408,7 +1438,7 @@ fn render_node(
                     srect.x + 3.0 * u,
                     srect.y + 3.0 * u,
                     reason.clone(),
-                    env.theme.color(mode, "muted-foreground"),
+                    env.theme.color(mode, "ink-3"),
                     tm.size,
                     tm.line_height,
                     false,
@@ -1469,54 +1499,54 @@ fn button_colors(
 ) -> (Option<Color>, Color, Option<Color>) {
     let (fill, fg, border) = match tone {
         Tone::Default => (
-            Some(theme.color(mode, "secondary")),
-            theme.color(mode, "secondary-foreground"),
-            Some(theme.color(mode, "border")),
+            Some(theme.color(mode, "well")),
+            theme.color(mode, "ink"),
+            Some(theme.color(mode, "sep")),
         ),
-        Tone::Muted => (None, theme.color(mode, "muted-foreground"), None),
+        Tone::Muted => (None, theme.color(mode, "ink-3"), None),
         Tone::Accent => (
-            Some(theme.color(mode, "primary")),
-            theme.color(mode, "primary-foreground"),
+            Some(theme.color(mode, "accent")),
+            theme.color(mode, "on-accent"),
             None,
         ),
         Tone::Success => (
             Some(theme.color(mode, "card")),
-            theme.color(mode, "status-success"),
-            Some(theme.color(mode, "status-success")),
+            theme.color(mode, "ok"),
+            Some(theme.color(mode, "ok")),
         ),
         Tone::Warning => (
             Some(theme.color(mode, "card")),
-            theme.color(mode, "status-warning"),
-            Some(theme.color(mode, "status-warning")),
+            theme.color(mode, "warn"),
+            Some(theme.color(mode, "warn")),
         ),
         Tone::Danger => (
-            Some(theme.color(mode, "destructive")),
-            theme.color(mode, "destructive-foreground"),
+            Some(theme.color(mode, "err")),
+            theme.color(mode, "on-accent"),
             None,
         ),
     };
     if disabled {
         (
-            fill.map(|c| c.with_alpha(0.5)),
-            fg.with_alpha(0.5),
-            border.map(|c| c.with_alpha(0.5)),
+            fill.map(|c| c.faded(0.5)),
+            fg.faded(0.5),
+            border.map(|c| c.faded(0.5)),
         )
     } else {
         (fill, fg, border)
     }
 }
 
-fn icon_glyph(name: &str) -> &'static str {
+fn icon_id(name: &str) -> IconId {
     match name {
-        "file" => "[f]",
-        "file-plus" => "[+]",
-        "pencil" => "[e]",
-        "terminal" => "[$]",
-        "check" => "(v)",
-        "triangle" | "warning" => "(!)",
-        "shield" => "(#)",
-        "x" | "cross" => "(x)",
-        _ => "[*]",
+        "file" => IconId::File,
+        "file-plus" => IconId::FilePlus,
+        "pencil" => IconId::Pencil,
+        "terminal" => IconId::Terminal,
+        "check" => IconId::Check,
+        "triangle" | "warning" => IconId::Warning,
+        "shield" => IconId::Shield,
+        "x" | "cross" => IconId::X,
+        _ => IconId::Spark,
     }
 }
 
@@ -1566,10 +1596,7 @@ enum DiffRow {
     },
 }
 
-fn compute_folded_diff(before: &str, after: &str) -> Vec<DiffRow> {
-    let old_lines: Vec<&str> = before.lines().collect();
-    let new_lines: Vec<&str> = after.lines().collect();
-
+fn diff_context(old_lines: &[&str], new_lines: &[&str]) -> (usize, usize) {
     let mut prefix = 0_usize;
     while prefix < old_lines.len()
         && prefix < new_lines.len()
@@ -1586,6 +1613,24 @@ fn compute_folded_diff(before: &str, after: &str) -> Vec<DiffRow> {
     {
         suffix += 1;
     }
+    (prefix, suffix)
+}
+
+pub(crate) fn diff_counts(before: &str, after: &str) -> (u64, u64) {
+    let old_lines: Vec<&str> = before.lines().collect();
+    let new_lines: Vec<&str> = after.lines().collect();
+    let (prefix, suffix) = diff_context(&old_lines, &new_lines);
+    let shared = prefix + suffix;
+    (
+        (new_lines.len() - shared) as u64,
+        (old_lines.len() - shared) as u64,
+    )
+}
+
+fn compute_folded_diff(before: &str, after: &str) -> Vec<DiffRow> {
+    let old_lines: Vec<&str> = before.lines().collect();
+    let new_lines: Vec<&str> = after.lines().collect();
+    let (prefix, suffix) = diff_context(&old_lines, &new_lines);
 
     let mut raw = Vec::new();
     for (idx, line) in old_lines.iter().take(prefix).enumerate() {

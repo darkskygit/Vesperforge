@@ -284,6 +284,41 @@ pub struct PreparedText {
     pub run: Box<dyn TextRun>,
 }
 
+/// Whether a probe could estimate the snapshot reuse of a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheStatus {
+    /// The cache index gave the reuse that the request would restore if it ran now.
+    Estimated,
+    /// The request cannot restore snapshots: no context store or no snapshot keys.
+    Disabled,
+    /// The model is not resident, so its snapshot keys are not known.
+    Unknown,
+}
+
+/// The snapshot reuse a request would get if it ran now. The cache and the resident model
+/// can change before it runs, so this is a hint and not a promise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct CacheProbe {
+    pub status: CacheStatus,
+    pub input_tokens: Option<u64>,
+    pub reusable_tokens: Option<u64>,
+}
+
+impl CacheProbe {
+    pub fn estimated(input_tokens: u64, reusable_tokens: u64) -> Self {
+        Self { status: CacheStatus::Estimated, input_tokens: Some(input_tokens), reusable_tokens: Some(reusable_tokens) }
+    }
+
+    pub fn disabled(input_tokens: u64) -> Self {
+        Self { status: CacheStatus::Disabled, input_tokens: Some(input_tokens), reusable_tokens: Some(0) }
+    }
+
+    pub fn unknown(input_tokens: u64) -> Self {
+        Self { status: CacheStatus::Unknown, input_tokens: Some(input_tokens), reusable_tokens: None }
+    }
+}
+
 pub trait TextEngineBackend: Send + Sync + 'static {
     fn models(&self) -> Vec<Model>;
     fn supports_numeric_reasoning_effort(&self, _model_id: &str) -> bool {
@@ -304,6 +339,11 @@ pub trait TextEngineBackend: Send + Sync + 'static {
         _prepared: &mut PreparedText,
     ) -> Result<()> {
         Ok(())
+    }
+    /// Estimate the snapshot reuse of `request` from the cache index alone. It must not load a
+    /// model, read snapshot payloads, reserve memory or change what the cache keeps.
+    fn probe_cache(&self, _request: &TextRequest) -> Result<CacheProbe> {
+        Ok(CacheProbe { status: CacheStatus::Unknown, input_tokens: None, reusable_tokens: None })
     }
     fn checkpoint_revision(&self, _model_id: &str) -> Option<u64> {
         None

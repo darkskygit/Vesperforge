@@ -6,8 +6,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use vf_harness::builtin::{self, guard::PermissionMode};
 use vf_harness::ext::{BoxFuture, Registry};
-use vf_harness::front::web::{AccessToken, guard, router};
-use vf_harness::kernel::model::{Delta, Model, ModelError, ModelRequest, ModelTurn};
+use vf_harness::front::web::{AccessToken, guard, router, router_with_web_dir};
+use vf_harness::kernel::model::{Delta, Message, Model, ModelError, ModelRequest, ModelTurn};
 use vf_harness::kernel::{KernelConfig, Secret, SessionKernel};
 
 struct Echo;
@@ -53,6 +53,7 @@ async fn web_front_serves_recovery_blobs_commands_and_events() {
         data_dir: dir.path().to_path_buf(),
         model: model.clone(),
         registry,
+        streams: None,
     })
     .unwrap();
     let base = serve_router(router(kernel)).await;
@@ -77,7 +78,11 @@ async fn web_front_serves_recovery_blobs_commands_and_events() {
         .text()
         .await
         .unwrap();
-    assert!(css.contains("--primary") && css.contains("--ring0-bar-height"));
+    assert!(
+        css.contains("--accent:")
+            && css.contains("--ring0-surface:")
+            && css.contains("--host-island-height")
+    );
 
     let png = b"\x89PNG\r\n\x1a\nfictional image bytes".to_vec();
     let put = client
@@ -214,8 +219,13 @@ async fn web_front_serves_recovery_blobs_commands_and_events() {
     assert_eq!(&compacted_nodes[..nodes.len()], nodes.as_slice());
     let summary = compacted_nodes.last().unwrap();
     assert_eq!(summary["kind"], "compaction");
-    assert_eq!(summary["body"], "hello\nrecorded");
-    assert_eq!(summary["meta"]["plugin_id"], "core.compact");
+    assert_eq!(summary["body"], handoff_note());
+    assert_eq!(
+        model.0.lock().unwrap().len(),
+        2,
+        "the model wrote the handoff note"
+    );
+    assert!(model.0.lock().unwrap()[1].tools.is_empty());
     assert_eq!(summary["meta"]["covered_through"], snap["head"]);
     assert_eq!(summary["parent_id"], snap["head"]);
     assert_eq!(summary["id"], compacted["head"]);
@@ -227,18 +237,19 @@ async fn web_front_serves_recovery_blobs_commands_and_events() {
     assert_eq!(replay, expected_replay);
     assert_eq!(web_snapshot(&client, &base, &addr).await, compacted);
 
-    let empty_base = serve_router(router(web_kernel(dir.path(), model.clone()))).await;
-    let unsupported = post_json(
+    // A model that writes no usable note fails the handoff and changes nothing.
+    let echo_base = serve_router(router(web_kernel(dir.path(), Arc::new(Echo)))).await;
+    let refused = post_json(
         &client,
-        format!("{empty_base}/v1/commands"),
+        format!("{echo_base}/v1/commands"),
         json!({ "type": "compact", "addr": addr, "op": "op-3" }),
     )
     .await;
-    assert_eq!(unsupported.status(), 501);
-    let error: Value = serde_json::from_str(&unsupported.text().await.unwrap()).unwrap();
-    assert_eq!(error["code"], "unsupported");
-    assert_eq!(web_snapshot(&client, &empty_base, &addr).await, compacted);
-    assert_eq!(model.0.lock().unwrap().len(), 1);
+    assert_eq!(refused.status(), 500);
+    let error: Value = serde_json::from_str(&refused.text().await.unwrap()).unwrap();
+    assert_eq!(error["code"], "model");
+    assert_eq!(web_snapshot(&client, &echo_base, &addr).await, compacted);
+    assert_eq!(model.0.lock().unwrap().len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -248,6 +259,7 @@ async fn off_loopback_listener_needs_a_token_and_every_route_checks_it() {
         data_dir: dir.path().to_path_buf(),
         model: Arc::new(Echo),
         registry: Arc::new(Registry::new(Vec::new())),
+        streams: None,
     })
     .unwrap();
     const TOKEN: &str = "fictional-token-0000";
@@ -396,6 +408,7 @@ fn web_kernel(data: &std::path::Path, model: Arc<dyn Model>) -> SessionKernel {
         data_dir: data.to_path_buf(),
         model,
         registry: Arc::new(Registry::new(Vec::new())),
+        streams: None,
     })
     .unwrap()
 }
@@ -913,6 +926,13 @@ spec = { slot = { slot = "sidebar_right" }, root = { kind = "text", value = "Fix
     assert!(repaired.plugins[0]["diagnostic"].is_null());
 }
 
+fn handoff_note() -> String {
+    vf_harness::kernel::handoff::SECTIONS
+        .iter()
+        .map(|title| format!("## {title}\nNone\n"))
+        .collect()
+}
+
 #[derive(Default)]
 struct RecordingModel(std::sync::Mutex<Vec<ModelRequest>>);
 
@@ -926,8 +946,16 @@ impl Model for RecordingModel {
         req: ModelRequest,
         sink: &'a (dyn Fn(Delta) + Send + Sync),
     ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
+        // A handoff request asks for a note with every section.
+        let handoff = matches!(req.messages.last(), Some(Message::User { text, .. }) if text.contains("## Do not redo"));
         self.0.lock().unwrap().push(req);
         Box::pin(async move {
+            if handoff {
+                return Ok(ModelTurn {
+                    text: handoff_note(),
+                    ..ModelTurn::default()
+                });
+            }
             sink(Delta::Text("recorded".to_owned()));
             Ok(ModelTurn {
                 text: "recorded".to_owned(),
@@ -1121,9 +1149,9 @@ fn session_nonce(html: &str) -> &str {
         .0
 }
 
-fn assert_cleared(response: reqwest::Response, secure: bool) {
+fn assert_cleared(response: reqwest::Response, next: &str, secure: bool) {
     assert_eq!(response.status(), 303);
-    assert_eq!(response.headers()["location"], "/recovery");
+    assert_eq!(response.headers()["location"], next);
     assert_eq!(response.headers()["cache-control"], "no-store");
     let secure = if secure { "; Secure" } else { "" };
     assert_eq!(
@@ -1133,7 +1161,7 @@ fn assert_cleared(response: reqwest::Response, secure: bool) {
 }
 
 #[tokio::test]
-async fn browser_authentication_issues_distinct_listener_local_tickets() {
+async fn browser_authentication_and_logout_preserve_listener_local_tickets() {
     use sha2::{Digest, Sha256};
 
     let data = tempfile::tempdir().unwrap();
@@ -1327,6 +1355,7 @@ async fn browser_authentication_issues_distinct_listener_local_tickets() {
             .send()
             .await
             .unwrap(),
+        "/recovery",
         true,
     );
     assert_eq!(
@@ -1349,6 +1378,39 @@ async fn browser_authentication_issues_distinct_listener_local_tickets() {
             .status(),
         200
     );
+}
+
+#[tokio::test]
+async fn logout_capability_in_the_snapshot_depends_on_the_browser_lease() {
+    let data = tempfile::tempdir().unwrap();
+    let kernel = web_kernel(data.path(), Arc::new(Echo));
+    let addr = kernel
+        .open(data.path().to_path_buf(), Default::default())
+        .await
+        .unwrap();
+    let protected = protected_browser_listener(kernel.clone()).await;
+    let open = serve_router(router(kernel)).await;
+    let client = browser_client();
+    let cookie = browser_login(&client, &protected).await;
+    let path = format!("/v1/sessions/{}/branches/{}", addr.session, addr.branch);
+
+    for (base, bearer, expected) in [
+        (&protected, false, true),
+        (&protected, true, false),
+        (&open, false, false),
+    ] {
+        let mut request = client
+            .get(format!("{base}{path}"))
+            .header("cookie", &cookie);
+        if bearer {
+            request = request.bearer_auth(BROWSER_TOKEN);
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let snapshot = json_response(response).await;
+        assert_eq!(snapshot["addr"], json!(addr));
+        assert_eq!(snapshot["can_sign_out"], expected);
+    }
 }
 
 async fn assert_event(stream: &mut reqwest::Response, marker: &str) {
@@ -1387,7 +1449,15 @@ async fn logout_and_full_revocation_close_only_the_affected_event_streams() {
         .open(data.path().to_path_buf(), Default::default())
         .await
         .unwrap();
-    let base = protected_browser_listener(kernel.clone()).await;
+    let base = serve_router(
+        guard(
+            router_with_web_dir(kernel.clone(), Some(data.path().to_path_buf())),
+            "127.0.0.1:0".parse().unwrap(),
+            Some(AccessToken::new(Secret::new(BROWSER_TOKEN.to_owned())).unwrap()),
+        )
+        .unwrap(),
+    )
+    .await;
     let client = browser_client();
     let first = browser_login(&client, &base).await;
     let second = browser_login(&client, &base).await;
@@ -1427,14 +1497,45 @@ async fn logout_and_full_revocation_close_only_the_affected_event_streams() {
             value: json!(marker),
         })
     };
-    let logout = client
-        .post(format!("{base}/auth/logout"))
+    let app_logout = || client.post(format!("{base}/auth/logout?app=true"));
+    for (request, expected) in [
+        (app_logout().header("origin", &base), 401),
+        (
+            app_logout()
+                .header("origin", &base)
+                .header("cookie", &first)
+                .bearer_auth(BROWSER_TOKEN),
+            401,
+        ),
+        (
+            app_logout()
+                .header("sec-fetch-site", "cross-site")
+                .header("cookie", &first),
+            403,
+        ),
+    ] {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), expected);
+        assert!(!response.headers().contains_key("set-cookie"));
+    }
+    let logout = app_logout()
         .header("cookie", &first)
-        .header("origin", &base)
+        .header("sec-fetch-site", "same-origin")
         .send()
         .await
         .unwrap();
-    assert_cleared(logout, false);
+    let sign_in = format!("{base}{}", logout.headers()["location"].to_str().unwrap());
+    assert_cleared(logout, "/", false);
+    let page = client
+        .get(sign_in)
+        .header("accept", "text/html")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), 401);
+    let html = page.text().await.unwrap();
+    assert!(html.contains(r#"action="/auth/token""#));
+    assert!(html.contains(r#"name="next" value="/""#));
     assert_event_stream_closed(&mut stream_a).await;
     assert_eq!(
         client
@@ -1520,6 +1621,7 @@ async fn logout_and_full_revocation_close_only_the_affected_event_streams() {
             .send()
             .await
             .unwrap(),
+        "/recovery",
         false,
     );
 
@@ -1587,7 +1689,11 @@ async fn logout_and_full_revocation_close_only_the_affected_event_streams() {
         revoke_as_root("cross-site").send().await.unwrap().status(),
         403
     );
-    assert_cleared(revoke_as_root("same-origin").send().await.unwrap(), false);
+    assert_cleared(
+        revoke_as_root("same-origin").send().await.unwrap(),
+        "/recovery",
+        false,
+    );
     assert_eq!(
         revoke_as_root("same-origin").send().await.unwrap().status(),
         403

@@ -112,7 +112,7 @@ jobs:
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           Prebuilt Vesperforge inference binaries for Apple silicon (macOS 26.2 or newer), bundling Apple MLX 0.32.5 (\`libmlx.dylib\`, \`mlx.metallib\`).
 
-          The standalone harness archive with the bundled Web client is built separately. See \`docs/vf-harness-architecture.md\` for installation and startup.
+          The standalone harness archive with the bundled Web client is built separately. See \`docs/harness/architecture.md\` for installation and startup.
 
           \`\`\`sh
           brew tap darkskygit/vesperforge https://github.com/darkskygit/Vesperforge

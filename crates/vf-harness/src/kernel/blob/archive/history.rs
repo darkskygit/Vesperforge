@@ -59,6 +59,7 @@ fn attach(
         recipe_hash: facts.recipe_hash.to_hex(),
         byte_len: facts.byte_len,
         mime: "application/octet-stream".into(),
+        image_size: None,
     });
     Ok(())
 }
@@ -72,9 +73,16 @@ fn receipt(conn: &Connection, node: &mut Node) -> Result<(), KernelError> {
     let Some(row) = rows.next()? else {
         return Ok(());
     };
+    // Only a path copy of a running session sees an unsettled call. A call that may have
+    // started keeps that uncertainty. One that never started leaves no receipt.
+    let state = match row.get::<_, String>(1)?.as_str() {
+        "intent" => "unknown".to_owned(),
+        "awaiting" | "approved" => return Ok(()),
+        settled => settled.to_owned(),
+    };
     let mut receipt = Receipt {
         class: row.get(0)?,
-        state: row.get(1)?,
+        state,
         final_args: row
             .get::<_, Option<String>>(5)?
             .map(|v| serde_json::from_str(&v))
@@ -140,7 +148,12 @@ pub(super) fn collect(conn: &Connection, node: &mut Node) -> Result<(), KernelEr
         NodeKind::FileRollback => {
             let rows = rollback::stored_file_rows(conn, node.id)?;
             let mut archived = Vec::new();
-            for row in rows {
+            for mut row in rows {
+                // A rollback still running in the source has no known outcome in a copy.
+                if row.state == FileRollbackFileState::Intent {
+                    row.state = FileRollbackFileState::Unknown;
+                    row.outcome = None;
+                }
                 let (raw, replaced_mode): (String, Option<u32>) = conn.query_row(
                     "SELECT restore_json, replaced_mode FROM file_rollback_file WHERE node_id = ?1 AND file_path = ?2",
                     rusqlite::params![node.id, row.path], |r| Ok((r.get(0)?, r.get(1)?)))?;

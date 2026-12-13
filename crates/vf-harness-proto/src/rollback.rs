@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::tree::SessionAddr;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileRollbackChange {
@@ -88,6 +90,15 @@ pub enum FileRollbackBlocked {
     NoTrackedFiles,
 }
 
+/// A run that keeps a file rollback from starting. Its workspace overlaps the rollback root, or
+/// it is writing one of the files the rollback would restore.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileRollbackBlocker {
+    pub addr: SessionAddr,
+    pub run_id: i64,
+    pub epoch: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileRollbackPreflight {
     pub anchor: Option<i64>,
@@ -108,6 +119,9 @@ pub struct FileRollbackPlan {
     pub files: Vec<FileRollbackPlanFile>,
     pub untracked: Vec<FileRollbackUntrackedCall>,
     pub blocked: Option<FileRollbackBlocked>,
+    /// The runs behind `RunActive`. The apply step checks again and cancels none of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blockers: Vec<FileRollbackBlocker>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -94,7 +94,7 @@ impl Model for Script {
 
 struct ControlledWrite {
     spec: ToolSpec,
-    path: &'static str,
+    path: String,
     bytes: &'static [u8],
     targeted: Notify,
     wrote: Notify,
@@ -103,7 +103,7 @@ struct ControlledWrite {
 }
 
 impl ControlledWrite {
-    fn new(path: &'static str, bytes: &'static [u8], pause: bool) -> Self {
+    fn new(path: impl Into<String>, bytes: &'static [u8], pause: bool) -> Self {
         Self {
             spec: ToolSpec {
                 name: "write".to_owned(),
@@ -111,7 +111,7 @@ impl ControlledWrite {
                 parameters: json!({"type": "object"}),
                 class: ExecClass::FsWrite,
             },
-            path,
+            path: path.into(),
             bytes,
             targeted: Notify::new(),
             wrote: Notify::new(),
@@ -128,13 +128,13 @@ impl Tool for ControlledWrite {
 
     fn file_write_target(&self, _: &serde_json::Value, ctx: &ToolCtx) -> Option<PathBuf> {
         self.targeted.notify_one();
-        Some(ctx.workspace.join(self.path))
+        Some(ctx.workspace.join(&self.path))
     }
 
     fn call<'a>(&'a self, _: serde_json::Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async move {
             self.called.store(true, Ordering::Relaxed);
-            let path = ctx.workspace.join(self.path);
+            let path = ctx.workspace.join(&self.path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, self.bytes).unwrap();
             self.wrote.notify_one();
@@ -230,25 +230,19 @@ async fn assert_spellings_share_one_write_lock(left: &'static str, right: &'stat
             .await
             .unwrap();
         second.targeted.notified().await;
-        if folds {
-            // The second spelling waits for the lock the first creator holds.
-            let blocked = !second.called.load(Ordering::Relaxed);
-            first.release.as_ref().unwrap().notify_one();
-            assert!(
-                blocked,
-                "{right:?} was written while {left:?} was being created"
-            );
-            wait_done(&mut a_events).await;
-            wait_done(&mut b_events).await;
-        } else {
-            // Distinct names stay independent: the second run ends while the first holds its lock.
-            wait_done(&mut b_events).await;
-            first.release.as_ref().unwrap().notify_one();
-            wait_done(&mut a_events).await;
-        }
+        // One workspace has one writer. Either spelling waits for the first batch to end.
+        let blocked = !second.called.load(Ordering::Relaxed);
+        first.release.as_ref().unwrap().notify_one();
+        assert!(
+            blocked,
+            "{right:?} was written while the batch writing {left:?} held the workspace"
+        );
+        wait_done(&mut a_events).await;
+        wait_done(&mut b_events).await;
     })
     .await
     .unwrap();
+    assert_linked_spellings_share_one_file_lock(left, right).await;
 
     let conn = db::open(&data.path().join("harness.sqlite")).unwrap();
     let images = |addr: &SessionAddr, path: &str| -> (Option<String>, Option<String>) {
@@ -312,6 +306,69 @@ async fn assert_spellings_share_one_write_lock(left: &'static str, right: &'stat
     }
 }
 
+/// A writer in a sibling workspace reaches the first workspace through a directory link, so only
+/// the file lock stands between the two writers. It waits exactly when the volume folds the names.
+async fn assert_linked_spellings_share_one_file_lock(left: &'static str, right: &'static str) {
+    let data = tempfile::tempdir().unwrap();
+    let base = data.path().canonicalize().unwrap();
+    let root = base.join("workspace");
+    let other = base.join("other");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    symlink(&root, other.join("link")).unwrap();
+    let folds = names_match(&root, left, right);
+    let first = Arc::new(ControlledWrite::new(left, b"first write", true));
+    let second = Arc::new(ControlledWrite::new(
+        format!("link/{right}"),
+        b"second write",
+        false,
+    ));
+    let a = start_controlled_writer(data.path(), first.clone());
+    let b = start_controlled_writer(data.path(), second.clone());
+    let a_addr = a
+        .open(root.clone(), HostInjection::default())
+        .await
+        .unwrap();
+    let b_addr = b.open(other, HostInjection::default()).await.unwrap();
+    let mut a_events = a.subscribe(&a_addr, Cursor::Live).unwrap();
+    let mut b_events = b.subscribe(&b_addr, Cursor::Live).unwrap();
+    a.dispatch(prompt(&a_addr, "a", &format!("write {left}")))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        first.wrote.notified().await;
+        b.dispatch(prompt(&b_addr, "b", "write linked"))
+            .await
+            .unwrap();
+        second.targeted.notified().await;
+        if folds {
+            // The second spelling waits for the file lock the first creator holds.
+            let blocked = !second.called.load(Ordering::Relaxed);
+            first.release.as_ref().unwrap().notify_one();
+            assert!(
+                blocked,
+                "{right:?} was written while {left:?} was being created"
+            );
+            wait_done(&mut a_events).await;
+            wait_done(&mut b_events).await;
+        } else {
+            // Distinct names stay independent: the second run ends while the first holds its lock.
+            wait_done(&mut b_events).await;
+            first.release.as_ref().unwrap().notify_one();
+            wait_done(&mut a_events).await;
+        }
+    })
+    .await
+    .unwrap();
+    let first_now: &[u8] = if folds {
+        b"second write"
+    } else {
+        b"first write"
+    };
+    assert_eq!(fs::read(root.join(left)).unwrap(), first_now);
+    assert_eq!(fs::read(root.join(right)).unwrap(), b"second write");
+}
+
 #[tokio::test]
 async fn spellings_of_one_entry_in_one_branch_form_one_rollback_range() {
     for &(left, right) in &SPELLINGS[..2] {
@@ -367,6 +424,7 @@ fn start_controlled_writer(data: &Path, writer: Arc<ControlledWrite>) -> Session
         data_dir: data.to_owned(),
         model: Arc::new(Script),
         registry: Arc::new(Registry::new(contributions)),
+        streams: None,
     })
     .unwrap()
 }
@@ -618,6 +676,7 @@ impl Fixture {
             registry: Arc::new(Registry::new(builtin::core_contributions(
                 PermissionMode::FullAccess,
             ))),
+            streams: None,
         })
         .unwrap();
         let addr = kernel
@@ -700,11 +759,11 @@ impl Fixture {
         let call = conn.last_insert_rowid();
         conn.execute(
             "INSERT INTO run (session_id, branch_id, owner, epoch, tail_node_id, status, updated_ms, lock_protocol)
-             VALUES (?1, 'main', ?2, 1, ?3, 'done', 1, 2)",
-            params![session, self.kernel.owner(), call],
+             VALUES (?1, 'main', ?2, 1, ?3, 'done', 1, ?4)",
+            params![session, self.kernel.owner(), call, db::WRITE_LOCK_PROTOCOL],
         ).unwrap();
         let run = conn.last_insert_rowid();
-        conn.execute("INSERT INTO exec (call_node_id, run_id, class, state, lock_protocol) VALUES (?1, ?2, 'fs_write', 'done', 2)", params![call, run]).unwrap();
+        conn.execute("INSERT INTO exec (call_node_id, run_id, class, state, lock_protocol) VALUES (?1, ?2, 'fs_write', 'done', ?3)", params![call, run, db::WRITE_LOCK_PROTOCOL]).unwrap();
         for (path, (before_hash, before), (after_hash, after)) in images {
             conn.execute(
                 "INSERT INTO fs_write_file VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -809,6 +868,7 @@ fn data_directory_refuses_an_older_write_lock_protocol_in_both_directions() {
             registry: Arc::new(Registry::new(builtin::core_contributions(
                 PermissionMode::FullAccess,
             ))),
+            streams: None,
         })
     };
 
@@ -832,7 +892,7 @@ fn data_directory_refuses_an_older_write_lock_protocol_in_both_directions() {
     assert_ne!(a.owner(), b.owner());
     for kernel in [&a, &b] {
         let lock = locks.join(format!("proc-{}.lock", kernel.owner()));
-        assert_eq!(fs::read(&lock).unwrap(), b"v2\n");
+        assert_eq!(fs::read(&lock).unwrap(), b"v3\n");
         let file = fs::OpenOptions::new().write(true).open(&lock).unwrap();
         assert!(matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)));
     }
@@ -855,7 +915,7 @@ fn data_directory_refuses_an_older_write_lock_protocol_in_both_directions() {
          VALUES (1, 'file', 'legacy', '/workspace', 'intent', 'pending', 1, '\"Missing\"')",
     ] {
         let err = conn.execute(sql, []).unwrap_err();
-        assert!(err.to_string().contains("write lock protocol v2"), "{sql}: {err}");
+        assert!(err.to_string().contains("write lock protocol v3"), "{sql}: {err}");
     }
     conn.execute(
         "INSERT INTO run (session_id, branch_id, owner, epoch, status, updated_ms, lock_protocol)
@@ -907,6 +967,7 @@ fn schema_refuses_an_older_build_that_starts_after_the_instance_lock() {
         data_dir: broken.path().to_owned(),
         model: Arc::new(Script),
         registry: Arc::new(Registry::new(Vec::new())),
+        streams: None,
     });
     assert!(started.is_err());
     let held: Vec<_> = fs::read_dir(broken.path().join("locks"))
@@ -979,6 +1040,372 @@ fn migrates_old_node_table_without_cascading_dependents() {
         .unwrap();
     assert_eq!(fk, 1);
     conn.execute("INSERT INTO node (session_id, parent_id, kind, created_ms) VALUES (1, 7, 'file_rollback', 4)", []).unwrap();
+}
+
+/// The schema and write protocol triggers of the previous protocol, as an older build creates
+/// them and runs them again on every start.
+fn legacy_schema() -> String {
+    let (tables, _) = db::SCHEMA
+        .split_once("CREATE TABLE IF NOT EXISTS writer_protocol")
+        .unwrap();
+    let tables = tables.replace(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_node_session_id",
+        "CREATE INDEX IF NOT EXISTS idx_node_session_id",
+    );
+    let mut triggers = String::new();
+    for table in ["run", "exec", "file_rollback_file"] {
+        triggers.push_str(&format!(
+            "CREATE TRIGGER IF NOT EXISTS {table}_lock_protocol BEFORE INSERT ON {table}
+             WHEN NEW.lock_protocol < 2 BEGIN SELECT RAISE(ABORT, 'data directory requires write lock protocol v2'); END;\n"
+        ));
+    }
+    format!("{tables}{triggers}")
+}
+
+fn start_kernel(data: &Path) -> Result<SessionKernel, vf_harness::kernel::KernelError> {
+    SessionKernel::start(KernelConfig {
+        data_dir: data.to_owned(),
+        model: Arc::new(Script),
+        registry: Arc::new(Registry::new(Vec::new())),
+        streams: None,
+    })
+}
+
+/// Lead session 2 and member session 3 of team 1. The lead started the member from call 11.
+const TEAM: &str = "
+    INSERT INTO session (id, uid, workspace_root, created_ms) VALUES (2, 'lead', '/workspace', 2), (3, 'member', '/workspace', 2);
+    INSERT INTO node (id, session_id, kind, body, created_ms) VALUES (10, 2, 'user', 'brief', 2);
+    INSERT INTO node (id, session_id, parent_id, kind, call_id, body, created_ms) VALUES (11, 2, 10, 'tool_call', 'start', '{}', 2);
+    INSERT INTO node (id, session_id, kind, body, created_ms) VALUES (12, 3, 'inject', 'brief', 3);
+    INSERT INTO branch VALUES (2, 'main', 'main', 11, 1, 2), (3, 'main', 'main', 12, 1, 3);
+    INSERT INTO team (id, lead_session_id, preset, budget) VALUES (1, 2, 'workspace_write', '{}');
+    INSERT INTO member (session_id, team_id) VALUES (2, 1);
+    INSERT INTO member (session_id, team_id, started_by, source_node) VALUES (3, 1, 2, 11);
+    INSERT INTO node (id, session_id, parent_id, kind, call_id, body, created_ms) VALUES (13, 3, 12, 'tool_call', 'send', '{}', 4);
+    INSERT INTO message (id, sender_scope, op, body, target, source_node, created_ms)
+        VALUES (1, 'session:3', 'call:13', 'done', 'lead', 13, 4);
+    INSERT INTO delivery (message_id, recipient, status) VALUES (1, 2, 'delivered');";
+
+#[test]
+fn team_schema_fences_legacy_writers() {
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join("harness.sqlite");
+    let legacy = || db::open(&path).unwrap();
+    // A database of the previous protocol with a finished run and its tool call.
+    legacy()
+        .execute_batch(&format!(
+            "{}
+             INSERT INTO session (id, uid, workspace_root, created_ms) VALUES (1, 'fine', '/workspace', 1);
+             INSERT INTO node (id, session_id, kind, body, created_ms) VALUES (1, 1, 'user', 'hello', 1);
+             INSERT INTO node (id, session_id, parent_id, kind, call_id, body, created_ms) VALUES (2, 1, 1, 'tool_call', 'call', '{{}}', 1);
+             INSERT INTO branch VALUES (1, 'main', 'main', 2, 1, 1);
+             INSERT INTO run (id, session_id, branch_id, owner, epoch, tail_node_id, status, updated_ms, lock_protocol)
+                VALUES (1, 1, 'main', 'prior', 1, 2, 'done', 1, 2);
+             INSERT INTO exec (call_node_id, run_id, class, state, lock_protocol) VALUES (2, 1, 'read', 'done', 2);",
+            legacy_schema()
+        ))
+        .unwrap();
+
+    // A live process of the previous protocol blocks the start, and the start leaves no lock.
+    let locks = data.path().join("locks");
+    fs::create_dir_all(&locks).unwrap();
+    fs::write(locks.join("proc-legacy.lock"), b"v2\n").unwrap();
+    let live = fs::File::open(locks.join("proc-legacy.lock")).unwrap();
+    live.lock().unwrap();
+    let err = start_kernel(data.path()).err().unwrap();
+    assert!(err.to_string().contains("older build"), "{err}");
+    assert_eq!(
+        fs::read_dir(&locks).unwrap().count(),
+        2,
+        "only the handoff and legacy locks"
+    );
+    drop(live);
+
+    let kernel = start_kernel(data.path()).unwrap();
+    // The previous protocol checks for its own mark, so it refuses to start beside this one.
+    let mark = fs::read(locks.join(format!("proc-{}.lock", kernel.owner()))).unwrap();
+    assert_eq!(mark, format!("v{}\n", db::WRITE_LOCK_PROTOCOL).into_bytes());
+    assert_ne!(mark, b"v2\n");
+
+    let conn = legacy();
+    // Old rows keep their values and stay updatable.
+    let old: (i64, i64, String, i64) = conn
+        .query_row(
+            "SELECT (SELECT head_node_id FROM branch WHERE session_id = 1), (SELECT lock_protocol FROM run),
+                (SELECT state FROM exec), (SELECT lock_protocol FROM exec)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(old, (2, 2, "done".to_owned(), 2));
+    conn.execute("UPDATE run SET status = 'aborted' WHERE id = 1", [])
+        .unwrap();
+    let unique: bool = conn
+        .query_row(
+            "SELECT \"unique\" FROM pragma_index_list('node') WHERE name = 'idx_node_session_id'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(unique);
+    let rebuilt: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name = 'run_lock_protocol'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(rebuilt.contains("< 3"), "{rebuilt}");
+
+    // An older build starting alone runs its schema again. That changes nothing.
+    let version = |conn: &Connection| -> i64 {
+        conn.pragma_query_value(None, "schema_version", |row| row.get(0))
+            .unwrap()
+    };
+    let before = version(&conn);
+    conn.execute_batch(&legacy_schema()).unwrap();
+    assert_eq!(version(&conn), before);
+    // A second current process changes nothing either.
+    let second = start_kernel(data.path()).unwrap();
+    assert_eq!(version(&conn), before);
+    drop(second);
+
+    // The older build keeps every session without a member, but new runs need protocol 3.
+    for sql in [
+        "INSERT INTO branch VALUES (1, 'side', 'side', 1, 0, 2)",
+        "UPDATE branch SET head_node_id = 1, rev = rev + 1 WHERE session_id = 1 AND id = 'main'",
+        "INSERT INTO node (session_id, parent_id, kind, body, created_ms) VALUES (1, 1, 'user', 'again', 2)",
+    ] {
+        conn.execute(sql, [])
+            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+    }
+    let err = conn
+        .execute(
+            "INSERT INTO run (session_id, branch_id, owner, epoch, status, updated_ms, lock_protocol)
+             VALUES (1, 'side', 'legacy', 1, 'done', 2, 2)",
+            [],
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("write lock protocol v3"), "{err}");
+
+    let mut writer = legacy();
+    db::write_tx(&mut writer, |tx| {
+        tx.execute_batch(TEAM)?;
+        tx.execute(
+            "INSERT INTO run (id, session_id, branch_id, owner, epoch, tail_node_id, status, updated_ms, lock_protocol)
+             VALUES (2, 3, 'main', ?1, 1, 13, 'running', 4, ?2)",
+            params![kernel.owner(), db::WRITE_LOCK_PROTOCOL],
+        )?;
+        tx.execute(
+            "INSERT INTO exec (call_node_id, run_id, class, state, lock_protocol) VALUES (13, 2, 'plugin', 'done', ?1)",
+            [db::WRITE_LOCK_PROTOCOL],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let marks: i64 = conn
+        .query_row("SELECT count(*) FROM writer_protocol", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        marks, 0,
+        "the write protocol never outlives its transaction"
+    );
+
+    // A writer that does not record the write protocol cannot change a member session, even
+    // with rows of the current protocol. Every refused write leaves the session as it was.
+    for sql in [
+        "UPDATE session SET archived = 1 WHERE id = 3",
+        "DELETE FROM session WHERE id = 3",
+        "INSERT INTO branch VALUES (3, 'side', 'side', 12, 0, 5)",
+        "UPDATE branch SET head_node_id = 12, rev = rev + 1 WHERE session_id = 3",
+        "INSERT INTO node (session_id, parent_id, kind, body, created_ms) VALUES (3, 13, 'user', 'steer', 5)",
+        "UPDATE node SET body = 'edited' WHERE id = 12",
+        "INSERT INTO run (session_id, branch_id, owner, epoch, status, updated_ms, lock_protocol)
+         VALUES (3, 'main', 'legacy', 2, 'done', 5, 3)",
+        "UPDATE run SET status = 'aborted' WHERE id = 2",
+        "UPDATE exec SET state = 'unknown' WHERE call_node_id = 13",
+        "INSERT INTO steer_queue (session_id, run_id, op_id, payload_json, status, created_ms)
+         VALUES (3, 2, 'steer', '{}', 'queued', 5)",
+        "INSERT INTO change_log (session_id, op_id, payload_json) VALUES (3, 'event', '{}')",
+        "INSERT INTO op_receipt VALUES (3, 'op', 'fingerprint')",
+        "INSERT INTO host_action_pending (session_id, op_id, fingerprint, owner) VALUES (3, 'op', 'fp', 'legacy')",
+        "INSERT INTO session_kv VALUES (3, 'plugin', 'key', 'true')",
+        "INSERT INTO session_plugin_disabled VALUES (3, 'plugin', 5)",
+    ] {
+        let err = conn.execute(sql, []).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("member sessions require write lock protocol v3"),
+            "{sql}: {err}"
+        );
+    }
+    let member: (i64, i64, String, i64) = conn
+        .query_row(
+            "SELECT (SELECT archived FROM session WHERE id = 3), (SELECT head_node_id FROM branch WHERE session_id = 3),
+                (SELECT status FROM run WHERE id = 2), (SELECT count(*) FROM branch WHERE session_id = 3)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(member, (0, 12, "running".to_owned(), 1));
+
+    // The current build writes the same member session through its write transaction.
+    db::write_tx(&mut writer, |tx| {
+        tx.execute_batch(
+            "INSERT INTO node (id, session_id, parent_id, kind, body, created_ms) VALUES (14, 3, 13, 'tool_result', 'sent', 5);
+             UPDATE branch SET head_node_id = 14, rev = rev + 1 WHERE session_id = 3;
+             UPDATE run SET status = 'done', tail_node_id = 14 WHERE id = 2;
+             UPDATE member SET status = 'exited' WHERE session_id = 3;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let violations: i64 = conn
+        .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(violations, 0);
+}
+
+#[test]
+fn team_preset_is_immutable_after_an_upgrade() {
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join("harness.sqlite");
+    // A database of a build that did not fix the preset yet, with a team in it.
+    let trigger = "CREATE TRIGGER IF NOT EXISTS team_preset";
+    let (head, tail) = db::SCHEMA.split_once(trigger).unwrap();
+    let (_, tail) = tail.split_once("END;").unwrap();
+    let mut conn = db::open(&path).unwrap();
+    conn.execute_batch(&format!("{head}{tail}")).unwrap();
+    db::write_tx(&mut conn, |tx| Ok(tx.execute_batch(TEAM)?)).unwrap();
+    conn.execute("UPDATE team SET preset = 'read_only' WHERE id = 1", [])
+        .unwrap();
+
+    let version = |conn: &Connection| -> i64 {
+        conn.pragma_query_value(None, "schema_version", |row| row.get(0))
+            .unwrap()
+    };
+    let first = start_kernel(data.path()).unwrap();
+    let upgraded = version(&conn);
+    let second = start_kernel(data.path()).unwrap();
+    assert_eq!(version(&conn), upgraded, "the upgrade runs once");
+    drop((first, second));
+
+    // The preset keeps the value it had at the upgrade. The budget and the event order move on.
+    for sql in [
+        "UPDATE team SET preset = 'full' WHERE id = 1",
+        "UPDATE team SET preset = 'read_only', budget = '{}' WHERE id = 1",
+    ] {
+        let err = db::write_tx(&mut conn, |tx| Ok(tx.execute_batch(sql)?)).unwrap_err();
+        assert!(
+            err.to_string().contains("team preset is immutable"),
+            "{sql}: {err}"
+        );
+        let err = conn.execute(sql, []).unwrap_err();
+        assert!(
+            err.to_string().contains("team preset is immutable"),
+            "{sql}: {err}"
+        );
+    }
+    db::write_tx(&mut conn, |tx| {
+        Ok(tx.execute_batch(
+            "UPDATE team SET budget = '{\"tokens\":10}', seq = seq + 1 WHERE id = 1",
+        )?)
+    })
+    .unwrap();
+    let team: (String, String, i64) = conn
+        .query_row(
+            "SELECT preset, budget, seq FROM team WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        team,
+        ("read_only".to_owned(), "{\"tokens\":10}".to_owned(), 1)
+    );
+}
+
+#[test]
+fn team_rows_bind_nodes_to_their_own_sessions() {
+    let data = tempfile::tempdir().unwrap();
+    let _kernel = start_kernel(data.path()).unwrap();
+    let mut conn = db::open(&data.path().join("harness.sqlite")).unwrap();
+    db::write_tx(&mut conn, |tx| Ok(tx.execute_batch(TEAM)?)).unwrap();
+    // Each statement runs alone in a write transaction that must fail as a whole.
+    for (sql, error) in [
+        // The lead of a team is a member of that team.
+        (
+            "INSERT INTO session (id, uid, workspace_root, created_ms) VALUES (4, 'solo', '/workspace', 6);
+             INSERT INTO team (id, lead_session_id, preset, budget) VALUES (2, 4, 'read_only', '{}');",
+            "FOREIGN KEY",
+        ),
+        // Only the lead starts a member, from a call in its own session.
+        (
+            "INSERT INTO session (id, uid, workspace_root, created_ms) VALUES (4, 'late', '/workspace', 6);
+             INSERT INTO member (session_id, team_id, started_by, source_node) VALUES (4, 1, 3, 13);",
+            "FOREIGN KEY",
+        ),
+        (
+            "INSERT INTO session (id, uid, workspace_root, created_ms) VALUES (4, 'late', '/workspace', 6);
+             INSERT INTO member (session_id, team_id, started_by, source_node) VALUES (4, 1, 2, 12);",
+            "FOREIGN KEY",
+        ),
+        (
+            "INSERT INTO session (id, uid, workspace_root, created_ms) VALUES (4, 'late', '/workspace', 6);
+             INSERT INTO member (session_id, team_id, started_by) VALUES (4, 1, 2);",
+            "CHECK",
+        ),
+        // A recipient adopts a post only into its own session.
+        (
+            "UPDATE delivery SET status = 'picked_up', adopted_node = 12 WHERE recipient = 2",
+            "FOREIGN KEY",
+        ),
+        (
+            "UPDATE delivery SET status = 'picked_up' WHERE recipient = 2",
+            "CHECK",
+        ),
+        (
+            "UPDATE delivery SET status = 'refused' WHERE recipient = 2",
+            "CHECK",
+        ),
+        // A retry of the same post never writes a second one.
+        (
+            "INSERT INTO message (sender_scope, op, body, target, created_ms) VALUES ('session:3', 'call:13', 'again', 'lead', 6)",
+            "UNIQUE",
+        ),
+        // A member keeps its identity and its row, and a post stays as it was sent.
+        ("UPDATE member SET team_id = 2 WHERE session_id = 3", "member identity is immutable"),
+        ("UPDATE member SET source_node = 10 WHERE session_id = 3", "member identity is immutable"),
+        ("DELETE FROM member WHERE session_id = 3", "member rows are never deleted"),
+        ("UPDATE team SET lead_session_id = 3 WHERE id = 1", "team lead is immutable"),
+        ("UPDATE message SET body = 'edited' WHERE id = 1", "a committed post is immutable"),
+        ("DELETE FROM delivery; DELETE FROM message", "a committed post is never deleted"),
+        ("DELETE FROM session WHERE id = 3", "FOREIGN KEY"),
+    ] {
+        let err = db::write_tx(&mut conn, |tx| Ok(tx.execute_batch(sql)?)).unwrap_err();
+        assert!(err.to_string().contains(error), "{sql}: {err}");
+    }
+    // The member lifecycle and the delivery state move forward.
+    db::write_tx(&mut conn, |tx| {
+        Ok(tx.execute_batch(
+            "INSERT INTO node (id, session_id, parent_id, kind, body, created_ms) VALUES (14, 2, 11, 'inject', 'done', 6);
+             UPDATE delivery SET status = 'picked_up', adopted_node = 14 WHERE recipient = 2;
+             UPDATE member SET status = 'exited', wait_for = NULL WHERE session_id = 3;
+             UPDATE team SET seq = seq + 1, receive_external = 0 WHERE id = 1;",
+        )?)
+    })
+    .unwrap();
+    let state: (String, i64, String, i64) = conn
+        .query_row(
+            "SELECT (SELECT status FROM delivery), (SELECT adopted_node FROM delivery),
+                (SELECT status FROM member WHERE session_id = 3), (SELECT seq FROM team)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(state, ("picked_up".to_owned(), 14, "exited".to_owned(), 1));
 }
 
 #[tokio::test]
@@ -1564,8 +1991,8 @@ async fn workspace_run_and_rollback_intents_exclude_each_other_and_recover_dead_
         f.conn()
             .execute(
                 "INSERT INTO run (session_id, branch_id, owner, epoch, status, updated_ms, lock_protocol)
-             VALUES (?1, 'main', ?2, 1, ?3, 1, 2)",
-                params![other_id, f.kernel.owner(), state],
+             VALUES (?1, 'main', ?2, 1, ?3, 1, ?4)",
+                params![other_id, f.kernel.owner(), state, db::WRITE_LOCK_PROTOCOL],
             )
             .unwrap();
         assert_eq!(f.preflight().blocked, Some(FileRollbackBlocked::RunActive));
@@ -1595,8 +2022,8 @@ async fn workspace_run_and_rollback_intents_exclude_each_other_and_recover_dead_
     for owner in ["live-fixture", "dead-fixture"] {
         conn.execute(
             "INSERT INTO file_rollback_file (node_id, file_path, owner, workspace_root, state, initial_outcome, updated_ms, restore_json, lock_protocol)
-             VALUES (?1, ?2, ?2, ?3, 'intent', 'pending', 1, '\"Missing\"', 2)",
-            params![record, owner, f.root.to_str().unwrap()],
+             VALUES (?1, ?2, ?2, ?3, 'intent', 'pending', 1, '\"Missing\"', ?4)",
+            params![record, owner, f.root.to_str().unwrap(), db::WRITE_LOCK_PROTOCOL],
         ).unwrap();
     }
     assert_eq!(
@@ -1907,4 +2334,31 @@ async fn fast_turns_never_append_deltas_after_the_committed_text() {
     let usage = f.kernel.snapshot(&f.addr).unwrap().usage.unwrap();
     assert_eq!(usage.used, 17);
     assert!(usage.size.is_none());
+}
+
+#[test]
+fn an_older_team_table_gains_the_wake_count() {
+    let data = tempfile::tempdir().unwrap();
+    drop(start_kernel(data.path()).unwrap());
+    let conn = db::open(&data.path().join("harness.sqlite")).unwrap();
+    conn.execute_batch("ALTER TABLE team DROP COLUMN wakes")
+        .unwrap();
+    let wakes = |conn: &Connection| -> i64 {
+        conn.query_row(
+            "SELECT count(*) FROM pragma_table_info('team') WHERE name = 'wakes'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(wakes(&conn), 0);
+    drop(start_kernel(data.path()).unwrap());
+    assert_eq!(wakes(&conn), 1);
+    let version = |conn: &Connection| -> i64 {
+        conn.pragma_query_value(None, "schema_version", |row| row.get(0))
+            .unwrap()
+    };
+    let before = version(&conn);
+    drop(start_kernel(data.path()).unwrap());
+    assert_eq!(version(&conn), before);
 }

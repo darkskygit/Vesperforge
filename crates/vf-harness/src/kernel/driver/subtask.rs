@@ -3,7 +3,9 @@
 use rusqlite::{Connection, Transaction, params};
 use serde_json::{Value, json};
 use tokio::sync::watch;
-use vf_harness_proto::events::{ApprovalId, Envelope, RunPhase, ServerEvent};
+use vf_harness_proto::events::{
+    ApprovalId, ApprovalSource, Envelope, RunPhase, ServerEvent, WaitFor, WaitKind,
+};
 use vf_harness_proto::tree::{ExecStatus, NodeKind, SessionAddr};
 
 use super::loop_driver::Driver;
@@ -225,36 +227,124 @@ fn retire_approvals(
     Ok(envs)
 }
 
+/// Pending approvals of the branch's active run and its subtasks. Each one names the
+/// branch and run of the exec row that waits, not the branch that shows it.
 pub(in crate::kernel) fn approvals(
     conn: &Connection,
     session: i64,
-    branch: &str,
+    addr: &SessionAddr,
 ) -> Result<Vec<ApprovalView>, KernelError> {
     let sql = format!("{LINKS}, waiting(id) AS (
         SELECT id FROM run WHERE session_id = ?1 AND branch_id = ?2 AND status IN ('running', 'parked')
         UNION ALL SELECT child FROM links JOIN waiting ON parent = id
-    ) SELECT e.call_node_id, e.approval_fp, e.run_id, n.meta_json, e.final_args_json
+    ) SELECT e.call_node_id, e.approval_fp, e.run_id, n.meta_json, e.final_args_json, r.branch_id
       FROM waiting w JOIN exec e ON e.run_id = w.id JOIN node n ON n.id = e.call_node_id
+      JOIN run r ON r.id = e.run_id
       WHERE e.state = 'awaiting' ORDER BY e.call_node_id");
     let mut stmt = conn.prepare_cached(&sql)?;
-    let rows = stmt.query_map(params![session, branch], |row| {
+    let rows = stmt.query_map(params![session, addr.branch], |row| {
         let json = |i: usize| -> rusqlite::Result<Value> {
             Ok(row
                 .get::<_, Option<String>>(i)?
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default())
         };
-        Ok(ApprovalView {
-            approval: ApprovalId {
-                call_node_id: row.get(0)?,
-                fingerprint: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-            },
-            run_id: row.get(2)?,
-            tool: json(3)?["tool"].as_str().unwrap_or_default().to_owned(),
-            args: json(4)?,
-        })
+        let approval = ApprovalId {
+            call_node_id: row.get(0)?,
+            fingerprint: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+        };
+        let tool = json(3)?["tool"].as_str().unwrap_or_default().to_owned();
+        Ok((approval, row.get(2)?, tool, json(4)?, row.get(5)?))
     })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(
+            |(approval, run_id, tool, args, branch)| -> Result<_, KernelError> {
+                Ok(ApprovalView {
+                    approval,
+                    tool,
+                    args,
+                    source: ApprovalSource {
+                        addr: SessionAddr {
+                            session: addr.session.clone(),
+                            branch,
+                        },
+                        run_id,
+                        principal: principal(conn, session, run_id)?,
+                    },
+                })
+            },
+        )
+        .collect()
+}
+
+/// The guard identity of a live run. A subtask run follows its join marker to the parent that
+/// waits on it, so the lineage matches the principal its driver used.
+pub(in crate::kernel) fn principal(
+    conn: &Connection,
+    session: i64,
+    run: i64,
+) -> Result<String, KernelError> {
+    // A moved parent turns fenced but keeps its tail on the join marker while children drain.
+    let mut stmt = conn.prepare_cached(
+        "WITH RECURSIVE up(id, depth) AS (
+            SELECT ?2, 0
+            UNION ALL
+            SELECT p.id, up.depth + 1 FROM up JOIN run c ON c.id = up.id AND c.epoch = 1
+            JOIN run p ON p.session_id = ?1 AND p.owner = c.owner AND p.id < c.id
+              AND p.status IN ('parked', 'fenced')
+            JOIN node n ON n.id = p.tail_node_id AND n.kind = 'config'
+              AND json_extract(n.meta_json, '$.subtask_branch') = c.branch_id
+        ) SELECT id FROM up ORDER BY depth DESC",
+    )?;
+    let lineage = stmt
+        .query_map(params![session, run], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let (root, children) = lineage
+        .split_first()
+        .ok_or_else(|| KernelError::NotFound(format!("run {run}")))?;
+    let principal = children
+        .iter()
+        .fold(Principal::root(*root), |principal, child| {
+            principal.child(*child)
+        });
+    Ok(principal.label())
+}
+
+/// Registered waits of one parked run: its own pending approvals and the subtask it joins.
+pub(in crate::kernel) fn wait_for(
+    conn: &Connection,
+    session: i64,
+    run: i64,
+) -> Result<Vec<WaitFor>, KernelError> {
+    let mut edges = conn
+        .prepare_cached(
+            "SELECT call_node_id FROM exec WHERE run_id = ?1 AND state = 'awaiting' ORDER BY call_node_id",
+        )?
+        .query_map([run], |row| {
+            Ok(WaitFor {
+                kind: WaitKind::Approval,
+                target: None,
+                request_id: Some(row.get(0)?),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let sql = format!(
+        "{LINKS} SELECT c.branch_id FROM links JOIN run c ON c.id = child
+         WHERE parent = ?2 ORDER BY child"
+    );
+    let joins = conn
+        .prepare_cached(&sql)?
+        .query_map(params![session, run], |row| {
+            Ok(WaitFor {
+                kind: WaitKind::Join,
+                target: Some(row.get(0)?),
+                request_id: None,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    edges.extend(joins);
+    Ok(edges)
 }
 
 struct Child {
@@ -272,6 +362,8 @@ fn spawn(
     cancel: &watch::Receiver<bool>,
 ) -> Result<Option<(Child, Vec<Envelope>)>, KernelError> {
     kernel.write(|tx| {
+        // A member keeps one line of work. Only the lead starts another member.
+        crate::kernel::team::admit_write(tx, parent.session_id)?;
         if *cancel.borrow() || !owns_head(tx, kernel.owner(), addr, parent)? {
             return Ok(None);
         }

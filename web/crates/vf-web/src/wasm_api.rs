@@ -84,15 +84,22 @@ impl WasmClient {
         Ok(())
     }
 
+    /// Loads browser text measurements: face tables before the first frame and exact widths of
+    /// drawn strings after each frame. A rejected batch leaves the measurer unchanged.
     pub fn set_measured_widths_json(&mut self, raw: &str) -> Result<(), JsValue> {
-        let entries: Vec<MeasuredWidthEntry> = serde_json::from_str(raw)
+        let batch = serde_json::from_str(raw)
             .map_err(|err| JsValue::from_str(&format!("invalid widths: {err}")))?;
-        for entry in entries {
-            self.app
-                .measurer
-                .insert_width(entry.text, entry.size_px, entry.mono, entry.width);
-        }
-        Ok(())
+        self.app
+            .measurer
+            .load_measurements(batch)
+            .map_err(|err| JsValue::from_str(&format!("invalid widths: {err}")))
+    }
+
+    /// Multiplies every type step except the host islands, after the theme override clamp, so
+    /// layout, wrapping and hit regions follow a larger reading size. Returns the scale in effect,
+    /// clamped to `vf_gpui::theme::FONT_SCALE_RANGE`.
+    pub fn set_font_scale(&mut self, scale: f32) -> f32 {
+        self.app.theme.set_font_scale(scale)
     }
 
     pub fn dispatch_ui_event_json(&mut self, raw: &str) -> Result<String, JsValue> {
@@ -161,6 +168,49 @@ impl WasmClient {
         self.app.state.last_seq as f64
     }
 
+    pub fn load_team_snapshot_json(&mut self, raw: &str) -> Result<(), JsValue> {
+        let snap: crate::app::team::TeamSnapshot = serde_json::from_str(raw)
+            .map_err(|err| JsValue::from_str(&format!("invalid team snapshot: {err}")))?;
+        self.app.load_team_snapshot(snap);
+        Ok(())
+    }
+
+    pub fn ingest_team_event_json(&mut self, raw: &str) -> Result<bool, JsValue> {
+        let ev: crate::app::team::TeamEvent = serde_json::from_str(raw)
+            .map_err(|err| JsValue::from_str(&format!("invalid team event: {err}")))?;
+        Ok(self.app.ingest_team_event(ev))
+    }
+
+    pub fn active_team_id(&self) -> Option<f64> {
+        self.app.active_team_id().map(|id| id as f64)
+    }
+
+    pub fn team_last_seq(&self) -> f64 {
+        self.app.team_last_seq() as f64
+    }
+
+    pub fn report_copy_path_error(&mut self, message: &str) {
+        self.app.report_copy_path_error(message);
+    }
+
+    pub fn set_team_member_patch(&mut self, team_id: f64, session_uid: &str, ok: bool, body: &str) {
+        self.app
+            .set_team_member_patch(team_id as i64, session_uid, ok, body);
+    }
+
+    pub fn handle_context_probe_json(
+        &mut self,
+        session_uid: &str,
+        branch_id: &str,
+        raw: &str,
+    ) -> Result<bool, JsValue> {
+        let probe: crate::state::ContextProbeResult = serde_json::from_str(raw)
+            .map_err(|err| JsValue::from_str(&format!("invalid context probe: {err}")))?;
+        Ok(self
+            .app
+            .handle_context_probe_response(session_uid, branch_id, probe))
+    }
+
     pub fn handle_action_response_json(&mut self, raw: &str) -> Result<(), JsValue> {
         let val: Value = serde_json::from_str(raw)
             .map_err(|err| JsValue::from_str(&format!("invalid action response: {err}")))?;
@@ -192,6 +242,7 @@ impl WasmClient {
             resp.ok,
             resp.retry_same_op,
             resp.message.as_deref(),
+            resp.run_id,
         );
         Ok(())
     }
@@ -338,14 +389,6 @@ impl WasmClient {
 }
 
 #[derive(serde::Deserialize)]
-struct MeasuredWidthEntry {
-    text: String,
-    size_px: f32,
-    mono: bool,
-    width: f32,
-}
-
-#[derive(serde::Deserialize)]
 struct ShortcutInput {
     mod_primary: bool,
     ctrl: bool,
@@ -366,4 +409,6 @@ struct PromptResponseInput {
     retry_same_op: bool,
     #[serde(default)]
     message: Option<String>,
+    #[serde(default)]
+    run_id: Option<i64>,
 }

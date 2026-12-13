@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use vf_gpui::boundary::{PluginHealthState, SlotDiagnostic};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, SceneBuilder};
+use vf_gpui::scene::{FontWeight, HOST_SAFE_BOTTOM, ICON_STROKE, IconId, SceneBuilder};
 use vf_gpui::text::{TextMeasurer, TypeStep, truncate_middle, type_metrics};
 use vf_gpui::theme::{ThemeMode, ThemeTokenStore};
 
@@ -199,13 +199,13 @@ pub fn fit_tabs(tabs: &[PanelTab], natural: &[f32], active: Option<usize>, avail
     }
 }
 
-fn health_icon(h: Option<PluginHealthState>) -> Option<(&'static str, &'static str)> {
+fn health_icon(h: Option<PluginHealthState>) -> Option<(IconId, &'static str)> {
     match h {
         Some(PluginHealthState::Degraded | PluginHealthState::RolledBack) => {
-            Some(("(!)", "status-warning"))
+            Some((IconId::Warning, "warn"))
         }
-        Some(PluginHealthState::BreakerOpen) => Some(("(x)", "status-error")),
-        Some(PluginHealthState::NeedsTrust) => Some(("(?)", "muted-foreground")),
+        Some(PluginHealthState::BreakerOpen) => Some((IconId::X, "err")),
+        Some(PluginHealthState::NeedsTrust) => Some((IconId::Shield, "ink-3")),
         _ => None,
     }
 }
@@ -213,16 +213,45 @@ fn health_icon(h: Option<PluginHealthState>) -> Option<(&'static str, &'static s
 /// Natural width of a tab label with its mark and health icon.
 pub fn natural_tab_width(tab: &PanelTab, measurer: &dyn TextMeasurer, size: f32, u: f32) -> f32 {
     let mut w = measurer.measure_width(&tab.title, size, false) + 6.0 * u;
-    if tab.host {
-        w += 12.0 + u;
-    }
     if health_icon(tab.health).is_some() {
         w += 12.0 + u;
     }
     w
 }
 
-/// Renders the 32 px panel header. Returns the fit so the shell can draw the overflow menu.
+/// Header height of a panel. A docked sidebar header lines up with the host islands.
+pub fn header_height(slot: &str, drawer: bool) -> f32 {
+    if slot == "panel.bottom" || drawer {
+        HEADER_H
+    } else {
+        HOST_SAFE_BOTTOM
+    }
+}
+
+fn icon_button(
+    scene: &mut SceneBuilder,
+    rect: Rect,
+    icon: IconId,
+    color: vf_gpui::theme::Color,
+    action: &str,
+    payload: &str,
+) {
+    scene.icon(
+        icon,
+        Rect::new(
+            rect.x + (rect.w - 16.0) * 0.5,
+            rect.y + (rect.h - 16.0) * 0.5,
+            16.0,
+            16.0,
+        ),
+        color,
+        ICON_STROKE,
+    );
+    hit(scene, rect, action, payload);
+}
+
+/// Renders a panel header. A slot with only its host panel shows that panel's title. A slot
+/// with plugin panels shows tabs. Returns the fit so the shell can draw the overflow menu.
 #[allow(clippy::too_many_arguments)]
 pub fn render_panel_header(
     slot: &str,
@@ -239,14 +268,75 @@ pub fn render_panel_header(
     let u = geom.space_unit;
     let sm = type_metrics(geom.text_base, TypeStep::Sm);
     let xs = type_metrics(geom.text_base, TypeStep::Xs);
+    let title_tm = type_metrics(geom.text_base, TypeStep::Lg);
     let c = |t: &str| theme.color(mode, t);
-    scene.fill_rect(rect, c("sidebar"), 0.0);
+    let button_y = rect.y + (rect.h - 28.0) * 0.5;
+
+    // Docked sidebars close from the islands. Drawers and the bottom panel close here.
+    let mut rx = rect.x + rect.w - 2.0 * u;
+    if drawer || slot == "panel.bottom" {
+        rx -= 28.0;
+        let icon = if drawer { IconId::X } else { IconId::ChevDown };
+        icon_button(
+            scene,
+            Rect::new(rx, button_y, 28.0, 28.0),
+            icon,
+            c("ink-2"),
+            "panel:toggle",
+            slot,
+        );
+    }
+
+    let only_host = tabs.len() == 1 && tabs.first().is_some_and(|t| t.host);
+    // The panel menu is the only way back to hidden panels, so a slot left with only its host
+    // panel keeps the button while it hides any.
+    if !only_host || panels.hidden.iter().any(|(s, _)| s == slot) {
+        rx -= 28.0;
+        icon_button(
+            scene,
+            Rect::new(rx, button_y, 28.0, 28.0),
+            IconId::More,
+            c("ink-2"),
+            "panel:actions",
+            slot,
+        );
+    }
+    if slot == "sidebar.left" {
+        rx -= 28.0;
+        icon_button(
+            scene,
+            Rect::new(rx, button_y, 28.0, 28.0),
+            IconId::Plus,
+            c("ink-2"),
+            "sessions:new_menu",
+            "",
+        );
+    }
+    if only_host {
+        if let Some(tab) = tabs.first() {
+            label(
+                scene,
+                rect.x + 4.0 * u,
+                rect.y + (rect.h - title_tm.line_height) * 0.5,
+                tab.title.clone(),
+                c("ink"),
+                title_tm,
+                FontWeight::Semibold,
+                (rx - rect.x - 6.0 * u).max(0.0),
+            );
+        }
+        return TabFit {
+            visible: tabs.iter().enumerate().map(|(i, _)| (i, 0.0)).collect(),
+            overflow: Vec::new(),
+        };
+    }
+
     scene.line(
         rect.x,
         rect.y + rect.h - 0.5,
         rect.x + rect.w,
         rect.y + rect.h - 0.5,
-        c("sidebar-border"),
+        c("sep"),
         1.0,
     );
 
@@ -257,11 +347,30 @@ pub fn render_panel_header(
     let owner = active_idx
         .and_then(|i| tabs.get(i))
         .and_then(|t| t.plugin_id.clone());
-    let actions_w = 2.0 * 24.0 + u;
     let owner_w = owner.as_ref().map_or(0.0, |o| {
         measurer.measure_width(o, xs.size, false).min(120.0) + 2.0 * u
     });
-    let avail = (rect.w - 4.0 * u - actions_w - owner_w).max(TAB_MIN);
+    if let Some(pid) = owner {
+        let ow = (owner_w - 2.0 * u).max(0.0);
+        let r = Rect::new(
+            rx - u - ow,
+            rect.y + (rect.h - xs.line_height) * 0.5,
+            ow,
+            xs.line_height,
+        );
+        label(
+            scene,
+            r.x,
+            r.y,
+            truncate_middle(&pid, 22),
+            c("ink-3"),
+            xs,
+            FontWeight::Regular,
+            ow,
+        );
+        hit(scene, r, "panel:owner", pid);
+    }
+    let avail = (rx - rect.x - 3.0 * u - owner_w).max(TAB_MIN);
     let natural: Vec<f32> = tabs
         .iter()
         .map(|t| natural_tab_width(t, measurer, sm.size, u))
@@ -275,15 +384,7 @@ pub fn render_panel_header(
         };
         let tr = Rect::new(x, rect.y, *w, rect.h);
         let is_active = Some(*i) == active_idx;
-        let mut lx = tr.x + 3.0 * u;
-        if tab.host {
-            scene.fill_rect(
-                Rect::new(lx, tr.y + 10.0, 12.0, 12.0),
-                c("sidebar-primary"),
-                3.0,
-            );
-            lx += 12.0 + u;
-        }
+        let lx = tr.x + 3.0 * u;
         let icon = health_icon(tab.health);
         let icon_w = if icon.is_some() { 12.0 + u } else { 0.0 };
         label(
@@ -291,32 +392,34 @@ pub fn render_panel_header(
             lx,
             tr.y + (rect.h - sm.line_height) * 0.5,
             tab.title.clone(),
-            c(if is_active {
-                "sidebar-foreground"
-            } else {
-                "muted-foreground"
-            }),
+            c(if is_active { "ink" } else { "ink-3" }),
             sm,
             FontWeight::Medium,
             (tr.x + tr.w - 3.0 * u - icon_w - lx).max(8.0),
         );
-        if let Some((glyph, token)) = icon {
-            label(
-                scene,
-                tr.x + tr.w - 3.0 * u - 12.0,
-                tr.y + (rect.h - xs.line_height) * 0.5,
-                glyph,
+        if let Some((id, token)) = icon {
+            scene.icon(
+                id,
+                Rect::new(
+                    tr.x + tr.w - 3.0 * u - 12.0,
+                    tr.y + (rect.h - 12.0) * 0.5,
+                    12.0,
+                    12.0,
+                ),
                 c(token),
-                xs,
-                FontWeight::Semibold,
-                14.0,
+                ICON_STROKE,
             );
         }
         if is_active {
             scene.fill_rect(
-                Rect::new(tr.x, tr.y + tr.h - 2.0, tr.w, 2.0),
-                c("sidebar-primary"),
-                0.0,
+                Rect::new(
+                    tr.x + 2.0 * u,
+                    tr.y + tr.h - 2.0,
+                    (tr.w - 4.0 * u).max(0.0),
+                    2.0,
+                ),
+                c("accent"),
+                1.0,
             );
             if panels.focus.as_deref() == Some(slot) {
                 focus_ring(scene, theme, mode, tr.inset(2.0, 4.0));
@@ -345,79 +448,36 @@ pub fn render_panel_header(
                 )
             })
             .max();
-        let text = match health_icon(worst) {
-            Some((glyph, _)) => format!("+{} {glyph} v", fit.overflow.len()),
-            None => format!("+{} v", fit.overflow.len()),
-        };
         let r = Rect::new(x, rect.y, OVERFLOW_W, rect.h);
+        let text = format!("+{}", fit.overflow.len());
+        let text_w = measurer.measure_width(&text, sm.size, false);
         label(
             scene,
             r.x + 2.0 * u,
             r.y + (rect.h - sm.line_height) * 0.5,
             text,
-            c("muted-foreground"),
+            c("ink-3"),
             sm,
             FontWeight::Medium,
-            OVERFLOW_W,
+            text_w + 2.0,
+        );
+        let mut ix = r.x + 2.0 * u + text_w + 2.0;
+        if let Some((id, token)) = health_icon(worst) {
+            scene.icon(
+                id,
+                Rect::new(ix, r.y + (rect.h - 12.0) * 0.5, 12.0, 12.0),
+                c(token),
+                ICON_STROKE,
+            );
+            ix += 14.0;
+        }
+        scene.icon(
+            IconId::ChevDown,
+            Rect::new(ix, r.y + (rect.h - 12.0) * 0.5, 12.0, 12.0),
+            c("ink-3"),
+            ICON_STROKE,
         );
         hit(scene, r, "panel:overflow", slot);
-    }
-
-    let mut rx = rect.x + rect.w - u;
-    let collapse = Rect::new(rx - 24.0, rect.y + 4.0, 24.0, 24.0);
-    let glyph = if drawer {
-        "x"
-    } else {
-        match slot {
-            "sidebar.left" => "<",
-            "sidebar.right" => ">",
-            _ => "v",
-        }
-    };
-    label(
-        scene,
-        collapse.x + 8.0,
-        collapse.y + 3.0,
-        glyph,
-        c("muted-foreground"),
-        sm,
-        FontWeight::Medium,
-        12.0,
-    );
-    hit(scene, collapse, "panel:toggle", slot);
-    rx = collapse.x;
-    let more = Rect::new(rx - 24.0, rect.y + 4.0, 24.0, 24.0);
-    label(
-        scene,
-        more.x + 4.0,
-        more.y + 3.0,
-        "...",
-        c("muted-foreground"),
-        sm,
-        FontWeight::Medium,
-        18.0,
-    );
-    hit(scene, more, "panel:actions", slot);
-    rx = more.x - u;
-    if let Some(pid) = owner {
-        let ow = (owner_w - 2.0 * u).max(0.0);
-        let r = Rect::new(
-            rx - ow,
-            rect.y + (rect.h - xs.line_height) * 0.5,
-            ow,
-            xs.line_height,
-        );
-        label(
-            scene,
-            r.x,
-            r.y,
-            truncate_middle(&pid, 22),
-            c("muted-foreground"),
-            xs,
-            FontWeight::Regular,
-            ow,
-        );
-        hit(scene, r, "panel:owner", pid);
     }
     fit
 }
@@ -426,7 +486,7 @@ pub fn render_panel_header(
 type MenuRow = (
     String,
     Option<String>,
-    Option<&'static str>,
+    Option<(IconId, &'static str)>,
     &'static str,
     String,
 );
@@ -461,7 +521,7 @@ pub fn render_panel_menu(
                 (
                     t.title.clone(),
                     t.plugin_id.clone(),
-                    health_icon(t.health).map(|(g, _)| g),
+                    health_icon(t.health),
                     "panel:select_tab",
                     format!("{slot}|{}", t.tab_id),
                 )
@@ -512,8 +572,8 @@ pub fn render_panel_menu(
     panels.menu_scroll = panels.menu_scroll.clamp(0.0, panels.menu_max_scroll);
     let x = (header.x + header.w - w - u).max(header.x);
     let r = Rect::new(x, header.y + header.h, w, view_h + 2.0 * u);
-    scene.fill_rect(r, c("popover"), geom.radius_sm());
-    scene.stroke_rect(r, c("border"), 1.0, geom.radius_sm(), false);
+    scene.fill_rect(r, c("card-raised"), geom.radius_card);
+    scene.stroke_rect(r, c("sep"), 1.0, geom.radius_card, false);
     block_hits(scene, r, "panel:menu_noop");
     let list = Rect::new(r.x, r.y + u, r.w, view_h);
     scene.push_clip(list);
@@ -525,16 +585,12 @@ pub fn render_panel_menu(
         }
         let row = Rect::new(r.x, y, r.w, MENU_ROW_H);
         let mut tx = row.x + 3.0 * u;
-        if let Some(g) = icon {
-            label(
-                scene,
-                tx,
-                y + 6.0,
-                g,
-                c("status-warning"),
-                xs,
-                FontWeight::Semibold,
-                16.0,
+        if let Some((id, token)) = icon {
+            scene.icon(
+                id,
+                Rect::new(tx, y + 8.0, 12.0, 12.0),
+                c(token),
+                ICON_STROKE,
             );
             tx += 18.0;
         }
@@ -543,7 +599,7 @@ pub fn render_panel_menu(
             tx,
             y + 5.0,
             title,
-            c("popover-foreground"),
+            c("ink"),
             sm,
             FontWeight::Regular,
             120.0,
@@ -554,7 +610,7 @@ pub fn render_panel_menu(
                 r.x + r.w - 3.0 * u - 80.0,
                 y + 6.0,
                 truncate_middle(&pid, 14),
-                c("muted-foreground"),
+                c("ink-3"),
                 xs,
                 FontWeight::Regular,
                 80.0,
@@ -681,11 +737,7 @@ pub fn render_fallback_strip(
     let bar_h = if info.stage { 32.0 } else { 24.0 };
     let strip = Rect::new(rect.x, rect.y, rect.w, info.height());
     let isolated = info.isolated || info.strikes >= 3;
-    let state_color = c(if isolated {
-        "status-error"
-    } else {
-        "status-warning"
-    });
+    let state_color = c(if isolated { "err" } else { "warn" });
     scene.fill_rect(strip, c("card"), 0.0);
     scene.fill_rect(Rect::new(strip.x, strip.y, 2.0, strip.h), state_color, 0.0);
     scene.line(
@@ -693,7 +745,7 @@ pub fn render_fallback_strip(
         strip.y + strip.h - 0.5,
         strip.x + strip.w,
         strip.y + strip.h - 0.5,
-        c("border"),
+        c("sep"),
         1.0,
     );
 
@@ -720,7 +772,7 @@ pub fn render_fallback_strip(
             r.x + 2.0 * u,
             r.y + (btn_h - sm.line_height) * 0.5,
             *text,
-            c("muted-foreground"),
+            c("ink-3"),
             sm,
             FontWeight::Medium,
             w,
@@ -740,7 +792,7 @@ pub fn render_fallback_strip(
         if i < info.strikes {
             scene.fill_rect(dot, state_color, 3.0);
         } else {
-            scene.stroke_rect(dot, c("input"), 1.0, 3.0, false);
+            scene.stroke_rect(dot, c("ink-3"), 1.0, 3.0, false);
         }
     }
     hit(
@@ -770,11 +822,7 @@ pub fn render_fallback_strip(
             strip.x + 2.0 * u + lead_w,
             ty,
             rest,
-            if isolated {
-                state_color
-            } else {
-                c("foreground")
-            },
+            if isolated { state_color } else { c("ink") },
             sm,
             FontWeight::Regular,
             text_room - lead_w,
@@ -794,7 +842,7 @@ pub fn render_fallback_strip(
                 strip.x + 3.0 * u,
                 y,
                 head,
-                c("code-foreground"),
+                c("ink"),
                 code,
                 FontWeight::Regular,
                 strip.w - 6.0 * u,
@@ -805,7 +853,7 @@ pub fn render_fallback_strip(
                 strip.x + 3.0 * u,
                 y,
                 d.message.clone(),
-                c("code-foreground"),
+                c("ink"),
                 code,
                 FontWeight::Regular,
                 strip.w - 6.0 * u,
@@ -818,7 +866,7 @@ pub fn render_fallback_strip(
                 strip.x + 3.0 * u,
                 y + u,
                 format!("First failed {}, last {}", format_clock(f), format_clock(l)),
-                c("muted-foreground"),
+                c("ink-3"),
                 sm,
                 FontWeight::Regular,
                 strip.w - 6.0 * u,

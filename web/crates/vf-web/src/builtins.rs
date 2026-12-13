@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use vf_harness_proto::ext::Origin;
 use vf_harness_proto::view::{ViewSpec, validate_view_spec};
@@ -24,28 +25,29 @@ const READ_CARD_JSON: &str = r#"{
 const EDIT_CARD_JSON: &str = r#"{
   "version": 1,
   "slot": {"slot": "render_tool", "name": "edit"},
-  "local": {},
-  "root": {"kind": "col", "gap": 6, "children": [
-    {"kind": "row", "gap": 8, "align": "center", "children": [
+  "local": {"path_in_header": false},
+  "root": {"kind": "col", "gap": 0, "children": [
+    {"kind": "row", "gap": 8, "align": "center", "when": "!$local.path_in_header", "children": [
       {"kind": "icon", "name": "pencil", "tone": "muted"},
       {"kind": "button", "label": "${$doc.path}", "tone": "muted",
        "action": {"kind": "open", "target_kind": "file", "target_expr": "$doc.path"}},
       {"kind": "badge", "label": "+${$doc.added}", "tone": "success"},
       {"kind": "badge", "label": "-${$doc.removed}", "tone": "danger"}
     ]},
-    {"kind": "scroll", "max_height": 480,
-     "child": {"kind": "diff", "before": "${$doc.before}", "after": "${$doc.after}", "path": "${$doc.path}"}}
+    {"kind": "disclosure", "bind_local": "diff_open", "title": "Diff", "default_open": true,
+     "child": {"kind": "scroll", "max_height": 480,
+       "child": {"kind": "diff", "before": "${$doc.before}", "after": "${$doc.after}"}}}
   ]}
 }"#;
 
 const WRITE_CARD_JSON: &str = r#"{
   "version": 1,
   "slot": {"slot": "render_tool", "name": "write"},
-  "local": {"open": false},
-  "root": {"kind": "col", "gap": 6, "children": [
+  "local": {"open": false, "path_in_header": false},
+  "root": {"kind": "col", "gap": 0, "children": [
     {"kind": "row", "gap": 8, "align": "center", "children": [
-      {"kind": "icon", "name": "file-plus", "tone": "muted"},
-      {"kind": "button", "label": "${$doc.path}", "tone": "muted",
+      {"kind": "icon", "name": "file-plus", "tone": "muted", "when": "!$local.path_in_header"},
+      {"kind": "button", "label": "${$doc.path}", "tone": "muted", "when": "!$local.path_in_header",
        "action": {"kind": "open", "target_kind": "file", "target_expr": "$doc.path"}},
       {"kind": "badge", "label": "created", "tone": "success", "when": "$doc.created"},
       {"kind": "badge", "label": "overwritten", "tone": "warning", "when": "!$doc.created"},
@@ -55,10 +57,37 @@ const WRITE_CARD_JSON: &str = r#"{
      "when": "$doc.created",
      "child": {"kind": "scroll", "max_height": 320,
        "child": {"kind": "code", "content": "${$doc.after}", "language": "${$doc.language}"}}},
-    {"kind": "scroll", "max_height": 480, "when": "!$doc.created",
-     "child": {"kind": "diff", "before": "${$doc.before}", "after": "${$doc.after}", "path": "${$doc.path}"}}
+    {"kind": "disclosure", "bind_local": "diff_open", "title": "Diff", "default_open": true,
+     "when": "!$doc.created",
+     "child": {"kind": "scroll", "max_height": 480,
+       "child": {"kind": "diff", "before": "${$doc.before}", "after": "${$doc.after}"}}}
   ]}
 }"#;
+
+pub(crate) fn turn_change_spec(diff: bool) -> &'static ViewSpec {
+    static DIFF: OnceLock<ViewSpec> = OnceLock::new();
+    static CONTENT: OnceLock<ViewSpec> = OnceLock::new();
+    let (spec, source) = if diff {
+        (
+            &DIFF,
+            r#"{
+      "slot": {"slot": "render_tool", "name": "edit"},
+      "root": {"kind": "scroll", "max_height": 240,
+        "child": {"kind": "diff", "before": "${$doc.before}", "after": "${$doc.after}"}}
+    }"#,
+        )
+    } else {
+        (
+            &CONTENT,
+            r#"{
+      "slot": {"slot": "render_tool", "name": "write"},
+      "root": {"kind": "scroll", "max_height": 240,
+        "child": {"kind": "code", "content": "${$doc.after}", "language": "${$doc.language}"}}
+    }"#,
+        )
+    };
+    spec.get_or_init(|| serde_json::from_str(source).expect("turn change view"))
+}
 
 const BASH_CARD_JSON: &str = r#"{
   "version": 1,
@@ -224,6 +253,130 @@ impl BuiltinCardRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::view_renderer::{ViewRenderEnv, render_view_spec};
+    use serde_json::json;
+    use vf_gpui::layout::Rect;
+    use vf_gpui::scene::{DrawCommand, ICON_STROKE, IconId, SceneBuilder};
+    use vf_gpui::text::CachedTextMeasurer;
+    use vf_gpui::theme::{ThemeMode, ThemeTokenStore};
+
+    #[test]
+    fn host_icons_are_paths() {
+        let registry = BuiltinCardRegistry::new();
+        let theme = ThemeTokenStore::from_embedded();
+        let measurer = CachedTextMeasurer::new();
+        let bounds = Rect::new(0.0, 0.0, 480.0, 320.0);
+        let doc = json!({
+            "path": "fixture.txt", "created": true, "bytes": 8,
+            "language": "text", "start": 1, "end": 1, "total_lines": 1,
+            "before": "before", "after": "after", "added": 1, "removed": 1
+        });
+        let render = |spec: &ViewSpec, origin, local: &serde_json::Value| {
+            let mut scene = SceneBuilder::new(bounds.w, bounds.h, 2.0);
+            let mut actions = Vec::new();
+            render_view_spec(
+                spec,
+                bounds,
+                &mut ViewRenderEnv {
+                    instance_id: "fixture-control",
+                    origin,
+                    doc: &doc,
+                    local,
+                    theme: &theme,
+                    mode: ThemeMode::Light,
+                    measurer: &measurer,
+                    slot_height: bounds.h,
+                    approval_open: false,
+                    popover_inert: false,
+                    action_sink: &mut actions,
+                },
+                &mut scene,
+            )
+            .unwrap();
+            scene.finish()
+        };
+
+        let old_markers = [
+            "[b]", "[=]", "(o)", "(v)", "[+]", "[f]", "[e]", ">", "v", "...",
+        ];
+        for (tool, icon) in [
+            ("read", IconId::File),
+            ("edit", IconId::Pencil),
+            ("write", IconId::FilePlus),
+        ] {
+            let card = registry.tool_card(tool).unwrap();
+            let frame = render(&card.spec, card.origin, &json!({"open": false}));
+            let path_icon = frame
+                .commands
+                .iter()
+                .find_map(|command| match command {
+                    DrawCommand::Icon {
+                        id, rect, stroke, ..
+                    } if *id == icon => {
+                        assert_eq!((rect.w, rect.h, *stroke), (16.0, 16.0, ICON_STROKE));
+                        Some(rect)
+                    }
+                    _ => None,
+                })
+                .expect("tool card path icon");
+            let label_center = frame
+                .commands
+                .iter()
+                .find_map(|command| match command {
+                    DrawCommand::Text {
+                        text,
+                        y,
+                        line_height,
+                        ..
+                    } if text == "fixture.txt" => Some(*y + *line_height * 0.5),
+                    _ => None,
+                })
+                .expect("tool card path label");
+            assert_eq!(path_icon.y + path_icon.h * 0.5, label_center);
+            assert!(!frame.commands.iter().any(|command| matches!(
+                command, DrawCommand::Text { text, .. } if old_markers.contains(&text.as_str())
+            )));
+            if tool != "edit" {
+                assert!(frame.commands.iter().any(|command| matches!(
+                    command,
+                    DrawCommand::Icon {
+                        id: IconId::ChevRight,
+                        ..
+                    }
+                )));
+            }
+        }
+
+        let spec: ViewSpec = serde_json::from_value(json!({
+            "version": 1,
+            "slot": { "slot": "sidebar_right" },
+            "local": { "choice": "code" },
+            "root": { "kind": "select", "bind_local": "choice", "options": [
+                { "value": "code", "label": "[+]" }
+            ] }
+        }))
+        .unwrap();
+        let frame = render(&spec, Origin::Project, &json!({"choice": "code"}));
+        assert!(frame.commands.iter().any(|command| matches!(
+            command,
+            DrawCommand::Icon {
+                id: IconId::ChevDown,
+                ..
+            }
+        )));
+        assert!(
+            frame
+                .commands
+                .iter()
+                .any(|command| matches!(command, DrawCommand::Text { text, .. } if text == "[+]"))
+        );
+        assert!(
+            frame
+                .hit_regions
+                .iter()
+                .any(|region| region.action == "view:cycle_select")
+        );
+    }
 
     #[test]
     fn all_builtin_tool_cards_and_actions_pass_validate_view_spec() {

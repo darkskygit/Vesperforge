@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, SceneBuilder};
+use vf_gpui::scene::{FontWeight, GlassTier, HOST_SAFE_BOTTOM, SceneBuilder};
 use vf_gpui::text::{TextMeasurer, TypeStep, truncate_middle, type_metrics};
 use vf_gpui::theme::{Color, ThemeMode, ThemeTokenStore};
 use vf_harness_proto::ext::{SandboxMode, SandboxPolicy};
@@ -552,11 +552,11 @@ pub fn render_security_dialog(
 
     let geom = theme.geometry().clone();
     let u = geom.space_unit;
-    let bar_h = geom.ring0_bar_height;
+    let safe_top = HOST_SAFE_BOTTOM;
     let pad = 6.0 * u;
 
-    let scrim = Rect::new(0.0, bar_h, viewport_w, (viewport_h - bar_h).max(0.0));
-    scene.fill_rect(scrim, theme.color(mode, "overlay"), 0.0);
+    let scrim = Rect::new(0.0, 0.0, viewport_w, viewport_h);
+    scene.fill_rect(scrim, theme.scrim(mode), 0.0);
     scene.push_hit(HitRegion {
         id: "dialog:scrim".to_owned(),
         rect: scrim,
@@ -566,7 +566,7 @@ pub fn render_security_dialog(
     });
 
     let dlg_w = 560.0_f32.min((viewport_w - 32.0).max(260.0));
-    let max_dlg_h = (viewport_h - bar_h - 96.0).max(200.0);
+    let max_dlg_h = (viewport_h - safe_top - 96.0).max(200.0);
     let inner_w = (dlg_w - 2.0 * pad).max(120.0);
 
     let lg = type_metrics(geom.text_base, TypeStep::Lg);
@@ -598,29 +598,18 @@ pub fn render_security_dialog(
     active.scroll_y = active.scroll_y.clamp(0.0, active.max_scroll_y);
 
     let dlg_x = ((viewport_w - dlg_w) * 0.5).max(8.0);
-    let dlg_y = bar_h
-        + ((viewport_h - bar_h - dlg_h) * 0.5)
+    let dlg_y = safe_top
+        + ((viewport_h - safe_top - dlg_h) * 0.5)
             .max(48.0)
-            .min((viewport_h - bar_h - dlg_h).max(0.0));
+            .min((viewport_h - safe_top - dlg_h).max(0.0));
     let dlg_rect = Rect::new(dlg_x, dlg_y, dlg_w, dlg_h);
 
-    if mode == ThemeMode::Light {
-        scene.fill_rect(
-            Rect::new(dlg_rect.x, dlg_rect.y + 4.0, dlg_rect.w, dlg_rect.h),
-            Color::rgba(11, 15, 19, 41),
-            geom.radius_lg(),
-        );
-    }
-    scene.fill_rect(
-        dlg_rect,
-        theme.color(mode, "surface-elevated"),
-        geom.radius_lg(),
-    );
+    scene.glass(dlg_rect, geom.radius_overlay, GlassTier::Thick);
     scene.stroke_rect(
         dlg_rect,
-        theme.color(mode, "border"),
+        theme.color(mode, "sep"),
         1.0,
-        geom.radius_lg(),
+        geom.radius_overlay,
         false,
     );
     scene.push_hit(HitRegion {
@@ -636,7 +625,7 @@ pub fn render_security_dialog(
         dlg_rect.x + pad,
         dlg_rect.y + pad,
         title_text,
-        theme.color(mode, "foreground"),
+        theme.color(mode, "ink"),
         lg.size,
         lg.line_height,
         false,
@@ -651,7 +640,7 @@ pub fn render_security_dialog(
             dlg_rect.x + dlg_rect.w - pad - qw,
             dlg_rect.y + pad + 3.0,
             q_label,
-            theme.color(mode, "muted-foreground"),
+            theme.color(mode, "ink-3"),
             xs.size,
             xs.line_height,
             false,
@@ -703,7 +692,7 @@ pub fn render_security_dialog(
         let thumb_y = body_rect.y + ratio * (bar_track_h - thumb_h);
         scene.fill_rect(
             Rect::new(dlg_rect.x + dlg_rect.w - 8.0, thumb_y, 4.0, thumb_h),
-            theme.color(mode, "border"),
+            theme.color(mode, "sep"),
             2.0,
         );
     }
@@ -716,7 +705,7 @@ pub fn render_security_dialog(
             dlg_rect.x + pad,
             footer_top - footer_error_h,
             format!("Reload failed at {stage}: {message}"),
-            theme.color(mode, "status-error"),
+            theme.color(mode, "err"),
             sm.size,
             sm.line_height,
             false,
@@ -860,7 +849,7 @@ fn render_trust_body(
             x,
             y,
             line,
-            theme.color(mode, "foreground"),
+            theme.color(mode, "ink"),
             base.size,
             base.line_height,
             true,
@@ -875,7 +864,7 @@ fn render_trust_body(
         x,
         y,
         t.req.manifest_path.clone(),
-        theme.color(mode, "muted-foreground"),
+        theme.color(mode, "ink-3"),
         sm.size,
         sm.line_height,
         false,
@@ -887,17 +876,14 @@ fn render_trust_body(
 
     let mut bx = x;
     let (tier_label, tier_col) = match t.req.tier {
-        PluginTier::B => ("Tier B  JS worker", theme.color(mode, "foreground")),
-        PluginTier::C1 => (
-            "Tier C1  Project command",
-            theme.color(mode, "status-warning"),
-        ),
-        PluginTier::A => ("Tier A  Declarative", theme.color(mode, "foreground")),
-        PluginTier::C2 => ("Tier C2  Global service", theme.color(mode, "foreground")),
+        PluginTier::B => ("Tier B  JS worker", theme.color(mode, "ink")),
+        PluginTier::C1 => ("Tier C1  Project command", theme.color(mode, "warn")),
+        PluginTier::A => ("Tier A  Declarative", theme.color(mode, "ink")),
+        PluginTier::C2 => ("Tier C2  Global service", theme.color(mode, "ink")),
     };
     let tier_border = match t.req.tier {
-        PluginTier::C1 => theme.color(mode, "status-warning"),
-        _ => theme.color(mode, "border"),
+        PluginTier::C1 => theme.color(mode, "warn"),
+        _ => theme.color(mode, "sep"),
     };
     let tier_w = measurer.measure_width(tier_label, xs.size, false) + 4.0 * u;
     let tier_rect = Rect::new(bx, y, tier_w, 20.0);
@@ -923,12 +909,12 @@ fn render_trust_body(
             y += 24.0;
         }
         let crect = Rect::new(bx, y, cw, 20.0);
-        scene.fill_rect(crect, theme.color(mode, "secondary"), 10.0);
+        scene.fill_rect(crect, theme.color(mode, "well"), 10.0);
         scene.text(
             crect.x + 1.5 * u,
             crect.y + 2.0,
             cap,
-            theme.color(mode, "secondary-foreground"),
+            theme.color(mode, "ink"),
             xs.size,
             xs.line_height,
             false,
@@ -948,10 +934,10 @@ fn render_trust_body(
         };
         let box_h = 4.0 * u + sm.line_height + rows_count * (24.0 + u);
         let box_rect = Rect::new(x, y, w, box_h);
-        scene.fill_rect(box_rect, theme.color(mode, "muted"), geom.radius_sm());
+        scene.fill_rect(box_rect, theme.color(mode, "well"), geom.radius_block);
         scene.fill_rect(
             Rect::new(box_rect.x, box_rect.y, 2.0, box_rect.h),
-            theme.color(mode, "status-warning"),
+            theme.color(mode, "warn"),
             0.0,
         );
         let mut cy = box_rect.y + 2.0 * u;
@@ -959,7 +945,7 @@ fn render_trust_body(
             box_rect.x + 3.0 * u,
             cy,
             "Changed since you trusted it",
-            theme.color(mode, "status-warning"),
+            theme.color(mode, "warn"),
             sm.size,
             sm.line_height,
             false,
@@ -980,7 +966,7 @@ fn render_trust_body(
                 w: w - 6.0 * u,
                 label: "Trusted",
                 value: &trusted_txt,
-                value_color: theme.color(mode, "foreground"),
+                value_color: theme.color(mode, "ink"),
             },
             theme,
             mode,
@@ -995,7 +981,7 @@ fn render_trust_body(
                 w: w - 6.0 * u,
                 label: "Now",
                 value: &now_txt,
-                value_color: theme.color(mode, "foreground"),
+                value_color: theme.color(mode, "ink"),
             },
             theme,
             mode,
@@ -1007,7 +993,7 @@ fn render_trust_body(
                 box_rect.x + 3.0 * u,
                 cy + 3.0,
                 "Same permissions. Only the content changed.",
-                theme.color(mode, "muted-foreground"),
+                theme.color(mode, "ink-3"),
                 sm.size,
                 sm.line_height,
                 false,
@@ -1024,7 +1010,7 @@ fn render_trust_body(
                         w: w - 6.0 * u - 64.0,
                         label: "Adds",
                         value: &add.detail,
-                        value_color: theme.color(mode, "foreground"),
+                        value_color: theme.color(mode, "ink"),
                     },
                     theme,
                     mode,
@@ -1049,7 +1035,7 @@ fn render_trust_body(
                         w: w - 6.0 * u,
                         label: "Removes",
                         value: rem,
-                        value_color: theme.color(mode, "muted-foreground"),
+                        value_color: theme.color(mode, "ink-3"),
                     },
                     theme,
                     mode,
@@ -1069,7 +1055,7 @@ fn render_trust_body(
             w: (w - 72.0).max(120.0),
             label: "Fingerprint",
             value: &fp_str,
-            value_color: theme.color(mode, "foreground"),
+            value_color: theme.color(mode, "ink"),
         },
         theme,
         mode,
@@ -1081,9 +1067,9 @@ fn render_trust_body(
     if focus == DialogFocusTarget::CopyHash {
         scene.stroke_rect(
             copy_rect,
-            theme.color(mode, "ring"),
+            theme.color(mode, "accent"),
             1.5,
-            geom.radius_sm(),
+            geom.capsule(copy_rect.h),
             false,
         );
     }
@@ -1091,7 +1077,7 @@ fn render_trust_body(
         copy_rect.x + 8.0,
         copy_rect.y + 4.0,
         copy_label,
-        theme.color(mode, if copied { "status-success" } else { "primary" }),
+        theme.color(mode, if copied { "ok" } else { "accent" }),
         xs.size,
         xs.line_height,
         false,
@@ -1112,7 +1098,7 @@ fn render_trust_body(
         x,
         y,
         "Permissions",
-        theme.color(mode, "foreground"),
+        theme.color(mode, "ink"),
         sm.size,
         sm.line_height,
         false,
@@ -1131,9 +1117,9 @@ fn render_trust_body(
     };
     for perm in sorted_perms.iter().take(show_count) {
         let (icon, icon_col) = match perm.risk {
-            PermissionRisk::High => ("[!]", theme.color(mode, "status-error")),
-            PermissionRisk::Elevated => ("[!]", theme.color(mode, "status-warning")),
-            PermissionRisk::Plain => ("[.]", theme.color(mode, "muted-foreground")),
+            PermissionRisk::High => ("[!]", theme.color(mode, "err")),
+            PermissionRisk::Elevated => ("[!]", theme.color(mode, "warn")),
+            PermissionRisk::Plain => ("[.]", theme.color(mode, "ink-3")),
         };
         scene.text(
             x,
@@ -1151,7 +1137,7 @@ fn render_trust_body(
             x + 20.0,
             y + 5.0,
             perm.verb.clone(),
-            theme.color(mode, "muted-foreground"),
+            theme.color(mode, "ink-3"),
             sm.size,
             sm.line_height,
             false,
@@ -1163,7 +1149,7 @@ fn render_trust_body(
             x + 92.0,
             y + 5.0,
             truncate_middle(&perm.detail, 46),
-            theme.color(mode, "foreground"),
+            theme.color(mode, "ink"),
             sm.size,
             sm.line_height,
             true,
@@ -1186,9 +1172,9 @@ fn render_trust_body(
         if focus == DialogFocusTarget::ShowMorePermissions {
             scene.stroke_rect(
                 toggle_rect,
-                theme.color(mode, "ring"),
+                theme.color(mode, "accent"),
                 1.0,
-                geom.radius_sm(),
+                geom.capsule(toggle_rect.h),
                 false,
             );
         }
@@ -1196,7 +1182,7 @@ fn render_trust_body(
             toggle_rect.x + 2.0,
             toggle_rect.y + 2.0,
             toggle_lbl,
-            theme.color(mode, "primary"),
+            theme.color(mode, "accent"),
             sm.size,
             sm.line_height,
             false,
@@ -1220,7 +1206,7 @@ fn render_trust_body(
             x,
             y,
             line,
-            theme.color(mode, "muted-foreground"),
+            theme.color(mode, "ink-3"),
             sm.size,
             sm.line_height,
             false,
@@ -1235,7 +1221,7 @@ fn render_trust_body(
         x,
         y,
         "Trust applies to this workspace and this exact content.",
-        theme.color(mode, "muted-foreground"),
+        theme.color(mode, "ink-3"),
         sm.size,
         sm.line_height,
         false,
@@ -1247,7 +1233,7 @@ fn render_trust_body(
         x,
         y + sm.line_height,
         "Any change to the plugin files asks again.",
-        theme.color(mode, "muted-foreground"),
+        theme.color(mode, "ink-3"),
         sm.size,
         sm.line_height,
         false,
@@ -1284,10 +1270,10 @@ fn render_elevation_body(
             let lines = measurer.wrap_lines(&body, (w - 6.0 * u).max(80.0), sm.size, false);
             let box_h = 4.0 * u + sm.line_height + (lines.len().max(1) as f32) * sm.line_height;
             let box_rect = Rect::new(x, y, w, box_h);
-            scene.fill_rect(box_rect, theme.color(mode, "muted"), geom.radius_sm());
+            scene.fill_rect(box_rect, theme.color(mode, "well"), geom.radius_block);
             scene.fill_rect(
                 Rect::new(box_rect.x, box_rect.y, 2.0, box_rect.h),
-                theme.color(mode, "destructive"),
+                theme.color(mode, "err"),
                 0.0,
             );
             let mut cy = box_rect.y + 2.0 * u;
@@ -1295,7 +1281,7 @@ fn render_elevation_body(
                 box_rect.x + 3.0 * u,
                 cy,
                 "High risk. This path holds credentials.",
-                theme.color(mode, "status-error"),
+                theme.color(mode, "err"),
                 sm.size,
                 sm.line_height,
                 false,
@@ -1309,7 +1295,7 @@ fn render_elevation_body(
                     box_rect.x + 3.0 * u,
                     cy,
                     line,
-                    theme.color(mode, "foreground"),
+                    theme.color(mode, "ink"),
                     sm.size,
                     sm.line_height,
                     false,
@@ -1329,7 +1315,7 @@ fn render_elevation_body(
                     "{} wants one extra permission for this exact call.",
                     el.tool_name
                 ),
-                theme.color(mode, "foreground"),
+                theme.color(mode, "ink"),
                 base.size,
                 base.line_height,
                 false,
@@ -1349,7 +1335,7 @@ fn render_elevation_body(
             w,
             label: "Command",
             value: &cmd_trunc,
-            value_color: theme.color(mode, "foreground"),
+            value_color: theme.color(mode, "ink"),
         },
         theme,
         mode,
@@ -1366,7 +1352,7 @@ fn render_elevation_body(
                 w,
                 label: "Directory",
                 value: &dir_trunc,
-                value_color: theme.color(mode, "foreground"),
+                value_color: theme.color(mode, "ink"),
             },
             theme,
             mode,
@@ -1393,7 +1379,7 @@ fn render_elevation_body(
                 w,
                 label: "Refused",
                 value: &refused_val,
-                value_color: theme.color(mode, "foreground"),
+                value_color: theme.color(mode, "ink"),
             },
             theme,
             mode,
@@ -1403,9 +1389,9 @@ fn render_elevation_body(
     }
 
     let adds_col = match el.variant {
-        ElevationVariant::ProtectedRead { .. } => theme.color(mode, "status-error"),
+        ElevationVariant::ProtectedRead { .. } => theme.color(mode, "err"),
         ElevationVariant::WriteOutsideRoots | ElevationVariant::Network => {
-            theme.color(mode, "status-denial")
+            theme.color(mode, "deny")
         }
     };
     for add in &el.grant.adds {
@@ -1431,7 +1417,7 @@ fn render_elevation_body(
                     w,
                     label: "",
                     value: "Reaches any host",
-                    value_color: theme.color(mode, "muted-foreground"),
+                    value_color: theme.color(mode, "ink-3"),
                 },
                 theme,
                 mode,
@@ -1470,7 +1456,7 @@ fn render_elevation_body(
             w,
             label: "Keeps",
             value: &keeps_str,
-            value_color: theme.color(mode, "muted-foreground"),
+            value_color: theme.color(mode, "ink-3"),
         },
         theme,
         mode,
@@ -1486,7 +1472,7 @@ fn render_elevation_body(
             w,
             label: "Fingerprint",
             value: &grant_fp,
-            value_color: theme.color(mode, "foreground"),
+            value_color: theme.color(mode, "ink"),
         },
         theme,
         mode,
@@ -1497,16 +1483,16 @@ fn render_elevation_body(
     if let ElevationVariant::ProtectedRead { target_path } = &el.variant {
         let cb_rect = Rect::new(x, y + 3.0, 16.0, 16.0);
         let outline_col = match mode {
-            ThemeMode::Light => theme.color(mode, "input"),
-            ThemeMode::Dark => theme.color(mode, "foreground").with_alpha(0.60),
+            ThemeMode::Light => theme.color(mode, "ink-3"),
+            ThemeMode::Dark => theme.color(mode, "ink").faded(0.60),
         };
         if el.checkbox_checked {
-            scene.fill_rect(cb_rect, theme.color(mode, "primary"), 3.0);
+            scene.fill_rect(cb_rect, theme.color(mode, "accent"), 3.0);
             scene.text(
                 cb_rect.x + 3.0,
                 cb_rect.y,
                 "v",
-                theme.color(mode, "primary-foreground"),
+                theme.color(mode, "on-accent"),
                 xs.size,
                 16.0,
                 true,
@@ -1520,7 +1506,7 @@ fn render_elevation_body(
         if focus == DialogFocusTarget::ProtectedCheckbox {
             scene.stroke_rect(
                 Rect::new(cb_rect.x - 2.0, cb_rect.y - 2.0, 20.0, 20.0),
-                theme.color(mode, "ring"),
+                theme.color(mode, "accent"),
                 1.5,
                 4.0,
                 false,
@@ -1530,7 +1516,7 @@ fn render_elevation_body(
             x + 24.0,
             y + 2.0,
             format!("I understand this call can read {target_path}"),
-            theme.color(mode, "foreground"),
+            theme.color(mode, "ink"),
             sm.size,
             sm.line_height,
             false,
@@ -1552,7 +1538,7 @@ fn render_elevation_body(
         x,
         y,
         "Applies to this call with these exact arguments only.",
-        theme.color(mode, "muted-foreground"),
+        theme.color(mode, "ink-3"),
         sm.size,
         sm.line_height,
         false,
@@ -1564,7 +1550,7 @@ fn render_elevation_body(
         x,
         y + sm.line_height,
         "Any change to the arguments needs a new approval.",
-        theme.color(mode, "muted-foreground"),
+        theme.color(mode, "ink-3"),
         sm.size,
         sm.line_height,
         false,
@@ -1634,16 +1620,16 @@ fn render_dialog_footer(
     let safe_rect = Rect::new(approve_rect.x - 2.0 * u - safe_w, rect.y, safe_w, 32.0);
 
     let safe_bg = if is_applying {
-        theme.color(mode, "secondary").with_alpha(0.5)
+        theme.color(mode, "well").faded(0.5)
     } else {
-        theme.color(mode, "secondary")
+        theme.color(mode, "well")
     };
     let safe_fg = if is_applying {
-        theme.color(mode, "secondary-foreground").with_alpha(0.5)
+        theme.color(mode, "ink").faded(0.5)
     } else {
-        theme.color(mode, "secondary-foreground")
+        theme.color(mode, "ink")
     };
-    scene.fill_rect(safe_rect, safe_bg, geom.radius_sm());
+    scene.fill_rect(safe_rect, safe_bg, geom.capsule(safe_rect.h));
     if active.focus == DialogFocusTarget::SafeButton && !is_applying {
         scene.stroke_rect(
             Rect::new(
@@ -1652,9 +1638,9 @@ fn render_dialog_footer(
                 safe_rect.w + 4.0,
                 safe_rect.h + 4.0,
             ),
-            theme.color(mode, "ring"),
+            theme.color(mode, "accent"),
             2.0,
-            geom.radius_sm() + 1.0,
+            geom.capsule(safe_rect.h + 4.0),
             false,
         );
     }
@@ -1681,23 +1667,17 @@ fn render_dialog_footer(
     }
 
     let (base_fill, base_fg) = if is_destructive {
-        (
-            theme.color(mode, "destructive"),
-            theme.color(mode, "destructive-foreground"),
-        )
+        (theme.color(mode, "err"), theme.color(mode, "on-accent"))
     } else {
-        (
-            theme.color(mode, "primary"),
-            theme.color(mode, "primary-foreground"),
-        )
+        (theme.color(mode, "accent"), theme.color(mode, "on-accent"))
     };
 
     let (btn_fill, btn_fg) = if gate_met {
         (base_fill, base_fg)
     } else {
-        (base_fill.with_alpha(0.45), base_fg.with_alpha(0.65))
+        (base_fill.faded(0.45), base_fg.faded(0.65))
     };
-    scene.fill_rect(approve_rect, btn_fill, geom.radius_sm());
+    scene.fill_rect(approve_rect, btn_fill, geom.capsule(approve_rect.h));
 
     if !armed && !reduced_motion && !is_applying && active.arm_delay_ms > 0 {
         let elapsed = now_ms.saturating_sub(active.opened_at_ms);
@@ -1709,8 +1689,8 @@ fn render_dialog_footer(
                 approve_rect.w * progress,
                 approve_rect.h,
             ),
-            theme.color(mode, "primary").with_alpha(0.24),
-            geom.radius_sm(),
+            theme.color(mode, "accent").faded(0.24),
+            geom.capsule(approve_rect.h),
         );
     }
 
@@ -1722,9 +1702,9 @@ fn render_dialog_footer(
                 approve_rect.w + 4.0,
                 approve_rect.h + 4.0,
             ),
-            theme.color(mode, "ring"),
+            theme.color(mode, "accent"),
             2.0,
-            geom.radius_sm() + 1.0,
+            geom.capsule(approve_rect.h + 4.0),
             false,
         );
     }
@@ -1754,7 +1734,7 @@ fn render_dialog_footer(
                 - measurer.measure_width(hint_text, xs.size, false),
             approve_rect.y + 8.0,
             hint_text,
-            btn_fg.with_alpha(0.70),
+            btn_fg.faded(0.70),
             xs.size,
             xs.line_height,
             false,
@@ -1781,7 +1761,7 @@ fn render_dialog_footer(
             (approve_rect.x + approve_rect.w - mw).max(rect.x),
             approve_rect.y + approve_rect.h + u,
             msg,
-            theme.color(mode, "muted-foreground"),
+            theme.color(mode, "ink-3"),
             xs.size,
             xs.line_height,
             false,
@@ -1804,7 +1784,7 @@ fn draw_field_row(
             row.x,
             row.y + 3.0,
             row.label,
-            theme.color(mode, "muted-foreground"),
+            theme.color(mode, "ink-3"),
             sm.size,
             sm.line_height,
             false,
@@ -1842,8 +1822,8 @@ fn draw_risk_tag(
         PermissionRisk::Plain => return,
     };
     let color = match risk {
-        PermissionRisk::High => theme.color(mode, "status-error"),
-        PermissionRisk::Elevated => theme.color(mode, "status-warning"),
+        PermissionRisk::High => theme.color(mode, "err"),
+        PermissionRisk::Elevated => theme.color(mode, "warn"),
         PermissionRisk::Plain => return,
     };
     let xs = type_metrics(theme.geometry().text_base, TypeStep::Xs);

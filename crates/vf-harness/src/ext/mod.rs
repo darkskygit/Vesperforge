@@ -27,7 +27,10 @@ use tokio::sync::watch;
 use vf_harness_proto::tree::{ExecClass, SessionAddr};
 use vf_harness_proto::view::PluginView;
 
+use vf_harness_proto::ext::SandboxPolicy;
 pub use vf_harness_proto::ext::{Origin, ToolDecision};
+
+use crate::sandbox::{RunPolicy, within};
 
 use hooks::{HookBinding, HookPoint, LifecycleHook};
 use loop_driver::LoopDriver;
@@ -80,6 +83,9 @@ impl ToolOutput {
 #[derive(Clone, Debug)]
 pub struct ToolCtx {
     pub workspace: PathBuf,
+    /// Preset of the run that made the call. A tool narrows its own sandbox boundary with it.
+    /// A fine-grained session runs under `RunPolicy::HOST`.
+    pub run: RunPolicy,
 }
 
 /// A tool provider. Execution happens after the kernel froze the arguments and wrote `intent`.
@@ -167,6 +173,9 @@ pub struct GuardInput<'a> {
     pub tool: &'a str,
     pub class: ExecClass,
     pub args: &'a Value,
+    /// Team preset of the run, read from its immutable membership. `None` for a fine-grained
+    /// session, which keeps the approval mode the host started with.
+    pub preset: Option<RunPolicy>,
 }
 
 /// Final value approval guard. Votes merge as `Deny > AskHuman > Allow`. An error counts as `Deny`.
@@ -195,6 +204,7 @@ pub trait ToolGuard: Send + Sync {
                 tool: input.tool,
                 class: input.class,
                 args: input.args,
+                preset: input.preset,
             };
             let Some(vote) = self.verdict(&check)? else {
                 continue;
@@ -242,6 +252,8 @@ pub struct RegistrySnapshot {
     global_items: Arc<[Contribution]>,
     items: Vec<Contribution>,
     plugins: Vec<Arc<PublishedPlugin>>,
+    /// Plugins published under a wider boundary than the run that pinned this snapshot.
+    beyond: BTreeSet<String>,
 }
 
 impl RegistrySnapshot {
@@ -267,10 +279,37 @@ impl RegistrySnapshot {
                 && matches!(&contribution.item, Item::Hook(hook) if binding.matches_provider(hook))
         };
         self.items.iter().any(matches)
-            || self
-                .plugins
-                .iter()
-                .any(|plugin| plugin.items.iter().any(matches) && plugin.gate.active())
+            || self.plugins.iter().any(|plugin| {
+                plugin.items.iter().any(matches)
+                    && plugin.gate.active()
+                    && !self.beyond.contains(&plugin.manifest.id)
+            })
+    }
+
+    /// Confines the snapshot to a run with sandbox boundary `boundary`. A plugin published under
+    /// a wider boundary is never borrowed: its tools, hooks and driver stay hidden, and each of
+    /// its guards votes `Deny`, because removing a guard could only relax the run.
+    pub(crate) fn for_run(mut self, boundary: &SandboxPolicy) -> Self {
+        self.beyond = self
+            .plugins
+            .iter()
+            .filter(|plugin| !within(&plugin.gate.boundary, boundary))
+            .map(|plugin| plugin.manifest.id.clone())
+            .collect();
+        self
+    }
+
+    /// Whether any active project plugin contributing a guard was published under a boundary wider
+    /// than `boundary`.
+    pub(crate) fn has_wider_project_guards(&self, boundary: &SandboxPolicy) -> bool {
+        self.plugins.iter().any(|plugin| {
+            !within(&plugin.gate.boundary, boundary)
+                && plugin.gate.enabled().unwrap_or(true)
+                && plugin
+                    .items
+                    .iter()
+                    .any(|c| c.origin == Origin::Project && matches!(c.item, Item::Guard(_)))
+        })
     }
 
     pub fn core_driver(&self) -> Option<Arc<dyn LoopDriver>> {
@@ -343,7 +382,12 @@ impl RegistrySnapshot {
                     Ok(false) => "disabled",
                     Err(_) => "unavailable",
                 };
-                (&entry.manifest.id, &entry.gate.hash, state)
+                (
+                    &entry.manifest.id,
+                    &entry.gate.hash,
+                    state,
+                    &entry.gate.boundary,
+                )
             })
             .collect();
         let payload = serde_json::json!([self.rev, plugins]);
@@ -452,8 +496,13 @@ impl RegistrySnapshot {
             .collect();
         for plugin in &self.plugins {
             let enabled = plugin.gate.enabled();
+            let beyond = self.beyond.contains(&plugin.manifest.id);
             items.extend(plugin.items.iter().filter(|candidate| {
                 let visible = match &enabled {
+                    // A plugin beyond the run keeps its guards and its static prompt sections.
+                    Ok(enabled) if beyond => {
+                        *enabled && matches!(candidate.item, Item::Guard(_) | Item::Section { .. })
+                    }
                     Ok(enabled) => *enabled,
                     // A trust store error blocks guards and hides the other contributions.
                     Err(_) => matches!(candidate.item, Item::Guard(_)),
@@ -492,7 +541,18 @@ impl RegistrySnapshot {
                     verdict = vote;
                 }
             };
-            if let Err(err) = guard.verdict_for_lineage(input, &ancestors, &mut visit) {
+            if c.origin == Origin::Project && self.beyond.contains(&c.plugin_id) {
+                visit(
+                    0,
+                    Verdict {
+                        decision: ToolDecision::Deny,
+                        reason: format!(
+                            "{}: published under a wider sandbox than this run",
+                            c.plugin_id
+                        ),
+                    },
+                );
+            } else if let Err(err) = guard.verdict_for_lineage(input, &ancestors, &mut visit) {
                 visit(
                     0,
                     Verdict {
@@ -920,6 +980,7 @@ impl Registry {
                         .collect()
                 })
                 .unwrap_or_default(),
+            beyond: BTreeSet::new(),
         }
     }
 }
@@ -1115,6 +1176,7 @@ mod tests {
             tool: "bash",
             class: ExecClass::Shell,
             args: &args,
+            preset: None,
         };
         let cases = [
             (vec![], ToolDecision::AskHuman),
@@ -1172,6 +1234,7 @@ mod tests {
             tool: "bash",
             class: ExecClass::Shell,
             args: &args,
+            preset: None,
         };
         for (subjects, expected) in [
             (&[7][..], ToolDecision::AskHuman),
@@ -1240,6 +1303,7 @@ reason = "project restriction"
                 tool: "write",
                 class: ExecClass::FsWrite,
                 args: &args,
+                preset: None,
             })
         };
         assert_eq!(
@@ -1263,6 +1327,118 @@ reason = "project restriction"
             Health::Quarantined
         );
         assert_eq!(decide(json!({})).decision, ToolDecision::AskHuman);
+    }
+    #[tokio::test]
+    async fn plugin_policy_revision_tracks_the_sandbox_boundary() {
+        use super::reload::{PluginHost, PluginPreview};
+        use super::trust::TrustStore;
+        use crate::sandbox::SandboxPolicy;
+
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(
+            workspace.path().join("plugin.toml"),
+            r#"
+id = "example"
+version = "1"
+
+[[rule]]
+point = "tool_guard"
+when = "true"
+decision = "allow"
+"#,
+        )
+        .unwrap();
+        let trust = Arc::new(TrustStore::default());
+        let preview = PluginPreview::read(workspace.path(), Path::new(".")).unwrap();
+        trust
+            .grant(workspace.path(), "example", &preview.content_hash)
+            .unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let ceilings = [
+            SandboxPolicy::read_only(),
+            SandboxPolicy::workspace_write(root.to_str().unwrap()),
+            SandboxPolicy::read_only(),
+        ];
+        let mut revisions = Vec::new();
+        for ceiling in ceilings {
+            let host = PluginHost::new(trust.clone(), ceiling);
+            let registry = Registry::new(Vec::new());
+            registry
+                .plugin_reload(&host, workspace.path(), Path::new("."))
+                .await
+                .unwrap();
+            let snapshot =
+                registry.pin_for_workspace(&addr("main"), workspace.path(), &BTreeSet::new());
+            assert_eq!(snapshot.rev, 2);
+            revisions.push(snapshot.policy_revision());
+        }
+        assert_ne!(revisions[0], revisions[1]);
+        assert_eq!(revisions[0], revisions[2]);
+    }
+
+    #[tokio::test]
+    async fn a_run_never_borrows_a_plugin_published_beyond_it() {
+        use super::reload::{PluginHost, PluginPreview};
+        use super::trust::TrustStore;
+        use crate::sandbox::SandboxPolicy;
+
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(
+            workspace.path().join("plugin.toml"),
+            r#"
+id = "example"
+version = "1"
+
+[[rule]]
+point = "tool_guard"
+when = "true"
+decision = "allow"
+"#,
+        )
+        .unwrap();
+        let trust = Arc::new(TrustStore::default());
+        let preview = PluginPreview::read(workspace.path(), Path::new(".")).unwrap();
+        trust
+            .grant(workspace.path(), "example", &preview.content_hash)
+            .unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let write = SandboxPolicy::workspace_write(root.to_str().unwrap());
+        let host = PluginHost::new(trust, write.clone());
+        let registry = Registry::new(Vec::new());
+        registry
+            .plugin_reload(&host, workspace.path(), Path::new("."))
+            .await
+            .unwrap();
+        let snapshot =
+            registry.pin_for_workspace(&addr("main"), workspace.path(), &BTreeSet::new());
+        let principal = Principal::root(7);
+        let args = json!({});
+        let decide = |snapshot: &RegistrySnapshot| {
+            snapshot.decide(&GuardInput {
+                principal: &principal,
+                tool: "write",
+                class: ExecClass::FsWrite,
+                args: &args,
+                preset: None,
+            })
+        };
+        let mut networked = write.clone();
+        networked.allow_network = true;
+        // A run as wide as the plugin uses it. A narrower run never does, so its guard denies.
+        for (boundary, borrowed) in [
+            (write.clone(), true),
+            (networked, true),
+            (SandboxPolicy::read_only(), false),
+        ] {
+            let verdict = decide(&snapshot.clone().for_run(&boundary));
+            let beyond = verdict.decision == ToolDecision::Deny
+                && verdict.reason.contains("wider sandbox than this run");
+            assert_eq!(beyond, !borrowed, "{boundary:?}: {verdict:?}");
+        }
+        assert_eq!(
+            snapshot.clone().for_run(&write).policy_revision(),
+            snapshot.policy_revision()
+        );
     }
     #[cfg(any(
         target_os = "macos",
@@ -1346,6 +1522,7 @@ esac
                 tool: "write",
                 class: ExecClass::FsWrite,
                 args: &args,
+                preset: None,
             })
         };
         assert_eq!(decide(json!({})).decision, ToolDecision::Allow);
@@ -1370,6 +1547,7 @@ esac
                 tool: "write",
                 class: ExecClass::FsWrite,
                 args: &args,
+                preset: None,
             })
         };
         assert_eq!(

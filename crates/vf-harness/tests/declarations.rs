@@ -26,7 +26,7 @@ version = "1"
 card = "#276089"
 
 [theme.geometry]
-radius = 12
+radius-card = 12
 
 [[command]]
 name = "review"
@@ -81,6 +81,7 @@ impl Fixture {
                 data_dir: data.path().into(),
                 model: Arc::new(FixtureModel),
                 registry: Arc::new(Registry::new(Vec::new())),
+                streams: None,
             },
             host,
         )
@@ -336,11 +337,12 @@ async fn theme_self_checks_are_bounded_and_recoverable_after_removal() {
     let updated = PLUGIN
         .replace(
             "[theme.colors]\n",
-            &format!(
-                "[theme.colors]\nring0-bar = \"#000000\"\nbackground = \"{private_override}\"\n"
-            ),
+            &format!("[theme.colors]\npaper = \"{private_override}\"\n"),
         )
-        .replace("radius = 12", "radius = 12\npanel-bottom-height = 600");
+        .replace(
+            "radius-card = 12",
+            "radius-card = 12\npanel-bottom-height = 600\nhost-island-height = 64",
+        );
     fs::write(&manifest, updated).unwrap();
     let recovery = fixture
         .kernel
@@ -363,8 +365,8 @@ async fn theme_self_checks_are_bounded_and_recoverable_after_removal() {
     assert_eq!(second["theme_diagnostics"], recovery["theme_diagnostics"]);
     for mode in ["light", "dark"] {
         for (code, token) in [
-            ("invalid_color", "background"),
-            ("token_locked", "ring0-bar"),
+            ("invalid_color", "paper"),
+            ("token_locked", "host-island-height"),
             ("geometry_clamped", "panel-bottom-height"),
         ] {
             assert!(diagnostics.contains(&json!({"code": code, "token": token, "theme": mode})));
@@ -522,6 +524,7 @@ sandbox = "workspace-write"
                 data_dir: data.path().into(),
                 model: Arc::new(FixtureModel),
                 registry: Arc::new(Registry::new(Vec::new())),
+                streams: None,
             },
             host,
         )

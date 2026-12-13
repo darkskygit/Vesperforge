@@ -8,7 +8,7 @@
 mod history;
 mod validate;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use assetpack::Hash32;
@@ -16,8 +16,8 @@ use rusqlite::{Connection, Transaction, params};
 use serde::{Deserialize, Serialize};
 use vf_harness_proto::tree::{Branch, Node, SessionAddr};
 
-use super::{Prepared, prepare, save, store};
-use crate::kernel::{KernelError, LIVE, SessionKernel, layout, tree};
+use super::{Prepared, prepare, save};
+use crate::kernel::{KernelError, LIVE, SessionKernel, db, layout, tree};
 
 const MAGIC: &[u8; 8] = b"VFSESS\0\x01";
 const MAX_ARCHIVE: usize = 512 * 1024 * 1024;
@@ -152,6 +152,37 @@ impl SessionKernel {
             .ok_or_else(|| invalid("workspace is not UTF-8"))?;
         self.write(|tx| manifest.insert(tx, root, &prepared))
     }
+
+    /// Copies the committed path from the root to `node` on `addr` into a fresh session in a
+    /// caller-selected workspace. The source may keep running: one transaction reads the path
+    /// and writes the copy. The copy holds history only. It has no run, approval, grant, file
+    /// write record, team membership, inbox or session plugin state, and attachments share the
+    /// stored content by hash.
+    pub fn copy_path(
+        &self,
+        addr: &SessionAddr,
+        node: i64,
+        cwd: PathBuf,
+    ) -> Result<SessionAddr, KernelError> {
+        let cwd = layout::normalized_workspace(&cwd)?;
+        let root = cwd
+            .to_str()
+            .ok_or_else(|| invalid("workspace is not UTF-8"))?;
+        self.write(|tx| Self::copy_path_in_tx(tx, addr, node, root))
+    }
+
+    /// `copy_path` inside the caller's write transaction, with `root` the normalized workspace
+    /// of the copy.
+    pub(in crate::kernel) fn copy_path_in_tx(
+        tx: &Transaction<'_>,
+        addr: &SessionAddr,
+        node: i64,
+        root: &str,
+    ) -> Result<SessionAddr, KernelError> {
+        let mut manifest = Manifest::read_path(tx, addr, node)?;
+        manifest.validate()?;
+        manifest.insert(tx, root, &[])
+    }
 }
 
 impl Manifest {
@@ -173,58 +204,73 @@ impl Manifest {
             [id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        let branches = tree::branches(conn, id, uid)?;
-        let mut nodes = Vec::new();
-        let mut stmt = conn.prepare(
-            "SELECT id, json_valid(meta_json) FROM node WHERE session_id = ?1 ORDER BY id",
-        )?;
-        let mut rows = stmt.query([id])?;
-        while let Some(row) = rows.next()? {
-            if nodes.len() >= MAX_ROWS || row.get::<_, Option<bool>>(1)? == Some(false) {
-                return Err(invalid("too many nodes or malformed node metadata"));
-            }
-            let mut node = tree::node(conn, uid, row.get(0)?)?;
-            if row.get::<_, Option<bool>>(1)?.is_some() && node.meta.is_none() {
-                return Err(invalid("unreadable node metadata"));
-            }
-            history::collect(conn, &mut node)?;
-            nodes.push(node);
-        }
-        let generations = conn
-            .prepare(
-                "SELECT id, registry_rev, provider, protocol, model, weights_digest,
-                    tokens_in, tokens_out, cache_read, cache_write
-             FROM generation WHERE session_id = ?1 ORDER BY id",
-            )?
-            .query_map([id], |r| {
-                Ok(Generation {
-                    id: r.get(0)?,
-                    registry_rev: r.get(1)?,
-                    provider: r.get(2)?,
-                    protocol: r.get(3)?,
-                    model: r.get(4)?,
-                    weights_digest: r.get(5)?,
-                    tokens_in: r.get(6)?,
-                    tokens_out: r.get(7)?,
-                    cache_read: r.get(8)?,
-                    cache_write: r.get(9)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        let state = conn.prepare(
-            "SELECT NULL, plugin_id, state_key, value_json FROM session_kv WHERE session_id = ?1
-             UNION ALL SELECT p.node_id, p.plugin_id, p.state_key, p.value_json
-             FROM plugin_state_patch p JOIN node n ON n.id = p.node_id WHERE n.session_id = ?1
-             ORDER BY 1, 2, 3")?
-            .query_map([id], |r| Ok(State {
-                node: r.get(0)?, plugin: r.get(1)?, key: r.get(2)?, value_json: r.get(3)?,
-            }))?.collect::<rusqlite::Result<_>>()?;
+        let rows = conn
+            .prepare("SELECT id, json_valid(meta_json) FROM node WHERE session_id = ?1 ORDER BY id")?
+            .query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<bool>>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(Self {
             session: uid.into(),
             title,
             active_branch,
             created_ms,
-            branches,
+            branches: tree::branches(conn, id, uid)?,
+            nodes: nodes(conn, uid, rows)?,
+            generations: generations(conn, id)?,
+            state: state(conn, id)?,
+        })
+    }
+
+    /// The root to `node` on the committed path of `addr`, as one untitled `main` branch.
+    /// Other branches, session plugin state and links to other branches stay behind.
+    fn read_path(conn: &Connection, addr: &SessionAddr, node: i64) -> Result<Self, KernelError> {
+        let id = tree::session(conn, &addr.session)?.id;
+        let head = tree::branch(conn, id, addr)?.head;
+        let mut rows = conn
+            .prepare_cached(
+                "WITH RECURSIVE up(id) AS (
+                    SELECT ?1
+                    UNION ALL SELECT n.parent_id FROM node n JOIN up ON n.id = up.id
+                    WHERE n.parent_id IS NOT NULL
+                ) SELECT n.id, json_valid(n.meta_json) FROM node n JOIN up USING (id)
+                  WHERE n.session_id = ?2 ORDER BY n.id",
+            )?
+            .query_map(params![head, id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<bool>>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let end = rows
+            .iter()
+            .position(|(row, _)| *row == node)
+            .ok_or_else(|| KernelError::NotFound(format!("node {node} is not on this path")))?;
+        rows.truncate(end + 1);
+        let mut nodes = nodes(conn, &addr.session, rows)?;
+        for n in &mut nodes {
+            if let Some(meta) = n.meta.as_mut().and_then(serde_json::Value::as_object_mut) {
+                meta.remove("subtask_branch");
+                meta.remove("adopted_from");
+                if meta.is_empty() {
+                    n.meta = None;
+                }
+            }
+        }
+        let ids: HashSet<i64> = nodes.iter().map(|n| n.id).collect();
+        let used: HashSet<i64> = nodes.iter().filter_map(|n| n.gen_id).collect();
+        let mut generations = generations(conn, id)?;
+        generations.retain(|g| used.contains(&g.id));
+        let mut state = state(conn, id)?;
+        state.retain(|s| s.node.is_some_and(|n| ids.contains(&n)));
+        let now = db::now_ms();
+        Ok(Self {
+            session: addr.session.clone(),
+            title: String::new(),
+            active_branch: "main".into(),
+            created_ms: now,
+            branches: vec![Branch {
+                session_uid: addr.session.clone(),
+                id: "main".into(),
+                name: "main".into(),
+                head_node_id: Some(node),
+                rev: 0,
+                updated_ms: now,
+            }],
             nodes,
             generations,
             state,
@@ -241,15 +287,27 @@ impl Manifest {
             session: uuid::Uuid::now_v7().to_string(),
             branch: self.active_branch,
         };
+        let (title_source, title_attempted) = if self.title.trim().is_empty() {
+            ("empty", 0)
+        } else {
+            ("user", 1)
+        };
         tx.execute(
-            "INSERT INTO session (uid, workspace_root, title, active_branch, created_ms)
-                    VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![addr.session, root, self.title, addr.branch, self.created_ms],
+            "INSERT INTO session (uid, workspace_root, title, active_branch, created_ms, title_source, title_attempted)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                addr.session,
+                root,
+                self.title,
+                addr.branch,
+                self.created_ms,
+                title_source,
+                title_attempted
+            ],
         )?;
         let session = tx.last_insert_rowid();
-        let content = store(tx)?;
         for file in files {
-            save(&content, file)?;
+            save(tx, file)?;
         }
         let mut gens = HashMap::new();
         for g in self.generations {
@@ -350,4 +408,77 @@ impl Manifest {
         }
         Ok(addr)
     }
+}
+
+/// Reads each node and turns its local ledgers into inert history. Each row carries
+/// `json_valid(meta_json)`, which is NULL when the node has no metadata.
+fn nodes(
+    conn: &Connection,
+    uid: &str,
+    rows: Vec<(i64, Option<bool>)>,
+) -> Result<Vec<Node>, KernelError> {
+    if rows.len() > MAX_ROWS {
+        return Err(invalid("too many nodes"));
+    }
+    let mut nodes = Vec::with_capacity(rows.len());
+    for (id, valid) in rows {
+        if valid == Some(false) {
+            return Err(invalid("malformed node metadata"));
+        }
+        let mut node = tree::node(conn, uid, id)?;
+        if valid.is_some() && node.meta.is_none() {
+            return Err(invalid("unreadable node metadata"));
+        }
+        // An archive carries no image sizes. The destination reads them from the bytes, and a
+        // path copy shares the stored content and its size by hash.
+        for blob in &mut node.blobs {
+            blob.image_size = None;
+        }
+        history::collect(conn, &mut node)?;
+        nodes.push(node);
+    }
+    Ok(nodes)
+}
+
+fn generations(conn: &Connection, session: i64) -> Result<Vec<Generation>, KernelError> {
+    Ok(conn
+        .prepare(
+            "SELECT id, registry_rev, provider, protocol, model, weights_digest,
+                tokens_in, tokens_out, cache_read, cache_write
+             FROM generation WHERE session_id = ?1 ORDER BY id",
+        )?
+        .query_map([session], |r| {
+            Ok(Generation {
+                id: r.get(0)?,
+                registry_rev: r.get(1)?,
+                provider: r.get(2)?,
+                protocol: r.get(3)?,
+                model: r.get(4)?,
+                weights_digest: r.get(5)?,
+                tokens_in: r.get(6)?,
+                tokens_out: r.get(7)?,
+                cache_read: r.get(8)?,
+                cache_write: r.get(9)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn state(conn: &Connection, session: i64) -> Result<Vec<State>, KernelError> {
+    Ok(conn
+        .prepare(
+            "SELECT NULL, plugin_id, state_key, value_json FROM session_kv WHERE session_id = ?1
+             UNION ALL SELECT p.node_id, p.plugin_id, p.state_key, p.value_json
+             FROM plugin_state_patch p JOIN node n ON n.id = p.node_id WHERE n.session_id = ?1
+             ORDER BY 1, 2, 3",
+        )?
+        .query_map([session], |r| {
+            Ok(State {
+                node: r.get(0)?,
+                plugin: r.get(1)?,
+                key: r.get(2)?,
+                value_json: r.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
 }

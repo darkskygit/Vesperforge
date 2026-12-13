@@ -108,6 +108,7 @@ impl Harness {
                 data_dir: data.path().into(),
                 model: model.clone(),
                 registry: registry.clone(),
+                streams: None,
             },
             host.clone(),
         )

@@ -27,6 +27,7 @@ use vf_harness::kernel::model::{
     ModelTurn, ToolCallReq, Usage,
 };
 use vf_harness::kernel::{KernelConfig, SessionKernel, db};
+use vf_harness::sandbox::RunPolicy;
 use vf_harness_proto::events::KernelCommand;
 use vf_harness_proto::tree::{ExecClass, OpId, SessionAddr};
 
@@ -76,6 +77,13 @@ impl Model for ScriptModel {
                 ..ModelTurn::default()
             };
             match last {
+                // A handoff request asks for a note with every section.
+                Some(Message::User { text, .. }) if text.contains("## Do not redo") => {
+                    turn.text = vf_harness::kernel::handoff::SECTIONS
+                        .iter()
+                        .map(|title| format!("## {title}\nNone\n"))
+                        .collect();
+                }
                 Some(Message::User { text, .. }) if text == "hello" => {
                     sink(Delta::Reasoning("think".to_owned()));
                     sink(Delta::Text("hi ".to_owned()));
@@ -289,6 +297,7 @@ fn start_with_script(
         data_dir: dir.to_path_buf(),
         model: model.clone(),
         registry: registry.clone(),
+        streams: None,
     })
     .unwrap();
     Harness {
@@ -2000,6 +2009,7 @@ async fn http_mcp_reattach_and_disconnect_close_only_their_overlay() {
     let mark = mock.calls.lock().unwrap().len();
     let ctx = ToolCtx {
         workspace: dir.path().to_owned(),
+        run: RunPolicy::HOST,
     };
     assert_eq!(
         old.call(json!({}), &ctx).await,
