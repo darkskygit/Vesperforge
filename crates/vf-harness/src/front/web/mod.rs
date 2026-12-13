@@ -29,6 +29,7 @@ use vf_harness_proto::rollback::{
     FileRollbackDiffRequest, FileRollbackPreflight, FileRollbackUndoPreflight,
 };
 use vf_harness_proto::tree::SessionAddr;
+use vf_harness_proto::workspace::{ApplyPatchRequest, ApplyPatchResult};
 
 use self::session::{AuthSource, COOKIE_NAME, Sessions};
 use crate::kernel::model::ContextProbeQuery;
@@ -373,6 +374,15 @@ fn router_with_assets(kernel: SessionKernel, web_assets: assets::Source) -> Rout
         )
         .route("/v1/sessions", get(list_sessions).post(open_session))
         .route("/v1/sessions/{session}", patch(update_session))
+        .route("/v1/sessions/{session}/diff", get(session_diff))
+        .route(
+            "/v1/sessions/{session}/worktree",
+            get(session_worktree).delete(remove_session_worktree),
+        )
+        .route(
+            "/v1/sessions/{session}/worktree/apply",
+            post(apply_session_worktree),
+        )
         .route("/v1/sessions/{session}/permissions", post(set_permissions))
         .route("/v1/commands", post(command))
         .route("/v1/sessions/{session}/branches/{branch}", get(snapshot))
@@ -390,6 +400,10 @@ fn router_with_assets(kernel: SessionKernel, web_assets: assets::Source) -> Rout
         .route(
             "/v1/teams/{team}/members/{session}/patch",
             get(team_member_patch),
+        )
+        .route(
+            "/v1/teams/{team}/members/{session}/apply-patch",
+            post(apply_team_member_patch),
         )
         .route(
             "/blob",
@@ -435,6 +449,9 @@ struct OpenBody {
     cwd: String,
     #[serde(default)]
     system_prompt: Option<String>,
+    /// Opens the session in an isolated worktree of `cwd` instead of `cwd` itself.
+    #[serde(default)]
+    worktree: bool,
 }
 
 async fn open_session(State(state): State<AppState>, Json(body): Json<OpenBody>) -> Response {
@@ -449,7 +466,12 @@ async fn open_session(State(state): State<AppState>, Json(body): Json<OpenBody>)
         system_prompt: body.system_prompt,
         contributions: Vec::new(),
     };
-    match state.kernel.open(cwd, host).await {
+    let opened = if body.worktree {
+        state.kernel.open_isolated(cwd, host).await
+    } else {
+        state.kernel.open(cwd, host).await
+    };
+    match opened {
         Ok(addr) => Json(addr).into_response(),
         Err(err) => error(err),
     }
@@ -719,6 +741,92 @@ async fn events(
     Sse::new(body)
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+/// The changes in a session's workspace against its base, for the changes view.
+async fn session_diff(State(state): State<AppState>, Path(session): Path<String>) -> Response {
+    blocking_query(move || state.kernel.session_diff(&session)).await
+}
+
+/// The isolated workspace a session works in.
+async fn session_worktree(State(state): State<AppState>, Path(session): Path<String>) -> Response {
+    blocking_query(move || state.kernel.session_worktree(&session)).await
+}
+
+/// Removes the session's own isolated workspace.
+async fn remove_session_worktree(
+    State(state): State<AppState>,
+    Path(session): Path<String>,
+) -> Response {
+    blocking_query(move || {
+        state
+            .kernel
+            .remove_session_worktree(&session)
+            .map(|()| json!({ "removed": true }))
+    })
+    .await
+}
+
+/// Reads an optional `ApplyPatchRequest`. An empty body applies.
+fn apply_request(body: &[u8]) -> Result<ApplyPatchRequest, Response> {
+    if body.is_empty() {
+        return Ok(ApplyPatchRequest::default());
+    }
+    serde_json::from_slice(body)
+        .map_err(|err| error(KernelError::Invalid(format!("invalid apply request: {err}"))))
+}
+
+/// A patch that applied, or a dry run that would apply, is `200`. A refusal is `409` with the
+/// conflicting files, and nothing was written.
+fn apply_response(result: Result<ApplyPatchResult, KernelError>) -> Response {
+    match result {
+        Ok(result) => {
+            let status = if result.applied
+                || (result.dry_run && result.conflicts.is_empty() && result.message.is_empty()) {
+                StatusCode::OK
+            } else {
+                StatusCode::CONFLICT
+            };
+            (status, [(header::CACHE_CONTROL, "no-store")], Json(result)).into_response()
+        }
+        Err(err) => error(err),
+    }
+}
+
+/// Applies a member's patch to the team's shared workspace, or only checks it.
+async fn apply_team_member_patch(
+    State(state): State<AppState>,
+    Path((team, session)): Path<(i64, String)>,
+    body: Bytes,
+) -> Response {
+    let request = match apply_request(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    apply_response(
+        state
+            .kernel
+            .apply_team_member_patch(team, &session, request.dry_run)
+            .await,
+    )
+}
+
+/// Applies a session's own worktree patch to the workspace it came from, or only checks it.
+async fn apply_session_worktree(
+    State(state): State<AppState>,
+    Path(session): Path<String>,
+    body: Bytes,
+) -> Response {
+    let request = match apply_request(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    apply_response(
+        state
+            .kernel
+            .apply_session_worktree(&session, request.dry_run)
+            .await,
+    )
 }
 
 /// Exports a team member's workspace copy patch against its base as a unified diff.

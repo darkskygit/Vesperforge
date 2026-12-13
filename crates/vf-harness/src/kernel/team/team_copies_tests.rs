@@ -195,7 +195,7 @@ async fn failure_never_writes_shared_root() {
     let mut changed = large.clone();
     *changed.last_mut().unwrap() = b'b';
     std::fs::write(root.join("large.txt"), &changed).unwrap();
-    let patch = kernel.export_patch(&kept).unwrap();
+    let patch = String::from_utf8(kernel.export_patch(&kept).unwrap()).unwrap();
     let added = |name: &str| {
         format!(
             "diff --git a/{name} b/{name}\nnew file mode 100644\n--- /dev/null\n+++ b/{name}\n\
@@ -218,4 +218,157 @@ async fn failure_never_writes_shared_root() {
     assert_eq!(patch, expected);
     assert_eq!(files(&copies.join(&kept).join("base")), original);
     assert_eq!(files(&shared), original);
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn git_copies_and_session_worktrees_apply_fail_closed_and_clean_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    git(&shared, &["init", "--quiet", "-b", "main"]);
+    std::fs::write(shared.join(".gitignore"), "target/\n").unwrap();
+    std::fs::write(shared.join("notes.txt"), "one\ntwo\n").unwrap();
+    git(&shared, &["add", "-A"]);
+    git(&shared, &["commit", "--quiet", "-m", "init"]);
+    std::fs::create_dir_all(shared.join("target")).unwrap();
+    std::fs::write(shared.join("target/cache"), "built").unwrap();
+    let (_open, gate) = watch::channel(false);
+    let kernel = builtin::start_kernel(
+        dir.path().join("data"),
+        Arc::new(Script { open: gate }),
+        PermissionMode::Ask,
+        None,
+    )
+    .unwrap();
+
+    // A member copy of a repository is a worktree without the build output.
+    let lead = kernel.open(shared.clone(), HostInjection::default()).await.unwrap();
+    let member = kernel.open(shared.clone(), HostInjection::default()).await.unwrap();
+    let root = kernel.prepare_copy(&member.session, &shared).await.unwrap();
+    assert!(root.join(".git").is_file());
+    assert!(!root.join("target").exists());
+    let mut conn = db::open(&dir.path().join("data/harness.sqlite")).unwrap();
+    db::write_tx(&mut conn, |tx| {
+        let lead = crate::kernel::tree::session(tx, &lead.session)?.id;
+        let member = crate::kernel::tree::session(tx, &member.session)?.id;
+        tx.execute(
+            "INSERT INTO team (id, lead_session_id, preset, budget) VALUES (1, ?1, 'workspace_write', '{}')",
+            [lead],
+        )?;
+        for session in [lead, member] {
+            tx.execute("INSERT INTO member (session_id, team_id) VALUES (?1, 1)", [session])?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    std::fs::write(root.join("notes.txt"), "one\nTWO\n").unwrap();
+    std::fs::write(root.join("added.txt"), "hi\n").unwrap();
+    let changes = kernel.copy_changes(&member.session).unwrap().unwrap();
+    assert_eq!(changes, [("added.txt".to_owned(), "added"), ("notes.txt".to_owned(), "modified")]);
+    let view = kernel.session_diff(&member.session).unwrap();
+    assert_eq!(view.files.len(), 2);
+
+    // A dirty touched file refuses the patch and leaves the shared root as it was.
+    std::fs::write(shared.join("notes.txt"), "one\ntwo\nmine\n").unwrap();
+    let refused = kernel.apply_team_member_patch(1, &member.session, false).await.unwrap();
+    assert!(!refused.applied);
+    assert_eq!(refused.conflicts, ["notes.txt"]);
+    assert_eq!(std::fs::read_to_string(shared.join("notes.txt")).unwrap(), "one\ntwo\nmine\n");
+    assert!(!shared.join("added.txt").exists());
+    git(&shared, &["checkout", "--", "notes.txt"]);
+    let applied = kernel.apply_team_member_patch(1, &member.session, false).await.unwrap();
+    assert!(applied.applied, "{applied:?}");
+    assert_eq!(std::fs::read_to_string(shared.join("notes.txt")).unwrap(), "one\nTWO\n");
+    assert_eq!(
+        kernel.apply_team_member_patch(2, &member.session, false).await.unwrap_err().code(),
+        "not_found"
+    );
+    kernel.remove_copy(&member.session).unwrap();
+    assert!(!root.exists());
+    git(&shared, &["reset", "--quiet", "--hard"]);
+    std::fs::remove_file(shared.join("added.txt")).unwrap();
+
+    // A session opened in a worktree reports it, diffs against its base and leaves when
+    // archived clean. A dirty one stays until it is removed.
+    let clean = kernel.open_isolated(shared.clone(), HostInjection::default()).await.unwrap();
+    let info = kernel.session_worktree(&clean.session).unwrap();
+    assert_eq!(info.kind, vf_harness_proto::workspace::IsolationKind::Worktree);
+    let clean_root = std::path::PathBuf::from(&info.root);
+    assert!(clean_root.join("notes.txt").is_file());
+    let dirty = kernel.open_isolated(shared.clone(), HostInjection::default()).await.unwrap();
+    let dirty_root = std::path::PathBuf::from(kernel.session_worktree(&dirty.session).unwrap().root);
+    std::fs::write(dirty_root.join("new.txt"), "x\n").unwrap();
+    let view = kernel.session_diff(&dirty.session).unwrap();
+    assert_eq!(view.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["new.txt"]);
+    for addr in [&clean, &dirty] {
+        let update = serde_json::from_value(json!({ "expected_meta_rev": 0, "archived": true })).unwrap();
+        kernel.update_session(&addr.session, update).unwrap();
+    }
+    assert!(!clean_root.exists());
+    assert_eq!(kernel.session_worktree(&clean.session).unwrap_err().code(), "not_found");
+    assert!(dirty_root.join("new.txt").is_file());
+    kernel.remove_session_worktree(&dirty.session).unwrap();
+    assert!(!dirty_root.exists());
+    assert_eq!(git(&shared, &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 1);
+    assert_eq!(git(&shared, &["status", "--porcelain"]), "");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_copy_with_a_binary_change_never_applies_part_of_its_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("notes.txt"), "one\ntwo\n").unwrap();
+    std::fs::write(shared.join("pic.bin"), [0u8, 1, 2]).unwrap();
+    let (_open, gate) = watch::channel(false);
+    let kernel = builtin::start_kernel(
+        dir.path().join("data"),
+        Arc::new(Script { open: gate }),
+        PermissionMode::Ask,
+        None,
+    )
+    .unwrap();
+    let lead = kernel.open(shared.clone(), HostInjection::default()).await.unwrap();
+    let member = kernel.open(shared.clone(), HostInjection::default()).await.unwrap();
+    let root = kernel.prepare_copy(&member.session, &shared).await.unwrap();
+    assert!(root.ends_with("root") && root.parent().unwrap().join("base").is_dir());
+    let mut conn = db::open(&dir.path().join("data/harness.sqlite")).unwrap();
+    db::write_tx(&mut conn, |tx| {
+        let lead = crate::kernel::tree::session(tx, &lead.session)?.id;
+        let member = crate::kernel::tree::session(tx, &member.session)?.id;
+        tx.execute(
+            "INSERT INTO team (id, lead_session_id, preset, budget) VALUES (1, ?1, 'workspace_write', '{}')",
+            [lead],
+        )?;
+        for session in [lead, member] {
+            tx.execute("INSERT INTO member (session_id, team_id) VALUES (?1, 1)", [session])?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    std::fs::write(root.join("notes.txt"), "one\n2\n").unwrap();
+    std::fs::write(root.join("pic.bin"), [0u8, 9, 9]).unwrap();
+    let original = files(&shared);
+    for dry_run in [true, false] {
+        let result = kernel.apply_team_member_patch(1, &member.session, dry_run).await.unwrap();
+        assert!(!result.applied, "{result:?}");
+        assert_eq!(result.conflicts, ["pic.bin"]);
+        assert_eq!(files(&shared), original);
+    }
+    // Without the binary change the text applies.
+    std::fs::write(root.join("pic.bin"), [0u8, 1, 2]).unwrap();
+    let result = kernel.apply_team_member_patch(1, &member.session, false).await.unwrap();
+    assert!(result.applied, "{result:?}");
+    assert_eq!(std::fs::read_to_string(shared.join("notes.txt")).unwrap(), "one\n2\n");
 }

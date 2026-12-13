@@ -6,15 +6,18 @@
 //! view fails and the view refreshes instead of overwriting it.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vf_harness_proto::events::{Envelope, ServerEvent};
 use vf_harness_proto::tree::{Node, NodeKind, SessionAddr};
+use vf_harness_proto::workspace::{ApplyPatchResult, GitDiffView, IsolationKind, WorktreeInfo};
 
 use super::model::{Effort, ModelSelection, TitleInput, TitleTurn};
-use super::{KernelError, LIVE, SessionKernel, team, tree};
+use super::workspace_git::{self, Record};
+use super::{HostInjection, KernelError, LIVE, SessionKernel, team, tree};
 use crate::builtin::guard::PermissionMode;
 use crate::builtin::session::SESSION_TOOLS;
 use crate::ext::ToolOutput;
@@ -63,6 +66,9 @@ pub struct SessionSummary {
     /// The team the row stands for, when the session leads one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team: Option<TeamListing>,
+    /// What the session works in when it has an isolated workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<IsolationKind>,
 }
 
 /// What a team row adds. The row's preview, status and time cover every member, and its preview
@@ -313,6 +319,7 @@ fn summaries(
                         status,
                         updated_ms,
                         team,
+                        isolation: None,
                     },
                 ))
             },
@@ -703,7 +710,7 @@ impl SessionKernel {
             "WHERE archived = ?1 AND (updated_ms < ?2 OR (updated_ms = ?2 AND id < ?3))
              ORDER BY updated_ms DESC, id DESC LIMIT ?4",
         );
-        self.with_db(|conn| {
+        let mut page = self.with_db(|conn| {
             let mut rows = summaries(
                 conn,
                 &sql,
@@ -718,7 +725,11 @@ impl SessionKernel {
                 sessions: rows.into_iter().map(|(_, summary)| summary).collect(),
                 next,
             })
-        })
+        })?;
+        for summary in &mut page.sessions {
+            summary.isolation = self.isolation_of(&summary.uid)?.map(|record| record.kind);
+        }
+        Ok(page)
     }
 
     /// Sets the title or the archive flag a person chose. It fails when the metadata changed
@@ -805,6 +816,13 @@ impl SessionKernel {
             Ok((summary, vec![env]))
         })?;
         self.emit(envs);
+        if update.archived == Some(true) {
+            // The archive has committed. A worktree that stays only costs disk and the person
+            // can still remove it.
+            let _ = self.reclaim_clean_worktree(uid);
+        }
+        let mut summary = summary;
+        summary.isolation = self.isolation_of(uid)?.map(|record| record.kind);
         Ok(summary)
     }
 
@@ -856,6 +874,162 @@ impl SessionKernel {
         })?;
         self.emit(envs);
         Ok(mode)
+    }
+}
+
+/// Isolated session workspaces live in this directory of the data directory, under the session
+/// uid.
+const WORKTREES: &str = "worktrees";
+
+impl SessionKernel {
+    fn worktree_dir(&self, uid: &str) -> Result<PathBuf, KernelError> {
+        uuid::Uuid::parse_str(uid)
+            .map_err(|_| KernelError::Invalid("a worktree is named by a session uid".into()))?;
+        Ok(self.data_dir()?.join(WORKTREES).join(uid))
+    }
+
+    /// The isolated workspace of session `uid`: its own worktree, else its team copy.
+    fn isolation_of(&self, uid: &str) -> Result<Option<Record>, KernelError> {
+        if uuid::Uuid::parse_str(uid).is_err() {
+            return Ok(None);
+        }
+        if let Some(record) = workspace_git::record(&self.worktree_dir(uid)?)? {
+            return Ok(Some(record));
+        }
+        self.copy_record(uid)
+    }
+
+    fn workspace_of(&self, uid: &str) -> Result<String, KernelError> {
+        self.with_db(|conn| {
+            conn.query_row(
+                "SELECT workspace_root FROM session WHERE uid = ?1",
+                [uid],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| KernelError::NotFound(format!("session {uid}")))
+        })
+    }
+
+    /// Opens a session in an isolated copy of `cwd`: a detached Git worktree whose base commit
+    /// holds `cwd` as it is, uncommitted changes included, or a plain copy outside Git. It holds
+    /// the writer lease of `cwd` while it reads and never writes to `cwd`. The copy goes away
+    /// when the session is archived with no change in it, or on `remove_session_worktree`.
+    pub async fn open_isolated(
+        &self,
+        cwd: PathBuf,
+        host: HostInjection,
+    ) -> Result<SessionAddr, KernelError> {
+        let source = cwd.canonicalize()?;
+        workspace_git::refuse_overlap(&self.data_dir()?, &source)?;
+        let uid = uuid::Uuid::now_v7().to_string();
+        let dir = self.worktree_dir(&uid)?;
+        let lease = self.writer_lease(&source).await?;
+        let made = tokio::task::spawn_blocking({
+            let dir = dir.clone();
+            move || workspace_git::isolate(&source, &dir)
+        })
+        .await
+        .map_err(|err| KernelError::Invalid(format!("worktree task failed: {err}")))
+        .flatten();
+        drop(lease);
+        let record = made?;
+        match self.open_as(uid, record.root, host, None).await {
+            Ok((addr, _)) => Ok(addr),
+            Err(err) => {
+                let _ = workspace_git::remove(&dir);
+                Err(err)
+            }
+        }
+    }
+
+    /// The isolated workspace session `uid` works in, its own or its team copy.
+    pub fn session_worktree(&self, uid: &str) -> Result<WorktreeInfo, KernelError> {
+        self.workspace_of(uid)?;
+        self.isolation_of(uid)?
+            .map(|record| record.info())
+            .ok_or_else(|| KernelError::NotFound(format!("session {uid} has no worktree")))
+    }
+
+    /// Removes the own worktree of session `uid`, and for a Git worktree only its own entry in
+    /// the repository. It fails while a run is active in the session. A team copy leaves with
+    /// its member instead.
+    pub fn remove_session_worktree(&self, uid: &str) -> Result<(), KernelError> {
+        let busy: Option<bool> = self.with_db(|conn| {
+            Ok(conn
+                .query_row(
+                    &format!(
+                        "SELECT EXISTS (SELECT 1 FROM run r WHERE r.session_id = s.id AND r.{LIVE})
+                         FROM session s WHERE s.uid = ?1"
+                    ),
+                    [uid],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })?;
+        match busy {
+            None => return Err(KernelError::NotFound(format!("session {uid}"))),
+            Some(true) => {
+                return Err(KernelError::Rejected {
+                    code: "run_active",
+                    message: "a run is active in this session",
+                });
+            }
+            Some(false) => {}
+        }
+        let dir = self.worktree_dir(uid)?;
+        if workspace_git::record(&dir)?.is_none() {
+            return Err(KernelError::NotFound(format!("session {uid} has no worktree")));
+        }
+        workspace_git::remove(&dir)
+    }
+
+    /// Applies the patch of the own isolated workspace of session `uid` to the workspace it was
+    /// made from, under that workspace's writer lease, whole or not at all. A dry run only checks.
+    pub async fn apply_session_worktree(
+        &self,
+        uid: &str,
+        dry_run: bool,
+    ) -> Result<ApplyPatchResult, KernelError> {
+        self.workspace_of(uid)?;
+        let dir = self.worktree_dir(uid)?;
+        let record = workspace_git::record(&dir)?
+            .ok_or_else(|| KernelError::NotFound(format!("session {uid} has no worktree")))?;
+        self.apply_isolation_patch(dir, record.source, dry_run).await
+    }
+
+    /// The changes in the workspace of session `uid`. A worktree of its own or of its team copy
+    /// compares against its base and any other workspace against `HEAD`. A workspace outside Git, or one that is gone,
+    /// gives an empty view.
+    pub fn session_diff(&self, uid: &str) -> Result<GitDiffView, KernelError> {
+        let workspace = PathBuf::from(self.workspace_of(uid)?);
+        let (root, base) = match self.isolation_of(uid)? {
+            Some(record) if record.kind == IsolationKind::Worktree => (record.root, record.base),
+            _ => (workspace, None),
+        };
+        if !root.is_dir() {
+            return Ok(GitDiffView::default());
+        }
+        workspace_git::workspace_diff(&root, base.as_deref())
+    }
+
+    /// Removes the own Git worktree of `uid` when nothing in it differs from its base.
+    fn reclaim_clean_worktree(&self, uid: &str) -> Result<(), KernelError> {
+        let Ok(dir) = self.worktree_dir(uid) else {
+            return Ok(());
+        };
+        let Some(record) = workspace_git::record(&dir)? else {
+            return Ok(());
+        };
+        if record.kind != IsolationKind::Worktree {
+            return Ok(());
+        }
+        let clean = workspace_git::changed_files(&record.root, record.base.as_deref())?
+            .is_some_and(|files| files.is_empty());
+        if clean {
+            workspace_git::remove(&dir)?;
+        }
+        Ok(())
     }
 }
 

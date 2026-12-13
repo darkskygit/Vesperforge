@@ -25,6 +25,7 @@ pub mod sessions;
 mod team;
 mod tool_action;
 mod tree;
+mod workspace_git;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -929,8 +930,20 @@ impl SessionKernel {
         host: HostInjection,
         owner: Option<watch::Sender<()>>,
     ) -> Result<(SessionAddr, Option<HostOverlay>), KernelError> {
+        self.open_as(uuid::Uuid::now_v7().to_string(), cwd, host, owner)
+            .await
+    }
+
+    /// Opens a session under the uid `uid`, which nothing else uses yet.
+    pub(in crate::kernel) async fn open_as(
+        &self,
+        uid: String,
+        cwd: PathBuf,
+        host: HostInjection,
+        owner: Option<watch::Sender<()>>,
+    ) -> Result<(SessionAddr, Option<HostOverlay>), KernelError> {
         let addr = SessionAddr {
-            session: uuid::Uuid::now_v7().to_string(),
+            session: uid,
             branch: "main".to_owned(),
         };
         let prompt_blob = self.store_host_prompt(host.system_prompt.as_deref())?;

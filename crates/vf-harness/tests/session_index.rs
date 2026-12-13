@@ -11,6 +11,7 @@ use vf_harness::kernel::model::{Delta, Model, ModelError, ModelRequest, ModelTur
 use vf_harness::kernel::sessions::{SessionQuery, SessionStatus, SessionSummary, TeamListing};
 use vf_harness::kernel::{HostInjection, KernelConfig, SessionKernel, db};
 use vf_harness_proto::tree::SessionAddr;
+use vf_harness_proto::workspace::IsolationKind;
 
 struct Idle;
 
@@ -486,13 +487,14 @@ fn every_listed_field_reaches_the_wire() {
             members: 2,
             last_from: Some("m".into()),
         }),
+        isolation: Some(IsolationKind::Worktree),
     };
     let wire = serde_json::to_value(&row).unwrap();
     assert_eq!(
         wire,
         json!({"uid": "s", "workspace": "/w", "title": "t", "archived": false, "meta_rev": 2,
             "branch_count": 1, "preview": "p", "status": "asks_you", "updated_ms": 9,
-            "team": {"id": 4, "members": 2, "last_from": "m"}})
+            "team": {"id": 4, "members": 2, "last_from": "m"}, "isolation": "worktree"})
     );
 }
 

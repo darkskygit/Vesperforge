@@ -8,6 +8,7 @@ pub mod rollback;
 pub mod theme;
 pub mod tree;
 pub mod view;
+pub mod workspace;
 
 #[cfg(test)]
 mod phase_two_tests;

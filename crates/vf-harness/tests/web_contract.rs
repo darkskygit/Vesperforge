@@ -138,6 +138,38 @@ const ROUTES: &[ExpectedRoute] = routes![
     ),
     (
         "mod",
+        "GET",
+        "/v1/sessions/{session}/diff",
+        "session_diff",
+        "/v1/sessions/s/diff",
+        Always
+    ),
+    (
+        "mod",
+        "GET",
+        "/v1/sessions/{session}/worktree",
+        "session_worktree",
+        "/v1/sessions/s/worktree",
+        Always
+    ),
+    (
+        "mod",
+        "DELETE",
+        "/v1/sessions/{session}/worktree",
+        "remove_session_worktree",
+        "/v1/sessions/s/worktree",
+        Always
+    ),
+    (
+        "mod",
+        "POST",
+        "/v1/sessions/{session}/worktree/apply",
+        "apply_session_worktree",
+        "/v1/sessions/s/worktree/apply",
+        Always
+    ),
+    (
+        "mod",
         "POST",
         "/v1/commands",
         "command",
@@ -230,6 +262,14 @@ const ROUTES: &[ExpectedRoute] = routes![
         "/v1/teams/{team}/members/{session}/patch",
         "team_member_patch",
         "/v1/teams/1/members/s/patch",
+        Always
+    ),
+    (
+        "mod",
+        "POST",
+        "/v1/teams/{team}/members/{session}/apply-patch",
+        "apply_team_member_patch",
+        "/v1/teams/1/members/s/apply-patch",
         Always
     ),
     ("mod", "POST", "/blob", "put_blob", "/blob", Always),
