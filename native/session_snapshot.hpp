@@ -64,6 +64,9 @@ template<class Sink>
 void export_deepseek(dsv41::Session& state, const dsv41::Model& model,
                      const dsv41::SnapshotIdentity& identity, uint64_t length,
                      std::span<const uint64_t> ends, bool anchor, Sink&& sink) {
+    if (state.is_multimodal()) {
+        throw std::invalid_argument("DeepSeek multimodal sessions cannot export snapshots");
+    }
     if (static_cast<uint64_t>(state.cursor) != length) {
         throw std::invalid_argument("DeepSeek snapshot length mismatch");
     }

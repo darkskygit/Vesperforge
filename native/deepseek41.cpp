@@ -587,6 +587,117 @@ void flush_cone_tail(const Model& model, Session& session, vf::precision::Plan p
     }
 }
 
+Array embed_tokens(const Model& model, std::span<const int32_t> tokens) {
+    const int n = static_cast<int>(tokens.size());
+    auto tok_buf = mx::allocator::malloc(tokens.size() * sizeof(int32_t));
+    std::memcpy(tok_buf.buffer().raw_ptr(), tokens.data(), tokens.size() * sizeof(int32_t));
+    Array tok_arr(std::move(tok_buf), {n}, mx::int32);
+    auto emb = model.weights.embedding(tok_arr, model.key("embed"));
+    if (emb.dtype() != mx::bfloat16) {
+        emb = mx::astype(emb, mx::bfloat16);
+    }
+    return emb;
+}
+
+Array forward_prefill_multimodal(const Model& model,
+                                 Session& session,
+                                 std::span<const int32_t> tokens,
+                                 const Array& embeddings,
+                                 const std::vector<uint8_t>* image_mask,
+                                 const EngramBatchInput* engram_inputs,
+                                 vf::precision::Plan plan,
+                                 bool emit_logits) {
+    vf::precision::check(plan);
+    if (plan != vf::precision::exact) {
+        throw std::invalid_argument("DeepSeek multimodal prefill requires exact precision plan");
+    }
+    const Config& cfg = model.config;
+    const int len = static_cast<int>(tokens.size());
+    if (len <= 0 || embeddings.ndim() != 2 || embeddings.shape(0) != len ||
+        embeddings.shape(1) != cfg.hidden_size) {
+        throw std::invalid_argument("DeepSeek multimodal prefill embeddings shape mismatch");
+    }
+    if (image_mask != nullptr && !image_mask->empty() &&
+        static_cast<int>(image_mask->size()) != len) {
+        throw std::invalid_argument("DeepSeek multimodal image mask length mismatch");
+    }
+    session.check_capacity(len);
+    if (session.cone.active) {
+        flush_cone_tail(model, session, plan);
+    }
+
+    const bool had_turn = session.active_turn.has_value();
+    const uint64_t mark = had_turn ? session.save_step_mark() : session.save_turn_mark();
+    try {
+        session.mark_multimodal();
+        Array emb = embeddings.dtype() == mx::bfloat16
+            ? embeddings
+            : mx::astype(embeddings, mx::bfloat16);
+        auto h = mx::broadcast_to(mx::expand_dims(emb, 1), {len, cfg.hc_mult, cfg.hidden_size});
+        auto pre_mix = make_identity_pre_mix(len, cfg.hc_mult);
+
+        std::vector<Session*> sessions{&session};
+        std::vector<int> start_positions{session.cursor};
+        std::vector<int> lane_lengths{len};
+        std::vector<const std::vector<uint8_t>*> lane_image_masks{
+            (image_mask != nullptr && !image_mask->empty()) ? image_mask : nullptr};
+        std::vector<LaneSharedAttn> shared_attns(1);
+        std::vector<size_t> caller_by_lane;
+        constexpr bool exact_lanes = false;
+        const bool shard_prefill = !stock_indexer_control();
+
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            auto [h_next, pre_next] = run_layer_cohort(
+                model, l, h, pre_mix, sessions,
+                start_positions, lane_lengths, lane_image_masks, shared_attns,
+                engram_inputs, exact_lanes, false, 0, false,
+                caller_by_lane, false, nullptr, false, shard_prefill);
+            h = std::move(h_next);
+            pre_mix = std::move(pre_next);
+            if (((l + 1) % 8) == 0 && l + 1 < cfg.num_layers) {
+                std::vector<Array> step_roots{h, pre_mix};
+                append_state_roots(session, step_roots);
+                mx::async_eval(std::move(step_roots));
+            }
+        }
+
+        for (int t = 0; t < len; ++t) {
+            const bool img = image_mask != nullptr && !image_mask->empty() &&
+                             (*image_mask)[static_cast<size_t>(t)] != 0;
+            session.push_engram_history(tokens[static_cast<size_t>(t)], img);
+        }
+        session.cursor += len;
+
+        Array scores(0.0f);
+        if (emit_logits) {
+            auto hi = mx::slice(h, {len - 1, 0, 0}, {len, cfg.hc_mult, cfg.hidden_size});
+            auto pi = mx::slice(pre_mix, {len - 1, 0}, {len, cfg.hc_mult});
+            scores = final_readout(model, hi, pi, exact_lanes);
+            mx::eval(scores);
+        } else {
+            std::vector<Array> roots;
+            append_state_roots(session, roots);
+            mx::eval(std::move(roots));
+        }
+
+        if (had_turn) {
+            session.commit_step(mark);
+        } else {
+            session.commit_turn(mark);
+        }
+        return scores;
+    } catch (...) {
+        if (had_turn) {
+            session.rollback_step(mark, 0);
+            session.commit_step(mark);
+        } else {
+            session.rollback_turn(mark);
+            session.commit_turn(mark);
+        }
+        throw;
+    }
+}
+
 void forward_prefill_cohort(const Model& model,
                             std::vector<Session*>& caller_sessions,
                             const std::vector<PrefillSegment>& segments,

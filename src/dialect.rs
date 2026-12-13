@@ -188,10 +188,20 @@ pub const BAILING_VISION_CONTROL_IDS: VisionControlIds = VisionControlIds {
 };
 
 /// Returns the default vision control token IDs for dialects that support native vision.
+const DEEPSEEK41_VISION_CONTROL_IDS: VisionControlIds = VisionControlIds {
+    vision_start: 129_264,
+    vision_end: 129_264,
+    image_pad: 129_264,
+    video_start: 129_264,
+    video_end: 129_264,
+    video_pad: 129_264,
+};
+
 pub fn default_vision_control_ids(kind: DialectKind) -> Option<VisionControlIds> {
     match kind {
         DialectKind::Qwen4 | DialectKind::Qwen38 => Some(QWEN_VISION_CONTROL_IDS),
         DialectKind::Bailing => Some(BAILING_VISION_CONTROL_IDS),
+        DialectKind::DeepSeek41 => Some(DEEPSEEK41_VISION_CONTROL_IDS),
         _ => None,
     }
 }
@@ -671,6 +681,9 @@ pub struct MediaPlacement {
 
 /// Returns true when `text` contains a literal vision control marker string for `kind`.
 pub fn contains_literal_vision_marker_for_dialect(kind: DialectKind, text: &str) -> bool {
+    if kind == DialectKind::DeepSeek41 {
+        return text.contains("<｜deepseek_image｜>");
+    }
     if kind == DialectKind::Inkling2 {
         const INKLING2_MARKERS: [&str; 3] = [
             "<|unused_200054|>",
@@ -1295,12 +1308,26 @@ impl Dialect {
             .iter()
             .rposition(|item| matches!(item, HistoryItem::User(_) | HistoryItem::UserParts(_)));
         // Call order of the assistant turn that tool results answer, for reordering.
+        let history_has_media = history.iter().any(|item| match item {
+            HistoryItem::UserParts(parts) | HistoryItem::ToolResultParts { parts, .. } => parts
+                .iter()
+                .any(|p| matches!(p, ContentPart::Image { .. } | ContentPart::Video { .. })),
+            _ => false,
+        });
         let mut pending_calls: Vec<String> = Vec::new();
         let mut i = 0;
         while i < history.len() {
             match &history[i] {
                 HistoryItem::System(_) => {}
                 HistoryItem::User(text) => {
+                    if self.kind == DialectKind::DeepSeek41
+                        && history_has_media
+                        && contains_literal_vision_marker_for_dialect(self.kind, text)
+                    {
+                        return Err(error(
+                            "Literal vision control markers are not allowed in text content",
+                        ));
+                    }
                     self.role(&mut out, "user");
                     out.text(text);
                     if self.kind != DialectKind::DeepSeek41 {
@@ -1309,7 +1336,7 @@ impl Dialect {
                 }
                 HistoryItem::UserParts(parts) => {
                     self.role(&mut out, "user");
-                    self.push_content_parts(&mut out, parts, &mut plan.media)?;
+                    self.push_content_parts(&mut out, parts, &mut plan.media, history_has_media)?;
                     if self.kind != DialectKind::DeepSeek41 {
                         self.end_turn(&mut out);
                     }
@@ -1365,6 +1392,17 @@ impl Dialect {
                         results.sort_by_key(|(call_id, _)| pending_calls.iter().position(|id| id == call_id));
                     }
                     let has_parts = results.iter().any(|(_, b)| matches!(b, ToolBody::Parts(_)));
+                    if self.kind == DialectKind::DeepSeek41 && history_has_media {
+                        for (_, body) in &results {
+                            if let ToolBody::Text(s) = body
+                                && contains_literal_vision_marker_for_dialect(self.kind, s)
+                            {
+                                return Err(error(
+                                    "Literal vision control markers are not allowed in text content",
+                                ));
+                            }
+                        }
+                    }
                     if !has_parts {
                         let text_results: Vec<(&str, &str)> = results
                             .into_iter()
@@ -1382,7 +1420,7 @@ impl Dialect {
                                     match body {
                                         ToolBody::Text(s) => out.text(s),
                                         ToolBody::Parts(parts) => {
-                                            self.push_content_parts(&mut out, parts, &mut plan.media)?;
+                                            self.push_content_parts(&mut out, parts, &mut plan.media, history_has_media)?;
                                         }
                                     }
                                     out.text("\n");
@@ -1399,7 +1437,7 @@ impl Dialect {
                                     match body {
                                         ToolBody::Text(s) => out.text(s),
                                         ToolBody::Parts(parts) => {
-                                            self.push_content_parts(&mut out, parts, &mut plan.media)?;
+                                            self.push_content_parts(&mut out, parts, &mut plan.media, history_has_media)?;
                                         }
                                     }
                                     out.text("\n</tool_response>");
@@ -1413,16 +1451,32 @@ impl Dialect {
                                     match body {
                                         ToolBody::Text(s) => out.text(s),
                                         ToolBody::Parts(parts) => {
-                                            self.push_content_parts(&mut out, parts, &mut plan.media)?;
+                                            self.push_content_parts(&mut out, parts, &mut plan.media, history_has_media)?;
                                         }
                                     }
                                     out.text("\n</tool_response>");
                                 }
                                 self.end_turn(&mut out);
                             }
+                            DialectKind::DeepSeek41 => {
+                                self.role(&mut out, "user");
+                                for (idx, (_, body)) in results.into_iter().enumerate() {
+                                    if idx > 0 {
+                                        out.text("\n\n");
+                                    }
+                                    out.text("<tool_result>");
+                                    match body {
+                                        ToolBody::Text(s) => out.text(s),
+                                        ToolBody::Parts(parts) => {
+                                            self.push_content_parts(&mut out, parts, &mut plan.media, history_has_media)?;
+                                        }
+                                    }
+                                    out.text("</tool_result>");
+                                }
+                            }
                             _ => {
                                 return Err(error(
-                                    "Multimodal tool responses are only supported on Qwen checkpoints",
+                                    "Multimodal tool responses are not supported on this checkpoint",
                                 ));
                             }
                         }
@@ -1679,16 +1733,26 @@ impl Dialect {
         out: &mut Pieces<'_>,
         parts: &[ContentPart],
         media: &mut Vec<MediaPlacement>,
+        history_has_media: bool,
     ) -> Result<(), DialectError> {
         let vision = self
             .ids
             .vision
             .or_else(|| default_vision_control_ids(self.kind))
             .unwrap_or(QWEN_VISION_CONTROL_IDS);
-        for part in parts {
+        let has_media = history_has_media
+            || parts
+                .iter()
+                .any(|p| matches!(p, ContentPart::Image { .. } | ContentPart::Video { .. }));
+        for (idx, part) in parts.iter().enumerate() {
+            if self.kind == DialectKind::DeepSeek41 && idx > 0 {
+                out.text("\n\n");
+            }
             match part {
                 ContentPart::Text(text) => {
-                    if contains_literal_vision_marker_for_dialect(self.kind, text) {
+                    if (self.kind != DialectKind::DeepSeek41 || has_media)
+                        && contains_literal_vision_marker_for_dialect(self.kind, text)
+                    {
                         return Err(error(
                             "Literal vision control markers are not allowed in text content",
                         ));
@@ -1696,24 +1760,35 @@ impl Dialect {
                     out.text(text);
                 }
                 ContentPart::Image { index, rows } => {
-                    if !matches!(
+                    if self.kind == DialectKind::DeepSeek41 {
+                        out.flush();
+                        let offset = out.ids.len();
+                        media.push(MediaPlacement {
+                            image_index: *index,
+                            offset,
+                            first_row: 0,
+                            rows: *rows,
+                        });
+                        out.ids.extend(std::iter::repeat_n(vision.image_pad, *rows));
+                    } else if matches!(
                         self.kind,
                         DialectKind::Qwen4 | DialectKind::Qwen38 | DialectKind::Bailing
                     ) {
+                        out.ctrl(vision.vision_start);
+                        let offset = out.ids.len();
+                        media.push(MediaPlacement {
+                            image_index: *index,
+                            offset,
+                            first_row: 0,
+                            rows: *rows,
+                        });
+                        out.ids.extend(std::iter::repeat_n(vision.image_pad, *rows));
+                        out.ctrl(vision.vision_end);
+                    } else {
                         return Err(error(
-                            "Image inputs are only supported on Qwen and Bailing checkpoints",
+                            "Image inputs are not supported on this checkpoint",
                         ));
                     }
-                    out.ctrl(vision.vision_start);
-                    let offset = out.ids.len();
-                    media.push(MediaPlacement {
-                        image_index: *index,
-                        offset,
-                        first_row: 0,
-                        rows: *rows,
-                    });
-                    out.ids.extend(std::iter::repeat_n(vision.image_pad, *rows));
-                    out.ctrl(vision.vision_end);
                 }
                 ContentPart::Video { index, pair_rows, timestamps } => {
                     if !matches!(
@@ -2487,5 +2562,132 @@ mod tests {
                 &codec,
             )
             .is_ok());
+    }
+
+    #[test]
+    fn deepseek41_dialect_renders_multimodal_user_tool_and_injection_cases() {
+        struct StubCodec;
+        impl Codec for StubCodec {
+            fn encode_text(&self, text: &str) -> Vec<u32> {
+                text.bytes().map(u32::from).collect()
+            }
+            fn decode(&self, ids: &[u32]) -> String {
+                ids.iter().filter_map(|&id| u8::try_from(id).ok().map(char::from)).collect()
+            }
+        }
+        let codec = StubCodec;
+        const BOS: u32 = 10000;
+        const EOS: u32 = 10001;
+        const SYS: u32 = 10002;
+        const USR: u32 = 10003;
+        const AST: u32 = 10004;
+        const THINK_OPEN: u32 = 10005;
+        const THINK_CLOSE: u32 = 10006;
+        const IMG_PAD: u32 = 129264;
+        let lookup = |tok: &str| -> Option<u32> {
+            match tok {
+                "<｜begin▁of▁sentence｜>" => Some(BOS),
+                "<｜end▁of▁sentence｜>" => Some(EOS),
+                "<｜System｜>" => Some(SYS),
+                "<｜User｜>" => Some(USR),
+                "<｜Assistant｜>" => Some(AST),
+                "<think>" => Some(THINK_OPEN),
+                "</think>" => Some(THINK_CLOSE),
+                _ => None,
+            }
+        };
+        let ids = ControlIds::resolve(DialectKind::DeepSeek41, lookup, &[EOS]).unwrap();
+        let dialect = Dialect::new(DialectKind::DeepSeek41, ids).unwrap();
+
+        // 1. User text + image + text joined by "\n\n" with exact flushed media offset and no outer control tokens.
+        let p1 = dialect
+            .assemble(
+                &[HistoryItem::UserParts(vec![
+                    ContentPart::Text("hello".into()),
+                    ContentPart::Image { index: 0, rows: 4 },
+                    ContentPart::Text("world".into()),
+                ])],
+                &RenderOptions::default(),
+                &codec,
+            )
+            .unwrap();
+        assert_eq!(p1.media.len(), 1);
+        let m = p1.media[0];
+        assert_eq!(&p1.ids[m.offset..m.offset + 4], &[IMG_PAD; 4]);
+        let before = codec.decode(&p1.ids[m.offset - 7..m.offset]);
+        assert_eq!(before, "hello\n\n");
+        let after = codec.decode(&p1.ids[m.offset + 4..m.offset + 11]);
+        assert_eq!(after, "\n\nworld");
+
+        // 2. Multi-image joined by "\n\n".
+        let p2 = dialect
+            .assemble(
+                &[HistoryItem::UserParts(vec![
+                    ContentPart::Image { index: 0, rows: 4 },
+                    ContentPart::Image { index: 1, rows: 5 },
+                ])],
+                &RenderOptions::default(),
+                &codec,
+            )
+            .unwrap();
+        assert_eq!(p2.media.len(), 2);
+        let gap = codec.decode(&p2.ids[p2.media[0].offset + 4..p2.media[1].offset]);
+        assert_eq!(gap, "\n\n");
+        assert_eq!(&p2.ids[p2.media[1].offset..p2.media[1].offset + 5], &[IMG_PAD; 5]);
+
+        // 3. ToolResultParts renders inside <｜User｜><tool_result>...</tool_result> with "\n\n" join.
+        let tool_turn = HistoryItem::Assistant(AssistantTurn {
+            reasoning: None,
+            content: String::new(),
+            tool_calls: vec![ToolCallItem {
+                call_id: "c1".into(),
+                name: "snap".into(),
+                arguments_json: "{}".into(),
+            }],
+            replay: Vec::new(),
+        });
+        let p3 = dialect
+            .assemble(
+                &[
+                    HistoryItem::User("go".into()),
+                    tool_turn,
+                    HistoryItem::ToolResultParts {
+                        call_id: "c1".into(),
+                        parts: vec![
+                            ContentPart::Text("cap".into()),
+                            ContentPart::Image { index: 0, rows: 4 },
+                        ],
+                    },
+                ],
+                &RenderOptions::default(),
+                &codec,
+            )
+            .unwrap();
+        assert_eq!(p3.media.len(), 1);
+        let tm = p3.media[0];
+        let tool_prefix = codec.decode(&p3.ids[tm.offset - 18..tm.offset]);
+        assert_eq!(tool_prefix, "<tool_result>cap\n\n");
+        let tool_suffix = codec.decode(&p3.ids[tm.offset + 4..tm.offset + 18]);
+        assert_eq!(tool_suffix, "</tool_result>");
+
+        // 4. Literal "<｜deepseek_image｜>" is rejected when media is present, allowed in pure text.
+        assert!(contains_literal_vision_marker_for_dialect(
+            DialectKind::DeepSeek41,
+            "raw <｜deepseek_image｜> marker"
+        ));
+        let injected = [HistoryItem::UserParts(vec![
+            ContentPart::Text("bad <｜deepseek_image｜>".into()),
+            ContentPart::Image { index: 0, rows: 4 },
+        ])];
+        assert!(dialect.assemble(&injected, &RenderOptions::default(), &codec).is_err());
+        let cross_turn_injected = [
+            HistoryItem::User("earlier <｜deepseek_image｜>".into()),
+            HistoryItem::UserParts(vec![ContentPart::Image { index: 0, rows: 4 }]),
+        ];
+        assert!(dialect.assemble(&cross_turn_injected, &RenderOptions::default(), &codec).is_err());
+        let pure_text = [HistoryItem::UserParts(vec![
+            ContentPart::Text("literal <｜deepseek_image｜> ok".into()),
+        ])];
+        assert!(dialect.assemble(&pure_text, &RenderOptions::default(), &codec).is_ok());
     }
 }

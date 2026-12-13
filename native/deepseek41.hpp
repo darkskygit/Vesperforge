@@ -76,6 +76,20 @@ struct PrefillSegment {
     bool emit_logits = true;
 };
 
+// Token embedding lookup without norm (BF16 [tokens.size(), hidden_size]).
+Array embed_tokens(const Model& model, std::span<const int32_t> tokens);
+
+// Single-lane exact prefill for multimodal sessions with pre-substituted embeddings.
+// Runs without DS_CONE or DSpark state injection and rolls back on failure.
+Array forward_prefill_multimodal(const Model& model,
+                                 Session& session,
+                                 std::span<const int32_t> tokens,
+                                 const Array& embeddings,
+                                 const std::vector<uint8_t>* image_mask,
+                                 const EngramBatchInput* engram_inputs,
+                                 vf::precision::Plan plan,
+                                 bool emit_logits);
+
 // Prefill a ragged cohort of W >= 1 sessions sharing weights in one pass.
 // `out_logits` receives one [1, vocab_size] (or [len, vocab_size] if full_logits)
 // FP32 array per session that emits logits. Other entries hold a scalar placeholder.

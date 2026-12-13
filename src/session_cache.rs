@@ -1265,6 +1265,7 @@ pub fn weights_fingerprint_in_cache(
         pinned.manifest.config.vocab_size,
         pinned.manifest.config.engram_compressed_vocab_size,
     )
+    .map(|h| h.with_image_token_id(pinned.manifest.config.image_token_id()))
     .map_err(|err| invalid(format!("{}: {err}", path.display())))?;
     let shards: Vec<(&Path, &File)> = pinned
         .names

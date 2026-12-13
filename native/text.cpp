@@ -1329,21 +1329,41 @@ inline bool deepseek_plan_supported(precision::Plan plan, bool prefill = false) 
 }
 
 void deepseek_forward(Session& state, std::span<const uint32_t> ids, const int32_t* positions,
-                      std::span<float> logits, uint32_t* seed, bool decoding) {
+                      std::span<const VisionSpan> vision, std::span<float> logits, uint32_t* seed,
+                      bool decoding) {
     if (ids.empty() || (decoding && ids.size() != 1)) {
         throw std::invalid_argument("invalid DeepSeek forward length");
+    }
+    if (decoding && !vision.empty()) {
+        throw std::invalid_argument("DeepSeek decode requires text tokens");
     }
     deepseek_validate(state, ids, positions, true);
     const auto plan = precision::current().effective();
     auto& session = *state.deepseek;
-    std::vector<dsv41::Session*> sessions{&session};
     std::vector<int32_t> tokens(ids.begin(), ids.end());
     const auto lane = deepseek_lane(session, tokens);
     const auto engram = deepseek_engram(state.model, {&lane, 1});
-    Array scores(0.0f);
     auto image_mask = deepseek_image_mask(state.model, tokens);
+    if (!decoding && (!vision.empty() || session.is_multimodal())) {
+        if (plan != precision::exact) {
+            throw std::invalid_argument("DeepSeek multimodal prefill requires exact precision plan");
+        }
+        Array emb = embed_vision(dsv41::embed_tokens(*state.model.deepseek, tokens), vision);
+        const bool emit = seed != nullptr;
+        Array scores = dsv41::forward_prefill_multimodal(
+            *state.model.deepseek, session, tokens, emb,
+            image_mask.empty() ? nullptr : &image_mask, &engram, plan, emit);
+        state.deepseek_copy.reset();
+        state.copy_streak_active = false;
+        if (seed) {
+            *seed = read_scores(scores, logits);
+        }
+        return;
+    }
+    std::vector<dsv41::Session*> sessions{&session};
+    Array scores(0.0f);
     if (decoding) {
-        const bool maintain_dspark = deepseek_dspark_enabled() && deepseek_dspark_k() > 0;
+        const bool maintain_dspark = !session.is_multimodal() && deepseek_dspark_enabled() && deepseek_dspark_k() > 0;
         dsv41::forward_decode_batch(*state.model.deepseek, sessions, tokens,
                                    image_mask.empty() ? nullptr : &image_mask, &engram,
                                    plan, scores, maintain_dspark);
@@ -1362,7 +1382,7 @@ void deepseek_forward(Session& state, std::span<const uint32_t> ids, const int32
         mx::eval(scores);
     }
     state.copy_streak_active = false;
-    if (state.deepseek_copy) {
+    if (state.deepseek_copy && !session.is_multimodal()) {
         state.deepseek_copy->append(ids);
     }
 }
@@ -1585,10 +1605,7 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
         if (!deepseek_plan_supported(precision::current().effective(), !decoding)) {
             throw std::invalid_argument("unsupported DeepSeek precision plan");
         }
-        if (!vision.empty()) {
-            throw std::invalid_argument("DeepSeek text sessions require text tokens");
-        }
-        deepseek_forward(session, tokens, position_ids, logits, token_id, decoding);
+        deepseek_forward(session, tokens, position_ids, vision, logits, token_id, decoding);
         return;
     }
     const auto& weights = model.weights;
@@ -2595,6 +2612,9 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
                 std::find(sessions.begin(), sessions.end(), &*state->deepseek) != sessions.end()) {
                 throw std::invalid_argument("invalid DeepSeek prefill segment");
             }
+            if (state->deepseek->is_multimodal()) {
+                throw std::invalid_argument("DeepSeek multimodal sessions do not support cohort prefill");
+            }
             const std::span tokens(segment.tokens, segment.rows);
             deepseek_validate(*state, tokens, segment.positions, true);
             auto& session = *state->deepseek;
@@ -2844,6 +2864,7 @@ void decode_deepseek_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t
     std::vector<int32_t> tokens;
     std::vector<DeepSeekEngramLane> inputs;
     tokens.reserve(lanes.size());
+    bool any_multimodal = false;
     for (const auto& lane : lanes) {
         const auto* state = lane.session;
         if (!state || &state->model != &model ||
@@ -2851,6 +2872,7 @@ void decode_deepseek_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t
             throw std::invalid_argument("invalid DeepSeek decode lane");
         }
         deepseek_validate(*state, {&lane.token, 1}, &lane.position, false);
+        any_multimodal = any_multimodal || state->deepseek->is_multimodal();
         sessions.push_back(&*lane.session->deepseek);
         tokens.push_back(static_cast<int32_t>(lane.token));
         inputs.push_back(deepseek_lane(*sessions.back(), {&tokens.back(), 1}));
@@ -2858,7 +2880,7 @@ void decode_deepseek_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t
     const auto engram = deepseek_engram(model, inputs);
     Array scores(0.0f);
     const auto image_mask = deepseek_image_mask(model, tokens);
-    const bool maintain_dspark = deepseek_dspark_enabled()
+    const bool maintain_dspark = !any_multimodal && deepseek_dspark_enabled()
         && (lanes.size() == 1 ? deepseek_dspark_k() > 0 : deepseek_dspark_batch_k() > 0);
     dsv41::forward_decode_batch(*model.deepseek, sessions, tokens,
                                image_mask.empty() ? nullptr : &image_mask, &engram,
@@ -2867,7 +2889,7 @@ void decode_deepseek_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t
                       model.deepseek->config.vocab_size, "DeepSeek", sample);
     for (const auto& lane : lanes) {
         lane.session->copy_streak_active = false;
-        if (lane.session->deepseek_copy) {
+        if (lane.session->deepseek_copy && !lane.session->deepseek->is_multimodal()) {
             lane.session->deepseek_copy->append({&lane.token, 1});
         }
     }
@@ -7628,7 +7650,7 @@ extern "C" bool vf_dsv41_copy_ready(const void* session_handle) noexcept {
     }
     const auto& state = *static_cast<const vf::Session*>(session_handle);
     if (!state.model.deepseek.has_value() || !state.deepseek.has_value() ||
-        state.deepseek->active_step.has_value()) {
+        state.deepseek->active_step.has_value() || state.deepseek->is_multimodal()) {
         return false;
     }
     const bool copy_on = state.deepseek_copy.has_value() && vf::deepseek_copy_draft_k() > 0;
@@ -7712,10 +7734,12 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
             throw std::invalid_argument("unsupported DeepSeek precision plan");
         }
 
+        const bool multimodal = ds.is_multimodal();
         const int copy_k = vf::deepseek_copy_draft_k();
         const int cap_left = ds.context_limit - ds.cursor;
         const int ring_slack = static_cast<int>(ds.swa_rings[0].ring_size()) - ds.config.window_size;
-        const int draft_limit = std::min({copy_k, max_emit - 1, cap_left - 1, ring_slack - 1, 4});
+        const int draft_limit = multimodal ? 0
+            : std::min({copy_k, max_emit - 1, cap_left - 1, ring_slack - 1, 4});
 
         std::array<uint32_t, 5> drafts{};
         int draft_count = 0;
@@ -7729,7 +7753,7 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
             }
         }
 
-        const bool dspark_available = ds.config.has_dspark() && vf::deepseek_dspark_enabled() &&
+        const bool dspark_available = !multimodal && ds.config.has_dspark() && vf::deepseek_dspark_enabled() &&
                                       ds.dspark_warm() && !ds.active_step.has_value();
         if (draft_count == 0 && dspark_available) {
             const int dspark_limit = std::min({vf::deepseek_dspark_k(ds.cursor), ds.config.dspark_block_size,
@@ -7760,12 +7784,12 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
             const auto engram = vf::deepseek_engram(state.model, {&lane, 1});
             auto image_mask = vf::deepseek_image_mask(state.model, ids);
             vf::Array scores(0.0f);
-            const bool maintain_dspark = vf::deepseek_dspark_enabled() && vf::deepseek_dspark_k() > 0;
+            const bool maintain_dspark = !multimodal && vf::deepseek_dspark_enabled() && vf::deepseek_dspark_k() > 0;
             vf::dsv41::forward_decode_batch(*state.model.deepseek, sessions, ids,
                                             image_mask.empty() ? nullptr : &image_mask, &engram,
                                             effective_plan, scores, maintain_dspark);
             const uint32_t next = vf::read_scores(scores, {});
-            if (state.deepseek_copy) {
+            if (state.deepseek_copy && !multimodal) {
                 state.deepseek_copy->append({&token, 1});
             }
             out_emitted[0] = next;
@@ -7869,7 +7893,7 @@ extern "C" int vf_dsv41_copy_batch_step(const vf::CopyBatchLane* lanes, size_t c
                 const auto& ds = *state.deepseek;
                 inputs[i][0] = lane.token;
                 const int ring_slack = ds.swa_rings[0].ring_size() - ds.config.window_size;
-                const int draft_limit = std::min({extra_budget, lane.max_emit - 1,
+                const int draft_limit = ds.is_multimodal() ? 0 : std::min({extra_budget, lane.max_emit - 1,
                     ds.context_limit - ds.cursor - 1, ring_slack - 1,
                     state.copy_streak_active ? per_lane_limit : 1});
                 if (draft_limit > 0 && state.deepseek_copy) {
@@ -7932,7 +7956,7 @@ extern "C" int vf_dsv41_copy_batch_step(const vf::CopyBatchLane* lanes, size_t c
             masks[i] = vf::deepseek_image_mask(model, tokens);
             engram_lanes[i] = vf::deepseek_lane(*state.deepseek, tokens);
             verify_lanes[i] = {&*state.deepseek, tokens, masks[i], lane.max_emit, state.stop_ids};
-            if (state.deepseek_copy) state.deepseek_copy->prepare_append();
+            if (state.deepseek_copy && !state.deepseek->is_multimodal()) state.deepseek_copy->prepare_append();
         }
 
         const auto engram = vf::deepseek_engram(model, {engram_lanes.data(), count});
@@ -7946,7 +7970,7 @@ extern "C" int vf_dsv41_copy_batch_step(const vf::CopyBatchLane* lanes, size_t c
         for (size_t i = 0; i < count; ++i) {
             auto& state = *lanes[i].session;
             const auto& step = steps[i];
-            if (state.deepseek_copy) state.deepseek_copy->append({inputs[i].data(), step.count});
+            if (state.deepseek_copy && !state.deepseek->is_multimodal()) state.deepseek_copy->append({inputs[i].data(), step.count});
             state.copy_streak_active = step.drafted > 0 && step.count == step.drafted + 1;
             auto& stats = state.deepseek_copy_stats;
             ++stats.steps;

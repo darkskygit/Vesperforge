@@ -434,6 +434,7 @@ pub struct NativeText {
     precision: PrecisionMode,
     policy_cap_bytes: Option<u64>,
     checkpoint_bytes: u64,
+    vision_cold_bytes: u64,
     startup_memory: Memory,
     streamable_table_bytes: u64,
     /// Per-load generation metadata cleared on L2 unload so reloaded checkpoints replace it cleanly.
@@ -836,7 +837,10 @@ impl NativeText {
                     .filter(|spec| {
                         matches!(
                             spec.flavor(),
-                            VisionFlavor::Qwen | VisionFlavor::Bailing | VisionFlavor::Inkling2
+                            VisionFlavor::Qwen
+                                | VisionFlavor::Bailing
+                                | VisionFlavor::Inkling2
+                                | VisionFlavor::DeepSeek41
                         )
                     })
                     .map(Arc::new)
@@ -923,8 +927,13 @@ impl NativeText {
                 eprintln!("Checkpoint resident weight estimation failed: {error}");
                 unavailable()
             })?;
-            load_policy::select_deepseek41_dspark(
+            let deepseek_vision_bytes = vision_spec
+                .as_ref()
+                .filter(|spec| spec.flavor() == VisionFlavor::DeepSeek41)
+                .map_or(0, |_| manifest.vision_bytes());
+            load_policy::select_deepseek41_dspark_with_vision(
                 &mut manifest,
+                deepseek_vision_bytes,
                 hardware_limits(),
                 lanes.clamp(1, text_engine::MAX_BATCH),
                 policy_cap_bytes,
@@ -937,6 +946,18 @@ impl NativeText {
         let vision_cold_bytes = vision_spec
             .as_ref()
             .and_then(|spec| {
+                if spec.flavor() == VisionFlavor::DeepSeek41 {
+                    if let Some(manifest) = &deepseek {
+                        return Some(manifest.vision_bytes());
+                    }
+                    let matcher = |name: &str| {
+                        name.starts_with("vision.")
+                            || name.starts_with("vision_tower.")
+                            || name.starts_with("aligner.")
+                            || matches!(name, "image_start" | "image_end" | "image_newline")
+                    };
+                    return vesperforge::text::safetensors_checkpoint_bytes(&checkpoint, &raw, &matcher).ok();
+                }
                 if spec.flavor() == VisionFlavor::Bailing {
                     if let Some(manifest) = &bailing {
                         return Some(manifest.vision_bytes());
@@ -1102,6 +1123,7 @@ impl NativeText {
             precision: config.precision,
             policy_cap_bytes,
             checkpoint_bytes,
+            vision_cold_bytes,
             startup_memory,
             streamable_table_bytes,
             loaded: Arc::new(RwLock::new((0, None))),
@@ -1296,8 +1318,19 @@ impl NativeText {
                         self.deepseek41_dspark,
                     )
                     .map_err(|_| unavailable())?;
-                    let wired = load_policy::plan_deepseek41_wired(&manifest, limits, streams, false)
-                        .map_err(|err| Fault::new("invalid_config", &err.to_string()))?;
+                    let deepseek_vision_bytes = self
+                        .vision_spec
+                        .as_ref()
+                        .filter(|spec| spec.flavor() == VisionFlavor::DeepSeek41)
+                        .map_or(0, |_| manifest.vision_bytes());
+                    let wired = load_policy::plan_deepseek41_wired_with_vision(
+                        &manifest,
+                        deepseek_vision_bytes,
+                        limits,
+                        streams,
+                        false,
+                    )
+                    .map_err(|err| Fault::new("invalid_config", &err.to_string()))?;
                     Some(wired)
                 }
             }
@@ -1347,11 +1380,12 @@ impl NativeText {
                     wired_limit,
                 )
             } else if deepseek41 {
-                TextModel::load_deepseek41_admitted_steps(
+                TextModel::load_deepseek41_admitted_steps_with_vision(
                     &self.checkpoint,
                     streams,
                     self.deepseek41_dspark,
-                    self.checkpoint_bytes,
+                    self.checkpoint_bytes.saturating_sub(self.vision_cold_bytes),
+                    self.vision_cold_bytes,
                 )
             } else {
                 let load_cap = self.draft_head_cap_bytes(planned_wired.or(wired_limit));
@@ -1462,6 +1496,10 @@ impl NativeText {
         {
             drop(model);
             return Err(Fault::new("invalid_config", "Bailing checkpoint changed during startup"));
+        }
+        if deepseek41 && resident > self.checkpoint_bytes {
+            drop(model);
+            return Err(Fault::new("invalid_config", "DeepSeek checkpoint changed during startup"));
         }
         if checkpoint.ernie55 && (resident > self.checkpoint_bytes
             || model.max_context() as u64 != self.model.max_position_embeddings
@@ -2577,6 +2615,38 @@ impl NativeText {
                         && ids[m.offset..m.offset + m.rows].iter().all(|&id| id == image_pad)
                 });
                 if !spans_ok || n_content_image != media.len() || n_img_pad != expected_img_pads {
+                    return Err(crate::text_api::invalid(
+                        "Multimodal prompt contains unexpected vision control tokens",
+                    ));
+                }
+            } else if spec.flavor() == VisionFlavor::DeepSeek41 {
+                if media.iter().any(|m| m.input.is_video) {
+                    return Err(crate::text_api::invalid(
+                        "This model does not support video inputs",
+                    ));
+                }
+                let image_pad = spec.vision_control_tokens().image_pad;
+                let n_img_pad = ids.iter().filter(|&&id| id == image_pad).count();
+                let expected_img_pads: usize = media.iter().map(|m| m.rows).sum();
+                let mut prev_end = 0usize;
+                let mut spans_ok = true;
+                for m in &media {
+                    let Some(end) = m.offset.checked_add(m.rows) else {
+                        spans_ok = false;
+                        break;
+                    };
+                    if m.first_row != 0
+                        || m.rows < 4
+                        || m.offset < prev_end
+                        || end > ids.len()
+                        || !ids[m.offset..end].iter().all(|&id| id == image_pad)
+                    {
+                        spans_ok = false;
+                        break;
+                    }
+                    prev_end = end;
+                }
+                if !spans_ok || n_img_pad != expected_img_pads {
                     return Err(crate::text_api::invalid(
                         "Multimodal prompt contains unexpected vision control tokens",
                     ));
@@ -7539,5 +7609,253 @@ mod multimodal_tests {
                 "content": "reading source <|unused_200054|> ok"
             }])))
             .is_ok());
+    }
+
+    #[test]
+    fn native_deepseek41_multimodal_modalities_guardrails_and_render_boundaries() {
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        let mut cfg: Value =
+            serde_json::from_slice(&std::fs::read(fixture.0.join("config.json")).unwrap()).unwrap();
+        cfg["image_token_id"] = json!(250);
+        cfg["text_config"]["hidden_size"] = json!(64);
+        cfg["vision_config"] = json!({
+            "model_type": "deepseek_v41_vision",
+            "num_hidden_layers": 1,
+            "hidden_size": 1024,
+            "intermediate_size": 2816,
+            "num_attention_heads": 16,
+            "patch_size": 14,
+            "downsample_ratio": 3,
+            "rope_theta": 10000.0
+        });
+        std::fs::write(fixture.0.join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
+
+        // Write a tiny valid safetensors shard with all 5 required vision prefixes so VisionSpec and DeepSeek41Manifest verify it.
+        let vision_shard = fixture.0.join("vision.safetensors");
+        let vision_keys = [
+            "vision.norm.weight",
+            "aligner.w1.bias",
+            "image_start",
+            "image_newline",
+            "image_end",
+        ];
+        {
+            let mut map = serde_json::Map::new();
+            let mut off = 0usize;
+            for key in vision_keys {
+                let end = off + 128;
+                map.insert(key.into(), json!({"dtype": "BF16", "shape": [64], "data_offsets": [off, end]}));
+                off = end;
+            }
+            let mut hdr = serde_json::to_vec(&Value::Object(map)).unwrap();
+            while hdr.len() % 8 != 0 {
+                hdr.push(b' ');
+            }
+            let mut buf = Vec::with_capacity(8 + hdr.len() + off);
+            buf.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+            buf.extend_from_slice(&hdr);
+            buf.resize(buf.len() + off, 0);
+            std::fs::write(&vision_shard, &buf).unwrap();
+        }
+        let index_path = fixture.0.join("model.safetensors.index.json");
+        let mut index: Value = serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
+        let wmap = index["weight_map"].as_object_mut().unwrap();
+        for key in vision_keys {
+            wmap.insert(key.into(), json!("vision.safetensors"));
+        }
+        std::fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
+
+        let config = TextModelConfig {
+            id: "deepseek41-mm-test".into(),
+            checkpoint: fixture.0.clone(),
+            lane_base_bytes: 1,
+            lane_bytes_per_token: 1,
+            lane_reserve_tokens: 16,
+            precision: PrecisionMode::Exact,
+            convert_target: None,
+            quant_cache_dir: None,
+        };
+        let gib = 1u64 << 30;
+        let limits = || Some([64 * gib, 56 * gib, 1, 0]);
+        let native = NativeText::load_with_host(config, None, None, 4, limits).unwrap();
+
+        // 1. /v1/models reports ["text", "image"] (no "video").
+        assert_eq!(native.input_modalities("deepseek41-mm-test"), vec!["text", "image"]);
+
+        // 2. Valid user image renders with exact image_token_id span (rows >= 4, first_row == 0).
+        let png_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let req = |input: Value| TextRequest {
+            scope: ContextScope::Durable,
+            context_store: Arc::new(NoContextStore),
+            id: "deepseek41-mm-req".into(),
+            model: native.models().remove(0),
+            input,
+            instructions: None,
+            history: Vec::new(),
+            tools: Vec::new(),
+            tool_choice: json!("auto"),
+            parallel_tool_calls: true,
+            reasoning: Value::Null,
+            sampling: vesperforge::protocol::SamplingSpec::default(),
+            generate: true,
+        };
+        let rendered = native
+            .render(&req(json!([{
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "describe"},
+                    {"type": "input_image", "image_url": png_url}
+                ]
+            }])))
+            .unwrap();
+        assert_eq!(rendered.media.len(), 1);
+        let m = &rendered.media[0];
+        assert_eq!(m.first_row, 0);
+        assert!(m.rows >= 4);
+        assert!(rendered.ids[m.offset..m.offset + m.rows].iter().all(|&id| id == 250));
+        assert_eq!(rendered.ids.iter().filter(|&&id| id == 250).count(), m.rows);
+
+        // 3. Video and audio inputs are rejected with 400 invalid_request.
+        let vid_err = native
+            .render(&req(json!([{
+                "role": "user",
+                "content": [{"type": "input_video", "frames": ["not-even-decoded"]}]
+            }])))
+            .err()
+            .expect("video must be rejected on DeepSeek-V4.1");
+        assert_eq!(vid_err.code, "invalid_request");
+        let aud_err = native
+            .render(&req(json!([{
+                "role": "user",
+                "content": [{"type": "input_audio", "input_audio": {"data": "AA==", "format": "wav"}}]
+            }])))
+            .err()
+            .expect("audio must be rejected on DeepSeek-V4.1");
+        assert_eq!(aud_err.code, "invalid_request");
+
+        // 4. Image in non-user/tool role returns 400 invalid_request.
+        for role in ["system", "assistant"] {
+            let err = native
+                .render(&req(json!([{
+                    "role": role,
+                    "content": [{"type": "input_image", "image_url": png_url}]
+                }])))
+                .err()
+                .expect("non-user/tool image must be rejected");
+            assert_eq!(err.code, "invalid_request");
+        }
+
+        // 5. Pure-text literal <｜deepseek_image｜> succeeds without 400 drift.
+        assert!(native
+            .render(&req(json!([{
+                "role": "user",
+                "content": "reading source <｜deepseek_image｜> ok"
+            }])))
+            .is_ok());
+    }
+
+    #[test]
+    fn native_deepseek41_multimodal_start_device_admits_vision_cold_bytes() {
+        use std::io::Write;
+
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        let root = &fixture.0;
+        let mut cfg: Value =
+            serde_json::from_slice(&std::fs::read(root.join("config.json")).unwrap()).unwrap();
+        cfg["image_token_id"] = json!(250);
+        cfg["text_config"]["hidden_size"] = json!(64);
+        cfg["vision_config"] = json!({
+            "model_type": "deepseek_v41_vision",
+            "num_hidden_layers": 1,
+            "hidden_size": 1024,
+            "intermediate_size": 2816,
+            "num_attention_heads": 16,
+            "patch_size": 14,
+            "downsample_ratio": 3,
+            "rope_theta": 10000.0
+        });
+        std::fs::write(root.join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
+
+        let (vh, vi, d) = (1024usize, 2816usize, 64usize);
+        let specs: Vec<(&str, Vec<usize>)> = vec![
+            ("vision.patch_embed.proj.weight", vec![vh, 588]),
+            ("vision.patch_embed.proj.bias", vec![vh]),
+            ("vision.blocks.0.norm1.weight", vec![vh]),
+            ("vision.blocks.0.norm2.weight", vec![vh]),
+            ("vision.blocks.0.attn.wqkv.weight", vec![vh * 3, vh]),
+            ("vision.blocks.0.attn.wqkv.bias", vec![vh * 3]),
+            ("vision.blocks.0.attn.wo.weight", vec![vh, vh]),
+            ("vision.blocks.0.attn.wo.bias", vec![vh]),
+            ("vision.blocks.0.ffn.w1.weight", vec![vi * 2, vh]),
+            ("vision.blocks.0.ffn.w2.weight", vec![vh, vi]),
+            ("vision.norm.weight", vec![vh]),
+            ("aligner.w1.weight", vec![d, 9216]),
+            ("aligner.w1.bias", vec![d]),
+            ("aligner.w2.weight", vec![d, d]),
+            ("aligner.w2.bias", vec![d]),
+            ("image_start", vec![d]),
+            ("image_newline", vec![d]),
+            ("image_end", vec![d]),
+        ];
+        let shard = root.join("vision.safetensors");
+        {
+            let mut header = serde_json::Map::new();
+            let mut offset = 0u64;
+            for (name, shape) in &specs {
+                let elems: u64 = shape.iter().map(|&x| x as u64).product();
+                let end = offset + elems * 2;
+                header.insert(
+                    (*name).to_owned(),
+                    json!({ "dtype": "BF16", "shape": shape, "data_offsets": [offset, end] }),
+                );
+                offset = end;
+            }
+            let mut hbytes = Value::Object(header).to_string().into_bytes();
+            while hbytes.len() % 8 != 0 {
+                hbytes.push(b' ');
+            }
+            let mut out =
+                std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&shard).unwrap());
+            out.write_all(&(hbytes.len() as u64).to_le_bytes()).unwrap();
+            out.write_all(&hbytes).unwrap();
+            let zeros = vec![0u8; 65536];
+            let mut left = offset as usize;
+            while left > 0 {
+                let take = left.min(zeros.len());
+                out.write_all(&zeros[..take]).unwrap();
+                left -= take;
+            }
+            out.flush().unwrap();
+        }
+        let index_path = root.join("model.safetensors.index.json");
+        let mut index: Value = serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
+        let wmap = index["weight_map"].as_object_mut().unwrap();
+        for (name, _) in &specs {
+            wmap.insert((*name).to_owned(), json!("vision.safetensors"));
+        }
+        std::fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
+
+        let config = TextModelConfig {
+            id: "deepseek41-mm-start".into(),
+            checkpoint: root.clone(),
+            lane_base_bytes: 1,
+            lane_bytes_per_token: 1,
+            lane_reserve_tokens: 16,
+            precision: PrecisionMode::Exact,
+            convert_target: None,
+            quant_cache_dir: None,
+        };
+        let native = NativeText::load_with_limits(config, None, None, 1).unwrap();
+        assert!(native.vision_cold_bytes > 0);
+        let _device = native.start_device(None, Some(8 << 20), 1).unwrap();
+        let manifest = vesperforge::deepseek41_loader::DeepSeek41Manifest::inspect(root, false).unwrap();
+        let expected_wired = manifest.woa8_candidate_bytes() + native.vision_cold_bytes;
+        let (mem, source) =
+            <NativeText as TextEngineBackend>::resident_memory(&native, "deepseek41-mm-start");
+        assert_eq!(source, "measured");
+        assert_eq!(mem.wired, expected_wired);
+        assert!(mem.wired <= native.checkpoint_bytes && mem.wired > native.vision_cold_bytes);
+        assert_eq!(native.resident_memory().wired, mem.wired);
+        assert_eq!(native.input_modalities("deepseek41-mm-start"), vec!["text", "image"]);
     }
 }

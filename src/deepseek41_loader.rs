@@ -152,6 +152,8 @@ pub struct DeepSeek41Config {
     pub max_position_embeddings: usize,
     pub num_hidden_layers: usize,
     #[serde(default)]
+    pub image_token_id: Option<u32>,
+    #[serde(default)]
     pub num_nextn_predict_layers: Option<usize>,
     #[serde(default)]
     pub dspark_block_size: Option<usize>,
@@ -191,11 +193,17 @@ impl DeepSeek41Config {
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         #[derive(Deserialize)]
         struct ConfigFile {
+            #[serde(default)]
+            image_token_id: Option<u32>,
             text_config: DeepSeek41Config,
         }
-        let config = serde_json::from_slice::<ConfigFile>(bytes)
-            .map_err(|err| err.to_string())?
-            .text_config;
+        let parsed = serde_json::from_slice::<ConfigFile>(bytes)
+            .map_err(|err| err.to_string())?;
+        let mut config = parsed.text_config;
+        config.image_token_id = parsed
+            .image_token_id
+            .or(config.image_token_id)
+            .or(Some(crate::deepseek41_engram::IMAGE_ID));
         let geometry = config.geometry()?;
         config.validate_declared_dimensions(geometry, false)?;
         let model_geometry = match config.num_hidden_layers {
@@ -233,6 +241,11 @@ impl DeepSeek41Config {
         }
         Ok(config)
     }
+    pub fn image_token_id(&self) -> u32 {
+        self.image_token_id
+            .unwrap_or(crate::deepseek41_engram::IMAGE_ID)
+    }
+
     pub(crate) fn geometry(&self) -> Result<&'static DeepSeek41Geometry, String> {
         DeepSeek41Geometry::for_layers(self.num_hidden_layers)
     }
@@ -527,6 +540,7 @@ pub struct DeepSeek41Manifest {
     tables: [RowTableSpec; 2],
     files: Vec<PathBuf>,
     base_bytes: u64,
+    vision_bytes: u64,
     table_bytes: StreamableTableBytes,
     woa8: BTreeMap<usize, u64>,
     woa8_savings: BTreeMap<usize, u64>,
@@ -557,6 +571,7 @@ impl DeepSeek41Manifest {
         let mut tensors = BTreeMap::new();
         let mut external = BTreeMap::new();
         let mut found = BTreeSet::new();
+        let mut vision_bytes = 0u64;
         for relative in files {
             let Some(path) = resolve_checkpoint_shard(&root, &relative)? else {
                 continue;
@@ -584,6 +599,11 @@ impl DeepSeek41Manifest {
                     continue;
                 }
                 if !sidecar && excluded(key) {
+                    if let Ok(entry) = serde_json::from_value::<Entry>(value.clone())
+                        && let Some(byte_len) = entry_bytes(&entry)
+                    {
+                        vision_bytes = vision_bytes.saturating_add(byte_len as u64);
+                    }
                     continue;
                 }
                 let entry: Entry = serde_json::from_value(value.clone())
@@ -651,6 +671,7 @@ impl DeepSeek41Manifest {
             tables,
             files: adopted.keys().cloned().collect(),
             base_bytes,
+            vision_bytes,
             table_bytes,
             woa8: BTreeMap::new(),
             woa8_savings,
@@ -687,6 +708,11 @@ impl DeepSeek41Manifest {
     /// Total payload bytes of trunk tensors excluding `mtp.*`.
     pub fn trunk_bytes(&self) -> u64 {
         self.base_bytes.saturating_sub(self.mtp_bytes())
+    }
+
+    /// Total payload bytes of vision tower and aligner tensors excluded from the text trunk.
+    pub fn vision_bytes(&self) -> u64 {
+        self.vision_bytes
     }
 
     /// Drop `mtp.*` tensors from the in-memory manifest without re-opening shards.

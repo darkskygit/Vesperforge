@@ -770,8 +770,18 @@ pub fn deepseek41_engram_cache_bytes(manifest: &crate::deepseek41_loader::DeepSe
 }
 
 fn deepseek41_wired_floor(manifest: &crate::deepseek41_loader::DeepSeek41Manifest, streams: usize) -> u64 {
+    deepseek41_wired_floor_with_vision(manifest, 0, streams)
+}
+
+fn deepseek41_wired_floor_with_vision(
+    manifest: &crate::deepseek41_loader::DeepSeek41Manifest,
+    vision_bytes: u64,
+    streams: usize,
+) -> u64 {
     let lane = deepseek41_lane_memory(&manifest.config, deepseek41_cone_enabled());
-    manifest.device_projection_bytes(false, false, lane.base.saturating_mul(streams as u64))
+    manifest
+        .device_projection_bytes(false, false, lane.base.saturating_mul(streams as u64))
+        .saturating_add(vision_bytes)
 }
 
 fn static_wired_cap(limits: [u64; 4]) -> u64 {
@@ -831,14 +841,27 @@ pub fn deepseek41_dspark_can_admit(
     limits: [u64; 4],
     streams: usize,
 ) -> bool {
+    deepseek41_dspark_can_admit_with_vision(manifest, 0, limits, streams)
+}
+
+pub fn deepseek41_dspark_can_admit_with_vision(
+    manifest: &crate::deepseek41_loader::DeepSeek41Manifest,
+    vision_bytes: u64,
+    limits: [u64; 4],
+    streams: usize,
+) -> bool {
     manifest.has_dspark_weights()
         && manifest.config.dspark_config().is_some()
         && deepseek41_dspark_admitted(
-            manifest.trunk_bytes(),
+            manifest.trunk_bytes().saturating_add(vision_bytes),
             manifest.mtp_bytes(),
             static_wired_cap(limits),
         )
-        && deepseek41_wired_limit(manifest, limits, streams).is_some()
+        && wired_limit_for_floor(
+            deepseek41_wired_floor_with_vision(manifest, vision_bytes, streams),
+            limits,
+        )
+        .is_some()
 }
 
 /// Select the weights that fit the host and the service's optional allocator and peak caps.
@@ -849,14 +872,31 @@ pub fn select_deepseek41_dspark(
     policy_cap_bytes: Option<u64>,
     metal_cap_bytes: Option<u64>,
 ) {
+    select_deepseek41_dspark_with_vision(manifest, 0, limits, streams, policy_cap_bytes, metal_cap_bytes);
+}
+
+pub fn select_deepseek41_dspark_with_vision(
+    manifest: &mut crate::deepseek41_loader::DeepSeek41Manifest,
+    vision_bytes: u64,
+    limits: Option<[u64; 4]>,
+    streams: usize,
+    policy_cap_bytes: Option<u64>,
+    metal_cap_bytes: Option<u64>,
+) {
     let fits = manifest.has_dspark_weights()
         && manifest.config.dspark_config().is_some()
         && policy_cap_bytes.is_none_or(|cap| {
-            let resident = manifest.device_projection_bytes(false, false, 0);
+            let resident = manifest
+                .device_projection_bytes(false, false, 0)
+                .saturating_add(vision_bytes);
             resident.saturating_add(deepseek41_engram_cache_bytes(manifest)) <= cap
         })
-        && metal_cap_bytes.is_none_or(|cap| deepseek41_wired_floor(manifest, streams) < cap)
-        && limits.is_none_or(|limits| deepseek41_dspark_can_admit(manifest, limits, streams));
+        && metal_cap_bytes.is_none_or(|cap| {
+            deepseek41_wired_floor_with_vision(manifest, vision_bytes, streams) < cap
+        })
+        && limits.is_none_or(|limits| {
+            deepseek41_dspark_can_admit_with_vision(manifest, vision_bytes, limits, streams)
+        });
     if !fits {
         manifest.drop_mtp();
     }
@@ -911,13 +951,27 @@ pub fn plan_deepseek41_wired(
     streams: usize,
     allow_drop_mtp: bool,
 ) -> Result<u64, TextError> {
+    plan_deepseek41_wired_with_vision(manifest, 0, limits, streams, allow_drop_mtp)
+}
+
+pub fn plan_deepseek41_wired_with_vision(
+    manifest: &crate::deepseek41_loader::DeepSeek41Manifest,
+    vision_bytes: u64,
+    limits: [u64; 4],
+    streams: usize,
+    allow_drop_mtp: bool,
+) -> Result<u64, TextError> {
     let unavailable = || TextError::other("DeepSeek checkpoint exceeds available unified memory".into());
     let static_cap = static_wired_cap(limits);
-    let full_floor = deepseek41_wired_floor(manifest, streams);
+    let full_floor = deepseek41_wired_floor_with_vision(manifest, vision_bytes, streams);
     let trunk_floor = full_floor.saturating_sub(manifest.mtp_bytes());
     let try_mtp = manifest.has_dspark_weights()
         && manifest.config.dspark_config().is_some()
-        && deepseek41_dspark_admitted(manifest.trunk_bytes(), manifest.mtp_bytes(), static_cap)
+        && deepseek41_dspark_admitted(
+            manifest.trunk_bytes().saturating_add(vision_bytes),
+            manifest.mtp_bytes(),
+            static_cap,
+        )
         && full_floor < static_cap;
     let floor = if allow_drop_mtp && !try_mtp { trunk_floor } else { full_floor };
     if floor >= static_cap {

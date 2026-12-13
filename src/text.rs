@@ -837,9 +837,10 @@ unsafe extern "C" fn deepseek_engram_read(
             });
             rows.extend(engram.hash(table as usize, tokens, history));
             if lane.next_rows > 0 {
+                let image_id = engram.hasher.image_token_id();
                 for &token in &tokens[tokens.len().saturating_sub(3)..] {
                     history.rotate_left(1);
-                    history[2] = (token != crate::deepseek41_engram::IMAGE_ID).then_some(token);
+                    history[2] = (token != image_id).then_some(token);
                 }
                 let next = unsafe { std::slice::from_raw_parts(lane.next_tokens, lane.next_rows) };
                 next_rows.extend(engram.hash(table as usize, next, history));
@@ -852,11 +853,12 @@ unsafe extern "C" fn deepseek_engram_read(
             weights[row * 256..][..256].copy_from_slice(&payload[..256]);
             scales[row * 8..][..8].copy_from_slice(&payload[256..]);
         }
+        let image_id = engram.hasher.image_token_id() as i32;
         let mask = unsafe { std::slice::from_raw_parts_mut(mask, rows.len() / 24) };
         for (slot, token) in mask.iter_mut().zip(lanes.iter().flat_map(|lane| unsafe {
             std::slice::from_raw_parts(lane.tokens, lane.rows)
         })) {
-            *slot = u8::from(*token != crate::deepseek41_engram::IMAGE_ID as i32);
+            *slot = u8::from(*token != image_id);
         }
         if !next_rows.is_empty() {
             let next = generation + 1;
@@ -2119,7 +2121,7 @@ impl TextModel {
             streams,
             None,
             include_mtp,
-            Some((checkpoint_bytes, configure_wired)),
+            Some((checkpoint_bytes, 0, configure_wired)),
             || Ok(()),
             || Ok(()),
         ))
@@ -2132,12 +2134,23 @@ impl TextModel {
         include_mtp: bool,
         checkpoint_bytes: u64,
     ) -> TextModelLoader<'_> {
+        Self::load_deepseek41_admitted_steps_with_vision(path, streams, include_mtp, checkpoint_bytes, 0)
+    }
+
+    /// Begin loading DeepSeek weights with separate text trunk and vision tower byte budgets.
+    pub fn load_deepseek41_admitted_steps_with_vision(
+        path: &Path,
+        streams: usize,
+        include_mtp: bool,
+        text_bytes: u64,
+        vision_bytes: u64,
+    ) -> TextModelLoader<'_> {
         TextModelLoader::new(Self::deepseek41_steps_with_hooks(
             path,
             streams,
             None,
             include_mtp,
-            Some((checkpoint_bytes, false)),
+            Some((text_bytes, vision_bytes, false)),
             || Ok(()),
             || Ok(()),
         ))
@@ -2161,7 +2174,7 @@ impl TextModel {
         streams: usize,
         cache: Option<&Path>,
         want_dspark: bool,
-        admitted: Option<(u64, bool)>,
+        admitted: Option<(u64, u64, bool)>,
         after_inspect: impl FnOnce() -> std::io::Result<()>,
         after_fingerprint: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<Self, TextError> {
@@ -2181,7 +2194,7 @@ impl TextModel {
         streams: usize,
         cache: Option<&Path>,
         want_dspark: bool,
-        admitted: Option<(u64, bool)>,
+        admitted: Option<(u64, u64, bool)>,
         after_inspect: impl FnOnce() -> std::io::Result<()>,
         after_fingerprint: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<Self, TextError> {
@@ -2193,8 +2206,9 @@ impl TextModel {
         let index_bytes = pinned.index_bytes;
         let pinned_files = pinned.files;
         let shard_names = pinned.names;
-        if let Some((checkpoint_bytes, configure_wired)) = admitted {
-            if manifest.device_projection_bytes(false, false, 0) != checkpoint_bytes
+        if let Some((admitted_text_bytes, admitted_vision_bytes, configure_wired)) = admitted {
+            if manifest.device_projection_bytes(false, false, 0) != admitted_text_bytes
+                || (admitted_vision_bytes > 0 && manifest.vision_bytes() != admitted_vision_bytes)
                 || (want_dspark && !(manifest.has_dspark_weights() && manifest.config.dspark_config().is_some()))
             {
                 return Err(TextError::other("DeepSeek checkpoint changed after memory planning".into()));
@@ -2248,6 +2262,7 @@ impl TextModel {
         let tokenizer_path = path.join("tokenizer.json");
         let vocab_size = manifest.config.vocab_size;
         let compressed_vocab_size = manifest.config.engram_compressed_vocab_size;
+        let image_token_id = manifest.config.image_token_id();
         // Hash each shard under its name in the checkpoint through its pinned descriptor.
         let digest_files: Vec<_> = shard_names
             .iter()
@@ -2258,6 +2273,7 @@ impl TextModel {
             let hasher = DeepSeek41EngramHasher::from_tokenizer_cancellable(
                 &tokenizer_path, vocab_size, compressed_vocab_size, cancel,
             )
+            .map(|h| h.with_image_token_id(image_token_id))
             .map_err(|err| {
                 if err.kind() == std::io::ErrorKind::Interrupted {
                     err
@@ -2293,7 +2309,7 @@ impl TextModel {
         let mut native = std::ptr::null_mut();
         native_call(|err, cap| unsafe {
             vf_dsv41_model_new(native_context, ratios.as_ptr(), ratios.len(), cone,
-                               crate::deepseek41_engram::IMAGE_ID as i32, &mut native, err, cap)
+                               image_token_id as i32, &mut native, err, cap)
         })?;
         if let Some(dspark) = &dspark_cfg {
             let target_ids: Vec<i32> = dspark.target_layer_ids.iter().map(|&l| l as i32).collect();
@@ -4179,7 +4195,7 @@ impl TextModel {
     }
 
     pub fn uses_mrope(&self) -> bool {
-        self.kind != ModelKind::Inkling2
+        !matches!(self.kind, ModelKind::Inkling2 | ModelKind::DeepSeek41)
     }
 
     /// The digest of [`Self::fingerprint_source_weights`] once it ran.
@@ -6526,12 +6542,15 @@ fn prompt_positions(
     for span in spans {
         let [t, h, w] = span.embedding.grid_thw();
         let rows = span.embedding.rows();
-        if t != 1 || h == 0 || w == 0 || h % merge != 0 || w % merge != 0 {
+        if t != 1 || h == 0 || w == 0 || rows == 0 {
             return Err(TextError::other("invalid merged vision grid".into()));
         }
-        let (h, w) = (h / merge, w / merge);
-        if h.checked_mul(w) != Some(rows)
-            || span.offset < positions.len()
+        if uses_mrope {
+            if h % merge != 0 || w % merge != 0 || (h / merge).checked_mul(w / merge) != Some(rows) {
+                return Err(TextError::other("invalid merged vision grid".into()));
+            }
+        }
+        if span.offset < positions.len()
             || span.offset.checked_add(rows).is_none_or(|end| end > len)
         {
             return Err(TextError::other(
@@ -6543,12 +6562,13 @@ fn prompt_positions(
             next += 1;
         }
         if uses_mrope {
-            for y in 0..h as i32 {
-                for x in 0..w as i32 {
+            let (mh, mw) = (h / merge, w / merge);
+            for y in 0..mh as i32 {
+                for x in 0..mw as i32 {
                     positions.push([next, next + y, next + x]);
                 }
             }
-            next += h.max(w) as i32;
+            next += mh.max(mw) as i32;
         } else {
             for _ in 0..rows {
                 positions.push([next; 3]);
@@ -6582,20 +6602,15 @@ fn prompt_positions_owned(
         let [t, h, w] = span.grid_thw;
         let [emb_t, emb_h, emb_w] = span.embedding.grid_thw();
         let rows = span.rows;
-        if t != 1
-            || emb_t == 0
-            || h == 0
-            || w == 0
-            || h != emb_h
-            || w != emb_w
-            || h % merge != 0
-            || w % merge != 0
-        {
+        if t != 1 || emb_t == 0 || h == 0 || w == 0 || rows == 0 || h != emb_h || w != emb_w {
             return Err(TextError::other("invalid merged vision grid".into()));
         }
-        let (mh, mw) = (h / merge, w / merge);
-        if mh.checked_mul(mw) != Some(rows)
-            || span.first_row.checked_add(rows).is_none_or(|end| end > span.embedding.rows())
+        if uses_mrope {
+            if h % merge != 0 || w % merge != 0 || (h / merge).checked_mul(w / merge) != Some(rows) {
+                return Err(TextError::other("invalid merged vision grid".into()));
+            }
+        }
+        if span.first_row.checked_add(rows).is_none_or(|end| end > span.embedding.rows())
             || span.offset < positions.len()
             || span.offset.checked_add(rows).is_none_or(|end| end > len)
         {
@@ -6608,6 +6623,7 @@ fn prompt_positions_owned(
             next += 1;
         }
         if uses_mrope {
+            let (mh, mw) = (h / merge, w / merge);
             for y in 0..mh as i32 {
                 for x in 0..mw as i32 {
                     positions.push([next, next + y, next + x]);
@@ -14324,6 +14340,275 @@ mod tests {
             let stats = TextSession::compare_captured(&mut ref2, &mut chk, Some(r)).unwrap();
             assert_eq!(stats.finite, 1);
             assert_eq!(stats.kl_full, 0.0, "Inkling-2 decode step {step} KL must be 0.0 (0-ULP)");
+            assert_eq!(stats.exact_margin.to_bits(), stats.cand_margin.to_bits());
+            assert_eq!(stats.nll_exact.to_bits(), stats.nll_cand.to_bits());
+            ctok = r;
+        }
+    }
+
+    #[test]
+    fn deepseek41_multimodal_chunked_prefill_matches_oneshot_zero_ulp() {
+        use std::io::Write;
+        use crate::text_engine::{Device, MediaAttachment, ModelDevice, Readout, SessionOpen};
+        use crate::vision::{DecodedImageInput, VisionEncoder, VisionSpec};
+
+        let (fixture, _) = super::deepseek41_fixture::Fixture::new();
+        let root = &fixture.0;
+        let image_token_id: u32 = 250;
+
+        // Extend synthetic DeepSeek-V4.1 config with image_token_id=250 and 1-layer DeepSeek-V4.1 vision tower.
+        let mut cfg: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("config.json")).unwrap()).unwrap();
+        cfg["image_token_id"] = serde_json::json!(image_token_id);
+        cfg["text_config"]["hidden_size"] = serde_json::json!(64);
+        cfg["vision_config"] = serde_json::json!({
+            "model_type": "deepseek_v41_vision",
+            "num_hidden_layers": 1,
+            "hidden_size": 1024,
+            "intermediate_size": 2816,
+            "num_attention_heads": 16,
+            "patch_size": 14,
+            "downsample_ratio": 3,
+            "rope_theta": 10000.0
+        });
+        fs::write(root.join("config.json"), cfg.to_string()).unwrap();
+
+        let f32_to_bf16 = |v: f32| -> u16 { (v.to_bits() >> 16) as u16 };
+        let (vh, vi, d) = (1024usize, 2816usize, 64usize);
+        let mut specs: Vec<(String, Vec<usize>, f32, f32)> = Vec::new();
+        let mut add = |name: &str, shape: Vec<usize>, scale: f32, bias: f32| {
+            specs.push((name.to_owned(), shape, scale, bias));
+        };
+        add("vision.patch_embed.proj.weight", vec![vh, 588], 0.02, 0.004);
+        add("vision.patch_embed.proj.bias", vec![vh], 0.01, 0.0);
+        add("vision.blocks.0.norm1.weight", vec![vh], 0.05, 1.0);
+        add("vision.blocks.0.norm2.weight", vec![vh], 0.05, 1.0);
+        add("vision.blocks.0.attn.wqkv.weight", vec![vh * 3, vh], 0.02, 0.0);
+        add("vision.blocks.0.attn.wqkv.bias", vec![vh * 3], 0.01, 0.0);
+        add("vision.blocks.0.attn.wo.weight", vec![vh, vh], 0.02, 0.0);
+        add("vision.blocks.0.attn.wo.bias", vec![vh], 0.01, 0.0);
+        add("vision.blocks.0.ffn.w1.weight", vec![vi * 2, vh], 0.02, 0.002);
+        add("vision.blocks.0.ffn.w2.weight", vec![vh, vi], 0.02, -0.002);
+        add("vision.norm.weight", vec![vh], 0.05, 1.0);
+        add("aligner.w1.weight", vec![d, 9216], 0.01, 0.001);
+        add("aligner.w1.bias", vec![d], 0.01, 0.0);
+        add("aligner.w2.weight", vec![d, d], 0.01, -0.001);
+        add("aligner.w2.bias", vec![d], 0.01, 0.0);
+        add("image_start", vec![d], 0.08, 0.1);
+        add("image_newline", vec![d], 0.08, -0.1);
+        add("image_end", vec![d], 0.08, 0.2);
+
+        let shard = root.join("vision.safetensors");
+        {
+            let mut header = serde_json::Map::new();
+            let mut offset = 0u64;
+            for (name, shape, _, _) in &specs {
+                let elems: u64 = shape.iter().map(|&x| x as u64).product();
+                let end = offset + elems * 2;
+                header.insert(
+                    name.clone(),
+                    serde_json::json!({ "dtype": "BF16", "shape": shape, "data_offsets": [offset, end] }),
+                );
+                offset = end;
+            }
+            let mut hbytes = serde_json::Value::Object(header).to_string().into_bytes();
+            while hbytes.len() % 8 != 0 {
+                hbytes.push(b' ');
+            }
+            let mut out = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(&shard).unwrap());
+            out.write_all(&(hbytes.len() as u64).to_le_bytes()).unwrap();
+            out.write_all(&hbytes).unwrap();
+            for (idx, (_, shape, scale, bias)) in specs.iter().enumerate() {
+                let elems: usize = shape.iter().product();
+                let period = elems.min(4096);
+                let mut pat = Vec::with_capacity(period * 2);
+                let mut seed = 7001u32 + idx as u32;
+                for _ in 0..period {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let u = ((seed >> 8) & 0xFFFF) as f32 / 32768.0 - 1.0;
+                    pat.extend_from_slice(&f32_to_bf16(*bias + u * *scale).to_le_bytes());
+                }
+                let mut left = elems;
+                while left > 0 {
+                    let take = left.min(period);
+                    out.write_all(&pat[..take * 2]).unwrap();
+                    left -= take;
+                }
+            }
+            out.flush().unwrap();
+        }
+        // Register vision tensors in model.safetensors.index.json so DeepSeek41Manifest::vision_bytes accounts for them.
+        let index_path = root.join("model.safetensors.index.json");
+        let mut index: serde_json::Value = serde_json::from_slice(&fs::read(&index_path).unwrap()).unwrap();
+        let map = index["weight_map"].as_object_mut().unwrap();
+        for (name, _, _, _) in &specs {
+            map.insert(name.clone(), serde_json::json!("vision.safetensors"));
+        }
+        fs::write(&index_path, index.to_string()).unwrap();
+
+        let manifest = crate::deepseek41_loader::DeepSeek41Manifest::inspect(root, false).unwrap();
+        assert_eq!(manifest.config.image_token_id(), image_token_id);
+        assert!(manifest.vision_bytes() > 0);
+
+        let vis_spec = VisionSpec::load(root).unwrap();
+        assert_eq!(vis_spec.flavor(), crate::vision::VisionFlavor::DeepSeek41);
+        let vision = VisionEncoder::from_spec(&vis_spec).unwrap();
+        let model = TextModel::load_deepseek41(root, 1, None).unwrap();
+        assert!(!model.uses_mrope());
+
+        // 84x84 RGB image -> 6x6 patches, 3x3 downsample -> 2x2 grid -> 2*(2+1)+2 = 8 rows.
+        let (img_w, img_h) = (84usize, 84usize);
+        let mut img_rgb = vec![0u8; img_w * img_h * 3];
+        for y in 0..img_h {
+            for x in 0..img_w {
+                let off = (y * img_w + x) * 3;
+                img_rgb[off] = ((x * 5 + y * 3) & 0xFF) as u8;
+                img_rgb[off + 1] = ((x * 7 ^ y * 11) & 0xFF) as u8;
+                img_rgb[off + 2] = ((x + y * 13) & 0xFF) as u8;
+            }
+        }
+        let img_input = DecodedImageInput {
+            width: img_w,
+            height: img_h,
+            rgb: Arc::from(img_rgb),
+            sha256: [0x5Au8; 32],
+            grid_thw: [1, 6, 6],
+            rows: 8,
+            is_video: false,
+        };
+        let img_emb = Arc::new(
+            vision
+                .encode_prepared(&vis_spec.preprocess_resized(&img_input).unwrap())
+                .unwrap(),
+        );
+        assert_eq!(img_emb.rows(), 8);
+
+        // 26-token prompt: 10 prefix text + 8 image_token_id (10..18) + 8 trailing text.
+        let mut prompt: Vec<u32> = (1..=26u32).map(|t| (t * 7) % 200 + 10).collect();
+        for tok in &mut prompt[10..18] {
+            *tok = image_token_id;
+        }
+
+        // Verify bias_vl + Engram image masking actually take effect on image_token_id:
+        // substituting the same embeddings over a non-image token ID produces different logits.
+        let mut alt_prompt = prompt.clone();
+        for tok in &mut alt_prompt[10..18] {
+            *tok = image_token_id + 1;
+        }
+        let ref_span = [VisionSpan { embedding: &img_emb, offset: 10 }];
+        let mut s_img = model.session(256).unwrap();
+        s_img.set_precision_mode(PrecisionMode::Exact);
+        s_img.set_scheduled_plan(Plan::EXACT).unwrap();
+        let ref_first = s_img.prefill_with_vision(&prompt, &ref_span).unwrap().token_id;
+        assert_eq!(s_img.next_position, 26);
+
+        let mut s_alt = model.session(256).unwrap();
+        s_alt.set_precision_mode(PrecisionMode::Exact);
+        s_alt.set_scheduled_plan(Plan::EXACT).unwrap();
+        let _ = s_alt.prefill_with_vision(&alt_prompt, &ref_span).unwrap().token_id;
+        let _ = s_img.decode_greedy_capture(ref_first, 0).unwrap();
+        let _ = s_alt.decode_greedy_capture(ref_first, 1).unwrap();
+        let diff_stats = TextSession::compare_captured(&mut s_img, &mut s_alt, Some(ref_first)).unwrap();
+        assert!(
+            diff_stats.kl_full > 0.0 || diff_stats.exact_margin.to_bits() != diff_stats.cand_margin.to_bits(),
+            "gate.bias_vl and Engram image masking must affect multimodal logits"
+        );
+
+        // Snapshot export on a multimodal DeepSeek session must be rejected.
+        let snap_err = s_img.export_snapshot(s_img.consumed(), &[], true, |_| true);
+        assert!(snap_err.is_err(), "multimodal DeepSeek session must reject snapshot export");
+
+        // Device path: ModelDevice::with_vision -> 4-chunk Full(8) prefill across image seams -> 2 decode steps.
+        let mut device = ModelDevice::with_vision(&model, Some(vision));
+        device
+            .open(
+                0,
+                SessionOpen {
+                    prompt: prompt.clone(),
+                    context: Some(256),
+                    plan: Plan::EXACT,
+                    mode: PrecisionMode::Exact,
+                    mtp: false,
+                    stop_ids: Vec::new(),
+                    snapshots: None,
+                    media: vec![MediaAttachment {
+                        input: Arc::new(img_input),
+                        offset: 10,
+                        first_row: 0,
+                        rows: 8,
+                    }],
+                },
+            )
+            .unwrap();
+        device
+            .lane_session_mut(0)
+            .pending_prefill
+            .as_mut()
+            .unwrap()
+            .schedule = PrefillChunks::Full(8);
+        let greedy = Readout { spec: SamplingSpec::default(), mask: None };
+        assert_eq!(device.prefill(0, &greedy).unwrap(), None); // 0..8 text
+        assert!(device.facts(0).has_media);
+        assert_eq!(device.prefill(0, &greedy).unwrap(), None); // 8..16 cross-image seam
+        assert_eq!(device.prefill(0, &greedy).unwrap(), None); // 16..24 image tail + text
+        assert!(device.prefill_cohort(&[0])[0].is_err());
+        let dev_first = device.prefill(0, &greedy).unwrap().expect("Chunk 4 finishes prefill");
+        assert_eq!(dev_first, ref_first);
+        let facts = device.facts(0);
+        assert_eq!(device.lane_session(0).consumed, 26);
+        assert_eq!(device.lane_session(0).next_position, 26);
+        assert!(!facts.copy_ready);
+
+        // Fresh oneshot reference + 2 Device::decode steps match token-for-token.
+        let mut ref_session = model.session(256).unwrap();
+        ref_session.set_precision_mode(PrecisionMode::Exact);
+        ref_session.set_scheduled_plan(Plan::EXACT).unwrap();
+        assert_eq!(ref_session.prefill_with_vision(&prompt, &ref_span).unwrap().token_id, ref_first);
+        let mut tok = ref_first;
+        for step in 0..2 {
+            let ref_next = ref_session.decode(tok).unwrap().token_id;
+            let dev_next = device.decode(&[(0, tok)])[0].as_ref().copied().unwrap();
+            assert_eq!(dev_next, ref_next, "DeepSeek-V4.1 Device::decode step {step} mismatch");
+            tok = ref_next;
+        }
+        assert_eq!(device.lane_session(0).next_position, 28);
+
+        // Logit-level 0-ULP verification via compare_captured across chunked vs oneshot + 2 decode steps.
+        let mut ref2 = model.session(256).unwrap();
+        ref2.set_precision_mode(PrecisionMode::Exact);
+        ref2.set_scheduled_plan(Plan::EXACT).unwrap();
+        assert_eq!(ref2.prefill_with_vision(&prompt, &ref_span).unwrap().token_id, ref_first);
+
+        let mut chk = model.session(256).unwrap();
+        chk.set_precision_mode(PrecisionMode::Exact);
+        chk.set_scheduled_plan(Plan::EXACT).unwrap();
+        chk.start_multimodal_prefill(
+            prompt,
+            vec![OwnedVisionSpan {
+                embedding: Arc::clone(&img_emb),
+                offset: 10,
+                first_row: 0,
+                rows: 8,
+                grid_thw: img_emb.grid_thw(),
+            }],
+        )
+        .unwrap();
+        chk.pending_prefill.as_mut().unwrap().schedule = PrefillChunks::Full(8);
+        let mut got_first = None;
+        while got_first.is_none() {
+            got_first = chk.prefill_step_sampled(&SamplingSpec::default(), None).unwrap();
+        }
+        assert_eq!(got_first, Some(ref_first));
+        assert_eq!(chk.next_position, 26);
+
+        let mut ctok = ref_first;
+        for step in 0..2 {
+            let r = ref2.decode_greedy_capture(ctok, 0).unwrap();
+            let d_tok = chk.decode_greedy_capture(ctok, 1).unwrap();
+            assert_eq!(d_tok, r, "DeepSeek-V4.1 chunked decode step {step} token mismatch");
+            let stats = TextSession::compare_captured(&mut ref2, &mut chk, Some(r)).unwrap();
+            assert_eq!(stats.finite, 1);
+            assert_eq!(stats.kl_full, 0.0, "DeepSeek-V4.1 decode step {step} KL must be 0.0 (0-ULP)");
             assert_eq!(stats.exact_margin.to_bits(), stats.cand_margin.to_bits());
             assert_eq!(stats.nll_exact.to_bits(), stats.nll_cand.to_bits());
             ctok = r;

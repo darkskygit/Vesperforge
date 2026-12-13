@@ -203,7 +203,8 @@ generation starts fails the affected inference step.
 
 Native image and video frame inputs are supported on Qwen multimodal checkpoints
 (`Qwen4-35B-A3B`, `Flash-Next-80B`, and `Qwen3.8-27B`) and Ling-3.2 (`Ling-3.2-air`),
-and native image inputs are supported on `Inkling-2-Mini` (static images only, video rejected with HTTP 400),
+and native image inputs are supported on `Inkling-2-Mini` and `DeepSeek-V4.1-Flash`
+(static images only, video rejected with HTTP 400),
 through inline `data:` URLs (JPEG, PNG, or WebP) in `user` and `tool` messages. Images are bounded to 1,280 visual
 tokens per image (512 for `detail: "low"`), videos accept up to 32 ordered frames
 (256 tokens per frame pair, 128 for `detail: "low"`, up to 4,096 tokens per video),

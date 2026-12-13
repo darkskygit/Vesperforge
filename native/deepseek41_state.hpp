@@ -865,6 +865,7 @@ struct TurnMark {
     std::array<int32_t, kEngramHistoryLen> eng_hist = {-1, -1, -1};
     std::array<uint8_t, kEngramHistoryLen> eng_hist_image = {0, 0, 0};
     LaneRng rng;
+    bool multimodal = false;
 };
 
 // Inner step savepoint (zero-copy rollback within RING slack, with GPU ratio-2 odd tape).
@@ -879,6 +880,7 @@ struct StepMark {
     std::array<int32_t, kEngramHistoryLen> eng_hist = {-1, -1, -1};
     std::array<uint8_t, kEngramHistoryLen> eng_hist_image = {0, 0, 0};
     LaneRng rng;
+    bool multimodal = false;
 };
 
 struct Session {
@@ -894,6 +896,7 @@ struct Session {
     std::array<uint8_t, kEngramHistoryLen> eng_hist_image = {0, 0, 0};
     LaneRng rng;
     ConeState cone;
+    bool multimodal_ = false;
 
     std::optional<TurnMark> active_turn;
     std::optional<StepMark> active_step;
@@ -935,6 +938,14 @@ struct Session {
                 dspark_rings.emplace_back(config.dspark_ring_size, config.window_size, config.head_dim);
             }
         }
+    }
+
+    bool is_multimodal() const {
+        return multimodal_;
+    }
+
+    void mark_multimodal() {
+        multimodal_ = true;
     }
 
     bool dspark_warm() const {
@@ -1008,6 +1019,7 @@ struct Session {
         mark.eng_hist = eng_hist;
         mark.eng_hist_image = eng_hist_image;
         mark.rng = rng;
+        mark.multimodal = multimodal_;
         active_turn = std::move(mark);
         return active_turn->id;
     }
@@ -1032,6 +1044,7 @@ struct Session {
         eng_hist = mark.eng_hist;
         eng_hist_image = mark.eng_hist_image;
         rng = mark.rng;
+        multimodal_ = mark.multimodal;
     }
 
     void commit_turn(uint64_t mark_id) {
@@ -1069,6 +1082,7 @@ struct Session {
         mark.eng_hist = eng_hist;
         mark.eng_hist_image = eng_hist_image;
         mark.rng = rng;
+        mark.multimodal = multimodal_;
         active_step = std::move(mark);
         return active_step->id;
     }
@@ -1160,6 +1174,9 @@ struct Session {
             }
         }
         rng = post_accept_rng ? *post_accept_rng : mark.rng;
+        if (accepted_tokens == 0) {
+            multimodal_ = mark.multimodal;
+        }
     }
 
     void commit_step(uint64_t mark_id) {

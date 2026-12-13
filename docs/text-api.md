@@ -69,7 +69,7 @@ The server emits argument completion only for validated calls.
 Concurrent requests share batched device steps. Greedy unconstrained requests
 prefill in shared cohorts and decode or verify MTP pairs together. Sampled and
 constrained requests read one row each. Multimodal image and video requests (inline `data:` URLs for images on Qwen,
-`Ling-3.2-air`, and `Inkling-2-Mini` vision checkpoints, plus ordered `frames` sequences with optional `fps` for
+`Ling-3.2-air`, `Inkling-2-Mini`, and `DeepSeek-V4.1-Flash` vision checkpoints, plus ordered `frames` sequences with optional `fps` for
 `input_video` on Qwen and `Ling-3.2-air`, reported in `/v1/models` `input_modalities` as `["text", "image", "video"]`
 or `["text", "image"]`) run on `Plan::EXACT`
 without MTP, prefill outside shared cohorts, and skip context snapshots. Images and

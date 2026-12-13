@@ -20,7 +20,7 @@ pub const VOCAB_SIZE: usize = 129_280;
 pub const COMPRESSED_VOCAB_SIZE: u32 = 99_092;
 pub const PAD_ID: u32 = 2;
 pub const BOS_ID: u32 = 0;
-pub const IMAGE_ID: u32 = 128_815;
+pub const IMAGE_ID: u32 = 129_264;
 
 pub const MULTIPLIERS: [[i64; 4]; 2] = [
     [
@@ -89,6 +89,7 @@ pub const OFFSETS: [[u64; 24]; 2] = offsets();
 
 pub struct DeepSeek41EngramHasher {
     token_map: Vec<u32>,
+    image_token_id: u32,
 }
 
 impl DeepSeek41EngramHasher {
@@ -140,7 +141,7 @@ impl DeepSeek41EngramHasher {
             hash.update(&prime.to_le_bytes());
         }
         hash.update(&PAD_ID.to_le_bytes());
-        hash.update(&IMAGE_ID.to_le_bytes());
+        hash.update(&self.image_token_id.to_le_bytes());
         for &token in &self.token_map {
             hash.update(&token.to_le_bytes());
         }
@@ -219,7 +220,16 @@ impl DeepSeek41EngramHasher {
                 token_map[PAD_ID as usize]
             )));
         }
-        Ok(Self { token_map })
+        Ok(Self { token_map, image_token_id: IMAGE_ID })
+    }
+
+    pub fn with_image_token_id(mut self, image_token_id: u32) -> Self {
+        self.image_token_id = image_token_id;
+        self
+    }
+
+    pub fn image_token_id(&self) -> u32 {
+        self.image_token_id
     }
 
     pub fn token_map(&self) -> &[u32] {
@@ -247,7 +257,7 @@ impl DeepSeek41EngramHasher {
             .iter()
             .enumerate()
             .map(|(index, &raw_id)| {
-                let current = (raw_id != IMAGE_ID
+                let current = (raw_id != self.image_token_id
                     && !is_image.get(index).copied().unwrap_or(false))
                 .then_some(raw_id);
                 let previous = [current, history3[2], history3[1], history3[0]];
@@ -257,7 +267,7 @@ impl DeepSeek41EngramHasher {
                 let mut rolling = 0;
                 let mut rows = [0; 24];
                 for (shift, id) in previous.into_iter().enumerate() {
-                    blocked |= id.is_none() || id == Some(IMAGE_ID);
+                    blocked |= id.is_none() || id == Some(self.image_token_id);
                     let token = if blocked {
                         PAD_ID
                     } else {
@@ -286,10 +296,14 @@ mod tests {
     fn an_image_marker_in_carry_blocks_older_tokens() {
         let hasher = DeepSeek41EngramHasher {
             token_map: (0..8).collect(),
+            image_token_id: IMAGE_ID,
         };
         let blocked = hasher.hash_rows(1, &[5], [None; 3], &[]);
         let after_image = hasher.hash_rows(1, &[5], [Some(6), Some(7), Some(IMAGE_ID)], &[]);
         assert_eq!(blocked, after_image);
+        let custom = hasher.with_image_token_id(4);
+        let after_custom = custom.hash_rows(1, &[5], [Some(6), Some(7), Some(4)], &[]);
+        assert_eq!(blocked, after_custom);
     }
 
     #[test]

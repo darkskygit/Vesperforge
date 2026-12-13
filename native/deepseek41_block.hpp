@@ -531,7 +531,10 @@ inline GateSelection moe_gate_per_request(const Array& x,
 
     auto bias = mx::astype(weights.get(gate_prefix + ".bias"), mx::float32);
     Array sel_scores(0.0f);
-    if (image_mask != nullptr && !image_mask->empty() && weights.has(gate_prefix + ".bias_vl")) {
+    if (image_mask != nullptr && !image_mask->empty()) {
+        if (!weights.has(gate_prefix + ".bias_vl")) {
+            throw std::invalid_argument("DeepSeek multimodal MoE layer missing " + gate_prefix + ".bias_vl");
+        }
         auto mbuf = mx::allocator::malloc(static_cast<size_t>(n));
         auto* mp = static_cast<bool*>(mbuf.buffer().raw_ptr());
         for (int i = 0; i < n; ++i) {
