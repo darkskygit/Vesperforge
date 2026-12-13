@@ -25,6 +25,7 @@ pub struct DeckViewModel {
     pub model_effort: Option<String>,
     pub model_residency: ModelResidency,
     pub permission_label: String,
+    pub has_session_rules: bool,
     pub external_enabled: bool,
     pub context_fraction: f32,
     pub handoff_fraction: f32,
@@ -62,6 +63,7 @@ pub struct DeckMenuItem {
 pub struct DeckMenu {
     pub kind: DeckMenuKind,
     pub items: Vec<DeckMenuItem>,
+    pub session_rules: Vec<vf_harness_proto::events::SessionRuleView>,
 }
 
 /// Computes the floating bottom Command Deck rect.
@@ -226,7 +228,8 @@ pub fn render_command_deck(
     let pr = Rect::new(lx, cy - 14.0, pw, 28.0);
     draw_pb_hover(scene, pal, pr, "composer:perm_menu");
     let shield_col = if vm.permission_label == "Full access" { pal.amber } else { pal.fg2 };
-    scene.icon(IconId::Shield, Rect::new(pr.x + 8.0, cy - 8.0, 16.0, 16.0), shield_col, ICON_STROKE);
+    let shield_icon = if vm.has_session_rules { IconId::ShieldCheck } else { IconId::Shield };
+    scene.icon(shield_icon, Rect::new(pr.x + 8.0, cy - 8.0, 16.0, 16.0), shield_col, ICON_STROKE);
     if !perm_text.is_empty() {
         scene.text(pr.x + 30.0, cy - ui_tm.line_height * 0.5, perm_text, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
     }
@@ -421,6 +424,7 @@ mod tests {
                 context_label: "1M".to_owned(),
             },
             permission_label: "Ask".to_owned(),
+            has_session_rules: false,
             external_enabled: false,
             context_fraction: 0.25,
             handoff_fraction: 0.6,

@@ -238,6 +238,7 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node) -> TurnB
             duration_ms: None,
             output: String::new(),
             changed: None,
+            approved_by_rule: None,
         });
     };
     if let Some(approval) = &exec.pending_approval {
@@ -263,6 +264,7 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node) -> TurnB
             scope_tags: vec![exec.tool_name.clone()],
             command: cmd,
             armed: true,
+            session_rule: exec.session_rule.clone(),
         });
     }
     let failed = exec.is_error
@@ -306,6 +308,7 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node) -> TurnB
         duration_ms: exec.duration_ms,
         output,
         changed,
+        approved_by_rule: exec.approved_by_rule.clone(),
     })
 }
 

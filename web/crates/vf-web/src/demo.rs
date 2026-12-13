@@ -216,6 +216,199 @@ pub fn load_demo(name: &str, mode: ThemeMode) -> DemoOverride {
             models: base_models,
             ..Default::default()
         },
+        "approval-plain" | "approval-split" | "approval-split-menu" | "approval-split-menu-bottom" => {
+            let split = name != "approval-plain";
+            let mut turns_in = Vec::new();
+            if name == "approval-split-menu-bottom" {
+                for idx in 0..3_i64 {
+                    let base = 100 + idx * 10;
+                    turns_in.push(DemoTurn {
+                        node_id: base,
+                        is_fork: false,
+                        is_live: false,
+                        is_error: false,
+                        is_approval: false,
+                        recipient: None,
+                        picked_up: false,
+                        prompt: "Audit the stream layout and scroll metrics.".to_owned(),
+                        attachments: Vec::new(),
+                        sibling_idx: 1,
+                        sibling_total: 1,
+                        steps: vec![
+                            StreamStepRow::ThoughtAndReads {
+                                thought_s: Some(3),
+                                read_count: 4,
+                                node_id: base + 1,
+                                detail: "Checked stream cards and deck clearance.".to_owned(),
+                            },
+                        ],
+                        prose: "Verified that the stream axis reserves 28px above the Command Deck.\n\nWhen an approval card sits at the bottom of the scroll viewport, the split dropdown flips upward above the button so the Deck never covers it.\n\nNext I will run the web crate unit test suite to verify the hit-test order on the Overlay layer.".to_owned(),
+                        trailing_prose: "Ready to run the test command.".to_owned(),
+                        show_caret: false,
+                        caret_alpha: 0.0,
+                        receipt: Some("3 steps · 4.1s".to_owned()),
+                        cards: Vec::new(),
+                    });
+                }
+            }
+            turns_in.push(DemoTurn {
+                node_id: 1,
+                is_fork: false,
+                is_live: false,
+                is_error: false,
+                is_approval: true,
+                recipient: None,
+                picked_up: false,
+                prompt: "Run the web crate unit tests.".to_owned(),
+                attachments: Vec::new(),
+                sibling_idx: 1,
+                sibling_total: 1,
+                steps: Vec::new(),
+                prose: String::new(),
+                trailing_prose: String::new(),
+                show_caret: false,
+                caret_alpha: 0.0,
+                receipt: None,
+                cards: vec![StreamCard::Approval {
+                    approval_id: "appr-1".to_owned(),
+                    who: "bash".to_owned(),
+                    scope_tags: vec!["bash".to_owned()],
+                    command: "cargo test -p vf-web".to_owned(),
+                    armed: true,
+                    session_rule: split.then(|| vf_harness_proto::events::SessionRuleView {
+                        id: "cmd:cargo test".to_owned(),
+                        kind: vf_harness_proto::events::SessionRuleKind::Command,
+                        label: "cargo test".to_owned(),
+                    }),
+                }],
+            });
+            DemoOverride {
+                active: true,
+                state_name: name.to_owned(),
+                workspace_name: "vesperforge".to_owned(),
+                workspace_path: "~/Source/Vesperforge".to_owned(),
+                session_title: "Scoped approval check".to_owned(),
+                branch_name: "main".to_owned(),
+                branch_count: 1,
+                models: base_models,
+                turns: demo_turns(turns_in),
+                ..Default::default()
+            }
+        }
+        "perm-menu-rules" | "step-rule-marker" | "at-empty-query" | "at-files" | "at-folder-drill"
+        | "at-team-members" | "slash-with-skills" | "prompt-with-mentions" => {
+            let prompt_text = if name == "prompt-with-mentions" {
+                "Inspect @crates/vf-web/src/app.rs:L42-47 and run /audit".to_owned()
+            } else {
+                "Review the web mentions and approval UI.".to_owned()
+            };
+            let turn = DemoTurn {
+                node_id: 1,
+                is_fork: false,
+                is_live: false,
+                is_error: false,
+                is_approval: false,
+                recipient: None,
+                picked_up: false,
+                prompt: prompt_text,
+                attachments: Vec::new(),
+                sibling_idx: 1,
+                sibling_total: 1,
+                steps: Vec::new(),
+                prose: "Checked the layout and rule markers.".to_owned(),
+                trailing_prose: String::new(),
+                show_caret: false,
+                caret_alpha: 0.0,
+                receipt: None,
+                cards: Vec::new(),
+            };
+            let mut turns = demo_turns(vec![turn]);
+            if name == "step-rule-marker"
+                && let Some(first) = turns.first_mut()
+            {
+                first.blocks.insert(
+                    0,
+                    TurnBlock::Tool(crate::stream::ToolStep {
+                        node_id: 10,
+                        tool: "bash".to_owned(),
+                        summary: "cargo test -p vf-web".to_owned(),
+                        status: crate::stream::ToolStatus::Done,
+                        duration_ms: Some(420),
+                        output: "ok".to_owned(),
+                        changed: None,
+                        approved_by_rule: Some("cargo test".to_owned()),
+                    }),
+                );
+            }
+            DemoOverride {
+                active: true,
+                state_name: name.to_owned(),
+                workspace_name: "vesperforge".to_owned(),
+                workspace_path: "~/Source/Vesperforge".to_owned(),
+                session_title: "Mentions and rules".to_owned(),
+                branch_name: "main".to_owned(),
+                branch_count: 1,
+                changes: TopbarChanges {
+                    files: 2,
+                    added: 38,
+                    removed: 11,
+                },
+                models: base_models,
+                turns,
+                ..Default::default()
+            }
+        }
+        "cmdk-prefix-slash" | "cmdk-prefix-at" => DemoOverride {
+            active: true,
+            state_name: name.to_owned(),
+            workspace_name: "vesperforge".to_owned(),
+            workspace_path: "~/Source/Vesperforge".to_owned(),
+            session_title: "Symbol convergence".to_owned(),
+            branch_name: "main".to_owned(),
+            branch_count: 1,
+            models: base_models,
+            palette_open: true,
+            palette_query: if name == "cmdk-prefix-slash" { "/".to_owned() } else { "@".to_owned() },
+            palette_items: vec![
+                PaletteItem {
+                    group: PaletteGroup::Commands,
+                    title: "/rewind".to_owned(),
+                    tag: None,
+                    residency: None,
+                    right_meta: None,
+                    action: "palette:slash".to_owned(),
+                    payload: "/rewind".to_owned(),
+                },
+                PaletteItem {
+                    group: PaletteGroup::Commands,
+                    title: "/audit".to_owned(),
+                    tag: None,
+                    residency: None,
+                    right_meta: None,
+                    action: "palette:slash".to_owned(),
+                    payload: "/audit".to_owned(),
+                },
+                PaletteItem {
+                    group: PaletteGroup::Files,
+                    title: "web/crates/vf-web/src/app.rs".to_owned(),
+                    tag: None,
+                    residency: None,
+                    right_meta: None,
+                    action: "composer:insert_mention".to_owned(),
+                    payload: "@web/crates/vf-web/src/app.rs".to_owned(),
+                },
+                PaletteItem {
+                    group: PaletteGroup::Members,
+                    title: "Lead".to_owned(),
+                    tag: None,
+                    residency: None,
+                    right_meta: None,
+                    action: "composer:insert_mention".to_owned(),
+                    payload: "@Lead".to_owned(),
+                },
+            ],
+            ..Default::default()
+        },
         "cmdk-error" => DemoOverride {
             active: true,
             state_name: "cmdk-error".to_owned(),
@@ -529,6 +722,7 @@ pub fn load_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                         scope_tags: vec!["workspace write".to_owned(), "14 files".to_owned()],
                         command: "node scripts/glass_shots.mjs --update".to_owned(),
                         armed: true,
+                        session_rule: None,
                     }],
                 },
             ]),

@@ -1511,6 +1511,108 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       }
       break;
     }
+    case "revoke_session_rule": {
+      let res = null;
+      let data = null;
+      try {
+        res = await fetch(
+          `/v1/sessions/${encodeURIComponent(intent.session_uid)}/approvals/${encodeURIComponent(intent.rule_id)}`,
+          { method: "DELETE", credentials: "same-origin" },
+        );
+        const text = await res.text();
+        data = text ? JSON.parse(text) : null;
+      } catch (_) {}
+      if (res?.status === 401) {
+        requireSignIn(intentGeneration);
+      } else if (res?.ok && data?.session_rules) {
+        await dispatchAndExecute({
+          type: "session_rules_updated",
+          session_uid: intent.session_uid,
+          session_rules: data.session_rules,
+          revoked_id: intent.rule_id,
+          revoked_label: intent.label,
+          restored: false,
+        });
+      } else {
+        await dispatchAndExecute({
+          type: "session_rule_op_failed",
+          message: data?.message || (res ? `HTTP ${res.status}` : "Could not revoke session rule."),
+        });
+      }
+      break;
+    }
+    case "restore_session_rule": {
+      let res = null;
+      let data = null;
+      try {
+        res = await fetch(
+          `/v1/sessions/${encodeURIComponent(intent.session_uid)}/approvals/${encodeURIComponent(intent.rule_id)}/restore`,
+          { method: "POST", credentials: "same-origin" },
+        );
+        const text = await res.text();
+        data = text ? JSON.parse(text) : null;
+      } catch (_) {}
+      if (res?.status === 401) {
+        requireSignIn(intentGeneration);
+      } else if (res?.ok && data?.session_rules) {
+        await dispatchAndExecute({
+          type: "session_rules_updated",
+          session_uid: intent.session_uid,
+          session_rules: data.session_rules,
+          restored: true,
+        });
+      } else {
+        await dispatchAndExecute({
+          type: "session_rule_op_failed",
+          message: data?.message || (res ? `HTTP ${res.status}` : "Could not restore session rule."),
+        });
+      }
+      break;
+    }
+    case "fetch_workspace_files": {
+      let res = null;
+      let data = null;
+      try {
+        res = await fetch(
+          `/v1/sessions/${encodeURIComponent(intent.session_uid)}/files?q=${encodeURIComponent(intent.query || "")}&limit=32`,
+          { credentials: "same-origin" },
+        );
+        const text = await res.text();
+        data = text ? JSON.parse(text) : null;
+      } catch (_) {}
+      if (res?.status === 401) {
+        requireSignIn(intentGeneration);
+      } else if (res?.ok && Array.isArray(data?.files)) {
+        await dispatchAndExecute({
+          type: "workspace_files_loaded",
+          session_uid: intent.session_uid,
+          query: intent.query || "",
+          files: data.files,
+        });
+      }
+      break;
+    }
+    case "fetch_workspace_skills": {
+      let res = null;
+      let data = null;
+      try {
+        res = await fetch(`/v1/sessions/${encodeURIComponent(intent.session_uid)}/skills`, {
+          credentials: "same-origin",
+        });
+        const text = await res.text();
+        data = text ? JSON.parse(text) : null;
+      } catch (_) {}
+      if (res?.status === 401) {
+        requireSignIn(intentGeneration);
+      } else if (res?.ok && Array.isArray(data?.skills)) {
+        await dispatchAndExecute({
+          type: "workspace_skills_loaded",
+          session_uid: intent.session_uid,
+          skills: data.skills,
+        });
+      }
+      break;
+    }
     case "warm_model":
       await fetch(`/v1/models/${encodeURIComponent(intent.model)}/warm`, { method: "POST" })
         .catch((err) => console.warn("warm model failed", err));

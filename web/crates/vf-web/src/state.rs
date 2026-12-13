@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use vf_gpui::boundary::{ReloadReport, SlotBoundaryRegistry, SlotDiagnostic};
 use vf_harness_proto::events::{
     ActionRequest, ActionResponse, ApprovalDecision, ApprovalId, ApprovalSource, RunPhase,
-    RunProgressStage, ServerEvent, ServerEventEnvelope, WaitFor, WaitKind,
+    RunProgressStage, ServerEvent, ServerEventEnvelope, SessionRuleView, WaitFor, WaitKind,
 };
 use vf_harness_proto::ext::{Origin, SandboxMode, SandboxPolicy};
 use vf_harness_proto::layout::StageLayoutRef;
@@ -46,6 +46,25 @@ pub enum HeadState {
 pub struct ToastMessage {
     pub text: String,
     pub tone: Tone,
+}
+
+/// Optional action button (`Undo`) and auto-dismiss deadline attached to a toast.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToastAction {
+    pub label: String,
+    pub action: String,
+    pub payload: String,
+    pub expires_at_ms: u64,
+}
+
+/// One workspace skill returned by `GET /v1/sessions/{uid}/skills`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillEntry {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub path: String,
 }
 
 /// What a parked run waits for, as the Composer needs it.
@@ -276,6 +295,8 @@ pub struct ExecOverlay {
     pub adopted_from_branch: Option<String>,
     pub pending_approval: Option<ApprovalId>,
     pub approval_source: Option<ApprovalSource>,
+    pub session_rule: Option<SessionRuleView>,
+    pub approved_by_rule: Option<String>,
 }
 
 /// Status of an unsettled parallel tool call relative to other branches.
@@ -343,6 +364,8 @@ pub struct PathSnapshot {
     pub failure: Option<PathRunFailure>,
     #[serde(default)]
     pub approvals: Vec<PathApprovalView>,
+    #[serde(default)]
+    pub session_rules: Vec<SessionRuleView>,
     /// What the active run waits for while it is parked.
     #[serde(default)]
     pub wait_for: Vec<WaitFor>,
@@ -553,6 +576,8 @@ pub struct PathApprovalView {
     #[serde(default)]
     pub args: Value,
     pub source: ApprovalSource,
+    #[serde(default)]
+    pub session_rule: Option<SessionRuleView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -826,6 +851,22 @@ pub enum ClientIntent {
     ResolveApproval {
         approval: ApprovalId,
         decision: ApprovalDecision,
+    },
+    RevokeSessionRule {
+        session_uid: String,
+        rule_id: String,
+        label: String,
+    },
+    RestoreSessionRule {
+        session_uid: String,
+        rule_id: String,
+    },
+    FetchWorkspaceFiles {
+        session_uid: String,
+        query: String,
+    },
+    FetchWorkspaceSkills {
+        session_uid: String,
     },
     DispatchAction(ActionRequest),
     OpenTarget {
@@ -1420,7 +1461,11 @@ impl ClientIntent {
             | Self::RollbackUndoPreflight { .. }
             | Self::RollbackDiff { .. }
             | Self::FileRollback { .. }
-            | Self::DownloadBlob { .. } => return serde_json::to_value(self),
+            | Self::DownloadBlob { .. }
+            | Self::RevokeSessionRule { .. }
+            | Self::RestoreSessionRule { .. }
+            | Self::FetchWorkspaceFiles { .. }
+            | Self::FetchWorkspaceSkills { .. } => return serde_json::to_value(self),
         };
         let Some(session) = state.session.as_ref().filter(|session| {
             !session.uid.is_empty()
@@ -1478,6 +1523,12 @@ pub struct ClientState {
     pub models: Vec<PathModelOption>,
     pub model_selection: Option<PathModelSelection>,
     pub permissions: Option<PermissionsView>,
+    pub session_rules: Vec<SessionRuleView>,
+    pub workspace_skills: Vec<SkillEntry>,
+    pub skills_loaded: bool,
+    pub workspace_files: Vec<String>,
+    pub workspace_files_query: String,
+    pub toast_action: Option<ToastAction>,
     /// Branches placed against the loaded path, from the last snapshot.
     pub branch_map: Vec<BranchSummary>,
     pub can_sign_out: bool,
@@ -1582,6 +1633,12 @@ impl ClientState {
             models: Vec::new(),
             model_selection: None,
             permissions: None,
+            session_rules: Vec::new(),
+            workspace_skills: Vec::new(),
+            skills_loaded: false,
+            workspace_files: Vec::new(),
+            workspace_files_query: String::new(),
+            toast_action: None,
             branch_map: Vec::new(),
             can_sign_out: false,
             member_view: None,
@@ -1714,6 +1771,12 @@ impl ClientState {
         self.member_view = None;
         self.stream_fenced = false;
         self.toast = None;
+        self.toast_action = None;
+        self.session_rules.clear();
+        self.workspace_skills.clear();
+        self.skills_loaded = false;
+        self.workspace_files.clear();
+        self.workspace_files_query.clear();
         self.boundary = SlotBoundaryRegistry::new();
         self.plugin_registrations.clear();
         self.pending_trust_requests.clear();
@@ -1925,6 +1988,7 @@ impl ClientState {
         let member = snap.member;
         let models = snap.models;
         let selection = snap.selection;
+        let session_rules = snap.session_rules;
         self.load_snapshot(SessionSnapshot {
             session: SessionMeta {
                 uid: session_uid.clone(),
@@ -1998,8 +2062,9 @@ impl ClientState {
                 );
             }
         }
+        self.session_rules = session_rules;
         for av in snap.approvals {
-            self.register_approval(av.source, av.approval, av.tool, av.args);
+            self.register_approval(av.source, av.approval, av.tool, av.args, av.session_rule);
         }
     }
 
@@ -2291,6 +2356,8 @@ impl ClientState {
                         adopted_from_branch: None,
                         pending_approval: None,
                         approval_source: None,
+                        session_rule: None,
+                        approved_by_rule: None,
                     });
                 overlay.tool_name = tool;
                 overlay.record.run_id = run_id;
@@ -2348,6 +2415,7 @@ impl ClientState {
                 tool,
                 args,
                 principal,
+                session_rule,
             } => {
                 if !self.matches_session(&session_uid) {
                     return;
@@ -2360,7 +2428,7 @@ impl ClientState {
                     run_id,
                     principal,
                 };
-                self.register_approval(source, approval, tool, args);
+                self.register_approval(source, approval, tool, args, session_rule);
             }
             ServerEvent::RunProgress {
                 session_uid,
@@ -3307,7 +3375,7 @@ impl ClientState {
             .any(|r| matches!(r.phase, RunPhase::Running | RunPhase::Parked))
     }
 
-    fn matches_session(&self, session_uid: &str) -> bool {
+    pub(crate) fn matches_session(&self, session_uid: &str) -> bool {
         self.session.as_ref().is_some_and(|s| s.uid == session_uid)
     }
 
@@ -3361,6 +3429,7 @@ impl ClientState {
         approval: ApprovalId,
         tool: String,
         args: Value,
+        session_rule: Option<SessionRuleView>,
     ) {
         let call_id = approval.call_node_id;
         let run_id = source.run_id;
@@ -3389,6 +3458,7 @@ impl ClientState {
             overlay.had_approval = true;
             overlay.pending_approval = Some(approval);
             overlay.approval_source = Some(source);
+            overlay.session_rule = session_rule;
             overlay.is_error = false;
             overlay.ui_details = synthesize_tool_ui_details(
                 &overlay.tool_name,
@@ -3608,6 +3678,8 @@ impl ClientState {
             adopted_from_branch: None,
             pending_approval: None,
             approval_source: None,
+            session_rule: None,
+            approved_by_rule: None,
         });
         entry.record = rec;
     }
@@ -3708,6 +3780,8 @@ impl ClientState {
                         .map(ToOwned::to_owned),
                     pending_approval: None,
                     approval_source: None,
+                    session_rule: None,
+                    approved_by_rule: None,
                 });
                 entry.tool_name = tool_name;
                 entry.record.status = status;
@@ -3764,6 +3838,8 @@ impl ClientState {
                     adopted_from_branch: None,
                     pending_approval: None,
                     approval_source: None,
+                    session_rule: None,
+                    approved_by_rule: None,
                 });
                 if overlay.tool_name == "tool"
                     && let Some(t) = meta_tool
@@ -3797,6 +3873,9 @@ impl ClientState {
                 overlay.pending_approval = None;
                 if let Some(d) = meta.get("duration_ms").and_then(Value::as_u64) {
                     overlay.duration_ms = Some(d);
+                }
+                if let Some(rule) = meta.get("approved_by_rule").and_then(Value::as_str) {
+                    overlay.approved_by_rule = Some(rule.to_owned());
                 }
                 if let Some(args) = meta.get("final_args") {
                     overlay.record.final_args = Some(args.clone());
@@ -4577,6 +4656,7 @@ mod tests {
             }),
             failure: None,
             approvals: Vec::new(),
+            session_rules: Vec::new(),
             wait_for: Vec::new(),
             plugins: Vec::new(),
             branches: Vec::new(),
@@ -4610,6 +4690,7 @@ mod tests {
                 tool: "bash".to_owned(),
                 args: json!({"command": "rm -rf /tmp/x"}),
                 principal: "agent".to_owned(),
+                session_rule: None,
             },
         });
         assert_eq!(
@@ -4800,6 +4881,7 @@ mod tests {
             run: None,
             failure: None,
             approvals: Vec::new(),
+            session_rules: Vec::new(),
             wait_for: Vec::new(),
             plugins: Vec::new(),
             branches: Vec::new(),
@@ -4849,6 +4931,7 @@ mod tests {
                 tool: "bash".to_owned(),
                 args: json!({ "command": "false" }),
                 principal: "root:7".to_owned(),
+                session_rule: None,
             },
         });
         assert!(st.has_pending_approval());
@@ -4980,6 +5063,7 @@ mod tests {
             run: None,
             failure: None,
             approvals: Vec::new(),
+            session_rules: Vec::new(),
             wait_for: Vec::new(),
             plugins: Vec::new(),
             branches: Vec::new(),

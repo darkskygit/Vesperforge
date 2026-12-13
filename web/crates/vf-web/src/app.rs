@@ -211,6 +211,32 @@ pub enum UiEvent {
         #[serde(default)]
         message: Option<String>,
     },
+    /// Updated session approval rules returned by `DELETE`/`POST .../approvals/{id}`.
+    SessionRulesUpdated {
+        session_uid: String,
+        session_rules: Vec<vf_harness_proto::events::SessionRuleView>,
+        #[serde(default)]
+        revoked_id: Option<String>,
+        #[serde(default)]
+        revoked_label: Option<String>,
+        #[serde(default)]
+        restored: bool,
+    },
+    /// Workspace files returned by `GET /v1/sessions/{uid}/files`.
+    WorkspaceFilesLoaded {
+        session_uid: String,
+        query: String,
+        files: Vec<String>,
+    },
+    /// Workspace skills returned by `GET /v1/sessions/{uid}/skills`.
+    WorkspaceSkillsLoaded {
+        session_uid: String,
+        skills: Vec<crate::state::SkillEntry>,
+    },
+    /// Revoke or restore session rule failed.
+    SessionRuleOpFailed {
+        message: String,
+    },
 }
 
 const APPROVAL_REARM_MS: u64 = 500;
@@ -520,6 +546,9 @@ pub struct VfWebApp {
     pub recipient_menu_open: bool,
     pub workspace_menu_open: bool,
     pub launchpad_worktree: bool,
+    pub mention_open: bool,
+    pub mention_selected: usize,
+    pub last_files_query_sent: Option<String>,
     /// Mode the right drawer showed when it was last open, so it keeps its content while it
     /// slides closed.
     pub last_drawer_mode: crate::inspector::RightStageMode,
@@ -652,6 +681,9 @@ impl VfWebApp {
             recipient_menu_open: false,
             workspace_menu_open: false,
             launchpad_worktree: false,
+            mention_open: false,
+            mention_selected: 0,
+            last_files_query_sent: None,
             last_drawer_mode: crate::inspector::RightStageMode::Changes,
             expanded_diffs: BTreeSet::new(),
             collapsed_diffs: BTreeSet::new(),
@@ -789,6 +821,126 @@ impl VfWebApp {
         } else {
             None
         };
+        self.fold.split_menu_for =
+            matches!(name, "approval-split-menu" | "approval-split-menu-bottom")
+                .then(|| "appr-1".to_owned());
+        self.permission_menu_open = name == "perm-menu-rules";
+        self.mention_open = matches!(
+            name,
+            "at-empty-query" | "at-files" | "at-folder-drill" | "at-team-members"
+        );
+        self.composer.slash_menu_open = name == "slash-with-skills";
+        if name == "approval-split-menu-bottom" {
+            self.transcript_scroll.scroll_y = 420.0;
+        }
+        if matches!(
+            name,
+            "perm-menu-rules"
+                | "at-empty-query"
+                | "at-files"
+                | "at-folder-drill"
+                | "at-team-members"
+                | "slash-with-skills"
+        ) {
+            self.state.session = Some(vf_harness_proto::tree::SessionMeta {
+                uid: "s-demo".to_owned(),
+                workspace_root: "~/Source/Vesperforge".to_owned(),
+                title: "Demo".to_owned(),
+                active_branch: "main".to_owned(),
+                created_ms: 0,
+                archived: false,
+            });
+            self.state.permissions = Some(crate::state::PermissionsView {
+                mode: crate::state::PermissionMode::Ask,
+                sandbox: vf_harness_proto::ext::SandboxMode::WorkspaceWrite,
+                allow_network: false,
+                has_wider_project_guards: false,
+            });
+            self.state.session_rules = vec![
+                vf_harness_proto::events::SessionRuleView {
+                    id: "cmd:cargo test".to_owned(),
+                    kind: vf_harness_proto::events::SessionRuleKind::Command,
+                    label: "cargo test".to_owned(),
+                },
+                vf_harness_proto::events::SessionRuleView {
+                    id: "dir:crates/vf-web/".to_owned(),
+                    kind: vf_harness_proto::events::SessionRuleKind::Dir,
+                    label: "crates/vf-web/".to_owned(),
+                },
+            ];
+            self.state.workspace_files = vec![
+                "crates/vf-harness/".to_owned(),
+                "crates/vf-harness/src/kernel/driver.rs".to_owned(),
+                "web/crates/vf-web/src/app.rs".to_owned(),
+                "web/crates/vf-web/src/stream.rs".to_owned(),
+            ];
+            self.state.workspace_skills = vec![crate::state::SkillEntry {
+                name: "audit".to_owned(),
+                description: "Run security audit".to_owned(),
+                path: ".agent/skills/audit/SKILL.md".to_owned(),
+            }];
+            if name == "at-team-members" {
+                self.team = Some(team::TeamState::new(team::TeamSnapshot {
+                    team: 1,
+                    name: Some("Release checklist".to_owned()),
+                    lead: "s-lead".to_owned(),
+                    last_seq: 1,
+                    receive_external: false,
+                    members: vec![
+                        team::TeamMemberView {
+                            session: "s-lead".to_owned(),
+                            name: "Lead".to_owned(),
+                            lead: true,
+                            status: "running".to_owned(),
+                            run: None,
+                            context_used: None,
+                            context_window: None,
+                            context_effective: None,
+                        },
+                        team::TeamMemberView {
+                            session: "s-w1".to_owned(),
+                            name: "worker-1".to_owned(),
+                            lead: false,
+                            status: "parked".to_owned(),
+                            run: None,
+                            context_used: None,
+                            context_window: None,
+                            context_effective: None,
+                        },
+                        team::TeamMemberView {
+                            session: "s-w2".to_owned(),
+                            name: "worker-2".to_owned(),
+                            lead: false,
+                            status: "active".to_owned(),
+                            run: None,
+                            context_used: None,
+                            context_window: None,
+                            context_effective: None,
+                        },
+                    ],
+                    wait_for: Vec::new(),
+                    main: Vec::new(),
+                    activity: Vec::new(),
+                    changes: Vec::new(),
+                    external_leads: Vec::new(),
+                }));
+                self.composer.set_draft_text("team:1", "main", "@".to_owned());
+            } else {
+                let draft = match name {
+                    "at-empty-query" => "@",
+                    "at-files" => "@web",
+                    "at-folder-drill" => "@crates/",
+                    "slash-with-skills" => "/",
+                    _ => "",
+                };
+                self.composer.set_draft_text("s-demo", "main", draft.to_owned());
+            }
+            self.mention_open = matches!(
+                name,
+                "at-empty-query" | "at-files" | "at-folder-drill" | "at-team-members"
+            );
+            self.composer.slash_menu_open = name == "slash-with-skills";
+        }
     }
 
     pub(crate) fn is_demo_team(&self) -> bool {
@@ -1900,6 +2052,15 @@ impl VfWebApp {
         message: Option<&str>,
         intents: &mut Vec<ClientIntent>,
     ) {
+        if ok && decision == ApprovalDecision::AllowSession {
+            if let Some(ov) = self.state.execs.get(&approval.call_node_id)
+                && let Some(rule) = &ov.session_rule
+                && !self.state.session_rules.iter().any(|r| r.id == rule.id)
+            {
+                self.state.session_rules.push(rule.clone());
+            }
+            return;
+        }
         let Some(pending) = self.pending_deny_and_steer.as_ref() else {
             return;
         };
@@ -2268,6 +2429,11 @@ impl VfWebApp {
                 at(exp.saturating_sub(self.now_ms));
             }
         }
+        if let Some(act) = &self.state.toast_action
+            && self.now_ms < act.expires_at_ms
+        {
+            at(act.expires_at_ms.saturating_sub(self.now_ms).max(1));
+        }
         if let Some(d) = self.tooltip.next_timer_ms(self.now_ms, self.reduced_motion) {
             at(d);
         }
@@ -2276,6 +2442,7 @@ impl VfWebApp {
             || self.interaction.is_animating()
             || self.overlays.is_animating(self.now_ms)
             || self.deck_tray.is_animating(self.now_ms)
+            || self.fold.approval_collapse.is_animating(self.now_ms)
             || self.streaming_reveal.is_animating()
             || (self.launchpad_transition.is_animating(self.now_ms) && !self.reduced_motion)
             || self.any_surface_anim_active()
@@ -2589,19 +2756,69 @@ impl VfWebApp {
             UiEvent::Tick { now_ms } => {
                 self.now_ms = now_ms;
                 self.interaction.tick(now_ms);
+                if self
+                    .state
+                    .toast_action
+                    .as_ref()
+                    .is_some_and(|a| now_ms >= a.expires_at_ms)
+                {
+                    self.state.toast = None;
+                    self.state.toast_action = None;
+                }
             }
             UiEvent::ComposerInput { text } => {
                 if self.state.is_read_only_member() || self.create_team_dialog.open {
                     return intents;
                 }
+                let is_at = !self.composer.is_composing
+                    && crate::mention_menu::active_at_token(&text).is_some();
+                let at_query = crate::mention_menu::active_at_token(&text)
+                    .map(|(_, q)| q.to_owned())
+                    .unwrap_or_default();
                 if let Some(tkey) = self.active_team_draft_key() {
                     self.composer.set_draft_text(&tkey, "main", text);
                     self.composer.slash_completed();
+                    if is_at {
+                        self.mention_open = true;
+                        self.mention_selected = 0;
+                        if !session_uid.is_empty()
+                            && self.last_files_query_sent.as_deref() != Some(at_query.as_str())
+                        {
+                            self.last_files_query_sent = Some(at_query.clone());
+                            intents.push(ClientIntent::FetchWorkspaceFiles {
+                                session_uid: session_uid.clone(),
+                                query: at_query,
+                            });
+                        }
+                    } else {
+                        self.mention_open = false;
+                        self.mention_selected = 0;
+                    }
                     return intents;
                 }
                 if !session_uid.is_empty() {
+                    let is_slash = !self.composer.is_composing && text.starts_with('/');
                     self.composer.set_draft_text(&session_uid, &branch_id, text);
                     self.sync_deny_and_steer_binding();
+                    if is_at {
+                        self.mention_open = true;
+                        self.mention_selected = 0;
+                        if self.last_files_query_sent.as_deref() != Some(at_query.as_str()) {
+                            self.last_files_query_sent = Some(at_query.clone());
+                            intents.push(ClientIntent::FetchWorkspaceFiles {
+                                session_uid: session_uid.clone(),
+                                query: at_query,
+                            });
+                        }
+                    } else {
+                        self.mention_open = false;
+                        self.mention_selected = 0;
+                    }
+                    if is_slash && !self.state.skills_loaded {
+                        intents.push(ClientIntent::FetchWorkspaceSkills {
+                            session_uid: session_uid.clone(),
+                        });
+                    }
                 }
             }
             UiEvent::ComposerFocus { focused } => {
@@ -2638,8 +2855,72 @@ impl VfWebApp {
                 {
                     return intents;
                 }
-                if self.active_team_draft_key().is_some() {
+                if let Some(tkey) = self.active_team_draft_key() {
                     if !self.composer.is_composing && !is_composing && key_code != 229 {
+                        if self.mention_open {
+                            let draft = self.composer.draft_for(&tkey, "main");
+                            if let Some((at_idx, q)) =
+                                crate::mention_menu::active_at_token(&draft.text)
+                            {
+                                let items = crate::mention_menu::build_at_items(
+                                    &self.state,
+                                    self.team.as_ref(),
+                                    q,
+                                );
+                                match key.as_str() {
+                                    "ArrowDown" if !items.is_empty() => {
+                                        self.mention_selected =
+                                            (self.mention_selected + 1) % items.len();
+                                        return intents;
+                                    }
+                                    "ArrowUp" if !items.is_empty() => {
+                                        self.mention_selected = self
+                                            .mention_selected
+                                            .checked_sub(1)
+                                            .unwrap_or(items.len().saturating_sub(1));
+                                        return intents;
+                                    }
+                                    "Enter" | "Tab" if !shift && !items.is_empty() => {
+                                        let sel = self.mention_selected.min(items.len() - 1);
+                                        if let Some(item) = items.get(sel) {
+                                            let prefix = draft.text.get(..at_idx).unwrap_or("");
+                                            let next_text = format!("{prefix}{}", item.insert_text);
+                                            self.composer
+                                                .set_draft_text(&tkey, "main", next_text);
+                                            self.mention_selected = 0;
+                                            if item.is_dir {
+                                                self.mention_open = true;
+                                                let dir_q = item
+                                                    .insert_text
+                                                    .trim_start_matches('@')
+                                                    .to_owned();
+                                                if !session_uid.is_empty() {
+                                                    self.last_files_query_sent =
+                                                        Some(dir_q.clone());
+                                                    intents.push(
+                                                        ClientIntent::FetchWorkspaceFiles {
+                                                            session_uid: session_uid.clone(),
+                                                            query: dir_q,
+                                                        },
+                                                    );
+                                                }
+                                            } else {
+                                                self.mention_open = false;
+                                            }
+                                            return intents;
+                                        }
+                                    }
+                                    "Escape" => {
+                                        self.mention_open = false;
+                                        self.mention_selected = 0;
+                                        return intents;
+                                    }
+                                    _ => {}
+                                }
+                            } else {
+                                self.mention_open = false;
+                            }
+                        }
                         if key == "Enter" && !shift {
                             if let Some(intent) = self.submit_team_post() {
                                 intents.push(intent);
@@ -2689,6 +2970,99 @@ impl VfWebApp {
                     self.composer.slash_completed();
                     intents.push(intent);
                     return intents;
+                }
+                if self.mention_open
+                    && !self.composer.is_composing
+                    && !is_composing
+                    && key_code != 229
+                {
+                    let draft = self.composer.draft_for(&session_uid, &branch_id);
+                    if let Some((at_idx, q)) = crate::mention_menu::active_at_token(&draft.text) {
+                        let items =
+                            crate::mention_menu::build_at_items(&self.state, self.team.as_ref(), q);
+                        match key.as_str() {
+                            "ArrowDown" if !items.is_empty() => {
+                                self.mention_selected = (self.mention_selected + 1) % items.len();
+                                return intents;
+                            }
+                            "ArrowUp" if !items.is_empty() => {
+                                self.mention_selected = self
+                                    .mention_selected
+                                    .checked_sub(1)
+                                    .unwrap_or(items.len().saturating_sub(1));
+                                return intents;
+                            }
+                            "Enter" | "Tab" if !shift && !items.is_empty() => {
+                                let sel = self.mention_selected.min(items.len() - 1);
+                                if let Some(item) = items.get(sel) {
+                                    let prefix = draft.text.get(..at_idx).unwrap_or("");
+                                    let next_text = format!("{prefix}{}", item.insert_text);
+                                    self.composer.set_draft_text(&session_uid, &branch_id, next_text);
+                                    self.mention_selected = 0;
+                                    if item.is_dir {
+                                        self.mention_open = true;
+                                        let dir_q = item.insert_text.trim_start_matches('@').to_owned();
+                                        intents.push(ClientIntent::FetchWorkspaceFiles {
+                                            session_uid: session_uid.clone(),
+                                            query: dir_q,
+                                        });
+                                    } else {
+                                        self.mention_open = false;
+                                    }
+                                    return intents;
+                                }
+                            }
+                            "Escape" => {
+                                self.mention_open = false;
+                                self.mention_selected = 0;
+                                return intents;
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        self.mention_open = false;
+                    }
+                }
+                if self.composer.slash_menu_open
+                    && !self.composer.is_composing
+                    && !is_composing
+                    && key_code != 229
+                {
+                    let draft = self.composer.draft_for(&session_uid, &branch_id);
+                    let items =
+                        crate::mention_menu::build_slash_items(&self.composer, &self.state, &draft.text);
+                    if !items.is_empty() {
+                        match key.as_str() {
+                            "ArrowDown" => {
+                                self.composer.slash_selected =
+                                    (self.composer.slash_selected + 1) % items.len();
+                                return intents;
+                            }
+                            "ArrowUp" => {
+                                self.composer.slash_selected = self
+                                    .composer
+                                    .slash_selected
+                                    .checked_sub(1)
+                                    .unwrap_or(items.len().saturating_sub(1));
+                                return intents;
+                            }
+                            "Enter" | "Tab" if !shift => {
+                                let sel = self.composer.slash_selected.min(items.len() - 1);
+                                if let Some(item) = items.get(sel)
+                                    && item.kind == crate::mention_menu::MentionKind::Skill
+                                {
+                                    self.composer.set_draft_text(
+                                        &session_uid,
+                                        &branch_id,
+                                        item.insert_text.clone(),
+                                    );
+                                    self.composer.slash_completed();
+                                    return intents;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 let outcome = self.composer.handle_key_down(
                     &session_uid,
@@ -2771,9 +3145,29 @@ impl VfWebApp {
                 text,
             } => {
                 if purpose == "palette" && self.command_palette_open {
+                    let trimmed = text.trim().to_owned();
                     self.palette_query = text;
                     self.command_palette_selected = 0;
                     self.needs_rerender = true;
+                    if let Some(rest) = trimmed.strip_prefix('@') {
+                        let q = rest.trim().to_owned();
+                        if !session_uid.is_empty()
+                            && self.last_files_query_sent.as_deref() != Some(q.as_str())
+                        {
+                            self.last_files_query_sent = Some(q.clone());
+                            intents.push(ClientIntent::FetchWorkspaceFiles {
+                                session_uid: session_uid.clone(),
+                                query: q,
+                            });
+                        }
+                    } else if trimmed.starts_with('/')
+                        && !self.state.skills_loaded
+                        && !session_uid.is_empty()
+                    {
+                        intents.push(ClientIntent::FetchWorkspaceSkills {
+                            session_uid: session_uid.clone(),
+                        });
+                    }
                 }
             }
             UiEvent::EphemeralKeyDown {
@@ -2899,6 +3293,81 @@ impl VfWebApp {
                     &mut intents,
                 );
             }
+            UiEvent::SessionRulesUpdated {
+                session_uid: ev_session,
+                session_rules,
+                revoked_id,
+                revoked_label,
+                restored,
+            } => {
+                if self.state.matches_session(&ev_session) {
+                    self.state.session_rules = session_rules;
+                    if restored {
+                        self.state.toast = None;
+                        self.state.toast_action = None;
+                    } else if let Some(id) = revoked_id {
+                        let lbl = revoked_label.unwrap_or_else(|| id.clone());
+                        self.state.toast = Some(ToastMessage {
+                            text: format!("Revoked {lbl}"),
+                            tone: Tone::Default,
+                        });
+                        self.state.toast_action = Some(crate::state::ToastAction {
+                            label: "Undo".to_owned(),
+                            action: "perm:restore".to_owned(),
+                            payload: id,
+                            expires_at_ms: self.now_ms.saturating_add(6_000),
+                        });
+                    }
+                }
+            }
+            UiEvent::WorkspaceFilesLoaded {
+                session_uid: ev_session,
+                query,
+                files,
+            } => {
+                if self.state.matches_session(&ev_session) {
+                    let active_deck_q = if self.mention_open {
+                        let (sid, bid) = self
+                            .active_team_draft_key()
+                            .map_or_else(|| (session_uid.clone(), branch_id.clone()), |k| (k, "main".to_owned()));
+                        let draft = self.composer.draft_for(&sid, &bid);
+                        crate::mention_menu::active_at_token(&draft.text)
+                            .map(|(_, q)| q.to_owned())
+                    } else {
+                        None
+                    };
+                    let active_cmdk_q = if self.command_palette_open {
+                        self.palette_query
+                            .trim()
+                            .strip_prefix('@')
+                            .map(|q| q.trim().to_owned())
+                    } else {
+                        None
+                    };
+                    let is_current = active_deck_q.as_deref() == Some(query.as_str())
+                        || active_cmdk_q.as_deref() == Some(query.as_str());
+                    if is_current {
+                        self.state.workspace_files_query = query;
+                        self.state.workspace_files = files;
+                    }
+                }
+            }
+            UiEvent::WorkspaceSkillsLoaded {
+                session_uid: ev_session,
+                skills,
+            } => {
+                if self.state.matches_session(&ev_session) {
+                    self.state.skills_loaded = true;
+                    self.state.workspace_skills = skills;
+                }
+            }
+            UiEvent::SessionRuleOpFailed { message } => {
+                self.state.toast = Some(ToastMessage {
+                    text: message,
+                    tone: Tone::Danger,
+                });
+                self.state.toast_action = None;
+            }
         }
 
         intents
@@ -2996,6 +3465,28 @@ impl VfWebApp {
                 .focused_node_id
                 .is_some_and(|id| self.state.execs.contains_key(&id)),
         };
+        if ctx.approval_dialog_open
+            && mod_primary
+            && shift
+            && !ctrl
+            && !alt
+            && key == "Enter"
+        {
+            if repeat {
+                return (true, intents);
+            }
+            if let Some(cid) = self.focused_node_id
+                && self.card_focused_for_500ms(cid)
+                && let Some(ov) = self.state.execs.get(&cid)
+                && ov.session_rule.is_some()
+                && let Some(approval) = &self.focused_approval
+                && let Some(intent) = self.approval_intent(approval, ApprovalDecision::AllowSession)
+            {
+                self.fold.split_menu_for = None;
+                intents.push(intent);
+            }
+            return (true, intents);
+        }
 
         if matches!(
             self.key_router.route(&chord, ctx, self.state.safe_mode),
@@ -3223,7 +3714,12 @@ impl VfWebApp {
 
         let handled = match self.key_router.route(&chord, ctx, self.state.safe_mode) {
             KeyRouteResult::Reserved(ReservedAction::InterruptOrClose) => {
-                if self.command_palette_open {
+                if self.fold.split_menu_for.is_some() {
+                    self.fold.split_menu_for = None;
+                } else if self.mention_open {
+                    self.mention_open = false;
+                    self.mention_selected = 0;
+                } else if self.command_palette_open {
                     self.command_palette_open = false;
                 } else if self.shortcuts_open {
                     self.shortcuts_open = false;
@@ -3319,6 +3815,11 @@ impl VfWebApp {
                     self.host_menu_open = false;
                     self.composer.model_menu_open = false;
                     self.composer.usage_popover_open = false;
+                    if !self.state.skills_loaded && !session_uid.is_empty() {
+                        intents.push(ClientIntent::FetchWorkspaceSkills {
+                            session_uid: session_uid.to_owned(),
+                        });
+                    }
                 }
                 true
             }
@@ -3499,6 +4000,7 @@ impl VfWebApp {
 
         if action == "toast:dismiss" {
             self.state.toast = None;
+            self.state.toast_action = None;
             return true;
         }
         if action == "topbar:sidebar" {
@@ -3523,6 +4025,9 @@ impl VfWebApp {
             self.command_palette_selected = 0;
             self.palette_query.clear();
             self.palette_anim.trigger(self.command_palette_open, self.now_ms, self.reduced_motion);
+            if self.command_palette_open && !self.state.skills_loaded && !session_uid.is_empty() {
+                intents.push(ClientIntent::FetchWorkspaceSkills { session_uid });
+            }
             return true;
         }
         if action == "topbar:changes" {
@@ -4496,6 +5001,105 @@ impl VfWebApp {
                     intents.push(ClientIntent::PickAttachments);
                 }
             }
+            "composer:perm_menu_noop" => {}
+            "perm:revoke" => {
+                if !session_uid.is_empty()
+                    && !payload.is_empty()
+                {
+                    let label = self
+                        .state
+                        .session_rules
+                        .iter()
+                        .find(|r| r.id == payload)
+                        .map(|r| r.label.clone())
+                        .unwrap_or_else(|| payload.to_owned());
+                    intents.push(ClientIntent::RevokeSessionRule {
+                        session_uid,
+                        rule_id: payload.to_owned(),
+                        label,
+                    });
+                }
+            }
+            "perm:restore" => {
+                if !session_uid.is_empty() && !payload.is_empty() {
+                    intents.push(ClientIntent::RestoreSessionRule {
+                        session_uid,
+                        rule_id: payload.to_owned(),
+                    });
+                }
+            }
+            "mention:select" => {
+                if !session_uid.is_empty() {
+                    let (draft_sid, draft_bid) = self
+                        .active_team_draft_key()
+                        .map_or_else(|| (session_uid.clone(), branch_id.clone()), |k| (k, "main".to_owned()));
+                    let draft = self.composer.draft_for(&draft_sid, &draft_bid);
+                    let next_text = if let Some((at_idx, _)) =
+                        crate::mention_menu::active_at_token(&draft.text)
+                    {
+                        let prefix = draft.text.get(..at_idx).unwrap_or("");
+                        format!("{prefix}{payload}")
+                    } else {
+                        format!("{}{payload}", draft.text)
+                    };
+                    self.composer.set_draft_text(&draft_sid, &draft_bid, next_text);
+                    self.mention_selected = 0;
+                    if payload.ends_with('/') {
+                        self.mention_open = true;
+                        let dir_q = payload.trim_start_matches('@').to_owned();
+                        self.last_files_query_sent = Some(dir_q.clone());
+                        intents.push(ClientIntent::FetchWorkspaceFiles {
+                            session_uid,
+                            query: dir_q,
+                        });
+                    } else {
+                        self.mention_open = false;
+                    }
+                    self.composer.focused = true;
+                    intents.push(ClientIntent::FocusComposer);
+                }
+            }
+            "mention:select_skill" => {
+                if !session_uid.is_empty() {
+                    let (draft_sid, draft_bid) = self
+                        .active_team_draft_key()
+                        .map_or_else(|| (session_uid.clone(), branch_id.clone()), |k| (k, "main".to_owned()));
+                    let existing = self.composer.draft_for(&draft_sid, &draft_bid).text;
+                    let trimmed = existing.trim_start();
+                    let next_text = if !trimmed.is_empty() && !trimmed.starts_with('/') {
+                        let prefix = if payload.ends_with(' ') {
+                            payload.to_owned()
+                        } else {
+                            format!("{payload} ")
+                        };
+                        format!("{prefix}{trimmed}")
+                    } else {
+                        payload.to_owned()
+                    };
+                    self.composer.set_draft_text(&draft_sid, &draft_bid, next_text);
+                    self.composer.slash_completed();
+                    self.composer.focused = true;
+                    intents.push(ClientIntent::FocusComposer);
+                }
+            }
+            "composer:insert_mention" => {
+                if !session_uid.is_empty() {
+                    let (draft_sid, draft_bid) = self
+                        .active_team_draft_key()
+                        .map_or_else(|| (session_uid.clone(), branch_id.clone()), |k| (k, "main".to_owned()));
+                    let draft = self.composer.draft_for(&draft_sid, &draft_bid);
+                    let sep = if draft.text.is_empty() || draft.text.ends_with(char::is_whitespace) {
+                        ""
+                    } else {
+                        " "
+                    };
+                    let suffix = if payload.ends_with(' ') || payload.ends_with('/') { "" } else { " " };
+                    let next_text = format!("{}{sep}{payload}{suffix}", draft.text);
+                    self.composer.set_draft_text(&draft_sid, &draft_bid, next_text);
+                    self.composer.focused = true;
+                    intents.push(ClientIntent::FocusComposer);
+                }
+            }
             "composer:run_slash" => {
                 let draft = self.composer.draft_for(&session_uid, &branch_id);
                 if self.composer.slash_menu_open
@@ -5017,9 +5621,31 @@ impl VfWebApp {
                 });
             }
             "approval:allow_once" => {
+                self.fold.split_menu_for = None;
                 return self.handle_hit_action("exec:approve", payload, intents);
             }
+            "approval:split_menu" => {
+                self.fold.split_menu_for = if self.fold.split_menu_for.as_deref() == Some(payload) {
+                    None
+                } else {
+                    Some(payload.to_owned())
+                };
+            }
+            "approval:split_menu_bg" => {}
+            "approval:allow_session" => {
+                self.fold.split_menu_for = None;
+                if let Some((call_id, fingerprint)) = payload.split_once(':')
+                    && let Ok(call_node_id) = call_id.parse::<i64>()
+                    && let Some(approval) = self.state.visible_approval(call_node_id)
+                    && approval.fingerprint == fingerprint
+                    && let Some(intent) =
+                        self.approval_intent(approval, ApprovalDecision::AllowSession)
+                {
+                    intents.push(intent);
+                }
+            }
             "approval:deny" => {
+                self.fold.split_menu_for = None;
                 return self.handle_hit_action("exec:deny", payload, intents);
             }
             "approval:deny_and_steer" => {
@@ -5386,7 +6012,7 @@ impl VfWebApp {
         self.copy_member_dialog.error = Some(message.into());
     }
 
-    fn active_team_draft_key(&self) -> Option<String> {
+    pub(crate) fn active_team_draft_key(&self) -> Option<String> {
         if self.state.is_read_only_member() {
             return None;
         }
@@ -5946,8 +6572,22 @@ impl VfWebApp {
                 | "composer:permission_current"
                 | "composer:set_permission"
                 | "composer:menu_bg"
+                | "perm:revoke"
+                | "composer:perm_menu_noop"
         ) {
             self.permission_menu_open = false;
+        }
+        if !matches!(
+            action,
+            "approval:split_menu" | "approval:split_menu_bg" | "approval:allow_session"
+        ) {
+            self.fold.split_menu_for = None;
+        }
+        if !matches!(
+            action,
+            "mention:select" | "composer:slash_menu" | "composer:input" | "composer:focus"
+        ) {
+            self.mention_open = false;
         }
         if !matches!(action, "team:recipient_menu" | "team:toggle_recipient" | "composer:menu_bg") {
             self.recipient_menu_open = false;
@@ -7969,12 +8609,11 @@ mod tests {
     #[test]
     fn failed_prompt_restores_draft_attachments_and_reuses_op_id_until_acked() {
         use vf_harness_proto::events::ServerEvent;
-        use vf_harness_proto::tree::SessionAddr;
 
         let mut app = VfWebApp::new(ThemeMode::Dark, false);
         app.state.set_op_prefix("test-inst");
         app.load_path_snapshot(PathSnapshot {
-            addr: SessionAddr {
+            addr: vf_harness_proto::tree::SessionAddr {
                 session: "s1".to_owned(),
                 branch: "main".to_owned(),
             },
@@ -7986,6 +8625,7 @@ mod tests {
             run: None,
             failure: None,
             approvals: Vec::new(),
+            session_rules: Vec::new(),
             wait_for: Vec::new(),
             plugins: Vec::new(),
             branches: Vec::new(),
@@ -8190,7 +8830,6 @@ mod tests {
         use crate::state::{PluginRegistration, PluginTier};
         use vf_harness_proto::events::ServerEvent;
         use vf_harness_proto::ext::Origin;
-        use vf_harness_proto::tree::SessionAddr;
 
         let mut app = VfWebApp::new(ThemeMode::Dark, false);
         let view_json = json!({"id": "bar", "title": "Bar", "spec": {
@@ -8200,7 +8839,7 @@ mod tests {
             "root": { "kind": "text", "value": "Widget" }
         }});
         app.load_path_snapshot(PathSnapshot {
-            addr: SessionAddr {
+            addr: vf_harness_proto::tree::SessionAddr {
                 session: "s-trust".to_owned(),
                 branch: "main".to_owned(),
             },
@@ -8212,6 +8851,7 @@ mod tests {
             run: None,
             failure: None,
             approvals: Vec::new(),
+            session_rules: Vec::new(),
             wait_for: Vec::new(),
             plugins: vec![PluginRegistration {
                 plugin_id: "ws.gone".to_owned(),
@@ -8317,6 +8957,7 @@ mod tests {
             run: None,
             failure: None,
             approvals: Vec::new(),
+            session_rules: Vec::new(),
             wait_for: Vec::new(),
             plugins: vec![PluginRegistration {
                 plugin_id: "ws.untrusted".to_owned(),
@@ -9247,6 +9888,120 @@ mod tests {
         assert!(intents.iter().any(|i| matches!(i, ClientIntent::CheckArchiveWorktree { .. })));
     }
 
+    #[test]
+    fn w1d_approval_collapse_stops_redrawing_after_duration() {
+        let mut fold = crate::stream::StreamFold::default();
+        fold.approval_collapse.begin_frame();
+        assert_eq!(fold.approval_collapse.sync("approval:42", true, 1_000), 1.0);
+        fold.approval_collapse.end_frame(1_000);
+        assert!(!fold.approval_collapse.is_animating(1_000));
+
+        fold.approval_collapse.begin_frame();
+        let mid = fold.approval_collapse.sync("approval:42", false, 1_000);
+        assert!((mid - 1.0).abs() < 1e-4);
+        fold.approval_collapse.end_frame(1_000);
+        assert!(fold.approval_collapse.is_animating(1_000));
+
+        let done_ms = 1_000 + crate::tokens::M_ENTER + 1;
+        fold.approval_collapse.begin_frame();
+        let end_t = fold.approval_collapse.sync("approval:42", false, done_ms);
+        assert!(end_t <= 0.001);
+        fold.approval_collapse.end_frame(done_ms);
+        assert!(!fold.approval_collapse.is_animating(done_ms));
+    }
+
+    #[test]
+    fn w1d_approval_requested_populates_session_rule_and_dispatches_allow_session() {
+        let mut app = VfWebApp::new(ThemeMode::Dark, false);
+        app.load_path_snapshot(PathSnapshot {
+            addr: vf_harness_proto::tree::SessionAddr {
+                session: "s1".to_owned(),
+                branch: "main".to_owned(),
+            },
+            head: None,
+            rev: 1,
+            view_revision: 1,
+            last_seq: 1,
+            nodes: Vec::new(),
+            run: None,
+            failure: None,
+            approvals: Vec::new(),
+            session_rules: Vec::new(),
+            wait_for: Vec::new(),
+            plugins: Vec::new(),
+            branches: Vec::new(),
+            branch_map: Vec::new(),
+            stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
+            file_rollback_files: Vec::new(),
+            usage: None,
+            permissions: None,
+            models: Vec::new(),
+            selection: None,
+            context: None,
+            can_sign_out: false,
+            workspace: None,
+            member: None,
+        });
+        let rule = vf_harness_proto::events::SessionRuleView {
+            id: "cmd:cargo test".to_owned(),
+            kind: vf_harness_proto::events::SessionRuleKind::Command,
+            label: "cargo test".to_owned(),
+        };
+        app.state.apply_server_event(ServerEventEnvelope {
+            seq: 2,
+            event: vf_harness_proto::events::ServerEvent::ApprovalRequested {
+                session_uid: "s1".to_owned(),
+                branch_id: "main".to_owned(),
+                run_id: 1,
+                approval: ApprovalId {
+                    call_node_id: 9,
+                    fingerprint: "fp9".to_owned(),
+                },
+                tool: "bash".to_owned(),
+                args: json!({ "command": "cargo test -p vf-web" }),
+                principal: "root:1".to_owned(),
+                session_rule: Some(rule.clone()),
+            },
+        });
+        assert_eq!(
+            app.state.execs.get(&9).and_then(|o| o.session_rule.as_ref()),
+            Some(&rule)
+        );
+        let mut intents = Vec::new();
+        app.handle_hit_action("approval:split_menu", "9:fp9", &mut intents);
+        assert_eq!(app.fold.split_menu_for.as_deref(), Some("9:fp9"));
+        app.handle_hit_action("approval:allow_session", "9:fp9", &mut intents);
+        assert!(app.fold.split_menu_for.is_none());
+        assert!(matches!(
+            intents.as_slice(),
+            [ClientIntent::ResolveApproval {
+                approval: ApprovalId { call_node_id: 9, .. },
+                decision: ApprovalDecision::AllowSession,
+            }]
+        ));
+    }
+
+    #[test]
+    fn w1d_mention_at_ignores_email_and_drills_dirs() {
+        assert_eq!(crate::mention_menu::active_at_token("lin@example.com"), None);
+        assert_eq!(
+            crate::mention_menu::active_at_token("inspect @crates/vf"),
+            Some((8, "crates/vf"))
+        );
+        assert_eq!(crate::mention_menu::active_at_token("@"), Some((0, "")));
+
+        let mut st = ClientState::new(false);
+        st.workspace_files = vec![
+            "crates/vf-harness/".to_owned(),
+            "crates/vf-web/src/app.rs".to_owned(),
+            "web/other.rs".to_owned(),
+        ];
+        let items = crate::mention_menu::build_at_items(&st, None, "crates/");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items.first().map(|i| i.is_dir), Some(true));
+        assert!(items.iter().all(|i| i.insert_text.starts_with("@crates/")));
+    }
+
     #[cfg(feature = "visual-fixture")]
     #[test]
     fn w1_c_bento_and_chrome_copy_whitelist() {
@@ -9550,5 +10305,212 @@ mod tests {
         assert_eq!(app.compute_next_timer_ms(), Some(500));
         app.now_ms = 1500;
         assert_eq!(app.compute_next_timer_ms(), None);
+    }
+
+    #[cfg(feature = "visual-fixture")]
+    #[test]
+    fn w1d_bottom_approval_split_menu_flips_upward_and_wins_hit_test() {
+        let mut app = VfWebApp::new(ThemeMode::Dark, false);
+        app.load_demo_state("approval-split-menu-bottom");
+        let _ = app.render_frame(1440.0, 900.0, 1.0);
+        let total_h = app.last_transcript_metrics.first().map_or(0.0, |m| m.height);
+        let max_scroll = (total_h - app.last_transcript_viewport_h).max(0.0);
+        app.transcript_scroll.scroll_y = max_scroll;
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        let Some(allow_session) = frame
+            .scene
+            .hit_regions
+            .iter()
+            .find(|r| r.action == "approval:allow_session")
+        else {
+            panic!("approval:allow_session hit region must exist");
+        };
+        let Some(allow_once) = frame
+            .scene
+            .hit_regions
+            .iter()
+            .find(|r| r.action == "approval:allow_once")
+        else {
+            panic!("approval:allow_once hit region must exist");
+        };
+        let Some(deck_bg) = frame
+            .scene
+            .hit_regions
+            .iter()
+            .find(|r| r.action == "deck:bg")
+        else {
+            panic!("deck:bg hit region must exist");
+        };
+        assert!(
+            allow_session.rect.y + allow_session.rect.h <= allow_once.rect.y,
+            "split menu ({}) must flip upward above the Allow once button ({})",
+            allow_session.rect.y + allow_session.rect.h,
+            allow_once.rect.y
+        );
+        assert!(
+            allow_session.rect.y + allow_session.rect.h <= deck_bg.rect.y,
+            "split menu must sit above the deck when at the bottom of a long stream"
+        );
+        let cx = allow_session.rect.x + allow_session.rect.w * 0.5;
+        let cy = allow_session.rect.y + allow_session.rect.h * 0.5;
+        let Some(hit) = vf_gpui::input::hit_test(&frame.scene.hit_regions, cx, cy) else {
+            panic!("hit_test must find a region");
+        };
+        assert_eq!(hit.action, "approval:allow_session");
+    }
+
+    #[test]
+    fn w1d_select_skill_preserves_existing_draft_and_uses_team_draft() {
+        let mut app = VfWebApp::new(ThemeMode::Dark, false);
+        app.state.session = Some(vf_harness_proto::tree::SessionMeta {
+            uid: "s-1".to_owned(),
+            workspace_root: "/tmp/ws".to_owned(),
+            title: "Test".to_owned(),
+            active_branch: "main".to_owned(),
+            created_ms: 0,
+            archived: false,
+        });
+        app.composer.set_draft_text("s-1", "main", "check tests".to_owned());
+        let mut intents = Vec::new();
+        assert!(app.handle_hit_action("mention:select_skill", "/review ", &mut intents));
+        assert_eq!(app.composer.draft_for("s-1", "main").text, "/review check tests");
+
+        // Slash-prefixed draft is replaced rather than doubled.
+        app.composer.set_draft_text("s-1", "main", "/rev".to_owned());
+        assert!(app.handle_hit_action("mention:select_skill", "/review ", &mut intents));
+        assert_eq!(app.composer.draft_for("s-1", "main").text, "/review ");
+
+        // Team Deck routes both mention:select_skill and composer:insert_mention to team draft key.
+        app.load_team_snapshot(team::TeamSnapshot {
+            team: 1,
+            name: Some("t".to_owned()),
+            lead: "s-1".to_owned(),
+            last_seq: 0,
+            receive_external: false,
+            members: Vec::new(),
+            wait_for: Vec::new(),
+            main: Vec::new(),
+            activity: Vec::new(),
+            changes: Vec::new(),
+            external_leads: Vec::new(),
+        });
+        let Some(tkey) = app.active_team_draft_key() else {
+            panic!("active_team_draft_key must exist when team is active");
+        };
+        app.composer.set_draft_text(&tkey, "main", "hello team".to_owned());
+        assert!(app.handle_hit_action("mention:select_skill", "/deploy ", &mut intents));
+        assert_eq!(app.composer.draft_for(&tkey, "main").text, "/deploy hello team");
+        assert!(app.handle_hit_action("composer:insert_mention", "@alice", &mut intents));
+        assert_eq!(app.composer.draft_for(&tkey, "main").text, "/deploy hello team @alice ");
+    }
+
+    #[cfg(feature = "visual-fixture")]
+    #[test]
+    fn w1d_chrome_copy_whitelist_holds() {
+        let fixture_data = [
+            "vesperforge",
+            "main",
+            "Scoped approval check",
+            "Mentions and rules",
+            "Symbol convergence",
+            "Run the web crate unit tests.",
+            "Audit the stream layout and scroll metrics.",
+            "Review the web mentions and approval UI.",
+            "Verified that the stream axis reserves 28px above the Command Deck.",
+            "When an approval card sits at the bottom of the scroll viewport, the split dropdown flips",
+            "upward above the button so the Deck never covers it.",
+            "Next I will run the web crate unit test suite to verify the hit-test order on the Overlay",
+            "layer.",
+            "Ready to run the test command.",
+            "Thought 3.0s",
+            "Checked the layout and rule markers.",
+            "workspace write, network off",
+            "bash wants to run",
+            "Qwen3.8-27B",
+            "High",
+            "New session",
+            "Search",
+            "Filter",
+            "Glass alignment check",
+            "Release 0.9 checklist",
+            "fetch retry backoff",
+            "Image tiling bench",
+            "Explain scheduler admission",
+            "Mobile table selection",
+            "Port CLI flags to derive",
+            "Profile cold start",
+            "affine-native",
+            "y-octo export bench",
+            "Lead",
+            "worker-1",
+            "worker-2",
+            "@diff",
+            "app.rs",
+            "web/crates/vf-web/src/app.rs",
+            "driver.rs",
+            "stream.rs",
+            "vf-harness/",
+            "/audit",
+            "/clear",
+            "/fork",
+            "/handoff",
+            "/model",
+            "/new",
+            "/recovery",
+            "/rewind",
+            "/rollback",
+            "/safe",
+            "/tree",
+        ];
+        let allowed = [
+            "Allow once",
+            "Allow in this session",
+            "Deny",
+            "Ask",
+            "Full access",
+            "Sandbox",
+            "Workspace write",
+            "External",
+            "Direct the team",
+            "@Lead",
+            "Ask, or type / for commands",
+            "Details",
+            "Files",
+            "Members",
+            "Commands",
+            "Sessions",
+            "Branches",
+            "Active",
+            "Ready",
+            "Send",
+            "New",
+            "Focus the branch tree panel",
+            "Fork a new branch at the active head",
+            "Toggle Safe mode",
+            "Open the zero-Wasm recovery page",
+            "Clear the current composer draft",
+            "Start a new session",
+            "Choose model and reasoning effort",
+            "Roll back files to before the active turn",
+            "Compact context into a handoff checkpoint",
+            "Run security audit",
+        ];
+        for scene_name in [
+            "approval-plain",
+            "approval-split",
+            "approval-split-menu",
+            "approval-split-menu-bottom",
+            "perm-menu-rules",
+            "at-empty-query",
+            "at-team-members",
+            "slash-with-skills",
+            "cmdk-prefix-slash",
+            "cmdk-prefix-at",
+        ] {
+            let mut app = VfWebApp::new(ThemeMode::Dark, false);
+            app.load_demo_state(scene_name);
+            let frame = app.render_frame(1440.0, 900.0, 1.0);
+            crate::ui::assert_chrome_copy_whitelist(&frame.scene, None, &fixture_data, &allowed);
+        }
     }
 }

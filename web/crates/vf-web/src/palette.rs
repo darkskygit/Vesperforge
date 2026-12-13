@@ -13,9 +13,10 @@ use crate::ui::{block_hits, hit};
 pub enum PaletteGroup {
     Models,
     Commands,
+    Files,
     Sessions,
     Branches,
-    Team,
+    Members,
 }
 
 impl PaletteGroup {
@@ -23,9 +24,10 @@ impl PaletteGroup {
         match self {
             Self::Models => "Models",
             Self::Commands => "Commands",
+            Self::Files => "Files",
             Self::Sessions => "Sessions",
             Self::Branches => "Branches",
-            Self::Team => "Team",
+            Self::Members => "Members",
         }
     }
 }
@@ -48,17 +50,32 @@ pub struct PaletteMatch {
     pub score: i32,
 }
 
-/// Fuzzy-matches `items` against `query` (supporting prefix filters `>`, `@`, `/`, `:`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PrefixScope {
+    Commands,
+    Models,
+    Mentions,
+}
+
+impl PrefixScope {
+    fn includes(self, group: PaletteGroup) -> bool {
+        match self {
+            Self::Commands => group == PaletteGroup::Commands,
+            Self::Models => group == PaletteGroup::Models,
+            Self::Mentions => matches!(group, PaletteGroup::Files | PaletteGroup::Members),
+        }
+    }
+}
+
+/// Fuzzy-matches `items` against `query` (supporting prefix filters `/`, `@`, `:`).
 pub fn filter_palette_items(items: &[PaletteItem], raw_query: &str) -> Vec<PaletteMatch> {
     let trimmed = raw_query.trim();
-    let (group_filter, needle) = if let Some(rest) = trimmed.strip_prefix('>') {
-        (Some(PaletteGroup::Commands), rest.trim())
-    } else if let Some(rest) = trimmed.strip_prefix('/') {
-        (Some(PaletteGroup::Branches), rest.trim())
+    let (group_filter, needle) = if let Some(rest) = trimmed.strip_prefix('/') {
+        (Some(PrefixScope::Commands), rest.trim())
     } else if let Some(rest) = trimmed.strip_prefix(':') {
-        (Some(PaletteGroup::Models), rest.trim())
+        (Some(PrefixScope::Models), rest.trim())
     } else if let Some(rest) = trimmed.strip_prefix('@') {
-        (Some(PaletteGroup::Team), rest.trim())
+        (Some(PrefixScope::Mentions), rest.trim())
     } else {
         (None, trimmed)
     };
@@ -66,7 +83,7 @@ pub fn filter_palette_items(items: &[PaletteItem], raw_query: &str) -> Vec<Palet
     let mut out = Vec::new();
     for item in items {
         if let Some(gf) = group_filter
-            && item.group != gf
+            && !gf.includes(item.group)
         {
             continue;
         }
@@ -179,7 +196,7 @@ pub fn render_omni_palette(
     if matches.is_empty() {
         body_h = 48.0;
     }
-    let total_h = (48.0 + body_h + 8.0 + 34.0).min((vh - pal_y - 24.0).max(160.0));
+    let total_h = (48.0 + body_h + 12.0).min((vh - pal_y - 24.0).max(160.0));
     let rect = Rect::new(pal_x, pal_y, pal_w, total_h);
 
     let pal_sh_caster = Rect::new(rect.x + 10.0, rect.y + 14.0, (rect.w - 20.0).max(1.0), (rect.h - 14.0).max(1.0));
@@ -225,7 +242,7 @@ pub fn render_omni_palette(
         scene.text(
             input_x,
             cy - 10.0,
-            "Search models, commands, sessions…",
+            "Search, or / @ :",
             pal.fg3,
             15.0,
             20.0,
@@ -253,8 +270,7 @@ pub fn render_omni_palette(
 
     // Results list
     let list_top = head.bottom() + 1.0;
-    let footer_h = 34.0;
-    let list_bottom = rect.bottom() - footer_h;
+    let list_bottom = rect.bottom() - 8.0;
     let list_rect = Rect::new(rect.x, list_top, rect.w, (list_bottom - list_top).max(0.0));
     scene.push_clip(list_rect);
 
@@ -309,9 +325,10 @@ pub fn render_omni_palette(
             let icon = match m.item.group {
                 PaletteGroup::Models => IconId::Chip,
                 PaletteGroup::Commands => IconId::Retry,
+                PaletteGroup::Files => IconId::File,
                 PaletteGroup::Sessions => IconId::Chat,
                 PaletteGroup::Branches => IconId::Fork,
-                PaletteGroup::Team => IconId::Team,
+                PaletteGroup::Members => IconId::User,
             };
             scene.icon(icon, Rect::new(rx_text, rcy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
             rx_text += 26.0;
@@ -472,60 +489,6 @@ pub fn render_omni_palette(
     }
     scene.pop_clip();
 
-    // Footer (`34px`) with prefix hints
-    let footer = Rect::new(rect.x, rect.bottom() - footer_h, rect.w, footer_h);
-    scene.line(footer.x, footer.y + 0.5, footer.right(), footer.y + 0.5, pal.line, 1.0);
-    let fcy = footer.y + footer.h * 0.5 - 1.0;
-    let hints = [
-        (">", "commands"),
-        ("@", "files"),
-        ("/", "branches"),
-        (":", "models"),
-    ];
-    let mut fx = footer.x + 17.0;
-    for (pfx, desc) in hints {
-        scene.text(
-            fx,
-            fcy - meta_tm.line_height * 0.5,
-            pfx,
-            pal.fg2,
-            meta_tm.size,
-            meta_tm.line_height,
-            true,
-            FontWeight::Regular,
-            false,
-            None,
-        );
-        fx += measurer.measure_width(pfx, meta_tm.size, true) + 5.0;
-        scene.text(
-            fx,
-            fcy - meta_tm.line_height * 0.5,
-            desc,
-            pal.fg3,
-            meta_tm.size,
-            meta_tm.line_height,
-            false,
-            FontWeight::Regular,
-            false,
-            None,
-        );
-        fx += measurer.measure_width(desc, meta_tm.size, false) + 14.0;
-    }
-    let nav_hint = "↑↓";
-    let nw = measurer.measure_width(nav_hint, meta_tm.size, true);
-    scene.text(
-        footer.right() - 12.0 - nw,
-        fcy - meta_tm.line_height * 0.5,
-        nav_hint,
-        pal.fg3,
-        meta_tm.size,
-        meta_tm.line_height,
-        true,
-        FontWeight::Regular,
-        false,
-        None,
-    );
-
     let _ = truncate_end;
     (rect, input_rect)
 }
@@ -613,8 +576,49 @@ mod tests {
         ];
         let matches = filter_palette_items(&items, "image");
         assert_eq!(matches.len(), 2);
-        let cmd_only = filter_palette_items(&items, ">image");
+        let cmd_only = filter_palette_items(&items, "/image");
         assert_eq!(cmd_only.len(), 1);
         assert_eq!(cmd_only.first().map(|m| m.item.group), Some(PaletteGroup::Commands));
+        // `>` is no longer a prefix filter.
+        assert!(filter_palette_items(&items, ">image").is_empty());
+        let model_only = filter_palette_items(&items, ":qwen");
+        assert_eq!(model_only.len(), 1);
+        assert_eq!(model_only.first().map(|m| m.item.group), Some(PaletteGroup::Models));
+    }
+
+    #[test]
+    fn at_prefix_filters_files_and_members() {
+        let items = vec![
+            PaletteItem {
+                group: PaletteGroup::Files,
+                title: "crates/vf-web/src/app.rs".to_owned(),
+                tag: None,
+                residency: None,
+                right_meta: None,
+                action: "topbar:changes".to_owned(),
+                payload: "crates/vf-web/src/app.rs".to_owned(),
+            },
+            PaletteItem {
+                group: PaletteGroup::Members,
+                title: "Lead".to_owned(),
+                tag: None,
+                residency: None,
+                right_meta: None,
+                action: "composer:insert_mention".to_owned(),
+                payload: "@Lead".to_owned(),
+            },
+            PaletteItem {
+                group: PaletteGroup::Branches,
+                title: "feat/app".to_owned(),
+                tag: None,
+                residency: None,
+                right_meta: None,
+                action: "branch:checkout".to_owned(),
+                payload: "b1".to_owned(),
+            },
+        ];
+        let mentions = filter_palette_items(&items, "@");
+        assert_eq!(mentions.len(), 2);
+        assert!(mentions.iter().all(|m| matches!(m.item.group, PaletteGroup::Files | PaletteGroup::Members)));
     }
 }

@@ -2307,6 +2307,10 @@ impl SessionKernel {
                  VALUES (?1, ?2, ?3, 'awaiting', ?4, ?5, ?6)",
                 params![call_node, start.run_id, class.as_str(), args.to_string(), fp, db::WRITE_LOCK_PROTOCOL],
             )?;
+            let session_rule = self.approval_binding(&start.workspace).and_then(|binding| {
+                SessionGrant::of_call(&call.name, args, &binding.workspace)
+                    .map(|grant| grant.view(&binding.workspace))
+            });
             let mut envs = subtask::approval(tx,start,addr,
                 ServerEvent::ApprovalRequested {
                     session_uid: addr.session.clone(),
@@ -2316,6 +2320,7 @@ impl SessionKernel {
                     tool: call.name.clone(),
                     args: args.clone(),
                     principal: principal.label(),
+                    session_rule,
                 },
             )?;
             let parked = tx.execute("UPDATE run SET status = 'parked' WHERE id = ?1 AND status = 'running'", [start.run_id])?;

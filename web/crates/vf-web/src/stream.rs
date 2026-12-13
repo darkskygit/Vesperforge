@@ -97,6 +97,8 @@ pub struct ToolStep {
     pub output: String,
     /// The file an `edit` or `write` changed, with the lines it added and removed.
     pub changed: Option<ChangedFile>,
+    /// Session rule label that auto-approved this step, if any.
+    pub approved_by_rule: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -152,11 +154,20 @@ pub enum StreamCard {
         scope_tags: Vec<String>,
         command: String,
         armed: bool,
+        session_rule: Option<vf_harness_proto::events::SessionRuleView>,
     },
 }
 
+/// Pending split-button dropdown menu deferred until after Command Deck so it sits on `Overlay`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeferredSplitMenu {
+    pub rect: Rect,
+    pub approval_id: String,
+    pub rule: vf_harness_proto::events::SessionRuleView,
+}
+
 /// Which rows of the stream the reader opened. Kept in memory only.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct StreamFold {
     /// Open step rows, by node id.
     pub steps: BTreeSet<i64>,
@@ -164,6 +175,31 @@ pub struct StreamFold {
     pub work: BTreeSet<(i64, usize)>,
     /// The step a live work row names, and when that name last changed.
     current: BTreeMap<(i64, usize), (String, String, u64)>,
+    /// Whether the Deck draft is currently non-empty (controls `Deny and steer`).
+    pub has_draft: bool,
+    /// Currently open approval split-button dropdown (`approval_id`).
+    pub split_menu_for: Option<String>,
+    /// Top y of the Command Deck, used to flip the split menu upward when near the bottom.
+    pub split_menu_deck_top: f32,
+    /// Split menu captured during stream render and drawn on `LayerId::Overlay` after the Deck.
+    pub deferred_split_menu: Option<DeferredSplitMenu>,
+    /// Collapsing approval cards (`approval:<call_node_id>`), 122px -> 28px over `M_ENTER`.
+    pub approval_collapse: crate::ui::KeyedPresenceAnimator,
+}
+
+impl Default for StreamFold {
+    fn default() -> Self {
+        Self {
+            steps: BTreeSet::new(),
+            work: BTreeSet::new(),
+            current: BTreeMap::new(),
+            has_draft: false,
+            split_menu_for: None,
+            split_menu_deck_top: 0.0,
+            deferred_split_menu: None,
+            approval_collapse: crate::ui::KeyedPresenceAnimator::new(0, crate::tokens::M_ENTER),
+        }
+    }
 }
 
 /// The longest reply text that still folds into the steps around it.
@@ -707,6 +743,8 @@ pub fn render_work_stream(
     bottom_pad: f32,
 ) -> (f32, Option<(usize, f32, f32)>) {
     turn_tops.clear();
+    fold.deferred_split_menu = None;
+    fold.approval_collapse.begin_frame();
     let (axis_x, axis_w) = single_axis_bounds(stage.x, stage.w, narrow);
     scene.push_clip(stage);
 
@@ -784,7 +822,7 @@ pub fn render_work_stream(
                             if first_card_top.is_none() {
                                 first_card_top = Some(y);
                             }
-                            y = render_stream_card(scene, pal, measurer, card, turn.node_id, axis_x, y, axis_w, now_ms, narrow);
+                            y = render_stream_card(scene, pal, measurer, card, turn.node_id, axis_x, y, axis_w, fold, now_ms, narrow);
                         }
                         TurnBlock::Thought { .. } | TurnBlock::Tool(_) => {
                             y = render_step(scene, pal, measurer, turn, bi, &[], axis_x, y, axis_w, fold, now_ms);
@@ -820,7 +858,7 @@ pub fn render_work_stream(
                 TurnPiece::Exposed(bi) => match exposed_card(&turn.blocks[bi]) {
                     Some(card) => {
                         y += gap(PieceKind::Card);
-                        y = render_stream_card(scene, pal, measurer, &card, turn.node_id, axis_x, y, axis_w, now_ms, narrow);
+                        y = render_stream_card(scene, pal, measurer, &card, turn.node_id, axis_x, y, axis_w, fold, now_ms, narrow);
                     }
                     None => {
                         y += gap(PieceKind::Row);
@@ -956,8 +994,102 @@ pub fn render_work_stream(
     }
 
     scene.pop_clip();
+    fold.approval_collapse.end_frame(now_ms);
     let total_h = (y - start_y) + bottom_pad;
     (total_h, sticky_candidate)
+}
+
+fn render_prompt_line_with_mentions(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    line: &str,
+    mut x: f32,
+    y: f32,
+) {
+    let prompt_tm = TypeRole::Prompt.metrics();
+    let mono_tm = TypeRole::Mono.metrics();
+    let mut i = 0;
+    let bytes = line.as_bytes();
+    let mut plain_start = 0;
+    while let Some(&ch) = bytes.get(i) {
+        let at_boundary = i == 0 || bytes.get(i - 1).is_some_and(|b| b.is_ascii_whitespace());
+        let is_sigil = (ch == b'@' || ch == b'/') && at_boundary;
+        if is_sigil {
+            let mut end = i + 1;
+            while bytes.get(end).is_some_and(|b| !b.is_ascii_whitespace()) {
+                end += 1;
+            }
+            if end > i + 1
+                && let Some(tok) = line.get(i..end)
+            {
+                if i > plain_start
+                    && let Some(plain) = line.get(plain_start..i)
+                {
+                    scene.text(
+                        x,
+                        y,
+                        plain,
+                        pal.fg1,
+                        prompt_tm.size,
+                        prompt_tm.line_height,
+                        false,
+                        FontWeight::Medium,
+                        false,
+                        None,
+                    );
+                    x += measurer.measure_weighted(plain, prompt_tm.size, false, FontWeight::Medium);
+                }
+                let pw = measurer.measure_width(tok, mono_tm.size, true) + 8.0;
+                let pill_r = Rect::new(x, y + 1.0, pw, 20.0);
+                scene.fill_rect(pill_r, pal.sel, 4.0);
+                scene.text(
+                    pill_r.x + 4.0,
+                    pill_r.y + 0.5,
+                    tok,
+                    pal.fg1,
+                    mono_tm.size,
+                    mono_tm.line_height,
+                    true,
+                    FontWeight::Regular,
+                    false,
+                    None,
+                );
+                if let Some(rest) = tok.strip_prefix('@')
+                    && rest != "diff"
+                {
+                    let target = rest.split(":L").next().unwrap_or(rest);
+                    if !target.is_empty() {
+                        hit(scene, pill_r, "topbar:changes", target.to_owned());
+                    }
+                }
+                x += pw + 2.0;
+                i = end;
+                plain_start = end;
+                continue;
+            }
+        }
+        i += 1;
+        while i < bytes.len() && !line.is_char_boundary(i) {
+            i += 1;
+        }
+    }
+    if plain_start < line.len()
+        && let Some(tail) = line.get(plain_start..)
+    {
+        scene.text(
+            x,
+            y,
+            tail,
+            pal.fg1,
+            prompt_tm.size,
+            prompt_tm.line_height,
+            false,
+            FontWeight::Medium,
+            false,
+            None,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1030,17 +1162,13 @@ fn render_prompt_block(
 
     for (li, line) in lines.iter().enumerate() {
         let lx = if li == 0 { tx } else { card.x + pad_l };
-        scene.text(
+        render_prompt_line_with_mentions(
+            scene,
+            pal,
+            measurer,
+            line,
             lx,
             ty + (li as f32) * prompt_tm.line_height,
-            line,
-            pal.fg1,
-            prompt_tm.size,
-            prompt_tm.line_height,
-            false,
-            FontWeight::Medium,
-            false,
-            None,
         );
     }
 
@@ -1303,7 +1431,7 @@ fn render_step(
     x: f32,
     mut y: f32,
     w: f32,
-    fold: &StreamFold,
+    fold: &mut StreamFold,
     now_ms: u64,
 ) -> f32 {
     let block = &turn.blocks[idx];
@@ -1320,12 +1448,29 @@ fn render_step(
             }
         }
         TurnBlock::Tool(step) => {
+            let collapse_key = format!("approval:{}", step.node_id);
+            let collapse_t = if fold.approval_collapse.contains(&collapse_key) {
+                fold.approval_collapse.sync(&collapse_key, false, now_ms)
+            } else {
+                0.0
+            };
             let expandable = step.changed.is_none() && (!step.output.is_empty() || !narration.is_empty());
-            y = render_tool_row(scene, pal, measurer, step, x, y, w, opened, expandable, now_ms);
-            if opened {
-                y = render_narration(scene, pal, measurer, turn, narration, x, y, w);
-                if !step.output.is_empty() {
-                    y = render_tool_output(scene, pal, measurer, &step.output, step.tool == "bash", x + 18.0, y, w - 18.0);
+            if collapse_t > 0.001 {
+                let h = 28.0 + (122.0 - 28.0) * collapse_t;
+                let _ = render_tool_row(scene, pal, measurer, step, x, y, w, opened, expandable, now_ms);
+                let overlay_r = Rect::new(x, y, w, h);
+                scene.with_hits_inert(|scene| {
+                    scene.fill_rect(overlay_r, pal.amber_bg.faded(collapse_t), R_CARD);
+                    scene.stroke_rect(overlay_r, pal.amber_line.faded(collapse_t), 1.0, R_CARD, false);
+                });
+                y += h;
+            } else {
+                y = render_tool_row(scene, pal, measurer, step, x, y, w, opened, expandable, now_ms);
+                if opened {
+                    y = render_narration(scene, pal, measurer, turn, narration, x, y, w);
+                    if !step.output.is_empty() {
+                        y = render_tool_output(scene, pal, measurer, &step.output, step.tool == "bash", x + 18.0, y, w - 18.0);
+                    }
                 }
             }
         }
@@ -1372,7 +1517,7 @@ fn render_step_list(
     axis_x: f32,
     top: f32,
     axis_w: f32,
-    fold: &StreamFold,
+    fold: &mut StreamFold,
     now_ms: u64,
 ) -> f32 {
     let x0 = axis_x + 18.0;
@@ -1566,6 +1711,12 @@ fn render_tool_row(
         scene.text(rx - ew, cy - meta_tm.line_height * 0.5, &elapsed, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
         rx -= ew + 8.0;
     }
+    let rule_shield_rect = step.approved_by_rule.as_ref().map(|_| {
+        let r = Rect::new(rx - 12.0, cy - 6.0, 12.0, 12.0);
+        scene.icon(IconId::ShieldCheck, r, pal.fg3, ICON_STROKE);
+        rx -= 20.0;
+        r
+    });
     if let Some(change) = &step.changed
         && (change.added > 0 || change.removed > 0)
     {
@@ -1594,6 +1745,9 @@ fn render_tool_row(
         hit(scene, row, "topbar:changes", &change.path);
     } else if expandable {
         hit(scene, row, "turn:toggle_step", step.node_id.to_string());
+    }
+    if let (Some(shield_r), Some(rule)) = (rule_shield_rect, &step.approved_by_rule) {
+        crate::ui::hit_with_tooltip(scene, shield_r, "composer:perm_menu", "", rule.clone(), None);
     }
     row.bottom()
 }
@@ -1707,6 +1861,7 @@ fn render_stream_card(
     x: f32,
     y: f32,
     w: f32,
+    fold: &mut StreamFold,
     now_ms: u64,
     narrow: bool,
 ) -> f32 {
@@ -1838,7 +1993,11 @@ fn render_stream_card(
             scope_tags,
             command,
             armed,
+            session_rule,
         } => {
+            if let Some(cid) = approval_id.split(':').next() {
+                fold.approval_collapse.sync(&format!("approval:{cid}"), true, now_ms);
+            }
             let card = Rect::new(x, y, w, 122.0);
             scene.fill_rect(card, pal.amber_bg, R_CARD);
             scene.stroke_rect(card, pal.amber_line, 1.0, R_CARD, false);
@@ -1874,14 +2033,49 @@ fn render_stream_card(
             let allow_w = 11.0 + allow_lbl_w + 6.0 + kbd_w + 11.0;
             let allow_r = Rect::new(bx, by, allow_w, 28.0);
             let allow_col = if *armed { pal.accent_bg } else { pal.accent_bg.faded(0.55) };
-            scene.fill_rect(allow_r, allow_col, R_CHIP);
             let white = vf_gpui::theme::Color::rgb(255, 255, 255);
+            let split_w = if session_rule.is_some() { 24.0 } else { 0.0 };
+            let full_allow_r = Rect::new(bx, by, allow_w + split_w, 28.0);
+            scene.fill_rect(full_allow_r, allow_col, R_CHIP);
             scene.text(allow_r.x + 11.0, by + 5.0, allow_lbl, white, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
             let kbd_r = Rect::new(allow_r.right() - 11.0 - kbd_w, by + 5.0, kbd_w, 18.0);
             scene.stroke_rect(kbd_r, white.faded(0.32), 1.0, 4.0, false);
             scene.text(kbd_r.x + 5.0, by + 6.0, "⌘↵", white.faded(0.85), meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
             hit(scene, allow_r, "approval:allow_once", approval_id);
-            bx = allow_r.right() + 8.0;
+
+            if let Some(rule) = session_rule {
+                let split_r = Rect::new(allow_r.right(), by, 24.0, 28.0);
+                scene.fill_rect(Rect::new(allow_r.right(), by, 1.0, 28.0), white.faded(0.32), 0.0);
+                scene.icon(IconId::ChevDown, Rect::new(split_r.x + 6.0, by + 8.0, 12.0, 12.0), white, ICON_STROKE);
+                hit(scene, split_r, "approval:split_menu", approval_id);
+
+                if fold.split_menu_for.as_deref() == Some(approval_id.as_str()) {
+                    let hdr_lbl = "Allow in this session";
+                    let hdr_tm = TypeRole::Meta.metrics();
+                    let kbd2_w = measurer.measure_width("⌘⇧↵", meta_tm.size, true) + 10.0;
+                    let hdr_w = measurer.measure_width(hdr_lbl, hdr_tm.size, false) + 24.0;
+                    let rule_w = measurer.measure_width(&rule.label, mono_tm.size, true) + 52.0 + kbd2_w;
+                    let menu_w = hdr_w.max(rule_w).clamp(220.0, 380.0);
+                    let row_h = 30.0;
+                    let menu_h = 8.0 + row_h * 2.0;
+                    let deck_top = if fold.split_menu_deck_top > 0.0 {
+                        fold.split_menu_deck_top
+                    } else {
+                        f32::INFINITY
+                    };
+                    let menu_y = if by + 32.0 + menu_h > deck_top {
+                        (by - 4.0 - menu_h).max(48.0)
+                    } else {
+                        by + 32.0
+                    };
+                    fold.deferred_split_menu = Some(DeferredSplitMenu {
+                        rect: Rect::new(allow_r.x, menu_y, menu_w, menu_h),
+                        approval_id: approval_id.clone(),
+                        rule: rule.clone(),
+                    });
+                }
+            }
+            bx = full_allow_r.right() + 8.0;
 
             let deny_w = 22.0 + measurer.measure_width("Deny", ui_tm.size, false);
             let deny_r = Rect::new(bx, by, deny_w, 28.0);
@@ -1891,17 +2085,123 @@ fn render_stream_card(
             hit(scene, deny_r, "approval:deny", approval_id);
             bx = deny_r.right() + 8.0;
 
-            let ds_lbl = "Deny and steer";
-            let ds_w = 22.0 + measurer.measure_width(ds_lbl, ui_tm.size, false);
-            let ds_r = Rect::new(bx, by, ds_w, 28.0);
-            scene.fill_rect(ds_r, pal.raised, R_CHIP);
-            scene.stroke_rect(ds_r, pal.line2, 1.0, R_CHIP, false);
-            scene.text(ds_r.x + 11.0, by + 5.0, ds_lbl, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-            hit(scene, ds_r, "approval:deny_and_steer", approval_id);
+            if fold.has_draft {
+                let ds_lbl = "Deny and steer";
+                let ds_w = 22.0 + measurer.measure_width(ds_lbl, ui_tm.size, false);
+                let ds_r = Rect::new(bx, by, ds_w, 28.0);
+                scene.fill_rect(ds_r, pal.raised, R_CHIP);
+                scene.stroke_rect(ds_r, pal.line2, 1.0, R_CHIP, false);
+                scene.text(ds_r.x + 11.0, by + 5.0, ds_lbl, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
+                hit(scene, ds_r, "approval:deny_and_steer", approval_id);
+            }
 
             card.bottom()
         }
     }
+}
+
+/// Renders the deferred approval split-button dropdown on `LayerId::Overlay` after the Command Deck.
+pub fn render_deferred_split_menu(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    fold: &StreamFold,
+) {
+    let Some(menu) = &fold.deferred_split_menu else {
+        return;
+    };
+    let menu_r = menu.rect;
+    let approval_id = &menu.approval_id;
+    let rule = &menu.rule;
+    let mono_tm = TypeRole::Mono.metrics();
+    let meta_tm = TypeRole::mono_meta();
+    let hdr_tm = TypeRole::Meta.metrics();
+    let hdr_lbl = "Allow in this session";
+    let kbd2_w = measurer.measure_width("⌘⇧↵", meta_tm.size, true) + 10.0;
+    let row_h = 30.0;
+
+    scene.set_layer(vf_gpui::scene::LayerId::Overlay);
+    scene.shadow(menu_r, R_CARD, 8.0, 24.0, pal.shadow_float);
+    scene.fill_rect(menu_r, pal.raised, R_CARD);
+    scene.stroke_rect(menu_r, pal.line2, 1.0, R_CARD, false);
+    crate::ui::block_hits(scene, menu_r, "approval:split_menu_bg");
+
+    let row0 = Rect::new(menu_r.x + 4.0, menu_r.y + 4.0, menu_r.w - 8.0, row_h);
+    scene.text(
+        row0.x + 8.0,
+        row0.y + row_h * 0.5 - hdr_tm.line_height * 0.5,
+        hdr_lbl,
+        pal.fg3,
+        hdr_tm.size,
+        hdr_tm.line_height,
+        false,
+        FontWeight::Regular,
+        false,
+        None,
+    );
+
+    let row1 = Rect::new(menu_r.x + 4.0, row0.bottom(), menu_r.w - 8.0, row_h);
+    let r1_cy = row1.y + row_h * 0.5;
+    let row_hit_id = format!("approval:allow_session:{approval_id}");
+    let motion = scene.motion(&row_hit_id);
+    if motion.hover > 0.0 {
+        scene.fill_rect(row1, pal.hover.faded(motion.hover), 6.0);
+    }
+    scene.mark_hit_styled(&row_hit_id);
+    let kind_icon = match rule.kind {
+        vf_harness_proto::events::SessionRuleKind::Command => IconId::Terminal,
+        vf_harness_proto::events::SessionRuleKind::Dir => IconId::Folder,
+        vf_harness_proto::events::SessionRuleKind::File => IconId::File,
+    };
+    scene.icon(
+        kind_icon,
+        Rect::new(row1.x + 8.0, r1_cy - 8.0, 16.0, 16.0),
+        pal.fg2,
+        ICON_STROKE,
+    );
+    let kbd2_r = Rect::new(row1.right() - 8.0 - kbd2_w, r1_cy - 9.0, kbd2_w, 18.0);
+    scene.stroke_rect(kbd2_r, pal.line, 1.0, 4.0, false);
+    scene.text(
+        kbd2_r.x + 5.0,
+        r1_cy - meta_tm.line_height * 0.5,
+        "⌘⇧↵",
+        pal.fg3,
+        meta_tm.size,
+        meta_tm.line_height,
+        true,
+        FontWeight::Regular,
+        false,
+        None,
+    );
+    let label_x = row1.x + 30.0;
+    let label_max_w = (kbd2_r.x - 8.0 - label_x).max(40.0);
+    let clipped_rule =
+        crate::perm_rules::truncate_middle(measurer, &rule.label, mono_tm.size, true, label_max_w);
+    scene.text(
+        label_x,
+        r1_cy - mono_tm.line_height * 0.5,
+        &clipped_rule,
+        pal.fg1,
+        mono_tm.size,
+        mono_tm.line_height,
+        true,
+        FontWeight::Regular,
+        false,
+        Some(label_max_w),
+    );
+    if clipped_rule != rule.label {
+        crate::ui::hit_with_tooltip(
+            scene,
+            row1,
+            "approval:allow_session",
+            approval_id,
+            rule.label.clone(),
+            None,
+        );
+    } else {
+        hit(scene, row1, "approval:allow_session", approval_id);
+    }
+    scene.set_layer(vf_gpui::scene::LayerId::Content);
 }
 
 #[cfg(test)]
@@ -1934,6 +2234,7 @@ mod tests {
                         duration_ms: Some(50),
                         output: "out".to_owned(),
                         changed: edits.then(|| ChangedFile { path: format!("f{i}.rs"), added: 3, removed: 1 }),
+                        approved_by_rule: None,
                     }),
                     B::Approval => TurnBlock::Card(StreamCard::Approval {
                         approval_id: "a".to_owned(),
@@ -1941,6 +2242,7 @@ mod tests {
                         scope_tags: Vec::new(),
                         command: "rm".to_owned(),
                         armed: true,
+                        session_rule: None,
                     }),
                     B::Error => TurnBlock::Card(StreamCard::ErrorRecovery { reason: "r".to_owned(), code: String::new(), has_image: false }),
                 }

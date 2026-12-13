@@ -132,6 +132,8 @@ pub enum ServerEvent {
         tool: String,
         args: Value,
         principal: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_rule: Option<SessionRuleView>,
     },
     FileRollbackSettled {
         session_uid: String,
@@ -657,6 +659,11 @@ mod tests {
                 tool: "bash".to_owned(),
                 args: json!({ "command": "ls" }),
                 principal: "root:1".to_owned(),
+                session_rule: Some(SessionRuleView {
+                    id: "cmd:ls".to_owned(),
+                    kind: SessionRuleKind::Command,
+                    label: "ls".to_owned(),
+                }),
             },
             ServerEvent::Error {
                 code: "stale_view".to_owned(),

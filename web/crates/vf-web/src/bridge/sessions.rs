@@ -116,6 +116,29 @@ pub fn build_palette_items(
             payload: cmd.label.clone(),
         });
     }
+    for skill in &state.workspace_skills {
+        let label = format!("/{}", skill.name);
+        out.push(PaletteItem {
+            group: PaletteGroup::Commands,
+            title: label.clone(),
+            tag: None,
+            residency: None,
+            right_meta: None,
+            action: "mention:select_skill".to_owned(),
+            payload: format!("{label} "),
+        });
+    }
+    for file in state.workspace_files.iter().take(16) {
+        out.push(PaletteItem {
+            group: PaletteGroup::Files,
+            title: file.clone(),
+            tag: None,
+            residency: None,
+            right_meta: None,
+            action: "composer:insert_mention".to_owned(),
+            payload: format!("@{file}"),
+        });
+    }
 
     for row in sessions.rows.iter().take(12) {
         out.push(PaletteItem {

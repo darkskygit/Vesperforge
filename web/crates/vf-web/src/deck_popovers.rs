@@ -27,8 +27,17 @@ pub(crate) fn render_deck_menu(
                     .map_or(0.0, |d| 12.0 + measurer.measure_width(d, meta_tm.size, false))
         })
         .fold(0.0_f32, f32::max);
-    let w = (widest + 52.0).clamp(180.0, 360.0);
-    let h = 8.0 + row_h * menu.items.len().max(1) as f32;
+    let rules = if menu.kind == crate::deck::DeckMenuKind::Permission {
+        menu.session_rules.as_slice()
+    } else {
+        &[]
+    };
+    let w = (widest + 52.0)
+        .max(crate::perm_rules::session_rules_min_width(measurer, rules))
+        .clamp(180.0, 360.0);
+    let h = 8.0
+        + row_h * menu.items.len().max(1) as f32
+        + crate::perm_rules::session_rules_extra_height(rules);
     let r = Rect::new(anchor.x, anchor.y - h - 6.0, w, h);
     scene.shadow(r, 10.0, 8.0, 24.0, pal.shadow_float);
     scene.fill_rect(r, pal.raised, 10.0);
@@ -61,6 +70,14 @@ pub(crate) fn render_deck_menu(
             hit(scene, row, action, payload.clone());
         }
     }
+    crate::perm_rules::render_session_rules_section(
+        scene,
+        pal,
+        measurer,
+        r,
+        r.y + 4.0 + row_h * menu.items.len().max(1) as f32,
+        rules,
+    );
 }
 
 pub(crate) fn render_context_popover(

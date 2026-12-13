@@ -883,6 +883,7 @@ async function main() {
     check(Boolean(asked), "in Ask the harness holds the next bash call for a person");
     await until("approval card", () => hit("approval:allow_once"), 5_000).catch(() => null);
     check(Boolean(await hit("approval:allow_once")), "in Ask the next bash call waits for approval");
+    check(Boolean(await hit("approval:split_menu")), "rememberable bash approval renders split dropdown");
     const approvalBox = await hit("approval:allow_once");
     check(approvalBox && approvalBox.rect.y + approvalBox.rect.h <= 900, "the approval card stays on screen outside any fold");
     check(await hasText("TEXT_ONE"), "the remark before the held call stays readable above the approval card");
@@ -915,6 +916,16 @@ async function main() {
     await shot("cmdk-typed");
     await key("Escape", "Escape", 27);
     await delay(250);
+    // `@` mention popup opens on `@` at token boundary and closes on Escape.
+    const deck = await hit("composer:input");
+    if (deck) {
+      await click("composer:input");
+      await cdp.send("Input.insertText", { text: "@" });
+      await until("at mention popup", () => hit("mention:select"), 3000).catch(() => null);
+      check(Boolean(await hit("mention:select")), "typing @ opens the unified mention popup");
+      await key("Escape", "Escape", 27);
+      await delay(150);
+    }
     await move(5, 5);
     await delay(200);
     const toolRow = await hit("sessions:open", toolSession.session);
