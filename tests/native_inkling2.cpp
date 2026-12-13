@@ -1336,46 +1336,62 @@ void test_visit47_light_cone_pruning_and_unembed_skip() {
     std::cout << "PASS: visit47_light_cone_pruning_and_unembed_skip\n";
 }
 
-void test_dspark_prompt_threshold_is_latched_until_reset() {
+void test_dspark_long_context_cap_and_explicit_disable() {
+    for (int width : {1, 2, 3, 4}) {
+        check(inkling2_dspark_pos_cap(0, width) == 7, "short context must keep full R=7");
+        check(inkling2_dspark_pos_cap(kInkling2DsparkLongContextPos - 1, width) == 7,
+              "position below 256K must keep full R=7");
+        const int expected_long = width <= 2 ? 2 : 1;
+        check(inkling2_dspark_pos_cap(kInkling2DsparkLongContextPos, width) == expected_long,
+              "256K threshold must bound draft length by active lanes");
+        check(inkling2_dspark_pos_cap(1000000, width) == expected_long,
+              "1M position must keep bounded draft length");
+    }
+
     auto cfg = Inkling2Config::mini_synthetic();
-    cfg.max_position_embeddings = kInkling2DsparkMaxPromptPos + 16;
+    cfg.max_position_embeddings = kInkling2DsparkLongContextPos + 16;
     const auto model = build_synthetic_model(cfg, 177);
     check(model.mtp.has_value(), "synthetic fixture requires a DSpark head");
 
-    Inkling2Session below(cfg);
-    Inkling2Session at_limit(cfg);
+    Inkling2Session active(cfg);
+    Inkling2Session long_prompt(cfg);
+    Inkling2Session disabled(cfg);
     const int32_t prefix[] = {4, 9};
     const int32_t last[] = {16};
-    const int remaining = kInkling2DsparkMaxPromptPos - static_cast<int>(std::size(prefix));
+    const int remaining = kInkling2DsparkLongContextPos - static_cast<int>(std::size(prefix));
+    const auto saved = disabled.capture_step_mark();
+    disabled.disable_dspark();
     const std::array prefill{
-        PrefillLane{&below, prefix, remaining - 1},
-        PrefillLane{&at_limit, prefix, remaining},
+        PrefillLane{&active, prefix, remaining - 1},
+        PrefillLane{&long_prompt, prefix, remaining},
+        PrefillLane{&disabled, prefix, remaining},
     };
-    const auto saved = at_limit.capture_step_mark();
     (void)forward_prefill_cohort(model, prefill);
-    check(!below.dspark_disabled() && below.has_last_target_hiddens(), "short prompt allows DSpark");
-    check(at_limit.dspark_disabled() && !at_limit.has_last_target_hiddens(), "long prompt skips DSpark context");
-    check(at_limit.mtp_kv(0).length() == 0, "long prompt adds no DSpark KV");
+    check(!active.dspark_disabled() && active.has_last_target_hiddens(), "short prompt allows DSpark");
+    check(!long_prompt.dspark_disabled() && long_prompt.has_last_target_hiddens(),
+          "long prompt keeps DSpark enabled for bounded long-context drafting");
+    check(disabled.dspark_disabled() && !disabled.has_last_target_hiddens(),
+          "explicit disable_dspark skips DSpark context");
+    check(disabled.mtp_kv(0).length() == 0, "explicit disable_dspark adds no DSpark KV");
 
-    const auto below_logits = forward_prefill(model, below, last);
-    const auto limit_logits = forward_prefill(model, at_limit, last);
-    check(bits_equal(below_logits, limit_logits), "disabled DSpark must preserve target logits");
-    std::vector<Inkling2Session*> short_lane{&below};
-    std::vector<Inkling2Session*> long_lane{&at_limit};
+    const auto active_logits = forward_prefill(model, active, last);
+    const auto long_logits = forward_prefill(model, long_prompt, last);
+    const auto disabled_logits = forward_prefill(model, disabled, last);
+    check(bits_equal(active_logits, long_logits) && bits_equal(active_logits, disabled_logits),
+          "DSpark eligibility must preserve target logits at 0 ULP");
+    std::vector<Inkling2Session*> short_lane{&active};
+    std::vector<Inkling2Session*> disabled_lane{&disabled};
     const auto short_decode = forward_decode_batch(model, short_lane, last);
-    const auto long_decode = forward_decode_batch(model, long_lane, last);
-    check(bits_equal(short_decode, long_decode) && !at_limit.has_last_target_hiddens(),
+    const auto disabled_decode = forward_decode_batch(model, disabled_lane, last);
+    check(bits_equal(short_decode, disabled_decode) && !disabled.has_last_target_hiddens(),
           "ordinary decode preserves target logits without capturing DSpark state");
 
-    below.set_position(kInkling2DsparkMaxPromptPos);
-    check(!below.dspark_disabled(), "decode position must not change the prefill decision");
-    at_limit.restore_step_mark(saved);
-    check(!at_limit.dspark_disabled() && at_limit.position() == 0, "rollback restores the prefill decision");
-    (void)forward_prefill(model, at_limit, prefix, vf::precision::exact, false, remaining);
-    check(at_limit.dspark_disabled(), "prefill latches the limit again");
-    at_limit.reset();
-    (void)forward_prefill(model, at_limit, prefix);
-    check(!at_limit.dspark_disabled() && at_limit.has_last_target_hiddens(), "reset restores DSpark eligibility");
+    disabled.restore_step_mark(saved);
+    check(!disabled.dspark_disabled() && disabled.position() == 0, "rollback restores DSpark state");
+    disabled.disable_dspark();
+    disabled.reset();
+    (void)forward_prefill(model, disabled, prefix);
+    check(!disabled.dspark_disabled() && disabled.has_last_target_hiddens(), "reset restores DSpark eligibility");
 }
 
 void test_mtp_verify_batch_mixed_widths_and_parity() {
@@ -1570,19 +1586,20 @@ void test_mtp_verify_batch_mixed_widths_and_parity() {
         check(dup_threw, "duplicate session in mtp_verify_batch must throw");
     }
 
-    // 3. Mixed batch with one dspark_disabled() lane preserves 0-ULP and keeps MTP untouched.
+    // 3. Mixed batch with one explicitly dspark_disabled() lane preserves 0-ULP and keeps MTP untouched.
     {
         auto long_cfg = cfg;
-        long_cfg.max_position_embeddings = kInkling2DsparkMaxPromptPos + 16;
+        long_cfg.max_position_embeddings = kInkling2DsparkLongContextPos + 16;
         const auto long_model = build_synthetic_model(long_cfg, 1402);
         Inkling2Session enabled_b(long_cfg), disabled_b(long_cfg);
         Inkling2Session enabled_s(long_cfg), disabled_s(long_cfg);
+        disabled_b.disable_dspark();
+        disabled_s.disable_dspark();
         const int32_t prefix[] = {4, 9};
-        const int remaining = kInkling2DsparkMaxPromptPos - 2;
         (void)forward_prefill(long_model, enabled_b, prefix);
         (void)forward_prefill(long_model, enabled_s, prefix);
-        (void)forward_prefill(long_model, disabled_b, prefix, vf::precision::exact, false, remaining);
-        (void)forward_prefill(long_model, disabled_s, prefix, vf::precision::exact, false, remaining);
+        (void)forward_prefill(long_model, disabled_b, prefix);
+        (void)forward_prefill(long_model, disabled_s, prefix);
         check(!enabled_b.dspark_disabled() && disabled_b.dspark_disabled(), "expected mixed DSpark eligibility");
 
         const int32_t e_toks[] = {11, 12, 13};
@@ -1850,7 +1867,7 @@ int main() {
     test_turn_savepoint_restores_swa_after_wrap();
     test_chunked_prefill_exceeding_swa_slack_matches_decode();
     test_visit47_light_cone_pruning_and_unembed_skip();
-    test_dspark_prompt_threshold_is_latched_until_reset();
+    test_dspark_long_context_cap_and_explicit_disable();
     test_mtp_verify_batch_mixed_widths_and_parity();
     test_dense_linear_exact_9_to_32_zero_ulp();
     test_mtp_propose_batch_zero_ulp();

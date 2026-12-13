@@ -7215,8 +7215,9 @@ extern "C" int vf_inkling2_dspark_step(void* handle, uint32_t token, int32_t max
         const auto& model = *state.model.inkling2;
         vf::inkling2_validate(state, {&token, 1}, nullptr, 1);
         const int capacity_rows = state.context_len > 0 ? state.context_len : model.config.max_position_embeddings;
+        const int pos_cap = vf::inkling2::inkling2_dspark_pos_cap(session.position(), 1);
         const int draft_limit = std::min({model.config.mtp_block_size - 1, max_emit - 1,
-            capacity_rows - session.position() - 1, model.config.swa_ring_slack - 1, 7});
+            capacity_rows - session.position() - 1, model.config.swa_ring_slack - 1, pos_cap});
         std::array<int32_t, 8> tokens{static_cast<int32_t>(token)};
         size_t rows = 1;
         if (draft_limit > 0) {
@@ -7271,6 +7272,7 @@ extern "C" int vf_inkling2_dspark_batch_step(const vf::CopyBatchLane* lanes, siz
         propose_indices.reserve(count);
         propose_lanes.reserve(count);
         const int per_lane_row_cap = static_cast<int>(16 / count);
+        int batch_max_pos = 0;
 
         for (size_t i = 0; i < count; ++i) {
             const auto& lane = lanes[i];
@@ -7282,8 +7284,15 @@ extern "C" int vf_inkling2_dspark_batch_step(const vf::CopyBatchLane* lanes, siz
                 throw std::invalid_argument("invalid Inkling 2 DSpark batch lane");
             }
             auto& state = *lane.session;
-            auto& session = *state.inkling2;
             vf::inkling2_validate(state, {&lane.token, 1}, nullptr, 1);
+            batch_max_pos = std::max(batch_max_pos, state.inkling2->position());
+        }
+        const int batch_pos_cap = vf::inkling2::inkling2_dspark_pos_cap(batch_max_pos, static_cast<int>(count));
+
+        for (size_t i = 0; i < count; ++i) {
+            const auto& lane = lanes[i];
+            auto& state = *lane.session;
+            auto& session = *state.inkling2;
 
             tokens[i][0] = static_cast<int32_t>(lane.token);
             rows[i] = 1;
@@ -7299,6 +7308,7 @@ extern "C" int vf_inkling2_dspark_batch_step(const vf::CopyBatchLane* lanes, siz
                     capacity_rows - session.position() - 1,
                     inkling.config.swa_ring_slack - 1,
                     MAX_COPY_BATCH_EMIT - 1,
+                    batch_pos_cap,
                 });
                 if (draft_limit > 0) {
                     lane_draft_limit[i] = draft_limit;

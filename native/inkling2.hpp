@@ -17,7 +17,16 @@
 
 namespace vf::inkling2 {
 
-inline constexpr int kInkling2DsparkMaxPromptPos = 262144;
+inline constexpr int kInkling2DsparkLongContextPos = 262144;
+
+// Above 256K context, bound DSpark draft length so verification stays inside the DRAM-hidden
+// regime (R = 2 for 1..2 lanes, R = 1 for 3..4 lanes) while keeping full R = 7 below 256K.
+inline constexpr int inkling2_dspark_pos_cap(int position, int active_lanes) noexcept {
+    if (position < kInkling2DsparkLongContextPos) {
+        return 7;
+    }
+    return active_lanes <= 2 ? 2 : 1;
+}
 
 // BlockAttnRes in FP32 with normalize_values = true.
 // When partial is present, stacks [*blocks, *partial]. Otherwise stacks blocks alone.

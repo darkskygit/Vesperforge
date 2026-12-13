@@ -1019,15 +1019,6 @@ Array forward_prefill_cohort(const Inkling2Model& model,
         }
         g_prefill_remaining_hint.clear();
     }
-    if (model.mtp) {
-        for (const auto& lane : active_lanes) {
-            const size_t prompt_end = static_cast<size_t>(lane.session->position()) + lane.tokens.size()
-                + static_cast<size_t>(std::max(0, lane.remaining_after));
-            if (!lane.session->dspark_disabled() && prompt_end >= kInkling2DsparkMaxPromptPos) {
-                lane.session->disable_dspark();
-            }
-        }
-    }
     return run_trunk_lanes(model, active_lanes, plan == vf::precision::exact, full_logits);
 }
 
