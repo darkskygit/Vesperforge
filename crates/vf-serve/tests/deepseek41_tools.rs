@@ -1838,3 +1838,203 @@ fn native_prepare_fails_after_a_streamed_shard_changes() {
     assert_eq!(fault.code, "device_unavailable");
     assert!(fault.message.contains("streamed weight file changed"), "{}", fault.message);
 }
+
+#[test]
+fn native_start_device_batches_deepseek41_copy_through_arbiter_and_owned_device() {
+    use std::{
+        collections::BTreeMap,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+    use vesperforge::text_engine::{Event, TextEngine};
+    use vf_serve::{config::TextModelConfig, native::NativeText};
+
+    struct CountingDevice {
+        inner: Box<dyn Device>,
+        copy_batch_calls: Arc<AtomicUsize>,
+    }
+
+    impl Device for CountingDevice {
+        fn open(&mut self, slot: usize, open: SessionOpen) -> std::result::Result<Opened, TextError> {
+            self.inner.open(slot, open)
+        }
+        fn close(&mut self, slot: usize) {
+            self.inner.close(slot);
+        }
+        fn retire(&mut self, slot: usize) -> bool {
+            self.inner.retire(slot)
+        }
+        fn retired_due(&self, slots: &[usize]) -> Option<&'static str> {
+            self.inner.retired_due(slots)
+        }
+        fn release_retired(&mut self, reason: &'static str) {
+            self.inner.release_retired(reason);
+        }
+        fn set_context_limit(&mut self, slot: usize, limit: usize) -> std::result::Result<(), TextError> {
+            self.inner.set_context_limit(slot, limit)
+        }
+        fn facts(&self, slot: usize) -> Facts {
+            self.inner.facts(slot)
+        }
+        fn batch_mtp(&self) -> bool {
+            self.inner.batch_mtp()
+        }
+        fn batch_copy(&self) -> bool {
+            self.inner.batch_copy()
+        }
+        fn allows_mtp(&self, plan: Plan) -> bool {
+            self.inner.allows_mtp(plan)
+        }
+        fn prefill(&mut self, slot: usize, readout: &Readout) -> std::result::Result<Option<u32>, TextError> {
+            self.inner.prefill(slot, readout)
+        }
+        fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
+            self.inner.prefill_cohort(slots)
+        }
+        fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
+            self.inner.decode(lanes)
+        }
+        fn decode_one(&mut self, slot: usize, token: u32, readout: &Readout) -> std::result::Result<u32, TextError> {
+            self.inner.decode_one(slot, token, readout)
+        }
+        fn decode_sampled(&mut self, lanes: &[(usize, u32, Readout)]) -> Vec<std::result::Result<u32, TextError>> {
+            self.inner.decode_sampled(lanes)
+        }
+        fn mtp_draft(&mut self, slot: usize, token: u32) -> std::result::Result<u32, TextError> {
+            self.inner.mtp_draft(slot, token)
+        }
+        fn mtp_draft_batch(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
+            self.inner.mtp_draft_batch(lanes)
+        }
+        fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> {
+            self.inner.mtp_verify(lanes)
+        }
+        fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> std::result::Result<CopyStep, TextError> {
+            self.inner.copy_step(slot, token, max_rows)
+        }
+        fn copy_batch(&mut self, lanes: &[(usize, u32, usize)]) -> std::result::Result<Vec<CopyStep>, TextError> {
+            if lanes.len() >= 2 {
+                self.copy_batch_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.copy_batch(lanes)
+        }
+        fn restart_snapshot_prefill(&mut self, slot: usize) -> std::result::Result<(), TextError> {
+            self.inner.restart_snapshot_prefill(slot)
+        }
+        fn capture(&mut self, slot: usize, ragged: bool) -> std::result::Result<Option<[u8; 32]>, TextError> {
+            self.inner.capture(slot, ragged)
+        }
+        fn evict(&mut self) -> u64 {
+            self.inner.evict()
+        }
+        fn now(&self) -> Duration {
+            self.inner.now()
+        }
+    }
+
+    let (fixture, _) = checkpoint_fixture::Fixture::new();
+    let native = NativeText::load(TextModelConfig {
+        id: "deepseek-copy-batch".into(),
+        checkpoint: fixture.0.clone(),
+        lane_base_bytes: 1,
+        lane_bytes_per_token: 1,
+        lane_reserve_tokens: 64,
+        precision: PrecisionMode::Exact,
+        convert_target: None,
+        quant_cache_dir: None,
+    })
+    .unwrap();
+    let device = native.start_device(None, None, 4).unwrap();
+    assert!(device.batch_copy(), "ArbiterDevice -> OwnedDevice -> ModelDevice must expose batch_copy");
+
+    let copy_batches = Arc::new(AtomicUsize::new(0));
+    let mut engine = TextEngine::new(Box::new(CountingDevice {
+        inner: device,
+        copy_batch_calls: Arc::clone(&copy_batches),
+    }));
+
+    // Build repeated 6-gram prompts within the fixture's 64-token vocabulary.
+    let make_prompt = |base: u32| -> Vec<u32> {
+        let motif = [base, base + 1, base + 2, base + 3, base + 4, base + 5];
+        let mut ids = vec![1];
+        for _ in 0..4 {
+            ids.extend_from_slice(&motif);
+        }
+        ids
+    };
+    let specs = [
+        (make_prompt(4), 10u64),
+        (make_prompt(10), 8u64),
+        (make_prompt(16), 6u64),
+        (make_prompt(22), 9u64),
+    ];
+    let make_spec = |prompt: &[u32], limit: u64| LaneSpec {
+        open: SessionOpen {
+            prompt: prompt.to_vec(),
+            context: Some(128),
+            stop_ids: Vec::new(),
+            mode: PrecisionMode::Exact,
+            plan: Plan::EXACT,
+            mtp: false,
+            snapshots: None,
+        },
+        readout: Readout {
+            spec: SamplingSpec { temperature: 0.0, ..SamplingSpec::default() },
+            mask: None,
+        },
+        limit,
+    };
+
+    let mut lane_ids = Vec::new();
+    for (prompt, limit) in &specs {
+        lane_ids.push(engine.admit(make_spec(prompt, *limit)).unwrap().0);
+    }
+    let mut w4_tokens: BTreeMap<_, Vec<u32>> = BTreeMap::new();
+    loop {
+        let events = engine.tick();
+        if events.is_empty() {
+            break;
+        }
+        for event in events {
+            match event {
+                Event::Started { lane, token } => w4_tokens.entry(lane).or_default().push(token),
+                Event::Tokens { lane, tokens } => w4_tokens.entry(lane).or_default().extend(tokens),
+                Event::Failed { lane, error } => panic!("lane {lane:?} failed: {error}"),
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        copy_batches.load(Ordering::Relaxed) > 0,
+        "expected DeepSeek-V4.1 copy_batch calls through ArbiterDevice + OwnedDevice"
+    );
+    for &lane in &lane_ids {
+        engine.release(lane);
+    }
+
+    for (idx, (prompt, limit)) in specs.iter().enumerate() {
+        let lane = engine.admit(make_spec(prompt, *limit)).unwrap().0;
+        let mut tokens = Vec::new();
+        loop {
+            let events = engine.tick();
+            if events.is_empty() {
+                break;
+            }
+            for event in events {
+                match event {
+                    Event::Started { lane: ev_lane, token } if ev_lane == lane => tokens.push(token),
+                    Event::Tokens { lane: ev_lane, tokens: batch } if ev_lane == lane => {
+                        tokens.extend(batch);
+                    }
+                    Event::Failed { lane, error } => panic!("w1 lane {lane:?} failed: {error}"),
+                    _ => {}
+                }
+            }
+        }
+        engine.release(lane);
+        assert_eq!(
+            w4_tokens.get(&lane_ids[idx]).map(Vec::as_slice),
+            Some(tokens.as_slice()),
+            "W=4 DeepSeek-V4.1 copy_batch lane {idx} must match W=1 token-for-token"
+        );
+    }
+}

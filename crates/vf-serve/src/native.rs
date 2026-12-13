@@ -1921,6 +1921,10 @@ impl Device for OwnedDevice {
         self.with_dependent(|_, device| device.batch_mtp())
     }
 
+    fn batch_copy(&self) -> bool {
+        self.with_dependent(|_, device| device.batch_copy())
+    }
+
     fn open(&mut self, slot: usize, open: SessionOpen) -> std::result::Result<Opened, TextError> {
         self.with_dependent_mut(|_, device| device.open(slot, open))
     }
@@ -1960,11 +1964,17 @@ impl Device for OwnedDevice {
     fn mtp_draft(&mut self, slot: usize, token: u32) -> std::result::Result<u32, TextError> {
         self.with_dependent_mut(|_, device| device.mtp_draft(slot, token))
     }
+    fn mtp_draft_batch(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
+        self.with_dependent_mut(|_, device| device.mtp_draft_batch(lanes))
+    }
     fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> {
         self.with_dependent_mut(|_, device| device.mtp_verify(lanes))
     }
     fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> std::result::Result<CopyStep, TextError> {
         self.with_dependent_mut(|_, device| device.copy_step(slot, token, max_rows))
+    }
+    fn copy_batch(&mut self, lanes: &[(usize, u32, usize)]) -> std::result::Result<Vec<CopyStep>, TextError> {
+        self.with_dependent_mut(|_, device| device.copy_batch(lanes))
     }
     fn restart_snapshot_prefill(&mut self, slot: usize) -> std::result::Result<(), TextError> {
         self.with_dependent_mut(|_, device| device.restart_snapshot_prefill(slot))
@@ -2065,6 +2075,9 @@ impl Device for ArbiterDevice {
     fn batch_mtp(&self) -> bool {
         self.inner().batch_mtp()
     }
+    fn batch_copy(&self) -> bool {
+        self.inner().batch_copy()
+    }
     fn prefill(&mut self, slot: usize, readout: &Readout) -> std::result::Result<Option<u32>, TextError> {
         self.inner_mut().prefill(slot, readout)
     }
@@ -2083,11 +2096,17 @@ impl Device for ArbiterDevice {
     fn mtp_draft(&mut self, slot: usize, token: u32) -> std::result::Result<u32, TextError> {
         self.inner_mut().mtp_draft(slot, token)
     }
+    fn mtp_draft_batch(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
+        self.inner_mut().mtp_draft_batch(lanes)
+    }
     fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> {
         self.inner_mut().mtp_verify(lanes)
     }
     fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> std::result::Result<CopyStep, TextError> {
         self.inner_mut().copy_step(slot, token, max_rows)
+    }
+    fn copy_batch(&mut self, lanes: &[(usize, u32, usize)]) -> std::result::Result<Vec<CopyStep>, TextError> {
+        self.inner_mut().copy_batch(lanes)
     }
     fn restart_snapshot_prefill(&mut self, slot: usize) -> std::result::Result<(), TextError> {
         self.inner_mut().restart_snapshot_prefill(slot)

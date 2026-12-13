@@ -7639,6 +7639,10 @@ impl DeepSeekCopyBatchStep {
     pub fn committed(&self) -> &[u32] {
         &self.emitted[..self.count as usize]
     }
+
+    pub fn into_copy_step(self) -> CopyStep {
+        CopyStep { tokens: self.emitted, count: self.count as usize }
+    }
 }
 
 #[repr(C)]

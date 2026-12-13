@@ -543,3 +543,221 @@ fn cli_requests_streams4_nextn_matches_w1_and_omits_stale_note() {
         "stale multi-lane NextN note must be removed: {err_w4}"
     );
 }
+
+#[test]
+fn engine_streams4_nextn_matches_w1_and_batches_draft_and_verify() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use vesperforge::{
+        protocol::SamplingSpec,
+        text::{CohortPrefill, CopyStep, MtpStep, TextError},
+        text_engine::{
+            Device, Event, Facts, LaneSpec, ModelDevice, Opened, Readout, SessionOpen, TextEngine,
+        },
+    };
+
+    struct CountingDevice {
+        inner: ModelDevice<'static>,
+        _model: Box<TextModel>,
+        draft_batch_calls: Arc<AtomicUsize>,
+        verify_batch_calls: Arc<AtomicUsize>,
+    }
+
+    impl CountingDevice {
+        fn new(model: TextModel) -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+            let boxed = Box::new(model);
+            let model_ref: &'static TextModel = unsafe { &*(boxed.as_ref() as *const TextModel) };
+            let draft_batch_calls = Arc::new(AtomicUsize::new(0));
+            let verify_batch_calls = Arc::new(AtomicUsize::new(0));
+            (
+                Self {
+                    inner: ModelDevice::new(model_ref),
+                    _model: boxed,
+                    draft_batch_calls: Arc::clone(&draft_batch_calls),
+                    verify_batch_calls: Arc::clone(&verify_batch_calls),
+                },
+                draft_batch_calls,
+                verify_batch_calls,
+            )
+        }
+    }
+
+    impl Device for CountingDevice {
+        fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError> {
+            self.inner.open(slot, open)
+        }
+        fn close(&mut self, slot: usize) {
+            self.inner.close(slot);
+        }
+        fn retire(&mut self, slot: usize) -> bool {
+            self.inner.retire(slot)
+        }
+        fn retired_due(&self, slots: &[usize]) -> Option<&'static str> {
+            self.inner.retired_due(slots)
+        }
+        fn release_retired(&mut self, reason: &'static str) {
+            self.inner.release_retired(reason);
+        }
+        fn set_context_limit(&mut self, slot: usize, limit: usize) -> Result<(), TextError> {
+            self.inner.set_context_limit(slot, limit)
+        }
+        fn facts(&self, slot: usize) -> Facts {
+            self.inner.facts(slot)
+        }
+        fn prefill(&mut self, slot: usize, readout: &Readout) -> Result<Option<u32>, TextError> {
+            self.inner.prefill(slot, readout)
+        }
+        fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<Result<CohortPrefill, TextError>> {
+            self.inner.prefill_cohort(slots)
+        }
+        fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
+            self.inner.decode(lanes)
+        }
+        fn decode_sampled(
+            &mut self,
+            lanes: &[(usize, u32, Readout)],
+        ) -> Vec<Result<u32, TextError>> {
+            self.inner.decode_sampled(lanes)
+        }
+        fn decode_one(
+            &mut self,
+            slot: usize,
+            token: u32,
+            readout: &Readout,
+        ) -> Result<u32, TextError> {
+            self.inner.decode_one(slot, token, readout)
+        }
+        fn batch_mtp(&self) -> bool {
+            self.inner.batch_mtp()
+        }
+        fn mtp_draft(&mut self, slot: usize, token: u32) -> Result<u32, TextError> {
+            self.inner.mtp_draft(slot, token)
+        }
+        fn mtp_draft_batch(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
+            if lanes.len() >= 2 {
+                self.draft_batch_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.mtp_draft_batch(lanes)
+        }
+        fn mtp_verify(
+            &mut self,
+            lanes: &[(usize, u32, u32, usize)],
+        ) -> Vec<Result<MtpStep, TextError>> {
+            if lanes.len() >= 2 {
+                self.verify_batch_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.mtp_verify(lanes)
+        }
+        fn batch_copy(&self) -> bool {
+            self.inner.batch_copy()
+        }
+        fn copy_step(
+            &mut self,
+            slot: usize,
+            token: u32,
+            max_rows: usize,
+        ) -> Result<CopyStep, TextError> {
+            self.inner.copy_step(slot, token, max_rows)
+        }
+        fn copy_batch(
+            &mut self,
+            lanes: &[(usize, u32, usize)],
+        ) -> Result<Vec<CopyStep>, TextError> {
+            self.inner.copy_batch(lanes)
+        }
+        fn restart_snapshot_prefill(&mut self, slot: usize) -> Result<(), TextError> {
+            self.inner.restart_snapshot_prefill(slot)
+        }
+        fn capture(&mut self, slot: usize, ragged: bool) -> Result<Option<[u8; 32]>, TextError> {
+            self.inner.capture(slot, ragged)
+        }
+        fn evict(&mut self) -> u64 {
+            self.inner.evict()
+        }
+        fn now(&self) -> std::time::Duration {
+            self.inner.now()
+        }
+    }
+
+    let fixture = support::session_fixture("engine-mtp-w4", false, false);
+    let specs: &[(&[u32], u64)] = &[
+        (&[1, 6, 11, 23, 4], 7),
+        (&[1, 9, 14, 5], 5),
+        (&[1, 12, 7, 19, 2, 8], 3),
+        (&[1, 5, 17], 5),
+    ];
+    let make_spec = |prompt: &[u32], limit: u64| LaneSpec {
+        open: SessionOpen {
+            prompt: prompt.to_vec(),
+            context: Some(64),
+            stop_ids: Vec::new(),
+            mode: PrecisionMode::Auto,
+            plan: Plan::EXACT,
+            mtp: true,
+            snapshots: None,
+        },
+        readout: Readout {
+            spec: SamplingSpec { temperature: 0.0, ..SamplingSpec::default() },
+            mask: None,
+        },
+        limit,
+    };
+
+    // W=4 concurrent engine run.
+    let (device_w4, draft_batches, verify_batches) =
+        CountingDevice::new(TextModel::load_mtp(fixture.root()).unwrap());
+    assert!(device_w4.batch_mtp());
+    let mut engine_w4 = TextEngine::new(Box::new(device_w4));
+    let mut lane_ids = Vec::new();
+    for &(prompt, limit) in specs {
+        lane_ids.push(engine_w4.admit(make_spec(prompt, limit)).unwrap().0);
+    }
+    let mut w4_tokens: std::collections::BTreeMap<_, Vec<u32>> = std::collections::BTreeMap::new();
+    loop {
+        let events = engine_w4.tick();
+        if events.is_empty() {
+            break;
+        }
+        for event in events {
+            match event {
+                Event::Started { lane, token } => w4_tokens.entry(lane).or_default().push(token),
+                Event::Tokens { lane, tokens } => w4_tokens.entry(lane).or_default().extend(tokens),
+                Event::Failed { lane, error } => panic!("lane {lane:?} failed: {error}"),
+                _ => {}
+            }
+        }
+    }
+    assert!(draft_batches.load(Ordering::Relaxed) > 0, "expected batched mtp_draft_batch calls");
+    assert!(verify_batches.load(Ordering::Relaxed) > 0, "expected batched mtp_verify calls");
+
+    // W=1 reference engine run.
+    for (idx, &(prompt, limit)) in specs.iter().enumerate() {
+        let (device_w1, _, _) = CountingDevice::new(TextModel::load_mtp(fixture.root()).unwrap());
+        let mut engine_w1 = TextEngine::new(Box::new(device_w1));
+        let lane = engine_w1.admit(make_spec(prompt, limit)).unwrap().0;
+        let mut tokens = Vec::new();
+        loop {
+            let events = engine_w1.tick();
+            if events.is_empty() {
+                break;
+            }
+            for event in events {
+                match event {
+                    Event::Started { lane: ev_lane, token } if ev_lane == lane => tokens.push(token),
+                    Event::Tokens { lane: ev_lane, tokens: batch } if ev_lane == lane => {
+                        tokens.extend(batch);
+                    }
+                    Event::Failed { lane, error } => panic!("w1 lane {lane:?} failed: {error}"),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(
+            w4_tokens.get(&lane_ids[idx]).map(Vec::as_slice),
+            Some(tokens.as_slice()),
+            "W=4 engine NextN lane {idx} must match W=1 token-for-token"
+        );
+    }
+}

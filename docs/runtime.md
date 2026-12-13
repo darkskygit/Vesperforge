@@ -117,8 +117,10 @@ state with bit-exact parity to independent verification.
 A lane reserves memory for its prompt and up to `lane_reserve_tokens` more.
 Its native context starts at that reserve. The coordinator reserves space for
 the next step, including a two-row MTP pair, before raising the native limit.
-A single Flash-Next or Qwen4 MoE lane may commit up to eight tokens in one
-copy-draft step within the existing lease.
+A single Flash-Next, Qwen4 MoE or ERNIE-5.5 lane may commit multiple speculative
+tokens in one `copy_step` within the existing lease, and Inkling-2-Mini or
+DeepSeek-V4.1-Flash lanes may do the same across one to four lanes through
+`copy_step` or `copy_batch`.
 The device and process caps use the full projections. The live OS check
 counts queued and unspent
 reservations because OS headroom already reflects process memory in use.

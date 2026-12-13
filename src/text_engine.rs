@@ -271,6 +271,8 @@ pub trait Device {
     fn facts(&self, slot: usize) -> Facts;
     /// Whether the device can verify multiple draft pairs in one trunk pass.
     fn batch_mtp(&self) -> bool { true }
+    /// Whether the device can run batched copy or DSpark steps across 2..=4 lanes.
+    fn batch_copy(&self) -> bool { false }
     fn allows_mtp(&self, plan: Plan) -> bool { plan.for_decode().is_exact() }
     /// Run the next chunk of one lane's own prefill. The last chunk returns the first token.
     fn prefill(&mut self, slot: usize, readout: &Readout) -> Result<Option<u32>, TextError>;
@@ -287,11 +289,19 @@ pub trait Device {
     }
     /// Draft the token after `token` with the MTP head.
     fn mtp_draft(&mut self, slot: usize, token: u32) -> Result<u32, TextError>;
+    /// Draft one speculative token per lane, sharing a single batched pass when supported.
+    fn mtp_draft_batch(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
+        lanes.iter().map(|&(slot, token)| self.mtp_draft(slot, token)).collect()
+    }
     /// Verify one `(slot, token, draft, max_rows)` pair for each lane in one trunk pass.
     /// `max_rows` counts the tokens the lane can still take within its limit and context.
     fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<Result<MtpStep, TextError>>;
     /// Run one lossless single-lane n-gram copy-draft step for a lane reporting `copy_ready`.
     fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> Result<CopyStep, TextError>;
+    /// Run one batched copy or DSpark step across two to four greedy lanes.
+    fn copy_batch(&mut self, _lanes: &[(usize, u32, usize)]) -> Result<Vec<CopyStep>, TextError> {
+        Err(TextError::other("this device does not support batched copy steps".into()))
+    }
     /// Discard partial prefill state after a cold read failed.
     fn restart_snapshot_prefill(&mut self, _slot: usize) -> Result<(), TextError> {
         Err(TextError::other("this device cannot restart snapshot prefill".into()))
@@ -887,6 +897,42 @@ impl TextEngine {
                 }
                 return;
             }
+        } else if plain.len() >= 2 && self.device.batch_copy() {
+            let mut any_ready = false;
+            let mut inputs = Vec::with_capacity(plain.len());
+            for &(slot, token) in &plain {
+                let facts = self.device.facts(slot);
+                let remaining = usize::try_from(self.slot(slot).remaining()).unwrap_or(usize::MAX);
+                let eligible = facts.copy_ready && facts.context_left >= 2 && remaining >= 2;
+                any_ready |= eligible;
+                let max_rows = if eligible { remaining.min(facts.context_left) } else { 1 };
+                inputs.push((slot, token, max_rows));
+            }
+            if any_ready {
+                let slots: Vec<usize> = inputs.iter().map(|&(slot, _, _)| slot).collect();
+                match self.device.copy_batch(&inputs) {
+                    Ok(steps) => {
+                        let outcomes: Vec<Result<CopyStep, TextError>> = steps.into_iter().map(Ok).collect();
+                        for (slot, outcome) in lanes_with(&slots, outcomes) {
+                            match outcome {
+                                Ok(step) if step.count > 0 => self.commit(slot, step.committed(), events),
+                                Ok(_) => self.fail(
+                                    slot,
+                                    TextError::other("copy batch emitted no tokens".into()),
+                                    events,
+                                ),
+                                Err(error) => self.fail(slot, error, events),
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        for slot in slots {
+                            self.fail(slot, error.clone(), events);
+                        }
+                    }
+                }
+                return;
+            }
         }
         if !plain.is_empty() {
             let outcomes = self.device.decode(&plain);
@@ -900,20 +946,32 @@ impl TextEngine {
         }
     }
 
-    /// A lane drafts on its own only on its first verified step. Later drafts come from the
-    /// head proposal of the previous verification.
+    /// A lane drafts on its own only on its first verified step (or on every step for Bailing
+    /// NextN). Lanes without a cached draft are drafted together in one batched call.
     fn verify(&mut self, lanes: Vec<(usize, u32, usize)>, events: &mut Vec<Event>) {
-        let mut pairs = Vec::with_capacity(lanes.len());
-        for (slot, token, max_rows) in lanes {
-            let draft = match self.slot(slot).draft.take() {
-                Some(draft) => Ok(draft),
-                None => self.device.mtp_draft(slot, token),
-            };
-            match draft {
-                Ok(draft) => pairs.push((slot, token, draft, max_rows)),
-                Err(error) => self.fail(slot, error, events),
+        let mut resolved: Vec<Option<(usize, u32, u32, usize)>> = vec![None; lanes.len()];
+        let mut need_indices = Vec::new();
+        let mut need_inputs = Vec::new();
+        for (idx, &(slot, token, max_rows)) in lanes.iter().enumerate() {
+            if let Some(draft) = self.slot(slot).draft.take() {
+                resolved[idx] = Some((slot, token, draft, max_rows));
+            } else {
+                need_indices.push(idx);
+                need_inputs.push((slot, token));
             }
         }
+        if !need_inputs.is_empty() {
+            let outcomes = self.device.mtp_draft_batch(&need_inputs);
+            let slots: Vec<usize> = need_inputs.iter().map(|&(slot, _)| slot).collect();
+            for (idx, (slot, outcome)) in need_indices.into_iter().zip(lanes_with(&slots, outcomes)) {
+                let (_, token, max_rows) = lanes[idx];
+                match outcome {
+                    Ok(draft) => resolved[idx] = Some((slot, token, draft, max_rows)),
+                    Err(error) => self.fail(slot, error, events),
+                }
+            }
+        }
+        let pairs: Vec<_> = resolved.into_iter().flatten().collect();
         if pairs.is_empty() {
             return;
         }
@@ -1206,7 +1264,18 @@ impl Device for ModelDevice<'_> {
     }
 
     fn batch_mtp(&self) -> bool {
-        !matches!(self.model.kind(), ModelKind::Bailing | ModelKind::Ernie55)
+        !matches!(self.model.kind(), ModelKind::Ernie55)
+    }
+
+    fn batch_copy(&self) -> bool {
+        match self.model.kind() {
+            ModelKind::Inkling2 => true,
+            ModelKind::DeepSeek41 => {
+                std::env::var_os("VESPERFORGE_DSV41_COPY_BATCH").as_deref()
+                    != Some(std::ffi::OsStr::new("0"))
+            }
+            _ => false,
+        }
     }
 
     fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError> {
@@ -1387,6 +1456,24 @@ impl Device for ModelDevice<'_> {
         self.lane_mut(slot).session.mtp_draft(token)
     }
 
+    fn mtp_draft_batch(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
+        if self.model.kind() == ModelKind::Bailing && lanes.len() >= 2 {
+            let model = self.model;
+            let slots: Vec<usize> = lanes.iter().map(|&(slot, _)| slot).collect();
+            let mut group = self.group(&slots);
+            let mut inputs: Vec<(&mut TextSession<'_>, u32)> = group
+                .iter_mut()
+                .zip(lanes)
+                .map(|(lane, &(_, token))| (&mut lane.session, token))
+                .collect();
+            return match model.mtp_draft_batch(&mut inputs) {
+                Ok(drafts) => drafts.into_iter().map(Ok).collect(),
+                Err(error) => lanes.iter().map(|_| Err(error.clone())).collect(),
+            };
+        }
+        lanes.iter().map(|&(slot, token)| self.mtp_draft(slot, token)).collect()
+    }
+
     fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<Result<MtpStep, TextError>> {
         let model = self.model;
         let slots: Vec<usize> = lanes.iter().map(|&(slot, _, _, _)| slot).collect();
@@ -1412,6 +1499,20 @@ impl Device for ModelDevice<'_> {
 
     fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> Result<CopyStep, TextError> {
         self.lane_mut(slot).session.copy_step(token, max_rows)
+    }
+
+    fn copy_batch(&mut self, lanes: &[(usize, u32, usize)]) -> Result<Vec<CopyStep>, TextError> {
+        let model = self.model;
+        let slots: Vec<usize> = lanes.iter().map(|&(slot, _, _)| slot).collect();
+        let mut group = self.group(&slots);
+        let mut inputs: Vec<(&mut TextSession<'_>, u32, usize)> = group
+            .iter_mut()
+            .zip(lanes)
+            .map(|(lane, &(_, token, max_rows))| (&mut lane.session, token, max_rows))
+            .collect();
+        model
+            .decode_copy_batch(&mut inputs)
+            .map(|steps| steps[..lanes.len()].iter().map(|step| step.into_copy_step()).collect())
     }
 
     fn capture(&mut self, slot: usize, ragged: bool) -> Result<Option<[u8; 32]>, TextError> {
@@ -1464,9 +1565,11 @@ mod tests {
         Sampled(usize),
         SampledBatch(Vec<usize>),
         Draft(usize),
+        DraftBatch(Vec<usize>),
         /// Slot and `max_rows` of each lane.
         Verify(Vec<(usize, usize)>),
         Copy(usize),
+        CopyBatch(Vec<(usize, usize)>),
         Capture(usize, bool),
         Open(usize),
         Close(usize),
@@ -1538,6 +1641,16 @@ mod tests {
         fail_cohort: Option<(usize, usize)>,
         /// Whether lanes report `copy_ready`.
         copy_ready: bool,
+        /// Whether `Fake` advertises batched speculative copy decode.
+        batch_copy: bool,
+        /// Whether `Fake` records `DraftBatch` instead of falling back to per-lane `Draft`.
+        batch_draft: bool,
+        /// The slot whose draft fails in `mtp_draft_batch`.
+        fail_draft: Option<usize>,
+        /// Whether `copy_batch` returns an error.
+        fail_copy_batch: bool,
+        /// Whether `copy_batch` returns zero-count steps.
+        zero_copy_batch: bool,
         /// Keep the state of lanes that ended, and record opens and evictions (off when unset).
         retired: Option<Vec<usize>>,
         /// What the device answers when asked whether retired state can wait.
@@ -1754,6 +1867,20 @@ mod tests {
             self.lane(slot).drafted = true;
             Ok(7)
         }
+        fn mtp_draft_batch(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
+            if !self.batch_draft {
+                return lanes.iter().map(|&(slot, token)| self.mtp_draft(slot, token)).collect();
+            }
+            self.calls.borrow_mut().push(Call::DraftBatch(lanes.iter().map(|l| l.0).collect()));
+            lanes.iter().map(|&(slot, _)| {
+                if self.fail_draft == Some(slot) {
+                    Err(TextError::other("draft failed".into()))
+                } else {
+                    self.lane(slot).drafted = true;
+                    Ok(7)
+                }
+            }).collect()
+        }
         fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<Result<MtpStep, TextError>> {
             self.calls.borrow_mut().push(Call::Verify(lanes.iter().map(|l| (l.0, l.3)).collect()));
             self.clock += Duration::from_millis(12);
@@ -1767,6 +1894,9 @@ mod tests {
                 Ok(MtpStep { tokens, count, draft: 7 })
             }).collect()
         }
+        fn batch_copy(&self) -> bool {
+            self.batch_copy
+        }
         fn copy_step(&mut self, slot: usize, _: u32, max_rows: usize) -> Result<CopyStep, TextError> {
             self.calls.borrow_mut().push(Call::Copy(slot));
             self.clock += Duration::from_millis(10);
@@ -1776,6 +1906,24 @@ mod tests {
                 *item = self.token(slot);
             }
             Ok(CopyStep { tokens, count })
+        }
+        fn copy_batch(&mut self, lanes: &[(usize, u32, usize)]) -> Result<Vec<CopyStep>, TextError> {
+            self.calls.borrow_mut().push(Call::CopyBatch(lanes.iter().map(|&(s, _, m)| (s, m)).collect()));
+            self.clock += Duration::from_millis(10);
+            if self.fail_copy_batch {
+                return Err(TextError::other("copy batch failed".into()));
+            }
+            if self.zero_copy_batch {
+                return Ok(lanes.iter().map(|_| CopyStep { tokens: [0; 8], count: 0 }).collect());
+            }
+            Ok(lanes.iter().map(|&(slot, _, max_rows)| {
+                let count = 2usize.min(max_rows);
+                let mut tokens = [0; 8];
+                for item in &mut tokens[..count] {
+                    *item = self.token(slot);
+                }
+                CopyStep { tokens, count }
+            }).collect())
         }
         fn restart_snapshot_prefill(&mut self, slot: usize) -> Result<(), TextError> {
             if self.fail_snapshot_restart {
@@ -2957,5 +3105,132 @@ mod tests {
         events.extend(engine.tick());
         assert_eq!(calls.borrow().last(), Some(&Call::Copy(0)));
         assert_eq!(tokens_of(&events, lane).len(), 6);
+    }
+
+    #[test]
+    fn verify_batches_uncached_drafts_and_isolates_draft_errors() {
+        let fake = Fake { batch_draft: true, fail_draft: Some(1), ..Fake::default() };
+        let (mut engine, calls) = engine_with(fake);
+        let l0 = engine.admit(spec(100, 6, PrecisionMode::Exact, true, true)).unwrap().0;
+        let l1 = engine.admit(spec(100, 6, PrecisionMode::Exact, true, true)).unwrap().0;
+        let l2 = engine.admit(spec(100, 6, PrecisionMode::Exact, true, true)).unwrap().0;
+        let mut events = Vec::new();
+        for slot in 0..3 {
+            engine.start(slot, 1, &mut events);
+        }
+        // Pre-cache a draft on slot 0 so only slots 1 and 2 need batched drafting.
+        engine.slot(0).draft = Some(9);
+        calls.borrow_mut().clear();
+        engine.verify(vec![(0, 1, 5), (1, 1, 5), (2, 1, 5)], &mut events);
+        assert_eq!(
+            *calls.borrow(),
+            vec![
+                Call::DraftBatch(vec![1, 2]),
+                Call::Close(1),
+                Call::Verify(vec![(0, 5), (2, 5)]),
+            ]
+        );
+        assert!(events.iter().any(|e| matches!(e, Event::Failed { lane, .. } if *lane == l1)));
+        assert_eq!(tokens_of(&events, l0).len(), 3);
+        assert_eq!(tokens_of(&events, l2).len(), 3);
+    }
+
+    #[test]
+    fn copy_batch_handles_mixed_eligible_and_hitchhiker_lanes() {
+        let fake = Fake { copy_ready: true, batch_copy: true, ..Fake::default() };
+        let (mut engine, calls) = engine_with(fake);
+        let l0 = engine.admit(spec(100, 6, PrecisionMode::Auto, true, false)).unwrap().0;
+        let l1 = engine.admit(spec(100, 2, PrecisionMode::Auto, true, false)).unwrap().0;
+        let l2 = engine.admit(spec(100, 5, PrecisionMode::Auto, true, false)).unwrap().0;
+        let mut events = Vec::new();
+        // Prefill all 3 lanes in one cohort tick (each emits 1 seed token, leaving remaining = 5, 1, 4).
+        events.extend(engine.tick());
+        calls.borrow_mut().clear();
+        // One decode tick: l1 has remaining == 1 so it hitches a ride with max_rows = 1.
+        events.extend(engine.tick());
+        assert_eq!(
+            *calls.borrow(),
+            vec![Call::CopyBatch(vec![(0, 5), (1, 1), (2, 4)])]
+        );
+        assert_eq!(tokens_of(&events, l0).len(), 3);
+        assert_eq!(tokens_of(&events, l1).len(), 2);
+        assert_eq!(tokens_of(&events, l2).len(), 3);
+    }
+
+    #[test]
+    fn copy_batch_falls_back_when_disabled_or_no_lane_has_two_tokens_left() {
+        // batch_copy = false falls back to ordinary decode.
+        let fake = Fake { copy_ready: true, batch_copy: false, ..Fake::default() };
+        let (mut engine, calls) = engine_with(fake);
+        let _l0 = engine.admit(spec(100, 6, PrecisionMode::Auto, true, false)).unwrap().0;
+        let _l1 = engine.admit(spec(100, 6, PrecisionMode::Auto, true, false)).unwrap().0;
+        let _ = engine.tick();
+        calls.borrow_mut().clear();
+        let _ = engine.tick();
+        assert_eq!(*calls.borrow(), vec![Call::Decode(vec![0, 1])]);
+
+        // batch_copy = true but all lanes only have 1 token remaining -> ordinary decode.
+        let fake2 = Fake { copy_ready: true, batch_copy: true, ..Fake::default() };
+        let (mut engine2, calls2) = engine_with(fake2);
+        let _a = engine2.admit(spec(100, 2, PrecisionMode::Auto, true, false)).unwrap().0;
+        let _b = engine2.admit(spec(100, 2, PrecisionMode::Auto, true, false)).unwrap().0;
+        let _ = engine2.tick();
+        calls2.borrow_mut().clear();
+        let _ = engine2.tick();
+        assert_eq!(*calls2.borrow(), vec![Call::Decode(vec![0, 1])]);
+    }
+
+    #[test]
+    fn set_mask_switches_multi_lane_copy_batch_to_sampled_readout() {
+        let fake = Fake { copy_ready: true, batch_copy: true, ..Fake::default() };
+        let (mut engine, calls) = engine_with(fake);
+        let l0 = engine.admit(spec(100, 7, PrecisionMode::Auto, true, false)).unwrap().0;
+        let l1 = engine.admit(spec(100, 7, PrecisionMode::Auto, true, false)).unwrap().0;
+        let mut events = Vec::new();
+        events.extend(engine.tick());
+        calls.borrow_mut().clear();
+        // Both greedy without mask -> copy_batch.
+        events.extend(engine.tick());
+        assert_eq!(*calls.borrow(), vec![Call::CopyBatch(vec![(0, 6), (1, 6)])]);
+        assert_eq!(tokens_of(&events, l0).len(), 3);
+        assert_eq!(tokens_of(&events, l1).len(), 3);
+        // Attach mask to l0 -> switches to sampled batch readout.
+        let mut mask = TokenMask::empty(64);
+        mask.set(42);
+        engine.set_mask(l0, Some(Arc::new(mask)));
+        calls.borrow_mut().clear();
+        events.extend(engine.tick());
+        assert!(calls.borrow().contains(&Call::SampledBatch(vec![0, 1])));
+        assert_eq!(tokens_of(&events, l0).last(), Some(&42));
+        // Clear mask -> restores copy_batch.
+        engine.set_mask(l0, None);
+        calls.borrow_mut().clear();
+        events.extend(engine.tick());
+        assert_eq!(*calls.borrow(), vec![Call::CopyBatch(vec![(0, 3), (1, 3)])]);
+    }
+
+    #[test]
+    fn copy_batch_error_and_zero_count_fail_all_lanes_in_batch() {
+        for (fail_copy_batch, zero_copy_batch) in [(true, false), (false, true)] {
+            let fake = Fake {
+                copy_ready: true,
+                batch_copy: true,
+                fail_copy_batch,
+                zero_copy_batch,
+                ..Fake::default()
+            };
+            let (mut engine, calls) = engine_with(fake);
+            let l0 = engine.admit(spec(100, 6, PrecisionMode::Auto, true, false)).unwrap().0;
+            let l1 = engine.admit(spec(100, 6, PrecisionMode::Auto, true, false)).unwrap().0;
+            let _ = engine.tick();
+            calls.borrow_mut().clear();
+            let events = engine.tick();
+            assert_eq!(
+                *calls.borrow(),
+                vec![Call::CopyBatch(vec![(0, 5), (1, 5)]), Call::Close(0), Call::Close(1)]
+            );
+            assert!(events.iter().any(|e| matches!(e, Event::Failed { lane, .. } if *lane == l0)));
+            assert!(events.iter().any(|e| matches!(e, Event::Failed { lane, .. } if *lane == l1)));
+        }
     }
 }
