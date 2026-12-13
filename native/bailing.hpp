@@ -80,6 +80,16 @@ Array forward_prefill(const BailingModel& model,
                       vf::precision::Plan plan = vf::precision::exact,
                       bool full_logits = false);
 
+// Exact reference multimodal prefill over pre-embedded [S, D] BF16 inputs and
+// [S, 3] (T, H, W) 3D M-RoPE positions. Disables MTP and decouples rope_pos from KV length.
+Array forward_prefill_multimodal(const BailingModel& model,
+                                 BailingSession& session,
+                                 const Array& embeddings,
+                                 const int32_t* positions_3d,
+                                 int next_rope_pos,
+                                 vf::precision::Plan plan = vf::precision::exact,
+                                 bool full_logits = false);
+
 struct PrefillLane {
     BailingSession* session;
     std::span<const int32_t> tokens;

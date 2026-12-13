@@ -1238,14 +1238,26 @@ pub fn plan_bailing_wired(
     q8: bool,
     requested: Option<u64>,
 ) -> Result<u64, TextError> {
+    plan_bailing_wired_with_vision(manifest, 0, limits, streams, q8, requested)
+}
+
+/// Compute the Bailing wired pool including optional cold vision tower bytes.
+pub fn plan_bailing_wired_with_vision(
+    manifest: &crate::bailing_loader::BailingManifest,
+    vision_bytes: u64,
+    limits: [u64; 4],
+    streams: usize,
+    q8: bool,
+    requested: Option<u64>,
+) -> Result<u64, TextError> {
     let unavailable = || TextError::other("Bailing checkpoint exceeds available unified memory".into());
     let (base, _) = bailing_lane_memory(&manifest.config, manifest.has_mtp_weights(), q8);
-    let resident = manifest.resident_bytes();
+    let resident = manifest.resident_bytes().saturating_add(vision_bytes);
     let floor = resident.saturating_add(base.saturating_mul(streams as u64));
     if requested.is_some_and(|cap| cap < floor) || !bailing_wired_fits_host(floor, limits) {
         return Err(unavailable());
     }
-    let load_peak = manifest.load_peak_bytes();
+    let load_peak = manifest.load_peak_bytes().saturating_add(vision_bytes);
     let host_reserve = scaled_host_reserve(limits[0]);
     if crate::text::host_memory_bytes().is_some_and(|total| load_peak > total.saturating_sub(host_reserve)) {
         return Err(unavailable());

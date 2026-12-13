@@ -153,6 +153,47 @@ pub struct ControlIds {
     pub stop: Vec<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inkling2: Option<Inkling2ControlIds>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<VisionControlIds>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisionControlIds {
+    pub vision_start: u32,
+    pub vision_end: u32,
+    pub image_pad: u32,
+    pub video_start: u32,
+    pub video_end: u32,
+    pub video_pad: u32,
+}
+
+/// Default Qwen3-VL / Qwen3.5 / Qwen4 vision control token IDs.
+pub const QWEN_VISION_CONTROL_IDS: VisionControlIds = VisionControlIds {
+    vision_start: 248053,
+    vision_end: 248054,
+    image_pad: 248056,
+    video_start: 248053,
+    video_end: 248054,
+    video_pad: 248057,
+};
+
+/// Default Ling-3.2 (Bailing V3 VL) vision control token IDs.
+pub const BAILING_VISION_CONTROL_IDS: VisionControlIds = VisionControlIds {
+    vision_start: 157158,
+    vision_end: 157159,
+    image_pad: 157157,
+    video_start: 157160,
+    video_end: 157161,
+    video_pad: 156909,
+};
+
+/// Returns the default vision control token IDs for dialects that support native vision.
+pub fn default_vision_control_ids(kind: DialectKind) -> Option<VisionControlIds> {
+    match kind {
+        DialectKind::Qwen4 | DialectKind::Qwen38 => Some(QWEN_VISION_CONTROL_IDS),
+        DialectKind::Bailing => Some(BAILING_VISION_CONTROL_IDS),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,11 +265,21 @@ impl ControlIds {
             prompt_prefix: Vec::new(),
             stop: stop_vec,
             inkling2: None,
+            vision: None,
         };
         match kind {
             DialectKind::Qwen4 | DialectKind::Qwen38 => {
                 ids.turn_start = Some(need("<|im_start|>")?);
                 ids.turn_end = Some(need("<|im_end|>")?);
+                let d = QWEN_VISION_CONTROL_IDS;
+                ids.vision = Some(VisionControlIds {
+                    vision_start: lookup("<|vision_start|>").unwrap_or(d.vision_start),
+                    vision_end: lookup("<|vision_end|>").unwrap_or(d.vision_end),
+                    image_pad: lookup("<|image_pad|>").unwrap_or(d.image_pad),
+                    video_start: lookup("<|vision_start|>").unwrap_or(d.video_start),
+                    video_end: lookup("<|vision_end|>").unwrap_or(d.video_end),
+                    video_pad: lookup("<|video_pad|>").unwrap_or(d.video_pad),
+                });
             }
             DialectKind::Glm53 => {
                 ids.arg_key_open = Some(need("<arg_key>")?);
@@ -258,6 +309,15 @@ impl ControlIds {
                 ids.arg_value_open = lookup("<arg_value>");
                 ids.arg_value_close = lookup("</arg_value>");
                 ids.turn_end = lookup("<|role_end|>").or_else(|| ids.stop.first().copied());
+                let d = BAILING_VISION_CONTROL_IDS;
+                ids.vision = Some(VisionControlIds {
+                    vision_start: lookup("<|vision_start|>").unwrap_or(d.vision_start),
+                    vision_end: lookup("<|vision_end|>").unwrap_or(d.vision_end),
+                    image_pad: lookup("<|image_pad|>").unwrap_or(d.image_pad),
+                    video_start: lookup("<|video_start|>").unwrap_or(d.video_start),
+                    video_end: lookup("<|video_end|>").unwrap_or(d.video_end),
+                    video_pad: lookup("<|video_pad|>").unwrap_or(d.video_pad),
+                });
             }
             DialectKind::Ernie55 => {
                 use crate::ernie55_chat::{Control, STOP_IDS};
@@ -593,15 +653,22 @@ pub struct MediaPlacement {
     pub rows: usize,
 }
 
-/// Returns true when `text` contains a literal vision control marker string.
-pub fn contains_literal_vision_marker(text: &str) -> bool {
-    const MARKERS: [&str; 4] = [
+/// Returns true when `text` contains a literal vision control marker string for `kind`.
+pub fn contains_literal_vision_marker_for_dialect(kind: DialectKind, text: &str) -> bool {
+    const COMMON: [&str; 4] = [
         "<|vision_start|>",
         "<|vision_end|>",
         "<|image_pad|>",
         "<|video_pad|>",
     ];
-    MARKERS.iter().any(|m| text.contains(m))
+    if COMMON.iter().any(|m| text.contains(m)) {
+        return true;
+    }
+    if kind == DialectKind::Bailing {
+        const BAILING_EXTRA: [&str; 2] = ["<|video_start|>", "<|video_end|>"];
+        return BAILING_EXTRA.iter().any(|m| text.contains(m));
+    }
+    false
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1315,6 +1382,20 @@ impl Dialect {
                                 }
                                 self.end_turn(&mut out);
                             }
+                            DialectKind::Bailing => {
+                                self.role(&mut out, "observation");
+                                for (_, body) in results {
+                                    out.text("\n<tool_response>\n");
+                                    match body {
+                                        ToolBody::Text(s) => out.text(s),
+                                        ToolBody::Parts(parts) => {
+                                            self.push_content_parts(&mut out, parts, &mut plan.media)?;
+                                        }
+                                    }
+                                    out.text("\n</tool_response>");
+                                }
+                                self.end_turn(&mut out);
+                            }
                             _ => {
                                 return Err(error(
                                     "Multimodal tool responses are only supported on Qwen checkpoints",
@@ -1520,14 +1601,15 @@ impl Dialect {
         parts: &[ContentPart],
         media: &mut Vec<MediaPlacement>,
     ) -> Result<(), DialectError> {
-        const QWEN_VISION_START: u32 = 248053;
-        const QWEN_VISION_END: u32 = 248054;
-        const QWEN_IMAGE_PAD: u32 = 248056;
-        const QWEN_VIDEO_PAD: u32 = 248057;
+        let vision = self
+            .ids
+            .vision
+            .or_else(|| default_vision_control_ids(self.kind))
+            .unwrap_or(QWEN_VISION_CONTROL_IDS);
         for part in parts {
             match part {
                 ContentPart::Text(text) => {
-                    if contains_literal_vision_marker(text) {
+                    if contains_literal_vision_marker_for_dialect(self.kind, text) {
                         return Err(error(
                             "Literal vision control markers are not allowed in text content",
                         ));
@@ -1535,10 +1617,15 @@ impl Dialect {
                     out.text(text);
                 }
                 ContentPart::Image { index, rows } => {
-                    if !matches!(self.kind, DialectKind::Qwen4 | DialectKind::Qwen38) {
-                        return Err(error("Image inputs are only supported on Qwen checkpoints"));
+                    if !matches!(
+                        self.kind,
+                        DialectKind::Qwen4 | DialectKind::Qwen38 | DialectKind::Bailing
+                    ) {
+                        return Err(error(
+                            "Image inputs are only supported on Qwen and Bailing checkpoints",
+                        ));
                     }
-                    out.ctrl(QWEN_VISION_START);
+                    out.ctrl(vision.vision_start);
                     let offset = out.ids.len();
                     media.push(MediaPlacement {
                         image_index: *index,
@@ -1546,16 +1633,27 @@ impl Dialect {
                         first_row: 0,
                         rows: *rows,
                     });
-                    out.ids.extend(std::iter::repeat_n(QWEN_IMAGE_PAD, *rows));
-                    out.ctrl(QWEN_VISION_END);
+                    out.ids.extend(std::iter::repeat_n(vision.image_pad, *rows));
+                    out.ctrl(vision.vision_end);
                 }
                 ContentPart::Video { index, pair_rows, timestamps } => {
-                    if !matches!(self.kind, DialectKind::Qwen4 | DialectKind::Qwen38) {
-                        return Err(error("Video inputs are only supported on Qwen checkpoints"));
+                    if !matches!(
+                        self.kind,
+                        DialectKind::Qwen4 | DialectKind::Qwen38 | DialectKind::Bailing
+                    ) {
+                        return Err(error(
+                            "Video inputs are only supported on Qwen and Bailing checkpoints",
+                        ));
+                    }
+                    let wrap_outer_video = self.kind == DialectKind::Bailing
+                        && (vision.video_start != vision.vision_start
+                            || vision.video_end != vision.vision_end);
+                    if wrap_outer_video {
+                        out.ctrl(vision.video_start);
                     }
                     for (k, ts) in timestamps.iter().enumerate() {
                         out.text(ts);
-                        out.ctrl(QWEN_VISION_START);
+                        out.ctrl(vision.vision_start);
                         let offset = out.ids.len();
                         media.push(MediaPlacement {
                             image_index: *index,
@@ -1563,8 +1661,11 @@ impl Dialect {
                             first_row: k * *pair_rows,
                             rows: *pair_rows,
                         });
-                        out.ids.extend(std::iter::repeat_n(QWEN_VIDEO_PAD, *pair_rows));
-                        out.ctrl(QWEN_VISION_END);
+                        out.ids.extend(std::iter::repeat_n(vision.video_pad, *pair_rows));
+                        out.ctrl(vision.vision_end);
+                    }
+                    if wrap_outer_video {
+                        out.ctrl(vision.video_end);
                     }
                 }
             }
@@ -1968,11 +2069,17 @@ mod tests {
         assert_eq!(&plan.ids[plan.media[1].offset..plan.media[1].offset + 6], &[248056; 6]);
         assert_eq!(plan.ids[plan.media[1].offset + 6], 248054);
 
-        // Literal vision control markers in text must be rejected.
+        // Literal vision control markers in text must be rejected, while Bailing-only
+        // <|video_start|>/<|video_end|> text is allowed on Qwen.
         let injected = vec![HistoryItem::UserParts(vec![
             ContentPart::Text("hello <|image_pad|> world".into()),
         ])];
         assert!(dialect.assemble(&injected, &RenderOptions::default(), &codec).is_err());
+        let qwen_ok = vec![HistoryItem::UserParts(vec![
+            ContentPart::Text("literal <|video_start|> marker".into()),
+            ContentPart::Image { index: 0, rows: 2 },
+        ])];
+        assert!(dialect.assemble(&qwen_ok, &RenderOptions::default(), &codec).is_ok());
 
         // Golden processing_qwen4.py timestamp expansion for 4 frames and 3 frames at fps=24.
         assert_eq!(
@@ -2008,5 +2115,81 @@ mod tests {
             assert_eq!(&vplan.ids[p0_start - ts0_tokens.len()..p0_start], ts0_tokens.as_slice());
             assert_eq!(&vplan.ids[p1_start - ts1_tokens.len()..p1_start], ts1_tokens.as_slice());
         }
+    }
+
+    #[test]
+    fn bailing_dialect_renders_image_and_video_control_tokens() {
+        struct StubCodec;
+        impl Codec for StubCodec {
+            fn encode_text(&self, text: &str) -> Vec<u32> {
+                text.bytes().map(u32::from).collect()
+            }
+            fn decode(&self, ids: &[u32]) -> String {
+                ids.iter().filter_map(|&id| u8::try_from(id).ok().map(char::from)).collect()
+            }
+        }
+        let codec = StubCodec;
+        let ids = ControlIds::resolve(DialectKind::Bailing, |_| None, &[156895]).unwrap();
+        let dialect = Dialect::new(DialectKind::Bailing, ids).unwrap();
+        let timestamps = video_pair_timestamps(4, 24.0);
+        let history = vec![
+            HistoryItem::UserParts(vec![
+                ContentPart::Text("inspect ".into()),
+                ContentPart::Image { index: 0, rows: 4 },
+                ContentPart::Video { index: 1, pair_rows: 3, timestamps: timestamps.clone() },
+            ]),
+            HistoryItem::Assistant(AssistantTurn {
+                reasoning: None,
+                content: String::new(),
+                tool_calls: vec![ToolCallItem {
+                    call_id: "c1".into(),
+                    name: "frame".into(),
+                    arguments_json: "{}".into(),
+                }],
+                replay: Vec::new(),
+            }),
+            HistoryItem::ToolResultParts {
+                call_id: "c1".into(),
+                parts: vec![ContentPart::Image { index: 2, rows: 2 }],
+            },
+        ];
+        let plan = dialect
+            .assemble(&history, &RenderOptions::default(), &codec)
+            .unwrap();
+        // 1 image + 2 video pair blocks + 1 tool-result image = 4 placements.
+        assert_eq!(plan.media.len(), 4);
+        assert_eq!(plan.ids[plan.media[0].offset - 1], 157158);
+        assert_eq!(&plan.ids[plan.media[0].offset..plan.media[0].offset + 4], &[157157; 4]);
+        assert_eq!(plan.ids[plan.media[0].offset + 4], 157159);
+
+        // Video outer <|video_start|> (157160) appears once before the first timestamp,
+        // each frame pair uses <|vision_start|> (157158) ... <|vision_end|> (157159),
+        // and outer <|video_end|> (157161) appears once after the final pair.
+        assert_eq!(plan.ids.iter().filter(|&&id| id == 157160).count(), 1);
+        assert_eq!(plan.ids.iter().filter(|&&id| id == 157161).count(), 1);
+        assert_eq!(plan.ids.iter().filter(|&&id| id == 157158).count(), 4);
+        assert_eq!(plan.ids.iter().filter(|&&id| id == 157159).count(), 4);
+        let ts0 = codec.encode_text(&timestamps[0]);
+        let pair0_vis_start = plan.media[1].offset - 1;
+        assert_eq!(plan.ids[pair0_vis_start - ts0.len() - 1], 157160);
+        assert_eq!(&plan.ids[pair0_vis_start - ts0.len()..pair0_vis_start], ts0.as_slice());
+        for (k, placement) in plan.media[1..3].iter().enumerate() {
+            assert_eq!(placement.first_row, k * 3);
+            assert_eq!(placement.rows, 3);
+            assert_eq!(plan.ids[placement.offset - 1], 157158);
+            assert_eq!(&plan.ids[placement.offset..placement.offset + 3], &[156909; 3]);
+            assert_eq!(plan.ids[placement.offset + 3], 157159);
+        }
+        assert_eq!(plan.ids[plan.media[2].offset + 4], 157161);
+
+        assert_eq!(plan.ids[plan.media[3].offset - 1], 157158);
+        assert_eq!(&plan.ids[plan.media[3].offset..plan.media[3].offset + 2], &[157157; 2]);
+        assert_eq!(plan.ids[plan.media[3].offset + 2], 157159);
+
+        // Literal <|video_start|> in text must be rejected.
+        let injected = vec![HistoryItem::UserParts(vec![
+            ContentPart::Text("bad <|video_start|>".into()),
+        ])];
+        assert!(dialect.assemble(&injected, &RenderOptions::default(), &codec).is_err());
     }
 }

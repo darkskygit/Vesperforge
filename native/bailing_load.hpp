@@ -22,6 +22,7 @@ struct NativeConfig {
     const float* shared_limits;
     size_t shared_count;
     uint32_t q3_draft_head;
+    int32_t mrope_section[3];
 
     BailingModel::LoadConfig config() const {
         BailingV3Config c{
@@ -41,6 +42,9 @@ struct NativeConfig {
             .yarn_factor = yarn_factor, .yarn_mscale = yarn_mscale, .yarn_mscale_all_dim = yarn_mscale_all_dim,
             .routed_swiglu_limits = {}, .shared_swiglu_limits = {},
         };
+        if (mrope_section[0] > 0 || mrope_section[1] > 0 || mrope_section[2] > 0) {
+            c.mrope_section = {mrope_section[0], mrope_section[1], mrope_section[2]};
+        }
         if (routed_count) c.routed_swiglu_limits.assign(routed_limits, routed_limits + routed_count);
         if (shared_count) c.shared_swiglu_limits.assign(shared_limits, shared_limits + shared_count);
         return {std::move(c), q3_draft_head != 0};

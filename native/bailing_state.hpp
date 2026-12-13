@@ -7,6 +7,7 @@
 #include <mlx/mlx.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -71,6 +72,7 @@ struct BailingV3Config {
     float yarn_mscale_all_dim = 0.0f;
     float yarn_beta_fast = 32.0f;
     float yarn_beta_slow = 1.0f;
+    std::array<int, 3> mrope_section = {8, 12, 12};
 
     int kv_page_rows = kDefaultKvPageRows;
     int absorb_prefill_threshold = kAbsorbPrefillThreshold;
@@ -240,6 +242,7 @@ struct BailingV3Config {
         c.qk_nope_dim = 32;
         c.qk_rope_dim = 16;
         c.v_head_dim = 32;
+        c.mrope_section = {2, 3, 3};
         c.kv_page_rows = kDefaultKvPageRows;
         c.routed_swiglu_limits = {0.0f, 0.0f, 4.0f, 0.0f};
         c.shared_swiglu_limits = {0.0f, 5.0f, 7.0f, 0.0f};
@@ -676,7 +679,20 @@ public:
     const BailingV3Config& config() const { return config_; }
     LatentKvMode kv_mode() const { return kv_mode_; }
     int position() const { return position_; }
-    void set_position(int pos) { position_ = pos; }
+    int rope_pos() const { return rope_pos_; }
+    bool is_multimodal() const { return multimodal_; }
+    void set_position(int pos) {
+        position_ = pos;
+        rope_pos_ = pos;
+    }
+    void set_positions(int kv_pos, int rope_pos) {
+        position_ = kv_pos;
+        rope_pos_ = rope_pos;
+    }
+    void mark_multimodal() {
+        multimodal_ = true;
+        mtp_enabled = false;
+    }
 
     KdaLayerState& kda_state(int layer) {
         const int slot = config_.kda_slot(layer);
@@ -754,6 +770,8 @@ public:
 
     void reset() {
         position_ = 0;
+        rope_pos_ = 0;
+        multimodal_ = false;
         has_last_hidden_ = false;
         last_hidden_ = Array(0.0f);
         kda_states_.clear();
@@ -775,6 +793,8 @@ private:
     BailingV3Config config_;
     LatentKvMode kv_mode_ = LatentKvMode::bf16;
     int position_ = 0;
+    int rope_pos_ = 0;
+    bool multimodal_ = false;
     bool has_last_hidden_ = false;
     Array last_hidden_;
     std::vector<KdaLayerState> kda_states_;

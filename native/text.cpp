@@ -1439,31 +1439,71 @@ void bailing_validate(const Session& state, std::span<const uint32_t> tokens,
     const auto& session = *state.bailing;
     const auto vocab = static_cast<uint32_t>(session.config().vocab_size);
     const size_t position = session.position();
+    const size_t rope_pos = static_cast<size_t>(session.rope_pos());
     const size_t capacity = state.context_len > 0 ? state.context_len : state.model.max_context;
-    if (tokens.empty() || position > capacity || tokens.size() > capacity - position) {
+    if (tokens.empty() || position > capacity || tokens.size() > capacity - position ||
+        rope_pos > capacity || tokens.size() > capacity - rope_pos) {
         throw std::invalid_argument("invalid Bailing input length");
     }
     for (size_t i = 0; i < tokens.size(); ++i) {
-        if (tokens[i] >= vocab || (positions && positions[i * stride] != static_cast<int32_t>(position + i))) {
+        if (tokens[i] >= vocab || (positions && positions[i * stride] != static_cast<int32_t>(rope_pos + i))) {
             throw std::invalid_argument("invalid Bailing token or position");
         }
     }
 }
 
 void bailing_forward(Session& state, std::span<const uint32_t> ids, const int32_t* positions,
-                     std::span<float> logits, uint32_t* seed, bool decoding) {
-    bailing_validate(state, ids, positions, 3);
+                     std::span<const VisionSpan> vision, std::span<float> logits, uint32_t* seed,
+                     bool decoding) {
+    const auto& model = *state.model.bailing;
+    auto& session = *state.bailing;
     const auto plan = precision::current().effective();
+    const bool multimodal_prefill = !decoding && (!vision.empty() || session.is_multimodal());
+    if (multimodal_prefill) {
+        const auto& cfg = model.config;
+        const uint32_t vocab = static_cast<uint32_t>(cfg.vocab_size);
+        const size_t capacity = state.context_len > 0 ? state.context_len : state.model.max_context;
+        if (plan != precision::exact || !positions || ids.empty() ||
+            static_cast<size_t>(session.position()) > capacity ||
+            ids.size() > capacity - static_cast<size_t>(session.position())) {
+            throw std::invalid_argument("invalid Bailing multimodal prefill arguments");
+        }
+        int next_rope_pos = session.rope_pos();
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (ids[i] >= vocab) {
+                throw std::invalid_argument("invalid Bailing token");
+            }
+            const int32_t pt = positions[i * 3 + 0];
+            const int32_t ph = positions[i * 3 + 1];
+            const int32_t pw = positions[i * 3 + 2];
+            const int32_t hi = std::max({pt, ph, pw});
+            if (pt < 0 || ph < 0 || pw < 0 || hi >= cfg.max_position_embeddings) {
+                throw std::invalid_argument("invalid Bailing 3D position");
+            }
+            next_rope_pos = std::max(next_rope_pos, hi + 1);
+        }
+        std::vector<int32_t> tokens(ids.begin(), ids.end());
+        Array tok_arr(tokens.data(), {static_cast<int>(tokens.size())}, mx::int32);
+        Array emb = embed_vision(mx::take(model.word_embeddings, tok_arr, 0), vision);
+        const auto scores = bailing::forward_prefill_multimodal(
+            model, session, emb, positions, next_rope_pos, plan);
+        if (seed) *seed = read_scores(scores, logits);
+        return;
+    }
+
+    if (!vision.empty()) {
+        throw std::invalid_argument("Bailing decode requires text tokens");
+    }
+    bailing_validate(state, ids, positions, 3);
     if ((plan & ~precision::c_bailing_prefill) != precision::exact ||
         (decoding && ids.size() != 1)) {
         throw std::invalid_argument("invalid Bailing decode length or precision plan");
     }
     std::vector<int32_t> tokens(ids.begin(), ids.end());
-    std::vector<bailing::BailingSession*> sessions{&*state.bailing};
-    const auto& model = *state.model.bailing;
+    std::vector<bailing::BailingSession*> sessions{&session};
     const auto scores = decoding
         ? bailing::forward_decode_batch(model, sessions, tokens, plan)
-        : bailing::forward_prefill(model, *state.bailing, tokens, plan);
+        : bailing::forward_prefill(model, session, tokens, plan);
     if (seed) *seed = read_scores(scores, logits);
 }
 
@@ -1528,8 +1568,7 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
         return;
     }
     if (model.bailing) {
-        if (!vision.empty()) throw std::invalid_argument("Bailing text sessions require text tokens");
-        bailing_forward(session, tokens, position_ids, logits, token_id, decoding);
+        bailing_forward(session, tokens, position_ids, vision, logits, token_id, decoding);
         return;
     }
     if (model.deepseek) {
@@ -8308,7 +8347,7 @@ extern "C" int vf_bailing_mtp_ready(const void* handle, bool* ready, char* error
     return vf::call(error, capacity, [&] {
         if (!handle || !ready) throw std::invalid_argument("invalid Bailing MTP readiness arguments");
         const auto& state = static_cast<const vf::Session*>(handle)->bailing.value();
-        *ready = state.mtp_enabled && state.has_last_hidden();
+        *ready = state.mtp_enabled && !state.is_multimodal() && state.has_last_hidden();
     });
 }
 

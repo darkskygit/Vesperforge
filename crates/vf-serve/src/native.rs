@@ -853,6 +853,27 @@ impl NativeText {
                 matches!(policy.load, load_policy::ModelLoad::Mtp), limits, cap)
                 .map_err(|err| Fault::new("invalid_config", &err.to_string()))
         }).transpose()?;
+        let vision_spec = gguf
+            .is_none()
+            .then(|| {
+                VisionSpec::load(&checkpoint)
+                    .ok()
+                    .filter(|spec| matches!(spec.flavor(), VisionFlavor::Qwen | VisionFlavor::Bailing))
+                    .map(Arc::new)
+            })
+            .flatten();
+        let mut dialect = dialect;
+        if let (Some(spec), Some(d)) = (&vision_spec, dialect.as_mut()) {
+            let v = spec.vision_control_tokens();
+            d.ids.vision = Some(dialect::VisionControlIds {
+                vision_start: v.vision_start,
+                vision_end: v.vision_end,
+                image_pad: v.image_pad,
+                video_start: v.video_start,
+                video_end: v.video_end,
+                video_pad: v.video_pad,
+            });
+        }
         let bailing = if vesperforge::bailing_loader::BailingConfig::recognizes(&raw) {
             let mut manifest = vesperforge::bailing_loader::BailingManifest::inspect(
                 &checkpoint, matches!(policy.load, load_policy::ModelLoad::Mtp),
@@ -864,7 +885,14 @@ impl NativeText {
             let q8 = load_policy::bailing_kv_q8();
             let (base, _) = load_policy::bailing_lane_memory(&manifest.config, manifest.has_mtp_weights(), q8);
             let streams = lanes.clamp(1, text_engine::MAX_BATCH);
-            let floor = manifest.resident_bytes().saturating_add(base.saturating_mul(streams as u64));
+            let bailing_vision_bytes = vision_spec
+                .as_ref()
+                .filter(|spec| spec.flavor() == VisionFlavor::Bailing)
+                .map_or(0, |_| manifest.vision_bytes());
+            let floor = manifest
+                .resident_bytes()
+                .saturating_add(bailing_vision_bytes)
+                .saturating_add(base.saturating_mul(streams as u64));
             if policy_cap_bytes.is_some_and(|cap| floor > cap)
                 || metal_cap_bytes.is_some_and(|cap| floor > cap)
                 || hardware_limits().is_none_or(|limits|
@@ -896,18 +924,18 @@ impl NativeText {
         } else {
             None
         };
-        let vision_spec = gguf
-            .is_none()
-            .then(|| {
-                VisionSpec::load(&checkpoint)
-                    .ok()
-                    .filter(|spec| spec.flavor() == VisionFlavor::Qwen)
-                    .map(Arc::new)
-            })
-            .flatten();
         let vision_cold_bytes = vision_spec
             .as_ref()
             .and_then(|spec| {
+                if spec.flavor() == VisionFlavor::Bailing {
+                    if let Some(manifest) = &bailing {
+                        return Some(manifest.vision_bytes());
+                    }
+                    let matcher = |name: &str| {
+                        name.starts_with("model.visual.") || name.starts_with("linear_proj.")
+                    };
+                    return vesperforge::text::safetensors_checkpoint_bytes(&checkpoint, &raw, &matcher).ok();
+                }
                 let prefix = spec.weight_prefix();
                 let matcher = |name: &str| {
                     if prefix.is_empty() {
@@ -1024,7 +1052,10 @@ impl NativeText {
         let startup_memory = if let Some(budget) = inkling2_budget {
             Memory { wired: budget.resident_bytes, peak: budget.peak_bytes }
         } else if let Some(manifest) = &bailing {
-            Memory { wired: checkpoint_bytes, peak: manifest.load_peak_bytes() }
+            Memory {
+                wired: checkpoint_bytes,
+                peak: manifest.load_peak_bytes().saturating_add(vision_cold_bytes),
+            }
         } else {
             let cache = if startup_weights < checkpoint_bytes || deepseek.is_some() { host_cache_bytes } else { 0 };
             Memory { wired: startup_weights, peak: startup_weights.saturating_add(cache) }
@@ -1220,8 +1251,14 @@ impl NativeText {
                 .config
                 .apply_runtime_context(0)
                 .map_err(|err| Fault::new("invalid_config", &err))?;
-            let wired = load_policy::plan_bailing_wired(
+            let bailing_vision_bytes = self
+                .vision_spec
+                .as_ref()
+                .filter(|spec| spec.flavor() == VisionFlavor::Bailing)
+                .map_or(0, |_| manifest.vision_bytes());
+            let wired = load_policy::plan_bailing_wired_with_vision(
                 &manifest,
+                bailing_vision_bytes,
                 limits,
                 streams,
                 load_policy::bailing_kv_q8(),
@@ -2461,22 +2498,34 @@ impl NativeText {
                     "This model does not support image inputs",
                 ));
             };
-            let (v_start, v_img_pad, v_end, v_vid_pad) = spec.vision_control_tokens();
-            let mut n_start = 0usize;
-            let mut n_end = 0usize;
+            let v = spec.vision_control_tokens();
+            let mut n_vis_start = 0usize;
+            let mut n_vis_end = 0usize;
+            let mut n_vid_start = 0usize;
+            let mut n_vid_end = 0usize;
             let mut n_img_pad = 0usize;
             let mut n_vid_pad = 0usize;
+            let distinct_video_delims = v.video_start != v.vision_start || v.video_end != v.vision_end;
             for &id in &ids {
-                if id == v_start {
-                    n_start += 1;
-                } else if id == v_end {
-                    n_end += 1;
-                } else if id == v_img_pad {
+                if id == v.vision_start {
+                    n_vis_start += 1;
+                } else if id == v.vision_end {
+                    n_vis_end += 1;
+                } else if distinct_video_delims && id == v.video_start {
+                    n_vid_start += 1;
+                } else if distinct_video_delims && id == v.video_end {
+                    n_vid_end += 1;
+                } else if id == v.image_pad {
                     n_img_pad += 1;
-                } else if id == v_vid_pad {
+                } else if id == v.video_pad {
                     n_vid_pad += 1;
                 }
             }
+            let total_visual_blocks = media.len();
+            let unique_videos = media
+                .iter()
+                .filter(|m| m.input.is_video && m.first_row == 0)
+                .count();
             let expected_img_pads: usize = media
                 .iter()
                 .filter(|m| !m.input.is_video)
@@ -2487,12 +2536,11 @@ impl NativeText {
                 .filter(|m| m.input.is_video)
                 .map(|m| m.rows)
                 .sum();
-            let total_visual_blocks = media.len();
-            if n_start != total_visual_blocks
-                || n_end != total_visual_blocks
-                || n_img_pad != expected_img_pads
-                || n_vid_pad != expected_vid_pads
-            {
+            let delims_ok = n_vis_start == total_visual_blocks
+                && n_vis_end == total_visual_blocks
+                && (!distinct_video_delims
+                    || (n_vid_start == unique_videos && n_vid_end == unique_videos));
+            if !delims_ok || n_img_pad != expected_img_pads || n_vid_pad != expected_vid_pads {
                 return Err(crate::text_api::invalid(
                     "Multimodal prompt contains unexpected vision control tokens",
                 ));

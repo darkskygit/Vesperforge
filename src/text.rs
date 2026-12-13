@@ -13560,4 +13560,444 @@ mod tests {
             vtok = r;
         }
     }
+
+    #[test]
+    fn bailing_multimodal_chunked_prefill_matches_oneshot_zero_ulp() {
+        use crate::text_engine::{Device, MediaAttachment, ModelDevice, Readout, SessionOpen};
+        use crate::vision::{DecodedImageInput, VisionEncoder, VisionSpec};
+        use std::io::Write;
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn f32_to_bf16(v: f32) -> u16 {
+            (v.to_bits() >> 16) as u16
+        }
+
+        fn write_safetensors(
+            path: &Path,
+            specs: &[(String, &str, Vec<usize>, u64)],
+            mut fill: impl FnMut(usize, &mut dyn Write),
+        ) {
+            let mut header = serde_json::Map::new();
+            let mut offset = 0u64;
+            for (name, dtype, shape, nbytes) in specs {
+                let end = offset + *nbytes;
+                header.insert(
+                    name.clone(),
+                    serde_json::json!({
+                        "dtype": dtype,
+                        "shape": shape,
+                        "data_offsets": [offset, end],
+                    }),
+                );
+                offset = end;
+            }
+            let mut header_bytes = serde_json::Value::Object(header).to_string().into_bytes();
+            while header_bytes.len() % 8 != 0 {
+                header_bytes.push(b' ');
+            }
+            let mut out = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(path).unwrap());
+            out.write_all(&(header_bytes.len() as u64).to_le_bytes()).unwrap();
+            out.write_all(&header_bytes).unwrap();
+            for (idx, _) in specs.iter().enumerate() {
+                fill(idx, &mut out);
+            }
+            out.flush().unwrap();
+        }
+
+        fn write_bf16_pattern(out: &mut dyn Write, elems: usize, scale: f32, mut seed: u32) {
+            let period = elems.min(4096);
+            let mut pat = Vec::with_capacity(period * 2);
+            for _ in 0..period {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let u = ((seed >> 8) & 0xFFFF) as f32 / 32768.0 - 1.0;
+                pat.extend_from_slice(&f32_to_bf16(u * scale).to_le_bytes());
+            }
+            let mut left = elems;
+            while left > 0 {
+                let take = left.min(period);
+                out.write_all(&pat[..take * 2]).unwrap();
+                left -= take;
+            }
+        }
+
+        fn write_f32_pattern(out: &mut dyn Write, elems: usize, scale: f32, mut seed: u32) {
+            for _ in 0..elems {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let u = ((seed >> 8) & 0xFFFF) as f32 / 32768.0 - 1.0;
+                out.write_all(&(u * scale).to_le_bytes()).unwrap();
+            }
+        }
+
+        let root_path = std::env::temp_dir().join(format!(
+            "vf-bailing-mm-chunk-parity-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root_path);
+        fs::create_dir_all(&root_path).unwrap();
+        let _dir_guard = TempDir(root_path.clone());
+        let root = root_path.as_path();
+
+        let d = 256usize;
+        let vocab = 256usize;
+        let heads = 4usize;
+        let head_dim = 32usize;
+        let p = heads * head_dim;
+        let kv_lora = 64usize;
+        let qk_nope = 32usize;
+        let qk_rope = 16usize;
+        let v_dim = 32usize;
+        let q_dim = heads * (qk_nope + qk_rope);
+        let dense_inter = 256usize;
+
+        fs::write(
+            root.join("config.json"),
+            r#"{
+                "model_type": "bailing_moe_v3_vl",
+                "vocab_size": 256,
+                "hidden_size": 256,
+                "num_hidden_layers": 2,
+                "num_nextn_predict_layers": 0,
+                "layer_group_size": 2,
+                "first_k_dense_replace": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+                "head_dim": 32,
+                "intermediate_size": 256,
+                "moe_intermediate_size": 128,
+                "moe_shared_expert_intermediate_size": 128,
+                "num_experts": 16,
+                "num_experts_per_tok": 4,
+                "num_shared_experts": 1,
+                "n_group": 4,
+                "topk_group": 2,
+                "routed_scaling_factor": 2.5,
+                "norm_topk_prob": true,
+                "rms_norm_eps": 1e-6,
+                "kv_lora_rank": 64,
+                "qk_nope_head_dim": 32,
+                "qk_rope_head_dim": 16,
+                "v_head_dim": 32,
+                "rotary_dim": 16,
+                "short_conv_kernel_size": 4,
+                "kda_safe_gate": true,
+                "kda_lower_bound": -5.0,
+                "no_kda_lora": true,
+                "max_position_embeddings": 2048,
+                "rope_theta": 6000000.0,
+                "mrope_section": [2, 3, 3],
+                "eos_token_id": [255],
+                "pad_token_id": 0,
+                "image_token_id": 240,
+                "video_token_id": 241,
+                "vision_start_token_id": 242,
+                "vision_end_token_id": 243,
+                "video_start_token_id": 244,
+                "video_end_token_id": 245,
+                "vision_config": {
+                    "model_type": "qwen3_moe_vit",
+                    "depth": 27,
+                    "hidden_size": 1152,
+                    "intermediate_size": 4304,
+                    "num_heads": 16,
+                    "patch_size": 16,
+                    "temporal_patch_size": 2,
+                    "spatial_merge_size": 2,
+                    "out_hidden_size": 4608,
+                    "disable_merger_proj": true
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("preprocessor_config.json"),
+            serde_json::json!({
+                "patch_size": 16,
+                "temporal_patch_size": 2,
+                "merge_size": 2,
+                "min_pixels": 3136,
+                "max_pixels": 65536,
+                "image_mean": [0.48145466, 0.4578275, 0.40821073],
+                "image_std": [0.26862954, 0.26130258, 0.27577711]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Build one combined safetensors shard with synthetic text + vision + linear_proj weights.
+        let mut specs: Vec<(String, &str, Vec<usize>, u64)> = Vec::new();
+        let mut scales: Vec<(f32, bool)> = Vec::new();
+        let mut push_tensor = |name: String, shape: Vec<usize>, scale: f32, is_f32: bool| {
+            let elems: usize = shape.iter().product();
+            let (dtype, width) = if is_f32 { ("F32", 4usize) } else { ("BF16", 2usize) };
+            specs.push((name, dtype, shape, (elems * width) as u64));
+            scales.push((scale, is_f32));
+        };
+
+        // Top-level Bailing text weights.
+        push_tensor("model.word_embeddings.weight".into(), vec![vocab, d], 0.05, false);
+        push_tensor("model.norm.weight".into(), vec![d], 1.0, false);
+        push_tensor("lm_head.weight".into(), vec![vocab, d], 0.05, false);
+
+        // Layer 0: KDA + dense MLP.
+        push_tensor("model.layers.0.input_layernorm.weight".into(), vec![d], 1.0, false);
+        push_tensor("model.layers.0.post_attention_layernorm.weight".into(), vec![d], 1.0, false);
+        for proj in ["q_proj", "k_proj", "v_proj", "f_proj", "g_proj"] {
+            push_tensor(format!("model.layers.0.attention.{proj}.weight"), vec![p, d], 0.03, false);
+        }
+        push_tensor("model.layers.0.attention.b_proj.weight".into(), vec![heads, d], 0.03, false);
+        push_tensor("model.layers.0.attention.o_proj.weight".into(), vec![d, p], 0.03, false);
+        for conv in ["q_conv1d", "k_conv1d", "v_conv1d"] {
+            push_tensor(format!("model.layers.0.attention.{conv}.weight"), vec![p, 1, 4], 0.05, false);
+        }
+        push_tensor("model.layers.0.attention.A_log".into(), vec![heads], 0.2, true);
+        push_tensor("model.layers.0.attention.dt_bias".into(), vec![p], 0.1, true);
+        push_tensor("model.layers.0.attention.o_norm.weight".into(), vec![head_dim], 1.0, false);
+        push_tensor("model.layers.0.mlp.gate_proj.weight".into(), vec![dense_inter, d], 0.03, false);
+        push_tensor("model.layers.0.mlp.up_proj.weight".into(), vec![dense_inter, d], 0.03, false);
+        push_tensor("model.layers.0.mlp.down_proj.weight".into(), vec![d, dense_inter], 0.03, false);
+
+        // Layer 1: MLA + dense MLP.
+        push_tensor("model.layers.1.input_layernorm.weight".into(), vec![d], 1.0, false);
+        push_tensor("model.layers.1.post_attention_layernorm.weight".into(), vec![d], 1.0, false);
+        push_tensor("model.layers.1.attention.q_proj.weight".into(), vec![q_dim, d], 0.03, false);
+        push_tensor(
+            "model.layers.1.attention.kv_a_proj_with_mqa.weight".into(),
+            vec![kv_lora + qk_rope, d],
+            0.03,
+            false,
+        );
+        push_tensor("model.layers.1.attention.kv_a_layernorm.weight".into(), vec![kv_lora], 1.0, false);
+        push_tensor(
+            "model.layers.1.attention.kv_b_proj.weight".into(),
+            vec![heads * (qk_nope + v_dim), kv_lora],
+            0.03,
+            false,
+        );
+        push_tensor("model.layers.1.attention.g_proj.weight".into(), vec![heads, d], 0.03, false);
+        push_tensor("model.layers.1.attention.dense.weight".into(), vec![d, heads * v_dim], 0.03, false);
+        push_tensor("model.layers.1.mlp.gate_proj.weight".into(), vec![dense_inter, d], 0.03, false);
+        push_tensor("model.layers.1.mlp.up_proj.weight".into(), vec![dense_inter, d], 0.03, false);
+        push_tensor("model.layers.1.mlp.down_proj.weight".into(), vec![d, dense_inter], 0.03, false);
+
+        // Vision tower (model.visual.*) + Bailing linear_proj.0/2.
+        let vh = 1152usize;
+        let vi = 4304usize;
+        let vm = vh * 4;
+        push_tensor("model.visual.patch_embed.proj.weight".into(), vec![vh, 2, 16, 16, 3], 0.02, false);
+        push_tensor("model.visual.patch_embed.proj.bias".into(), vec![vh], 0.01, false);
+        push_tensor("model.visual.pos_embed.weight".into(), vec![48 * 48, vh], 0.02, false);
+        for i in 0..27 {
+            let pfx = format!("model.visual.blocks.{i}");
+            push_tensor(format!("{pfx}.norm1.weight"), vec![vh], 1.0, false);
+            push_tensor(format!("{pfx}.norm1.bias"), vec![vh], 0.01, false);
+            push_tensor(format!("{pfx}.norm2.weight"), vec![vh], 1.0, false);
+            push_tensor(format!("{pfx}.norm2.bias"), vec![vh], 0.01, false);
+            push_tensor(format!("{pfx}.attn.qkv.weight"), vec![vh * 3, vh], 0.015, false);
+            push_tensor(format!("{pfx}.attn.qkv.bias"), vec![vh * 3], 0.01, false);
+            push_tensor(format!("{pfx}.attn.proj.weight"), vec![vh, vh], 0.015, false);
+            push_tensor(format!("{pfx}.attn.proj.bias"), vec![vh], 0.01, false);
+            push_tensor(format!("{pfx}.mlp.linear_fc1.weight"), vec![vi, vh], 0.015, false);
+            push_tensor(format!("{pfx}.mlp.linear_fc1.bias"), vec![vi], 0.01, false);
+            push_tensor(format!("{pfx}.mlp.linear_fc2.weight"), vec![vh, vi], 0.015, false);
+            push_tensor(format!("{pfx}.mlp.linear_fc2.bias"), vec![vh], 0.01, false);
+        }
+        push_tensor("model.visual.merger.norm.weight".into(), vec![vh], 1.0, false);
+        push_tensor("model.visual.merger.norm.bias".into(), vec![vh], 0.01, false);
+        push_tensor("linear_proj.0.weight".into(), vec![d, vm], 0.01, false);
+        push_tensor("linear_proj.0.bias".into(), vec![d], 0.01, false);
+        push_tensor("linear_proj.2.weight".into(), vec![d, d], 0.01, false);
+        push_tensor("linear_proj.2.bias".into(), vec![d], 0.01, false);
+
+        let shard = root.join("model.safetensors");
+        write_safetensors(&shard, &specs, |idx, out| {
+            let elems: usize = specs[idx].2.iter().product();
+            let (scale, is_f32) = scales[idx];
+            if is_f32 {
+                write_f32_pattern(out, elems, scale, 7001 + idx as u32);
+            } else {
+                write_bf16_pattern(out, elems, scale, 5001 + idx as u32);
+            }
+        });
+
+        // Verify manifest vision_bytes and wired planning with vision bytes.
+        let manifest = crate::bailing_loader::BailingManifest::inspect(root, false).unwrap();
+        assert!(manifest.vision_bytes() > 0, "BailingManifest::vision_bytes must include vision weights");
+        let vis_spec = VisionSpec::load(root).unwrap();
+        assert_eq!(vis_spec.flavor(), crate::vision::VisionFlavor::Bailing);
+        let vision = VisionEncoder::from_spec(&vis_spec).unwrap();
+        assert_eq!(vision.weight_bytes(), manifest.vision_bytes());
+
+        let model = TextModel::load_bailing_for_context_admitted(root, 1, false, 0, None, false).unwrap();
+
+        // Encode a 64x128 RGB image (grid_thw = [1, 4, 8], merged 2x4 = 8 visual tokens).
+        let (img_w, img_h) = (128usize, 64usize);
+        let mut img_rgb = vec![0u8; img_w * img_h * 3];
+        for y in 0..img_h {
+            for x in 0..img_w {
+                let off = (y * img_w + x) * 3;
+                img_rgb[off] = ((x * 3 + y * 5) & 0xFF) as u8;
+                img_rgb[off + 1] = ((x * 7 ^ y * 11) & 0xFF) as u8;
+                img_rgb[off + 2] = ((x + y * 13) & 0xFF) as u8;
+            }
+        }
+        let img_input = DecodedImageInput {
+            width: img_w,
+            height: img_h,
+            rgb: Arc::from(img_rgb),
+            sha256: [0x5Au8; 32],
+            grid_thw: [1, 4, 8],
+            rows: 8,
+            is_video: false,
+        };
+        let img_emb = Arc::new(
+            vision
+                .encode_prepared(&vis_spec.preprocess_resized(&img_input).unwrap())
+                .unwrap(),
+        );
+
+        // 26-token prompt (seq_len > 8 -> expanded MLA path):
+        // 10 prefix text + 8 image pads (10..18) + 8 trailing text.
+        // KV length = 26, rope_pos = 10 + max(2, 4) + 8 = 22.
+        let mut prompt: Vec<u32> = (1..=26u32).map(|t| (t * 7) % 200).collect();
+        for tok in &mut prompt[10..18] {
+            *tok = 240;
+        }
+
+        // Reference: oneshot multimodal prefill (26 tokens -> expanded MLA path) + 2 decode steps.
+        let mut ref_session = model.session(256).unwrap();
+        ref_session.set_precision_mode(PrecisionMode::Exact);
+        ref_session.set_scheduled_plan(Plan::EXACT).unwrap();
+        let ref_span = [VisionSpan {
+            embedding: &img_emb,
+            offset: 10,
+        }];
+        let ref_first = ref_session
+            .prefill_with_vision(&prompt, &ref_span)
+            .unwrap()
+            .token_id;
+        assert_eq!(ref_session.next_position, 22);
+
+        // Device path: ModelDevice::open -> chunked prefill (8-token chunks: pure text, cross-image,
+        // remainder + trailing text) -> Device::decode (DecodeLane passing position == rope_pos).
+        let mut device = ModelDevice::with_vision(&model, Some(vision));
+        device
+            .open(
+                0,
+                SessionOpen {
+                    prompt: prompt.clone(),
+                    context: Some(256),
+                    plan: Plan::EXACT,
+                    mode: PrecisionMode::Exact,
+                    mtp: false,
+                    stop_ids: Vec::new(),
+                    snapshots: None,
+                    media: vec![MediaAttachment {
+                        input: Arc::new(img_input),
+                        offset: 10,
+                        first_row: 0,
+                        rows: 8,
+                    }],
+                },
+            )
+            .unwrap();
+        // Force 8-token chunk schedule: Chunk 0 pure text (0..8), Chunk 1 cuts across image (8..16),
+        // Chunk 2 finishes image + trailing text (16..24), Chunk 3 pure trailing text (24..26).
+        device
+            .lane_session_mut(0)
+            .pending_prefill
+            .as_mut()
+            .unwrap()
+            .schedule = PrefillChunks::Full(8);
+        let greedy = Readout {
+            spec: SamplingSpec::default(),
+            mask: None,
+        };
+        assert_eq!(device.prefill(0, &greedy).unwrap(), None);
+        assert!(device.facts(0).has_media);
+        assert_eq!(device.prefill(0, &greedy).unwrap(), None);
+        assert_eq!(
+            device.lane_session(0).pending_prefill.as_ref().unwrap().vision_spans.len(),
+            1
+        );
+        assert_eq!(device.prefill(0, &greedy).unwrap(), None);
+        assert!(
+            device.lane_session(0).pending_prefill.as_ref().unwrap().vision_spans.is_empty()
+        );
+        assert!(device.facts(0).has_media);
+        assert!(device.prefill_cohort(&[0])[0].is_err());
+        let dev_first = device
+            .prefill(0, &greedy)
+            .unwrap()
+            .expect("final chunk emits token");
+        assert_eq!(
+            dev_first, ref_first,
+            "chunked Bailing multimodal prefill first token mismatch"
+        );
+        assert_eq!(device.lane_session(0).next_position, 22);
+
+        // Run 2 Device::decode steps (exercises DecodeLane -> decode_bailing_lanes -> bailing_validate
+        // checking position == rope_pos) and assert 0-ULP parity against oneshot.
+        let mut tok = ref_first;
+        let mut ref_tokens = Vec::new();
+        for step in 0..2 {
+            let ref_next = ref_session.decode_greedy_capture(tok, 0).unwrap();
+            let dev_out = device.decode(&[(0, tok)]);
+            let dev_next = dev_out[0].as_ref().copied().unwrap();
+            assert_eq!(
+                dev_next, ref_next,
+                "Device::decode step {step} token mismatch after Bailing multimodal prefill"
+            );
+            ref_tokens.push(ref_next);
+            tok = ref_next;
+        }
+        assert_eq!(device.lane_session(0).next_position, 24);
+
+        // Also assert 0-ULP full-vocab logits parity (KL == 0.0, exact margin & NLL bits)
+        // on chunked multimodal prefill + 2 decode steps against a fresh oneshot session.
+        let mut ref2 = model.session(256).unwrap();
+        ref2.set_precision_mode(PrecisionMode::Exact);
+        ref2.set_scheduled_plan(Plan::EXACT).unwrap();
+        let r2_first = ref2.prefill_with_vision(&prompt, &ref_span).unwrap().token_id;
+        assert_eq!(r2_first, ref_first);
+
+        let mut chk = model.session(256).unwrap();
+        chk.set_precision_mode(PrecisionMode::Exact);
+        chk.set_scheduled_plan(Plan::EXACT).unwrap();
+        chk.start_multimodal_prefill(
+            prompt.clone(),
+            vec![OwnedVisionSpan {
+                embedding: Arc::clone(&img_emb),
+                offset: 10,
+                first_row: 0,
+                rows: 8,
+                grid_thw: [1, 4, 8],
+            }],
+        )
+        .unwrap();
+        chk.pending_prefill.as_mut().unwrap().schedule = PrefillChunks::Full(8);
+        let mut got_first = None;
+        while got_first.is_none() {
+            got_first = chk.prefill_step_sampled(&SamplingSpec::default(), None).unwrap();
+        }
+        assert_eq!(got_first, Some(ref_first));
+
+        let mut ctok = ref_first;
+        for step in 0..2 {
+            let r = ref2.decode_greedy_capture(ctok, 0).unwrap();
+            let d = chk.decode_greedy_capture(ctok, 1).unwrap();
+            assert_eq!(d, r, "chunked decode step {step} token mismatch");
+            let stats = TextSession::compare_captured(&mut ref2, &mut chk, Some(r)).unwrap();
+            assert_eq!(stats.finite, 1);
+            assert_eq!(stats.kl_full, 0.0, "Bailing decode step {step} KL must be 0.0 (0-ULP)");
+            assert_eq!(stats.exact_margin.to_bits(), stats.cand_margin.to_bits());
+            assert_eq!(stats.nll_exact.to_bits(), stats.nll_cand.to_bits());
+            ctok = r;
+        }
+    }
 }

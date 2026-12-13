@@ -583,9 +583,215 @@ void test_generalized_qwen_vision_and_grid_t_parity(const std::filesystem::path&
     std::filesystem::remove(s1_2048);
     std::filesystem::remove(s2_2048);
 
+    // Case C: Bailing/Ling-3.2 (model.visual.* + disable_merger_proj + linear_proj.0/2 [2560, 4608] -> [2560, 2560]).
+    {
+        constexpr int hidden = 1152;
+        constexpr int inter = 4304;
+        constexpr int merged = hidden * 4;
+        constexpr int proj_dim = 2560;
+        std::unordered_map<std::string, mx::array> s1, s2;
+        uint64_t expected_bailing_bytes = 0;
+        uint32_t seed = 40409u;
+        auto add_raw = [&](std::unordered_map<std::string, mx::array>& dst,
+                           const std::string& full_name, const mx::Shape& shape, float scale) {
+            mx::array arr = synth_bf16(shape, scale, seed++);
+            expected_bailing_bytes += static_cast<uint64_t>(arr.nbytes());
+            dst.emplace(full_name, std::move(arr));
+        };
+        auto add_vis = [&](std::unordered_map<std::string, mx::array>& dst,
+                           const std::string& suffix, const mx::Shape& shape, float scale) {
+            add_raw(dst, "model.visual." + suffix, shape, scale);
+        };
+        add_vis(s1, "patch_embed.proj.weight", {hidden, 2, 16, 16, 3}, 0.02f);
+        add_vis(s1, "patch_embed.proj.bias", {hidden}, 0.01f);
+        add_vis(s1, "pos_embed.weight", {48 * 48, hidden}, 0.02f);
+        for (int i = 0; i < 27; ++i) {
+            auto& dst = (i < 14) ? s1 : s2;
+            const std::string p = "blocks." + std::to_string(i);
+            add_vis(dst, p + ".norm1.weight", {hidden}, 1.0f);
+            add_vis(dst, p + ".norm1.bias", {hidden}, 0.01f);
+            add_vis(dst, p + ".norm2.weight", {hidden}, 1.0f);
+            add_vis(dst, p + ".norm2.bias", {hidden}, 0.01f);
+            add_vis(dst, p + ".attn.qkv.weight", {hidden * 3, hidden}, 0.015f);
+            add_vis(dst, p + ".attn.qkv.bias", {hidden * 3}, 0.01f);
+            add_vis(dst, p + ".attn.proj.weight", {hidden, hidden}, 0.015f);
+            add_vis(dst, p + ".attn.proj.bias", {hidden}, 0.01f);
+            add_vis(dst, p + ".mlp.linear_fc1.weight", {inter, hidden}, 0.015f);
+            add_vis(dst, p + ".mlp.linear_fc1.bias", {inter}, 0.01f);
+            add_vis(dst, p + ".mlp.linear_fc2.weight", {hidden, inter}, 0.015f);
+            add_vis(dst, p + ".mlp.linear_fc2.bias", {hidden}, 0.01f);
+        }
+        add_vis(s2, "merger.norm.weight", {hidden}, 1.0f);
+        add_vis(s2, "merger.norm.bias", {hidden}, 0.01f);
+        add_raw(s2, "linear_proj.0.weight", {proj_dim, merged}, 0.01f);
+        add_raw(s2, "linear_proj.0.bias", {proj_dim}, 0.01f);
+        add_raw(s2, "linear_proj.2.weight", {proj_dim, proj_dim}, 0.01f);
+        add_raw(s2, "linear_proj.2.bias", {proj_dim}, 0.01f);
+
+        const std::string bs1 = (work / "bailing_vis_1.safetensors").string();
+        const std::string bs2 = (work / "bailing_vis_2.safetensors").string();
+        mx::save_safetensors(bs1, s1, {{"format", "mlx"}});
+        mx::save_safetensors(bs2, s2, {{"format", "mlx"}});
+
+        const char* shards[2] = {bs1.c_str(), bs2.c_str()};
+        VfVision* vision = vf_vision_load_shards(shards, 2, "model.visual.", proj_dim, err, sizeof(err));
+        require(vision != nullptr, std::string("Load Bailing linear_proj vision failed: ") + err);
+        require(vf_vision_weight_bytes(vision) == expected_bailing_bytes,
+                "Bailing vision weight_bytes must include model.visual.* and linear_proj.*");
+
+        constexpr uint32_t gh = 4;
+        constexpr uint32_t gw = 4;
+        constexpr uint32_t pe = 16;
+        constexpr size_t frame_patches = gh * gw;
+        constexpr size_t patch_elems = 2 * pe * pe * 3;
+        std::vector<int32_t> py(frame_patches), px(frame_patches);
+        require(vf_vision_patch_coordinates(gh, gw, py.data(), px.data(), frame_patches),
+                "Bailing patch coordinates failed");
+        std::vector<float> f0(frame_patches * patch_elems);
+        for (size_t i = 0; i < f0.size(); ++i) {
+            f0[i] = std::sin(static_cast<float>(i) * 0.017f);
+        }
+
+        VfImageEmbedding* emb = vf_vision_encode_coords_thw(
+            vision, f0.data(), f0.size(), py.data(), px.data(), frame_patches,
+            1, gh, gw, pe, err, sizeof(err));
+        require(emb != nullptr, std::string("Bailing vision encode failed: ") + err);
+        std::vector<float> out((gh / 2) * (gw / 2) * proj_dim);
+        require(vf_vision_embedding_copy(emb, out.data(), out.size(), err, sizeof(err)),
+                std::string("Bailing vision copy failed: ") + err);
+        vf_vision_embedding_free(emb);
+
+        // Independent reference forward for Bailing (merger.norm -> linear_proj.0 -> gelu -> linear_proj.2).
+        std::unordered_map<std::string, mx::array> w;
+        for (const auto& path : {bs1, bs2}) {
+            auto [tensors, meta] = mx::load_safetensors(path);
+            for (auto& [k, v] : tensors) {
+                if (k.starts_with("model.visual.")) {
+                    w.emplace(k.substr(13), std::move(v));
+                } else if (k.starts_with("linear_proj.")) {
+                    w.emplace(k, std::move(v));
+                }
+            }
+        }
+        auto lin = [&](const mx::array& x, const std::string& name) {
+            return mx::addmm(w.at(name + ".bias"), x, mx::transpose(w.at(name + ".weight")));
+        };
+        auto ln = [&](const mx::array& x, const std::string& name) {
+            return mx::fast::layer_norm(x, w.at(name + ".weight"), w.at(name + ".bias"), 1e-6f);
+        };
+        auto rot_half = [](const mx::array& x) {
+            auto h = mx::split(x, 2, -1);
+            return mx::concatenate({-h[1], h[0]}, -1);
+        };
+        auto gelu_tanh_ref = [](const mx::array& x) {
+            auto s = [&](float v) { return mx::array(v, x.dtype()); };
+            auto t = mx::clip(x, s(-10), s(10));
+            auto u = s(1) + mx::tanh(s(0.7978845608028654f) * (t + s(0.044715f) * mx::power(t, s(3))));
+            auto v = mx::stop_gradient(u);
+            return s(0.5f) * x * v + s(0.5f) * t * (u - v);
+        };
+        auto gelu_ref = [](const mx::array& x) {
+            auto s = [&](float v) { return mx::array(v, x.dtype()); };
+            return x * (s(1) + mx::erf(x / s(1.4142135623730951f))) / s(2);
+        };
+        const int rows = gh * gw;
+        const mx::array ay(py.data(), {rows}, mx::int32);
+        const mx::array ax(px.data(), {rows}, mx::int32);
+        const auto h_idx = mx::take(mx::linspace(0.0f, 47.0f, gh), ay, 0);
+        const auto w_idx = mx::take(mx::linspace(0.0f, 47.0f, gw), ax, 0);
+        const auto lo_h = mx::astype(h_idx, mx::int32);
+        const auto lo_w = mx::astype(w_idx, mx::int32);
+        const auto hi_h = mx::minimum(lo_h + 1, mx::array(47));
+        const auto hi_w = mx::minimum(lo_w + 1, mx::array(47));
+        const auto dh = h_idx - mx::astype(lo_h, mx::float32);
+        const auto dw = w_idx - mx::astype(lo_w, mx::float32);
+        const auto& table = w.at("pos_embed.weight");
+        auto interp = [&](const mx::array& r, const mx::array& c, const mx::array& coeff) {
+            return mx::take(table, r * 48 + c, 0) * mx::expand_dims(mx::astype(coeff, table.dtype()), -1);
+        };
+        const auto learned = interp(lo_h, lo_w, (1 - dh) * (1 - dw)) +
+                             interp(lo_h, hi_w, (1 - dh) * dw) +
+                             interp(hi_h, lo_w, dh * (1 - dw)) +
+                             interp(hi_h, hi_w, dh * dw);
+        const auto& pw = w.at("patch_embed.proj.weight");
+        auto x = mx::reshape(
+            mx::conv3d(mx::astype(mx::array(f0.data(), {rows, 2, 16, 16, 3}, mx::float32), pw.dtype()),
+                       pw, {2, 16, 16}) + w.at("patch_embed.proj.bias"),
+            {-1, hidden}) + learned;
+        const auto inv_freq = 1.0f / mx::power(
+            mx::array(10000.0f), mx::arange(0, 36, 2, mx::float32) / 36.0f);
+        const auto phase = mx::concatenate({mx::outer(ay, inv_freq), mx::outer(ax, inv_freq)}, -1);
+        const auto rotary = mx::reshape(mx::concatenate({phase, phase}, -1), {1, 1, -1, 72});
+        const auto cosine = mx::cos(rotary);
+        const auto sine = mx::sin(rotary);
+        for (int i = 0; i < 27; ++i) {
+            const std::string p = "blocks." + std::to_string(i);
+            const auto qkv_states = mx::transpose(
+                mx::reshape(lin(ln(x, p + ".norm1"), p + ".attn.qkv"), {rows, 3, 16, 72}),
+                {1, 2, 0, 3});
+            auto parts = mx::split(qkv_states, 3, 0);
+            for (int k = 0; k < 2; ++k) {
+                parts[k] = mx::astype(parts[k] * cosine + rot_half(parts[k]) * sine, parts[k].dtype());
+            }
+            for (auto& st : parts) {
+                st = mx::pad(st, {-1}, {0}, {8});
+            }
+            auto attn = mx::fast::scaled_dot_product_attention(
+                parts[0], parts[1], parts[2], 1.0f / std::sqrt(72.0f));
+            attn = mx::slice(attn, {0, 0, 0, 0}, {1, 16, rows, 72});
+            attn = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {rows, hidden});
+            auto res = x + lin(attn, p + ".attn.proj");
+            x = res + lin(gelu_tanh_ref(lin(ln(res, p + ".norm2"), p + ".mlp.linear_fc1")),
+                          p + ".mlp.linear_fc2");
+        }
+        auto ref_out = lin(gelu_ref(lin(mx::reshape(ln(x, "merger.norm"), {-1, merged}), "linear_proj.0")),
+                           "linear_proj.2");
+        auto ref_f32 = mx::contiguous(mx::astype(ref_out, mx::float32));
+        mx::eval(ref_f32);
+        require(ref_f32.size() == out.size() &&
+                    std::memcmp(ref_f32.data<float>(), out.data(), out.size() * sizeof(float)) == 0,
+                "Bailing linear_proj vision output diverged from independent reference");
+        vf_vision_free(vision);
+
+        // Verify PyTorch [O, C, T, H, W] Conv3d patch_embed.proj.weight layout matches MLX [O, T, H, W, C] at 0 ULP.
+        {
+            auto s1_torch = s1;
+            mx::array pw_torch = mx::contiguous(
+                mx::transpose(s1_torch.at("model.visual.patch_embed.proj.weight"), {0, 4, 1, 2, 3}));
+            mx::eval(pw_torch);
+            s1_torch.insert_or_assign("model.visual.patch_embed.proj.weight", std::move(pw_torch));
+            const std::string bs1_torch = (work / "bailing_vis_torch_1.safetensors").string();
+            mx::save_safetensors(bs1_torch, s1_torch, {{"format", "mlx"}});
+
+            const char* torch_shards[2] = {bs1_torch.c_str(), bs2.c_str()};
+            VfVision* vision_torch =
+                vf_vision_load_shards(torch_shards, 2, "model.visual.", proj_dim, err, sizeof(err));
+            require(vision_torch != nullptr,
+                    std::string("Load PyTorch-layout Bailing vision failed: ") + err);
+            require(vf_vision_weight_bytes(vision_torch) == expected_bailing_bytes,
+                    "PyTorch-layout Bailing vision weight_bytes mismatch");
+            VfImageEmbedding* emb_torch = vf_vision_encode_coords_thw(
+                vision_torch, f0.data(), f0.size(), py.data(), px.data(), frame_patches,
+                1, gh, gw, pe, err, sizeof(err));
+            require(emb_torch != nullptr,
+                    std::string("PyTorch-layout Bailing vision encode failed: ") + err);
+            std::vector<float> out_torch(out.size());
+            require(vf_vision_embedding_copy(emb_torch, out_torch.data(), out_torch.size(), err, sizeof(err)),
+                    std::string("PyTorch-layout Bailing vision copy failed: ") + err);
+            vf_vision_embedding_free(emb_torch);
+            vf_vision_free(vision_torch);
+            std::filesystem::remove(bs1_torch);
+            require(std::memcmp(out_torch.data(), out.data(), out.size() * sizeof(float)) == 0,
+                    "PyTorch [O, C, T, H, W] patch_embed layout diverged from MLX [O, T, H, W, C] layout");
+        }
+
+        std::filesystem::remove(bs1);
+        std::filesystem::remove(bs2);
+    }
+
     std::printf(
         "{\"case\":\"generalized_qwen_vision\",\"width_4608\":true,\"model_visual\":true,"
-        "\"grid_t2_zero_ulp\":true,\"pass\":true}\n");
+        "\"bailing_linear_proj_zero_ulp\":true,\"grid_t2_zero_ulp\":true,\"pass\":true}\n");
 }
 
 } // namespace

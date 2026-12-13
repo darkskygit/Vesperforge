@@ -126,7 +126,8 @@ inline Array mla_layer_decode_batch(const Array& x, const MlaLayerWeights& weigh
     for (int lane = 0; lane < width; ++lane) {
         auto* sess = sessions[static_cast<size_t>(lane)];
         auto& kv_pool = sess->mla_kv(layer);
-        const int pos = sess->position();
+        const int kv_pos = sess->position();
+        const int rope_pos = sess->rope_pos();
 
         Array q_nope = mx::slice(q_h_all, {lane, 0, 0}, {lane + 1, num_heads, nope_dim});
         Array q_pe = mx::slice(q_h_all, {lane, 0, nope_dim}, {lane + 1, num_heads, qk_dim});
@@ -134,17 +135,17 @@ inline Array mla_layer_decode_batch(const Array& x, const MlaLayerWeights& weigh
         Array k_pe = mx::slice(k_pe_all_lanes, {lane, 0}, {lane + 1, rope_dim});
         Array g_lane = mx::slice(g_gate_all, {lane, 0}, {lane + 1, num_heads});
 
-        Array q_pe_rot = apply_interleaved_yarn_rope(q_pe, pos, config);
-        Array k_pe_rot = apply_interleaved_yarn_rope(k_pe, pos, config);
+        Array q_pe_rot = apply_interleaved_yarn_rope(q_pe, rope_pos, config);
+        Array k_pe_rot = apply_interleaved_yarn_rope(k_pe, rope_pos, config);
 
         kv_pool.append(c_kv, k_pe_rot);
 
         if (mla_decode_paged_supported(r_kv, rope_dim, kv_pool.page_rows())) {
             attn_lanes.push_back(mla_attention_decode_fused(
-                q_nope, q_pe_rot, kv_pool, g_lane, w_uk, w_uv_t, pos, scale, exact_lanes));
+                q_nope, q_pe_rot, kv_pool, g_lane, w_uk, w_uv_t, kv_pos, scale, exact_lanes));
         } else {
             attn_lanes.push_back(mla_attention_absorbed(
-                q_nope, q_pe_rot, kv_pool, g_lane, w_uk, w_uv, pos, scale));
+                q_nope, q_pe_rot, kv_pool, g_lane, w_uk, w_uv, kv_pos, scale));
         }
     }
 
@@ -535,6 +536,81 @@ Array forward_prefill(const BailingModel& model,
     return forward_prefill_cohort(model, {&lane, 1}, plan, full_logits);
 }
 
+Array forward_prefill_multimodal(const BailingModel& model,
+                                 BailingSession& session,
+                                 const Array& embeddings,
+                                 const int32_t* positions_3d,
+                                 int next_rope_pos,
+                                 vf::precision::Plan plan,
+                                 bool full_logits) {
+    vf::precision::check(plan);
+    if (plan != vf::precision::exact) {
+        throw std::invalid_argument("Bailing multimodal prefill requires Plan::exact");
+    }
+    if (!positions_3d || embeddings.ndim() != 2 ||
+        embeddings.shape(0) <= 0 || embeddings.shape(1) != model.config.hidden_size) {
+        throw std::invalid_argument("invalid Bailing multimodal prefill inputs");
+    }
+    if (session.mtp_enabled) {
+        throw std::invalid_argument("Bailing multimodal prefill requires mtp_enabled == false");
+    }
+    const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+    const auto& cfg = model.config;
+    const int seq_len = embeddings.shape(0);
+    const int kv_start_pos = session.position();
+    const bool was_multimodal = session.is_multimodal();
+    session.mark_multimodal();
+
+    Array h = embeddings.dtype() == mx::bfloat16 ? embeddings : mx::astype(embeddings, mx::bfloat16);
+    const PrefillLane kda_lane{&session, {}};
+    const std::vector<int> kda_ends{0, seq_len};
+    std::vector<Array> pending;
+    try {
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            const auto& lw = model.layers[static_cast<size_t>(l)];
+            Array u = rms_norm(h, lw.input_layernorm, cfg.rms_norm_eps);
+            Array attn = cfg.is_mla_layer(l)
+                ? mla_layer_forward_mrope(u, *lw.mla, session.mla_kv(l), kv_start_pos, positions_3d, cfg)
+                : kda_layer_prefill_cohort(u, *lw.kda, {&kda_lane, 1}, kda_ends, l, cfg, true, pending);
+            if (cfg.is_mla_layer(l)) {
+                session.mla_kv(l).retain_append_roots(kv_start_pos, pending);
+            }
+            h = residual_add(h, attn);
+            Array v = rms_norm(h, lw.post_attention_layernorm, cfg.rms_norm_eps);
+            Array ffn = cfg.is_moe_layer(l)
+                ? moe_layer_forward(v, *lw.moe, cfg, l, true)
+                : dense_mlp_forward(v, *lw.dense_mlp, cfg.shared_swiglu_limit(l), true);
+            h = residual_add(h, ffn);
+            if ((l + 1) % cfg.layer_group_size == 0 && l + 1 < cfg.num_hidden_layers) {
+                pending.push_back(h);
+                mx::async_eval(std::move(pending));
+                pending.clear();
+            }
+        }
+    } catch (...) {
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            if (cfg.is_mla_layer(l) && session.mla_kv(l).length() > kv_start_pos) {
+                session.mla_kv(l).truncate(kv_start_pos);
+            }
+        }
+        if (!was_multimodal && kv_start_pos == 0) {
+            session.reset();
+        }
+        throw;
+    }
+
+    Array h_norm = rms_norm(h, model.final_norm, cfg.rms_norm_eps);
+    Array last = mx::take(h_norm, mx::arange(seq_len - 1, seq_len, mx::int32), 0);
+    session.set_last_hidden(last);
+    session.collect_state_roots(pending);
+    session.set_positions(kv_start_pos + seq_len, next_rope_pos);
+    Array head_in = full_logits ? h_norm : last;
+    Array logits = linear_project(head_in, model.lm_head, true, mx::float32);
+    pending.push_back(logits);
+    mx::eval(pending);
+    return logits;
+}
+
 Array forward_prefill_cohort(const BailingModel& model, std::span<const PrefillLane> lanes,
                              vf::precision::Plan plan, bool full_logits) {
     vf::precision::check(plan);
@@ -549,6 +625,9 @@ Array forward_prefill_cohort(const BailingModel& model, std::span<const PrefillL
     std::vector<int> ends{0};
     for (const auto& lane : lanes) {
         if (lane.tokens.empty()) throw std::invalid_argument("Bailing prefill lane is empty");
+        if (lane.session->is_multimodal()) {
+            throw std::invalid_argument("Bailing multimodal sessions cannot enter prefill_cohort");
+        }
         tokens.insert(tokens.end(), lane.tokens.begin(), lane.tokens.end());
         ends.push_back(static_cast<int>(tokens.size()));
     }
@@ -633,7 +712,7 @@ Array forward_decode_batch(const BailingModel& model,
         fold_mtp_prefix(model, *sess, h_norm, tokens.subspan(lane, 1), sess->position(), plan, pending);
         sess->set_last_hidden(mx::slice(h_norm, {lane, 0}, {lane + 1, cfg.hidden_size}));
         sess->collect_state_roots(pending);
-        sess->set_position(sess->position() + 1);
+        sess->set_positions(sess->position() + 1, sess->rope_pos() + 1);
     }
 
     Array logits = linear_project(h_norm, model.lm_head, exact_lanes, mx::float32);

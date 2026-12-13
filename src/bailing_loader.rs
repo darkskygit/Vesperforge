@@ -1209,6 +1209,18 @@ impl BailingManifest {
         bytes.saturating_add(self.mla_expansion_bytes())
     }
 
+    /// Cold-state weight bytes for the multimodal vision tower (`model.visual.*`)
+    /// and its 2-layer projector (`linear_proj.*`).
+    pub fn vision_bytes(&self) -> u64 {
+        self.tensors
+            .iter()
+            .filter(|(key, _)| {
+                key.starts_with("model.visual.") || key.starts_with("linear_proj.")
+            })
+            .map(|(_, tensor)| tensor.bytes())
+            .fold(0, u64::saturating_add)
+    }
+
     pub(crate) fn mla_expansion_bytes(&self) -> u64 {
         let c = &self.config;
         (c.mla_layer_count(self.has_mtp_weights()) as u64)

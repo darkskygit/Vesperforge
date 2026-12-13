@@ -202,8 +202,8 @@ A failed cold read during prefill restarts the prompt. A failed read after
 generation starts fails the affected inference step.
 
 Native image and video frame inputs are supported on Qwen multimodal checkpoints
-(`Qwen4-35B-A3B`, `Flash-Next-80B`, and `Qwen3.8-27B`) through inline `data:` URLs
-(JPEG, PNG, or WebP) in `user` and `tool` messages. Images are bounded to 1,280 visual
+(`Qwen4-35B-A3B`, `Flash-Next-80B`, and `Qwen3.8-27B`) and Ling-3.2 (`Ling-3.2-air`)
+through inline `data:` URLs (JPEG, PNG, or WebP) in `user` and `tool` messages. Images are bounded to 1,280 visual
 tokens per image (512 for `detail: "low"`), videos accept up to 32 ordered frames
 (256 tokens per frame pair, 128 for `detail: "low"`, up to 4,096 tokens per video),
 and each request is capped at 16,384 visual tokens. Media lanes run on `Plan::EXACT`

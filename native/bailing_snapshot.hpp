@@ -286,6 +286,9 @@ inline SnapshotIdentity compute_identity(const BailingModel& model, LatentKvMode
 
 inline std::vector<uint8_t> export_block(const BailingSession& session,
                                          const SnapshotIdentity& identity, int tok_end) {
+    if (session.is_multimodal() || session.rope_pos() != session.position()) {
+        throw std::invalid_argument("bailing snapshot: multimodal sessions cannot export snapshots");
+    }
     if (tok_end <= 0 || tok_end % kSnapshotBlockTokens != 0 || tok_end > session.position()) {
         throw std::invalid_argument("bailing snapshot: invalid block end");
     }
@@ -341,6 +344,9 @@ inline std::vector<uint8_t> export_block(const BailingSession& session,
 
 inline std::vector<uint8_t> export_anchor(const BailingSession& session,
                                           const SnapshotIdentity& identity) {
+    if (session.is_multimodal() || session.rope_pos() != session.position()) {
+        throw std::invalid_argument("bailing snapshot: multimodal sessions cannot export snapshots");
+    }
     const auto& cfg = session.config();
     const int pos = session.position();
     if (pos < 0) {

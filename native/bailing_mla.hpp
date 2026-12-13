@@ -191,6 +191,71 @@ inline Array apply_interleaved_yarn_rope(const Array& x, int start_pos,
     return mx::astype(mx::reshape(stacked, xf.shape()), x.dtype());
 }
 
+// Apply 3D interleaved YaRN M-RoPE to x [T, ..., rope_dim] using per-token
+// [T, 3] (T, H, W) positions. Matches BailingV3-VL mrope_section = [T, H, W]
+// with [H+W, T] layout per half-dim: indices [0, H+W) alternate H(1) and W(2),
+// and indices [H+W, half) take T(0).
+inline Array apply_interleaved_yarn_mrope(const Array& x, const int32_t* positions_3d,
+                                          const BailingV3Config& config) {
+    const int seq_len = x.shape(0);
+    const int rope_dim = config.qk_rope_dim;
+    const int half = rope_dim / 2;
+    const int t_sec = config.mrope_section[0];
+    const int h_sec = config.mrope_section[1];
+    const int w_sec = config.mrope_section[2];
+    if (!positions_3d || t_sec < 0 || h_sec < 0 || w_sec < 0 ||
+        t_sec + h_sec + w_sec != half || h_sec != w_sec) {
+        throw std::invalid_argument("invalid Bailing 3D M-RoPE section or positions");
+    }
+
+    auto [inv_freq, cos_sin_scale] = yarn_inv_freq_and_scale(config);
+    const int hw_len = h_sec + w_sec;
+    std::vector<float> pos_buf(static_cast<size_t>(seq_len) * static_cast<size_t>(half));
+    for (int t = 0; t < seq_len; ++t) {
+        const float pt = static_cast<float>(positions_3d[t * 3 + 0]);
+        const float ph = static_cast<float>(positions_3d[t * 3 + 1]);
+        const float pw = static_cast<float>(positions_3d[t * 3 + 2]);
+        float* row = pos_buf.data() + static_cast<size_t>(t) * static_cast<size_t>(half);
+        for (int k = 0; k < hw_len; ++k) {
+            row[k] = (k % 2 == 0) ? ph : pw;
+        }
+        for (int k = hw_len; k < half; ++k) {
+            row[k] = pt;
+        }
+    }
+    Array pos_mat(pos_buf.data(), {seq_len, half}, mx::float32);
+    Array angles = pos_mat * mx::expand_dims(inv_freq, 0);
+    Array cos_v = mx::cos(angles) * Array(cos_sin_scale);
+    Array sin_v = mx::sin(angles) * Array(cos_sin_scale);
+
+    Array xf = mx::astype(x, mx::float32);
+    mx::Shape pair_shape = xf.shape();
+    pair_shape.back() = half;
+    pair_shape.push_back(2);
+    Array pairs = mx::reshape(xf, pair_shape);
+
+    mx::Shape start_even(pair_shape.size(), 0);
+    mx::Shape stop_even = pair_shape;
+    stop_even.back() = 1;
+    mx::Shape start_odd(pair_shape.size(), 0);
+    start_odd.back() = 1;
+    mx::Shape stop_odd = pair_shape;
+
+    Array x_even = mx::squeeze(mx::slice(pairs, start_even, stop_even), -1);
+    Array x_odd = mx::squeeze(mx::slice(pairs, start_odd, stop_odd), -1);
+
+    mx::Shape trig_shape(x_even.ndim(), 1);
+    trig_shape[0] = seq_len;
+    trig_shape.back() = half;
+    Array c = mx::reshape(cos_v, trig_shape);
+    Array s = mx::reshape(sin_v, trig_shape);
+
+    Array r_even = x_even * c - x_odd * s;
+    Array r_odd = x_odd * c + x_even * s;
+    Array stacked = mx::stack({r_even, r_odd}, -1);
+    return mx::astype(mx::reshape(stacked, xf.shape()), x.dtype());
+}
+
 // Decompose kv_b_proj [H * (qk_nope_dim + v_head_dim), kv_lora_rank] into
 // W_uk [H, qk_nope_dim, kv_lora_rank] and W_uv [H, v_head_dim, kv_lora_rank] in FP32.
 // Cached lazily on MlaLayerWeights so subsequent decode steps reuse it directly.
@@ -647,6 +712,75 @@ inline Array mla_layer_forward(const Array& x, const MlaLayerWeights& weights,
 
     // 7. MLA output projection (.dense).
     return linear_project(attn_out, weights.dense, exact_lanes);
+}
+
+// Exact reference MLA forward with 3D YaRN M-RoPE for multimodal prefill.
+// Never dispatches fused flash MLA prefill, keeping pure-text kernels untouched.
+inline Array mla_layer_forward_mrope(const Array& x, const MlaLayerWeights& weights,
+                                     PagedLatentKvPool& kv_pool, int kv_start_pos,
+                                     const int32_t* positions_3d,
+                                     const BailingV3Config& config) {
+    const int seq_len = x.shape(0);
+    const int num_heads = config.num_heads;
+    const int qk_dim = config.qk_head_dim();
+    const int nope_dim = config.qk_nope_dim;
+    const int rope_dim = config.qk_rope_dim;
+    const int r_kv = config.kv_lora_rank;
+
+    Array q_flat = Array(0.0f);
+    if (config.q_lora_rank.has_value()) {
+        if (!weights.q_a_proj || !weights.q_a_layernorm || !weights.q_b_proj) {
+            throw std::invalid_argument("flash MLA requires q_a_proj, q_a_layernorm, and q_b_proj");
+        }
+        Array qa = linear_project(x, *weights.q_a_proj, true);
+        Array qa_norm = rms_norm(qa, *weights.q_a_layernorm, config.rms_norm_eps);
+        q_flat = linear_project(qa_norm, *weights.q_b_proj, true);
+    } else {
+        if (!weights.q_proj) {
+            throw std::invalid_argument("air MLA requires q_proj");
+        }
+        q_flat = linear_project(x, *weights.q_proj, true);
+    }
+
+    Array q_h = mx::reshape(q_flat, {seq_len, num_heads, qk_dim});
+    Array q_nope = mx::slice(q_h, {0, 0, 0}, {seq_len, num_heads, nope_dim});
+    Array q_pe = mx::slice(q_h, {0, 0, nope_dim}, {seq_len, num_heads, qk_dim});
+
+    Array kv_a = linear_project(x, weights.kv_a_proj_with_mqa, true);
+    Array c_kv_raw = mx::slice(kv_a, {0, 0}, {seq_len, r_kv});
+    Array k_pe_raw = mx::slice(kv_a, {0, r_kv}, {seq_len, r_kv + rope_dim});
+    Array c_kv = rms_norm(c_kv_raw, weights.kv_a_layernorm, config.rms_norm_eps);
+
+    Array q_pe_rot = apply_interleaved_yarn_mrope(q_pe, positions_3d, config);
+    Array k_pe_rot = apply_interleaved_yarn_mrope(k_pe_raw, positions_3d, config);
+
+    kv_pool.append(c_kv, k_pe_rot);
+    const int total_k = kv_pool.length();
+
+    Array g_raw = linear_project(x, weights.g_proj, true, mx::float32);
+    Array g_gate = mx::sigmoid(g_raw);
+
+    const float scale = mla_softmax_scale(config);
+    Array attn_out = Array(0.0f);
+    if (seq_len >= 1 && seq_len <= 8 &&
+        mla_decode_paged_supported(r_kv, rope_dim, kv_pool.page_rows())) {
+        auto [w_uk, w_uv] = mla_decompose_kv_b(weights, config);
+        (void)w_uv;
+        Array w_uv_t = mla_cached_w_uv_t(weights, config);
+        attn_out = mla_attention_decode_fused(q_nope, q_pe_rot, kv_pool, g_gate,
+                                              w_uk, w_uv_t, kv_start_pos, scale, true);
+    } else if (total_k > config.absorb_prefill_threshold || seq_len <= 8) {
+        auto [w_uk, w_uv] = mla_decompose_kv_b(weights, config);
+        attn_out = mla_attention_absorbed(q_nope, q_pe_rot, kv_pool,
+                                          g_gate, w_uk, w_uv, kv_start_pos, scale, true);
+    } else {
+        auto [w_uk, w_uv] = mla_decompose_kv_b(weights, config);
+        auto [c_kv_all, k_pe_all] = kv_pool.read_latent(total_k);
+        attn_out = mla_attention_expanded(q_nope, q_pe_rot, c_kv_all, k_pe_all,
+                                          g_gate, w_uk, w_uv, kv_start_pos, scale, true);
+    }
+
+    return linear_project(attn_out, weights.dense, true);
 }
 
 }  // namespace vf::bailing

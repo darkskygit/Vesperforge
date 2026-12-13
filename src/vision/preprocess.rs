@@ -401,7 +401,7 @@ pub(super) fn target_dimensions(
         return Err("Image dimensions must be non-zero".into());
     }
     match flavor {
-        Flavor::Qwen => {
+        Flavor::Qwen | Flavor::Bailing => {
             let patch_size = 16;
             let (w, h) = qwen_dimensions(width, height, processor, patch_size * MERGE_SIZE)?;
             Ok((w, h, patch_size))
@@ -438,7 +438,7 @@ pub(super) fn resize_for_model(
         pixels: Cow::Borrowed(pixels),
     };
     let (resized, patch_size) = match flavor {
-        Flavor::Qwen => {
+        Flavor::Qwen | Flavor::Bailing => {
             let patch_size = 16;
             let (w, h) = qwen_dimensions(width, height, &effective, patch_size * MERGE_SIZE)?;
             (image.resize(w, h), patch_size)
@@ -481,7 +481,7 @@ pub(super) fn prepare(
         pixels: Cow::Borrowed(pixels),
     };
     let (resized, patch_size) = match flavor {
-        Flavor::Qwen => {
+        Flavor::Qwen | Flavor::Bailing => {
             let patch_size = 16;
             let (w, h) = qwen_dimensions(width, height, processor, patch_size * MERGE_SIZE)?;
             (image.resize(w, h), patch_size)

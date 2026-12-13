@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use crate::dialect::{BAILING_VISION_CONTROL_IDS, QWEN_VISION_CONTROL_IDS};
 use crate::moss_lora::Sha256;
 use crate::text::VisionSpan;
 
@@ -17,10 +18,8 @@ pub use preprocess::PreparedImage;
 #[doc(hidden)]
 pub use preprocess::vf_vision_patch_coordinates;
 
-const VISION_START: u32 = 248053;
-const VISION_END: u32 = 248054;
-const IMAGE_PAD: u32 = 248056;
-const VIDEO_PAD: u32 = 248057;
+const CLIP_MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
+const CLIP_STD: [f32; 3] = [0.26862954, 0.26130258, 0.27577711];
 const MERGE_SIZE: usize = 2;
 const ERROR_CAPACITY: usize = 1024;
 
@@ -41,25 +40,64 @@ pub struct DecodedImageInput {
     pub is_video: bool,
 }
 
+/// Model-specific vision control token IDs read from the checkpoint configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VisionControlTokens {
+    pub vision_start: u32,
+    pub vision_end: u32,
+    pub image_pad: u32,
+    pub video_start: u32,
+    pub video_end: u32,
+    pub video_pad: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VisionFlavor {
     Qwen,
     Glm,
+    Bailing,
 }
 
 type Flavor = VisionFlavor;
 
 impl Flavor {
     fn tokens(self) -> (u32, u32, u32, u32) {
+        let c = self.default_control_tokens();
+        (c.vision_start, c.image_pad, c.vision_end, c.video_pad)
+    }
+
+    fn default_control_tokens(self) -> VisionControlTokens {
         match self {
-            Self::Qwen => (VISION_START, IMAGE_PAD, VISION_END, VIDEO_PAD),
-            Self::Glm => (154830, 154854, 154831, 154855),
+            Self::Qwen => VisionControlTokens {
+                vision_start: QWEN_VISION_CONTROL_IDS.vision_start,
+                vision_end: QWEN_VISION_CONTROL_IDS.vision_end,
+                image_pad: QWEN_VISION_CONTROL_IDS.image_pad,
+                video_start: QWEN_VISION_CONTROL_IDS.video_start,
+                video_end: QWEN_VISION_CONTROL_IDS.video_end,
+                video_pad: QWEN_VISION_CONTROL_IDS.video_pad,
+            },
+            Self::Glm => VisionControlTokens {
+                vision_start: 154830,
+                vision_end: 154831,
+                image_pad: 154854,
+                video_start: 154830,
+                video_end: 154831,
+                video_pad: 154855,
+            },
+            Self::Bailing => VisionControlTokens {
+                vision_start: BAILING_VISION_CONTROL_IDS.vision_start,
+                vision_end: BAILING_VISION_CONTROL_IDS.vision_end,
+                image_pad: BAILING_VISION_CONTROL_IDS.image_pad,
+                video_start: BAILING_VISION_CONTROL_IDS.video_start,
+                video_end: BAILING_VISION_CONTROL_IDS.video_end,
+                video_pad: BAILING_VISION_CONTROL_IDS.video_pad,
+            },
         }
     }
 
     fn patch_size(self) -> usize {
         match self {
-            Self::Qwen => 16,
+            Self::Qwen | Self::Bailing => 16,
             Self::Glm => 14,
         }
     }
@@ -396,6 +434,62 @@ impl Processor {
             stddev,
         })
     }
+
+    fn load_bailing(model_dir: &Path) -> Result<Self, String> {
+        let config = read_json(&model_dir.join("preprocessor_config.json"))?;
+        for (field, supported) in [
+            ("patch_size", 16),
+            ("temporal_patch_size", 2),
+            ("merge_size", MERGE_SIZE as u64),
+        ] {
+            if !config[field].is_null() && config[field].as_u64() != Some(supported) {
+                return Err(format!("Bailing vision requires {field} = {supported}"));
+            }
+        }
+        let min_pixels = config["size"]["shortest_edge"]
+            .as_u64()
+            .or_else(|| config["min_pixels"].as_u64())
+            .unwrap_or(3136);
+        let max_pixels = config["size"]["longest_edge"]
+            .as_u64()
+            .or_else(|| config["max_pixels"].as_u64())
+            .unwrap_or(12_845_056);
+        if !(1024..=16_777_216).contains(&min_pixels)
+            || !(1024..=16_777_216).contains(&max_pixels)
+            || min_pixels > max_pixels
+        {
+            return Err("Invalid Bailing vision pixel budget".into());
+        }
+        let channel_values = |field: &str, default: [f32; 3]| -> Result<[f32; 3], String> {
+            if config[field].is_null() {
+                return Ok(default);
+            }
+            let error = || format!("Bailing vision requires three finite values for {field}");
+            let values = config[field].as_array().ok_or_else(error)?;
+            if values.len() != 3 {
+                return Err(error());
+            }
+            let mut result = [0.0f32; 3];
+            for (output, input) in result.iter_mut().zip(values) {
+                *output = input.as_f64().ok_or_else(error)? as f32;
+                if !output.is_finite() {
+                    return Err(error());
+                }
+            }
+            Ok(result)
+        };
+        let mean = channel_values("image_mean", CLIP_MEAN)?;
+        let stddev = channel_values("image_std", CLIP_STD)?;
+        if stddev.iter().any(|value| *value <= 0.0) {
+            return Err("Invalid Bailing vision normalization".into());
+        }
+        Ok(Self {
+            min_pixels,
+            max_pixels,
+            mean,
+            stddev,
+        })
+    }
 }
 
 fn validate_shard_relpath(raw: &str) -> Result<PathBuf, String> {
@@ -450,6 +544,39 @@ fn collect_indexed_shards(
     Ok(None)
 }
 
+fn collect_union_indexed_shards(
+    model_dir: &Path,
+    weights: &serde_json::Map<String, Value>,
+    prefixes: &[&str],
+) -> Result<Option<Vec<PathBuf>>, String> {
+    let mut shards = BTreeSet::new();
+    for &prefix in prefixes {
+        let mut matched = false;
+        for (key, value) in weights {
+            if key.starts_with(prefix) {
+                let raw = value
+                    .as_str()
+                    .ok_or_else(|| format!("Invalid vision shard path for {key}"))?;
+                let rel = validate_shard_relpath(raw)?;
+                shards.insert(model_dir.join(rel));
+                matched = true;
+            }
+        }
+        if !matched {
+            return Ok(None);
+        }
+    }
+    Ok(Some(shards.into_iter().collect()))
+}
+
+fn read_token_id(config: &Value, key: &str, default: u32) -> u32 {
+    config[key]
+        .as_u64()
+        .or_else(|| config["text_config"][key].as_u64())
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(default)
+}
+
 /// Pure-data, thread-safe specification of a checkpoint's vision tower.
 /// Can be cloned and shared across HTTP threads without holding any GPU handle.
 #[derive(Clone, Debug)]
@@ -459,6 +586,7 @@ pub struct VisionSpec {
     output_width: usize,
     weight_prefix: String,
     shards: Vec<PathBuf>,
+    control_tokens: VisionControlTokens,
 }
 
 impl VisionSpec {
@@ -508,6 +636,7 @@ impl VisionSpec {
                 output_width: 4096,
                 weight_prefix,
                 shards,
+                control_tokens: VisionFlavor::Glm.default_control_tokens(),
             });
         }
 
@@ -515,7 +644,74 @@ impl VisionSpec {
         let model_type = config["model_type"]
             .as_str()
             .ok_or("Unsupported vision checkpoint architecture")?;
-        if matches!(model_type, "bailing_moe" | "inkling2" | "deepseek_v41") {
+        if matches!(
+            model_type,
+            "bailing_moe_v3_vl" | "bailing_hybrid" | "bailing_moe_v3" | "bailing_moe"
+        ) {
+            if vision_cfg["model_type"].as_str() != Some("qwen3_moe_vit")
+                || vision_cfg["disable_merger_proj"].as_bool() != Some(true)
+            {
+                return Err(format!(
+                    "Unsupported Bailing vision checkpoint geometry for {model_type}"
+                ));
+            }
+            for (field, expected) in [
+                ("depth", 27u64),
+                ("hidden_size", 1152u64),
+                ("intermediate_size", 4304u64),
+                ("num_heads", 16u64),
+                ("patch_size", 16u64),
+                ("temporal_patch_size", 2u64),
+                ("spatial_merge_size", MERGE_SIZE as u64),
+                ("out_hidden_size", 4608u64),
+            ] {
+                if !vision_cfg[field].is_null() && vision_cfg[field].as_u64() != Some(expected) {
+                    return Err(format!("Unsupported Bailing vision geometry for {field}"));
+                }
+            }
+            let out_hidden = config["text_config"]["hidden_size"]
+                .as_u64()
+                .or_else(|| config["hidden_size"].as_u64())
+                .filter(|&w| w > 0 && w % 2 == 0 && w <= u32::MAX as u64)
+                .ok_or("Unsupported or missing Bailing text hidden_size")?
+                as usize;
+            let processor = Processor::load_bailing(model_dir)?;
+            let shards = if let Some(ref weights) = index_weights {
+                collect_union_indexed_shards(model_dir, weights, &["model.visual.", "linear_proj."])?
+                    .ok_or("Checkpoint index is missing Bailing model.visual or linear_proj tensors")?
+            } else {
+                scan_safetensors_dir(model_dir)?
+            };
+            let d = BAILING_VISION_CONTROL_IDS;
+            let control_tokens = VisionControlTokens {
+                vision_start: read_token_id(&config, "vision_start_token_id", d.vision_start),
+                vision_end: read_token_id(&config, "vision_end_token_id", d.vision_end),
+                image_pad: read_token_id(&config, "image_token_id", d.image_pad),
+                video_start: read_token_id(&config, "video_start_token_id", d.video_start),
+                video_end: read_token_id(&config, "video_end_token_id", d.video_end),
+                video_pad: read_token_id(&config, "video_token_id", d.video_pad),
+            };
+            let distinct = BTreeSet::from([
+                control_tokens.vision_start,
+                control_tokens.vision_end,
+                control_tokens.image_pad,
+                control_tokens.video_start,
+                control_tokens.video_end,
+                control_tokens.video_pad,
+            ]);
+            if distinct.len() != 6 {
+                return Err("Bailing vision control token IDs must be pairwise distinct".into());
+            }
+            return Ok(Self {
+                flavor: VisionFlavor::Bailing,
+                processor,
+                output_width: out_hidden,
+                weight_prefix: "model.visual.".to_string(),
+                shards,
+                control_tokens,
+            });
+        }
+        if matches!(model_type, "inkling2" | "deepseek_v41") {
             return Err(format!("Unsupported vision checkpoint architecture: {model_type}"));
         }
         if let Some(vis_type) = vision_cfg["model_type"].as_str()
@@ -565,6 +761,7 @@ impl VisionSpec {
             output_width: out_hidden,
             weight_prefix,
             shards,
+            control_tokens: VisionFlavor::Qwen.default_control_tokens(),
         })
     }
 
@@ -590,13 +787,12 @@ impl VisionSpec {
 
     /// Model-specific visual placeholder token IDs (`[image_pad, video_pad]`).
     pub fn vision_pad_tokens(&self) -> [u32; 2] {
-        let (_, image_pad, _, video_pad) = self.flavor.tokens();
-        [image_pad, video_pad]
+        [self.control_tokens.image_pad, self.control_tokens.video_pad]
     }
 
-    /// Model-specific vision control token IDs `(vision_start, image_pad, vision_end, video_pad)`.
-    pub fn vision_control_tokens(&self) -> (u32, u32, u32, u32) {
-        self.flavor.tokens()
+    /// Model-specific vision control token IDs.
+    pub fn vision_control_tokens(&self) -> VisionControlTokens {
+        self.control_tokens
     }
 
     pub fn shards(&self) -> &[PathBuf] {
@@ -680,6 +876,7 @@ impl VisionSpec {
         hasher.update(match self.flavor {
             VisionFlavor::Qwen => b"qwen-rgb-v1",
             VisionFlavor::Glm => b"glm-rgb-v1",
+            VisionFlavor::Bailing => b"bailing-rgb-v1",
         });
         for dim in grid_thw {
             hasher.update(&(dim as u64).to_le_bytes());
@@ -753,8 +950,8 @@ impl VisionSpec {
         if frame_count == 0 {
             return Err("Video input requires at least one frame".into());
         }
-        if self.flavor != VisionFlavor::Qwen {
-            return Err("Video inputs are only supported on Qwen vision checkpoints".into());
+        if !matches!(self.flavor, VisionFlavor::Qwen | VisionFlavor::Bailing) {
+            return Err("Video inputs are only supported on Qwen and Bailing vision checkpoints".into());
         }
         let mut iter = frames.into_iter();
         let first_bytes = iter
@@ -812,7 +1009,10 @@ impl VisionSpec {
         }
         let grid_thw = [grid_t, grid_h, grid_w];
         let mut hasher = Sha256::new();
-        hasher.update(b"qwen-video-rgb-v1");
+        hasher.update(match self.flavor {
+            VisionFlavor::Bailing => b"bailing-video-rgb-v1",
+            _ => b"qwen-video-rgb-v1",
+        });
         hasher.update(&(frame_count as u64).to_le_bytes());
         for dim in grid_thw {
             hasher.update(&(dim as u64).to_le_bytes());
@@ -899,7 +1099,7 @@ impl VisionEncoder {
                     error.len(),
                 )
             },
-            VisionFlavor::Qwen => {
+            VisionFlavor::Qwen | VisionFlavor::Bailing => {
                 let prefix_c = if spec.weight_prefix.is_empty() {
                     None
                 } else {
@@ -1180,5 +1380,91 @@ mod tests {
         // Oversized payload rejected before native call.
         let oversized = vec![0xFFu8; MAX_IMAGE_BYTES + 1];
         assert!(decode_rgb_bytes(&oversized, 0).is_err());
+    }
+
+    #[test]
+    fn bailing_vision_spec_loads_clip_norm_custom_tokens_and_union_shards() {
+        let dir = std::env::temp_dir().join(format!(
+            "vf-bailing-vision-spec-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{
+                "model_type": "bailing_moe_v3_vl",
+                "hidden_size": 2560,
+                "image_token_id": 157157,
+                "video_token_id": 156909,
+                "vision_start_token_id": 157158,
+                "vision_end_token_id": 157159,
+                "video_start_token_id": 157160,
+                "video_end_token_id": 157161,
+                "vision_config": {
+                    "model_type": "qwen3_moe_vit",
+                    "depth": 27,
+                    "hidden_size": 1152,
+                    "intermediate_size": 4304,
+                    "num_heads": 16,
+                    "patch_size": 16,
+                    "temporal_patch_size": 2,
+                    "spatial_merge_size": 2,
+                    "out_hidden_size": 4608,
+                    "disable_merger_proj": true
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("preprocessor_config.json"),
+            r#"{
+                "patch_size": 16,
+                "temporal_patch_size": 2,
+                "merge_size": 2,
+                "min_pixels": 3136,
+                "max_pixels": 65536,
+                "image_mean": [0.48145466, 0.4578275, 0.40821073],
+                "image_std": [0.26862954, 0.26130258, 0.27577711]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"model.visual.patch_embed.proj.weight":"s1.safetensors","linear_proj.0.weight":"s2.safetensors","linear_proj.2.weight":"s2.safetensors"}}"#,
+        )
+        .unwrap();
+
+        let spec = VisionSpec::load(&dir).unwrap();
+        assert_eq!(spec.flavor(), VisionFlavor::Bailing);
+        assert_eq!(spec.output_width(), 2560);
+        assert_eq!(spec.weight_prefix(), "model.visual.");
+        assert_eq!(spec.shards().len(), 2);
+        assert_eq!(spec.vision_pad_tokens(), [157157, 156909]);
+        let ctrl = spec.vision_control_tokens();
+        assert_eq!(ctrl.vision_start, 157158);
+        assert_eq!(ctrl.vision_end, 157159);
+        assert_eq!(ctrl.image_pad, 157157);
+        assert_eq!(ctrl.video_start, 157160);
+        assert_eq!(ctrl.video_end, 157161);
+        assert_eq!(ctrl.video_pad, 156909);
+
+        // Verify CLIP normalization (not Qwen [0.5, 0.5, 0.5]) on a solid 32x32 red image.
+        let mut rgb = vec![0u8; 32 * 32 * 3];
+        for px in rgb.chunks_exact_mut(3) {
+            px[0] = 255;
+            px[1] = 0;
+            px[2] = 0;
+        }
+        let prepared = spec.preprocess_rgb(32, 32, &rgb).unwrap();
+        let expected_r = (1.0f32 - 0.48145466f32) / 0.26862954f32;
+        let expected_g = (0.0f32 - 0.4578275f32) / 0.26130258f32;
+        let expected_b = (0.0f32 - 0.40821073f32) / 0.27577711f32;
+        assert!((prepared.patches[0] - expected_r).abs() < 1e-5);
+        assert!((prepared.patches[1] - expected_g).abs() < 1e-5);
+        assert!((prepared.patches[2] - expected_b).abs() < 1e-5);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

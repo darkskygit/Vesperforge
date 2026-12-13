@@ -1296,6 +1296,225 @@ void test_mtp_draft_and_verify_batch_parity() {
     std::cout << "PASS test_mtp_draft_and_verify_batch_parity\n";
 }
 
+void test_multimodal_3d_mrope_and_rope_pos_decoupling() {
+    const BailingV3Config cfg = BailingV3Config::mini_air();
+    BailingModel model = build_synth_model(cfg, 909u, false);
+
+    // 1. 3D M-RoPE on 1D linear text positions [p, p, p] must match 1D YaRN RoPE at 0 ULP.
+    {
+        const std::vector<int32_t> prompt = {3, 7, 11, 15, 19, 23};
+        std::vector<int32_t> pos3d;
+        pos3d.reserve(prompt.size() * 3);
+        for (int i = 0; i < static_cast<int>(prompt.size()); ++i) {
+            pos3d.push_back(i);
+            pos3d.push_back(i);
+            pos3d.push_back(i);
+        }
+        BailingSession s_text(cfg);
+        BailingSession s_mm(cfg);
+        Array l_text = forward_prefill(model, s_text, prompt, vf::precision::exact);
+        Array ids(prompt.data(), {static_cast<int>(prompt.size())}, mx::int32);
+        Array emb = mx::take(model.word_embeddings, ids, 0);
+        Array l_mm = forward_prefill_multimodal(
+            model, s_mm, emb, pos3d.data(), static_cast<int>(prompt.size()), vf::precision::exact);
+        check(bits_equal(l_text, l_mm), "1D multimodal prefill must match text prefill 0-ULP");
+        check(s_text.position() == s_mm.position() && s_mm.rope_pos() == s_mm.position(),
+              "1D multimodal positions must match text");
+        check(s_mm.is_multimodal() && !s_mm.mtp_enabled, "multimodal session must disable MTP");
+
+        // Subsequent decode step must also match pure text at 0 ULP.
+        const int32_t next_tok = static_cast<int32_t>(mx::argmax(l_text, -1).item<uint32_t>());
+        std::vector<BailingSession*> lanes_text{&s_text};
+        std::vector<BailingSession*> lanes_mm{&s_mm};
+        const int32_t dec_arr[1] = {next_tok};
+        Array d_text = forward_decode_batch(model, lanes_text, dec_arr, vf::precision::exact);
+        Array d_mm = forward_decode_batch(model, lanes_mm, dec_arr, vf::precision::exact);
+        check(bits_equal(d_text, d_mm), "post-1D-multimodal decode must match text decode 0-ULP");
+    }
+
+    // 2. 3D M-RoPE [H+W, T] interleaving check against independent reference on non-trivial 3D coords.
+    {
+        const int T = 4;
+        const int H = cfg.num_heads;
+        const int R = cfg.qk_rope_dim;
+        const int half = R / 2;
+        std::vector<float> x_vals(static_cast<size_t>(T * H * R));
+        for (size_t i = 0; i < x_vals.size(); ++i) {
+            x_vals[i] = std::sin(static_cast<float>(i) * 0.13f);
+        }
+        Array x = mx::astype(Array(x_vals.data(), {T, H, R}, mx::float32), mx::bfloat16);
+        // 2x2 visual block starting at rope_pos = 5: (5,5,5), (5,5,6), (5,6,5), (5,6,6).
+        const int32_t pos3d[12] = {
+            5, 5, 5,
+            5, 5, 6,
+            5, 6, 5,
+            5, 6, 6,
+        };
+        Array got = apply_interleaved_yarn_mrope(x, pos3d, cfg);
+        auto [inv_freq, cos_sin_scale] = yarn_inv_freq_and_scale(cfg);
+        mx::eval({got, inv_freq});
+
+        // Verify [0..H+W) alternates H(1)/W(2) and [H+W..half) copies T(0) using GPU trig.
+        const int hw = cfg.mrope_section[1] + cfg.mrope_section[2];
+        std::vector<float> ref_pos(static_cast<size_t>(T * half));
+        for (int t = 0; t < T; ++t) {
+            for (int k = 0; k < half; ++k) {
+                const int axis = (k < hw) ? ((k % 2 == 0) ? 1 : 2) : 0;
+                ref_pos[static_cast<size_t>(t * half + k)] = static_cast<float>(pos3d[t * 3 + axis]);
+            }
+        }
+        Array ref_angles = Array(ref_pos.data(), {T, half}, mx::float32) * mx::expand_dims(inv_freq, 0);
+        Array ref_c = mx::reshape(mx::cos(ref_angles) * Array(cos_sin_scale), {T, 1, half});
+        Array ref_s = mx::reshape(mx::sin(ref_angles) * Array(cos_sin_scale), {T, 1, half});
+        Array xf = mx::astype(x, mx::float32);
+        Array pairs = mx::reshape(xf, {T, H, half, 2});
+        Array xe = mx::squeeze(mx::slice(pairs, {0, 0, 0, 0}, {T, H, half, 1}), -1);
+        Array xo = mx::squeeze(mx::slice(pairs, {0, 0, 0, 1}, {T, H, half, 2}), -1);
+        Array ref = mx::astype(
+            mx::reshape(mx::stack({xe * ref_c - xo * ref_s, xo * ref_c + xe * ref_s}, -1), {T, H, R}),
+            mx::bfloat16);
+        check(bits_equal(got, ref), "3D M-RoPE must match [H+W, T] reference at 0-ULP");
+    }
+
+    // 3. Multimodal prefill decouples kv_length (position) from rope_pos and rejects MTP / non-exact.
+    {
+        // 3 text tokens + 2x2 visual block (4 tokens, rope delta=2) + 3 text tokens = 10 KV rows, rope_pos=8.
+        const std::vector<int32_t> prompt = {1, 2, 3, 10, 10, 10, 10, 4, 5, 6};
+        const int32_t pos3d[30] = {
+            0, 0, 0,
+            1, 1, 1,
+            2, 2, 2,
+            3, 3, 3,
+            3, 3, 4,
+            3, 4, 3,
+            3, 4, 4,
+            5, 5, 5,
+            6, 6, 6,
+            7, 7, 7,
+        };
+        Array ids(prompt.data(), {static_cast<int>(prompt.size())}, mx::int32);
+        Array emb = mx::take(model.word_embeddings, ids, 0);
+
+        // MTP enabled must be rejected.
+        {
+            BailingSession bad_mtp(cfg);
+            bad_mtp.mtp_enabled = true;
+            bool threw = false;
+            try {
+                (void)forward_prefill_multimodal(model, bad_mtp, emb, pos3d, 8, vf::precision::exact);
+            } catch (const std::invalid_argument&) {
+                threw = true;
+            }
+            check(threw, "multimodal prefill must reject mtp_enabled == true");
+        }
+        // Non-exact plan must be rejected.
+        {
+            BailingSession bad_plan(cfg);
+            bool threw = false;
+            try {
+                (void)forward_prefill_multimodal(
+                    model, bad_plan, emb, pos3d, 8, vf::precision::c_bailing_prefill);
+            } catch (const std::invalid_argument&) {
+                threw = true;
+            }
+            check(threw, "multimodal prefill must reject non-exact precision plan");
+        }
+
+        BailingSession sess(cfg);
+        Array logits = forward_prefill_multimodal(model, sess, emb, pos3d, 8, vf::precision::exact);
+        mx::eval(logits);
+        check(sess.position() == 10 && sess.rope_pos() == 8,
+              "multimodal prefill must decouple position (10) from rope_pos (8)");
+        check(sess.is_multimodal() && !sess.mtp_enabled, "multimodal session flags");
+
+        // forward_prefill_cohort must reject multimodal sessions.
+        {
+            const int32_t extra_tok[1] = {7};
+            const PrefillLane bad_lane{&sess, extra_tok};
+            bool threw = false;
+            try {
+                (void)forward_prefill_cohort(model, {&bad_lane, 1}, vf::precision::exact);
+            } catch (const std::invalid_argument&) {
+                threw = true;
+            }
+            check(threw, "forward_prefill_cohort must reject multimodal session");
+        }
+
+        int32_t cur = static_cast<int32_t>(mx::argmax(logits, -1).item<uint32_t>());
+        for (int step = 0; step < 3; ++step) {
+            std::vector<BailingSession*> lanes{&sess};
+            const int32_t tok_arr[1] = {cur};
+            Array dec = forward_decode_batch(model, lanes, tok_arr, vf::precision::exact);
+            mx::eval(dec);
+            check(sess.position() == 10 + step + 1 && sess.rope_pos() == 8 + step + 1,
+                  "decode after multimodal prefill must advance kv_pos and rope_pos in lockstep");
+            cur = static_cast<int32_t>(mx::argmax(dec, -1).item<uint32_t>());
+        }
+    }
+
+    // 4. seq_len > 8 (20 tokens, expanded MLA path) chunked vs oneshot multimodal prefill + decode 0-ULP.
+    {
+        // 6 text + 2x4 visual block (8 tokens, rope delta=4) + 6 text = 20 KV rows, rope_pos = 16.
+        const std::vector<int32_t> prompt = {
+            1, 2, 3, 4, 5, 6,
+            20, 21, 22, 23, 24, 25, 26, 27,
+            7, 8, 9, 10, 11, 12,
+        };
+        std::vector<int32_t> pos3d;
+        pos3d.reserve(prompt.size() * 3);
+        for (int i = 0; i < 6; ++i) {
+            pos3d.push_back(i);
+            pos3d.push_back(i);
+            pos3d.push_back(i);
+        }
+        for (int y = 0; y < 2; ++y) {
+            for (int x = 0; x < 4; ++x) {
+                pos3d.push_back(6);
+                pos3d.push_back(6 + y);
+                pos3d.push_back(6 + x);
+            }
+        }
+        for (int i = 0; i < 6; ++i) {
+            pos3d.push_back(10 + i);
+            pos3d.push_back(10 + i);
+            pos3d.push_back(10 + i);
+        }
+        Array ids(prompt.data(), {static_cast<int>(prompt.size())}, mx::int32);
+        Array emb = mx::take(model.word_embeddings, ids, 0);
+
+        BailingSession oneshot(cfg);
+        Array l_one = forward_prefill_multimodal(
+            model, oneshot, emb, pos3d.data(), 16, vf::precision::exact);
+
+        // Chunk 1: pure text (0..6), Chunk 2: cuts across visual block (6..12), Chunk 3: remainder (12..20).
+        BailingSession chunked(cfg);
+        (void)forward_prefill(model, chunked, std::span<const int32_t>(prompt.data(), 6), vf::precision::exact);
+        (void)forward_prefill_multimodal(
+            model, chunked, mx::slice(emb, {6, 0}, {12, cfg.hidden_size}),
+            pos3d.data() + 6 * 3, 10, vf::precision::exact);
+        Array l_chk = forward_prefill_multimodal(
+            model, chunked, mx::slice(emb, {12, 0}, {20, cfg.hidden_size}),
+            pos3d.data() + 12 * 3, 16, vf::precision::exact);
+
+        check(oneshot.position() == 20 && oneshot.rope_pos() == 16, "oneshot positions");
+        check(chunked.position() == 20 && chunked.rope_pos() == 16, "chunked positions");
+        check(bits_equal(l_one, l_chk), "seq_len>8 chunked multimodal prefill must match oneshot 0-ULP");
+
+        int32_t cur = static_cast<int32_t>(mx::argmax(l_one, -1).item<uint32_t>());
+        for (int step = 0; step < 2; ++step) {
+            std::vector<BailingSession*> lo{&oneshot};
+            std::vector<BailingSession*> lc{&chunked};
+            const int32_t tok[1] = {cur};
+            Array do_l = forward_decode_batch(model, lo, tok, vf::precision::exact);
+            Array dc_l = forward_decode_batch(model, lc, tok, vf::precision::exact);
+            check(bits_equal(do_l, dc_l), "seq_len>8 post-chunked decode must match oneshot 0-ULP");
+            cur = static_cast<int32_t>(mx::argmax(do_l, -1).item<uint32_t>());
+        }
+    }
+
+    std::cout << "PASS test_multimodal_3d_mrope_and_rope_pos_decoupling\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1317,6 +1536,7 @@ int main() {
     test_mla_bf16_nax_prefill_and_cohort_parity();
     test_mla_prefill_precision_plan();
     test_mtp_draft_and_verify_batch_parity();
+    test_multimodal_3d_mrope_and_rope_pos_decoupling();
     std::cout << "ALL native_bailing TESTS PASSED\n";
     return 0;
 }

@@ -43,6 +43,7 @@ struct NativeConfig {
     shared_limits: *const f32,
     shared_count: usize,
     q3_draft_head: u32,
+    mrope_section: [i32; 3],
 }
 
 impl NativeConfig {
@@ -132,6 +133,11 @@ impl NativeConfig {
             shared_limits: c.shared_swiglu_limits.as_ptr(),
             shared_count: c.shared_swiglu_limits.len(),
             q3_draft_head: 0,
+            mrope_section: [
+                int(c.mrope_section[0])?,
+                int(c.mrope_section[1])?,
+                int(c.mrope_section[2])?,
+            ],
         })
     }
 }

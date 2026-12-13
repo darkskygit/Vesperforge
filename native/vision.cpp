@@ -299,6 +299,23 @@ const mx::array& weight(const Weights& weights, const std::string& name,
     return match->second;
 }
 
+mx::array load_patch_embed_weight(const Weights& weights) {
+    const std::string name = "patch_embed.proj.weight";
+    const auto match = weights.find(name);
+    if (match == weights.end() || match->second.dtype() != mx::bfloat16) {
+        throw std::runtime_error("Missing or incompatible vision tensor " + name);
+    }
+    const mx::Shape mlx_shape{hidden_size, temporal_patch_size, patch_size, patch_size, channels};
+    const mx::Shape torch_shape{hidden_size, channels, temporal_patch_size, patch_size, patch_size};
+    if (match->second.shape() == mlx_shape) {
+        return match->second;
+    }
+    if (match->second.shape() == torch_shape) {
+        return mx::contiguous(mx::transpose(match->second, {0, 2, 3, 4, 1}));
+    }
+    throw std::runtime_error("Missing or incompatible vision tensor " + name);
+}
+
 struct Linear {
     mx::array transposed_weight;
     mx::array bias;
@@ -457,12 +474,17 @@ Weights load_prefixed_shards(const char* const* shards, size_t count, const char
     Weights vision_tower_weights;
     Weights model_visual_weights;
     Weights custom_weights;
+    Weights projector_weights;
     for (size_t i = 0; i < count; ++i) {
         if (!shards[i] || shards[i][0] == '\0') {
             throw std::invalid_argument("Vision loader received an empty shard path");
         }
         auto [tensors, metadata] = mx::load_safetensors(shards[i]);
         for (auto& [name, value] : tensors) {
+            if (name.starts_with("linear_proj.")) {
+                projector_weights.emplace(name, std::move(value));
+                continue;
+            }
             if (!explicit_prefix.empty()) {
                 if (name.starts_with(explicit_prefix)) {
                     custom_weights.emplace(name.substr(explicit_prefix.size()), std::move(value));
@@ -474,13 +496,14 @@ Weights load_prefixed_shards(const char* const* shards, size_t count, const char
             }
         }
     }
-    if (!explicit_prefix.empty()) {
-        return custom_weights;
+    Weights selected = !explicit_prefix.empty()
+        ? std::move(custom_weights)
+        : (!vision_tower_weights.empty() ? std::move(vision_tower_weights)
+                                         : std::move(model_visual_weights));
+    for (auto& [name, value] : projector_weights) {
+        selected.emplace(name, std::move(value));
     }
-    if (!vision_tower_weights.empty()) {
-        return vision_tower_weights;
-    }
-    return model_visual_weights;
+    return selected;
 }
 } // namespace
 
@@ -500,14 +523,14 @@ struct QwenVision final : VfVision {
     Linear merge_out;
     uint64_t total_weight_bytes = 0;
 
-    QwenVision(const Weights& weights, int output_size)
-        : patch_weight(weight(weights, "patch_embed.proj.weight",
-                              {hidden_size, temporal_patch_size, patch_size, patch_size, channels})),
+    QwenVision(const Weights& weights, const std::string& merge_in_prefix,
+               const std::string& merge_out_prefix, int projector_hidden, int output_size)
+        : patch_weight(load_patch_embed_weight(weights)),
           patch_bias(weight(weights, "patch_embed.proj.bias", {hidden_size})),
           positions(weight(weights, "pos_embed.weight", {position_grid * position_grid, hidden_size})),
           merge_norm(weights, "merger.norm"),
-          merge_in(weights, "merger.linear_fc1", merged_size, merged_size),
-          merge_out(weights, "merger.linear_fc2", merged_size, output_size) {
+          merge_in(weights, merge_in_prefix, merged_size, projector_hidden),
+          merge_out(weights, merge_out_prefix, projector_hidden, output_size) {
         blocks.reserve(layer_count);
         for (int i = 0; i < layer_count; ++i) {
             blocks.emplace_back(weights, "blocks." + std::to_string(i));
@@ -672,20 +695,42 @@ VfVision* vf_vision_load_shards(
     char* error, size_t error_capacity) {
     try {
         Weights weights = load_prefixed_shards(shards, count, prefix);
-        const auto fc2 = weights.find("merger.linear_fc2.weight");
-        if (fc2 == weights.end() || fc2->second.ndim() != 2) {
-            throw std::runtime_error("Missing or incompatible vision tensor merger.linear_fc2.weight");
+        std::string merge_in_prefix = "merger.linear_fc1";
+        std::string merge_out_prefix = "merger.linear_fc2";
+        int projector_hidden = merged_size;
+        int actual = 0;
+
+        if (const auto fc2 = weights.find("merger.linear_fc2.weight"); fc2 != weights.end()) {
+            if (fc2->second.ndim() != 2) {
+                throw std::runtime_error("Incompatible vision tensor merger.linear_fc2.weight");
+            }
+            actual = fc2->second.shape(0);
+        } else if (const auto lp0 = weights.find("linear_proj.0.weight"),
+                   lp2 = weights.find("linear_proj.2.weight");
+                   lp0 != weights.end() && lp2 != weights.end()) {
+            if (lp0->second.ndim() != 2 || lp2->second.ndim() != 2 ||
+                lp0->second.shape(1) != merged_size ||
+                lp0->second.shape(0) <= 0 ||
+                lp2->second.shape(1) != lp0->second.shape(0)) {
+                throw std::runtime_error("Incompatible Bailing vision linear_proj tensor shapes");
+            }
+            merge_in_prefix = "linear_proj.0";
+            merge_out_prefix = "linear_proj.2";
+            projector_hidden = lp0->second.shape(0);
+            actual = lp2->second.shape(0);
+        } else {
+            throw std::runtime_error(
+                "Missing or incompatible vision projector tensors (merger.linear_fc2.weight or linear_proj)");
         }
-        const int actual = fc2->second.shape(0);
         if (actual <= 0 || (actual % 2) != 0) {
             throw std::runtime_error("Unsupported vision output width " + std::to_string(actual));
         }
         if (output_width != 0 && static_cast<int>(output_width) != actual) {
             throw std::runtime_error("Vision output width " + std::to_string(output_width) +
-                                     " does not match the checkpoint merger width " +
+                                     " does not match the checkpoint projector width " +
                                      std::to_string(actual));
         }
-        return new QwenVision(weights, actual);
+        return new QwenVision(weights, merge_in_prefix, merge_out_prefix, projector_hidden, actual);
     } catch (const std::exception& failure) {
         set_error(error, error_capacity, failure);
         return nullptr;
