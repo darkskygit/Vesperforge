@@ -1,11 +1,14 @@
 //! Member copies. A team that lets its members write at the same time gives each member its own
 //! copy of the shared workspace instead of one shared root with one writer at a time.
 //!
-//! A copy lives in the data directory under the member session uid: `base` is the shared root as
-//! it was when the copy was made and `root` is where the member works. The member's changes leave
-//! the copy only as a patch against `base`, which someone with write access to the shared root
-//! applies with ordinary tools. A copy separates results only. It adds no sandbox: full access
-//! still reaches every other directory, and a symbolic link keeps its target.
+//! A copy lives in the data directory under the member session uid and is made by
+//! `workspace_git::isolate`. In a Git repository it is a detached worktree whose base commit holds
+//! the shared root as it was, uncommitted changes included, so neither the object store nor
+//! ignored build output is copied. Outside Git it is a `base` copy and a `root` copy. The member's
+//! changes leave the copy only as a patch against its base, which `apply_team_member_patch`
+//! applies to the shared root only when it applies whole and touches no uncommitted change. A copy
+//! separates results only. It adds no sandbox: full access still reaches every other directory,
+//! and a symbolic link keeps its target.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -13,33 +16,34 @@ use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
+use vf_harness_proto::workspace::{ApplyPatchResult, GitFileStatus, IsolationKind};
+
+use crate::kernel::workspace_git::{self, Record};
 use crate::kernel::{KernelError, SessionKernel};
 
 const COPIES: &str = "team-copies";
 const CONTEXT: usize = 3;
 
-fn overlap() -> KernelError {
-    KernelError::Rejected {
-        code: "copy_overlaps_workspace",
-        message: "the data directory and the shared workspace contain each other",
-    }
-}
-
 impl SessionKernel {
-    /// The directory of the member copies, beside the other data of this kernel.
-    fn copies_dir(&self) -> Result<PathBuf, KernelError> {
+    /// The data directory of this kernel.
+    pub(in crate::kernel) fn data_dir(&self) -> Result<PathBuf, KernelError> {
         let data = self
             .inner
             .file_locks_dir
             .parent()
             .ok_or_else(|| KernelError::Invalid("data directory has no parent".into()))?;
-        Ok(data.canonicalize()?.join(COPIES))
+        Ok(data.canonicalize()?)
     }
 
     fn copy_of(&self, member: &str) -> Result<PathBuf, KernelError> {
         uuid::Uuid::parse_str(member)
             .map_err(|_| KernelError::Invalid("a member copy is named by a session uid".into()))?;
-        Ok(self.copies_dir()?.join(member))
+        Ok(self.data_dir()?.join(COPIES).join(member))
+    }
+
+    /// The record of the copy of `member`, or `None` when it has none.
+    pub(in crate::kernel) fn copy_record(&self, member: &str) -> Result<Option<Record>, KernelError> {
+        workspace_git::record(&self.copy_of(member)?)
     }
 
     /// Copies the shared workspace for the member session `member` before it starts and returns
@@ -50,85 +54,95 @@ impl SessionKernel {
     pub async fn prepare_copy(&self, member: &str, shared: &Path) -> Result<PathBuf, KernelError> {
         let shared = shared.canonicalize()?;
         let dir = self.copy_of(member)?;
-        let copies = dir.parent().expect("a member copy has a parent").to_owned();
-        let data = copies.parent().expect("the copies have a parent");
-        if data.starts_with(&shared) || shared.starts_with(data) {
-            return Err(overlap());
-        }
+        workspace_git::refuse_overlap(&self.data_dir()?, &shared)?;
         if dir.exists() {
             return Err(KernelError::Conflict(format!("member {member} already has a copy")));
         }
         let lease = self.writer_lease(&shared).await?;
-        let staging = copies.join(format!(".{member}.partial"));
-        let made = tokio::task::spawn_blocking({
-            let (staging, dir) = (staging.clone(), dir.clone());
-            move || -> Result<(), KernelError> {
-                fs::create_dir_all(&copies)?;
-                if staging.exists() {
-                    fs::remove_dir_all(&staging)?;
-                }
-                fs::create_dir(&staging)?;
-                copy_tree(&shared, &staging.join("base"))?;
-                copy_tree(&staging.join("base"), &staging.join("root"))?;
-                fs::rename(&staging, &dir)?;
-                Ok(())
-            }
-        })
-        .await
-        .map_err(|err| KernelError::Invalid(format!("copy task failed: {err}")))
-        .flatten();
+        let made = tokio::task::spawn_blocking(move || workspace_git::isolate(&shared, &dir))
+            .await
+            .map_err(|err| KernelError::Invalid(format!("copy task failed: {err}")))
+            .flatten();
         drop(lease);
-        if let Err(err) = made {
-            let _ = fs::remove_dir_all(&staging);
-            return Err(err);
-        }
-        Ok(dir.join("root"))
+        Ok(made?.root)
     }
 
     /// The changes in the copy of `member` against its base, as a Git style unified diff with
-    /// `a/` and `b/` prefixes that `git apply` takes in the shared root. A binary change, or one
-    /// over `TEXT_LIMIT` on either side, is named but not encoded, so copy that file from the
-    /// member root. Files of equal length are compared in chunks. `.git` directories stay out.
-    pub fn export_patch(&self, member: &str) -> Result<String, KernelError> {
+    /// `a/` and `b/` prefixes that `git apply` takes in the shared root. A worktree copy encodes
+    /// binary files. A plain copy names a binary change, or one over `TEXT_LIMIT` on either side,
+    /// without encoding it, so copy that file from the member root. Files of equal length are
+    /// compared in chunks. `.git` directories stay out.
+    pub fn export_patch(&self, member: &str) -> Result<Vec<u8>, KernelError> {
         let dir = self.copy_of(member)?;
         if !dir.is_dir() {
             return Err(KernelError::NotFound(format!("member {member} has no copy")));
         }
-        let mut base = BTreeMap::new();
-        let mut root = BTreeMap::new();
-        entries(&dir.join("base"), "", &mut base)?;
-        entries(&dir.join("root"), "", &mut root)?;
-        let mut paths: Vec<&String> = base.keys().chain(root.keys()).collect();
-        paths.sort();
-        paths.dedup();
-        let mut patch = String::new();
-        for path in paths {
-            file_patch(&mut patch, path, base.get(path), root.get(path))?;
-        }
-        Ok(patch)
+        isolation_patch(&dir)
+    }
+
+    /// Applies the patch of the isolated workspace in `dir` to `target` under the writer lease of
+    /// `target`, whole or not at all.
+    pub(in crate::kernel) async fn apply_isolation_patch(
+        &self,
+        dir: PathBuf,
+        target: PathBuf,
+        dry_run: bool,
+    ) -> Result<ApplyPatchResult, KernelError> {
+        let lease = self.writer_lease(&target).await?;
+        let result = tokio::task::spawn_blocking(move || {
+            let patch = isolation_patch(&dir)?;
+            workspace_git::apply_patch(&target, &patch, dry_run)
+        })
+        .await
+        .map_err(|err| KernelError::Invalid(format!("apply task failed: {err}")))
+        .flatten();
+        drop(lease);
+        result
+    }
+
+    /// The shared root of `team` when the database records `member` as a member of it. Returns
+    /// `NotFound` when the team or member does not exist or when `member` belongs to another team.
+    fn member_of_team(&self, team: i64, member: &str) -> Result<PathBuf, KernelError> {
+        let shared: Option<String> = self.with_db(|conn| {
+            Ok(rusqlite::OptionalExtension::optional(conn.query_row(
+                "SELECT lead.workspace_root FROM member m
+                 JOIN session s ON s.id = m.session_id
+                 JOIN team t ON t.id = m.team_id
+                 JOIN session lead ON lead.id = t.lead_session_id
+                 WHERE m.team_id = ?1 AND s.uid = ?2",
+                rusqlite::params![team, member],
+                |row| row.get(0),
+            ))?)
+        })?;
+        shared.map(PathBuf::from).ok_or_else(|| {
+            KernelError::NotFound(format!("member {member} not found in team {team}"))
+        })
     }
 
     /// Exports the patch of `member` only when the database records `member` as a member of
     /// `team`. Returns `NotFound` when the team or member does not exist, when `member` belongs
     /// to another team, or when `member` has no copy.
-    pub fn export_team_member_patch(&self, team: i64, member: &str) -> Result<String, KernelError> {
-        let belongs: bool = self.with_db(|conn| {
-            Ok(conn.query_row(
-                "SELECT EXISTS (
-                    SELECT 1 FROM member m
-                    JOIN session s ON s.id = m.session_id
-                    WHERE m.team_id = ?1 AND s.uid = ?2
-                )",
-                rusqlite::params![team, member],
-                |row| row.get(0),
-            )?)
-        })?;
-        if !belongs {
-            return Err(KernelError::NotFound(format!(
-                "member {member} not found in team {team}"
-            )));
-        }
+    pub fn export_team_member_patch(&self, team: i64, member: &str) -> Result<Vec<u8>, KernelError> {
+        self.member_of_team(team, member)?;
         self.export_patch(member)
+    }
+
+    /// Applies the patch of `member` to the shared root of `team` under its writer lease. The
+    /// patch applies whole or not at all: a touched file with uncommitted changes, one the patch
+    /// does not fit, or a binary change a plain copy cannot encode refuses it with those files
+    /// named and nothing written. A dry run only checks.
+    pub async fn apply_team_member_patch(
+        &self,
+        team: i64,
+        member: &str,
+        dry_run: bool,
+    ) -> Result<ApplyPatchResult, KernelError> {
+        let shared = self.member_of_team(team, member)?;
+        let dir = self.copy_of(member)?;
+        if !dir.is_dir() {
+            return Err(KernelError::NotFound(format!("member {member} has no copy")));
+        }
+        self.apply_isolation_patch(dir, shared, dry_run).await
     }
 
     /// Lists changed `(path, kind)` pairs in the copy of `member` against its base, or `None`
@@ -142,6 +156,20 @@ impl SessionKernel {
         };
         if !dir.is_dir() {
             return Ok(None);
+        }
+        if let Some(record) = workspace_git::record(&dir)?
+            && record.kind == IsolationKind::Worktree
+        {
+            let Some(files) = workspace_git::changed_files(&record.root, record.base.as_deref())?
+            else {
+                return Ok(Some(Vec::new()));
+            };
+            let kind = |status| match status {
+                GitFileStatus::Added | GitFileStatus::Untracked => "added",
+                GitFileStatus::Deleted => "deleted",
+                GitFileStatus::Modified | GitFileStatus::TypeChanged => "modified",
+            };
+            return Ok(Some(files.into_iter().map(|(path, status)| (path, kind(status))).collect()));
         }
         let mut base = BTreeMap::new();
         let mut root = BTreeMap::new();
@@ -166,50 +194,37 @@ impl SessionKernel {
         Ok(Some(out))
     }
 
-    /// Removes the copy directory (`base` and `root`) of `member` if it exists.
+    /// Removes the copy of `member` if it exists, and for a worktree its own entry in the
+    /// repository and nothing else.
     pub(in crate::kernel) fn remove_copy(&self, member: &str) -> Result<(), KernelError> {
-        let dir = self.copy_of(member)?;
-        match fs::remove_dir_all(&dir) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(err.into()),
-        }
+        workspace_git::remove(&self.copy_of(member)?)
     }
 }
 
-/// Copies a directory tree. Files keep their bytes and permissions and links keep their target.
-/// Sockets, pipes and devices hold no content and stay behind.
-fn copy_tree(from: &Path, to: &Path) -> Result<(), KernelError> {
-    fs::create_dir(to)?;
-    let mut children: Vec<_> = fs::read_dir(from)?.collect::<Result<_, _>>()?;
-    children.sort_by_key(fs::DirEntry::file_name);
-    for child in children {
-        let source = child.path();
-        let target = to.join(child.file_name());
-        let kind = child.file_type()?;
-        if kind.is_dir() {
-            copy_tree(&source, &target)?;
-        } else if kind.is_file() {
-            fs::copy(&source, &target)?;
-        } else if kind.is_symlink() {
-            link(&fs::read_link(&source)?, &target)?;
-        }
+/// The changes of the isolated workspace in `dir` against its base as a Git style patch. A
+/// worktree encodes binary files. A plain copy names a binary change, or one over `TEXT_LIMIT`
+/// on either side, without encoding it, and applying refuses such a patch.
+pub(in crate::kernel) fn isolation_patch(dir: &Path) -> Result<Vec<u8>, KernelError> {
+    if let Some(record) = workspace_git::record(dir)?
+        && record.kind == IsolationKind::Worktree
+    {
+        let base = record
+            .base
+            .ok_or_else(|| KernelError::Invalid("the worktree has no base".into()))?;
+        return workspace_git::export_patch(&record.root, &base, dir);
     }
-    fs::set_permissions(to, fs::metadata(from)?.permissions())?;
-    Ok(())
-}
-
-#[cfg(unix)]
-fn link(target: &Path, at: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, at)
-}
-
-#[cfg(not(unix))]
-fn link(_: &Path, _: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "copying a link needs a Unix host",
-    ))
+    let mut base = BTreeMap::new();
+    let mut root = BTreeMap::new();
+    entries(&dir.join("base"), "", &mut base)?;
+    entries(&dir.join("root"), "", &mut root)?;
+    let mut paths: Vec<&String> = base.keys().chain(root.keys()).collect();
+    paths.sort();
+    paths.dedup();
+    let mut patch = String::new();
+    for path in paths {
+        file_patch(&mut patch, path, base.get(path), root.get(path))?;
+    }
+    Ok(patch.into_bytes())
 }
 
 #[cfg(unix)]

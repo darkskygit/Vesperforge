@@ -592,18 +592,30 @@ command in a read-only boundary does not take the shared write lease. Fine-grain
 the host defaults.
 
 **Member copies.** A team can give each member its own copy of the shared workspace instead of
-one writer at a time. `prepare_copy` runs before the member starts. It holds the shared root's
-writer lease while it copies the tree into the data directory, as `base` (the baseline) and
-`root` (where the member works), and moves the finished copy into place in one rename. It refuses
-a shared root that contains the data directory or lies inside it, and on any failure it removes
+one writer at a time. `prepare_copy` runs before the member starts and holds the shared root's
+writer lease while it reads. Both member copies and session worktrees come from
+`kernel/workspace_git.rs`, which runs `git` as a child process. In a Git repository with a commit
+the copy is a detached `git worktree` in the data directory that shares the object store, so
+neither `.git/objects` nor ignored build output such as `target/` is copied. Uncommitted changes
+and untracked files of the shared root are carried into the worktree and committed there as its
+base commit, so the base is the shared root as it was and the main worktree is never written.
+Untracked files over 256 MiB in total refuse the copy. Outside Git the copy is a `base` and a
+`root` tree, cloned with `clonefile(2)` on APFS and otherwise copied only when the tree is under
+256 MiB, so a large tree fails with `copy_too_large` instead of filling the disk. A record in the
+copy directory names what was made. Removal takes only that copy away: a worktree leaves the
+repository through `git worktree remove` on its own path and its own entry, and the kernel never
+runs `git worktree prune`, so other worktrees, stale ones included, stay. The copy refuses a
+shared root that contains the data directory or lies inside it, and on any failure it removes
 what it made and returns the error, so a member never falls back to the shared root.
-`export_patch` returns the member's changes against `base` as a Git style unified diff, and a
-person or the lead applies it in the shared root with ordinary tools. It compares files of equal
-length in chunks and never holds a whole tree in memory. A binary change, or a text change over
-4 MiB on either side, is named but not encoded. A copy separates work only: it adds no sandbox,
-full access still reaches other directories and links keep their targets.
+`export_patch` returns the member's changes against its base as a Git style unified diff. A
+worktree copy encodes binary files. A plain copy compares files of equal length in chunks, never
+holds a whole tree in memory, and names a binary change, or a text change over 4 MiB on either
+side, without encoding it. A copy separates work only: it adds no sandbox, full access still
+reaches other directories and links keep their targets.
 
-**Member copy startup and patch export.** The lead's `start_member` tool accepts an optional boolean `copy` parameter (default `false`). When `copy` is `true`, the kernel allocates the member's session UID and calls `prepare_copy` against the lead's shared workspace before opening the database transaction that inserts the member session and its initial brief, recording the copy's `root` directory as the member's `workspace_root`. If `prepare_copy` fails, the tool call records an error and creates no member session rather than falling back to the shared root. If the subsequent commit fails, is fenced, or is cancelled before committing, the kernel removes the prepared copy directory. To inspect a member's changes, `GET /v1/teams/{team}/members/{session}/patch` verifies in SQLite that `session` belongs to `team` (returning `404` otherwise), invokes `export_patch`, and returns the Git-style unified diff against `base` as `text/plain; charset=utf-8` (`404` when the member has no copy).
+**Member copy startup and patch export.** The lead's `start_member` tool accepts an optional boolean `copy` parameter (default `false`). When `copy` is `true`, the kernel allocates the member's session UID and calls `prepare_copy` against the lead's shared workspace before opening the database transaction that inserts the member session and its initial brief, recording the copy's `root` directory as the member's `workspace_root`. If `prepare_copy` fails, the tool call records an error and creates no member session rather than falling back to the shared root. If the subsequent commit fails, is fenced, or is cancelled before committing, the kernel removes the prepared copy directory. To inspect a member's changes, `GET /v1/teams/{team}/members/{session}/patch` verifies in SQLite that `session` belongs to `team` (returning `404` otherwise), invokes `export_patch`, and returns the Git-style unified diff against the base as `text/plain; charset=utf-8` (`404` when the member has no copy). `POST /v1/teams/{team}/members/{session}/apply-patch` applies that patch to the lead's shared workspace under its writer lease and returns `ApplyPatchResult` (`applied`, `dry_run`, `files`, `conflicts`, `message`). It reads every old and new path from the patch headers before Git sees the patch, renames and copies included, and refuses a path that leaves the workspace through `..` or a link, a binary change named without its content, a quoted header it cannot read, and any path Git would touch that the headers do not name. Then it refuses the patch when a touched file has uncommitted changes, then runs `git apply --check`, and only then `git apply`. A refusal is `409` with the conflicting files and writes nothing. It never stashes, forces or applies part of a patch. An optional body `{"dry_run": true}` runs every check and writes nothing: `200` with empty `conflicts` means the patch would apply. Exporting a worktree patch works on a copy of the worktree's index, so reading it never writes the worktree.
+
+**Session worktrees and workspace diffs.** `POST /v1/sessions` with `worktree: true` opens the session in an isolated copy of `cwd` made the same way as a member copy, under `worktrees/<session>` in the data directory, and records it there. `GET /v1/sessions/{session}/worktree` returns `WorktreeInfo` (`kind`, `root`, `source`, `base`, `source_label`, the branch the source had checked out or `worktree` when it was detached) for the session's own worktree or its team copy, and `DELETE` removes the session's own worktree (`run_active` while a run is live). `POST /v1/sessions/{session}/worktree/apply` applies the session's own worktree patch to its source with the same checks, body and answers as the member route. Session list rows carry `isolation` (`worktree` or `copy`) when the session works in an isolated workspace. Archiving a session removes its own Git worktree when nothing in it differs from its base and keeps it otherwise. `GET /v1/sessions/{session}/diff` returns `GitDiffView` for the session workspace: an isolated workspace against its base commit and any other workspace against `HEAD`, changes made by shell commands included. It lists tracked changes from `git diff` and untracked files from `git ls-files`, reads only (no index refresh and no lock), keeps at most 400 lines per file and 512 KiB of line text per view, names binary files without lines, never follows a link and leaves out any path that leaves the workspace. Outside Git the view is empty with `git: false`.
 
 **Team budgets.** `team.budget` sets three optional limits, `concurrency`, `tokens` and `wakes`. A member
 holds a lane of its team only while it works: during a model step and while a tool runs after it
