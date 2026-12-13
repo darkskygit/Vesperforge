@@ -198,6 +198,160 @@ fn glm_dimensions(
 
 const INKLING2_CELL: usize = 40;
 const INKLING2_DEFAULT_MAX_TOKENS: usize = 1280;
+const DEEPSEEK41_PATCH: usize = 14;
+const DEEPSEEK41_DOWNSAMPLE: usize = 3;
+
+pub(super) fn deepseek41_tokens(n_vit_h: usize, n_vit_w: usize) -> usize {
+    n_vit_h.div_ceil(DEEPSEEK41_DOWNSAMPLE) * (n_vit_w.div_ceil(DEEPSEEK41_DOWNSAMPLE) + 1) + 2
+}
+
+pub(super) fn deepseek41_plan_grid(
+    orig_w: usize,
+    orig_h: usize,
+    min_pixels: u64,
+    max_tokens: usize,
+    max_wh_ratio: Option<f64>,
+) -> (usize, usize) {
+    let cap = max_tokens.max(4);
+    let mut w = orig_w.max(1);
+    let mut h = orig_h.max(1);
+    if let Some(ratio_cap) = max_wh_ratio
+        && (w as f64) > (h as f64) * ratio_cap
+    {
+        w = ((h as f64) * ratio_cap) as usize;
+        w = w.max(1);
+    }
+    if min_pixels > 0 && (w as u64).saturating_mul(h as u64) < min_pixels {
+        let ratio = (min_pixels as f64 / (w as f64 * h as f64)).sqrt();
+        w = ((w as f64 * ratio) as usize).max(1);
+        h = ((h as f64 * ratio) as usize).max(1);
+        w = w.div_ceil(DEEPSEEK41_PATCH) * DEEPSEEK41_PATCH;
+        h = h.div_ceil(DEEPSEEK41_PATCH) * DEEPSEEK41_PATCH;
+    }
+    let ceil_w = w.div_ceil(DEEPSEEK41_PATCH);
+    let ceil_h = h.div_ceil(DEEPSEEK41_PATCH);
+    if deepseek41_tokens(ceil_h, ceil_w) <= cap {
+        return (ceil_h, ceil_w);
+    }
+    // Closed-form solve_resize_ratio aligned with processing_deepseek_v41.py:71-160.
+    let wf = w as f64;
+    let hf = h as f64;
+    let r = hf / wf;
+    let max_w_float = ((cap - 2) as f64 / r + 0.25).sqrt() - 0.5;
+    let max_h_float = max_w_float * r;
+    let (target_h, target_w) = if max_w_float < 1.0 {
+        (((cap - 2) / 2).max(1) * 42, 42usize)
+    } else if max_h_float < 1.0 {
+        (42usize, cap.saturating_sub(3).max(1) * 42)
+    } else {
+        let beta = (max_w_float.floor() * 42.0 / wf).min(max_h_float.floor() * 42.0 / hf);
+        let new_h = (((hf * beta / DEEPSEEK41_PATCH as f64).floor() as usize) * DEEPSEEK41_PATCH)
+            .max(DEEPSEEK41_PATCH);
+        let new_w = (((wf * beta / DEEPSEEK41_PATCH as f64).floor() as usize) * DEEPSEEK41_PATCH)
+            .max(DEEPSEEK41_PATCH);
+        (new_h, new_w)
+    };
+    let mut n_vit_h = (target_h / DEEPSEEK41_PATCH).max(1);
+    let mut n_vit_w = (target_w / DEEPSEEK41_PATCH).max(1);
+    while deepseek41_tokens(n_vit_h, n_vit_w) > cap {
+        if n_vit_w >= n_vit_h && n_vit_w > 1 {
+            n_vit_w -= 1;
+        } else if n_vit_h > 1 {
+            n_vit_h -= 1;
+        } else {
+            break;
+        }
+    }
+    (n_vit_h, n_vit_w)
+}
+
+fn pad_center_gray(image: RgbImage<'_>, target_w: usize, target_h: usize) -> RgbImage<'static> {
+    let mut canvas = vec![127u8; target_w * target_h * CHANNELS];
+    let pad_x = (target_w.saturating_sub(image.width) as f64 * 0.5).round_ties_even() as usize;
+    let pad_y = (target_h.saturating_sub(image.height) as f64 * 0.5).round_ties_even() as usize;
+    let copy_w = image.width.min(target_w.saturating_sub(pad_x));
+    let copy_h = image.height.min(target_h.saturating_sub(pad_y));
+    for y in 0..copy_h {
+        let src_start = y * image.width * CHANNELS;
+        let dst_start = ((pad_y + y) * target_w + pad_x) * CHANNELS;
+        canvas[dst_start..dst_start + copy_w * CHANNELS]
+            .copy_from_slice(&image.pixels[src_start..src_start + copy_w * CHANNELS]);
+    }
+    RgbImage {
+        width: target_w,
+        height: target_h,
+        pixels: Cow::Owned(canvas),
+    }
+}
+
+fn resize_deepseek41(
+    image: RgbImage<'_>,
+    processor: &Processor,
+    max_tokens_override: Option<usize>,
+) -> RgbImage<'static> {
+    let orig_w = image.width;
+    let orig_h = image.height;
+    let cap = max_tokens_override
+        .map_or(processor.max_image_tokens, |limit| limit.min(processor.max_image_tokens));
+    let (n_vit_h, n_vit_w) = deepseek41_plan_grid(
+        orig_w,
+        orig_h,
+        processor.min_pixels,
+        cap,
+        processor.max_wh_ratio,
+    );
+    let best_w = n_vit_w * DEEPSEEK41_PATCH;
+    let best_h = n_vit_h * DEEPSEEK41_PATCH;
+    if let Some(ratio_cap) = processor.max_wh_ratio
+        && (orig_w as f64) >= (orig_h as f64) * ratio_cap
+    {
+        let direct = image.resize(best_w, best_h);
+        return RgbImage {
+            width: direct.width,
+            height: direct.height,
+            pixels: Cow::Owned(direct.pixels.into_owned()),
+        };
+    }
+    let scale = (best_w as f64 / orig_w as f64).min(best_h as f64 / orig_h as f64);
+    let resized_w = ((orig_w as f64 * scale).round_ties_even() as usize).clamp(1, best_w);
+    let resized_h = ((orig_h as f64 * scale).round_ties_even() as usize).clamp(1, best_h);
+    pad_center_gray(image.resize(resized_w, resized_h), best_w, best_h)
+}
+
+pub(super) fn pack_deepseek41(
+    width: usize,
+    height: usize,
+    pixels: &[u8],
+    processor: &Processor,
+) -> PreparedImage {
+    let n_vit_h = height / DEEPSEEK41_PATCH;
+    let n_vit_w = width / DEEPSEEK41_PATCH;
+    let count = n_vit_h * n_vit_w;
+    let mut patches = Vec::with_capacity(count * CHANNELS * DEEPSEEK41_PATCH * DEEPSEEK41_PATCH);
+    for py in 0..n_vit_h {
+        for px in 0..n_vit_w {
+            for ch in 0..CHANNELS {
+                for dy in 0..DEEPSEEK41_PATCH {
+                    let y = py * DEEPSEEK41_PATCH + dy;
+                    for dx in 0..DEEPSEEK41_PATCH {
+                        let x = px * DEEPSEEK41_PATCH + dx;
+                        let sample = pixels[(y * width + x) * CHANNELS + ch];
+                        let value = f32::from(sample) * processor.rescale_factor;
+                        patches.push((value - processor.mean[ch]) / processor.stddev[ch]);
+                    }
+                }
+            }
+        }
+    }
+    PreparedImage {
+        patches,
+        grid_t: 1,
+        grid: [n_vit_h, n_vit_w],
+        y: Vec::new(),
+        x: Vec::new(),
+        patch_size: DEEPSEEK41_PATCH,
+    }
+}
 
 pub(super) fn inkling2_dimensions(
     width: usize,
@@ -503,6 +657,20 @@ pub(super) fn target_dimensions(
             let (_, (rows, cols)) = inkling2_dimensions(width, height, max_tokens);
             Ok((cols * INKLING2_CELL, rows * INKLING2_CELL, patch_size))
         }
+        Flavor::DeepSeek41 => {
+            let (n_vit_h, n_vit_w) = deepseek41_plan_grid(
+                width,
+                height,
+                processor.min_pixels,
+                processor.max_image_tokens,
+                processor.max_wh_ratio,
+            );
+            Ok((
+                n_vit_w * DEEPSEEK41_PATCH,
+                n_vit_h * DEEPSEEK41_PATCH,
+                DEEPSEEK41_PATCH,
+            ))
+        }
     }
 }
 
@@ -514,6 +682,13 @@ pub(super) fn resize_for_model(
     pixels: &[u8],
     max_tokens_override: Option<usize>,
 ) -> Result<(usize, usize, usize, Vec<u8>), String> {
+    let expected = width
+        .checked_mul(height)
+        .and_then(|v| v.checked_mul(CHANNELS))
+        .ok_or("Image dimensions overflow RGB buffer length")?;
+    if width == 0 || height == 0 || pixels.len() != expected {
+        return Err("Invalid RGB image dimensions or buffer length".into());
+    }
     let mut effective = processor.clone();
     if let Some(max_tokens) = max_tokens_override {
         let unit = flavor.patch_size() * MERGE_SIZE;
@@ -548,6 +723,9 @@ pub(super) fn resize_for_model(
             let ((w, h), _) = inkling2_dimensions(width, height, max_tokens);
             (image.resize(w, h), patch_size)
         }
+        Flavor::DeepSeek41 => {
+            (resize_deepseek41(image, processor, max_tokens_override), DEEPSEEK41_PATCH)
+        }
     };
     Ok((resized.width, resized.height, patch_size, resized.pixels.into_owned()))
 }
@@ -574,6 +752,13 @@ pub(super) fn prepare(
     height: usize,
     pixels: &[u8],
 ) -> Result<PreparedImage, String> {
+    let expected = width
+        .checked_mul(height)
+        .and_then(|v| v.checked_mul(CHANNELS))
+        .ok_or("Image dimensions overflow RGB buffer length")?;
+    if width == 0 || height == 0 || pixels.len() != expected {
+        return Err("Invalid RGB image dimensions or buffer length".into());
+    }
     let image = RgbImage {
         width,
         height,
@@ -585,6 +770,10 @@ pub(super) fn prepare(
         let ((w, h), _) = inkling2_dimensions(width, height, max_tokens);
         let resized = image.resize(w, h);
         return Ok(pack_inkling2(resized.width, resized.height, &resized.pixels, processor));
+    }
+    if flavor == Flavor::DeepSeek41 {
+        let padded = resize_deepseek41(image, processor, None);
+        return Ok(pack_deepseek41(padded.width, padded.height, &padded.pixels, processor));
     }
     let (resized, patch_size) = match flavor {
         Flavor::Qwen | Flavor::Bailing => {
@@ -598,7 +787,7 @@ pub(super) fn prepare(
                 glm_dimensions(width, height, processor, patch_size * MERGE_SIZE);
             (image.resize(w, h).pad(target_w, target_h), patch_size)
         }
-        Flavor::Inkling2 => unreachable!(),
+        Flavor::Inkling2 | Flavor::DeepSeek41 => unreachable!(),
     };
     Ok(pack(&resized, patch_size, processor))
 }
@@ -614,6 +803,8 @@ mod tests {
             mean: [0.0, 0.5, 1.0],
             stddev: [1.0, 0.5, 0.25],
             rescale_factor: 1.0 / 255.0,
+            max_image_tokens: 1280,
+            max_wh_ratio: None,
         }
     }
 

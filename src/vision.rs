@@ -57,6 +57,7 @@ pub enum VisionFlavor {
     Glm,
     Bailing,
     Inkling2,
+    DeepSeek41,
 }
 
 type Flavor = VisionFlavor;
@@ -101,13 +102,21 @@ impl Flavor {
                 video_end: 0,
                 video_pad: 200054,
             },
+            Self::DeepSeek41 => VisionControlTokens {
+                vision_start: 0,
+                vision_end: 0,
+                image_pad: 129264,
+                video_start: 0,
+                video_end: 0,
+                video_pad: 129264,
+            },
         }
     }
 
     fn patch_size(self) -> usize {
         match self {
             Self::Qwen | Self::Bailing => 16,
-            Self::Glm => 14,
+            Self::Glm | Self::DeepSeek41 => 14,
             Self::Inkling2 => 20,
         }
     }
@@ -137,6 +146,14 @@ unsafe extern "C" {
         layer_norm_eps: f32,
         rope_theta: f32,
         projector_bias: bool,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> *mut c_void;
+    fn vf_deepseek41_vision_load(
+        shards: *const *const c_char,
+        count: usize,
+        num_hidden_layers: u32,
+        output_width: u32,
         error: *mut c_char,
         capacity: usize,
     ) -> *mut c_void;
@@ -196,6 +213,16 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> *mut c_void;
+    fn vf_deepseek41_vision_encode(
+        vision: *const c_void,
+        pixels: *const f32,
+        pixel_count: usize,
+        grid_h: u32,
+        grid_w: u32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> *mut c_void;
+    fn vf_vision_embedding_rows(embedding: *const c_void) -> usize;
     fn vf_vision_embedding_free(embedding: *mut c_void);
     fn vf_vision_embedding_copy(
         embedding: *const c_void,
@@ -420,6 +447,8 @@ struct Processor {
     mean: [f32; 3],
     stddev: [f32; 3],
     rescale_factor: f32,
+    max_image_tokens: usize,
+    max_wh_ratio: Option<f64>,
 }
 
 impl Processor {
@@ -463,6 +492,8 @@ impl Processor {
             mean,
             stddev,
             rescale_factor: 1.0 / 255.0,
+            max_image_tokens: 1280,
+            max_wh_ratio: None,
         })
     }
 
@@ -512,6 +543,8 @@ impl Processor {
             mean,
             stddev,
             rescale_factor: 1.0 / 255.0,
+            max_image_tokens: 1280,
+            max_wh_ratio: None,
         })
     }
 
@@ -569,6 +602,8 @@ impl Processor {
             mean,
             stddev,
             rescale_factor: 1.0 / 255.0,
+            max_image_tokens: 1280,
+            max_wh_ratio: None,
         })
     }
 
@@ -627,6 +662,91 @@ impl Processor {
             mean,
             stddev,
             rescale_factor,
+            max_image_tokens: 1280,
+            max_wh_ratio: None,
+        })
+    }
+
+    fn load_deepseek41(model_dir: &Path, config: &Value) -> Result<Self, String> {
+        let mut mean = [0.5f32, 0.5, 0.5];
+        let mut stddev = [0.5f32, 0.5, 0.5];
+        let mut rescale_factor = 1.0f32 / 255.0;
+        let mut min_pixels = config["vision_config"]["min_pixels"]
+            .as_u64()
+            .unwrap_or(295_936);
+        let mut max_image_tokens = config["vision_config"]["max_image_tokens"]
+            .as_u64()
+            .unwrap_or(1024) as usize;
+        let parse_wh_ratio = |v: &Value| -> Result<Option<f64>, String> {
+            if v.is_null() {
+                return Ok(None);
+            }
+            let r = v
+                .as_f64()
+                .filter(|r| r.is_finite() && *r > 0.0)
+                .ok_or("Invalid DeepSeek-V4.1 vision max_wh_ratio")?;
+            Ok(Some(r))
+        };
+        let mut max_wh_ratio = parse_wh_ratio(&config["vision_config"]["max_wh_ratio"])?;
+        for candidate in ["processor_config.json", "preprocessor_config.json"] {
+            let path = model_dir.join(candidate);
+            if !path.exists() {
+                continue;
+            }
+            let root = read_json(&path)?;
+            let cfg = if root["image_processor"].is_object() {
+                &root["image_processor"]
+            } else {
+                &root
+            };
+            if let Some(v) = cfg["min_pixels"].as_u64() {
+                min_pixels = v;
+            }
+            if let Some(v) = cfg["max_image_tokens"].as_u64() {
+                max_image_tokens = v as usize;
+            }
+            if cfg.get("max_wh_ratio").is_some() {
+                max_wh_ratio = parse_wh_ratio(&cfg["max_wh_ratio"])?;
+            }
+            let parse_channel = |field: &str, default: [f32; 3]| -> Result<[f32; 3], String> {
+                if cfg[field].is_null() {
+                    return Ok(default);
+                }
+                let error = || format!("DeepSeek-V4.1 vision requires three finite values for {field}");
+                let values = cfg[field].as_array().ok_or_else(error)?;
+                if values.len() != 3 {
+                    return Err(error());
+                }
+                let mut result = [0.0f32; 3];
+                for (output, input) in result.iter_mut().zip(values) {
+                    *output = input.as_f64().ok_or_else(error)? as f32;
+                    if !output.is_finite() {
+                        return Err(error());
+                    }
+                }
+                Ok(result)
+            };
+            mean = parse_channel("image_mean", mean)?;
+            stddev = parse_channel("image_std", stddev)?;
+            if !cfg["rescale_factor"].is_null() {
+                rescale_factor = cfg["rescale_factor"]
+                    .as_f64()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .ok_or("Invalid DeepSeek-V4.1 vision rescale_factor")? as f32;
+            }
+            break;
+        }
+        if stddev.iter().any(|v| *v <= 0.0) || max_image_tokens < 4 {
+            return Err("Invalid DeepSeek-V4.1 vision processor parameters".into());
+        }
+        Ok(Self {
+            min_pixels,
+            max_pixels: (max_image_tokens as u64).saturating_mul(14 * 14 * 9),
+            mean,
+            stddev,
+            rescale_factor,
+            max_image_tokens,
+            max_wh_ratio,
         })
     }
 }
@@ -724,6 +844,11 @@ struct Inkling2VisionParams {
     projector_bias: bool,
 }
 
+#[derive(Clone, Debug)]
+struct DeepSeek41VisionParams {
+    num_hidden_layers: u32,
+}
+
 /// Pure-data, thread-safe specification of a checkpoint's vision tower.
 /// Can be cloned and shared across HTTP threads without holding any GPU handle.
 #[derive(Clone, Debug)]
@@ -735,6 +860,7 @@ pub struct VisionSpec {
     shards: Vec<PathBuf>,
     control_tokens: VisionControlTokens,
     inkling2: Option<Inkling2VisionParams>,
+    deepseek41: Option<DeepSeek41VisionParams>,
 }
 
 impl VisionSpec {
@@ -786,6 +912,7 @@ impl VisionSpec {
                 shards,
                 control_tokens: VisionFlavor::Glm.default_control_tokens(),
                 inkling2: None,
+                deepseek41: None,
             });
         }
 
@@ -859,6 +986,7 @@ impl VisionSpec {
                 shards,
                 control_tokens,
                 inkling2: None,
+                deepseek41: None,
             });
         }
         if matches!(model_type, "inkling2" | "inkling2_loop") {
@@ -948,10 +1076,75 @@ impl VisionSpec {
                     rope_theta,
                     projector_bias,
                 }),
+                deepseek41: None,
             });
         }
         if model_type == "deepseek_v41" {
-            return Err(format!("Unsupported vision checkpoint architecture: {model_type}"));
+            if vision_cfg["model_type"].as_str() != Some("deepseek_v41_vision") {
+                return Err("Unsupported DeepSeek-V4.1 vision checkpoint geometry".into());
+            }
+            for (field, expected) in [
+                ("hidden_size", 1024u64),
+                ("num_attention_heads", 16u64),
+                ("intermediate_size", 2816u64),
+                ("patch_size", 14u64),
+                ("downsample_ratio", 3u64),
+            ] {
+                if !vision_cfg[field].is_null() && vision_cfg[field].as_u64() != Some(expected) {
+                    return Err(format!("Unsupported DeepSeek-V4.1 vision geometry for {field}"));
+                }
+            }
+            if !vision_cfg["rope_theta"].is_null() {
+                let theta = vision_cfg["rope_theta"]
+                    .as_f64()
+                    .ok_or("Unsupported DeepSeek-V4.1 vision geometry for rope_theta")?;
+                if (theta - 10000.0).abs() > 1e-6 {
+                    return Err("Unsupported DeepSeek-V4.1 vision geometry for rope_theta".into());
+                }
+            }
+            let num_hidden_layers = vision_cfg["num_hidden_layers"]
+                .as_u64()
+                .unwrap_or(32);
+            if num_hidden_layers == 0 || num_hidden_layers > 64 {
+                return Err("Unsupported DeepSeek-V4.1 vision layer count".into());
+            }
+            let out_hidden = config["text_config"]["hidden_size"]
+                .as_u64()
+                .or_else(|| config["hidden_size"].as_u64())
+                .or_else(|| vision_cfg["aligner_output_size"].as_u64())
+                .unwrap_or(5120);
+            if out_hidden == 0 || out_hidden % 2 != 0 || out_hidden > u32::MAX as u64 {
+                return Err("Unsupported DeepSeek-V4.1 vision output width".into());
+            }
+            let processor = Processor::load_deepseek41(model_dir, &config)?;
+            let shards = if let Some(ref weights) = index_weights {
+                collect_union_indexed_shards(
+                    model_dir,
+                    weights,
+                    &["vision.", "aligner.", "image_start", "image_newline", "image_end"],
+                )?
+                .ok_or("Checkpoint index has no DeepSeek-V4.1 vision tensors")?
+            } else {
+                scan_safetensors_dir(model_dir)?
+            };
+            let image_pad = read_token_id(&config, "image_token_id", 129264);
+            let control_tokens = VisionControlTokens {
+                image_pad,
+                video_pad: image_pad,
+                ..VisionFlavor::DeepSeek41.default_control_tokens()
+            };
+            return Ok(Self {
+                flavor: VisionFlavor::DeepSeek41,
+                processor,
+                output_width: out_hidden as usize,
+                weight_prefix: "vision.".to_string(),
+                shards,
+                control_tokens,
+                inkling2: None,
+                deepseek41: Some(DeepSeek41VisionParams {
+                    num_hidden_layers: num_hidden_layers as u32,
+                }),
+            });
         }
         if let Some(vis_type) = vision_cfg["model_type"].as_str()
             && matches!(vis_type, "inkling2_vision" | "deepseek_v41_vision")
@@ -1002,6 +1195,7 @@ impl VisionSpec {
             shards,
             control_tokens: VisionFlavor::Qwen.default_control_tokens(),
             inkling2: None,
+            deepseek41: None,
         })
     }
 
@@ -1021,6 +1215,14 @@ impl VisionSpec {
                 // Inkling2Vision uses fused mx::fast::scaled_dot_product_attention (linear scratch).
                 let n_vit = (rows as u64).saturating_mul(4).saturating_add(1);
                 n_vit.saturating_mul(1024).saturating_mul(32)
+            }
+            VisionFlavor::DeepSeek41 => {
+                // DeepSeekV41Vision uses fused mx::fast::scaled_dot_product_attention (linear scratch).
+                (rows as u64)
+                    .saturating_mul(9)
+                    .saturating_mul(1024)
+                    .saturating_mul(32)
+                    .max(64 << 20)
             }
             _ => {
                 let gt = (grid_t.max(1)) as u64;
@@ -1086,6 +1288,9 @@ impl VisionSpec {
     /// Computes the number of merged visual tokens an image of size `(width, height)` expands to.
     pub fn image_tokens(&self, width: usize, height: usize) -> Result<usize, String> {
         let [grid_h, grid_w] = self.image_grid(width, height)?;
+        if self.flavor == VisionFlavor::DeepSeek41 {
+            return Ok(preprocess::deepseek41_tokens(grid_h, grid_w));
+        }
         Ok((grid_h / MERGE_SIZE) * (grid_w / MERGE_SIZE))
     }
 
@@ -1152,6 +1357,10 @@ impl VisionSpec {
             let cell_rows = height.div_ceil(cell);
             let cell_cols = width.div_ceil(cell);
             (cell_rows * MERGE_SIZE, cell_cols * MERGE_SIZE, cell_rows * cell_cols)
+        } else if self.flavor == VisionFlavor::DeepSeek41 {
+            let gh = height / patch_size;
+            let gw = width / patch_size;
+            (gh, gw, preprocess::deepseek41_tokens(gh, gw))
         } else {
             let gh = height / patch_size;
             let gw = width / patch_size;
@@ -1164,6 +1373,7 @@ impl VisionSpec {
             VisionFlavor::Glm => b"glm-rgb-v1",
             VisionFlavor::Bailing => b"bailing-rgb-v1",
             VisionFlavor::Inkling2 => b"inkling2-rgb-v1",
+            VisionFlavor::DeepSeek41 => b"deepseek41-rgb-v1",
         });
         for dim in grid_thw {
             hasher.update(&(dim as u64).to_le_bytes());
@@ -1340,6 +1550,14 @@ impl VisionSpec {
                     &self.processor,
                 ));
             }
+            if self.flavor == VisionFlavor::DeepSeek41 {
+                return Ok(preprocess::pack_deepseek41(
+                    input.width,
+                    input.height,
+                    &input.rgb,
+                    &self.processor,
+                ));
+            }
             return Ok(preprocess::pack_resized(
                 input.width,
                 input.height,
@@ -1413,6 +1631,22 @@ impl VisionEncoder {
                     )
                 }
             }
+            VisionFlavor::DeepSeek41 => {
+                let params = spec
+                    .deepseek41
+                    .as_ref()
+                    .ok_or("Missing DeepSeek-V4.1 vision parameters")?;
+                unsafe {
+                    vf_deepseek41_vision_load(
+                        pointers.as_ptr(),
+                        pointers.len(),
+                        params.num_hidden_layers,
+                        spec.output_width as u32,
+                        error.as_mut_ptr(),
+                        error.len(),
+                    )
+                }
+            }
             VisionFlavor::Qwen | VisionFlavor::Bailing => {
                 let prefix_c = if spec.weight_prefix.is_empty() {
                     None
@@ -1467,6 +1701,18 @@ impl VisionEncoder {
                     error.len(),
                 )
             }
+        } else if self.spec.flavor == VisionFlavor::DeepSeek41 {
+            unsafe {
+                vf_deepseek41_vision_encode(
+                    self.handle.as_ptr(),
+                    prepared.patches.as_ptr(),
+                    prepared.patches.len(),
+                    height as u32,
+                    width as u32,
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            }
         } else {
             unsafe {
                 vf_vision_encode_coords_thw(
@@ -1485,9 +1731,12 @@ impl VisionEncoder {
                 )
             }
         };
+        let handle = NonNull::new(handle).ok_or_else(|| native_error(&error))?;
+        let rows = unsafe { vf_vision_embedding_rows(handle.as_ptr()) };
         Ok(ImageEmbedding {
-            handle: NonNull::new(handle).ok_or_else(|| native_error(&error))?,
+            handle,
             grid_thw: [grid_t, height, width],
+            rows,
             output_width: self.spec.output_width,
             flavor: self.spec.flavor,
         })
@@ -1525,14 +1774,14 @@ impl Drop for VisionEncoder {
 pub struct ImageEmbedding {
     handle: NonNull<c_void>,
     grid_thw: [usize; 3],
+    rows: usize,
     output_width: usize,
     flavor: Flavor,
 }
 
 impl ImageEmbedding {
     pub fn rows(&self) -> usize {
-        let [frames, height, width] = self.grid_thw;
-        frames * (height / MERGE_SIZE) * (width / MERGE_SIZE)
+        self.rows
     }
 
     /// Returns the temporal, height and width grid in unmerged patch units.
@@ -1964,5 +2213,146 @@ mod tests {
         let decoded = decode_rgb_bytes_checkerboard(&raw, DEFAULT_MAX_IMAGE_PIXELS).unwrap();
         assert_eq!((decoded.width, decoded.height), (1, 1));
         assert_eq!(decoded.pixels, vec![204, 204, 204]);
+    }
+
+    #[test]
+    fn deepseek41_vision_spec_grid_pad_chw_and_video_rejection() {
+        let dir = std::env::temp_dir().join(format!(
+            "vf-deepseek41-vision-spec-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{
+                "model_type": "deepseek_v41",
+                "hidden_size": 5120,
+                "image_token_id": 129264,
+                "vision_config": {
+                    "model_type": "deepseek_v41_vision",
+                    "num_hidden_layers": 32,
+                    "hidden_size": 1024,
+                    "num_attention_heads": 16,
+                    "intermediate_size": 2816,
+                    "patch_size": 14,
+                    "downsample_ratio": 3,
+                    "max_image_tokens": 1024,
+                    "min_pixels": 295936,
+                    "max_wh_ratio": null,
+                    "rope_theta": 10000.0
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"vision.patch_embed.proj.weight":"s1.safetensors","aligner.w2.weight":"s2.safetensors","image_start":"s3.safetensors","image_newline":"s3.safetensors","image_end":"s3.safetensors"}}"#,
+        )
+        .unwrap();
+
+        let spec = VisionSpec::load(&dir).unwrap();
+        assert_eq!(spec.flavor(), VisionFlavor::DeepSeek41);
+        assert_eq!(spec.output_width(), 5120);
+        assert_eq!(spec.shards().len(), 3);
+        assert_eq!(spec.vision_pad_tokens(), [129264, 129264]);
+        assert!(!spec.supports_video());
+        assert_eq!(spec.transient_vit_scratch_bytes(8, 1), 64 << 20);
+        assert_eq!(
+            spec.transient_vit_scratch_bytes(1024, 1),
+            1024 * 9 * 1024 * 32
+        );
+
+        // Golden closed-form resize assertions matching processing_deepseek_v41.py:71-160.
+        assert_eq!(spec.smart_resize(1920, 1080).unwrap(), (1708, 966));
+        assert_eq!(spec.image_tokens(1920, 1080).unwrap(), 968);
+        assert_eq!(spec.smart_resize(4000, 3000).unwrap(), (1512, 1134));
+        assert_eq!(spec.image_tokens(4000, 3000).unwrap(), 1001);
+
+        // With max_wh_ratio == null, 1400x140 (10:1) is not clamped to 6:1.
+        let (wide_w, wide_h) = spec.smart_resize(1400, 140).unwrap();
+        assert!(wide_w as f64 / wide_h as f64 > 9.0, "expected unclamped 10:1, got {wide_w}x{wide_h}");
+
+        // Video frames are rejected on DeepSeek-V4.1.
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let raw_png = decode_data_url(&format!("data:image/png;base64,{png_b64}")).unwrap();
+        assert!(spec
+            .prepare_video_frames_bytes(&[raw_png.as_slice()], DEFAULT_MAX_IMAGE_PIXELS, 256, 4096)
+            .is_err());
+
+        // < min_pixels upscales to >= min_pixels (295936) and aligns to 14.
+        let (up_w, up_h) = spec.smart_resize(64, 64).unwrap();
+        assert!(up_w % 14 == 0 && up_h % 14 == 0);
+        assert!((up_w * up_h) as u64 >= 295_936);
+        let [gh, gw] = spec.image_grid(64, 64).unwrap();
+        assert_eq!(spec.image_tokens(64, 64).unwrap(), gh.div_ceil(3) * (gw.div_ceil(3) + 1) + 2);
+
+        // > 1024 tokens shrinks cleanly under 1024, and extreme ratios stay bounded.
+        for (w, h) in [(4000usize, 3000usize), (1, 50_000), (50_000, 1)] {
+            let toks = spec.image_tokens(w, h).unwrap();
+            assert!(toks <= 1024 && toks >= 4, "({w}x{h}) yielded {toks} tokens");
+        }
+
+        // detail: "low" (512 tokens) caps the grid.
+        let (lw, lh, _, _) = preprocess::resize_for_model(
+            VisionFlavor::DeepSeek41,
+            &spec.processor,
+            4000,
+            3000,
+            &vec![128u8; 4000 * 3000 * 3],
+            Some(512),
+        )
+        .unwrap();
+        assert!(preprocess::deepseek41_tokens(lh / 14, lw / 14) <= 512);
+
+        // Centered gray (127, 127, 127) pad when aspect ratio differs slightly from 14-aligned canvas.
+        let mut rect_red = vec![0u8; 560 * 550 * 3];
+        for px in rect_red.chunks_exact_mut(3) {
+            px[0] = 255;
+            px[1] = 0;
+            px[2] = 0;
+        }
+        let (pw, ph, _, padded_rgb) = preprocess::resize_for_model(
+            VisionFlavor::DeepSeek41,
+            &spec.processor,
+            560,
+            550,
+            &rect_red,
+            None,
+        )
+        .unwrap();
+        assert_eq!((pw, ph), (560, 560));
+        // Top-left corner (0, 0) is padded with gray (127, 127, 127).
+        assert_eq!(&padded_rgb[0..3], &[127, 127, 127]);
+        let prepared = preprocess::pack_deepseek41(pw, ph, &padded_rgb, &spec.processor);
+        assert_eq!(prepared.grid, [ph / 14, pw / 14]);
+        assert_eq!(prepared.patches.len(), (ph / 14) * (pw / 14) * 3 * 14 * 14);
+        // CHW check on a 14x14 solid (255, 0, 128) image: channel 0 = +1.0, channel 1 = -1.0, channel 2 = (128/255-0.5)/0.5.
+        let mut solid = vec![0u8; 14 * 14 * 3];
+        for px in solid.chunks_exact_mut(3) {
+            px[0] = 255;
+            px[1] = 0;
+            px[2] = 128;
+        }
+        let chw = preprocess::pack_deepseek41(14, 14, &solid, &spec.processor);
+        assert_eq!(chw.patches.len(), 3 * 14 * 14);
+        assert!((chw.patches[0] - 1.0).abs() < 1e-6);
+        assert!((chw.patches[195] - 1.0).abs() < 1e-6);
+        assert!((chw.patches[196] - (-1.0)).abs() < 1e-6);
+        assert!((chw.patches[391] - (-1.0)).abs() < 1e-6);
+        assert!((chw.patches[392] - ((128.0 / 255.0 - 0.5) / 0.5)).abs() < 1e-6);
+
+        // Invalid rope_theta or mismatched pixel buffer length is rejected.
+        assert!(spec.preprocess_rgb(0, 14, &[]).is_err());
+        assert!(spec.preprocess_rgb(14, 14, &[0u8; 10]).is_err());
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"deepseek_v41","hidden_size":5120,"vision_config":{"model_type":"deepseek_v41_vision","rope_theta":5000.0}}"#,
+        )
+        .unwrap();
+        assert!(VisionSpec::load(&dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

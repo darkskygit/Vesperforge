@@ -1123,6 +1123,169 @@ void test_inkling2_vision_zero_ulp(const std::filesystem::path& work) {
         "\"exact_32x32_pos_zero_ulp\":true,\"pass\":true}\n");
 }
 
+void test_deepseek41_vision_zero_ulp(const std::filesystem::path& work) {
+    constexpr int layers = 2;
+    constexpr int hidden = 1024;
+    constexpr int inter = 2816;
+    constexpr int heads = 16;
+    constexpr int head_dim = 64;
+    constexpr int out_width = 5120;
+    constexpr float rms_eps = 1e-6f;
+    constexpr float rope_theta = 10000.0f;
+
+    auto make_bf16 = [](mx::Shape shape, float scale, float offset) {
+        size_t total = 1;
+        for (int d : shape) {
+            total *= static_cast<size_t>(d);
+        }
+        std::vector<float> vals(total);
+        for (size_t i = 0; i < total; ++i) {
+            vals[i] = offset + scale * std::sin(static_cast<float>(i % 257) * 0.11f + offset);
+        }
+        auto arr = mx::astype(mx::array(vals.data(), shape, mx::float32), mx::bfloat16);
+        mx::eval(arr);
+        return arr;
+    };
+
+    std::unordered_map<std::string, mx::array> s1;
+    std::unordered_map<std::string, mx::array> s2;
+    s1.emplace("vision.patch_embed.proj.weight", make_bf16({hidden, 588}, 0.02f, 0.004f));
+    s1.emplace("vision.patch_embed.proj.bias", make_bf16({hidden}, 0.01f, 0.0f));
+    for (int i = 0; i < layers; ++i) {
+        const std::string p = "vision.blocks." + std::to_string(i);
+        s1.emplace(p + ".norm1.weight", make_bf16({hidden}, 0.05f, 1.0f));
+        s1.emplace(p + ".norm2.weight", make_bf16({hidden}, 0.05f, 1.0f));
+        s1.emplace(p + ".attn.wqkv.weight", make_bf16({hidden * 3, hidden}, 0.02f, 0.001f * i));
+        s1.emplace(p + ".attn.wqkv.bias", make_bf16({hidden * 3}, 0.01f, 0.0f));
+        s1.emplace(p + ".attn.wo.weight", make_bf16({hidden, hidden}, 0.02f, -0.001f * i));
+        s1.emplace(p + ".attn.wo.bias", make_bf16({hidden}, 0.01f, 0.0f));
+        s1.emplace(p + ".ffn.w1.weight", make_bf16({inter * 2, hidden}, 0.02f, 0.002f));
+        s1.emplace(p + ".ffn.w2.weight", make_bf16({hidden, inter}, 0.02f, -0.002f));
+    }
+    s1.emplace("vision.norm.weight", make_bf16({hidden}, 0.05f, 1.0f));
+
+    s2.emplace("aligner.w1.weight", make_bf16({out_width, 9216}, 0.01f, 0.001f));
+    s2.emplace("aligner.w1.bias", make_bf16({out_width}, 0.01f, 0.0f));
+    s2.emplace("aligner.w2.weight", make_bf16({out_width, out_width}, 0.01f, -0.001f));
+    s2.emplace("aligner.w2.bias", make_bf16({out_width}, 0.01f, 0.0f));
+    s2.emplace("image_start", make_bf16({out_width}, 0.08f, 0.1f));
+    s2.emplace("image_newline", make_bf16({out_width}, 0.08f, -0.1f));
+    s2.emplace("image_end", make_bf16({out_width}, 0.08f, 0.2f));
+
+    uint64_t expected_bytes = 0;
+    std::unordered_map<std::string, mx::array> w;
+    for (const auto& [k, v] : s1) {
+        expected_bytes += static_cast<uint64_t>(v.nbytes());
+        w.emplace(k, v);
+    }
+    for (const auto& [k, v] : s2) {
+        expected_bytes += static_cast<uint64_t>(v.nbytes());
+        w.emplace(k, v);
+    }
+
+    const std::string p1 = (work / "ds41_vis_1.safetensors").string();
+    const std::string p2 = (work / "ds41_vis_2.safetensors").string();
+    mx::save_safetensors(p1, s1, {{"format", "mlx"}});
+    mx::save_safetensors(p2, s2, {{"format", "mlx"}});
+
+    char err[256]{};
+    const char* shards[2] = {p1.c_str(), p2.c_str()};
+    VfVision* vision = vf_deepseek41_vision_load(shards, 2, layers, out_width, err, sizeof(err));
+    require(vision != nullptr, std::string("vf_deepseek41_vision_load failed: ") + err);
+    require(vf_vision_weight_bytes(vision) == expected_bytes,
+            "DeepSeekV41Vision weight_bytes mismatch");
+
+    // Non-square grid with neither dimension divisible by 3: n_vit_h=4, n_vit_w=5 -> pad_h=2, pad_w=1 -> h_out=2, w_out=2 -> rows=8.
+    constexpr int gh = 4;
+    constexpr int gw = 5;
+    constexpr int n_seq = gh * gw;
+    constexpr int expected_rows = 1 + 2 * (2 + 1) + 1;
+    std::vector<float> patches(static_cast<size_t>(n_seq) * 588);
+    for (size_t i = 0; i < patches.size(); ++i) {
+        patches[i] = std::sin(static_cast<float>(i) * 0.013f);
+    }
+
+    VfImageEmbedding* emb = vf_deepseek41_vision_encode(
+        vision, patches.data(), patches.size(), gh, gw, err, sizeof(err));
+    require(emb != nullptr, std::string("vf_deepseek41_vision_encode failed: ") + err);
+    require(vf_vision_embedding_rows(emb) == static_cast<size_t>(expected_rows),
+            "DeepSeekV41Vision output row count mismatch");
+    std::vector<float> out(static_cast<size_t>(expected_rows) * out_width);
+    require(vf_vision_embedding_copy(emb, out.data(), out.size(), err, sizeof(err)),
+            std::string("DeepSeekV41Vision copy failed: ") + err);
+    vf_vision_embedding_free(emb);
+
+    // Independent reference forward.
+    auto lin_b = [&](const mx::array& in, const std::string& name) {
+        return mx::addmm(w.at(name + ".bias"), in, mx::transpose(w.at(name + ".weight")));
+    };
+    auto gelu_ref = [](const mx::array& x) {
+        auto s = [&](float v) { return mx::array(v, x.dtype()); };
+        return x * (s(1.0f) + mx::erf(x / s(1.4142135623730951f))) / s(2.0f);
+    };
+    auto rope_hs = [](const mx::array& t, const mx::array& c, const mx::array& s) {
+        auto tf = mx::astype(t, mx::float32);
+        auto h = mx::split(tf, 2, -1);
+        return mx::astype(mx::concatenate({h[0] * c - h[1] * s, h[1] * c + h[0] * s}, -1), t.dtype());
+    };
+    auto x = lin_b(
+        mx::astype(mx::array(patches.data(), {n_seq, 588}, mx::float32),
+                   w.at("vision.patch_embed.proj.weight").dtype()),
+        "vision.patch_embed.proj");
+    std::vector<float> hp(n_seq), wp(n_seq);
+    for (int r = 0; r < gh; ++r) {
+        for (int c = 0; c < gw; ++c) {
+            hp[static_cast<size_t>(r * gw + c)] = static_cast<float>(r);
+            wp[static_cast<size_t>(r * gw + c)] = static_cast<float>(c);
+        }
+    }
+    auto inv = 1.0f / mx::power(mx::array(rope_theta), mx::arange(0, 32, 2, mx::float32) / 32.0f);
+    auto freqs = mx::concatenate({mx::outer(mx::array(hp.data(), {n_seq}, mx::float32), inv),
+                                  mx::outer(mx::array(wp.data(), {n_seq}, mx::float32), inv)},
+                                 -1);
+    auto cos_r = mx::reshape(mx::cos(freqs), {1, 1, n_seq, 32});
+    auto sin_r = mx::reshape(mx::sin(freqs), {1, 1, n_seq, 32});
+    for (int i = 0; i < layers; ++i) {
+        const std::string p = "vision.blocks." + std::to_string(i);
+        auto h = mx::fast::rms_norm(x, w.at(p + ".norm1.weight"), rms_eps);
+        auto qkv = mx::split(lin_b(h, p + ".attn.wqkv"), 3, -1);
+        auto q = rope_hs(mx::transpose(mx::reshape(qkv[0], {1, n_seq, heads, head_dim}), {0, 2, 1, 3}),
+                         cos_r, sin_r);
+        auto k = rope_hs(mx::transpose(mx::reshape(qkv[1], {1, n_seq, heads, head_dim}), {0, 2, 1, 3}),
+                         cos_r, sin_r);
+        auto v = mx::transpose(mx::reshape(qkv[2], {1, n_seq, heads, head_dim}), {0, 2, 1, 3});
+        auto a = mx::fast::scaled_dot_product_attention(q, k, v, 0.125f);
+        a = mx::reshape(mx::transpose(a, {0, 2, 1, 3}), {n_seq, hidden});
+        x = x + lin_b(a, p + ".attn.wo");
+        auto h2 = mx::fast::rms_norm(x, w.at(p + ".norm2.weight"), rms_eps);
+        auto gu = mx::split(mx::matmul(h2, mx::transpose(w.at(p + ".ffn.w1.weight"))), 2, -1);
+        x = x + mx::matmul((gu[0] * mx::sigmoid(gu[0])) * gu[1],
+                           mx::transpose(w.at(p + ".ffn.w2.weight")));
+    }
+    x = mx::fast::rms_norm(x, w.at("vision.norm.weight"), rms_eps);
+    x = mx::reshape(x, {gh, gw, hidden});
+    x = mx::pad(x, {{0, 2}, {0, 1}, {0, 0}}, mx::array(0.0f, x.dtype()));
+    x = mx::reshape(mx::transpose(mx::reshape(x, {2, 3, 2, 3, hidden}), {0, 2, 4, 1, 3}), {4, 9216});
+    x = lin_b(gelu_ref(lin_b(x, "aligner.w1")), "aligner.w2");
+    auto grid = mx::reshape(x, {2, 2, out_width});
+    auto nl = mx::broadcast_to(mx::reshape(w.at("image_newline"), {1, 1, out_width}), {2, 1, out_width});
+    auto body = mx::reshape(mx::concatenate({grid, nl}, 1), {6, out_width});
+    auto ref = mx::concatenate({mx::reshape(w.at("image_start"), {1, out_width}), body,
+                                mx::reshape(w.at("image_end"), {1, out_width})},
+                               0);
+    auto ref_f32 = mx::contiguous(mx::astype(ref, mx::float32));
+    mx::eval(ref_f32);
+    require(ref_f32.size() == out.size() &&
+                std::memcmp(ref_f32.data<float>(), out.data(), out.size() * sizeof(float)) == 0,
+            "DeepSeekV41Vision 4x5 output diverged from independent reference");
+
+    vf_vision_free(vision);
+    std::filesystem::remove(p1);
+    std::filesystem::remove(p2);
+
+    std::printf("{\"case\":\"deepseek41_vision\",\"non_square_4x5_zero_ulp\":true,\"pass\":true}\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1136,6 +1299,7 @@ int main(int argc, char** argv) {
         test_checkerboard_rgba_decode();
         test_generalized_qwen_vision_and_grid_t_parity(std::filesystem::path(argv[1]));
         test_inkling2_vision_zero_ulp(std::filesystem::path(argv[1]));
+        test_deepseek41_vision_zero_ulp(std::filesystem::path(argv[1]));
         std::printf("{\"status\":\"pass\"}\n");
         return 0;
     } catch (const std::exception& failure) {

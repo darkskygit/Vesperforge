@@ -617,6 +617,9 @@ struct VfVision {
     virtual mx::array encode_inkling2(const mx::array&, int, int) const {
         throw std::invalid_argument("Vision tower is not an Inkling-2 vision encoder");
     }
+    virtual mx::array encode_deepseek41(const mx::array&, int, int) const {
+        throw std::invalid_argument("Vision tower is not a DeepSeek-V4.1 vision encoder");
+    }
     virtual uint64_t weight_bytes() const = 0;
 };
 
@@ -1066,6 +1069,198 @@ struct Inkling2Vision final : VfVision {
     }
 };
 
+struct DeepSeekV41Vision final : VfVision {
+    static constexpr int kHidden = 1024;
+    static constexpr int kHeads = 16;
+    static constexpr int kHeadDim = 64;
+    static constexpr int kInter = 2816;
+    static constexpr int kPatchDim = 588;
+    static constexpr int kDownsample = 3;
+    static constexpr int kAlignerIn = 9216;
+    static constexpr float kRmsEps = 1e-6f;
+    static constexpr float kRopeTheta = 10000.0f;
+
+    struct Block {
+        mx::array norm1;
+        mx::array norm2;
+        Linear wqkv;
+        Linear wo;
+        mx::array w1_w;
+        mx::array w2_w;
+
+        Block(const Weights& weights, const std::string& prefix)
+            : norm1(weight(weights, prefix + ".norm1.weight", {kHidden})),
+              norm2(weight(weights, prefix + ".norm2.weight", {kHidden})),
+              wqkv(weights, prefix + ".attn.wqkv", kHidden, kHidden * 3),
+              wo(weights, prefix + ".attn.wo", kHidden, kHidden),
+              w1_w(weight(weights, prefix + ".ffn.w1.weight", {kInter * 2, kHidden})),
+              w2_w(weight(weights, prefix + ".ffn.w2.weight", {kHidden, kInter})) {}
+
+        void collect(std::vector<mx::array>& out) const {
+            out.push_back(norm1);
+            out.push_back(norm2);
+            out.push_back(wqkv.transposed_weight);
+            out.push_back(wqkv.bias);
+            out.push_back(wo.transposed_weight);
+            out.push_back(wo.bias);
+            out.push_back(w1_w);
+            out.push_back(w2_w);
+        }
+
+        static mx::array apply_rope_half_split(
+            const mx::array& t, const mx::array& cos_r, const mx::array& sin_r) {
+            auto tf = mx::astype(t, mx::float32);
+            auto halves = mx::split(tf, 2, -1);
+            auto r1 = halves[0] * cos_r - halves[1] * sin_r;
+            auto r2 = halves[1] * cos_r + halves[0] * sin_r;
+            return mx::astype(mx::concatenate({r1, r2}, -1), t.dtype());
+        }
+
+        mx::array operator()(
+            const mx::array& x, const mx::array& cos_r, const mx::array& sin_r) const {
+            const int n_seq = x.shape(0);
+            auto h = mx::fast::rms_norm(x, norm1, kRmsEps);
+            auto qkv = mx::split(wqkv(h), 3, -1);
+            auto q = mx::transpose(mx::reshape(qkv[0], {1, n_seq, kHeads, kHeadDim}), {0, 2, 1, 3});
+            auto k = mx::transpose(mx::reshape(qkv[1], {1, n_seq, kHeads, kHeadDim}), {0, 2, 1, 3});
+            auto v = mx::transpose(mx::reshape(qkv[2], {1, n_seq, kHeads, kHeadDim}), {0, 2, 1, 3});
+            q = apply_rope_half_split(q, cos_r, sin_r);
+            k = apply_rope_half_split(k, cos_r, sin_r);
+            auto attn = mx::fast::scaled_dot_product_attention(q, k, v, 0.125f);
+            attn = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {n_seq, kHidden});
+            auto res = x + wo(attn);
+
+            auto h2 = mx::fast::rms_norm(res, norm2, kRmsEps);
+            auto gu = mx::matmul(h2, mx::transpose(w1_w));
+            auto parts = mx::split(gu, 2, -1);
+            auto act = (parts[0] * mx::sigmoid(parts[0])) * parts[1];
+            return res + mx::matmul(act, mx::transpose(w2_w));
+        }
+    };
+
+    static mx::array load_delim(const Weights& weights, const std::string& name, int out_w) {
+        auto it = weights.find(name);
+        if (it == weights.end()) {
+            throw std::runtime_error("Missing DeepSeek-V4.1 vision tensor " + name);
+        }
+        const auto& a = it->second;
+        if (a.shape() == mx::Shape{out_w}) {
+            return a;
+        }
+        if (a.shape() == mx::Shape{1, out_w}) {
+            return mx::reshape(a, {out_w});
+        }
+        throw std::runtime_error("Unexpected shape for DeepSeek-V4.1 vision tensor " + name);
+    }
+
+    int output_width;
+    Linear patch_embed;
+    std::vector<Block> blocks;
+    mx::array norm_w;
+    Linear aligner_w1;
+    Linear aligner_w2;
+    mx::array image_start;
+    mx::array image_newline;
+    mx::array image_end;
+    uint64_t resident_bytes_ = 0;
+
+    DeepSeekV41Vision(const Weights& weights, int num_layers, int out_w)
+        : output_width(out_w),
+          patch_embed(weights, "vision.patch_embed.proj", kPatchDim, kHidden),
+          norm_w(weight(weights, "vision.norm.weight", {kHidden})),
+          aligner_w1(weights, "aligner.w1", kAlignerIn, out_w),
+          aligner_w2(weights, "aligner.w2", out_w, out_w),
+          image_start(load_delim(weights, "image_start", out_w)),
+          image_newline(load_delim(weights, "image_newline", out_w)),
+          image_end(load_delim(weights, "image_end", out_w)) {
+        blocks.reserve(static_cast<size_t>(num_layers));
+        for (int i = 0; i < num_layers; ++i) {
+            blocks.emplace_back(weights, "vision.blocks." + std::to_string(i));
+        }
+        std::vector<mx::array> all;
+        all.push_back(patch_embed.transposed_weight);
+        all.push_back(patch_embed.bias);
+        for (const auto& blk : blocks) {
+            blk.collect(all);
+        }
+        all.push_back(norm_w);
+        all.push_back(aligner_w1.transposed_weight);
+        all.push_back(aligner_w1.bias);
+        all.push_back(aligner_w2.transposed_weight);
+        all.push_back(aligner_w2.bias);
+        all.push_back(image_start);
+        all.push_back(image_newline);
+        all.push_back(image_end);
+        mx::eval(all);
+        uint64_t total = 0;
+        for (const auto& arr : all) {
+            total += static_cast<uint64_t>(arr.nbytes());
+        }
+        resident_bytes_ = total;
+    }
+
+    uint64_t weight_bytes() const override { return resident_bytes_; }
+
+    mx::array operator()(const PreparedImage&) const override {
+        throw std::runtime_error("DeepSeek-V4.1 vision requires vf_deepseek41_vision_encode");
+    }
+
+    mx::array encode_deepseek41(const mx::array& input, int n_vit_h, int n_vit_w) const override {
+        const int n_seq = n_vit_h * n_vit_w;
+        auto x = patch_embed(mx::astype(input, patch_embed.transposed_weight.dtype()));
+
+        // 2D half-split RoPE: dim=32 (16 H frequencies + 16 W frequencies), 0-indexed (y, x).
+        std::vector<float> hpos(static_cast<size_t>(n_seq));
+        std::vector<float> wpos(static_cast<size_t>(n_seq));
+        size_t idx = 0;
+        for (int r = 0; r < n_vit_h; ++r) {
+            for (int c = 0; c < n_vit_w; ++c) {
+                hpos[idx] = static_cast<float>(r);
+                wpos[idx] = static_cast<float>(c);
+                ++idx;
+            }
+        }
+        constexpr int half_dim = kHeadDim / 2;
+        auto inv_freq = 1.0f / mx::power(
+            mx::array(kRopeTheta),
+            mx::arange(0, half_dim, 2, mx::float32) / static_cast<float>(half_dim));
+        auto fh = mx::outer(mx::array(hpos.data(), {n_seq}, mx::float32), inv_freq);
+        auto fw = mx::outer(mx::array(wpos.data(), {n_seq}, mx::float32), inv_freq);
+        auto freqs = mx::concatenate({fh, fw}, -1);
+        auto cos_r = mx::reshape(mx::cos(freqs), {1, 1, n_seq, half_dim});
+        auto sin_r = mx::reshape(mx::sin(freqs), {1, 1, n_seq, half_dim});
+
+        for (const auto& blk : blocks) {
+            x = blk(x, cos_r, sin_r);
+        }
+        x = mx::fast::rms_norm(x, norm_w, kRmsEps);
+
+        // Aligner: zero-pad right/bottom to multiple of 3, channel-major reshape -> w1 -> erf GELU -> w2.
+        const int h_out = (n_vit_h + kDownsample - 1) / kDownsample;
+        const int w_out = (n_vit_w + kDownsample - 1) / kDownsample;
+        const int pad_h = h_out * kDownsample - n_vit_h;
+        const int pad_w = w_out * kDownsample - n_vit_w;
+        x = mx::reshape(x, {n_vit_h, n_vit_w, kHidden});
+        if (pad_h > 0 || pad_w > 0) {
+            x = mx::pad(x, {{0, pad_h}, {0, pad_w}, {0, 0}}, mx::array(0.0f, x.dtype()));
+        }
+        x = mx::reshape(x, {h_out, kDownsample, w_out, kDownsample, kHidden});
+        x = mx::transpose(x, {0, 2, 4, 1, 3});
+        x = mx::reshape(x, {h_out * w_out, kAlignerIn});
+        x = aligner_w2(gelu({aligner_w1(x)})[0]);
+
+        // Assemble full visual span: [image_start, row_0, image_newline, ..., row_{h-1}, image_newline, image_end].
+        auto grid = mx::reshape(x, {h_out, w_out, output_width});
+        auto nl = mx::broadcast_to(
+            mx::reshape(mx::astype(image_newline, grid.dtype()), {1, 1, output_width}),
+            {h_out, 1, output_width});
+        auto rows_with_nl = mx::reshape(mx::concatenate({grid, nl}, 1), {h_out * (w_out + 1), output_width});
+        auto start_row = mx::reshape(mx::astype(image_start, grid.dtype()), {1, output_width});
+        auto end_row = mx::reshape(mx::astype(image_end, grid.dtype()), {1, output_width});
+        return mx::concatenate({start_row, rows_with_nl, end_row}, 0);
+    }
+};
+
 struct VfImageEmbedding {
     mx::array values;
 };
@@ -1173,6 +1368,51 @@ VfVision* vf_inkling2_vision_load(
         return new Inkling2Vision(
             weights, static_cast<int>(num_hidden_layers), actual, layer_norm_eps, rope_theta,
             projector_bias);
+    } catch (const std::exception& failure) {
+        set_error(error, error_capacity, failure);
+        return nullptr;
+    }
+}
+
+VfVision* vf_deepseek41_vision_load(
+    const char* const* shards, size_t count, uint32_t num_hidden_layers, uint32_t output_width,
+    char* error, size_t error_capacity) {
+    try {
+        if (!shards || count == 0) {
+            throw std::invalid_argument("DeepSeek-V4.1 vision loader received no checkpoint shards");
+        }
+        if (num_hidden_layers == 0 || num_hidden_layers > 64) {
+            throw std::invalid_argument("Unsupported DeepSeek-V4.1 vision layer count");
+        }
+        Weights weights;
+        for (size_t i = 0; i < count; ++i) {
+            if (!shards[i] || shards[i][0] == '\0') {
+                throw std::invalid_argument("DeepSeek-V4.1 vision loader received an empty shard path");
+            }
+            auto [tensors, metadata] = mx::load_safetensors(shards[i], mx::Device::cpu);
+            for (auto& [name, value] : tensors) {
+                if (name.starts_with("vision.") || name.starts_with("aligner.") ||
+                    name == "image_start" || name == "image_newline" || name == "image_end") {
+                    weights.emplace(std::move(name), std::move(value));
+                }
+            }
+        }
+        if (weights.empty()) {
+            throw std::runtime_error("DeepSeek-V4.1 vision tensors are missing");
+        }
+        const auto w2 = weights.find("aligner.w2.weight");
+        if (w2 == weights.end() || w2->second.ndim() != 2) {
+            throw std::runtime_error("Missing or incompatible DeepSeek-V4.1 tensor aligner.w2.weight");
+        }
+        const int actual = w2->second.shape(0);
+        if (actual <= 0 || (actual % 2) != 0) {
+            throw std::runtime_error("Unsupported DeepSeek-V4.1 vision output width " +
+                                     std::to_string(actual));
+        }
+        if (output_width != 0 && static_cast<int>(output_width) != actual) {
+            throw std::runtime_error("DeepSeek-V4.1 vision output width mismatch");
+        }
+        return new DeepSeekV41Vision(weights, static_cast<int>(num_hidden_layers), actual);
     } catch (const std::exception& failure) {
         set_error(error, error_capacity, failure);
         return nullptr;
@@ -1360,6 +1600,41 @@ VfImageEmbedding* vf_inkling2_vision_encode(
         set_error(error, error_capacity, failure);
         return nullptr;
     }
+}
+
+VfImageEmbedding* vf_deepseek41_vision_encode(
+    const VfVision* vision, const float* pixels, size_t pixel_count,
+    uint32_t grid_h, uint32_t grid_w, char* error, size_t error_capacity) {
+    try {
+        if (!vision || !pixels) {
+            throw std::invalid_argument("DeepSeek-V4.1 vision encode received a null buffer pointer");
+        }
+        if (grid_h == 0 || grid_w == 0) {
+            throw std::invalid_argument("Invalid DeepSeek-V4.1 vision grid dimensions");
+        }
+        const size_t h = static_cast<size_t>(grid_h);
+        const size_t w = static_cast<size_t>(grid_w);
+        constexpr size_t patch_elems = 3ull * 14ull * 14ull;
+        if (h > SIZE_MAX / w || h * w > static_cast<size_t>(INT32_MAX) ||
+            h * w > SIZE_MAX / patch_elems || pixel_count != h * w * patch_elems) {
+            throw std::invalid_argument("DeepSeek-V4.1 vision encode buffer length mismatch");
+        }
+        const int count = static_cast<int>(h * w);
+        mx::array input(pixels, {count, static_cast<int>(patch_elems)}, mx::float32);
+        auto values = vision->encode_deepseek41(input, static_cast<int>(grid_h), static_cast<int>(grid_w));
+        mx::eval(values);
+        return new VfImageEmbedding{std::move(values)};
+    } catch (const std::exception& failure) {
+        set_error(error, error_capacity, failure);
+        return nullptr;
+    }
+}
+
+size_t vf_vision_embedding_rows(const VfImageEmbedding* embedding) {
+    if (!embedding || embedding->values.ndim() < 1) {
+        return 0;
+    }
+    return static_cast<size_t>(embedding->values.shape(0));
 }
 
 void vf_vision_embedding_free(VfImageEmbedding* embedding) {

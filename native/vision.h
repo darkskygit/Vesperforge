@@ -35,6 +35,13 @@ VfVision* vf_inkling2_vision_load(
     bool projector_bias,
     char* error,
     size_t error_capacity);
+VfVision* vf_deepseek41_vision_load(
+    const char* const* shards,
+    size_t count,
+    uint32_t num_hidden_layers,
+    uint32_t output_width,
+    char* error,
+    size_t error_capacity);
 uint64_t vf_vision_weight_bytes(const VfVision* vision);
 void vf_vision_free(VfVision* vision);
 
@@ -108,6 +115,16 @@ VfImageEmbedding* vf_inkling2_vision_encode(
     char* error,
     size_t error_capacity);
 
+VfImageEmbedding* vf_deepseek41_vision_encode(
+    const VfVision* vision,
+    const float* pixels,
+    size_t pixel_count,
+    uint32_t grid_h,
+    uint32_t grid_w,
+    char* error,
+    size_t error_capacity);
+
+size_t vf_vision_embedding_rows(const VfImageEmbedding* embedding);
 void vf_vision_embedding_free(VfImageEmbedding* embedding);
 bool vf_vision_embedding_copy(
     const VfImageEmbedding* embedding,
