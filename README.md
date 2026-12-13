@@ -10,8 +10,8 @@ interpreter or virtual environment.
 
 <!-- benchmarks:hero -->
 On a single 256 GB Mac Studio, Vesperforge runs Qwen4-35B-A3B at 1M context.
-It prefills at `6,859 tok/s` and decodes at `264.1 tok/s` in one session.
-Four 1M-token sessions reach `357.2 tok/s`, `30.3×` the throughput of [oMLX Lightning](https://github.com/jundot/omlx).
+It prefills at `7,481 tok/s` and decodes at `253.6 tok/s` in one session.
+Four 1M-token sessions reach `361.6 tok/s`, `30.6×` the throughput of [oMLX Lightning](https://github.com/jundot/omlx).
 Built on [Apple MLX](https://github.com/ml-explore/mlx) with select Metal kernels adapted
 from [oMLX](https://github.com/jundot/omlx) (see [THIRD_PARTY.md](THIRD_PARTY.md)),
 Vesperforge runs bit-exact fused kernels by default (`--precision auto`), with
@@ -208,12 +208,12 @@ fixed-length prompts. The retained `512K` and `1M` points use 4× YaRN, with
 <!-- benchmarks:m5-ultra-text -->
 | Model | Format | Ctx | W | Runtime | Prefill tok/s | TG tok/s | E2E s | TTFT s | Memory GiB |
 | --- | --- | --- | --: | --- | --: | --: | --: | --: | --: |
-| Qwen4-35B-A3B | SafeTensors | 1M | 1 | Vesperforge | 6,859.4 | 264.1 (280.7) | 152.1 | 151.6 | 64.2 |
+| Qwen4-35B-A3B | SafeTensors | 1M | 1 | Vesperforge | 7,480.8 | 253.6 (261.4) | 139.5 | 139.0 | 64.6 |
 | Qwen4-35B-A3B | SafeTensors | 1M | 1 | oMLX | 6,522.6 | 90.5 | 160.8 | 159.4 | 96.4 |
 | Qwen4-35B-A3B | SafeTensors | 1M | 1 | oMLX Lightning | 6,147.1 | 61.3 | 171.3 | 169.2 | 84.0 |
 | Qwen4-35B-A3B | SafeTensors | 1M | 1 | `inferd 0.7.3` (`exact`, BF16 KV) | 2,208.1 | 114.6 | 472.1 | 471.0 | 187.2 |
 | Qwen4-35B-A3B | SafeTensors | 1M | 1 | `inferd 0.7.3` (`fast`, 8-bit KV) | 2,214.9 | 114.8 | 470.7 | 469.6 | 181.7 |
-| Qwen4-35B-A3B | SafeTensors | 1M | 4 | Vesperforge | 6,336.8 | 357.2 (365.1) | 657.9 | 656.5 / 656.5 | 131.7 |
+| Qwen4-35B-A3B | SafeTensors | 1M | 4 | Vesperforge | 7,498.4 | 361.6 (365.6) | 556.2 | 554.8 / 554.8 | 132.3 |
 | Qwen4-35B-A3B | SafeTensors | 1M | 4 | oMLX | n/a | n/a | n/a | n/a | >218 (aborted) |
 | Qwen4-35B-A3B | SafeTensors | 1M | 4 | oMLX Lightning | 6,041.8 | 11.8 (16.9) | 715.0 | 672.0 / 688.5 | 183.7 |
 | Qwen4-35B-A3B | GGUF | 1M | 1 | Vesperforge | 6,522.5 | 90.8 (92.5) | 160.8 | 159.4 | 63.6 |
