@@ -32,6 +32,188 @@ pub fn hit_test(regions: &[HitRegion], x: f32, y: f32) -> Option<&HitRegion> {
     regions.iter().rev().find(|r| r.rect.contains(x, y))
 }
 
+/// Eased interactive state for one hit region.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct ControlMotion {
+    pub hover: f32,
+    pub press: f32,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+struct MotionTrack {
+    hover: f32,
+    press: f32,
+}
+
+/// Tracks pointer hover, press and smooth transition progress per hit id.
+/// Zero work runs once every active track reaches its target.
+#[derive(Clone, Debug, Default)]
+pub struct InteractionState {
+    hovered_id: Option<String>,
+    pressed_id: Option<String>,
+    tracks: BTreeMap<String, MotionTrack>,
+    last_tick_ms: Option<u64>,
+    reduced_motion: bool,
+}
+
+impl InteractionState {
+    const HOVER_MS: f32 = 120.0;
+    const PRESS_MS: f32 = 80.0;
+
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.reduced_motion = reduced;
+        if reduced {
+            self.snap_all();
+        }
+    }
+
+    pub fn hovered_id(&self) -> Option<&str> {
+        self.hovered_id.as_deref()
+    }
+
+    pub fn pressed_id(&self) -> Option<&str> {
+        self.pressed_id.as_deref()
+    }
+
+    /// Updates hovered target and seeds a transition track if changed. Returns `true` if state changed.
+    pub fn set_hovered(&mut self, id: Option<String>, now_ms: u64) -> bool {
+        if self.hovered_id == id {
+            return false;
+        }
+        self.tick(now_ms);
+        self.hovered_id = id.clone();
+        if let Some(id) = id {
+            let entry = self.tracks.entry(id).or_default();
+            if self.reduced_motion {
+                entry.hover = 1.0;
+            }
+        }
+        if self.reduced_motion {
+            self.snap_all();
+        }
+        true
+    }
+
+    /// Updates pressed target and seeds a transition track if changed. Returns `true` if state changed.
+    pub fn set_pressed(&mut self, id: Option<String>, now_ms: u64) -> bool {
+        if self.pressed_id == id {
+            return false;
+        }
+        self.tick(now_ms);
+        self.pressed_id = id.clone();
+        if let Some(id) = id {
+            let entry = self.tracks.entry(id).or_default();
+            if self.reduced_motion {
+                entry.press = 1.0;
+            }
+        }
+        if self.reduced_motion {
+            self.snap_all();
+        }
+        true
+    }
+
+    /// Clears hover and press when the pointer leaves the viewport.
+    pub fn clear_pointer(&mut self, now_ms: u64) -> bool {
+        let changed = self.hovered_id.is_some() || self.pressed_id.is_some();
+        if !changed {
+            return false;
+        }
+        self.tick(now_ms);
+        self.hovered_id = None;
+        self.pressed_id = None;
+        if self.reduced_motion {
+            self.snap_all();
+        }
+        true
+    }
+
+    fn snap_all(&mut self) {
+        let hovered = self.hovered_id.clone();
+        let pressed = self.pressed_id.clone();
+        self.tracks.retain(|id, track| {
+            track.hover = if hovered.as_deref() == Some(id.as_str()) {
+                1.0
+            } else {
+                0.0
+            };
+            track.press = if pressed.as_deref() == Some(id.as_str()) {
+                1.0
+            } else {
+                0.0
+            };
+            track.hover > 0.0 || track.press > 0.0
+        });
+    }
+
+    /// Advances all active hover/press tracks to `now_ms`.
+    pub fn tick(&mut self, now_ms: u64) {
+        let dt_ms = self
+            .last_tick_ms
+            .map_or(16.0, |prev| now_ms.saturating_sub(prev).min(100) as f32);
+        self.last_tick_ms = Some(now_ms);
+        if self.reduced_motion {
+            self.snap_all();
+            return;
+        }
+        let dh = (dt_ms / Self::HOVER_MS).max(0.0);
+        let dp = (dt_ms / Self::PRESS_MS).max(0.0);
+        let hovered = self.hovered_id.as_deref();
+        let pressed = self.pressed_id.as_deref();
+        self.tracks.retain(|id, track| {
+            let target_h = if hovered == Some(id.as_str()) { 1.0 } else { 0.0 };
+            let target_p = if pressed == Some(id.as_str()) { 1.0 } else { 0.0 };
+            track.hover = approach(track.hover, target_h, dh);
+            track.press = approach(track.press, target_p, dp);
+            track.hover > 0.001 || track.press > 0.001 || target_h > 0.0 || target_p > 0.0
+        });
+    }
+
+    /// Returns `true` while any track is still moving toward its target.
+    pub fn is_animating(&self) -> bool {
+        if self.reduced_motion {
+            return false;
+        }
+        let hovered = self.hovered_id.as_deref();
+        let pressed = self.pressed_id.as_deref();
+        self.tracks.iter().any(|(id, track)| {
+            let target_h = if hovered == Some(id.as_str()) { 1.0 } else { 0.0 };
+            let target_p = if pressed == Some(id.as_str()) { 1.0 } else { 0.0 };
+            (track.hover - target_h).abs() > 0.001 || (track.press - target_p).abs() > 0.001
+        })
+    }
+
+    /// Produces a compact map of currently non-zero eased control motions for `SceneBuilder`.
+    pub fn snapshot(&self) -> BTreeMap<String, ControlMotion> {
+        let mut out = BTreeMap::new();
+        for (id, track) in &self.tracks {
+            if track.hover > 0.001 || track.press > 0.001 {
+                out.insert(
+                    id.clone(),
+                    ControlMotion {
+                        hover: ease_out_cubic(track.hover),
+                        press: ease_out_cubic(track.press),
+                    },
+                );
+            }
+        }
+        out
+    }
+}
+
+fn approach(current: f32, target: f32, delta: f32) -> f32 {
+    if current < target {
+        (current + delta).min(target)
+    } else {
+        (current - delta).max(target)
+    }
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
+}
+
 /// Normalized keyboard chord (`Mod` is Cmd on macOS and Ctrl elsewhere).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct KeyChord {

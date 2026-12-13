@@ -22,6 +22,7 @@ let addressLoad = null;
 let addressGeneration = 0;
 let reconnectTimer = null;
 let frameTimer = null;
+let frameRaf = null;
 let reconnectSeconds = 1;
 let scheduledWidthCorrection = null;
 let imeComposing = false;
@@ -47,9 +48,26 @@ function effectiveDark() {
 }
 let glassFrameBudget = null;
 let glassLastCost = 0;
+let glassWarmupFrames = 0;
+let glassSlowStreak = 0;
 let autoGlassTooSlow = false;
 const SANS_FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif';
 const MONO_FONT = 'ui-monospace, "SF Mono", Menlo, Consolas, monospace';
+const fontMetricsCache = new Map();
+
+function fontCapHeight(c, size) {
+  const key = c.font;
+  let cap = fontMetricsCache.get(key);
+  if (cap === undefined) {
+    const m = c.measureText("H");
+    cap = (typeof m.actualBoundingBoxAscent === "number" && m.actualBoundingBoxAscent > 0)
+      ? m.actualBoundingBoxAscent
+      : size * 0.72;
+    if (fontMetricsCache.size >= 256) fontMetricsCache.clear();
+    fontMetricsCache.set(key, cap);
+  }
+  return cap;
+}
 
 function canvasFont(size, mono, weight, italic) {
   return `${italic ? "italic " : ""}${weight} ${size}px ${mono ? MONO_FONT : SANS_FONT}`;
@@ -237,11 +255,22 @@ function renderFrame(widthCorrection) {
   }
   window.clearTimeout(frameTimer);
   frameTimer = null;
+  if (frameRaf !== null) {
+    window.cancelAnimationFrame(frameRaf);
+    frameRaf = null;
+  }
   if (typeof frame.next_timer_ms === "number" && frame.next_timer_ms > 0) {
-    frameTimer = window.setTimeout(() => {
-      frameTimer = null;
-      dispatchAndExecute({ type: "tick", now_ms: Math.floor(performance.now()) });
-    }, frame.next_timer_ms);
+    if (frame.next_timer_ms <= 20) {
+      frameRaf = window.requestAnimationFrame(() => {
+        frameRaf = null;
+        dispatchAndExecute({ type: "tick", now_ms: Math.floor(performance.now()) });
+      });
+    } else {
+      frameTimer = window.setTimeout(() => {
+        frameTimer = null;
+        dispatchAndExecute({ type: "tick", now_ms: Math.floor(performance.now()) });
+      }, frame.next_timer_ms);
+    }
   }
 
   ctx.save();
@@ -250,10 +279,10 @@ function renderFrame(widthCorrection) {
 
   syncSceneImages(frame.scene.commands);
   const missingWidths = [];
-  drawScene(frame.scene.commands, dpr, missingWidths);
+  const glassCost = drawScene(frame.scene.commands, dpr, missingWidths);
   ctx.restore();
-  if (glassMode === "auto" && glassCache) {
-    glassLastCost = realNow() - started;
+  if (glassMode === "auto" && glassCache && glassCost != null) {
+    glassLastCost = glassCost;
     checkGlassBudget();
   }
 
@@ -403,17 +432,43 @@ function drawRoundedRect(c, rect, radius) {
 }
 
 const GLASS_PAD = 22;
-const GLASS_DOWNSAMPLE = 12;
+const GLASS_DOWNSAMPLE = 10;
+const GLASS_FILTER_SUPPORTED = (() => {
+  try {
+    const probe = document.createElement("canvas").getContext("2d");
+    if (!probe || !("filter" in probe)) return false;
+    probe.filter = "blur(2px)";
+    return probe.filter === "blur(2px)";
+  } catch (_) {
+    return false;
+  }
+})();
 const GLASS_STYLE = {
   light: {
+    tint: {
+      thin: "rgba(250, 252, 254, 0.42)",
+      regular: "rgba(250, 252, 254, 0.58)",
+      thick: "rgba(249, 250, 252, 0.84)",
+    },
     edge: ["rgba(255, 255, 255, 0.95)", "rgba(255, 255, 255, 0.30)"],
+    hair: "rgba(21, 26, 31, 0.10)",
+    solidBg: "#FFFFFF",
+    solidSep: "rgba(21, 26, 31, 0.14)",
     saturation: 1.6,
     regular: [[0.5, 1, 0.10], [4, 14, 0.09]],
     thick: [[1, 2, 0.10], [14, 40, 0.17]],
     shadow: "13, 23, 32",
   },
   dark: {
+    tint: {
+      thin: "rgba(41, 46, 52, 0.40)",
+      regular: "rgba(39, 44, 49, 0.56)",
+      thick: "rgba(34, 39, 44, 0.84)",
+    },
     edge: ["rgba(255, 255, 255, 0.22)", "rgba(255, 255, 255, 0.05)"],
+    hair: "rgba(0, 0, 0, 0.42)",
+    solidBg: "#21252A",
+    solidSep: "rgba(255, 255, 255, 0.14)",
     saturation: 1.5,
     regular: [[0.5, 1, 0.40], [6, 18, 0.34]],
     thick: [[1, 2, 0.40], [16, 44, 0.50]],
@@ -425,6 +480,8 @@ export function setGlassMode(mode) {
   if (!["auto", "translucent", "solid"].includes(mode) || mode === glassMode) return;
   glassMode = mode;
   autoGlassTooSlow = false;
+  glassWarmupFrames = 0;
+  glassSlowStreak = 0;
   scheduleRender();
 }
 
@@ -438,10 +495,24 @@ function checkGlassBudget() {
         checkGlassBudget();
       });
     });
-  } else if (glassMode === "auto" && glassCache && !reducedTransparencyQuery.matches &&
-      glassFrameBudget > 0 && glassLastCost > glassFrameBudget && !autoGlassTooSlow) {
-    autoGlassTooSlow = true;
-    scheduleRender();
+    return;
+  }
+  if (glassMode !== "auto" || !glassCache || reducedTransparencyQuery.matches || glassFrameBudget <= 0) {
+    return;
+  }
+  if (glassWarmupFrames < 3) {
+    glassWarmupFrames += 1;
+    return;
+  }
+  const threshold = Math.max(glassFrameBudget, 16.0) * 1.5;
+  if (glassLastCost > threshold) {
+    glassSlowStreak += 1;
+    if (glassSlowStreak >= 5 && !autoGlassTooSlow) {
+      autoGlassTooSlow = true;
+      scheduleRender();
+    }
+  } else {
+    glassSlowStreak = 0;
   }
 }
 
@@ -454,8 +525,19 @@ function sampleGlass(rect, dpr, saturation) {
   const h = bottom - y;
   if (w <= 0 || h <= 0) return null;
   const buffer = document.createElement("canvas");
-  buffer.width = Math.ceil(w / dpr / GLASS_DOWNSAMPLE);
-  buffer.height = Math.ceil(h / dpr / GLASS_DOWNSAMPLE);
+  if (GLASS_FILTER_SUPPORTED) {
+    const scale = 0.5;
+    buffer.width = Math.max(1, Math.ceil((w / dpr) * scale));
+    buffer.height = Math.max(1, Math.ceil((h / dpr) * scale));
+    const sample = buffer.getContext("2d");
+    sample.imageSmoothingQuality = "high";
+    sample.filter = `blur(${Math.round(GLASS_PAD * scale)}px) saturate(${saturation})`;
+    sample.drawImage(canvas, x, y, w, h, 0, 0, buffer.width, buffer.height);
+    sample.filter = "none";
+    return { buffer, x: x / dpr, y: y / dpr, w: w / dpr, h: h / dpr };
+  }
+  buffer.width = Math.max(1, Math.ceil(w / dpr / GLASS_DOWNSAMPLE));
+  buffer.height = Math.max(1, Math.ceil(h / dpr / GLASS_DOWNSAMPLE));
   const sample = buffer.getContext("2d", { willReadFrequently: true });
   sample.imageSmoothingQuality = "high";
   sample.drawImage(canvas, x, y, w, h, 0, 0, buffer.width, buffer.height);
@@ -474,17 +556,28 @@ function sampleGlass(rect, dpr, saturation) {
 
 // Each glass surface samples the same content before any overlay is painted.
 function drawScene(commands, dpr, missingWidths) {
-  let firstOverlay = 0;
-  for (; firstOverlay < commands.length; firstOverlay += 1) {
-    const cmd = commands[firstOverlay];
-    if (cmd.op === "glass") break;
-    drawCommand(ctx, cmd, missingWidths);
-  }
-  if (firstOverlay === commands.length) {
+  let firstGlass = commands.findIndex((cmd) => cmd.op === "glass");
+  if (firstGlass === -1) {
+    for (let i = 0; i < commands.length; i += 1) {
+      drawCommand(ctx, commands[i], missingWidths);
+    }
     glassCache = null;
-    return;
+    return null;
+  }
+  // Keep any contiguous push_layer / push_clip right before the first glass on the overlay side
+  // so backdrop sampling always reads untransformed content.
+  let firstOverlay = firstGlass;
+  while (
+    firstOverlay > 0 &&
+    (commands[firstOverlay - 1].op === "push_layer" || commands[firstOverlay - 1].op === "push_clip")
+  ) {
+    firstOverlay -= 1;
+  }
+  for (let i = 0; i < firstOverlay; i += 1) {
+    drawCommand(ctx, commands[i], missingWidths);
   }
 
+  const glassStart = realNow();
   const properties = getComputedStyle(canvas);
   const darkNow = effectiveDark();
   const style = GLASS_STYLE[darkNow ? "dark" : "light"];
@@ -512,13 +605,14 @@ function drawScene(commands, dpr, missingWidths) {
   for (let i = firstOverlay; i < commands.length; i += 1) {
     drawCommand(ctx, commands[i], missingWidths, glass);
   }
+  return realNow() - glassStart;
 }
 
 function glassArea({ rect, backdrop }) {
   return `${backdrop}:${rect.x},${rect.y},${rect.w},${rect.h}`;
 }
 
-function drawGlass(c, cmd, { properties, style, backdrops, dpr }) {
+function drawGlass(c, cmd, { style, backdrops }) {
   const { rect, radius, tier } = cmd;
   const backdrop = backdrops.get(glassArea(cmd));
   // Both materials keep the outside shadow, so a surface keeps its elevation when Auto turns solid.
@@ -528,11 +622,11 @@ function drawGlass(c, cmd, { properties, style, backdrops, dpr }) {
   if (!backdrop) {
     c.save();
     drawRoundedRect(c, rect, radius);
-    c.fillStyle = properties.getPropertyValue("--card-raised");
+    c.fillStyle = style.solidBg;
     c.fill();
-    c.clip();
-    c.strokeStyle = properties.getPropertyValue("--sep");
-    c.lineWidth = 2 / dpr;
+    c.strokeStyle = style.solidSep;
+    c.lineWidth = 0.75;
+    drawRoundedRect(c, { x: rect.x - 0.25, y: rect.y - 0.25, w: rect.w + 0.5, h: rect.h + 0.5 }, radius + 0.25);
     c.stroke();
     c.restore();
     return;
@@ -542,11 +636,18 @@ function drawGlass(c, cmd, { properties, style, backdrops, dpr }) {
   c.clip();
   c.imageSmoothingQuality = "high";
   c.drawImage(backdrop.buffer, backdrop.x, backdrop.y, backdrop.w, backdrop.h);
-  c.fillStyle = properties.getPropertyValue(`--glass-${tier}`);
+  c.fillStyle = style.tint[tier] ?? style.tint.regular;
   c.fillRect(rect.x, rect.y, rect.w, rect.h);
   c.restore();
   const [top, bottom] = style.edge;
   drawGradientStroke(c, { rect, radius, top, bottom });
+  // Crisp 0.5 px outer hairline matching --glass-hair in tokens.css.
+  c.save();
+  c.strokeStyle = style.hair;
+  c.lineWidth = 0.5;
+  drawRoundedRect(c, { x: rect.x - 0.25, y: rect.y - 0.25, w: rect.w + 0.5, h: rect.h + 0.5 }, radius + 0.25);
+  c.stroke();
+  c.restore();
 }
 
 // Canvas shadows ignore the transform, so blur and offsets are scaled to device pixels here.
@@ -612,8 +713,15 @@ function drawIcon(c, { id, rect, color, stroke }) {
 function drawText(c, cmd, missingWidths) {
   c.font = canvasFont(cmd.size, cmd.mono, cmd.weight, cmd.italic);
   c.fillStyle = cmd.color;
-  const y = cmd.baseline ?? cmd.y;
-  c.textBaseline = cmd.baseline == null ? "top" : "alphabetic";
+  let y;
+  if (cmd.baseline != null) {
+    y = cmd.baseline;
+  } else {
+    const lh = cmd.line_height > 0 ? cmd.line_height : cmd.size;
+    const cap = fontCapHeight(c, cmd.size);
+    y = cmd.y + (lh + cap) * 0.5;
+  }
+  c.textBaseline = "alphabetic";
   // Canvas squeezes glyphs to meet a maxWidth argument, so text that does not fit ends in an
   // ellipsis instead.
   c.fillText(cmd.max_width == null ? cmd.text : fitText(c, cmd.text, cmd.max_width), cmd.x, y);
@@ -669,6 +777,19 @@ function drawCommand(c, cmd, missingWidths, glass) {
       c.clip();
       break;
     case "pop_clip":
+      c.restore();
+      break;
+    case "push_layer":
+      c.save();
+      if (cmd.alpha < 1) c.globalAlpha *= Math.max(0, cmd.alpha);
+      if (cmd.offset_x || cmd.offset_y) c.translate(cmd.offset_x, cmd.offset_y);
+      if (cmd.scale !== 1) {
+        c.translate(cmd.origin_x, cmd.origin_y);
+        c.scale(cmd.scale, cmd.scale);
+        c.translate(-cmd.origin_x, -cmd.origin_y);
+      }
+      break;
+    case "pop_layer":
       c.restore();
       break;
     case "fill_rect":
@@ -1165,7 +1286,7 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       break;
     }
     case "set_glass": {
-      if (intent.mode === "auto" || intent.mode === "solid") {
+      if (intent.mode === "auto" || intent.mode === "translucent" || intent.mode === "solid") {
         setGlassMode(intent.mode);
       }
       break;
@@ -1893,7 +2014,7 @@ function wireDomListeners() {
     scheduleRender();
   });
 
-  canvas.addEventListener("mousemove", (ev) => {
+  canvas.addEventListener("pointermove", (ev) => {
     dispatchAndExecute({ type: "pointer_move", x: ev.clientX, y: ev.clientY });
   });
   canvas.addEventListener("pointerdown", (ev) => {
@@ -1901,6 +2022,9 @@ function wireDomListeners() {
   });
   window.addEventListener("pointerup", (ev) => {
     dispatchAndExecute({ type: "pointer_up", x: ev.clientX, y: ev.clientY });
+  });
+  canvas.addEventListener("pointerleave", () => {
+    dispatchAndExecute({ type: "pointer_leave" });
   });
   document.documentElement.addEventListener("pointerleave", () => {
     dispatchAndExecute({ type: "pointer_leave" });

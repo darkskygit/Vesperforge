@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
+
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
+use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder, SurfaceTier};
 use vf_gpui::text::{TextMeasurer, TypeMetrics};
 use vf_gpui::theme::{Color, ThemeMode, ThemeTokenStore};
 
@@ -190,17 +192,19 @@ pub fn button(
         ButtonKind::GhostOnAccent => (None, theme.color(mode, "accent-ink")),
     };
     let alpha = if disabled { 0.5 } else { 1.0 };
-    if let Some(fill) = fill {
+    if kind == ButtonKind::Secondary && !disabled {
+        scene.surface(rect, geom.capsule(rect.h), SurfaceTier::CardRaised, theme, mode);
+    } else if let Some(fill) = fill {
         scene.fill_rect(rect, fill.faded(alpha), geom.capsule(rect.h));
-    }
-    if kind == ButtonKind::Secondary {
-        scene.stroke_rect(
-            rect,
-            theme.color(mode, "sep").faded(alpha),
-            1.0,
-            geom.capsule(rect.h),
-            false,
-        );
+        if kind == ButtonKind::Secondary {
+            scene.stroke_rect(
+                rect,
+                theme.color(mode, "sep").faded(alpha),
+                0.5,
+                geom.capsule(rect.h),
+                false,
+            );
+        }
     }
     if focused && !disabled {
         focus_ring(scene, theme, mode, rect);
@@ -236,6 +240,168 @@ pub fn lerp_rect(from: Rect, to: Rect, t: f32) -> Rect {
         from.w + (to.w - from.w) * e,
         from.h + (to.h - from.h) * e,
     )
+}
+
+/// Tracks open entrance animations for floating overlays (popovers, menus, dialogs, toasts).
+/// Entrance is 150 ms ease-out cubic; closing is instant so hit targets release on frame 1.
+#[derive(Clone, Debug, Default)]
+pub struct OverlayAnimator {
+    opened_at: BTreeMap<&'static str, (u64, u32)>,
+    reduced_motion: bool,
+}
+
+impl OverlayAnimator {
+    const DURATION_MS: f32 = 150.0;
+
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.reduced_motion = reduced;
+    }
+
+    /// Synchronizes whether `key` is currently open and returns eased entrance progress `0.0..=1.0`.
+    pub fn sync(&mut self, key: &'static str, open: bool, now_ms: u64) -> f32 {
+        if !open {
+            self.opened_at.remove(key);
+            return 0.0;
+        }
+        let entry = self.opened_at.entry(key).or_insert((now_ms, 0));
+        if self.reduced_motion {
+            entry.1 = 10;
+            return 1.0;
+        }
+        let elapsed_wall = now_ms.saturating_sub(entry.0) as f32;
+        let elapsed_frames = (entry.1 as f32) * 16.0;
+        let elapsed = elapsed_wall.max(elapsed_frames);
+        if elapsed < Self::DURATION_MS {
+            entry.1 = entry.1.saturating_add(1);
+        }
+        let t = (elapsed / Self::DURATION_MS).clamp(0.0, 1.0);
+        1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
+    }
+
+    /// Returns `true` while any open overlay is still in its 150 ms entrance transition.
+    pub fn is_animating(&self, now_ms: u64) -> bool {
+        if self.reduced_motion {
+            return false;
+        }
+        self.opened_at.values().any(|&(start, frames)| {
+            let elapsed = (now_ms.saturating_sub(start) as f32).max((frames as f32) * 16.0);
+            elapsed < Self::DURATION_MS
+        })
+    }
+
+    /// Pushes a subtle translate + scale + alpha entrance layer for `rect`.
+    /// `slide_y` is the starting vertical offset in CSS px (positive slides up, negative slides down).
+    pub fn push_overlay_layer(
+        scene: &mut SceneBuilder,
+        rect: Rect,
+        progress: f32,
+        slide_y: f32,
+    ) -> bool {
+        if progress >= 0.999 {
+            return false;
+        }
+        let alpha = (0.15 + 0.85 * progress).clamp(0.0, 1.0);
+        let scale = 0.97 + 0.03 * progress;
+        let offset_y = slide_y * (1.0 - progress);
+        let origin = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+        scene.push_layer(alpha, scale, origin, (0.0, offset_y));
+        true
+    }
+}
+
+/// Smooth 60 fps typewriter catch-up state machine for live streaming text.
+/// Snaps immediately on completion or when `reduced_motion` is enabled.
+#[derive(Clone, Debug, Default)]
+pub struct StreamingReveal {
+    active_key: Option<(i64, u64)>,
+    revealed_chars: f32,
+    target_chars: usize,
+    streaming: bool,
+    last_tick_ms: Option<u64>,
+    reduced_motion: bool,
+}
+
+impl StreamingReveal {
+    const BASE_CHARS_PER_SEC: f32 = 95.0;
+    const CATCHUP_RATE: f32 = 8.5;
+
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.reduced_motion = reduced;
+        if reduced {
+            self.revealed_chars = self.target_chars as f32;
+        }
+    }
+
+    /// Syncs the state machine with the active streaming reply `(run_id, epoch, full_text, streaming)`.
+    /// Returns the UTF-8 prefix slice to display on this frame.
+    pub fn reveal<'a>(
+        &mut self,
+        key: Option<(i64, u64)>,
+        text: &'a str,
+        streaming: bool,
+        now_ms: u64,
+    ) -> &'a str {
+        self.streaming = streaming;
+        let Some(key) = key else {
+            self.active_key = None;
+            self.revealed_chars = 0.0;
+            self.target_chars = 0;
+            self.last_tick_ms = None;
+            return text;
+        };
+        let total_chars = text.chars().count();
+        if self.active_key != Some(key) || total_chars < (self.revealed_chars as usize) {
+            self.active_key = Some(key);
+            self.revealed_chars = if streaming && !self.reduced_motion {
+                0.0
+            } else {
+                total_chars as f32
+            };
+            self.last_tick_ms = Some(now_ms);
+        }
+        self.target_chars = total_chars;
+        if !streaming || self.reduced_motion {
+            self.revealed_chars = total_chars as f32;
+            self.last_tick_ms = Some(now_ms);
+            return text;
+        }
+        let dt_s = self
+            .last_tick_ms
+            .map_or(0.016, |prev| now_ms.saturating_sub(prev).min(100) as f32 / 1000.0);
+        self.last_tick_ms = Some(now_ms);
+        let backlog = (total_chars as f32 - self.revealed_chars).max(0.0);
+        if backlog > 0.0 {
+            let step = (Self::BASE_CHARS_PER_SEC + backlog * Self::CATCHUP_RATE) * dt_s;
+            self.revealed_chars = (self.revealed_chars + step.max(1.0)).min(total_chars as f32);
+        }
+        let count = (self.revealed_chars.ceil() as usize).min(total_chars);
+        if count >= total_chars {
+            text
+        } else {
+            let end_byte = text
+                .char_indices()
+                .nth(count)
+                .map_or(text.len(), |(idx, _)| idx);
+            &text[..end_byte]
+        }
+    }
+
+    /// Returns `true` while characters are catching up or a live stream is pulsing its caret.
+    pub fn is_animating(&self) -> bool {
+        if self.reduced_motion {
+            return false;
+        }
+        self.streaming || (self.revealed_chars as usize) < self.target_chars
+    }
+
+    /// Smooth alpha (`0.28..=1.0`) for the streaming caret pulse.
+    pub fn caret_alpha(&self, now_ms: u64) -> f32 {
+        if self.reduced_motion {
+            return 0.85;
+        }
+        let phase = (now_ms as f32 / 1000.0) * std::f32::consts::TAU * 1.1;
+        0.28 + 0.72 * (0.5 + 0.5 * phase.cos())
+    }
 }
 
 /// Formats a byte count as `B`, `KB` or `MB` with one decimal.

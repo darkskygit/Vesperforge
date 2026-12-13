@@ -1398,6 +1398,10 @@ pub struct ClientState {
     pub head_state: HeadState,
     pub undo_head_stack: Vec<HeadUndoEntry>,
     pub toast: Option<ToastMessage>,
+    /// Optional UTF-8 byte cap for smooth typewriter reveal of the active streaming reply.
+    pub streaming_reveal_bytes: Option<usize>,
+    /// Optional pulsing alpha (`0.0..=1.0`) for the active streaming caret.
+    pub streaming_caret_alpha: Option<f32>,
     pub safe_mode: bool,
     pub boundary: SlotBoundaryRegistry,
     pub builtins: BuiltinCardRegistry,
@@ -1491,6 +1495,8 @@ impl ClientState {
             head_state: HeadState::Idle,
             undo_head_stack: Vec::new(),
             toast: None,
+            streaming_reveal_bytes: None,
+            streaming_caret_alpha: None,
             safe_mode,
             boundary: SlotBoundaryRegistry::new(),
             builtins: BuiltinCardRegistry::new(),
@@ -2184,6 +2190,12 @@ impl ClientState {
                     return;
                 }
                 self.usage = Some((used, size));
+                if let Some(ctx) = self.context.as_mut() {
+                    ctx.used = Some(used);
+                    if ctx.window.is_none() && size.is_some() {
+                        ctx.window = size;
+                    }
+                }
                 self.usage_detail = Some(PathUsage {
                     used,
                     size,

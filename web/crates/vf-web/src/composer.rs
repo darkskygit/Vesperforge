@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use vf_gpui::anchor::DomAnchor;
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, GlassTier, IconId, SceneBuilder};
+use vf_gpui::scene::{FontWeight, GlassTier, IconId, SceneBuilder, SurfaceTier};
 use vf_gpui::text::{TextMeasurer, TypeStep, truncate_middle, type_metrics};
 use vf_gpui::theme::{ThemeMode, ThemeTokenStore};
 use vf_harness_proto::events::RunPhase;
@@ -1685,14 +1685,6 @@ pub fn render_composer(
     ));
 
     let footer = Rect::new(bounds.x, bounds.y + bounds.h - footer_h, bounds.w, footer_h);
-    scene.line(
-        footer.x + u,
-        footer.y,
-        footer.x + footer.w - u,
-        footer.y,
-        theme.color(mode, "sep"),
-        1.0,
-    );
 
     let left_x = footer.x + 3.0 * u;
     let top_row_y = footer.y + 5.0;
@@ -1959,7 +1951,10 @@ pub fn render_composer(
             .find(|(id, _)| id == active_model_id)
             .map(|(_, e)| e.as_slice())
             .unwrap_or(&[]);
-        let busy = state.active_runs.contains_key(branch_id);
+        let busy = state
+            .active_runs
+            .get(branch_id)
+            .is_some_and(|r| matches!(r.phase, RunPhase::Running | RunPhase::Parked));
         let header_h = if busy { 44.0 } else { 28.0 };
         let effort_h = if !active_efforts.is_empty() {
             54.0
@@ -1972,14 +1967,8 @@ pub fn render_composer(
         let menu_x = model_x.min(bounds.x + bounds.w - menu_w).max(bounds.x);
         let menu_y = (bounds.y - menu_h - u).max(64.0);
         let menu_rect = Rect::new(menu_x, menu_y, menu_w, menu_h);
+        let layered = scene.begin_overlay("composer:model", menu_rect, 8.0);
         scene.glass(menu_rect, geom.radius_card, GlassTier::Thick);
-        scene.stroke_rect(
-            menu_rect,
-            theme.color(mode, "sep"),
-            1.0,
-            geom.radius_card,
-            false,
-        );
         scene.push_hit(HitRegion {
             id: "composer:model_popover".to_owned(),
             rect: menu_rect,
@@ -2116,6 +2105,9 @@ pub fn render_composer(
                 ex += ew + 6.0;
             }
         }
+        if layered {
+            scene.pop_layer();
+        }
     }
 
     if composer.usage_popover_open
@@ -2153,7 +2145,7 @@ pub fn render_composer(
         if let Some(c) = ctx {
             let eff_val = match (effective, window) {
                 (Some(eff), Some(w)) => {
-                    let pct = ((eff.saturating_mul(100)) / w).min(100);
+                    let pct = ((eff.saturating_mul(100).saturating_add(w / 2)) / w).min(100);
                     format!("{} ({pct}%)", format_tokens(eff))
                 }
                 (Some(eff), None) => format_tokens(eff),
@@ -2214,14 +2206,8 @@ pub fn render_composer(
             .max(bounds.x);
         let pop_y = (bounds.y - pop_h - u).max(64.0);
         let pop_rect = Rect::new(pop_x, pop_y, pop_w, pop_h);
+        let layered = scene.begin_overlay("composer:usage", pop_rect, 8.0);
         scene.glass(pop_rect, geom.radius_card, GlassTier::Thick);
-        scene.stroke_rect(
-            pop_rect,
-            theme.color(mode, "sep"),
-            1.0,
-            geom.radius_card,
-            false,
-        );
         scene.push_hit(HitRegion {
             id: "composer:usage_popover".to_owned(),
             rect: pop_rect,
@@ -2401,21 +2387,24 @@ pub fn render_composer(
         cy += 26.0;
 
         // Manual handoff action button
-        let busy = state.active_runs.contains_key(branch_id);
+        let busy = state
+            .active_runs
+            .get(branch_id)
+            .is_some_and(|r| matches!(r.phase, RunPhase::Running | RunPhase::Parked));
         let btn_rect = Rect::new(pop_rect.x + 12.0, cy, pop_w - 24.0, 26.0);
         let btn_r = geom.concentric(geom.radius_card, 8.0);
-        scene.fill_rect(
-            btn_rect,
-            theme.color(mode, if busy { "well" } else { "card" }),
-            btn_r,
-        );
-        scene.stroke_rect(btn_rect, theme.color(mode, "sep"), 1.0, btn_r, false);
+        if busy {
+            scene.fill_rect(btn_rect, theme.color(mode, "well"), btn_r);
+            scene.stroke_rect(btn_rect, theme.color(mode, "sep"), 0.5, btn_r, false);
+        } else {
+            scene.surface(btn_rect, btn_r, SurfaceTier::CardRaised, theme, mode);
+        }
         let btn_label = if busy {
             "Hand off (available when idle)"
         } else {
             "Hand off now  (/handoff)"
         };
-        let blw = measurer.measure_width(btn_label, xs_tm.size, false);
+        let blw = measurer.measure_weighted(btn_label, xs_tm.size, false, FontWeight::Medium);
         scene.text(
             btn_rect.x + ((btn_rect.w - blw) * 0.5).max(8.0),
             btn_rect.y + (btn_rect.h - xs_tm.line_height) * 0.5,
@@ -2443,6 +2432,9 @@ pub fn render_composer(
             },
             payload: String::new(),
         });
+        if layered {
+            scene.pop_layer();
+        }
     }
 
     if composer.slash_menu_open && !approval_open && state.external_approval().is_none() {

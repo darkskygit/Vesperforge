@@ -326,9 +326,18 @@ impl AdapterModel {
                 429 => "rate_limit",
                 _ => "model",
             };
+            let detail = if matches!(status.as_u16(), 401 | 403) {
+                None
+            } else {
+                read_error_detail(response).await
+            };
+            let message = match detail {
+                Some(text) => format!("HTTP {}: {text}", status.as_u16()),
+                None => format!("the model endpoint returned HTTP {}", status.as_u16()),
+            };
             return Err(ModelError {
                 kind: kind.to_owned(),
-                message: format!("the model endpoint returned HTTP {}", status.as_u16()),
+                message,
             });
         }
         let identity = self.model_identity(&selected);
@@ -446,6 +455,54 @@ fn net(_: reqwest::Error) -> ModelError {
     ModelError {
         kind: "network".to_owned(),
         message: "could not reach or read from the model endpoint".to_owned(),
+    }
+}
+
+/// Reads a bounded error body from a non-2xx model response and extracts a short message.
+async fn read_error_detail(mut response: reqwest::Response) -> Option<String> {
+    const MAX_BYTES: usize = 4096;
+    const MAX_CHARS: usize = 160;
+    let mut bytes = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        let remain = MAX_BYTES.saturating_sub(bytes.len());
+        if remain == 0 {
+            break;
+        }
+        let take = chunk.len().min(remain);
+        bytes.extend_from_slice(&chunk[..take]);
+        if bytes.len() >= MAX_BYTES {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let extracted = serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|json| {
+            json.get("error")
+                .and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str()))
+                .or_else(|| json.get("message").and_then(Value::as_str))
+                .or_else(|| json.get("detail").and_then(Value::as_str))
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_owned());
+    let compact: String = extracted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = compact.to_ascii_lowercase();
+    if compact.is_empty()
+        || lower.contains("://")
+        || lower.contains("bearer ")
+        || lower.contains("api_key")
+        || lower.contains("secret")
+        || lower.contains("token=")
+        || lower.contains("key=")
+    {
+        return None;
+    }
+    if compact.chars().count() <= MAX_CHARS {
+        Some(compact)
+    } else {
+        let mut out: String = compact.chars().take(MAX_CHARS - 1).collect();
+        out.push('…');
+        Some(out)
     }
 }
 

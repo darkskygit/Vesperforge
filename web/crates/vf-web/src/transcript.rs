@@ -1064,13 +1064,23 @@ fn build_timeline_items(state: &ClientState) -> Vec<TimelineItem> {
             });
         }
         if !run.streaming_text.is_empty() {
+            let body = match state.streaming_reveal_bytes {
+                Some(limit) if limit < run.streaming_text.len() => {
+                    let mut end = limit;
+                    while end > 0 && !run.streaming_text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    run.streaming_text[..end].to_owned()
+                }
+                _ => run.streaming_text.clone(),
+            };
             out.push(TimelineItem::Assistant {
                 id: format!(
                     "answer-after-{}",
                     answer_parent(&path, path.last().and_then(|node| node.gen_id))
                 ),
                 reply: markdown::Reply::Run(run.run_id, run.epoch),
-                body: run.streaming_text.clone(),
+                body,
                 streaming: run.phase == RunPhase::Running,
                 interrupted: run.phase == RunPhase::Interrupted,
                 edited_original: None,
@@ -1374,9 +1384,11 @@ fn measure_timeline_item(
 
     match item {
         TimelineItem::User { node, .. } => {
-            let lines =
-                measurer.wrap_lines(&node.body, (width - 4.0 * u).max(80.0), prose.size, false);
-            24.0 + (lines.len().max(1) as f32) * prose.line_height + 2.0 * u
+            let max_bubble_w = (width * 0.80).clamp(120.0, width);
+            let inner_w = (max_bubble_w - 28.0).max(60.0);
+            let lines = measurer.wrap_lines(&node.body, inner_w, prose.size, false);
+            let bubble_h = 16.0 + (lines.len().max(1) as f32) * prose.line_height;
+            bubble_h + 24.0 + u
         }
         TimelineItem::Reasoning { body, open, .. } => {
             if *open {
@@ -1691,66 +1703,49 @@ fn render_timeline_item(
 
     match item {
         TimelineItem::User { node, fork_info } => {
+            let max_bubble_w = (bounds.w * 0.80).clamp(120.0, bounds.w);
+            let inner_w = (max_bubble_w - 28.0).max(60.0);
+            let lines = measurer.wrap_lines(&node.body, inner_w, prose.size, false);
+            let widest_line = lines
+                .iter()
+                .map(|line| measurer.measure_width(line, prose.size, false))
+                .fold(0.0_f32, f32::max);
+            let bubble_w = (widest_line + 28.0).clamp(48.0, max_bubble_w);
+            let bubble_h = 16.0 + (lines.len().max(1) as f32) * prose.line_height;
+            let bubble_x = bounds.x + bounds.w - bubble_w;
+            let bubble_rect = Rect::new(bubble_x, bounds.y, bubble_w, bubble_h);
+            scene.fill_rect(bubble_rect, theme.color(mode, "bubble"), 18.0);
             if focused_node_id == Some(node.id) {
                 scene.stroke_rect(
-                    bounds,
+                    bubble_rect.inset(-1.5, -1.5),
                     theme.color(mode, "accent"),
-                    1.0,
-                    geom.radius_card,
+                    1.5,
+                    19.5,
                     false,
                 );
             }
-            scene.text(
-                bounds.x,
-                bounds.y,
-                "You",
-                theme.color(mode, "ink-3"),
-                sm.size,
-                sm.line_height,
-                false,
-                FontWeight::Semibold,
-                false,
-                Some(64.0),
-            );
-            let mut right_edge = bounds.x + bounds.w;
-            if let Some((pos, total, _)) = fork_info {
-                let pointer_label = format!("< {pos} / {total} >");
-                let pw = 96.0;
-                let px = right_edge - pw;
+            for (idx, line) in lines.iter().enumerate() {
                 scene.text(
-                    px,
-                    bounds.y,
-                    pointer_label,
-                    theme.color(mode, "accent"),
-                    xs.size,
-                    xs.line_height,
-                    true,
-                    FontWeight::Medium,
+                    bubble_rect.x + 14.0,
+                    bubble_rect.y + 8.0 + (idx as f32) * prose.line_height,
+                    line,
+                    theme.color(mode, "ink"),
+                    prose.size,
+                    prose.line_height,
                     false,
-                    Some(pw),
+                    FontWeight::Regular,
+                    false,
+                    Some((bubble_w - 28.0).max(1.0)),
                 );
-                scene.push_hit(HitRegion {
-                    id: format!("fork_prev:{}", node.id),
-                    rect: Rect::new(px, bounds.y, 32.0, 20.0),
-                    cursor: CursorKind::Pointer,
-                    action: "transcript:fork_prev".to_owned(),
-                    payload: node.id.to_string(),
-                });
-                scene.push_hit(HitRegion {
-                    id: format!("fork_next:{}", node.id),
-                    rect: Rect::new(px + 64.0, bounds.y, 32.0, 20.0),
-                    cursor: CursorKind::Pointer,
-                    action: "transcript:fork_next".to_owned(),
-                    payload: node.id.to_string(),
-                });
-                right_edge = px - 8.0;
             }
+            let meta_y = bubble_rect.y + bubble_rect.h + 4.0;
+            let mut right_edge = bounds.x + bounds.w - 4.0;
             if state.can_fork_edit() && !approval_open && !popover_inert {
                 let edit_label = "Fork and edit";
                 let edit_w = (measurer.measure_width(edit_label, xs.size, false) + 12.0).max(76.0);
-                let edit_x = (right_edge - edit_w).max(bounds.x + 68.0);
+                let edit_x = (right_edge - edit_w).max(bounds.x);
                 if edit_x + edit_w <= right_edge + 1.0 {
-                    let edit_rect = Rect::new(edit_x, bounds.y - 1.0, edit_w, 20.0);
+                    let edit_rect = Rect::new(edit_x, meta_y, edit_w, 20.0);
                     scene.text(
                         edit_rect.x + 6.0,
                         edit_rect.y + (edit_rect.h - xs.line_height) * 0.5,
@@ -1770,22 +1765,39 @@ fn render_timeline_item(
                         action: "transcript:edit_user".to_owned(),
                         payload: node.id.to_string(),
                     });
+                    right_edge = edit_x - 8.0;
                 }
             }
-            let lines = measurer.wrap_lines(&node.body, bounds.w, prose.size, false);
-            for (idx, line) in lines.iter().enumerate() {
+            if let Some((pos, total, _)) = fork_info {
+                let pointer_label = format!("< {pos} / {total} >");
+                let pw = 96.0;
+                let px = (right_edge - pw).max(bounds.x);
                 scene.text(
-                    bounds.x,
-                    bounds.y + 22.0 + (idx as f32) * prose.line_height,
-                    line,
-                    theme.color(mode, "ink"),
-                    prose.size,
-                    prose.line_height,
+                    px,
+                    meta_y + (20.0 - xs.line_height) * 0.5,
+                    pointer_label,
+                    theme.color(mode, "accent-ink"),
+                    xs.size,
+                    xs.line_height,
+                    true,
+                    FontWeight::Medium,
                     false,
-                    FontWeight::Regular,
-                    false,
-                    Some(bounds.w),
+                    Some(pw),
                 );
+                scene.push_hit(HitRegion {
+                    id: format!("fork_prev:{}", node.id),
+                    rect: Rect::new(px, meta_y, 32.0, 20.0),
+                    cursor: CursorKind::Pointer,
+                    action: "transcript:fork_prev".to_owned(),
+                    payload: node.id.to_string(),
+                });
+                scene.push_hit(HitRegion {
+                    id: format!("fork_next:{}", node.id),
+                    rect: Rect::new(px + 64.0, meta_y, 32.0, 20.0),
+                    cursor: CursorKind::Pointer,
+                    action: "transcript:fork_next".to_owned(),
+                    payload: node.id.to_string(),
+                });
             }
         }
         TimelineItem::Reasoning {
@@ -1853,11 +1865,14 @@ fn render_timeline_item(
             }
         }
         TimelineItem::Assistant {
+            body,
+            streaming,
             interrupted,
             edited_original,
             ..
         } => {
-            markdown.expect("assistant layout").paint(
+            let md = markdown.expect("assistant layout");
+            md.paint(
                 bounds,
                 markdown::Style {
                     theme,
@@ -1867,6 +1882,25 @@ fn render_timeline_item(
                 (!approval_open && !popover_inert).then_some(action_sink),
                 scene,
             );
+            if *streaming
+                && let Some(alpha) = state.streaming_caret_alpha
+                && alpha > 0.01
+            {
+                let last_line = body.lines().last().unwrap_or("");
+                let last_wrapped = measurer.wrap_lines(last_line, bounds.w, prose.size, false);
+                let tail = last_wrapped.last().map(String::as_str).unwrap_or("");
+                let tail_w = measurer.measure_width(tail, prose.size, false);
+                let cx = (bounds.x + tail_w + 2.0).min(bounds.x + bounds.w - 2.0);
+                let caret_h = (prose.size + 2.0).min(prose.line_height);
+                let cy = (bounds.y + md.height - prose.line_height
+                    + (prose.line_height - caret_h) * 0.5)
+                    .max(bounds.y);
+                scene.fill_rect(
+                    Rect::new(cx, cy, 2.0, caret_h),
+                    theme.color(mode, "accent").faded(alpha),
+                    1.0,
+                );
+            }
             if *interrupted {
                 scene.text(
                     bounds.x,

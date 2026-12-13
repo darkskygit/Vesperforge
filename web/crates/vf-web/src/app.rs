@@ -10,12 +10,12 @@ use serde_json::{Value, json};
 use vf_gpui::anchor::DomAnchor;
 use vf_gpui::boundary::PluginHealthState;
 use vf_gpui::input::{
-    CursorKind, HitRegion, HostAction, KeyChord, KeyContext, KeyRouteResult, KeyRouter,
-    ReservedAction, hit_test,
+    CursorKind, HitRegion, HostAction, InteractionState, KeyChord, KeyContext, KeyRouteResult,
+    KeyRouter, ReservedAction, hit_test,
 };
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{
-    FontWeight, GlassTier, HOST_SAFE_BOTTOM, HostGeometry, SceneBuilder, SceneFrame,
+    FontWeight, GlassTier, HOST_SAFE_BOTTOM, HostGeometry, IconId, SceneBuilder, SceneFrame,
 };
 use vf_gpui::text::{CachedTextMeasurer, TextMeasurer, TypeStep, truncate_middle, type_metrics};
 use vf_gpui::theme::{ThemeMode, ThemeOverrideRequest, ThemeTokenStore};
@@ -475,6 +475,9 @@ pub struct VfWebApp {
     last_actions: Vec<ViewButtonAction>,
     last_viewport: (f32, f32, f32),
     current_cursor: CursorKind,
+    interaction: InteractionState,
+    overlays: crate::ui::OverlayAnimator,
+    streaming_reveal: crate::ui::StreamingReveal,
     last_transcript_metrics: Vec<VirtualItemMetrics>,
     last_transcript_viewport_h: f32,
 }
@@ -561,6 +564,9 @@ impl VfWebApp {
             last_actions: Vec::new(),
             last_viewport: (1280.0, 800.0, 1.0),
             current_cursor: CursorKind::Default,
+            interaction: InteractionState::default(),
+            overlays: crate::ui::OverlayAnimator::default(),
+            streaming_reveal: crate::ui::StreamingReveal::default(),
             last_transcript_metrics: Vec::new(),
             last_transcript_viewport_h: 400.0,
         }
@@ -572,6 +578,9 @@ impl VfWebApp {
 
     pub fn set_reduced_motion(&mut self, reduced: bool) {
         self.reduced_motion = reduced;
+        self.interaction.set_reduced_motion(reduced);
+        self.overlays.set_reduced_motion(reduced);
+        self.streaming_reveal.set_reduced_motion(reduced);
     }
 
     pub fn focus_node(&mut self, node_id: Option<i64>) {
@@ -1651,6 +1660,63 @@ impl VfWebApp {
 
         let mut scene = SceneBuilder::new(vw, vh, dpr);
         scene.set_cursor(self.current_cursor);
+        self.interaction.tick(self.now_ms);
+        scene.set_interaction(self.interaction.snapshot(), self.mode);
+        let mut overlay_map = BTreeMap::new();
+        overlay_map.insert(
+            "composer:model".to_owned(),
+            self.overlays
+                .sync("composer:model", self.composer.model_menu_open, self.now_ms),
+        );
+        overlay_map.insert(
+            "composer:usage".to_owned(),
+            self.overlays.sync(
+                "composer:usage",
+                self.composer.usage_popover_open,
+                self.now_ms,
+            ),
+        );
+        overlay_map.insert(
+            "toast".to_owned(),
+            self.overlays
+                .sync("toast", self.state.toast.is_some(), self.now_ms),
+        );
+        scene.set_overlays(overlay_map);
+
+        // Update smooth typewriter reveal for the active branch's live streaming reply.
+        let active_stream = self
+            .state
+            .active_branch_id()
+            .and_then(|id| self.state.active_runs.get(id))
+            .map(|run| {
+                (
+                    run.run_id,
+                    run.epoch,
+                    run.phase == RunPhase::Running,
+                    run.streaming_text.clone(),
+                )
+            });
+        if let Some((run_id, epoch, running, text)) = active_stream {
+            if !text.is_empty() {
+                let revealed = self.streaming_reveal.reveal(
+                    Some((run_id, epoch)),
+                    &text,
+                    running,
+                    self.now_ms,
+                );
+                self.state.streaming_reveal_bytes = Some(revealed.len());
+                self.state.streaming_caret_alpha =
+                    running.then(|| self.streaming_reveal.caret_alpha(self.now_ms));
+            } else {
+                let _ = self.streaming_reveal.reveal(None, "", false, self.now_ms);
+                self.state.streaming_reveal_bytes = None;
+                self.state.streaming_caret_alpha = None;
+            }
+        } else {
+            let _ = self.streaming_reveal.reveal(None, "", false, self.now_ms);
+            self.state.streaming_reveal_bytes = None;
+            self.state.streaming_caret_alpha = None;
+        }
         scene.set_host_geometry(HostGeometry::default());
         let mut actions = Vec::new();
         self.frame_panel_menus.clear();
@@ -1999,7 +2065,12 @@ impl VfWebApp {
                 at(exp.saturating_sub(self.now_ms));
             }
         }
-        if self.transition.is_some() || self.needs_rerender {
+        if self.transition.is_some()
+            || self.needs_rerender
+            || self.interaction.is_animating()
+            || self.overlays.is_animating(self.now_ms)
+            || self.streaming_reveal.is_animating()
+        {
             at(16);
         }
         if let Some(d) = &self.rollback {
@@ -2055,6 +2126,10 @@ impl VfWebApp {
                     .as_ref()
                     .and_then(|frame| hit_test(&frame.hit_regions, x, y));
                 let cursor = hit.map_or(CursorKind::Default, |r| r.cursor);
+                let hovered_hit = hit
+                    .filter(|r| r.cursor == CursorKind::Pointer)
+                    .map(|r| r.id.clone());
+                self.interaction.set_hovered(hovered_hit, self.now_ms);
                 let over_row = hit.and_then(|r| {
                     r.id.strip_prefix("sessions:row:")
                         .or_else(|| r.id.strip_prefix("sessions:more:"))
@@ -2089,6 +2164,10 @@ impl VfWebApp {
                     .and_then(|f| hit_test(&f.hit_regions, x, y))
                     .cloned();
                 if let Some(region) = hit {
+                    if region.cursor == CursorKind::Pointer {
+                        self.interaction
+                            .set_pressed(Some(region.id.clone()), self.now_ms);
+                    }
                     self.close_transient_menus(&region.action);
                     if self.host_menu_open
                         && !self.dialogs.is_open()
@@ -2108,10 +2187,12 @@ impl VfWebApp {
             }
             UiEvent::PointerUp { .. } => {
                 self.drag = None;
+                self.interaction.set_pressed(None, self.now_ms);
             }
             // Without a move inside the window the list would stay frozen.
             UiEvent::PointerLeave => {
                 self.sessions.set_hovering(false);
+                self.interaction.clear_pointer(self.now_ms);
             }
             UiEvent::Wheel { x, y, delta_y } => {
                 let over = self
@@ -2188,6 +2269,7 @@ impl VfWebApp {
             }
             UiEvent::Tick { now_ms } => {
                 self.now_ms = now_ms;
+                self.interaction.tick(now_ms);
             }
             UiEvent::ComposerInput { text } => {
                 if self.state.is_read_only_member() || self.create_team_dialog.open {
@@ -2989,6 +3071,10 @@ impl VfWebApp {
             .unwrap_or_default();
         let branch_id = self.state.active_branch_id().unwrap_or("main").to_owned();
 
+        if action == "toast:dismiss" {
+            self.state.toast = None;
+            return;
+        }
         if action == "member:back_to_team" {
             let team_id = payload
                 .parse::<i64>()
@@ -6339,13 +6425,13 @@ impl VfWebApp {
         if self.composer.focused && !inert {
             let ring = self.theme.color(self.mode, "accent");
             scene.stroke_rect(
-                dock.island.inset(-2.0, -2.0),
-                ring.faded(0.25),
-                3.0,
-                radius + 2.0,
+                dock.island.inset(-1.5, -1.5),
+                ring.faded(0.14),
+                2.5,
+                radius + 1.5,
                 false,
             );
-            scene.stroke_rect(dock.island, ring, 1.0, radius, false);
+            scene.stroke_rect(dock.island, ring.faded(0.45), 0.75, radius, false);
         }
         if let Some(tkey) = self.active_team_draft_key() {
             let reply_to = self
@@ -6439,50 +6525,99 @@ impl VfWebApp {
         );
     }
 
-    /// Toasts stack in the gap above the dock, centered on it.
+    /// Status/error toasts anchor in the top safe track below the host islands so they never
+    /// collide with composer popovers or menus. Undo toasts stay above the dock when no popover is open.
     fn render_toasts(&mut self, stage: Rect, scene: &mut SceneBuilder) {
         let geom = self.theme.geometry().clone();
         let u = geom.space_unit;
-        let (center, mut bottom) = self
-            .frame_dock
-            .map_or((stage.x + stage.w * 0.5, stage.y + stage.h - 16.0), |d| {
-                (d.island.x + d.island.w * 0.5, d.top - 8.0)
-            });
-        let max_w = (stage.w - 32.0).max(120.0);
+        let stage_center = stage.x + stage.w * 0.5;
+        let max_w = (stage.w - 32.0).clamp(160.0, 520.0);
         if let Some(toast) = &self.state.toast {
-            let xs = type_metrics(geom.text_base, TypeStep::Xs);
-            let tw =
-                (self.measurer.measure_width(&toast.text, xs.size, false) + 6.0 * u).min(max_w);
-            let trect = Rect::new(
-                center - tw * 0.5,
-                (bottom - 28.0).max(HOST_SAFE_BOTTOM + 4.0),
-                tw,
-                28.0,
-            );
-            scene.glass(trect, trect.h * 0.5, GlassTier::Thick);
+            let sm = type_metrics(geom.text_base, TypeStep::Sm);
+            let close_w = 22.0;
+            let pad_x = 12.0;
+            let inner_max_w = (max_w - pad_x * 2.0 - close_w - 6.0).max(80.0);
+            let mut lines = self
+                .measurer
+                .wrap_lines(&toast.text, inner_max_w, sm.size, false);
+            if lines.len() > 3 {
+                lines.truncate(3);
+                if let Some(last) = lines.last_mut() {
+                    last.push('…');
+                }
+            }
+            let widest = lines
+                .iter()
+                .map(|l| {
+                    self.measurer
+                        .measure_weighted(l, sm.size, false, FontWeight::Medium)
+                })
+                .fold(0.0_f32, f32::max);
+            let tw = (widest + pad_x * 2.0 + close_w + 6.0).min(max_w);
+            let th = ((lines.len().max(1) as f32) * sm.line_height + 14.0).max(32.0);
+            let radius = if lines.len() <= 1 {
+                th * 0.5
+            } else {
+                geom.radius_card
+            };
+            let trect = Rect::new(stage_center - tw * 0.5, HOST_SAFE_BOTTOM + 8.0, tw, th);
+            let layered = scene.begin_overlay("toast", trect, -8.0);
+            scene.glass(trect, radius, GlassTier::Thick);
             if toast.tone != Tone::Default {
                 scene.stroke_rect(
                     trect,
-                    self.theme.tone_color(self.mode, Some(toast.tone)),
+                    self.theme.tone_color(self.mode, Some(toast.tone)).faded(0.75),
                     1.0,
-                    trect.h * 0.5,
+                    radius,
                     false,
                 );
             }
-            scene.text(
-                trect.x + 3.0 * u,
-                trect.y + (trect.h - xs.line_height) * 0.5,
-                toast.text.clone(),
-                self.theme.color(self.mode, "ink"),
-                xs.size,
-                xs.line_height,
-                false,
-                FontWeight::Medium,
-                false,
-                Some((tw - 6.0 * u).max(0.0)),
+            let text_top = trect.y + (trect.h - (lines.len().max(1) as f32) * sm.line_height) * 0.5;
+            for (idx, line) in lines.iter().enumerate() {
+                scene.text(
+                    trect.x + pad_x,
+                    text_top + (idx as f32) * sm.line_height,
+                    line.clone(),
+                    self.theme.color(self.mode, "ink"),
+                    sm.size,
+                    sm.line_height,
+                    false,
+                    FontWeight::Medium,
+                    false,
+                    Some((tw - pad_x * 2.0 - close_w - 6.0).max(1.0)),
+                );
+            }
+            let close_rect = Rect::new(
+                trect.x + trect.w - close_w - 6.0,
+                trect.y + (trect.h - close_w) * 0.5,
+                close_w,
+                close_w,
             );
-            bottom = trect.y - 8.0;
+            scene.icon(
+                IconId::X,
+                Rect::new(close_rect.x + 4.0, close_rect.y + 4.0, 14.0, 14.0),
+                self.theme.color(self.mode, "ink-3"),
+                1.5,
+            );
+            scene.push_hit(HitRegion {
+                id: "toast:dismiss".to_owned(),
+                rect: close_rect,
+                cursor: CursorKind::Pointer,
+                action: "toast:dismiss".to_owned(),
+                payload: String::new(),
+            });
+            if layered {
+                scene.pop_layer();
+            }
         }
+        let (center, bottom) = self
+            .frame_dock
+            .map_or((stage_center, stage.y + stage.h - 16.0), |d| {
+                (d.island.x + d.island.w * 0.5, d.top - 8.0)
+            });
+        let popover_open = self.composer.usage_popover_open
+            || self.composer.model_menu_open
+            || self.composer.slash_menu_open;
         if let Some(toast) = &self.undo_toast {
             let sm = type_metrics(geom.text_base, TypeStep::Sm);
             let text_w = self.measurer.measure_width(&toast.text, sm.size, false);
@@ -6493,7 +6628,12 @@ impl VfWebApp {
                 FontWeight::Medium,
             ) + 6.0 * u;
             let tw = (text_w + act_w + 8.0 * u).min(max_w);
-            let trect = Rect::new(center - tw * 0.5, bottom - 36.0, tw, 36.0);
+            let undo_y = if popover_open {
+                HOST_SAFE_BOTTOM + if self.state.toast.is_some() { 52.0 } else { 8.0 }
+            } else {
+                bottom - 36.0
+            };
+            let trect = Rect::new(center - tw * 0.5, undo_y, tw, 36.0);
             scene.glass(trect, trect.h * 0.5, GlassTier::Thick);
             if toast.tone != Tone::Default {
                 scene.stroke_rect(

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, PathData, SceneBuilder};
+use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, PathData, SceneBuilder, SurfaceTier};
 use vf_gpui::text::{TextMeasurer, TypeMetrics, TypeStep, type_metrics};
 use vf_gpui::theme::{ThemeMode, ThemeTokenStore};
 use vf_harness_proto::tree::{Node, NodeKind};
@@ -218,26 +218,45 @@ pub fn render_tree_nav(
 
     let control_h = (sm.line_height + 2.0 * u).max(26.0);
     let control_y = bounds.y + u;
-    let mut x = left;
     let fork_w = measurer.measure_weighted("Fork", sm.size, false, FontWeight::Medium) + 4.0 * u;
-    let tab_w = ((right - left - fork_w - u) / 3.0).max(0.0);
-    for (filter, name, payload) in TreeFilter::OPTIONS {
-        let width = (measurer.measure_weighted(name, sm.size, false, FontWeight::Medium) + 3.0 * u)
-            .min(tab_w);
-        let rect = Rect::new(x, control_y, width, control_h);
+    let tab_w = ((right - left - fork_w - u - 4.0) / 3.0).max(0.0);
+    let tab_widths: Vec<f32> = TreeFilter::OPTIONS
+        .iter()
+        .map(|(_, name, _)| {
+            (measurer.measure_weighted(name, sm.size, false, FontWeight::Medium) + 3.0 * u)
+                .min(tab_w)
+        })
+        .collect();
+    let track_w: f32 = tab_widths.iter().sum::<f32>() + 4.0;
+    let track_rect = Rect::new(left, control_y, track_w, control_h);
+    scene.fill_rect(
+        track_rect,
+        theme.color(mode, "sep"),
+        geom.capsule(track_rect.h),
+    );
+    let mut x = left + 2.0;
+    for ((filter, name, payload), width) in TreeFilter::OPTIONS.into_iter().zip(tab_widths) {
+        let rect = Rect::new(x, control_y + 2.0, width, (control_h - 4.0).max(18.0));
         let selected = filter == nav.filter;
         if selected {
-            scene.fill_rect(rect, bubble, geom.capsule(rect.h));
+            scene.surface(
+                rect,
+                geom.capsule(rect.h),
+                SurfaceTier::CardRaised,
+                theme,
+                mode,
+            );
         }
+        let text_w = measurer.measure_weighted(name, sm.size, false, FontWeight::Medium);
         label(
             scene,
-            x + u,
-            control_y + (control_h - sm.line_height) / 2.0,
+            rect.x + ((rect.w - text_w) * 0.5).max(u),
+            rect.y + (rect.h - sm.line_height) / 2.0,
             name,
-            if selected { accent } else { secondary },
+            if selected { ink } else { secondary },
             sm,
             FontWeight::Medium,
-            width - 2.0 * u,
+            (width - 2.0 * u).max(1.0),
         );
         tree_hit(
             scene,

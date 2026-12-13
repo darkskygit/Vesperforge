@@ -1,10 +1,12 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::{Deserialize, Serialize};
 
 use crate::anchor::{DomAnchor, DomAnchorKind};
-use crate::input::{CursorKind, HitRegion};
+use crate::input::{ControlMotion, CursorKind, HitRegion};
 use crate::layout::Rect;
 use crate::text::{INLINE_CODE_PADDING, TextRunLine};
-use crate::theme::Color;
+use crate::theme::{Color, ThemeMode, ThemeTokenStore};
 
 /// Font weight used by text draw commands.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +150,19 @@ pub enum GlassTier {
     Thin,
     Regular,
     Thick,
+}
+
+/// Semantic surface tiers matching the design system token ladder.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SurfaceTier {
+    Canvas,
+    Paper,
+    Card,
+    CardRaised,
+    Well,
+    GlassThin,
+    GlassRegular,
+    GlassThick,
 }
 
 /// Content within this many CSS pixels around a glass surface shows through its blur.
@@ -308,6 +323,15 @@ pub enum DrawCommand {
         rect: Rect,
     },
     PopClip,
+    PushLayer {
+        alpha: f32,
+        scale: f32,
+        origin_x: f32,
+        origin_y: f32,
+        offset_x: f32,
+        offset_y: f32,
+    },
+    PopLayer,
 }
 
 /// Complete frame output returned to the browser shell or test assertions.
@@ -346,6 +370,12 @@ pub struct SceneBuilder {
     dom_anchors: Vec<DomAnchor>,
     clip_stack: Vec<Rect>,
     cursor: CursorKind,
+    interaction: BTreeMap<String, ControlMotion>,
+    overlays: BTreeMap<String, f32>,
+    styled_hits: BTreeSet<String>,
+    hover_tint: Option<Color>,
+    press_tint: Option<Color>,
+    hover_border: Option<Color>,
 }
 
 impl SceneBuilder {
@@ -366,7 +396,112 @@ impl SceneBuilder {
             dom_anchors: Vec::new(),
             clip_stack: Vec::new(),
             cursor: CursorKind::Default,
+            interaction: BTreeMap::new(),
+            overlays: BTreeMap::new(),
+            styled_hits: BTreeSet::new(),
+            hover_tint: None,
+            press_tint: None,
+            hover_border: None,
         }
+    }
+
+    /// Attaches the current frame's interactive hover/press snapshot and theme-derived overlay colors.
+    pub fn set_interaction(
+        &mut self,
+        interaction: BTreeMap<String, ControlMotion>,
+        mode: ThemeMode,
+    ) {
+        self.interaction = interaction;
+        match mode {
+            ThemeMode::Light => {
+                self.hover_tint = Some(Color::rgba(21, 26, 31, 20));
+                self.press_tint = Some(Color::rgba(21, 26, 31, 34));
+                self.hover_border = Some(Color::rgba(21, 26, 31, 28));
+            }
+            ThemeMode::Dark => {
+                self.hover_tint = Some(Color::rgba(255, 255, 255, 22));
+                self.press_tint = Some(Color::rgba(255, 255, 255, 38));
+                self.hover_border = Some(Color::rgba(255, 255, 255, 32));
+            }
+        }
+    }
+
+    /// Returns the eased hover/press progress for `id`.
+    pub fn motion(&self, id: &str) -> ControlMotion {
+        self.interaction.get(id).copied().unwrap_or_default()
+    }
+
+    /// Marks `id` as having custom hover/press styling so `push_hit` skips the automatic overlay.
+    pub fn mark_hit_styled(&mut self, id: &str) {
+        self.styled_hits.insert(id.to_owned());
+    }
+
+    /// Attaches the current frame's eased overlay entrance progress (`0.0..=1.0`) per key.
+    pub fn set_overlays(&mut self, overlays: BTreeMap<String, f32>) {
+        self.overlays = overlays;
+    }
+
+    /// Pushes a smooth ease-out entrance layer (alpha + subtle scale + vertical slide) for an overlay.
+    /// Returns `true` if a layer was pushed and must be closed with `pop_layer()`.
+    pub fn begin_overlay(&mut self, key: &str, rect: Rect, slide_y: f32) -> bool {
+        let progress = self.overlays.get(key).copied().unwrap_or(1.0);
+        if progress >= 0.999 {
+            return false;
+        }
+        let alpha = (0.15 + 0.85 * progress).clamp(0.0, 1.0);
+        let scale = 0.97 + 0.03 * progress;
+        let offset_y = slide_y * (1.0 - progress);
+        let origin = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+        self.push_layer(alpha, scale, origin, (0.0, offset_y));
+        true
+    }
+
+    /// Paints a semantic surface according to the design system material ladder.
+    pub fn surface(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        tier: SurfaceTier,
+        theme: &ThemeTokenStore,
+        mode: ThemeMode,
+    ) {
+        match tier {
+            SurfaceTier::Canvas => self.fill_rect(rect, theme.color(mode, "canvas"), radius),
+            SurfaceTier::Paper => self.fill_rect(rect, theme.color(mode, "paper"), radius),
+            SurfaceTier::Card => {
+                self.fill_rect(rect, theme.color(mode, "card"), radius);
+                self.stroke_rect(rect, theme.color(mode, "sep"), 0.5, radius, false);
+            }
+            SurfaceTier::CardRaised => {
+                let shadow = match mode {
+                    ThemeMode::Light => Color::rgba(13, 23, 32, 26),
+                    ThemeMode::Dark => Color::rgba(0, 0, 0, 102),
+                };
+                self.shadow(rect, radius, 0.5, 1.5, shadow);
+                self.fill_rect(rect, theme.color(mode, "card-raised"), radius);
+                self.stroke_rect(rect, theme.color(mode, "sep-strong"), 0.5, radius, false);
+            }
+            SurfaceTier::Well => self.fill_rect(rect, theme.color(mode, "well"), radius),
+            SurfaceTier::GlassThin => self.glass(rect, radius, GlassTier::Thin),
+            SurfaceTier::GlassRegular => self.glass(rect, radius, GlassTier::Regular),
+            SurfaceTier::GlassThick => self.glass(rect, radius, GlassTier::Thick),
+        }
+    }
+
+    /// Starts a transformed / translucent drawing layer. Pair with `pop_layer`.
+    pub fn push_layer(&mut self, alpha: f32, scale: f32, origin: (f32, f32), offset: (f32, f32)) {
+        self.commands.push(DrawCommand::PushLayer {
+            alpha: alpha.clamp(0.0, 1.0),
+            scale: scale.clamp(0.5, 2.0),
+            origin_x: origin.0,
+            origin_y: origin.1,
+            offset_x: offset.0,
+            offset_y: offset.1,
+        });
+    }
+
+    pub fn pop_layer(&mut self) {
+        self.commands.push(DrawCommand::PopLayer);
     }
 
     pub fn viewport_width(&self) -> f32 {
@@ -653,6 +788,34 @@ impl SceneBuilder {
                 return;
             }
         }
+        if region.cursor == CursorKind::Pointer
+            && !self.styled_hits.contains(&region.id)
+            && let Some(motion) = self.interaction.get(&region.id).copied()
+            && (motion.hover > 0.001 || motion.press > 0.001)
+        {
+            let radius = (region.rect.h * 0.5).min(14.0);
+            if motion.hover > 0.001
+                && let Some(tint) = self.hover_tint
+            {
+                self.fill_rect(region.rect, tint.faded(motion.hover), radius);
+            }
+            if motion.press > 0.001
+                && let Some(tint) = self.press_tint
+            {
+                self.fill_rect(region.rect, tint.faded(motion.press), radius);
+            }
+            if motion.hover > 0.001
+                && let Some(border) = self.hover_border
+            {
+                self.stroke_rect(
+                    region.rect,
+                    border.faded(motion.hover.max(motion.press)),
+                    0.75,
+                    radius,
+                    false,
+                );
+            }
+        }
         self.hit_regions.push(region);
     }
 
@@ -790,7 +953,10 @@ fn paint_bounds(command: &DrawCommand) -> Option<Rect> {
                 rect.h + 2.0 * spread,
             ))
         }
-        DrawCommand::Path { .. } | DrawCommand::PopClip => None,
+        DrawCommand::Path { .. }
+        | DrawCommand::PopClip
+        | DrawCommand::PushLayer { .. }
+        | DrawCommand::PopLayer => None,
     }
 }
 
@@ -818,12 +984,20 @@ impl std::io::Write for BackdropHasher {
 /// area reaches the surface plus the sample margin. A command without a bounded area always
 /// counts, so the key never misses a change.
 fn key_glass_backdrops(commands: &mut [DrawCommand]) {
-    let Some(first) = commands
+    let Some(mut first) = commands
         .iter()
         .position(|cmd| matches!(cmd, DrawCommand::Glass { .. }))
     else {
         return;
     };
+    while first > 0
+        && matches!(
+            commands[first - 1],
+            DrawCommand::PushLayer { .. } | DrawCommand::PushClip { .. }
+        )
+    {
+        first -= 1;
+    }
     let (content, overlay) = commands.split_at_mut(first);
     let bounds: Vec<Option<Rect>> = content.iter().map(paint_bounds).collect();
     for cmd in overlay {

@@ -113,7 +113,13 @@ impl fmt::Display for KernelError {
             }
             Self::Db(err) => write!(f, "database: {err}"),
             Self::Io(err) => write!(f, "io: {err}"),
-            Self::Model { kind, message } => write!(f, "model {kind}: {message}"),
+            Self::Model { kind, message } => {
+                if kind == "model" {
+                    write!(f, "model: {message}")
+                } else {
+                    write!(f, "model {kind}: {message}")
+                }
+            }
             Self::NotFound(msg)
             | Self::Busy(msg)
             | Self::Stale(msg)
