@@ -419,8 +419,7 @@
           },
           "methodologyNotes": [
             "Longer transcripts are truncated at the prompt budget without repetition.",
-            "Single-stream runs use the checkpoint's native NextN speculative head.",
-            "These results predate a regression in packed projections that the main branch has since fixed."
+            "Single-stream and concurrent runs use the checkpoint's native NextN speculative head."
           ],
           "readme": {
             "readmeFormat": {

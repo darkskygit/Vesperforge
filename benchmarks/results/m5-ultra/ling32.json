@@ -8,35 +8,65 @@
       "streams": {
         "1": {
           "8K": {
-            "status": "ok",
-            "engineVersion": "0.0.22",
             "metrics": {
-              "prefill": 3313.9,
-              "decode": 82.3,
-              "memory": 126.2,
-              "tg_active": 82.3,
-              "e2e": 3.9,
-              "ttft_min": 2.3,
-              "ttft_max": 2.3
+              "prefill": 3035.758575523077,
+              "decode": 95.17677035044916,
+              "memory": 128.44045980274677,
+              "tg_active": 95.2170872854132,
+              "e2e": 3.948532834,
+              "ttft_min": 2.6141736250000003,
+              "ttft_max": 2.6141736250000003
             },
+            "status": "ok",
+            "engineVersion": "0.0.42",
+            "checkpoint": "inclusionAI/Ling-3.2-air",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.42",
+              "tarballSha256": "3d348bac0194205c4ed0ba8e175ad32db338f96986fc10394f9b61c694b9133e",
+              "binarySha256": "63ab4e55ba3be47dc92bcb696aaf4d61c6f59437a20a9fbeb88671ef12435938",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 47.847456665942445,
+              "measuredAt": "2026-12-13T12:45:38.194876Z",
+              "cellDigest": "ccc300a0f589abd214373b4286326c9be446c14ef960e62fefbb738fb7af7cbe",
+              "inputTokens": [
+                7936
+              ],
+              "outputTokens": [
+                128
+              ]
             }
           },
           "200K": {
-            "status": "ok",
-            "engineVersion": "0.0.22",
             "metrics": {
-              "prefill": 2011.5,
-              "decode": 54.4,
-              "memory": 126.7,
-              "tg_active": 54.4,
-              "e2e": 101.6,
-              "ttft_min": 99.3,
-              "ttft_max": 99.3
+              "prefill": 2054.753197549509,
+              "decode": 63.34492500404515,
+              "memory": 128.4414973333478,
+              "tg_active": 63.3676777697822,
+              "e2e": 99.21559783400001,
+              "ttft_min": 97.210701625,
+              "ttft_max": 97.210701625
             },
+            "status": "ok",
+            "engineVersion": "0.0.42",
+            "checkpoint": "inclusionAI/Ling-3.2-air",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.42",
+              "tarballSha256": "3d348bac0194205c4ed0ba8e175ad32db338f96986fc10394f9b61c694b9133e",
+              "binarySha256": "63ab4e55ba3be47dc92bcb696aaf4d61c6f59437a20a9fbeb88671ef12435938",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 143.03622124996036,
+              "measuredAt": "2026-12-13T12:48:01.334641Z",
+              "cellDigest": "d36c29d17b9ad29027028856efc2aa212eb01846036f1645bb564de4acaaa591",
+              "inputTokens": [
+                199744
+              ],
+              "outputTokens": [
+                128
+              ]
             }
           },
           "1M": {
@@ -58,35 +88,77 @@
         },
         "4": {
           "8K": {
-            "status": "ok",
-            "engineVersion": "0.0.22",
             "metrics": {
-              "prefill": 3406,
-              "decode": 137.4,
-              "memory": 123.3,
-              "tg_active": 137.4,
-              "e2e": 13,
-              "ttft_min": 9.3,
-              "ttft_max": 9.3
+              "prefill": 3360.246274803685,
+              "decode": 140.42590097693446,
+              "memory": 128.28083743155003,
+              "tg_active": 140.5955176276403,
+              "e2e": 13.064492875,
+              "ttft_min": 9.446926625,
+              "ttft_max": 9.446926625
             },
+            "status": "ok",
+            "engineVersion": "0.0.42",
+            "checkpoint": "inclusionAI/Ling-3.2-air",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.42",
+              "tarballSha256": "3d348bac0194205c4ed0ba8e175ad32db338f96986fc10394f9b61c694b9133e",
+              "binarySha256": "63ab4e55ba3be47dc92bcb696aaf4d61c6f59437a20a9fbeb88671ef12435938",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 54.58964250003919,
+              "measuredAt": "2026-12-13T12:48:55.983208Z",
+              "cellDigest": "cf3bee12ba7072b4e5b16dfe95b2819642c86b2ce661471453c2d1bd9a03706e",
+              "inputTokens": [
+                7936,
+                7936,
+                7936,
+                7936
+              ],
+              "outputTokens": [
+                128,
+                128,
+                128,
+                128
+              ]
             }
           },
           "200K": {
-            "status": "ok",
-            "engineVersion": "0.0.22",
             "metrics": {
-              "prefill": 1885.1,
-              "decode": 78,
-              "memory": 127.3,
-              "tg_active": 78,
-              "e2e": 430.4,
-              "ttft_min": 423.8,
-              "ttft_max": 423.8
+              "prefill": 2026.0578893535028,
+              "decode": 102.2078291011187,
+              "memory": 131.62244726717472,
+              "tg_active": 102.63778349974392,
+              "e2e": 399.32030025,
+              "ttft_min": 394.350035208,
+              "ttft_max": 394.350035208
             },
+            "status": "ok",
+            "engineVersion": "0.0.42",
+            "checkpoint": "inclusionAI/Ling-3.2-air",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.42",
+              "tarballSha256": "3d348bac0194205c4ed0ba8e175ad32db338f96986fc10394f9b61c694b9133e",
+              "binarySha256": "63ab4e55ba3be47dc92bcb696aaf4d61c6f59437a20a9fbeb88671ef12435938",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 440.61044908314943,
+              "measuredAt": "2026-12-13T12:56:16.720098Z",
+              "cellDigest": "c6959d145f24ee679275e56d660cbd83cd40f8e3aad5ac81a09eeaa1016c7540",
+              "inputTokens": [
+                199744,
+                199744,
+                199744,
+                199744
+              ],
+              "outputTokens": [
+                128,
+                128,
+                128,
+                128
+              ]
             }
           },
           "1M": {
