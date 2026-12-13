@@ -2038,9 +2038,10 @@ fn cached_prefill(
         session.start_text_prefill(tokens.to_vec())?;
         session.hold_snapshot_point();
     }
+    let mut chain = vesperforge::session_cache::BlockChain::default();
     loop {
         vesperforge::signal::check()?;
-        let step = scope.capture(&domain, session, tokens)
+        let step = scope.capture_with_chain(&domain, &mut chain, session, tokens)
             .and_then(|_| session.prefill_step_sampled(sampling, None));
         match step {
             Ok(Some(token)) => return Ok((token, restored)),
@@ -2049,6 +2050,7 @@ fn cached_prefill(
                 session.model().verify_streaming_weights()?;
                 session.start_text_prefill(tokens.to_vec())?;
                 session.hold_snapshot_point();
+                chain.clear();
                 restored = 0;
             }
             Err(error) => return Err(error.into()),

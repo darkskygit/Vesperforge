@@ -80,7 +80,15 @@ impl KeyDomain<'_> {
         tokens: &[u32],
         features: &[[u8; 32]],
     ) -> RecordId {
-        let mut bytes = Vec::new();
+        let cap = 26
+            + self.weights.len()
+            + 8 + self.precision_plan.len()
+            + 8 + self.dialect.len()
+            + 1 + 8 + 1
+            + usize::from(parent.is_some()) * 32
+            + 8 + tokens.len() * 4
+            + 8 + features.len() * 32;
+        let mut bytes = Vec::with_capacity(cap);
         bytes.extend_from_slice(b"vesperforge/context-key/v1");
         bytes.extend_from_slice(&self.weights);
         for field in [self.precision_plan, self.dialect] {

@@ -665,6 +665,9 @@ impl TextBatch {
             host.run.interrupt();
             return self.end(id, failed(fault));
         }
+        if !host.link.pending.is_empty() {
+            host.stalled_since.get_or_insert_with(Instant::now);
+        }
         match terminal {
             Some(terminal) if host.link.pending.is_empty() => self.end(id, terminal),
             Some(terminal) => {
@@ -1998,4 +2001,225 @@ fn chat_usage(usage: &Value) -> Value {
 fn chat_chunk(id: &str, model: &str, created: i64, delta: Value, reason: Option<&str>) -> Value {
     json!({"id":id,"object":"chat.completion.chunk","created":created,"model":model,
         "choices":[{"index":0,"delta":delta,"finish_reason":reason}]})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coordinator::Coordinator;
+    use crate::governor::DualGateBudget;
+    use vesperforge::precision::{Plan, PrecisionMode};
+    use vesperforge::protocol::SamplingSpec;
+    use vesperforge::text::{CohortPrefill, CopyStep, MtpStep, TextError};
+    use vesperforge::text_engine::{Facts, LaneSpec, Readout, SessionOpen};
+
+    struct SingleShotDevice;
+
+    impl Device for SingleShotDevice {
+        fn open(&mut self, _: usize, _: SessionOpen) -> std::result::Result<Opened, TextError> {
+            Ok(Opened::default())
+        }
+        fn close(&mut self, _: usize) {}
+        fn set_context_limit(&mut self, _: usize, _: usize) -> std::result::Result<(), TextError> {
+            Ok(())
+        }
+        fn facts(&self, _: usize) -> Facts {
+            Facts {
+                plan: Plan::EXACT,
+                guard_nax_width: false,
+                mode: PrecisionMode::Exact,
+                context_left: 8,
+                prefill_remaining: 1,
+                mtp_ready: false,
+                copy_ready: false,
+                capture_due: false,
+                prefill_cohort: None,
+            }
+        }
+        fn prefill(
+            &mut self,
+            _: usize,
+            _: &Readout,
+        ) -> std::result::Result<Option<u32>, TextError> {
+            Ok(Some(7))
+        }
+        fn prefill_cohort(
+            &mut self,
+            _: &[usize],
+        ) -> Vec<std::result::Result<CohortPrefill, TextError>> {
+            unreachable!()
+        }
+        fn decode(&mut self, _: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
+            unreachable!()
+        }
+        fn decode_one(
+            &mut self,
+            _: usize,
+            _: u32,
+            _: &Readout,
+        ) -> std::result::Result<u32, TextError> {
+            unreachable!()
+        }
+        fn mtp_draft(&mut self, _: usize, _: u32) -> std::result::Result<u32, TextError> {
+            unreachable!()
+        }
+        fn mtp_verify(
+            &mut self,
+            _: &[(usize, u32, u32, usize)],
+        ) -> Vec<std::result::Result<MtpStep, TextError>> {
+            unreachable!()
+        }
+        fn copy_step(
+            &mut self,
+            _: usize,
+            _: u32,
+            _: usize,
+        ) -> std::result::Result<CopyStep, TextError> {
+            unreachable!()
+        }
+        fn capture(&mut self, _: usize, _: bool) -> std::result::Result<Option<[u8; 32]>, TextError> {
+            Ok(None)
+        }
+        fn evict(&mut self) -> u64 {
+            0
+        }
+        fn now(&self) -> Duration {
+            Duration::ZERO
+        }
+    }
+
+    struct FinalBatchBackpressureRun;
+
+    impl TextRun for FinalBatchBackpressureRun {
+        fn start(&mut self, _: Opened, _: u32) -> Result<TextStep> {
+            Ok(TextStep::Finished {
+                events: vec![
+                    SemanticEvent::OutputTextDelta {
+                        item_index: 0,
+                        text: "a".into(),
+                    },
+                    SemanticEvent::OutputTextDelta {
+                        item_index: 0,
+                        text: "b".into(),
+                    },
+                ],
+                terminal: SemanticEvent::Completed {
+                    output_tokens: 1,
+                    stop_reason: StopReason::EndTurn,
+                    replay_segments: Vec::new(),
+                    tip_block_key: None,
+                },
+            })
+        }
+        fn accept(&mut self, _: u32) -> Result<TextStep> {
+            unreachable!()
+        }
+        fn finish_on_memory_pressure(&mut self, fault: Fault) -> Result<TextStep> {
+            Err(fault)
+        }
+        fn interrupt(&mut self) -> SemanticEvent {
+            failed(Fault::new("cancelled", "interrupted"))
+        }
+    }
+
+    #[test]
+    fn final_batch_backpressure_stamps_stall_and_unlocks_on_tighten() {
+        let coord = Coordinator::new(
+            DualGateBudget {
+                metal_cap_bytes: 1 << 20,
+                policy_cap_bytes: 1 << 20,
+                os_reserve_bytes: 0,
+                max_active_lanes: 1,
+            },
+            Duration::from_secs(1),
+            || 1 << 20,
+        )
+        .unwrap();
+        let mem = Memory { wired: 100, peak: 100 };
+        let lease = coord.reserve_text(mem).unwrap();
+        assert_eq!(coord.reserve_text(mem).err().unwrap().code, "lane_limit");
+
+        let (events_tx, _events_rx) = mpsc::channel(2);
+        let bytes = Arc::new(Semaphore::new(4096));
+        let prefill_credit = bytes.clone().try_acquire_many_owned(1).unwrap();
+        events_tx
+            .try_send((
+                SemanticEvent::OutputTextDelta {
+                    item_index: 0,
+                    text: "0".into(),
+                },
+                prefill_credit,
+            ))
+            .unwrap();
+        let (terminal_tx, mut terminal_rx) = oneshot::channel();
+        let lane = TextLane {
+            prepared: PreparedText {
+                lane: LaneSpec {
+                    open: SessionOpen {
+                        prompt: vec![1],
+                        context: Some(8),
+                        stop_ids: Vec::new(),
+                        mode: PrecisionMode::Exact,
+                        plan: Plan::EXACT,
+                        mtp: false,
+                        snapshots: None,
+                    },
+                    limit: 4,
+                    readout: Readout {
+                        spec: SamplingSpec::default(),
+                        mask: None,
+                    },
+                },
+                budget: LaneBudget {
+                    base: 100,
+                    per_token: 0,
+                    step_tokens: 8,
+                    max_tokens: 8,
+                    deepseek41: None,
+                },
+                run: Box::new(FinalBatchBackpressureRun),
+            },
+            reserved: 8,
+            link: Link {
+                cancel: CancellationToken::new(),
+                events: events_tx,
+                terminal: Some(terminal_tx),
+                bytes,
+                max_bytes: 4096,
+                pending: VecDeque::new(),
+                pending_terminal: None,
+                output_bytes: 0,
+                output_cap: 4096,
+                stop: None,
+                _scope: None,
+            },
+        };
+
+        let mut batch = TextBatch::new(Box::new(SingleShotDevice), Duration::from_secs(60));
+        batch.join(lane, lease);
+        assert!(batch.runnable());
+
+        batch.tick(|_| Ok(()));
+        assert!(!batch.idle(), "closed lane with pending events must keep its lease");
+        assert!(!batch.runnable(), "stalled lane waits while stall_limit has not elapsed");
+        assert_eq!(coord.reserve_text(mem).err().unwrap().code, "lane_limit");
+
+        batch.set_stall_limit(Duration::ZERO);
+        assert!(
+            batch.runnable(),
+            "tightening stall limit to zero must wake a final-batch stalled lane"
+        );
+
+        batch.tick(|_| Ok(()));
+        assert!(batch.idle(), "stalled lane must terminate and release its lease");
+        let terminal = terminal_rx.try_recv().expect("terminal event");
+        match terminal.event {
+            SemanticEvent::Failed { code, .. } => assert_eq!(code, "client_stalled"),
+            other => panic!("expected client_stalled failure, got {other:?}"),
+        }
+        let _reclaimed = coord
+            .reserve_text(mem)
+            .ok()
+            .expect("lease must be freed once final-batch stalled lane ends");
+    }
 }

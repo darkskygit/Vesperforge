@@ -150,19 +150,9 @@ impl Domain {
 
     /// Chained keys of the blocks that end at 256, 512, ... up to `end`.
     fn blocks(&self, tokens: &[u32], end: usize) -> Vec<RecordId> {
-        let domain = self.keys();
-        let mut parent = None;
-        let mut out = Vec::with_capacity(end / SNAPSHOT_BLOCK);
-        for chunk in tokens[..end].chunks_exact(SNAPSHOT_BLOCK) {
-            let block: &[u32; SNAPSHOT_BLOCK] = chunk.try_into().expect("exact chunk");
-            let stop = (out.len() + 1) * SNAPSHOT_BLOCK;
-            let id = domain
-                .attention(parent, stop as u64, block, &[])
-                .expect("aligned block keys are valid");
-            parent = Some(id.key);
-            out.push(id);
-        }
-        out
+        let mut chain = BlockChain::default();
+        chain.extend_to(self, tokens, end);
+        chain.blocks
     }
 
     fn anchor(&self, parent: BlockKey, end: usize, part: u64) -> RecordId {
@@ -171,6 +161,42 @@ impl Domain {
         self.keys()
             .anchor(Some(parent), end as u64, &[], &[feature])
             .expect("aligned anchor keys are valid")
+    }
+}
+
+/// Incrementally derived chain of 256-token attention block keys for one immutable prompt.
+#[derive(Clone, Debug, Default)]
+pub struct BlockChain {
+    blocks: Vec<RecordId>,
+}
+
+impl BlockChain {
+    pub fn clear(&mut self) {
+        self.blocks.clear();
+    }
+
+    pub fn extend_to(&mut self, domain: &Domain, tokens: &[u32], end: usize) -> &[RecordId] {
+        let target = end / SNAPSHOT_BLOCK;
+        if target < self.blocks.len() {
+            self.blocks.truncate(target);
+        }
+        if target > self.blocks.len() {
+            let keys = domain.keys();
+            let mut parent = self.blocks.last().map(|id| id.key);
+            self.blocks.reserve(target - self.blocks.len());
+            let start_idx = self.blocks.len();
+            for block_idx in start_idx..target {
+                let start = block_idx * SNAPSHOT_BLOCK;
+                let stop = start + SNAPSHOT_BLOCK;
+                let block: &[u32; SNAPSHOT_BLOCK] = tokens[start..stop].try_into().expect("exact chunk");
+                let id = keys
+                    .attention(parent, stop as u64, block, &[])
+                    .expect("aligned block keys are valid");
+                parent = Some(id.key);
+                self.blocks.push(id);
+            }
+        }
+        &self.blocks
     }
 }
 
@@ -611,6 +637,20 @@ impl CacheScope {
         Ok(tip.filter(|_| anchor))
     }
 
+    /// Incremental variant of [`Self::capture`] that extends `chain` across chunk boundaries
+    /// instead of rehashing the full prefix on every 256-token step.
+    pub fn capture_with_chain(
+        &self,
+        domain: &Domain,
+        chain: &mut BlockChain,
+        session: &mut TextSession<'_>,
+        tokens: &[u32],
+    ) -> Result<Option<BlockKey>, TextError> {
+        let Some((_, anchor)) = session.snapshot_boundary() else { return Ok(None) };
+        let tip = self.capture_at_with_chains(domain, Some(chain), None, session, tokens, anchor)?;
+        Ok(tip.filter(|_| anchor))
+    }
+
     /// Export blocks (and, when `write_anchor` is set, the anchor) at the current snapshot
     /// boundary. When `canonical` is `Some((canonical_domain, prefix_tokens))`, leading blocks
     /// already present in `canonical_domain` are reused instead of re-exported under `domain`,
@@ -624,6 +664,26 @@ impl CacheScope {
         tokens: &[u32],
         write_anchor: bool,
     ) -> Result<Option<BlockKey>, TextError> {
+        self.capture_at_with_chains(
+            domain,
+            None,
+            canonical.map(|(canon, prefix)| (canon, None, prefix)),
+            session,
+            tokens,
+            write_anchor,
+        )
+    }
+
+    /// Incremental variant of [`Self::capture_at`] that extends caller-owned [`BlockChain`] buffers.
+    pub fn capture_at_with_chains(
+        &self,
+        domain: &Domain,
+        domain_chain: Option<&mut BlockChain>,
+        canonical: Option<(&Domain, Option<&mut BlockChain>, usize)>,
+        session: &mut TextSession<'_>,
+        tokens: &[u32],
+        write_anchor: bool,
+    ) -> Result<Option<BlockKey>, TextError> {
         let model = session.model();
         let Some((end, _)) = session.snapshot_boundary() else { return Ok(None) };
         model.verify_streaming_weights()?;
@@ -631,7 +691,7 @@ impl CacheScope {
             return Ok(None);
         };
         let mut fault = None;
-        let tip = self.store_parts(domain, canonical, tokens, end, write_anchor, |ends, sink| {
+        let tip = self.store_parts(domain, domain_chain, canonical, tokens, end, write_anchor, |ends, sink| {
             match session.export_snapshot(end, ends, write_anchor, sink) {
                 Ok(()) => true,
                 Err(error) => {
@@ -656,7 +716,7 @@ impl CacheScope {
         end: usize,
         export: impl FnOnce(&[u64], &mut dyn FnMut(SnapshotRecord<'_>) -> bool) -> bool,
     ) -> bool {
-        self.store_parts(domain, None, tokens, end, false, export).is_some()
+        self.store_parts(domain, None, None, tokens, end, false, export).is_some()
     }
 
     /// Queue the snapshot of `tokens[..end]` that `export` writes: it receives the block ends
@@ -669,7 +729,7 @@ impl CacheScope {
         end: usize,
         export: impl FnOnce(&[u64], &mut dyn FnMut(SnapshotRecord<'_>) -> bool) -> bool,
     ) -> Option<BlockKey> {
-        self.store_parts(domain, None, tokens, end, true, export)
+        self.store_parts(domain, None, None, tokens, end, true, export)
     }
 
     /// Queue a ragged snapshot of `tokens[..end]` that shares already-stored leading blocks from
@@ -683,19 +743,24 @@ impl CacheScope {
         end: usize,
         export: impl FnOnce(&[u64], &mut dyn FnMut(SnapshotRecord<'_>) -> bool) -> bool,
     ) -> Option<BlockKey> {
-        self.store_parts(ragged, Some((canonical, canonical_prefix)), tokens, end, true, export)
+        self.store_parts(ragged, None, Some((canonical, None, canonical_prefix)), tokens, end, true, export)
     }
 
     fn store_parts(
         &self,
         domain: &Domain,
-        canonical: Option<(&Domain, usize)>,
+        domain_chain: Option<&mut BlockChain>,
+        canonical: Option<(&Domain, Option<&mut BlockChain>, usize)>,
         tokens: &[u32],
         end: usize,
         anchor: bool,
         export: impl FnOnce(&[u64], &mut dyn FnMut(SnapshotRecord<'_>) -> bool) -> bool,
     ) -> Option<BlockKey> {
-        let ragged_chain = domain.blocks(tokens, end);
+        let mut local_ragged = BlockChain::default();
+        let ragged_chain = match domain_chain {
+            Some(chain) => chain.extend_to(domain, tokens, end),
+            None => local_ragged.extend_to(domain, tokens, end),
+        };
         let parent = ragged_chain.last()?.key;
         let tip = domain.anchor(parent, end, 0);
         let target = self.target();
@@ -704,11 +769,16 @@ impl CacheScope {
         let stored = |key: BlockKey, queued: &HashMap<(usize, BlockKey), CaptureTicket>| {
             self.present(key) || queued.contains_key(&(target, key))
         };
-        let meta_id = canonical.map(|_| domain.anchor(parent, end, RAGGED_META_PART));
-        let (chain, shared_prefix) = match canonical {
-            Some((canon_domain, hint_prefix)) if hint_prefix >= SNAPSHOT_BLOCK => {
+        let meta_id = canonical.as_ref().map(|_| domain.anchor(parent, end, RAGGED_META_PART));
+        let mut local_canon = BlockChain::default();
+        let mut hybrid_buf = Vec::new();
+        let (chain, shared_prefix): (&[RecordId], usize) = match canonical {
+            Some((canon_domain, canon_chain, hint_prefix)) if hint_prefix >= SNAPSHOT_BLOCK => {
                 let capped = hint_prefix.min(end) / SNAPSHOT_BLOCK * SNAPSHOT_BLOCK;
-                let canon_chain = canon_domain.blocks(tokens, capped);
+                let canon_chain = match canon_chain {
+                    Some(chain) => chain.extend_to(canon_domain, tokens, capped),
+                    None => local_canon.extend_to(canon_domain, tokens, capped),
+                };
                 // Reuse only the contiguous leading prefix that is still stored in canonical.
                 let shared_blocks = canon_chain
                     .iter()
@@ -722,10 +792,10 @@ impl CacheScope {
                 {
                     return Some(tip.key);
                 }
-                let mut hybrid = Vec::with_capacity(ragged_chain.len());
-                hybrid.extend_from_slice(&canon_chain[..shared_blocks]);
-                hybrid.extend_from_slice(&ragged_chain[shared_blocks..]);
-                (hybrid, shared_blocks * SNAPSHOT_BLOCK)
+                hybrid_buf.reserve(ragged_chain.len());
+                hybrid_buf.extend_from_slice(&canon_chain[..shared_blocks]);
+                hybrid_buf.extend_from_slice(&ragged_chain[shared_blocks..]);
+                (&hybrid_buf, shared_blocks * SNAPSHOT_BLOCK)
             }
             _ => (ragged_chain, 0),
         };
@@ -2104,5 +2174,40 @@ mod tests {
         assert_ne!(without_mtp.fingerprint(Some(&cache)).unwrap(), after_quant);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn block_chain_incremental_matches_full_blocks_across_growth_reset_and_truncation() {
+        let domain = Domain::new([42; 32], vec![1, 2, 3]);
+        let tokens: Vec<u32> = (0..(SNAPSHOT_BLOCK * 6 + 37)).map(|i| (i as u32).wrapping_mul(31) ^ 7).collect();
+        let mut chain = BlockChain::default();
+
+        for chunks in 1..=6 {
+            let end = chunks * SNAPSHOT_BLOCK;
+            let expected = domain.blocks(&tokens, end);
+            let actual = chain.extend_to(&domain, &tokens, end);
+            assert_eq!(actual, expected.as_slice(), "mismatch at chunk {chunks}");
+        }
+
+        // Calling with the same end is a no-op and stays bit-exact.
+        let end_6 = 6 * SNAPSHOT_BLOCK;
+        assert_eq!(chain.extend_to(&domain, &tokens, end_6), domain.blocks(&tokens, end_6).as_slice());
+
+        // Truncating back to an earlier boundary reuses the exact prefix.
+        let end_2 = 2 * SNAPSHOT_BLOCK;
+        assert_eq!(chain.extend_to(&domain, &tokens, end_2), domain.blocks(&tokens, end_2).as_slice());
+
+        // Growing again after truncation matches full recomputation.
+        let end_4 = 4 * SNAPSHOT_BLOCK;
+        assert_eq!(chain.extend_to(&domain, &tokens, end_4), domain.blocks(&tokens, end_4).as_slice());
+
+        // Clearing and rebuilding for a new prompt matches full recomputation.
+        let other: Vec<u32> = (0..(SNAPSHOT_BLOCK * 3)).map(|i| (i as u32) + 999).collect();
+        chain.clear();
+        let end_3 = 3 * SNAPSHOT_BLOCK;
+        assert_eq!(chain.extend_to(&domain, &other, end_3), domain.blocks(&other, end_3).as_slice());
+
+        // Non-block-aligned suffix is ignored just like Domain::blocks.
+        assert_eq!(chain.extend_to(&domain, &other, SNAPSHOT_BLOCK - 1), &[]);
     }
 }

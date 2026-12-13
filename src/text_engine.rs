@@ -24,14 +24,14 @@
 //! failed lane fails alone: devices report each lane's outcome, and a device call that fails
 //! as a whole fails only the lanes it carried.
 
-use std::{sync::Arc, time::{Duration, Instant}};
+use std::{collections::BTreeMap, sync::Arc, time::{Duration, Instant}};
 
 use crate::{
     grammar::TokenMask,
     precision::{self, ModelKind, Plan, PrecisionMode, VfHealth},
     protocol::SamplingSpec,
     scheduler::Rotation,
-    session_cache::{CacheScope, Domain, Restored, SnapshotPlan},
+    session_cache::{BlockChain, CacheScope, Domain, Restored, SnapshotPlan},
     text::{
         CohortOrder, CohortPrefill, CopyStep, MTP_VERIFY_ROWS, MtpStep, SavepointId, StreamingWeights, TextError,
         TextModel, TextSession,
@@ -394,7 +394,7 @@ pub struct TextEngine {
     lanes: Vec<Option<Lane>>,
     generation: u32,
     rotation: Rotation,
-    decode_cursor: usize,
+    decode_cursors: BTreeMap<Plan, usize>,
     prefill_cursor: usize,
     short_prefill_cursor: usize,
     short_skip_streak: u32,
@@ -418,7 +418,7 @@ impl TextEngine {
             lanes: Vec::new(),
             generation: 0,
             rotation: Rotation::default(),
-            decode_cursor: 0,
+            decode_cursors: BTreeMap::new(),
             prefill_cursor: 0,
             short_prefill_cursor: 0,
             short_skip_streak: 0,
@@ -841,14 +841,15 @@ impl TextEngine {
         }).collect();
         let effective = precision::effective_decode_plans_with_nax_guard(&plans, |i| facts[i].guard_nax_width);
         let plan = self.rotation.choose(&effective).expect("a ready lane");
-        let group: Vec<usize> = rotated(ready, self.decode_cursor)
+        let cursor = self.decode_cursors.get(&plan).copied().unwrap_or(0);
+        let group: Vec<usize> = rotated(ready, cursor)
             .filter(|&slot| {
                 let idx = ready.iter().position(|&s| s == slot).expect("ready slot");
                 effective[idx] == plan
             })
             .take(MAX_BATCH)
             .collect();
-        self.decode_cursor = group.last().expect("a ready lane") + 1;
+        self.decode_cursors.insert(plan, group.last().expect("a ready lane") + 1);
         let allow_mtp = self.device.allows_mtp(plan) && (group.len() == 1 || self.device.batch_mtp());
         let (mut sampled, mut verify, mut plain) = (Vec::new(), Vec::new(), Vec::new());
         for slot in group {
@@ -1028,6 +1029,8 @@ pub struct Capture {
     scope: CacheScope,
     canonical: Domain,
     ragged: Domain,
+    canonical_chain: BlockChain,
+    ragged_chain: BlockChain,
     /// Canonical snapshot boundary where the prompt's final anchor belongs.
     anchor_at: Option<usize>,
     /// Leading tokens whose attention blocks are already stored under `canonical`.
@@ -1049,6 +1052,8 @@ impl Capture {
             scope,
             canonical,
             ragged,
+            canonical_chain: BlockChain::default(),
+            ragged_chain: BlockChain::default(),
             anchor_at,
             canonical_prefix,
             exported: (cached_tokens > 0).then_some(cached_tokens),
@@ -1060,6 +1065,8 @@ impl Capture {
     }
 
     pub fn restart(&mut self) {
+        self.canonical_chain.clear();
+        self.ragged_chain.clear();
         self.canonical_prefix = 0;
         self.exported = None;
     }
@@ -1076,16 +1083,18 @@ impl Capture {
         // cohort segment inside the final chunk.
         let write_anchor = Some(at) == self.anchor_at;
         let tip = if ragged {
-            self.scope.capture_at(
+            self.scope.capture_at_with_chains(
                 &self.ragged,
-                Some((&self.canonical, self.canonical_prefix)),
+                Some(&mut self.ragged_chain),
+                Some((&self.canonical, Some(&mut self.canonical_chain), self.canonical_prefix)),
                 session,
                 prompt,
                 write_anchor,
             )?
         } else {
-            let stored = self.scope.capture_at(
+            let stored = self.scope.capture_at_with_chains(
                 &self.canonical,
+                Some(&mut self.canonical_chain),
                 None,
                 session,
                 prompt,
@@ -2611,7 +2620,7 @@ mod tests {
         let fourth = start_mtp_lane(&mut engine, PrecisionMode::Auto, wide);
         calls.borrow_mut().clear();
         engine.decode_step(&[0, 1, 2, 3], &mut events);
-        assert_eq!(*calls.borrow(), [Call::Decode(vec![3, 0, 1, 2])]);
+        assert_eq!(*calls.borrow(), [Call::Decode(vec![0, 1, 2, 3])]);
         for slot in 0..4 {
             assert_eq!(engine.slot(slot).draft, None);
             assert!(!engine.device.facts(slot).mtp_ready);
@@ -2621,6 +2630,46 @@ mod tests {
         calls.borrow_mut().clear();
         engine.decode_step(&[0, 1, 2], &mut events);
         assert_eq!(*calls.borrow(), [Call::Decode(vec![0, 1, 2])]);
+    }
+
+    #[test]
+    fn mixed_plan_decode_rotates_each_plan_without_starvation() {
+        let (mut engine, calls) = engine();
+        let wide = Plan::C_QWEN_WIDE_M4;
+        for _ in 0..5 {
+            start_mtp_lane(&mut engine, PrecisionMode::Auto, wide);
+        }
+        let sampled = engine
+            .admit(spec(1, 20, PrecisionMode::Auto, false, false))
+            .unwrap()
+            .0;
+        assert_eq!(sampled.slot, 5);
+        while !matches!(engine.slot(5).phase, Phase::Decode(_)) {
+            let _ = engine.tick();
+        }
+        engine.decode_cursors.clear();
+        calls.borrow_mut().clear();
+
+        let mut events = Vec::new();
+        for _ in 0..6 {
+            engine.decode_step(&[0, 1, 2, 3, 4, 5], &mut events);
+        }
+        let decoded: Vec<Vec<usize>> = calls
+            .borrow()
+            .iter()
+            .filter_map(|call| match call {
+                Call::Decode(slots) => Some(slots.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            decoded.iter().any(|slots| slots.contains(&4)),
+            "lane 4 must not starve under mixed plans: {decoded:?}"
+        );
+        assert!(
+            decoded.len() >= 2 && decoded[0] == vec![0, 1, 2, 3] && decoded[1] == vec![4, 0, 1, 2],
+            "wide plan cursor must advance independently of exact sampled turns: {decoded:?}"
+        );
     }
 
     #[test]
