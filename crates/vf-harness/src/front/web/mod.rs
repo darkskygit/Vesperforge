@@ -19,7 +19,7 @@ use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Json, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Extension, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -374,6 +374,16 @@ fn router_with_assets(kernel: SessionKernel, web_assets: assets::Source) -> Rout
         .route("/v1/sessions", get(list_sessions).post(open_session))
         .route("/v1/sessions/{session}", patch(update_session))
         .route("/v1/sessions/{session}/permissions", post(set_permissions))
+        .route("/v1/sessions/{session}/files", get(session_files))
+        .route("/v1/sessions/{session}/skills", get(session_skills))
+        .route(
+            "/v1/sessions/{session}/approvals/{id}",
+            delete(revoke_session_rule),
+        )
+        .route(
+            "/v1/sessions/{session}/approvals/{id}/restore",
+            post(restore_session_rule),
+        )
         .route("/v1/commands", post(command))
         .route("/v1/sessions/{session}/branches/{branch}", get(snapshot))
         .route(
@@ -500,6 +510,72 @@ async fn set_permissions(
             .kernel
             .set_permission_mode(&session, update.mode)
             .map(|mode| json!({ "mode": mode }))
+    })
+    .await
+}
+
+/// Most paths one `@file` query returns.
+const MAX_FILE_RESULTS: usize = 100;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileQuery {
+    #[serde(default)]
+    q: String,
+    limit: Option<usize>,
+}
+
+/// Workspace files that match `q`, best first, for `@file` completion.
+async fn session_files(
+    State(state): State<AppState>,
+    Path(session): Path<String>,
+    query: Result<Query<FileQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(err) => return error(KernelError::Invalid(err.body_text())),
+    };
+    let limit = query
+        .limit
+        .unwrap_or(MAX_FILE_RESULTS)
+        .clamp(1, MAX_FILE_RESULTS);
+    blocking_query(move || {
+        let workspace = state.kernel.session_workspace(&session)?;
+        let files = crate::builtin::rules_skills::files(&workspace, &query.q, limit);
+        Ok(json!({ "files": files }))
+    })
+    .await
+}
+
+/// Revokes one session approval. Returns the approvals left in force.
+async fn revoke_session_rule(
+    State(state): State<AppState>,
+    Path((session, id)): Path<(String, String)>,
+) -> Response {
+    blocking_query(move || {
+        let rules = state.kernel.revoke_session_rule(&session, &id)?;
+        Ok(json!({ "session_rules": rules }))
+    })
+    .await
+}
+
+/// Puts back a session approval that was revoked. Returns the approvals in force.
+async fn restore_session_rule(
+    State(state): State<AppState>,
+    Path((session, id)): Path<(String, String)>,
+) -> Response {
+    blocking_query(move || {
+        let rules = state.kernel.restore_session_rule(&session, &id)?;
+        Ok(json!({ "session_rules": rules }))
+    })
+    .await
+}
+
+/// Skills of the session's workspace, for `/` completion.
+async fn session_skills(State(state): State<AppState>, Path(session): Path<String>) -> Response {
+    blocking_query(move || {
+        let workspace = state.kernel.session_workspace(&session)?;
+        Ok(json!({ "skills": crate::builtin::rules_skills::skills(&workspace) }))
     })
     .await
 }

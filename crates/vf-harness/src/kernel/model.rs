@@ -3,6 +3,7 @@
 pub(crate) mod usage;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ use vf_harness_proto::events::RunProgressStage;
 use vf_harness_proto::tree::{BlobRef, Node, NodeKind};
 
 use super::{KernelError, SessionKernel};
+use crate::builtin::rules_skills;
 use crate::builtin::session::SET_TITLE;
 use crate::builtin::team::{SEND, START_MEMBER, WAIT_FOR};
 use crate::ext::{BoxFuture, ToolSpec};
@@ -645,12 +647,19 @@ impl SessionKernel {
                 images.insert(image.content_hash.clone(), Arc::from(bytes));
             }
         }
+        let workspace: String = conn.query_row(
+            "SELECT workspace_root FROM session WHERE id = ?1",
+            [session_id],
+            |row| row.get(0),
+        )?;
+        let rules = workspace_rules(conn, Path::new(&workspace), tail)?;
         Ok(project(&ProjectionInput {
             path: &path,
             opaque: &opaque,
             replayable: &replayable,
             sections,
             images: &images,
+            rules: &rules,
         }))
     }
 
@@ -762,6 +771,69 @@ pub const SKIPPED_TEXT: &str = "[Skipped: user branched before execution]";
 pub const UNKNOWN_TEXT: &str =
     "[Unknown: the process stopped while this tool ran. It was not run again]";
 
+/// Core tools whose `path` argument leads to the rule files of its directories.
+const RULE_TOOLS: [&str; 3] = ["read", "edit", "write"];
+
+/// One workspace rule file a request carries as a system message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleNote {
+    /// The tool call that first reached the file's directory. The text rides at the end of that
+    /// call's result while the call is on the projected path. A rule without one, or whose call
+    /// a compaction left behind, is a system message right after the sections, so no compaction
+    /// drops it.
+    pub call: Option<i64>,
+    pub text: String,
+}
+
+/// The rule file of the workspace root, then the rule files of every directory a `read`,
+/// `edit` or `write` call on the whole path to `tail` reached, before or after any compaction.
+fn workspace_rules(
+    conn: &rusqlite::Connection,
+    workspace: &Path,
+    tail: Option<i64>,
+) -> Result<Vec<RuleNote>, KernelError> {
+    let Ok(root) = workspace.canonicalize() else {
+        return Ok(Vec::new());
+    };
+    let mut out: Vec<RuleNote> = rules_skills::rule_file(&root, &root)
+        .map(|rule| RuleNote {
+            call: None,
+            text: rule.message(),
+        })
+        .into_iter()
+        .collect();
+    let Some(tail) = tail else {
+        return Ok(out);
+    };
+    let mut stmt = conn.prepare_cached(
+        "WITH RECURSIVE up(id) AS (
+             SELECT ?1
+             UNION ALL SELECT node.parent_id FROM node JOIN up ON node.id = up.id WHERE node.parent_id IS NOT NULL
+         )
+         SELECT n.id, n.meta_json FROM node n JOIN up ON n.id = up.id
+         WHERE n.kind = 'tool_call' ORDER BY n.id",
+    )?;
+    let calls: Vec<(i64, String)> = stmt
+        .query_map([tail], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter_map(|(id, meta)| {
+            let meta: Value = serde_json::from_str(&meta?).ok()?;
+            let tool = meta.get("tool")?.as_str()?;
+            let path = meta.get("args")?.get("path")?.as_str()?;
+            RULE_TOOLS.contains(&tool).then(|| (id, path.to_owned()))
+        })
+        .collect();
+    let touched = rules_skills::touched_rules(&root, calls.iter().map(|(_, path)| path.as_str()));
+    out.extend(touched.into_iter().map(|(index, rule)| RuleNote {
+        call: Some(calls[index].0),
+        text: rule.message(),
+    }));
+    Ok(out)
+}
+
 /// Per-node facts the projector needs from storage.
 pub struct ProjectionInput<'a> {
     pub path: &'a [Node],
@@ -772,6 +844,8 @@ pub struct ProjectionInput<'a> {
     pub sections: &'a [(String, String)],
     /// Image bytes by content hash. A user image is sent only when its bytes are here.
     pub images: &'a HashMap<String, Arc<[u8]>>,
+    /// Workspace rule files, in the order they were reached.
+    pub rules: &'a [RuleNote],
 }
 
 /// Index of the first path node after the last compaction node, or 0 without one. Images
@@ -820,6 +894,20 @@ pub fn project(input: &ProjectionInput<'_>) -> Vec<Message> {
         })
         .filter_map(|node| Some((node.call_node_id?, node.id)))
         .collect();
+    // A rule rides at the end of the result of the call that reached it, so every token before
+    // that result stays as it was and a prompt cache keeps its prefix. Backends merge system
+    // messages into the first one, so only a rule without such a result on the path joins the
+    // system messages at the start.
+    let anchored = |rule: &RuleNote| rule.call.filter(|call| latest_results.contains_key(call));
+    out.extend(
+        input
+            .rules
+            .iter()
+            .filter(|rule| anchored(rule).is_none())
+            .map(|rule| Message::System {
+                text: rule.text.clone(),
+            }),
+    );
     let live_start = compaction_start(input.path);
     let mut open_gen: Option<i64> = None;
     for (index, node) in input.path.iter().enumerate() {
@@ -881,9 +969,18 @@ pub fn project(input: &ProjectionInput<'_>) -> Vec<Message> {
                     continue;
                 }
                 let shown = overrides.get(&node.id).copied().unwrap_or(node);
+                let mut content = shown.body.clone();
+                for rule in input.rules.iter().filter(|rule| {
+                    node.call_node_id.is_some() && anchored(rule) == node.call_node_id
+                }) {
+                    content.push_str(&format!(
+                        "\n\n<system-reminder>\n{}\n</system-reminder>",
+                        rule.text
+                    ));
+                }
                 out.push(Message::ToolResult {
                     call_id: node.call_id.clone().unwrap_or_default(),
-                    content: shown.body.clone(),
+                    content,
                     is_error: shown
                         .meta
                         .as_ref()
@@ -891,6 +988,7 @@ pub fn project(input: &ProjectionInput<'_>) -> Vec<Message> {
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
                 });
+
             }
             NodeKind::User
             | NodeKind::Inject
@@ -1010,6 +1108,7 @@ mod tests {
             replayable: &HashSet::from([1]),
             sections: &sections,
             images: &HashMap::new(),
+            rules: &[],
         });
         assert_eq!(
             intact,
@@ -1046,6 +1145,7 @@ mod tests {
             replayable: &HashSet::new(),
             sections: &[],
             images: &HashMap::new(),
+            rules: &[],
         });
         assert!(matches!(
             &truncated[1],
@@ -1095,6 +1195,7 @@ mod tests {
             replayable: &HashSet::new(),
             sections: &[],
             images: &images,
+            rules: &[],
         });
         let user = |text: &str, images: Vec<ImagePart>| Message::User {
             text: text.to_owned(),
@@ -1121,5 +1222,85 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn rules_ride_on_the_result_of_their_call_or_lead_without_one() {
+        let call = |id, call_id: &str| {
+            node(
+                id,
+                Some(1),
+                NodeKind::ToolCall,
+                Some(call_id),
+                "",
+                Some(json!({ "tool": "read", "args": { "path": "a/x" } })),
+            )
+        };
+        let result = |id, call_node, call_id: &str| Node {
+            call_node_id: Some(call_node),
+            ..node(id, None, NodeKind::ToolResult, Some(call_id), "r", None)
+        };
+        let path = vec![
+            node(1, None, NodeKind::User, None, "go", None),
+            call(2, "c1"),
+            call(3, "c2"),
+            result(4, 2, "c1"),
+            result(5, 3, "c2"),
+            node(6, Some(2), NodeKind::Assistant, None, "done", None),
+        ];
+        let rule = |call: Option<i64>, text: &str| RuleNote {
+            call,
+            text: text.to_owned(),
+        };
+        let project_with = |rules: &[RuleNote]| {
+            project(&ProjectionInput {
+                path: &path,
+                opaque: &HashMap::new(),
+                replayable: &HashSet::new(),
+                sections: &[("core".to_owned(), "core".to_owned())],
+                images: &HashMap::new(),
+                rules,
+            })
+        };
+        let render = |messages: &[Message]| -> Vec<String> {
+            messages
+                .iter()
+                .map(|message| match message {
+                    Message::System { text } => format!("system {text}"),
+                    Message::User { text, .. } => format!("user {text}"),
+                    Message::Assistant { text, .. } => format!("assistant {text}"),
+                    Message::ToolResult { call_id, content, .. } => {
+                        format!("result {call_id} {content}")
+                    }
+                })
+                .collect()
+        };
+        let root = [rule(None, "root rules")];
+        let before = render(&project_with(&root));
+        let reached = [
+            rule(None, "root rules"),
+            rule(Some(2), "a rules"),
+            rule(Some(1), "left behind by a compaction"),
+        ];
+        let after = render(&project_with(&reached));
+        assert_eq!(
+            after,
+            [
+                "system core",
+                "system root rules",
+                "system left behind by a compaction",
+                "user go",
+                "assistant ",
+                "result c1 r\n\n<system-reminder>\na rules\n</system-reminder>",
+                "result c2 r",
+                "assistant done",
+            ]
+        );
+        // A rule reached mid-path leaves every system message and earlier message unchanged.
+        let reached_live = [rule(None, "root rules"), rule(Some(2), "a rules")];
+        let live = render(&project_with(&reached_live));
+        assert_eq!(live[..4], before[..4]);
+        assert_eq!(live[5..], before[5..]);
+        assert!(live[4].ends_with("</system-reminder>"));
     }
 }

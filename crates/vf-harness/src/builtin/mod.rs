@@ -5,6 +5,7 @@ pub(crate) mod fs_write;
 pub mod guard;
 pub(crate) mod history;
 pub mod llm;
+pub mod rules_skills;
 pub(crate) mod session;
 pub(crate) mod team;
 pub mod tools;

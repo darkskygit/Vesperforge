@@ -288,6 +288,10 @@ pub struct ApprovalView {
     pub tool: String,
     pub args: Value,
     pub source: ApprovalSource,
+    /// What allowing this call for the rest of the session would cover. `None` when the call
+    /// can only be allowed once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_rule: Option<vf_harness_proto::events::SessionRuleView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -373,6 +377,8 @@ pub struct PathSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<RunFailure>,
     pub approvals: Vec<ApprovalView>,
+    /// Approvals a person gave for the rest of this session, oldest first.
+    pub session_rules: Vec<vf_harness_proto::events::SessionRuleView>,
     /// The built-in host's permission settings, when available.
     pub permissions: Option<PermissionsView>,
     /// The launch catalog a selection can pick from, with the named efforts of each model. A
@@ -454,6 +460,11 @@ struct Inner {
     bus: broadcast::Sender<BusEvent>,
     live: Mutex<HashMap<i64, watch::Sender<bool>>>,
     approvals: Mutex<HashMap<i64, oneshot::Sender<ApprovalDecision>>>,
+    /// Approvals a person gave for the rest of a session, by session uid. Memory only.
+    session_approvals: Mutex<HashMap<String, crate::builtin::guard::SessionApprovals>>,
+    /// Labels of the session approvals that let a running call skip its question, by call node,
+    /// until its receipt records them.
+    rule_hits: Mutex<HashMap<i64, String>>,
     teams: team::budget::Teams,
 }
 
@@ -834,6 +845,8 @@ impl SessionKernel {
                 bus,
                 live: Mutex::new(HashMap::new()),
                 approvals: Mutex::new(HashMap::new()),
+                session_approvals: Mutex::new(HashMap::new()),
+                rule_hits: Mutex::new(HashMap::new()),
                 teams: team::budget::Teams::new(cfg.streams),
             }),
         };
@@ -2020,10 +2033,10 @@ impl SessionKernel {
         decision: ApprovalDecision,
     ) -> Result<Ack, KernelError> {
         let state = match decision {
-            ApprovalDecision::Allow => "approved",
+            ApprovalDecision::Allow | ApprovalDecision::AllowSession => "approved",
             ApprovalDecision::Deny => "denied",
         };
-        let run = self.write(|tx| {
+        let (run, grant) = self.write(|tx| {
             // The call names its session, so a request cannot pick another one.
             let session: Option<i64> = tx
                 .query_row(
@@ -2054,12 +2067,18 @@ impl SessionKernel {
                     "the approval belongs to a turn driven by another process".to_owned(),
                 ));
             }
+            let grant = (decision == ApprovalDecision::AllowSession)
+                .then(|| self.session_grant(tx, approval.call_node_id))
+                .transpose()?;
             tx.execute(
                 "UPDATE exec SET state = ?1 WHERE call_node_id = ?2 AND state = 'awaiting'",
                 params![state, approval.call_node_id],
             )?;
-            Ok(run)
+            Ok((run, grant))
         })?;
+        if let Some((session, binding, grant)) = grant {
+            self.remember_approval(session, binding, grant);
+        }
         if let Some(waiter) = lock(&self.inner.approvals).remove(&approval.call_node_id) {
             // The waiting tool task may have been cancelled. The durable state already says what happened.
             let _ = waiter.send(decision);
@@ -2397,6 +2416,7 @@ impl SessionKernel {
                     run,
                     failure,
                     approvals,
+                    session_rules: Vec::new(),
                     permissions: None,
                     models: self
                         .model_catalog()
@@ -2434,6 +2454,7 @@ impl SessionKernel {
             .as_ref()
             .map(|selection| self.context_view(&selection.model, &snapshot))
             .transpose()?;
+        self.attach_session_rules(&mut snapshot, Path::new(&workspace));
         if let Some(launch) = self.inner.permission_mode
             && let Ok(policy) = self.inner.plugin_host.policy_for(Path::new(&workspace))
         {

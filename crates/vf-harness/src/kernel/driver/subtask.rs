@@ -272,6 +272,7 @@ pub(in crate::kernel) fn approvals(
                         run_id,
                         principal: principal(conn, session, run_id)?,
                     },
+                    session_rule: None,
                 })
             },
         )
