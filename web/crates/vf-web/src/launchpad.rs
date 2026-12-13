@@ -82,10 +82,11 @@ pub fn render_launchpad(
     workspace_path: &str,
     starters: &[StarterAction],
     models: &[LaunchpadModelItem],
+    attachments_h: f32,
     narrow: bool,
 ) -> Rect {
     let (axis_x, axis_w) = single_axis_bounds(stage.x, stage.w, narrow);
-    let deck_h = 105.5;
+    let deck_h = 105.5 + attachments_h.max(0.0);
     // The starter and model rows arrive with the session list and the branch snapshot. Their
     // space is always reserved, so the deck holds still while they load.
     let total_h = 42.0 + deck_h + 44.0 + 68.0;

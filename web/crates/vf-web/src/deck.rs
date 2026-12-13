@@ -85,11 +85,12 @@ pub fn render_command_deck(
     measurer: &dyn TextMeasurer,
     stage: Rect,
     deck_rect: Rect,
+    tray_h: f32,
     vm: &DeckViewModel,
     draw_fade_scrim: bool,
     now_ms: u64,
     narrow: bool,
-) {
+) -> f32 {
     if draw_fade_scrim {
         let fade_r = Rect::new(stage.x, stage.bottom() - DECK_FADE_H, stage.w, DECK_FADE_H);
         scene.gradient_fill(fade_r, pal.bg1.faded(0.0), pal.bg1);
@@ -105,8 +106,9 @@ pub fn render_command_deck(
     scene.stroke_rect(deck_rect, pal.line2, 1.0, R_DECK, false);
     block_hits(scene, deck_rect, "deck:bg");
 
+    let tray_h = tray_h.max(0.0);
     let pulse_h = if vm.pulse.height() > 0.0 {
-        (deck_rect.h - crate::layout_row::DECK_BODY_H).max(0.0)
+        (deck_rect.h - tray_h - crate::layout_row::DECK_BODY_H).max(0.0)
     } else {
         0.0
     };
@@ -119,10 +121,10 @@ pub fn render_command_deck(
     }
 
     // Input area (`#vf-composer` DomAnchor)
-    let input_top = deck_rect.y + pulse_h;
+    let input_top = deck_rect.y + pulse_h + tray_h;
     let ctl_h = 40.0;
-    let input_h = (deck_rect.h - pulse_h - ctl_h).max(40.0);
-    let is_hero_launchpad = deck_rect.h > 100.0 && vm.pulse.height() == 0.0;
+    let input_h = (deck_rect.h - pulse_h - tray_h - ctl_h).max(40.0);
+    let is_hero_launchpad = (deck_rect.h - tray_h) > 100.0 && vm.pulse.height() == 0.0;
     let input_y = if is_hero_launchpad { input_top + 12.0 } else { input_top + 14.5 };
     let input_rect = Rect::new(deck_rect.x + 15.0, input_y, deck_rect.w - 30.0, input_h - 14.0);
 
@@ -311,6 +313,7 @@ pub fn render_command_deck(
     {
         render_deck_menu(scene, pal, measurer, anchor, menu);
     }
+    pulse_h
 }
 
 fn draw_pb_hover(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, id: &str) {
@@ -319,4 +322,76 @@ fn draw_pb_hover(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, id: &s
         scene.fill_rect(rect, pal.hover.faded(m.hover), R_DECK_BTN);
     }
     scene.mark_hit_styled(id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deck_tray::DeckTrayState;
+    use vf_gpui::theme::ThemeMode;
+
+    struct FixedMeasurer;
+
+    impl TextMeasurer for FixedMeasurer {
+        fn measure_width(&self, text: &str, size: f32, _mono: bool) -> f32 {
+            text.chars().count() as f32 * size * 0.55
+        }
+
+        fn measure_weighted(&self, text: &str, size: f32, mono: bool, _weight: FontWeight) -> f32 {
+            self.measure_width(text, size, mono)
+        }
+    }
+
+    fn composer_rect_for_tray(tray_h: f32) -> Rect {
+        let pal = Palette2026::for_mode(ThemeMode::Dark);
+        let stage = Rect::new(232.0, 40.0, 1048.0, 760.0);
+        let base_rect = bottom_deck_rect(stage, &PulseState::Idle, false);
+        let deck_rect = DeckTrayState::apply_to_deck_rect(base_rect, tray_h);
+        let vm = DeckViewModel {
+            pulse: PulseState::Idle,
+            input_text: String::new(),
+            placeholder: "Ask, or type / for commands".to_owned(),
+            running: false,
+            is_team: false,
+            recipient_label: None,
+            model_name: "Qwen3.8-27B".to_owned(),
+            model_effort: Some("High".to_owned()),
+            model_residency: ModelResidency::Hot {
+                context_label: "1M".to_owned(),
+            },
+            permission_label: "Ask".to_owned(),
+            external_enabled: false,
+            context_fraction: 0.25,
+            handoff_fraction: 0.6,
+            context_popover_open: false,
+            context_window: None,
+            menu: None,
+            disabled: false,
+        };
+        let mut scene = SceneBuilder::new(1280.0, 800.0, 1.0);
+        render_command_deck(
+            &mut scene,
+            &pal,
+            &FixedMeasurer,
+            stage,
+            deck_rect,
+            tray_h,
+            &vm,
+            false,
+            1_000,
+            false,
+        );
+        let frame = scene.finish();
+        let Some(anchor) = frame.dom_anchors.iter().find(|a| a.id == "vf-composer") else {
+            panic!("vf-composer anchor missing");
+        };
+        anchor.rect
+    }
+
+    #[test]
+    fn composer_anchor_stays_fixed_when_tray_expands() {
+        let rect_empty = composer_rect_for_tray(0.0);
+        let rect_expanded = composer_rect_for_tray(88.0);
+        assert_eq!(rect_empty, rect_expanded);
+    }
 }

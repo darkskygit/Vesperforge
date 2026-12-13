@@ -49,6 +49,12 @@ pub const PALETTE_W: f32 = 560.0;
 pub const PALETTE_TOP: f32 = 96.0;
 pub const LAUNCHPAD_TRANSITION_MS: u64 = 240;
 
+/// Motion duration constants (milliseconds).
+pub use vf_gpui::input::{M_HOVER, M_PRESS};
+pub const M_EXIT: u64 = 100;
+pub const M_ENTER: u64 = 160;
+pub const M_DRAWER: u64 = 240;
+
 /// Exact 2026 color palette aligned with `r2-fable-unified.md` §4.3 and `proto/index.html`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Palette2026 {
