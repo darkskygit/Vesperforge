@@ -185,11 +185,11 @@ global merges fold 256-row partials in ascending order. For 128-wide heads
 they prefetch eight partials at a time. The batched merge keeps that order
 when it carries the running state across launches. Distant
 global pages skip relative logits. The exact path uses per-row projections
-through 16 rows. Wider prefill uses `matmul`, sorted expert gathers, linear-time fused route reduction, final-visit double-FIR-4
+through 32 rows. Wider prefill uses `matmul`, sorted expert gathers, linear-time fused route reduction, final-visit double-FIR-4
 light-cone pruning, and intermediate chunk unembed skipping. The optional three
 layer DSpark head uses Split-K non-causal BF16 attention with a fixed
 16,384-token Pre-RoPE L1 sliding-window ring, a zero-sync rank 256 Markov RNN,
-and a 2-pass monotonic fused argmax readout. Batched DSpark verifies `W=2..4`
+and a 2-pass monotonic fused argmax readout. Batched DSpark proposes and verifies `W=2..4`
 active streams together within the 16-row exact unsorted MoE ceiling (up to 8,
 5, or 4 rows per lane at `W=2`, `3`, or `4`) so multi-stream decoding keeps
 0-ULP parity with `W=1`. Prefill disables this head for prompts of 262,144

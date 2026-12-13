@@ -88,8 +88,21 @@ inline Array dense_linear_exact_metal(const Array& x, const Array& w,
     if (wc.shape(1) != k_in) {
         throw std::invalid_argument("Inkling2 dense linear K dimension mismatch");
     }
+    if (m_rows == 0) {
+        return mx::zeros({0, n_out}, out_dtype);
+    }
+    if (m_rows > 8) {
+        std::vector<Array> parts;
+        parts.reserve(static_cast<size_t>((m_rows + 7) / 8));
+        for (int off = 0; off < m_rows; off += 8) {
+            const int chunk = std::min(8, m_rows - off);
+            parts.push_back(dense_linear_exact_metal(
+                mx::slice(xc, {off, 0}, {off + chunk, k_in}), wc, out_dtype));
+        }
+        return mx::concatenate(std::move(parts), 0);
+    }
     constexpr int sg = 4;
-    const int lanes = (m_rows >= 1 && m_rows <= 8) ? m_rows : 1;
+    const int lanes = m_rows;
     const bool vector = (xc.dtype() == mx::bfloat16 || xc.dtype() == mx::float32) &&
                         (wc.dtype() == mx::bfloat16 || wc.dtype() == mx::float32) &&
                         (k_in % 4) == 0;
@@ -104,7 +117,7 @@ inline Array dense_linear_exact_metal(const Array& x, const Array& w,
 
 inline Array linear_project(const Array& x, const Array& w, bool exact_lanes,
                             mx::Dtype out_dtype = mx::bfloat16) {
-    if ((exact_lanes && x.shape(0) <= 16) || x.shape(0) <= 8) {
+    if ((exact_lanes && x.shape(0) <= 32) || x.shape(0) <= 8) {
         return dense_linear_exact_metal(x, w, out_dtype);
     }
     if (out_dtype == mx::bfloat16 && x.dtype() == mx::bfloat16 && w.dtype() == mx::bfloat16) {

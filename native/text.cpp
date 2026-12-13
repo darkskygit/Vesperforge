@@ -7220,7 +7220,8 @@ extern "C" int vf_inkling2_dspark_step(void* handle, uint32_t token, int32_t max
         std::array<int32_t, 8> tokens{static_cast<int32_t>(token)};
         size_t rows = 1;
         if (draft_limit > 0) {
-            const auto draft = vf::inkling2::forward_mtp_propose(model, session, tokens[0], plan);
+            const auto draft =
+                vf::inkling2::forward_mtp_propose(model, session, tokens[0], plan, draft_limit);
             for (const int32_t next : draft.draft_tokens) {
                 if (rows > static_cast<size_t>(draft_limit) || state.stops(static_cast<uint32_t>(next))) break;
                 tokens[rows++] = next;
@@ -7262,8 +7263,13 @@ extern "C" int vf_inkling2_dspark_batch_step(const vf::CopyBatchLane* lanes, siz
         std::array<std::array<int32_t, MAX_COPY_BATCH_EMIT>, MAX_COHORT_VERIFY_LANES> tokens{};
         std::array<size_t, MAX_COHORT_VERIFY_LANES> rows{};
         std::array<bool, MAX_COHORT_VERIFY_LANES> lane_dspark_ready{};
+        std::array<int, MAX_COHORT_VERIFY_LANES> lane_draft_limit{};
         std::array<vf::inkling2::PrefillLane, MAX_COHORT_VERIFY_LANES> verify_lanes{};
         std::array<std::span<const uint32_t>, MAX_COHORT_VERIFY_LANES> lane_stops{};
+        std::vector<size_t> propose_indices;
+        std::vector<vf::inkling2::MtpProposeLane> propose_lanes;
+        propose_indices.reserve(count);
+        propose_lanes.reserve(count);
         const int per_lane_row_cap = static_cast<int>(16 / count);
 
         for (size_t i = 0; i < count; ++i) {
@@ -7295,17 +7301,47 @@ extern "C" int vf_inkling2_dspark_batch_step(const vf::CopyBatchLane* lanes, siz
                     MAX_COPY_BATCH_EMIT - 1,
                 });
                 if (draft_limit > 0) {
-                    const auto draft = vf::inkling2::forward_mtp_propose(inkling, session, tokens[i][0], plan);
-                    for (const int32_t next : draft.draft_tokens) {
-                        if (rows[i] > static_cast<size_t>(draft_limit) ||
-                            state.stops(static_cast<uint32_t>(next))) {
-                            break;
-                        }
-                        tokens[i][rows[i]++] = next;
-                    }
+                    lane_draft_limit[i] = draft_limit;
+                    propose_indices.push_back(i);
+                    propose_lanes.push_back({&session, tokens[i][0], draft_limit});
                 }
             }
-            verify_lanes[i] = {&session, {tokens[i].data(), rows[i]}};
+        }
+
+        const char* batch_propose_env = std::getenv("VESPERFORGE_INKLING2_BATCH_PROPOSE");
+        const bool batch_propose = !batch_propose_env || std::string_view(batch_propose_env) != "0";
+        if (batch_propose && propose_lanes.size() >= 2) {
+            const auto drafts = vf::inkling2::forward_mtp_propose_batch(inkling, propose_lanes, plan);
+            for (size_t p = 0; p < propose_indices.size(); ++p) {
+                const size_t i = propose_indices[p];
+                const auto& state = *lanes[i].session;
+                for (const int32_t next : drafts[p].draft_tokens) {
+                    if (rows[i] > static_cast<size_t>(lane_draft_limit[i]) ||
+                        state.stops(static_cast<uint32_t>(next))) {
+                        break;
+                    }
+                    tokens[i][rows[i]++] = next;
+                }
+            }
+        } else {
+            for (size_t p = 0; p < propose_indices.size(); ++p) {
+                const size_t i = propose_indices[p];
+                const auto& state = *lanes[i].session;
+                const auto draft = vf::inkling2::forward_mtp_propose(
+                    inkling, *state.inkling2, tokens[i][0], plan, lane_draft_limit[i]);
+                for (const int32_t next : draft.draft_tokens) {
+                    if (rows[i] > static_cast<size_t>(lane_draft_limit[i]) ||
+                        state.stops(static_cast<uint32_t>(next))) {
+                        break;
+                    }
+                    tokens[i][rows[i]++] = next;
+                }
+            }
+        }
+
+        for (size_t i = 0; i < count; ++i) {
+            auto& state = *lanes[i].session;
+            verify_lanes[i] = {&*state.inkling2, {tokens[i].data(), rows[i]}};
             lane_stops[i] = state.stop_ids;
         }
 

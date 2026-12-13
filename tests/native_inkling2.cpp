@@ -932,12 +932,12 @@ void test_sorted_indices_prefill_parity() {
           "non-exact sorted_indices prefill max_abs_diff too large: " +
               std::to_string(max_diff.item<float>()));
 
-    std::vector<int32_t> wide_tokens(32, prompt.front());
+    std::vector<int32_t> wide_tokens(40, prompt.front());
     Inkling2Session sess_wide(cfg);
     Array logits_wide = forward_prefill(model, sess_wide, wide_tokens, vf::precision::exact);
     Array wide_finite = mx::all(mx::isfinite(logits_wide));
     mx::eval(wide_finite);
-    check(sess_wide.position() == 32 && wide_finite.item<bool>(),
+    check(sess_wide.position() == 40 && wide_finite.item<bool>(),
           "exact prefill above the row-exact cutoff must produce finite logits");
 
     std::cout << "PASS: sorted_indices_prefill_parity\n";
@@ -1639,6 +1639,199 @@ void test_mtp_verify_batch_mixed_widths_and_parity() {
     std::cout << "PASS: mtp_verify_batch_mixed_widths_and_parity\n";
 }
 
+// 17. dense_linear_exact_metal & linear_project 9..32 rows must match m_rows=1 at 0 ULP.
+void test_dense_linear_exact_9_to_32_zero_ulp() {
+    const int k_in = 64;
+    const int n_out = 96;
+    Array w = mx::astype(mx::random::normal({n_out, k_in}, mx::float32, 0.0f, 0.25f, mx::random::key(1701)),
+                         mx::bfloat16);
+    mx::eval(w);
+    for (int m_rows : {9, 12, 16, 24, 32}) {
+        Array x = mx::astype(
+            mx::random::normal({m_rows, k_in}, mx::float32, 0.0f, 0.25f, mx::random::key(1710 + m_rows)),
+            mx::bfloat16);
+        mx::eval(x);
+        for (mx::Dtype out_dt : {mx::bfloat16, mx::float32}) {
+            Array batched = linear_project(x, w, true, out_dt);
+            std::vector<Array> rows;
+            rows.reserve(static_cast<size_t>(m_rows));
+            for (int r = 0; r < m_rows; ++r) {
+                rows.push_back(linear_project(mx::slice(x, {r, 0}, {r + 1, k_in}), w, true, out_dt));
+            }
+            Array serial = mx::concatenate(std::move(rows), 0);
+            check(bits_equal(batched, serial),
+                  "linear_project exact_lanes m_rows=" + std::to_string(m_rows) +
+                      " must match m_rows=1 at 0 ULP");
+        }
+    }
+    std::cout << "PASS: dense_linear_exact_9_to_32_zero_ulp\n";
+}
+
+// 18. Batched DSpark proposal (W = 2..4, mixed draft_limit, distinct positions) and
+//     batched Markov fused argmax (vector + scalar rank, tie-breaking) must match serial at 0 ULP.
+void test_mtp_propose_batch_zero_ulp() {
+    // 18a. Direct batched Markov fused argmax parity (vector rank=32 and scalar rank=30, ties).
+    for (int rank : {32, 30}) {
+        const int vocab = 520;
+        Array fold_w = mx::astype(
+            mx::random::normal({vocab, rank}, mx::float32, 0.0f, 0.2f, mx::random::key(1800 + rank)),
+            mx::bfloat16);
+        Array fold_b = mx::random::normal({vocab}, mx::float32, 0.0f, 0.2f, mx::random::key(1810 + rank));
+        mx::eval({fold_w, fold_b});
+        for (int w_lanes : {2, 3, 4}) {
+            Array base_k = mx::random::normal(
+                {w_lanes, vocab}, mx::float32, 0.0f, 0.5f, mx::random::key(1820 + rank + w_lanes));
+            Array latent = mx::astype(
+                mx::random::normal({w_lanes, rank}, mx::float32, 0.0f, 0.5f,
+                                   mx::random::key(1830 + rank + w_lanes)),
+                mx::bfloat16);
+            mx::eval({base_k, latent});
+            Array batched = inkling2_markov_fused_argmax_metal(base_k, fold_b, latent, fold_w);
+            mx::eval(batched);
+            const int32_t* bp = batched.data<int32_t>();
+            for (int i = 0; i < w_lanes; ++i) {
+                Array b1 = mx::slice(base_k, {i, 0}, {i + 1, vocab});
+                Array l1 = mx::slice(latent, {i, 0}, {i + 1, rank});
+                Array single = inkling2_markov_fused_argmax_metal(b1, fold_b, l1, fold_w);
+                mx::eval(single);
+                check(bp[i] == single.data<int32_t>()[0],
+                      "batched Markov fused argmax mismatch for rank=" + std::to_string(rank) +
+                          " W=" + std::to_string(w_lanes) + " lane=" + std::to_string(i));
+            }
+        }
+    }
+
+    // Deterministic tie-breaking across simdgroups, blocks, and pass2 reduction: lowest ID wins.
+    {
+        const int vocab = 1280;
+        const int rank = 32;
+        Array fold_w = mx::zeros({vocab, rank}, mx::bfloat16);
+        Array fold_b = mx::zeros({vocab}, mx::float32);
+        Array latent = mx::zeros({4, rank}, mx::bfloat16);
+        std::vector<float> base_host(static_cast<size_t>(4 * vocab), -1.0f);
+        // Lane 0: tie within the same block across simdgroups (sg=0 vs sg=3) and later block.
+        base_host[0 * vocab + 0] = 7.5f;
+        base_host[0 * vocab + 3] = 7.5f;
+        base_host[0 * vocab + 1024] = 7.5f;
+        // Lane 1: tie across multiple blocks in pass2 (block 1 vs block 255 vs wrapped v).
+        base_host[1 * vocab + 7] = 9.25f;
+        base_host[1 * vocab + 511] = 9.25f;
+        base_host[1 * vocab + 1023] = 9.25f;
+        // Lane 2: tie across loop iterations within the same (block, sg) stride (step = 1024).
+        base_host[2 * vocab + 13] = 4.0f;
+        base_host[2 * vocab + 1037] = 4.0f;
+        // Lane 3: tie between two high blocks with lowest winner at 259.
+        base_host[3 * vocab + 259] = 6.0f;
+        base_host[3 * vocab + 260] = 6.0f;
+        base_host[3 * vocab + 1279] = 6.0f;
+        const std::array<int32_t, 4> expected = {0, 7, 13, 259};
+        Array base_k(base_host.data(), {4, vocab}, mx::float32);
+        Array batched = inkling2_markov_fused_argmax_metal(base_k, fold_b, latent, fold_w);
+        mx::eval(batched);
+        const int32_t* bp = batched.data<int32_t>();
+        for (int i = 0; i < 4; ++i) {
+            Array b1 = mx::slice(base_k, {i, 0}, {i + 1, vocab});
+            Array l1 = mx::slice(latent, {i, 0}, {i + 1, rank});
+            Array single = inkling2_markov_fused_argmax_metal(b1, fold_b, l1, fold_w);
+            mx::eval(single);
+            check(bp[i] == expected[static_cast<size_t>(i)] && bp[i] == single.data<int32_t>()[0],
+                  "batched Markov tie-breaking mismatch lane=" + std::to_string(i));
+        }
+    }
+
+    // 18b. End-to-end forward_mtp_propose_batch vs serial forward_mtp_propose for W=2, 3, 4.
+    const Inkling2Config cfg = Inkling2Config::mini_synthetic();
+    const Inkling2Model model = build_synthetic_model(cfg, 1850);
+    auto make_prompt = [&](int len, int seed) {
+        std::vector<int32_t> out(static_cast<size_t>(len));
+        for (int i = 0; i < len; ++i) {
+            out[static_cast<size_t>(i)] = (i * 11 + seed * 7 + 3) % cfg.unpadded_vocab_size;
+        }
+        return out;
+    };
+
+    Inkling2Session s0(cfg), s1(cfg), s2(cfg), s3(cfg);
+    (void)forward_prefill(model, s0, make_prompt(5, 1));
+    (void)forward_prefill(model, s1, make_prompt(9, 2));
+    (void)forward_prefill(model, s2, make_prompt(13, 3));
+    (void)forward_prefill(model, s3, make_prompt(17, 4));
+
+    const std::array<const Inkling2Session*, 4> sessions = {&s0, &s1, &s2, &s3};
+    const std::array<int32_t, 4> anchors = {
+        3 % cfg.unpadded_vocab_size,
+        19 % cfg.unpadded_vocab_size,
+        47 % cfg.unpadded_vocab_size,
+        83 % cfg.unpadded_vocab_size,
+    };
+    const std::array<int, 4> limits = {3, 1, 5, 3};
+
+    // Precompute serial reference once for each session.
+    std::array<MtpDraftResult, 4> serial_ref;
+    for (int i = 0; i < 4; ++i) {
+        serial_ref[static_cast<size_t>(i)] = forward_mtp_propose(model, *sessions[i], anchors[i]);
+    }
+
+    for (int w_lanes : {2, 3, 4}) {
+        std::vector<MtpProposeLane> batch_lanes;
+        batch_lanes.reserve(static_cast<size_t>(w_lanes));
+        for (int i = 0; i < w_lanes; ++i) {
+            batch_lanes.push_back({sessions[static_cast<size_t>(i)], anchors[static_cast<size_t>(i)],
+                                   limits[static_cast<size_t>(i)]});
+        }
+        const auto res = forward_mtp_propose_batch(model, batch_lanes);
+        check(static_cast<int>(res.size()) == w_lanes, "propose batch size mismatch");
+        for (int i = 0; i < w_lanes; ++i) {
+            const int req_k = std::min(cfg.mtp_block_size - 1, limits[static_cast<size_t>(i)]);
+            const auto& ref = serial_ref[static_cast<size_t>(i)];
+            check(static_cast<int>(res[static_cast<size_t>(i)].draft_tokens.size()) == req_k,
+                  "propose batch draft token count mismatch");
+            for (int k = 0; k < req_k; ++k) {
+                check(res[static_cast<size_t>(i)].draft_tokens[static_cast<size_t>(k)] ==
+                          ref.draft_tokens[static_cast<size_t>(k)],
+                      "propose batch draft token mismatch W=" + std::to_string(w_lanes) +
+                          " lane=" + std::to_string(i) + " k=" + std::to_string(k));
+            }
+            Array ref_logits = mx::slice(ref.base_logits, {0, 0}, {req_k, cfg.unpadded_vocab_size});
+            check(bits_equal(res[static_cast<size_t>(i)].base_logits, ref_logits),
+                  "propose batch base_logits 0-ULP mismatch W=" + std::to_string(w_lanes) +
+                      " lane=" + std::to_string(i));
+        }
+    }
+
+    // 18c. Single-lane max_drafts truncation matches full proposal prefix at 0 ULP.
+    {
+        const auto trimmed = forward_mtp_propose(model, s0, anchors[0], vf::precision::exact, 3);
+        check(trimmed.draft_tokens.size() == 3, "trimmed single propose count mismatch");
+        for (int k = 0; k < 3; ++k) {
+            check(trimmed.draft_tokens[static_cast<size_t>(k)] ==
+                      serial_ref[0].draft_tokens[static_cast<size_t>(k)],
+                  "trimmed single propose draft token mismatch");
+        }
+        check(bits_equal(trimmed.base_logits,
+                         mx::slice(serial_ref[0].base_logits, {0, 0}, {3, cfg.unpadded_vocab_size})),
+              "trimmed single propose base_logits mismatch");
+    }
+
+    // 18d. Full W=4 x max_drafts=7 (32 rows through 3L MTP, 28 rows through unembed).
+    {
+        std::array<MtpProposeLane, 4> full_lanes = {{
+            {&s0, anchors[0], cfg.mtp_block_size - 1},
+            {&s1, anchors[1], cfg.mtp_block_size - 1},
+            {&s2, anchors[2], cfg.mtp_block_size - 1},
+            {&s3, anchors[3], cfg.mtp_block_size - 1},
+        }};
+        const auto res = forward_mtp_propose_batch(model, full_lanes);
+        for (int i = 0; i < 4; ++i) {
+            check(res[static_cast<size_t>(i)].draft_tokens == serial_ref[static_cast<size_t>(i)].draft_tokens,
+                  "W=4 full-7 propose batch draft tokens mismatch lane=" + std::to_string(i));
+            check(bits_equal(res[static_cast<size_t>(i)].base_logits,
+                             serial_ref[static_cast<size_t>(i)].base_logits),
+                  "W=4 full-7 propose batch base_logits mismatch lane=" + std::to_string(i));
+        }
+    }
+    std::cout << "PASS: mtp_propose_batch_zero_ulp\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1659,6 +1852,8 @@ int main() {
     test_visit47_light_cone_pruning_and_unembed_skip();
     test_dspark_prompt_threshold_is_latched_until_reset();
     test_mtp_verify_batch_mixed_widths_and_parity();
+    test_dense_linear_exact_9_to_32_zero_ulp();
+    test_mtp_propose_batch_zero_ulp();
     std::cout << "ALL INKLING2 NATIVE PARITY TESTS PASSED\n";
     return 0;
 }
