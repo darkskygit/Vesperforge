@@ -26,7 +26,8 @@ namespace vf::bailing {
 
 inline bool mla_prefill_flash_supported(int nope_dim, int rope_dim, int v_dim) {
     return nope_dim == 128 && rope_dim == 64 && v_dim == 128 &&
-           mx::default_device() == mx::Device::gpu;
+           mx::default_device() == mx::Device::gpu &&
+           vf::bfloat_simdgroup_matrix_supported();
 }
 
 namespace mla_prefill_detail {

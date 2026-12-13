@@ -993,7 +993,12 @@ fn context_store_snapshot_persists_and_restores_w1_and_w4_nextn_bit_exact() {
             .env_remove("VESPERFORGE_BAILING_YARN_1M")
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
         String::from_utf8(out.stdout)
             .unwrap()
             .lines()

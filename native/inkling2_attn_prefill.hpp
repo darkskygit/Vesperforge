@@ -25,7 +25,9 @@
 namespace vf::inkling2 {
 
 inline bool inkling2_prefill_flash_supported(int head_dim, int d_rel) {
-    return head_dim == 128 && d_rel <= 32 && mx::default_device() == mx::Device::gpu;
+    return head_dim == 128 && d_rel <= 32 &&
+           mx::default_device() == mx::Device::gpu &&
+           vf::bfloat_simdgroup_matrix_supported();
 }
 
 namespace attn_prefill_detail {

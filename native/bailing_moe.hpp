@@ -239,6 +239,7 @@ inline Array moe_expert_project(const Array& x, const MoeLayerWeights& w,
         const size_t routes = ids.size();
         const size_t experts = gate.num_experts;
         const bool matrix = !exact_lanes && mx::default_device() == mx::Device::gpu &&
+                            vf::bfloat_simdgroup_matrix_supported() &&
                             x.dtype() == mx::bfloat16 && gate.in_dim % 64 == 0 &&
                             (!fp8_down || down.in_dim % 64 == 0) && routes >= 8 * experts;
         const bool nax = matrix && routes >= 16 * experts && mx::metal::is_nax_available();

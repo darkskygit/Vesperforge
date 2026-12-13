@@ -20,6 +20,7 @@
 #include <exception>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace vf {
@@ -49,6 +50,68 @@ inline bool full_threadgroup() {
         return !mlx::core::metal::is_nax_available();
     }();
     return enabled;
+}
+
+// Parse whether a Metal GPU device name and architecture support
+// `simdgroup_matrix<bfloat, 8, 8>` (Apple GPU Family 9 / M3 `applegpu_g15*` and newer).
+inline bool bfloat_simdgroup_matrix_arch_supported(
+    std::string_view device_name, std::string_view arch) noexcept {
+    if (device_name.find("Paravirtual") != std::string_view::npos) {
+        return false;
+    }
+    const size_t pos = arch.find("_g");
+    if (pos == std::string_view::npos || pos + 2 >= arch.size()) {
+        return false;
+    }
+    int gen = 0;
+    bool digits = false;
+    for (size_t i = pos + 2; i < arch.size(); ++i) {
+        const char c = arch[i];
+        if (c < '0' || c > '9') {
+            break;
+        }
+        digits = true;
+        gen = gen * 10 + (c - '0');
+    }
+    return digits && gen >= 15;
+}
+
+// True when the active Metal GPU supports `simdgroup_matrix<bfloat, 8, 8>`.
+// Older M1/M2 GPUs and virtualized Apple Paravirtual GPUs reject bfloat
+// simdgroup_matrix kernels at pipeline compilation and fall back to tiled kernels.
+inline bool bfloat_simdgroup_matrix_supported() noexcept {
+    static const bool supported = []() noexcept -> bool {
+        try {
+            if (const auto* value = std::getenv("VESPERFORGE_BFLOAT_SIMDGROUP_MATRIX")) {
+                if (std::string_view(value) == "0") {
+                    return false;
+                }
+            }
+            if (!mlx::core::metal::is_available()) {
+                return false;
+            }
+            if (mlx::core::metal::is_nax_available()) {
+                return true;
+            }
+            const auto& info = mlx::core::device_info(mlx::core::Device::gpu);
+            std::string_view device_name;
+            if (const auto it = info.find("device_name"); it != info.end()) {
+                if (const auto* name = std::get_if<std::string>(&it->second)) {
+                    device_name = *name;
+                }
+            }
+            std::string_view arch;
+            if (const auto it = info.find("architecture"); it != info.end()) {
+                if (const auto* value = std::get_if<std::string>(&it->second)) {
+                    arch = *value;
+                }
+            }
+            return bfloat_simdgroup_matrix_arch_supported(device_name, arch);
+        } catch (...) {
+            return false;
+        }
+    }();
+    return supported;
 }
 
 // `[[max_total_threads_per_threadgroup(bound)]] ` for a kernel of `threads` threads declared
