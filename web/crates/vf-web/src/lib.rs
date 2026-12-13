@@ -13,6 +13,7 @@ pub mod inspector;
 pub mod launchpad;
 pub mod layout_row;
 pub mod palette;
+pub mod prose;
 pub mod pulse;
 pub mod rail;
 pub mod recovery;

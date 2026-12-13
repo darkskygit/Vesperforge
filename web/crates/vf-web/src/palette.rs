@@ -153,7 +153,8 @@ pub fn render_omni_palette(
     matches: &[PaletteMatch],
     selected: usize,
     y_offset: f32,
-) -> Rect {
+    dom_input: bool,
+) -> (Rect, Rect) {
     // Scrim backdrop
     let full = Rect::new(0.0, 0.0, vw, vh);
     scene.fill_rect(full, pal.scrim, 0.0);
@@ -217,7 +218,10 @@ pub fn render_omni_palette(
 
     let input_x = head.x + 41.0;
     let input_max_w = (esc_rect.x - 10.0 - input_x).max(60.0);
-    if query.is_empty() {
+    let input_rect = Rect::new(input_x, cy - 16.0, input_max_w, 32.0);
+    // A mounted DOM input draws the query, its placeholder and its caret itself.
+    if dom_input {
+    } else if query.is_empty() {
         scene.text(
             input_x,
             cy - 10.0,
@@ -523,7 +527,7 @@ pub fn render_omni_palette(
     );
 
     let _ = truncate_end;
-    rect
+    (rect, input_rect)
 }
 
 #[allow(clippy::too_many_arguments)]

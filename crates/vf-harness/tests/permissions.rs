@@ -129,3 +129,72 @@ decision = "allow"
         snap.plugins
     );
 }
+
+#[tokio::test]
+async fn a_switched_approval_mode_survives_a_restart_and_is_broadcast() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let data = dir.path().join("data");
+    let kernel =
+        builtin::start_kernel(data.clone(), Arc::new(Idle), PermissionMode::Ask, None).unwrap();
+    let addr = kernel
+        .open(workspace.clone(), HostInjection::default())
+        .await
+        .unwrap();
+    let other = kernel
+        .open(workspace.clone(), HostInjection::default())
+        .await
+        .unwrap();
+    let mode = |kernel: &SessionKernel, addr| kernel.snapshot(addr).unwrap().permissions.unwrap().mode;
+    assert_eq!(mode(&kernel, &addr), PermissionMode::Ask);
+
+    let mut events = kernel.subscribe(&addr, vf_harness::kernel::Cursor::Live).unwrap();
+    assert_eq!(
+        kernel
+            .set_permission_mode(&addr.session, PermissionMode::FullAccess)
+            .unwrap(),
+        PermissionMode::FullAccess
+    );
+    let event = loop {
+        let env = events.next().await.unwrap();
+        if let vf_harness_proto::events::ServerEvent::DocPatch { scope, key, value, .. } = env.ev
+            && scope == "session_meta"
+        {
+            break (key, value);
+        }
+    };
+    assert_eq!(
+        event,
+        (Some("permissions".to_owned()), json!({ "mode": "full-access" }))
+    );
+    assert_eq!(mode(&kernel, &addr), PermissionMode::FullAccess);
+    assert_eq!(mode(&kernel, &other), PermissionMode::Ask, "the switch is per session");
+    drop(events);
+    drop(kernel);
+
+    let kernel = builtin::start_kernel(data, Arc::new(Idle), PermissionMode::Ask, None).unwrap();
+    assert_eq!(mode(&kernel, &addr), PermissionMode::FullAccess);
+    kernel
+        .set_permission_mode(&addr.session, PermissionMode::Ask)
+        .unwrap();
+    assert_eq!(mode(&kernel, &addr), PermissionMode::Ask);
+
+    let embedded = SessionKernel::start(KernelConfig {
+        data_dir: dir.path().join("embedded"),
+        model: Arc::new(Idle),
+        registry: Arc::new(Registry::new(Vec::new())),
+        streams: None,
+    })
+    .unwrap();
+    let addr = embedded
+        .open(workspace, HostInjection::default())
+        .await
+        .unwrap();
+    assert!(
+        embedded
+            .set_permission_mode(&addr.session, PermissionMode::FullAccess)
+            .is_err(),
+        "a host without the approval guard has no mode to switch"
+    );
+}

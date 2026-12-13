@@ -243,7 +243,7 @@ pub fn render_workbench_frame(
         &changes_summary,
         rail_open || (narrow && app.panels.drawer_left_open),
         matches!(active_right, RightStageMode::Changes),
-        matches!(active_right, RightStageMode::Details),
+        active_right.is_drawer(),
         map_popover_open,
         Rect::new(left_w, 0.0, vw - left_w, topbar_h),
         vw,
@@ -267,7 +267,7 @@ pub fn render_workbench_frame(
         app.inspector_w.clamp(INSPECTOR_MIN_W, INSPECTOR_MAX_W)
     };
     let drawer_t = if !narrow && (right_open || app.drawer_anim.is_active(app.now_ms, app.reduced_motion)) {
-        if right_open && !matches!(active_right, RightStageMode::Changes | RightStageMode::Details) {
+        if right_open && !matches!(active_right, RightStageMode::Changes | RightStageMode::Details | RightStageMode::Trail | RightStageMode::Team) {
             1.0
         } else {
             app.drawer_anim.progress(right_open, app.now_ms, app.reduced_motion)
@@ -297,21 +297,6 @@ pub fn render_workbench_frame(
                 None
             }
         };
-        let active_bid = app.state.active_branch_id().unwrap_or("main");
-        #[allow(unused_mut)]
-        let mut branch_names: Vec<(String, String, bool)> = app
-            .state
-            .branches
-            .iter()
-            .map(|(id, b)| (id.clone(), b.name.clone(), id == active_bid))
-            .collect();
-        #[cfg(feature = "visual-fixture")]
-        if app.demo.active && branch_names.is_empty() {
-            branch_names = vec![
-                ("main".to_owned(), "main".to_owned(), false),
-                ("fix-timeout".to_owned(), "fix-timeout".to_owned(), true),
-            ];
-        }
         if right_open {
             app.last_drawer_mode = active_right.clone();
         }
@@ -325,6 +310,20 @@ pub fn render_workbench_frame(
         } else {
             Vec::new()
         };
+        let trail = if matches!(render_mode, RightStageMode::Trail) {
+            crate::bridge::build_trail(&app.state)
+        } else {
+            Vec::new()
+        };
+        let peeked = match &render_mode {
+            RightStageMode::MemberPeek { session_uid } => Some(session_uid.as_str()),
+            _ => None,
+        };
+        let members = app
+            .team
+            .as_ref()
+            .map(|t| crate::bridge::build_bento_agents(t, peeked))
+            .unwrap_or_default();
         let slide_dx = (1.0 - drawer_t) * drawer_target_w;
         render_right_stage(
             &mut scene,
@@ -334,7 +333,8 @@ pub fn render_workbench_frame(
             Rect::new(vw - drawer_target_w + slide_dx, topbar_rect.bottom(), drawer_target_w, vh - topbar_rect.bottom()),
             &changed_files,
             peek_data.as_ref(),
-            &branch_names,
+            &trail,
+            &members,
             &details,
             app.now_ms,
             app.inspector_maximized,
@@ -508,6 +508,15 @@ pub fn render_workbench_frame(
             id: "stream".to_owned(),
             height: total_h,
         }];
+        // Keep the newest step in view while the reader follows the tail. A changed offset
+        // paints once more at the new position.
+        if !demo_active {
+            let before = app.transcript_scroll.scroll_y;
+            app.transcript_scroll.reconcile(&app.last_transcript_metrics, stage.h);
+            if (app.transcript_scroll.scroll_y - before).abs() > 0.5 {
+                app.needs_rerender = true;
+            }
+        }
 
         let vm = build_deck_vm(app, draw_pulse, draft_text.clone(), composer_blocked, has_team);
         render_command_deck(
@@ -544,21 +553,7 @@ pub fn render_workbench_frame(
     // Floating Branch Map popover below topbar branch chip (`2026-x-map-light.png`)
     let map_t = app.map_anim.progress(map_popover_open, app.now_ms, app.reduced_motion);
     if (map_popover_open || map_t > 0.001) && !security_dialog_open {
-        let active_bid = app.state.active_branch_id().unwrap_or("main");
-        #[allow(unused_mut)]
-        let mut branch_names: Vec<(String, String, bool)> = app
-            .state
-            .branches
-            .iter()
-            .map(|(id, b)| (id.clone(), b.name.clone(), id == active_bid))
-            .collect();
-        #[cfg(feature = "visual-fixture")]
-        if app.demo.active && branch_names.is_empty() {
-            branch_names = vec![
-                ("main".to_owned(), "main".to_owned(), false),
-                ("fix-timeout".to_owned(), "fix-timeout".to_owned(), true),
-            ];
-        }
+        let map_rows = crate::bridge::build_branch_map(&app.state, app.now_ms);
         let anchor_x = left_w + 277.5;
         let pop_dy = (1.0 - map_t) * -10.0;
         crate::inspector::render_branch_map_popover(
@@ -568,7 +563,8 @@ pub fn render_workbench_frame(
             anchor_x,
             topbar_rect.bottom() - 0.5 + pop_dy,
             vw,
-            &branch_names,
+            &map_rows,
+            app.map_pinned,
             app.now_ms,
         );
     }
@@ -607,16 +603,24 @@ pub fn render_workbench_frame(
             app.palette_selected().min(matches.len() - 1)
         };
         let pal_dy = (1.0 - pal_t) * -12.0;
-        render_omni_palette(&mut scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer), vw, vh, query, &matches, sel, pal_dy);
+        let (_, input_rect) = render_omni_palette(
+            &mut scene,
+            &pal,
+            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            vw,
+            vh,
+            query,
+            &matches,
+            sel,
+            pal_dy,
+            !demo_active,
+        );
         if !demo_active {
-            let pw = crate::tokens::PALETTE_W.min(vw - 24.0);
-            let px = ((vw - pw) * 0.5).max(12.0);
-            let input_rect = Rect::new(px + 38.0, crate::tokens::PALETTE_TOP + 8.0, pw - 96.0, 32.0);
             scene.push_anchor(vf_gpui::anchor::DomAnchor::ephemeral_input(
                 "vf-cmdk",
                 "palette",
                 input_rect,
-                "Search sessions, commands, models, files",
+                "Search models, commands, sessions, branches",
                 query,
             ));
         }
@@ -993,18 +997,23 @@ fn build_deck_menu(app: &VfWebApp, is_team: bool) -> Option<crate::deck::DeckMen
     if app.permission_menu_open {
         let perms = app.state.permissions.as_ref();
         let full = perms.is_some_and(|p| p.mode == crate::state::PermissionMode::FullAccess);
-        let fixed = Some("set at launch".to_owned());
+        // A host without the approval guard reports no permissions and has nothing to switch.
+        let switch = |mode: &'static str, current: bool| {
+            Some(if current { ("composer:permission_current", "") } else { ("composer:set_permission", mode) })
+                .filter(|_| perms.is_some())
+        };
         let mut items = vec![
-            item("Ask", if full { fixed.clone() } else { None }, !full, (!full).then_some(("composer:permission_current", ""))),
-            item("Full access", if full { None } else { fixed }, full, full.then_some(("composer:permission_current", ""))),
+            item("Ask", None, !full, switch("ask", !full)),
+            item("Full access", None, full, switch("full-access", full)),
         ];
         if let Some(p) = perms {
             let sandbox = match p.sandbox {
-                vf_harness_proto::ext::SandboxMode::ReadOnly => "Read only",
-                vf_harness_proto::ext::SandboxMode::WorkspaceWrite => "Workspace write",
-                vf_harness_proto::ext::SandboxMode::DangerFullAccess => "No sandbox",
+                vf_harness_proto::ext::SandboxMode::ReadOnly => "read only",
+                vf_harness_proto::ext::SandboxMode::WorkspaceWrite => "workspace write",
+                vf_harness_proto::ext::SandboxMode::DangerFullAccess => "none",
             };
-            items.push(item(sandbox, Some(if p.allow_network { "network on".to_owned() } else { "network off".to_owned() }), false, None));
+            let network = if p.allow_network { "network on" } else { "network off" };
+            items.push(item("Sandbox", Some(format!("{sandbox}, {network}")), false, None));
         }
         return Some(DeckMenu { kind: DeckMenuKind::Permission, items });
     }

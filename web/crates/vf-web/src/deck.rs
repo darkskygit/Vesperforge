@@ -343,6 +343,17 @@ fn render_deck_menu(
     for (i, item) in menu.items.iter().enumerate() {
         let row = Rect::new(r.x + 4.0, r.y + 4.0 + row_h * i as f32, r.w - 8.0, row_h);
         let cy = row.y + row_h * 0.5;
+        if let Some((action, payload)) = &item.action {
+            let id = if payload.is_empty() { action.clone() } else { format!("{action}:{payload}") };
+            let motion = scene.motion(&id);
+            if motion.hover > 0.0 {
+                scene.fill_rect(row, pal.hover.faded(motion.hover), 6.0);
+            }
+            scene.mark_hit_styled(&id);
+        } else if i > 0 {
+            // A read-only fact sits under a rule, apart from the choices above it.
+            scene.fill_rect(Rect::new(row.x + 8.0, row.y, row.w - 16.0, 1.0), pal.line, 0.0);
+        }
         if item.checked {
             scene.icon(IconId::Check, Rect::new(row.x + 8.0, cy - 7.0, 14.0, 14.0), pal.fg1, ICON_STROKE);
         }

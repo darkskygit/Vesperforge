@@ -195,6 +195,14 @@ const ROUTES: &[ExpectedRoute] = routes![
     (
         "mod",
         "POST",
+        "/v1/sessions/{session}/permissions",
+        "set_permissions",
+        "/v1/sessions/s/permissions",
+        Always
+    ),
+    (
+        "mod",
+        "POST",
         "/v1/models/{id}/warm",
         "warm_model",
         "/v1/models/m/warm",

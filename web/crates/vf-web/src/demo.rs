@@ -7,7 +7,7 @@ use crate::palette::{PaletteGroup, PaletteItem};
 use crate::pulse::PulseState;
 use crate::state::{SessionStatus, SessionSummary, TeamListing};
 use crate::stream::{
-    BentoAgentCard, StreamAttachment, StreamCard, StreamStepRow, StreamTurn,
+    BentoAgentCard, StreamAttachment, StreamCard, StreamMilestone, StreamTurn, TurnBlock,
 };
 use crate::topbar::TopbarChanges;
 
@@ -219,8 +219,8 @@ pub fn load_demo(name: &str, _mode: ThemeMode) -> DemoOverride {
                 added: 38,
                 removed: 11,
             },
-            turns: vec![
-                StreamTurn {
+            turns: demo_turns(vec![
+                DemoTurn {
                     node_id: 1,
                     is_fork: false,
                     is_live: false,
@@ -294,7 +294,7 @@ pub fn load_demo(name: &str, _mode: ThemeMode) -> DemoOverride {
                         },
                     ],
                 },
-                StreamTurn {
+                DemoTurn {
                     node_id: 2,
                     is_fork: false,
                     is_live: false,
@@ -321,7 +321,7 @@ pub fn load_demo(name: &str, _mode: ThemeMode) -> DemoOverride {
                         has_image: true,
                     }],
                 },
-            ],
+            ]),
             palette_open: true,
             palette_query: "image".to_owned(),
             palette_items: vec![
@@ -436,8 +436,8 @@ pub fn load_demo(name: &str, _mode: ThemeMode) -> DemoOverride {
                     selected: false,
                 },
             ],
-            turns: vec![
-                StreamTurn {
+            turns: demo_turns(vec![
+                DemoTurn {
                     node_id: 1,
                     is_fork: false,
                     is_live: false,
@@ -465,7 +465,7 @@ pub fn load_demo(name: &str, _mode: ThemeMode) -> DemoOverride {
                     receipt: None,
                     cards: Vec::new(),
                 },
-                StreamTurn {
+                DemoTurn {
                     node_id: 2,
                     is_fork: false,
                     is_live: false,
@@ -510,7 +510,7 @@ pub fn load_demo(name: &str, _mode: ThemeMode) -> DemoOverride {
                         armed: true,
                     }],
                 },
-            ],
+            ]),
             right_stage: RightStageMode::MemberPeek {
                 session_uid: "w1".to_owned(),
             },
@@ -641,8 +641,8 @@ pub fn load_demo(name: &str, _mode: ThemeMode) -> DemoOverride {
                     preview_lines: Vec::new(),
                 },
             ],
-            turns: vec![
-                StreamTurn {
+            turns: demo_turns(vec![
+                DemoTurn {
                     node_id: 1,
                     is_fork: false,
                     is_live: false,
@@ -667,7 +667,7 @@ pub fn load_demo(name: &str, _mode: ThemeMode) -> DemoOverride {
                     receipt: Some("6.2s   52.1 tok/s   KV 91%".to_owned()),
                     cards: Vec::new(),
                 },
-                StreamTurn {
+                DemoTurn {
                     node_id: 2,
                     is_fork: true,
                     is_live: true,
@@ -748,8 +748,97 @@ pub fn load_demo(name: &str, _mode: ThemeMode) -> DemoOverride {
                         },
                     ],
                 },
-            ],
+            ]),
             ..Default::default()
         },
     }
+}
+
+/// Fixture turn written in the order the fixture reads best: steps, text, cards, closing text.
+struct DemoTurn {
+    node_id: i64,
+    is_fork: bool,
+    is_live: bool,
+    is_error: bool,
+    is_approval: bool,
+    recipient: Option<String>,
+    picked_up: bool,
+    prompt: String,
+    attachments: Vec<StreamAttachment>,
+    sibling_idx: usize,
+    sibling_total: usize,
+    steps: Vec<StreamStepRow>,
+    prose: String,
+    trailing_prose: String,
+    show_caret: bool,
+    caret_alpha: f32,
+    receipt: Option<String>,
+    cards: Vec<StreamCard>,
+}
+
+enum StreamStepRow {
+    ThoughtAndReads {
+        thought_s: Option<u32>,
+        #[allow(dead_code)]
+        read_count: usize,
+        node_id: i64,
+        detail: String,
+    },
+    Milestone {
+        who: String,
+        what: String,
+        spawned: Vec<String>,
+        added: usize,
+        removed: usize,
+        time: String,
+        is_fork: bool,
+    },
+}
+
+fn demo_turns(turns: Vec<DemoTurn>) -> Vec<StreamTurn> {
+    turns
+        .into_iter()
+        .map(|t| {
+            let mut blocks = Vec::new();
+            let mut milestones = Vec::new();
+            for step in t.steps {
+                match step {
+                    StreamStepRow::ThoughtAndReads { thought_s, node_id, detail, .. } => blocks.push(TurnBlock::Thought {
+                        node_id,
+                        duration_ms: thought_s.map(|s| u64::from(s) * 1000),
+                        detail,
+                        live: false,
+                    }),
+                    StreamStepRow::Milestone { who, what, spawned, added, removed, time, is_fork } => {
+                        milestones.push(TurnBlock::Milestone(StreamMilestone { who, what, spawned, added, removed, time, is_fork }));
+                    }
+                }
+            }
+            if !t.prose.is_empty() {
+                blocks.push(TurnBlock::Prose(t.prose));
+            }
+            blocks.extend(milestones);
+            blocks.extend(t.cards.into_iter().map(TurnBlock::Card));
+            if !t.trailing_prose.is_empty() {
+                blocks.push(TurnBlock::Prose(t.trailing_prose));
+            }
+            StreamTurn {
+                node_id: t.node_id,
+                is_fork: t.is_fork,
+                is_live: t.is_live,
+                is_error: t.is_error,
+                is_approval: t.is_approval,
+                recipient: t.recipient,
+                picked_up: t.picked_up,
+                prompt: t.prompt,
+                attachments: t.attachments,
+                sibling_idx: t.sibling_idx,
+                sibling_total: t.sibling_total,
+                blocks,
+                show_caret: t.show_caret,
+                caret_alpha: t.caret_alpha,
+                receipt: t.receipt,
+            }
+        })
+        .collect()
 }

@@ -86,7 +86,9 @@ CREATE TABLE IF NOT EXISTS session (
     meta_rev        INTEGER NOT NULL DEFAULT 0,
     title_source    TEXT NOT NULL DEFAULT 'empty' CHECK (title_source IN ('empty', 'generated', 'agent', 'user')),
     -- Set once the session claimed its one generated title, so a title is never made twice.
-    title_attempted INTEGER NOT NULL DEFAULT 0
+    title_attempted INTEGER NOT NULL DEFAULT 0,
+    -- Approval mode a person chose for the session. NULL keeps the launch mode.
+    permission_mode TEXT CHECK (permission_mode IN ('ask', 'full-access'))
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS session_plugin_disabled (
@@ -543,6 +545,12 @@ pub fn ensure_schema(conn: &mut Connection, lock: &ProcLock) -> Result<(), Kerne
                      UPDATE session SET title_attempted = 1 WHERE title_source <> 'empty';
                      DELETE FROM writer_protocol;"
                 ))?;
+            }
+            if !has_column(tx, "session", "permission_mode")? {
+                tx.execute_batch(
+                    "ALTER TABLE session ADD COLUMN permission_mode TEXT
+                     CHECK (permission_mode IN ('ask', 'full-access'));",
+                )?;
             }
             if !has_column(tx, "host_action_pending", "state")? {
                 tx.execute_batch(

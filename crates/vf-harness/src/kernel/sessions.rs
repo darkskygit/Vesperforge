@@ -15,6 +15,7 @@ use vf_harness_proto::tree::{Node, NodeKind, SessionAddr};
 
 use super::model::{Effort, ModelSelection, TitleInput, TitleTurn};
 use super::{KernelError, LIVE, SessionKernel, team, tree};
+use crate::builtin::guard::PermissionMode;
 use crate::builtin::session::SESSION_TOOLS;
 use crate::ext::ToolOutput;
 
@@ -805,6 +806,56 @@ impl SessionKernel {
         })?;
         self.emit(envs);
         Ok(summary)
+    }
+
+    /// The approval mode a person chose for a session. `None` keeps the launch mode.
+    pub(crate) fn approval_mode(&self, session: i64) -> Result<Option<PermissionMode>, KernelError> {
+        let stored: Option<String> = self.with_db(|conn| {
+            Ok(conn.query_row(
+                "SELECT permission_mode FROM session WHERE id = ?1",
+                [session],
+                |row| row.get(0),
+            )?)
+        })?;
+        Ok(stored.as_deref().and_then(PermissionMode::parse))
+    }
+
+    /// Switches the approval mode of a session. It governs every tool call the kernel decides
+    /// after this commits, including later calls of a run that is active now. A call that
+    /// already waits for a person keeps waiting. Only a host with the built-in approval guard
+    /// has modes to switch.
+    pub fn set_permission_mode(
+        &self,
+        uid: &str,
+        mode: PermissionMode,
+    ) -> Result<PermissionMode, KernelError> {
+        if self.inner.permission_mode.is_none() {
+            return Err(KernelError::Invalid(
+                "this host has no approval modes to switch".into(),
+            ));
+        }
+        let envs = self.write(|tx| {
+            let session = super::tree::session(tx, uid)?;
+            let active_branch: String = tx.query_row(
+                "UPDATE session SET permission_mode = ?2 WHERE id = ?1 RETURNING active_branch",
+                params![session.id, mode.as_str()],
+                |row| row.get(0),
+            )?;
+            let addr = SessionAddr {
+                session: uid.to_owned(),
+                branch: active_branch,
+            };
+            let env = session_patch(
+                tx,
+                session.id,
+                &addr,
+                "permissions",
+                json!({ "mode": mode }),
+            )?;
+            Ok(vec![env])
+        })?;
+        self.emit(envs);
+        Ok(mode)
     }
 }
 

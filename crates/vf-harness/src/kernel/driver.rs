@@ -100,6 +100,18 @@ struct Draft {
     written: Option<Instant>,
     /// Set once the step reported or streamed its first output.
     decoding: bool,
+    /// When the first reasoning delta arrived, and when the first text delta ended it.
+    thinking: Option<(Instant, Option<Instant>)>,
+}
+
+impl Draft {
+    /// Milliseconds the step streamed reasoning, up to its first text or to now.
+    fn thought_ms(&self) -> Option<u64> {
+        self.thinking.map(|(start, end)| {
+            let end = end.unwrap_or_else(Instant::now);
+            u64::try_from(end.saturating_duration_since(start).as_millis()).unwrap_or(u64::MAX)
+        })
+    }
 }
 
 pub(crate) async fn drive(
@@ -636,7 +648,9 @@ async fn step_loop(
                     kind: err.kind,
                     message: err.message,
                 })?;
-                let (committed, fenced) = kernel.commit_turn(addr, start, &snap, &turn)?;
+                let thought_ms = lock(&draft).thought_ms();
+                let (committed, fenced) =
+                    kernel.commit_turn(addr, start, &snap, &turn, thought_ms)?;
                 if let Some(hold) = hold {
                     estimate = hold.settle(budget::spent_tokens(&turn.usage));
                 }
@@ -1102,12 +1116,15 @@ async fn run_tool(
             Some(Denial::Rejected),
         );
     }
+    // Read per call so a mode a person switches during the run governs every later call.
+    let approval = kernel.approval_mode(start.session_id)?;
     let mut verdict = snap.decide(&GuardInput {
         principal: &principal,
         tool: &call.name,
         class,
         args: &args,
         preset: team.as_ref().map(|team| team.preset),
+        approval,
     });
     // A team run never waits for a person, so a final ask denies the call.
     if team.is_some() && verdict.decision == ToolDecision::AskHuman {
@@ -1461,6 +1478,7 @@ async fn run_tool(
         class,
         args: &args,
         preset: None,
+        approval: kernel.approval_mode(start.session_id)?,
     });
     let Some(valid) = valid.filter(|_| {
         guard.decision == ToolDecision::Allow
@@ -1779,6 +1797,14 @@ impl SessionKernel {
                     start,
                     Progress::stage(RunProgressStage::Decoding),
                 ));
+            }
+            if let Some((_, end @ None)) = d.thinking.as_mut()
+                && text.is_some()
+            {
+                *end = Some(Instant::now());
+            }
+            if reasoning.is_some() && d.thinking.is_none() {
+                d.thinking = Some((Instant::now(), None));
             }
             if let Some(text) = text {
                 d.text.push_str(&text);
@@ -2113,6 +2139,7 @@ impl SessionKernel {
         start: &RunStart,
         snap: &RegistrySnapshot,
         turn: &ModelTurn,
+        thought_ms: Option<u64>,
     ) -> Result<(Vec<(i64, ToolCallReq)>, bool), KernelError> {
         let family = self.inner.model.family().to_owned();
         let (calls, fenced, envs) = self.write(|tx| {
@@ -2137,7 +2164,8 @@ impl SessionKernel {
             let mut nodes = Vec::new();
             let has_reasoning = !turn.reasoning.is_empty() || turn.opaque.is_some();
             if has_reasoning {
-                nodes.push((NodeKind::Reasoning, gen_id, None, None, turn.reasoning.clone(), None));
+                let meta = thought_ms.map(|ms| json!({ "duration_ms": ms }));
+                nodes.push((NodeKind::Reasoning, gen_id, None, None, turn.reasoning.clone(), meta));
             }
             if !turn.text.is_empty() || (turn.tool_calls.is_empty() && !has_reasoning) {
                 nodes.push((NodeKind::Assistant, gen_id, None, None, turn.text.clone(), None));

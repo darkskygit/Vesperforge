@@ -351,6 +351,8 @@ pub struct PathSnapshot {
     #[serde(default)]
     pub branches: Vec<Branch>,
     #[serde(default)]
+    pub branch_map: Vec<BranchSummary>,
+    #[serde(default)]
     pub stage_layout: StageLayoutRef,
     #[serde(default)]
     pub file_rollback_files: Vec<FileRollbackFileRow>,
@@ -471,7 +473,7 @@ pub struct PathModelSelection {
     pub effort: String,
 }
 
-/// Approval mode a run was launched with.
+/// Approval mode of the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PermissionMode {
@@ -479,7 +481,7 @@ pub enum PermissionMode {
     FullAccess,
 }
 
-/// The host's approval mode and the workspace sandbox, read only.
+/// The session's approval mode and the workspace sandbox.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionsView {
     pub mode: PermissionMode,
@@ -487,6 +489,23 @@ pub struct PermissionsView {
     pub allow_network: bool,
     #[serde(default)]
     pub has_wider_project_guards: bool,
+}
+
+/// Where one branch stands against the loaded path (`GET` path snapshot `branch_map`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchSummary {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub fork_node_id: Option<i64>,
+    #[serde(default)]
+    pub turns: u64,
+    #[serde(default)]
+    pub ahead: u64,
+    #[serde(default)]
+    pub latest_prompt: Option<String>,
+    #[serde(default)]
+    pub updated_ms: i64,
 }
 
 /// Context usage carried by a path snapshot so a reload shows the same figure.
@@ -817,6 +836,11 @@ pub enum ClientIntent {
     /// Asks the model backend to load `model` before the first prompt needs it.
     WarmModel {
         model: String,
+    },
+    /// `POST /v1/sessions/{uid}/permissions`: switches the session's approval mode.
+    SetPermissionMode {
+        session_uid: String,
+        mode: PermissionMode,
     },
     NavigateUrl {
         url: String,
@@ -1349,6 +1373,7 @@ impl ClientIntent {
             | Self::OpenTarget { .. }
             | Self::CopyText { .. }
             | Self::WarmModel { .. }
+            | Self::SetPermissionMode { .. }
             | Self::NavigateUrl { .. }
             | Self::SetStageLayout { .. }
             | Self::FetchCompareSnapshot { .. }
@@ -1414,6 +1439,8 @@ pub struct ClientState {
     pub models: Vec<PathModelOption>,
     pub model_selection: Option<PathModelSelection>,
     pub permissions: Option<PermissionsView>,
+    /// Branches placed against the loaded path, from the last snapshot.
+    pub branch_map: Vec<BranchSummary>,
     pub can_sign_out: bool,
     pub member_view: Option<MemberDetailMeta>,
     pub theme_preference: ThemePreference,
@@ -1514,6 +1541,7 @@ impl ClientState {
             models: Vec::new(),
             model_selection: None,
             permissions: None,
+            branch_map: Vec::new(),
             can_sign_out: false,
             member_view: None,
             theme_preference: ThemePreference::System,
@@ -1638,6 +1666,7 @@ impl ClientState {
         self.models.clear();
         self.model_selection = None;
         self.permissions = None;
+        self.branch_map.clear();
         self.can_sign_out = false;
         self.member_view = None;
         self.stream_fenced = false;
@@ -1847,6 +1876,7 @@ impl ClientState {
         let usage = snap.usage;
         let context = snap.context;
         let permissions = snap.permissions;
+        let branch_map = snap.branch_map;
         let can_sign_out = snap.can_sign_out;
         let workspace_root = snap.workspace.unwrap_or_default();
         let member = snap.member;
@@ -1879,6 +1909,7 @@ impl ClientState {
         self.models = models;
         self.model_selection = selection;
         self.permissions = permissions;
+        self.branch_map = branch_map;
         self.can_sign_out = can_sign_out;
         self.member_view = member;
         self.stream_fenced = false;
@@ -4506,6 +4537,7 @@ mod tests {
             wait_for: Vec::new(),
             plugins: Vec::new(),
             branches: Vec::new(),
+            branch_map: Vec::new(),
             stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
             file_rollback_files: Vec::new(),
             usage: None,
@@ -4728,6 +4760,7 @@ mod tests {
             wait_for: Vec::new(),
             plugins: Vec::new(),
             branches: Vec::new(),
+            branch_map: Vec::new(),
             stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
             file_rollback_files: Vec::new(),
             usage: None,
@@ -4907,6 +4940,7 @@ mod tests {
             wait_for: Vec::new(),
             plugins: Vec::new(),
             branches: Vec::new(),
+            branch_map: Vec::new(),
             stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
             file_rollback_files: Vec::new(),
             usage: None,

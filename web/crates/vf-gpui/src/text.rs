@@ -542,12 +542,17 @@ fn wrap_ranges(text: &str, limit: f32, measure: impl Fn(Range<usize>) -> f32) ->
             if measure(start..token_end) <= limit {
                 continue;
             }
-            if start < next_start {
-                lines.push(trimmed(start, next_start));
-            }
-            start = next_start;
-            if measure(start..token_end) <= limit {
-                continue;
+            // Text that breaks between characters, such as Chinese, fills the line it starts on.
+            // A word of other text moves to the next line whole when it fits there.
+            let between_chars = token.chars().any(|ch| ch >= '\u{2E80}');
+            if !between_chars {
+                if start < next_start {
+                    lines.push(trimmed(start, next_start));
+                }
+                start = next_start;
+                if measure(start..token_end) <= limit {
+                    continue;
+                }
             }
             for (offset, ch) in token.char_indices() {
                 let next = next_start + offset;

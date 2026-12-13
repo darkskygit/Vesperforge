@@ -56,6 +56,7 @@ use model::{
 use tree::NewNode;
 
 pub use secret::Secret;
+pub use tree::BranchSummary;
 
 /// Kernel failure. `code` is the stable name front ends put on the wire.
 #[derive(Debug)]
@@ -336,7 +337,7 @@ pub enum WindowSource {
     Unknown,
 }
 
-/// Host approval mode and the base sandbox boundary for the workspace.
+/// Approval mode of the session and the base sandbox boundary for the workspace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionsView {
     pub mode: PermissionMode,
@@ -387,6 +388,8 @@ pub struct PathSnapshot {
     /// Latest workspace plugin registrations for this branch.
     pub plugins: Vec<Value>,
     pub branches: Vec<Branch>,
+    /// Each branch against this path: where it forks, its prompts and its latest prompt.
+    pub branch_map: Vec<BranchSummary>,
     pub stage_layout: StageLayoutRef,
     pub file_rollback_files: Vec<FileRollbackFileRow>,
     pub usage: Option<UsageView>,
@@ -2342,6 +2345,8 @@ impl SessionKernel {
             let plugins = actions::plugin_registrations(conn, s.id, &addr.branch)?;
             let last_seq = tree::last_seq(conn, s.id, &addr.branch)?;
             let branches = tree::branches(conn, s.id, &addr.session)?;
+            let on_path: std::collections::HashSet<i64> = nodes.iter().map(|n| n.id).collect();
+            let branch_map = tree::branch_summaries(conn, &branches, &on_path)?;
             let stage_layout = layout::saved_layout(conn, &s.workspace_root)?;
             let file_rollback_files = rollback::file_rows(conn, &nodes)?;
             let usage = tree::latest_usage(conn, s.id, &addr.branch)?;
@@ -2402,6 +2407,7 @@ impl SessionKernel {
                     steer,
                     plugins,
                     branches,
+                    branch_map,
                     stage_layout,
                     file_rollback_files,
                     usage,
@@ -2428,9 +2434,11 @@ impl SessionKernel {
             .as_ref()
             .map(|selection| self.context_view(&selection.model, &snapshot))
             .transpose()?;
-        if let Some(mode) = self.inner.permission_mode
+        if let Some(launch) = self.inner.permission_mode
             && let Ok(policy) = self.inner.plugin_host.policy_for(Path::new(&workspace))
         {
+            let session = self.with_db(|conn| Ok(tree::session(conn, &addr.session)?.id))?;
+            let mode = self.approval_mode(session)?.unwrap_or(launch);
             let workspace_path = Path::new(&workspace);
             let has_wider_project_guards = self
                 .inner

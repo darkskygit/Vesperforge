@@ -1476,6 +1476,34 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
         } catch (_) {}
       }
       break;
+    case "set_permission_mode": {
+      let res = null;
+      let data = null;
+      try {
+        res = await fetch(`/v1/sessions/${encodeURIComponent(intent.session_uid)}/permissions`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: jsonBody({ mode: intent.mode }),
+        });
+        const text = await res.text();
+        data = text ? JSON.parse(text) : null;
+      } catch (_) {}
+      if (res?.status === 401) {
+        requireSignIn(intentGeneration);
+      } else if (!res?.ok) {
+        await dispatchAndExecute({
+          type: "session_update_failed",
+          session_uid: intent.session_uid,
+          code: data?.code ?? null,
+          message: data?.message || (res ? `HTTP ${res.status}` : "The approval mode could not be changed."),
+        });
+        // The menu showed the new mode at once. Read the mode the host kept.
+        if (!addressLoad && client.active_session_uid() === intent.session_uid) {
+          await loadBranchSnapshot(intent.session_uid, client.active_branch_id());
+        }
+      }
+      break;
+    }
     case "warm_model":
       await fetch(`/v1/models/${encodeURIComponent(intent.model)}/warm`, { method: "POST" })
         .catch((err) => console.warn("warm model failed", err));
@@ -1895,8 +1923,9 @@ function editSessionTitle({ session_uid: sessionUid, rect, title }) {
   Object.assign(input.style, {
     position: "fixed", zIndex: "20", boxSizing: "border-box", margin: "0", padding: "0 8px",
     left: `${rect.x}px`, top: `${rect.y}px`, width: `${rect.w}px`, height: `${rect.h}px`,
-    border: "1px solid var(--accent)", borderRadius: "8px", outline: "none",
-    background: "var(--card-raised)", color: "var(--ink)", font: "500 13px/18px var(--font-sans)",
+    // The canvas draws the field's frame under it, so the input only draws text.
+    border: "0", borderRadius: "6px", outline: "none",
+    background: "transparent", color: "var(--ink)", font: "400 13px/18px var(--font-sans)",
   });
   let done = false;
   const finish = (keep) => {

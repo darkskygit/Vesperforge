@@ -174,8 +174,10 @@ pub struct GuardInput<'a> {
     pub class: ExecClass,
     pub args: &'a Value,
     /// Team preset of the run, read from its immutable membership. `None` for a fine-grained
-    /// session, which keeps the approval mode the host started with.
+    /// session, which votes by its approval mode.
     pub preset: Option<RunPolicy>,
+    /// Approval mode a person chose for the session. `None` keeps the mode the host started with.
+    pub approval: Option<crate::builtin::guard::PermissionMode>,
 }
 
 /// Final value approval guard. Votes merge as `Deny > AskHuman > Allow`. An error counts as `Deny`.
@@ -205,6 +207,7 @@ pub trait ToolGuard: Send + Sync {
                 class: input.class,
                 args: input.args,
                 preset: input.preset,
+                approval: input.approval,
             };
             let Some(vote) = self.verdict(&check)? else {
                 continue;
@@ -1177,6 +1180,7 @@ mod tests {
             class: ExecClass::Shell,
             args: &args,
             preset: None,
+            approval: None,
         };
         let cases = [
             (vec![], ToolDecision::AskHuman),
@@ -1235,6 +1239,7 @@ mod tests {
             class: ExecClass::Shell,
             args: &args,
             preset: None,
+            approval: None,
         };
         for (subjects, expected) in [
             (&[7][..], ToolDecision::AskHuman),
@@ -1304,6 +1309,7 @@ reason = "project restriction"
                 class: ExecClass::FsWrite,
                 args: &args,
                 preset: None,
+                approval: None,
             })
         };
         assert_eq!(
@@ -1420,6 +1426,7 @@ decision = "allow"
                 class: ExecClass::FsWrite,
                 args: &args,
                 preset: None,
+                approval: None,
             })
         };
         let mut networked = write.clone();
@@ -1523,6 +1530,7 @@ esac
                 class: ExecClass::FsWrite,
                 args: &args,
                 preset: None,
+                approval: None,
             })
         };
         assert_eq!(decide(json!({})).decision, ToolDecision::Allow);
@@ -1548,6 +1556,7 @@ esac
                 class: ExecClass::FsWrite,
                 args: &args,
                 preset: None,
+                approval: None,
             })
         };
         assert_eq!(

@@ -373,6 +373,7 @@ fn router_with_assets(kernel: SessionKernel, web_assets: assets::Source) -> Rout
         )
         .route("/v1/sessions", get(list_sessions).post(open_session))
         .route("/v1/sessions/{session}", patch(update_session))
+        .route("/v1/sessions/{session}/permissions", post(set_permissions))
         .route("/v1/commands", post(command))
         .route("/v1/sessions/{session}/branches/{branch}", get(snapshot))
         .route(
@@ -477,6 +478,30 @@ async fn update_session(
         Err(err) => return error(KernelError::Invalid(err.body_text())),
     };
     blocking_query(move || state.kernel.update_session(&session, update)).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PermissionsUpdate {
+    mode: crate::builtin::guard::PermissionMode,
+}
+
+async fn set_permissions(
+    State(state): State<AppState>,
+    Path(session): Path<String>,
+    body: Result<Json<PermissionsUpdate>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Json(update) = match body {
+        Ok(body) => body,
+        Err(err) => return error(KernelError::Invalid(err.body_text())),
+    };
+    blocking_query(move || {
+        state
+            .kernel
+            .set_permission_mode(&session, update.mode)
+            .map(|mode| json!({ "mode": mode }))
+    })
+    .await
 }
 
 async fn command(State(state): State<AppState>, Json(cmd): Json<KernelCommand>) -> Response {

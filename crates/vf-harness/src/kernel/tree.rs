@@ -74,6 +74,79 @@ pub(crate) fn branches(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Where one branch stands against the path a snapshot reads.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct BranchSummary {
+    pub id: String,
+    pub name: String,
+    /// The deepest node this branch shares with the snapshot's path. `None` when it shares
+    /// none. For the snapshot's own branch it is the head.
+    pub fork_node_id: Option<i64>,
+    /// User prompts on the branch.
+    pub turns: u64,
+    /// User prompts on the branch after `fork_node_id`.
+    pub ahead: u64,
+    /// First line of the branch's latest user prompt.
+    pub latest_prompt: Option<String>,
+    pub updated_ms: i64,
+}
+
+/// Summarizes every branch against `path`, the node ids of the snapshot's branch.
+pub(crate) fn branch_summaries(
+    conn: &Connection,
+    branches: &[Branch],
+    path: &std::collections::HashSet<i64>,
+) -> Result<Vec<BranchSummary>, KernelError> {
+    let mut stmt = conn.prepare_cached(
+        "WITH RECURSIVE up(id, parent_id, kind, body, depth) AS (
+             SELECT id, parent_id, kind, body, 0 FROM node WHERE id = ?1
+             UNION ALL
+             SELECT n.id, n.parent_id, n.kind, n.body, up.depth + 1 FROM node n JOIN up ON n.id = up.parent_id
+         )
+         SELECT id, kind = 'user', CASE WHEN kind = 'user' THEN substr(body, 1, 400) END FROM up ORDER BY depth",
+    )?;
+    let mut out = Vec::with_capacity(branches.len());
+    for branch in branches {
+        let mut fork_node_id = None;
+        let mut turns = 0;
+        let mut ahead = 0;
+        let mut latest_prompt = None;
+        if let Some(head) = branch.head_node_id {
+            let rows = stmt.query_map([head], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?, row.get::<_, Option<String>>(2)?))
+            })?;
+            for row in rows {
+                let (id, user, body) = row?;
+                if fork_node_id.is_none() && path.contains(&id) {
+                    fork_node_id = Some(id);
+                }
+                if user {
+                    turns += 1;
+                    if fork_node_id.is_none() {
+                        ahead += 1;
+                    }
+                    if latest_prompt.is_none() {
+                        latest_prompt = body
+                            .as_deref()
+                            .and_then(|b| b.lines().map(str::trim).find(|l| !l.is_empty()))
+                            .map(ToOwned::to_owned);
+                    }
+                }
+            }
+        }
+        out.push(BranchSummary {
+            id: branch.id.clone(),
+            name: branch.name.clone(),
+            fork_node_id,
+            turns,
+            ahead,
+            latest_prompt,
+            updated_ms: branch.updated_ms,
+        });
+    }
+    Ok(out)
+}
+
 /// Moves a branch head only if it still points at `expected`. Returns false when someone moved it.
 pub(crate) fn cas_head(
     tx: &Transaction<'_>,

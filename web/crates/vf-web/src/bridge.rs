@@ -13,7 +13,7 @@ use crate::pulse::{PulseState, TelemetryTracker};
 use crate::rail::short_session_title;
 use crate::state::{CacheProbeStatus, ClientState, ExecOverlay, SessionStatus};
 use crate::stream::{
-    BentoAgentCard, StreamAttachment, StreamCard, StreamStepRow, StreamTurn,
+    BentoAgentCard, StreamAttachment, StreamCard, StreamTurn, ToolStatus, ToolStep, TurnBlock,
 };
 use crate::tokens::format_relative_time;
 use crate::topbar::TopbarChanges;
@@ -170,7 +170,8 @@ pub fn build_pulse_state(
     }
 }
 
-/// Projects `ClientState` active branch nodes into 2026 `StreamTurn`s.
+/// Projects `ClientState` active branch nodes into 2026 `StreamTurn`s. Each turn keeps its
+/// reasoning, text and tool calls in path order, so a reply reads the way the run went.
 pub fn build_stream_turns(
     state: &ClientState,
     expanded_diffs: &BTreeSet<String>,
@@ -215,136 +216,37 @@ pub fn build_stream_turns(
                     attachments,
                     sibling_idx: sib_idx,
                     sibling_total: sibs,
-                    steps: Vec::new(),
-                    prose: String::new(),
-                    trailing_prose: String::new(),
+                    blocks: Vec::new(),
                     show_caret: false,
                     caret_alpha: 0.0,
                     receipt: None,
-                    cards: Vec::new(),
                 });
             }
             NodeKind::Reasoning => {
                 if let Some(turn) = current.as_mut() {
-                    turn.steps.push(StreamStepRow::ThoughtAndReads {
-                        thought_s: Some(1),
-                        read_count: 0,
-                        node_id: node.id,
-                        detail: node.body.clone(),
-                    });
+                    let duration = node
+                        .meta
+                        .as_ref()
+                        .and_then(|m| m.get("duration_ms"))
+                        .and_then(serde_json::Value::as_u64);
+                    push_thought(&mut turn.blocks, node.id, duration, &node.body, false);
                 }
             }
             NodeKind::ToolCall => {
                 if let Some(turn) = current.as_mut() {
-                    if let Some(exec) = state.execs.get(&node.id) {
-                        if let Some(approval) = &exec.pending_approval {
-                            let who = exec
-                                .approval_source
-                                .as_ref()
-                                .map_or_else(|| exec.tool_name.clone(), |s| format!("subtask {}", s.addr.branch));
-                            let cmd = exec_command_str(exec).unwrap_or_else(|| {
-                                exec.record
-                                    .final_args
-                                    .as_ref()
-                                    .map_or_else(|| exec.tool_name.clone(), ToString::to_string)
-                            });
-                            turn.is_approval = true;
-                            turn.cards.push(StreamCard::Approval {
-                                approval_id: format!("{}:{}", approval.call_node_id, approval.fingerprint),
-                                who,
-                                scope_tags: vec![exec.tool_name.clone()],
-                                command: cmd,
-                                armed: true,
-                            });
-                        } else if let Some(cmd) = exec_command_str(exec) {
-                            let tail = exec
-                                .raw_output
-                                .lines()
-                                .rev()
-                                .take(5)
-                                .map(ToOwned::to_owned)
-                                .collect::<Vec<_>>()
-                                .into_iter()
-                                .rev()
-                                .collect();
-                            turn.cards.push(StreamCard::Command {
-                                cmd,
-                                passed_label: None,
-                                elapsed: String::new(),
-                                running: false,
-                                tail,
-                            });
-                        } else if let Some(path) = exec_changed_path(exec) {
-                            turn.cards.push(StreamCard::Diff {
-                                file: ChangedFileSummary {
-                                    path: path.clone(),
-                                    status_char: 'M',
-                                    added: 0,
-                                    removed: 0,
-                                    preview_lines: Vec::new(),
-                                },
-                                more_lines: 0,
-                                expanded: expanded_diffs.contains(&path),
-                            });
-                        } else if exec.is_error || exec.sandbox_failure.is_some() || exec.denial_reason.is_some() {
-                            let reason = exec
-                                .denial_reason
-                                .clone()
-                                .or_else(|| exec.sandbox_failure.clone())
-                                .unwrap_or_else(|| format!("{} failed", exec.tool_name));
-                            turn.is_error = true;
-                            turn.cards.push(StreamCard::ErrorRecovery {
-                                reason,
-                                code: String::new(),
-                                has_image: false,
-                            });
-                        } else if classify_tool(&exec.tool_name).is_some() {
-                            let what = exec_changed_path(exec)
-                                .or_else(|| exec_command_str(exec))
-                                .unwrap_or_else(|| exec.tool_name.clone());
-                            if let Some(StreamStepRow::ThoughtAndReads { read_count, detail, .. }) =
-                                turn.steps.last_mut()
-                            {
-                                *read_count += 1;
-                                if !detail.is_empty() {
-                                    detail.push('\n');
-                                }
-                                detail.push_str(&what);
-                            } else {
-                                turn.steps.push(StreamStepRow::ThoughtAndReads {
-                                    thought_s: None,
-                                    read_count: 1,
-                                    node_id: node.id,
-                                    detail: what,
-                                });
-                            }
-                        }
-                    } else if classify_tool(&node.body).is_some() {
-                        if let Some(StreamStepRow::ThoughtAndReads { read_count, .. }) =
-                            turn.steps.last_mut()
-                        {
-                            *read_count += 1;
-                        } else {
-                            turn.steps.push(StreamStepRow::ThoughtAndReads {
-                                thought_s: None,
-                                read_count: 1,
-                                node_id: node.id,
-                                detail: String::new(),
-                            });
-                        }
+                    let block = tool_block(state, node, expanded_diffs);
+                    if matches!(block, TurnBlock::Card(StreamCard::Approval { .. })) {
+                        turn.is_approval = true;
                     }
+                    turn.blocks.push(block);
                 }
             }
             NodeKind::Assistant => {
                 if let Some(turn) = current.as_mut() {
-                    if !turn.prose.is_empty() {
-                        turn.prose.push_str("\n\n");
-                    }
-                    turn.prose.push_str(&node.body);
+                    push_prose(&mut turn.blocks, &node.body);
                 }
             }
             // Config / PluginStatePatch noise is suppressed from the main timeline per `r2-carbon.md` §3.4.
-            NodeKind::Config | NodeKind::PluginStatePatch => {}
             _ => {}
         }
     }
@@ -353,14 +255,17 @@ pub fn build_stream_turns(
         if !is_running && let Some((_, message)) = state.run_failures.get(active_bid) {
             let (code, reason) = split_error_code(message);
             last.is_error = true;
-            last.cards.push(StreamCard::ErrorRecovery {
+            last.blocks.push(TurnBlock::Card(StreamCard::ErrorRecovery {
                 reason,
                 code,
                 has_image: !last.attachments.is_empty(),
-            });
+            }));
         }
         if is_running && let Some(run) = active_run {
             last.is_live = true;
+            if !run.streaming_reasoning.is_empty() && run.streaming_text.is_empty() {
+                push_thought(&mut last.blocks, 0, None, &run.streaming_reasoning, true);
+            }
             if !run.streaming_text.is_empty() {
                 let cap = state
                     .streaming_reveal_bytes
@@ -370,10 +275,7 @@ pub fn build_stream_turns(
                     .streaming_text
                     .get(..cap)
                     .unwrap_or(&run.streaming_text);
-                if !last.prose.is_empty() {
-                    last.prose.push_str("\n\n");
-                }
-                last.prose.push_str(slice);
+                push_prose(&mut last.blocks, slice);
                 last.show_caret = true;
                 last.caret_alpha = state.streaming_caret_alpha.unwrap_or(0.9);
             }
@@ -383,6 +285,192 @@ pub fn build_stream_turns(
     }
 
     turns
+}
+
+/// Adds reasoning to a reply. Reasoning right after reasoning joins it, so one pause of the
+/// model is one row.
+fn push_thought(blocks: &mut Vec<TurnBlock>, node_id: i64, duration_ms: Option<u64>, body: &str, live: bool) {
+    if let Some(TurnBlock::Thought {
+        duration_ms: total,
+        detail,
+        live: was_live,
+        ..
+    }) = blocks.last_mut()
+        && !*was_live
+    {
+        *total = match (*total, duration_ms) {
+            (Some(a), Some(b)) => Some(a + b),
+            (a, b) => a.or(b),
+        };
+        if !body.trim().is_empty() {
+            if !detail.is_empty() {
+                detail.push_str("\n\n");
+            }
+            detail.push_str(body.trim());
+        }
+        *was_live = live;
+        return;
+    }
+    blocks.push(TurnBlock::Thought {
+        node_id,
+        duration_ms,
+        detail: body.trim().to_owned(),
+        live,
+    });
+}
+
+fn push_prose(blocks: &mut Vec<TurnBlock>, body: &str) {
+    if body.trim().is_empty() {
+        return;
+    }
+    if let Some(TurnBlock::Prose(text)) = blocks.last_mut() {
+        text.push_str("\n\n");
+        text.push_str(body);
+        return;
+    }
+    blocks.push(TurnBlock::Prose(body.to_owned()));
+}
+
+/// Lines a file edit removes and adds, from its old and new text.
+fn edit_counts(exec: &ExecOverlay) -> (usize, usize) {
+    let lines = |key: &str| {
+        exec.ui_details
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map_or(0, |text| text.lines().count())
+    };
+    match exec.tool_name.as_str() {
+        "write" => (lines("after").max(lines("content")), 0),
+        _ => (lines("after").max(lines("new")), lines("before").max(lines("old"))),
+    }
+}
+
+fn tool_summary(details: &serde_json::Value, args: Option<&serde_json::Value>) -> String {
+    let pick = |v: &serde_json::Value| -> Option<String> {
+        for key in ["path", "title", "query", "command", "message", "name", "pattern", "url"] {
+            if let Some(s) = v.get(key).and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()) {
+                return Some(s.lines().next().unwrap_or(s).to_owned());
+            }
+        }
+        None
+    };
+    pick(details)
+        .or_else(|| args.and_then(pick))
+        .or_else(|| {
+            args.filter(|a| a.as_object().is_some_and(|o| !o.is_empty()))
+                .map(|a| a.to_string())
+        })
+        .unwrap_or_default()
+}
+
+fn tool_block(
+    state: &ClientState,
+    node: &vf_harness_proto::tree::Node,
+    expanded_diffs: &BTreeSet<String>,
+) -> TurnBlock {
+    use vf_harness_proto::tree::ExecStatus;
+    let meta_tool = node
+        .meta
+        .as_ref()
+        .and_then(|m| m.get("tool").or_else(|| m.get("tool_name")))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("tool");
+    let meta_args = node.meta.as_ref().and_then(|m| m.get("args"));
+    let Some(exec) = state.execs.get(&node.id) else {
+        return TurnBlock::Tool(ToolStep {
+            node_id: node.id,
+            tool: meta_tool.to_owned(),
+            summary: tool_summary(&serde_json::Value::Null, meta_args),
+            status: ToolStatus::Running,
+            elapsed: String::new(),
+            output: String::new(),
+        });
+    };
+    if let Some(approval) = &exec.pending_approval {
+        // A call of this branch is the agent's own. Only a call from another branch is a subtask's.
+        let active = state.active_branch_id().unwrap_or("main");
+        let who = exec
+            .approval_source
+            .as_ref()
+            .filter(|s| s.addr.branch != active)
+            .map_or_else(|| exec.tool_name.clone(), |s| format!("subtask {}", s.addr.branch));
+        let cmd = exec_command_str(exec).unwrap_or_else(|| {
+            exec.record
+                .final_args
+                .as_ref()
+                .map_or_else(|| exec.tool_name.clone(), ToString::to_string)
+        });
+        return TurnBlock::Card(StreamCard::Approval {
+            approval_id: format!("{}:{}", approval.call_node_id, approval.fingerprint),
+            who,
+            scope_tags: vec![exec.tool_name.clone()],
+            command: cmd,
+            armed: true,
+        });
+    }
+    let failed = exec.is_error
+        || exec.sandbox_failure.is_some()
+        || exec.denial_reason.is_some()
+        || matches!(exec.record.status, ExecStatus::Failed | ExecStatus::Denied);
+    let done = failed || matches!(exec.record.status, ExecStatus::Done | ExecStatus::Unknown);
+    let elapsed = exec
+        .duration_ms
+        .map(crate::stream::format_duration_ms)
+        .unwrap_or_default();
+    let edits_file = matches!(exec.tool_name.as_str(), "edit" | "write");
+    if edits_file && !failed && let Some(path) = exec_changed_path(exec) {
+        let (added, removed) = edit_counts(exec);
+        return TurnBlock::Card(StreamCard::Diff {
+            file: ChangedFileSummary {
+                path: path.clone(),
+                status_char: if exec.tool_name == "write" { 'A' } else { 'M' },
+                added,
+                removed,
+                preview_lines: Vec::new(),
+            },
+            more_lines: 0,
+            expanded: expanded_diffs.contains(&path),
+        });
+    }
+    let refused = exec.denial_reason.is_some() || exec.sandbox_failure.is_some();
+    if !refused && let Some(cmd) = exec_command_str(exec).filter(|_| exec.tool_name == "bash") {
+        let tail = exec
+            .raw_output
+            .lines()
+            .rev()
+            .take(5)
+            .map(ToOwned::to_owned)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        return TurnBlock::Card(StreamCard::Command {
+            cmd,
+            passed_label: None,
+            elapsed,
+            running: !done,
+            tail,
+        });
+    }
+    let output = exec
+        .denial_reason
+        .clone()
+        .or_else(|| exec.sandbox_failure.clone())
+        .unwrap_or_else(|| exec.raw_output.clone());
+    TurnBlock::Tool(ToolStep {
+        node_id: node.id,
+        tool: exec.tool_name.clone(),
+        summary: tool_summary(&exec.ui_details, exec.record.final_args.as_ref().or(meta_args)),
+        status: if failed {
+            ToolStatus::Failed
+        } else if done {
+            ToolStatus::Done
+        } else {
+            ToolStatus::Running
+        },
+        elapsed,
+        output,
+    })
 }
 
 /// Splits `model: HTTP 501: reason` into the status code shown at the card's right and the
@@ -398,39 +486,34 @@ fn split_error_code(message: &str) -> (String, String) {
     (String::new(), rest.to_owned())
 }
 
-enum StepMerge {
-    Read,
-}
-
-fn classify_tool(body: &str) -> Option<StepMerge> {
-    if body.contains("read_file") || body.contains("grep") || body.contains("list_dir") {
-        Some(StepMerge::Read)
-    } else {
-        None
-    }
-}
-
 /// Computes `TopbarChanges` and `Vec<ChangedFileSummary>` from `ClientState` exec ledger.
 pub fn build_changes(state: &ClientState) -> (TopbarChanges, Vec<ChangedFileSummary>) {
     let mut seen = BTreeSet::new();
     let mut files = Vec::new();
-    for exec in state.execs.values() {
+    // Only calls that wrote a file change it. A read names a path too.
+    for exec in state.execs.values().filter(|e| {
+        matches!(e.tool_name.as_str(), "edit" | "write")
+            && !e.is_error
+            && e.denial_reason.is_none()
+            && !matches!(e.record.status, vf_harness_proto::tree::ExecStatus::Failed | vf_harness_proto::tree::ExecStatus::Denied)
+    }) {
         if let Some(path) = exec_changed_path(exec)
             && seen.insert(path.clone())
         {
+            let (added, removed) = edit_counts(exec);
             files.push(ChangedFileSummary {
                 path,
-                status_char: 'M',
-                added: 0,
-                removed: 0,
+                status_char: if exec.tool_name == "write" { 'A' } else { 'M' },
+                added,
+                removed,
                 preview_lines: Vec::new(),
             });
         }
     }
     let summary = TopbarChanges {
         files: files.len(),
-        added: 0,
-        removed: 0,
+        added: files.iter().map(|f| f.added).sum(),
+        removed: files.iter().map(|f| f.removed).sum(),
     };
     (summary, files)
 }
@@ -811,4 +894,151 @@ fn sandbox_label(mode: vf_harness_proto::ext::SandboxMode) -> &'static str {
         vf_harness_proto::ext::SandboxMode::WorkspaceWrite => "Workspace write",
         vf_harness_proto::ext::SandboxMode::DangerFullAccess => "Full access",
     }
+}
+
+fn first_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn turns_label(turns: u64) -> String {
+    if turns == 1 { "1 turn".to_owned() } else { format!("{turns} turns") }
+}
+
+/// Builds the branch map popover from the loaded path and the snapshot's `branch_map`: the
+/// first prompt, each turn where branches part, every branch with its latest prompt, and the
+/// checked-out branch last.
+pub fn build_branch_map(state: &ClientState, now_ms: u64) -> Vec<crate::inspector::BranchMapRow> {
+    use crate::inspector::BranchMapRow;
+    let path = state.active_branch_path();
+    let position: std::collections::HashMap<i64, usize> =
+        path.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
+    let active_id = state.active_branch_id().unwrap_or("main").to_owned();
+    let running = state
+        .active_runs
+        .get(&active_id)
+        .is_some_and(|r| r.phase == RunPhase::Running);
+    // The turn a path position belongs to: the latest user node at or before it.
+    let turn_at = |pos: usize| path[..=pos].iter().rev().find(|n| n.kind == NodeKind::User);
+    let root = path.iter().find(|n| n.kind == NodeKind::User);
+
+    let summaries: Vec<crate::state::BranchSummary> = if state.branch_map.is_empty() {
+        state
+            .branches
+            .values()
+            .map(|b| crate::state::BranchSummary {
+                id: b.id.clone(),
+                name: b.name.clone(),
+                fork_node_id: None,
+                turns: 0,
+                ahead: 0,
+                latest_prompt: None,
+                updated_ms: b.updated_ms,
+            })
+            .collect()
+    } else {
+        state.branch_map.clone()
+    };
+    let branch_row = |b: &crate::state::BranchSummary, head: bool| BranchMapRow::Branch {
+        id: b.id.clone(),
+        name: b.name.clone(),
+        head,
+        running: head && running,
+        prompt: b.latest_prompt.as_deref().map(first_line).unwrap_or_default(),
+        turns: if b.turns > 0 { turns_label(b.turns) } else { String::new() },
+        time: format_relative_time(b.updated_ms, now_ms),
+    };
+
+    // Other branches grouped by the turn where they leave the loaded path.
+    let mut groups: std::collections::BTreeMap<Option<i64>, Vec<&crate::state::BranchSummary>> =
+        std::collections::BTreeMap::new();
+    for b in summaries.iter().filter(|b| b.id != active_id) {
+        let turn = b
+            .fork_node_id
+            .and_then(|id| position.get(&id).copied())
+            .and_then(turn_at)
+            .map(|n| n.id);
+        groups.entry(turn).or_default().push(b);
+    }
+    for group in groups.values_mut() {
+        group.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then_with(|| a.name.cmp(&b.name)));
+    }
+
+    let mut rows = Vec::new();
+    if let Some(root) = root {
+        let forks_here = groups.contains_key(&Some(root.id));
+        rows.push(if forks_here {
+            BranchMapRow::Fork {
+                text: first_line(&root.body),
+                branches: groups[&Some(root.id)].len() + 1,
+            }
+        } else {
+            BranchMapRow::Root {
+                text: first_line(&root.body),
+                time: format_relative_time(root.created_ms, now_ms),
+            }
+        });
+    }
+    if let Some(loose) = groups.remove(&None) {
+        rows.extend(loose.into_iter().map(|b| branch_row(b, false)));
+    }
+    let mut ordered: Vec<(i64, Vec<&crate::state::BranchSummary>)> =
+        groups.into_iter().filter_map(|(k, v)| k.map(|k| (k, v))).collect();
+    ordered.sort_by_key(|(turn, _)| position.get(turn).copied().unwrap_or(usize::MAX));
+    for (turn, group) in ordered {
+        if root.is_none_or(|r| r.id != turn) {
+            let text = state.nodes.get(&turn).map(|n| first_line(&n.body)).unwrap_or_default();
+            rows.push(BranchMapRow::Fork { text, branches: group.len() + 1 });
+        }
+        rows.extend(group.into_iter().map(|b| branch_row(b, false)));
+    }
+    let active = summaries
+        .iter()
+        .find(|b| b.id == active_id)
+        .cloned()
+        .unwrap_or_else(|| crate::state::BranchSummary {
+            id: active_id.clone(),
+            name: state.active_branch().map_or_else(|| active_id.clone(), |b| b.name.clone()),
+            fork_node_id: None,
+            turns: path.iter().filter(|n| n.kind == NodeKind::User).count() as u64,
+            ahead: 0,
+            latest_prompt: path.iter().rev().find(|n| n.kind == NodeKind::User).map(|n| n.body.clone()),
+            updated_ms: state.active_branch().map_or(0, |b| b.updated_ms),
+        });
+    rows.push(branch_row(&active, true));
+    rows
+}
+
+/// Builds the Trail tab rows from the known session tree.
+pub fn build_trail(state: &ClientState) -> Vec<crate::inspector::TrailRow> {
+    let active = state.active_branch_id().unwrap_or("main");
+    crate::tree_nav::build_tree_rows(state, crate::tree_nav::TreeFilter::Turns)
+        .into_iter()
+        .map(|row| crate::inspector::TrailRow {
+            turn_node_id: row.node_ids.first().copied().unwrap_or(row.node_id),
+            depth: row.depth,
+            on_path: row.on_active_path,
+            fork: row.branch_point,
+            head: row.is_head,
+            // A row of steps reads as the reply it ended with.
+            summary: row
+                .node_ids
+                .iter()
+                .rev()
+                .filter_map(|id| state.nodes.get(id))
+                .find(|n| n.kind == NodeKind::User || n.kind == NodeKind::Assistant)
+                .map(|n| first_line(&n.body).trim_start_matches('#').trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| row.summary.clone()),
+            branches: row
+                .branch_labels
+                .iter()
+                .map(|(id, name)| (id.clone(), name.clone(), id == active))
+                .collect(),
+            steps: row.steps,
+        })
+        .collect()
 }

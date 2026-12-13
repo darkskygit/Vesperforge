@@ -1,8 +1,7 @@
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, PathData, SceneBuilder};
-use vf_gpui::text::{TextMeasurer, TextRun, wrap_text_runs};
-use vf_gpui::theme::Color;
+use vf_gpui::text::TextMeasurer;
 
 use crate::inspector::ChangedFileSummary;
 use crate::syntax::{highlight_line, lang_from_path, syntax_color};
@@ -48,33 +47,70 @@ pub struct StreamTurn {
     pub attachments: Vec<StreamAttachment>,
     pub sibling_idx: usize,
     pub sibling_total: usize,
-    pub steps: Vec<StreamStepRow>,
-    pub prose: String,
-    pub trailing_prose: String,
+    /// The reply in the order the run produced it.
+    pub blocks: Vec<TurnBlock>,
     pub show_caret: bool,
     pub caret_alpha: f32,
     pub receipt: Option<String>,
-    pub cards: Vec<StreamCard>,
+}
+
+/// One piece of a reply.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TurnBlock {
+    /// Reasoning of one or more adjacent steps. `duration_ms` is the time the model streamed
+    /// it, when the harness measured it.
+    Thought {
+        node_id: i64,
+        duration_ms: Option<u64>,
+        detail: String,
+        live: bool,
+    },
+    /// Markdown text.
+    Prose(String),
+    /// A tool call that changes no file and runs no shell command.
+    Tool(ToolStep),
+    Milestone(StreamMilestone),
+    Card(StreamCard),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolStatus {
+    Running,
+    Done,
+    Failed,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum StreamStepRow {
-    ThoughtAndReads {
-        thought_s: Option<u32>,
-        read_count: usize,
-        node_id: i64,
-        /// Reasoning text and the files read, shown when the row is expanded.
-        detail: String,
-    },
-    Milestone {
-        who: String,
-        what: String,
-        spawned: Vec<String>,
-        added: usize,
-        removed: usize,
-        time: String,
-        is_fork: bool,
-    },
+pub struct ToolStep {
+    pub node_id: i64,
+    pub tool: String,
+    /// The call's main argument: a path, a title, a query.
+    pub summary: String,
+    pub status: ToolStatus,
+    pub elapsed: String,
+    /// The result, shown when the row is expanded.
+    pub output: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StreamMilestone {
+    pub who: String,
+    pub what: String,
+    pub spawned: Vec<String>,
+    pub added: usize,
+    pub removed: usize,
+    pub time: String,
+    pub is_fork: bool,
+}
+
+impl StreamTurn {
+    /// Cards of the turn, in order.
+    pub fn cards(&self) -> impl Iterator<Item = &StreamCard> {
+        self.blocks.iter().filter_map(|b| match b {
+            TurnBlock::Card(card) => Some(card),
+            _ => None,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -289,75 +325,56 @@ pub fn render_work_stream(
         );
         y = prompt_bottom + 4.0;
 
-        // 2a. Thought & read step rows (before prose)
-        for step in &turn.steps {
-            if let StreamStepRow::ThoughtAndReads { node_id, detail, .. } = step {
-                let expanded = expanded_steps.contains(node_id);
-                y = render_step_row(scene, pal, measurer, step, axis_x, y, axis_w, expanded);
-                if expanded && !detail.is_empty() {
-                    y = render_step_detail(scene, pal, measurer, detail, axis_x + 18.0, y, axis_w.min(PROSE_MAX_W) - 18.0);
-                }
-            }
-        }
-
-        // 3. Prose (with inline code pills; collapse adjacent margins)
-        if !turn.prose.is_empty() {
-            y = render_prose_block(
-                scene,
-                pal,
-                measurer,
-                &turn.prose,
-                axis_x,
-                y + 4.0,
-                axis_w.min(PROSE_MAX_W),
-                turn.show_caret && turn.trailing_prose.is_empty(),
-                turn.caret_alpha,
-            );
-        }
-
-        // 2b. Team milestone rows (after prose, matching prototype stream order)
-        let mut had_milestones = false;
-        let mut first_milestone = true;
-        for step in &turn.steps {
-            if matches!(step, StreamStepRow::Milestone { .. }) {
-                if first_milestone && !turn.prose.is_empty() {
-                    y += 8.0;
-                    first_milestone = false;
-                }
-                y = render_step_row(scene, pal, measurer, step, axis_x, y, axis_w, false);
-                had_milestones = true;
-            }
-        }
-
-        // 4. Cards (Diff, Command, ErrorRecovery, Approval)
+        // 2. Reply blocks in the order the run produced them.
         let mut first_card_top: Option<f32> = None;
-        for (ci, card) in turn.cards.iter().enumerate() {
-            y += if ci == 0 && had_milestones { 6.0 } else { 10.0 };
-            if first_card_top.is_none() {
-                first_card_top = Some(y);
+        let last_prose = turn.blocks.iter().rposition(|b| matches!(b, TurnBlock::Prose(_)));
+        let mut prev: Option<&TurnBlock> = None;
+        for (bi, block) in turn.blocks.iter().enumerate() {
+            y += match (prev, block) {
+                (None, TurnBlock::Prose(_)) => 6.0,
+                (None, _) => 2.0,
+                (Some(TurnBlock::Thought { .. } | TurnBlock::Tool(_) | TurnBlock::Milestone(_)),
+                    TurnBlock::Thought { .. } | TurnBlock::Tool(_) | TurnBlock::Milestone(_)) => 0.0,
+                (Some(_), TurnBlock::Card(_)) | (Some(TurnBlock::Card(_)), _) => 10.0,
+                _ => 8.0,
+            };
+            prev = Some(block);
+            match block {
+                TurnBlock::Thought { node_id, duration_ms, detail, live } => {
+                    let expanded = expanded_steps.contains(node_id);
+                    y = render_thought_row(scene, pal, measurer, *node_id, *duration_ms, *live, !detail.is_empty(), axis_x, y, axis_w, expanded, now_ms);
+                    if expanded && !detail.is_empty() {
+                        y = render_step_detail(scene, pal, measurer, detail, axis_x + 18.0, y, axis_w.min(PROSE_MAX_W) - 18.0);
+                    }
+                }
+                TurnBlock::Prose(text) => {
+                    let caret = (turn.show_caret && Some(bi) == last_prose && bi + 1 == turn.blocks.len())
+                        .then_some(turn.caret_alpha);
+                    y = crate::prose::render(scene, pal, measurer, text, axis_x, y, axis_w.min(PROSE_MAX_W), caret);
+                }
+                TurnBlock::Tool(step) => {
+                    let expanded = expanded_steps.contains(&step.node_id);
+                    y = render_tool_row(scene, pal, measurer, step, axis_x, y, axis_w, expanded, now_ms);
+                    if expanded && !step.output.is_empty() {
+                        y = render_tool_output(scene, pal, measurer, &step.output, axis_x + 18.0, y, axis_w - 18.0);
+                    }
+                }
+                TurnBlock::Milestone(m) => {
+                    y = render_milestone_row(scene, pal, measurer, m, axis_x, y, axis_w);
+                }
+                TurnBlock::Card(card) => {
+                    if first_card_top.is_none() {
+                        first_card_top = Some(y);
+                    }
+                    y = render_stream_card(scene, pal, measurer, card, turn.node_id, axis_x, y, axis_w, now_ms, narrow);
+                }
             }
-            y = render_stream_card(scene, pal, measurer, card, turn.node_id, axis_x, y, axis_w, now_ms, narrow);
-        }
-
-        // 5. Trailing streaming/closing prose after tool/diff cards
-        if !turn.trailing_prose.is_empty() {
-            y = render_prose_block(
-                scene,
-                pal,
-                measurer,
-                &turn.trailing_prose,
-                axis_x,
-                y + 10.0,
-                axis_w.min(PROSE_MAX_W),
-                turn.show_caret,
-                turn.caret_alpha,
-            );
         }
 
         // 6. Turn receipt (after cards/prose, with 12px gaps between items)
         if let Some(rcpt) = &turn.receipt {
             let meta_tm = TypeRole::mono_meta();
-            y += if turn.cards.is_empty() { 8.0 } else { 11.0 };
+            y += if turn.cards().next().is_none() { 8.0 } else { 11.0 };
             let mut rx = axis_x;
             for part in rcpt.split("   ").filter(|s| !s.is_empty()) {
                 scene.text(
@@ -377,9 +394,6 @@ pub fn render_work_stream(
             y += 18.0;
         }
 
-        if had_milestones && turn.cards.is_empty() && turn.receipt.is_none() {
-            y -= 2.0;
-        }
         let turn_bottom = y;
         spine_infos.push(TurnSpineInfo {
             t_idx,
@@ -516,7 +530,7 @@ fn render_prompt_block(
     } else {
         0.0
     };
-    let lines = wrap_lines(measurer, &turn.prompt, prompt_tm.size, false, (text_max_w - prefix_w).max(80.0));
+    let lines = measurer.wrap_lines(&turn.prompt, (text_max_w - prefix_w).max(80.0), prompt_tm.size, false);
     let text_h = (lines.len().max(1) as f32) * prompt_tm.line_height;
     let att_h = if turn.attachments.is_empty() { 0.0 } else { 36.0 };
     let box_h = pad_v * 2.0 + text_h + att_h;
@@ -694,308 +708,213 @@ fn render_sticky_prompt_bar(
     hit(scene, bar, "turn:scroll_to", turn.node_id.to_string());
 }
 
-fn render_step_row(
+/// Formats a measured duration: `0.4s`, `12s`, `2m 5s`.
+pub fn format_duration_ms(ms: u64) -> String {
+    if ms < 10_000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else if ms < 60_000 {
+        format!("{}s", ms / 1000)
+    } else {
+        format!("{}m {}s", ms / 60_000, (ms / 1000) % 60)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_thought_row(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
-    step: &StreamStepRow,
+    node_id: i64,
+    duration_ms: Option<u64>,
+    live: bool,
+    has_detail: bool,
     axis_x: f32,
     y: f32,
     axis_w: f32,
     expanded: bool,
+    now_ms: u64,
+) -> f32 {
+    let row = Rect::new(axis_x - 8.0, y, axis_w + 16.0, 28.0);
+    let ui_tm = TypeRole::Ui.metrics();
+    let cy = row.y + 14.0;
+    let mut lx = axis_x;
+    if has_detail {
+        scene.icon(
+            if expanded { IconId::ChevDown } else { IconId::ChevRight },
+            Rect::new(lx, cy - 6.5, 11.0, 11.0),
+            pal.fg3,
+            ICON_STROKE,
+        );
+    }
+    lx += 18.0;
+    if live {
+        let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
+        scene.spinner(lx + 8.0, cy, 5.0, pal.accent, phase);
+    } else {
+        scene.icon(IconId::Spark, Rect::new(lx, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
+    }
+    lx += 22.0;
+    let label = match (live, duration_ms) {
+        (true, _) => "Thinking".to_owned(),
+        (false, Some(ms)) => format!("Thought {}", format_duration_ms(ms)),
+        (false, None) => "Thought".to_owned(),
+    };
+    scene.text(lx, cy - ui_tm.line_height * 0.5, &label, pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
+    let _ = measurer;
+    if has_detail {
+        hit(scene, row, "turn:toggle_step", node_id.to_string());
+    }
+    row.bottom()
+}
+
+fn tool_icon(tool: &str) -> IconId {
+    match tool {
+        "read" => IconId::Eye,
+        "history" => IconId::Clock,
+        "set_title" => IconId::Pencil,
+        "send" | "start_member" | "wait_for" => IconId::Team,
+        _ if tool.starts_with("mcp") => IconId::Plugins,
+        _ => IconId::Box,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_tool_row(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    step: &ToolStep,
+    axis_x: f32,
+    y: f32,
+    axis_w: f32,
+    expanded: bool,
+    now_ms: u64,
+) -> f32 {
+    let row = Rect::new(axis_x - 8.0, y, axis_w + 16.0, 28.0);
+    let ui_tm = TypeRole::Ui.metrics();
+    let mono_tm = TypeRole::Mono.metrics();
+    let meta_tm = TypeRole::mono_meta();
+    let cy = row.y + 14.0;
+    let mut lx = axis_x;
+    let expandable = !step.output.is_empty();
+    if expandable {
+        scene.icon(
+            if expanded { IconId::ChevDown } else { IconId::ChevRight },
+            Rect::new(lx, cy - 6.5, 11.0, 11.0),
+            pal.fg3,
+            ICON_STROKE,
+        );
+    }
+    lx += 18.0;
+    let icon_col = if step.status == ToolStatus::Failed { pal.red } else { pal.fg2 };
+    scene.icon(tool_icon(&step.tool), Rect::new(lx, cy - 8.0, 16.0, 16.0), icon_col, ICON_STROKE);
+    lx += 22.0;
+    scene.text(lx, cy - ui_tm.line_height * 0.5, &step.tool, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
+    lx += measurer.measure_weighted(&step.tool, ui_tm.size, false, FontWeight::Medium) + 8.0;
+
+    // Right status: spinner while running, the failure mark, then the measured time.
+    let mut rx = axis_x + axis_w;
+    if !step.elapsed.is_empty() {
+        let ew = measurer.measure_width(&step.elapsed, meta_tm.size, true);
+        scene.text(rx - ew, cy - meta_tm.line_height * 0.5, &step.elapsed, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+        rx -= ew + 8.0;
+    }
+    match step.status {
+        ToolStatus::Running => {
+            let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
+            scene.spinner(rx - 6.0, cy, 4.5, pal.accent, phase);
+            rx -= 18.0;
+        }
+        ToolStatus::Failed => {
+            scene.icon(IconId::X, Rect::new(rx - 13.0, cy - 6.5, 13.0, 13.0), pal.red, ICON_STROKE);
+            rx -= 21.0;
+        }
+        ToolStatus::Done => {}
+    }
+    if !step.summary.is_empty() {
+        let avail = (rx - lx - 8.0).max(0.0);
+        if avail > 24.0 {
+            let shown = truncate_end(measurer, &step.summary, mono_tm.size, true, avail);
+            scene.text(lx, cy - mono_tm.line_height * 0.5, shown, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+        }
+    }
+    if expandable {
+        hit(scene, row, "turn:toggle_step", step.node_id.to_string());
+    }
+    row.bottom()
+}
+
+fn render_tool_output(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    output: &str,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
+    const MAX_LINES: usize = 14;
+    let mono_tm = TypeRole::Mono.metrics();
+    let lines: Vec<&str> = output.lines().collect();
+    let shown = lines.len().min(MAX_LINES);
+    let more = lines.len().saturating_sub(MAX_LINES);
+    let h = 12.0 + (shown.max(1) as f32) * 20.0 + if more > 0 { 20.0 } else { 0.0 };
+    let card = Rect::new(x, y + 2.0, w, h);
+    scene.fill_rect(card, pal.well, R_CHIP);
+    scene.stroke_rect(card, pal.line, 1.0, R_CHIP, false);
+    scene.push_clip(card.inset(1.0, 1.0));
+    for (idx, line) in lines.iter().take(MAX_LINES).enumerate() {
+        let ly = card.y + 6.0 + (idx as f32) * 20.0;
+        let clipped = truncate_end(measurer, line, mono_tm.size, true, w - 24.0);
+        scene.text(card.x + 12.0, ly, clipped, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+    }
+    if more > 0 {
+        let ly = card.y + 6.0 + (shown as f32) * 20.0;
+        scene.text(card.x + 12.0, ly, format!("{more} more lines"), pal.fg3, 12.0, 20.0, false, FontWeight::Regular, false, None);
+    }
+    scene.pop_clip();
+    card.bottom() + 6.0
+}
+
+fn render_milestone_row(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    m: &StreamMilestone,
+    axis_x: f32,
+    y: f32,
+    axis_w: f32,
 ) -> f32 {
     let row = Rect::new(axis_x - 8.0, y, axis_w + 16.0, 28.0);
     let ui_tm = TypeRole::Ui.metrics();
     let meta_tm = TypeRole::mono_meta();
     let cy = row.y + 14.0;
-    let mut lx = axis_x;
-
-    scene.icon(
-        if expanded { IconId::ChevDown } else { IconId::ChevRight },
-        Rect::new(lx, cy - 6.5, 11.0, 11.0),
-        pal.fg3,
-        ICON_STROKE,
-    );
-    lx += 18.0;
-
-    match step {
-        StreamStepRow::ThoughtAndReads {
-            thought_s,
-            read_count,
-            node_id,
-            ..
-        } => {
-            if let Some(secs) = thought_s {
-                scene.icon(IconId::Spark, Rect::new(lx, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-                lx += 22.0;
-                let t = format!("Thought {secs}s");
-                scene.text(lx, cy - ui_tm.line_height * 0.5, &t, pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-                lx += measurer.measure_width(&t, ui_tm.size, false) + 14.0;
-            }
-            if *read_count > 0 {
-                scene.icon(IconId::File, Rect::new(lx, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-                lx += 22.0;
-                let r = format!("Read {read_count} files");
-                scene.text(lx, cy - ui_tm.line_height * 0.5, &r, pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-            }
-            hit(scene, row, "turn:toggle_step", node_id.to_string());
-        }
-        StreamStepRow::Milestone {
-            who,
-            what,
-            spawned,
-            added,
-            removed,
-            time,
-            is_fork,
-        } => {
-            let ic = if *is_fork { IconId::Fork } else if *added > 0 || *removed > 0 { IconId::Pencil } else { IconId::File };
-            scene.icon(ic, Rect::new(lx, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-            lx += 22.0;
-            scene.text(lx, cy - ui_tm.line_height * 0.5, who, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
-            lx += measurer.measure_weighted(who, ui_tm.size, false, FontWeight::Medium) + 6.0;
-            scene.text(lx, cy - ui_tm.line_height * 0.5, what, pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-            lx += measurer.measure_width(what, ui_tm.size, false) + 7.0;
-            for sp in spawned {
-                let sw = measurer.measure_width(sp, 12.0, false) + 12.0;
-                let sr = Rect::new(lx, cy - 10.0, sw, 20.0);
-                scene.fill_rect(sr, pal.sel, 5.0);
-                scene.text(sr.x + 6.0, cy - 9.0, sp, pal.fg1, 12.0, 18.0, false, FontWeight::Regular, false, None);
-                lx += sw + 6.0;
-            }
-            if *added > 0 || *removed > 0 {
-                let mono_tm = TypeRole::Mono.metrics();
-                let a = format!("+{added}");
-                let d = format!("−{removed}");
-                scene.text(lx, cy - mono_tm.line_height * 0.5, &a, pal.green, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
-                lx += measurer.measure_width(&a, mono_tm.size, true) + 6.0;
-                scene.text(lx, cy - mono_tm.line_height * 0.5, &d, pal.red, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
-            }
-            let tw = measurer.measure_width(time, meta_tm.size, true);
-            scene.text(axis_x + axis_w - tw, cy - meta_tm.line_height * 0.5, time, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
-        }
+    let mut lx = axis_x + 18.0;
+    let ic = if m.is_fork { IconId::Fork } else if m.added > 0 || m.removed > 0 { IconId::Pencil } else { IconId::File };
+    scene.icon(ic, Rect::new(lx, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
+    lx += 22.0;
+    scene.text(lx, cy - ui_tm.line_height * 0.5, &m.who, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
+    lx += measurer.measure_weighted(&m.who, ui_tm.size, false, FontWeight::Medium) + 6.0;
+    scene.text(lx, cy - ui_tm.line_height * 0.5, &m.what, pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
+    lx += measurer.measure_width(&m.what, ui_tm.size, false) + 7.0;
+    for sp in &m.spawned {
+        let sw = measurer.measure_width(sp, 12.0, false) + 12.0;
+        let sr = Rect::new(lx, cy - 10.0, sw, 20.0);
+        scene.fill_rect(sr, pal.sel, 5.0);
+        scene.text(sr.x + 6.0, cy - 9.0, sp, pal.fg1, 12.0, 18.0, false, FontWeight::Regular, false, None);
+        lx += sw + 6.0;
     }
-
+    if m.added > 0 || m.removed > 0 {
+        let mono_tm = TypeRole::Mono.metrics();
+        let a = format!("+{}", m.added);
+        let d = format!("−{}", m.removed);
+        scene.text(lx, cy - mono_tm.line_height * 0.5, &a, pal.green, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+        lx += measurer.measure_width(&a, mono_tm.size, true) + 6.0;
+        scene.text(lx, cy - mono_tm.line_height * 0.5, &d, pal.red, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+    }
+    let tw = measurer.measure_width(&m.time, meta_tm.size, true);
+    scene.text(axis_x + axis_w - tw, cy - meta_tm.line_height * 0.5, &m.time, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
     row.bottom() + 4.0
-}
-
-/// One block of a reply: a wrapped paragraph or a fenced code block.
-#[derive(Clone, Debug, PartialEq)]
-enum ProseBlock {
-    /// Lines of `(text, is_code, x, width)` spans.
-    Lines(Vec<Vec<(String, bool, f32, f32)>>),
-    Blank,
-    Code { lang: String, lines: Vec<String> },
-}
-
-const PROSE_CODE_SIZE: f32 = 13.0;
-const CODE_BLOCK_LINE_H: f32 = 20.0;
-const CODE_BLOCK_PAD: f32 = 10.0;
-
-/// Splits a paragraph into plain and inline code parts. A backtick without a partner stays
-/// plain text.
-fn inline_parts(para: &str) -> Vec<(&str, bool)> {
-    let mut out = Vec::new();
-    let mut rest = para;
-    while !rest.is_empty() {
-        let Some(open) = rest.find('`') else {
-            out.push((rest, false));
-            break;
-        };
-        let ticks = rest[open..].len() - rest[open..].trim_start_matches('`').len();
-        let fence = &rest[open..open + ticks];
-        let after = &rest[open + ticks..];
-        match after.find(fence) {
-            Some(close) if close > 0 => {
-                if open > 0 {
-                    out.push((&rest[..open], false));
-                }
-                out.push((after[..close].trim(), true));
-                rest = &after[close + ticks..];
-            }
-            _ => {
-                out.push((&rest[..open + ticks], false));
-                rest = after;
-            }
-        }
-    }
-    out.retain(|(text, _)| !text.is_empty());
-    out
-}
-
-/// Lays out a reply into blocks that fit `max_w`. Fenced code keeps its lines and long lines
-/// clip inside the block. Paragraphs wrap at spaces and, for text without spaces such as
-/// Chinese, between characters.
-fn layout_prose(measurer: &dyn TextMeasurer, text: &str, max_w: f32, code_bg: Color) -> Vec<ProseBlock> {
-    let tm = TypeRole::Prose.metrics();
-    let code_tm = vf_gpui::text::TypeMetrics {
-        size: PROSE_CODE_SIZE,
-        line_height: 17.0,
-        mono: true,
-    };
-    let mut blocks = Vec::new();
-    let mut lines = text.split('\n').peekable();
-    while let Some(line) = lines.next() {
-        let trimmed = line.trim_start();
-        if let Some(info) = trimmed.strip_prefix("```") {
-            let mut code = Vec::new();
-            for next in lines.by_ref() {
-                if next.trim_start().starts_with("```") {
-                    break;
-                }
-                code.push(next.replace('\t', "    "));
-            }
-            if blocks.last() == Some(&ProseBlock::Blank) {
-                blocks.pop();
-            }
-            blocks.push(ProseBlock::Code {
-                lang: info.trim().to_owned(),
-                lines: code,
-            });
-            continue;
-        }
-        if line.trim().is_empty() {
-            // A code block keeps its own margins, so a blank line next to it adds nothing.
-            if !matches!(blocks.last(), Some(ProseBlock::Code { .. })) {
-                blocks.push(ProseBlock::Blank);
-            }
-            continue;
-        }
-        let runs: Vec<TextRun<'_>> = inline_parts(line)
-            .into_iter()
-            .map(|(part, code)| TextRun {
-                text: part,
-                metrics: if code { code_tm } else { tm },
-                weight: FontWeight::Regular,
-                color: Color::rgb(0, 0, 0),
-                background: code.then_some(code_bg),
-            })
-            .collect();
-        let wrapped = wrap_text_runs(measurer, &runs, max_w);
-        blocks.push(ProseBlock::Lines(
-            wrapped
-                .into_iter()
-                .map(|l| {
-                    let mut x = 0.0;
-                    l.runs
-                        .into_iter()
-                        .map(|r| {
-                            let span = (r.run.text.to_owned(), r.run.background.is_some(), x, r.width);
-                            x += r.width;
-                            span
-                        })
-                        .collect()
-                })
-                .collect(),
-        ));
-    }
-    blocks
-}
-
-thread_local! {
-    /// Reply layouts by text, width and measurement revision. Layout measures every break
-    /// candidate, so a frame that repaints only a hover reuses the layouts of every reply.
-    static PROSE_LAYOUTS: std::cell::RefCell<std::collections::HashMap<(u64, u32, u64), std::rc::Rc<Vec<ProseBlock>>>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-}
-
-fn cached_prose_layout(measurer: &dyn TextMeasurer, text: &str, max_w: f32, code_bg: Color) -> std::rc::Rc<Vec<ProseBlock>> {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    text.hash(&mut hasher);
-    let key = (hasher.finish(), max_w.to_bits(), measurer.measurement_revision());
-    PROSE_LAYOUTS.with(|cache| {
-        if let Some(found) = cache.borrow().get(&key) {
-            return std::rc::Rc::clone(found);
-        }
-        let layout = std::rc::Rc::new(layout_prose(measurer, text, max_w, code_bg));
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= 512 {
-            cache.clear();
-        }
-        cache.insert(key, std::rc::Rc::clone(&layout));
-        layout
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_prose_block(
-    scene: &mut SceneBuilder,
-    pal: &Palette2026,
-    measurer: &dyn TextMeasurer,
-    text: &str,
-    x: f32,
-    mut y: f32,
-    max_w: f32,
-    show_caret: bool,
-    caret_alpha: f32,
-) -> f32 {
-    let tm = TypeRole::Prose.metrics();
-    let mono_tm = TypeRole::Mono.metrics();
-    let layout = cached_prose_layout(measurer, text, max_w, pal.bg2);
-    let mut last_line_end_x = x;
-    let mut last_line_y = y;
-    for block in layout.iter() {
-        match block {
-            ProseBlock::Blank => y += tm.line_height,
-            ProseBlock::Lines(lines) => {
-                for line in lines {
-                    let mut end = x;
-                    for (span, code, sx, sw) in line {
-                        let cx = x + sx;
-                        if *code {
-                            scene.fill_rect(Rect::new(cx, y + 4.5, *sw, 17.0), pal.bg2, 4.0);
-                            scene.text(cx + 2.0, y + 5.0, span.as_str(), pal.fg1, PROSE_CODE_SIZE, 17.0, true, FontWeight::Regular, false, None);
-                        } else {
-                            scene.text(cx, y, span.as_str(), pal.fg1, tm.size, tm.line_height, false, FontWeight::Regular, false, None);
-                        }
-                        end = cx + sw;
-                    }
-                    last_line_end_x = end;
-                    last_line_y = y;
-                    y += tm.line_height;
-                }
-            }
-            ProseBlock::Code { lang, lines } => {
-                y += 6.0;
-                let h = CODE_BLOCK_PAD * 2.0 + (lines.len().max(1) as f32) * CODE_BLOCK_LINE_H;
-                let card = Rect::new(x, y, max_w, h);
-                scene.fill_rect(card, pal.well, R_CHIP);
-                scene.stroke_rect(card, pal.line, 1.0, R_CHIP, false);
-                if !lang.is_empty() {
-                    let meta_tm = TypeRole::mono_meta();
-                    let lw = measurer.measure_width(lang, meta_tm.size, true);
-                    scene.text(card.right() - 10.0 - lw, card.y + 4.0, lang.as_str(), pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
-                }
-                scene.push_clip(card.inset(1.0, 1.0));
-                let lang_id = lang_from_path(&format!("x.{lang}"));
-                for (idx, line) in lines.iter().enumerate() {
-                    let ly = card.y + CODE_BLOCK_PAD + (idx as f32) * CODE_BLOCK_LINE_H;
-                    let mut tx = card.x + 12.0;
-                    for span in highlight_line(lang_id, line) {
-                        let seg = line.get(span.start..span.end).unwrap_or("");
-                        if !seg.is_empty() {
-                            scene.text(tx, ly, seg, syntax_color(span.kind, pal), mono_tm.size, CODE_BLOCK_LINE_H, true, FontWeight::Regular, false, None);
-                            tx += measurer.measure_width(seg, mono_tm.size, true);
-                        }
-                    }
-                }
-                scene.pop_clip();
-                y = card.bottom() + 6.0;
-                last_line_end_x = x;
-                last_line_y = card.bottom() - tm.line_height;
-            }
-        }
-    }
-
-    if show_caret {
-        scene.fill_rect(
-            Rect::new(last_line_end_x + 1.0, last_line_y + 3.5, 2.0, 17.0),
-            pal.accent.faded(caret_alpha),
-            1.0,
-        );
-    }
-    y
 }
 
 fn render_step_detail(
@@ -1313,70 +1232,5 @@ fn render_stream_card(
 
             card.bottom()
         }
-    }
-}
-
-fn wrap_lines(
-    measurer: &dyn TextMeasurer,
-    text: &str,
-    size: f32,
-    mono: bool,
-    max_w: f32,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    for para in text.split('\n') {
-        if para.is_empty() {
-            out.push(String::new());
-            continue;
-        }
-        let mut cur = String::new();
-        for word in para.split_whitespace() {
-            let candidate = if cur.is_empty() {
-                word.to_owned()
-            } else {
-                format!("{cur} {word}")
-            };
-            if !cur.is_empty() && measurer.measure_width(&candidate, size, mono) > max_w {
-                out.push(cur);
-                cur = word.to_owned();
-            } else {
-                cur = candidate;
-            }
-        }
-        if !cur.is_empty() {
-            out.push(cur);
-        }
-    }
-    if out.is_empty() {
-        out.push(String::new());
-    }
-    out
-}
-
-#[cfg(test)]
-mod prose_tests {
-    use super::{ProseBlock, inline_parts, layout_prose};
-    use vf_gpui::text::CachedTextMeasurer;
-    use vf_gpui::theme::Color;
-
-    #[test]
-    fn inline_parts_terminate_on_unpaired_and_fenced_backticks() {
-        assert_eq!(inline_parts("`"), vec![("`", false)]);
-        assert_eq!(inline_parts("```"), vec![("```", false)]);
-        assert_eq!(inline_parts("a `b` c ` d"), vec![("a ", false), ("b", true), (" c `", false), (" d", false)]);
-    }
-
-    #[test]
-    fn chinese_wraps_inside_the_width_and_fences_become_code_blocks() {
-        let measurer = CachedTextMeasurer::new();
-        let text = format!("{}\n\n```rust\nfn main() {{}}\n```\n结束 `x` 。", "中".repeat(200));
-        let blocks = layout_prose(&measurer, &text, 300.0, Color::rgb(0, 0, 0));
-        let Some(ProseBlock::Lines(lines)) = blocks.first() else { panic!("paragraph first") };
-        assert!(lines.len() > 5);
-        for line in lines {
-            let w: f32 = line.iter().map(|span| span.3).sum();
-            assert!(w <= 300.5, "line width {w}");
-        }
-        assert!(blocks.iter().any(|b| matches!(b, ProseBlock::Code { lang, lines } if lang == "rust" && lines == &vec!["fn main() {}".to_owned()])));
     }
 }

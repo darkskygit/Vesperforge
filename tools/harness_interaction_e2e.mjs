@@ -24,6 +24,27 @@ const CODE_REPLY = [
   "",
   "结束 `inline` 代码，还有一个不成对的反引号 ` 在这里。",
 ].join("\n");
+// The last reply of a multi step turn: GFM table with bold cells, a heading, lists, a quote and a
+// fenced block, so every Markdown block shows up between real tool calls.
+const FINAL_MD = [
+  "## FINAL_TWO 结果",
+  "",
+  "| 工具 | 状态 | 说明 |",
+  "|------|:----:|------|",
+  "| **bash** | ✅ 正常 | 执行了 `ls`，这一格的中文说明足够长，需要在单元格里面逐字折行而不越过表格的右边界 |",
+  "| **read** | ✅ 正常 | 读取了 `fixture.txt` |",
+  "",
+  "- **加粗** 列表项",
+  "  - 嵌套 *斜体* 与 ~~删除线~~",
+  "1. 第一步",
+  "2. 第二步",
+  "",
+  "> 引用块里的 **重点**",
+  "",
+  "```sh",
+  "ls -la",
+  "```",
+].join("\n");
 const FAIL_MESSAGE = "The checkpoint adapter has no multimodal execution binding for this fixture request, so the image part cannot be read";
 
 function launch(bin, args, options = {}) {
@@ -156,6 +177,38 @@ function modelServer(state) {
       const input = JSON.parse(body);
       state.requests.push(input);
       const last = JSON.stringify(input.messages?.at(-1)?.content ?? "");
+      const lastUser = JSON.stringify(input.messages?.filter(m => m.role === "user").at(-1)?.content ?? "");
+      if (lastUser.includes("TOOLS")) {
+        // Three steps: reasoning, text and `bash`. Then reasoning and `read`. Then the final text.
+        const userAt = input.messages.findLastIndex(m => m.role === "user");
+        const step = input.messages.slice(userAt).filter(m => m.role === "tool").length;
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        const chunk = (delta, finish_reason, usage) => res.write(`data: ${JSON.stringify({
+          id: `fixture-${state.requests.length}`, object: "chat.completion.chunk",
+          choices: [{ index: 0, delta, finish_reason }], usage,
+        })}\n\n`);
+        const call = (id, name, args) => chunk({ tool_calls: [{
+          index: 0, id, type: "function", function: { name, arguments: JSON.stringify(args) } }] }, null);
+        if (step < 2) {
+          const thought = step === 0 ? "Look at the folder first." : "Now read the fixture file.";
+          for (const [i, part] of thought.split(" ").entries()) {
+            chunk(i === 0 ? { role: "assistant", reasoning_content: part + " " } : { reasoning_content: part + " " }, null);
+            await delay(40);
+          }
+          if (step === 0) chunk({ content: "TEXT_ONE 我先看看当前目录。" }, null);
+          if (step === 0) call(`fixture-bash-${state.requests.length}`, "bash", { command: "ls" });
+          else call(`fixture-read-${state.requests.length}`, "read", { path: "fixture.txt" });
+          chunk({}, "tool_calls", { prompt_tokens: 3300, completion_tokens: 20, total_tokens: 3320 });
+        } else {
+          for (const [i, part] of (FINAL_MD.match(/[\s\S]{1,32}/g) ?? []).entries()) {
+            chunk(i === 0 ? { role: "assistant", content: part } : { content: part }, null);
+            await delay(10);
+          }
+          chunk({}, "stop", { prompt_tokens: 3400, completion_tokens: 90, total_tokens: 3490 });
+        }
+        res.end("data: [DONE]\n\n");
+        return;
+      }
       if (input.messages?.some(m => m.role === "system" && String(m.content).startsWith("Write a short title"))) {
         res.writeHead(200, { "content-type": "text/event-stream" });
         res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: "assistant", content: "Fixture title" }, finish_reason: "stop" }] })}\n\n`);
@@ -241,7 +294,13 @@ async function main() {
     await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `(${observeFrames.toString()})();` });
 
     const evaluate = async expression => {
-      const reply = await cdp.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+      const reply = await cdp.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true })
+        .catch(async error => {
+          // A page that stops answering leaves a picture and the expression it hung on.
+          const pic = await Promise.race([cdp.send("Page.captureScreenshot", { format: "png" }), delay(5000, null)]).catch(() => null);
+          if (pic && values.shots) await writeFile(join(values.shots, "hang.png"), Buffer.from(pic.data, "base64"));
+          throw new Error(`${error.message} on ${expression.slice(0, 160)}`);
+        });
       assert(!reply.exceptionDetails, reply.exceptionDetails?.exception?.description ?? "evaluation failed");
       return reply.result.value;
     };
@@ -258,7 +317,7 @@ async function main() {
     const hits = () => evaluate("vfObserved.frame?.scene.hit_regions ?? []");
     const hit = (action, payload) => evaluate(`(vfObserved.frame?.scene.hit_regions ?? []).findLast(
       h => h.action === ${JSON.stringify(action)} && (${JSON.stringify(payload ?? null)} === null || h.payload === ${JSON.stringify(payload ?? null)})) ?? null`);
-    const texts = () => evaluate("(vfObserved.frame?.scene.commands ?? []).filter(c => c.op === 'text').map(c => c.text)");
+    const texts = () => evaluate("[...(vfObserved.frame?.scene.commands ?? []), ...(vfObserved.frame?.scene.overlay ?? [])].filter(c => c.op === 'text').map(c => c.text)");
     const hasText = async needle => (await texts()).some(t => t.includes(needle));
     const move = async (x, y) => cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
     const center = r => [r.rect.x + r.rect.w / 2, r.rect.y + r.rect.h / 2];
@@ -541,6 +600,205 @@ async function main() {
     await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
     await delay(300);
     check(!(await hit("palette:close")), "Escape closes the palette");
+    const key = async (keyName, code, vk) => {
+      await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: keyName, code, windowsVirtualKeyCode: vk });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: keyName, code, windowsVirtualKeyCode: vk });
+      await evaluate("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))");
+    };
+    const clickAt = async (x, y) => {
+      await move(x, y);
+      await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, x, y });
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, x, y });
+      await evaluate("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))");
+    };
+    // Text commands with their measured right edge, in page coordinates.
+    const textBoxes = () => evaluate(`(() => {
+      const ctx = document.createElement("canvas").getContext("2d");
+      const f = vfObserved.frame?.scene;
+      return [...(f?.commands ?? []), ...(f?.overlay ?? [])].filter(c => c.op === "text").map(c => {
+        ctx.font = (c.italic ? "italic " : "") + (c.weight || 400) + " " + c.size + "px " + (c.mono ? "ui-monospace, monospace" : "system-ui, sans-serif");
+        return { text: c.text, x: c.x, y: c.y, x1: c.x + ctx.measureText(c.text).width, weight: c.weight, max: c.max_width };
+      });
+    })()`);
+    const resources = () => evaluate("performance.getEntriesByType('resource').length");
+    const waitIdle = (addr, label) => until(label, async () => {
+      const snap = await api(`/v1/sessions/${addr.session}/branches/${addr.branch}`);
+      return !snap.run ? snap : null;
+    }, 25_000);
+
+    // A real multi step turn: reasoning, text and bash, then reasoning and read, then Markdown.
+    const toolSession = await api("/v1/sessions", { cwd: workspace });
+    await open(toolSession);
+    await sendPrompt("TOOLS 在当前文件夹试用一下工具");
+    const toolSnap = await waitIdle(toolSession, "tool turn done");
+    check(toolSnap.nodes.filter(n => n.kind === "tool_call").length === 2, "the fixture turn ran bash and read");
+    await open(toolSession);
+    await until("final reply on canvas", () => hasText("FINAL_TWO"), 8000).catch(() => null);
+    await delay(400);
+    const boxes = await textBoxes();
+    const yOf = pred => boxes.find(pred)?.y ?? NaN;
+    const thoughts = boxes.filter(b => /^Thought/.test(b.text));
+    const order = [
+      ["thought1", thoughts[0]?.y ?? NaN],
+      ["text1", yOf(b => b.text.includes("TEXT_ONE"))],
+      ["bash", yOf(b => b.text === "ls")],
+      ["thought2", thoughts[1]?.y ?? NaN],
+      ["read", yOf(b => b.text === "read")],
+      ["final", yOf(b => b.text.includes("FINAL_TWO"))],
+    ];
+    log(`  order ${JSON.stringify(order)}`);
+    check(order.every(([, y]) => Number.isFinite(y)) && order.every(([, y], i) => i === 0 || order[i - 1][1] < y),
+      "thought1 < text1 < bash < thought2 < read < final text");
+    check(thoughts.length === 2 && thoughts.every(t => /^Thought( \d+(\.\d)?s)?$/.test(t.text)) && thoughts[0].text !== "Thought",
+      `thought rows show measured time only: ${JSON.stringify(thoughts.map(t => t.text))}`);
+    check(!(await hits()).some(h => (h.action === "topbar:changes" || h.action === "diff:revert_file") && h.payload === "fixture.txt"),
+      "the read call has no Diff chip");
+    check(!boxes.some(b => b.text.includes("**") || b.text.includes("|---") || /^#+ /.test(b.text) || b.text.trim() === "|"),
+      "no raw Markdown markers on canvas");
+    check(boxes.some(b => b.text === "bash" && b.weight >= 600) && boxes.some(b => b.text === "加粗" && b.weight >= 600),
+      "bold runs paint bold, in a table cell and in a list");
+    const blockTexts = ["嵌套", "引用块", "la"].map(n => [n, boxes.some(b => b.text.includes(n))]);
+    check(blockTexts.every(([, ok]) => ok), `lists, quotes and code blocks render ${JSON.stringify(blockTexts)}`);
+    const streamRight = await evaluate("innerWidth");
+    const past = boxes.filter(b => b.max == null && b.x1 > streamRight + 0.5);
+    check(past.length === 0, `no text runs past the right edge (${JSON.stringify(past.slice(0, 3))})`);
+    await shot("tools-markdown");
+
+    // Branches: fork at the first prompt, then read the popover.
+    const userNode = toolSnap.nodes.find(n => n.kind === "user");
+    const forked = await api("/v1/commands", { type: "fork", addr: toolSession, op: `fork-${Date.now()}`, at: userNode.id, name: "retry-ls" });
+    check(Boolean(forked.branch), "a second branch exists");
+    await open(toolSession);
+    await until("branch chip", () => hit("topbar:branch"), 5000);
+    await click("topbar:branch");
+    await until("branch map", () => hit("map:pin"), 3000);
+    const mapTexts = (await texts()).join(" | ");
+    check(mapTexts.includes("retry-ls") && mapTexts.includes("main") && mapTexts.includes("在当前文件夹试用一下工具"),
+      "the branch map lists the real branches and the real prompt");
+    check(!/fetch|backoff|first timeo|3 steps/.test(mapTexts), "the branch map has no placeholder text");
+    const beforePin = { res: await resources(), model: state.requests.length };
+    await click("map:pin");
+    await delay(300);
+    const afterPin = { res: await resources(), model: state.requests.length };
+    check(afterPin.res === beforePin.res && afterPin.model === beforePin.model && !(await hasText("Request failed")),
+      `pin sends no request (${beforePin.res} -> ${afterPin.res} resources)`);
+    await shot("branch-map-pinned");
+    await clickAt(700, 600);
+    check(Boolean(await hit("map:pin")), "a pinned map stays open after a click outside");
+    await click("map:pin");
+    await clickAt(700, 600);
+    await delay(250);
+    check(!(await hit("map:pin")), "an unpinned map closes on a click outside");
+    await click("topbar:branch");
+    await until("branch map again", () => hit("map:pin"), 3000);
+    await click("map:pin");
+    await key("Escape", "Escape", 27);
+    await delay(250);
+    check(!(await hit("map:pin")), "Escape closes a pinned map");
+    await click("topbar:branch");
+    await until("branch map to pick", () => hit("tree:checkout", forked.branch), 3000);
+    await click("tree:checkout", forked.branch);
+    await until("checked out", async () => (await evaluate("location.search")).includes(forked.branch), 5000).catch(() => null);
+    check((await evaluate("location.search")).includes(forked.branch), "picking a branch checks it out");
+    check(!(await hit("map:pin")), "picking a branch closes the map");
+    await open(toolSession);
+
+    // Every other popover closes on a click outside.
+    for (const [opener, probe] of [["composer:model_menu", "composer:select_model"], ["composer:perm_menu", "composer:set_permission"],
+      ["composer:usage_menu", "composer:set_handoff"]]) {
+      await click(opener);
+      const opened = Boolean(await hit(probe));
+      await clickAt(700, 300);
+      await delay(200);
+      check(opened && !(await hit(probe)), `${opener} closes on a click outside`);
+    }
+
+    // Right drawer tabs.
+    await click("topbar:details");
+    for (const tab of ["details", "trail", "changes", "team"]) {
+      await click("inspector:tab", tab);
+      await delay(250);
+      const t = (await texts()).join(" | ");
+      const ok = tab === "details" ? t.includes("Workspace")
+        : tab === "trail" ? t.includes("在当前文件夹试用一下工具")
+        : tab === "changes" ? t.includes("No modified files") || (await hits()).some(h => h.action === "diff:revert_file")
+        : t.includes("No team in this session");
+      check(ok, `drawer tab ${tab} shows its content`);
+      await shot(`drawer-${tab}`);
+    }
+    await click("inspector:close");
+    await delay(300);
+
+    // The permission mode switches during the session, survives a reload and governs the next call.
+    await click("composer:perm_menu");
+    await shot("permission-menu-open");
+    await click("composer:set_permission", "ask");
+    await until("ask saved", async () => (await api(`/v1/sessions/${toolSession.session}/branches/${toolSession.branch}`)).permissions?.mode === "ask", 5000);
+    check((await texts()).includes("Ask") && !(await hit("topbar:danger_badge")), "the deck shows Ask and the Full access badge goes away");
+    await navigate(`/?${new URLSearchParams({ session: toolSession.session, branch: toolSession.branch })}`);
+    await until("reloaded deck", () => hit("composer:perm_menu"), 8000);
+    await delay(300);
+    check((await texts()).includes("Ask"), "Ask survives a reload");
+    await click("topbar:details");
+    await delay(250);
+    const detailText = (await texts()).join(" | ");
+    check(/Approval \| Ask|Ask/.test(detailText), "the details drawer shows Ask");
+    await click("inspector:close");
+    await delay(250);
+    await shot("permission-ask-after-reload");
+    await sendPrompt("TOOLS ask before bash");
+    const asked = await until("approval requested", async () =>
+      (await api(`/v1/sessions/${toolSession.session}/branches/${toolSession.branch}`)).approvals?.length > 0, 15_000).catch(() => false);
+    check(Boolean(asked), "in Ask the harness holds the next bash call for a person");
+    await until("approval card", () => hit("approval:allow_once"), 5_000).catch(() => null);
+    check(Boolean(await hit("approval:allow_once")), "in Ask the next bash call waits for approval");
+    await shot("permission-ask-approval");
+    await click("approval:allow_once");
+    log(`  allowed at ${performance.now().toFixed(0)} ms`);
+    await waitIdle(toolSession, "approved turn done");
+    log(`  approved turn done at ${performance.now().toFixed(0)} ms`);
+    await click("composer:perm_menu");
+    await click("composer:set_permission", "full-access");
+    await until("full access saved", async () => (await api(`/v1/sessions/${toolSession.session}/branches/${toolSession.branch}`)).permissions?.mode === "full-access", 5000);
+    await delay(250);
+    check((await texts()).includes("Full access"), "switching back shows Full access");
+    await shot("permission-full-access");
+
+    // ⌘K and Rename: the DOM input draws the text, the canvas draws none under it.
+    await move(900, 500);
+    await click("topbar:cmdk");
+    await until("palette open", () => hit("palette:close"), 3000);
+    await shot("cmdk-open");
+    check(!(await texts()).some(t => t.startsWith("Search")), "the open palette draws no canvas placeholder");
+    await cdp.send("Input.insertText", { text: "TOOLS" });
+    await delay(250);
+    const escChip = await hit("palette:close");
+    const panel = await hit("palette:panel");
+    const inInput = (await textBoxes()).filter(b => escChip && panel && b.x > panel.rect.x && b.x < escChip.rect.x &&
+      Math.abs(b.y + 10 - (escChip.rect.y + escChip.rect.h / 2)) < 14);
+    check(inInput.length === 0, `the typed query is drawn once, by the input (${JSON.stringify(inInput.map(b => b.text))})`);
+    await shot("cmdk-typed");
+    await key("Escape", "Escape", 27);
+    await delay(250);
+    await move(5, 5);
+    await delay(200);
+    const toolRow = await hit("sessions:open", toolSession.session);
+    if (toolRow) {
+      await move(toolRow.rect.x + 40, toolRow.rect.y + toolRow.rect.h / 2);
+      await delay(250);
+      await click("sessions:menu", toolSession.session);
+      await click("sessions:rename", toolSession.session);
+      await until("rename field", () => evaluate("Boolean(document.querySelector('.vf-title-field'))"), 3000);
+      await cdp.send("Input.insertText", { text: " renamed" });
+      await delay(250);
+      const rowBox = toolRow.rect;
+      const under = (await textBoxes()).filter(b => b.y >= rowBox.y - 2 && b.y <= rowBox.y + rowBox.h && b.x < rowBox.x + rowBox.w);
+      check(under.length === 0, `no canvas text under the rename field (${JSON.stringify(under.map(b => b.text))})`);
+      await shot("rename-active");
+      await key("Escape", "Escape", 27);
+    } else {
+      check(false, "the tool session row is in the rail");
+    }
     log(`console.error ${state.consoleErrors.length}: ${JSON.stringify(state.consoleErrors.slice(0, 5))}`);
     log(`pageerror ${state.pageErrors.length}: ${JSON.stringify(state.pageErrors.slice(0, 5))}`);
     log(`mock errors ${JSON.stringify(state.mockErrors)}`);

@@ -339,6 +339,14 @@ fn draw_rail_row(
     if row_rect.bottom() < list_rect.y || row_rect.y > list_rect.bottom() {
         return y + RAIL_ROW_H;
     }
+    // The rename field draws the text. The row only draws the field's frame under it.
+    if sessions.editing.as_deref() == Some(row.uid.as_str()) {
+        let field = Rect::new(row_rect.x + 4.0, row_rect.y + 4.0, row_rect.w - 8.0, row_rect.h - 8.0);
+        scene.fill_rect(field, pal.bg1, R_CHIP);
+        scene.stroke_rect(field, pal.accent, 1.0, R_CHIP, false);
+        scene.stroke_rect(field.inset(-2.0, -2.0), pal.accent.faded(0.22), 2.0, R_CHIP + 2.0, false);
+        return y + RAIL_ROW_H;
+    }
 
     let hit_id = format!("sessions:row:{}", row.uid);
     let motion = scene.motion(&hit_id);

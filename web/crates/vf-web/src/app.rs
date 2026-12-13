@@ -496,6 +496,8 @@ pub struct VfWebApp {
     pub launchpad_transition: crate::launchpad::LaunchpadTransition,
     pub drawer_anim: crate::layout_row::SurfaceAnim,
     pub map_anim: crate::layout_row::SurfaceAnim,
+    /// A pinned branch map stays open when a click lands outside it.
+    pub map_pinned: bool,
     pub palette_anim: crate::layout_row::SurfaceAnim,
     pub pulse_anim: crate::layout_row::SurfaceAnim,
     pub last_active_pulse: Option<crate::pulse::PulseState>,
@@ -614,6 +616,7 @@ impl VfWebApp {
             launchpad_transition: crate::launchpad::LaunchpadTransition::default(),
             drawer_anim: crate::layout_row::SurfaceAnim::new(240),
             map_anim: crate::layout_row::SurfaceAnim::new(160),
+            map_pinned: false,
             palette_anim: crate::layout_row::SurfaceAnim::new(160),
             pulse_anim: crate::layout_row::SurfaceAnim::new(160),
             last_active_pulse: None,
@@ -1081,6 +1084,15 @@ impl VfWebApp {
                 if let Some(title) = value.get("title").and_then(Value::as_str) {
                     let meta_rev = value.get("meta_rev").and_then(Value::as_u64).unwrap_or(0);
                     self.sessions.apply_title(session_uid, title, meta_rev);
+                }
+                // Every client of the session follows a switched approval mode.
+                if let Some(mode) = value
+                    .get("mode")
+                    .and_then(|m| serde_json::from_value::<crate::state::PermissionMode>(m.clone()).ok())
+                    && self.state.session.as_ref().is_some_and(|s| &s.uid == session_uid)
+                    && let Some(perms) = self.state.permissions.as_mut()
+                {
+                    perms.mode = mode;
                 }
             }
             // A run starting, waiting or ending changes the row's status and preview.
@@ -2130,6 +2142,9 @@ impl VfWebApp {
                 key_code,
                 is_composing,
             } => {
+                if !is_composing && self.escape_closes_map(&key) {
+                    return intents;
+                }
                 if self.state.is_read_only_member()
                     || self.create_team_dialog.open
                     || self.dialogs.is_open()
@@ -2467,6 +2482,9 @@ impl VfWebApp {
         session_uid: &str,
         branch_id: &str,
     ) -> (bool, Vec<ClientIntent>) {
+        if self.escape_closes_map(&key) {
+            return (true, Vec::new());
+        }
         if self.state.is_read_only_member() {
             if key == "Escape" && (self.host_menu_open || self.shortcuts_open) {
                 self.host_menu_open = false;
@@ -3018,12 +3036,16 @@ impl VfWebApp {
                 crate::inspector::RightStageMode::Changes
             };
             let opening = matches!(next, crate::inspector::RightStageMode::Changes);
+            let was_open = self.right_stage.is_drawer();
             self.right_stage = next.clone();
             #[cfg(feature = "visual-fixture")]
             if self.demo.active {
                 self.demo.right_stage = next;
             }
-            self.drawer_anim.trigger(opening, self.now_ms, self.reduced_motion);
+            // Switching tabs inside an open drawer does not slide it again.
+            if opening != was_open {
+                self.drawer_anim.trigger(opening, self.now_ms, self.reduced_motion);
+            }
             return true;
         }
         if action == "topbar:branch" {
@@ -3033,6 +3055,9 @@ impl VfWebApp {
                 crate::inspector::RightStageMode::Map
             };
             let opening = matches!(next, crate::inspector::RightStageMode::Map);
+            if !opening {
+                self.map_pinned = false;
+            }
             self.right_stage = next.clone();
             #[cfg(feature = "visual-fixture")]
             if self.demo.active {
@@ -3075,6 +3100,21 @@ impl VfWebApp {
         }
         if action == "inspector:maximize" {
             self.inspector_maximized = !self.inspector_maximized;
+            return true;
+        }
+        if action == "inspector:tab" {
+            let Some(next) = crate::inspector::RightStageMode::from_tab(payload) else {
+                return true;
+            };
+            let opening = !self.right_stage.is_drawer();
+            self.right_stage = next.clone();
+            #[cfg(feature = "visual-fixture")]
+            if self.demo.active {
+                self.demo.right_stage = next;
+            }
+            if opening {
+                self.drawer_anim.trigger(true, self.now_ms, self.reduced_motion);
+            }
             return true;
         }
         if action == "team:peek" {
@@ -3237,7 +3277,7 @@ impl VfWebApp {
             }
             return true;
         }
-        if action == "ring0:open_create_team" {
+        if action == "ring0:open_create_team" || action == "team:open_create" {
             self.open_create_team_dialog();
             return true;
         }
@@ -4262,6 +4302,38 @@ impl VfWebApp {
             "composer:permission_current" => {
                 self.permission_menu_open = false;
             }
+            "composer:set_permission" => {
+                self.permission_menu_open = false;
+                let mode = match payload {
+                    "full-access" => crate::state::PermissionMode::FullAccess,
+                    _ => crate::state::PermissionMode::Ask,
+                };
+                if let (Some(session), Some(perms)) =
+                    (self.state.session.as_ref(), self.state.permissions.as_mut())
+                    && perms.mode != mode
+                {
+                    // The switch shows now. The broadcast or a failed request corrects it.
+                    perms.mode = mode;
+                    intents.push(ClientIntent::SetPermissionMode {
+                        session_uid: session.uid.clone(),
+                        mode,
+                    });
+                }
+            }
+            "prose:link" => {
+                intents.push(ClientIntent::OpenTarget {
+                    target_kind: "url".to_owned(),
+                    target: payload.to_owned(),
+                });
+            }
+            "prose:copy_code" => {
+                intents.push(ClientIntent::CopyText {
+                    text: payload.to_owned(),
+                });
+            }
+            "map:pin" => {
+                self.map_pinned = !self.map_pinned;
+            }
             "team:recipient_menu" => {
                 self.recipient_menu_open = !self.recipient_menu_open;
             }
@@ -4280,7 +4352,8 @@ impl VfWebApp {
                 self.palette_anim.trigger(true, self.now_ms, self.reduced_motion);
             }
             "topbar:details" => {
-                let opening = !matches!(self.right_stage, crate::inspector::RightStageMode::Details);
+                // The inspector button opens the drawer on Details and closes it from any tab.
+                let opening = !self.right_stage.is_drawer();
                 self.right_stage = if opening {
                     crate::inspector::RightStageMode::Details
                 } else {
@@ -5120,7 +5193,34 @@ impl VfWebApp {
 
     #[allow(clippy::too_many_arguments)]
 
+    /// Closes the branch map popover.
+    fn close_map(&mut self) {
+        if !matches!(self.right_stage, crate::inspector::RightStageMode::Map) {
+            return;
+        }
+        self.right_stage = crate::inspector::RightStageMode::Closed;
+        self.map_pinned = false;
+        #[cfg(feature = "visual-fixture")]
+        if self.demo.active {
+            self.demo.right_stage = crate::inspector::RightStageMode::Closed;
+        }
+        self.map_anim.trigger(false, self.now_ms, self.reduced_motion);
+    }
+
+    /// Escape closes the branch map even when it is pinned.
+    fn escape_closes_map(&mut self, key: &str) -> bool {
+        if key == "Escape" && matches!(self.right_stage, crate::inspector::RightStageMode::Map) {
+            self.close_map();
+            return true;
+        }
+        false
+    }
+
     fn close_transient_menus(&mut self, action: &str) {
+        // A click outside an unpinned branch map closes it. Picking a branch in it does too.
+        if !self.map_pinned && !matches!(action, "topbar:branch" | "map:popover" | "map:pin" | "tree:fork") {
+            self.close_map();
+        }
         if !matches!(action, "sessions:menu" | "sessions:noop") {
             self.sessions.menu = None;
         }
@@ -5162,7 +5262,11 @@ impl VfWebApp {
         }
         if !matches!(
             action,
-            "composer:perm_menu" | "topbar:danger_badge" | "composer:permission_current" | "composer:menu_bg"
+            "composer:perm_menu"
+                | "topbar:danger_badge"
+                | "composer:permission_current"
+                | "composer:set_permission"
+                | "composer:menu_bg"
         ) {
             self.permission_menu_open = false;
         }
@@ -6399,6 +6503,183 @@ mod tests {
         app
     }
 
+
+    fn tool_session() -> VfWebApp {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        let snap = serde_json::from_value(json!({
+            "addr": {"session": "tools", "branch": "main"}, "head": 10, "rev": 2,
+            "permissions": {"mode": "ask", "sandbox": "workspace-write", "allow_network": false},
+            "branches": [{"session_uid": "tools", "id": "main", "name": "main", "head_node_id": 10, "rev": 2, "updated_ms": 50},
+                {"session_uid": "tools", "id": "b2", "name": "branch-1", "head_node_id": 1, "rev": 1, "updated_ms": 40}],
+            "branch_map": [
+                {"id": "main", "name": "main", "fork_node_id": 10, "turns": 1, "ahead": 0, "latest_prompt": "try the tools", "updated_ms": 50},
+                {"id": "b2", "name": "branch-1", "fork_node_id": 1, "turns": 1, "ahead": 0, "latest_prompt": "try the tools", "updated_ms": 40}
+            ],
+            "nodes": [
+                {"id": 1, "session_uid": "tools", "kind": "user", "body": "try the tools", "created_ms": 0},
+                {"id": 2, "session_uid": "tools", "parent_id": 1, "kind": "reasoning", "body": "look first", "created_ms": 1,
+                    "meta": {"duration_ms": 1500}},
+                {"id": 3, "session_uid": "tools", "parent_id": 2, "kind": "assistant", "body": "text one", "created_ms": 1},
+                {"id": 4, "session_uid": "tools", "parent_id": 3, "kind": "tool_call", "gen_id": 1, "created_ms": 1,
+                    "meta": {"tool": "bash", "args": {"command": "ls"}}},
+                {"id": 5, "session_uid": "tools", "parent_id": 4, "call_node_id": 4, "kind": "tool_result", "body": "a.txt", "created_ms": 2,
+                    "meta": {"tool": "bash", "status": "done", "is_error": false}},
+                {"id": 6, "session_uid": "tools", "parent_id": 5, "kind": "reasoning", "body": "read it", "created_ms": 3},
+                {"id": 7, "session_uid": "tools", "parent_id": 6, "kind": "reasoning", "body": "then answer", "created_ms": 3},
+                {"id": 8, "session_uid": "tools", "parent_id": 7, "kind": "tool_call", "gen_id": 2, "created_ms": 3,
+                    "meta": {"tool": "read", "args": {"path": "a.txt"}}},
+                {"id": 9, "session_uid": "tools", "parent_id": 8, "call_node_id": 8, "kind": "tool_result", "body": "hello", "created_ms": 4,
+                    "meta": {"tool": "read", "status": "done", "is_error": false}},
+                {"id": 10, "session_uid": "tools", "parent_id": 9, "kind": "assistant", "body": "| a | b |\n|---|---|\n| **x** | y |", "created_ms": 5}
+            ]
+        }))
+        .unwrap_or_else(|err| panic!("fixture snapshot: {err}"));
+        app.load_path_snapshot(snap);
+        app
+    }
+
+    #[test]
+    fn a_turn_keeps_reasoning_text_and_tool_calls_in_path_order() {
+        use crate::stream::{StreamCard, ToolStatus, TurnBlock};
+        let app = tool_session();
+        let turns = crate::bridge::build_stream_turns(&app.state, &BTreeSet::new(), 0);
+        let blocks = &turns[0].blocks;
+        let kinds: Vec<String> = blocks
+            .iter()
+            .map(|b| match b {
+                TurnBlock::Thought { duration_ms, detail, .. } => format!("thought {duration_ms:?} {detail}"),
+                TurnBlock::Prose(text) => format!("prose {text}"),
+                TurnBlock::Tool(step) => format!("tool {} {} {:?}", step.tool, step.summary, step.status),
+                TurnBlock::Card(StreamCard::Command { cmd, .. }) => format!("command {cmd}"),
+                TurnBlock::Card(StreamCard::Diff { file, .. }) => format!("diff {}", file.path),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "thought Some(1500) look first".to_owned(),
+                "prose text one".to_owned(),
+                "command ls".to_owned(),
+                "thought None read it\n\nthen answer".to_owned(),
+                format!("tool read a.txt {:?}", ToolStatus::Done),
+                "prose | a | b |\n|---|---|\n| **x** | y |".to_owned(),
+            ],
+            "adjacent reasoning joins, a read is a tool row and never a diff"
+        );
+        let mut app = tool_session();
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        let texts: Vec<(&str, f32)> = frame
+            .scene
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                vf_gpui::scene::DrawCommand::Text { text, y, .. } => Some((text.as_str(), *y)),
+                _ => None,
+            })
+            .collect();
+        let y_of = |needle: &str| texts.iter().find(|(t, _)| *t == needle).map(|(_, y)| *y).unwrap_or_else(|| panic!("{needle} not drawn: {texts:?}"));
+        let order = [y_of("Thought 1.5s"), y_of("text one"), y_of("ls"), y_of("Thought"), y_of("read"), y_of("x")];
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "blocks paint in path order: {order:?}");
+        assert!(!texts.iter().any(|(t, _)| t.contains("**") || t.contains("|---") || *t == "Thought 1s"));
+        assert!(!frame.scene.hit_regions.iter().any(|h| h.action == "diff:revert_file"), "no tool here edits a file");
+    }
+
+    #[test]
+    fn the_branch_map_shows_the_session_branches_and_its_pin_stays_local() {
+        use crate::inspector::BranchMapRow;
+        let mut app = tool_session();
+        let rows = crate::bridge::build_branch_map(&app.state, 1000);
+        assert!(matches!(&rows[0], BranchMapRow::Fork { text, branches: 2 } if text == "try the tools"), "{rows:?}");
+        assert!(matches!(&rows[1], BranchMapRow::Branch { name, head: false, .. } if name == "branch-1"), "{rows:?}");
+        assert!(matches!(&rows[2], BranchMapRow::Branch { name, head: true, turns, .. } if name == "main" && turns == "1 turn"), "{rows:?}");
+
+        let mut intents = Vec::new();
+        assert!(app.handle_hit_action("topbar:branch", "", &mut intents));
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        let texts: Vec<String> = frame
+            .scene
+            .commands
+            .iter()
+            .chain(&frame.scene.overlay)
+            .filter_map(|c| match c {
+                vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "branch-1") && !texts.iter().any(|t| t.contains("fetch") || t.contains("backoff")),
+            "{texts:?}"
+        );
+        assert!(app.handle_hit_action("map:pin", "", &mut intents));
+        assert!(app.map_pinned && intents.is_empty(), "the pin sends nothing: {intents:?}");
+        // A click outside a pinned map leaves it open. Escape closes it.
+        let _ = app.dispatch_ui_event(UiEvent::PointerDown { x: 700.0, y: 600.0, clicks: 1, shift: false, button: 0 });
+        assert!(matches!(app.right_stage, crate::inspector::RightStageMode::Map));
+        let _ = app.dispatch_ui_event(UiEvent::KeyDown {
+            mod_primary: false, ctrl: false, alt: false, shift: false, key: "Escape".to_owned(), repeat: false,
+        });
+        assert!(matches!(app.right_stage, crate::inspector::RightStageMode::Closed) && !app.map_pinned);
+        // Unpinned, a click outside closes it.
+        assert!(app.handle_hit_action("topbar:branch", "", &mut intents));
+        let _ = app.render_frame(1440.0, 900.0, 1.0);
+        let _ = app.dispatch_ui_event(UiEvent::PointerDown { x: 700.0, y: 600.0, clicks: 1, shift: false, button: 0 });
+        assert!(matches!(app.right_stage, crate::inspector::RightStageMode::Closed));
+    }
+
+    #[test]
+    fn the_permission_menu_switches_the_session_mode_and_follows_the_broadcast() {
+        let mut app = tool_session();
+        let mut intents = Vec::new();
+        app.handle_hit_action("composer:perm_menu", "", &mut intents);
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        assert!(frame.scene.hit_regions.iter().any(|h| h.action == "composer:set_permission" && h.payload == "full-access"));
+        assert!(app.handle_hit_action("composer:set_permission", "full-access", &mut intents));
+        assert_eq!(
+            intents,
+            vec![ClientIntent::SetPermissionMode {
+                session_uid: "tools".to_owned(),
+                mode: crate::state::PermissionMode::FullAccess,
+            }]
+        );
+        assert_eq!(app.state.permissions.as_ref().map(|p| p.mode), Some(crate::state::PermissionMode::FullAccess));
+        assert!(!app.permission_menu_open);
+        app.ingest_server_event(ServerEventEnvelope {
+            seq: 3,
+            event: vf_harness_proto::events::ServerEvent::DocPatch {
+                session_uid: "tools".to_owned(),
+                scope: "session_meta".to_owned(),
+                plugin_id: "session".to_owned(),
+                branch_id: Some("main".to_owned()),
+                key: Some("permissions".to_owned()),
+                value: json!({"mode": "ask"}),
+            },
+        });
+        assert_eq!(app.state.permissions.as_ref().map(|p| p.mode), Some(crate::state::PermissionMode::Ask));
+    }
+
+    #[test]
+    fn the_drawer_tabs_switch_without_closing_and_the_changes_chip_opens_changes() {
+        use crate::inspector::RightStageMode;
+        let mut app = tool_session();
+        let mut intents = Vec::new();
+        app.handle_hit_action("topbar:details", "", &mut intents);
+        assert_eq!(app.right_stage, RightStageMode::Details);
+        for (tab, mode) in [("trail", RightStageMode::Trail), ("changes", RightStageMode::Changes), ("team", RightStageMode::Team), ("details", RightStageMode::Details)] {
+            let frame = app.render_frame(1440.0, 900.0, 1.0);
+            assert!(frame.scene.hit_regions.iter().any(|h| h.action == "inspector:tab" && h.payload == tab), "tab {tab} is drawn");
+            assert!(app.handle_hit_action("inspector:tab", tab, &mut intents));
+            assert_eq!(app.right_stage, mode);
+        }
+        app.handle_hit_action("inspector:tab", "trail", &mut intents);
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        assert!(frame.scene.hit_regions.iter().any(|h| h.action == "turn:scroll_to" && h.payload == "1"), "trail rows scroll to their turn");
+        app.handle_hit_action("topbar:changes", "", &mut intents);
+        assert_eq!(app.right_stage, RightStageMode::Changes);
+        app.handle_hit_action("topbar:details", "", &mut intents);
+        assert_eq!(app.right_stage, RightStageMode::Closed, "the inspector button closes the drawer from any tab");
+    }
+
     #[test]
     fn every_rendered_hit_action_has_a_handler() {
         type Setup = fn(&mut VfWebApp);
@@ -6417,6 +6698,17 @@ mod tests {
             ("expanded step", false, |a| { a.expanded_steps.insert(2); }),
             ("toast", false, |a| a.state.toast = Some(ToastMessage { text: "note".to_owned(), tone: Tone::Default })),
             ("host menu", false, |a| a.host_menu_open = true),
+            ("trail tab", false, |a| a.right_stage = crate::inspector::RightStageMode::Trail),
+            ("team tab", false, |a| a.right_stage = crate::inspector::RightStageMode::Team),
+            ("pinned branch map", false, |a| {
+                a.right_stage = crate::inspector::RightStageMode::Map;
+                a.map_pinned = true;
+            }),
+            ("markdown", false, |a| {
+                if let Some(node) = a.state.nodes.get_mut(&5) {
+                    node.body = "## Done\n\n| a | b |\n|---|---|\n| **x** | [docs](https://example.com) |\n\n```sh\nls\n```".to_owned();
+                }
+            }),
         ];
         let mut seen = BTreeSet::new();
         for (name, narrow, setup) in scenes {
@@ -6444,7 +6736,9 @@ mod tests {
         }
         for action in ["composer:send", "composer:model_menu", "composer:perm_menu", "composer:usage_menu",
             "composer:attach", "topbar:details", "topbar:cmdk", "topbar:sidebar", "error:switch_model",
-            "error:edit_prompt", "error:remove_image_retry", "turn:copy", "sessions:menu", "composer:select_model"] {
+            "error:edit_prompt", "error:remove_image_retry", "turn:copy", "sessions:menu", "composer:select_model",
+            "composer:set_permission", "inspector:tab", "map:pin", "tree:checkout", "prose:link", "prose:copy_code",
+            "team:open_create", "turn:scroll_to"] {
             assert!(seen.iter().any(|(a, _)| a == action), "no scene renders {action}");
         }
     }
@@ -6844,6 +7138,7 @@ mod tests {
             wait_for: Vec::new(),
             plugins: Vec::new(),
             branches: Vec::new(),
+            branch_map: Vec::new(),
             stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
             file_rollback_files: Vec::new(),
             usage: None,
@@ -7080,6 +7375,7 @@ mod tests {
                 ..PluginRegistration::default()
             }],
             branches: Vec::new(),
+            branch_map: Vec::new(),
             stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
             file_rollback_files: Vec::new(),
             usage: None,
@@ -7180,6 +7476,7 @@ mod tests {
                 ..PluginRegistration::default()
             }],
             branches: Vec::new(),
+            branch_map: Vec::new(),
             stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
             file_rollback_files: Vec::new(),
             usage: None,
