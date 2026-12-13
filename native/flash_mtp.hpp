@@ -340,22 +340,55 @@ inline AffineProjection shortlist_head(const Weights& weights, const std::string
             weights.get(name + ".biases"), weights.quant(name)};
 }
 
-inline Array shortlist_logits(const Array& x, const AffineProjection& head, int first, int last) {
+inline Array shortlist_logits(const Array& x, const AffineProjection& head, int first, int last,
+                              const Weights* weights = nullptr, bool exact_lanes = false) {
     const auto slice = [first, last](const Array& tensor) {
         return mx::slice(tensor, {first, 0}, {last, tensor.shape(1)});
     };
-    return mx::quantized_matmul(x, slice(head.weight), slice(head.scales), slice(head.biases),
-                                true, head.params.group_size, head.params.bits);
+    auto w = slice(head.weight);
+    auto s = slice(head.scales);
+    auto b = slice(head.biases);
+    if (weights) {
+        const auto& context = precision::current();
+        if (context.phase == precision::Phase::decode &&
+            context.has(precision::c_verify_nax_qmv) &&
+            weights->ensure_nax_verify_qmv_ready() &&
+            weights->nax_finite_affine_scales.contains(head.scales.id())) {
+            if (auto output = nax_verify_qmv::project(x, w, s, b, head.params.group_size,
+                                                      head.params.bits, true)) {
+                return *output;
+            }
+        }
+    }
+    if (!exact_lanes) {
+        return mx::quantized_matmul(x, w, s, b, true, head.params.group_size, head.params.bits);
+    }
+    if (row_exact_qmv::enabled()) {
+        const bool pair_exact = !weights || weights->pair_exact_four;
+        if (auto shared = row_exact_qmv::project(x, w, s, b, head.params.group_size,
+                                                 head.params.bits, pair_exact)) {
+            return *shared;
+        }
+    }
+    auto lanes = mx::quantized_matmul(mx::expand_dims(x, 1), mx::expand_dims(w, 0),
+                                      mx::expand_dims(s, 0), mx::expand_dims(b, 0), true,
+                                      head.params.group_size, head.params.bits);
+    return mx::squeeze(lanes, 1);
 }
 
-inline Array shortlist_argmax(const Array& prefix, const Array& tail) {
+inline Array shortlist_argmax_rows(const Array& prefix, const Array& tail) {
     const auto a = mx::argmax(prefix, 1, true);
     const auto b = mx::argmax(tail, 1, true);
     const auto a_max = mx::take_along_axis(prefix, a, 1);
     const auto b_max = mx::take_along_axis(tail, b, 1);
     // All prefix IDs precede the retained tail IDs, including on equal scores.
-    return mx::reshape(mx::where(mx::greater(b_max, a_max),
-                                 mx::add(b, Array(uint32_t(shortlist_tail))), a), {});
+    return mx::squeeze(mx::where(mx::greater(b_max, a_max),
+                                 mx::add(b, Array(uint32_t(shortlist_tail))), a),
+                       1);
+}
+
+inline Array shortlist_argmax(const Array& prefix, const Array& tail) {
+    return mx::reshape(shortlist_argmax_rows(prefix, tail), {});
 }
 
 // Committed trunk inputs of one session and an n-gram index over them. A verification step
@@ -583,7 +616,7 @@ inline Array own_row(const Array& x, int row) {
 
 // fc_embedding(norm(embed)) broadcast over the streams + fc_hidden(norm(hidden)) per stream.
 inline Array fuse(const Weights& weights, const Layout& layout, const std::string& embedding_name,
-                  const Array& hidden_rows, const Array& tokens) {
+                  const Array& hidden_rows, const Array& tokens, bool exact_lanes = false) {
     using attention_detail::centered_norm;
     const int count = hidden_rows.shape(0);
     const int hidden = hidden_rows.shape(1) / streams;
@@ -591,13 +624,70 @@ inline Array fuse(const Weights& weights, const Layout& layout, const std::strin
     auto embedded = weights.embedding(tokens, embedding_name);
     auto e = weights.linear(
         centered_norm(embedded, weights.get(layout.root + ".pre_fc_norm_embedding.weight")),
-        layout.root + ".fc_embedding");
+        layout.root + ".fc_embedding", exact_lanes);
     auto h = centered_norm(mx::astype(hidden_rows, embedded.dtype()),
                            weights.get(layout.root + ".pre_fc_norm_hidden.weight"));
     auto projected = weights.linear(mx::reshape(h, {count * streams, hidden}),
-                                    layout.root + ".fc_hidden");
+                                    layout.root + ".fc_hidden", exact_lanes);
     auto fused = mx::reshape(projected, {count, streams, hidden}) + mx::expand_dims(e, 1);
     return mx::reshape(fused, {count, width});
+}
+
+// Batched `fuse` across W lanes with per-lane counts in {1, 2}. Chunks projections into <= 8
+// rows so both `row_exact_qmv` and `nax_verify_qmv` stay within their 8-row limit and match
+// per-lane `fuse` bit for bit across W=1..4.
+inline std::vector<Array> fuse_batch(const Weights& weights, const Layout& layout,
+                                     const std::string& embedding_name,
+                                     std::span<const Array> hidden_rows,
+                                     std::span<const Array> tokens) {
+    using attention_detail::centered_norm;
+    const int width = static_cast<int>(hidden_rows.size());
+    std::vector<Array> results;
+    results.reserve(width);
+    if (width <= 1) {
+        for (int n = 0; n < width; ++n) {
+            results.push_back(fuse(weights, layout, embedding_name, hidden_rows[n], tokens[n], true));
+        }
+        return results;
+    }
+    const auto project_chunked = [&](const Array& all, const std::string& proj) {
+        const int total = all.shape(0);
+        if (total <= 8) {
+            return weights.linear(all, proj, true);
+        }
+        std::vector<Array> chunks;
+        chunks.reserve((total + 7) / 8);
+        for (int start = 0; start < total; start += 8) {
+            const int stop = std::min(start + 8, total);
+            chunks.push_back(weights.linear(rows(all, start, stop), proj, true));
+        }
+        return mx::concatenate(std::move(chunks), 0);
+    };
+
+    const int row_width = hidden_rows[0].shape(1);
+    const int hidden = row_width / streams;
+    std::vector<Array> h_vec(hidden_rows.begin(), hidden_rows.end());
+    std::vector<Array> t_vec(tokens.begin(), tokens.end());
+    auto embedded = weights.embedding(mx::concatenate(std::move(t_vec), 0), embedding_name);
+    auto e_norm = centered_norm(embedded, weights.get(layout.root + ".pre_fc_norm_embedding.weight"));
+    auto e = project_chunked(e_norm, layout.root + ".fc_embedding");
+    auto h_all = mx::concatenate(std::move(h_vec), 0);
+    const int total_rows = h_all.shape(0);
+    auto h_norm = centered_norm(mx::astype(h_all, embedded.dtype()),
+                                weights.get(layout.root + ".pre_fc_norm_hidden.weight"));
+    auto projected = project_chunked(mx::reshape(h_norm, {total_rows * streams, hidden}),
+                                     layout.root + ".fc_hidden");
+    auto fused_all = mx::reshape(
+        mx::reshape(projected, {total_rows, streams, hidden}) + mx::expand_dims(e, 1),
+        {total_rows, row_width});
+
+    int offset = 0;
+    for (int n = 0; n < width; ++n) {
+        const int count = hidden_rows[n].shape(0);
+        results.push_back(rows(fused_all, offset, offset + count));
+        offset += count;
+    }
+    return results;
 }
 
 // Attention-cache inputs of folded rows, projected once for every view of a step.
@@ -705,17 +795,18 @@ private:
     Quant quant_;
 };
 
-inline Array project_index_k(const Weights& weights, const std::string& prefix, const Array& mixed) {
+inline Array project_index_k(const Weights& weights, const std::string& prefix, const Array& mixed,
+                             bool exact_lanes = false) {
     using namespace attention_detail;
     constexpr int first = index_heads * index_head_dim;
     constexpr int stop = first + index_head_dim;
     const int rows = mixed.shape(0);
     const int input_width = mixed.shape(1);
     const auto fallback = [&] {
-        return mx::slice(weights.linear(mixed, prefix), {0, first}, {rows, stop});
+        return mx::slice(weights.linear(mixed, prefix, exact_lanes), {0, first}, {rows, stop});
     };
-    if (std::string_view(mx::version()) != "0.32.5" || mx::default_device() != mx::Device::gpu ||
-        !mx::metal::is_nax_available() ||
+    if (exact_lanes || std::string_view(mx::version()) != "0.32.5" ||
+        mx::default_device() != mx::Device::gpu || !mx::metal::is_nax_available() ||
         (mixed.dtype() != mx::bfloat16 && mixed.dtype() != mx::float16) ||
         (input_width != 2048 && input_width != 2560)) {
         return fallback();
@@ -747,10 +838,12 @@ inline Array project_index_k(const Weights& weights, const std::string& prefix, 
                   key_rows(scales), key_rows(biases)});
 }
 
-inline CacheInputs cache_inputs(const Weights& weights, const Layout& layout, const Array& mixed) {
+inline CacheInputs cache_inputs(const Weights& weights, const Layout& layout, const Array& mixed,
+                                bool exact_lanes = false) {
     const auto attn = layout.attn();
-    return {weights.linear(mixed, attn + ".k_proj"), weights.linear(mixed, attn + ".v_proj"),
-            project_index_k(weights, attn + ".indexer.index_qk_proj", mixed)};
+    return {weights.linear(mixed, attn + ".k_proj", exact_lanes),
+            weights.linear(mixed, attn + ".v_proj", exact_lanes),
+            project_index_k(weights, attn + ".indexer.index_qk_proj", mixed, exact_lanes)};
 }
 
 // Append rows [offset, offset + count) of `inputs` to the head cache at its own

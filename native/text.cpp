@@ -3181,9 +3181,7 @@ Array flash_mtp_draft_readout(const Model& model, const Array& mixed, flash_mtp:
                               std::optional<Array>* predicted_input = nullptr) {
     const auto& w = model.weights;
     const auto& layout = *model.flash_mtp;
-    const auto& context = precision::current();
-    if (layout.shortlist && !flash_mtp::full_vocab_draft() && !w.has_fast(head_name) &&
-        !(context.phase == precision::Phase::decode && context.has(precision::c_verify_nax_qmv))) {
+    if (layout.shortlist && !flash_mtp::full_vocab_draft() && !w.has_fast(head_name)) {
         const auto head = flash_mtp::shortlist_head(w, head_name);
         // Keep the stock route if MLX would cast the affine metadata.
         if (mixed.dtype() == head.scales.dtype()) {
@@ -3191,8 +3189,9 @@ Array flash_mtp_draft_readout(const Model& model, const Array& mixed, flash_mtp:
                 if (predicted_input) *predicted_input = mixed;
                 const int end = tier == flash_mtp::DraftTier::a ? flash_mtp::shortlist_a : flash_mtp::shortlist_b;
                 return flash_mtp::shortlist_argmax(
-                    flash_mtp::shortlist_logits(mixed, head, 0, end),
-                    flash_mtp::shortlist_logits(mixed, head, flash_mtp::shortlist_tail, flash_mtp::shortlist_vocab));
+                    flash_mtp::shortlist_logits(mixed, head, 0, end, &w, false),
+                    flash_mtp::shortlist_logits(mixed, head, flash_mtp::shortlist_tail,
+                                                flash_mtp::shortlist_vocab, &w, false));
             }
         }
     }
@@ -3214,7 +3213,7 @@ Array flash_mtp_draft_token(const Model& model, flash_mtp::State& head, const Ar
     const auto& w = model.weights;
     const auto& layout = *model.flash_mtp;
     const int count = hidden.shape(0);
-    auto fused = flash_mtp::fuse(w, layout, embedding_name, hidden, tokens);
+    auto fused = flash_mtp::fuse(w, layout, embedding_name, hidden, tokens, true);
     const auto attn_hc = layout.layer + ".attn_hyper_connection";
     if (count > 1) {
         auto history = flash_mtp::rows(fused, 0, count - 1);
@@ -3248,57 +3247,125 @@ Array flash_mtp_draft_token(const Model& model, flash_mtp::State& head, const Ar
 }
 
 // Head drafts for W lanes in one head-layer pass: per lane the fused input and the history
-// fold are exactly those of `flash_mtp_draft_token`; the last row of every lane then runs
-// the head layer together (exact-lane projections, router and fused MoE, row-independent
-// HC-v2, one attention call per lane) and one W-row output head. Each lane's draft equals
-// its one-lane draft bit for bit. Returns [W] uint32.
+// fold match `flash_mtp_draft_token` bit for bit, the last row of every lane shares batched
+// attention projections, router and fused MoE, and one W-row output head (using DraftShortlist
+// when active). Returns [W] uint32.
 Array flash_mtp_draft_tokens(const Model& model, std::span<flash_mtp::State* const> heads,
-                             std::span<const Array> hidden, std::span<const Array> tokens) {
+                             std::span<const Array> hidden, std::span<const Array> tokens,
+                             std::span<const flash_mtp::DraftTier> tiers = {}) {
     const auto& w = model.weights;
     const auto& layout = *model.flash_mtp;
     const int width = static_cast<int>(heads.size());
-    const auto attn_hc = layout.layer + ".attn_hyper_connection";
-    std::vector<Array> last_rows;
-    std::vector<int32_t> position_rows;
     for (int n = 0; n < width; ++n) {
-        auto& head = *heads[n];
-        if (!head.valid) {
+        if (!heads[n]->valid) {
             throw std::logic_error("Flash MTP head timeline is invalid");
         }
-        const int count = hidden[n].shape(0);
-        auto fused = flash_mtp::fuse(w, layout, embedding_name, hidden[n], tokens[n]);
-        if (count > 1) {
-            auto history = flash_mtp::rows(fused, 0, count - 1);
-            auto mixed = hc_mix(w, attn_hc, hc_norm(history, w.get(attn_hc + ".hc_norm.weight")));
-            flash_mtp::append_cache(w, layout, model.rotary, head,
-                                    flash_mtp::cache_inputs(w, layout, mixed), 0, count - 1);
-        }
-        position_rows.insert(position_rows.end(), 3, head.offset());
-        last_rows.push_back(flash_mtp::rows(fused, count - 1, count));
     }
-    auto x = mx::concatenate(std::move(last_rows), 0);
+    const auto attn_hc = layout.layer + ".attn_hyper_connection";
+    auto fused_lanes = flash_mtp::fuse_batch(w, layout, embedding_name, hidden, tokens);
+    std::vector<Array> history_rows;
+    std::vector<std::tuple<int, int, int>> history_spans;
+    std::vector<Array> last_rows;
+    last_rows.reserve(width);
+    int history_offset = 0;
+    for (int n = 0; n < width; ++n) {
+        const int count = hidden[n].shape(0);
+        if (count > 1) {
+            history_rows.push_back(flash_mtp::rows(fused_lanes[n], 0, count - 1));
+            history_spans.emplace_back(n, history_offset, count - 1);
+            history_offset += count - 1;
+        }
+        last_rows.push_back(flash_mtp::rows(fused_lanes[n], count - 1, count));
+    }
+    if (!history_rows.empty()) {
+        auto all_history = history_rows.size() == 1 ? std::move(history_rows[0])
+                                                    : mx::concatenate(std::move(history_rows), 0);
+        const bool exact_history = history_offset > 1;
+        auto all_mixed = hc_mix(w, attn_hc, hc_norm(all_history, w.get(attn_hc + ".hc_norm.weight")),
+                                exact_history);
+        const auto inputs = flash_mtp::cache_inputs(w, layout, all_mixed, exact_history);
+        for (const auto& [lane, offset, rows] : history_spans) {
+            flash_mtp::append_cache(w, layout, model.rotary, *heads[lane], inputs, offset, rows);
+        }
+    }
+    std::vector<flash_batch_attention::Lane> attn_lanes;
+    attn_lanes.reserve(width);
+    for (int n = 0; n < width; ++n) {
+        attn_lanes.push_back({&heads[n]->attention, nullptr, heads[n]->offset()});
+    }
+    auto x = last_rows.size() == 1 ? std::move(last_rows[0]) : mx::concatenate(std::move(last_rows), 0);
     const bool hc_v2 = flash_hc_v2::enabled(model.scoped_batch_defaults);
     auto& expert_plan = heads[0]->decode_moe;
     x = hc_layer(w, layout.layer, x, [&](const Array& mixed) {
-        std::vector<Array> outs;
-        for (int n = 0; n < width; ++n) {
-            const Array position(position_rows.data() + 3 * n, {1, 3}, mx::int32);
-            outs.push_back(attention(w, layout.layer, false, mx::slice(mixed, {n, 0}, {n + 1, mixed.shape(1)}),
-                                     position, heads[n]->attention, model.rotary, true));
-        }
-        return mx::concatenate(std::move(outs), 0);
+        return flash_batch_attention::project(w, layout.layer, false, mixed, attn_lanes, model.rotary, true);
     }, [&](const Array& mixed) {
         return moe(model, layout.layer + ".mlp", mixed, &expert_plan, true, layout.top_k);
     }, hc_v2, true, true);
     const auto readout = hc_v2 ? flash_hc_v2::project(w, layout.mixer, x, false) : std::nullopt;
     auto mixed = readout ? readout->mixed
                          : hc_mix(w, layout.mixer, hc_norm(x, w.get(layout.mixer + ".hc_norm.weight")), true);
-    auto scores = w.linear(mixed, head_name, true);
+
     for (int n = 0; n < width; ++n) {
         ++heads[n]->stats.draft_rows;
         ++heads[n]->stats.drafts;
         ++flash_mtp::totals.draft_rows;
         ++flash_mtp::totals.drafts;
+    }
+
+    const bool use_shortlist = layout.shortlist && !flash_mtp::full_vocab_draft() &&
+                               !w.has_fast(head_name);
+    auto min_tier = flash_mtp::DraftTier::full;
+    auto max_tier = flash_mtp::DraftTier::a;
+    for (int n = 0; n < width; ++n) {
+        const auto tier = n < static_cast<int>(tiers.size()) ? tiers[n] : flash_mtp::DraftTier::full;
+        if (tier < min_tier) min_tier = tier;
+        if (tier > max_tier) max_tier = tier;
+    }
+    if (use_shortlist && max_tier != flash_mtp::DraftTier::full) {
+        const auto head = flash_mtp::shortlist_head(w, head_name);
+        if (mixed.dtype() == head.scales.dtype()) {
+            const int max_end = max_tier == flash_mtp::DraftTier::a ? flash_mtp::shortlist_a
+                                                                    : flash_mtp::shortlist_b;
+            auto prefix = flash_mtp::shortlist_logits(mixed, head, 0, max_end, &w, true);
+            auto tail = flash_mtp::shortlist_logits(mixed, head, flash_mtp::shortlist_tail,
+                                                    flash_mtp::shortlist_vocab, &w, true);
+            if (min_tier == max_tier) {
+                return flash_mtp::shortlist_argmax_rows(prefix, tail);
+            }
+            std::vector<Array> ids;
+            ids.reserve(width);
+            for (int n = 0; n < width; ++n) {
+                const int end = tiers[n] == flash_mtp::DraftTier::a ? flash_mtp::shortlist_a
+                                                                    : flash_mtp::shortlist_b;
+                ids.push_back(flash_mtp::shortlist_argmax_rows(
+                    mx::slice(prefix, {n, 0}, {n + 1, end}),
+                    mx::slice(tail, {n, 0}, {n + 1, tail.shape(1)})));
+            }
+            return mx::concatenate(std::move(ids), 0);
+        }
+    }
+    auto scores = w.linear(mixed, head_name, true);
+    if (use_shortlist && min_tier != flash_mtp::DraftTier::full) {
+        const auto head = flash_mtp::shortlist_head(w, head_name);
+        if (mixed.dtype() == head.scales.dtype()) {
+            std::vector<Array> ids;
+            ids.reserve(width);
+            for (int n = 0; n < width; ++n) {
+                const auto tier = n < static_cast<int>(tiers.size()) ? tiers[n] : flash_mtp::DraftTier::full;
+                if (tier == flash_mtp::DraftTier::full) {
+                    ids.push_back(mx::astype(
+                        mx::argmax(mx::slice(scores, {n, 0}, {n + 1, scores.shape(1)}), 1), mx::uint32));
+                } else {
+                    const int end = tier == flash_mtp::DraftTier::a ? flash_mtp::shortlist_a
+                                                                    : flash_mtp::shortlist_b;
+                    ids.push_back(flash_mtp::shortlist_argmax_rows(
+                        mx::slice(scores, {n, 0}, {n + 1, end}),
+                        mx::slice(scores, {n, flash_mtp::shortlist_tail},
+                                  {n + 1, flash_mtp::shortlist_vocab})));
+                }
+            }
+            return mx::concatenate(std::move(ids), 0);
+        }
     }
     return mx::astype(mx::argmax(scores, 1), mx::uint32);
 }
@@ -4775,8 +4842,22 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
         ++mtp_batch_steps_by_width[width];
         return;
     }
+    std::vector<flash_mtp::DraftShortlist> next_shortlists;
+    std::vector<flash_mtp::DraftTier> draft_tiers;
+    next_shortlists.reserve(heads.size());
+    draft_tiers.reserve(heads.size());
+    for (size_t n = 0; n < heads.size(); ++n) {
+        const size_t lane = head_lanes[n];
+        auto& result = results[lane];
+        auto shortlist = heads[n]->shortlist;
+        if (model.flash_mtp->shortlist) {
+            shortlist.commit({result.tokens, result.count}, lanes[lane].position + 1);
+        }
+        draft_tiers.push_back(shortlist.tier());
+        next_shortlists.push_back(shortlist);
+    }
     // Pending rows were taken above from the verified trunk rows; the drafts read them too.
-    auto drafts = flash_mtp_draft_tokens(model, heads, draft_hidden, draft_tokens);
+    auto drafts = flash_mtp_draft_tokens(model, heads, draft_hidden, draft_tokens, draft_tiers);
     std::vector<Array> roots{drafts};
     for (auto* head : heads) {
         flash_mtp::retain(roots, *head);
@@ -4787,9 +4868,7 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
         const size_t lane = head_lanes[n];
         auto& result = results[lane];
         result.draft = draft_ids[n];
-        if (model.flash_mtp->shortlist) {
-            heads[n]->shortlist.commit({result.tokens, result.count}, lanes[lane].position + 1);
-        }
+        heads[n]->shortlist = next_shortlists[n];
     }
     ++mtp_batch_steps_by_width[width];
 }
@@ -5404,14 +5483,18 @@ std::vector<Array> flash_decode_warmup(const Model& model, int lanes, int lane_r
             heads[n].attention = scratch_attention();
             refs[n] = &heads[n];
         }
+        const auto warm_tier = model.flash_mtp->shortlist
+            ? (lane_rows == 1 ? flash_mtp::DraftTier::a : flash_mtp::DraftTier::b)
+            : flash_mtp::DraftTier::full;
         if (lanes == 1) {
-            roots.push_back(flash_mtp_draft_token(model, heads[0], hidden, tokens, heads[0].shortlist.tier()));
+            roots.push_back(flash_mtp_draft_token(model, heads[0], hidden, tokens, warm_tier));
         } else {
             const std::array inputs{hidden, hidden, hidden, hidden};
             const std::array token_rows{tokens, tokens, tokens, tokens};
+            const std::array tiers{warm_tier, warm_tier, warm_tier, warm_tier};
             roots.push_back(flash_mtp_draft_tokens(
                 model, std::span(refs).first(lanes), std::span(inputs).first(lanes),
-                std::span(token_rows).first(lanes)));
+                std::span(token_rows).first(lanes), std::span(tiers).first(lanes)));
         }
     }
     return roots;

@@ -702,6 +702,163 @@ void test_draft_head_policy_and_zero_ulp() {
     CHECK(decode_mtp(default_4b, p0, decode_count) == plain_4b_tokens, "4-bit default W=1 differs");
     test_draft_shortlist_readout(*static_cast<const vf::Model*>(default_4b));
     test_draft_shortlist_sessions(default_4b);
+    {
+        using namespace vf::flash_mtp;
+        const auto& m = *static_cast<const vf::Model*>(default_4b);
+        const auto head = shortlist_head(m.weights, vf::head_name);
+        const auto x4 = mx::astype(mx::random::normal({4, 2048}, mx::float32, 0.0f, 1.0f, mx::random::key(909)),
+                                   mx::bfloat16);
+        mx::eval(x4);
+        {
+            vf::precision::Context ctx{};
+            ctx.phase = vf::precision::Phase::decode;
+            ctx.default_row_exact_qmv = true;
+            vf::precision::Scope scope(ctx);
+            const uint64_t calls_before = vf::row_exact_qmv::calls[4];
+            for (const int end : {shortlist_a, shortlist_b}) {
+                const auto p4 = shortlist_logits(x4, head, 0, end, &m.weights, true);
+                const auto t4 = shortlist_logits(x4, head, shortlist_tail, shortlist_vocab, &m.weights, true);
+                const auto ids4 = shortlist_argmax_rows(p4, t4);
+                mx::eval(p4, t4, ids4);
+                CHECK(ids4.shape() == mx::Shape{4}, "batched shortlist_argmax_rows shape mismatch");
+                const auto* got = ids4.data<uint32_t>();
+                for (int r = 0; r < 4; ++r) {
+                    const auto xr = mx::slice(x4, {r, 0}, {r + 1, 2048});
+                    const auto p1 = shortlist_logits(xr, head, 0, end, &m.weights, false);
+                    const auto t1 = shortlist_logits(xr, head, shortlist_tail, shortlist_vocab, &m.weights, false);
+                    const auto id1 = shortlist_argmax(p1, t1);
+                    mx::eval(p1, t1, id1);
+                    CHECK(mx::array_equal(mx::view(mx::slice(p4, {r, 0}, {r + 1, end}), mx::uint16),
+                                          mx::view(p1, mx::uint16)).item<bool>(),
+                          "W=4 exact_lanes shortlist prefix differs from W=1");
+                    CHECK(mx::array_equal(mx::view(mx::slice(t4, {r, 0}, {r + 1, t1.shape(1)}), mx::uint16),
+                                          mx::view(t1, mx::uint16)).item<bool>(),
+                          "W=4 exact_lanes shortlist tail differs from W=1");
+                    CHECK(got[r] == id1.item<uint32_t>(), "W=4 shortlist argmax differs from W=1");
+                }
+            }
+            CHECK(vf::row_exact_qmv::calls[4] > calls_before,
+                  "W=4 exact_lanes shortlist_logits did not dispatch row_exact_qmv");
+        }
+        // Direct flash_mtp_draft_tokens parity vs flash_mtp_draft_token across all tier branches
+        // (uniform a/a, mixed a/b, mixed a/b/full/a) and mixed heights count in {1, 2},
+        // checking both draft IDs and head attention K/V state bit for bit.
+        {
+            vf::precision::Context ctx{};
+            ctx.phase = vf::precision::Phase::decode;
+            ctx.default_row_exact_qmv = true;
+            vf::precision::Scope scope(ctx);
+            const std::vector<std::pair<std::vector<DraftTier>, std::vector<int>>> configs{
+                {{DraftTier::a, DraftTier::a}, {2, 1}},
+                {{DraftTier::a, DraftTier::b}, {1, 2}},
+                {{DraftTier::a, DraftTier::b, DraftTier::full, DraftTier::a}, {2, 1, 2, 1}},
+            };
+            const int stream_w = vf::flash_mtp::streams * 2048;
+            for (size_t ci = 0; ci < configs.size(); ++ci) {
+                const auto& [tiers, counts] = configs[ci];
+                const size_t w_lanes = tiers.size();
+                std::vector<State> b_states, s_states;
+                b_states.reserve(w_lanes);
+                s_states.reserve(w_lanes);
+                std::vector<State*> b_refs;
+                std::vector<Array> h_in, t_in;
+                for (size_t i = 0; i < w_lanes; ++i) {
+                    b_states.emplace_back(32);
+                    s_states.emplace_back(32);
+                    const auto h = mx::astype(
+                        mx::random::normal({counts[i], stream_w}, mx::float32, 0.0f, 0.5f,
+                                           mx::random::key(static_cast<uint64_t>(500 + ci * 16 + i))),
+                        mx::bfloat16);
+                    std::vector<uint32_t> tok_vals(counts[i]);
+                    for (int r = 0; r < counts[i]; ++r) {
+                        tok_vals[r] = static_cast<uint32_t>(100 + ci * 31 + i * 7 + r);
+                    }
+                    const auto t = Array(tok_vals.data(), {counts[i]}, mx::uint32);
+                    mx::eval(h, t);
+                    h_in.push_back(h);
+                    t_in.push_back(t);
+                }
+                for (size_t i = 0; i < w_lanes; ++i) {
+                    b_refs.push_back(&b_states[i]);
+                }
+                const auto b_drafts = vf::flash_mtp_draft_tokens(m, b_refs, h_in, t_in, tiers);
+                mx::eval(b_drafts);
+                const auto* b_ids = b_drafts.data<uint32_t>();
+                for (size_t i = 0; i < w_lanes; ++i) {
+                    const auto s_draft = vf::flash_mtp_draft_token(m, s_states[i], h_in[i], t_in[i], tiers[i]);
+                    mx::eval(s_draft);
+                    CHECK(b_ids[i] == s_draft.item<uint32_t>(),
+                          "direct flash_mtp_draft_tokens mismatch on config %zu lane %zu", ci, i);
+                    CHECK(b_states[i].attention.kv_length == s_states[i].attention.kv_length,
+                          "head kv_length mismatch on config %zu lane %zu", ci, i);
+                    const int kv_len = s_states[i].attention.kv_length;
+                    auto bk = mx::slice(*b_states[i].attention.keys, {0, 0, 0}, {2, kv_len, 256});
+                    auto sk = mx::slice(*s_states[i].attention.keys, {0, 0, 0}, {2, kv_len, 256});
+                    auto bv = mx::slice(*b_states[i].attention.values, {0, 0, 0}, {2, kv_len, 256});
+                    auto sv = mx::slice(*s_states[i].attention.values, {0, 0, 0}, {2, kv_len, 256});
+                    mx::eval(bk, sk, bv, sv);
+                    CHECK(mx::array_equal(mx::view(bk, mx::uint16), mx::view(sk, mx::uint16)).item<bool>(),
+                          "head K cache mismatch on config %zu lane %zu", ci, i);
+                    CHECK(mx::array_equal(mx::view(bv, mx::uint16), mx::view(sv, mx::uint16)).item<bool>(),
+                          "head V cache mismatch on config %zu lane %zu", ci, i);
+                }
+            }
+        }
+        // W=4 mixed-tier (A, B, full, A) verify+draft parity vs independent W=1 sessions.
+        const std::array<std::vector<uint32_t>, 4> prompts{
+            std::vector<uint32_t>(16, 17),
+            std::vector<uint32_t>(16, shortlist_a + 3),
+            std::vector<uint32_t>(16, shortlist_b + 5),
+            std::vector<uint32_t>(16, 42),
+        };
+        std::array<void*, 4> s1{}, s4{};
+        std::array<uint32_t, 4> tok1{}, tok4{}, d1{}, d4{};
+        std::array<int32_t, 4> pos1{}, pos4{};
+        for (int i = 0; i < 4; ++i) {
+            ok(vf_text_session_new_bounded(default_4b, 64, &s1[i], error_buffer, sizeof(error_buffer)), "s1");
+            ok(vf_text_mtp_enable(s1[i], error_buffer, sizeof(error_buffer)), "s1 mtp");
+            ok(vf_text_session_new_bounded(default_4b, 64, &s4[i], error_buffer, sizeof(error_buffer)), "s4");
+            ok(vf_text_mtp_enable(s4[i], error_buffer, sizeof(error_buffer)), "s4 mtp");
+            tok1[i] = prefill(s1[i], prompts[i]);
+            tok4[i] = prefill(s4[i], prompts[i]);
+            pos1[i] = pos4[i] = static_cast<int32_t>(prompts[i].size());
+            ok(vf_text_mtp_draft(s1[i], tok1[i], &d1[i], error_buffer, sizeof(error_buffer)), "d1");
+            ok(vf_text_mtp_draft(s4[i], tok4[i], &d4[i], error_buffer, sizeof(error_buffer)), "d4");
+            CHECK(tok1[i] == tok4[i] && d1[i] == d4[i], "initial draft mismatch");
+        }
+        for (int step = 0; step < 6; ++step) {
+            std::array<vf::MtpLane, 4> lanes{};
+            for (int i = 0; i < 4; ++i) {
+                lanes[i] = {static_cast<vf::Session*>(s4[i]), tok4[i], d4[i], pos4[i]};
+            }
+            std::array<vf::MtpStep, 4> batch_steps{};
+            ok(vf_flash_verify_mtp2_batch(lanes.data(), lanes.size(), batch_steps.data(), 0, nullptr,
+                                          error_buffer, sizeof(error_buffer)),
+               "W=4 mixed shortlist verify");
+            for (int i = 0; i < 4; ++i) {
+                vf::MtpStep single{};
+                ok(vf_text_verify_mtp2(s1[i], tok1[i], d1[i], pos1[i], 2, &single, nullptr, vf::vocabulary,
+                                       0, nullptr, error_buffer, sizeof(error_buffer)),
+                   "W=1 mixed shortlist verify");
+                CHECK(batch_steps[i].count == single.count &&
+                      batch_steps[i].tokens[0] == single.tokens[0] &&
+                      (single.count < 2 || batch_steps[i].tokens[1] == single.tokens[1]) &&
+                      batch_steps[i].draft == single.draft,
+                      "W=4 mixed-tier draft/verify differs from W=1 at step %d lane %d", step, i);
+                tok1[i] = single.tokens[single.count - 1];
+                tok4[i] = batch_steps[i].tokens[batch_steps[i].count - 1];
+                d1[i] = single.draft;
+                d4[i] = batch_steps[i].draft;
+                pos1[i] += static_cast<int32_t>(single.count);
+                pos4[i] += static_cast<int32_t>(batch_steps[i].count);
+            }
+        }
+        for (int i = 0; i < 4; ++i) {
+            vf_text_session_free(s1[i]);
+            vf_text_session_free(s4[i]);
+        }
+        std::puts("PASS: batched_shortlist_and_draft_parity");
+    }
     vf_text_model_free(default_4b);
     mx::synchronize();
     mx::clear_cache();
