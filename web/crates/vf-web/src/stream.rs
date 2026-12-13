@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, PathData, SceneBuilder};
@@ -49,6 +51,10 @@ pub struct StreamTurn {
     pub sibling_total: usize,
     /// The reply in the order the run produced it.
     pub blocks: Vec<TurnBlock>,
+    /// When the prompt was stored, in ms. Zero when unknown.
+    pub start_ms: i64,
+    /// For each block, when its last node was stored, in ms. Zero when unknown or still live.
+    pub ends_ms: Vec<i64>,
     pub show_caret: bool,
     pub caret_alpha: f32,
     pub receipt: Option<String>,
@@ -67,7 +73,7 @@ pub enum TurnBlock {
     },
     /// Markdown text.
     Prose(String),
-    /// A tool call that changes no file and runs no shell command.
+    /// A tool call.
     Tool(ToolStep),
     Milestone(StreamMilestone),
     Card(StreamCard),
@@ -87,9 +93,18 @@ pub struct ToolStep {
     /// The call's main argument: a path, a title, a query.
     pub summary: String,
     pub status: ToolStatus,
-    pub elapsed: String,
+    pub duration_ms: Option<u64>,
     /// The result, shown when the row is expanded.
     pub output: String,
+    /// The file an `edit` or `write` changed, with the lines it added and removed.
+    pub changed: Option<ChangedFile>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChangedFile {
+    pub path: String,
+    pub added: usize,
+    pub removed: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -139,6 +154,215 @@ pub enum StreamCard {
         command: String,
         armed: bool,
     },
+}
+
+/// Which rows of the stream the reader opened. Kept in memory only.
+#[derive(Clone, Debug, Default)]
+pub struct StreamFold {
+    /// Open step rows, by node id.
+    pub steps: BTreeSet<i64>,
+    /// Open work rows, by prompt node id and segment index in the turn.
+    pub work: BTreeSet<(i64, usize)>,
+    /// The step a live work row names, and when that name last changed.
+    current: BTreeMap<(i64, usize), (String, String, u64)>,
+}
+
+/// The longest reply text that still folds into the steps around it.
+const NARRATION_MAX_CHARS: usize = 160;
+/// The shortest time a live work row keeps one step name.
+const CURRENT_STEP_HOLD_MS: u64 = 200;
+
+/// A run of steps and the short text between them, shown as one row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkSegment {
+    /// Index of the segment in its turn. Only body text and milestones start a new one.
+    pub ordinal: usize,
+    /// Steps and narration, in the order the run produced them.
+    pub items: Vec<usize>,
+    pub steps: usize,
+    pub duration_ms: Option<u64>,
+    pub added: usize,
+    pub removed: usize,
+    pub failed: usize,
+    pub first_changed_path: Option<String>,
+    /// The step a live run works on: a tool and its argument, or `Thinking`.
+    pub current: Option<(String, String)>,
+    /// The newest narration of a live turn's last segment. It stays below a closed row.
+    pub tail: Option<usize>,
+}
+
+/// One visible part of a turn.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TurnPiece {
+    /// A block drawn as it is: body text, a milestone, an approval or an error card.
+    Block(usize),
+    /// A segment with one step: that step's own row. Its narration opens with the row.
+    Step { ordinal: usize, idx: usize, narration: Vec<usize>, tail: Option<usize> },
+    /// A segment with two or more steps.
+    Work(WorkSegment),
+    /// The last step of a turn that ended without text, in its full form.
+    Exposed(usize),
+}
+
+fn is_step(block: &TurnBlock) -> bool {
+    matches!(block, TurnBlock::Thought { .. } | TurnBlock::Tool(_))
+}
+
+fn is_pinned(block: &TurnBlock) -> bool {
+    matches!(block, TurnBlock::Card(StreamCard::Approval { .. } | StreamCard::ErrorRecovery { .. }))
+}
+
+/// Short text is one paragraph with no block Markdown and at most `NARRATION_MAX_CHARS`
+/// characters. It reads as a remark between steps, not as content.
+pub fn is_short_text(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() || text.chars().count() > NARRATION_MAX_CHARS || text.contains("\n\n") {
+        return false;
+    }
+    !text.lines().any(|line| {
+        let l = line.trim_start();
+        l.starts_with('#')
+            || l.starts_with("- ")
+            || l.starts_with("* ")
+            || l.starts_with("+ ")
+            || l.starts_with('>')
+            || l.starts_with('|')
+            || l.starts_with("```")
+            || l.split_once(". ").is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+    })
+}
+
+/// Splits a turn into what the stream shows: segments of steps and narration, body text,
+/// and the cards that never fold.
+pub fn layout_turn(turn: &StreamTurn) -> Vec<TurnPiece> {
+    let blocks = &turn.blocks;
+    let narration = |i: usize| {
+        matches!(&blocks[i], TurnBlock::Prose(text) if is_short_text(text))
+            && blocks.get(i + 1).is_some_and(|next| {
+                is_step(next) || matches!(next, TurnBlock::Card(StreamCard::Approval { .. }))
+            })
+    };
+    let has_error = blocks.iter().any(|b| matches!(b, TurnBlock::Card(StreamCard::ErrorRecovery { .. })));
+    // A turn waiting for approval has not ended, even when no run streams.
+    let active = turn.is_live || turn.is_approval;
+    let exposed = (!active && !has_error)
+        .then(|| blocks.iter().rposition(|b| !is_pinned(b)))
+        .flatten()
+        .filter(|&i| is_step(&blocks[i]));
+
+    let mut pieces = Vec::new();
+    let mut ordinal = 0;
+    let mut items: Vec<usize> = Vec::new();
+    let mut pinned: Vec<usize> = Vec::new();
+    let mut open = false;
+    let mut close = |pieces: &mut Vec<TurnPiece>, items: &mut Vec<usize>, pinned: &mut Vec<usize>, open: &mut bool, last: bool| {
+        if !*open {
+            return;
+        }
+        *open = false;
+        let ord = ordinal;
+        ordinal += 1;
+        let steps: Vec<usize> = items.iter().copied().filter(|&i| is_step(&blocks[i])).collect();
+        let tail = (active && last)
+            .then(|| items.iter().rev().copied().find(|&i| !is_step(&blocks[i])))
+            .flatten();
+        match steps.len() {
+            0 => pieces.extend(items.iter().map(|&i| TurnPiece::Block(i))),
+            1 => {
+                let idx = steps[0];
+                if matches!(&blocks[idx], TurnBlock::Tool(step) if step.changed.is_some()) {
+                    // An edit row opens the change list, so its narration stays visible as text.
+                    pieces.extend(items.iter().map(|&i| if i == idx {
+                        TurnPiece::Step { ordinal: ord, idx, narration: Vec::new(), tail: None }
+                    } else {
+                        TurnPiece::Block(i)
+                    }));
+                } else {
+                    let narration = items.iter().copied().filter(|&i| i != idx).collect();
+                    pieces.push(TurnPiece::Step { ordinal: ord, idx, narration, tail });
+                }
+            }
+            _ => pieces.push(TurnPiece::Work(segment_stats(turn, ord, items, &steps, tail))),
+        }
+        items.clear();
+        pieces.extend(pinned.drain(..).map(TurnPiece::Block));
+    };
+    for (i, block) in blocks.iter().enumerate() {
+        if Some(i) == exposed {
+            close(&mut pieces, &mut items, &mut pinned, &mut open, false);
+            pieces.push(TurnPiece::Exposed(i));
+        } else if is_step(block) || narration(i) {
+            open = true;
+            items.push(i);
+        } else if is_pinned(block) && open {
+            pinned.push(i);
+        } else {
+            close(&mut pieces, &mut items, &mut pinned, &mut open, false);
+            pieces.push(TurnPiece::Block(i));
+        }
+    }
+    close(&mut pieces, &mut items, &mut pinned, &mut open, true);
+    pieces
+}
+
+fn segment_stats(turn: &StreamTurn, ordinal: usize, items: &[usize], steps: &[usize], tail: Option<usize>) -> WorkSegment {
+    let blocks = &turn.blocks;
+    let (mut added, mut removed, mut failed) = (0, 0, 0);
+    let mut first_changed_path = None;
+    let mut known_ms: Option<u64> = None;
+    for &i in steps {
+        let ms = match &blocks[i] {
+            TurnBlock::Thought { duration_ms, .. } => *duration_ms,
+            TurnBlock::Tool(step) => {
+                if step.status == ToolStatus::Failed {
+                    failed += 1;
+                }
+                if let Some(change) = &step.changed {
+                    added += change.added;
+                    removed += change.removed;
+                    first_changed_path.get_or_insert_with(|| change.path.clone());
+                }
+                step.duration_ms
+            }
+            _ => None,
+        };
+        if let Some(ms) = ms {
+            known_ms = Some(known_ms.unwrap_or(0) + ms);
+        }
+    }
+    // Wall time from what came before the segment to its last stored node.
+    let first = items[0];
+    let before = if first == 0 { turn.start_ms } else { turn.ends_ms.get(first - 1).copied().unwrap_or(0) };
+    let end = items.iter().filter_map(|&i| turn.ends_ms.get(i).copied()).max().unwrap_or(0);
+    let wall = (before > 0 && end >= before).then(|| u64::try_from(end - before).unwrap_or(0));
+    let current = if turn.is_live && tail_is_last(turn, items) {
+        match steps.last().map(|&i| &blocks[i]) {
+            Some(TurnBlock::Thought { live: true, .. }) => Some(("Thinking".to_owned(), String::new())),
+            Some(TurnBlock::Tool(step)) if step.status == ToolStatus::Running => {
+                Some((step.tool.clone(), step.summary.clone()))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    WorkSegment {
+        ordinal,
+        items: items.to_vec(),
+        steps: steps.len(),
+        duration_ms: if turn.is_live || turn.is_approval { None } else { wall.or(known_ms) },
+        added,
+        removed,
+        failed,
+        first_changed_path,
+        current,
+        tail,
+    }
+}
+
+/// Whether the segment ends the turn, apart from cards that never fold.
+fn tail_is_last(turn: &StreamTurn, items: &[usize]) -> bool {
+    items.last().is_some_and(|&last| turn.blocks[last + 1..].iter().all(is_pinned))
 }
 
 /// Renders the Team Live Agents Bento Strip (3-column grid) at the top of the work stream.
@@ -275,7 +499,7 @@ pub fn render_work_stream(
     turns: &[StreamTurn],
     hovered_turn: Option<i64>,
     turn_menu: Option<i64>,
-    expanded_steps: &std::collections::BTreeSet<i64>,
+    fold: &mut StreamFold,
     turn_tops: &mut Vec<(i64, f32)>,
     now_ms: u64,
     narrow: bool,
@@ -325,49 +549,83 @@ pub fn render_work_stream(
         );
         y = prompt_bottom + 4.0;
 
-        // 2. Reply blocks in the order the run produced them.
+        // 2. Reply pieces in the order the run produced them. Steps fold into work rows.
         let mut first_card_top: Option<f32> = None;
         let last_prose = turn.blocks.iter().rposition(|b| matches!(b, TurnBlock::Prose(_)));
-        let mut prev: Option<&TurnBlock> = None;
-        for (bi, block) in turn.blocks.iter().enumerate() {
-            y += match (prev, block) {
-                (None, TurnBlock::Prose(_)) => 6.0,
+        let mut prev: Option<PieceKind> = None;
+        let mut gap = |next: PieceKind| -> f32 {
+            let g = match (prev, next) {
+                (None, PieceKind::Prose) => 6.0,
                 (None, _) => 2.0,
-                (Some(TurnBlock::Thought { .. } | TurnBlock::Tool(_) | TurnBlock::Milestone(_)),
-                    TurnBlock::Thought { .. } | TurnBlock::Tool(_) | TurnBlock::Milestone(_)) => 0.0,
-                (Some(_), TurnBlock::Card(_)) | (Some(TurnBlock::Card(_)), _) => 10.0,
+                (Some(PieceKind::Row), PieceKind::Row) => 0.0,
+                (Some(_), PieceKind::Card) | (Some(PieceKind::Card), _) => 10.0,
                 _ => 8.0,
             };
-            prev = Some(block);
-            match block {
-                TurnBlock::Thought { node_id, duration_ms, detail, live } => {
-                    let expanded = expanded_steps.contains(node_id);
-                    y = render_thought_row(scene, pal, measurer, *node_id, *duration_ms, *live, !detail.is_empty(), axis_x, y, axis_w, expanded, now_ms);
-                    if expanded && !detail.is_empty() {
-                        y = render_step_detail(scene, pal, measurer, detail, axis_x + 18.0, y, axis_w.min(PROSE_MAX_W) - 18.0);
+            prev = Some(next);
+            g
+        };
+        let prose_w = axis_w.min(PROSE_MAX_W);
+        for piece in layout_turn(turn) {
+            match piece {
+                TurnPiece::Block(bi) => {
+                    let block = &turn.blocks[bi];
+                    y += gap(PieceKind::of(block));
+                    match block {
+                        TurnBlock::Prose(text) => {
+                            let caret = (turn.show_caret && Some(bi) == last_prose && bi + 1 == turn.blocks.len())
+                                .then_some(turn.caret_alpha);
+                            y = crate::prose::render(scene, pal, measurer, text, axis_x, y, prose_w, caret);
+                        }
+                        TurnBlock::Milestone(m) => {
+                            y = render_milestone_row(scene, pal, measurer, m, axis_x, y, axis_w);
+                        }
+                        TurnBlock::Card(card) => {
+                            if first_card_top.is_none() {
+                                first_card_top = Some(y);
+                            }
+                            y = render_stream_card(scene, pal, measurer, card, turn.node_id, axis_x, y, axis_w, now_ms, narrow);
+                        }
+                        TurnBlock::Thought { .. } | TurnBlock::Tool(_) => {
+                            y = render_step(scene, pal, measurer, turn, bi, &[], axis_x, y, axis_w, fold, now_ms);
+                        }
                     }
                 }
-                TurnBlock::Prose(text) => {
-                    let caret = (turn.show_caret && Some(bi) == last_prose && bi + 1 == turn.blocks.len())
-                        .then_some(turn.caret_alpha);
-                    y = crate::prose::render(scene, pal, measurer, text, axis_x, y, axis_w.min(PROSE_MAX_W), caret);
-                }
-                TurnBlock::Tool(step) => {
-                    let expanded = expanded_steps.contains(&step.node_id);
-                    y = render_tool_row(scene, pal, measurer, step, axis_x, y, axis_w, expanded, now_ms);
-                    if expanded && !step.output.is_empty() {
-                        y = render_tool_output(scene, pal, measurer, &step.output, axis_x + 18.0, y, axis_w - 18.0);
+                TurnPiece::Step { idx, narration, tail, .. } => {
+                    y += gap(PieceKind::Row);
+                    let opened = step_open(&turn.blocks[idx], fold);
+                    y = render_step(scene, pal, measurer, turn, idx, &narration, axis_x, y, axis_w, fold, now_ms);
+                    if !opened && let Some(t) = tail
+                        && let TurnBlock::Prose(text) = &turn.blocks[t]
+                    {
+                        y += gap(PieceKind::Prose);
+                        y = crate::prose::render(scene, pal, measurer, text, axis_x, y, prose_w, None);
                     }
                 }
-                TurnBlock::Milestone(m) => {
-                    y = render_milestone_row(scene, pal, measurer, m, axis_x, y, axis_w);
-                }
-                TurnBlock::Card(card) => {
-                    if first_card_top.is_none() {
-                        first_card_top = Some(y);
+                TurnPiece::Work(seg) => {
+                    y += gap(PieceKind::Row);
+                    let key = (turn.node_id, seg.ordinal);
+                    let opened = fold.work.contains(&key);
+                    let current = fold.hold_current(key, seg.current.clone(), now_ms);
+                    y = render_work_row(scene, pal, measurer, &seg, current.as_ref(), turn.node_id, axis_x, y, axis_w, opened);
+                    if opened {
+                        y = render_step_list(scene, pal, measurer, turn, &seg.items, axis_x, y, axis_w, fold, now_ms);
+                    } else if let Some(t) = seg.tail
+                        && let TurnBlock::Prose(text) = &turn.blocks[t]
+                    {
+                        y += gap(PieceKind::Prose);
+                        y = crate::prose::render(scene, pal, measurer, text, axis_x, y, prose_w, None);
                     }
-                    y = render_stream_card(scene, pal, measurer, card, turn.node_id, axis_x, y, axis_w, now_ms, narrow);
                 }
+                TurnPiece::Exposed(bi) => match exposed_card(&turn.blocks[bi]) {
+                    Some(card) => {
+                        y += gap(PieceKind::Card);
+                        y = render_stream_card(scene, pal, measurer, &card, turn.node_id, axis_x, y, axis_w, now_ms, narrow);
+                    }
+                    None => {
+                        y += gap(PieceKind::Row);
+                        y = render_step(scene, pal, measurer, turn, bi, &[], axis_x, y, axis_w, fold, now_ms);
+                    }
+                },
             }
         }
 
@@ -723,22 +981,20 @@ pub fn format_duration_ms(ms: u64) -> String {
 fn render_thought_row(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
-    measurer: &dyn TextMeasurer,
     node_id: i64,
     duration_ms: Option<u64>,
     live: bool,
-    has_detail: bool,
+    expandable: bool,
     axis_x: f32,
     y: f32,
     axis_w: f32,
     expanded: bool,
-    now_ms: u64,
 ) -> f32 {
     let row = Rect::new(axis_x - 8.0, y, axis_w + 16.0, 28.0);
     let ui_tm = TypeRole::Ui.metrics();
     let cy = row.y + 14.0;
     let mut lx = axis_x;
-    if has_detail {
+    if expandable {
         scene.icon(
             if expanded { IconId::ChevDown } else { IconId::ChevRight },
             Rect::new(lx, cy - 6.5, 11.0, 11.0),
@@ -747,12 +1003,8 @@ fn render_thought_row(
         );
     }
     lx += 18.0;
-    if live {
-        let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
-        scene.spinner(lx + 8.0, cy, 5.0, pal.accent, phase);
-    } else {
-        scene.icon(IconId::Spark, Rect::new(lx, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-    }
+    // The spine end carries the turn's only spinner.
+    scene.icon(IconId::Spark, Rect::new(lx, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
     lx += 22.0;
     let label = match (live, duration_ms) {
         (true, _) => "Thinking".to_owned(),
@@ -760,9 +1012,296 @@ fn render_thought_row(
         (false, None) => "Thought".to_owned(),
     };
     scene.text(lx, cy - ui_tm.line_height * 0.5, &label, pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-    let _ = measurer;
-    if has_detail {
+    if expandable {
         hit(scene, row, "turn:toggle_step", node_id.to_string());
+    }
+    row.bottom()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PieceKind {
+    Row,
+    Prose,
+    Card,
+}
+
+impl PieceKind {
+    fn of(block: &TurnBlock) -> Self {
+        match block {
+            TurnBlock::Prose(_) => Self::Prose,
+            TurnBlock::Card(_) => Self::Card,
+            _ => Self::Row,
+        }
+    }
+}
+
+impl StreamFold {
+    /// The step name a live work row shows. A new name replaces the shown one at most once
+    /// per `CURRENT_STEP_HOLD_MS`, so quick steps do not flicker.
+    fn hold_current(&mut self, key: (i64, usize), next: Option<(String, String)>, now_ms: u64) -> Option<(String, String)> {
+        let Some((tool, arg)) = next else {
+            self.current.remove(&key);
+            return None;
+        };
+        let held = self.current.entry(key).or_insert_with(|| (tool.clone(), arg.clone(), now_ms));
+        if (held.0 != tool || held.1 != arg) && now_ms.saturating_sub(held.2) >= CURRENT_STEP_HOLD_MS {
+            *held = (tool, arg, now_ms);
+        }
+        Some((held.0.clone(), held.1.clone()))
+    }
+}
+
+fn step_open(block: &TurnBlock, fold: &StreamFold) -> bool {
+    match block {
+        TurnBlock::Thought { node_id, .. } => fold.steps.contains(node_id),
+        TurnBlock::Tool(step) => step.changed.is_none() && fold.steps.contains(&step.node_id),
+        _ => false,
+    }
+}
+
+/// The full form of a turn's last step when no text follows it: a command card or a diff card.
+fn exposed_card(block: &TurnBlock) -> Option<StreamCard> {
+    let TurnBlock::Tool(step) = block else { return None };
+    if let Some(change) = &step.changed {
+        return Some(StreamCard::Diff {
+            file: ChangedFileSummary {
+                path: change.path.clone(),
+                status_char: if step.tool == "write" { 'A' } else { 'M' },
+                added: change.added,
+                removed: change.removed,
+                preview_lines: Vec::new(),
+            },
+            more_lines: 0,
+            expanded: false,
+        });
+    }
+    (step.tool == "bash" && step.status != ToolStatus::Failed).then(|| {
+        let lines: Vec<&str> = step.output.lines().collect();
+        StreamCard::Command {
+            cmd: step.summary.clone(),
+            passed_label: None,
+            elapsed: step.duration_ms.map(format_duration_ms).unwrap_or_default(),
+            running: step.status == ToolStatus::Running,
+            tail: lines[lines.len().saturating_sub(5)..].iter().map(|l| (*l).to_owned()).collect(),
+        }
+    })
+}
+
+/// Draws one step row at `x`, and below it, when the reader opened it, its narration and output.
+#[allow(clippy::too_many_arguments)]
+fn render_step(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    turn: &StreamTurn,
+    idx: usize,
+    narration: &[usize],
+    x: f32,
+    mut y: f32,
+    w: f32,
+    fold: &StreamFold,
+    now_ms: u64,
+) -> f32 {
+    let block = &turn.blocks[idx];
+    let opened = step_open(block, fold);
+    match block {
+        TurnBlock::Thought { node_id, duration_ms, detail, live } => {
+            let expandable = !detail.is_empty() || !narration.is_empty();
+            y = render_thought_row(scene, pal, *node_id, *duration_ms, *live, expandable, x, y, w, opened);
+            if opened {
+                y = render_narration(scene, pal, measurer, turn, narration, x, y, w);
+                if !detail.is_empty() {
+                    y = render_step_detail(scene, pal, measurer, detail, x + 18.0, y, w.min(PROSE_MAX_W) - 18.0);
+                }
+            }
+        }
+        TurnBlock::Tool(step) => {
+            let expandable = step.changed.is_none() && (!step.output.is_empty() || !narration.is_empty());
+            y = render_tool_row(scene, pal, measurer, step, x, y, w, opened, expandable, now_ms);
+            if opened {
+                y = render_narration(scene, pal, measurer, turn, narration, x, y, w);
+                if !step.output.is_empty() {
+                    y = render_tool_output(scene, pal, measurer, &step.output, step.tool == "bash", x + 18.0, y, w - 18.0);
+                }
+            }
+        }
+        _ => {}
+    }
+    y
+}
+
+/// Short text between steps, drawn as plain lines aligned with the step names.
+#[allow(clippy::too_many_arguments)]
+fn render_narration(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    turn: &StreamTurn,
+    narration: &[usize],
+    x: f32,
+    mut y: f32,
+    w: f32,
+) -> f32 {
+    let tm = TypeRole::Ui.metrics();
+    let wrap_w = (w.min(PROSE_MAX_W) - 40.0).max(120.0);
+    for &i in narration {
+        let TurnBlock::Prose(text) = &turn.blocks[i] else { continue };
+        let plain = text.trim().replace("**", "").replace('`', "");
+        y += 5.0;
+        for line in measurer.wrap_lines(&plain, wrap_w, tm.size, false) {
+            scene.text(x + 40.0, y, &line, pal.fg2, tm.size, tm.line_height, false, FontWeight::Regular, false, None);
+            y += tm.line_height;
+        }
+        y += 5.0;
+    }
+    y
+}
+
+/// The steps of an open work row: step rows and narration in time order, on a thin rail.
+#[allow(clippy::too_many_arguments)]
+fn render_step_list(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    turn: &StreamTurn,
+    items: &[usize],
+    axis_x: f32,
+    top: f32,
+    axis_w: f32,
+    fold: &StreamFold,
+    now_ms: u64,
+) -> f32 {
+    let x0 = axis_x + 18.0;
+    let w = axis_w - 18.0;
+    let mut y = top;
+    for &i in items {
+        y = if matches!(turn.blocks[i], TurnBlock::Prose(_)) {
+            render_narration(scene, pal, measurer, turn, &[i], x0, y, w)
+        } else {
+            render_step(scene, pal, measurer, turn, i, &[], x0, y, w, fold, now_ms)
+        };
+    }
+    let rail_h = y - 6.0 - (top + 2.0);
+    if rail_h > 0.0 {
+        scene.fill_rect(Rect::new(axis_x + 5.0, top + 2.0, 1.0, rail_h), pal.line, 0.0);
+    }
+    y
+}
+
+/// Draws `+A −D` with its right edge at `right`. Returns the left edge.
+fn draw_change_counts(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasurer, added: usize, removed: usize, right: f32, cy: f32) -> f32 {
+    let tm = TypeRole::Mono.metrics();
+    let mut rx = right;
+    for (text, color, show) in [(format!("−{removed}"), pal.red, removed > 0), (format!("+{added}"), pal.green, added > 0)] {
+        if !show {
+            continue;
+        }
+        if rx < right {
+            rx -= 6.0;
+        }
+        let w = measurer.measure_width(&text, tm.size, true);
+        scene.text(rx - w, cy - tm.line_height * 0.5, &text, color, tm.size, tm.line_height, true, FontWeight::Regular, false, None);
+        rx -= w;
+    }
+    rx
+}
+
+/// The work row: a run of steps as one line. Its geometry matches a step row.
+#[allow(clippy::too_many_arguments)]
+fn render_work_row(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    seg: &WorkSegment,
+    current: Option<&(String, String)>,
+    turn_node: i64,
+    axis_x: f32,
+    y: f32,
+    axis_w: f32,
+    opened: bool,
+) -> f32 {
+    let row = Rect::new(axis_x - 8.0, y, axis_w + 16.0, 28.0);
+    let payload = format!("{turn_node}:{}", seg.ordinal);
+    let hit_id = format!("turn:toggle_work:{payload}");
+    let motion = scene.motion(&hit_id);
+    scene.mark_hit_styled(&hit_id);
+    if motion.hover > 0.0 {
+        scene.fill_rect(row, pal.hover.faded(motion.hover), R_CHIP);
+    }
+    let ui_tm = TypeRole::Ui.metrics();
+    let mono_tm = TypeRole::Mono.metrics();
+    let meta_tm = TypeRole::mono_meta();
+    let cy = row.y + 14.0;
+    scene.icon(
+        if opened { IconId::ChevDown } else { IconId::ChevRight },
+        Rect::new(axis_x, cy - 6.5, 11.0, 11.0),
+        pal.fg3,
+        ICON_STROKE,
+    );
+    scene.icon(IconId::Steps, Rect::new(axis_x + 18.0, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
+    let mut lx = axis_x + 40.0;
+    let count = seg.steps.to_string();
+    scene.text(lx, cy - mono_tm.line_height * 0.5, &count, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+    lx += measurer.measure_width(&count, mono_tm.size, true) + 4.0;
+    scene.text(lx, cy - ui_tm.line_height * 0.5, "steps", pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
+    lx += measurer.measure_width("steps", ui_tm.size, false) + 10.0;
+
+    // Right side, from the edge inward: time, failures, then the change pill.
+    let mut rx = axis_x + axis_w;
+    if let Some(ms) = seg.duration_ms {
+        let t = format_duration_ms(ms);
+        let tw = measurer.measure_width(&t, meta_tm.size, true);
+        scene.text(rx - tw, cy - meta_tm.line_height * 0.5, &t, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+        rx -= tw + 10.0;
+    }
+    if seg.failed > 0 {
+        if seg.failed > 1 {
+            let n = seg.failed.to_string();
+            let nw = measurer.measure_width(&n, meta_tm.size, true);
+            scene.text(rx - nw, cy - meta_tm.line_height * 0.5, &n, pal.red, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+            rx -= nw + 4.0;
+        }
+        scene.icon(IconId::X, Rect::new(rx - 13.0, cy - 6.5, 13.0, 13.0), pal.red, ICON_STROKE);
+        rx -= 13.0 + 10.0;
+    }
+    let mut pill: Option<(Rect, String)> = None;
+    if seg.added > 0 || seg.removed > 0 {
+        let path = seg.first_changed_path.clone().unwrap_or_default();
+        let pill_id = format!("topbar:changes:{path}");
+        let pm = scene.motion(&pill_id);
+        scene.mark_hit_styled(&pill_id);
+        let inner_r = rx - 6.0;
+        // Measure first, then paint the hover fill under the text.
+        let probe_w = {
+            let tm = TypeRole::Mono.metrics();
+            let a = if seg.added > 0 { measurer.measure_width(&format!("+{}", seg.added), tm.size, true) } else { 0.0 };
+            let d = if seg.removed > 0 { measurer.measure_width(&format!("−{}", seg.removed), tm.size, true) } else { 0.0 };
+            a + d + if seg.added > 0 && seg.removed > 0 { 6.0 } else { 0.0 }
+        };
+        let rect = Rect::new(inner_r - probe_w - 6.0, cy - 10.0, probe_w + 12.0, 20.0);
+        if pm.hover > 0.0 {
+            scene.fill_rect(rect, pal.hover.faded(pm.hover), R_CHIP);
+        }
+        draw_change_counts(scene, pal, measurer, seg.added, seg.removed, inner_r, cy);
+        rx = rect.x - 10.0;
+        pill = Some((rect, path));
+    }
+    if let Some((tool, arg)) = current {
+        let avail = rx - lx;
+        if avail > 24.0 {
+            let shown_tool = truncate_end(measurer, tool, ui_tm.size, false, avail);
+            let tool_w = measurer.measure_width(&shown_tool, ui_tm.size, false);
+            scene.text(lx, cy - ui_tm.line_height * 0.5, shown_tool, pal.fg3, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
+            let ax = lx + tool_w + 6.0;
+            if !arg.is_empty() && rx - ax > 24.0 {
+                let shown = truncate_end(measurer, arg, mono_tm.size, true, rx - ax);
+                scene.text(ax, cy - mono_tm.line_height * 0.5, shown, pal.fg3, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+            }
+        }
+    }
+    hit(scene, row, "turn:toggle_work", payload);
+    if let Some((rect, path)) = pill {
+        hit(scene, rect, "topbar:changes", path);
     }
     row.bottom()
 }
@@ -770,6 +1309,9 @@ fn render_thought_row(
 fn tool_icon(tool: &str) -> IconId {
     match tool {
         "read" => IconId::Eye,
+        "bash" => IconId::Terminal,
+        "edit" => IconId::Pencil,
+        "write" => IconId::FilePlus,
         "history" => IconId::Clock,
         "set_title" => IconId::Pencil,
         "send" | "start_member" | "wait_for" => IconId::Team,
@@ -788,6 +1330,7 @@ fn render_tool_row(
     y: f32,
     axis_w: f32,
     expanded: bool,
+    expandable: bool,
     now_ms: u64,
 ) -> f32 {
     let row = Rect::new(axis_x - 8.0, y, axis_w + 16.0, 28.0);
@@ -796,7 +1339,6 @@ fn render_tool_row(
     let meta_tm = TypeRole::mono_meta();
     let cy = row.y + 14.0;
     let mut lx = axis_x;
-    let expandable = !step.output.is_empty();
     if expandable {
         scene.icon(
             if expanded { IconId::ChevDown } else { IconId::ChevRight },
@@ -812,12 +1354,18 @@ fn render_tool_row(
     scene.text(lx, cy - ui_tm.line_height * 0.5, &step.tool, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
     lx += measurer.measure_weighted(&step.tool, ui_tm.size, false, FontWeight::Medium) + 8.0;
 
-    // Right status: spinner while running, the failure mark, then the measured time.
+    // Right status: spinner while running, the failure mark, the changed lines, then the time.
     let mut rx = axis_x + axis_w;
-    if !step.elapsed.is_empty() {
-        let ew = measurer.measure_width(&step.elapsed, meta_tm.size, true);
-        scene.text(rx - ew, cy - meta_tm.line_height * 0.5, &step.elapsed, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+    if let Some(ms) = step.duration_ms {
+        let elapsed = format_duration_ms(ms);
+        let ew = measurer.measure_width(&elapsed, meta_tm.size, true);
+        scene.text(rx - ew, cy - meta_tm.line_height * 0.5, &elapsed, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
         rx -= ew + 8.0;
+    }
+    if let Some(change) = &step.changed
+        && (change.added > 0 || change.removed > 0)
+    {
+        rx = draw_change_counts(scene, pal, measurer, change.added, change.removed, rx, cy) - 10.0;
     }
     match step.status {
         ToolStatus::Running => {
@@ -838,17 +1386,22 @@ fn render_tool_row(
             scene.text(lx, cy - mono_tm.line_height * 0.5, shown, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
         }
     }
-    if expandable {
+    if let Some(change) = &step.changed {
+        hit(scene, row, "topbar:changes", &change.path);
+    } else if expandable {
         hit(scene, row, "turn:toggle_step", step.node_id.to_string());
     }
     row.bottom()
 }
 
+/// Output well of an open step: the first lines, or for a command the last lines.
+#[allow(clippy::too_many_arguments)]
 fn render_tool_output(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
     output: &str,
+    tail: bool,
     x: f32,
     y: f32,
     w: f32,
@@ -856,21 +1409,27 @@ fn render_tool_output(
     const MAX_LINES: usize = 14;
     let mono_tm = TypeRole::Mono.metrics();
     let lines: Vec<&str> = output.lines().collect();
-    let shown = lines.len().min(MAX_LINES);
-    let more = lines.len().saturating_sub(MAX_LINES);
-    let h = 12.0 + (shown.max(1) as f32) * 20.0 + if more > 0 { 20.0 } else { 0.0 };
+    let hidden = lines.len().saturating_sub(MAX_LINES);
+    let shown: &[&str] = if tail { &lines[hidden..] } else { &lines[..lines.len() - hidden] };
+    let note = (hidden > 0).then(|| if tail { format!("{hidden} earlier lines") } else { format!("{hidden} more lines") });
+    let note_h = if note.is_some() { 20.0 } else { 0.0 };
+    let h = 12.0 + (shown.len().max(1) as f32) * 20.0 + note_h;
     let card = Rect::new(x, y + 2.0, w, h);
     scene.fill_rect(card, pal.well, R_CHIP);
     scene.stroke_rect(card, pal.line, 1.0, R_CHIP, false);
     scene.push_clip(card.inset(1.0, 1.0));
-    for (idx, line) in lines.iter().take(MAX_LINES).enumerate() {
-        let ly = card.y + 6.0 + (idx as f32) * 20.0;
+    let mut ly = card.y + 6.0;
+    if tail && let Some(n) = &note {
+        scene.text(card.x + 12.0, ly, n, pal.fg3, 12.0, 20.0, false, FontWeight::Regular, false, None);
+        ly += 20.0;
+    }
+    for line in shown {
         let clipped = truncate_end(measurer, line, mono_tm.size, true, w - 24.0);
         scene.text(card.x + 12.0, ly, clipped, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+        ly += 20.0;
     }
-    if more > 0 {
-        let ly = card.y + 6.0 + (shown as f32) * 20.0;
-        scene.text(card.x + 12.0, ly, format!("{more} more lines"), pal.fg3, 12.0, 20.0, false, FontWeight::Regular, false, None);
+    if !tail && let Some(n) = &note {
+        scene.text(card.x + 12.0, ly, n, pal.fg3, 12.0, 20.0, false, FontWeight::Regular, false, None);
     }
     scene.pop_clip();
     card.bottom() + 6.0
@@ -1232,5 +1791,205 @@ fn render_stream_card(
 
             card.bottom()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    enum B {
+        T,
+        Live,
+        Text(&'static str),
+        Tool(&'static str, ToolStatus, bool),
+        Approval,
+        Error,
+    }
+
+    fn turn(spec: &[B], is_live: bool) -> StreamTurn {
+        let blocks = spec
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let id = i as i64 + 10;
+                match b {
+                    B::T | B::Live => TurnBlock::Thought { node_id: id, duration_ms: Some(100), detail: "why".to_owned(), live: matches!(b, B::Live) },
+                    B::Text(text) => TurnBlock::Prose((*text).to_owned()),
+                    B::Tool(tool, status, edits) => TurnBlock::Tool(ToolStep {
+                        node_id: id,
+                        tool: (*tool).to_owned(),
+                        summary: "arg".to_owned(),
+                        status: *status,
+                        duration_ms: Some(50),
+                        output: "out".to_owned(),
+                        changed: edits.then(|| ChangedFile { path: format!("f{i}.rs"), added: 3, removed: 1 }),
+                    }),
+                    B::Approval => TurnBlock::Card(StreamCard::Approval {
+                        approval_id: "a".to_owned(),
+                        who: "bash".to_owned(),
+                        scope_tags: Vec::new(),
+                        command: "rm".to_owned(),
+                        armed: true,
+                    }),
+                    B::Error => TurnBlock::Card(StreamCard::ErrorRecovery { reason: "r".to_owned(), code: String::new(), has_image: false }),
+                }
+            })
+            .collect::<Vec<_>>();
+        StreamTurn {
+            node_id: 1,
+            is_fork: false,
+            is_live,
+            is_error: false,
+            is_approval: spec.iter().any(|b| matches!(b, B::Approval)),
+            recipient: None,
+            picked_up: false,
+            prompt: "p".to_owned(),
+            attachments: Vec::new(),
+            sibling_idx: 1,
+            sibling_total: 1,
+            ends_ms: vec![0; blocks.len()],
+            blocks,
+            start_ms: 0,
+            show_caret: false,
+            caret_alpha: 0.0,
+            receipt: None,
+        }
+    }
+
+    fn name(turn: &StreamTurn, i: usize) -> String {
+        match &turn.blocks[i] {
+            TurnBlock::Thought { .. } => "T".to_owned(),
+            TurnBlock::Prose(text) => text.clone(),
+            TurnBlock::Tool(step) => step.tool.clone(),
+            TurnBlock::Card(StreamCard::Approval { .. }) => "approval".to_owned(),
+            TurnBlock::Card(StreamCard::ErrorRecovery { .. }) => "error".to_owned(),
+            other => format!("{other:?}"),
+        }
+    }
+
+    /// What a reader sees for a turn, one entry per piece.
+    fn visible(turn: &StreamTurn) -> Vec<String> {
+        layout_turn(turn)
+            .into_iter()
+            .map(|piece| match piece {
+                TurnPiece::Block(i) => name(turn, i),
+                TurnPiece::Step { idx, narration, tail, .. } => {
+                    let mut s = format!("row {}", name(turn, idx));
+                    for i in narration {
+                        s.push_str(&format!(" +{}", name(turn, i)));
+                    }
+                    if let Some(t) = tail {
+                        s.push_str(&format!(" below:{}", name(turn, t)));
+                    }
+                    s
+                }
+                TurnPiece::Work(seg) => {
+                    let mut s = format!("{} steps", seg.steps);
+                    if let Some((tool, arg)) = &seg.current {
+                        s.push_str(&format!(" now:{tool} {arg}"));
+                    }
+                    if seg.added + seg.removed > 0 {
+                        s.push_str(&format!(" +{} −{}", seg.added, seg.removed));
+                    }
+                    if seg.failed > 0 {
+                        s.push_str(&format!(" x{}", seg.failed));
+                    }
+                    if let Some(t) = seg.tail {
+                        s.push_str(&format!(" below:{}", name(turn, t)));
+                    }
+                    s
+                }
+                TurnPiece::Exposed(i) => match exposed_card(&turn.blocks[i]) {
+                    Some(StreamCard::Command { .. }) => "command card".to_owned(),
+                    Some(StreamCard::Diff { .. }) => "diff card".to_owned(),
+                    _ => format!("row {}", name(turn, i)),
+                },
+            })
+            .collect()
+    }
+
+    #[test]
+    fn steps_fold_into_one_row_and_results_stay_visible() {
+        use B::*;
+        use ToolStatus::{Done, Failed, Running};
+        const LONG: &str = "## Plan\n\n- one\n- two";
+        let cases: Vec<(&str, Vec<B>, bool, Vec<&str>)> = vec![
+            ("text only", vec![Text("answer")], false, vec!["answer"]),
+            ("one thought", vec![T, Text("answer")], false, vec!["row T", "answer"]),
+            ("a run of steps", vec![T, Text("look"), Tool("bash", Done, false), T, Tool("read", Done, false), Text("answer")], false,
+                vec!["4 steps", "answer"]),
+            ("narration opens with its single step", vec![Text("look"), Tool("read", Done, false), Text("answer")], false,
+                vec!["row read +look", "answer"]),
+            ("edits and failures show on the row", vec![T, Tool("edit", Done, true), Tool("edit", Done, true), Tool("bash", Failed, false),
+                Tool("bash", Done, false), Text("answer")], false, vec!["5 steps +6 −2 x1", "answer"]),
+            ("long text between steps splits them", vec![T, Tool("read", Done, false), Text(LONG), Tool("bash", Done, false), Text("answer")], false,
+                vec!["2 steps", LONG, "row bash", "answer"]),
+            ("a turn without text shows its last step", vec![T, Tool("read", Done, false), Tool("bash", Done, false)], false,
+                vec!["2 steps", "command card"]),
+            ("one step before the last", vec![T, Tool("bash", Done, false)], false, vec!["row T", "command card"]),
+            ("a failed run keeps its error card", vec![T, Tool("read", Done, false), Error], false, vec!["2 steps", "error"]),
+            ("an approval never folds", vec![T, Tool("read", Done, false), Text("next I delete it"), Approval], false,
+                vec!["2 steps below:next I delete it", "approval"]),
+            ("a live row names the running step", vec![T, Text("run it"), Tool("bash", Running, false)], true,
+                vec!["2 steps now:bash arg below:run it"]),
+            ("a live thought", vec![Tool("read", Done, false), Live], true, vec!["2 steps now:Thinking "]),
+            ("a written file without text", vec![T, Tool("write", Done, true)], false, vec!["row T", "diff card"]),
+        ];
+        for (label, spec, live, want) in cases {
+            let t = turn(&spec, live);
+            assert_eq!(visible(&t), want, "{label}");
+        }
+    }
+
+    #[test]
+    fn a_segment_keeps_its_index_when_the_run_ends() {
+        use B::*;
+        let live = turn(&[T, Text("run it"), Tool("bash", ToolStatus::Running, false)], true);
+        let done = turn(&[T, Text("run it"), Tool("bash", ToolStatus::Done, false), Text("## Done\n\n- ok")], false);
+        let ordinal = |t: &StreamTurn| layout_turn(t).into_iter().find_map(|p| match p {
+            TurnPiece::Work(seg) => Some(seg.ordinal),
+            _ => None,
+        });
+        assert_eq!(ordinal(&live), Some(0));
+        assert_eq!(ordinal(&done), Some(0), "an opened row stays open after the run ends");
+    }
+
+    #[test]
+    fn a_work_row_shows_wall_time_or_the_measured_steps() {
+        use B::*;
+        let mut t = turn(&[T, Tool("read", ToolStatus::Done, false), Text("answer")], false);
+        let seg = |t: &StreamTurn| layout_turn(t).into_iter().find_map(|p| match p {
+            TurnPiece::Work(seg) => Some(seg),
+            _ => None,
+        });
+        assert_eq!(seg(&t).and_then(|s| s.duration_ms), Some(150), "without timestamps the measured steps add up");
+        t.start_ms = 1_000;
+        t.ends_ms = vec![1_400, 1_900, 2_500];
+        assert_eq!(seg(&t).and_then(|s| s.duration_ms), Some(900), "from the prompt to the last step");
+        t.is_live = true;
+        assert_eq!(seg(&t).and_then(|s| s.duration_ms), None, "a live row shows no time");
+    }
+
+    #[test]
+    fn short_text_is_one_plain_paragraph() {
+        assert!(is_short_text("I look at the folder first."));
+        assert!(!is_short_text("one\n\ntwo"));
+        assert!(!is_short_text("- item"));
+        assert!(!is_short_text("1. item"));
+        assert!(!is_short_text("| a |"));
+        assert!(!is_short_text(&"x".repeat(161)));
+    }
+
+    #[test]
+    fn a_live_step_name_changes_at_most_every_hold_period() {
+        let mut fold = StreamFold::default();
+        let key = (1, 0);
+        let a = Some(("bash".to_owned(), "ls".to_owned()));
+        let b = Some(("read".to_owned(), "a".to_owned()));
+        assert_eq!(fold.hold_current(key, a.clone(), 1_000), a);
+        assert_eq!(fold.hold_current(key, b.clone(), 1_100), a);
+        assert_eq!(fold.hold_current(key, b.clone(), 1_200), b);
+        assert_eq!(fold.hold_current(key, None, 1_300), None);
     }
 }

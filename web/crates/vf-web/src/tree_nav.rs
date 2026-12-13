@@ -84,7 +84,8 @@ pub fn build_tree_rows(state: &ClientState, filter: TreeFilter) -> Vec<TreeRowMo
         .rev()
         .map(|&id| (id, 0, id, None))
         .collect();
-    let mut generations = BTreeSet::new();
+    let mut steps_in_turn = 0;
+    let mut previous_kind: Option<NodeKind> = None;
     let mut visited = BTreeSet::new();
     while let Some((id, depth, rail, from_fork)) = stack.pop() {
         if !visited.insert(id) {
@@ -127,14 +128,18 @@ pub fn build_tree_rows(state: &ClientState, filter: TreeFilter) -> Vec<TreeRowMo
                     && !previous.branch_point
                     && previous.branch_labels.is_empty()
             });
+        // Steps count the rows a turn shows: each tool call, and each run of reasoning.
         let steps = if filter == TreeFilter::Turns {
             if !continues_turn {
-                generations.clear();
+                steps_in_turn = 0;
+                previous_kind = None;
             }
-            if let Some(generation) = model_generation(node, state) {
-                generations.insert(generation);
+            let new_thought = node.kind == NodeKind::Reasoning && previous_kind != Some(NodeKind::Reasoning);
+            if node.kind == NodeKind::ToolCall || new_thought {
+                steps_in_turn += 1;
             }
-            generations.len()
+            previous_kind = Some(node.kind);
+            steps_in_turn
         } else {
             0
         };
@@ -180,13 +185,6 @@ fn tool_batch(node: &Node, state: &ClientState) -> Option<i64> {
             .and_then(|id| state.nodes.get(&id))
             .and_then(|call| call.gen_id),
         _ => None,
-    }
-}
-
-fn model_generation(node: &Node, state: &ClientState) -> Option<i64> {
-    match node.kind {
-        NodeKind::Assistant | NodeKind::Reasoning => node.gen_id,
-        _ => tool_batch(node, state),
     }
 }
 
@@ -772,7 +770,8 @@ mod tests {
                 .iter()
                 .map(|row| (row.node_id, row.depth, row.steps))
                 .collect::<Vec<_>>(),
-            [(6, 0, 2), (15, 1, 1), (12, 0, 2)],
+            [(6, 0, 2), (15, 1, 0), (12, 0, 1)],
+            "steps count tool calls and runs of reasoning, not replies",
         );
         assert_eq!(turns[0].summary, "Review files");
         assert_eq!(turns[0].node_ids, [1, 2, 3, 4, 5, 6]);

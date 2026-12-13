@@ -473,11 +473,11 @@ pub fn render_workbench_frame(
             if app.demo.active {
                 app.demo.turns.clone()
             } else {
-                build_stream_turns(&app.state, &app.expanded_diffs, app.now_ms)
+                build_stream_turns(&app.state, app.now_ms)
             }
             #[cfg(not(feature = "visual-fixture"))]
             {
-                build_stream_turns(&app.state, &app.expanded_diffs, app.now_ms)
+                build_stream_turns(&app.state, app.now_ms)
             }
         };
 
@@ -497,7 +497,7 @@ pub fn render_workbench_frame(
             &turns,
             app.hovered_turn,
             app.turn_menu,
-            &app.expanded_steps,
+            &mut app.fold,
             &mut app.turn_tops,
             app.now_ms,
             narrow,

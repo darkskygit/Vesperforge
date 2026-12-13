@@ -13,7 +13,8 @@ use crate::pulse::{PulseState, TelemetryTracker};
 use crate::rail::short_session_title;
 use crate::state::{CacheProbeStatus, ClientState, ExecOverlay, SessionStatus};
 use crate::stream::{
-    BentoAgentCard, StreamAttachment, StreamCard, StreamTurn, ToolStatus, ToolStep, TurnBlock,
+    BentoAgentCard, ChangedFile, StreamAttachment, StreamCard, StreamTurn, ToolStatus, ToolStep,
+    TurnBlock,
 };
 use crate::tokens::format_relative_time;
 use crate::topbar::TopbarChanges;
@@ -172,11 +173,7 @@ pub fn build_pulse_state(
 
 /// Projects `ClientState` active branch nodes into 2026 `StreamTurn`s. Each turn keeps its
 /// reasoning, text and tool calls in path order, so a reply reads the way the run went.
-pub fn build_stream_turns(
-    state: &ClientState,
-    expanded_diffs: &BTreeSet<String>,
-    now_ms: u64,
-) -> Vec<StreamTurn> {
+pub fn build_stream_turns(state: &ClientState, now_ms: u64) -> Vec<StreamTurn> {
     let nodes = state.active_branch_path();
     let active_bid = state.active_branch_id().unwrap_or("main");
     let active_run = state.active_runs.get(active_bid);
@@ -217,6 +214,8 @@ pub fn build_stream_turns(
                     sibling_idx: sib_idx,
                     sibling_total: sibs,
                     blocks: Vec::new(),
+                    start_ms: node.created_ms,
+                    ends_ms: Vec::new(),
                     show_caret: false,
                     caret_alpha: 0.0,
                     receipt: None,
@@ -230,20 +229,31 @@ pub fn build_stream_turns(
                         .and_then(|m| m.get("duration_ms"))
                         .and_then(serde_json::Value::as_u64);
                     push_thought(&mut turn.blocks, node.id, duration, &node.body, false);
+                    note_end(turn, node.created_ms);
                 }
             }
             NodeKind::ToolCall => {
                 if let Some(turn) = current.as_mut() {
-                    let block = tool_block(state, node, expanded_diffs);
+                    let block = tool_block(state, node);
                     if matches!(block, TurnBlock::Card(StreamCard::Approval { .. })) {
                         turn.is_approval = true;
                     }
                     turn.blocks.push(block);
+                    note_end(turn, node.created_ms);
+                }
+            }
+            NodeKind::ToolResult => {
+                if let Some(turn) = current.as_mut() {
+                    note_end(turn, node.created_ms);
                 }
             }
             NodeKind::Assistant => {
                 if let Some(turn) = current.as_mut() {
+                    let before = turn.blocks.len();
                     push_prose(&mut turn.blocks, &node.body);
+                    if turn.blocks.len() > before || !node.body.trim().is_empty() {
+                        note_end(turn, node.created_ms);
+                    }
                 }
             }
             // Config / PluginStatePatch noise is suppressed from the main timeline per `r2-carbon.md` §3.4.
@@ -281,10 +291,23 @@ pub fn build_stream_turns(
             }
         }
         let _ = now_ms;
+        note_end(&mut last, 0);
         turns.push(last);
     }
 
     turns
+}
+
+/// Records when the newest block's last node was stored. A merged node extends its block.
+fn note_end(turn: &mut StreamTurn, created_ms: i64) {
+    while turn.ends_ms.len() + 1 < turn.blocks.len() {
+        turn.ends_ms.push(0);
+    }
+    if turn.ends_ms.len() < turn.blocks.len() {
+        turn.ends_ms.push(created_ms);
+    } else if let Some(last) = turn.ends_ms.last_mut() {
+        *last = (*last).max(created_ms);
+    }
 }
 
 /// Adds reasoning to a reply. Reasoning right after reasoning joins it, so one pause of the
@@ -363,11 +386,7 @@ fn tool_summary(details: &serde_json::Value, args: Option<&serde_json::Value>) -
         .unwrap_or_default()
 }
 
-fn tool_block(
-    state: &ClientState,
-    node: &vf_harness_proto::tree::Node,
-    expanded_diffs: &BTreeSet<String>,
-) -> TurnBlock {
+fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node) -> TurnBlock {
     use vf_harness_proto::tree::ExecStatus;
     let meta_tool = node
         .meta
@@ -382,8 +401,9 @@ fn tool_block(
             tool: meta_tool.to_owned(),
             summary: tool_summary(&serde_json::Value::Null, meta_args),
             status: ToolStatus::Running,
-            elapsed: String::new(),
+            duration_ms: None,
             output: String::new(),
+            changed: None,
         });
     };
     if let Some(approval) = &exec.pending_approval {
@@ -413,54 +433,28 @@ fn tool_block(
         || exec.denial_reason.is_some()
         || matches!(exec.record.status, ExecStatus::Failed | ExecStatus::Denied);
     let done = failed || matches!(exec.record.status, ExecStatus::Done | ExecStatus::Unknown);
-    let elapsed = exec
-        .duration_ms
-        .map(crate::stream::format_duration_ms)
-        .unwrap_or_default();
     let edits_file = matches!(exec.tool_name.as_str(), "edit" | "write");
-    if edits_file && !failed && let Some(path) = exec_changed_path(exec) {
-        let (added, removed) = edit_counts(exec);
-        return TurnBlock::Card(StreamCard::Diff {
-            file: ChangedFileSummary {
-                path: path.clone(),
-                status_char: if exec.tool_name == "write" { 'A' } else { 'M' },
-                added,
-                removed,
-                preview_lines: Vec::new(),
-            },
-            more_lines: 0,
-            expanded: expanded_diffs.contains(&path),
+    let changed = (edits_file && !failed)
+        .then(|| exec_changed_path(exec))
+        .flatten()
+        .map(|path| {
+            let (added, removed) = edit_counts(exec);
+            ChangedFile { path, added, removed }
         });
-    }
-    let refused = exec.denial_reason.is_some() || exec.sandbox_failure.is_some();
-    if !refused && let Some(cmd) = exec_command_str(exec).filter(|_| exec.tool_name == "bash") {
-        let tail = exec
-            .raw_output
-            .lines()
-            .rev()
-            .take(5)
-            .map(ToOwned::to_owned)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        return TurnBlock::Card(StreamCard::Command {
-            cmd,
-            passed_label: None,
-            elapsed,
-            running: !done,
-            tail,
-        });
-    }
     let output = exec
         .denial_reason
         .clone()
         .or_else(|| exec.sandbox_failure.clone())
         .unwrap_or_else(|| exec.raw_output.clone());
+    let summary = if exec.tool_name == "bash" && let Some(cmd) = exec_command_str(exec) {
+        cmd
+    } else {
+        tool_summary(&exec.ui_details, exec.record.final_args.as_ref().or(meta_args))
+    };
     TurnBlock::Tool(ToolStep {
         node_id: node.id,
         tool: exec.tool_name.clone(),
-        summary: tool_summary(&exec.ui_details, exec.record.final_args.as_ref().or(meta_args)),
+        summary,
         status: if failed {
             ToolStatus::Failed
         } else if done {
@@ -468,8 +462,9 @@ fn tool_block(
         } else {
             ToolStatus::Running
         },
-        elapsed,
+        duration_ms: exec.duration_ms,
         output,
+        changed,
     })
 }
 

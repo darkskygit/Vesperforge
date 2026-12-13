@@ -511,7 +511,7 @@ pub struct VfWebApp {
     pub turn_menu: Option<i64>,
     /// Top of each prompt in the work stream, relative to the start of the stream content.
     pub turn_tops: Vec<(i64, f32)>,
-    pub expanded_steps: BTreeSet<i64>,
+    pub fold: crate::stream::StreamFold,
     /// Pointer x and drawer width when a drag on the right drawer edge began.
     pub inspector_drag: Option<(f32, f32)>,
     pub permission_menu_open: bool,
@@ -626,7 +626,7 @@ impl VfWebApp {
             hovered_turn: None,
             turn_menu: None,
             turn_tops: Vec::new(),
-            expanded_steps: BTreeSet::new(),
+            fold: crate::stream::StreamFold::default(),
             inspector_drag: None,
             permission_menu_open: false,
             recipient_menu_open: false,
@@ -2992,6 +2992,17 @@ impl VfWebApp {
         }
     }
 
+    /// Opening or closing a row grows the stream below it. Stop following the tail so the row
+    /// the reader clicked stays where it is on screen.
+    fn pin_stream_for_toggle(&mut self) {
+        let scroll = &mut self.transcript_scroll;
+        if scroll.follow_tail {
+            scroll.follow_tail = false;
+            scroll.anchor_id = Some("stream".to_owned());
+            scroll.anchor_offset_in_item = scroll.scroll_y;
+        }
+    }
+
     fn handle_hit_action(&mut self, action: &str, payload: &str, intents: &mut Vec<ClientIntent>) -> bool {
         let session_uid = self
             .state
@@ -4470,10 +4481,21 @@ impl VfWebApp {
                 }
             }
             "turn:toggle_step" => {
-                if let Ok(nid) = payload.parse::<i64>()
-                    && !self.expanded_steps.insert(nid)
+                if let Ok(nid) = payload.parse::<i64>() {
+                    self.pin_stream_for_toggle();
+                    if !self.fold.steps.insert(nid) {
+                        self.fold.steps.remove(&nid);
+                    }
+                }
+            }
+            "turn:toggle_work" => {
+                if let Some((turn, seg)) = payload.split_once(':')
+                    && let (Ok(turn), Ok(seg)) = (turn.parse::<i64>(), seg.parse::<usize>())
                 {
-                    self.expanded_steps.remove(&nid);
+                    self.pin_stream_for_toggle();
+                    if !self.fold.work.insert((turn, seg)) {
+                        self.fold.work.remove(&(turn, seg));
+                    }
                 }
             }
             "inspector:resize" => {
@@ -6540,9 +6562,9 @@ mod tests {
 
     #[test]
     fn a_turn_keeps_reasoning_text_and_tool_calls_in_path_order() {
-        use crate::stream::{StreamCard, ToolStatus, TurnBlock};
+        use crate::stream::{ToolStatus, TurnBlock};
         let app = tool_session();
-        let turns = crate::bridge::build_stream_turns(&app.state, &BTreeSet::new(), 0);
+        let turns = crate::bridge::build_stream_turns(&app.state, 0);
         let blocks = &turns[0].blocks;
         let kinds: Vec<String> = blocks
             .iter()
@@ -6550,8 +6572,6 @@ mod tests {
                 TurnBlock::Thought { duration_ms, detail, .. } => format!("thought {duration_ms:?} {detail}"),
                 TurnBlock::Prose(text) => format!("prose {text}"),
                 TurnBlock::Tool(step) => format!("tool {} {} {:?}", step.tool, step.summary, step.status),
-                TurnBlock::Card(StreamCard::Command { cmd, .. }) => format!("command {cmd}"),
-                TurnBlock::Card(StreamCard::Diff { file, .. }) => format!("diff {}", file.path),
                 other => format!("{other:?}"),
             })
             .collect();
@@ -6560,7 +6580,7 @@ mod tests {
             vec![
                 "thought Some(1500) look first".to_owned(),
                 "prose text one".to_owned(),
-                "command ls".to_owned(),
+                format!("tool bash ls {:?}", ToolStatus::Done),
                 "thought None read it\n\nthen answer".to_owned(),
                 format!("tool read a.txt {:?}", ToolStatus::Done),
                 "prose | a | b |\n|---|---|\n| **x** | y |".to_owned(),
@@ -6568,21 +6588,38 @@ mod tests {
             "adjacent reasoning joins, a read is a tool row and never a diff"
         );
         let mut app = tool_session();
-        let frame = app.render_frame(1440.0, 900.0, 1.0);
-        let texts: Vec<(&str, f32)> = frame
-            .scene
-            .commands
-            .iter()
-            .filter_map(|c| match c {
-                vf_gpui::scene::DrawCommand::Text { text, y, .. } => Some((text.as_str(), *y)),
-                _ => None,
-            })
-            .collect();
-        let y_of = |needle: &str| texts.iter().find(|(t, _)| *t == needle).map(|(_, y)| *y).unwrap_or_else(|| panic!("{needle} not drawn: {texts:?}"));
-        let order = [y_of("Thought 1.5s"), y_of("text one"), y_of("ls"), y_of("Thought"), y_of("read"), y_of("x")];
-        assert!(order.windows(2).all(|w| w[0] < w[1]), "blocks paint in path order: {order:?}");
+        let draw = |app: &mut VfWebApp| -> Vec<(String, f32)> {
+            let frame = app.render_frame(1440.0, 900.0, 1.0);
+            frame
+                .scene
+                .commands
+                .iter()
+                .filter_map(|c| match c {
+                    vf_gpui::scene::DrawCommand::Text { text, y, .. } => Some((text.clone(), *y)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let closed = draw(&mut app);
+        let y_in = |texts: &[(String, f32)], needle: &str| texts.iter().find(|(t, _)| t == needle).map(|(_, y)| *y);
+        let steps_y = y_in(&closed, "steps").unwrap_or_else(|| panic!("no work row: {closed:?}"));
+        assert!(y_in(&closed, "4").is_some_and(|y| (y - steps_y).abs() <= 1.0), "the row counts four steps");
+        assert!(steps_y < y_in(&closed, "x").unwrap_or(0.0), "the row sits above the answer");
+        for hidden in ["Thought 1.5s", "text one", "ls", "read"] {
+            assert!(y_in(&closed, hidden).is_none(), "{hidden} folds into the row");
+        }
+        let mut intents = Vec::new();
+        assert!(app.handle_hit_action("turn:toggle_work", "1:0", &mut intents));
+        let texts = draw(&mut app);
+        let y_of = |needle: &str| y_in(&texts, needle).unwrap_or_else(|| panic!("{needle} not drawn: {texts:?}"));
+        let order = [y_of("steps"), y_of("Thought 1.5s"), y_of("text one"), y_of("ls"), y_of("Thought"), y_of("read"), y_of("x")];
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "steps open in path order: {order:?}");
         assert!(!texts.iter().any(|(t, _)| t.contains("**") || t.contains("|---") || *t == "Thought 1s"));
-        assert!(!frame.scene.hit_regions.iter().any(|h| h.action == "diff:revert_file"), "no tool here edits a file");
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        assert!(!frame.scene.hit_regions.iter().any(|h| h.action == "diff:revert_file" || h.action == "topbar:changes" && h.payload == "a.txt"),
+            "no tool here edits a file");
+        app.handle_hit_action("turn:toggle_work", "1:0", &mut intents);
+        assert!(y_in(&draw(&mut app), "ls").is_none(), "a second click folds the steps again");
     }
 
     #[test]
@@ -6695,7 +6732,10 @@ mod tests {
             ("branch map", false, |a| a.right_stage = crate::inspector::RightStageMode::Map),
             ("palette", false, |a| a.command_palette_open = true),
             ("row menu", false, |a| a.sessions.menu = Some("rich".to_owned())),
-            ("expanded step", false, |a| { a.expanded_steps.insert(2); }),
+            ("open steps", false, |a| {
+                a.fold.work.insert((1, 0));
+                a.fold.steps.insert(2);
+            }),
             ("toast", false, |a| a.state.toast = Some(ToastMessage { text: "note".to_owned(), tone: Tone::Default })),
             ("host menu", false, |a| a.host_menu_open = true),
             ("trail tab", false, |a| a.right_stage = crate::inspector::RightStageMode::Trail),
@@ -6738,7 +6778,7 @@ mod tests {
             "composer:attach", "topbar:details", "topbar:cmdk", "topbar:sidebar", "error:switch_model",
             "error:edit_prompt", "error:remove_image_retry", "turn:copy", "sessions:menu", "composer:select_model",
             "composer:set_permission", "inspector:tab", "map:pin", "tree:checkout", "prose:link", "prose:copy_code",
-            "team:open_create", "turn:scroll_to"] {
+            "team:open_create", "turn:scroll_to", "turn:toggle_work", "turn:toggle_step"] {
             assert!(seen.iter().any(|(a, _)| a == action), "no scene renders {action}");
         }
     }

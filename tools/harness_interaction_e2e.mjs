@@ -178,6 +178,43 @@ function modelServer(state) {
       state.requests.push(input);
       const last = JSON.stringify(input.messages?.at(-1)?.content ?? "");
       const lastUser = JSON.stringify(input.messages?.filter(m => m.role === "user").at(-1)?.content ?? "");
+      // Scripted turns: each step streams optional reasoning and text, then one call or the end.
+      const script = lastUser.includes("EDITS") ? [
+        { think: "Write the notes, then run the check.", call: ["write", { path: "notes.txt", content: "one\ntwo\n" }] },
+        { call: ["bash", { command: "echo checking; exit 3" }] },
+        { text: "EDITS_DONE 写好了 `notes.txt`，检查命令失败了一次。" },
+      ] : lastUser.includes("ONE") ? [
+        { call: ["read", { path: "fixture.txt" }] },
+        { text: "ONE_DONE 里面只有一行 `before`。" },
+      ] : lastUser.includes("SLOW") ? [
+        { think: "Run the slow check.", text: "SLOW_NOTE 我先跑一下慢命令。", call: ["bash", { command: "sleep 2; echo slow-done" }] },
+        { text: "SLOW_DONE 跑完了。" },
+      ] : null;
+      if (script) {
+        const userAt = input.messages.findLastIndex(m => m.role === "user");
+        const step = script[input.messages.slice(userAt).filter(m => m.role === "tool").length] ?? script.at(-1);
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        let first = true;
+        const chunk = (delta, finish_reason) => {
+          res.write(`data: ${JSON.stringify({
+            id: `fixture-${state.requests.length}`, object: "chat.completion.chunk",
+            choices: [{ index: 0, delta: first ? { role: "assistant", ...delta } : delta, finish_reason }],
+            usage: finish_reason ? { prompt_tokens: 3300, completion_tokens: 20, total_tokens: 3320 } : undefined,
+          })}\n\n`);
+          first = false;
+        };
+        if (step.think) for (const part of step.think.split(" ")) { chunk({ reasoning_content: part + " " }, null); await delay(40); }
+        if (step.text) chunk({ content: step.text }, null);
+        if (step.call) {
+          chunk({ tool_calls: [{ index: 0, id: `fixture-${step.call[0]}-${state.requests.length}`, type: "function",
+            function: { name: step.call[0], arguments: JSON.stringify(step.call[1]) } }] }, null);
+          chunk({}, "tool_calls");
+        } else {
+          chunk({}, "stop");
+        }
+        res.end("data: [DONE]\n\n");
+        return;
+      }
       if (lastUser.includes("TOOLS")) {
         // Three steps: reasoning, text and `bash`. Then reasoning and `read`. Then the final text.
         const userAt = input.messages.findLastIndex(m => m.role === "user");
@@ -635,10 +672,24 @@ async function main() {
     await open(toolSession);
     await until("final reply on canvas", () => hasText("FINAL_TWO"), 8000).catch(() => null);
     await delay(400);
+    // Closed by default: one 28 px row above the answer, no step on canvas.
+    const closedBoxes = await textBoxes();
+    const stepsBox = closedBoxes.find(b => b.text === "steps");
+    const countBox = closedBoxes.find(b => b.text === "4" && stepsBox && Math.abs(b.y + 10 - (stepsBox.y + 9)) < 4);
+    const finalY = closedBoxes.find(b => b.text.includes("FINAL_TWO"))?.y ?? NaN;
+    const workRow = await hit("turn:toggle_work");
+    check(Boolean(stepsBox && countBox) && stepsBox.y < finalY, `a finished turn folds its steps into "4 steps" above the answer (${stepsBox?.y} < ${finalY})`);
+    check(workRow?.rect.h === 28, `the work row is one 28 px line (${workRow?.rect.h})`);
+    const leaked = closedBoxes.filter(b => b.y < finalY && (/^Thought|^Thinking/.test(b.text) || b.text.includes("TEXT_ONE") || b.text === "ls" || b.text === "read"));
+    check(leaked.length === 0, `no step or narration shows while folded (${JSON.stringify(leaked.map(b => b.text))})`);
+    await shot("collapsed");
+    await click("turn:toggle_work");
+    await delay(200);
     const boxes = await textBoxes();
     const yOf = pred => boxes.find(pred)?.y ?? NaN;
     const thoughts = boxes.filter(b => /^Thought/.test(b.text));
     const order = [
+      ["summary", yOf(b => b.text === "steps")],
       ["thought1", thoughts[0]?.y ?? NaN],
       ["text1", yOf(b => b.text.includes("TEXT_ONE"))],
       ["bash", yOf(b => b.text === "ls")],
@@ -648,9 +699,21 @@ async function main() {
     ];
     log(`  order ${JSON.stringify(order)}`);
     check(order.every(([, y]) => Number.isFinite(y)) && order.every(([, y], i) => i === 0 || order[i - 1][1] < y),
-      "thought1 < text1 < bash < thought2 < read < final text");
+      "opened: summary < thought1 < text1 < bash < thought2 < read < final text");
     check(thoughts.length === 2 && thoughts.every(t => /^Thought( \d+(\.\d)?s)?$/.test(t.text)) && thoughts[0].text !== "Thought",
       `thought rows show measured time only: ${JSON.stringify(thoughts.map(t => t.text))}`);
+    const bashNode = toolSnap.nodes.find(n => n.kind === "tool_call" && n.meta?.tool === "bash");
+    await click("turn:toggle_step", String(bashNode?.id));
+    await until("bash output", () => hasText("[exit 0]"), 3000).catch(() => null);
+    const outBoxes = await textBoxes();
+    const exitY = outBoxes.find(b => b.text === "[exit 0]")?.y ?? NaN;
+    check(outBoxes.find(b => b.text === "ls")?.y < exitY && exitY < (outBoxes.find(b => /^Thought/.test(b.text) && b.y > exitY)?.y ?? NaN),
+      "a step row opens its own output in place");
+    await shot("expanded");
+    await click("turn:toggle_step", String(bashNode?.id));
+    await click("turn:toggle_work");
+    await delay(200);
+    check(!(await hasText("TEXT_ONE")) && (await hasText("steps")), "a second click folds the steps again");
     check(!(await hits()).some(h => (h.action === "topbar:changes" || h.action === "diff:revert_file") && h.payload === "fixture.txt"),
       "the read call has no Diff chip");
     check(!boxes.some(b => b.text.includes("**") || b.text.includes("|---") || /^#+ /.test(b.text) || b.text.trim() === "|"),
@@ -663,6 +726,66 @@ async function main() {
     const past = boxes.filter(b => b.max == null && b.x1 > streamRight + 0.5);
     check(past.length === 0, `no text runs past the right edge (${JSON.stringify(past.slice(0, 3))})`);
     await shot("tools-markdown");
+
+    // Consequences show on a folded row: changed lines open Changes, a failed command marks it red.
+    const editSession = await api("/v1/sessions", { cwd: workspace });
+    await open(editSession);
+    await sendPrompt("EDITS 写一个文件再跑检查");
+    await waitIdle(editSession, "edit turn done");
+    await open(editSession);
+    await until("edit reply", () => hasText("EDITS_DONE"), 8000).catch(() => null);
+    await delay(300);
+    const editTexts = await texts();
+    const pill = await hit("topbar:changes");
+    const editRow = await hit("turn:toggle_work");
+    const redMarks = await evaluate(`(vfObserved.frame?.scene.commands ?? []).filter(c => c.op === "icon" && c.id === "x" &&
+      c.rect.y >= ${editRow?.rect.y ?? -1} && c.rect.y + c.rect.h <= ${(editRow?.rect.y ?? -1) + (editRow?.rect.h ?? 0)}).length`);
+    log(`  change pill ${JSON.stringify(pill?.payload)} red marks ${redMarks}`);
+    check(editTexts.includes("3") && editTexts.includes("steps") && editTexts.includes("+2") && Boolean(pill),
+      "a folded row with a file write shows +2 as a pill that opens Changes");
+    check(redMarks === 1 && !editTexts.includes("exit 3"), "a failed command marks the folded row with one red cross and stays folded");
+    await shot("edits-folded");
+    await click("turn:toggle_work");
+    await delay(200);
+    const openTexts = await texts();
+    check(openTexts.includes("write") && openTexts.includes("echo checking; exit 3") && openTexts.includes("+2"),
+      "opened, the write row shows its changed lines and the command row its command");
+    await shot("edits-open");
+    await click("topbar:changes", pill?.payload);
+    await delay(300);
+    check((await hits()).some(h => h.action === "diff:revert_file"), "the change pill opens the Changes drawer");
+    await shot("edits-changes");
+    await click("topbar:details");
+    await delay(300);
+    check(!(await hits()).some(h => h.action === "diff:revert_file"), "the inspector button closes the Changes drawer");
+
+    // One step is its own row, never wrapped in a work row.
+    const oneSession = await api("/v1/sessions", { cwd: workspace });
+    await open(oneSession);
+    await sendPrompt("ONE 看看 fixture.txt 写了什么");
+    await waitIdle(oneSession, "single step turn done");
+    await open(oneSession);
+    await until("single step reply", () => hasText("ONE_DONE"), 8000).catch(() => null);
+    await delay(300);
+    check(!(await hit("turn:toggle_work")) && (await texts()).includes("read"), "a single step shows as its own row");
+    await shot("single-step");
+
+    // A live run is one row naming the running step, with the model's last remark below it.
+    const slowSession = await api("/v1/sessions", { cwd: workspace });
+    await open(slowSession);
+    await sendPrompt("SLOW 跑一个慢命令");
+    const liveSeen = await until("live work row", async () => (await texts()).some(t => t.startsWith("sleep 2")), 8000).catch(() => false);
+    const liveTexts = await texts();
+    const liveRow = await hit("turn:toggle_work");
+    check(Boolean(liveSeen) && liveTexts.includes("steps") && liveTexts.some(t => t.includes("SLOW_NOTE")) && liveRow?.rect.h === 28,
+      "a live run is one 28 px row with the running command, and the last remark stays below it");
+    await shot("running");
+    await click("turn:toggle_work");
+    await waitIdle(slowSession, "slow turn done");
+    await until("slow reply", () => hasText("SLOW_DONE"), 5000).catch(() => null);
+    await delay(300);
+    check((await texts()).some(t => /^Thought/.test(t)), "a row opened during the run stays open after it ends");
+    await shot("running-opened-then-done");
 
     // Branches: fork at the first prompt, then read the popover.
     const userNode = toolSnap.nodes.find(n => n.kind === "user");
@@ -752,6 +875,9 @@ async function main() {
     check(Boolean(asked), "in Ask the harness holds the next bash call for a person");
     await until("approval card", () => hit("approval:allow_once"), 5_000).catch(() => null);
     check(Boolean(await hit("approval:allow_once")), "in Ask the next bash call waits for approval");
+    const approvalBox = await hit("approval:allow_once");
+    check(approvalBox && approvalBox.rect.y + approvalBox.rect.h <= 900, "the approval card stays on screen outside any fold");
+    check(await hasText("TEXT_ONE"), "the remark before the held call stays readable above the approval card");
     await shot("permission-ask-approval");
     await click("approval:allow_once");
     log(`  allowed at ${performance.now().toFixed(0)} ms`);
@@ -774,7 +900,8 @@ async function main() {
     await delay(250);
     const escChip = await hit("palette:close");
     const panel = await hit("palette:panel");
-    const inInput = (await textBoxes()).filter(b => escChip && panel && b.x > panel.rect.x && b.x < escChip.rect.x &&
+    // Only the query itself counts: the stream behind the scrim may have any text at that height.
+    const inInput = (await textBoxes()).filter(b => escChip && panel && b.text.includes("TOOLS") && b.x > panel.rect.x && b.x < escChip.rect.x &&
       Math.abs(b.y + 10 - (escChip.rect.y + escChip.rect.h / 2)) < 14);
     check(inInput.length === 0, `the typed query is drawn once, by the input (${JSON.stringify(inInput.map(b => b.text))})`);
     await shot("cmdk-typed");
@@ -799,8 +926,8 @@ async function main() {
     } else {
       check(false, "the tool session row is in the rail");
     }
-    log(`console.error ${state.consoleErrors.length}: ${JSON.stringify(state.consoleErrors.slice(0, 5))}`);
-    log(`pageerror ${state.pageErrors.length}: ${JSON.stringify(state.pageErrors.slice(0, 5))}`);
+    check(state.consoleErrors.length === 0, `console.error ${state.consoleErrors.length}: ${JSON.stringify(state.consoleErrors.slice(0, 5))}`);
+    check(state.pageErrors.length === 0, `pageerror ${state.pageErrors.length}: ${JSON.stringify(state.pageErrors.slice(0, 5))}`);
     log(`mock errors ${JSON.stringify(state.mockErrors)}`);
     log(`hit actions ${JSON.stringify([...new Set((await hits()).map(h => h.action))])}`);
   } catch (error) {

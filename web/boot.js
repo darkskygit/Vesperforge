@@ -178,6 +178,7 @@ const ICON_PATHS = {
   agent: ["M3.5 6A1.5 1.5 0 0 1 5 4.5h6A1.5 1.5 0 0 1 12.5 6v5.5A1.5 1.5 0 0 1 11 13H5a1.5 1.5 0 0 1-1.5-1.5zM8 4.5V2.5M6.25 8.5v1M9.75 8.5v1", ""],
   external: ["M5.5 10.5l5-5M6.5 5.5h4v4", ""],
   maximize: ["M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 2.5L9 7M2.5 13.5L7 9", ""],
+  steps: ["M4 3.2V12.8M8 3.6h5.5M8 8h5.5M8 12.4h5.5", "M2.7 3.6a1.3 1.3 0 1 0 2.6 0a1.3 1.3 0 1 0-2.6 0zM2.7 8a1.3 1.3 0 1 0 2.6 0a1.3 1.3 0 1 0-2.6 0zM2.7 12.4a1.3 1.3 0 1 0 2.6 0a1.3 1.3 0 1 0-2.6 0z"],
 };
 const icons = new Map(Object.entries(ICON_PATHS).map(([id, [stroke, fill]]) =>
   [id, { stroke: stroke && new Path2D(stroke), fill: fill && new Path2D(fill) }]));

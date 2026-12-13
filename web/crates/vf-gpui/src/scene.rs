@@ -66,6 +66,7 @@ pub enum IconId {
     Agent,
     External,
     Maximize,
+    Steps,
 }
 
 /// Standard icon line width in grid units.
@@ -1525,7 +1526,7 @@ mod tests {
         assert_eq!(frame.commands.len(), 1);
     }
 
-    const ALL_ICONS: [IconId; 45] = [
+    const ALL_ICONS: [IconId; 46] = [
         IconId::Sidebar,
         IconId::Inspector,
         IconId::Plus,
@@ -1571,6 +1572,7 @@ mod tests {
         IconId::Agent,
         IconId::External,
         IconId::Maximize,
+        IconId::Steps,
     ];
 
     #[test]
