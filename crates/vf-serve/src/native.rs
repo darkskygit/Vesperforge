@@ -1256,6 +1256,7 @@ impl NativeText {
                 return Err(unavailable());
             }
         }
+        progress.store(self.checkpoint_bytes, Ordering::Relaxed);
         let host_cache = model.host_cache_memory().map_or(0, |(limit, _)| limit);
         let generation = {
             let mut guard = self.loaded.write().unwrap();
