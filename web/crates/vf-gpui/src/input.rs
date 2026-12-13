@@ -45,6 +45,10 @@ struct MotionTrack {
     press: f32,
 }
 
+/// Standard pointer hover and press transition durations (milliseconds).
+pub const M_PRESS: u64 = 80;
+pub const M_HOVER: u64 = 120;
+
 /// Tracks pointer hover, press and smooth transition progress per hit id.
 /// Zero work runs once every active track reaches its target.
 #[derive(Clone, Debug, Default)]
@@ -57,8 +61,8 @@ pub struct InteractionState {
 }
 
 impl InteractionState {
-    const HOVER_MS: f32 = 120.0;
-    const PRESS_MS: f32 = 80.0;
+    const HOVER_MS: f32 = M_HOVER as f32;
+    const PRESS_MS: f32 = M_PRESS as f32;
 
     pub fn set_reduced_motion(&mut self, reduced: bool) {
         self.reduced_motion = reduced;

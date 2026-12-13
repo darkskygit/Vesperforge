@@ -484,6 +484,8 @@ pub struct VfWebApp {
     pub(crate) current_cursor: CursorKind,
     pub(crate) interaction: InteractionState,
     pub(crate) overlays: crate::ui::OverlayAnimator,
+    pub(crate) tooltip: crate::tooltip::TooltipState,
+    pub(crate) deck_tray: crate::deck_tray::DeckTrayState,
     pub(crate) streaming_reveal: crate::ui::StreamingReveal,
     pub(crate) last_transcript_metrics: Vec<VirtualItemMetrics>,
     pub(crate) last_transcript_viewport_h: f32,
@@ -604,6 +606,8 @@ impl VfWebApp {
             current_cursor: CursorKind::Default,
             interaction: InteractionState::default(),
             overlays: crate::ui::OverlayAnimator::default(),
+            tooltip: crate::tooltip::TooltipState::default(),
+            deck_tray: crate::deck_tray::DeckTrayState::default(),
             streaming_reveal: crate::ui::StreamingReveal::default(),
             last_transcript_metrics: Vec::new(),
             last_transcript_viewport_h: 400.0,
@@ -614,11 +618,11 @@ impl VfWebApp {
             rail_open_override: None,
             palette_query: String::new(),
             launchpad_transition: crate::launchpad::LaunchpadTransition::default(),
-            drawer_anim: crate::layout_row::SurfaceAnim::new(240),
-            map_anim: crate::layout_row::SurfaceAnim::new(160),
+            drawer_anim: crate::layout_row::SurfaceAnim::new(crate::tokens::M_DRAWER),
+            map_anim: crate::layout_row::SurfaceAnim::new(crate::tokens::M_ENTER),
             map_pinned: false,
-            palette_anim: crate::layout_row::SurfaceAnim::new(160),
-            pulse_anim: crate::layout_row::SurfaceAnim::new(160),
+            palette_anim: crate::layout_row::SurfaceAnim::new(crate::tokens::M_ENTER),
+            pulse_anim: crate::layout_row::SurfaceAnim::new(crate::tokens::M_ENTER),
             last_active_pulse: None,
             #[cfg(feature = "visual-fixture")]
             demo: crate::demo::DemoOverride::default(),
@@ -824,6 +828,7 @@ impl VfWebApp {
         self.reduced_motion = reduced;
         self.interaction.set_reduced_motion(reduced);
         self.overlays.set_reduced_motion(reduced);
+        self.deck_tray.set_reduced_motion(reduced);
         self.streaming_reveal.set_reduced_motion(reduced);
     }
 
@@ -1861,10 +1866,14 @@ impl VfWebApp {
                 at(exp.saturating_sub(self.now_ms));
             }
         }
+        if let Some(d) = self.tooltip.next_timer_ms(self.now_ms, self.reduced_motion) {
+            at(d);
+        }
         if self.transition.is_some()
             || self.needs_rerender
             || self.interaction.is_animating()
             || self.overlays.is_animating(self.now_ms)
+            || self.deck_tray.is_animating(self.now_ms)
             || self.streaming_reveal.is_animating()
             || (self.launchpad_transition.is_animating(self.now_ms) && !self.reduced_motion)
             || self.any_surface_anim_active()
@@ -1928,6 +1937,19 @@ impl VfWebApp {
                     .and_then(|frame| hit_test(&frame.hit_regions, x, y));
                 let cursor = hit.map_or(CursorKind::Default, |r| r.cursor);
                 self.hovered_hit_id = hit.map(|r| r.id.clone());
+                let tooltip_target = hit.and_then(|r| {
+                    let spec = self.last_frame.as_ref()?.tooltips.get(&r.id)?;
+                    Some(crate::tooltip::TooltipTarget {
+                        rect: r.rect,
+                        label: spec.label.clone(),
+                        keycap: spec.keycap.clone(),
+                    })
+                });
+                self.tooltip.on_hover_change(
+                    self.hovered_hit_id.as_deref(),
+                    tooltip_target,
+                    self.now_ms,
+                );
                 self.hovered_turn = self.last_frame.as_ref().and_then(|frame| {
                     frame
                         .hit_regions
@@ -1979,6 +2001,7 @@ impl VfWebApp {
                 shift,
                 button,
             } => {
+                self.tooltip.dismiss(self.now_ms);
                 let hit = self
                     .last_frame
                     .as_ref()
@@ -2020,6 +2043,7 @@ impl VfWebApp {
             }
             // Without a move inside the window the list would stay frozen.
             UiEvent::PointerLeave => {
+                self.tooltip.on_hover_change(None, None, self.now_ms);
                 self.sessions.set_hovering(false);
                 self.hovered_turn = None;
                 self.interaction.clear_pointer(self.now_ms);
@@ -2031,6 +2055,7 @@ impl VfWebApp {
                 delta_y,
                 delta_mode: _,
             } => {
+                self.tooltip.dismiss(self.now_ms);
                 let over = self
                     .last_frame
                     .as_ref()
@@ -2091,6 +2116,12 @@ impl VfWebApp {
                 key,
                 repeat,
             } => {
+                if !matches!(
+                    key.as_str(),
+                    "Tab" | "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight"
+                ) {
+                    self.tooltip.dismiss(self.now_ms);
+                }
                 let (_, key_intents) = self.route_key_down_with_repeat(
                     mod_primary,
                     ctrl,
@@ -2127,6 +2158,8 @@ impl VfWebApp {
                     self.composer.deny_and_steer_focused = false;
                 }
                 if focused {
+                    self.tooltip
+                        .on_focus_visible(None, None, false, true, self.now_ms);
                     self.close_transient_menus("composer:focus");
                 }
             }
@@ -8212,9 +8245,63 @@ mod tests {
         );
     }
 
+    #[test]
+    fn tooltip_dispatch_ui_event_lifecycle() {
+        let mut app = VfWebApp::new(ThemeMode::Dark, false);
+        let mut scene = vf_gpui::scene::SceneBuilder::new(1280.0, 800.0, 1.0);
+        let btn_rect = Rect::new(100.0, 200.0, 32.0, 28.0);
+        crate::ui::hit(&mut scene, btn_rect, "test:unload", "");
+        scene.tooltip("test:unload", "Unload model", Some("U"));
+        app.last_frame = Some(scene.finish());
 
+        app.dispatch_ui_event(UiEvent::Tick { now_ms: 1_000 });
+        app.dispatch_ui_event(UiEvent::PointerMove { x: 112.0, y: 212.0 });
+        assert_eq!(app.tooltip.next_timer_ms(1_000, false), Some(500));
+        assert!(app.tooltip.active_render(1_000, false).is_none());
 
+        // Once the 120 ms button hover ease settles, compute_next_timer_ms reflects the tooltip dwell timer.
+        for t in [1_050, 1_100, 1_150] {
+            app.dispatch_ui_event(UiEvent::Tick { now_ms: t });
+        }
+        assert_eq!(app.compute_next_timer_ms(), Some(350));
 
+        app.dispatch_ui_event(UiEvent::Tick { now_ms: 1_500 });
+        assert!(app.tooltip.active_render(1_500, false).is_some());
+        assert_eq!(app.compute_next_timer_ms(), Some(16));
 
+        let mut overlay_scene = vf_gpui::scene::SceneBuilder::new(1280.0, 800.0, 1.0);
+        let pal = crate::tokens::Palette2026::for_mode(app.mode);
+        let Some((target, alpha)) = app.tooltip.active_render(1_620, false) else {
+            panic!("expected tooltip at 620 ms");
+        };
+        crate::tooltip::render_tooltip(
+            &mut overlay_scene,
+            &pal,
+            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            Rect::new(0.0, 0.0, 1280.0, 800.0),
+            target,
+            alpha,
+        );
+        let rendered = overlay_scene.finish();
+        assert!(rendered.commands.is_empty());
+        assert!(!rendered.overlay.is_empty());
 
+        app.dispatch_ui_event(UiEvent::Tick { now_ms: 1_620 });
+        assert_eq!(app.compute_next_timer_ms(), None);
+
+        app.dispatch_ui_event(UiEvent::PointerDown {
+            x: 112.0,
+            y: 212.0,
+            clicks: 1,
+            shift: false,
+            button: 0,
+        });
+        assert!(app.tooltip.active_render(1_620, false).is_none());
+
+        // Jittering PointerMove on the same hit id after dismiss must not re-arm the tooltip.
+        app.dispatch_ui_event(UiEvent::PointerMove { x: 112.5, y: 212.5 });
+        app.dispatch_ui_event(UiEvent::Tick { now_ms: 2_220 });
+        assert!(app.tooltip.active_render(2_220, false).is_none());
+        assert_eq!(app.compute_next_timer_ms(), None);
+    }
 }

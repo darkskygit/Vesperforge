@@ -67,6 +67,125 @@ pub enum IconId {
     External,
     Maximize,
     Steps,
+    Unload,
+    Handoff,
+    ArrowUp,
+    At,
+    Folder,
+}
+
+impl IconId {
+    /// Every built-in icon variant in declaration order.
+    pub const ALL: &'static [IconId] = &[
+        Self::Sidebar,
+        Self::Inspector,
+        Self::Plus,
+        Self::Compose,
+        Self::ChevDown,
+        Self::ChevRight,
+        Self::ChevLeft,
+        Self::Branch,
+        Self::Fork,
+        Self::Check,
+        Self::CheckCircle,
+        Self::X,
+        Self::Shield,
+        Self::ShieldCheck,
+        Self::Lifebuoy,
+        Self::Plugins,
+        Self::ArrowDown,
+        Self::Stop,
+        Self::Terminal,
+        Self::File,
+        Self::FilePlus,
+        Self::Pencil,
+        Self::Eye,
+        Self::Undo,
+        Self::Copy,
+        Self::More,
+        Self::Spark,
+        Self::Chip,
+        Self::Logout,
+        Self::Warning,
+        Self::Clock,
+        Self::Sliders,
+        Self::Image,
+        Self::User,
+        Self::Globe,
+        Self::Box,
+        Self::Pause,
+        Self::Diff,
+        Self::Retry,
+        Self::Team,
+        Self::Chat,
+        Self::Star,
+        Self::Agent,
+        Self::External,
+        Self::Maximize,
+        Self::Steps,
+        Self::Unload,
+        Self::Handoff,
+        Self::ArrowUp,
+        Self::At,
+        Self::Folder,
+    ];
+
+    /// Serialized `snake_case` name matching `ICON_PATHS` in `web/boot.js`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sidebar => "sidebar",
+            Self::Inspector => "inspector",
+            Self::Plus => "plus",
+            Self::Compose => "compose",
+            Self::ChevDown => "chev_down",
+            Self::ChevRight => "chev_right",
+            Self::ChevLeft => "chev_left",
+            Self::Branch => "branch",
+            Self::Fork => "fork",
+            Self::Check => "check",
+            Self::CheckCircle => "check_circle",
+            Self::X => "x",
+            Self::Shield => "shield",
+            Self::ShieldCheck => "shield_check",
+            Self::Lifebuoy => "lifebuoy",
+            Self::Plugins => "plugins",
+            Self::ArrowDown => "arrow_down",
+            Self::Stop => "stop",
+            Self::Terminal => "terminal",
+            Self::File => "file",
+            Self::FilePlus => "file_plus",
+            Self::Pencil => "pencil",
+            Self::Eye => "eye",
+            Self::Undo => "undo",
+            Self::Copy => "copy",
+            Self::More => "more",
+            Self::Spark => "spark",
+            Self::Chip => "chip",
+            Self::Logout => "logout",
+            Self::Warning => "warning",
+            Self::Clock => "clock",
+            Self::Sliders => "sliders",
+            Self::Image => "image",
+            Self::User => "user",
+            Self::Globe => "globe",
+            Self::Box => "box",
+            Self::Pause => "pause",
+            Self::Diff => "diff",
+            Self::Retry => "retry",
+            Self::Team => "team",
+            Self::Chat => "chat",
+            Self::Star => "star",
+            Self::Agent => "agent",
+            Self::External => "external",
+            Self::Maximize => "maximize",
+            Self::Steps => "steps",
+            Self::Unload => "unload",
+            Self::Handoff => "handoff",
+            Self::ArrowUp => "arrow_up",
+            Self::At => "at",
+            Self::Folder => "folder",
+        }
+    }
 }
 
 /// Standard icon line width in grid units.
@@ -425,6 +544,14 @@ pub enum DrawCommand {
     PopLayer,
 }
 
+/// Hover tooltip metadata attached to a hit region id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TooltipSpec {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keycap: Option<String>,
+}
+
 /// Complete frame output returned to the browser shell or test assertions.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SceneFrame {
@@ -439,6 +566,8 @@ pub struct SceneFrame {
     pub dom_anchors: Vec<DomAnchor>,
     pub cursor: CursorKind,
     pub host: HostGeometry,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tooltips: BTreeMap<String, TooltipSpec>,
 }
 
 impl SceneFrame {
@@ -488,6 +617,8 @@ pub struct SceneBuilder {
     hover_tint: Option<Color>,
     press_tint: Option<Color>,
     hover_border: Option<Color>,
+    hits_inert: bool,
+    tooltips: BTreeMap<String, TooltipSpec>,
 }
 
 impl SceneBuilder {
@@ -515,7 +646,38 @@ impl SceneBuilder {
             hover_tint: None,
             press_tint: None,
             hover_border: None,
+            hits_inert: false,
+            tooltips: BTreeMap::new(),
         }
+    }
+
+    /// Runs `f` with hit region and tooltip registration suppressed (for example during exit
+    /// animations). Does not affect `push_anchor`.
+    pub fn with_hits_inert<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = self.hits_inert;
+        self.hits_inert = true;
+        let out = f(self);
+        self.hits_inert = prev;
+        out
+    }
+
+    /// Registers tooltip metadata for `hit_id` unless hit registration is currently inert.
+    pub fn tooltip(
+        &mut self,
+        hit_id: impl Into<String>,
+        label: impl Into<String>,
+        keycap: Option<&str>,
+    ) {
+        if self.hits_inert {
+            return;
+        }
+        self.tooltips.insert(
+            hit_id.into(),
+            TooltipSpec {
+                label: label.into(),
+                keycap: keycap.map(ToOwned::to_owned),
+            },
+        );
     }
 
     /// Attaches the current frame's interactive hover/press snapshot and theme-derived overlay colors.
@@ -1143,6 +1305,9 @@ impl SceneBuilder {
     /// Registers a hit region clipped to the active clip, so a row scrolled out of its container
     /// cannot take a click meant for the chrome around it. A region clipped away is dropped.
     pub fn push_hit(&mut self, mut region: HitRegion) {
+        if self.hits_inert {
+            return;
+        }
         if let Some(clip) = self.active_clip() {
             region.rect = region.rect.intersect(clip);
             if region.rect.w <= 0.0 || region.rect.h <= 0.0 {
@@ -1227,6 +1392,7 @@ impl SceneBuilder {
     }
 
     pub fn finish(self) -> SceneFrame {
+        debug_assert!(!self.hits_inert, "SceneBuilder finished while hits_inert is active");
         let [commands, mut overlay] = self.queues;
         key_glass_backdrops(&commands, &mut overlay);
         SceneFrame {
@@ -1239,6 +1405,7 @@ impl SceneBuilder {
             dom_anchors: self.dom_anchors,
             cursor: self.cursor,
             host: self.host,
+            tooltips: self.tooltips,
         }
     }
 }
@@ -1526,54 +1693,7 @@ mod tests {
         assert_eq!(frame.commands.len(), 1);
     }
 
-    const ALL_ICONS: [IconId; 46] = [
-        IconId::Sidebar,
-        IconId::Inspector,
-        IconId::Plus,
-        IconId::Compose,
-        IconId::ChevDown,
-        IconId::ChevRight,
-        IconId::ChevLeft,
-        IconId::Branch,
-        IconId::Fork,
-        IconId::Check,
-        IconId::CheckCircle,
-        IconId::X,
-        IconId::Shield,
-        IconId::ShieldCheck,
-        IconId::Lifebuoy,
-        IconId::Plugins,
-        IconId::ArrowDown,
-        IconId::Stop,
-        IconId::Terminal,
-        IconId::File,
-        IconId::FilePlus,
-        IconId::Pencil,
-        IconId::Eye,
-        IconId::Undo,
-        IconId::Copy,
-        IconId::More,
-        IconId::Spark,
-        IconId::Chip,
-        IconId::Logout,
-        IconId::Warning,
-        IconId::Clock,
-        IconId::Sliders,
-        IconId::Image,
-        IconId::User,
-        IconId::Globe,
-        IconId::Box,
-        IconId::Pause,
-        IconId::Diff,
-        IconId::Retry,
-        IconId::Team,
-        IconId::Chat,
-        IconId::Star,
-        IconId::Agent,
-        IconId::External,
-        IconId::Maximize,
-        IconId::Steps,
-    ];
+    const ALL_ICONS: &[IconId] = IconId::ALL;
 
     #[test]
     fn glass_backdrop_key_follows_only_content_the_sample_sees() {

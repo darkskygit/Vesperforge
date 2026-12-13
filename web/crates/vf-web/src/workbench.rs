@@ -387,29 +387,39 @@ pub fn render_workbench_frame(
                 build_launchpad_models(&app.state)
             }
         };
+        let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
+        let attachments_target_h = crate::tray_attachments::measure_height(app);
+        let (_, attachments_h) = app.deck_tray.sync(0.0, attachments_target_h, app.now_ms);
         let deck_rect = render_launchpad(
             &mut scene,
             &pal,
-            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            &measurer,
             stage,
             &ws_name,
             &ws_path,
             &starters,
             &models,
+            attachments_h,
             narrow,
         );
         let vm = build_deck_vm(app, PulseState::Idle, draft_text.clone(), composer_blocked, false);
-        render_command_deck(
+        let pulse_h = render_command_deck(
             &mut scene,
             &pal,
-            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            &measurer,
             stage,
             deck_rect,
+            attachments_h,
             &vm,
             false,
             app.now_ms,
             narrow,
         );
+        let slots =
+            crate::deck_tray::DeckTrayState::slot_rects(deck_rect, pulse_h, 0.0, attachments_h);
+        if let Some(ar) = slots.attachments {
+            crate::tray_attachments::render(app, &mut scene, &pal, &measurer, ar, app.now_ms);
+        }
     } else {
         // Active / Team / Completed Single-Axis Work Stream
         let pulse = {
@@ -443,10 +453,17 @@ pub fn render_workbench_frame(
             deck_rect.y += full_h - anim_h;
             deck_rect.h = anim_h;
         }
+        let queue_target_h = crate::tray_queue::measure_height(app);
+        let attachments_target_h = crate::tray_attachments::measure_height(app);
+        let (queue_h, attachments_h) =
+            app.deck_tray
+                .sync(queue_target_h, attachments_target_h, app.now_ms);
+        let tray_h = queue_h + attachments_h;
         let dy = app
             .launchpad_transition
             .offset_y(deck_rect.y, app.now_ms, app.reduced_motion);
         deck_rect.y += dy;
+        deck_rect = crate::deck_tray::DeckTrayState::apply_to_deck_rect(deck_rect, tray_h);
 
         let peeked_uid = match &active_right {
             RightStageMode::MemberPeek { session_uid } => Some(session_uid.as_str()),
@@ -519,17 +536,31 @@ pub fn render_workbench_frame(
         }
 
         let vm = build_deck_vm(app, draw_pulse, draft_text.clone(), composer_blocked, has_team);
-        render_command_deck(
+        let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
+        let pulse_h = render_command_deck(
             &mut scene,
             &pal,
-            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            &measurer,
             stage,
             deck_rect,
+            tray_h,
             &vm,
             true,
             app.now_ms,
             narrow,
         );
+        let slots = crate::deck_tray::DeckTrayState::slot_rects(
+            deck_rect,
+            pulse_h,
+            queue_h,
+            attachments_h,
+        );
+        if let Some(qr) = slots.queue {
+            crate::tray_queue::render(app, &mut scene, &pal, &measurer, qr, app.now_ms);
+        }
+        if let Some(ar) = slots.attachments {
+            crate::tray_attachments::render(app, &mut scene, &pal, &measurer, ar, app.now_ms);
+        }
     }
 
     // Narrow drawer rail
@@ -771,6 +802,20 @@ pub fn render_workbench_frame(
                 });
             }
         }
+    }
+
+    if let Some(prev) = app.last_frame.as_ref() {
+        app.tooltip.sync_anchor_from_frame(prev);
+    }
+    if let Some((target, alpha)) = app.tooltip.active_render(app.now_ms, app.reduced_motion) {
+        crate::tooltip::render_tooltip(
+            &mut scene,
+            &pal,
+            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            Rect::new(0.0, 0.0, vw, vh),
+            target,
+            alpha,
+        );
     }
 
     app.state.boundary.end_pass(app.local_clock_ms);
@@ -1132,7 +1177,7 @@ fn render_deck_states_showcase(
             menu: None,
             disabled: true,
         };
-        render_command_deck(scene, pal, measurer, stage, deck_rect, &vm, false, now_ms, narrow);
+        let _ = render_command_deck(scene, pal, measurer, stage, deck_rect, 0.0, &vm, false, now_ms, narrow);
         y += deck_h + 9.0;
     }
 }
