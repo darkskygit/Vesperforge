@@ -378,11 +378,11 @@ recorded version when known.
 
 | Context | W | Engine | TTFT min (s) | TTFT max (s) | Batch E2E (s) | Steady Decode (TG_active) | TG_union | Peak Memory (GiB) |
 | --- | --: | --- | --: | --: | --: | --: | --: | --: |
-| 8K | 1 | Vesperforge | 2.3 | 2.3 | 4.2 | 66.5 | 66.5 | 23.9 |
-| 200K | 1 | Vesperforge | 72.1 | 72.1 | 73.8 | 74.0 | 74.0 | 29.7 |
-| 1M | 1 | Vesperforge | 1,019.9 | 1,019.9 | 1,038.9 | 6.7 | 6.7 | 58.2 |
-| 8K | 4 | Vesperforge | 6.5 | 6.5 | 12.0 | 93.4 | 93.4 | 25.9 |
-| 200K | 4 | Vesperforge | 256.2 | 256.2 | 264.7 | 59.5 | 59.5 | 48.7 |
+| 8K | 1 | Vesperforge | 2.3 | 2.3 | 4.3 | 64.7 | 64.7 | 24.0 |
+| 200K | 1 | Vesperforge | 73.0 | 73.0 | 75.4 | 53.6 | 53.6 | 29.3 |
+| 1M | 1 | Vesperforge | 905.8 | 905.8 | 914.8 | 14.1 | 14.1 | 54.0 |
+| 8K | 4 | Vesperforge | 6.5 | 6.5 | 10.4 | 130.1 | 129.9 | 25.9 |
+| 200K | 4 | Vesperforge | 267.8 | 267.8 | 274.7 | 74.4 | 74.0 | 48.5 |
 
 #### Qwen3.8-27B
 

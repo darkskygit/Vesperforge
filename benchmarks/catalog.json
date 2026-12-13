@@ -470,7 +470,7 @@
           "methodologyNotes": [
             "The refreshed mid-length prompts end at natural conversation boundaries, for both one and four sessions.",
             "The short-context refresh and original runs concatenate shorter transcripts before truncation.",
-            "Single-stream runs use DSpark when eligible. Newer releases skip it for long prompts. Concurrent runs decode without drafting."
+            "Single-stream and concurrent runs use native DSpark speculative decoding when eligible and skip it on ultra-long prompts."
           ],
           "readme": {
             "readmeFormat": {
