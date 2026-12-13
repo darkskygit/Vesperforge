@@ -1837,6 +1837,9 @@ fn chat_request(app: &App, chat: Chat) -> Result<Create> {
                                 all_text = false;
                                 normalized.push(part.clone());
                             }
+                            Some("input_audio") => {
+                                return Err(invalid("Audio input is not supported by this checkpoint"));
+                            }
                             _ => return Err(invalid("Unsupported tool message content part")),
                         }
                     }
@@ -1867,6 +1870,9 @@ fn chat_request(app: &App, chat: Chat) -> Result<Create> {
                                 *part = normalize_image_url_part(part)?;
                             }
                             Some("input_text" | "input_image") => {}
+                            Some("input_audio") => {
+                                return Err(invalid("Audio input is not supported by this checkpoint"));
+                            }
                             _ => return Err(invalid("Unsupported message content part")),
                         }
                     }

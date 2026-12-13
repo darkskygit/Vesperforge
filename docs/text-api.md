@@ -73,6 +73,7 @@ URLs on Qwen vision checkpoints, reported with `"image"` in `/v1/models`
 and skip context snapshots. Images are accepted only in `user` and `tool` messages
 (at most 1,280 visual tokens per image, 512 for `detail: "low"`, and 16,384 per
 request), while remote image URLs and images on text-only models return HTTP 400.
+Audio inputs (`input_audio`) are not supported by current checkpoints and return HTTP 400.
 In `exact` mode a request never changes
 the tokens of another request. In `auto` mode concurrent lanes share ragged
 cohort prefill tails while batched decode stays row-exact. The exceptions are

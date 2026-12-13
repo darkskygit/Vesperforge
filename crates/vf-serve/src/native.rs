@@ -1480,6 +1480,11 @@ fn text_parts(value: &Value) -> Result<String> {
                     "This model does not support image inputs",
                 ));
             }
+            Some("input_audio") => {
+                return Err(crate::text_api::invalid(
+                    "Audio input is not supported by this checkpoint",
+                ));
+            }
             _ => {
                 return Err(unsupported(
                     "The input part is unavailable in the checkpoint adapter",
@@ -1621,6 +1626,11 @@ impl<'a> MediaCollector<'a> {
                     has_images = true;
                     let (index, rows) = self.ingest_image_part(part)?;
                     out.push(ContentPart::Image { index, rows });
+                }
+                Some("input_audio") => {
+                    return Err(crate::text_api::invalid(
+                        "Audio input is not supported by this checkpoint",
+                    ));
                 }
                 _ => {
                     return Err(unsupported(
@@ -6928,6 +6938,43 @@ mod multimodal_tests {
             assert!(collector.images[0].rows >= 1 && collector.images[0].rows <= MAX_IMAGE_TOKENS_LOW);
             assert!(matches!(out[0], HistoryItem::UserParts(_)));
             assert!(matches!(out[2], HistoryItem::ToolResultParts { .. }));
+        }
+    }
+
+    #[test]
+    fn responses_rejects_input_audio_with_bad_request_across_roles() {
+        let spec = make_qwen_vision_spec("audio-reject");
+        let gate = ImageDecodeGate::new(2, 16 * 1024 * 1024);
+        let cache = Mutex::new(DecodedInputCache::new(4));
+        let audio_part = json!({"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}});
+
+        let cases = [
+            json!([{"role": "user", "content": [audio_part]}]),
+            json!([{"role": "system", "content": [audio_part]}]),
+            json!([{"role": "developer", "content": [audio_part]}]),
+            json!([{"role": "assistant", "content": [audio_part]}]),
+            json!([
+                {"type": "function_call", "call_id": "call_1", "name": "rec", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": [audio_part]}
+            ]),
+        ];
+        for input in &cases {
+            for vision in [None, Some(&spec)] {
+                let mut collector = MediaCollector::new(vision, &gate, &cache);
+                let mut out = Vec::new();
+                let err = append_history_items_with_media(input, &mut out, &mut collector).unwrap_err();
+                assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST);
+                assert_eq!(err.code, "invalid_request");
+                assert_eq!(err.message, "Audio input is not supported by this checkpoint");
+            }
+        }
+        // Plain text_parts / messages path (non-dialect checkpoints) also returns 400, not 501.
+        for role in ["user", "system", "developer", "assistant"] {
+            let mut out = Vec::new();
+            let err = messages(&json!([{"role": role, "content": [audio_part]}]), &mut out).unwrap_err();
+            assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST);
+            assert_eq!(err.code, "invalid_request");
+            assert_eq!(err.message, "Audio input is not supported by this checkpoint");
         }
     }
 }

@@ -1623,3 +1623,28 @@ async fn chat_rejects_null_content_for_non_assistant_roles() {
     })).send().await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn chat_rejects_input_audio_with_bad_request_across_roles() {
+    let h = Harness::start(true, 1000).await;
+    let audio_part = json!({"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}});
+    for role in ["user", "tool", "system", "developer", "assistant"] {
+        let msg = if role == "tool" {
+            json!({"role": "tool", "tool_call_id": "call_1", "content": [audio_part]})
+        } else {
+            json!({"role": role, "content": [audio_part]})
+        };
+        let response = h.post("/v1/chat/completions").json(&json!({
+            "model": "fixture",
+            "messages": [msg],
+        })).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "role={role}");
+        let error = response.json::<Value>().await.unwrap();
+        assert_eq!(error["error"]["code"], "invalid_request", "role={role}");
+        assert_eq!(
+            error["error"]["message"],
+            "Audio input is not supported by this checkpoint",
+            "role={role}"
+        );
+    }
+}
