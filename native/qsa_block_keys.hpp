@@ -905,9 +905,9 @@ class PrefillCandidates : public mx::Primitive {
 public:
     PrefillCandidates(mx::Stream stream, int offset, int visible,
                       int band_rows = effective_prefill_slc_band_rows(),
-                      Variant variant = current_variant())
+                      Variant variant = current_variant(), int first_block = 0)
         : Primitive(stream), offset_(offset), visible_(visible),
-          band_rows_(std::max(1, band_rows)), variant_(variant) {}
+          band_rows_(std::max(1, band_rows)), variant_(variant), first_block_(first_block) {}
 
     void eval_cpu(const std::vector<Array>&, std::vector<Array>&) override {
         throw std::runtime_error("QSA prefill candidates require Metal");
@@ -947,7 +947,7 @@ public:
                 const int sub_rows = std::min(band_rows, rows - row_base);
                 const int bounds[] = {
                     offset_ + row_base,
-                    first,
+                    first_block_ + first,
                     cols,
                     sub_rows,
                     out.shape(1),
@@ -984,7 +984,8 @@ public:
     bool is_equivalent(const Primitive& other) const override {
         const auto& rhs = static_cast<const PrefillCandidates&>(other);
         return offset_ == rhs.offset_ && visible_ == rhs.visible_ &&
-               band_rows_ == rhs.band_rows_ && variant_ == rhs.variant_;
+               band_rows_ == rhs.band_rows_ && variant_ == rhs.variant_ &&
+               first_block_ == rhs.first_block_;
     }
 
 private:
@@ -1053,7 +1054,447 @@ private:
     int visible_;
     int band_rows_;
     Variant variant_;
+    int first_block_;
 };
+
+inline constexpr int prefill_threshold_compact_cap = 8192;
+
+// VESPERFORGE_QSA_PREFILL_THRESHOLD=0 selects the stock full-tile score and select control.
+inline bool prefill_threshold_enabled() {
+    const auto* flag = std::getenv("VESPERFORGE_QSA_PREFILL_THRESHOLD");
+    return !flag || std::string_view(flag) != "0";
+}
+
+// Single-pass thresholded scoring over middle tiles [first_block, first_block + middle_blocks)
+// using the exact dual-seed (tile 0 U tail) 512th-best (key << 32 | id) floor. Any row whose
+// surviving count exceeds compact_cap falls back on-GPU to tiled FP32 scoring over a single
+// band-sized scratch allocation so 0-ULP parity holds under all distributions.
+class PrefillThresholdMiddle : public mx::Primitive {
+public:
+    PrefillThresholdMiddle(mx::Stream stream, int offset, int first_block, int middle_blocks,
+                           int band_rows = effective_prefill_slc_band_rows(),
+                           Variant variant = current_variant(),
+                           int compact_cap = prefill_threshold_compact_cap)
+        : Primitive(stream), offset_(offset), first_block_(first_block),
+          middle_blocks_(middle_blocks), band_rows_(std::max(1, band_rows)),
+          variant_(variant), compact_cap_(compact_cap) {}
+
+    void eval_cpu(const std::vector<Array>&, std::vector<Array>&) override {
+        throw std::runtime_error("QSA thresholded prefill candidates require Metal");
+    }
+
+    void eval_gpu(const std::vector<Array>& inputs, std::vector<Array>& outputs) override {
+        const auto& q = inputs[0];
+        const auto& bank = inputs[1];
+        const auto& tau = inputs[2];
+        auto& out = outputs[0];
+        auto& d = mx::metal::device(stream().device);
+        const int rows = q.shape(2);
+        const int stride = out.shape(1);
+        const int band_rows = std::min(rows, band_rows_);
+        const int tile_width = std::min(prefill_block_tile, middle_blocks_);
+        const bool nax = variant_ == Variant::nax;
+        const int score_threads = nax ? prefill_nax_score_threads : prefill_score_threads;
+        const int row_tile = nax ? prefill_nax_row_tile : prefill_row_tile;
+        const int col_tile = nax ? prefill_nax_col_tile : 64;
+        auto* lib = library(d, q.dtype(), variant_, compact_cap_);
+        auto& encoder = mx::metal::get_command_encoder(stream());
+
+        Array counts({rows + 1}, mx::uint32, nullptr, {});
+        counts.set_data(mx::allocator::malloc(counts.nbytes()));
+        Array scratch({band_rows, tile_width}, mx::float32, nullptr, {});
+        scratch.set_data(mx::allocator::malloc(scratch.nbytes()));
+        out.set_data(mx::allocator::malloc(out.nbytes()));
+        encoder.add_temporary(counts);
+        encoder.add_temporary(scratch);
+
+        const auto bind_kernel = [&](const char* name, int tg_threads) {
+            auto* pipeline = d.get_kernel(name, lib);
+            if (pipeline->maxTotalThreadsPerThreadgroup() < static_cast<size_t>(tg_threads)) {
+                throw std::runtime_error(
+                    std::string(name) + ": pipeline maxTotalThreadsPerThreadgroup is below dispatch size");
+            }
+            encoder.set_compute_pipeline_state(pipeline);
+        };
+
+        bind_kernel("init_counts", 128);
+        encoder.set_output_array(counts, 0);
+        encoder.set_bytes(rows, 1);
+        encoder.dispatch_threadgroups(MTL::Size((rows + 128) / 128, 1, 1), MTL::Size(128, 1, 1));
+        encoder.barrier();
+
+        const float scale = std::sqrt(128.0f);
+        {
+            const int bounds[] = {offset_, first_block_, middle_blocks_, rows, stride, 0, rows, 0};
+            bind_kernel("compact_score", score_threads);
+            encoder.set_input_array(q, 0);
+            encoder.set_input_array(bank, 1);
+            encoder.set_output_array(out, 2);
+            encoder.set_bytes(scale, 3);
+            encoder.set_bytes(bounds, 8, 4);
+            encoder.set_output_array(counts, 5);
+            encoder.set_input_array(tau, 6);
+            encoder.dispatch_threadgroups(
+                MTL::Size((middle_blocks_ + col_tile - 1) / col_tile,
+                          (rows + row_tile - 1) / row_tile, 1),
+                MTL::Size(score_threads, 1, 1));
+        }
+        encoder.barrier();
+
+        // On-GPU overflow fallback reuses one band-sized FP32 scratch tile and returns immediately
+        // when counts[rows] == 0 (the common non-overflow case).
+        for (int first = 0, tile = 0; first < middle_blocks_; ++tile) {
+            const int cols = std::min(prefill_block_tile, middle_blocks_ - first);
+            for (int row_base = 0; row_base < rows; row_base += band_rows) {
+                const int sub_rows = std::min(band_rows, rows - row_base);
+                const int bounds[] = {
+                    offset_ + row_base,
+                    first_block_ + first,
+                    cols,
+                    sub_rows,
+                    stride,
+                    compact_cap_ + tile * prefill_topk,
+                    rows,
+                    row_base,
+                };
+                bind_kernel("fallback_score", score_threads);
+                encoder.set_input_array(q, 0);
+                encoder.set_input_array(bank, 1);
+                encoder.set_output_array(scratch, 2);
+                encoder.set_bytes(scale, 3);
+                encoder.set_bytes(bounds, 8, 4);
+                encoder.set_input_array(counts, 5);
+                encoder.dispatch_threadgroups(
+                    MTL::Size((cols + col_tile - 1) / col_tile,
+                              (sub_rows + row_tile - 1) / row_tile, 1),
+                    MTL::Size(score_threads, 1, 1));
+                encoder.barrier();
+                bind_kernel("fallback_select", threads);
+                encoder.set_input_array(scratch, 0);
+                encoder.set_output_array(out, 1);
+                encoder.set_bytes(bounds, 8, 2);
+                encoder.set_input_array(counts, 3);
+                encoder.dispatch_threadgroups(MTL::Size(1, sub_rows, 1), MTL::Size(threads, 1, 1));
+                encoder.barrier();
+            }
+            first += cols;
+        }
+
+        bind_kernel("save_counts", 128);
+        encoder.set_input_array(counts, 0);
+        encoder.set_output_array(out, 1);
+        encoder.set_bytes(rows, 2);
+        encoder.set_bytes(stride, 3);
+        encoder.dispatch_threadgroups(MTL::Size((rows + 127) / 128, 1, 1), MTL::Size(128, 1, 1));
+    }
+
+    DEFINE_NAME(QSAPrefillThresholdMiddle)
+    std::vector<mx::Shape> output_shapes(const std::vector<Array>& inputs) override {
+        return {{inputs[0].shape(2), width(middle_blocks_, compact_cap_)}};
+    }
+    bool is_equivalent(const Primitive& other) const override {
+        const auto& rhs = static_cast<const PrefillThresholdMiddle&>(other);
+        return offset_ == rhs.offset_ && first_block_ == rhs.first_block_ &&
+               middle_blocks_ == rhs.middle_blocks_ && band_rows_ == rhs.band_rows_ &&
+               variant_ == rhs.variant_ && compact_cap_ == rhs.compact_cap_;
+    }
+    static int width(int middle_blocks, int compact_cap) {
+        const int tiles = (middle_blocks + prefill_block_tile - 1) / prefill_block_tile;
+        return compact_cap + tiles * prefill_topk + 1;
+    }
+
+private:
+    static MTL::Library* library(mx::metal::Device& device, mx::Dtype dtype, Variant variant,
+                                 int compact_cap) {
+        const std::string type = dtype == mx::bfloat16 ? "bfloat" : "half";
+        const bool nax = variant == Variant::nax;
+        const std::string name = std::string(nax ? "vf_qsa_prefill_thresh_nax_"
+                                                 : "vf_qsa_prefill_thresh_") +
+                                 type + "_" + std::to_string(compact_cap);
+        return device.get_library(name, [&] {
+            std::string select = prefill_candidates_source();
+            replace_once(select, "uint(scores_shape[scores_ndim - 1])", "uint(bounds[2])");
+            replace_once(select, "const uint row = threadgroup_position_in_grid.y;",
+                         "const uint row = threadgroup_position_in_grid.y;\n"
+                         "    if (atomic_load_explicit(&counts[bounds[7] + row], memory_order_relaxed) <= CAP) return;");
+            replace_once(select, "candidates + size_t(row) * K",
+                         "candidates + (size_t(bounds[7]) + row) * bounds[4] + bounds[5]");
+
+            std::string compact;
+            std::string fallback;
+            std::string header;
+            int score_threads = 0;
+            if (nax) {
+                score_threads = prefill_nax_score_threads;
+                compact = prefill_nax_score_source;
+                replace_once(compact, "const float masked = as_type<float>(0xFF7FFFFFu);", "");
+                const auto classify = compact.find("    if (first_block + col0");
+                const auto storage = compact.find("    threadgroup float out_tiles", classify);
+                if (classify == std::string::npos || storage == std::string::npos) {
+                    throw std::logic_error("unexpected NAX prefill score mask");
+                }
+                compact.replace(classify, storage - classify,
+                                "    if (first_block + col0 >= (offset + min(row0 + BM, M)) / 4) return;\n\n");
+                replace_once(compact, "    const uint tid = thread_position_in_threadgroup.x;", "");
+                const auto epilogue = compact.find("        const float div = divisor[0];");
+                if (epilogue == std::string::npos) {
+                    throw std::logic_error("unexpected NAX prefill score epilogue");
+                }
+                compact.resize(epilogue);
+                compact += R"metal(        const float div = divisor[0];
+        for (int r = 0; r < rows; ++r) {
+            const int m = m_off + r;
+            const int complete = (offset + m + 1) / 4;
+            const int id0 = first_block + col0 + int(lane);
+            const int id1 = id0 + 32;
+            ulong a = 0, b = 0;
+            if (int(lane) < cols && id0 < complete) {
+                const float score = metal::precise::divide(out_tiles[sg][r * BN + lane], div);
+                a = (ulong(qsa_prefill_key(score)) << 32) | uint(id0);
+            }
+            if (int(lane) + 32 < cols && id1 < complete) {
+                const float score = metal::precise::divide(out_tiles[sg][r * BN + lane + 32], div);
+                b = (ulong(qsa_prefill_key(score)) << 32) | uint(id1);
+            }
+            const uint ha = a > thresholds[m];
+            const uint hb = b > thresholds[m];
+            const uint next = ha + hb;
+            const uint total = simd_sum(next);
+            if (total == 0) continue;
+            uint start = 0;
+            if (lane == 0) {
+                start = atomic_fetch_add_explicit(&counts[m], total, memory_order_relaxed);
+                if (start <= CAP && start + total > CAP) {
+                    atomic_store_explicit(&counts[bounds[6]], 1u, memory_order_relaxed);
+                }
+            }
+            start = simd_broadcast_first(start) + simd_prefix_exclusive_sum(next);
+            device ulong* row_out = out + size_t(m) * bounds[4];
+            if (ha && start < CAP) row_out[start] = a;
+            if (hb && start + ha < CAP) row_out[start + ha] = b;
+        }
+    }
+)metal";
+
+                fallback = prefill_nax_score_source;
+                replace_once(fallback, "    if (first_block + col0",
+                             R"metal(    if (atomic_load_explicit(&counts[bounds[6]], memory_order_relaxed) == 0) return;
+    const int check_row = row0 + int(sg) * 16 + int(lane);
+    const bool overflowing = lane < 16 && check_row < M &&
+        atomic_load_explicit(&counts[q_row_base + check_row], memory_order_relaxed) > CAP;
+    if (!simd_any(overflowing)) return;
+    if (first_block + col0)metal");
+
+                header = std::string("#include <metal_stdlib>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+                                     "using namespace metal;\n#define BM ") +
+                         std::to_string(prefill_nax_row_tile) + "\n#define SG " +
+                         std::to_string(prefill_nax_simdgroups) + "\n#define CAP " +
+                         std::to_string(compact_cap) + "\nusing T = " + type + ";\n" +
+                         prefill_key_header + "\n";
+            } else {
+                score_threads = prefill_score_threads;
+                compact = prefill_score_source;
+                replace_once(compact, "int(queries_shape[2])", "bounds[3]");
+                replace_once(compact, "(size_t(h) * M + min(m, M - 1)) * D + k + fc",
+                             "(size_t(h) * bounds[6] + bounds[7] + min(m, M - 1)) * D + k + fc");
+                replace_once(compact, "const float masked = as_type<float>(0xFF7FFFFFu);", "");
+                const auto classify = compact.find("    if (first_block + col0");
+                const auto storage = compact.find("    // Pad the transposed bank", classify);
+                if (classify == std::string::npos || storage == std::string::npos) {
+                    throw std::logic_error("unexpected simdgroup prefill score mask");
+                }
+                compact.replace(classify, storage - classify,
+                                "    if (first_block + col0 >= (offset + min(row0 + BM, M)) / 4) return;\n\n");
+                const auto epilogue = compact.find("    const float div = divisor[0];");
+                if (epilogue == std::string::npos) {
+                    throw std::logic_error("unexpected simdgroup prefill score epilogue");
+                }
+                compact.resize(epilogue);
+                compact += R"metal(    const float div = divisor[0];
+    #pragma unroll
+    for (int r = 0; r < RM; ++r) {
+        const int m = row0 + r * TM + sm;
+        if (m >= M) continue;
+        const int complete = (offset + m + 1) / 4;
+        const ulong thresh = thresholds[m];
+        ulong hits[RN * 2];
+        uint n_hits = 0;
+        #pragma unroll
+        for (int c = 0; c < RN; ++c) {
+            const int n0 = col0 + c * TN + sn;
+            for (int j = 0; j < 2; ++j) {
+                const int n = n0 + j;
+                const int id = first_block + n;
+                if (n < N && id < complete) {
+                    const float score = metal::precise::divide(total[r][c][j], div);
+                    const ulong val = (ulong(qsa_prefill_key(score)) << 32) | uint(id);
+                    if (val > thresh) {
+                        hits[n_hits++] = val;
+                    }
+                }
+            }
+        }
+        if (n_hits > 0) {
+            const uint start = atomic_fetch_add_explicit(&counts[m], n_hits, memory_order_relaxed);
+            if (start <= CAP && start + n_hits > CAP) {
+                atomic_store_explicit(&counts[bounds[6]], 1u, memory_order_relaxed);
+            }
+            device ulong* row_out = out + size_t(m) * bounds[4];
+            for (uint h = 0; h < n_hits; ++h) {
+                if (start + h < CAP) row_out[start + h] = hits[h];
+            }
+        }
+    }
+)metal";
+
+                fallback = prefill_score_source;
+                replace_once(fallback, "int(queries_shape[2])", "bounds[3]");
+                replace_once(fallback, "(size_t(h) * M + min(m, M - 1)) * D + k + fc",
+                             "(size_t(h) * bounds[6] + bounds[7] + min(m, M - 1)) * D + k + fc");
+                replace_once(fallback, "    if (first_block + col0",
+                             R"metal(    if (atomic_load_explicit(&counts[bounds[6]], memory_order_relaxed) == 0) return;
+    bool any_ov = false;
+    for (int r = int(lane); r < BM; r += 32) {
+        const int check_row = row0 + r;
+        if (check_row < M &&
+            atomic_load_explicit(&counts[bounds[7] + check_row], memory_order_relaxed) > CAP) {
+            any_ov = true;
+        }
+    }
+    if (!simd_any(any_ov)) return;
+    if (first_block + col0)metal");
+
+                header = std::string("#include <metal_stdlib>\n#include <metal_simdgroup_matrix>\n"
+                                     "using namespace metal;\n#define BM ") +
+                         std::to_string(prefill_row_tile) + "\n#define WM " +
+                         std::to_string(prefill_row_group_count) + "\n#define WN " +
+                         std::to_string(prefill_column_group_count) + "\n#define CAP " +
+                         std::to_string(compact_cap) + "\nusing T = " + type + ";\n" +
+                         prefill_key_header + "\n";
+            }
+
+            return header + R"metal(
+kernel void init_counts(device atomic_uint* counts [[buffer(0)]], constant int& rows [[buffer(1)]],
+                        uint tid [[thread_position_in_grid]]) {
+    if (tid <= uint(rows)) atomic_store_explicit(counts + tid, 0u, memory_order_relaxed);
+}
+kernel void save_counts(device atomic_uint* counts [[buffer(0)]], device ulong* out [[buffer(1)]],
+                        constant int& rows [[buffer(2)]], constant int& stride [[buffer(3)]],
+                        uint tid [[thread_position_in_grid]]) {
+    if (tid < uint(rows)) out[size_t(tid + 1) * stride - 1] =
+        atomic_load_explicit(counts + tid, memory_order_relaxed);
+}
+)metal" + threadgroup_attribute(score_threads) + R"metal(kernel void compact_score(
+    const device T* queries [[buffer(0)]], const device T* bank [[buffer(1)]],
+    device ulong* out [[buffer(2)]], const constant float* divisor [[buffer(3)]],
+    const constant int* bounds [[buffer(4)]], device atomic_uint* counts [[buffer(5)]],
+    const device ulong* thresholds [[buffer(6)]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {
+)metal" + compact + "}\n" + threadgroup_attribute(score_threads) + R"metal(kernel void fallback_score(
+    const device T* queries [[buffer(0)]], const device T* bank [[buffer(1)]],
+    device float* out [[buffer(2)]], const constant float* divisor [[buffer(3)]],
+    const constant int* bounds [[buffer(4)]], device atomic_uint* counts [[buffer(5)]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {
+)metal" + fallback + "}\n" + threadgroup_attribute(threads) + R"metal(kernel void fallback_select(
+    const device float* scores [[buffer(0)]], device ulong* candidates [[buffer(1)]],
+    const constant int* bounds [[buffer(2)]], device atomic_uint* counts [[buffer(3)]],
+    uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {
+    constexpr int K = 512, R = 1, PER = )metal" +
+                   std::to_string(prefill_block_tile / threads) + ", KEEP = PER;\n" + select + "}\n";
+        });
+    }
+
+    int offset_;
+    int first_block_;
+    int middle_blocks_;
+    int band_rows_;
+    Variant variant_;
+    int compact_cap_;
+};
+
+// Final 8-pass byte radix Top-512 over seed [rows, 512] U middle [rows, stride],
+// followed by ascending int32 sort. Pure Metal 3 (256 threads), 0-ULP exact.
+inline Array prefill_threshold_finish(const Array& seed, const Array& middle,
+                                      int compact_cap, mx::StreamOrDevice stream) {
+    static const auto select = vf::metal_kernel(
+        "vf_qsa_prefill_threshold_finish", {"seed", "middle"}, {"ids"}, R"metal(
+    const uint row = threadgroup_position_in_grid.y;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint stride = uint(middle_shape[1]);
+    const device ulong* data = middle + size_t(row) * stride;
+    const uint stored = uint(data[stride - 1]);
+    const bool overflow = stored > uint(CAP);
+    const uint n = uint(K) + (overflow ? stride - uint(CAP) - 1u : stored);
+    const device ulong* pool = data + (overflow ? uint(CAP) : 0u);
+    const device ulong* tail = seed + size_t(row) * uint(K);
+    const auto key = [&](uint i) -> ulong { return i < uint(K) ? tail[i] : pool[i - uint(K)]; };
+    threadgroup atomic_uint hist[256];
+    threadgroup uint decided[2];
+    threadgroup atomic_uint output_count;
+
+    ulong prefix = 0;
+    uint remaining = uint(K);
+    for (int shift = 56; shift >= 0; shift -= 8) {
+        atomic_store_explicit(hist + tid, 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < n; i += 256) {
+            const ulong value = key(i);
+            if (shift == 56 || (value >> (shift + 8)) == prefix) {
+                atomic_fetch_add_explicit(hist + ((value >> shift) & 255u), 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            uint bins[8];
+            uint total = 0;
+            for (uint j = 0; j < 8; ++j) {
+                bins[j] = atomic_load_explicit(hist + lane * 8 + j, memory_order_relaxed);
+                total += bins[j];
+            }
+            uint above = simd_sum(total) - simd_prefix_inclusive_sum(total);
+            if (above < remaining && remaining <= above + total) {
+                for (int j = 7; j >= 0; --j) {
+                    if (above + bins[j] >= remaining) {
+                        decided[0] = lane * 8 + uint(j);
+                        decided[1] = remaining - above;
+                        break;
+                    }
+                    above += bins[j];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix = (prefix << 8) | decided[0];
+        remaining = decided[1];
+    }
+    if (tid == 0) atomic_store_explicit(&output_count, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint base = 0; base < n; base += 256) {
+        const uint i = base + tid;
+        const ulong value = i < n ? key(i) : 0;
+        if (i < n && value >= prefix) {
+            const uint slot = atomic_fetch_add_explicit(&output_count, 1u, memory_order_relaxed);
+            if (slot < uint(K)) ids[size_t(row) * uint(K) + slot] = int(uint(value));
+        }
+    }
+)metal",
+        "", true);
+    const int rows = seed.shape(0);
+    auto ids = select({seed, middle}, {{rows, prefill_topk}}, {mx::int32}, {256, rows, 1}, {256, 1, 1},
+                      {{"CAP", compact_cap}, {"K", prefill_topk}}, std::nullopt, false, stream)[0];
+    return mx::sort(ids, -1, stream);
+}
 
 // Each row must have at least 512 visible blocks. Tile candidates store an
 // order-preserving FP32 key in the high word and a global ID in the low word.
@@ -1062,7 +1503,8 @@ private:
 inline Array prefill_tiled_picks(const Array& queries, const Array& bank, int offset,
                                  mx::StreamOrDevice stream = {},
                                  int band_rows = effective_prefill_slc_band_rows(),
-                                 std::optional<Variant> forced = std::nullopt) {
+                                 std::optional<Variant> forced = std::nullopt,
+                                 int compact_cap = prefill_threshold_compact_cap) {
     const int rows = queries.shape(2);
     const int visible = std::min(bank.shape(0), (offset + rows) / 4);
     const auto variant = forced.value_or(current_variant());
@@ -1071,11 +1513,46 @@ inline Array prefill_tiled_picks(const Array& queries, const Array& bank, int of
         return prefill_select(sheet, offset, blocks_per_thread(visible), stream);
     }
     const auto gpu = mx::to_stream(stream);
+    const auto q_c = mx::contiguous(queries, false, gpu);
+    const auto bank_c = mx::contiguous(bank, false, gpu);
+
+    // Dual-seed exact thresholding for >= 3 tiles (visible > 32,768 blocks):
+    // seed with tile 0 (sink) U last tile (recency), scan middle tiles in one pass against
+    // the exact 512th-best floor, and fall back on-GPU if any row overflows compact_cap.
+    if (prefill_threshold_enabled() && compact_cap > 0 && (offset + 1) / 4 >= prefill_topk) {
+        int tail_start = ((visible - 1) / prefill_block_tile) * prefill_block_tile;
+        if (visible - tail_start < 4096 && tail_start >= 3 * prefill_block_tile) {
+            tail_start -= prefill_block_tile;
+        }
+        const int middle_start = prefill_block_tile;
+        const int middle_blocks = tail_start - middle_start;
+        if (middle_blocks >= prefill_block_tile) {
+            const int tail_blocks = visible - tail_start;
+            const int tail_tiles = (tail_blocks + prefill_block_tile - 1) / prefill_block_tile;
+            const Array seed0({rows, prefill_topk}, mx::uint64,
+                              std::make_shared<PrefillCandidates>(
+                                  gpu, offset, prefill_block_tile, band_rows, variant, 0),
+                              {q_c, bank_c});
+            const Array seed_tail({rows, tail_tiles * prefill_topk}, mx::uint64,
+                                  std::make_shared<PrefillCandidates>(
+                                      gpu, offset, tail_blocks, band_rows, variant, tail_start),
+                                  {q_c, bank_c});
+            const Array seed = prefill_merge({seed0, seed_tail}, false, gpu);
+            const Array thresholds = mx::min(seed, 1, false, gpu);
+            const Array middle(
+                {rows, PrefillThresholdMiddle::width(middle_blocks, compact_cap)}, mx::uint64,
+                std::make_shared<PrefillThresholdMiddle>(
+                    gpu, offset, middle_start, middle_blocks, band_rows, variant, compact_cap),
+                {q_c, bank_c, thresholds});
+            return prefill_threshold_finish(seed, middle, compact_cap, gpu);
+        }
+    }
+
     const int column_tiles = (visible + prefill_block_tile - 1) / prefill_block_tile;
     const int width = column_tiles * prefill_topk;
     const Array candidates({rows, width}, mx::uint64,
                            std::make_shared<PrefillCandidates>(gpu, offset, visible, band_rows, variant),
-                           {mx::contiguous(queries, false, gpu), mx::contiguous(bank, false, gpu)});
+                           {q_c, bank_c});
     constexpr int merge_width = 16 * prefill_topk;
     if (width <= merge_width) return prefill_merge({candidates}, true, gpu);
 

@@ -638,6 +638,178 @@ static void check_prefill_self_consistency_gate() {
     std::puts("prefill self-consistency (slot 0/1/15/16/31/63, M=8/64/2048, tile-cuts, SLC bands): 0 diff bits");
 }
 
+static void check_prefill_dual_seed_threshold_gate() {
+    struct ScopedThreshEnv {
+        explicit ScopedThreshEnv(const char* val) {
+            ::setenv("VESPERFORGE_QSA_PREFILL_THRESHOLD", val, 1);
+        }
+        ~ScopedThreshEnv() { ::unsetenv("VESPERFORGE_QSA_PREFILL_THRESHOLD"); }
+    };
+
+    auto run_pair = [](const mx::array& q, const mx::array& bank, int offset, int band,
+                       keys::Variant variant, int compact_cap, const std::string& label) {
+        mx::array got(0), ctrl(0);
+        {
+            ScopedThreshEnv on("1");
+            got = keys::prefill_tiled_picks(q, bank, offset, {}, band, variant, compact_cap);
+            mx::eval(got);
+        }
+        {
+            ScopedThreshEnv off("0");
+            ctrl = keys::prefill_tiled_picks(q, bank, offset, {}, band, variant, compact_cap);
+            mx::eval(ctrl);
+        }
+        equal_ids(got, ctrl, label);
+    };
+
+    std::vector<keys::Variant> variants{keys::Variant::simdgroup};
+    if (mx::metal::is_nax_available()) variants.push_back(keys::Variant::nax);
+
+    for (keys::Variant variant : variants) {
+        const char* vname = variant == keys::Variant::nax ? "nax" : "simdgroup";
+        // 1. Random distributions across boundary block counts (just past 32K, exact 3 tiles,
+        //    non-multiple tail, 4 tiles + 1-block tail triggering tail-shift, and 8 tiles).
+        for (int blocks : {32769, 49152, 50000, 65537, 131072}) {
+            const int rows = 64;
+            const int offset = 4 * blocks - rows - 3;
+            auto bank = make_bank(blocks, 0, 7100 + blocks, mx::bfloat16);
+            auto q = mx::contiguous(mx::expand_dims(
+                mx::transpose(make_queries(rows, 0, 7200 + blocks, mx::bfloat16), {1, 0, 2}), 0));
+            mx::eval(bank, q);
+            run_pair(q, bank, offset, 64, variant, keys::prefill_threshold_compact_cap,
+                     std::string("dual-seed random ") + vname + " blocks=" + std::to_string(blocks));
+        }
+
+        // 2. FP16 coverage on 4 tiles + partial tail.
+        {
+            const int blocks = 65537;
+            const int rows = 64;
+            const int offset = 4 * blocks - rows - 3;
+            auto bank = make_bank(blocks, 0, 7301, mx::float16);
+            auto q = mx::contiguous(mx::expand_dims(
+                mx::transpose(make_queries(rows, 0, 7302, mx::float16), {1, 0, 2}), 0));
+            mx::eval(bank, q);
+            run_pair(q, bank, offset, 64, variant, keys::prefill_threshold_compact_cap,
+                     std::string("dual-seed fp16 ") + vname);
+        }
+
+        // 3. Strong Sink (tile 0 boosted), Strong Recency (tail boosted), and Middle-Dominated Overflow.
+        {
+            const int blocks = 65536;
+            const int rows = 64;
+            const int offset = 4 * blocks - rows - 3;
+            auto base_bank = make_bank(blocks, 0, 7401, mx::bfloat16);
+            auto q = mx::ones({1, 4, rows, 128}, mx::bfloat16);
+            auto boost = mx::full({keys::prefill_block_tile, 128}, 2.0f, mx::bfloat16);
+            mx::eval(base_bank, q, boost);
+
+            // 3a. Strong Sink: tile 0 boosted.
+            auto sink_bank = mx::concatenate({
+                mx::slice(base_bank, {0, 0}, {keys::prefill_block_tile, 128}) + boost,
+                mx::slice(base_bank, {keys::prefill_block_tile, 0}, {blocks, 128}),
+            }, 0);
+            mx::eval(sink_bank);
+            run_pair(q, sink_bank, offset, 64, variant, keys::prefill_threshold_compact_cap,
+                     std::string("dual-seed strong-sink ") + vname);
+
+            // 3b. Strong Recency: last tile boosted.
+            const int tail0 = blocks - keys::prefill_block_tile;
+            auto rec_bank = mx::concatenate({
+                mx::slice(base_bank, {0, 0}, {tail0, 128}),
+                mx::slice(base_bank, {tail0, 0}, {blocks, 128}) + boost,
+            }, 0);
+            mx::eval(rec_bank);
+            run_pair(q, rec_bank, offset, 64, variant, keys::prefill_threshold_compact_cap,
+                     std::string("dual-seed strong-recency ") + vname);
+
+            // 3c. Deliberate compact-buffer overflow fallback: middle tiles boosted + small compact_cap=32.
+            auto mid_boost = mx::full({tail0 - keys::prefill_block_tile, 128}, 4.0f, mx::bfloat16);
+            auto ov_bank = mx::concatenate({
+                mx::slice(base_bank, {0, 0}, {keys::prefill_block_tile, 128}),
+                mx::slice(base_bank, {keys::prefill_block_tile, 0}, {tail0, 128}) + mid_boost,
+                mx::slice(base_bank, {tail0, 0}, {blocks, 128}),
+            }, 0);
+            mx::eval(ov_bank);
+            run_pair(q, ov_bank, offset, 32, variant, 32,
+                     std::string("dual-seed overflow-fallback ") + vname);
+
+            // 3d. Mixed-TG partial overflow: rows=96, band=32, compact_cap=32 where ONLY
+            //     row 5 (in TG 0 / band 0) and row 68 (in TG 0 / band 2) overflow, while
+            //     sibling SGs in the same TG take the !simd_any(overflowing) early return.
+            {
+                const int m_rows = 96;
+                const int m_off = 4 * blocks - m_rows - 3;
+                // Middle tiles point along +e0, seed tiles along +e1, so rows aligned to +e0
+                // overflow compact_cap=32 while rows aligned to +e1 stay at 0 middle hits.
+                auto e0 = mx::concatenate({mx::full({1, 64}, 2.0f, mx::bfloat16),
+                                           mx::zeros({1, 64}, mx::bfloat16)}, 1);
+                auto e1 = mx::concatenate({mx::zeros({1, 64}, mx::bfloat16),
+                                           mx::full({1, 64}, 2.0f, mx::bfloat16)}, 1);
+                auto mix_bank = mx::concatenate({
+                    mx::slice(base_bank, {0, 0}, {keys::prefill_block_tile, 128}) +
+                        mx::broadcast_to(e1, {keys::prefill_block_tile, 128}),
+                    mx::slice(base_bank, {keys::prefill_block_tile, 0}, {tail0, 128}) +
+                        mx::broadcast_to(e0, {tail0 - keys::prefill_block_tile, 128}),
+                    mx::slice(base_bank, {tail0, 0}, {blocks, 128}) +
+                        mx::broadcast_to(e1, {blocks - tail0, 128}),
+                }, 0);
+                std::vector<float> q_host(size_t(4) * m_rows * 128, 0.0f);
+                for (int h = 0; h < 4; ++h) {
+                    for (int r = 0; r < m_rows; ++r) {
+                        const bool ov = (r == 5 || r == 68);
+                        const int col_start = ov ? 0 : 64;
+                        for (int d = col_start; d < col_start + 64; ++d) {
+                            q_host[(size_t(h) * m_rows + r) * 128 + d] = 1.0f;
+                        }
+                    }
+                }
+                auto mix_q = mx::astype(mx::array(q_host.data(), {1, 4, m_rows, 128}, mx::float32),
+                                        mx::bfloat16);
+                mx::eval(mix_bank, mix_q);
+                run_pair(mix_q, mix_bank, m_off, 32, variant, 32,
+                         std::string("dual-seed mixed-tg-partial-overflow ") + vname);
+            }
+        }
+
+        // 4. All-tied scores (constant 0.0f) at both full-tail and early-row partial-tail offsets.
+        {
+            const int blocks = 49152;
+            const int rows = 64;
+            auto flat_bank = mx::zeros({blocks, 128}, mx::bfloat16);
+            auto flat_q = mx::zeros({1, 4, rows, 128}, mx::bfloat16);
+            mx::eval(flat_bank, flat_q);
+            run_pair(flat_q, flat_bank, 4 * blocks - rows - 3, 64, variant,
+                     keys::prefill_threshold_compact_cap,
+                     std::string("dual-seed all-tied-full-tail ") + vname);
+            // Early-row partial tail: row 0 sees only 32768 + 100 blocks (100 in tail < 512),
+            // so tile 0 supplies 412 seed blocks and middle tiles trigger overflow fallback on ties.
+            run_pair(flat_q, flat_bank, 4 * (32768 + 100) - 1, 32, variant, 64,
+                     std::string("dual-seed all-tied-partial-tail-overflow ") + vname);
+        }
+
+        // 5. NaN entries in middle tile must outrank finite seeds identically to control.
+        {
+            const int blocks = 49152;
+            const int rows = 32;
+            const int offset = 4 * blocks - rows - 3;
+            auto base_bank = make_bank(blocks, 0, 7501, mx::bfloat16);
+            auto q = mx::contiguous(mx::expand_dims(
+                mx::transpose(make_queries(rows, 0, 7502, mx::bfloat16), {1, 0, 2}), 0));
+            auto nans = mx::full({16, 128}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16);
+            auto nan_bank = mx::concatenate({
+                mx::slice(base_bank, {0, 0}, {keys::prefill_block_tile + 128, 128}),
+                nans,
+                mx::slice(base_bank, {keys::prefill_block_tile + 144, 0}, {blocks, 128}),
+            }, 0);
+            mx::eval(q, nan_bank);
+            run_pair(q, nan_bank, offset, 32, variant, keys::prefill_threshold_compact_cap,
+                     std::string("dual-seed middle-nan ") + vname);
+        }
+        mx::clear_cache();
+    }
+    std::puts("PASS: prefill_dual_seed_threshold_gate (random, fp16, sink, recency, overflow, all-tied, nan: 0 ULP)");
+}
+
 static void check_prefill_near_tie_gate() {
     // Adversarial 1-ULP near-ties at the Top-512 cutoff on both single-tile (600)
     // and multi-tile (32784) widths.
@@ -1305,7 +1477,7 @@ static void bench_decode(int blocks, int width, int layers, int rpl) {
 int main(int argc, char** argv) {
     bool parity = argc == 1, bench = false, bench_sweep = false, prefill = false, standalone = false;
     bool tiled = false, tiled_bench = false, growth = false, mtp = false, fused = false;
-    bool band_parity = false;
+    bool band_parity = false, dual_seed = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         parity |= arg == "--parity";
@@ -1319,6 +1491,7 @@ int main(int argc, char** argv) {
         mtp |= arg == "--mtp";
         fused |= arg == "--fused";
         band_parity |= arg == "--band-parity";
+        dual_seed |= arg == "--dual-seed";
     }
     try {
         mx::set_default_device(mx::Device::gpu);
@@ -1416,7 +1589,13 @@ int main(int argc, char** argv) {
                 mx::clear_cache();
             }
         }
+        if (dual_seed) {
+            check_prefill_dual_seed_threshold_gate();
+            check_prefill_self_consistency_gate();
+            check_prefill_near_tie_gate();
+        }
         if (tiled) {
+            check_prefill_dual_seed_threshold_gate();
             for (int blocks : {600, 4096, 32768, 32769, 65536, 131072, 260000, 262145}) {
                 for (int rows : {1, 64, 1024}) {
                     for (int kind : {0, 1, 2}) {
