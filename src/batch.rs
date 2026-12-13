@@ -3505,7 +3505,7 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
     let load = policy.load;
     observer.load_start();
     let mut model = load_policy::with_cli_mtp_override(want_mtp, || -> CliResult<_> {
-        let model_limit = wired.as_ref().and_then(glm_wired::Scope::model_limit_bytes);
+        let model_limit = wired.as_ref().map(glm_wired::Scope::effective_model_limit_bytes);
         let model = if checkpoint.bailing || checkpoint.inkling2 || checkpoint.ernie55 {
             // A seekable request file has a known horizon, whereas a pipe prefetches the first valid
             // request unless `--context-length` was passed explicitly.

@@ -871,8 +871,29 @@ pub(crate) fn stream(
     host_bytes: u64,
     adopt: &mut dyn FnMut(*mut c_void) -> Result<(), String>,
 ) -> Result<(Layouts, Target, u64), String> {
+    stream_with_limit(source, quant, accepts, target, host_bytes, None, adopt)
+        .map_err(|err| err.to_string())
+}
+
+#[cfg(test)]
+pub(crate) fn stream_with_limit(
+    source: &PinnedSource,
+    quant: &Quantization,
+    accepts: &dyn Fn(&str) -> bool,
+    target: Target,
+    host_bytes: u64,
+    hard_limit_bytes: Option<u64>,
+    adopt: &mut dyn FnMut(*mut c_void) -> Result<(), String>,
+) -> Result<(Layouts, Target, u64), crate::text::TextError> {
     crate::text::finish_steps(stream_steps(
-        source, quant, accepts, target, host_bytes, |_, _| Ok(()), adopt,
+        source,
+        quant,
+        accepts,
+        target,
+        host_bytes,
+        hard_limit_bytes,
+        |_, _| Ok(()),
+        adopt,
     ))
 }
 
@@ -882,20 +903,35 @@ pub(crate) async fn stream_steps(
     accepts: &dyn Fn(&str) -> bool,
     target: Target,
     host_bytes: u64,
-    before_weights: impl FnOnce(u64, u64) -> Result<(), String>,
+    hard_limit_bytes: Option<u64>,
+    before_weights: impl FnOnce(u64, u64) -> Result<(), crate::text::TextError>,
     adopt: &mut dyn FnMut(*mut c_void) -> Result<(), String>,
-) -> Result<(Layouts, Target, u64), String> {
+) -> Result<(Layouts, Target, u64), crate::text::TextError> {
     let mut loaded_bytes = 0u64;
+    let mut limit_error: Option<String> = None;
     let mut sink = |batch: &Batch, _last: bool| {
         let bytes = batch.bytes();
+        let next = loaded_bytes.saturating_add(bytes);
+        if let Some(limit) = hard_limit_bytes
+            && next > limit
+        {
+            let msg = format!(
+                "Converted resident weights ({:.2} GiB) exceed the wired model limit ({:.2} GiB)",
+                next as f64 / (1u64 << 30) as f64,
+                limit as f64 / (1u64 << 30) as f64,
+            );
+            limit_error = Some(msg.clone());
+            batch.clear();
+            return Err(msg);
+        }
         adopt(batch.as_ptr())?;
-        loaded_bytes = loaded_bytes.saturating_add(bytes);
+        loaded_bytes = next;
         crate::text::record_loaded_bytes(bytes);
         batch.clear();
         Ok(())
     };
-    let reader = Reader::pinned(source)?;
-    let plan = plan(quant, &reader, accepts)?;
+    let reader = Reader::pinned(source).map_err(crate::text::TextError::other)?;
+    let plan = plan(quant, &reader, accepts).map_err(crate::text::TextError::other)?;
     let picked = target.pick(&plan.sizes, host_bytes);
     let ple_bytes = reader.shards.iter().flat_map(|shard| &shard.header().tensors)
         .filter(|(name, _)| name.contains(".ple.ple_embedding.ngram_embedding.")
@@ -904,7 +940,16 @@ pub(crate) async fn stream_steps(
         .fold(0u64, u64::saturating_add);
     before_weights(picked.minimum_bytes(&plan.sizes), ple_bytes)?;
     note_auto_target(target, picked, host_bytes);
-    let layouts = run(&reader, quant, plan, picked, &mut sink).await?;
+    let layouts = match run(&reader, quant, plan, picked, &mut sink).await {
+        Ok(layouts) => layouts,
+        Err(err) => {
+            return if let Some(msg) = limit_error {
+                Err(crate::text::TextError::wired_admission(msg))
+            } else {
+                Err(crate::text::TextError::other(err))
+            };
+        }
+    };
     Ok((layouts, picked, loaded_bytes))
 }
 
@@ -2373,6 +2418,76 @@ mod tests {
 
                 let _ = fs::remove_dir_all(&dir);
             }
+        }
+
+        #[test]
+        fn stream_hard_limit_rejects_unordered_gptq_before_adopt_and_uncapped_succeeds() {
+            let (n, k, group) = (4096usize, 4096usize, 128usize);
+            let groups = k / group;
+            let qweight = vec![0u8; (k / 8) * n * 4];
+            let qzeros = vec![0u8; groups * (n / 8) * 4];
+            let scales = vec![0u8; groups * n * 2];
+            let unordered_gidx: Vec<u8> = (0..k as i32)
+                .flat_map(|i| ((groups as i32 - 1) - (i / group as i32)).to_le_bytes())
+                .collect();
+            let cfg = json!({
+                "model_type": "qwen3_5",
+                "quantization_config": {"quant_method": "gptq", "bits": 4, "group_size": group, "desc_act": true}
+            });
+            let quant = Quantization::from_config(&cfg).unwrap();
+            let model_accepts = crate::text::checkpoint_accepts(&cfg, false);
+            let dir = scratch("gptq-hard-limit");
+            write_checkpoint(
+                &dir,
+                cfg.clone(),
+                vec![vec![
+                    tensor("model.layers.0.self_attn.q_proj.qweight", "I32", &[k / 8, n], qweight),
+                    tensor("model.layers.0.self_attn.q_proj.qzeros", "I32", &[groups, n / 8], qzeros),
+                    tensor("model.layers.0.self_attn.q_proj.scales", "F16", &[groups, n], scales),
+                    tensor("model.layers.0.self_attn.q_proj.g_idx", "I32", &[k], unordered_gidx),
+                ]],
+            );
+            let source = PinnedSource::open(&dir).unwrap();
+            let pre_load = estimated_resident_bytes(&dir, &cfg, &*model_accepts, Target::Bf16, 64 * GIB)
+                .unwrap()
+                .unwrap();
+            // Cap lies above the 8.5 MiB packed lower bound and below the 32 MiB decoded BF16 output.
+            let cap = 16 * 1024 * 1024;
+            assert!(pre_load < cap);
+            let mut adopt_calls = 0usize;
+            let err = stream_with_limit(
+                &source,
+                &quant,
+                &*model_accepts,
+                Target::Bf16,
+                64 * GIB,
+                Some(cap),
+                &mut |_| {
+                    adopt_calls += 1;
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert!(err.is_wired_admission(), "expected wired_admission error, got: {err}");
+            assert_eq!(adopt_calls, 0, "over-limit batch must fail before adopt");
+
+            // Uncapped load succeeds and reports the full decoded BF16 bytes.
+            let (_, _, loaded) = stream_with_limit(
+                &source,
+                &quant,
+                &*model_accepts,
+                Target::Bf16,
+                64 * GIB,
+                None,
+                &mut |_| {
+                    adopt_calls += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(adopt_calls > 0);
+            assert_eq!(loaded, (n * k * 2) as u64);
+            let _ = fs::remove_dir_all(&dir);
         }
 
         #[test]

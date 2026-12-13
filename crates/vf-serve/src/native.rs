@@ -1127,13 +1127,15 @@ impl NativeText {
                     self.checkpoint_bytes,
                 )
             } else {
+                let load_cap = self.draft_head_cap_bytes(planned_wired.or(wired_limit));
                 TextModel::load_served_steps(
                     &self.checkpoint,
                     streams,
                     load,
                     &self.convert_options,
                     vesperforge::text::TextLoadOptions {
-                        policy_cap_bytes: self.draft_head_cap_bytes(planned_wired.or(wired_limit)),
+                        policy_cap_bytes: load_cap,
+                        wired_model_limit_bytes: load_cap,
                         ..Default::default()
                     },
                 )
@@ -5439,6 +5441,60 @@ mod gguf_tests {
         .err()
         .expect("unordered GPTQ calibrated to 32 MiB must be rejected at 20 MiB cap");
         assert!(err.to_string().contains("memory"), "{err}");
+
+        // Uncapped single slot (target_wired_bytes = None) loads unordered GPTQ without an explicit
+        // cap and updates its arbiter slot to the actual 32.000 MiB decoded resident bytes.
+        // Use a mock backend so parallel --lib tests never mutate the process Metal wired limit.
+        struct MockLimitBackend;
+        impl vesperforge::governor::LimitBackend for MockLimitBackend {
+            fn exchange_wired_limit(&self, _: u64) -> std::result::Result<u64, String> {
+                Ok(0)
+            }
+            fn exchange_cache_limit(&self, _: u64) -> std::result::Result<u64, String> {
+                Ok(0)
+            }
+            fn purge_tls_caches(&self) {}
+            fn sync_all_streams(&self) -> std::result::Result<(), String> {
+                Ok(())
+            }
+            fn clear_cache(&self) -> std::result::Result<(), String> {
+                Ok(())
+            }
+            fn memory_counters(&self) -> Option<vesperforge::governor::UnloadBarrierSnapshot> {
+                None
+            }
+        }
+        let arbiter = vesperforge::governor::WiredLimitArbiter::with_backend(
+            MockLimitBackend,
+            None,
+            None,
+        );
+        let slot = arbiter
+            .acquire_slot(vesperforge::governor::WiredDemand {
+                resident_wired_bytes: unordered.minimum_resident_memory().wired,
+                target_wired_bytes: None,
+                cache_limit_bytes: None,
+            })
+            .expect("uncapped single slot must acquire at pre-load lower bound");
+        assert_eq!(arbiter.current_limits().0, Some(packed_bytes));
+        arbiter
+            .update_slot(
+                slot,
+                vesperforge::governor::WiredDemand {
+                    resident_wired_bytes: decoded_bf16_bytes,
+                    target_wired_bytes: None,
+                    cache_limit_bytes: None,
+                },
+            )
+            .expect("uncapped single slot must calibrate to actual decoded resident bytes");
+        assert_eq!(arbiter.active_slot_count(), 1);
+        assert_eq!(arbiter.current_limits().0, Some(decoded_bf16_bytes));
+        assert_eq!(unordered.draft_head_cap_bytes(None), None);
+        let mut capped_unordered = unordered;
+        capped_unordered.policy_cap_bytes = Some(20 << 20);
+        assert_eq!(capped_unordered.draft_head_cap_bytes(None), Some(20 << 20));
+        assert_eq!(capped_unordered.draft_head_cap_bytes(Some(32 << 20)), Some(20 << 20));
+        assert_eq!(capped_unordered.draft_head_cap_bytes(Some(12 << 20)), Some(12 << 20));
 
         // Case 3: no g_idx. Old estimate was 8.313 MiB; true packed output is 8.500 MiB.
         // Budget 8,800,000 B sits strictly between 8.313 MiB and 8.500 MiB -> hard-reject before load.

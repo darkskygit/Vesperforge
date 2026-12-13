@@ -320,8 +320,8 @@ impl Scope {
         self.receipt
     }
 
-    pub fn model_limit_bytes(&self) -> Option<u64> {
-        self.receipt.model_limit_bytes
+    pub fn effective_model_limit_bytes(&self) -> u64 {
+        self.receipt.model_limit_bytes.unwrap_or(self.receipt.requested_bytes)
     }
 
     fn restore(&mut self) -> CliResult<()> {

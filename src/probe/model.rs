@@ -82,10 +82,10 @@ struct Wired {
 
 impl Wired {
     fn report(&self, totals: &Value) -> Value {
-        let state = if self.applied.is_some() {
-            "applied"
-        } else if self.rejected.is_some() {
+        let state = if self.rejected.is_some() {
             "rejected"
+        } else if self.applied.is_some() {
+            "applied"
         } else if self.source.is_some() {
             "undetermined"
         } else {
@@ -713,5 +713,20 @@ mod tests {
         ] {
             assert!(empty.get(key).is_none(), "expected {key} omitted");
         }
+    }
+
+    #[test]
+    fn wired_report_prefers_rejected_over_applied_while_keeping_applied_receipt() {
+        let wired = Wired {
+            source: Some("explicit"),
+            candidates_gib: vec![16],
+            admission: None,
+            applied: Some(json!({"requested_gib": 16})),
+            rejected: Some("conversion_limit"),
+        };
+        let report = wired.report(&json!({}));
+        assert_eq!(report["state"], "rejected");
+        assert_eq!(report["reason"], "conversion_limit");
+        assert_eq!(report["applied"]["requested_gib"], 16);
     }
 }

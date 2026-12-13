@@ -958,7 +958,7 @@ impl AutoMtp {
 pub struct TextLoadOptions {
     /// Tighter resident-weight cap from the caller policy or device wired limit.
     pub policy_cap_bytes: Option<u64>,
-    /// The adopted wired pool less the space reserved for an external draft.
+    /// Hard resident-weight byte budget enforced by the wired pool or caller cap.
     pub wired_model_limit_bytes: Option<u64>,
 }
 
@@ -1917,6 +1917,7 @@ impl TextModel {
                 gguf,
                 convert,
                 clamp_glm_cache,
+                options,
             )
             .await;
         }
@@ -2509,6 +2510,7 @@ impl TextModel {
         gguf: Option<&gguf::Checkpoint>,
         convert: &quant_convert::Options,
         clamp_cache: bool,
+        options: TextLoadOptions,
     ) -> Result<Self, TextError> {
         let cfg: crate::glm53::Config = Deserialize::deserialize(&raw)
             .map_err(|err| file_error(&path.join("config.json"), err))?;
@@ -2565,7 +2567,7 @@ impl TextModel {
             last_memory_probe_ns: AtomicU64::new(0),
             last_kv_probe_bucket: AtomicU64::new(0),
             mtp,
-            policy_cap_bytes: None,
+            policy_cap_bytes: options.policy_cap_bytes,
             glm_prefill_width: Some(width),
             air_fp8_bf16: false,
             streams: 1,
@@ -2612,7 +2614,13 @@ impl TextModel {
         }
         if let Some(checkpoint) = gguf {
             return model
-                .finish_gguf_steps(source, checkpoint, convert.cache.as_deref(), true, None)
+                .finish_gguf_steps(
+                    source,
+                    checkpoint,
+                    convert.cache.as_deref(),
+                    true,
+                    options.wired_model_limit_bytes,
+                )
                 .await;
         }
         if mtp {
@@ -2624,7 +2632,7 @@ impl TextModel {
                     true,
                     None,
                     convert,
-                    None,
+                    options.wired_model_limit_bytes,
                 )
                 .await
         } else {
@@ -2636,7 +2644,7 @@ impl TextModel {
                     true,
                     None,
                     convert,
-                    None,
+                    options.wired_model_limit_bytes,
                 )
                 .await
         }
@@ -2835,17 +2843,23 @@ impl TextModel {
                     &accepts,
                     convert.target,
                     host,
+                    model_limit,
                     |expected, ple_bytes| {
                         ple_table_meta = record_ple_load(
                             model.stream_mode, ple_bytes, ple_bytes, 0, expected, false, "SafeTensors",
                         );
-                        check_resident_fits_host(expected, host, crate::bench_memory::wired_limits())
-                            .map_err(|err| err.message)
+                        check_startup_weights(expected, 0, host, crate::bench_memory::wired_limits(), model_limit)
                     },
                     &mut |batch| model.adopt(batch).map_err(|err| err.message),
                 )
                 .await
-                .map_err(|err| file_error(&root, err))?;
+                .map_err(|err| {
+                    if err.is_wired_admission() {
+                        err
+                    } else {
+                        file_error(&root, err.message)
+                    }
+                })?;
                 model.loaded_weight_bytes = loaded_bytes;
                 model.ple_table_meta = ple_table_meta;
                 model.effective_weight_fingerprint = crate::session_cache::effective_weights_fingerprint(
@@ -7046,8 +7060,8 @@ fn check_startup_weights(
 ) -> Result<(), TextError> {
     if let Some(limit) = model_limit && resident > limit {
         let gib = (1u64 << 30) as f64;
-        return Err(TextError::other(format!(
-            "The checkpoint needs {:.2} GiB of resident weights. The wired pool leaves {:.2} GiB after reserving the external draft",
+        return Err(TextError::wired_admission(format!(
+            "The checkpoint needs {:.2} GiB of resident weights, exceeding the {:.2} GiB wired pool budget",
             resident as f64 / gib, limit as f64 / gib,
         )));
     }
@@ -10441,10 +10455,109 @@ mod tests {
         assert!(check_startup_weights(trunk, 48 * gib, host, None, None).is_err());
         assert!(check_startup_weights(trunk, 30 * gib, host, limits, None).is_err());
         assert!(check_startup_weights(trunk, gib, host, limits, None).is_ok());
-        assert!(check_startup_weights(trunk, gib, host, limits, Some(trunk - 1)).is_err());
+        let wired_err = check_startup_weights(trunk, gib, host, limits, Some(trunk - 1)).unwrap_err();
+        assert!(wired_err.is_wired_admission(), "{wired_err}");
+        assert!(wired_err.to_string().contains("exceeding the"), "{wired_err}");
 
         let limits = Some([64 * gib, host, 1, 0]);
         assert!(check_startup_weights(trunk, 30 * gib, host, limits, None).is_ok());
+    }
+
+    #[test]
+    fn glm_load_enforces_wired_model_limit_option() {
+        let dir = std::env::temp_dir().join(format!("vf-glm-wired-limit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let layer_types: Vec<&str> = (0..45)
+            .map(|i| if i % 4 == 3 { "deepseek_sparse_attention" } else { "linear_attention" })
+            .collect();
+        let mlp_layer_types: Vec<&str> = (0..45)
+            .map(|i| if i < 3 { "dense" } else { "sparse" })
+            .collect();
+        let indexer_types = vec!["full"; 45];
+        let mut config: serde_json::Value = serde_json::from_str(r#"{
+            "model_type": "glm5_next",
+            "text_config": {
+                "model_type": "glm5_next_text",
+                "vocab_size": 154880,
+                "max_position_embeddings": 131072,
+                "hidden_size": 4096,
+                "num_hidden_layers": 45,
+                "num_attention_heads": 64,
+                "n_routed_experts": 288,
+                "n_shared_experts": 1,
+                "num_experts_per_tok": 8,
+                "hc_mult": 4,
+                "hc_sinkhorn_iters": 20,
+                "first_k_dense_replace": 3,
+                "q_lora_rank": 1536,
+                "kv_lora_rank": 512,
+                "qk_nope_head_dim": 256,
+                "qk_rope_head_dim": 0,
+                "v_head_dim": 256,
+                "index_n_heads": 32,
+                "index_head_dim": 128,
+                "index_topk": 2048,
+                "index_kpool": 4,
+                "index_kpool_always_select_tail": true,
+                "index_kpool_compress": true,
+                "n_group": 1,
+                "norm_topk_prob": true,
+                "mla_use_nope": true,
+                "mhc": true,
+                "tie_word_embeddings": false,
+                "routed_scaling_factor": 2.5,
+                "rms_norm_eps": 1e-5,
+                "hc_eps": 1e-6,
+                "swiglu_limit": 10.0,
+                "linear_attn_config": {
+                    "num_heads": 64,
+                    "head_dim": 128,
+                    "short_conv_kernel_size": 4,
+                    "gate_lower_bound": -5.0
+                }
+            }
+        }"#).unwrap();
+        let text_cfg = config["text_config"].as_object_mut().unwrap();
+        text_cfg.insert("layer_types".into(), serde_json::json!(layer_types));
+        text_cfg.insert("mlp_layer_types".into(), serde_json::json!(mlp_layer_types));
+        text_cfg.insert("indexer_types".into(), serde_json::json!(indexer_types));
+        fs::write(dir.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+        let header = serde_json::json!({
+            "model.language_model.embed_tokens.weight": {
+                "dtype": "BF16",
+                "shape": [16, 32],
+                "data_offsets": [0, 1024]
+            }
+        });
+        let header_bytes = serde_json::to_vec(&header).unwrap();
+        let mut shard = Vec::with_capacity(8 + header_bytes.len() + 1024);
+        shard.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        shard.extend_from_slice(&header_bytes);
+        shard.resize(8 + header_bytes.len() + 1024, 0);
+        fs::write(dir.join("model.safetensors"), shard).unwrap();
+        let index = serde_json::json!({
+            "weight_map": {
+                "model.language_model.embed_tokens.weight": "model.safetensors"
+            }
+        });
+        fs::write(
+            dir.join("model.safetensors.index.json"),
+            serde_json::to_vec(&index).unwrap(),
+        )
+        .unwrap();
+
+        let result = TextModel::load_served_steps(
+            &dir,
+            1,
+            crate::load_policy::ModelLoad::Plain,
+            &quant_convert::Options::default(),
+            TextLoadOptions { policy_cap_bytes: Some(512), wired_model_limit_bytes: Some(512) },
+        )
+        .finish();
+        let _ = fs::remove_dir_all(&dir);
+        let err = result.err().expect("GLM load over wired_model_limit_bytes must reject");
+        assert!(err.is_wired_admission(), "{err}");
     }
 
     #[test]

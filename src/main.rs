@@ -1675,7 +1675,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         )?,
     };
     let mut model = load_policy::with_cli_mtp_override(effective_mtp_override, || -> CliResult<_> {
-        let model_limit = wired.as_ref().and_then(glm_wired::Scope::model_limit_bytes);
+        let model_limit = wired.as_ref().map(glm_wired::Scope::effective_model_limit_bytes);
         let model = if model_limit.is_some() {
             vesperforge::text::TextModel::load_cli_target_with_options(
                 &model_path, gguf.as_ref(), 1, policy.load, &options.convert,
