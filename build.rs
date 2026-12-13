@@ -130,6 +130,8 @@ fn main() {
             "_vf_bailing_finish",
             "_vf_bailing_mtp_ready",
             "_vf_bailing_mtp_step",
+            "_vf_bailing_mtp_draft_batch",
+            "_vf_bailing_mtp_verify_batch",
             "_vf_bailing_mtp_stats",
             "_vf_dsv41_model_new",
             "_vf_dsv41_set_dspark",

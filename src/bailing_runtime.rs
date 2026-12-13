@@ -635,6 +635,22 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
+    pub(super) fn vf_bailing_mtp_draft_batch(
+        sessions: *const *mut c_void,
+        tokens: *const u32,
+        count: usize,
+        drafts: *mut u32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    pub(super) fn vf_bailing_mtp_verify_batch(
+        lanes: *const crate::text::NativeMtpLane,
+        count: usize,
+        out: *mut NativeMtpStep,
+        plan: u32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
     pub(super) fn vf_bailing_mtp_stats(
         session: *const c_void,
         out: *mut u64,

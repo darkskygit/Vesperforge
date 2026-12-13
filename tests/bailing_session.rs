@@ -385,3 +385,161 @@ fn request_file_selects_yarn_before_loading() {
     assert_eq!(row["status"], "completed");
     assert_eq!(row["input_tokens"], 10);
 }
+
+#[test]
+fn w4_nextn_batch_matches_w1_and_records_stats() {
+    let fixture = support::session_fixture("mtp-batch-w4", false, false);
+    let model = TextModel::load_mtp(fixture.root()).unwrap();
+    let prompts: [&[u32]; 4] = [
+        &[1, 6, 11],
+        &[2, 7, 12, 17, 22],
+        &[3, 8, 13, 18],
+        &[4, 9, 14, 19, 24, 29],
+    ];
+    let mut batch: Vec<_> = (0..4)
+        .map(|_| {
+            let mut s = model.session(64).unwrap();
+            s.enable_mtp().unwrap();
+            s
+        })
+        .collect();
+    let mut serial: Vec<_> = (0..4)
+        .map(|_| {
+            let mut s = model.session(64).unwrap();
+            s.enable_mtp().unwrap();
+            s
+        })
+        .collect();
+    let mut cur = [0u32; 4];
+    for i in 0..4 {
+        let tb = batch[i].prefill(prompts[i]).unwrap().token_id;
+        let ts = serial[i].prefill(prompts[i]).unwrap().token_id;
+        assert_eq!(tb, ts);
+        cur[i] = tb;
+    }
+
+    for step_idx in 0..5 {
+        let drafts = {
+            let [s0, s1, s2, s3] = batch.as_mut_slice() else { unreachable!() };
+            model
+                .mtp_draft_batch(&mut [(s0, cur[0]), (s1, cur[1]), (s2, cur[2]), (s3, cur[3])])
+                .unwrap()
+        };
+        let mut serial_drafts = Vec::with_capacity(4);
+        for i in 0..4 {
+            let d = serial[i].mtp_draft(cur[i]).unwrap();
+            assert_eq!(drafts[i], d, "step {step_idx} lane {i} draft mismatch vs W=1");
+            serial_drafts.push(d);
+        }
+        // Perturb lane 2 on step 2 to exercise rejection + rollback alongside accepted lanes.
+        let mut verify_drafts = drafts;
+        if step_idx == 2 {
+            verify_drafts[2] = (verify_drafts[2] + 1) % 32;
+            serial_drafts[2] = verify_drafts[2];
+        }
+        let steps = {
+            let [s0, s1, s2, s3] = batch.as_mut_slice() else { unreachable!() };
+            model
+                .mtp_verify_batch_observed(
+                    &mut [
+                        (s0, cur[0], verify_drafts[0], 2),
+                        (s1, cur[1], verify_drafts[1], 2),
+                        (s2, cur[2], verify_drafts[2], 2),
+                        (s3, cur[3], verify_drafts[3], 2),
+                    ],
+                    None,
+                )
+                .unwrap()
+        };
+        for i in 0..4 {
+            let s_step = serial[i].mtp_verify(cur[i], serial_drafts[i], 2).unwrap();
+            assert_eq!(
+                steps[i].committed(),
+                s_step.committed(),
+                "step {step_idx} lane {i} verify mismatch vs W=1"
+            );
+            assert_eq!(
+                TextSession::compare_state(&batch[i], &serial[i]).unwrap(),
+                0.0,
+                "step {step_idx} lane {i} post-verify state drift"
+            );
+            cur[i] = *steps[i].committed().last().unwrap();
+        }
+    }
+
+    for i in 0..4 {
+        let bs = batch[i].mtp_stats();
+        let ss = serial[i].mtp_stats();
+        assert_eq!(bs.drafts, 5);
+        assert_eq!(bs.verify_steps, 5);
+        assert_eq!(bs.accepted, ss.accepted);
+        assert_eq!(bs.committed, ss.committed);
+    }
+}
+
+#[test]
+fn cli_requests_streams4_nextn_matches_w1_and_omits_stale_note() {
+    let fixture = support::session_fixture("mtp-cli-w4", false, false);
+    let requests = fixture.root().join("w4-requests.jsonl");
+    let lines = [
+        serde_json::json!({"id": "r0", "prompt": "alpha one", "max_tokens": 7, "return_token_ids": true, "ignore_eos": true}),
+        serde_json::json!({"id": "r1", "prompt": "beta two three", "max_tokens": 5, "return_token_ids": true, "ignore_eos": true}),
+        serde_json::json!({"id": "r2", "prompt": "gamma", "max_tokens": 3, "return_token_ids": true, "ignore_eos": true}),
+        serde_json::json!({"id": "r3", "prompt": "delta four five six", "max_tokens": 5, "return_token_ids": true, "ignore_eos": true}),
+    ];
+    std::fs::write(
+        &requests,
+        lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n",
+    )
+    .unwrap();
+
+    let run_cli = |extra: &[&str]| -> (std::collections::BTreeMap<String, Vec<u64>>, Value, String) {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_vesperforge"));
+        cmd.args([
+            "--model",
+            fixture.root().to_str().unwrap(),
+            "--requests",
+            requests.to_str().unwrap(),
+        ])
+        .args(extra)
+        .env_remove("VESPERFORGE_MTP")
+        .env_remove("VESPERFORGE_BAILING_YARN_1M");
+        let output = cmd.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{stderr}");
+        let mut tokens = std::collections::BTreeMap::new();
+        let mut summary = Value::Null;
+        for line in String::from_utf8(output.stdout).unwrap().lines() {
+            let row: Value = serde_json::from_str(line).unwrap();
+            if row.get("native_tg_active").is_some() {
+                summary = row;
+            } else if row["type"] == "request" {
+                assert_eq!(row["status"], "completed");
+                let ids: Vec<u64> = row["token_ids"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_u64().unwrap())
+                    .collect();
+                tokens.insert(row["id"].as_str().unwrap().to_string(), ids);
+            }
+        }
+        assert_eq!(tokens.len(), 4);
+        (tokens, summary, stderr)
+    };
+
+    let (tok_w4, sum_w4, err_w4) = run_cli(&["--streams", "4"]);
+    let (tok_w1, _, _) = run_cli(&["--streams", "1"]);
+    let (tok_plain, _, _) = run_cli(&["--streams", "4", "--no-mtp"]);
+    assert_eq!(tok_w4, tok_w1, "--streams 4 NextN must match --streams 1 token-for-token");
+    assert_eq!(tok_w4, tok_plain, "--streams 4 NextN must match --no-mtp token-for-token");
+    assert!(sum_w4["mtp"]["drafts"].as_u64().unwrap_or(0) > 0, "expected active NextN drafts: {sum_w4}");
+    assert!(
+        sum_w4["mtp"]["verify_steps"].as_u64().unwrap_or(0) > 0,
+        "expected active NextN verify steps: {sum_w4}"
+    );
+    assert!(
+        !err_w4.contains("skips multi-lane decode steps"),
+        "stale multi-lane NextN note must be removed: {err_w4}"
+    );
+}

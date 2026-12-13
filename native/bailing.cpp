@@ -233,6 +233,145 @@ inline Array kda_layer_prefill_cohort(const Array& x, const KdaLayerWeights& wei
     return linear_project(gated, weights.o_proj, exact_lanes);
 }
 
+inline Array kda_layer_verify_batch(const Array& x, const KdaLayerWeights& weights,
+                                    std::span<const PrefillLane> lanes,
+                                    const std::vector<int>& ends, int layer,
+                                    const BailingV3Config& config,
+                                    std::vector<std::vector<KdaReplayRecord>>& records) {
+    const int num_heads = config.num_heads;
+    const int head_dim = config.head_dim;
+    const int proj_dim = num_heads * head_dim;
+    const int k_conv = config.short_conv_kernel_size;
+    const float q_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    const bool single = lanes.size() == 1;
+    const int slot = config.kda_slot(layer);
+
+    auto [q_raw, k_raw, v_raw, f_raw, g_raw] = kda_project_inputs(x, weights, true);
+    Array b_raw = linear_project(x, weights.b_proj, true);
+
+    std::vector<Array> gated_lanes;
+    gated_lanes.reserve(lanes.size());
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        const auto& st = lanes[i].session->kda_state(layer);
+        const int s0 = ends[i];
+        const int s1 = ends[i + 1];
+        const int seq_len = s1 - s0;
+        Array ql = single ? q_raw : mx::slice(q_raw, {s0, 0}, {s1, proj_dim});
+        Array kl = single ? k_raw : mx::slice(k_raw, {s0, 0}, {s1, proj_dim});
+        Array vl = single ? v_raw : mx::slice(v_raw, {s0, 0}, {s1, proj_dim});
+        Array fl = single ? f_raw : mx::slice(f_raw, {s0, 0}, {s1, proj_dim});
+        Array gl = single ? g_raw : mx::slice(g_raw, {s0, 0}, {s1, proj_dim});
+        Array bl = single ? b_raw : mx::slice(b_raw, {s0, 0}, {s1, num_heads});
+
+        KdaReplayRecord rec;
+        rec.q_raw = std::move(ql);
+        rec.k_raw = std::move(kl);
+        rec.v_raw = std::move(vl);
+        rec.f_raw = std::move(fl);
+        rec.b_raw = std::move(bl);
+        if (k_conv == 4 && kda_metal_dim_supported(head_dim)) {
+            KdaPreworkResult pre = vf_bailing_kda_prework_metal(
+                rec.q_raw, rec.k_raw, rec.v_raw, rec.f_raw, rec.b_raw,
+                st.conv_q, st.conv_k, st.conv_v,
+                weights.q_conv1d, weights.k_conv1d, weights.v_conv1d,
+                weights.a_log, weights.dt_bias,
+                num_heads, head_dim, q_scale, config.rms_norm_eps, config.kda_lower_bound, false);
+            auto [o_f32, unused_rec] = vf_bailing_kda_recurrence_metal(
+                pre.q_h, pre.k_h, pre.v_h, pre.g_log, pre.beta,
+                st.recurrent, false, true);
+            (void)unused_rec;
+            gated_lanes.push_back(vf_bailing_kda_output_gate_metal(
+                o_f32, gl, weights.o_norm, num_heads, head_dim, config.rms_norm_eps));
+        } else {
+            auto [q_conv, unused_cq] = kda_causal_conv1d_silu(rec.q_raw, st.conv_q, weights.q_conv1d, k_conv);
+            auto [k_conv_out, unused_ck] = kda_causal_conv1d_silu(rec.k_raw, st.conv_k, weights.k_conv1d, k_conv);
+            auto [v_conv, unused_cv] = kda_causal_conv1d_silu(rec.v_raw, st.conv_v, weights.v_conv1d, k_conv);
+            (void)unused_cq;
+            (void)unused_ck;
+            (void)unused_cv;
+
+            Array q_h = kda_l2_norm(mx::reshape(q_conv, {seq_len, num_heads, head_dim}),
+                                    q_scale, config.rms_norm_eps);
+            Array k_h = kda_l2_norm(mx::reshape(k_conv_out, {seq_len, num_heads, head_dim}),
+                                    1.0f, config.rms_norm_eps);
+            Array v_h = mx::reshape(v_conv, {seq_len, num_heads, head_dim});
+            Array g_log = kda_safe_gate_log_decay(
+                rec.f_raw, weights.a_log, weights.dt_bias, num_heads, head_dim, config.kda_lower_bound);
+            Array beta = mx::sigmoid(mx::astype(rec.b_raw, mx::float32));
+            auto [o_f32, unused_rec] = kda_recurrence_scalar(q_h, k_h, v_h, g_log, beta, st.recurrent);
+            (void)unused_rec;
+            gated_lanes.push_back(
+                kda_output_gate(o_f32, gl, weights.o_norm, num_heads, head_dim, config.rms_norm_eps));
+        }
+        records[i][static_cast<size_t>(slot)] = std::move(rec);
+    }
+
+    Array gated = single ? gated_lanes[0] : mx::concatenate(gated_lanes, 0);
+    return linear_project(gated, weights.o_proj, true);
+}
+
+inline Array mla_layer_draft_batch(const Array& x, const MlaLayerWeights& weights,
+                                   std::span<const MtpDraftLane> lanes, int layer,
+                                   const BailingV3Config& config) {
+    const int width = static_cast<int>(lanes.size());
+    const int num_heads = config.num_heads;
+    const int qk_dim = config.qk_head_dim();
+    const int nope_dim = config.qk_nope_dim;
+    const int rope_dim = config.qk_rope_dim;
+    const int r_kv = config.kv_lora_rank;
+
+    Array q_flat = Array(0.0f);
+    if (config.q_lora_rank.has_value()) {
+        Array qa = linear_project(x, *weights.q_a_proj, true);
+        Array qa_norm = rms_norm(qa, *weights.q_a_layernorm, config.rms_norm_eps);
+        q_flat = linear_project(qa_norm, *weights.q_b_proj, true);
+    } else {
+        q_flat = linear_project(x, *weights.q_proj, true);
+    }
+
+    Array kv_a = linear_project(x, weights.kv_a_proj_with_mqa, true);
+    Array c_kv_all = rms_norm(
+        mx::slice(kv_a, {0, 0}, {width, r_kv}), weights.kv_a_layernorm, config.rms_norm_eps);
+    Array k_pe_all = mx::slice(kv_a, {0, r_kv}, {width, r_kv + rope_dim});
+    Array g_gate_all = mx::sigmoid(linear_project(x, weights.g_proj, true, mx::float32));
+
+    auto [w_uk, w_uv] = mla_decompose_kv_b(weights, config);
+    Array w_uv_t = mla_cached_w_uv_t(weights, config);
+    const float scale = mla_softmax_scale(config);
+    Array q_h_all = mx::reshape(q_flat, {width, num_heads, qk_dim});
+
+    std::vector<Array> attn_lanes;
+    attn_lanes.reserve(static_cast<size_t>(width));
+    for (int lane = 0; lane < width; ++lane) {
+        auto& kv_pool = lanes[static_cast<size_t>(lane)].session->mla_kv(layer);
+        const int pos = lanes[static_cast<size_t>(lane)].position;
+        if (kv_pool.length() > pos) {
+            kv_pool.truncate(pos);
+        }
+
+        Array q_nope = mx::slice(q_h_all, {lane, 0, 0}, {lane + 1, num_heads, nope_dim});
+        Array q_pe = mx::slice(q_h_all, {lane, 0, nope_dim}, {lane + 1, num_heads, qk_dim});
+        Array c_kv = mx::slice(c_kv_all, {lane, 0}, {lane + 1, r_kv});
+        Array k_pe = mx::slice(k_pe_all, {lane, 0}, {lane + 1, rope_dim});
+        Array g_lane = mx::slice(g_gate_all, {lane, 0}, {lane + 1, num_heads});
+
+        Array q_pe_rot = apply_interleaved_yarn_rope(q_pe, pos, config);
+        Array k_pe_rot = apply_interleaved_yarn_rope(k_pe, pos, config);
+        kv_pool.append(c_kv, k_pe_rot);
+
+        if (mla_decode_paged_supported(r_kv, rope_dim, kv_pool.page_rows())) {
+            attn_lanes.push_back(mla_attention_decode_fused(
+                q_nope, q_pe_rot, kv_pool, g_lane, w_uk, w_uv_t, pos, scale, true));
+        } else {
+            attn_lanes.push_back(mla_attention_absorbed(
+                q_nope, q_pe_rot, kv_pool, g_lane, w_uk, w_uv, pos, scale));
+        }
+    }
+
+    Array attn_cat = width == 1 ? attn_lanes[0] : mx::concatenate(attn_lanes, 0);
+    return linear_project(attn_cat, weights.dense, true);
+}
+
 inline Array mla_layer_prefill_cohort(const Array& x, const MlaLayerWeights& weights,
                                       std::span<const PrefillLane> lanes,
                                       const std::vector<int>& ends, int layer,
@@ -639,6 +778,290 @@ MtpVerifyResult forward_mtp_verify(const BailingModel& model,
     mx::eval(pending);
     session.set_position(saved_pos + kept);
     return res;
+}
+
+std::vector<MtpDraftResult> forward_mtp_draft_batch(
+    const BailingModel& model,
+    std::span<const MtpDraftLane> lanes,
+    vf::precision::Plan plan) {
+    vf::precision::check(plan);
+    const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+    if (!model.mtp) {
+        throw std::invalid_argument("model has no NextN MTP layer");
+    }
+    if (lanes.empty() || lanes.size() > 4) {
+        throw std::invalid_argument("forward_mtp_draft_batch supports 1..4 lanes");
+    }
+
+    const auto& cfg = model.config;
+    const int mtp_layer = cfg.num_hidden_layers;
+    std::vector<int> saved_mtp_len;
+    std::vector<int32_t> token_ids;
+    std::vector<Array> hidden_rows;
+    saved_mtp_len.reserve(lanes.size());
+    token_ids.reserve(lanes.size());
+    hidden_rows.reserve(lanes.size());
+
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        const auto& lane = lanes[i];
+        if (!lane.session || !lane.trunk_hidden || lane.position < 0 ||
+            lane.token_id < 0 || lane.token_id >= cfg.vocab_size) {
+            throw std::invalid_argument("invalid Bailing MTP draft batch lane");
+        }
+        if (lane.session->mla_kv(mtp_layer).length() < lane.position) {
+            throw std::invalid_argument("Bailing MTP draft KV is behind trunk position");
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if (lanes[j].session == lane.session) {
+                throw std::invalid_argument("forward_mtp_draft_batch requires distinct sessions");
+            }
+        }
+        saved_mtp_len.push_back(lane.session->mla_kv(mtp_layer).length());
+        token_ids.push_back(lane.token_id);
+        Array h = lane.trunk_hidden->ndim() == 1
+            ? mx::reshape(*lane.trunk_hidden, {1, cfg.hidden_size})
+            : *lane.trunk_hidden;
+        if (h.ndim() != 2 || h.shape(0) != 1 || h.shape(1) != cfg.hidden_size) {
+            throw std::invalid_argument("Bailing MTP draft hidden shape mismatch");
+        }
+        hidden_rows.push_back(std::move(h));
+    }
+
+    struct DraftRollbackGuard {
+        std::span<const MtpDraftLane> lanes;
+        const std::vector<int>& saved_mtp_len;
+        int mtp_layer;
+        bool committed = false;
+        ~DraftRollbackGuard() noexcept {
+            if (!committed) {
+                for (size_t i = 0; i < lanes.size(); ++i) {
+                    auto& kv = lanes[i].session->mla_kv(mtp_layer);
+                    const int target = std::min(saved_mtp_len[i], lanes[i].position);
+                    if (kv.length() > target) {
+                        kv.truncate(target);
+                    }
+                }
+            }
+        }
+    } guard{lanes, saved_mtp_len, mtp_layer, false};
+
+    const auto& mtp = *model.mtp;
+    const auto& draft_head = model.draft_lm_head ? *model.draft_lm_head : model.lm_head;
+    Array trunk_hiddens = hidden_rows.size() == 1 ? hidden_rows[0] : mx::concatenate(hidden_rows, 0);
+    Array x = mtp_embed_fuse_batch(model.word_embeddings, token_ids, trunk_hiddens, mtp, cfg, true);
+    Array u = rms_norm(x, mtp.input_layernorm, cfg.rms_norm_eps);
+    Array attn = mla_layer_draft_batch(u, mtp.mla, lanes, mtp_layer, cfg);
+    Array h = residual_add(x, attn);
+    Array v = rms_norm(h, mtp.post_attention_layernorm, cfg.rms_norm_eps);
+    Array ffn = moe_layer_forward(v, mtp.moe, cfg, mtp_layer, true);
+    Array out = residual_add(h, ffn);
+    Array normed = rms_norm(out, mtp.final_layernorm, cfg.rms_norm_eps);
+    Array logits = linear_project(normed, draft_head, true, mx::float32);
+
+    auto readout = mtp_logit_readout(logits);
+    mx::eval(readout);
+    const auto* summary = readout.data<uint32_t>();
+    std::vector<MtpDraftResult> results;
+    results.reserve(lanes.size());
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        if (!summary[i * 2 + 1]) {
+            throw std::runtime_error("non-finite Bailing MTP logits");
+        }
+        results.push_back({static_cast<int32_t>(summary[i * 2])});
+    }
+    guard.committed = true;
+    return results;
+}
+
+std::vector<MtpVerifyResult> forward_mtp_verify_batch(
+    const BailingModel& model,
+    std::span<const PrefillLane> lanes,
+    vf::precision::Plan plan,
+    std::span<const uint32_t> stop_ids,
+    std::span<const std::span<const uint32_t>> per_lane_stop_ids) {
+    vf::precision::check(plan);
+    const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+    const auto& cfg = model.config;
+    if (lanes.empty() || lanes.size() > 4) {
+        throw std::invalid_argument("forward_mtp_verify_batch supports 1..4 lanes");
+    }
+    if (!per_lane_stop_ids.empty() && per_lane_stop_ids.size() != lanes.size()) {
+        throw std::invalid_argument("forward_mtp_verify_batch stop list count mismatch");
+    }
+
+    std::vector<int32_t> flat_tokens;
+    std::vector<int> ends;
+    std::vector<int> saved_pos;
+    std::vector<int> saved_mtp_len;
+    ends.reserve(lanes.size() + 1);
+    saved_pos.reserve(lanes.size());
+    saved_mtp_len.reserve(lanes.size());
+    ends.push_back(0);
+
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        const auto& lane = lanes[i];
+        if (!lane.session) {
+            throw std::invalid_argument("forward_mtp_verify_batch lane has null session");
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if (lanes[j].session == lane.session) {
+                throw std::invalid_argument("forward_mtp_verify_batch requires distinct sessions");
+            }
+        }
+        const int seq_len = static_cast<int>(lane.tokens.size());
+        if (seq_len < 1 || seq_len > 2) {
+            throw std::invalid_argument("forward_mtp_verify_batch supports 1..2 tokens per lane");
+        }
+        const int pos = lane.session->position();
+        if (lane.session->mtp_enabled && cfg.num_nextn_layers > 0 && seq_len >= 2 &&
+            lane.session->mla_kv(cfg.num_hidden_layers).length() != pos) {
+            throw std::invalid_argument("Bailing NextN verification needs an aligned draft");
+        }
+        saved_pos.push_back(pos);
+        saved_mtp_len.push_back(
+            cfg.num_nextn_layers > 0 ? lane.session->mla_kv(cfg.num_hidden_layers).length() : 0);
+        flat_tokens.insert(flat_tokens.end(), lane.tokens.begin(), lane.tokens.end());
+        ends.push_back(static_cast<int>(flat_tokens.size()));
+    }
+    if (ends.back() > 8) {
+        throw std::invalid_argument("forward_mtp_verify_batch supports at most 8 total rows");
+    }
+
+    struct RollbackGuard {
+        std::span<const PrefillLane> lanes;
+        const std::vector<int>& saved_pos;
+        const std::vector<int>& saved_mtp_len;
+        const BailingV3Config& cfg;
+        bool committed = false;
+        ~RollbackGuard() noexcept {
+            if (!committed) {
+                for (size_t i = 0; i < lanes.size(); ++i) {
+                    auto& sess = *lanes[i].session;
+                    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+                        if (cfg.is_mla_layer(l)) {
+                            auto& kv = sess.mla_kv(l);
+                            if (kv.length() > saved_pos[i]) {
+                                kv.truncate(saved_pos[i]);
+                            }
+                        }
+                    }
+                    if (cfg.num_nextn_layers > 0) {
+                        auto& mtp_kv = sess.mla_kv(cfg.num_hidden_layers);
+                        if (mtp_kv.length() > saved_mtp_len[i]) {
+                            mtp_kv.truncate(saved_mtp_len[i]);
+                        }
+                    }
+                }
+            }
+        }
+    } guard{lanes, saved_pos, saved_mtp_len, cfg, false};
+
+    std::vector<std::vector<KdaReplayRecord>> kda_records(
+        lanes.size(), std::vector<KdaReplayRecord>(static_cast<size_t>(cfg.num_kda_slots())));
+    std::vector<Array> unused_pending;
+
+    Array h = embed_tokens(model.word_embeddings, flat_tokens);
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        const auto& lw = model.layers[static_cast<size_t>(l)];
+        Array u = rms_norm(h, lw.input_layernorm, cfg.rms_norm_eps);
+        Array attn = cfg.is_mla_layer(l)
+            ? mla_layer_prefill_cohort(u, *lw.mla, lanes, ends, l, cfg, true, unused_pending)
+            : kda_layer_verify_batch(u, *lw.kda, lanes, ends, l, cfg, kda_records);
+        h = residual_add(h, attn);
+
+        Array v = rms_norm(h, lw.post_attention_layernorm, cfg.rms_norm_eps);
+        Array ffn = cfg.is_moe_layer(l)
+            ? moe_layer_forward(v, *lw.moe, cfg, l, true)
+            : dense_mlp_forward(v, *lw.dense_mlp, cfg.shared_swiglu_limit(l), true);
+        h = residual_add(h, ffn);
+    }
+
+    Array h_norm = rms_norm(h, model.final_norm, cfg.rms_norm_eps);
+    Array logits = linear_project(h_norm, model.lm_head, true, mx::float32);
+    auto readout = mtp_logit_readout(logits);
+    mx::eval(readout);
+
+    const auto* summary = readout.data<uint32_t>();
+    const int total_rows = ends.back();
+    for (int r = 0; r < total_rows; ++r) {
+        if (!summary[r * 2 + 1]) {
+            throw std::runtime_error("non-finite Bailing verification logits");
+        }
+    }
+
+    std::vector<MtpVerifyResult> results(lanes.size());
+    std::vector<int> kept_counts(lanes.size(), 0);
+    std::vector<Array> pending;
+    const int d = cfg.hidden_size;
+
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        auto& sess = *lanes[i].session;
+        const int s0 = ends[i];
+        const int s1 = ends[i + 1];
+        const int seq_len = s1 - s0;
+        const auto lane_stops = per_lane_stop_ids.empty() ? stop_ids : per_lane_stop_ids[i];
+
+        auto& res = results[i];
+        res.argmax.reserve(static_cast<size_t>(seq_len));
+        for (int k = 0; k < seq_len; ++k) {
+            res.argmax.push_back(static_cast<int32_t>(summary[(s0 + k) * 2]));
+        }
+
+        int accepted = 0;
+        for (int k = 0; k + 1 < seq_len; ++k) {
+            const int32_t tok = res.argmax[static_cast<size_t>(k)];
+            const bool is_stop = std::find(lane_stops.begin(), lane_stops.end(),
+                                           static_cast<uint32_t>(tok)) != lane_stops.end();
+            if (tok == lanes[i].tokens[static_cast<size_t>(k + 1)] && !is_stop) {
+                ++accepted;
+            } else {
+                break;
+            }
+        }
+        const int kept = accepted + 1;
+        kept_counts[i] = kept;
+        res.accepted_drafts = accepted;
+        res.kept_inputs = kept;
+        res.emitted.reserve(static_cast<size_t>(kept));
+        for (int k = 0; k < kept; ++k) {
+            res.emitted.push_back(res.argmax[static_cast<size_t>(k)]);
+        }
+
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            if (cfg.is_mla_layer(l)) {
+                sess.mla_kv(l).truncate(saved_pos[i] + kept);
+            } else {
+                const int slot = cfg.kda_slot(l);
+                kda_commit_replay(sess.kda_state(l), *model.layers[static_cast<size_t>(l)].kda,
+                                  cfg, kda_records[i][static_cast<size_t>(slot)], kept);
+            }
+        }
+        if (sess.mtp_enabled && kept > 1) {
+            forward_mtp_cache_prefix_kv_only(
+                model, sess,
+                mx::slice(h_norm, {s0, 0}, {s0 + kept - 1, d}),
+                lanes[i].tokens.subspan(1, static_cast<size_t>(kept - 1)),
+                saved_pos[i], plan, true);
+            sess.mla_kv(cfg.num_hidden_layers).retain_append_roots(saved_pos[i], pending);
+            sess.mtp_stats[4] += static_cast<uint64_t>(kept - 1);
+        }
+        if (cfg.num_nextn_layers > 0) {
+            auto& mtp_kv = sess.mla_kv(cfg.num_hidden_layers);
+            if (mtp_kv.length() > saved_pos[i] + kept - 1) {
+                mtp_kv.truncate(saved_pos[i] + kept - 1);
+            }
+        }
+
+        sess.set_last_hidden(mx::slice(h_norm, {s0 + kept - 1, 0}, {s0 + kept, d}));
+        sess.collect_state_roots(pending);
+    }
+
+    mx::eval(pending);
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        lanes[i].session->set_position(saved_pos[i] + kept_counts[i]);
+    }
+    guard.committed = true;
+    return results;
 }
 
 }  // namespace vf::bailing

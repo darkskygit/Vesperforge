@@ -97,8 +97,9 @@ hosts (`1,024` below `128 GiB`). Multi-lane cohorts normally advance up to
 lanes of `2,048` tokens each, keeping the same `4,096` rows per call
 (see [Text scheduler](runtime.md#text-scheduler)).
 The exact plan shares projections across up to four decode
-lanes. NextN verifies two rows at width one and maintains its prefix across
-wider decode. Disk prompt snapshots are unavailable for Ling-3.2, Inkling-2-Mini and ERNIE 5.5 Flash Preview.
+lanes. NextN drafts and verifies two rows per lane across widths 1 to 4 (up to
+eight total rows in one exact trunk pass) and maintains its prefix across
+ordinary decode steps. Disk prompt snapshots are unavailable for Ling-3.2, Inkling-2-Mini and ERNIE 5.5 Flash Preview.
 
 ERNIE 5.5 Flash Preview uses four mHC residual streams across 43 layers.
 Layer 0 uses a dense SiTU-GLU MLP. The remaining layers use latent MoE with

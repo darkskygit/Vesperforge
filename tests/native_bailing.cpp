@@ -1021,6 +1021,281 @@ void test_mla_prefill_precision_plan() {
               << (flash_supported ? "paged Flash-MLA" : "reference only") << ")\n";
 }
 
+void test_mtp_draft_and_verify_batch_parity() {
+    auto cfg = BailingV3Config::mini_air();
+    cfg.num_nextn_layers = 1;
+    auto model = build_synth_model(cfg, 912, false, 4);
+    const int vocab = cfg.vocab_size;
+    const int mtp_layer = cfg.num_hidden_layers;
+
+    const auto make_prompt = [vocab](int seed, int len) {
+        std::vector<int32_t> out(static_cast<size_t>(len));
+        for (int i = 0; i < len; ++i) {
+            out[static_cast<size_t>(i)] = (seed + i * 7) % vocab;
+        }
+        return out;
+    };
+
+    const std::array<std::vector<int32_t>, 4> prompts = {{
+        make_prompt(3, 4),
+        make_prompt(5, 7),
+        make_prompt(2, 9),
+        make_prompt(9, 11),
+    }};
+    std::vector<BailingSession> b_sess;
+    std::vector<BailingSession> s_sess;
+    std::array<int32_t, 4> cur_tok{};
+    for (int i = 0; i < 4; ++i) {
+        b_sess.emplace_back(cfg, LatentKvMode::bf16);
+        s_sess.emplace_back(cfg, LatentKvMode::bf16);
+        b_sess.back().mtp_enabled = true;
+        s_sess.back().mtp_enabled = true;
+        Array lb = forward_prefill(model, b_sess.back(), prompts[static_cast<size_t>(i)], vf::precision::exact);
+        Array ls = forward_prefill(model, s_sess.back(), prompts[static_cast<size_t>(i)], vf::precision::exact);
+        check(bits_equal(lb, ls), "bailing prefill parity before mtp batch");
+        cur_tok[static_cast<size_t>(i)] = static_cast<int32_t>(mx::argmax(ls, -1).item<uint32_t>());
+    }
+
+    // 1. Batched W=4 NextN draft must match serial W=1 forward_mtp_draft at 0 ULP.
+    std::array<MtpDraftLane, 4> draft_lanes{};
+    std::array<int32_t, 4> serial_drafts{};
+    for (int i = 0; i < 4; ++i) {
+        auto& bs = b_sess[static_cast<size_t>(i)];
+        auto& ss = s_sess[static_cast<size_t>(i)];
+        draft_lanes[static_cast<size_t>(i)] = {&bs, &bs.last_hidden(), cur_tok[static_cast<size_t>(i)], bs.position() - 1};
+        serial_drafts[static_cast<size_t>(i)] = forward_mtp_draft(
+            model, ss, ss.last_hidden(), cur_tok[static_cast<size_t>(i)], ss.position() - 1, vf::precision::exact).draft_token;
+    }
+    const auto batch_drafts = forward_mtp_draft_batch(model, draft_lanes, vf::precision::exact);
+    check(batch_drafts.size() == 4, "batch draft must return 4 results");
+    for (int i = 0; i < 4; ++i) {
+        check(batch_drafts[static_cast<size_t>(i)].draft_token == serial_drafts[static_cast<size_t>(i)],
+              "W=4 draft token must match W=1 at 0 ULP");
+        auto& bkv = b_sess[static_cast<size_t>(i)].mla_kv(mtp_layer);
+        auto& skv = s_sess[static_cast<size_t>(i)].mla_kv(mtp_layer);
+        check(bkv.length() == skv.length(), "post-draft mtp_kv length mismatch");
+        auto [bc, bk] = bkv.read_latent(bkv.length());
+        auto [sc, sk] = skv.read_latent(skv.length());
+        check(bits_equal(bc, sc) && bits_equal(bk, sk), "post-draft mtp_kv must match W=1 at 0 ULP");
+    }
+
+    // Determine exact ground-truth next token for each lane to construct accept/reject/stop cases.
+    std::array<int32_t, 4> truth_next{};
+    for (int i = 0; i < 4; ++i) {
+        BailingSession probe(cfg, LatentKvMode::bf16);
+        (void)forward_prefill(model, probe, prompts[static_cast<size_t>(i)], vf::precision::exact);
+        std::vector<BailingSession*> one{&probe};
+        Array l = forward_decode_batch(model, one, {&cur_tok[static_cast<size_t>(i)], 1}, vf::precision::exact);
+        truth_next[static_cast<size_t>(i)] = static_cast<int32_t>(mx::argmax(l, -1).item<uint32_t>());
+    }
+
+    // 2. W=4 mixed verify: lane 0 = 1 token (plain), lane 1 = 2 tokens (accepted),
+    // lane 2 = 2 tokens (rejected), lane 3 = 2 tokens (stop token hit).
+    const std::vector<int32_t> lane0_toks{cur_tok[0]};
+    const std::vector<int32_t> lane1_toks{cur_tok[1], truth_next[1]};
+    const std::vector<int32_t> lane2_toks{cur_tok[2], (truth_next[2] + 1) % vocab};
+    const std::vector<int32_t> lane3_toks{cur_tok[3], truth_next[3]};
+    const std::vector<uint32_t> empty_stops;
+    const std::vector<uint32_t> lane3_stops{static_cast<uint32_t>(truth_next[3])};
+    const std::array<std::span<const uint32_t>, 4> per_lane_stops = {
+        empty_stops, empty_stops, empty_stops, lane3_stops,
+    };
+    const std::array<PrefillLane, 4> verify_lanes = {{
+        {&b_sess[0], lane0_toks},
+        {&b_sess[1], lane1_toks},
+        {&b_sess[2], lane2_toks},
+        {&b_sess[3], lane3_toks},
+    }};
+    const auto bres = forward_mtp_verify_batch(
+        model, verify_lanes, vf::precision::exact, {}, per_lane_stops);
+    check(bres.size() == 4, "batch verify must return 4 results");
+
+    {
+        // Lane 0 single-token matches forward_decode_batch.
+        s_sess[0].mtp_enabled = false;
+        std::vector<BailingSession*> one{&s_sess[0]};
+        Array l0 = forward_decode_batch(model, one, lane0_toks, vf::precision::exact);
+        const int32_t a0 = static_cast<int32_t>(mx::argmax(l0, -1).item<uint32_t>());
+        check(bres[0].emitted.size() == 1 && bres[0].emitted[0] == a0, "lane 0 single-token mismatch");
+        s_sess[0].mtp_enabled = true;
+    }
+    const auto s1 = forward_mtp_verify(model, s_sess[1], lane1_toks, vf::precision::exact);
+    const auto s2 = forward_mtp_verify(model, s_sess[2], lane2_toks, vf::precision::exact);
+    const auto s3 = forward_mtp_verify(model, s_sess[3], lane3_toks, vf::precision::exact, lane3_stops);
+    check(bres[1].emitted == s1.emitted && bres[1].accepted_drafts == 1, "lane 1 accept mismatch");
+    check(bres[2].emitted == s2.emitted && bres[2].accepted_drafts == 0, "lane 2 reject mismatch");
+    check(bres[3].emitted == s3.emitted && bres[3].accepted_drafts == 0, "lane 3 stop mismatch");
+
+    for (int i = 0; i < 4; ++i) {
+        auto& bs = b_sess[static_cast<size_t>(i)];
+        auto& ss = s_sess[static_cast<size_t>(i)];
+        check(bs.position() == ss.position(), "post-verify position mismatch");
+        check(bits_equal(bs.last_hidden(), ss.last_hidden()), "post-verify last_hidden mismatch");
+        if (i > 0) {
+            auto& bkv = bs.mla_kv(mtp_layer);
+            auto& skv = ss.mla_kv(mtp_layer);
+            check(bkv.length() == skv.length(), "post-verify mtp_kv length mismatch");
+            auto [bc, bk] = bkv.read_latent(bkv.length());
+            auto [sc, sk] = skv.read_latent(skv.length());
+            check(bits_equal(bc, sc) && bits_equal(bk, sk), "post-verify mtp_kv mismatch");
+        }
+        int32_t tok = bres[static_cast<size_t>(i)].emitted.back();
+        for (int step = 0; step < 4; ++step) {
+            std::vector<BailingSession*> lb{&bs};
+            std::vector<BailingSession*> ls{&ss};
+            Array ob = forward_decode_batch(model, lb, {&tok, 1}, vf::precision::exact);
+            Array os = forward_decode_batch(model, ls, {&tok, 1}, vf::precision::exact);
+            check(bits_equal(ob, os), "post-verify 4-step decode must match W=1 at 0 ULP");
+            tok = static_cast<int32_t>(mx::argmax(os, -1).item<uint32_t>());
+        }
+    }
+
+    // 3. Reject >2 tokens per lane and duplicate sessions.
+    bool wide_threw = false;
+    try {
+        const std::vector<int32_t> three{1, 2, 3};
+        const std::array<PrefillLane, 1> bad = {{{&b_sess[0], three}}};
+        (void)forward_mtp_verify_batch(model, bad);
+    } catch (const std::invalid_argument&) {
+        wide_threw = true;
+    }
+    check(wide_threw, ">2 tokens per lane in bailing mtp_verify_batch must throw");
+
+    bool dup_threw = false;
+    try {
+        const std::array<PrefillLane, 2> dup = {{{&b_sess[0], lane0_toks}, {&b_sess[0], lane0_toks}}};
+        (void)forward_mtp_verify_batch(model, dup);
+    } catch (const std::invalid_argument&) {
+        dup_threw = true;
+    }
+    check(dup_threw, "duplicate session in bailing mtp_verify_batch must throw");
+
+    // 4. Non-finite logits roll back every lane's MLA KV and MTP KV via RAII guards.
+    {
+        auto bad_model = build_synth_model(cfg, 913, false, 4);
+        bad_model.final_norm = mx::full(
+            bad_model.final_norm.shape(), std::numeric_limits<float>::quiet_NaN(),
+            bad_model.final_norm.dtype());
+        bad_model.mtp->final_layernorm = mx::full(
+            bad_model.mtp->final_layernorm.shape(), std::numeric_limits<float>::quiet_NaN(),
+            bad_model.mtp->final_layernorm.dtype());
+        mx::eval({bad_model.final_norm, bad_model.mtp->final_layernorm});
+
+        BailingSession l0(cfg, LatentKvMode::bf16), l1(cfg, LatentKvMode::bf16);
+        l0.mtp_enabled = true;
+        l1.mtp_enabled = true;
+        (void)forward_prefill(model, l0, make_prompt(4, 5), vf::precision::exact);
+        (void)forward_prefill(model, l1, make_prompt(8, 6), vf::precision::exact);
+        const int pos0 = l0.position();
+        const int pos1 = l1.position();
+        const int mtp0 = l0.mla_kv(mtp_layer).length();
+        const int mtp1 = l1.mla_kv(mtp_layer).length();
+
+        bool draft_nan_threw = false;
+        try {
+            const std::array<MtpDraftLane, 2> dl = {{
+                {&l0, &l0.last_hidden(), 1, pos0 - 1},
+                {&l1, &l1.last_hidden(), 2, pos1 - 1},
+            }};
+            (void)forward_mtp_draft_batch(bad_model, dl, vf::precision::exact);
+        } catch (const std::runtime_error&) {
+            draft_nan_threw = true;
+        }
+        check(draft_nan_threw, "non-finite draft batch must throw");
+        check(l0.mla_kv(mtp_layer).length() == mtp0 && l1.mla_kv(mtp_layer).length() == mtp1,
+              "non-finite draft batch must roll back mtp_kv");
+
+        // Align mtp_kv with valid draft before testing verify rollback.
+        (void)forward_mtp_draft(model, l0, l0.last_hidden(), 1, pos0 - 1, vf::precision::exact);
+        (void)forward_mtp_draft(model, l1, l1.last_hidden(), 2, pos1 - 1, vf::precision::exact);
+        const int aligned0 = l0.mla_kv(mtp_layer).length();
+        const int aligned1 = l1.mla_kv(mtp_layer).length();
+
+        bool verify_nan_threw = false;
+        try {
+            const std::vector<int32_t> t0{1, 2};
+            const std::vector<int32_t> t1{3, 4};
+            const std::array<PrefillLane, 2> vl = {{{&l0, t0}, {&l1, t1}}};
+            (void)forward_mtp_verify_batch(bad_model, vl, vf::precision::exact);
+        } catch (const std::runtime_error&) {
+            verify_nan_threw = true;
+        }
+        check(verify_nan_threw, "non-finite verify batch must throw");
+        check(l0.position() == pos0 && l1.position() == pos1, "non-finite verify rollback must keep positions");
+        check(l0.mla_kv(mtp_layer).length() == aligned0 && l1.mla_kv(mtp_layer).length() == aligned1,
+              "non-finite verify rollback must keep mtp_kv lengths");
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            if (cfg.is_mla_layer(l)) {
+                check(l0.mla_kv(l).length() == pos0 && l1.mla_kv(l).length() == pos1,
+                      "non-finite verify rollback must truncate trunk MLA KV");
+            }
+        }
+    }
+
+    // 5. Full 8-row ceiling (W=4 x 2 tokens, ends.back() == 8) on mini_flash + Q8 latent KV + affine MoE.
+    {
+        auto flash_cfg = BailingV3Config::mini_flash();
+        flash_cfg.num_nextn_layers = 1;
+        auto flash_model = build_synth_model(flash_cfg, 914, true, 4);
+        const int f_vocab = flash_cfg.vocab_size;
+        const int f_mtp_layer = flash_cfg.num_hidden_layers;
+        const std::array<std::vector<int32_t>, 4> f_prompts = {{
+            {1, 5, 9, 13},
+            {2, 6, 10, 14, 18},
+            {3, 7, 11},
+            {4, 8, 12, 16, 20, 24},
+        }};
+        std::vector<BailingSession> fb, fs;
+        std::array<int32_t, 4> fcur{};
+        for (int i = 0; i < 4; ++i) {
+            fb.emplace_back(flash_cfg, LatentKvMode::q8_0);
+            fs.emplace_back(flash_cfg, LatentKvMode::q8_0);
+            fb.back().mtp_enabled = true;
+            fs.back().mtp_enabled = true;
+            Array lb = forward_prefill(flash_model, fb.back(), f_prompts[static_cast<size_t>(i)], vf::precision::exact);
+            Array ls = forward_prefill(flash_model, fs.back(), f_prompts[static_cast<size_t>(i)], vf::precision::exact);
+            check(bits_equal(lb, ls), "mini_flash q8 prefill parity");
+            fcur[static_cast<size_t>(i)] = static_cast<int32_t>(mx::argmax(ls, -1).item<uint32_t>());
+        }
+        std::array<MtpDraftLane, 4> fdl{};
+        std::array<int32_t, 4> fsd{};
+        for (int i = 0; i < 4; ++i) {
+            fdl[static_cast<size_t>(i)] = {&fb[static_cast<size_t>(i)], &fb[static_cast<size_t>(i)].last_hidden(),
+                                           fcur[static_cast<size_t>(i)], fb[static_cast<size_t>(i)].position() - 1};
+            fsd[static_cast<size_t>(i)] = forward_mtp_draft(
+                flash_model, fs[static_cast<size_t>(i)], fs[static_cast<size_t>(i)].last_hidden(),
+                fcur[static_cast<size_t>(i)], fs[static_cast<size_t>(i)].position() - 1, vf::precision::exact).draft_token;
+        }
+        const auto fbd = forward_mtp_draft_batch(flash_model, fdl, vf::precision::exact);
+        std::array<std::vector<int32_t>, 4> fpair{};
+        std::array<PrefillLane, 4> fvl{};
+        for (int i = 0; i < 4; ++i) {
+            check(fbd[static_cast<size_t>(i)].draft_token == fsd[static_cast<size_t>(i)],
+                  "mini_flash q8 W=4 draft mismatch vs W=1");
+            const int32_t d = (i == 2) ? (fsd[static_cast<size_t>(i)] + 1) % f_vocab : fsd[static_cast<size_t>(i)];
+            fpair[static_cast<size_t>(i)] = {fcur[static_cast<size_t>(i)], d};
+            fvl[static_cast<size_t>(i)] = {&fb[static_cast<size_t>(i)], fpair[static_cast<size_t>(i)]};
+        }
+        const auto fbres = forward_mtp_verify_batch(flash_model, fvl, vf::precision::exact);
+        for (int i = 0; i < 4; ++i) {
+            const auto fsres = forward_mtp_verify(
+                flash_model, fs[static_cast<size_t>(i)], fpair[static_cast<size_t>(i)], vf::precision::exact);
+            check(fbres[static_cast<size_t>(i)].emitted == fsres.emitted &&
+                  fbres[static_cast<size_t>(i)].accepted_drafts == fsres.accepted_drafts,
+                  "mini_flash q8 W=4 8-row verify mismatch vs W=1");
+            check(fb[static_cast<size_t>(i)].position() == fs[static_cast<size_t>(i)].position(),
+                  "mini_flash q8 post-verify position mismatch");
+            check(bits_equal(fb[static_cast<size_t>(i)].last_hidden(), fs[static_cast<size_t>(i)].last_hidden()),
+                  "mini_flash q8 post-verify last_hidden mismatch");
+            check(fb[static_cast<size_t>(i)].mla_kv(f_mtp_layer).length() ==
+                  fs[static_cast<size_t>(i)].mla_kv(f_mtp_layer).length(),
+                  "mini_flash q8 post-verify mtp_kv length mismatch");
+        }
+    }
+
+    std::cout << "PASS test_mtp_draft_and_verify_batch_parity\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1041,6 +1316,7 @@ int main() {
     test_full_graph_w1_vs_w4_parity("flash-qlora-affine4", BailingV3Config::mini_flash(), 802, true);
     test_mla_bf16_nax_prefill_and_cohort_parity();
     test_mla_prefill_precision_plan();
+    test_mtp_draft_and_verify_batch_parity();
     std::cout << "ALL native_bailing TESTS PASSED\n";
     return 0;
 }

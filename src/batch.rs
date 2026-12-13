@@ -2014,9 +2014,7 @@ fn decode_tick<'model>(
         }
         ready = plain;
     }
-    if text_engine::lane_mtp(model.kind(), model.mtp_loaded(), plan, !run.observe_margins)
-        && (model.kind() != precision::ModelKind::Bailing || ready.len() == 1)
-    {
+    if text_engine::lane_mtp(model.kind(), model.mtp_loaded(), plan, !run.observe_margins) {
         // Each MTP lane verifies its own two rows; lanes off their head timeline
         // (rollback, plain batch step) and final tokens decode plainly.
         let mut plain = Vec::new();
@@ -2244,16 +2242,56 @@ fn decode_mtp_batch<'model>(
 ) -> CliResult<()> {
     let start = Instant::now();
     // A lane drafts on its own only on its first step; later drafts come from verification.
+    // Bailing NextN drafts across active lanes in one batched pass.
     let mut ready = Vec::with_capacity(verify.len());
-    for &slot in verify {
-        let lane = slots[slot].as_mut().expect("ready slot");
-        let token = *lane.generation.ids.last().expect("decode input token");
-        match lane.mtp_draft.take().map_or_else(|| lane.session.mtp_draft(token), Ok) {
-            Ok(draft) => ready.push((slot, token, draft)),
-            Err(err) => {
-                let lane = slots[slot].take().expect("ready slot");
-                let line_no = lane.line_no;
-                run.fail_lane(lane, "decode", format!("line {line_no}: {err}"))?;
+    if model.kind() == precision::ModelKind::Bailing {
+        let mut need_draft = Vec::with_capacity(verify.len());
+        for &slot in verify {
+            let lane = slots[slot].as_mut().expect("ready slot");
+            let token = *lane.generation.ids.last().expect("decode input token");
+            if let Some(draft) = lane.mtp_draft.take() {
+                ready.push((slot, token, draft));
+            } else {
+                need_draft.push((slot, token));
+            }
+        }
+        if !need_draft.is_empty() {
+            let mut draft_inputs: Vec<_> = slots.iter_mut().enumerate()
+                .filter_map(|(slot, lane)| {
+                    let &(_, token) = need_draft.iter().find(|(s, _)| *s == slot)?;
+                    Some((&mut lane.as_mut().expect("ready slot").session, token))
+                })
+                .collect();
+            let drafted = model.mtp_draft_batch(&mut draft_inputs);
+            drop(draft_inputs);
+            match drafted {
+                Ok(drafts) => {
+                    for ((slot, token), draft) in need_draft.into_iter().zip(drafts) {
+                        ready.push((slot, token, draft));
+                    }
+                    ready.sort_by_key(|&(slot, _, _)| slot);
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    for (slot, _) in need_draft {
+                        let lane = slots[slot].take().expect("ready slot");
+                        let line_no = lane.line_no;
+                        run.fail_lane(lane, "decode", format!("line {line_no}: {msg}"))?;
+                    }
+                }
+            }
+        }
+    } else {
+        for &slot in verify {
+            let lane = slots[slot].as_mut().expect("ready slot");
+            let token = *lane.generation.ids.last().expect("decode input token");
+            match lane.mtp_draft.take().map_or_else(|| lane.session.mtp_draft(token), Ok) {
+                Ok(draft) => ready.push((slot, token, draft)),
+                Err(err) => {
+                    let lane = slots[slot].take().expect("ready slot");
+                    let line_no = lane.line_no;
+                    run.fail_lane(lane, "decode", format!("line {line_no}: {err}"))?;
+                }
             }
         }
     }
@@ -3584,9 +3622,6 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
     let moe_routes = model.flash_moe_routes()?;
     if !options.quiet && let Some(routes) = &moe_routes {
         eprintln!("Flash MoE {routes}");
-    }
-    if !options.quiet && checkpoint.bailing && options.streams > 1 && model.mtp_loaded() {
-        eprintln!("vesperforge: note: Bailing NextN draft head skips multi-lane decode steps");
     }
     let mut moe_route_start = [0u64; 3];
     unsafe { vf_flash_moe_route_counts(moe_route_start.as_mut_ptr()) };

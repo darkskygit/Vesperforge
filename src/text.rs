@@ -661,6 +661,7 @@ enum MtpBatchRoute {
     Flash,
     Qwen27,
     Glm { flags: u32 },
+    Bailing,
 }
 
 /// Session state that decides whether a lane can join a batched MTP verification.
@@ -674,8 +675,9 @@ struct MtpLaneFacts {
     glm_schedule: Option<u32>,
 }
 
-/// Pick the native route and each lane's verify position. GLM addresses its cache by the
-/// consumed count (as `TextSession::mtp_verify` does); the Qwen families by the next position.
+/// Pick the native route and each lane's verify position. GLM and Ling-3.2 NextN address
+/// their caches by the consumed count (as `TextSession::mtp_verify` does), while the Qwen
+/// families use the next position.
 fn mtp_batch_route(kind: ModelKind, lanes: &[MtpLaneFacts]) -> Result<(MtpBatchRoute, Plan, Vec<i32>), TextError> {
     if !(1..=4).contains(&lanes.len()) {
         return Err(TextError::other("batched MTP verification needs 1 to 4 sessions".into()));
@@ -697,13 +699,13 @@ fn mtp_batch_route(kind: ModelKind, lanes: &[MtpLaneFacts]) -> Result<(MtpBatchR
             MtpBatchRoute::Glm { flags }
         }
         ModelKind::DeepSeek41 => return Err(TextError::other("DeepSeek has no draft head".into())),
-        ModelKind::Bailing => return Err(TextError::other("Bailing MTP needs a single lane".into())),
+        ModelKind::Bailing => MtpBatchRoute::Bailing,
         ModelKind::Inkling2 => return Err(TextError::other("Inkling 2 uses DSpark copy steps".into())),
         ModelKind::Ernie55 => return Err(TextError::other("ERNIE 5.5 uses DSpark copy steps".into())),
         ModelKind::Moss => return Err(TextError::other("MOSS has no text sessions".into())),
     };
     let positions = lanes.iter().map(|lane| match route {
-        MtpBatchRoute::Glm { .. } => {
+        MtpBatchRoute::Glm { .. } | MtpBatchRoute::Bailing => {
             let end = lane.consumed.checked_add(2).ok_or_else(overflow)?;
             if end > lane.context_len {
                 return Err(TextError::context_limit(format!(
@@ -3894,7 +3896,7 @@ impl TextModel {
     }
 
     /// Verify one drafted pair `(token, draft, max_rows)` per lane in one trunk pass of two rows
-    /// per lane (Flash-Next, Qwen4 MoE, Qwen3.8-27B and GLM NextN). Each lane commits exactly
+    /// per lane (Flash-Next, Qwen4 MoE, Qwen3.8-27B, GLM NextN and Ling-3.2 NextN). Each lane commits exactly
     /// what `TextSession::mtp_verify` commits for it alone. `max_rows` counts the tokens the
     /// lane can still take and must be at least two (use `decode_batch` when fewer than two
     /// tokens remain). A single Flash lane uses it for copy rows.
@@ -3903,6 +3905,41 @@ impl TextModel {
         lanes: &mut [(&mut TextSession<'_>, u32, u32, usize)],
     ) -> Result<Vec<MtpStep>, TextError> {
         self.mtp_verify_batch_observed(lanes, None)
+    }
+
+    /// Draft one NextN speculative token per ready Bailing session in a single batched pass.
+    pub fn mtp_draft_batch(
+        &self,
+        lanes: &mut [(&mut TextSession<'_>, u32)],
+    ) -> Result<Vec<u32>, TextError> {
+        if self.kind != ModelKind::Bailing || !(1..=4).contains(&lanes.len()) {
+            return Err(TextError::other("batched NextN drafting requires 1 to 4 Bailing sessions".into()));
+        }
+        let mut sessions = Vec::with_capacity(lanes.len());
+        let mut tokens = Vec::with_capacity(lanes.len());
+        for (session, token) in lanes.iter() {
+            if !std::ptr::eq(session.model, self) || !session.ready {
+                return Err(TextError::other("MTP draft lanes must be ready sessions of one model".into()));
+            }
+            if !session.plan.for_decode().allows_mtp(self.kind) {
+                return Err(TextError::other("unsupported precision plan for Bailing NextN draft".into()));
+            }
+            session.check_ids(&[*token], session.consumed)?;
+            sessions.push(session.native.as_ptr());
+            tokens.push(*token);
+        }
+        let mut drafts = vec![0u32; lanes.len()];
+        native_call(|err, cap| unsafe {
+            bailing_runtime::vf_bailing_mtp_draft_batch(
+                sessions.as_ptr(),
+                tokens.as_ptr(),
+                lanes.len(),
+                drafts.as_mut_ptr(),
+                err,
+                cap,
+            )
+        })?;
+        Ok(drafts)
     }
 
     /// Verify a batch and optionally return the top-token probability of each committed row.
@@ -3924,15 +3961,6 @@ impl TextModel {
         };
         if !self.mtp {
             return Err(TextError::other("batched MTP verification needs a model loaded with its MTP head".into()));
-        }
-        if self.kind == ModelKind::Bailing {
-            let [(session, token, draft, rows)] = lanes else {
-                return Err(TextError::other("Bailing MTP needs a single lane".into()));
-            };
-            if !std::ptr::eq(session.model, self) {
-                return Err(TextError::other("MTP lanes must be sessions of one model".into()));
-            }
-            return session.mtp_verify(*token, *draft, *rows).map(|step| vec![step]);
         }
         let raw_plans: Vec<Plan> = lanes.iter().map(|(session, _, _, _)| session.plan).collect();
         let effective = crate::precision::effective_decode_plans_with_nax_guard(
@@ -3983,6 +4011,9 @@ impl TextModel {
                 MtpBatchRoute::Qwen27 => vf_qwen27_verify_mtp2_batch(lanes, count, out, plan.bits(), probabilities, err, cap),
                 MtpBatchRoute::Glm { flags } => vf_glm_verify_mtp2_batch_p(
                     lanes, count, out, flags, crate::glm53::decode_async_interval(), err, cap,
+                ),
+                MtpBatchRoute::Bailing => bailing_runtime::vf_bailing_mtp_verify_batch(
+                    lanes, count, out, plan.bits(), err, cap,
                 ),
             }
         })?;
@@ -7611,7 +7642,7 @@ impl DeepSeekCopyBatchStep {
 }
 
 #[repr(C)]
-struct NativeMtpLane {
+pub(crate) struct NativeMtpLane {
     session: *mut c_void,
     tok0: u32,
     draft1: u32,
@@ -9597,6 +9628,15 @@ mod tests {
         assert_eq!(TextError::from("failed to restore context").kind(), TextErrorKind::Other);
         assert!(mtp_batch_route(ModelKind::Glm53, &[lane(1, 0, Some(7)), lane(1, 0, Some(5))]).is_err());
         assert!(mtp_batch_route(ModelKind::Glm53, &[lane(1, 0, None)]).is_err());
+        // Bailing verifies at the consumed count across 1..4 exact lanes.
+        let (route, plan, positions) =
+            mtp_batch_route(ModelKind::Bailing, &[lane(10, 99, None), lane(62, 99, None)]).unwrap();
+        assert_eq!((route, plan), (MtpBatchRoute::Bailing, Plan::EXACT));
+        assert_eq!(positions, [10, 62]);
+        assert_eq!(
+            mtp_batch_route(ModelKind::Bailing, &[lane(63, 0, None)]).unwrap_err().kind(),
+            TextErrorKind::ContextLimit,
+        );
         // Width, readiness, exactness and position overflow.
         assert!(mtp_batch_route(ModelKind::Qwen27, &[]).is_err());
         assert!(mtp_batch_route(ModelKind::Qwen27, &[lane(0, 0, None); 5]).is_err());

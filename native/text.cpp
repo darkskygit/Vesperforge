@@ -8189,6 +8189,104 @@ extern "C" int vf_bailing_mtp_step(void* handle, uint32_t token, uint32_t draft,
     });
 }
 
+extern "C" int vf_bailing_mtp_draft_batch(void* const* sessions, const uint32_t* tokens, size_t count,
+                                          uint32_t* drafts, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!sessions || !tokens || !drafts || count < 1 || count > 4 || !sessions[0]) {
+            throw std::invalid_argument("invalid Bailing MTP draft batch arguments");
+        }
+        const auto& model = static_cast<vf::Session*>(sessions[0])->model;
+        if (!model.bailing) {
+            throw std::invalid_argument("Bailing MTP draft batch requires a Bailing model");
+        }
+        vf::precision::Scope scope(vf::call_context(&model, vf::precision::exact,
+                                                    vf::precision::Phase::decode, nullptr, count));
+        std::array<vf::bailing::MtpDraftLane, 4> draft_lanes{};
+        for (size_t i = 0; i < count; ++i) {
+            if (!sessions[i]) {
+                throw std::invalid_argument("invalid Bailing MTP draft batch session");
+            }
+            auto& state = *static_cast<vf::Session*>(sessions[i]);
+            if (&state.model != &model || !state.bailing ||
+                std::any_of(sessions, sessions + i, [&](void* earlier) { return earlier == sessions[i]; })) {
+                throw std::invalid_argument("Bailing MTP draft batch requires distinct sessions of one model");
+            }
+            auto& session = *state.bailing;
+            vf::bailing_validate(state, {&tokens[i], 1}, nullptr, 1);
+            if (!session.mtp_enabled || !session.has_last_hidden() || session.position() <= 0) {
+                throw std::invalid_argument("Bailing MTP is not ready");
+            }
+            if (session.mla_kv(session.config().num_hidden_layers).length() < session.position() - 1) {
+                throw std::invalid_argument("Bailing MTP draft KV is behind trunk position");
+            }
+            draft_lanes[i] = {
+                &session,
+                &session.last_hidden(),
+                static_cast<int32_t>(tokens[i]),
+                session.position() - 1,
+            };
+        }
+        const auto results = vf::bailing::forward_mtp_draft_batch(
+            *model.bailing, {draft_lanes.data(), count}, vf::precision::exact);
+        for (size_t i = 0; i < count; ++i) {
+            drafts[i] = static_cast<uint32_t>(results[i].draft_token);
+            auto& session = *static_cast<vf::Session*>(sessions[i])->bailing;
+            ++session.mtp_stats[0];
+            ++session.mtp_stats[5];
+        }
+    });
+}
+
+extern "C" int vf_bailing_mtp_verify_batch(const vf::MtpLane* lanes, size_t count, vf::MtpStep* out,
+                                           uint32_t plan, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!lanes || !out || count < 1 || count > 4 || !lanes[0].session || plan != vf::precision::exact) {
+            throw std::invalid_argument("invalid Bailing MTP verify batch arguments");
+        }
+        const auto& model = lanes[0].session->model;
+        if (!model.bailing) {
+            throw std::invalid_argument("Bailing MTP verify batch requires a Bailing model");
+        }
+        vf::precision::Scope scope(vf::call_context(&model, plan, vf::precision::Phase::decode, nullptr, count));
+        std::array<std::array<int32_t, 2>, 4> ids{};
+        std::array<vf::bailing::PrefillLane, 4> verify_lanes{};
+        std::array<std::span<const uint32_t>, 4> lane_stops{};
+        for (size_t i = 0; i < count; ++i) {
+            const auto& lane = lanes[i];
+            if (!lane.session || &lane.session->model != &model || !lane.session->bailing ||
+                std::any_of(lanes, lanes + i, [&](const auto& earlier) { return earlier.session == lane.session; })) {
+                throw std::invalid_argument("Bailing MTP verify batch requires distinct sessions of one model");
+            }
+            auto& state = *lane.session;
+            auto& session = *state.bailing;
+            const uint32_t pair[] = {lane.tok0, lane.draft1};
+            vf::bailing_validate(state, pair, nullptr, 1);
+            if (lane.position != session.position() || !session.mtp_enabled ||
+                session.mla_kv(session.config().num_hidden_layers).length() != lane.position) {
+                throw std::invalid_argument("Bailing MTP draft is not aligned");
+            }
+            ids[i] = {static_cast<int32_t>(lane.tok0), static_cast<int32_t>(lane.draft1)};
+            verify_lanes[i] = {&session, {ids[i].data(), 2}};
+            lane_stops[i] = state.stop_ids;
+        }
+        const auto results = vf::bailing::forward_mtp_verify_batch(
+            *model.bailing, {verify_lanes.data(), count}, vf::precision::exact, {}, {lane_stops.data(), count});
+        for (size_t i = 0; i < count; ++i) {
+            const auto& res = results[i];
+            out[i].count = res.kept_inputs;
+            out[i].draft = UINT32_MAX;
+            std::copy(res.emitted.begin(), res.emitted.end(), out[i].tokens);
+            auto& session = *lanes[i].session->bailing;
+            if (session.mtp_enabled) {
+                ++session.mtp_stats[1];
+                session.mtp_stats[2] += res.accepted_drafts;
+                session.mtp_stats[3] += res.kept_inputs;
+            }
+        }
+        ++vf::mtp_batch_steps_by_width[count];
+    });
+}
+
 extern "C" int vf_bailing_mtp_stats(const void* handle, uint64_t* out, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         if (!handle || !out) throw std::invalid_argument("invalid Bailing MTP stats arguments");
@@ -8265,6 +8363,9 @@ extern "C" int vf_text_mtp_draft(void* session, uint32_t token, uint32_t* draft,
             vf::bailing_validate(state, {&token, 1}, nullptr, 1);
             if (!session.mtp_enabled || !session.has_last_hidden() || session.position() <= 0) {
                 throw std::invalid_argument("Bailing MTP is not ready");
+            }
+            if (session.mla_kv(session.config().num_hidden_layers).length() < session.position() - 1) {
+                throw std::invalid_argument("Bailing MTP draft KV is behind trunk position");
             }
             auto result = vf::bailing::forward_mtp_draft(*state.model.bailing, session, session.last_hidden(),
                                                         static_cast<int32_t>(token), session.position() - 1);

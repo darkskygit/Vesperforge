@@ -106,6 +106,19 @@ MtpDraftResult forward_mtp_draft(const BailingModel& model,
                                  int position,
                                  vf::precision::Plan plan = vf::precision::exact);
 
+struct MtpDraftLane {
+    BailingSession* session;
+    const Array* trunk_hidden;
+    int32_t token_id;
+    int position;
+};
+
+// Batched NextN MTP draft across W = 1..4 distinct sessions in one pass (0-ULP vs W = 1).
+std::vector<MtpDraftResult> forward_mtp_draft_batch(
+    const BailingModel& model,
+    std::span<const MtpDraftLane> lanes,
+    vf::precision::Plan plan = vf::precision::exact);
+
 // KV-only prefix catch-up for the NextN MTP layer (skips Q, attention, and MoE).
 void forward_mtp_cache_prefix_kv_only(const BailingModel& model,
                                       BailingSession& session,
@@ -123,5 +136,14 @@ MtpVerifyResult forward_mtp_verify(const BailingModel& model,
                                    std::span<const int32_t> tokens,
                                    vf::precision::Plan plan = vf::precision::exact,
                                    std::span<const uint32_t> stop_ids = {});
+
+// Batched speculative verification across 1..4 distinct sessions (1..2 tokens per lane,
+// at most 8 total rows) preserving 0-ULP parity with W = 1 verification.
+std::vector<MtpVerifyResult> forward_mtp_verify_batch(
+    const BailingModel& model,
+    std::span<const PrefillLane> lanes,
+    vf::precision::Plan plan = vf::precision::exact,
+    std::span<const uint32_t> stop_ids = {},
+    std::span<const std::span<const uint32_t>> per_lane_stop_ids = {});
 
 }  // namespace vf::bailing
