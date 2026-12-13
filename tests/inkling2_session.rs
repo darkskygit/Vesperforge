@@ -237,6 +237,7 @@ fn inkling2_engine_streams4_dspark_matches_w1_when_provided() {
             plan: Plan::EXACT,
             mtp: true,
             snapshots: None,
+            media: Vec::new(),
         },
         readout: Readout {
             spec: SamplingSpec { temperature: 0.0, ..SamplingSpec::default() },
@@ -461,6 +462,7 @@ fn inkling2_context_store_snapshot_persists_and_restores_w1_and_w4_dspark_when_p
                         restored: Some((found, false)),
                         weights: streaming.clone(),
                     }),
+                    media: Vec::new(),
                 },
                 readout: Readout {
                     spec: SamplingSpec { temperature: 0.0, ..SamplingSpec::default() },
