@@ -1384,18 +1384,29 @@ void inkling2_validate(const Session& state, std::span<const uint32_t> tokens,
 }
 
 void inkling2_forward(Session& state, std::span<const uint32_t> ids, const int32_t* positions,
-                     std::span<float> logits, uint32_t* seed, bool decoding) {
+                     std::span<const VisionSpan> vision, std::span<float> logits, uint32_t* seed,
+                     bool decoding) {
     inkling2_validate(state, ids, positions, 3);
     const auto plan = precision::current().effective();
     if (plan != precision::exact || (decoding && ids.size() != 1)) {
         throw std::invalid_argument("invalid Inkling 2 decode length or precision plan");
     }
+    if (decoding && !vision.empty()) {
+        throw std::invalid_argument("Inkling 2 decode requires text tokens");
+    }
     std::vector<int32_t> tokens(ids.begin(), ids.end());
-    std::vector<inkling2::Inkling2Session*> sessions{&*state.inkling2};
     const auto& model = *state.model.inkling2;
+    auto& session = *state.inkling2;
+    if (!decoding && (!vision.empty() || session.is_multimodal())) {
+        Array emb = embed_vision(inkling2::embed_tokens_norm(model, tokens), vision);
+        const auto scores = inkling2::forward_prefill_multimodal(model, session, tokens, emb, plan);
+        if (seed) *seed = read_scores(scores, logits);
+        return;
+    }
+    std::vector<inkling2::Inkling2Session*> sessions{&session};
     const auto scores = decoding
         ? inkling2::forward_decode_batch(model, sessions, tokens, plan)
-        : inkling2::forward_prefill(model, *state.inkling2, tokens, plan);
+        : inkling2::forward_prefill(model, session, tokens, plan);
     if (seed) *seed = read_scores(scores, logits);
 }
 
@@ -1558,8 +1569,7 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
              bool allow_fast_weights = true) {
     const auto& model = session.model;
     if (model.inkling2) {
-        if (!vision.empty()) throw std::invalid_argument("Inkling 2 sessions require text tokens");
-        inkling2_forward(session, tokens, position_ids, logits, token_id, decoding);
+        inkling2_forward(session, tokens, position_ids, vision, logits, token_id, decoding);
         return;
     }
     if (model.ernie55) {

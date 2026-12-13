@@ -48,6 +48,9 @@ struct PrefillLane {
     int remaining_after = 0;
 };
 
+// Lookup token embeddings and apply embed_norm (BF16 [S, hidden_size]).
+Array embed_tokens_norm(const Inkling2Model& model, std::span<const int32_t> tokens);
+
 // Prefill a single session over tokens[0..S-1].
 // Returns [1, unpadded_vocab_size] FP32 logits (or [S, unpadded_vocab_size] when full_logits=true).
 Array forward_prefill(const Inkling2Model& model,
@@ -56,6 +59,16 @@ Array forward_prefill(const Inkling2Model& model,
                       vf::precision::Plan plan = vf::precision::exact,
                       bool full_logits = false,
                       int remaining_after = 0);
+
+// Prefill a single multimodal session with pre-embedded post-embed_norm hidden states.
+// Disables DSpark on this session, marks it multimodal, and rolls back atomically on error.
+Array forward_prefill_multimodal(const Inkling2Model& model,
+                                 Inkling2Session& session,
+                                 std::span<const int32_t> tokens,
+                                 const Array& embeddings,
+                                 vf::precision::Plan plan = vf::precision::exact,
+                                 bool full_logits = false,
+                                 int remaining_after = 0);
 
 // Share embedding, norms, BlockAttnRes, MessageController, MoE and readout across ragged lanes.
 Array forward_prefill_cohort(const Inkling2Model& model,

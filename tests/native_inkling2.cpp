@@ -8,6 +8,7 @@
 //   /tmp/native_inkling2
 
 #include "inkling2.hpp"
+#include "inkling2_snapshot.hpp"
 
 #include <mlx/config.h>
 
@@ -1849,6 +1850,133 @@ void test_mtp_propose_batch_zero_ulp() {
     std::cout << "PASS: mtp_propose_batch_zero_ulp\n";
 }
 
+void test_multimodal_prefill_chunked_zero_ulp() {
+    const Inkling2Config cfg = Inkling2Config::mini_synthetic();
+    Inkling2Model model = build_synthetic_model(cfg, 2026);
+    // Use strongly non-identity embed_norm weights to verify vision embeddings bypass embed_norm (C4).
+    std::vector<float> norm_w(static_cast<size_t>(cfg.hidden_size));
+    for (int i = 0; i < cfg.hidden_size; ++i) {
+        norm_w[static_cast<size_t>(i)] = 2.5f + 0.5f * std::sin(static_cast<float>(i) * 0.17f);
+    }
+    model.embed_norm = mx::astype(Array(norm_w.data(), {cfg.hidden_size}, mx::float32), mx::bfloat16);
+    mx::eval(model.embed_norm);
+
+    const int prompt_len = 28;
+    const int vis_offset = 5;
+    const int vis_rows = 10; // spans across chunk boundary at 8 and 16!
+    std::vector<int32_t> prompt(static_cast<size_t>(prompt_len));
+    for (int i = 0; i < prompt_len; ++i) {
+        prompt[static_cast<size_t>(i)] = (i * 13 + 7) % cfg.unpadded_vocab_size;
+    }
+    std::mt19937 rng(4242);
+    Array vision_emb = rand_bf16({vis_rows, cfg.hidden_size}, rng, 0.35f);
+    mx::eval(vision_emb);
+
+    auto make_chunk_emb = [&](int start, int len) {
+        std::span<const int32_t> slice(prompt.data() + start, static_cast<size_t>(len));
+        Array h = embed_tokens_norm(model, slice);
+        const int seg_lo = std::max(start, vis_offset);
+        const int seg_hi = std::min(start + len, vis_offset + vis_rows);
+        if (seg_lo < seg_hi) {
+            const int v_lo = seg_lo - vis_offset;
+            const int v_hi = seg_hi - vis_offset;
+            const int dst_lo = seg_lo - start;
+            const int dst_hi = seg_hi - start;
+            Array piece = mx::slice(vision_emb, {v_lo, 0}, {v_hi, cfg.hidden_size});
+            h = mx::slice_update(h, piece, {dst_lo, 0}, {dst_hi, cfg.hidden_size});
+        }
+        return h;
+    };
+
+    // 1. Verify C4: scaling embed_norm changes text rows but leaves vision rows bit-identical.
+    {
+        Array full_emb = make_chunk_emb(0, prompt_len);
+        Array vis_slice = mx::slice(full_emb, {vis_offset, 0}, {vis_offset + vis_rows, cfg.hidden_size});
+        check(bits_equal(vis_slice, vision_emb),
+              "Vision rows must bypass embed_norm without modification");
+    }
+
+    // 2. Oneshot multimodal prefill + 2 decode steps.
+    Inkling2Session s_one(cfg);
+    Array one_prefill_logits = forward_prefill_multimodal(
+        model, s_one, prompt, make_chunk_emb(0, prompt_len), vf::precision::exact);
+    check(s_one.position() == prompt_len, "Oneshot multimodal position mismatch");
+    check(s_one.is_multimodal(), "Oneshot session must be marked multimodal");
+    check(s_one.dspark_disabled(), "Oneshot multimodal session must disable DSpark");
+
+    // 3. 4-chunk prefill (chunk size 8, splitting across vision span seam) + 2 decode steps.
+    Inkling2Session s_chunk(cfg);
+    Array chunk_prefill_logits(0.0f);
+    for (int start = 0; start < prompt_len; start += 8) {
+        const int len = std::min(8, prompt_len - start);
+        std::span<const int32_t> slice(prompt.data() + start, static_cast<size_t>(len));
+        chunk_prefill_logits = forward_prefill_multimodal(
+            model, s_chunk, slice, make_chunk_emb(start, len), vf::precision::exact, false,
+            prompt_len - (start + len));
+    }
+    check(s_chunk.position() == prompt_len, "Chunked multimodal position mismatch");
+    check(s_chunk.is_multimodal() && s_chunk.dspark_disabled(),
+          "Chunked multimodal session flags mismatch");
+    check(bits_equal(one_prefill_logits, chunk_prefill_logits),
+          "Multimodal 4-chunk prefill logits diverged from oneshot (0-ULP)");
+
+    // 4. Two decode steps after prefill must stay 0-ULP identical.
+    for (int step = 0; step < 2; ++step) {
+        const int32_t tok = (19 + step * 7) % cfg.unpadded_vocab_size;
+        std::vector<Inkling2Session*> one_vec{&s_one};
+        std::vector<Inkling2Session*> chk_vec{&s_chunk};
+        Array l_one = forward_decode_batch(model, one_vec, std::span<const int32_t>(&tok, 1));
+        Array l_chk = forward_decode_batch(model, chk_vec, std::span<const int32_t>(&tok, 1));
+        check(bits_equal(l_one, l_chk),
+              "Multimodal decode step " + std::to_string(step) + " diverged (0-ULP)");
+    }
+
+    // 5. Cohort prefill and snapshot export must reject multimodal sessions.
+    {
+        bool cohort_rejected = false;
+        try {
+            const int32_t tok = 3;
+            PrefillLane lane{&s_one, std::span<const int32_t>(&tok, 1), 0};
+            (void)forward_prefill_cohort(model, std::span<const PrefillLane>(&lane, 1));
+        } catch (const std::invalid_argument&) {
+            cohort_rejected = true;
+        }
+        check(cohort_rejected, "forward_prefill_cohort must reject multimodal sessions");
+
+        SnapshotIdentity id{};
+        bool block_rejected = false;
+        try {
+            (void)export_block(s_one, id, kSnapshotBlockTokens);
+        } catch (const std::invalid_argument&) {
+            block_rejected = true;
+        }
+        check(block_rejected, "export_block must reject multimodal sessions");
+
+        bool anchor_rejected = false;
+        try {
+            (void)export_anchor(s_one, id);
+        } catch (const std::invalid_argument&) {
+            anchor_rejected = true;
+        }
+        check(anchor_rejected, "export_anchor must reject multimodal sessions");
+    }
+
+    // 6. Error in forward_prefill_multimodal leaves a fresh session untouched.
+    {
+        Inkling2Session s_err(cfg);
+        bool rejected = false;
+        try {
+            Array bad_emb = rand_bf16({2, cfg.hidden_size}, rng, 0.1f);
+            (void)forward_prefill_multimodal(model, s_err, prompt, bad_emb, vf::precision::exact);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        check(rejected && s_err.position() == 0 && !s_err.is_multimodal() && !s_err.dspark_disabled(),
+              "Failed multimodal prefill must not mutate session state");
+    }
+    std::cout << "PASS: multimodal_prefill_chunked_zero_ulp\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1871,6 +1999,7 @@ int main() {
     test_mtp_verify_batch_mixed_widths_and_parity();
     test_dense_linear_exact_9_to_32_zero_ulp();
     test_mtp_propose_batch_zero_ulp();
+    test_multimodal_prefill_chunked_zero_ulp();
     std::cout << "ALL INKLING2 NATIVE PARITY TESTS PASSED\n";
     return 0;
 }

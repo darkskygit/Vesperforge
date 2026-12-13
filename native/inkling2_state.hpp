@@ -673,6 +673,7 @@ struct StepMark {
     std::vector<Array> last_target_hiddens;
     bool has_last_target_hiddens = false;
     bool dspark_disabled = false;
+    bool multimodal = false;
 };
 
 // Mutable inference session for one Inkling-2 sequence.
@@ -716,6 +717,9 @@ public:
         dspark_disabled_ = true;
         set_last_target_hiddens({});
     }
+
+    bool is_multimodal() const { return multimodal_; }
+    void mark_multimodal() { multimodal_ = true; }
 
     bool has_last_target_hiddens() const { return has_last_target_hiddens_; }
     const std::vector<Array>& last_target_hiddens() const { return last_target_hiddens_; }
@@ -775,6 +779,7 @@ public:
         mark.last_target_hiddens = last_target_hiddens_;
         mark.has_last_target_hiddens = has_last_target_hiddens_;
         mark.dspark_disabled = dspark_disabled_;
+        mark.multimodal = multimodal_;
         return mark;
     }
 
@@ -801,6 +806,7 @@ public:
         last_target_hiddens_ = mark.last_target_hiddens;
         has_last_target_hiddens_ = mark.has_last_target_hiddens;
         dspark_disabled_ = mark.dspark_disabled;
+        multimodal_ = mark.multimodal;
     }
 
     // Nested SQL-style savepoint stack (depth <= 2) matching SessionTransaction.
@@ -829,6 +835,7 @@ public:
     void reset() {
         position_ = 0;
         dspark_disabled_ = false;
+        multimodal_ = false;
         set_last_target_hiddens({});
         savepoints_.clear();
 
@@ -886,6 +893,7 @@ private:
     Inkling2Config config_;
     int position_ = 0;
     bool dspark_disabled_ = false;
+    bool multimodal_ = false;
     bool has_last_target_hiddens_ = false;
     std::vector<Array> last_target_hiddens_;
     std::vector<HybridKvSlot> kv_slots_;

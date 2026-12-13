@@ -1013,16 +1013,29 @@ impl VisionSpec {
         matches!(self.flavor, VisionFlavor::Qwen | VisionFlavor::Bailing)
     }
 
-    /// Estimated transient ViT activation scratch bytes for encoding `rows` merged visual tokens.
-    pub fn transient_vit_scratch_bytes(&self, rows: usize) -> u64 {
+    /// Estimated transient ViT activation scratch bytes for encoding `rows` merged visual tokens
+    /// across `grid_t` temporal slices.
+    pub fn transient_vit_scratch_bytes(&self, rows: usize, grid_t: usize) -> u64 {
         match self.flavor {
             VisionFlavor::Inkling2 => {
+                // Inkling2Vision uses fused mx::fast::scaled_dot_product_attention (linear scratch).
                 let n_vit = (rows as u64).saturating_mul(4).saturating_add(1);
                 n_vit.saturating_mul(1024).saturating_mul(32)
             }
             _ => {
-                let patches = (rows as u64).saturating_mul(4);
-                patches.saturating_mul(1152).saturating_mul(32)
+                let gt = (grid_t.max(1)) as u64;
+                let spatial = (rows as u64 / gt).saturating_mul(4);
+                if spatial == 0 {
+                    return 0;
+                }
+                // Block-diagonal attention per temporal slice: 16 heads * grid_t * spatial^2 * 4 bytes,
+                // plus MLP/projection activations: grid_t * spatial * 1152 * 16 bytes.
+                let attn = gt
+                    .saturating_mul(spatial)
+                    .saturating_mul(spatial)
+                    .saturating_mul(16 * 4);
+                let act = gt.saturating_mul(spatial).saturating_mul(1152 * 16);
+                attn.saturating_add(act)
             }
         }
     }
@@ -1845,7 +1858,7 @@ mod tests {
         assert_eq!(spec.shards().len(), 2);
         assert_eq!(spec.vision_pad_tokens(), [200054, 200054]);
         assert!(!spec.supports_video());
-        assert_eq!(spec.transient_vit_scratch_bytes(6), (6 * 4 + 1) * 1024 * 32);
+        assert_eq!(spec.transient_vit_scratch_bytes(6, 1), (6 * 4 + 1) * 1024 * 32);
 
         // Video frames are rejected for Inkling-2 checkpoints.
         let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";

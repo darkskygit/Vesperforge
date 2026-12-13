@@ -897,6 +897,10 @@ impl Inkling2Manifest {
         self.mtp_shard.is_some()
     }
 
+    pub fn vision_bytes(&self) -> u64 {
+        self.skipped_vision_bytes
+    }
+
     pub fn text_tensors(&self) -> impl Iterator<Item = &Inkling2Tensor> {
         self.text_shards.iter().flat_map(|shard| &shard.tensors)
     }

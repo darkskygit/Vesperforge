@@ -122,7 +122,7 @@ struct TrunkResult {
     std::vector<std::optional<VerifySconvInputs>> verify_sconv_inputs;
 };
 
-inline Array embed_tokens_norm(const Inkling2Model& model, std::span<const int32_t> tokens) {
+inline Array embed_tokens_norm_impl(const Inkling2Model& model, std::span<const int32_t> tokens) {
     const int vocab = model.config.unpadded_vocab_size;
     if (std::any_of(tokens.begin(), tokens.end(), [vocab](int32_t id) { return id < 0 || id >= vocab; })) {
         throw std::out_of_range("Inkling 2 token is outside the unpadded vocabulary");
@@ -712,7 +712,8 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
                                     bool full_logits,
                                     bool update_positions_and_mtp,
                                     bool capture_sconv_inputs = false,
-                                    bool single_stream_decode = false) {
+                                    bool single_stream_decode = false,
+                                    const std::optional<Array>& pre_embedded = std::nullopt) {
     const auto& cfg = model.config;
     std::vector<int32_t> flat_tokens;
     std::vector<int> ends;
@@ -744,7 +745,9 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
         }
         global_tau = scales.size() == 1 ? scales.front() : mx::concatenate(scales, 0);
     }
-    Array partial = mx::astype(embed_tokens_norm(model, flat_tokens), mx::float32);
+    Array partial = pre_embedded
+        ? mx::astype(*pre_embedded, mx::float32)
+        : mx::astype(embed_tokens_norm_impl(model, flat_tokens), mx::float32);
     std::vector<Array> blocks;
     const bool capture_targets = model.mtp && std::any_of(lanes.begin(), lanes.end(), [](const auto& lane) {
         return !lane.session->dspark_disabled();
@@ -1010,6 +1013,10 @@ Array run_trunk_lanes(const Inkling2Model& model, std::span<const PrefillLane> l
 
 }  // namespace
 
+Array embed_tokens_norm(const Inkling2Model& model, std::span<const int32_t> tokens) {
+    return embed_tokens_norm_impl(model, tokens);
+}
+
 Array forward_prefill(const Inkling2Model& model,
                       Inkling2Session& session,
                       std::span<const int32_t> tokens,
@@ -1020,11 +1027,56 @@ Array forward_prefill(const Inkling2Model& model,
     return forward_prefill_cohort(model, std::span<const PrefillLane>(&lane, 1), plan, full_logits);
 }
 
+Array forward_prefill_multimodal(const Inkling2Model& model,
+                                 Inkling2Session& session,
+                                 std::span<const int32_t> tokens,
+                                 const Array& embeddings,
+                                 vf::precision::Plan plan,
+                                 bool full_logits,
+                                 int remaining_after) {
+    vf::precision::check(plan);
+    if (plan != vf::precision::exact) {
+        throw std::invalid_argument("Inkling2 multimodal prefill requires exact precision plan");
+    }
+    if (tokens.empty() || embeddings.ndim() != 2 ||
+        embeddings.shape(0) != static_cast<int>(tokens.size()) ||
+        embeddings.shape(1) != model.config.hidden_size) {
+        throw std::invalid_argument("Inkling2 multimodal prefill embeddings shape mismatch");
+    }
+    const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+    if (!g_prefill_remaining_hint.empty()) {
+        if (g_prefill_remaining_hint.size() == 1 && remaining_after == 0) {
+            remaining_after = std::max(0, g_prefill_remaining_hint[0]);
+        }
+        g_prefill_remaining_hint.clear();
+    }
+    const StepMark saved = session.capture_step_mark(/*retain_rings=*/true);
+    try {
+        session.disable_dspark();
+        session.mark_multimodal();
+        PrefillLane lane{&session, tokens, remaining_after};
+        return run_trunk_cohort(model, std::span<const PrefillLane>(&lane, 1),
+                                /*exact_lanes=*/true, full_logits,
+                                /*update_positions_and_mtp=*/true,
+                                /*capture_sconv_inputs=*/false,
+                                /*single_stream_decode=*/false,
+                                embeddings).logits;
+    } catch (...) {
+        session.restore_step_mark(saved);
+        throw;
+    }
+}
+
 Array forward_prefill_cohort(const Inkling2Model& model,
                              std::span<const PrefillLane> lanes,
                              vf::precision::Plan plan,
                              bool full_logits) {
     vf::precision::check(plan);
+    for (const auto& lane : lanes) {
+        if (lane.session && lane.session->is_multimodal()) {
+            throw std::invalid_argument("Inkling2 multimodal sessions cannot join text prefill cohorts");
+        }
+    }
     const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
     std::vector<PrefillLane> patched;
     std::span<const PrefillLane> active_lanes = lanes;

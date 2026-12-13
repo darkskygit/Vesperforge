@@ -406,30 +406,6 @@ const MAX_VIDEO_TOKENS_PER_PAIR_DEFAULT: usize = 256;
 const MAX_VIDEO_TOKENS_TOTAL: usize = 4_096;
 const MAX_REQUEST_VISUAL_TOKENS: usize = 16_384;
 
-/// Conservative transient GPU scratch estimate for encoding the largest single image or video on QwenViT.
-fn transient_vit_scratch_bytes(media: &[MediaAttachment]) -> u64 {
-    media
-        .iter()
-        .map(|m| {
-            let grid_t = (m.input.grid_thw[0].max(1)) as u64;
-            let spatial =
-                (m.input.grid_thw[1] as u64).saturating_mul(m.input.grid_thw[2] as u64);
-            if spatial == 0 {
-                return 0;
-            }
-            // Block-diagonal attention per temporal slice: 16 heads * grid_t * spatial^2 * 4 bytes,
-            // plus MLP/projection activations: grid_t * spatial * 1152 * 16 bytes.
-            let attn = grid_t
-                .saturating_mul(spatial)
-                .saturating_mul(spatial)
-                .saturating_mul(16 * 4);
-            let act = grid_t.saturating_mul(spatial).saturating_mul(1152 * 16);
-            attn.saturating_add(act)
-        })
-        .max()
-        .unwrap_or(0)
-}
-
 pub struct NativeText {
     config: TextModelConfig,
     revision: u64,
@@ -852,34 +828,62 @@ impl NativeText {
         if inkling2.is_some() && dialect.as_ref().is_none_or(|dialect| dialect.kind != DialectKind::Inkling2) {
             return Err(Fault::new("invalid_config", "Inkling 2 tokenizer lacks its chat control tokens"));
         }
-        let inkling2_budget = inkling2.as_ref().map(|manifest| {
-            let limits = hardware_limits().ok_or_else(unavailable)?;
-            let cap = policy_cap_bytes.into_iter().chain(metal_cap_bytes).min();
-            load_policy::inkling2_preflight(manifest, lanes.clamp(1, text_engine::MAX_BATCH),
-                matches!(policy.load, load_policy::ModelLoad::Mtp), limits, cap)
-                .map_err(|err| Fault::new("invalid_config", &err.to_string()))
-        }).transpose()?;
         let vision_spec = gguf
             .is_none()
             .then(|| {
                 VisionSpec::load(&checkpoint)
                     .ok()
-                    .filter(|spec| matches!(spec.flavor(), VisionFlavor::Qwen | VisionFlavor::Bailing))
+                    .filter(|spec| {
+                        matches!(
+                            spec.flavor(),
+                            VisionFlavor::Qwen | VisionFlavor::Bailing | VisionFlavor::Inkling2
+                        )
+                    })
                     .map(Arc::new)
             })
             .flatten();
         let mut dialect = dialect;
         if let (Some(spec), Some(d)) = (&vision_spec, dialect.as_mut()) {
             let v = spec.vision_control_tokens();
-            d.ids.vision = Some(dialect::VisionControlIds {
-                vision_start: v.vision_start,
-                vision_end: v.vision_end,
-                image_pad: v.image_pad,
-                video_start: v.video_start,
-                video_end: v.video_end,
-                video_pad: v.video_pad,
-            });
+            if spec.flavor() == VisionFlavor::Inkling2 {
+                let content_image = d.ids.inkling2.as_ref().and_then(|i| i.image).unwrap_or(0);
+                let end_message = d.ids.turn_end.unwrap_or(0);
+                d.ids.vision = Some(dialect::VisionControlIds {
+                    vision_start: content_image,
+                    vision_end: end_message,
+                    image_pad: v.image_pad,
+                    video_start: content_image,
+                    video_end: end_message,
+                    video_pad: v.video_pad,
+                });
+            } else {
+                d.ids.vision = Some(dialect::VisionControlIds {
+                    vision_start: v.vision_start,
+                    vision_end: v.vision_end,
+                    image_pad: v.image_pad,
+                    video_start: v.video_start,
+                    video_end: v.video_end,
+                    video_pad: v.video_pad,
+                });
+            }
         }
+        let inkling2_budget = inkling2.as_ref().map(|manifest| {
+            let limits = hardware_limits().ok_or_else(unavailable)?;
+            let cap = policy_cap_bytes.into_iter().chain(metal_cap_bytes).min();
+            let inkling2_vision_bytes = vision_spec
+                .as_ref()
+                .filter(|spec| spec.flavor() == VisionFlavor::Inkling2)
+                .map_or(0, |_| manifest.vision_bytes());
+            load_policy::inkling2_preflight_with_vision(
+                manifest,
+                inkling2_vision_bytes,
+                lanes.clamp(1, text_engine::MAX_BATCH),
+                matches!(policy.load, load_policy::ModelLoad::Mtp),
+                limits,
+                cap,
+            )
+            .map_err(|err| Fault::new("invalid_config", &err.to_string()))
+        }).transpose()?;
         let bailing = if vesperforge::bailing_loader::BailingConfig::recognizes(&raw) {
             let mut manifest = vesperforge::bailing_loader::BailingManifest::inspect(
                 &checkpoint, matches!(policy.load, load_policy::ModelLoad::Mtp),
@@ -954,53 +958,55 @@ impl NativeText {
             })
             .unwrap_or(0);
         let ernie55_mtp = ernie55.is_some() && matches!(policy.load, load_policy::ModelLoad::Mtp);
-        let checkpoint_bytes = (if ernie55.is_some() {
-            load_policy::ernie55_weight_bytes(ernie55_mtp)
-        } else if let Some(budget) = inkling2_budget {
+        let checkpoint_bytes = if let Some(budget) = inkling2_budget {
             budget.resident_bytes
-        } else if let Some(manifest) = &bailing {
-            manifest.resident_bytes()
-        } else if let Some(manifest) = &deepseek {
-            manifest.device_projection_bytes(false, false, 0)
-        } else if let Some(gguf) = &gguf {
-            let mut load = policy.load;
-            loop {
-                let mtp = vesperforge::text::resolves_mtp(&checkpoint, &raw, load, Some(gguf));
-                match gguf.resident_bytes_for(mtp) {
-                    Ok(bytes) => break bytes,
-                    Err(error) => match load.degrade() {
-                        Some(next) => load = next,
-                        None => {
-                            eprintln!("GGUF resident weight estimation failed: {error}");
-                            return Err(unavailable());
-                        }
-                    },
-                }
-            }
         } else {
-            let host = vesperforge::text::host_memory_bytes().unwrap_or(0);
-            let planned_mtp = vesperforge::text::resolves_mtp(&checkpoint, &raw, policy.load, None);
-            let accepts = vesperforge::text::checkpoint_accepts(&raw, planned_mtp);
-            match vesperforge::quant_convert::estimated_resident_bytes(
-                &checkpoint,
-                &raw,
-                &*accepts,
-                target,
-                host,
-            ) {
-                Ok(Some(bytes)) => bytes,
-                Ok(None) => vesperforge::text::safetensors_checkpoint_bytes(&checkpoint, &raw, &*accepts)
-                    .map_err(|error| {
-                        eprintln!("Checkpoint resident weight estimation failed: {error}");
-                        unavailable()
-                    })?,
-                Err(error) => {
-                    eprintln!("Checkpoint conversion size estimation failed: {error}");
-                    return Err(unavailable());
+            (if ernie55.is_some() {
+                load_policy::ernie55_weight_bytes(ernie55_mtp)
+            } else if let Some(manifest) = &bailing {
+                manifest.resident_bytes()
+            } else if let Some(manifest) = &deepseek {
+                manifest.device_projection_bytes(false, false, 0)
+            } else if let Some(gguf) = &gguf {
+                let mut load = policy.load;
+                loop {
+                    let mtp = vesperforge::text::resolves_mtp(&checkpoint, &raw, load, Some(gguf));
+                    match gguf.resident_bytes_for(mtp) {
+                        Ok(bytes) => break bytes,
+                        Err(error) => match load.degrade() {
+                            Some(next) => load = next,
+                            None => {
+                                eprintln!("GGUF resident weight estimation failed: {error}");
+                                return Err(unavailable());
+                            }
+                        },
+                    }
                 }
-            }
-        })
-        .saturating_add(vision_cold_bytes);
+            } else {
+                let host = vesperforge::text::host_memory_bytes().unwrap_or(0);
+                let planned_mtp = vesperforge::text::resolves_mtp(&checkpoint, &raw, policy.load, None);
+                let accepts = vesperforge::text::checkpoint_accepts(&raw, planned_mtp);
+                match vesperforge::quant_convert::estimated_resident_bytes(
+                    &checkpoint,
+                    &raw,
+                    &*accepts,
+                    target,
+                    host,
+                ) {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => vesperforge::text::safetensors_checkpoint_bytes(&checkpoint, &raw, &*accepts)
+                        .map_err(|error| {
+                            eprintln!("Checkpoint resident weight estimation failed: {error}");
+                            unavailable()
+                        })?,
+                    Err(error) => {
+                        eprintln!("Checkpoint conversion size estimation failed: {error}");
+                        return Err(unavailable());
+                    }
+                }
+            })
+            .saturating_add(vision_cold_bytes)
+        };
         if checkpoint_bytes == 0 {
             return Err(unavailable());
         }
@@ -1219,6 +1225,7 @@ impl NativeText {
         let streams = lanes.clamp(1, text_engine::MAX_BATCH);
         let deepseek41 = self.deepseek41_lane_memory.is_some();
         let pre_load_limits = vesperforge::bench_memory::wired_limits();
+        let mut inkling2_live_mtp = self.inkling2_mtp;
         let planned_wired = if checkpoint.ernie55 {
             let limits = pre_load_limits.ok_or_else(unavailable)?;
             let with_dspark = matches!(policy.load, load_policy::ModelLoad::Mtp)
@@ -1236,8 +1243,14 @@ impl NativeText {
             let limits = pre_load_limits.ok_or_else(unavailable)?;
             let manifest = vesperforge::inkling2_loader::Inkling2Manifest::inspect(&self.checkpoint)
                 .map_err(|err| Fault::new("invalid_config", &err))?;
-            let (wired, _) = load_policy::plan_inkling2_wired(
+            let inkling2_vision_bytes = self
+                .vision_spec
+                .as_ref()
+                .filter(|spec| spec.flavor() == VisionFlavor::Inkling2)
+                .map_or(0, |_| manifest.vision_bytes());
+            let (wired, budget) = load_policy::plan_inkling2_wired_with_vision(
                 &manifest,
+                inkling2_vision_bytes,
                 limits,
                 streams,
                 self.inkling2_mtp == Some(true),
@@ -1245,6 +1258,7 @@ impl NativeText {
                 wired_limit,
             )
             .map_err(|err| Fault::new("invalid_config", &err.to_string()))?;
+            inkling2_live_mtp = Some(budget.with_mtp);
             Some(wired)
         } else if checkpoint.bailing {
             let limits = pre_load_limits.ok_or_else(unavailable)?;
@@ -1322,7 +1336,7 @@ impl NativeText {
                 TextModel::load_inkling2_admitted_steps(
                     &self.checkpoint,
                     streams,
-                    self.inkling2_mtp == Some(true),
+                    inkling2_live_mtp == Some(true),
                     wired_limit,
                 )
             } else if checkpoint.bailing {
@@ -1664,6 +1678,11 @@ impl<'a> MediaCollector<'a> {
         let spec = self.vision_spec.ok_or_else(|| {
             crate::text_api::invalid("This model does not support video inputs")
         })?;
+        if !spec.supports_video() {
+            return Err(crate::text_api::invalid(
+                "This model does not support video inputs",
+            ));
+        }
         let frames = part["frames"]
             .as_array()
             .or_else(|| part["video_url"]["frames"].as_array())
@@ -2179,10 +2198,10 @@ impl TextEngineBackend for NativeText {
     }
 
     fn input_modalities(&self, _: &str) -> Vec<&'static str> {
-        if self.active_vision_spec().is_some() {
-            vec!["text", "image", "video"]
-        } else {
-            vec!["text"]
+        match self.active_vision_spec() {
+            Some(spec) if spec.supports_video() => vec!["text", "image", "video"],
+            Some(_) => vec!["text", "image"],
+            None => vec!["text"],
         }
     }
 
@@ -2262,8 +2281,15 @@ impl TextEngineBackend for NativeText {
 
         let loaded_snapshot = self.loaded_lane();
         let mut budget = self.lane_budget(loaded_snapshot.as_ref().map(|(layout, _, _)| *layout), size);
-        if has_media {
-            budget.base = budget.base.saturating_add(transient_vit_scratch_bytes(&media));
+        if has_media
+            && let Some(spec) = self.active_vision_spec()
+        {
+            let vit_scratch = media
+                .iter()
+                .map(|m| spec.transient_vit_scratch_bytes(m.input.rows, m.input.grid_thw[0]))
+                .max()
+                .unwrap_or(0);
+            budget.base = budget.base.saturating_add(vit_scratch);
         }
         let (plan, mtp, snapshots) =
             if let Some((layout, width, streaming)) = loaded_snapshot {
@@ -2517,52 +2543,92 @@ impl NativeText {
                     "This model does not support image inputs",
                 ));
             };
-            let v = spec.vision_control_tokens();
-            let mut n_vis_start = 0usize;
-            let mut n_vis_end = 0usize;
-            let mut n_vid_start = 0usize;
-            let mut n_vid_end = 0usize;
-            let mut n_img_pad = 0usize;
-            let mut n_vid_pad = 0usize;
-            let distinct_video_delims = v.video_start != v.vision_start || v.video_end != v.vision_end;
-            for &id in &ids {
-                if id == v.vision_start {
-                    n_vis_start += 1;
-                } else if id == v.vision_end {
-                    n_vis_end += 1;
-                } else if distinct_video_delims && id == v.video_start {
-                    n_vid_start += 1;
-                } else if distinct_video_delims && id == v.video_end {
-                    n_vid_end += 1;
-                } else if id == v.image_pad {
-                    n_img_pad += 1;
-                } else if id == v.video_pad {
-                    n_vid_pad += 1;
+            if spec.flavor() == VisionFlavor::Inkling2 {
+                let Some(dialect) = &self.dialect else {
+                    return Err(crate::text_api::invalid(
+                        "Inkling 2 vision requires an Inkling 2 dialect",
+                    ));
+                };
+                let Some(content_image_id) = dialect.ids.inkling2.as_ref().and_then(|i| i.image)
+                else {
+                    return Err(crate::text_api::invalid(
+                        "Inkling 2 tokenizer lacks <|content_image|> control token",
+                    ));
+                };
+                let Some(end_message_id) = dialect.ids.turn_end else {
+                    return Err(crate::text_api::invalid(
+                        "Inkling 2 tokenizer lacks <|end_message|> control token",
+                    ));
+                };
+                let image_pad = spec.vision_control_tokens().image_pad;
+                if media.iter().any(|m| m.input.is_video) {
+                    return Err(crate::text_api::invalid(
+                        "This model does not support video inputs",
+                    ));
                 }
-            }
-            let total_visual_blocks = media.len();
-            let unique_videos = media
-                .iter()
-                .filter(|m| m.input.is_video && m.first_row == 0)
-                .count();
-            let expected_img_pads: usize = media
-                .iter()
-                .filter(|m| !m.input.is_video)
-                .map(|m| m.rows)
-                .sum();
-            let expected_vid_pads: usize = media
-                .iter()
-                .filter(|m| m.input.is_video)
-                .map(|m| m.rows)
-                .sum();
-            let delims_ok = n_vis_start == total_visual_blocks
-                && n_vis_end == total_visual_blocks
-                && (!distinct_video_delims
-                    || (n_vid_start == unique_videos && n_vid_end == unique_videos));
-            if !delims_ok || n_img_pad != expected_img_pads || n_vid_pad != expected_vid_pads {
-                return Err(crate::text_api::invalid(
-                    "Multimodal prompt contains unexpected vision control tokens",
-                ));
+                let n_content_image = ids.iter().filter(|&&id| id == content_image_id).count();
+                let n_img_pad = ids.iter().filter(|&&id| id == image_pad).count();
+                let expected_img_pads: usize = media.iter().map(|m| m.rows).sum();
+                let spans_ok = media.iter().all(|m| {
+                    m.offset > 0
+                        && m.offset.checked_add(m.rows).is_some_and(|end| end < ids.len())
+                        && ids[m.offset - 1] == content_image_id
+                        && ids[m.offset + m.rows] == end_message_id
+                        && ids[m.offset..m.offset + m.rows].iter().all(|&id| id == image_pad)
+                });
+                if !spans_ok || n_content_image != media.len() || n_img_pad != expected_img_pads {
+                    return Err(crate::text_api::invalid(
+                        "Multimodal prompt contains unexpected vision control tokens",
+                    ));
+                }
+            } else {
+                let v = spec.vision_control_tokens();
+                let mut n_vis_start = 0usize;
+                let mut n_vis_end = 0usize;
+                let mut n_vid_start = 0usize;
+                let mut n_vid_end = 0usize;
+                let mut n_img_pad = 0usize;
+                let mut n_vid_pad = 0usize;
+                let distinct_video_delims = v.video_start != v.vision_start || v.video_end != v.vision_end;
+                for &id in &ids {
+                    if id == v.vision_start {
+                        n_vis_start += 1;
+                    } else if id == v.vision_end {
+                        n_vis_end += 1;
+                    } else if distinct_video_delims && id == v.video_start {
+                        n_vid_start += 1;
+                    } else if distinct_video_delims && id == v.video_end {
+                        n_vid_end += 1;
+                    } else if id == v.image_pad {
+                        n_img_pad += 1;
+                    } else if id == v.video_pad {
+                        n_vid_pad += 1;
+                    }
+                }
+                let total_visual_blocks = media.len();
+                let unique_videos = media
+                    .iter()
+                    .filter(|m| m.input.is_video && m.first_row == 0)
+                    .count();
+                let expected_img_pads: usize = media
+                    .iter()
+                    .filter(|m| !m.input.is_video)
+                    .map(|m| m.rows)
+                    .sum();
+                let expected_vid_pads: usize = media
+                    .iter()
+                    .filter(|m| m.input.is_video)
+                    .map(|m| m.rows)
+                    .sum();
+                let delims_ok = n_vis_start == total_visual_blocks
+                    && n_vis_end == total_visual_blocks
+                    && (!distinct_video_delims
+                        || (n_vid_start == unique_videos && n_vid_end == unique_videos));
+                if !delims_ok || n_img_pad != expected_img_pads || n_vid_pad != expected_vid_pads {
+                    return Err(crate::text_api::invalid(
+                        "Multimodal prompt contains unexpected vision control tokens",
+                    ));
+                }
             }
         }
 
@@ -7349,8 +7415,129 @@ mod multimodal_tests {
             }),
         };
         assert_eq!(
-            transient_vit_scratch_bytes(&[sixteen_slices]),
-            transient_vit_scratch_bytes(&[one_slice]) * 16
+            spec.transient_vit_scratch_bytes(sixteen_slices.input.rows, sixteen_slices.input.grid_thw[0]),
+            spec.transient_vit_scratch_bytes(one_slice.input.rows, one_slice.input.grid_thw[0]) * 16
         );
+        // 1,280-token Qwen image keeps full quadratic attention scratch (~1.77 GB).
+        assert_eq!(spec.transient_vit_scratch_bytes(1280, 1), 1_772_093_440);
+    }
+
+    #[test]
+    fn native_inkling2_multimodal_modalities_guardrails_and_render_boundaries() {
+        let fixture = inkling2_fixture::session_fixture();
+        // Extend synthetic Inkling-2 config with vision_config and <|content_image|> in tokenizer.
+        let mut cfg: Value = serde_json::from_slice(&std::fs::read(fixture.0.join("config.json")).unwrap()).unwrap();
+        cfg["image_token_id"] = json!(200054);
+        cfg["vision_config"] = json!({
+            "model_type": "inkling2_vision",
+            "num_hidden_layers": 23,
+            "hidden_size": 1024,
+            "mlp_ratio": 4.0,
+            "num_attention_heads": 16,
+            "native_patch_size": 20,
+            "adapter_merge_size": 2,
+            "posemb_grid_size": 32,
+            "projection_hidden_dim": 4096,
+            "text_hidden_size": 2304,
+            "layer_norm_eps": 1e-5,
+            "rope_theta": 10000.0,
+            "projector_bias": false
+        });
+        std::fs::write(fixture.0.join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
+
+        let mut tok: Value = serde_json::from_slice(&std::fs::read(fixture.0.join("tokenizer.json")).unwrap()).unwrap();
+        tok["added_tokens"].as_array_mut().unwrap().push(json!({
+            "id": 200016, "content": "<|content_image|>", "single_word": false,
+            "lstrip": false, "rstrip": false, "normalized": false, "special": true
+        }));
+        tok["model"]["vocab"]["<|content_image|>"] = json!(200016);
+        std::fs::write(fixture.0.join("tokenizer.json"), serde_json::to_vec(&tok).unwrap()).unwrap();
+
+        let config = TextModelConfig {
+            id: "inkling2-mm-test".into(),
+            checkpoint: fixture.0.clone(),
+            lane_base_bytes: 1,
+            lane_bytes_per_token: 1,
+            lane_reserve_tokens: 16,
+            precision: PrecisionMode::Exact,
+            convert_target: None,
+            quant_cache_dir: None,
+        };
+        let gib = 1u64 << 30;
+        let limits = || Some([64 * gib, 56 * gib, 1, 0]);
+        let native = NativeText::load_with_host(config, None, None, 4, limits).unwrap();
+
+        // 1. /v1/models reports ["text", "image"] (no "video"), and Inkling-2 transient scratch is linear.
+        assert_eq!(native.input_modalities("inkling2-mm-test"), vec!["text", "image"]);
+        let inkling_spec = native.active_vision_spec().unwrap();
+        assert_eq!(
+            inkling_spec.transient_vit_scratch_bytes(1280, 1),
+            (1280 * 4 + 1) * 1024 * 32
+        );
+
+        // 2. Valid user image renders with exact <|content_image|> + 200054*rows + <|end_message|> boundaries.
+        let png_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        let req = |input: Value| TextRequest {
+            scope: ContextScope::Durable,
+            context_store: Arc::new(NoContextStore),
+            id: "inkling2-mm-req".into(),
+            model: native.models().remove(0),
+            input,
+            instructions: None,
+            history: Vec::new(),
+            tools: Vec::new(),
+            tool_choice: json!("auto"),
+            parallel_tool_calls: true,
+            reasoning: Value::Null,
+            sampling: vesperforge::protocol::SamplingSpec::default(),
+            generate: true,
+        };
+        let rendered = native
+            .render(&req(json!([{
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "describe"},
+                    {"type": "input_image", "image_url": png_url}
+                ]
+            }])))
+            .unwrap();
+        assert_eq!(rendered.media.len(), 1);
+        let m = &rendered.media[0];
+        assert_eq!(rendered.ids[m.offset - 1], 200016);
+        assert!(rendered.ids[m.offset..m.offset + m.rows].iter().all(|&id| id == 200054));
+        assert_eq!(
+            rendered.ids[m.offset + m.rows],
+            native.dialect.as_ref().unwrap().ids.turn_end.unwrap()
+        );
+
+        // 3. Video input is rejected with 400 invalid_request before frame decoding.
+        let err = native
+            .render(&req(json!([{
+                "role": "user",
+                "content": [{"type": "input_video", "frames": ["not-even-decoded"]}]
+            }])))
+            .err()
+            .expect("video must be rejected on Inkling-2");
+        assert_eq!(err.code, "invalid_request");
+
+        // 4. Image in non-user/tool role (system / assistant) returns 400 invalid_request.
+        for role in ["system", "assistant"] {
+            let err = native
+                .render(&req(json!([{
+                    "role": role,
+                    "content": [{"type": "input_image", "image_url": png_url}]
+                }])))
+                .err()
+                .expect("non-user/tool image must be rejected");
+            assert_eq!(err.code, "invalid_request");
+        }
+
+        // 5. Pure-text literal <|unused_200054|> succeeds without 400 drift.
+        assert!(native
+            .render(&req(json!([{
+                "role": "user",
+                "content": "reading source <|unused_200054|> ok"
+            }])))
+            .is_ok());
     }
 }

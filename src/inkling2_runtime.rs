@@ -483,3 +483,245 @@ unsafe extern "C" {
     pub(super) fn vf_inkling2_dspark_stats(session: *const c_void, out: *mut u64);
     pub(super) fn vf_text_session_cache_bytes(session: *const c_void) -> u64;
 }
+
+#[cfg(test)]
+impl TextModel {
+    /// Builds a tiny 4-layer synthetic Inkling-2 model (MXFP8 experts, non-identity `embed_norm`)
+    /// directly through the native C ABI for fast GPU multimodal end-to-end tests on 16 GiB hosts.
+    pub(super) fn synthetic_inkling2_for_test() -> Self {
+        let d = 128i32;
+        let vocab = 256i32;
+        let unpadded = 240i32;
+        let layers = 4i32;
+        let block = 2i32;
+        let core_start = 2i32;
+        let core_end = 4i32;
+        let passes = 2i32;
+        let gate_rank = 16i32;
+        let heads = 4i32;
+        let kv_heads = 2i32;
+        let head_dim = 32i32;
+        let d_rel = 8i32;
+        let rel_extent = 16i32;
+        let experts = 16i32;
+        let topk = 4i32;
+        let inter = 64i32;
+        let cfg = NativeConfig {
+            vocab_size: vocab,
+            unpadded_vocab_size: unpadded,
+            hidden_size: d,
+            num_hidden_layers: layers,
+            max_position_embeddings: 256,
+            num_attention_heads: heads,
+            num_key_value_heads: kv_heads,
+            head_dim,
+            sliding_window_size: 16,
+            swa_ring_slack: 16,
+            sconv_kernel_size: 4,
+            d_rel,
+            rel_extent,
+            log_scaling_n_floor: 8,
+            n_layers_per_attn_res_block: block,
+            core_start,
+            core_end,
+            num_passes: passes,
+            gate_rank,
+            n_routed_experts: experts,
+            num_experts_per_tok: topk,
+            intermediate_size: inter,
+            nvfp4_layer_count: 0,
+            kv_page_rows: 16,
+            has_mtp: 0,
+            mtp_num_layers: 0,
+            mtp_intermediate_size: 0,
+            mtp_block_size: 0,
+            mtp_markov_rank: 0,
+            mtp_target_layer_ids: [0; 4],
+            rms_norm_eps: 1e-6,
+            final_logit_softcapping: 30.0,
+            qk_l2_clip_threshold: 22.627417,
+            rel_l2_clip_threshold: 8.0,
+            log_scaling_alpha: 0.1,
+            route_scale: 8.0,
+            mlp_gate_softcap: 4.0,
+            mlp_up_softcap: 25.0,
+            mtp_rope_theta: 0.0,
+        };
+        let mut native = std::ptr::null_mut();
+        native_call(|err, cap| unsafe { vf_inkling2_model_new(&cfg, &mut native, err, cap) })
+            .expect("vf_inkling2_model_new");
+
+        let seed = std::cell::Cell::new(1337u32);
+        let next_u = || -> f32 {
+            let s = seed.get().wrapping_mul(1664525).wrapping_add(1013904223);
+            seed.set(s);
+            ((s >> 8) & 0xFFFF) as f32 / 32768.0 - 1.0
+        };
+        let push_bf16 = |name: &str, shape: &[i32], scale: f32, bias: f32| {
+            let elems: usize = shape.iter().map(|&x| x as usize).product();
+            let mut bytes = Vec::with_capacity(elems * 2);
+            for _ in 0..elems {
+                let v = bias + next_u() * scale;
+                bytes.extend_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
+            }
+            let cname = std::ffi::CString::new(name).unwrap();
+            let view = TensorView {
+                data: bytes.as_ptr(),
+                bytes: bytes.len(),
+                dims: shape.as_ptr(),
+                rank: shape.len(),
+                dtype: 0,
+                borrowed: std::marker::PhantomData,
+            };
+            native_call(|err, cap| unsafe {
+                vf_inkling2_text_load_tensor(native, cname.as_ptr(), &view, err, cap)
+            })
+            .unwrap_or_else(|e| panic!("load {name}: {e}"));
+        };
+        let push_f32 = |name: &str, shape: &[i32], scale: f32| {
+            let elems: usize = shape.iter().map(|&x| x as usize).product();
+            let mut bytes = Vec::with_capacity(elems * 4);
+            for _ in 0..elems {
+                bytes.extend_from_slice(&(next_u() * scale).to_le_bytes());
+            }
+            let cname = std::ffi::CString::new(name).unwrap();
+            let view = TensorView {
+                data: bytes.as_ptr(),
+                bytes: bytes.len(),
+                dims: shape.as_ptr(),
+                rank: shape.len(),
+                dtype: 1,
+                borrowed: std::marker::PhantomData,
+            };
+            native_call(|err, cap| unsafe {
+                vf_inkling2_text_load_tensor(native, cname.as_ptr(), &view, err, cap)
+            })
+            .unwrap_or_else(|e| panic!("load {name}: {e}"));
+        };
+
+        push_bf16("model.llm.embed.weight", &[vocab, d], 0.15, 0.0);
+        // Strongly non-identity embed_norm to verify vision embeddings bypass embed_norm (C4).
+        push_bf16("model.llm.embed_norm.weight", &[d], 0.5, 2.5);
+        push_bf16("model.llm.norm.weight", &[d], 0.05, 1.0);
+        push_bf16("model.llm.unembed.weight", &[unpadded, d], 0.1, 0.0);
+        push_f32("model.llm.attn_res.output_query", &[d], 0.1);
+        let cross_rows = 2 * (core_end - core_start);
+        push_f32("model.llm.middle_cycle_cross_pass_queries", &[cross_rows, d], 0.1);
+        push_f32("model.llm.middle_cycle_cross_pass_kv_queries", &[cross_rows, d], 0.1);
+
+        let q_dim = heads * head_dim;
+        let kv_dim = kv_heads * head_dim;
+        for layer in 0..layers {
+            let prefix = format!("model.llm.layers.{layer}.");
+            let is_global = ((layer + 1) % block) == 0;
+            if layer > 0 {
+                let qshape: &[i32] = if is_global { &[3, d] } else { &[d] };
+                push_f32(&format!("model.llm.attn_res.attn_queries.{}", layer - 1), qshape, 0.1);
+            }
+            push_f32(&format!("model.llm.attn_res.mlp_queries.{layer}"), &[d], 0.1);
+            push_f32(&format!("{prefix}mlp.gate.bias"), &[experts], 0.05);
+            push_bf16(&format!("{prefix}attn.wq_du.weight"), &[q_dim, d], 0.05, 0.0);
+            push_bf16(&format!("{prefix}attn.wk_dv.weight"), &[kv_dim, d], 0.05, 0.0);
+            push_bf16(&format!("{prefix}attn.wv_dv.weight"), &[kv_dim, d], 0.05, 0.0);
+            push_bf16(&format!("{prefix}attn.wr_du.weight"), &[heads * d_rel, d], 0.05, 0.0);
+            push_bf16(&format!("{prefix}attn.gate_attn.weight"), &[q_dim, d], 0.05, 0.0);
+            push_bf16(&format!("{prefix}attn.attn_sink_proj.weight"), &[heads, d], 0.05, 0.0);
+            push_bf16(&format!("{prefix}attn.wo_ud.weight"), &[d, q_dim], 0.05, 0.0);
+            push_bf16(&format!("{prefix}attn.q_l2_clip.scale"), &[heads, head_dim], 0.05, 1.0);
+            push_bf16(&format!("{prefix}attn.rel_l2_clip.scale"), &[heads, d_rel], 0.05, 1.0);
+            push_bf16(&format!("{prefix}attn.rel_logits_proj.proj"), &[d_rel, rel_extent], 0.05, 0.0);
+            push_bf16(&format!("{prefix}attn_sconv.weight"), &[d, 1, 4], 0.05, 0.1);
+            push_bf16(&format!("{prefix}mlp_sconv.weight"), &[d, 1, 4], 0.05, 0.1);
+            push_bf16(&format!("{prefix}mlp.gate.weight"), &[experts, d], 0.05, 0.0);
+            push_bf16(&format!("{prefix}mlp_norm.weight"), &[d], 0.05, 1.0);
+            if !is_global {
+                push_bf16(&format!("{prefix}attn_norm.weight"), &[d], 0.05, 1.0);
+                push_bf16(&format!("{prefix}attn.k_sconv.weight"), &[kv_dim, 1, 4], 0.05, 0.1);
+                push_bf16(&format!("{prefix}attn.v_sconv.weight"), &[kv_dim, 1, 4], 0.05, 0.1);
+            } else {
+                push_bf16(&format!("{prefix}q_input_norm.weight"), &[d], 0.05, 1.0);
+                push_bf16(&format!("{prefix}k_input_norm.weight"), &[d], 0.05, 1.0);
+                push_bf16(&format!("{prefix}v_input_norm.weight"), &[d], 0.05, 1.0);
+                push_bf16(&format!("{prefix}attn.k_sconv.static_w"), &[4, kv_dim], 0.05, 0.1);
+                push_bf16(&format!("{prefix}attn.v_sconv.static_w"), &[4, kv_dim], 0.05, 0.1);
+                push_bf16(&format!("{prefix}attn.k_sconv.weight_proj"), &[4 * kv_heads, d], 0.02, 0.0);
+                push_bf16(&format!("{prefix}attn.v_sconv.weight_proj"), &[4 * kv_heads, d], 0.02, 0.0);
+            }
+            if (core_start..core_end).contains(&layer) {
+                for branch in ["attn", "k", "v", "mlp"] {
+                    push_bf16(&format!("{prefix}controllers.{branch}.down_weight"), &[gate_rank, d * 2], 0.02, 0.0);
+                    push_bf16(&format!("{prefix}controllers.{branch}.gain_weight"), &[d, gate_rank], 0.02, 0.0);
+                    push_bf16(&format!("{prefix}controllers.{branch}.forget_weight"), &[d, gate_rank], 0.02, 0.0);
+                }
+            }
+            for (proj_idx, (out_dim, in_dim)) in [(inter * 2, d), (d, inter)].into_iter().enumerate() {
+                let w_shape = [experts, out_dim, in_dim];
+                let s_shape = [experts, out_dim, in_dim / 32];
+                let w_bytes: Vec<u8> = (0..(experts * out_dim * in_dim) as usize)
+                    .map(|k| ((k * 17 + layer as usize * 31) & 0x3F) as u8)
+                    .collect();
+                let s_bytes = vec![125u8; (experts * out_dim * (in_dim / 32)) as usize];
+                let w_view = TensorView {
+                    data: w_bytes.as_ptr(),
+                    bytes: w_bytes.len(),
+                    dims: w_shape.as_ptr(),
+                    rank: 3,
+                    dtype: 2,
+                    borrowed: std::marker::PhantomData,
+                };
+                let s_view = TensorView {
+                    data: s_bytes.as_ptr(),
+                    bytes: s_bytes.len(),
+                    dims: s_shape.as_ptr(),
+                    rank: 3,
+                    dtype: 2,
+                    borrowed: std::marker::PhantomData,
+                };
+                native_call(|err, cap| unsafe {
+                    vf_inkling2_text_load_expert_mxfp8(
+                        native,
+                        layer,
+                        proj_idx as i32,
+                        &w_view,
+                        &s_view,
+                        err,
+                        cap,
+                    )
+                })
+                .expect("load_expert_mxfp8");
+            }
+        }
+        native_call(|err, cap| unsafe { vf_inkling2_finish(native, err, cap) })
+            .expect("vf_inkling2_finish");
+
+        Self {
+            native: NonNull::new(native).unwrap(),
+            routing: KernelRouting::from_env(),
+            vocab_size: unpadded as usize,
+            max_context: 256,
+            spatial_merge_size: 2,
+            kind: ModelKind::Inkling2,
+            ple_tables: None,
+            ple_table_meta: None,
+            glm_embedding: None,
+            deepseek_engram: None,
+            stream_mode: StreamMode::Always,
+            low_watermark_bytes: 0,
+            has_standby_tables: false,
+            resident_tables_evicted: Arc::new(AtomicBool::new(true)),
+            loaded_weight_bytes: unsafe { vf_text_model_weight_bytes(native) },
+            streamed_table_bytes: 0,
+            evicted_table_bytes: AtomicU64::new(0),
+            last_memory_probe_ns: AtomicU64::new(0),
+            last_kv_probe_bucket: AtomicU64::new(0),
+            glm_prefill_width: None,
+            air_fp8_bf16: false,
+            streams: 1,
+            mtp: false,
+            policy_cap_bytes: None,
+            source_weight_fingerprint: None,
+            source: None,
+            effective_weight_fingerprint: [0u8; 32],
+        }
+    }
+}

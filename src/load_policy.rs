@@ -1131,15 +1131,27 @@ fn inkling2_scratch(manifest: &Inkling2Manifest, streams: usize, mtp: bool) -> R
 }
 
 fn inkling2_budget(
-    manifest: &Inkling2Manifest, streams: usize, mtp: bool, requested: usize, wired: u64,
+    manifest: &Inkling2Manifest,
+    vision_bytes: u64,
+    streams: usize,
+    mtp: bool,
+    requested: usize,
+    wired: u64,
 ) -> Result<Inkling2MemoryBudget, TextError> {
+    let wired_for_text = wired.saturating_sub(vision_bytes);
     let plain = inkling2_scratch(manifest, streams, false)?;
-    let budget = if mtp && manifest.has_mtp() {
+    let mut budget = if mtp && manifest.has_mtp() {
         let draft = inkling2_scratch(manifest, streams, true)?;
-        manifest.admit(requested, streams, wired, plain, draft).map_err(TextError::other)?
+        manifest
+            .admit(requested, streams, wired_for_text, plain, draft)
+            .map_err(TextError::other)?
     } else {
-        manifest.memory_budget(requested, streams, false, plain).map_err(TextError::other)?
+        manifest
+            .memory_budget(requested, streams, false, plain)
+            .map_err(TextError::other)?
     };
+    budget.resident_bytes = budget.resident_bytes.saturating_add(vision_bytes);
+    budget.peak_bytes = budget.peak_bytes.saturating_add(vision_bytes);
     if budget.peak_bytes > wired {
         return Err(TextError::other("Inkling 2 checkpoint exceeds available unified memory".into()));
     }
@@ -1150,8 +1162,27 @@ fn inkling2_budget(
 pub fn inkling2_preflight(
     manifest: &Inkling2Manifest, streams: usize, mtp: bool, limits: [u64; 4], cap: Option<u64>,
 ) -> Result<Inkling2MemoryBudget, TextError> {
+    inkling2_preflight_with_vision(manifest, 0, streams, mtp, limits, cap)
+}
+
+/// Estimate the startup footprint including optional resident vision tower bytes.
+pub fn inkling2_preflight_with_vision(
+    manifest: &Inkling2Manifest,
+    vision_bytes: u64,
+    streams: usize,
+    mtp: bool,
+    limits: [u64; 4],
+    cap: Option<u64>,
+) -> Result<Inkling2MemoryBudget, TextError> {
     let wired = static_wired_cap(limits).saturating_sub(1);
-    inkling2_budget(manifest, streams, mtp, 0, cap.map_or(wired, |cap| cap.min(wired)))
+    inkling2_budget(
+        manifest,
+        vision_bytes,
+        streams,
+        mtp,
+        0,
+        cap.map_or(wired, |cap| cap.min(wired)),
+    )
 }
 
 /// Plan the Inkling 2 wired budget from one live headroom snapshot with no sleep or FFI write.
@@ -1163,10 +1194,23 @@ pub fn plan_inkling2_wired(
     requested: usize,
     cap: Option<u64>,
 ) -> Result<(u64, Inkling2MemoryBudget), TextError> {
+    plan_inkling2_wired_with_vision(manifest, 0, limits, streams, mtp, requested, cap)
+}
+
+/// Plan the Inkling 2 wired budget including optional resident vision tower bytes.
+pub fn plan_inkling2_wired_with_vision(
+    manifest: &Inkling2Manifest,
+    vision_bytes: u64,
+    limits: [u64; 4],
+    streams: usize,
+    mtp: bool,
+    requested: usize,
+    cap: Option<u64>,
+) -> Result<(u64, Inkling2MemoryBudget), TextError> {
     let unavailable = || TextError::other("Inkling 2 checkpoint exceeds available unified memory".into());
     let wired = wired_limit_for_floor(0, limits).ok_or_else(unavailable)?;
     let wired = cap.map_or(wired, |cap| cap.min(wired));
-    let budget = inkling2_budget(manifest, streams, mtp, requested, wired)?;
+    let budget = inkling2_budget(manifest, vision_bytes, streams, mtp, requested, wired)?;
     Ok((wired, budget))
 }
 

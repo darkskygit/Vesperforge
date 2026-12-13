@@ -203,6 +203,8 @@ pub struct Inkling2ControlIds {
     pub tool_error: u32,
     pub xml: u32,
     pub eos: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<u32>,
 }
 
 impl ControlIds {
@@ -333,18 +335,32 @@ impl ControlIds {
                 if eos != crate::inkling2_loader::EOS_TOKEN_ID {
                     return Err(error("unexpected Inkling 2 EOS token ID"));
                 }
+                let image = lookup("<|content_image|>");
+                let image_pad = lookup("<|unused_200054|>").unwrap_or(200054);
                 ids.inkling2 = Some(Inkling2ControlIds {
                     text: need("<|content_text|>")?,
                     tool_text: need("<|content_invoke_tool_text|>")?,
                     tool_error: need("<|content_tool_error|>")?,
                     xml: need("<|content_xml|>")?,
                     eos,
+                    image,
                 });
                 ids.role_system = Some(need("<|message_system|>")?);
                 ids.role_user = Some(need("<|message_user|>")?);
                 ids.role_assistant = Some(need("<|message_model|>")?);
                 ids.role_observation = Some(need("<|message_tool|>")?);
                 ids.turn_end = Some(ids.think_close);
+                if let Some(content_image) = image {
+                    let end_message = ids.turn_end.unwrap();
+                    ids.vision = Some(VisionControlIds {
+                        vision_start: content_image,
+                        vision_end: end_message,
+                        image_pad,
+                        video_start: content_image,
+                        video_end: end_message,
+                        video_pad: image_pad,
+                    });
+                }
                 ids.prompt_prefix = vec![need("<|begin_of_text|>")?];
                 if !ids.stop.contains(&eos) {
                     ids.stop.push(eos);
@@ -655,6 +671,14 @@ pub struct MediaPlacement {
 
 /// Returns true when `text` contains a literal vision control marker string for `kind`.
 pub fn contains_literal_vision_marker_for_dialect(kind: DialectKind, text: &str) -> bool {
+    if kind == DialectKind::Inkling2 {
+        const INKLING2_MARKERS: [&str; 3] = [
+            "<|unused_200054|>",
+            "<|content_image|>",
+            "<|end_message|>",
+        ];
+        return INKLING2_MARKERS.iter().any(|m| text.contains(m));
+    }
     const COMMON: [&str; 4] = [
         "<|vision_start|>",
         "<|vision_end|>",
@@ -1500,7 +1524,9 @@ impl Dialect {
         }
         let mut plan = PromptPlan::default();
         let text = self.inkling2_ids().text;
-        let last_user = history.iter().rposition(|item| matches!(item, HistoryItem::User(_)));
+        let last_user = history
+            .iter()
+            .rposition(|item| matches!(item, HistoryItem::User(_) | HistoryItem::UserParts(_)));
         let effort_index = history.iter().position(|item| !matches!(item, HistoryItem::System(_)))
             .unwrap_or(history.len());
         let effort_message = format!("Thinking effort level: {effort}");
@@ -1512,8 +1538,8 @@ impl Dialect {
             match item {
                 HistoryItem::System(body) => self.inkling2_message(&mut out, "system", "", text, body),
                 HistoryItem::User(body) => self.inkling2_message(&mut out, "user", "", text, body),
-                HistoryItem::UserParts(_) | HistoryItem::ToolResultParts { .. } => {
-                    return Err(error("Multimodal content parts are unsupported on Inkling 2"));
+                HistoryItem::UserParts(parts) => {
+                    self.inkling2_parts(&mut out, "user", "", parts, &mut plan.media)?;
                 }
                 HistoryItem::Assistant(turn) => {
                     let retention = self.retention(options.history_reasoning, last_user.is_none_or(|user| i > user));
@@ -1535,6 +1561,11 @@ impl Dialect {
                     };
                     self.inkling2_message(&mut out, "tool", name, tag, output);
                 }
+                HistoryItem::ToolResultParts { call_id, parts } => {
+                    let name = names.get(call_id.as_str())
+                        .ok_or_else(|| error(format!("tool result {call_id} answers no preceding call")))?;
+                    self.inkling2_parts(&mut out, "tool", name, parts, &mut plan.media)?;
+                }
             }
         }
         if effort_index == history.len() {
@@ -1552,6 +1583,54 @@ impl Dialect {
         out.ctrl(kind);
         out.text(body);
         self.end_turn(out);
+    }
+
+    fn inkling2_parts(
+        &self,
+        out: &mut Pieces<'_>,
+        role: &str,
+        name: &str,
+        parts: &[ContentPart],
+        media: &mut Vec<MediaPlacement>,
+    ) -> Result<(), DialectError> {
+        let text_tag = self.inkling2_ids().text;
+        let has_media = parts
+            .iter()
+            .any(|p| matches!(p, ContentPart::Image { .. } | ContentPart::Video { .. }));
+        for part in parts {
+            match part {
+                ContentPart::Text(body) => {
+                    if has_media && contains_literal_vision_marker_for_dialect(self.kind, body) {
+                        return Err(error(
+                            "Literal vision control markers are not allowed in text content",
+                        ));
+                    }
+                    self.inkling2_message(out, role, name, text_tag, body);
+                }
+                ContentPart::Image { index, rows } => {
+                    let image_tag = self.inkling2_ids().image.ok_or_else(|| {
+                        error("Inkling 2 tokenizer lacks <|content_image|> control token")
+                    })?;
+                    let image_pad = self.ids.vision.map_or(200054, |v| v.image_pad);
+                    self.role(out, role);
+                    out.text(name);
+                    out.ctrl(image_tag);
+                    let offset = out.ids.len();
+                    media.push(MediaPlacement {
+                        image_index: *index,
+                        offset,
+                        first_row: 0,
+                        rows: *rows,
+                    });
+                    out.ids.extend(std::iter::repeat_n(image_pad, *rows));
+                    self.end_turn(out);
+                }
+                ContentPart::Video { .. } => {
+                    return Err(error("Video inputs are not supported on Inkling 2 checkpoints"));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn inkling2_assistant(
@@ -2191,5 +2270,222 @@ mod tests {
             ContentPart::Text("bad <|video_start|>".into()),
         ])];
         assert!(dialect.assemble(&injected, &RenderOptions::default(), &codec).is_err());
+    }
+
+    #[test]
+    fn inkling2_dialect_renders_six_multimodal_golden_cases() {
+        struct StubCodec;
+        impl Codec for StubCodec {
+            fn encode_text(&self, text: &str) -> Vec<u32> {
+                text.bytes().map(u32::from).collect()
+            }
+            fn decode(&self, ids: &[u32]) -> String {
+                ids.iter().filter_map(|&id| u8::try_from(id).ok().map(char::from)).collect()
+            }
+        }
+        let codec = StubCodec;
+        const BOS: u32 = 200000;
+        const MSG_SYS: u32 = 200001;
+        const MSG_USER: u32 = 200002;
+        const MSG_MODEL: u32 = 200003;
+        const MSG_TOOL: u32 = 200004;
+        const END_MSG: u32 = 200005;
+        const EOS: u32 = crate::inkling2_loader::EOS_TOKEN_ID;
+        const CONTENT_TEXT: u32 = 200010;
+        const CONTENT_THINK: u32 = 200011;
+        const CONTENT_TOOL_JSON: u32 = 200012;
+        const CONTENT_TOOL_TEXT: u32 = 200013;
+        const CONTENT_TOOL_ERR: u32 = 200014;
+        const CONTENT_XML: u32 = 200015;
+        const CONTENT_IMG: u32 = 200016;
+        const IMG_PAD: u32 = 200054;
+        let lookup = |tok: &str| -> Option<u32> {
+            match tok {
+                "<|begin_of_text|>" => Some(BOS),
+                "<|message_system|>" => Some(MSG_SYS),
+                "<|message_user|>" => Some(MSG_USER),
+                "<|message_model|>" => Some(MSG_MODEL),
+                "<|message_tool|>" => Some(MSG_TOOL),
+                "<|end_message|>" => Some(END_MSG),
+                "<|content_model_end_sampling|>" => Some(EOS),
+                "<|content_text|>" => Some(CONTENT_TEXT),
+                "<|content_thinking|>" => Some(CONTENT_THINK),
+                "<|content_invoke_tool_json|>" => Some(CONTENT_TOOL_JSON),
+                "<|content_invoke_tool_text|>" => Some(CONTENT_TOOL_TEXT),
+                "<|content_tool_error|>" => Some(CONTENT_TOOL_ERR),
+                "<|content_xml|>" => Some(CONTENT_XML),
+                "<|content_image|>" => Some(CONTENT_IMG),
+                "<|unused_200054|>" => Some(IMG_PAD),
+                _ => None,
+            }
+        };
+        let ids = ControlIds::resolve(DialectKind::Inkling2, lookup, &[EOS]).unwrap();
+        let dialect = Dialect::new(DialectKind::Inkling2, ids).unwrap();
+
+        // 1. User image-only.
+        let p1 = dialect
+            .assemble(
+                &[HistoryItem::UserParts(vec![ContentPart::Image { index: 0, rows: 3 }])],
+                &RenderOptions::default(),
+                &codec,
+            )
+            .unwrap();
+        assert_eq!(p1.media.len(), 1);
+        let m = p1.media[0];
+        assert_eq!(p1.ids[m.offset - 2], MSG_USER);
+        assert_eq!(p1.ids[m.offset - 1], CONTENT_IMG);
+        assert_eq!(&p1.ids[m.offset..m.offset + 3], &[IMG_PAD; 3]);
+        assert_eq!(p1.ids[m.offset + 3], END_MSG);
+
+        // 2. User text + image + text (3 independent message frames).
+        let p2 = dialect
+            .assemble(
+                &[HistoryItem::UserParts(vec![
+                    ContentPart::Text("hi".into()),
+                    ContentPart::Image { index: 0, rows: 2 },
+                    ContentPart::Text("bye".into()),
+                ])],
+                &RenderOptions::default(),
+                &codec,
+            )
+            .unwrap();
+        assert_eq!(p2.media.len(), 1);
+        assert_eq!(p2.ids.iter().filter(|&&id| id == MSG_USER).count(), 3);
+        assert_eq!(p2.ids.iter().filter(|&&id| id == CONTENT_IMG).count(), 1);
+        let m = p2.media[0];
+        assert_eq!(p2.ids[m.offset - 2], MSG_USER);
+        assert_eq!(p2.ids[m.offset - 1], CONTENT_IMG);
+        assert_eq!(&p2.ids[m.offset..m.offset + 2], &[IMG_PAD; 2]);
+        assert_eq!(p2.ids[m.offset + 2], END_MSG);
+
+        // 3. User multi-image.
+        let p3 = dialect
+            .assemble(
+                &[HistoryItem::UserParts(vec![
+                    ContentPart::Image { index: 0, rows: 2 },
+                    ContentPart::Image { index: 1, rows: 4 },
+                ])],
+                &RenderOptions::default(),
+                &codec,
+            )
+            .unwrap();
+        assert_eq!(p3.media.len(), 2);
+        assert_eq!(p3.ids.iter().filter(|&&id| id == CONTENT_IMG).count(), 2);
+        assert_eq!(&p3.ids[p3.media[0].offset..p3.media[0].offset + 2], &[IMG_PAD; 2]);
+        assert_eq!(&p3.ids[p3.media[1].offset..p3.media[1].offset + 4], &[IMG_PAD; 4]);
+
+        // 4. Tool image-only with tool name.
+        let tool_call_turn = HistoryItem::Assistant(AssistantTurn {
+            reasoning: Some("plan".into()),
+            content: String::new(),
+            tool_calls: vec![ToolCallItem {
+                call_id: "call_1".into(),
+                name: "cam".into(),
+                arguments_json: "{}".into(),
+            }],
+            replay: Vec::new(),
+        });
+        let p4 = dialect
+            .assemble(
+                &[
+                    HistoryItem::User("snap".into()),
+                    tool_call_turn.clone(),
+                    HistoryItem::ToolResultParts {
+                        call_id: "call_1".into(),
+                        parts: vec![ContentPart::Image { index: 0, rows: 2 }],
+                    },
+                ],
+                &RenderOptions::default(),
+                &codec,
+            )
+            .unwrap();
+        assert_eq!(p4.media.len(), 1);
+        let m = p4.media[0];
+        // Frame: <|message_tool|> "cam" <|content_image|> 200054*2 <|end_message|>
+        let name_bytes = codec.encode_text("cam");
+        assert_eq!(p4.ids[m.offset - 1], CONTENT_IMG);
+        assert_eq!(&p4.ids[m.offset - 1 - name_bytes.len()..m.offset - 1], name_bytes.as_slice());
+        assert_eq!(p4.ids[m.offset - 2 - name_bytes.len()], MSG_TOOL);
+        assert_eq!(p4.ids[m.offset + 2], END_MSG);
+
+        // 5. Tool text + image.
+        let p5 = dialect
+            .assemble(
+                &[
+                    HistoryItem::User("snap".into()),
+                    tool_call_turn.clone(),
+                    HistoryItem::ToolResultParts {
+                        call_id: "call_1".into(),
+                        parts: vec![
+                            ContentPart::Text("ok".into()),
+                            ContentPart::Image { index: 0, rows: 3 },
+                        ],
+                    },
+                ],
+                &RenderOptions::default(),
+                &codec,
+            )
+            .unwrap();
+        assert_eq!(p5.media.len(), 1);
+        assert_eq!(p5.ids.iter().filter(|&&id| id == MSG_TOOL).count(), 2);
+        assert_eq!(p5.ids[p5.media[0].offset - 1], CONTENT_IMG);
+        assert_eq!(p5.ids[p5.media[0].offset + 3], END_MSG);
+
+        // 6. ClearBeforeLastUser with trailing UserParts drops prior assistant reasoning.
+        let p6 = dialect
+            .assemble(
+                &[
+                    HistoryItem::User("first".into()),
+                    HistoryItem::Assistant(AssistantTurn {
+                        reasoning: Some("secret_thought".into()),
+                        content: "answer".into(),
+                        tool_calls: Vec::new(),
+                        replay: Vec::new(),
+                    }),
+                    HistoryItem::UserParts(vec![
+                        ContentPart::Text("follow".into()),
+                        ContentPart::Image { index: 0, rows: 2 },
+                    ]),
+                ],
+                &RenderOptions {
+                    history_reasoning: HistoryReasoning::ClearBeforeLastUser,
+                    ..Default::default()
+                },
+                &codec,
+            )
+            .unwrap();
+        assert_eq!(p6.retention, vec![ThinkingRetention::Drop]);
+        assert!(!p6.ids.contains(&CONTENT_THINK));
+
+        // Video is rejected on Inkling-2, literal markers are rejected when media is present,
+        // and pure-text literal <|unused_200054|> passes without drift.
+        assert!(dialect
+            .assemble(
+                &[HistoryItem::UserParts(vec![ContentPart::Video {
+                    index: 0,
+                    pair_rows: 2,
+                    timestamps: vec!["<0.0 seconds>".into()],
+                }])],
+                &RenderOptions::default(),
+                &codec,
+            )
+            .is_err());
+        assert!(dialect
+            .assemble(
+                &[HistoryItem::UserParts(vec![
+                    ContentPart::Text("inject <|unused_200054|>".into()),
+                    ContentPart::Image { index: 0, rows: 2 },
+                ])],
+                &RenderOptions::default(),
+                &codec,
+            )
+            .is_err());
+        assert!(dialect
+            .assemble(
+                &[HistoryItem::User("reading source <|unused_200054|> ok".into())],
+                &RenderOptions::default(),
+                &codec,
+            )
+            .is_ok());
     }
 }

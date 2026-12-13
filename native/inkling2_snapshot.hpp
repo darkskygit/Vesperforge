@@ -321,6 +321,9 @@ inline SnapshotIdentity compute_identity(const Inkling2Model& model) {
 
 inline std::vector<uint8_t> export_block(const Inkling2Session& session,
                                          const SnapshotIdentity& identity, int tok_end) {
+    if (session.is_multimodal()) {
+        throw std::invalid_argument("inkling2 snapshot: multimodal sessions cannot be snapshotted");
+    }
     if (tok_end <= 0 || tok_end % kSnapshotBlockTokens != 0 || tok_end > session.position()) {
         throw std::invalid_argument("inkling2 snapshot: invalid block end");
     }
@@ -355,6 +358,9 @@ inline std::vector<uint8_t> export_block(const Inkling2Session& session,
 
 inline std::vector<uint8_t> export_anchor(const Inkling2Session& session,
                                           const SnapshotIdentity& identity) {
+    if (session.is_multimodal()) {
+        throw std::invalid_argument("inkling2 snapshot: multimodal sessions cannot be snapshotted");
+    }
     const auto& cfg = session.config();
     const int pos = session.position();
     if (pos < 0) {

@@ -4178,6 +4178,10 @@ impl TextModel {
         self.max_context
     }
 
+    pub fn uses_mrope(&self) -> bool {
+        self.kind != ModelKind::Inkling2
+    }
+
     /// The digest of [`Self::fingerprint_source_weights`] once it ran.
     pub fn source_weight_fingerprint(&self) -> Option<[u8; 32]> {
         self.source_weight_fingerprint
@@ -5276,8 +5280,12 @@ impl TextSession<'_> {
     /// Start a text-only prefill that advances one normal model chunk at a time.
     pub fn start_text_prefill(&mut self, tokens: Vec<u32>) -> Result<(), TextError> {
         self.check_ids(&tokens, 0)?;
-        let (positions, next_position, _) =
-            prompt_positions(tokens.len(), &[], self.model.spatial_merge_size)?;
+        let (positions, next_position, _) = prompt_positions(
+            tokens.len(),
+            &[],
+            self.model.spatial_merge_size,
+            self.model.uses_mrope(),
+        )?;
         self.reset_prefill()?;
         if self.dflash2_active() {
             self.set_dflash2_expected_prompt_tokens(tokens.len())?;
@@ -5305,8 +5313,12 @@ impl TextSession<'_> {
             return self.start_text_prefill(tokens);
         }
         self.check_ids(&tokens, 0)?;
-        let (positions, next_position, _) =
-            prompt_positions_owned(tokens.len(), &spans, self.model.spatial_merge_size)?;
+        let (positions, next_position, _) = prompt_positions_owned(
+            tokens.len(),
+            &spans,
+            self.model.spatial_merge_size,
+            self.model.uses_mrope(),
+        )?;
         self.reset_prefill()?;
         self.pending_prefill = Some(TextPrefill {
             schedule: self.prefill_schedule(),
@@ -5454,8 +5466,12 @@ impl TextSession<'_> {
             return Err(TextError::other("a restored prefix must end at a chunk boundary".into()));
         }
         self.model.verify_streaming_weights()?;
-        let (positions, next_position, _) =
-            prompt_positions(tokens.len(), &[], self.model.spatial_merge_size)?;
+        let (positions, next_position, _) = prompt_positions(
+            tokens.len(),
+            &[],
+            self.model.spatial_merge_size,
+            self.model.uses_mrope(),
+        )?;
         self.reset_prefill()?;
         let pages = if let Some(provider) = &paging {
             let layers = provider.layers() as u64;
@@ -5681,8 +5697,12 @@ impl TextSession<'_> {
         mut progress: impl FnMut(usize),
     ) -> Result<TextOutput, TextError> {
         self.check_ids(token_ids, 0)?;
-        let (positions, next_position, spans) =
-            prompt_positions(token_ids.len(), vision, self.model.spatial_merge_size)?;
+        let (positions, next_position, spans) = prompt_positions(
+            token_ids.len(),
+            vision,
+            self.model.spatial_merge_size,
+            self.model.uses_mrope(),
+        )?;
 
         if self.model.kind == ModelKind::DeepSeek41
             && vision.is_empty()
@@ -6498,6 +6518,7 @@ fn prompt_positions(
     len: usize,
     spans: &[VisionSpan<'_>],
     merge: usize,
+    uses_mrope: bool,
 ) -> Result<(Vec<[i32; 3]>, i32, Vec<NativeSpan>), TextError> {
     let mut positions = Vec::with_capacity(len);
     let mut native = Vec::with_capacity(spans.len());
@@ -6521,12 +6542,19 @@ fn prompt_positions(
             positions.push([next; 3]);
             next += 1;
         }
-        for y in 0..h as i32 {
-            for x in 0..w as i32 {
-                positions.push([next, next + y, next + x]);
+        if uses_mrope {
+            for y in 0..h as i32 {
+                for x in 0..w as i32 {
+                    positions.push([next, next + y, next + x]);
+                }
+            }
+            next += h.max(w) as i32;
+        } else {
+            for _ in 0..rows {
+                positions.push([next; 3]);
+                next += 1;
             }
         }
-        next += h.max(w) as i32;
         native.push(NativeSpan {
             embedding: span.embedding.as_raw(),
             offset: span.offset,
@@ -6545,6 +6573,7 @@ fn prompt_positions_owned(
     len: usize,
     spans: &[OwnedVisionSpan],
     merge: usize,
+    uses_mrope: bool,
 ) -> Result<(Vec<[i32; 3]>, i32, Vec<NativeSpan>), TextError> {
     let mut positions = Vec::with_capacity(len);
     let mut native = Vec::with_capacity(spans.len());
@@ -6578,12 +6607,19 @@ fn prompt_positions_owned(
             positions.push([next; 3]);
             next += 1;
         }
-        for y in 0..mh as i32 {
-            for x in 0..mw as i32 {
-                positions.push([next, next + y, next + x]);
+        if uses_mrope {
+            for y in 0..mh as i32 {
+                for x in 0..mw as i32 {
+                    positions.push([next, next + y, next + x]);
+                }
+            }
+            next += mh.max(mw) as i32;
+        } else {
+            for _ in 0..rows {
+                positions.push([next; 3]);
+                next += 1;
             }
         }
-        next += mh.max(mw) as i32;
         native.push(NativeSpan {
             embedding: span.embedding.as_raw(),
             offset: span.offset,
@@ -13995,6 +14031,299 @@ mod tests {
             let stats = TextSession::compare_captured(&mut ref2, &mut chk, Some(r)).unwrap();
             assert_eq!(stats.finite, 1);
             assert_eq!(stats.kl_full, 0.0, "Bailing decode step {step} KL must be 0.0 (0-ULP)");
+            assert_eq!(stats.exact_margin.to_bits(), stats.cand_margin.to_bits());
+            assert_eq!(stats.nll_exact.to_bits(), stats.nll_cand.to_bits());
+            ctok = r;
+        }
+    }
+
+    #[test]
+    fn inkling2_prompt_positions_are_linear_1d_and_validate_spans() {
+        let (pos_mrope, next_mrope, native_mrope) = prompt_positions(6, &[], 2, true).unwrap();
+        let (pos_1d, next_1d, native_1d) = prompt_positions(6, &[], 2, false).unwrap();
+        assert_eq!(pos_mrope, pos_1d);
+        assert_eq!(next_mrope, 6);
+        assert_eq!(next_1d, 6);
+        assert!(native_mrope.is_empty() && native_1d.is_empty());
+
+        let (owned_pos, owned_next, owned_native) = prompt_positions_owned(10, &[], 2, false).unwrap();
+        assert_eq!(owned_next, 10);
+        assert!(owned_native.is_empty());
+        for (i, p) in owned_pos.iter().enumerate() {
+            assert_eq!(*p, [i as i32; 3]);
+        }
+    }
+
+    #[test]
+    fn inkling2_multimodal_chunked_prefill_matches_oneshot_zero_ulp() {
+        use crate::text_engine::{Device, MediaAttachment, ModelDevice, Readout, SessionOpen};
+        use crate::vision::{DecodedImageInput, VisionEncoder, VisionSpec};
+        use std::io::Write;
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn f32_to_bf16(v: f32) -> u16 {
+            (v.to_bits() >> 16) as u16
+        }
+
+        let root_path = std::env::temp_dir().join(format!(
+            "vf-inkling2-mm-chunk-parity-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root_path);
+        fs::create_dir_all(&root_path).unwrap();
+        let _dir_guard = TempDir(root_path.clone());
+        let root = root_path.as_path();
+
+        let d = 128usize;
+        let vh = 1024usize;
+        let vi = 4096usize;
+        fs::write(
+            root.join("config.json"),
+            r#"{
+                "model_type": "inkling2_loop",
+                "image_token_id": 110,
+                "text_config": { "hidden_size": 128 },
+                "vision_config": {
+                    "model_type": "inkling2_vision",
+                    "num_hidden_layers": 1,
+                    "hidden_size": 1024,
+                    "mlp_ratio": 4.0,
+                    "num_attention_heads": 16,
+                    "native_patch_size": 20,
+                    "adapter_merge_size": 2,
+                    "posemb_grid_size": 32,
+                    "projection_hidden_dim": 4096,
+                    "text_hidden_size": 128,
+                    "layer_norm_eps": 1e-5,
+                    "rope_theta": 10000.0,
+                    "projector_bias": false
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let mut specs: Vec<(String, Vec<usize>, f32, f32)> = Vec::new();
+        let mut add = |name: &str, shape: Vec<usize>, scale: f32, bias: f32| {
+            specs.push((name.to_string(), shape, scale, bias));
+        };
+        add("model.visual.backbone.embeddings.class_embedding", vec![vh], 0.05, 0.01);
+        add("model.visual.backbone.embeddings.cls_position_embedding", vec![vh], 0.04, -0.02);
+        add("model.visual.backbone.embeddings.patch_embedding.weight", vec![vh, 1200], 0.02, 0.0);
+        add("model.visual.backbone.embeddings.position_embedding", vec![1024, vh], 0.03, 0.0);
+        add("model.visual.backbone.ln_pre.weight", vec![vh], 0.05, 1.0);
+        add("model.visual.backbone.ln_pre.bias", vec![vh], 0.01, 0.0);
+        let lp = "model.visual.backbone.layers.0";
+        add(&format!("{lp}.ln_1.weight"), vec![vh], 0.05, 1.0);
+        add(&format!("{lp}.ln_1.bias"), vec![vh], 0.01, 0.0);
+        add(&format!("{lp}.ln_2.weight"), vec![vh], 0.05, 1.0);
+        add(&format!("{lp}.ln_2.bias"), vec![vh], 0.01, 0.0);
+        add(&format!("{lp}.ls_1.gamma"), vec![vh], 0.1, 0.9);
+        add(&format!("{lp}.ls_2.gamma"), vec![vh], 0.1, 0.9);
+        add(&format!("{lp}.self_attn.q_proj.weight"), vec![vh, vh], 0.02, 0.0);
+        add(&format!("{lp}.self_attn.q_proj.bias"), vec![vh], 0.01, 0.0);
+        add(&format!("{lp}.self_attn.k_proj.weight"), vec![vh, vh], 0.02, 0.0);
+        add(&format!("{lp}.self_attn.k_proj.bias"), vec![vh], 0.01, 0.0);
+        add(&format!("{lp}.self_attn.v_proj.weight"), vec![vh, vh], 0.02, 0.0);
+        add(&format!("{lp}.self_attn.v_proj.bias"), vec![vh], 0.01, 0.0);
+        add(&format!("{lp}.self_attn.out_proj.weight"), vec![vh, vh], 0.02, 0.0);
+        add(&format!("{lp}.self_attn.out_proj.bias"), vec![vh], 0.01, 0.0);
+        add(&format!("{lp}.mlp.c_fc.weight"), vec![vi, vh], 0.02, 0.0);
+        add(&format!("{lp}.mlp.c_fc.bias"), vec![vi], 0.01, 0.0);
+        add(&format!("{lp}.mlp.c_proj.weight"), vec![vh, vi], 0.02, 0.0);
+        add(&format!("{lp}.mlp.c_proj.bias"), vec![vh], 0.01, 0.0);
+        add("model.visual.proj_in.weight", vec![vi, vi], 0.015, 0.0);
+        add("model.visual.proj_out.weight", vec![d, vi], 0.015, 0.0);
+
+        let shard = root.join("vision.safetensors");
+        {
+            let mut header = serde_json::Map::new();
+            let mut offset = 0u64;
+            for (name, shape, _, _) in &specs {
+                let elems: u64 = shape.iter().map(|&x| x as u64).product();
+                let end = offset + elems * 2;
+                header.insert(
+                    name.clone(),
+                    serde_json::json!({ "dtype": "BF16", "shape": shape, "data_offsets": [offset, end] }),
+                );
+                offset = end;
+            }
+            let mut hbytes = serde_json::Value::Object(header).to_string().into_bytes();
+            while hbytes.len() % 8 != 0 {
+                hbytes.push(b' ');
+            }
+            let mut out = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(&shard).unwrap());
+            out.write_all(&(hbytes.len() as u64).to_le_bytes()).unwrap();
+            out.write_all(&hbytes).unwrap();
+            for (idx, (_, shape, scale, bias)) in specs.iter().enumerate() {
+                let elems: usize = shape.iter().product();
+                let period = elems.min(4096);
+                let mut pat = Vec::with_capacity(period * 2);
+                let mut seed = 9001u32 + idx as u32;
+                for _ in 0..period {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let u = ((seed >> 8) & 0xFFFF) as f32 / 32768.0 - 1.0;
+                    pat.extend_from_slice(&f32_to_bf16(*bias + u * *scale).to_le_bytes());
+                }
+                let mut left = elems;
+                while left > 0 {
+                    let take = left.min(period);
+                    out.write_all(&pat[..take * 2]).unwrap();
+                    left -= take;
+                }
+            }
+            out.flush().unwrap();
+        }
+
+        let vis_spec = VisionSpec::load(root).unwrap();
+        assert_eq!(vis_spec.flavor(), crate::vision::VisionFlavor::Inkling2);
+        let vision = VisionEncoder::from_spec(&vis_spec).unwrap();
+        let model = TextModel::synthetic_inkling2_for_test();
+        assert!(!model.uses_mrope());
+
+        // 160x80 RGB image -> 4x2 = 8 Inkling-2 cells (grid_thw = [1, 4, 8], rows = 8).
+        let (img_w, img_h) = (160usize, 80usize);
+        let mut img_rgb = vec![0u8; img_w * img_h * 3];
+        for y in 0..img_h {
+            for x in 0..img_w {
+                let off = (y * img_w + x) * 3;
+                img_rgb[off] = ((x * 5 + y * 3) & 0xFF) as u8;
+                img_rgb[off + 1] = ((x * 7 ^ y * 11) & 0xFF) as u8;
+                img_rgb[off + 2] = ((x + y * 13) & 0xFF) as u8;
+            }
+        }
+        let img_input = DecodedImageInput {
+            width: img_w,
+            height: img_h,
+            rgb: Arc::from(img_rgb),
+            sha256: [0xA5u8; 32],
+            grid_thw: [1, 4, 8],
+            rows: 8,
+            is_video: false,
+        };
+        let img_emb = Arc::new(
+            vision
+                .encode_prepared(&vis_spec.preprocess_resized(&img_input).unwrap())
+                .unwrap(),
+        );
+
+        // 26-token prompt: 10 prefix text + 8 image pads (10..18) + 8 trailing text.
+        let mut prompt: Vec<u32> = (1..=26u32).map(|t| (t * 7) % 100).collect();
+        for tok in &mut prompt[10..18] {
+            *tok = 110;
+        }
+
+        // Reference: oneshot multimodal prefill + 2 decode steps.
+        let mut ref_session = model.session(256).unwrap();
+        ref_session.set_precision_mode(PrecisionMode::Exact);
+        ref_session.set_scheduled_plan(Plan::EXACT).unwrap();
+        let ref_span = [VisionSpan {
+            embedding: &img_emb,
+            offset: 10,
+        }];
+        let ref_first = ref_session
+            .prefill_with_vision(&prompt, &ref_span)
+            .unwrap()
+            .token_id;
+        assert_eq!(ref_session.next_position, 26);
+
+        // Device path: ModelDevice::open -> 4-chunk Full(8) prefill (pure text, cross-image,
+        // image tail + text, trailing text) -> Device::decode 2 steps.
+        let mut device = ModelDevice::with_vision(&model, Some(vision));
+        device
+            .open(
+                0,
+                SessionOpen {
+                    prompt: prompt.clone(),
+                    context: Some(256),
+                    plan: Plan::EXACT,
+                    mode: PrecisionMode::Exact,
+                    mtp: false,
+                    stop_ids: Vec::new(),
+                    snapshots: None,
+                    media: vec![MediaAttachment {
+                        input: Arc::new(img_input),
+                        offset: 10,
+                        first_row: 0,
+                        rows: 8,
+                    }],
+                },
+            )
+            .unwrap();
+        device
+            .lane_session_mut(0)
+            .pending_prefill
+            .as_mut()
+            .unwrap()
+            .schedule = PrefillChunks::Full(8);
+        let greedy = Readout {
+            spec: SamplingSpec::default(),
+            mask: None,
+        };
+        assert_eq!(device.prefill(0, &greedy).unwrap(), None); // Chunk 1: 0..8 pure text
+        assert!(device.facts(0).has_media);
+        assert_eq!(device.prefill(0, &greedy).unwrap(), None); // Chunk 2: 8..16 cross-image seam
+        assert_eq!(device.prefill(0, &greedy).unwrap(), None); // Chunk 3: 16..24 image tail + text
+        assert!(device.prefill_cohort(&[0])[0].is_err());
+        let dev_first = device.prefill(0, &greedy).unwrap().expect("Chunk 4 finishes prefill");
+        assert_eq!(dev_first, ref_first);
+        let facts = device.facts(0);
+        assert_eq!(device.lane_session(0).consumed, 26);
+        assert_eq!(device.lane_session(0).next_position, 26);
+        assert!(!facts.copy_ready);
+
+        // Two Device::decode steps match oneshot reference token-for-token.
+        let mut tok = ref_first;
+        for step in 0..2 {
+            let ref_next = ref_session.decode(tok).unwrap().token_id;
+            let dev_out = device.decode(&[(0, tok)]);
+            let dev_next = dev_out[0].as_ref().copied().unwrap();
+            assert_eq!(dev_next, ref_next, "Inkling-2 Device::decode step {step} mismatch");
+            tok = ref_next;
+        }
+        assert_eq!(device.lane_session(0).next_position, 28);
+
+        // Logit-level 0-ULP verification via compare_captured across chunked vs oneshot + 2 decode steps.
+        let mut ref2 = model.session(256).unwrap();
+        ref2.set_precision_mode(PrecisionMode::Exact);
+        ref2.set_scheduled_plan(Plan::EXACT).unwrap();
+        assert_eq!(ref2.prefill_with_vision(&prompt, &ref_span).unwrap().token_id, ref_first);
+
+        let mut chk = model.session(256).unwrap();
+        chk.set_precision_mode(PrecisionMode::Exact);
+        chk.set_scheduled_plan(Plan::EXACT).unwrap();
+        chk.start_multimodal_prefill(
+            prompt,
+            vec![OwnedVisionSpan {
+                embedding: Arc::clone(&img_emb),
+                offset: 10,
+                first_row: 0,
+                rows: 8,
+                grid_thw: [1, 4, 8],
+            }],
+        )
+        .unwrap();
+        chk.pending_prefill.as_mut().unwrap().schedule = PrefillChunks::Full(8);
+        let mut got_first = None;
+        while got_first.is_none() {
+            got_first = chk.prefill_step_sampled(&SamplingSpec::default(), None).unwrap();
+        }
+        assert_eq!(got_first, Some(ref_first));
+        assert_eq!(chk.next_position, 26);
+
+        let mut ctok = ref_first;
+        for step in 0..2 {
+            let r = ref2.decode_greedy_capture(ctok, 0).unwrap();
+            let d_tok = chk.decode_greedy_capture(ctok, 1).unwrap();
+            assert_eq!(d_tok, r, "chunked decode step {step} token mismatch");
+            let stats = TextSession::compare_captured(&mut ref2, &mut chk, Some(r)).unwrap();
+            assert_eq!(stats.finite, 1);
+            assert_eq!(stats.kl_full, 0.0, "Inkling-2 decode step {step} KL must be 0.0 (0-ULP)");
             assert_eq!(stats.exact_margin.to_bits(), stats.cand_margin.to_bits());
             assert_eq!(stats.nll_exact.to_bits(), stats.nll_cand.to_bits());
             ctok = r;
