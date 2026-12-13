@@ -190,7 +190,42 @@ pub struct WaitFor {
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecision {
     Allow,
+    /// Allows this call and, for the rest of the session, later calls with the same program and
+    /// subcommand or file writes under the same directory. The host refuses it for a call it
+    /// cannot remember safely, and the approval stays pending.
+    AllowSession,
     Deny,
+}
+
+/// What a remembered session approval covers.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionRuleKind {
+    /// A shell command by program and subcommand.
+    Command,
+    /// File writes under a directory of the workspace.
+    Dir,
+    /// File writes to one file in the workspace root.
+    File,
+}
+
+impl SessionRuleKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Command => "command",
+            Self::Dir => "dir",
+            Self::File => "file",
+        }
+    }
+}
+
+/// One approval a person can give, or gave, for the rest of a session. `label` is what it
+/// covers, such as `cargo test` or `crates/vf-web/`. `id` names it for revoking.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SessionRuleView {
+    pub id: String,
+    pub kind: SessionRuleKind,
+    pub label: String,
 }
 
 /// One part of user supplied content.
@@ -717,6 +752,30 @@ mod tests {
     }
 
     #[test]
+    fn session_rules_keep_their_wire_shape() -> Result<(), serde_json::Error> {
+        let rules = [
+            (SessionRuleKind::Command, "command:cargo test", "cargo test"),
+            (SessionRuleKind::Dir, "dir:crates/vf-web/", "crates/vf-web/"),
+            (SessionRuleKind::File, "file:README.md", "README.md"),
+        ];
+        for (kind, id, label) in rules {
+            let rule = SessionRuleView {
+                id: id.to_owned(),
+                kind,
+                label: label.to_owned(),
+            };
+            let wire = json!({"id": id, "kind": kind.as_str(), "label": label});
+            assert_eq!(serde_json::to_value(&rule)?, wire);
+            assert_eq!(serde_json::from_value::<SessionRuleView>(wire)?, rule);
+        }
+        assert_eq!(
+            serde_json::to_value(ApprovalDecision::AllowSession)?,
+            json!("allow_session")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn kernel_commands_and_envelope_roundtrip_json() {
         let addr = SessionAddr {
             session: "s1".to_owned(),
@@ -760,6 +819,13 @@ mod tests {
                     fingerprint: "ef".repeat(32),
                 },
                 decision: ApprovalDecision::Deny,
+            },
+            KernelCommand::Resolve {
+                approval: ApprovalId {
+                    call_node_id: 10,
+                    fingerprint: "ab".repeat(32),
+                },
+                decision: ApprovalDecision::AllowSession,
             },
             KernelCommand::SelectModel {
                 addr: addr.clone(),

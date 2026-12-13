@@ -7,7 +7,7 @@ use super::hooks::{Effects, Hooks};
 use crate::ext::hooks::HookPoint;
 use crate::ext::loop_driver::{Directive, DriverInput, DriverPhase, LoopDriver};
 use loop_driver::{CheckedDirective, Driver, RunBudget};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use writers::{WriterBatch, WriterTurn};
@@ -32,6 +32,8 @@ use super::team::budget::{self, RunLane, StreamPermit};
 use super::tree::{self, NewNode};
 use super::{KernelError, SessionKernel, branch_moved, db, fingerprint, lock, run_state};
 use crate::builtin::KernelCall;
+use crate::builtin::guard::{ApprovalBinding, SessionApprovals, SessionGrant};
+use vf_harness_proto::events::SessionRuleView;
 use crate::builtin::history::HISTORY_TOOLS;
 use crate::builtin::session::SET_TITLE;
 use crate::builtin::team::{SEND, START_MEMBER, WAIT_FOR};
@@ -1126,6 +1128,17 @@ async fn run_tool(
         preset: team.as_ref().map(|team| team.preset),
         approval,
     });
+    // An approval a person gave for the rest of this session answers the same question again.
+    // Every guard has voted already, so a deny still stands, and the sandbox still confines it.
+    if verdict.decision == ToolDecision::AskHuman
+        && team.is_none()
+        && origin == Origin::Core
+        && let Some(rule) =
+            kernel.session_allows(&addr.session, &start.workspace, &call.name, &args)
+    {
+        verdict.decision = ToolDecision::Allow;
+        lock(&kernel.inner.rule_hits).insert(call_node, rule.label);
+    }
     // A team run never waits for a person, so a final ask denies the call.
     if team.is_some() && verdict.decision == ToolDecision::AskHuman {
         verdict.decision = ToolDecision::Deny;
@@ -2316,6 +2329,134 @@ impl SessionKernel {
         Ok(asked)
     }
 
+    /// The boundary session approvals of `workspace` hold in: its canonical path and the host
+    /// sandbox policy there.
+    fn approval_binding(&self, workspace: &Path) -> Option<ApprovalBinding> {
+        let workspace = workspace.canonicalize().ok()?;
+        let policy = self.inner.plugin_host.policy_for(&workspace).ok()?;
+        Some(ApprovalBinding { workspace, policy })
+    }
+
+    /// What allowing the pending call `call_node` for the rest of its session grants, read
+    /// inside the transaction that settles it. A call that cannot be remembered safely fails, so
+    /// the approval stays pending and the person can allow it once.
+    pub(super) fn session_grant(
+        &self,
+        tx: &Transaction<'_>,
+        call_node: i64,
+    ) -> Result<(String, ApprovalBinding, SessionGrant), KernelError> {
+        let (session, workspace, meta, args): (String, String, Option<String>, Option<String>) = tx
+            .query_row(
+                "SELECT s.uid, s.workspace_root, n.meta_json, e.final_args_json
+                 FROM node n JOIN session s ON s.id = n.session_id
+                 JOIN exec e ON e.call_node_id = n.id WHERE n.id = ?1",
+                [call_node],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?;
+        let parse = |text: Option<String>| {
+            text.and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .unwrap_or(Value::Null)
+        };
+        let meta = parse(meta);
+        let args = parse(args);
+        let grant = self
+            .approval_binding(Path::new(&workspace))
+            .and_then(|binding| {
+                let tool = meta.get("tool")?.as_str()?;
+                let grant = SessionGrant::of_call(tool, &args, &binding.workspace)?;
+                Some((binding, grant))
+            });
+        let Some((binding, grant)) = grant else {
+            return Err(KernelError::Invalid(
+                "this call cannot be allowed for the session. Allow it once instead".to_owned(),
+            ));
+        };
+        Ok((session, binding, grant))
+    }
+
+    /// Records an approval for the rest of `session`. A new workspace or sandbox policy drops
+    /// the approvals given under the old one.
+    pub(super) fn remember_approval(
+        &self,
+        session: String,
+        binding: ApprovalBinding,
+        grant: SessionGrant,
+    ) {
+        let mut all = lock(&self.inner.session_approvals);
+        let approvals = all
+            .entry(session)
+            .or_insert_with(|| SessionApprovals::new(binding.clone()));
+        if *approvals.binding() != binding {
+            *approvals = SessionApprovals::new(binding);
+        }
+        approvals.add(grant);
+    }
+
+    /// The approval a person gave for the rest of `session` that covers this core tool call.
+    fn session_allows(
+        &self,
+        session: &str,
+        workspace: &Path,
+        tool: &str,
+        args: &Value,
+    ) -> Option<SessionRuleView> {
+        let binding = self.approval_binding(workspace)?;
+        let grant = SessionGrant::of_call(tool, args, &binding.workspace)?;
+        let all = lock(&self.inner.session_approvals);
+        let covering = all.get(session)?.covering(&binding, &grant)?;
+        Some(covering.view(&binding.workspace))
+    }
+
+    /// Fills the session approvals of `snapshot` and what each pending approval would remember.
+    pub(super) fn attach_session_rules(&self, snapshot: &mut super::PathSnapshot, workspace: &Path) {
+        let Some(binding) = self.approval_binding(workspace) else {
+            return;
+        };
+        for approval in &mut snapshot.approvals {
+            approval.session_rule = SessionGrant::of_call(&approval.tool, &approval.args, &binding.workspace)
+                .map(|grant| grant.view(&binding.workspace));
+        }
+        snapshot.session_rules = lock(&self.inner.session_approvals)
+            .get(&snapshot.addr.session)
+            .filter(|approvals| *approvals.binding() == binding)
+            .map(SessionApprovals::rules)
+            .unwrap_or_default();
+    }
+
+    /// Revokes the session approval `id` of session `uid` and returns the rules left in force.
+    /// `restore_session_rule` can put it back.
+    pub fn revoke_session_rule(&self, uid: &str, id: &str) -> Result<Vec<SessionRuleView>, KernelError> {
+        self.change_session_rules(uid, id, SessionApprovals::revoke)
+    }
+
+    /// Puts back the session approval `id` that `revoke_session_rule` took out, and returns the
+    /// rules in force. Only a revoked rule of the same session comes back.
+    pub fn restore_session_rule(&self, uid: &str, id: &str) -> Result<Vec<SessionRuleView>, KernelError> {
+        self.change_session_rules(uid, id, SessionApprovals::restore)
+    }
+
+    fn change_session_rules(
+        &self,
+        uid: &str,
+        id: &str,
+        change: fn(&mut SessionApprovals, &str) -> Option<SessionRuleView>,
+    ) -> Result<Vec<SessionRuleView>, KernelError> {
+        let workspace = self.session_workspace(uid)?;
+        let binding = self.approval_binding(&workspace);
+        let mut all = lock(&self.inner.session_approvals);
+        let approvals = all
+            .get_mut(uid)
+            .filter(|approvals| Some(approvals.binding()) == binding.as_ref())
+            .ok_or_else(|| KernelError::NotFound(format!("session rule {id}")))?;
+        change(approvals, id).ok_or_else(|| KernelError::NotFound(format!("session rule {id}")))?;
+        Ok(approvals.rules())
+    }
+
+    /// The workspace root of session `uid`.
+    pub fn session_workspace(&self, uid: &str) -> Result<PathBuf, KernelError> {
+        self.with_db(|conn| Ok(PathBuf::from(tree::session(conn, uid)?.workspace_root)))
+    }
+
     fn unpark(&self, addr: &SessionAddr, start: &RunStart) -> Result<(), KernelError> {
         let offers = lock(&self.inner.sandbox_offers);
         if offers
@@ -2498,6 +2639,9 @@ impl SessionKernel {
                 }
             }
             let mut meta = json!({ "tool": call.name, "is_error": out.is_error, "status": state.as_str(), "final_args":call.args });
+            if let Some(rule) = lock(&self.inner.rule_hits).remove(&call_node) {
+                meta["approved_by_rule"] = Value::String(rule);
+            }
             if details.as_object().is_some_and(|fields| !fields.is_empty()) {
                 meta["ui_details"] = details;
             }

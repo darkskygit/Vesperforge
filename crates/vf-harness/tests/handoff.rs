@@ -583,3 +583,105 @@ async fn failed_handoff_is_not_retried_and_the_hard_line_stops_the_run() {
     );
     assert_eq!(f.compactions(&addr), 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_rules_survive_a_compaction() {
+    let mut f = Fixture::new().await;
+    let root = f.data.path().join("workspace");
+    let write = |rel: &str, text: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write("AGENTS.md", "root rule");
+    write("sub/CLAUDE.md", "sub rule");
+    write("sub/deep/AGENTS.md", "deep rule");
+    write("sub/deep/notes.txt", "notes");
+    let systems = |request: &ModelRequest| -> Vec<String> {
+        request
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::System { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let root_rule = "Workspace rules from AGENTS.md:\n\nroot rule";
+    let sub_rule = "Rules for files under sub/ from sub/CLAUDE.md:\n\nsub rule";
+    let deep_rule = "Rules for files under sub/deep/ from sub/deep/AGENTS.md:\n\ndeep rule";
+    f.prompt("hello").await;
+    let first_systems = systems(f.model.requests.lock().unwrap().last().unwrap());
+    assert_eq!(first_systems.iter().filter(|s| *s == root_rule).count(), 1);
+    for call in ["read-1", "read-2"] {
+        f.model.steps.lock().unwrap().push_back(ModelTurn {
+            tool_calls: vec![ToolCallReq {
+                call_id: call.into(),
+                name: "read".into(),
+                args: json!({ "path": "sub/deep/notes.txt" }),
+                thought: None,
+            }],
+            ..ModelTurn::default()
+        });
+    }
+    f.prompt("read the notes").await;
+    f.prompt("read them again").await;
+    {
+        let requests = f.model.requests.lock().unwrap();
+        let last = requests.last().unwrap();
+        assert_eq!(
+            systems(last),
+            first_systems,
+            "a rule reached mid-path leaves the system messages unchanged"
+        );
+        let results: Vec<&str> = last
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::ToolResult { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        let reminder = |rule: &str| format!("\n\n<system-reminder>\n{rule}\n</system-reminder>");
+        assert_eq!(
+            results,
+            [
+                format!("notes{}{}", reminder(sub_rule), reminder(deep_rule)),
+                "notes".to_owned()
+            ],
+            "each directory rides once, on the first result that reached it"
+        );
+    }
+
+    let compact = f.compact();
+    f.kernel.dispatch(compact).await.unwrap();
+    f.prompt("next question").await;
+    let requests = f.model.requests.lock().unwrap();
+    let next = requests.last().unwrap();
+    assert!(!next.tools.is_empty());
+    assert!(
+        !next.messages.iter().any(
+            |message| matches!(message, Message::User { text, .. } if text == "read the notes")
+        )
+    );
+    let after = systems(next);
+    let rules: Vec<&str> = after
+        .iter()
+        .map(String::as_str)
+        .filter(|text| [root_rule, sub_rule, deep_rule].contains(text))
+        .collect();
+    assert_eq!(rules, [root_rule, sub_rule, deep_rule]);
+    let first_user = next
+        .messages
+        .iter()
+        .position(|message| matches!(message, Message::User { .. }))
+        .unwrap();
+    assert!(
+        next.messages[..first_user]
+            .iter()
+            .filter(|message| matches!(message, Message::System { .. }))
+            .count()
+            >= 3,
+        "rules lead the request after a compaction"
+    );
+}

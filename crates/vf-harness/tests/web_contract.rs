@@ -234,6 +234,38 @@ const ROUTES: &[ExpectedRoute] = routes![
     ),
     (
         "mod",
+        "GET",
+        "/v1/sessions/{session}/files",
+        "session_files",
+        "/v1/sessions/s/files",
+        Always
+    ),
+    (
+        "mod",
+        "GET",
+        "/v1/sessions/{session}/skills",
+        "session_skills",
+        "/v1/sessions/s/skills",
+        Always
+    ),
+    (
+        "mod",
+        "DELETE",
+        "/v1/sessions/{session}/approvals/{id}",
+        "revoke_session_rule",
+        "/v1/sessions/s/approvals/r",
+        Always
+    ),
+    (
+        "mod",
+        "POST",
+        "/v1/sessions/{session}/approvals/{id}/restore",
+        "restore_session_rule",
+        "/v1/sessions/s/approvals/r/restore",
+        Always
+    ),
+    (
+        "mod",
         "POST",
         "/v1/models/{id}/warm",
         "warm_model",
