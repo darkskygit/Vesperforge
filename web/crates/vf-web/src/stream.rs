@@ -777,6 +777,15 @@ fn parse_prose_words(para: &str) -> Vec<ProseWord<'_>> {
                 need_space = false;
                 continue;
             }
+            let word_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            out.push(ProseWord {
+                text: &rest[..word_end],
+                is_code: false,
+                leading_space: need_space,
+            });
+            need_space = false;
+            rest = &rest[word_end..];
+            continue;
         }
         let next_tick = rest.find('`').unwrap_or(rest.len());
         let plain = &rest[..next_tick];
@@ -1281,4 +1290,19 @@ fn wrap_lines(
         out.push(String::new());
     }
     out
+}
+
+#[cfg(test)]
+mod parse_prose_words_tests {
+    use super::parse_prose_words;
+
+    #[test]
+    fn terminates_on_unpaired_and_fenced_backticks() {
+        assert_eq!(parse_prose_words("`").len(), 1);
+        assert_eq!(parse_prose_words("```").len(), 1);
+        assert_eq!(parse_prose_words("```rust").len(), 1);
+        let words = parse_prose_words("我当前的运行目录是： ``` /Users/ds/Source ``` 结束");
+        assert!(!words.is_empty());
+        assert!(words.iter().any(|w| w.text.contains("/Users/ds/Source")));
+    }
 }
