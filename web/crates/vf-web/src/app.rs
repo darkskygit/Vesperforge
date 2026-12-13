@@ -63,7 +63,7 @@ pub(crate) mod sessions;
 /// Narrowest viewport that docks the inspector. Below it the inspector opens as a drawer.
 const DOCK_INSPECTOR_MIN_W: f32 = 1180.0;
 
-use self::sessions::{LIVE_REFRESH_MS, SessionListView, title_rect};
+use self::sessions::{LIVE_REFRESH_MS, SessionListView};
 
 fn split_slash(text: &str) -> Option<(&str, &str)> {
     if !text.starts_with('/') {
@@ -423,7 +423,7 @@ pub struct VfWebApp {
     pub copy_member_dialog: member::CopyMemberPathDialogState,
     pub sessions: SessionListView,
     pub sessions_new_menu_open: bool,
-    address_loading: bool,
+    pub(crate) address_loading: bool,
     pub composer: ComposerState,
     pub transcript_scroll: VirtualListState,
     pub tree_nav: TreeNavState,
@@ -502,6 +502,21 @@ pub struct VfWebApp {
     #[cfg(feature = "visual-fixture")]
     pub demo: crate::demo::DemoOverride,
     pub hovered_hit_id: Option<String>,
+    /// Prompt under the pointer, from the prompt's own region. The action buttons it shows sit
+    /// inside that region, so moving onto a button keeps the same prompt hovered.
+    pub hovered_turn: Option<i64>,
+    /// Prompt whose actions a narrow layout shows after a tap on its `···` button.
+    pub turn_menu: Option<i64>,
+    /// Top of each prompt in the work stream, relative to the start of the stream content.
+    pub turn_tops: Vec<(i64, f32)>,
+    pub expanded_steps: BTreeSet<i64>,
+    /// Pointer x and drawer width when a drag on the right drawer edge began.
+    pub inspector_drag: Option<(f32, f32)>,
+    pub permission_menu_open: bool,
+    pub recipient_menu_open: bool,
+    /// Mode the right drawer showed when it was last open, so it keeps its content while it
+    /// slides closed.
+    pub last_drawer_mode: crate::inspector::RightStageMode,
     pub expanded_diffs: BTreeSet<String>,
     pub selection: vf_gpui::selection::SelectionIndex,
 }
@@ -605,6 +620,14 @@ impl VfWebApp {
             #[cfg(feature = "visual-fixture")]
             demo: crate::demo::DemoOverride::default(),
             hovered_hit_id: None,
+            hovered_turn: None,
+            turn_menu: None,
+            turn_tops: Vec::new(),
+            expanded_steps: BTreeSet::new(),
+            inspector_drag: None,
+            permission_menu_open: false,
+            recipient_menu_open: false,
+            last_drawer_mode: crate::inspector::RightStageMode::Changes,
             expanded_diffs: BTreeSet::new(),
             selection: vf_gpui::selection::SelectionIndex::new(),
         }
@@ -871,7 +894,7 @@ impl VfWebApp {
         }
     }
 
-    fn current_workspace(&self) -> Option<String> {
+    pub(crate) fn current_workspace(&self) -> Option<String> {
         if let Some(ws) = self
             .state
             .session
@@ -1893,6 +1916,19 @@ impl VfWebApp {
                     .and_then(|frame| hit_test(&frame.hit_regions, x, y));
                 let cursor = hit.map_or(CursorKind::Default, |r| r.cursor);
                 self.hovered_hit_id = hit.map(|r| r.id.clone());
+                self.hovered_turn = self.last_frame.as_ref().and_then(|frame| {
+                    frame
+                        .hit_regions
+                        .iter()
+                        .rev()
+                        .find(|r| r.action == "turn:hover" && r.rect.contains(x, y))
+                        .and_then(|r| r.payload.parse().ok())
+                });
+                if let Some((start_x, start_w)) = self.inspector_drag {
+                    self.inspector_w = (start_w + start_x - x)
+                        .clamp(crate::tokens::INSPECTOR_MIN_W, crate::tokens::INSPECTOR_MAX_W);
+                    self.inspector_maximized = false;
+                }
                 let hovered_hit = hit
                     .filter(|r| r.cursor == CursorKind::Pointer)
                     .map(|r| r.id.clone());
@@ -1967,11 +2003,13 @@ impl VfWebApp {
             UiEvent::PointerUp { .. } => {
                 self.selection.release();
                 self.drag = None;
+                self.inspector_drag = None;
                 self.interaction.set_pressed(None, self.now_ms);
             }
             // Without a move inside the window the list would stay frozen.
             UiEvent::PointerLeave => {
                 self.sessions.set_hovering(false);
+                self.hovered_turn = None;
                 self.interaction.clear_pointer(self.now_ms);
             }
             UiEvent::Wheel {
@@ -2255,11 +2293,17 @@ impl VfWebApp {
                             self.command_palette_selected =
                                 self.command_palette_selected.saturating_sub(1);
                         }
+                        "Escape" => {
+                            self.command_palette_open = false;
+                            self.palette_query.clear();
+                            self.palette_anim.trigger(false, self.now_ms, self.reduced_motion);
+                        }
                         "Enter" => {
+                            let project_cmds = self.composer.project_commands.clone();
                             let items = crate::bridge::build_palette_items(
                                 &self.state,
                                 &self.sessions,
-                                &[],
+                                &project_cmds,
                                 self.now_ms,
                             );
                             let matches =
@@ -2272,6 +2316,7 @@ impl VfWebApp {
                                 let payload = m.item.payload.clone();
                                 self.command_palette_open = false;
                                 self.palette_query.clear();
+                                self.palette_anim.trigger(false, self.now_ms, self.reduced_motion);
                                 self.handle_hit_action(&act, &payload, &mut intents);
                             }
                         }
@@ -2929,7 +2974,7 @@ impl VfWebApp {
         }
     }
 
-    fn handle_hit_action(&mut self, action: &str, payload: &str, intents: &mut Vec<ClientIntent>) {
+    fn handle_hit_action(&mut self, action: &str, payload: &str, intents: &mut Vec<ClientIntent>) -> bool {
         let session_uid = self
             .state
             .session
@@ -2940,7 +2985,7 @@ impl VfWebApp {
 
         if action == "toast:dismiss" {
             self.state.toast = None;
-            return;
+            return true;
         }
         if action == "topbar:sidebar" {
             let narrow = self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT;
@@ -2957,14 +3002,14 @@ impl VfWebApp {
                 });
                 self.rail_open_override = Some(!current);
             }
-            return;
+            return true;
         }
         if action == "topbar:cmdk" {
             self.command_palette_open = !self.command_palette_open;
             self.command_palette_selected = 0;
             self.palette_query.clear();
             self.palette_anim.trigger(self.command_palette_open, self.now_ms, self.reduced_motion);
-            return;
+            return true;
         }
         if action == "topbar:changes" {
             let next = if matches!(self.right_stage, crate::inspector::RightStageMode::Changes) {
@@ -2979,7 +3024,7 @@ impl VfWebApp {
                 self.demo.right_stage = next;
             }
             self.drawer_anim.trigger(opening, self.now_ms, self.reduced_motion);
-            return;
+            return true;
         }
         if action == "topbar:branch" {
             let next = if matches!(self.right_stage, crate::inspector::RightStageMode::Map) {
@@ -2994,7 +3039,7 @@ impl VfWebApp {
                 self.demo.right_stage = next;
             }
             self.map_anim.trigger(opening, self.now_ms, self.reduced_motion);
-            return;
+            return true;
         }
         if action == "palette:close" {
             self.command_palette_open = false;
@@ -3004,14 +3049,14 @@ impl VfWebApp {
             }
             self.palette_query.clear();
             self.palette_anim.trigger(false, self.now_ms, self.reduced_motion);
-            return;
+            return true;
         }
         if action == "palette:slash" {
             self.command_palette_open = false;
             self.palette_query.clear();
             self.palette_anim.trigger(false, self.now_ms, self.reduced_motion);
             self.run_palette_command(payload, &session_uid, &branch_id, intents);
-            return;
+            return true;
         }
         if action == "inspector:close" {
             let was_map = matches!(self.right_stage, crate::inspector::RightStageMode::Map);
@@ -3026,11 +3071,11 @@ impl VfWebApp {
             } else {
                 self.drawer_anim.trigger(false, self.now_ms, self.reduced_motion);
             }
-            return;
+            return true;
         }
         if action == "inspector:maximize" {
             self.inspector_maximized = !self.inspector_maximized;
-            return;
+            return true;
         }
         if action == "team:peek" {
             let next = crate::inspector::RightStageMode::MemberPeek {
@@ -3041,13 +3086,13 @@ impl VfWebApp {
             if self.demo.active {
                 self.demo.right_stage = next;
             }
-            return;
+            return true;
         }
         if action == "diff:expand" {
             if !self.expanded_diffs.insert(payload.to_owned()) {
                 self.expanded_diffs.remove(payload);
             }
-            return;
+            return true;
         }
         if action == "composer:set_handoff" {
             if let Ok(pct) = payload.parse::<u64>() {
@@ -3058,15 +3103,15 @@ impl VfWebApp {
                 }
                 self.composer.usage_popover_open = false;
             }
-            return;
+            return true;
         }
         if action == "launchpad:slash" {
             self.composer.set_draft_text(&session_uid, &branch_id, payload.to_owned());
-            return;
+            return true;
         }
         if action == "launchpad:review_modified" {
             self.right_stage = crate::inspector::RightStageMode::Changes;
-            return;
+            return true;
         }
         if action == "pulse:jump_approval" {
             self.transcript_scroll.scroll_by(
@@ -3074,7 +3119,7 @@ impl VfWebApp {
                 &self.last_transcript_metrics,
                 self.last_transcript_viewport_h,
             );
-            return;
+            return true;
         }
         if action == "member:back_to_team" {
             let team_id = payload
@@ -3088,7 +3133,7 @@ impl VfWebApp {
             if let Some(team_id) = team_id {
                 intents.push(ClientIntent::OpenTeam { team_id });
             }
-            return;
+            return true;
         }
         if action == "member:open_copy_dialog" {
             if let Some(meta) = self.state.member_view.as_ref()
@@ -3107,22 +3152,22 @@ impl VfWebApp {
                     error: None,
                 };
             }
-            return;
+            return true;
         }
         if action == "member:copy_cwd_focus" {
-            return;
+            return true;
         }
         if action == "member:copy_cancel" {
             self.copy_member_dialog.open = false;
             self.copy_member_dialog.error = None;
-            return;
+            return true;
         }
         if action == "member:copy_confirm" {
             if self.copy_member_dialog.open {
                 let cwd = self.copy_member_dialog.cwd.trim().to_owned();
                 if cwd.is_empty() {
                     self.copy_member_dialog.error = Some("Workspace path is required.".to_owned());
-                    return;
+                    return true;
                 }
                 let op_id = self.state.next_op_id();
                 let dlg = &self.copy_member_dialog;
@@ -3135,7 +3180,7 @@ impl VfWebApp {
                 });
                 self.copy_member_dialog.error = None;
             }
-            return;
+            return true;
         }
         if action == "team:load_patch" {
             if let Some(team) = self.team.as_mut()
@@ -3150,13 +3195,13 @@ impl VfWebApp {
                     session_uid: payload.to_owned(),
                 });
             }
-            return;
+            return true;
         }
         if action == "team:toggle_recipient" {
             if let Some(team) = self.team.as_mut() {
                 team.toggle_recipient(payload);
             }
-            return;
+            return true;
         }
         if action == "team:tab" {
             if let Some(team) = self.team.as_mut() {
@@ -3166,7 +3211,7 @@ impl VfWebApp {
                     _ => team::TeamSidebarTab::Members,
                 };
             }
-            return;
+            return true;
         }
         if action == "team:open_member" {
             if let Some(team) = self.team.as_ref()
@@ -3190,30 +3235,30 @@ impl VfWebApp {
                     session_uid: m.session.clone(),
                 });
             }
-            return;
+            return true;
         }
         if action == "ring0:open_create_team" {
             self.open_create_team_dialog();
-            return;
+            return true;
         }
         if action == "team:create_brief_focus" {
-            return;
+            return true;
         }
         if action == "team:create_preset" {
             if let Some(preset) = team::TeamPresetOption::from_str_opt(payload) {
                 self.create_team_dialog.preset = preset;
             }
-            return;
+            return true;
         }
         if action == "team:create_cancel" {
             self.create_team_dialog.open = false;
-            return;
+            return true;
         }
         if action == "team:create_submit" {
             let workspace = self.create_team_dialog.workspace.trim().to_owned();
             let brief = self.create_team_dialog.brief.trim().to_owned();
             if workspace.is_empty() || brief.is_empty() {
-                return;
+                return true;
             }
             let op_id = self.state.next_op_id();
             let preset = self.create_team_dialog.preset.to_proto();
@@ -3224,7 +3269,7 @@ impl VfWebApp {
                 preset,
                 brief,
             });
-            return;
+            return true;
         }
         if action == "team:reply_to" {
             if let Ok(msg_id) = payload.parse::<i64>()
@@ -3248,13 +3293,13 @@ impl VfWebApp {
                 self.composer.focused = true;
                 intents.push(ClientIntent::FocusComposer);
             }
-            return;
+            return true;
         }
         if action == "team:cancel_reply" {
             if let Some(team) = self.team.as_mut() {
                 team.reply_to = None;
             }
-            return;
+            return true;
         }
         if action == "team:toggle_external_inbox" {
             if let Some(team) = self.team.as_mut() {
@@ -3265,7 +3310,7 @@ impl VfWebApp {
                     enabled,
                 });
             }
-            return;
+            return true;
         }
         if action == "team:stop_member" {
             if let Some(team) = self.team.as_ref()
@@ -3276,7 +3321,7 @@ impl VfWebApp {
                     targets: vec![target],
                 });
             }
-            return;
+            return true;
         }
         if action == "team:stop_all" {
             if let Some(team) = self.team.as_ref() {
@@ -3288,27 +3333,27 @@ impl VfWebApp {
                     });
                 }
             }
-            return;
+            return true;
         }
         if self.state.is_read_only_member() && member::MemberView::is_blocked_action(action) {
-            return;
+            return true;
         }
 
         if self.rollback.is_some() {
             if action.starts_with("rollback:") {
                 self.handle_phase_two_hit(action, payload, intents);
-                return;
+                return true;
             }
             if !action.starts_with("ring0:") {
-                return;
+                return true;
             }
         }
         if self.dialogs.is_open() && !action.starts_with("dialog:") && !action.starts_with("ring0:")
         {
-            return;
+            return true;
         }
         if self.handle_phase_two_hit(action, payload, intents) {
-            return;
+            return true;
         }
 
         match action {
@@ -3936,11 +3981,13 @@ impl VfWebApp {
             }
             "sessions:rename" => {
                 self.sessions.menu = None;
-                let current = (!session_uid.is_empty()).then_some(session_uid.as_str());
-                if let (Some(row), Some(rect)) = (
-                    self.sessions.row(payload),
-                    title_rect(&self.sessions, current, payload),
-                ) {
+                let rect = self
+                    .sessions
+                    .row_rects
+                    .iter()
+                    .find(|(uid, _)| uid == payload)
+                    .map(|(_, r)| Rect::new(r.x + 4.0, r.y + 4.0, r.w - 8.0, r.h - 8.0));
+                if let (Some(row), Some(rect)) = (self.sessions.row(payload), rect) {
                     let (title, placeholder) = display_title(&row.title, &row.uid, None);
                     intents.push(ClientIntent::EditSessionTitle {
                         session_uid: payload.to_owned(),
@@ -4189,8 +4236,198 @@ impl VfWebApp {
                     });
                 }
             }
-            _ => {}
+            // Regions that only swallow a click so it does not reach what lies below.
+            "deck:bg" | "topbar:bg" | "rail:bg" | "inspector:bg" | "palette:scrim" | "palette:panel"
+            | "map:popover" | "composer:usage_popover" | "composer:menu_bg" | "host_menu:bg"
+            | "turn:hover" | "dialog:surface" | "member:copy_card" | "team:create_card" => {}
+            "composer:attach" => {
+                return self.handle_hit_action("composer:pick_attachments", payload, intents);
+            }
+            "composer:model_menu" | "error:switch_model" => {
+                self.permission_menu_open = false;
+                self.composer.model_menu_open =
+                    action == "error:switch_model" || !self.composer.model_menu_open;
+            }
+            "composer:usage_menu" => {
+                self.composer.usage_popover_open = !self.composer.usage_popover_open;
+            }
+            "composer:perm_menu" | "topbar:danger_badge" => {
+                if action == "topbar:danger_badge" && self.state.safe_mode {
+                    self.host_menu_open = true;
+                } else {
+                    self.composer.model_menu_open = false;
+                    self.permission_menu_open = !self.permission_menu_open;
+                }
+            }
+            "composer:permission_current" => {
+                self.permission_menu_open = false;
+            }
+            "team:recipient_menu" => {
+                self.recipient_menu_open = !self.recipient_menu_open;
+            }
+            "team:toggle_external" => {
+                let next = !self.team.as_ref().is_some_and(|t| t.snapshot.receive_external);
+                return self.handle_hit_action(
+                    "team:toggle_external_inbox",
+                    if next { "on" } else { "off" },
+                    intents,
+                );
+            }
+            "topbar:crumb" => {
+                self.command_palette_open = true;
+                self.command_palette_selected = 0;
+                self.palette_query.clear();
+                self.palette_anim.trigger(true, self.now_ms, self.reduced_motion);
+            }
+            "topbar:details" => {
+                let opening = !matches!(self.right_stage, crate::inspector::RightStageMode::Details);
+                self.right_stage = if opening {
+                    crate::inspector::RightStageMode::Details
+                } else {
+                    crate::inspector::RightStageMode::Closed
+                };
+                self.drawer_anim.trigger(opening, self.now_ms, self.reduced_motion);
+            }
+            "launchpad:warm_model" => {
+                if let Some(intent) = self.state.select_model(payload.to_owned(), None) {
+                    intents.push(intent);
+                }
+                intents.push(ClientIntent::WarmModel {
+                    model: payload.to_owned(),
+                });
+            }
+            "approval:allow_once" => {
+                return self.handle_hit_action("exec:approve", payload, intents);
+            }
+            "approval:deny" => {
+                return self.handle_hit_action("exec:deny", payload, intents);
+            }
+            "approval:deny_and_steer" => {
+                self.sync_deny_and_steer_binding();
+                if self.deny_and_steer_binding.is_some() {
+                    self.composer.deny_and_steer_focused = true;
+                    self.composer.focused = true;
+                    intents.push(ClientIntent::FocusComposer);
+                }
+            }
+            "branch:next_sibling" => {
+                return self.handle_hit_action("transcript:fork_next", payload, intents);
+            }
+            "branch:prev_sibling" => {
+                return self.handle_hit_action("transcript:fork_prev", payload, intents);
+            }
+            "branch:checkout" => {
+                return self.handle_hit_action("tree:checkout", payload, intents);
+            }
+            "diff:revert_file" => {
+                let call = self
+                    .state
+                    .execs
+                    .iter()
+                    .rev()
+                    .find(|(_, exec)| {
+                        exec.ui_details
+                            .get("path")
+                            .or_else(|| exec.ui_details.get("file"))
+                            .and_then(Value::as_str)
+                            == Some(payload)
+                    })
+                    .map(|(id, _)| *id);
+                if let Some(call) = call {
+                    self.open_rollback_for_node(call, intents);
+                }
+            }
+            "turn:copy" => {
+                if let Ok(nid) = payload.parse::<i64>()
+                    && let Some(node) = self.state.nodes.get(&nid)
+                {
+                    intents.push(ClientIntent::CopyText {
+                        text: node.body.clone(),
+                    });
+                }
+            }
+            "turn:rewind" => {
+                if let Ok(nid) = payload.parse::<i64>() {
+                    self.open_rollback_for_node(nid, intents);
+                }
+            }
+            "turn:fork" => {
+                return self.handle_hit_action("tree:fork", payload, intents);
+            }
+            "turn:edit" | "error:edit_prompt" => {
+                if let Ok(nid) = payload.parse::<i64>() {
+                    self.begin_fork_edit_for_node(nid, intents);
+                }
+            }
+            "error:remove_image" | "error:remove_image_retry" => {
+                let nid = payload.parse::<i64>().ok().or_else(|| {
+                    self.state
+                        .active_branch_path()
+                        .into_iter()
+                        .rev()
+                        .find(|n| n.kind == NodeKind::User)
+                        .map(|n| n.id)
+                });
+                if let Some(nid) = nid
+                    && self.begin_fork_edit_for_node(nid, intents)
+                {
+                    self.composer.clear_attachments(&session_uid, &branch_id);
+                    if action == "error:remove_image_retry"
+                        && let Some(intent) = self.submit_composer(&session_uid, &branch_id)
+                    {
+                        intents.push(intent);
+                    }
+                }
+            }
+            "turn:more_menu" => {
+                let nid = payload.parse::<i64>().ok();
+                self.turn_menu = if self.turn_menu == nid { None } else { nid };
+            }
+            "turn:scroll_to" => {
+                if let Ok(nid) = payload.parse::<i64>()
+                    && let Some((_, top)) = self.turn_tops.iter().find(|(id, _)| *id == nid)
+                {
+                    let delta = *top - self.transcript_scroll.scroll_y;
+                    self.transcript_scroll.follow_tail = false;
+                    self.transcript_scroll.scroll_by(
+                        delta,
+                        &self.last_transcript_metrics,
+                        self.last_transcript_viewport_h,
+                    );
+                }
+            }
+            "turn:toggle_step" => {
+                if let Ok(nid) = payload.parse::<i64>()
+                    && !self.expanded_steps.insert(nid)
+                {
+                    self.expanded_steps.remove(&nid);
+                }
+            }
+            "inspector:resize" => {
+                let x = self
+                    .last_frame
+                    .as_ref()
+                    .and_then(|f| f.hit_regions.iter().find(|r| r.action == "inspector:resize"))
+                    .map_or(0.0, |r| r.rect.x + r.rect.w * 0.5);
+                self.inspector_drag = Some((x, self.inspector_w));
+            }
+            "team:branch_member" => {
+                return self.handle_hit_action("team:open_member", payload, intents);
+            }
+            "team:copy_patch" => {
+                let loaded = self.team.as_ref().and_then(|team| {
+                    (team.selected_patch_member.as_deref() == Some(payload))
+                        .then(|| team.selected_patch_text.clone())
+                        .flatten()
+                });
+                match loaded {
+                    Some(text) => intents.push(ClientIntent::CopyText { text }),
+                    None => return self.handle_hit_action("team:load_patch", payload, intents),
+                }
+            }
+            _ => return false,
         }
+        true
     }
 
     fn activate_view_action(&mut self, act: ViewButtonAction, intents: &mut Vec<ClientIntent>) {
@@ -4899,15 +5136,21 @@ impl VfWebApp {
         if !matches!(
             action,
             "composer:toggle_model_menu"
+                | "composer:model_menu"
+                | "error:switch_model"
                 | "composer:select_model"
                 | "composer:select_effort"
                 | "composer:noop"
+                | "composer:menu_bg"
         ) {
             self.composer.model_menu_open = false;
         }
         if !matches!(
             action,
             "composer:toggle_usage_popover"
+                | "composer:usage_menu"
+                | "composer:usage_popover"
+                | "composer:set_handoff"
                 | "composer:set_context_ratio"
                 | "composer:handoff"
                 | "composer:noop"
@@ -4916,6 +5159,15 @@ impl VfWebApp {
         }
         if !matches!(action, "palette:run" | "composer:noop") {
             self.command_palette_open = false;
+        }
+        if !matches!(
+            action,
+            "composer:perm_menu" | "topbar:danger_badge" | "composer:permission_current" | "composer:menu_bg"
+        ) {
+            self.permission_menu_open = false;
+        }
+        if !matches!(action, "team:recipient_menu" | "team:toggle_recipient" | "composer:menu_bg") {
+            self.recipient_menu_open = false;
         }
         if action != "shortcuts:close" {
             self.shortcuts_open = false;
@@ -6095,6 +6347,161 @@ fn encode_query_component(raw: &str) -> String {
 mod tests {
     use super::*;
 
+    /// A session with every kind of turn the work stream draws: forked prompts, reasoning,
+    /// reads, a command, a file write, a denied call, a pending approval and a failed run.
+    fn rich_app(narrow: bool) -> VfWebApp {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        let snap = serde_json::from_value(json!({
+            "addr": {"session": "rich", "branch": "main"}, "head": 9, "rev": 3,
+            "workspace": "/work/demo",
+            "models": [{"id": "model-a", "efforts": ["low", "high"]}, {"id": "model-b"}],
+            "selection": {"model": "model-a", "effort": "high"},
+            "context": {"model": "model-a", "used": 40000, "window": 131072, "effective": 78000},
+            "permissions": {"mode": "full-access", "sandbox": "workspace-write", "allow_network": false},
+            "branches": [{"session_uid": "rich", "id": "main", "name": "main", "head_node_id": 9, "rev": 3, "updated_ms": 0},
+                {"session_uid": "rich", "id": "alt", "name": "alt", "head_node_id": 10, "rev": 1, "updated_ms": 0}],
+            "nodes": [
+                {"id": 1, "session_uid": "rich", "kind": "user", "body": "first prompt", "created_ms": 0},
+                {"id": 2, "session_uid": "rich", "parent_id": 1, "kind": "reasoning", "body": "thinking", "created_ms": 1},
+                {"id": 3, "session_uid": "rich", "parent_id": 2, "kind": "tool_call", "gen_id": 1, "created_ms": 2,
+                    "meta": {"tool": "bash", "args": {"command": "cargo test"}}},
+                {"id": 4, "session_uid": "rich", "parent_id": 3, "kind": "tool_call", "gen_id": 1, "created_ms": 3,
+                    "meta": {"tool": "write", "args": {"path": "src/lib.rs", "content": "x"}}},
+                {"id": 5, "session_uid": "rich", "parent_id": 4, "kind": "assistant", "body": "Done `x` here.\n```rust\nfn a() {}\n```", "created_ms": 4},
+                {"id": 6, "session_uid": "rich", "parent_id": 5, "kind": "user", "body": "second prompt", "created_ms": 5},
+                {"id": 7, "session_uid": "rich", "parent_id": 6, "kind": "tool_call", "gen_id": 2, "created_ms": 6,
+                    "meta": {"tool": "write", "args": {"path": "denied.txt", "content": "y"}}},
+                {"id": 8, "session_uid": "rich", "parent_id": 7, "call_node_id": 7, "kind": "tool_result", "body": "Denied", "created_ms": 7,
+                    "meta": {"tool": "write", "status": "denied", "is_error": true}},
+                {"id": 9, "session_uid": "rich", "parent_id": 8, "kind": "user", "body": "third prompt", "created_ms": 8,
+                    "blobs": [{"slot": "shot.png", "recipe_hash": "00", "content_hash": "00", "mime": "image/png", "byte_len": 4, "image_size": [10, 10]}]},
+                {"id": 10, "session_uid": "rich", "parent_id": 8, "kind": "user", "body": "third prompt, other try", "created_ms": 9}
+            ],
+            "run": {"id": 3, "epoch": 1, "status": "failed"},
+        }))
+        .unwrap_or_else(|err| panic!("fixture snapshot: {err}"));
+        app.load_path_snapshot(snap);
+        app.state.run_failures.insert(
+            "main".to_owned(),
+            (3, "model: HTTP 501: The checkpoint adapter has no multimodal execution binding".to_owned()),
+        );
+        let page = serde_json::from_value(json!({"sessions": [
+            {"uid": "rich", "workspace": "/work/demo", "title": "Rich", "archived": false, "meta_rev": 1,
+                "branch_count": 2, "preview": "", "updated_ms": 1, "status": "failed"},
+            {"uid": "other", "workspace": "/work/demo", "title": "Other", "archived": false, "meta_rev": 1,
+                "branch_count": 1, "preview": "", "updated_ms": 1, "status": "idle"}
+        ]}))
+        .unwrap_or_else(|err| panic!("fixture page: {err}"));
+        app.dispatch_ui_event(UiEvent::SessionsLoaded { page, now_ms: 10 });
+        if narrow {
+            app.turn_menu = Some(1);
+        }
+        app
+    }
+
+    #[test]
+    fn every_rendered_hit_action_has_a_handler() {
+        type Setup = fn(&mut VfWebApp);
+        let scenes: &[(&str, bool, Setup)] = &[
+            ("stream", false, |_| {}),
+            ("narrow", true, |_| {}),
+            ("hovered prompt", false, |a| a.hovered_turn = Some(6)),
+            ("model menu", false, |a| a.composer.model_menu_open = true),
+            ("permission menu", false, |a| a.permission_menu_open = true),
+            ("context popover", false, |a| a.composer.usage_popover_open = true),
+            ("details", false, |a| a.right_stage = crate::inspector::RightStageMode::Details),
+            ("changes", false, |a| a.right_stage = crate::inspector::RightStageMode::Changes),
+            ("branch map", false, |a| a.right_stage = crate::inspector::RightStageMode::Map),
+            ("palette", false, |a| a.command_palette_open = true),
+            ("row menu", false, |a| a.sessions.menu = Some("rich".to_owned())),
+            ("expanded step", false, |a| { a.expanded_steps.insert(2); }),
+            ("toast", false, |a| a.state.toast = Some(ToastMessage { text: "note".to_owned(), tone: Tone::Default })),
+            ("host menu", false, |a| a.host_menu_open = true),
+        ];
+        let mut seen = BTreeSet::new();
+        for (name, narrow, setup) in scenes {
+            let (w, h) = if *narrow { (390.0, 844.0) } else { (1440.0, 900.0) };
+            let mut app = rich_app(*narrow);
+            setup(&mut app);
+            let _ = app.render_frame(w, h, 1.0);
+            let frame = app.render_frame(w, h, 1.0);
+            for region in &frame.scene.hit_regions {
+                if !seen.insert((region.action.clone(), region.payload.clone())) {
+                    continue;
+                }
+                let mut probe = rich_app(*narrow);
+                setup(&mut probe);
+                let _ = probe.render_frame(w, h, 1.0);
+                let mut intents = Vec::new();
+                assert!(
+                    probe.handle_hit_action(&region.action, &region.payload, &mut intents),
+                    "{name}: no handler for hit action {:?} (payload {:?}, id {:?})",
+                    region.action,
+                    region.payload,
+                    region.id
+                );
+            }
+        }
+        for action in ["composer:send", "composer:model_menu", "composer:perm_menu", "composer:usage_menu",
+            "composer:attach", "topbar:details", "topbar:cmdk", "topbar:sidebar", "error:switch_model",
+            "error:edit_prompt", "error:remove_image_retry", "turn:copy", "sessions:menu", "composer:select_model"] {
+            assert!(seen.iter().any(|(a, _)| a == action), "no scene renders {action}");
+        }
+    }
+
+    #[test]
+    fn deck_menus_and_details_open_from_their_controls() {
+        let mut app = rich_app(false);
+        let _ = app.render_frame(1440.0, 900.0, 1.0);
+        let mut intents = Vec::new();
+        app.handle_hit_action("composer:model_menu", "", &mut intents);
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        assert!(frame.scene.hit_regions.iter().any(|r| r.action == "composer:select_model" && r.payload == "model-b"));
+        app.handle_hit_action("composer:perm_menu", "", &mut intents);
+        assert!(!app.composer.model_menu_open && app.permission_menu_open);
+        app.handle_hit_action("topbar:details", "", &mut intents);
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        let texts: Vec<&str> = frame
+            .scene
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.contains(&"Details") && texts.contains(&"/work/demo"));
+        assert!(texts.iter().any(|t| t.contains("multimodal")), "failure reason is shown in full");
+    }
+
+    #[test]
+    fn a_still_pointer_over_prompt_actions_keeps_them_visible() {
+        let mut app = rich_app(false);
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        let card = frame
+            .scene
+            .hit_regions
+            .iter()
+            .find(|r| r.action == "turn:hover" && r.payload == "6")
+            .cloned()
+            .unwrap_or_else(|| panic!("prompt region"));
+        app.dispatch_ui_event(UiEvent::PointerMove { x: card.rect.x + 10.0, y: card.rect.y + 10.0 });
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        let copy = frame
+            .scene
+            .hit_regions
+            .iter()
+            .find(|r| r.action == "turn:copy" && r.payload == "6")
+            .cloned()
+            .unwrap_or_else(|| panic!("copy button"));
+        for i in 0..6 {
+            let dx = if i % 2 == 0 { 0.5 } else { -0.5 };
+            app.dispatch_ui_event(UiEvent::PointerMove { x: copy.rect.x + 11.0 + dx, y: copy.rect.y + 11.0 });
+            let frame = app.render_frame(1440.0, 900.0, 1.0);
+            assert!(frame.scene.hit_regions.iter().any(|r| r.action == "turn:copy" && r.payload == "6"), "move {i}");
+        }
+    }
+
 
 
 
@@ -6432,6 +6839,7 @@ mod tests {
             last_seq: 1,
             nodes: Vec::new(),
             run: None,
+            failure: None,
             approvals: Vec::new(),
             wait_for: Vec::new(),
             plugins: Vec::new(),
@@ -6656,6 +7064,7 @@ mod tests {
             last_seq: 1,
             nodes: Vec::new(),
             run: None,
+            failure: None,
             approvals: Vec::new(),
             wait_for: Vec::new(),
             plugins: vec![PluginRegistration {
@@ -6759,6 +7168,7 @@ mod tests {
             last_seq: 1,
             nodes: Vec::new(),
             run: None,
+            failure: None,
             approvals: Vec::new(),
             wait_for: Vec::new(),
             plugins: vec![PluginRegistration {

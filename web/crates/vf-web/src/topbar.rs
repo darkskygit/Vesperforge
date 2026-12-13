@@ -34,6 +34,7 @@ pub fn render_topbar(
     changes: &TopbarChanges,
     sidebar_open: bool,
     changes_open: bool,
+    details_open: bool,
     map_open: bool,
     rect: Rect,
     viewport_w: f32,
@@ -82,6 +83,11 @@ pub fn render_topbar(
         payload: String::new(),
     });
     rx = menu_rect.x - 4.0;
+
+    // Session details drawer toggle, on every session.
+    let details_rect = Rect::new(rx - 28.0, cy - 14.0, 28.0, 28.0);
+    draw_icon_btn(scene, pal, details_rect, IconId::Inspector, "topbar:details", details_open);
+    rx = details_rect.x - 4.0;
 
     // `⌘K` Omni-Palette chip
     let cmdk_w = if narrow {

@@ -1,0 +1,569 @@
+#!/usr/bin/env node
+// Clicks every control a person uses in the workbench against a real harness and a fixture model,
+// and checks that a still pointer over a control paints the same pixels on every frame.
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { parseArgs } from "node:util";
+import { spawn } from "node:child_process";
+
+import { chromePort, closeChrome, findChrome, launchChrome } from "./harness_web_e2e.mjs";
+
+const CODE_REPLY = [
+  "我当前的运行目录是下面这个路径，这一段中文没有任何空格并且足够长，用来检查换行不会越过右侧边界也不会卡住页面的渲染循环，同时还要保证每一行的宽度都在正文的最大宽度以内。",
+  "",
+  "```rust",
+  "fn main() {",
+  "    println!(\"fixture\");",
+  "}",
+  "```",
+  "",
+  "结束 `inline` 代码，还有一个不成对的反引号 ` 在这里。",
+].join("\n");
+const FAIL_MESSAGE = "The checkpoint adapter has no multimodal execution binding for this fixture request, so the image part cannot be read";
+
+function launch(bin, args, options = {}) {
+  const child = spawn(bin, args, { ...options, stdio: ["ignore", "ignore", "pipe"] });
+  const info = { child, output: "", exit: null };
+  child.stderr.setEncoding("utf8").on("data", chunk => {
+    info.output = (info.output + chunk).slice(-16_384);
+  });
+  info.finished = new Promise(done => {
+    child.once("exit", (code, signal) => { info.exit = `${code ?? signal}`; done(true); });
+    child.once("error", error => { info.exit = error.message; done(true); });
+  });
+  return info;
+}
+
+async function stop(info) {
+  if (!info || info.exit !== null) return;
+  if (!Number.isSafeInteger(info.child.pid) || info.child.pid <= 0) return;
+  info.child.kill("SIGTERM");
+  if (!await Promise.race([info.finished, delay(2000, false, { ref: false })])) {
+    info.child.kill("SIGKILL");
+    await info.finished;
+  }
+}
+
+async function until(description, probe, ms = 15_000) {
+  const deadline = performance.now() + ms;
+  while (performance.now() < deadline) {
+    const result = await probe();
+    if (result) return result;
+    await delay(40);
+  }
+  throw new Error(`Timed out waiting for ${description}`);
+}
+
+async function connectCdp(url, onEvent) {
+  const ws = new WebSocket(url);
+  const pending = new Map();
+  let next = 0;
+  ws.addEventListener("message", ({ data }) => {
+    const message = JSON.parse(data);
+    if (message.id) {
+      const callback = pending.get(message.id);
+      if (!callback) return;
+      pending.delete(message.id);
+      clearTimeout(callback.timer);
+      if (message.error) callback.reject(new Error(JSON.stringify(message.error)));
+      else callback.resolve(message.result);
+    } else {
+      onEvent(message.method, message.params);
+    }
+  });
+  await new Promise((opened, reject) => {
+    ws.addEventListener("open", opened, { once: true });
+    ws.addEventListener("error", () => reject(new Error("Chromium debugging socket failed")), { once: true });
+  });
+  return {
+    close: () => ws.close(),
+    send(method, params = {}) {
+      return new Promise((resolveCall, reject) => {
+        const id = ++next;
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`Chromium command timed out: ${method}`));
+        }, 20_000);
+        pending.set(id, { resolve: resolveCall, reject, timer });
+        ws.send(JSON.stringify({ id, method, params }));
+      });
+    },
+  };
+}
+
+// Runs in the page before boot.js. Records each frame, counts renders and hashes canvas pixels.
+function observeFrames() {
+  const observed = { frame: null, renders: 0, renderMs: [] };
+  globalThis.vfObserved = observed;
+  const parse = JSON.parse;
+  JSON.parse = function (...args) {
+    const value = parse.apply(this, args);
+    if (value?.scene?.hit_regions) {
+      observed.frame = value;
+      observed.renders += 1;
+    }
+    return value;
+  };
+  globalThis.vfHashRegion = (x, y, w, h) => {
+    const canvas = document.getElementById("vf-layer-content");
+    const dpr = devicePixelRatio || 1;
+    const ctx = canvas.getContext("2d");
+    const data = ctx.getImageData(Math.round(x * dpr), Math.round(y * dpr),
+      Math.max(1, Math.round(w * dpr)), Math.max(1, Math.round(h * dpr))).data;
+    let hash = 2166136261;
+    for (let i = 0; i < data.length; i += 1) hash = Math.imul(hash ^ data[i], 16777619) >>> 0;
+    return hash;
+  };
+  // Hashes a region on every animation frame for `ms` and returns [t, hash, renders] samples.
+  globalThis.vfSampleRegion = (rect, ms) => new Promise(done => {
+    const samples = [];
+    const start = performance.now();
+    const pad = 6;
+    const step = () => {
+      const t = performance.now() - start;
+      samples.push([Math.round(t), vfHashRegion(rect.x - pad, rect.y - pad, rect.w + 2 * pad, rect.h + 2 * pad), observed.renders]);
+      if (t < ms) requestAnimationFrame(step);
+      else done(samples);
+    };
+    requestAnimationFrame(step);
+  });
+}
+
+function modelServer(state) {
+  return createServer(async (req, res) => {
+    try {
+      if (req.method === "GET" && req.url === "/v1/models") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ object: "list", data: [
+          { id: "mock-1", object: "model", context_window: 131072 },
+          { id: "mock-2", object: "model", context_window: 262144 },
+        ] }));
+        return;
+      }
+      if (req.method === "POST" && req.url === "/vf/v1/cache/probe") {
+        for await (const _ of req) {}
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ status: "estimated", input_tokens: 1200, reusable_tokens: 900 }));
+        return;
+      }
+      let body = "";
+      for await (const part of req) body += part;
+      const input = JSON.parse(body);
+      state.requests.push(input);
+      const last = JSON.stringify(input.messages?.at(-1)?.content ?? "");
+      if (input.messages?.some(m => m.role === "system" && String(m.content).startsWith("Write a short title"))) {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: "assistant", content: "Fixture title" }, finish_reason: "stop" }] })}\n\n`);
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+      if (last.includes("FAIL")) {
+        res.writeHead(501, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: FAIL_MESSAGE } }));
+        return;
+      }
+      const text = last.includes("CODE") ? CODE_REPLY : `Fixture reply ${state.requests.length}`;
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const chunk = (delta, finish_reason, usage) => res.write(`data: ${JSON.stringify({
+        id: `fixture-${state.requests.length}`, object: "chat.completion.chunk",
+        choices: [{ index: 0, delta, finish_reason }], usage,
+      })}\n\n`);
+      const parts = text.match(/[\s\S]{1,24}/g) ?? [];
+      for (const [i, part] of parts.entries()) {
+        chunk(i === 0 ? { role: "assistant", content: part } : { content: part }, null);
+        await delay(15);
+      }
+      chunk({}, "stop", { prompt_tokens: 3300, completion_tokens: 70, total_tokens: 3370 });
+      res.end("data: [DONE]\n\n");
+    } catch (error) {
+      state.mockErrors.push(String(error));
+      if (!res.headersSent) res.writeHead(500);
+      res.end();
+    }
+  });
+}
+
+async function main() {
+  const { values } = parseArgs({ options: {
+    "harness-bin": { type: "string" }, "web-dir": { type: "string" }, report: { type: "string" },
+    shots: { type: "string" },
+  } });
+  assert(values["harness-bin"], "Usage: node tools/harness_interaction_e2e.mjs --harness-bin PATH [--web-dir DIR] [--report FILE] [--shots DIR]");
+  const harnessBin = resolve(values["harness-bin"]);
+  const webDir = values["web-dir"] ? resolve(values["web-dir"]) : null;
+  const tmp = await mkdtemp(join(tmpdir(), "vf-interaction-"));
+  const state = { requests: [], mockErrors: [], consoleErrors: [], pageErrors: [] };
+  const report = [];
+  const failures = [];
+  const log = line => { report.push(line); console.log(line); };
+  const check = (ok, line) => {
+    log(`${ok ? "PASS" : "FAIL"} ${line}`);
+    if (!ok) failures.push(line);
+  };
+  const mock = modelServer(state);
+  let server = null;
+  let chrome = null;
+  let cdp = null;
+  try {
+    mock.listen(0, "127.0.0.1");
+    await once(mock, "listening");
+    const model = `http://127.0.0.1:${mock.address().port}/v1`;
+    const workspace = join(tmp, "workspace");
+    await mkdir(workspace);
+    await writeFile(join(workspace, "fixture.txt"), "before\n");
+    const token = "fictional-interaction-fixture";
+    server = launch(harnessBin, [
+      "serve", "--listen", "127.0.0.1:0", "--base-url", model, "--model", "mock-1", "--protocol", "chat",
+      "--data-dir", join(tmp, "data"), ...(webDir ? ["--web-dir", webDir] : []), "--permission-mode", "full-access",
+    ], { env: { ...process.env, VF_HARNESS_TOKEN: token, VF_HARNESS_API_KEY: "" } });
+    const base = await until("harness address", () => {
+      assert.equal(server.exit, null, server.output);
+      return server.output.match(/listening on (http:\/\/127\.0\.0\.1:\d+)/)?.[1];
+    });
+    chrome = launchChrome(await findChrome(), join(tmp, "chromium"), "1440,900");
+    const port = await chromePort(chrome);
+    const tabs = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+    const tab = tabs.find(target => target.type === "page");
+    cdp = await connectCdp(tab.webSocketDebuggerUrl, (method, params) => {
+      if (method === "Runtime.consoleAPICalled" && params.type === "error") {
+        state.consoleErrors.push(params.args.map(arg => arg.value ?? arg.description).join(" "));
+      } else if (method === "Runtime.exceptionThrown") {
+        state.pageErrors.push(params.exceptionDetails.exception?.description ?? params.exceptionDetails.text);
+      }
+    });
+    await Promise.all(["Page", "Runtime"].map(domain => cdp.send(`${domain}.enable`)));
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
+    await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `(${observeFrames.toString()})();` });
+
+    const evaluate = async expression => {
+      const reply = await cdp.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+      assert(!reply.exceptionDetails, reply.exceptionDetails?.exception?.description ?? "evaluation failed");
+      return reply.result.value;
+    };
+    const navigate = async path => {
+      await evaluate("globalThis.vfLeft = true");
+      await cdp.send("Page.navigate", { url: base + path });
+      await until(`document ${path}`, () => evaluate("!globalThis.vfLeft && document.readyState === 'complete'"));
+    };
+    const api = async (path, body) => evaluate(`(async () => {
+      const r = await fetch(${JSON.stringify(path)}, ${JSON.stringify(body === undefined ? {} : {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })});
+      return { status: r.status, body: await r.text() };
+    })()`).then(r => { assert.equal(r.status, 200, `${path}: ${r.body}`); return JSON.parse(r.body); });
+    const hits = () => evaluate("vfObserved.frame?.scene.hit_regions ?? []");
+    const hit = (action, payload) => evaluate(`(vfObserved.frame?.scene.hit_regions ?? []).findLast(
+      h => h.action === ${JSON.stringify(action)} && (${JSON.stringify(payload ?? null)} === null || h.payload === ${JSON.stringify(payload ?? null)})) ?? null`);
+    const texts = () => evaluate("(vfObserved.frame?.scene.commands ?? []).filter(c => c.op === 'text').map(c => c.text)");
+    const hasText = async needle => (await texts()).some(t => t.includes(needle));
+    const move = async (x, y) => cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+    const center = r => [r.rect.x + r.rect.w / 2, r.rect.y + r.rect.h / 2];
+    const click = async (action, payload) => {
+      // Waits until the control holds still for two frames, so a click never lands where the
+      // control was before a layout change.
+      const region = await until(`settled ${action}`, async () => {
+        const first = await hit(action, payload);
+        if (!first) return null;
+        await evaluate("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))");
+        const second = await hit(action, payload);
+        return second && JSON.stringify(second.rect) === JSON.stringify(first.rect) ? second : null;
+      }, 5000);
+      const [x, y] = center(region);
+      await move(x, y);
+      const top = await evaluate(`(() => { const e = document.elementFromPoint(${x}, ${y}); return e ? (e.id || e.tagName) : null; })()`);
+      if (top !== "vf-layer-content") log(`NOTE ${action} at ${x},${y} is covered by ${top}`);
+      const topHit = await evaluate(`(vfObserved.frame?.scene.hit_regions ?? []).findLast(h => ${x} >= h.rect.x && ${x} <= h.rect.x + h.rect.w && ${y} >= h.rect.y && ${y} <= h.rect.y + h.rect.h)?.action ?? null`);
+      if (topHit !== action) log(`NOTE ${action} at ${x},${y} is under hit ${topHit}`);
+      await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, x, y });
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, x, y });
+      await evaluate("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))");
+      return region;
+    };
+    // Records each dispatched event and the intents it returned, to check what a click asked for.
+    const installTrace = () => evaluate(`(async () => {
+      const { WasmClient } = await import("/pkg/vf_web.js");
+      const proto = WasmClient.prototype;
+      if (proto.__vfTraced) return;
+      proto.__vfTraced = true;
+      globalThis.vfTrace = [];
+      const dispatch = proto.dispatch_ui_event_json;
+      proto.dispatch_ui_event_json = function (raw) {
+        const out = dispatch.call(this, raw);
+        const ev = JSON.parse(raw);
+        if (ev.type !== "tick" && ev.type !== "pointer_move") vfTrace.push([ev.type, out.slice(0, 300)]);
+        return out;
+      };
+    })()`);
+    const shot = async name => {
+      if (!values.shots) return;
+      await mkdir(values.shots, { recursive: true });
+      const { data } = await cdp.send("Page.captureScreenshot", { format: "png" });
+      await writeFile(join(values.shots, `${name}.png`), Buffer.from(data, "base64"));
+    };
+    const sendPrompt = async text => {
+      await until("interactive composer", () => evaluate(`(() => { const c = document.getElementById("vf-composer");
+        return Boolean(vfObserved.frame && !vfObserved.frame.composer_disabled && c && c.getClientRects().length); })()`));
+      await installTrace();
+      await evaluate('document.getElementById("vf-composer").focus()');
+      await cdp.send("Input.insertText", { text });
+      await until("draft synced", () => evaluate(`document.getElementById("vf-composer").value === ${JSON.stringify(text)}`));
+      const sent = state.requests.length;
+      await click("composer:send");
+      await until("Send submits the draft", async () =>
+        state.requests.length > sent && (await evaluate('document.getElementById("vf-composer").value')) === "", 10_000);
+    };
+
+    await navigate("/recovery");
+    await evaluate(`document.querySelector('input[name=token]').value = ${JSON.stringify(token)}; document.querySelector('form').requestSubmit(); true`);
+    await until("signed in", () => evaluate("document.querySelector('h1')?.textContent === 'Recovery'"));
+    const codeSession = await api("/v1/sessions", { cwd: workspace });
+    const failSession = await api("/v1/sessions", { cwd: workspace });
+    const open = addr => navigate(`/?${new URLSearchParams({ session: addr.session, branch: addr.branch })}`);
+
+    // A real reply with Chinese prose, a fenced code block and an unpaired backtick.
+    await open(codeSession);
+    await sendPrompt("CODE 请回复中文和代码块");
+    await until("code reply committed", async () => {
+      const snap = await api(`/v1/sessions/${codeSession.session}/branches/${codeSession.branch}`);
+      return !snap.run && snap.nodes.some(n => n.kind === "assistant" && n.body.includes("fixture"));
+    }, 20_000);
+    check(state.requests.length >= 1, "a real streamed reply reached the fixture model");
+    await until("code reply on canvas", () => hasText("println"), 5000).catch(() => null);
+    await shot("code-session");
+
+    // A failed run, with the full reason readable.
+    await open(failSession);
+    await sendPrompt("FAIL with an image");
+    await until("failed run", async () => {
+      const snap = await api(`/v1/sessions/${failSession.session}/branches/${failSession.branch}`);
+      return !snap.run;
+    }, 20_000);
+    await delay(300);
+    await shot("fail-session");
+
+    // Switching to the session with prose and code renders quickly and goes idle.
+    const switchStart = performance.now();
+    await open(codeSession);
+    await until("code session painted", () => hasText("println"), 5000).catch(() => null);
+    const switchMs = performance.now() - switchStart;
+    const textsNow = await texts();
+    check(textsNow.some(t => t.includes("println")), `fenced code renders as a code block (switch ${switchMs.toFixed(0)} ms)`);
+    await delay(400);
+    const idleBefore = await evaluate("vfObserved.renders");
+    await delay(1000);
+    const idleRenders = (await evaluate("vfObserved.renders")) - idleBefore;
+    check(idleRenders <= 2, `an idle session renders ${idleRenders} frames in 1 s`);
+
+    // Prose stays inside the canvas.
+    const overflow = await evaluate(`(() => {
+      const f = vfObserved.frame; const w = innerWidth;
+      return f.scene.commands.filter(c => c.op === "text" && c.max_width == null && c.x > w).length;
+    })()`);
+    check(overflow === 0, `no text starts outside the viewport (${overflow})`);
+
+    // Hover stability on the deck controls, the topbar and the actions of a prompt. A resting hand
+    // still sends sub-pixel pointer moves, so the pointer jitters by half a pixel on every frame.
+    const hoverStable = async (target, label) => {
+      const [x, y] = center(target);
+      await move(x, y);
+      let jitter = true;
+      const jittering = (async () => {
+        let i = 0;
+        while (jitter) {
+          await move(x + (i % 2 ? 0.5 : -0.5), y);
+          i += 1;
+          await delay(16);
+        }
+      })();
+      const samples = await evaluate(`vfSampleRegion(${JSON.stringify(target.rect)}, 600)`);
+      jitter = false;
+      await jittering;
+      const late = samples.filter(([t]) => t >= 150);
+      const hashes = new Set(late.map(([, h]) => h));
+      const early = new Set(samples.filter(([t]) => t < 150).map(([, h]) => h)).size;
+      check(hashes.size === 1, `hover ${label}: ${early} distinct frames while easing in, ${hashes.size} distinct frames over the last 450 ms`);
+      if (hashes.size !== 1) {
+        const changes = samples.filter((s, i) => i === 0 || s[1] !== samples[i - 1][1]).map(([t, h, r]) => `${t}ms:${h}:r${r}`);
+        log(`  frame changes ${changes.join(" ")}`);
+      }
+    };
+    const hoverTargets = (await hits()).filter(h => h.cursor === "pointer" &&
+      ["composer:attach", "composer:pick_attachments", "composer:model_menu", "composer:toggle_model_menu",
+        "composer:perm_menu", "composer:toggle_permission_menu", "composer:usage_menu", "composer:toggle_usage_popover",
+        "topbar:cmdk", "topbar:sidebar", "ring0:toggle_host_menu", "topbar:details", "composer:send"].includes(h.action));
+    for (const target of hoverTargets) {
+      await move(5, 5);
+      await delay(250);
+      await hoverStable(target, target.action);
+    }
+    // Prompt actions appear while the pointer is over the prompt.
+    await move(5, 5);
+    await delay(250);
+    const promptCard = await hit("turn:hover");
+    if (promptCard) {
+      await move(promptCard.rect.x + 20, promptCard.rect.y + 10);
+      await delay(200);
+      const copy = await hit("turn:copy");
+      check(Boolean(copy), "prompt actions appear on hover");
+      if (copy) await hoverStable(copy, "turn:copy");
+    }
+    await move(5, 5);
+
+
+    // The failed session: the reason is readable in full and its recovery buttons are live.
+    await open(failSession);
+    await until("failure card", () => hasText("multimodal"), 5000).catch(() => null);
+    const failTexts = (await texts()).join(" ");
+    check(failTexts.includes("multimodal execution binding") && failTexts.includes("cannot be read"),
+      "the failure card shows the whole model error");
+    check(!failTexts.includes("has no m…"), "the model error is not cut short");
+    for (const action of ["error:switch_model", "error:edit_prompt"]) {
+      check(Boolean(await hit(action)), `failure card offers ${action}`);
+    }
+    await shot("fail-card");
+
+    // The failed row: time, status mark and menu button never overlap.
+    const rowGeometry = async uid => evaluate(`(() => {
+      const f = vfObserved.frame;
+      const row = f.scene.hit_regions.find(h => h.action === "sessions:open" && h.payload === ${JSON.stringify(uid)});
+      if (!row) return null;
+      const r = row.rect;
+      const inRow = c => c.y >= r.y - 2 && c.y <= r.y + r.h;
+      const ctx = document.createElement("canvas").getContext("2d");
+      const texts = f.scene.commands.filter(c => c.op === "text" && inRow(c) && c.x > r.x + r.w * 0.55).map(c => {
+        ctx.font = (c.weight || 400) + " " + c.size + "px " + (c.mono ? "ui-monospace, monospace" : "system-ui, sans-serif");
+        return { text: c.text, x0: c.x, x1: c.x + ctx.measureText(c.text).width };
+      });
+      const icons = f.scene.commands.filter(c => c.op === "icon" && inRow(c.rect) && c.rect.x > r.x + r.w * 0.55)
+        .map(c => ({ id: c.id, x0: c.rect.x, x1: c.rect.x + c.rect.w }));
+      const more = f.scene.hit_regions.find(h => h.action === "sessions:menu" && h.payload === ${JSON.stringify(uid)});
+      return { r, texts, icons, more: more?.rect ?? null };
+    })()`);
+    const overlaps = g => {
+      const items = [...g.texts, ...g.icons];
+      let bad = 0;
+      for (let i = 0; i < items.length; i += 1) {
+        for (let j = i + 1; j < items.length; j += 1) {
+          if (items[i].x0 < items[j].x1 - 0.5 && items[j].x0 < items[i].x1 - 0.5) bad += 1;
+        }
+      }
+      return bad;
+    };
+    await move(5, 5);
+    await delay(300);
+    const rest = await rowGeometry(failSession.session);
+    check(rest && overlaps(rest) === 0 && rest.icons.some(i => i.id === "x"),
+      `failed row at rest: ${JSON.stringify(rest?.texts.map(t => t.text))} + ${JSON.stringify(rest?.icons.map(i => i.id))}, ${rest ? overlaps(rest) : "?"} overlaps`);
+    if (rest) {
+      await move(rest.r.x + 40, rest.r.y + rest.r.h / 2);
+      await delay(300);
+      const hovered = await rowGeometry(failSession.session);
+      check(hovered && hovered.more && overlaps(hovered) === 0 && !hovered.icons.some(i => i.id === "x"),
+        `failed row hovered: menu button alone, ${hovered ? overlaps(hovered) : "?"} overlaps`);
+      await click("sessions:menu", failSession.session);
+      check(Boolean(await hit("sessions:rename", failSession.session)) && Boolean(await hit("sessions:archive", failSession.session)),
+        "row menu offers Rename and Archive");
+      await shot("row-menu");
+      await move(5, 5);
+      await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, x: 900, y: 500 });
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, x: 900, y: 500 });
+    }
+
+    // Deck controls, menus and drawers on the code session.
+    await open(codeSession);
+    await until("deck", () => hit("composer:send"), 5000);
+    const intentsAfter = async fn => {
+      await evaluate("globalThis.vfTrace = globalThis.vfTrace ?? []; vfTrace.length = 0");
+      await fn();
+      return evaluate("JSON.stringify(globalThis.vfTrace ?? [])");
+    };
+    await installTrace();
+    const attachTrace = await intentsAfter(() => click("composer:attach"));
+    check(attachTrace.includes("pick_attachments"), "+ opens the file picker");
+    await click("composer:model_menu");
+    check(Boolean(await hit("composer:select_model", "mock-1")) && Boolean(await hit("composer:select_effort", "high")),
+      "model menu lists the model and its efforts");
+    await shot("model-menu");
+    const pick = await intentsAfter(() => click("composer:select_effort", "high"));
+    check(pick.includes("select_model"), "picking an effort sends the selection");
+    await until("effort switched", async () => (await texts()).some(t => t === "high"), 5000).catch(() => null);
+    check((await texts()).some(t => t === "high"), "deck shows the picked effort");
+    check(!(await hit("composer:select_effort", "low")), "the model menu closes after a pick");
+    await click("composer:perm_menu");
+    check(Boolean(await hit("composer:permission_current")), "permission menu opens with the current mode");
+    await shot("permission-menu");
+    await click("composer:permission_current");
+    check(!(await hit("composer:permission_current")), "permission menu closes");
+    await click("composer:usage_menu");
+    check(Boolean(await hit("composer:set_handoff", "80")), "context ruler opens its popover");
+    await shot("context-popover");
+    await click("composer:set_handoff", "80");
+    check(!(await hit("composer:set_handoff", "80")), "picking a hand off point closes the popover");
+    const railBefore = Boolean(await hit("sessions:new"));
+    await click("topbar:sidebar");
+    const railAfter = Boolean(await hit("sessions:new"));
+    check(railBefore !== railAfter, `sidebar button toggles the rail (${railBefore} -> ${railAfter})`);
+    await click("topbar:sidebar");
+    await click("topbar:details");
+    await until("details drawer", () => hasText("Details"), 3000).catch(() => null);
+    const det = (await texts()).join(" ");
+    check(det.includes("Details") && det.includes("Workspace") && det.includes("mock-1"), "details drawer shows the session");
+    await delay(300);
+    await shot("details");
+    await click("inspector:close");
+    await delay(300);
+    check(!(await hit("inspector:close")), "details drawer closes");
+
+    // Command palette: open, search, run with Enter, close.
+    await move(900, 500);
+    const mac = await evaluate('navigator.platform.includes("Mac")');
+    await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "k", code: "KeyK", modifiers: mac ? 4 : 2, windowsVirtualKeyCode: 75 });
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "k", code: "KeyK", modifiers: mac ? 4 : 2, windowsVirtualKeyCode: 75 });
+    await until("palette", () => hit("palette:close"), 3000).catch(() => null);
+    check(Boolean(await hit("palette:close")), "⌘K opens the palette");
+    await cdp.send("Input.insertText", { text: "FAIL" });
+    await delay(200);
+    const paletteHits = (await hits()).filter(h => h.action === "sessions:open" && h.payload === failSession.session && h.rect.y < 400);
+    check(paletteHits.length > 0, "palette search finds the failed session");
+    await shot("palette");
+    await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    await until("palette ran", async () => !(await hit("palette:close")) &&
+      (await evaluate("location.search")).includes(failSession.session), 5000).catch(() => null);
+    check((await evaluate("location.search")).includes(failSession.session), "Enter runs the palette item");
+    await click("topbar:cmdk");
+    check(Boolean(await hit("palette:close")), "the ⌘K chip opens the palette");
+    await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    await delay(300);
+    check(!(await hit("palette:close")), "Escape closes the palette");
+    log(`console.error ${state.consoleErrors.length}: ${JSON.stringify(state.consoleErrors.slice(0, 5))}`);
+    log(`pageerror ${state.pageErrors.length}: ${JSON.stringify(state.pageErrors.slice(0, 5))}`);
+    log(`mock errors ${JSON.stringify(state.mockErrors)}`);
+    log(`hit actions ${JSON.stringify([...new Set((await hits()).map(h => h.action))])}`);
+  } catch (error) {
+    log(`ERROR ${error.stack}`);
+    log(`requests ${state.requests.length} mock ${JSON.stringify(state.mockErrors)}`);
+    log(`console ${JSON.stringify(state.consoleErrors.slice(0, 8))} page ${JSON.stringify(state.pageErrors.slice(0, 8))}`);
+    log(`server ${server?.output.slice(-3000)}`);
+    failures.push(String(error));
+  } finally {
+    if (values.report) await writeFile(values.report, report.join("\n") + "\n");
+    await Promise.allSettled([closeChrome(chrome, cdp), stop(server)]);
+    if (mock.listening) {
+      mock.closeAllConnections();
+      await new Promise(done => mock.close(done));
+    }
+    await rm(tmp, { recursive: true, force: true });
+  }
+  if (failures.length) {
+    console.error(`${failures.length} checks failed`);
+    process.exitCode = 1;
+  }
+}
+
+await main();

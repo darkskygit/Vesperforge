@@ -28,7 +28,34 @@ pub struct DeckViewModel {
     pub context_fraction: f32,
     pub handoff_fraction: f32,
     pub context_popover_open: bool,
+    /// Window of the active model in tokens, when the model list publishes one.
+    pub context_window: Option<u64>,
+    pub menu: Option<DeckMenu>,
     pub disabled: bool,
+}
+
+/// Which deck control an open menu belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeckMenuKind {
+    Model,
+    Permission,
+    Recipient,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeckMenuItem {
+    pub label: String,
+    pub detail: Option<String>,
+    pub checked: bool,
+    /// `None` draws the row dimmed and without a click target.
+    pub action: Option<(String, String)>,
+}
+
+/// A menu opened from a deck control. It opens above the control.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeckMenu {
+    pub kind: DeckMenuKind,
+    pub items: Vec<DeckMenuItem>,
 }
 
 /// Computes the floating bottom Command Deck rect.
@@ -126,6 +153,7 @@ pub fn render_command_deck(
 
     // `[+]` attach button (`28x28`)
     let plus_r = Rect::new(lx, cy - 14.0, 28.0, 28.0);
+    let mut menu_anchor: Option<(DeckMenuKind, Rect)> = None;
     draw_pb_hover(scene, pal, plus_r, "composer:attach");
     scene.icon(IconId::Plus, Rect::new(plus_r.x + 6.0, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
     hit(scene, plus_r, "composer:attach", "");
@@ -139,6 +167,7 @@ pub fn render_command_deck(
         scene.text(rr.x + 8.0, cy - ui_tm.line_height * 0.5, rcpt, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
         scene.icon(IconId::ChevDown, Rect::new(rr.right() - 18.0, cy - 6.0, 12.0, 12.0), pal.fg2, ICON_STROKE);
         hit(scene, rr, "team:recipient_menu", "");
+        menu_anchor = menu_anchor.or(Some((DeckMenuKind::Recipient, rr)));
         lx = rr.right() + 4.0;
     }
 
@@ -168,6 +197,9 @@ pub fn render_command_deck(
         }
         scene.icon(IconId::ChevDown, Rect::new(mr.right() - 18.0, cy - 6.0, 12.0, 12.0), pal.fg2, ICON_STROKE);
         hit(scene, mr, "composer:model_menu", "");
+        if vm.menu.as_ref().is_some_and(|m| m.kind == DeckMenuKind::Model) {
+            menu_anchor = Some((DeckMenuKind::Model, mr));
+        }
         lx = mr.right() + 4.0;
     }
 
@@ -183,6 +215,9 @@ pub fn render_command_deck(
     }
     scene.icon(IconId::ChevDown, Rect::new(pr.right() - 18.0, cy - 6.0, 12.0, 12.0), pal.fg2, ICON_STROKE);
     hit(scene, pr, "composer:perm_menu", "");
+    if vm.menu.as_ref().is_some_and(|m| m.kind == DeckMenuKind::Permission) {
+        menu_anchor = Some((DeckMenuKind::Permission, pr));
+    }
     lx = pr.right() + 4.0;
 
     if vm.is_team {
@@ -218,7 +253,7 @@ pub fn render_command_deck(
         hit(scene, ruler_btn, "composer:usage_menu", "");
 
         if vm.context_popover_open {
-            render_context_popover(scene, pal, measurer, ruler_btn, vm.context_fraction, vm.handoff_fraction);
+            render_context_popover(scene, pal, measurer, ruler_btn, vm.context_fraction, vm.handoff_fraction, vm.context_window);
         }
     }
 
@@ -268,6 +303,59 @@ pub fn render_command_deck(
         }
         hit(scene, sr, "composer:send", "");
     }
+
+    if let Some(menu) = &vm.menu
+        && let Some((kind, anchor)) = menu_anchor
+        && kind == menu.kind
+    {
+        render_deck_menu(scene, pal, measurer, anchor, menu);
+    }
+}
+
+fn render_deck_menu(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    anchor: Rect,
+    menu: &DeckMenu,
+) {
+    let ui_tm = TypeRole::Ui.metrics();
+    let meta_tm = TypeRole::Meta.metrics();
+    let row_h = 30.0;
+    let widest = menu
+        .items
+        .iter()
+        .map(|item| {
+            measurer.measure_width(&item.label, ui_tm.size, false)
+                + item
+                    .detail
+                    .as_deref()
+                    .map_or(0.0, |d| 12.0 + measurer.measure_width(d, meta_tm.size, false))
+        })
+        .fold(0.0_f32, f32::max);
+    let w = (widest + 52.0).clamp(180.0, 360.0);
+    let h = 8.0 + row_h * menu.items.len().max(1) as f32;
+    let r = Rect::new(anchor.x, anchor.y - h - 6.0, w, h);
+    scene.shadow(r, 10.0, 8.0, 24.0, pal.shadow_float);
+    scene.fill_rect(r, pal.raised, 10.0);
+    scene.stroke_rect(r, pal.line2, 1.0, 10.0, false);
+    block_hits(scene, r, "composer:menu_bg");
+    for (i, item) in menu.items.iter().enumerate() {
+        let row = Rect::new(r.x + 4.0, r.y + 4.0 + row_h * i as f32, r.w - 8.0, row_h);
+        let cy = row.y + row_h * 0.5;
+        if item.checked {
+            scene.icon(IconId::Check, Rect::new(row.x + 8.0, cy - 7.0, 14.0, 14.0), pal.fg1, ICON_STROKE);
+        }
+        let fg = if item.action.is_some() { pal.fg1 } else { pal.fg3 };
+        scene.text(row.x + 30.0, cy - ui_tm.line_height * 0.5, &item.label, fg, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
+        if let Some(detail) = &item.detail {
+            let dx = row.x + 30.0 + measurer.measure_width(&item.label, ui_tm.size, false) + 12.0;
+            scene.text(dx, cy - meta_tm.line_height * 0.5, detail, pal.fg3, meta_tm.size, meta_tm.line_height, false, FontWeight::Regular, false, Some((row.right() - 8.0 - dx).max(20.0)));
+        }
+        if let Some((action, payload)) = &item.action {
+            hit(scene, row, action, payload.clone());
+        }
+    }
 }
 
 fn render_context_popover(
@@ -277,6 +365,7 @@ fn render_context_popover(
     anchor: Rect,
     context_fraction: f32,
     handoff_fraction: f32,
+    context_window: Option<u64>,
 ) {
     let pop = Rect::new(anchor.x + 1.0, anchor.y - 93.0, 262.0, 86.0);
     let sh_caster = Rect::new(pop.x + 12.0, pop.y + 18.0, (pop.w - 24.0).max(1.0), (pop.h - 18.0).max(1.0));
@@ -299,8 +388,14 @@ fn render_context_popover(
     hx += measurer.measure_width("Context", label_tm.size, false) + 5.0;
     let ctx_s = format!("{ctx_pct}%");
     scene.text(hx, pop.y + 9.0, &ctx_s, pal.fg1, val_tm.size, val_tm.line_height, true, FontWeight::Regular, false, None);
-    let used_k = ((context_fraction * 140.0).round() as u32).max(1);
-    let of_s = format!("{used_k}k of 140k");
+    let of_s = context_window.map_or_else(String::new, |win| {
+        let used = (context_fraction as f64 * win as f64).round() as u64;
+        format!(
+            "{} of {}",
+            crate::composer::format_tokens(used),
+            crate::composer::format_tokens(win)
+        )
+    });
     let of_w = measurer.measure_width(&of_s, meta_tm.size, true);
     scene.text(pop.right() - 12.0 - of_w, pop.y + 11.5, &of_s, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
 

@@ -25,6 +25,11 @@ pub fn should_auto_collapse_rail(
     if viewport_w < NARROW_BREAKPOINT {
         return true;
     }
+    // Until the list arrives the rail stays open, so the stage does not jump sideways when the
+    // rows load.
+    if !sessions.loaded {
+        return false;
+    }
     if has_team || sessions.rows.len() > 1 {
         return false;
     }
@@ -184,10 +189,12 @@ pub fn render_run_rail(
 
     let mut y = list_rect.y - sessions.scroll_y;
     let total_start_y = y;
+    let mut row_rects: Vec<(String, Rect)> = Vec::new();
 
     if !active_rows.is_empty() {
         y = draw_group_label(scene, pal, list_rect.x, y, "Active");
         for row in active_rows {
+            row_rects.push((row.uid.clone(), Rect::new(list_rect.x + 6.0, y, list_rect.w - 12.0, RAIL_ROW_H)));
             y = draw_rail_row(
                 scene,
                 pal,
@@ -212,6 +219,7 @@ pub fn render_run_rail(
     for (ws, rows) in ordered_ws {
         y = draw_group_label(scene, pal, list_rect.x, y, &ws);
         for row in rows {
+            row_rects.push((row.uid.clone(), Rect::new(list_rect.x + 6.0, y, list_rect.w - 12.0, RAIL_ROW_H)));
             y = draw_rail_row(
                 scene,
                 pal,
@@ -231,6 +239,60 @@ pub fn render_run_rail(
     sessions.scroll_y = sessions.scroll_y.clamp(0.0, sessions.max_scroll_y);
 
     scene.pop_clip();
+    sessions.row_rects = row_rects;
+
+    if let Some(uid) = sessions.menu.clone()
+        && let Some((_, row)) = sessions.row_rects.iter().find(|(id, _)| *id == uid)
+    {
+        render_row_menu(scene, pal, &uid, *row, rect);
+    }
+}
+
+/// The `Rename` and `Archive` menu of one session row, below the row or above it near the
+/// bottom of the rail.
+fn render_row_menu(scene: &mut SceneBuilder, pal: &Palette2026, uid: &str, row: Rect, bounds: Rect) {
+    let ui_tm = TypeRole::Ui.metrics();
+    let item_h = 30.0;
+    let w = 160.0_f32.min(bounds.w - 12.0);
+    let h = 8.0 + 2.0 * item_h;
+    let x = (row.right() - w).max(bounds.x + 6.0);
+    let below = row.bottom() + 2.0;
+    let y = if below + h <= bounds.bottom() { below } else { row.y - 2.0 - h };
+    let r = Rect::new(x, y, w, h);
+    scene.shadow(r, 10.0, 8.0, 24.0, pal.shadow_float);
+    scene.fill_rect(r, pal.raised, 10.0);
+    scene.stroke_rect(r, pal.line2, 1.0, 10.0, false);
+    scene.push_hit(HitRegion {
+        id: "sessions:menu_bg".to_owned(),
+        rect: r,
+        cursor: CursorKind::Default,
+        action: "sessions:noop".to_owned(),
+        payload: String::new(),
+    });
+    for (i, (icon, label, action)) in [
+        (IconId::Pencil, "Rename", "sessions:rename"),
+        (IconId::Box, "Archive", "sessions:archive"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let item = Rect::new(r.x + 4.0, r.y + 4.0 + item_h * i as f32, r.w - 8.0, item_h);
+        let id = format!("{action}:{uid}");
+        let motion = scene.motion(&id);
+        if motion.hover > 0.0 {
+            scene.fill_rect(item, pal.hover.faded(motion.hover), R_CHIP);
+        }
+        scene.mark_hit_styled(&id);
+        scene.icon(icon, Rect::new(item.x + 8.0, item.y + 7.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
+        scene.text(item.x + 32.0, item.y + (item_h - ui_tm.line_height) * 0.5, label, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
+        scene.push_hit(HitRegion {
+            id,
+            rect: item,
+            cursor: CursorKind::Pointer,
+            action: action.to_owned(),
+            payload: uid.to_owned(),
+        });
+    }
 }
 
 fn draw_group_label(
@@ -259,6 +321,9 @@ fn draw_group_label(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Side of the square `···` row menu button.
+const RAIL_MORE_W: f32 = 20.0;
+
 fn draw_rail_row(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
@@ -305,8 +370,13 @@ fn draw_rail_row(
     let right_x = row_rect.right() - 8.0;
     let mut status_w = 0.0_f32;
     let cy = row_rect.y + row_rect.h * 0.5;
+    // The `···` menu button takes the place of the status cluster while the row is hovered, so
+    // the two never overlap.
+    let show_more = is_row_hovered || sessions.menu.as_deref() == Some(row.uid.as_str());
 
-    if let Some(team) = &row.team {
+    if show_more {
+        status_w = RAIL_MORE_W + 4.0;
+    } else if let Some(team) = &row.team {
         // Team row: amber dot (if waiting) + `2/4` + diamond icon
         let slots = format!("2/{}", team.members.max(1));
         let slots_w = measurer.measure_width(&slots, meta_tm.size, true);
@@ -423,18 +493,6 @@ fn draw_rail_row(
         Some(title_max_w),
     );
 
-    if is_row_hovered {
-        let more_r = Rect::new(right_x - 20.0, cy - 10.0, 20.0, 20.0);
-        scene.icon(IconId::More, Rect::new(more_r.x + 3.0, more_r.y + 3.0, 14.0, 14.0), pal.fg2, ICON_STROKE);
-        scene.push_hit(HitRegion {
-            id: format!("sessions:more:{}", row.uid),
-            rect: more_r,
-            cursor: CursorKind::Pointer,
-            action: "sessions:menu".to_owned(),
-            payload: row.uid.clone(),
-        });
-    }
-
     scene.push_hit(HitRegion {
         id: hit_id,
         rect: row_rect,
@@ -442,6 +500,25 @@ fn draw_rail_row(
         action: "sessions:open".to_owned(),
         payload: row.uid.clone(),
     });
+
+    // Pushed after the row so the button is the topmost hit under the pointer.
+    if show_more {
+        let more_r = Rect::new(right_x + 4.0 - RAIL_MORE_W, cy - RAIL_MORE_W * 0.5, RAIL_MORE_W, RAIL_MORE_W);
+        let more_id = format!("sessions:more:{}", row.uid);
+        let more_motion = scene.motion(&more_id);
+        if more_motion.hover > 0.0 {
+            scene.fill_rect(more_r, pal.sel.faded(more_motion.hover), R_CHIP);
+        }
+        scene.mark_hit_styled(&more_id);
+        scene.icon(IconId::More, Rect::new(more_r.x + 3.0, more_r.y + 3.0, 14.0, 14.0), pal.fg2, ICON_STROKE);
+        scene.push_hit(HitRegion {
+            id: more_id,
+            rect: more_r,
+            cursor: CursorKind::Pointer,
+            action: "sessions:menu".to_owned(),
+            payload: row.uid.clone(),
+        });
+    }
     y + RAIL_ROW_H
 }
 
@@ -490,6 +567,8 @@ mod tests {
     #[test]
     fn auto_collapse_hides_rail_for_single_idle_session_or_narrow_viewport() {
         let mut sessions = SessionListView::default();
+        assert!(!should_auto_collapse_rail(&sessions, false, None, 1440.0), "open until the list loads");
+        sessions.loaded = true;
         sessions.rows.push(SessionSummary {
             uid: "s1".to_owned(),
             workspace: "vesperforge".to_owned(),

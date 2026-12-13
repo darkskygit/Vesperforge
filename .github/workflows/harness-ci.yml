@@ -7,6 +7,7 @@ on:
       - 'crates/vf-harness-proto/**'
       - 'web/**'
       - 'tools/harness_web_e2e.mjs'
+      - 'tools/harness_interaction_e2e.mjs'
       - '.github/workflows/harness-ci.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -17,6 +18,7 @@ on:
       - 'crates/vf-harness-proto/**'
       - 'web/**'
       - 'tools/harness_web_e2e.mjs'
+      - 'tools/harness_interaction_e2e.mjs'
       - '.github/workflows/harness-ci.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -97,3 +99,4 @@ jobs:
           "$CHROME_BIN" --version
           node tools/harness_web_e2e.mjs --harness-bin target/release/vesperforge-harness --web-dir web
           node web/harness_slash_e2e.mjs --harness-bin target/release/vesperforge-harness --web-dir web
+          node tools/harness_interaction_e2e.mjs --harness-bin target/release/vesperforge-harness --web-dir web

@@ -1,7 +1,8 @@
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, PathData, SceneBuilder};
-use vf_gpui::text::TextMeasurer;
+use vf_gpui::text::{TextMeasurer, TextRun, wrap_text_runs};
+use vf_gpui::theme::Color;
 
 use crate::inspector::ChangedFileSummary;
 use crate::syntax::{highlight_line, lang_from_path, syntax_color};
@@ -62,6 +63,8 @@ pub enum StreamStepRow {
         thought_s: Option<u32>,
         read_count: usize,
         node_id: i64,
+        /// Reasoning text and the files read, shown when the row is expanded.
+        detail: String,
     },
     Milestone {
         who: String,
@@ -234,11 +237,15 @@ pub fn render_work_stream(
     scroll_y: f32,
     bento: &[BentoAgentCard],
     turns: &[StreamTurn],
-    hovered_hit: Option<&str>,
+    hovered_turn: Option<i64>,
+    turn_menu: Option<i64>,
+    expanded_steps: &std::collections::BTreeSet<i64>,
+    turn_tops: &mut Vec<(i64, f32)>,
     now_ms: u64,
     narrow: bool,
     bottom_pad: f32,
 ) -> (f32, Option<(usize, f32, f32)>) {
+    turn_tops.clear();
     let (axis_x, axis_w) = single_axis_bounds(stage.x, stage.w, narrow);
     scene.push_clip(stage);
 
@@ -265,6 +272,7 @@ pub fn render_work_stream(
 
     for (t_idx, turn) in turns.iter().enumerate() {
         let turn_top = y;
+        turn_tops.push((turn.node_id, turn_top - start_y));
 
         // 1. Prompt block
         let prompt_bottom = render_prompt_block(
@@ -275,15 +283,20 @@ pub fn render_work_stream(
             axis_x,
             turn_top,
             axis_w,
-            hovered_hit,
+            hovered_turn == Some(turn.node_id),
+            turn_menu == Some(turn.node_id),
             narrow,
         );
         y = prompt_bottom + 4.0;
 
         // 2a. Thought & read step rows (before prose)
         for step in &turn.steps {
-            if matches!(step, StreamStepRow::ThoughtAndReads { .. }) {
-                y = render_step_row(scene, pal, measurer, step, axis_x, y, axis_w);
+            if let StreamStepRow::ThoughtAndReads { node_id, detail, .. } = step {
+                let expanded = expanded_steps.contains(node_id);
+                y = render_step_row(scene, pal, measurer, step, axis_x, y, axis_w, expanded);
+                if expanded && !detail.is_empty() {
+                    y = render_step_detail(scene, pal, measurer, detail, axis_x + 18.0, y, axis_w.min(PROSE_MAX_W) - 18.0);
+                }
             }
         }
 
@@ -311,7 +324,7 @@ pub fn render_work_stream(
                     y += 8.0;
                     first_milestone = false;
                 }
-                y = render_step_row(scene, pal, measurer, step, axis_x, y, axis_w);
+                y = render_step_row(scene, pal, measurer, step, axis_x, y, axis_w, false);
                 had_milestones = true;
             }
         }
@@ -323,7 +336,7 @@ pub fn render_work_stream(
             if first_card_top.is_none() {
                 first_card_top = Some(y);
             }
-            y = render_stream_card(scene, pal, measurer, card, axis_x, y, axis_w, now_ms, narrow);
+            y = render_stream_card(scene, pal, measurer, card, turn.node_id, axis_x, y, axis_w, now_ms, narrow);
         }
 
         // 5. Trailing streaming/closing prose after tool/diff cards
@@ -483,7 +496,8 @@ fn render_prompt_block(
     x: f32,
     y: f32,
     w: f32,
-    hovered_hit: Option<&str>,
+    is_hovered: bool,
+    menu_open: bool,
     narrow: bool,
 ) -> f32 {
     let prompt_tm = TypeRole::Prompt.metrics();
@@ -509,7 +523,6 @@ fn render_prompt_block(
     let card = Rect::new(x, y, w, box_h);
 
     let hit_id = format!("turn:prompt:{}", turn.node_id);
-    let is_hovered = hovered_hit.is_some_and(|h| h.starts_with(&hit_id) || h.starts_with(&format!("turn:act:{}", turn.node_id)));
 
     scene.fill_rect(card, pal.bg2, R_CARD);
     scene.push_hit(HitRegion {
@@ -606,7 +619,9 @@ fn render_prompt_block(
         let mr = Rect::new(rx - 22.0, ty, 22.0, 22.0);
         scene.icon(IconId::More, Rect::new(mr.x + 4.0, mr.y + 4.0, 14.0, 14.0), pal.fg3, ICON_STROKE);
         hit(scene, mr, "turn:more_menu", turn.node_id.to_string());
-    } else if is_hovered {
+        rx = mr.x - 2.0;
+    }
+    if (narrow && menu_open) || (!narrow && is_hovered) {
         let acts = [
             (IconId::Copy, "turn:copy"),
             (IconId::Undo, "turn:rewind"),
@@ -615,7 +630,13 @@ fn render_prompt_block(
         ];
         for (ic, act) in acts {
             let ar = Rect::new(rx - 22.0, ty, 22.0, 22.0);
+            let act_id = format!("{act}:{}", turn.node_id);
+            let motion = scene.motion(&act_id);
             scene.fill_rect(ar, pal.hover, 5.0);
+            if motion.hover > 0.0 {
+                scene.fill_rect(ar, pal.sel.faded(motion.hover), 5.0);
+            }
+            scene.mark_hit_styled(&act_id);
             scene.icon(ic, Rect::new(ar.x + 4.0, ar.y + 4.0, 14.0, 14.0), pal.fg2, ICON_STROKE);
             hit(scene, ar, act, turn.node_id.to_string());
             rx = ar.x - 2.0;
@@ -681,6 +702,7 @@ fn render_step_row(
     axis_x: f32,
     y: f32,
     axis_w: f32,
+    expanded: bool,
 ) -> f32 {
     let row = Rect::new(axis_x - 8.0, y, axis_w + 16.0, 28.0);
     let ui_tm = TypeRole::Ui.metrics();
@@ -688,7 +710,12 @@ fn render_step_row(
     let cy = row.y + 14.0;
     let mut lx = axis_x;
 
-    scene.icon(IconId::ChevRight, Rect::new(lx, cy - 6.5, 11.0, 11.0), pal.fg3, ICON_STROKE);
+    scene.icon(
+        if expanded { IconId::ChevDown } else { IconId::ChevRight },
+        Rect::new(lx, cy - 6.5, 11.0, 11.0),
+        pal.fg3,
+        ICON_STROKE,
+    );
     lx += 18.0;
 
     match step {
@@ -696,6 +723,7 @@ fn render_step_row(
             thought_s,
             read_count,
             node_id,
+            ..
         } => {
             if let Some(secs) = thought_s {
                 scene.icon(IconId::Spark, Rect::new(lx, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
@@ -751,71 +779,143 @@ fn render_step_row(
     row.bottom() + 4.0
 }
 
-#[derive(Clone, Debug)]
-struct ProseWord<'a> {
-    text: &'a str,
-    is_code: bool,
-    leading_space: bool,
+/// One block of a reply: a wrapped paragraph or a fenced code block.
+#[derive(Clone, Debug, PartialEq)]
+enum ProseBlock {
+    /// Lines of `(text, is_code, x, width)` spans.
+    Lines(Vec<Vec<(String, bool, f32, f32)>>),
+    Blank,
+    Code { lang: String, lines: Vec<String> },
 }
 
-fn parse_prose_words(para: &str) -> Vec<ProseWord<'_>> {
+const PROSE_CODE_SIZE: f32 = 13.0;
+const CODE_BLOCK_LINE_H: f32 = 20.0;
+const CODE_BLOCK_PAD: f32 = 10.0;
+
+/// Splits a paragraph into plain and inline code parts. A backtick without a partner stays
+/// plain text.
+fn inline_parts(para: &str) -> Vec<(&str, bool)> {
     let mut out = Vec::new();
     let mut rest = para;
-    let mut need_space = false;
     while !rest.is_empty() {
-        if let Some(after_tick) = rest.strip_prefix('`') {
-            if let Some(end_idx) = after_tick.find('`') {
-                let code = &after_tick[..end_idx];
-                if !code.is_empty() {
-                    out.push(ProseWord {
-                        text: code,
-                        is_code: true,
-                        leading_space: need_space,
-                    });
+        let Some(open) = rest.find('`') else {
+            out.push((rest, false));
+            break;
+        };
+        let ticks = rest[open..].len() - rest[open..].trim_start_matches('`').len();
+        let fence = &rest[open..open + ticks];
+        let after = &rest[open + ticks..];
+        match after.find(fence) {
+            Some(close) if close > 0 => {
+                if open > 0 {
+                    out.push((&rest[..open], false));
                 }
-                rest = &after_tick[end_idx + 1..];
-                need_space = false;
-                continue;
+                out.push((after[..close].trim(), true));
+                rest = &after[close + ticks..];
             }
-            let word_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            out.push(ProseWord {
-                text: &rest[..word_end],
-                is_code: false,
-                leading_space: need_space,
-            });
-            need_space = false;
-            rest = &rest[word_end..];
-            continue;
+            _ => {
+                out.push((&rest[..open + ticks], false));
+                rest = after;
+            }
         }
-        let next_tick = rest.find('`').unwrap_or(rest.len());
-        let plain = &rest[..next_tick];
-        let mut first = true;
-        let mut p = plain;
-        while !p.is_empty() {
-            let ws_len = p.len() - p.trim_start().len();
-            if ws_len > 0 {
-                need_space = !out.is_empty();
-                p = &p[ws_len..];
-                if p.is_empty() {
+    }
+    out.retain(|(text, _)| !text.is_empty());
+    out
+}
+
+/// Lays out a reply into blocks that fit `max_w`. Fenced code keeps its lines and long lines
+/// clip inside the block. Paragraphs wrap at spaces and, for text without spaces such as
+/// Chinese, between characters.
+fn layout_prose(measurer: &dyn TextMeasurer, text: &str, max_w: f32, code_bg: Color) -> Vec<ProseBlock> {
+    let tm = TypeRole::Prose.metrics();
+    let code_tm = vf_gpui::text::TypeMetrics {
+        size: PROSE_CODE_SIZE,
+        line_height: 17.0,
+        mono: true,
+    };
+    let mut blocks = Vec::new();
+    let mut lines = text.split('\n').peekable();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim_start();
+        if let Some(info) = trimmed.strip_prefix("```") {
+            let mut code = Vec::new();
+            for next in lines.by_ref() {
+                if next.trim_start().starts_with("```") {
                     break;
                 }
+                code.push(next.replace('\t', "    "));
             }
-            let word_end = p.find(char::is_whitespace).unwrap_or(p.len());
-            let word = &p[..word_end];
-            if !word.is_empty() {
-                out.push(ProseWord {
-                    text: word,
-                    is_code: false,
-                    leading_space: if first { need_space } else { true },
-                });
-                first = false;
-                need_space = false;
+            if blocks.last() == Some(&ProseBlock::Blank) {
+                blocks.pop();
             }
-            p = &p[word_end..];
+            blocks.push(ProseBlock::Code {
+                lang: info.trim().to_owned(),
+                lines: code,
+            });
+            continue;
         }
-        rest = &rest[next_tick..];
+        if line.trim().is_empty() {
+            // A code block keeps its own margins, so a blank line next to it adds nothing.
+            if !matches!(blocks.last(), Some(ProseBlock::Code { .. })) {
+                blocks.push(ProseBlock::Blank);
+            }
+            continue;
+        }
+        let runs: Vec<TextRun<'_>> = inline_parts(line)
+            .into_iter()
+            .map(|(part, code)| TextRun {
+                text: part,
+                metrics: if code { code_tm } else { tm },
+                weight: FontWeight::Regular,
+                color: Color::rgb(0, 0, 0),
+                background: code.then_some(code_bg),
+            })
+            .collect();
+        let wrapped = wrap_text_runs(measurer, &runs, max_w);
+        blocks.push(ProseBlock::Lines(
+            wrapped
+                .into_iter()
+                .map(|l| {
+                    let mut x = 0.0;
+                    l.runs
+                        .into_iter()
+                        .map(|r| {
+                            let span = (r.run.text.to_owned(), r.run.background.is_some(), x, r.width);
+                            x += r.width;
+                            span
+                        })
+                        .collect()
+                })
+                .collect(),
+        ));
     }
-    out
+    blocks
+}
+
+thread_local! {
+    /// Reply layouts by text, width and measurement revision. Layout measures every break
+    /// candidate, so a frame that repaints only a hover reuses the layouts of every reply.
+    static PROSE_LAYOUTS: std::cell::RefCell<std::collections::HashMap<(u64, u32, u64), std::rc::Rc<Vec<ProseBlock>>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn cached_prose_layout(measurer: &dyn TextMeasurer, text: &str, max_w: f32, code_bg: Color) -> std::rc::Rc<Vec<ProseBlock>> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    let key = (hasher.finish(), max_w.to_bits(), measurer.measurement_revision());
+    PROSE_LAYOUTS.with(|cache| {
+        if let Some(found) = cache.borrow().get(&key) {
+            return std::rc::Rc::clone(found);
+        }
+        let layout = std::rc::Rc::new(layout_prose(measurer, text, max_w, code_bg));
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert(key, std::rc::Rc::clone(&layout));
+        layout
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -831,121 +931,60 @@ fn render_prose_block(
     caret_alpha: f32,
 ) -> f32 {
     let tm = TypeRole::Prose.metrics();
-    let code_size = 13.0;
-    let space_w = measurer.measure_width(" ", tm.size, false);
+    let mono_tm = TypeRole::Mono.metrics();
+    let layout = cached_prose_layout(measurer, text, max_w, pal.bg2);
     let mut last_line_end_x = x;
     let mut last_line_y = y;
-
-    for para in text.split('\n') {
-        if para.is_empty() {
-            y += tm.line_height;
-            continue;
-        }
-        let words = parse_prose_words(para);
-        let mut lines: Vec<Vec<ProseWord<'_>>> = Vec::new();
-        let mut cur_line: Vec<ProseWord<'_>> = Vec::new();
-        let mut prefix_w = 0.0_f32;
-        let mut cur_plain = String::new();
-        for w in words {
-            if w.is_code {
-                let word_w = measurer.measure_width(w.text, code_size, true) + 8.0;
-                let gap = if !cur_line.is_empty() && w.leading_space { space_w } else { 0.0 };
-                let cur_plain_w = if cur_plain.is_empty() {
-                    0.0
-                } else {
-                    measurer.measure_width(&cur_plain, tm.size, false)
-                };
-                if !cur_line.is_empty() && prefix_w + cur_plain_w + gap + word_w > max_w {
-                    lines.push(cur_line);
-                    cur_line = vec![ProseWord { leading_space: false, ..w }];
-                    prefix_w = word_w;
-                    cur_plain.clear();
-                } else {
-                    prefix_w += cur_plain_w + gap + word_w;
-                    cur_plain.clear();
-                    cur_line.push(w);
-                }
-            } else {
-                let (gap, cand_plain) = if cur_plain.is_empty() {
-                    let g = if !cur_line.is_empty() && w.leading_space { space_w } else { 0.0 };
-                    (g, w.text.to_owned())
-                } else {
-                    let mut s = cur_plain.clone();
-                    if w.leading_space {
-                        s.push(' ');
-                    }
-                    s.push_str(w.text);
-                    (0.0, s)
-                };
-                let cand_w = prefix_w + gap + measurer.measure_width(&cand_plain, tm.size, false);
-                if !cur_line.is_empty() && cand_w > max_w {
-                    lines.push(cur_line);
-                    cur_line = vec![ProseWord { leading_space: false, ..w }];
-                    prefix_w = 0.0;
-                    cur_plain = w.text.to_owned();
-                } else {
-                    prefix_w += gap;
-                    cur_plain = cand_plain;
-                    cur_line.push(w);
-                }
-            }
-        }
-        if !cur_line.is_empty() {
-            lines.push(cur_line);
-        }
-
-        for line in lines {
-            let mut cx = x;
-            let mut plain_buf = String::new();
-            let mut plain_start_x = x;
-            let flush_plain = |scene: &mut SceneBuilder, buf: &mut String, sx: f32, ly: f32| {
-                if !buf.is_empty() {
-                    scene.text(sx, ly, buf.as_str(), pal.fg1, tm.size, tm.line_height, false, FontWeight::Regular, false, None);
-                    buf.clear();
-                }
-            };
-            for (wi, w) in line.iter().enumerate() {
-                let add_sp = wi > 0 && w.leading_space;
-                if w.is_code {
-                    flush_plain(scene, &mut plain_buf, plain_start_x, y);
-                    if add_sp {
-                        cx += space_w;
-                    }
-                    let cw = measurer.measure_width(w.text, code_size, true);
-                    let pill_w = cw + 8.0;
-                    let pill = Rect::new(cx, y + 4.5, pill_w, 17.0);
-                    scene.fill_rect(pill, pal.bg2, 4.0);
-                    scene.text(
-                        cx + 4.0,
-                        y + 5.0,
-                        w.text,
-                        pal.fg1,
-                        code_size,
-                        17.0,
-                        true,
-                        FontWeight::Regular,
-                        false,
-                        None,
-                    );
-                    cx += pill_w;
-                    plain_start_x = cx;
-                } else {
-                    if plain_buf.is_empty() {
-                        if add_sp {
-                            cx += space_w;
+    for block in layout.iter() {
+        match block {
+            ProseBlock::Blank => y += tm.line_height,
+            ProseBlock::Lines(lines) => {
+                for line in lines {
+                    let mut end = x;
+                    for (span, code, sx, sw) in line {
+                        let cx = x + sx;
+                        if *code {
+                            scene.fill_rect(Rect::new(cx, y + 4.5, *sw, 17.0), pal.bg2, 4.0);
+                            scene.text(cx + 2.0, y + 5.0, span.as_str(), pal.fg1, PROSE_CODE_SIZE, 17.0, true, FontWeight::Regular, false, None);
+                        } else {
+                            scene.text(cx, y, span.as_str(), pal.fg1, tm.size, tm.line_height, false, FontWeight::Regular, false, None);
                         }
-                        plain_start_x = cx;
-                    } else if add_sp {
-                        plain_buf.push(' ');
+                        end = cx + sw;
                     }
-                    plain_buf.push_str(w.text);
-                    cx = plain_start_x + measurer.measure_width(&plain_buf, tm.size, false);
+                    last_line_end_x = end;
+                    last_line_y = y;
+                    y += tm.line_height;
                 }
             }
-            flush_plain(scene, &mut plain_buf, plain_start_x, y);
-            last_line_end_x = cx;
-            last_line_y = y;
-            y += tm.line_height;
+            ProseBlock::Code { lang, lines } => {
+                y += 6.0;
+                let h = CODE_BLOCK_PAD * 2.0 + (lines.len().max(1) as f32) * CODE_BLOCK_LINE_H;
+                let card = Rect::new(x, y, max_w, h);
+                scene.fill_rect(card, pal.well, R_CHIP);
+                scene.stroke_rect(card, pal.line, 1.0, R_CHIP, false);
+                if !lang.is_empty() {
+                    let meta_tm = TypeRole::mono_meta();
+                    let lw = measurer.measure_width(lang, meta_tm.size, true);
+                    scene.text(card.right() - 10.0 - lw, card.y + 4.0, lang.as_str(), pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+                }
+                scene.push_clip(card.inset(1.0, 1.0));
+                let lang_id = lang_from_path(&format!("x.{lang}"));
+                for (idx, line) in lines.iter().enumerate() {
+                    let ly = card.y + CODE_BLOCK_PAD + (idx as f32) * CODE_BLOCK_LINE_H;
+                    let mut tx = card.x + 12.0;
+                    for span in highlight_line(lang_id, line) {
+                        let seg = line.get(span.start..span.end).unwrap_or("");
+                        if !seg.is_empty() {
+                            scene.text(tx, ly, seg, syntax_color(span.kind, pal), mono_tm.size, CODE_BLOCK_LINE_H, true, FontWeight::Regular, false, None);
+                            tx += measurer.measure_width(seg, mono_tm.size, true);
+                        }
+                    }
+                }
+                scene.pop_clip();
+                y = card.bottom() + 6.0;
+                last_line_end_x = x;
+                last_line_y = card.bottom() - tm.line_height;
+            }
         }
     }
 
@@ -959,12 +998,30 @@ fn render_prose_block(
     y
 }
 
+fn render_step_detail(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    detail: &str,
+    x: f32,
+    mut y: f32,
+    w: f32,
+) -> f32 {
+    let tm = TypeRole::Ui.metrics();
+    for line in measurer.wrap_lines(detail, w.max(120.0), tm.size, false).iter().take(40) {
+        scene.text(x, y, line, pal.fg2, tm.size, tm.line_height, false, FontWeight::Regular, false, None);
+        y += tm.line_height;
+    }
+    y + 6.0
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_stream_card(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
     card_data: &StreamCard,
+    turn_node: i64,
     x: f32,
     y: f32,
     w: f32,
@@ -1134,21 +1191,25 @@ fn render_stream_card(
             code,
             has_image,
         } => {
-            let card = Rect::new(x, y, w, 82.0);
+            let cw = if code.is_empty() { 0.0 } else { measurer.measure_width(code, meta_tm.size, true) + 14.0 };
+            let reason_w = (w - 37.0 - 13.0 - cw).max(80.0);
+            let reason_lines = measurer.wrap_lines(reason, reason_w, 14.0, false);
+            let reason_h = 18.0 * reason_lines.len().max(1) as f32;
+            let card = Rect::new(x, y, w, 64.0 + reason_h);
             scene.fill_rect(card, pal.red_bg, R_CARD);
             scene.stroke_rect(card, pal.red_line, 1.0, R_CARD, false);
 
             let hy = card.y + 8.0;
             scene.icon(IconId::Warning, Rect::new(card.x + 13.0, hy + 3.0, 16.0, 16.0), pal.red, ICON_STROKE);
-            scene.text(card.x + 37.0, hy + 2.0, reason, pal.fg1, 14.0, 18.0, false, FontWeight::Medium, false, Some((w - 140.0).max(80.0)));
-
-            let cw = measurer.measure_width(code, meta_tm.size, true);
-            let raw_w = measurer.measure_width("Raw", 12.0, false);
-            scene.text(card.right() - 17.0 - raw_w, hy + 2.0, "Raw", pal.fg2, 12.0, 18.0, false, FontWeight::Regular, false, None);
-            scene.text(card.right() - 31.0 - raw_w - cw, hy + 1.5, code, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+            for (i, line) in reason_lines.iter().enumerate() {
+                scene.text(card.x + 37.0, hy + 2.0 + 18.0 * i as f32, line, pal.fg1, 14.0, 18.0, false, FontWeight::Medium, false, None);
+            }
+            if !code.is_empty() {
+                scene.text(card.right() - cw, hy + 1.5, code, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+            }
 
             // Recovery buttons
-            let by = hy + 32.0;
+            let by = hy + reason_h + 14.0;
             let mut bx = card.x + 13.0;
             let sw_label = "Switch model";
             let sw_w = 11.0 + 22.0 + measurer.measure_width(sw_label, ui_tm.size, false) + 28.0;
@@ -1168,7 +1229,7 @@ fn render_stream_card(
                 scene.stroke_rect(rm_r, pal.line2, 1.0, R_CHIP, false);
                 scene.icon(IconId::Retry, Rect::new(rm_r.x + 11.0, by + 6.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
                 scene.text(rm_r.x + 33.0, by + 5.0, rm_label, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-                hit(scene, rm_r, "error:remove_image_retry", "");
+                hit(scene, rm_r, "error:remove_image_retry", turn_node.to_string());
                 bx = rm_r.right() + 8.0;
             }
 
@@ -1179,7 +1240,7 @@ fn render_stream_card(
             scene.stroke_rect(ed_r, pal.line2, 1.0, R_CHIP, false);
             scene.icon(IconId::Pencil, Rect::new(ed_r.x + 11.0, by + 6.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
             scene.text(ed_r.x + 33.0, by + 5.0, ed_label, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-            hit(scene, ed_r, "error:edit_prompt", "");
+            hit(scene, ed_r, "error:edit_prompt", turn_node.to_string());
 
             card.bottom()
         }
@@ -1293,16 +1354,29 @@ fn wrap_lines(
 }
 
 #[cfg(test)]
-mod parse_prose_words_tests {
-    use super::parse_prose_words;
+mod prose_tests {
+    use super::{ProseBlock, inline_parts, layout_prose};
+    use vf_gpui::text::CachedTextMeasurer;
+    use vf_gpui::theme::Color;
 
     #[test]
-    fn terminates_on_unpaired_and_fenced_backticks() {
-        assert_eq!(parse_prose_words("`").len(), 1);
-        assert_eq!(parse_prose_words("```").len(), 1);
-        assert_eq!(parse_prose_words("```rust").len(), 1);
-        let words = parse_prose_words("我当前的运行目录是： ``` /Users/ds/Source ``` 结束");
-        assert!(!words.is_empty());
-        assert!(words.iter().any(|w| w.text.contains("/Users/ds/Source")));
+    fn inline_parts_terminate_on_unpaired_and_fenced_backticks() {
+        assert_eq!(inline_parts("`"), vec![("`", false)]);
+        assert_eq!(inline_parts("```"), vec![("```", false)]);
+        assert_eq!(inline_parts("a `b` c ` d"), vec![("a ", false), ("b", true), (" c `", false), (" d", false)]);
+    }
+
+    #[test]
+    fn chinese_wraps_inside_the_width_and_fences_become_code_blocks() {
+        let measurer = CachedTextMeasurer::new();
+        let text = format!("{}\n\n```rust\nfn main() {{}}\n```\n结束 `x` 。", "中".repeat(200));
+        let blocks = layout_prose(&measurer, &text, 300.0, Color::rgb(0, 0, 0));
+        let Some(ProseBlock::Lines(lines)) = blocks.first() else { panic!("paragraph first") };
+        assert!(lines.len() > 5);
+        for line in lines {
+            let w: f32 = line.iter().map(|span| span.3).sum();
+            assert!(w <= 300.5, "line width {w}");
+        }
+        assert!(blocks.iter().any(|b| matches!(b, ProseBlock::Code { lang, lines } if lang == "rust" && lines == &vec!["fn main() {}".to_owned()])));
     }
 }

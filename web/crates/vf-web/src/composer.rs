@@ -445,6 +445,15 @@ impl ComposerState {
         }
     }
 
+    pub fn clear_attachments(&mut self, session_uid: &str, branch_id: &str) {
+        if let Some(d) = self
+            .drafts
+            .get_mut(&(session_uid.to_owned(), branch_id.to_owned()))
+        {
+            d.attachments.clear();
+        }
+    }
+
     pub fn remove_attachment(&mut self, session_uid: &str, branch_id: &str, attachment_id: &str) {
         if let Some(draft) = self
             .drafts

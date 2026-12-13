@@ -14,6 +14,8 @@ use crate::ui::{block_hits, hit};
 pub enum RightStageMode {
     #[default]
     Closed,
+    /// Session details: model, workspace, permissions, context, tools, files and branches.
+    Details,
     Changes,
     Map,
     MemberPeek {
@@ -23,6 +25,13 @@ pub enum RightStageMode {
         plugin_id: String,
         view_id: String,
     },
+}
+
+/// One titled group of label and value rows in the session details drawer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetailSection {
+    pub title: String,
+    pub rows: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +78,7 @@ pub fn render_right_stage(
     changes: &[ChangedFileSummary],
     peek: Option<&MemberPeekData>,
     branch_names: &[(String, String, bool)],
+    details: &[DetailSection],
     now_ms: u64,
     maximized: bool,
 ) {
@@ -119,6 +129,13 @@ pub fn render_right_stage(
 
     match mode {
         RightStageMode::Closed => {}
+        RightStageMode::Details => {
+            scene.text(lx, cy - ui_tm.line_height * 0.5, "Details", pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Semibold, false, None);
+            let body = Rect::new(rect.x, head.bottom(), rect.w, (rect.bottom() - head.bottom()).max(0.0));
+            scene.push_clip(body);
+            render_details_body(scene, pal, measurer, details, body);
+            scene.pop_clip();
+        }
         RightStageMode::MemberPeek { session_uid } => {
             let name = peek.map_or("worker", |p| p.name.as_str());
             let badge = peek.map_or("copy", |p| p.badge.as_str());
@@ -829,4 +846,36 @@ fn draw_icon_btn(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, icon: 
     scene.mark_hit_styled(action);
     scene.icon(icon, Rect::new(rect.x + 6.0, rect.y + 6.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
     hit(scene, rect, action, "");
+}
+
+fn render_details_body(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    sections: &[DetailSection],
+    body: Rect,
+) {
+    let meta_tm = TypeRole::Meta.metrics();
+    let ui_tm = TypeRole::Ui.metrics();
+    let label_w = 96.0;
+    let x = body.x + 17.0;
+    let value_x = x + label_w;
+    let value_w = (body.right() - 16.0 - value_x).max(80.0);
+    let mut y = body.y + 14.0;
+    for section in sections {
+        scene.text(x, y, &section.title, pal.fg3, meta_tm.size, meta_tm.line_height, false, FontWeight::Medium, false, None);
+        y += meta_tm.line_height + 4.0;
+        for (label, value) in &section.rows {
+            scene.text(x, y, label, pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, Some(label_w - 8.0));
+            let lines = measurer.wrap_lines(value, value_w, ui_tm.size, false);
+            for (i, line) in lines.iter().take(6).enumerate() {
+                scene.text(value_x, y + i as f32 * ui_tm.line_height, line, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, Some(value_w));
+            }
+            y += ui_tm.line_height * lines.len().clamp(1, 6) as f32 + 4.0;
+        }
+        y += 12.0;
+        if y > body.bottom() {
+            break;
+        }
+    }
 }

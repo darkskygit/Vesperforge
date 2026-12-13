@@ -261,6 +261,13 @@ pub struct Ack {
     pub result: Option<Value>,
 }
 
+/// Why the latest run of a branch failed, so a reload still shows the reason.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RunFailure {
+    pub run: i64,
+    pub message: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct RunView {
     pub id: i64,
@@ -361,6 +368,9 @@ pub struct PathSnapshot {
     pub nodes: Vec<Node>,
     /// The active run, if any.
     pub run: Option<RunView>,
+    /// The latest run of the branch when it failed, with the error the kernel logged for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<RunFailure>,
     pub approvals: Vec<ApprovalView>,
     /// The built-in host's permission settings, when available.
     pub permissions: Option<PermissionsView>,
@@ -2299,6 +2309,21 @@ impl SessionKernel {
                 wait_for.extend(driver::subtask::wait_for(conn, s.id, run.id)?);
             }
             let approvals = driver::subtask::approvals(conn, s.id, addr)?;
+            let failure = conn
+                .query_row(
+                    "SELECT r.id, (SELECT json_extract(payload_json, '$.ev.message') FROM change_log
+                        WHERE session_id = ?1 AND json_extract(payload_json, '$.run') = r.id
+                        AND json_extract(payload_json, '$.ev.type') = 'error' ORDER BY seq DESC LIMIT 1)
+                     FROM run r WHERE r.session_id = ?1 AND r.branch_id = ?2 AND r.status = 'failed'
+                     AND r.id = (SELECT MAX(id) FROM run WHERE session_id = ?1 AND branch_id = ?2)",
+                    params![s.id, addr.branch],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .optional()?
+                .map(|(run, message)| RunFailure {
+                    run,
+                    message: message.unwrap_or_else(|| "The run failed.".to_owned()),
+                });
             let mut stmt = conn.prepare_cached(
                 "SELECT seq, op_id, status, reason, applied_node_id FROM steer_queue WHERE run_id =
                  (SELECT MAX(id) FROM run WHERE session_id = ?1 AND branch_id = ?2) ORDER BY seq",
@@ -2365,6 +2390,7 @@ impl SessionKernel {
                     view_revision: last_seq + 1,
                     nodes,
                     run,
+                    failure,
                     approvals,
                     permissions: None,
                     models: self

@@ -7,10 +7,6 @@ use vf_gpui::layout::Rect;
 
 use crate::state::{SessionPage, SessionStatus, SessionSummary};
 
-const ROW_H: f32 = 50.0;
-const GROUP_H: f32 = 28.0;
-const ROW_INSET: f32 = 8.0;
-/// Space below the last row, so it clears the rounded bottom of a drawer.
 /// How often the list refreshes while another session runs or waits for a person.
 pub const LIVE_REFRESH_MS: u64 = 10_000;
 
@@ -49,6 +45,8 @@ pub struct SessionListView {
     /// Branch this browser last showed for each session.
     pub branch_of: BTreeMap<String, String>,
     pub list_rect: Rect,
+    /// Rectangle of each row the rail drew in its last frame.
+    pub row_rects: Vec<(String, Rect)>,
     pub scroll_y: f32,
     pub max_scroll_y: f32,
 }
@@ -158,62 +156,6 @@ impl SessionListView {
 }
 
 
-
-/// Rows grouped by workspace in first-shown order. The open session's group comes first.
-fn groups<'a>(
-    view: &'a SessionListView,
-    current: Option<&str>,
-) -> Vec<(&'a str, Vec<&'a SessionSummary>)> {
-    let mut out: Vec<(&str, Vec<&SessionSummary>)> = Vec::new();
-    for uid in &view.order {
-        let Some(row) = view.row(uid) else {
-            continue;
-        };
-        match out.iter_mut().find(|(ws, _)| *ws == row.workspace.as_str()) {
-            Some((_, rows)) => rows.push(row),
-            None => out.push((row.workspace.as_str(), vec![row])),
-        }
-    }
-    if let Some(at) = current.and_then(|uid| {
-        out.iter()
-            .position(|(_, rows)| rows.iter().any(|row| row.uid == uid))
-    }) {
-        let group = out.remove(at);
-        out.insert(0, group);
-    }
-    out
-}
-
-/// Renders the list inside `bounds` and records where it is for hover tracking.
-#[allow(clippy::too_many_arguments)]
-
-
-/// Draws the end of the first line and returns its width.
-#[allow(clippy::too_many_arguments)]
-
-
-
-/// Rectangle of the title line of `uid`, for the rename field.
-pub fn title_rect(view: &SessionListView, current: Option<&str>, uid: &str) -> Option<Rect> {
-    let bounds = view.list_rect;
-    let mut y = bounds.y - view.scroll_y;
-    for (_, rows) in groups(view, current) {
-        y += GROUP_H;
-        for row in rows {
-            if row.uid == uid {
-                return Some(Rect::new(
-                    bounds.x + ROW_INSET + 8.0,
-                    y + 4.0,
-                    bounds.w - 2.0 * ROW_INSET - 16.0,
-                    24.0,
-                ));
-            }
-            y += ROW_H + 2.0;
-        }
-        y += 6.0;
-    }
-    None
-}
 
 #[cfg(test)]
 mod tests {

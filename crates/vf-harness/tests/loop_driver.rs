@@ -685,9 +685,15 @@ async fn model_budget_prevents_an_alternate_from_repeating_forever() {
     let error = fixture
         .next_matching(|event| matches!(event, ServerEvent::Error { .. }))
         .await;
-    assert!(matches!(error, ServerEvent::Error { code, .. } if code == "driver_budget"));
+    let ServerEvent::Error { code, message, .. } = error else {
+        unreachable!("matched an error")
+    };
+    assert_eq!(code, "driver_budget");
     assert_eq!(fixture.end().await, RunPhase::Failed);
     assert_eq!(fixture.model_calls(), 64);
+    // A reload still shows why the latest run failed.
+    let failure = fixture.kernel.snapshot(&fixture.addr).unwrap().failure.unwrap();
+    assert_eq!(failure.message, message);
 }
 
 #[tokio::test]

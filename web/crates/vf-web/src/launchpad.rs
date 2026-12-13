@@ -86,7 +86,9 @@ pub fn render_launchpad(
 ) -> Rect {
     let (axis_x, axis_w) = single_axis_bounds(stage.x, stage.w, narrow);
     let deck_h = 105.5;
-    let total_h = 42.0 + deck_h + if starters.is_empty() { 0.0 } else { 44.0 } + if models.is_empty() { 0.0 } else { 68.0 };
+    // The starter and model rows arrive with the session list and the branch snapshot. Their
+    // space is always reserved, so the deck holds still while they load.
+    let total_h = 42.0 + deck_h + 44.0 + 68.0;
     let center_y = stage.y + stage.h * 0.46;
     let top_y = (center_y - total_h * 0.5).max(stage.y + 24.0);
 

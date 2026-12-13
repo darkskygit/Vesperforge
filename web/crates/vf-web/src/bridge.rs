@@ -6,7 +6,7 @@ use vf_harness_proto::tree::NodeKind;
 use crate::app::sessions::SessionListView;
 use crate::app::team::TeamState;
 use crate::composer::{BUILTIN_SLASH_COMMANDS, ProjectSlashCommand};
-use crate::inspector::{ChangedFileSummary, DiffPreviewLine, MemberPeekData};
+use crate::inspector::{ChangedFileSummary, DetailSection, DiffPreviewLine, MemberPeekData};
 use crate::launchpad::{LaunchpadModelItem, ModelResidency, StarterAction};
 use crate::palette::{PaletteGroup, PaletteItem};
 use crate::pulse::{PulseState, TelemetryTracker};
@@ -190,14 +190,9 @@ pub fn build_stream_turns(
                 if let Some(prev) = current.take() {
                     turns.push(prev);
                 }
-                let sibs = node.parent_id.map_or(1, |pid| {
-                    state
-                        .nodes
-                        .values()
-                        .filter(|n| n.parent_id == Some(pid))
-                        .count()
-                        .max(1)
-                });
+                let (sib_idx, sibs) = state
+                    .inline_fork_info(node.id)
+                    .map_or((1, 1), |(pos, total, _)| (pos.max(1), total.max(1)));
                 let attachments = node
                     .blobs
                     .iter()
@@ -218,7 +213,7 @@ pub fn build_stream_turns(
                     picked_up: false,
                     prompt: node.body.clone(),
                     attachments,
-                    sibling_idx: 1,
+                    sibling_idx: sib_idx,
                     sibling_total: sibs,
                     steps: Vec::new(),
                     prose: String::new(),
@@ -235,13 +230,33 @@ pub fn build_stream_turns(
                         thought_s: Some(1),
                         read_count: 0,
                         node_id: node.id,
+                        detail: node.body.clone(),
                     });
                 }
             }
             NodeKind::ToolCall => {
                 if let Some(turn) = current.as_mut() {
                     if let Some(exec) = state.execs.get(&node.id) {
-                        if let Some(cmd) = exec_command_str(exec) {
+                        if let Some(approval) = &exec.pending_approval {
+                            let who = exec
+                                .approval_source
+                                .as_ref()
+                                .map_or_else(|| exec.tool_name.clone(), |s| format!("subtask {}", s.addr.branch));
+                            let cmd = exec_command_str(exec).unwrap_or_else(|| {
+                                exec.record
+                                    .final_args
+                                    .as_ref()
+                                    .map_or_else(|| exec.tool_name.clone(), ToString::to_string)
+                            });
+                            turn.is_approval = true;
+                            turn.cards.push(StreamCard::Approval {
+                                approval_id: format!("{}:{}", approval.call_node_id, approval.fingerprint),
+                                who,
+                                scope_tags: vec![exec.tool_name.clone()],
+                                command: cmd,
+                                armed: true,
+                            });
+                        } else if let Some(cmd) = exec_command_str(exec) {
                             let tail = exec
                                 .raw_output
                                 .lines()
@@ -271,25 +286,6 @@ pub fn build_stream_turns(
                                 more_lines: 0,
                                 expanded: expanded_diffs.contains(&path),
                             });
-                        } else if let Some(approval) = &exec.pending_approval {
-                            let who = exec
-                                .approval_source
-                                .as_ref()
-                                .map_or_else(|| exec.tool_name.clone(), |s| format!("subtask {}", s.addr.branch));
-                            let cmd = exec_command_str(exec).unwrap_or_else(|| {
-                                exec.record
-                                    .final_args
-                                    .as_ref()
-                                    .map_or_else(|| exec.tool_name.clone(), ToString::to_string)
-                            });
-                            turn.is_approval = true;
-                            turn.cards.push(StreamCard::Approval {
-                                approval_id: format!("{}:{}", approval.call_node_id, approval.fingerprint),
-                                who,
-                                scope_tags: vec![exec.tool_name.clone()],
-                                command: cmd,
-                                armed: true,
-                            });
                         } else if exec.is_error || exec.sandbox_failure.is_some() || exec.denial_reason.is_some() {
                             let reason = exec
                                 .denial_reason
@@ -303,15 +299,23 @@ pub fn build_stream_turns(
                                 has_image: false,
                             });
                         } else if classify_tool(&exec.tool_name).is_some() {
-                            if let Some(StreamStepRow::ThoughtAndReads { read_count, .. }) =
+                            let what = exec_changed_path(exec)
+                                .or_else(|| exec_command_str(exec))
+                                .unwrap_or_else(|| exec.tool_name.clone());
+                            if let Some(StreamStepRow::ThoughtAndReads { read_count, detail, .. }) =
                                 turn.steps.last_mut()
                             {
                                 *read_count += 1;
+                                if !detail.is_empty() {
+                                    detail.push('\n');
+                                }
+                                detail.push_str(&what);
                             } else {
                                 turn.steps.push(StreamStepRow::ThoughtAndReads {
                                     thought_s: None,
                                     read_count: 1,
                                     node_id: node.id,
+                                    detail: what,
                                 });
                             }
                         }
@@ -325,6 +329,7 @@ pub fn build_stream_turns(
                                 thought_s: None,
                                 read_count: 1,
                                 node_id: node.id,
+                                detail: String::new(),
                             });
                         }
                     }
@@ -345,6 +350,15 @@ pub fn build_stream_turns(
     }
 
     if let Some(mut last) = current.take() {
+        if !is_running && let Some((_, message)) = state.run_failures.get(active_bid) {
+            let (code, reason) = split_error_code(message);
+            last.is_error = true;
+            last.cards.push(StreamCard::ErrorRecovery {
+                reason,
+                code,
+                has_image: !last.attachments.is_empty(),
+            });
+        }
         if is_running && let Some(run) = active_run {
             last.is_live = true;
             if !run.streaming_text.is_empty() {
@@ -369,6 +383,19 @@ pub fn build_stream_turns(
     }
 
     turns
+}
+
+/// Splits `model: HTTP 501: reason` into the status code shown at the card's right and the
+/// reason shown in full.
+fn split_error_code(message: &str) -> (String, String) {
+    let rest = message.strip_prefix("model: ").unwrap_or(message);
+    if let Some(after) = rest.strip_prefix("HTTP ")
+        && let Some((status, reason)) = after.split_once(": ")
+        && status.chars().all(|c| c.is_ascii_digit())
+    {
+        return (format!("HTTP {status}"), reason.to_owned());
+    }
+    (String::new(), rest.to_owned())
 }
 
 enum StepMerge {
@@ -654,3 +681,134 @@ fn format_ctx_short(tokens: u64) -> String {
 /// Unused helper keep-alive for DiffPreviewLine import.
 #[allow(dead_code)]
 fn _keep_diff_preview(_: DiffPreviewLine) {}
+
+fn tokens_label(n: u64) -> String {
+    crate::composer::format_tokens(n)
+}
+
+/// Builds the session details drawer from the real session state.
+pub fn build_session_details(state: &ClientState, workspace: &str) -> Vec<DetailSection> {
+    let row = |label: &str, value: String| (label.to_owned(), value);
+    let mut out = Vec::new();
+
+    let mut model = Vec::new();
+    if let Some(sel) = &state.model_selection {
+        model.push(row("Model", sel.model.clone()));
+        if !sel.effort.is_empty() {
+            model.push(row("Effort", sel.effort.clone()));
+        }
+    } else if let Some(ctx) = state.context.as_ref().filter(|c| !c.model.is_empty()) {
+        model.push(row("Model", ctx.model.clone()));
+    }
+    if !state.models.is_empty() {
+        model.push(row(
+            "Available",
+            state.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>().join(", "),
+        ));
+    }
+    if let Some(run) = state.active_branch_id().and_then(|b| state.active_runs.get(b)) {
+        model.push(row("Run", format!("{:?}", run.phase).to_lowercase()));
+    }
+    out.push(DetailSection { title: "Model".to_owned(), rows: model });
+
+    let mut context = Vec::new();
+    if let Some(ctx) = &state.context {
+        match (ctx.used, ctx.window) {
+            (Some(used), Some(win)) if win > 0 => context.push(row(
+                "Used",
+                format!("{} of {} ({}%)", tokens_label(used), tokens_label(win), used * 100 / win),
+            )),
+            (Some(used), _) => context.push(row("Used", tokens_label(used))),
+            _ => {}
+        }
+        if let Some(eff) = ctx.effective {
+            context.push(row("Hand off at", tokens_label(eff)));
+        }
+    }
+    if let Some(u) = &state.usage_detail {
+        for (label, value) in [
+            ("Input", u.input_tokens),
+            ("Output", u.output_tokens),
+            ("Cache read", u.cache_read_tokens),
+            ("Cache write", u.cache_write_tokens),
+        ] {
+            if let Some(v) = value {
+                context.push(row(label, tokens_label(v)));
+            }
+        }
+    }
+    if !context.is_empty() {
+        out.push(DetailSection { title: "Context".to_owned(), rows: context });
+    }
+
+    let mut ws = Vec::new();
+    if !workspace.is_empty() {
+        ws.push(row("Workspace", workspace.to_owned()));
+    }
+    if let Some(p) = &state.permissions {
+        ws.push(row(
+            "Approval",
+            match p.mode {
+                crate::state::PermissionMode::Ask => "Ask".to_owned(),
+                crate::state::PermissionMode::FullAccess => "Full access".to_owned(),
+            },
+        ));
+        ws.push(row("Sandbox", sandbox_label(p.sandbox).to_owned()));
+        ws.push(row("Network", if p.allow_network { "Allowed" } else { "Blocked" }.to_owned()));
+    }
+    if state.safe_mode {
+        ws.push(row("Mode", "Safe mode".to_owned()));
+    }
+    out.push(DetailSection { title: "Workspace".to_owned(), rows: ws });
+
+    let mut tools: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for exec in state.execs.values() {
+        *tools.entry(exec.tool_name.as_str()).or_default() += 1;
+    }
+    let mut tool_rows: Vec<(String, String)> = tools
+        .into_iter()
+        .map(|(name, n)| (name.to_owned(), format!("{n} calls")))
+        .collect();
+    for plugin in state.plugin_registrations.values() {
+        tool_rows.push((
+            plugin.plugin_id.clone(),
+            if plugin.disabled { "Plugin, off" } else { "Plugin" }.to_owned(),
+        ));
+    }
+    if !tool_rows.is_empty() {
+        out.push(DetailSection { title: "Tools and plugins".to_owned(), rows: tool_rows });
+    }
+
+    let (_, files) = build_changes(state);
+    if !files.is_empty() {
+        out.push(DetailSection {
+            title: "Files".to_owned(),
+            rows: files.into_iter().map(|f| (f.status_char.to_string(), f.path)).collect(),
+        });
+    }
+
+    let active = state.active_branch_id().unwrap_or("main");
+    let nodes = state.active_branch_path().len();
+    let branch_rows = state
+        .branches
+        .iter()
+        .map(|(id, b)| {
+            (
+                if id == active { "Current".to_owned() } else { "Branch".to_owned() },
+                if id == active { format!("{} ({nodes} nodes)", b.name) } else { b.name.clone() },
+            )
+        })
+        .collect::<Vec<_>>();
+    if !branch_rows.is_empty() {
+        out.push(DetailSection { title: "Branches".to_owned(), rows: branch_rows });
+    }
+    out
+}
+
+fn sandbox_label(mode: vf_harness_proto::ext::SandboxMode) -> &'static str {
+    match mode {
+        vf_harness_proto::ext::SandboxMode::ReadOnly => "Read only",
+        vf_harness_proto::ext::SandboxMode::WorkspaceWrite => "Workspace write",
+        vf_harness_proto::ext::SandboxMode::DangerFullAccess => "Full access",
+    }
+}

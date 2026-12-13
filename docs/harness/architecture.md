@@ -713,7 +713,7 @@ stay independent of HTTP and ACP.
 | `snapshot(addr)` | Committed path, active run, pending approvals, wait edges and steer receipts |
 
 - **Durable approvals**. A guard vote of `AskHuman` writes `exec.state = 'awaiting'`, parks the run and emits `ApprovalRequested`. `Resolve` compares the stored fingerprint and settles the approval once, in the process driving the run. `Allow` changes `awaiting` to `approved`. Launch and its intent check follow separately.
-- **Wait edges and approval sources**. A path snapshot carries `wait_for`, the wait edges of the branch's active run. An edge exists only while the run is parked on a wait the kernel recorded: `user` when the driver parked for input (the run keeps its `resume_turn_key`), `approval` for each tool call that waits for a human decision (`request_id` is the call node, and a sandbox exception offer counts in the process that holds it), and `join` for the subtask the run waits on (`target` is the subtask branch). A running run or an idle branch has no edges. Each pending approval names its `source`: the branch and run of the call that asked, and the principal the guard saw, so a subtask approval shown on a parked ancestor still points at the subtask. `run.principal` is the same principal for the run itself. All of these come from committed rows, so a reload shows the same values.
+- **Wait edges and approval sources**. A path snapshot carries `wait_for`, the wait edges of the branch's active run. An edge exists only while the run is parked on a wait the kernel recorded: `user` when the driver parked for input (the run keeps its `resume_turn_key`), `approval` for each tool call that waits for a human decision (`request_id` is the call node, and a sandbox exception offer counts in the process that holds it), and `join` for the subtask the run waits on (`target` is the subtask branch). A running run or an idle branch has no edges. Each pending approval names its `source`: the branch and run of the call that asked, and the principal the guard saw, so a subtask approval shown on a parked ancestor still points at the subtask. `run.principal` is the same principal for the run itself. All of these come from committed rows, so a reload shows the same values. When the latest run of the branch failed, the snapshot also carries `failure`: that run and the message of the `Error` event the kernel logged for it, so a reload shows why it failed.
 - **Moving a head during an active turn**. `MoveHead` away from the active run's tail frees the
   branch at once. A `running` run becomes `fenced`. For a `parked` run, the kernel applies
   interruption to its linked descendants first, then to the run itself. In the same transaction,
@@ -865,7 +865,14 @@ from the checkout instead.
 ```sh
 node tools/harness_web_e2e.mjs --harness-bin target/release/vesperforge-harness
 node web/harness_slash_e2e.mjs --harness-bin target/release/vesperforge-harness
+node tools/harness_interaction_e2e.mjs --harness-bin target/release/vesperforge-harness
 ```
+
+The interaction check clicks each workbench control against a fixture model, reads a failed
+session and a reply with Chinese prose and a fenced code block, and hashes the pixels under a
+still pointer over each control for 600 ms. Every frame after the first 150 ms must match.
+Add `--shots DIR` to save PNGs of the menus and drawers it opens, and `--report FILE` to keep
+its result lines.
 
 Add `--screenshots-dir DIR` to either check to save PNGs of the session or
 slash menu. Set `TMPDIR=/tmp` if Chromium needs a shorter Unix socket path.

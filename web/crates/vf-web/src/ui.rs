@@ -131,7 +131,11 @@ pub fn mono_label(
 pub fn hit(scene: &mut SceneBuilder, rect: Rect, action: &str, payload: impl Into<String>) {
     let payload = payload.into();
     scene.push_hit(HitRegion {
-        id: format!("{action}:{payload}"),
+        id: if payload.is_empty() {
+            action.to_owned()
+        } else {
+            format!("{action}:{payload}")
+        },
         rect,
         cursor: CursorKind::Pointer,
         action: action.to_owned(),

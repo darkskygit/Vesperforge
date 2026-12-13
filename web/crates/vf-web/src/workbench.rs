@@ -24,7 +24,7 @@ use crate::tokens::{
     INSPECTOR_DEFAULT_W, INSPECTOR_MAX_W, INSPECTOR_MIN_W, NARROW_BREAKPOINT, Palette2026,
     RAIL_WIDTH, RectExt, TOPBAR_H, TOPBAR_H_NARROW, TypeRole, single_axis_bounds,
 };
-use crate::topbar::{TopbarChanges, render_topbar};
+use crate::topbar::render_topbar;
 use crate::stream::render_work_stream;
 
 /// Renders the 2026 Single-Axis Local-Engine Workbench frame.
@@ -109,6 +109,9 @@ pub fn render_workbench_frame(
         || app.create_team_dialog.open
         || app.copy_member_dialog.open
         || (narrow && app.panels.drawer_left_open);
+    // Until the branch snapshot arrives there is no session to send to, so the composer takes no
+    // input instead of dropping it.
+    let composer_blocked = overlay_obscuring || app.address_loading;
 
     let mut scene = SceneBuilder::new(vw, vh, dpr);
     scene.set_cursor(app.current_cursor);
@@ -240,6 +243,7 @@ pub fn render_workbench_frame(
         &changes_summary,
         rail_open || (narrow && app.panels.drawer_left_open),
         matches!(active_right, RightStageMode::Changes),
+        matches!(active_right, RightStageMode::Details),
         map_popover_open,
         Rect::new(left_w, 0.0, vw - left_w, topbar_h),
         vw,
@@ -263,7 +267,7 @@ pub fn render_workbench_frame(
         app.inspector_w.clamp(INSPECTOR_MIN_W, INSPECTOR_MAX_W)
     };
     let drawer_t = if !narrow && (right_open || app.drawer_anim.is_active(app.now_ms, app.reduced_motion)) {
-        if right_open && !matches!(active_right, RightStageMode::Changes) {
+        if right_open && !matches!(active_right, RightStageMode::Changes | RightStageMode::Details) {
             1.0
         } else {
             app.drawer_anim.progress(right_open, app.now_ms, app.reduced_motion)
@@ -308,10 +312,18 @@ pub fn render_workbench_frame(
                 ("fix-timeout".to_owned(), "fix-timeout".to_owned(), true),
             ];
         }
+        if right_open {
+            app.last_drawer_mode = active_right.clone();
+        }
         let render_mode = if right_open {
             active_right.clone()
         } else {
-            RightStageMode::Changes
+            app.last_drawer_mode.clone()
+        };
+        let details = if matches!(render_mode, RightStageMode::Details) {
+            crate::bridge::build_session_details(&app.state, &app.current_workspace().unwrap_or_default())
+        } else {
+            Vec::new()
         };
         let slide_dx = (1.0 - drawer_t) * drawer_target_w;
         render_right_stage(
@@ -323,6 +335,7 @@ pub fn render_workbench_frame(
             &changed_files,
             peek_data.as_ref(),
             &branch_names,
+            &details,
             app.now_ms,
             app.inspector_maximized,
         );
@@ -385,7 +398,7 @@ pub fn render_workbench_frame(
             &models,
             narrow,
         );
-        let vm = build_deck_vm(app, PulseState::Idle, draft_text.clone(), overlay_obscuring, false);
+        let vm = build_deck_vm(app, PulseState::Idle, draft_text.clone(), composer_blocked, false);
         render_command_deck(
             &mut scene,
             &pal,
@@ -482,7 +495,10 @@ pub fn render_workbench_frame(
             effective_scroll_y,
             &bento,
             &turns,
-            app.hovered_hit_id.as_deref(),
+            app.hovered_turn,
+            app.turn_menu,
+            &app.expanded_steps,
+            &mut app.turn_tops,
             app.now_ms,
             narrow,
             bottom_pad,
@@ -493,7 +509,7 @@ pub fn render_workbench_frame(
             height: total_h,
         }];
 
-        let vm = build_deck_vm(app, draw_pulse, draft_text.clone(), overlay_obscuring, has_team);
+        let vm = build_deck_vm(app, draw_pulse, draft_text.clone(), composer_blocked, has_team);
         render_command_deck(
             &mut scene,
             &pal,
@@ -788,7 +804,7 @@ pub fn render_workbench_frame(
         scene: frame,
         composer_text: draft_text,
         composer_placeholder: placeholder,
-        composer_disabled: overlay_obscuring,
+        composer_disabled: composer_blocked,
         composer_theme: ComposerDomTheme {
             foreground: pal.fg1.to_hex(),
             muted_foreground: pal.fg3.to_hex(),
@@ -891,11 +907,29 @@ fn build_deck_vm(
         placeholder,
         running,
         is_team,
-        recipient_label: is_team.then(|| "@Lead".to_owned()),
+        recipient_label: is_team.then(|| {
+            let picked: Vec<String> = app
+                .team
+                .as_ref()
+                .map(|t| {
+                    t.recipient_chips()
+                        .into_iter()
+                        .filter(|c| c.selected)
+                        .map(|c| format!("@{}", c.label))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if picked.is_empty() { "@Lead".to_owned() } else { picked.join(" ") }
+        }),
         model_name,
         model_effort,
         model_residency: ModelResidency::Hot {
-            context_label: "1M".to_owned(),
+            context_label: app
+                .state
+                .context
+                .as_ref()
+                .and_then(|c| c.window)
+                .map_or_else(String::new, crate::composer::format_tokens),
         },
         permission_label: perm_label,
         external_enabled: {
@@ -912,8 +946,69 @@ fn build_deck_vm(
         context_fraction: ctx_frac,
         handoff_fraction: handoff_frac,
         context_popover_open: app.composer.usage_popover_open,
+        context_window: app.state.context.as_ref().and_then(|c| c.window),
+        menu: build_deck_menu(app, is_team),
         disabled,
     }
+}
+
+fn build_deck_menu(app: &VfWebApp, is_team: bool) -> Option<crate::deck::DeckMenu> {
+    use crate::deck::{DeckMenu, DeckMenuItem, DeckMenuKind};
+    let item = |label: &str, detail: Option<String>, checked: bool, action: Option<(&str, &str)>| DeckMenuItem {
+        label: label.to_owned(),
+        detail,
+        checked,
+        action: action.map(|(a, p)| (a.to_owned(), p.to_owned())),
+    };
+    if is_team && app.recipient_menu_open {
+        let chips = app.team.as_ref().map(|t| t.recipient_chips()).unwrap_or_default();
+        return Some(DeckMenu {
+            kind: DeckMenuKind::Recipient,
+            items: chips
+                .iter()
+                .map(|c| item(&format!("@{}", c.label), None, c.selected, Some(("team:toggle_recipient", &c.target))))
+                .collect(),
+        });
+    }
+    if app.composer.model_menu_open && !is_team {
+        let selected = app.state.model_selection.as_ref();
+        let current = selected.map_or("", |s| s.model.as_str());
+        let mut items: Vec<DeckMenuItem> = app
+            .state
+            .models
+            .iter()
+            .map(|m| item(&m.id, None, m.id == current, Some(("composer:select_model", &m.id))))
+            .collect();
+        if items.is_empty() && !current.is_empty() {
+            items.push(item(current, None, true, None));
+        }
+        if let Some(model) = app.state.models.iter().find(|m| m.id == current) {
+            let effort = selected.map_or("", |s| s.effort.as_str());
+            for e in &model.efforts {
+                items.push(item(e, Some("effort".to_owned()), e == effort, Some(("composer:select_effort", e))));
+            }
+        }
+        return Some(DeckMenu { kind: DeckMenuKind::Model, items });
+    }
+    if app.permission_menu_open {
+        let perms = app.state.permissions.as_ref();
+        let full = perms.is_some_and(|p| p.mode == crate::state::PermissionMode::FullAccess);
+        let fixed = Some("set at launch".to_owned());
+        let mut items = vec![
+            item("Ask", if full { fixed.clone() } else { None }, !full, (!full).then_some(("composer:permission_current", ""))),
+            item("Full access", if full { None } else { fixed }, full, full.then_some(("composer:permission_current", ""))),
+        ];
+        if let Some(p) = perms {
+            let sandbox = match p.sandbox {
+                vf_harness_proto::ext::SandboxMode::ReadOnly => "Read only",
+                vf_harness_proto::ext::SandboxMode::WorkspaceWrite => "Workspace write",
+                vf_harness_proto::ext::SandboxMode::DangerFullAccess => "No sandbox",
+            };
+            items.push(item(sandbox, Some(if p.allow_network { "network on".to_owned() } else { "network off".to_owned() }), false, None));
+        }
+        return Some(DeckMenu { kind: DeckMenuKind::Permission, items });
+    }
+    None
 }
 
 #[cfg(feature = "visual-fixture")]
@@ -1020,6 +1115,8 @@ fn render_deck_states_showcase(
             context_fraction: if is_loading { 0.0 } else { 0.31 },
             handoff_fraction: 0.60,
             context_popover_open: false,
+            context_window: None,
+            menu: None,
             disabled: true,
         };
         render_command_deck(scene, pal, measurer, stage, deck_rect, &vm, false, now_ms, narrow);
@@ -1036,24 +1133,41 @@ fn render_top_right_toast(
     topbar_h: f32,
 ) {
     let ui_tm = TypeRole::Ui.metrics();
-    let tw = (measurer.measure_width(text, ui_tm.size, false) + 28.0).min(360.0);
-    let r = Rect::new(vw - 16.0 - tw, topbar_h + 12.0, tw, 34.0);
+    let close_w = 24.0;
+    let max_text_w = (vw - 32.0 - 28.0 - close_w).clamp(120.0, 440.0);
+    let lines = measurer.wrap_lines(text, max_text_w, ui_tm.size, false);
+    let text_w = lines
+        .iter()
+        .map(|l| measurer.measure_width(l, ui_tm.size, false))
+        .fold(0.0_f32, f32::max);
+    let tw = text_w + 28.0 + close_w;
+    let th = 16.0 + ui_tm.line_height * lines.len().max(1) as f32;
+    let r = Rect::new(vw - 16.0 - tw, topbar_h + 12.0, tw, th);
     scene.shadow(r, 8.0, 6.0, 20.0, pal.shadow_float);
     scene.glass(r, 8.0, GlassTier::Thick);
     scene.stroke_rect(r, pal.line2, 1.0, 8.0, false);
-    scene.text(
-        r.x + 14.0,
-        r.y + 8.0,
-        text,
-        pal.fg1,
-        ui_tm.size,
-        ui_tm.line_height,
-        false,
-        FontWeight::Regular,
-        false,
-        Some(tw - 28.0),
+    for (i, line) in lines.iter().enumerate() {
+        scene.text(
+            r.x + 14.0,
+            r.y + 8.0 + ui_tm.line_height * i as f32,
+            line,
+            pal.fg1,
+            ui_tm.size,
+            ui_tm.line_height,
+            false,
+            FontWeight::Regular,
+            false,
+            None,
+        );
+    }
+    let close = Rect::new(r.right() - close_w - 6.0, r.y + 6.0, close_w, close_w);
+    scene.icon(
+        vf_gpui::scene::IconId::X,
+        Rect::new(close.x + 5.0, close.y + 5.0, 14.0, 14.0),
+        pal.fg2,
+        vf_gpui::scene::ICON_STROKE,
     );
-    let _ = (CursorKind::Pointer, Color::rgb(0, 0, 0), TopbarChanges::default());
+    crate::ui::hit(scene, close, "toast:dismiss", "");
 }
 
 #[cfg(all(test, feature = "visual-fixture"))]

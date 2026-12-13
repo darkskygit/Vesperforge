@@ -338,6 +338,9 @@ pub struct PathSnapshot {
     pub nodes: Vec<Node>,
     #[serde(default)]
     pub run: Option<PathRunView>,
+    /// The latest run of the branch when it failed, with the logged reason.
+    #[serde(default)]
+    pub failure: Option<PathRunFailure>,
     #[serde(default)]
     pub approvals: Vec<PathApprovalView>,
     /// What the active run waits for while it is parked.
@@ -516,6 +519,12 @@ pub struct PathRunView {
     pub turn_key: Option<String>,
     #[serde(default)]
     pub resume_turn_key: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathRunFailure {
+    pub run: i64,
+    pub message: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -804,6 +813,10 @@ pub enum ClientIntent {
     },
     CopyText {
         text: String,
+    },
+    /// Asks the model backend to load `model` before the first prompt needs it.
+    WarmModel {
+        model: String,
     },
     NavigateUrl {
         url: String,
@@ -1335,6 +1348,7 @@ impl ClientIntent {
             | Self::DispatchAction(..)
             | Self::OpenTarget { .. }
             | Self::CopyText { .. }
+            | Self::WarmModel { .. }
             | Self::NavigateUrl { .. }
             | Self::SetStageLayout { .. }
             | Self::FetchCompareSnapshot { .. }
@@ -1441,6 +1455,9 @@ pub struct ClientState {
     pub rollback_save_open: BTreeSet<i64>,
     pub clock_offset_ms: i64,
     pub terminal_runs: BTreeSet<i64>,
+    /// Why the last run of a branch failed, as `branch -> (run_id, message)`. The failure card
+    /// at the end of the work stream reads it. A new run on the branch clears it.
+    pub run_failures: BTreeMap<String, (i64, String)>,
     op_prefix: String,
     next_op_counter: u64,
     next_branch_counter: u64,
@@ -1536,6 +1553,7 @@ impl ClientState {
             rollback_save_open: BTreeSet::new(),
             clock_offset_ms: 0,
             terminal_runs: BTreeSet::new(),
+            run_failures: BTreeMap::new(),
             op_prefix: default_op_prefix(),
             next_op_counter: 1,
             next_branch_counter: 1,
@@ -1796,6 +1814,18 @@ impl ClientState {
     pub fn load_path_snapshot(&mut self, snap: PathSnapshot) {
         let session_uid = snap.addr.session.clone();
         let branch_id = snap.addr.branch.clone();
+        if self.session.as_ref().is_none_or(|s| s.uid != session_uid) {
+            self.run_failures.clear();
+        }
+        match &snap.failure {
+            Some(failure) => {
+                self.run_failures
+                    .insert(branch_id.clone(), (failure.run, failure.message.clone()));
+            }
+            None => {
+                self.run_failures.remove(&branch_id);
+            }
+        }
         let listed = snap.branches.iter().find(|b| b.id == branch_id);
         let active = Branch {
             session_uid: session_uid.clone(),
@@ -1868,6 +1898,11 @@ impl ClientState {
             };
             if !matches!(phase, RunPhase::Running | RunPhase::Parked) {
                 self.mark_run_terminal(run.id);
+            }
+            if phase == RunPhase::Failed {
+                self.run_failures
+                    .entry(branch_id.clone())
+                    .or_insert_with(|| (run.id, "The run failed.".to_owned()));
             }
             if matches!(phase, RunPhase::Running | RunPhase::Parked) {
                 self.active_runs.insert(
@@ -2067,6 +2102,16 @@ impl ClientState {
                     return;
                 }
                 let terminal = !matches!(phase, RunPhase::Running | RunPhase::Parked);
+                if phase == RunPhase::Running
+                    && self.run_failures.get(&branch_id).is_some_and(|(id, _)| *id != run_id)
+                {
+                    self.run_failures.remove(&branch_id);
+                }
+                if phase == RunPhase::Failed {
+                    self.run_failures
+                        .entry(branch_id.clone())
+                        .or_insert_with(|| (run_id, "The run failed.".to_owned()));
+                }
                 if !terminal && self.terminal_runs.contains(&run_id) {
                     return;
                 }
@@ -2291,6 +2336,15 @@ impl ClientState {
                         text: "This branch moved elsewhere. The tree is up to date.".to_owned(),
                         tone: Tone::Warning,
                     });
+                } else if let Some((branch, run_id)) = self
+                    .active_branch_id()
+                    .and_then(|b| self.active_runs.get(b).map(|r| (b.to_owned(), r)))
+                    .filter(|(_, r)| r.phase == RunPhase::Running)
+                    .map(|(b, r)| (b, r.run_id))
+                {
+                    // The kernel logs a run's error just before it closes the run. The failure
+                    // card shows it in full, so no toast repeats it.
+                    self.run_failures.insert(branch, (run_id, message));
                 } else {
                     self.toast = Some(ToastMessage {
                         text: message,
@@ -4447,6 +4501,7 @@ mod tests {
                 turn_key: None,
                 resume_turn_key: None,
             }),
+            failure: None,
             approvals: Vec::new(),
             wait_for: Vec::new(),
             plugins: Vec::new(),
@@ -4668,6 +4723,7 @@ mod tests {
             last_seq: 0,
             nodes: Vec::new(),
             run: None,
+            failure: None,
             approvals: Vec::new(),
             wait_for: Vec::new(),
             plugins: Vec::new(),
@@ -4846,6 +4902,7 @@ mod tests {
             last_seq: 1,
             nodes: Vec::new(),
             run: None,
+            failure: None,
             approvals: Vec::new(),
             wait_for: Vec::new(),
             plugins: Vec::new(),

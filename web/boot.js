@@ -1476,6 +1476,10 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
         } catch (_) {}
       }
       break;
+    case "warm_model":
+      await fetch(`/v1/models/${encodeURIComponent(intent.model)}/warm`, { method: "POST" })
+        .catch((err) => console.warn("warm model failed", err));
+      break;
     case "copy_text":
       if (navigator.clipboard && navigator.clipboard.writeText) {
         await navigator.clipboard.writeText(intent.text).catch(() => {});
