@@ -6,6 +6,7 @@ pub mod browser_measure;
 pub mod builtins;
 pub mod composer;
 pub mod deck;
+pub mod deck_popovers;
 #[cfg(feature = "visual-fixture")]
 pub mod demo;
 pub mod dialogs;

@@ -6665,6 +6665,46 @@ mod tests {
     }
 
     #[test]
+    fn closing_branch_map_registers_no_hit_regions() {
+        let mut app = tool_session();
+        let mut intents = Vec::new();
+        app.now_ms = 1_000;
+        assert!(app.handle_hit_action("topbar:branch", "", &mut intents));
+        let open_frame = app.render_frame(1440.0, 900.0, 1.0);
+        assert!(open_frame.scene.hit_regions.iter().any(|h| h.action == "map:pin"));
+        let Some(checkout_rect) = open_frame
+            .scene
+            .hit_regions
+            .iter()
+            .find(|h| h.action == "tree:checkout")
+            .map(|h| h.rect)
+        else {
+            panic!("branch map renders a checkout hit region");
+        };
+
+        let _ = app.dispatch_ui_event(UiEvent::PointerDown {
+            x: checkout_rect.x + checkout_rect.w * 0.5,
+            y: checkout_rect.y + checkout_rect.h * 0.5,
+            clicks: 1,
+            shift: false,
+            button: 0,
+        });
+        assert!(matches!(app.right_stage, crate::inspector::RightStageMode::Closed));
+
+        app.now_ms += 40;
+        let closing_frame = app.render_frame(1440.0, 900.0, 1.0);
+        assert!(
+            !closing_frame
+                .scene
+                .hit_regions
+                .iter()
+                .any(|h| matches!(h.action.as_str(), "map:pin" | "tree:checkout" | "map:popover")),
+            "closing animation must not leave map hits: {:?}",
+            closing_frame.scene.hit_regions
+        );
+    }
+
+    #[test]
     fn the_permission_menu_switches_the_session_mode_and_follows_the_broadcast() {
         let mut app = tool_session();
         let mut intents = Vec::new();
