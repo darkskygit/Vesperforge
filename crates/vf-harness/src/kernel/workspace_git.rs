@@ -949,25 +949,27 @@ fn untracked_file(
 }
 
 /// The changes of a worktree against its base as a patch that `git apply` takes in the source,
-/// binary files included. Paths are relative to `root`. It works on a copy of the worktree's
-/// index in `scratch`, where untracked files enter as intents to add, so the worktree itself is
-/// never written.
+/// binary files included. Paths are relative to `root`. It builds a fresh index from `base`
+/// in `scratch` without stat cache entries, where untracked files enter as intents to add, so
+/// the worktree itself is never written.
 pub(in crate::kernel) fn export_patch(
     root: &Path,
     base: &str,
     scratch: &Path,
 ) -> Result<Vec<u8>, KernelError> {
-    let index = run(
-        git(root).args(["rev-parse", "--path-format=absolute", "--git-path", "index"]),
-        "rev-parse",
-        None,
-    )?;
-    let index = PathBuf::from(String::from_utf8_lossy(&index).trim());
     let copy = scratch.join(format!(".export-{}.index", uuid::Uuid::new_v4()));
     let made = (|| -> Result<Vec<u8>, KernelError> {
-        fs::copy(&index, &copy)?;
+        run(
+            git(root)
+                .env("GIT_INDEX_FILE", &copy)
+                .args(["read-tree", base]),
+            "read-tree",
+            None,
+        )?;
         let untracked = run(
-            git(root).args(["ls-files", "--others", "--exclude-standard", "-z"]),
+            git(root)
+                .env("GIT_INDEX_FILE", &copy)
+                .args(["ls-files", "--others", "--exclude-standard", "-z"]),
             "ls-files",
             None,
         )?;
@@ -1548,6 +1550,50 @@ mod tests {
             &["rev-parse", "--path-format=absolute", "--git-path", "index"],
         );
         PathBuf::from(out.trim())
+    }
+
+    #[test]
+    fn workspace_git_export_patch_keeps_same_length_rewrite_with_stale_stat_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = repo(tmp.path());
+        fs::write(repo.join("same.txt"), "one\ntwo\n").unwrap();
+        sh(&repo, &["add", "same.txt"]);
+        sh(&repo, &["commit", "--quiet", "-m", "same"]);
+        let dir = tmp.path().join("data/iso");
+        let record = isolate(&repo, &dir).unwrap();
+        let base = record.base.clone().unwrap();
+
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+        let file_path = record.root.join("same.txt");
+        fs::File::options()
+            .write(true)
+            .open(&file_path)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        sh(&record.root, &["status", "--porcelain=v1"]);
+        let index_path = tree_index(&record);
+        let index_before = fs::read(&index_path).unwrap();
+
+        fs::write(&file_path, "one\nTWO\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file_path)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+
+        let patch = export_patch(&record.root, &base, &dir).unwrap();
+        assert_eq!(fs::read(&index_path).unwrap(), index_before);
+        let patch_text = String::from_utf8_lossy(&patch);
+        assert!(patch_text.contains("same.txt"), "{patch_text}");
+        let result = apply_patch(&repo, &patch, false).unwrap();
+        assert!(result.applied, "{result:?}");
+        assert_eq!(
+            fs::read_to_string(repo.join("same.txt")).unwrap(),
+            "one\nTWO\n"
+        );
+        remove(&dir).unwrap();
     }
 
     #[test]

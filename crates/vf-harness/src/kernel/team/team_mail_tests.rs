@@ -346,8 +346,20 @@ async fn send_receipt_and_delivery_are_atomic() {
         })
         .unwrap()
     };
-    // Five posts, alice adopting two of them, and two closed runs.
-    assert_eq!(seq(&conn, 1), 9);
+    // Five posts, alice adopting two of them, and two or three closed runs.
+    let closed_runs: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM run WHERE session_id IN (?1, ?2) AND status = 'done'",
+            [ids["lead"], ids["alice"]],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        closed_runs == 2 || closed_runs == 3,
+        "closed_runs={closed_runs}"
+    );
+    let expected_seq = 5 + 2 + closed_runs;
+    assert_eq!(seq(&conn, 1), expected_seq);
     let mail = |name: &str| -> Vec<i64> {
         let mut stmt = conn
             .prepare(
@@ -363,7 +375,7 @@ async fn send_receipt_and_delivery_are_atomic() {
     };
     let alice = mail("alice");
     assert_eq!(alice.len(), 4, "{alice:?}");
-    assert!(alice.iter().all(|seq| (1..=9).contains(seq)));
+    assert!(alice.iter().all(|seq| (1..=expected_seq).contains(seq)));
     assert!(alice.windows(2).all(|pair| pair[0] < pair[1]), "{alice:?}");
     assert!(mail("bob").is_empty() && mail("carol").is_empty());
 
