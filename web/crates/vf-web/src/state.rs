@@ -2634,6 +2634,7 @@ impl ClientState {
                 output_tokens,
                 cache_read_tokens,
                 cache_write_tokens,
+                ..
             } => {
                 if !self.matches_session(&session_uid)
                     || self.active_branch_id() != Some(branch_id.as_str())
@@ -5037,6 +5038,11 @@ mod tests {
                 output_tokens: None,
                 cache_read_tokens: None,
                 cache_write_tokens: None,
+                prefill_tokens: None,
+                prefill_ms: None,
+                prefill_tok_s: None,
+                decode_ms: None,
+                decode_tok_s: None,
             },
         });
         assert_eq!(st.usage, Some((1200, Some(8192))));

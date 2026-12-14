@@ -2067,6 +2067,11 @@ fn usage_counts_cache_reads_and_writes_in_the_prompt_total() {
                 output_tokens: None,
                 cache_read_tokens: cached,
                 cache_write_tokens: written,
+                prefill_tokens: None,
+                prefill_ms: None,
+                prefill_tok_s: None,
+                decode_ms: None,
+                decode_tok_s: None,
             },
         });
         assert_eq!(app.telemetry.kv_percent, percent);

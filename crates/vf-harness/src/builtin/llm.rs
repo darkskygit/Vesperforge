@@ -4,7 +4,7 @@
 //! cancelled run drops the response future and the connection closes at once.
 
 use std::collections::{BTreeMap, HashMap};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use llm_adapter::backend::{
     BackendConfig, ChatProtocol, HttpBody, HttpRequest, IncrementalStreamParser, SensitiveString,
@@ -266,6 +266,7 @@ impl AdapterModel {
                 .then(|| ReasoningConfig::explicit_effort(selected.effort.as_str()).to_value()),
             response_schema: None,
             prompt_cache: Some(prompt_cache),
+            parallel_tool_calls: (!req.tools.is_empty() && !req.disable_tool_calls).then_some(true),
         }
     }
 
@@ -294,6 +295,13 @@ impl AdapterModel {
             && let HttpBody::Json(Value::Object(body)) = &mut http.body
         {
             body.insert("store".to_owned(), Value::Bool(false));
+        }
+        if matches!(
+            self.protocol,
+            ChatProtocol::OpenaiResponses | ChatProtocol::OpenaiChatCompletions
+        ) {
+            http.headers
+                .push(("X-Vesperforge-Progress".to_owned(), "1".to_owned()));
         }
         if selected.effort != Effort::Auto
             && !encodes_effort(&http.body, self.protocol, selected.effort)
@@ -350,12 +358,19 @@ impl AdapterModel {
             });
         }
         let identity = self.model_identity(&selected);
-        let mut collector = Collector::new(ModelTurn {
-            provider: identity.provider,
-            protocol: identity.protocol,
-            model: identity.model,
-            ..ModelTurn::default()
-        });
+        let pre_prefill_start = matches!(
+            self.protocol,
+            ChatProtocol::OpenaiResponses | ChatProtocol::AnthropicMessages
+        );
+        let mut collector = Collector::new(
+            ModelTurn {
+                provider: identity.provider,
+                protocol: identity.protocol,
+                model: identity.model,
+                ..ModelTurn::default()
+            },
+            pre_prefill_start,
+        );
         let mut decoder = SseFrameDecoder::default();
         let mut parser = IncrementalStreamParser::new(&self.protocol);
         let mut pending: Vec<u8> = Vec::new();
@@ -696,6 +711,7 @@ fn encodable_efforts(config: &BackendConfig, protocol: ChatProtocol, model: &str
         reasoning: None,
         response_schema: None,
         prompt_cache: None,
+        parallel_tool_calls: None,
     };
     Effort::NAMED
         .into_iter()
@@ -818,16 +834,22 @@ struct Collector {
     /// Byte offset in `turn.reasoning` where the reasoning not yet closed by a signature starts.
     open: usize,
     signed: bool,
+    message_start_at: Option<Instant>,
+    first_output_at: Option<Instant>,
+    pre_prefill_start: bool,
 }
 
 impl Collector {
-    fn new(turn: ModelTurn) -> Self {
+    fn new(turn: ModelTurn, pre_prefill_start: bool) -> Self {
         Self {
             turn,
             usage: CoreUsage::default(),
             content: Vec::new(),
             open: 0,
             signed: false,
+            message_start_at: None,
+            first_output_at: None,
+            pre_prefill_start,
         }
     }
 
@@ -861,11 +883,17 @@ impl Collector {
         for event in events {
             match event {
                 StreamEvent::MessageStart { id, .. } => {
+                    if self.message_start_at.is_none() {
+                        self.message_start_at = Some(Instant::now());
+                    }
                     if id.is_some() {
                         self.turn.response_id = id;
                     }
                 }
                 StreamEvent::TextDelta { text } | StreamEvent::RefusalDelta { text } => {
+                    if self.first_output_at.is_none() {
+                        self.first_output_at = Some(Instant::now());
+                    }
                     self.flush_reasoning();
                     match self.content.last_mut() {
                         Some(CoreContent::Text { text: last }) => last.push_str(&text),
@@ -875,6 +903,9 @@ impl Collector {
                     sink(Delta::Text(text));
                 }
                 StreamEvent::ReasoningDelta { text } => {
+                    if self.first_output_at.is_none() {
+                        self.first_output_at = Some(Instant::now());
+                    }
                     self.turn.reasoning.push_str(&text);
                     sink(Delta::Reasoning(text));
                 }
@@ -907,6 +938,9 @@ impl Collector {
                     arguments,
                     thought,
                 } => {
+                    if self.first_output_at.is_none() {
+                        self.first_output_at = Some(Instant::now());
+                    }
                     self.flush_reasoning();
                     self.content.push(CoreContent::ToolCall {
                         call_id: call_id.clone(),
@@ -944,8 +978,10 @@ impl Collector {
                         message: "the model stream reported an error".to_owned(),
                     });
                 }
+                StreamEvent::ToolCallDelta { .. } => {
+                    self.first_output_at.get_or_insert_with(Instant::now);
+                }
                 StreamEvent::Done { usage: None, .. }
-                | StreamEvent::ToolCallDelta { .. }
                 | StreamEvent::ToolResult { .. }
                 | StreamEvent::Citation { .. } => {}
             }
@@ -953,18 +989,96 @@ impl Collector {
         Ok(())
     }
 
-    fn finish(mut self) -> ModelTurn {
+    fn finish(self) -> ModelTurn {
+        self.finish_at(Instant::now())
+    }
+
+    fn finish_at(mut self, finished_at: Instant) -> ModelTurn {
         self.flush_reasoning();
         if self.signed {
             self.turn.opaque = serde_json::to_vec(&self.content).ok();
         }
+        let input = uncached_prompt_tokens(&self.usage);
+        let output = (self.usage.completion_tokens != 0)
+            .then(|| u64::from(self.usage.completion_tokens));
+        let timings = self.usage.timings.as_ref();
+        let prefill_tokens = timings
+            .and_then(|t| t.prefill_tokens.map(u64::from))
+            .or(input);
+        let prefill_ms = timings
+            .and_then(|t| {
+                t.prefill_ms
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .map(|v| v.round() as u64)
+            })
+            .or_else(|| {
+                self.pre_prefill_start
+                    .then(|| self.message_start_at.zip(self.first_output_at))
+                    .flatten()
+                    .map(|(start, first)| {
+                        u64::try_from(first.saturating_duration_since(start).as_millis())
+                            .unwrap_or(u64::MAX)
+                    })
+                    .filter(|&ms| ms > 0)
+            });
+        let prefill_tok_s = timings
+            .and_then(|t| {
+                t.prefill_tok_s
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .map(|v| v as f32)
+            })
+            .or_else(|| {
+                let tokens = prefill_tokens.filter(|&t| t >= 64)?;
+                let ms = prefill_ms.filter(|&ms| ms >= 20)?;
+                let secs = self
+                    .message_start_at
+                    .zip(self.first_output_at)
+                    .map(|(start, first)| first.saturating_duration_since(start).as_secs_f64())
+                    .filter(|&s| s > 0.0)
+                    .unwrap_or(ms as f64 / 1000.0);
+                Some((tokens as f64 / secs) as f32)
+            });
+        let decode_ms = timings
+            .and_then(|t| {
+                t.decode_ms
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .map(|v| v.round() as u64)
+            })
+            .or_else(|| {
+                self.first_output_at
+                    .map(|first| {
+                        u64::try_from(finished_at.saturating_duration_since(first).as_millis())
+                            .unwrap_or(u64::MAX)
+                    })
+                    .filter(|&ms| ms > 0)
+            });
+        let decode_tok_s = timings
+            .and_then(|t| {
+                t.decode_tok_s
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .map(|v| v as f32)
+            })
+            .or_else(|| {
+                let tokens = output.filter(|&t| t >= 2)?;
+                let ms = decode_ms.filter(|&ms| ms >= 50)?;
+                let secs = self
+                    .first_output_at
+                    .map(|first| finished_at.saturating_duration_since(first).as_secs_f64())
+                    .filter(|&s| s > 0.0)
+                    .unwrap_or(ms as f64 / 1000.0);
+                Some(((tokens - 1) as f64 / secs) as f32)
+            });
         self.turn.usage = Usage {
-            input: uncached_prompt_tokens(&self.usage),
-            output: (self.usage.completion_tokens != 0)
-                .then(|| u64::from(self.usage.completion_tokens)),
+            input,
+            output,
             cache_read: self.usage.cached_tokens.map(u64::from),
             cache_write: self.usage.cache_write_tokens.map(u64::from),
             reasoning: self.usage.reasoning_tokens.map(u64::from),
+            prefill_tokens,
+            prefill_ms,
+            prefill_tok_s,
+            decode_ms,
+            decode_tok_s,
         };
         self.turn
     }
@@ -981,6 +1095,7 @@ fn merge_usage(into: &mut CoreUsage, usage: &CoreUsage) {
     into.cached_tokens = usage.cached_tokens.or(into.cached_tokens);
     into.cache_write_tokens = usage.cache_write_tokens.or(into.cache_write_tokens);
     into.reasoning_tokens = usage.reasoning_tokens.or(into.reasoning_tokens);
+    into.timings = usage.timings.clone().or_else(|| into.timings.clone());
 }
 
 /// The `type/subtype` part of a stored MIME type, lower case, without parameters.
@@ -1273,7 +1388,7 @@ mod tests {
 
     #[test]
     fn collector_keeps_every_signed_block_thought_and_merged_usage() {
-        let mut collector = Collector::new(ModelTurn::default());
+        let mut collector = Collector::new(ModelTurn::default(), true);
         let events = vec![
             StreamEvent::MessageStart {
                 id: Some("resp_1".to_owned()),
@@ -1643,5 +1758,242 @@ mod tests {
         }
         assert_eq!(path_segment("org/Model-1.5_a~b:c"), "org%2FModel-1.5_a~b%3Ac");
         assert_eq!(endpoint_root("http://h:1/v1/"), "http://h:1");
+    }
+
+    #[test]
+    fn encode_sets_progress_header_parallel_tool_calls_and_open_model_reasoning() {
+        use crate::ext::ToolSpec;
+        use vf_harness_proto::tree::ExecClass;
+
+        let tool = ToolSpec {
+            name: "read".to_owned(),
+            description: "Read a file".to_owned(),
+            parameters: json!({ "type": "object", "properties": {} }),
+            class: ExecClass::Read,
+        };
+        let req = ModelRequest {
+            selection: None,
+            messages: vec![
+                Message::User {
+                    text: "check files".to_owned(),
+                    steered: false,
+                    images: Vec::new(),
+                },
+                Message::Assistant {
+                    reasoning: "plan parallel reads".to_owned(),
+                    opaque: None,
+                    text: "Reading now.".to_owned(),
+                    tool_calls: Vec::new(),
+                },
+            ],
+            tools: vec![tool],
+            cache_key: Some("s".to_owned()),
+            disable_tool_calls: false,
+            ephemeral_store: false,
+        };
+
+        for protocol in [
+            ChatProtocol::OpenaiResponses,
+            ChatProtocol::OpenaiChatCompletions,
+        ] {
+            let adapter = AdapterModel::new(
+                protocol,
+                "http://127.0.0.1:8080/v1".to_owned(),
+                vec!["qwen3.8-27b".to_owned()],
+                Secret::new(String::new()),
+                reqwest::Client::new(),
+            )
+            .unwrap();
+            let selected = adapter.catalog.default_selection();
+            let http = adapter.encode(&req, &selected).unwrap();
+            assert_eq!(
+                http.headers
+                    .iter()
+                    .find(|(name, _)| name == "X-Vesperforge-Progress")
+                    .map(|(_, value)| value.as_str()),
+                Some("1")
+            );
+            let HttpBody::Json(ref body) = http.body else {
+                panic!("expected json body");
+            };
+            assert_eq!(body["parallel_tool_calls"], json!(true));
+            if protocol == ChatProtocol::OpenaiResponses {
+                assert_eq!(
+                    body["input"][1],
+                    json!({
+                        "type": "reasoning",
+                        "content": [{ "type": "reasoning_text", "text": "plan parallel reads" }]
+                    })
+                );
+            }
+
+            let disabled = ModelRequest {
+                disable_tool_calls: true,
+                ..req.clone()
+            };
+            let disabled_http = adapter.encode(&disabled, &selected).unwrap();
+            let HttpBody::Json(ref disabled_body) = disabled_http.body else {
+                panic!("expected json body");
+            };
+            assert!(disabled_body.get("parallel_tool_calls").is_none());
+        }
+    }
+
+    #[test]
+    fn collector_prefers_vf_timings_and_computes_deterministic_fallback() {
+        use llm_adapter::core::CoreTimings;
+
+        let mut with_timings = Collector::new(ModelTurn::default(), true);
+        with_timings
+            .apply(
+                vec![
+                    StreamEvent::MessageStart {
+                        id: Some("r1".to_owned()),
+                        model: None,
+                    },
+                    StreamEvent::TextDelta {
+                        text: "ok".to_owned(),
+                    },
+                    StreamEvent::Done {
+                        finish_reason: Some("stop".to_owned()),
+                        usage: Some(CoreUsage {
+                            prompt_tokens: 512,
+                            completion_tokens: 41,
+                            total_tokens: 553,
+                            timings: Some(CoreTimings {
+                                queue_ms: Some(1.0),
+                                prefill_ms: Some(50.4),
+                                decode_ms: Some(400.6),
+                                prefill_tokens: Some(400),
+                                prefill_tok_s: Some(7936.5),
+                                decode_tok_s: Some(99.8),
+                            }),
+                            ..CoreUsage::default()
+                        }),
+                    },
+                ],
+                &|_| {},
+            )
+            .unwrap();
+        let turn = with_timings.finish();
+        assert_eq!(turn.usage.prefill_tokens, Some(400));
+        assert_eq!(turn.usage.prefill_ms, Some(50));
+        assert_eq!(turn.usage.prefill_tok_s, Some(7936.5));
+        assert_eq!(turn.usage.decode_ms, Some(401));
+        assert_eq!(turn.usage.decode_tok_s, Some(99.8));
+
+        let mut fallback = Collector::new(ModelTurn::default(), true);
+        fallback
+            .apply(
+                vec![StreamEvent::Done {
+                    finish_reason: Some("stop".to_owned()),
+                    usage: Some(CoreUsage {
+                        prompt_tokens: 300,
+                        cached_tokens: Some(100),
+                        completion_tokens: 21,
+                        total_tokens: 321,
+                        ..CoreUsage::default()
+                    }),
+                }],
+                &|_| {},
+            )
+            .unwrap();
+        let finished = Instant::now();
+        fallback.message_start_at = finished.checked_sub(Duration::from_millis(600));
+        fallback.first_output_at = finished.checked_sub(Duration::from_millis(500));
+        let turn = fallback.finish_at(finished);
+        assert_eq!(turn.usage.prefill_tokens, Some(200));
+        assert_eq!(turn.usage.prefill_ms, Some(100));
+        assert!((turn.usage.prefill_tok_s.unwrap() - 2000.0).abs() < 1.0);
+        assert_eq!(turn.usage.decode_ms, Some(500));
+        assert!((turn.usage.decode_tok_s.unwrap() - 40.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn chat_completions_without_vf_timings_omits_zero_prefill_ms() {
+        let mut collector = Collector::new(ModelTurn::default(), false);
+        collector
+            .apply(
+                vec![
+                    StreamEvent::MessageStart {
+                        id: Some("chat_1".to_owned()),
+                        model: None,
+                    },
+                    StreamEvent::TextDelta {
+                        text: "hello".to_owned(),
+                    },
+                    StreamEvent::Done {
+                        finish_reason: Some("stop".to_owned()),
+                        usage: Some(CoreUsage {
+                            prompt_tokens: 256,
+                            completion_tokens: 10,
+                            total_tokens: 266,
+                            ..CoreUsage::default()
+                        }),
+                    },
+                ],
+                &|_| {},
+            )
+            .unwrap();
+        let finished = collector.first_output_at.unwrap();
+        let turn = collector.finish_at(finished);
+        assert_eq!(turn.usage.prefill_tokens, Some(256));
+        assert_eq!(turn.usage.prefill_ms, None);
+        assert_eq!(turn.usage.prefill_tok_s, None);
+        assert_eq!(turn.usage.decode_ms, None);
+        assert_eq!(turn.usage.decode_tok_s, None);
+    }
+
+    #[test]
+    fn tool_call_delta_stamps_first_output_at_before_final_tool_call() {
+        let mut collector = Collector::new(ModelTurn::default(), true);
+        collector
+            .apply(
+                vec![
+                    StreamEvent::MessageStart {
+                        id: Some("resp_tc".to_owned()),
+                        model: None,
+                    },
+                    StreamEvent::ToolCallDelta {
+                        call_id: "call_1".to_owned(),
+                        name: Some("read".to_owned()),
+                        arguments_delta: "{\"path\":".to_owned(),
+                    },
+                ],
+                &|_| {},
+            )
+            .unwrap();
+        assert!(collector.first_output_at.is_some());
+        let first_delta_at = collector.first_output_at.unwrap();
+        collector
+            .apply(
+                vec![
+                    StreamEvent::ToolCall {
+                        call_id: "call_1".to_owned(),
+                        name: "read".to_owned(),
+                        arguments: json!({ "path": "a.rs" }),
+                        thought: None,
+                    },
+                    StreamEvent::Done {
+                        finish_reason: Some("tool_calls".to_owned()),
+                        usage: Some(CoreUsage {
+                            prompt_tokens: 200,
+                            completion_tokens: 11,
+                            total_tokens: 211,
+                            ..CoreUsage::default()
+                        }),
+                    },
+                ],
+                &|_| {},
+            )
+            .unwrap();
+        assert_eq!(collector.first_output_at, Some(first_delta_at));
+        let finished = Instant::now();
+        collector.message_start_at = finished.checked_sub(Duration::from_millis(400));
+        collector.first_output_at = finished.checked_sub(Duration::from_millis(250));
+        let turn = collector.finish_at(finished);
+        assert_eq!(turn.usage.prefill_ms, Some(150));
+        assert_eq!(turn.usage.decode_ms, Some(250));
+        assert!((turn.usage.decode_tok_s.unwrap() - 40.0).abs() < 0.1);
     }
 }

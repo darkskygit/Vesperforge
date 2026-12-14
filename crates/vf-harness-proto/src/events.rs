@@ -124,6 +124,16 @@ pub enum ServerEvent {
         cache_read_tokens: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cache_write_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefill_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefill_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefill_tok_s: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decode_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decode_tok_s: Option<f32>,
     },
     ApprovalRequested {
         session_uid: String,
@@ -732,6 +742,11 @@ mod tests {
                 output_tokens: Some(1_024),
                 cache_read_tokens: None,
                 cache_write_tokens: None,
+                prefill_tokens: Some(4_096),
+                prefill_ms: Some(320),
+                prefill_tok_s: Some(12_800.0),
+                decode_ms: Some(10_240),
+                decode_tok_s: Some(100.0),
             },
             ServerEvent::ApprovalRequested {
                 session_uid: "s1".to_owned(),

@@ -128,23 +128,60 @@ impl Draft {
         }
     }
 
-    /// The meta of the step's reply node: milliseconds to the first output and output tokens
-    /// per second after it. A value the step cannot measure is left out, and `None` when both
-    /// are unknown.
-    fn reply_meta(&self, output_tokens: Option<u64>) -> Option<Value> {
-        let first = self.first_output?;
+    /// The meta of the step's reply node: milliseconds to the first output, prefill and decode
+    /// timings, and output tokens per second. A value the step cannot measure is left out, and
+    /// `None` when nothing is known.
+    fn reply_meta(&self, usage: &Usage) -> Option<Value> {
         let mut meta = serde_json::Map::new();
-        if let Some(sent) = self.sent {
+        if let (Some(sent), Some(first)) = (self.sent, self.first_output) {
             let ttft = first.saturating_duration_since(sent).as_millis();
-            meta.insert("ttft_ms".to_owned(), json!(u64::try_from(ttft).unwrap_or(u64::MAX)));
+            meta.insert(
+                "ttft_ms".to_owned(),
+                json!(u64::try_from(ttft).unwrap_or(u64::MAX)),
+            );
         }
-        // The first token arrived at `first`, so the rate counts the tokens after it. A step
-        // too short to measure leaves the rate out instead of a burst figure.
-        let decode_s = first.elapsed().as_secs_f64();
-        if let Some(tokens) = output_tokens.filter(|&t| t >= 2)
-            && decode_s >= MIN_RATE_WINDOW_S
-        {
-            let rate = ((tokens - 1) as f64 / decode_s * 10.0).round() / 10.0;
+        let has_authoritative = usage.prefill_ms.is_some()
+            || usage.prefill_tok_s.is_some()
+            || usage.decode_ms.is_some()
+            || usage.decode_tok_s.is_some();
+        if self.first_output.is_none() && !has_authoritative {
+            return None;
+        }
+        if let Some(tokens) = usage.prefill_tokens {
+            meta.insert("prefill_tokens".to_owned(), json!(tokens));
+        }
+        if let Some(ms) = usage.prefill_ms {
+            meta.insert("prefill_ms".to_owned(), json!(ms));
+        }
+        if let Some(rate) = usage.prefill_tok_s {
+            let rounded = (f64::from(rate) * 10.0).round() / 10.0;
+            meta.insert("prefill_tok_s".to_owned(), json!(rounded));
+        }
+        if let Some(tokens) = usage.output {
+            meta.insert("decode_tokens".to_owned(), json!(tokens));
+        }
+        let decode_ms = usage.decode_ms.or_else(|| {
+            self.first_output.map(|first| {
+                u64::try_from(first.elapsed().as_millis()).unwrap_or(u64::MAX)
+            })
+        });
+        if let Some(ms) = decode_ms {
+            meta.insert("decode_ms".to_owned(), json!(ms));
+        }
+        // The first token arrived at `first`, so the fallback rate counts the tokens after it.
+        // A step too short to measure leaves the rate out instead of a burst figure.
+        let decode_tok_s = usage
+            .decode_tok_s
+            .map(|rate| (f64::from(rate) * 10.0).round() / 10.0)
+            .or_else(|| {
+                let first = self.first_output?;
+                let decode_s = first.elapsed().as_secs_f64();
+                let tokens = usage.output.filter(|&t| t >= 2)?;
+                (decode_s >= MIN_RATE_WINDOW_S)
+                    .then(|| ((tokens - 1) as f64 / decode_s * 10.0).round() / 10.0)
+            });
+        if let Some(rate) = decode_tok_s {
+            meta.insert("decode_tok_s".to_owned(), json!(rate));
             meta.insert("tok_s".to_owned(), json!(rate));
         }
         (!meta.is_empty()).then_some(Value::Object(meta))
@@ -707,7 +744,7 @@ async fn step_loop(
                 })?;
                 let (thought_ms, reply_meta) = {
                     let d = lock(&draft);
-                    (d.thought_ms(), d.reply_meta(turn.usage.output))
+                    (d.thought_ms(), d.reply_meta(&turn.usage))
                 };
                 let (committed, fenced) =
                     kernel.commit_turn(addr, start, &snap, &turn, thought_ms, reply_meta)?;
@@ -2500,7 +2537,18 @@ impl SessionKernel {
                 )?;
             }
             tx.execute("UPDATE run SET draft_json = '' WHERE id = ?1", [start.run_id])?;
-            let Usage { input, output, cache_read, cache_write, .. } = turn.usage;
+            let Usage {
+                input,
+                output,
+                cache_read,
+                cache_write,
+                prefill_tokens,
+                prefill_ms,
+                prefill_tok_s,
+                decode_ms,
+                decode_tok_s,
+                ..
+            } = turn.usage;
             if [input, output, cache_read, cache_write].iter().any(Option::is_some) {
                 envs.push(tree::log(
                     tx,
@@ -2520,6 +2568,11 @@ impl SessionKernel {
                         output_tokens: output,
                         cache_read_tokens: cache_read,
                         cache_write_tokens: cache_write,
+                        prefill_tokens,
+                        prefill_ms,
+                        prefill_tok_s,
+                        decode_ms,
+                        decode_tok_s,
                     },
                 )?);
             }
@@ -3091,14 +3144,38 @@ mod tests {
             first_output: at(first_ago),
             ..Draft::default()
         };
-        let long = draft(1_300, 1_000).reply_meta(Some(41)).unwrap();
+        let out = |tokens: u64| super::Usage {
+            output: Some(tokens),
+            ..super::Usage::default()
+        };
+        let long = draft(1_300, 1_000).reply_meta(&out(41)).unwrap();
         let ttft = long["ttft_ms"].as_u64().unwrap();
         assert!((290..=330).contains(&ttft), "{ttft}");
         let rate = long["tok_s"].as_f64().unwrap();
         assert!((35.0..=40.5).contains(&rate), "40 tokens after the first over about 1 s: {rate}");
-        assert!(draft(500, 400).reply_meta(Some(1)).unwrap().get("tok_s").is_none(), "one token has no rate");
-        assert!(draft(10, 0).reply_meta(Some(900)).unwrap().get("tok_s").is_none(), "a burst under 50 ms has no rate");
-        assert!(Draft::default().reply_meta(Some(10)).is_none(), "a step that streamed nothing has no meta");
+        assert_eq!(long["decode_tok_s"].as_f64(), Some(rate));
+        assert!(draft(500, 400).reply_meta(&out(1)).unwrap().get("tok_s").is_none(), "one token has no rate");
+        assert!(draft(10, 0).reply_meta(&out(900)).unwrap().get("tok_s").is_none(), "a burst under 50 ms has no rate");
+        assert!(Draft::default().reply_meta(&out(10)).is_none(), "a step that streamed nothing has no meta");
+
+        let authoritative = draft(200, 100)
+            .reply_meta(&super::Usage {
+                output: Some(50),
+                prefill_tokens: Some(1024),
+                prefill_ms: Some(80),
+                prefill_tok_s: Some(12800.0),
+                decode_ms: Some(500),
+                decode_tok_s: Some(98.4),
+                ..super::Usage::default()
+            })
+            .unwrap();
+        assert_eq!(authoritative["prefill_tokens"], 1024);
+        assert_eq!(authoritative["prefill_ms"], 80);
+        assert_eq!(authoritative["prefill_tok_s"], 12800.0);
+        assert_eq!(authoritative["decode_tokens"], 50);
+        assert_eq!(authoritative["decode_ms"], 500);
+        assert_eq!(authoritative["decode_tok_s"], 98.4);
+        assert_eq!(authoritative["tok_s"], 98.4);
     }
 
     struct Silent;

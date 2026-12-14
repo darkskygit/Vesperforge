@@ -473,6 +473,7 @@ impl Turn {
                     cache_read: *cache_read_tokens,
                     cache_write: *cache_write_tokens,
                     reasoning: None,
+                    ..Usage::default()
                 });
                 self.used = Some(*used);
                 match size {

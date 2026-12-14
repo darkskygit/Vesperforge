@@ -190,6 +190,7 @@ fn usage(input: u64, output: u64, cache_read: u64, cache_write: u64) -> Usage {
         cache_read: Some(cache_read),
         cache_write: Some(cache_write),
         reasoning: None,
+        ..Usage::default()
     }
 }
 
@@ -1281,7 +1282,8 @@ async fn forks_and_head_moves_restore_selection_across_compaction() {
                 effort: Effort::High,
             })
         );
-        assert_eq!(requests.last().unwrap().messages.len(), 2);
+        // Core instructions section + compaction summary + user prompt.
+        assert_eq!(requests.last().unwrap().messages.len(), 3);
     }
 
     let rev = h.kernel.snapshot(&addr).unwrap().rev;

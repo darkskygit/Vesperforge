@@ -65,6 +65,7 @@ impl Model for Recorder {
                     cache_read: Some(20),
                     cache_write: Some(10),
                     reasoning: Some(2),
+                    ..Usage::default()
                 },
                 ..ModelTurn::default()
             })

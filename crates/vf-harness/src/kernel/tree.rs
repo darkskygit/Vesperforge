@@ -657,6 +657,11 @@ pub(crate) fn latest_usage(
         output_tokens,
         cache_read_tokens,
         cache_write_tokens,
+        prefill_tokens,
+        prefill_ms,
+        prefill_tok_s,
+        decode_ms,
+        decode_tok_s,
         ..
     } = envelope(0, &raw)?.ev
     else {
@@ -672,6 +677,11 @@ pub(crate) fn latest_usage(
         output_tokens,
         cache_read_tokens,
         cache_write_tokens,
+        prefill_tokens,
+        prefill_ms,
+        prefill_tok_s,
+        decode_ms,
+        decode_tok_s,
     }))
 }
 

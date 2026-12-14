@@ -57,6 +57,15 @@ impl KernelCall {
     }
 }
 
+/// Static core system instructions. Keep free of dynamic values so the KV prefix stays stable.
+pub const CORE_SYSTEM_PROMPT: &str = "\
+Work directly and verify every change against real tool output.
+Issue independent read-only tool calls (such as `read` or read-only `bash`) in parallel in a single turn.
+Search codebases with `rg` or `find` in one command instead of walking directories step by step with `ls`.
+Read the target files before editing them and keep edits minimal and focused.
+Run the narrowest check or test that verifies your change before reporting completion.
+Report concrete facts, file paths, and observed outputs rather than assumptions.";
+
 /// The built-in tools, guard and loop driver.
 pub fn core_contributions(mode: guard::PermissionMode) -> Vec<Contribution> {
     contributions(Arc::new(guard::CoreGuard { mode }))
@@ -149,5 +158,38 @@ fn contributions(guard: Arc<guard::CoreGuard>) -> Vec<Contribution> {
         order: 0,
         item: Item::Driver(Arc::new(CoreReactDriver)),
     });
+    out.push(Contribution {
+        origin: Origin::Core,
+        plugin_id: "core.prompt".to_owned(),
+        order: 0,
+        item: Item::Section {
+            key: "core.instructions".to_owned(),
+            text: CORE_SYSTEM_PROMPT.to_owned(),
+        },
+    });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn core_contributions_registers_static_default_system_prompt() {
+        let items = core_contributions(guard::PermissionMode::Ask);
+        let sections: Vec<_> = items
+            .iter()
+            .filter_map(|c| match &c.item {
+                Item::Section { key, text } => Some((c.origin, key.as_str(), text.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sections,
+            vec![(Origin::Core, "core.instructions", CORE_SYSTEM_PROMPT)]
+        );
+        assert!(CORE_SYSTEM_PROMPT.contains("parallel"));
+        assert!(CORE_SYSTEM_PROMPT.contains("rg"));
+        assert!(CORE_SYSTEM_PROMPT.lines().count() <= 8);
+    }
 }

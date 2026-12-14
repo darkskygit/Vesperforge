@@ -715,6 +715,11 @@ mod tests {
                         output_tokens: Some(1),
                         cache_read_tokens: Some(2),
                         cache_write_tokens: Some(3),
+                        prefill_tokens: None,
+                        prefill_ms: None,
+                        prefill_tok_s: None,
+                        decode_ms: None,
+                        decode_tok_s: None,
                     },
                 )
                 .unwrap();

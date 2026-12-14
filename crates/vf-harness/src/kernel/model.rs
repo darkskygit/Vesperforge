@@ -334,6 +334,11 @@ pub struct Usage {
     pub cache_write: Option<u64>,
     /// Reasoning tokens the provider reported, a part of the output it bills.
     pub reasoning: Option<u64>,
+    pub prefill_tokens: Option<u64>,
+    pub prefill_ms: Option<u64>,
+    pub prefill_tok_s: Option<f32>,
+    pub decode_ms: Option<u64>,
+    pub decode_tok_s: Option<f32>,
 }
 
 /// Final output of one model call.
