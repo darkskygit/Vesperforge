@@ -764,6 +764,10 @@ async function main() {
       const snap = await api(`/v1/sessions/${addr.session}/branches/${addr.branch}`);
       return !snap.run ? snap : null;
     }, 25_000);
+    const waitJobWake = (addr, jobId, label) => until(label, async () => {
+      const snap = await api(`/v1/sessions/${addr.session}/branches/${addr.branch}`);
+      return !snap.run && snap.nodes.some(n => n.meta?.job_wake?.job_id === jobId) ? snap : null;
+    }, 25_000);
 
     // A real multi step turn: reasoning, text and bash, then reasoning and read, then Markdown.
     const toolSession = await api("/v1/sessions", { cwd: workspace });
@@ -1456,7 +1460,7 @@ async function main() {
     await cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: ox, y: oy, deltaX: 0, deltaY: 1000 });
     await until("returning to the bottom resumes the live tail", async () => (await texts()).includes("FOLLOW_RESUMED"));
     await release("fail-exit");
-    await waitIdle(processSession, "exit wake completed");
+    await waitJobWake(processSession, failingJob.job_id, "exit wake completed");
     await cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: 400, y: 500, deltaX: 0, deltaY: 10000 });
     const wake = await until("exit wake is clickable", () => hit("proc:wake", String(failingJob.call_node_id)));
     await shot("process-wake");
@@ -1531,7 +1535,8 @@ async function main() {
       const jobs = (await api(processPath)).jobs;
       return jobs.find(job => job.status.state === "exited" && job.status.exit_code === 0);
     });
-    await waitIdle(processSession, "successful wake completed");
+    await waitJobWake(processSession, successful.job_id, "successful wake completed");
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: 400, y: 500, deltaX: 0, deltaY: 10000 });
     await until("successful wake to locate", () => hit("proc:wake", String(successful.call_node_id)));
     await click("proc:wake", String(successful.call_node_id));
     await until("successful command card", () => hit("proc:toggle_output", String(successful.call_node_id)));
