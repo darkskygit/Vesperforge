@@ -215,13 +215,7 @@ fn should_auto_preload(spec: &vf_serve::registry::ModelSpec, budget: &DualGateBu
     if spec.kind != ModelKind::Text {
         return false;
     }
-    let resident = if spec.l1_reclaimable_bytes > 0 {
-        spec.min_memory()
-    } else {
-        spec.full_memory()
-    };
-    let wired = spec.load_peak_wired_bytes.max(resident.wired);
-    let peak = spec.load_peak_bytes.max(resident.peak);
+    let (wired, peak) = spec.static_preload_memory();
     wired <= budget.metal_cap_bytes && peak <= budget.policy_cap_bytes
 }
 
@@ -337,12 +331,18 @@ async fn serve(opts: Options) -> StartupResult<()> {
         }
     }
     let auto_preload_spec = implicit_preload.then(|| registry.specs().next().cloned()).flatten();
-    if let Some(spec) = auto_preload_spec
-        && should_auto_preload(&spec, &budget)
-    {
-        let mut updated = (*spec).clone();
-        updated.preload = true;
-        registry.insert_or_replace(updated);
+    if let Some(spec) = auto_preload_spec {
+        if should_auto_preload(&spec, &budget) {
+            let mut updated = (*spec).clone();
+            updated.preload = true;
+            registry.insert_or_replace(updated);
+        } else if spec.kind == ModelKind::Text {
+            let (wired, peak) = spec.static_preload_memory();
+            eprintln!(
+                "vesperforge-serve: skipping auto-preload for `{}` (needs wired {} / peak {}, budget wired {} / peak {})",
+                spec.id, wired, peak, budget.metal_cap_bytes, budget.policy_cap_bytes,
+            );
+        }
     }
     registry.validate_static_budgets(&budget).map_err(fault)?;
 

@@ -408,6 +408,19 @@ impl ModelSpec {
         }
     }
 
+    /// Static preload memory envelope `(wired, peak)` checked at startup.
+    pub fn static_preload_memory(&self) -> (u64, u64) {
+        let resident = if self.l1_reclaimable_bytes > 0 {
+            self.min_memory()
+        } else {
+            self.full_memory()
+        };
+        (
+            self.load_peak_wired_bytes.max(resident.wired),
+            self.load_peak_bytes.max(resident.peak),
+        )
+    }
+
     /// Resolve `ResidencyMode::Auto` for image models against the configured budget.
     pub fn effective_residency_mode(&self, budget: &DualGateBudget) -> ResidencyMode {
         if self.kind != ModelKind::Image {
@@ -1020,13 +1033,9 @@ impl ModelRegistry {
                 pinned_ids.push(spec.id.clone());
             }
             if spec.preload && !staged {
-                let resident = if spec.l1_reclaimable_bytes > 0 {
-                    spec.min_memory()
-                } else {
-                    spec.full_memory()
-                };
-                preload_wired = preload_wired.saturating_add(spec.load_peak_wired_bytes.max(resident.wired));
-                preload_peak = preload_peak.saturating_add(spec.load_peak_bytes.max(resident.peak));
+                let (wired, peak) = spec.static_preload_memory();
+                preload_wired = preload_wired.saturating_add(wired);
+                preload_peak = preload_peak.saturating_add(peak);
                 preload_ids.push(spec.id.clone());
             }
         }
