@@ -3,6 +3,7 @@
 // logs console.error, throws, or asks the static server for a path it does not have.
 // The Web package must be built with `--features visual-fixture`.
 import assert from "node:assert/strict";
+import { execFile as execFileCb } from "node:child_process";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -10,10 +11,11 @@ import { tmpdir } from "node:os";
 import { dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { parseArgs } from "node:util";
+import { parseArgs, promisify } from "node:util";
 
 import { chromePort, closeChrome, configureReplay, connectCdp, findChrome, launchChrome } from "./harness_web_e2e.mjs";
 
+const execFile = promisify(execFileCb);
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const demoSource = join(repo, "web/crates/vf-web/src/demo.rs");
 const types = {
@@ -23,7 +25,8 @@ const types = {
 };
 
 const usage = "Usage: node tools/capture_visual_fixtures.mjs (--scenes a,b | --all) --out DIR\n" +
-  "  [--sizes 1440x900,390x844] [--themes light,dark] [--dpr 2] [--web-dir web] [--list]";
+  "  [--sizes 1440x900,390x844] [--themes light,dark] [--dpr 2] [--concurrency 4]\n" +
+  "  [--tar FILE.tar.gz] [--web-dir web] [--list]";
 
 // Scene names come from DEMO_SCENES in demo.rs, which a unit test keeps in step with the loaders.
 export async function demoScenes() {
@@ -49,6 +52,7 @@ function list(value, pattern, flag) {
 }
 
 function serveStatic(root, missing) {
+  const cache = new Map();
   return createServer(async (req, res) => {
     let path;
     try {
@@ -64,37 +68,74 @@ function serveStatic(root, missing) {
       res.writeHead(403).end();
       return;
     }
-    try {
-      const body = await readFile(file);
-      res.writeHead(200, { "content-type": types[extname(file)] ?? "application/octet-stream", "cache-control": "no-store" });
-      res.end(body);
-    } catch {
-      missing.push(`${req.method} ${path}`);
-      res.writeHead(404).end();
+    const cacheControl = path.startsWith("/pkg/")
+      ? "public, max-age=31536000, immutable"
+      : "no-store";
+    let body = cache.get(file);
+    if (!body) {
+      try {
+        body = await readFile(file);
+        cache.set(file, body);
+      } catch {
+        missing.push(`${req.method} ${path}`);
+        res.writeHead(404).end();
+        return;
+      }
     }
+    res.writeHead(200, {
+      "content-type": types[extname(file)] ?? "application/octet-stream",
+      "cache-control": cacheControl,
+    });
+    res.end(body);
   });
 }
 
-// Registers a generated picture for each fixed image handle, kept at full size.
-function registerImages(images) {
-  return Promise.all(images.map(async ({ hash, width, height }, i) => {
-    const canvas = new OffscreenCanvas(width, height);
-    const g = canvas.getContext("2d");
-    const grad = g.createLinearGradient(0, 0, width, height);
-    grad.addColorStop(0, ["#2463EB", "#0F766E", "#B45309", "#7C3AED", "#BE123C"][i % 5]);
-    grad.addColorStop(1, "#E3B341");
-    g.fillStyle = grad;
-    g.fillRect(0, 0, width, height);
-    g.fillStyle = "rgba(255, 255, 255, 0.85)";
-    g.fillRect(width * 0.08, height * 0.1, width * 0.3, height * 0.2);
-    await window.__vfDemoImage(hash, await canvas.convertToBlob({ type: "image/png" }));
-  }));
+// Renders one scene on an already booted fixture tab, lazily creating each needed demo bitmap
+// once per tab and stepping the fixture clock past entry motion.
+async function renderSceneInTab(scene, dark, width, height, images) {
+  resetFixtureClock(1000);
+  window.__vfRenderFixture(scene, dark, width, height);
+  let frame = window.__vfLastFrame;
+  for (let i = 0; i < 3; i += 1) {
+    advanceFixtureClock(1000);
+    frame = window.__vfRenderNow();
+  }
+  const needed = new Set();
+  for (const layer of [frame?.scene?.commands ?? [], frame?.scene?.overlay ?? []]) {
+    for (const cmd of layer) {
+      if (cmd.op === "image" && typeof cmd.hash === "string" && !window.__vfHasDemoImage(cmd.hash)) {
+        needed.add(cmd.hash);
+      }
+    }
+  }
+  if (needed.size > 0) {
+    const missingImages = images
+      .map((img, i) => ({ ...img, index: i }))
+      .filter(img => needed.has(img.hash));
+    await Promise.all(missingImages.map(async ({ hash, width: w, height: h, index }) => {
+      const canvas = new OffscreenCanvas(w, h);
+      const g = canvas.getContext("2d");
+      const grad = g.createLinearGradient(0, 0, w, h);
+      grad.addColorStop(0, ["#2463EB", "#0F766E", "#B45309", "#7C3AED", "#BE123C"][index % 5]);
+      grad.addColorStop(1, "#E3B341");
+      g.fillStyle = grad;
+      g.fillRect(0, 0, w, h);
+      g.fillStyle = "rgba(255, 255, 255, 0.85)";
+      g.fillRect(w * 0.08, h * 0.1, w * 0.3, h * 0.2);
+      await window.__vfDemoImage(hash, await canvas.convertToBlob({ type: "image/png" }));
+    }));
+  }
+  await document.fonts.ready;
+  window.__vfRenderNow();
+  await new Promise(r => setTimeout(r, 0));
+  return true;
 }
 
 async function main() {
   const { values } = parseArgs({ options: {
     scenes: { type: "string" }, all: { type: "boolean" }, out: { type: "string" },
     sizes: { type: "string" }, themes: { type: "string" }, dpr: { type: "string" },
+    concurrency: { type: "string" }, tar: { type: "string" },
     "web-dir": { type: "string" }, list: { type: "boolean" },
   } });
   const known = await demoScenes();
@@ -111,12 +152,38 @@ async function main() {
   const themes = list(values.themes ?? "light,dark", /^(light|dark)$/, "--themes");
   const dpr = Number(values.dpr ?? 2);
   assert(Number.isFinite(dpr) && dpr > 0 && dpr <= 4, "--dpr must be greater than 0 and at most 4");
+  const concurrency = Number(values.concurrency ?? 4);
+  assert(Number.isInteger(concurrency) && concurrency >= 1 && concurrency <= 16,
+    "--concurrency must be an integer between 1 and 16");
   const webDir = resolve(values["web-dir"] ?? join(repo, "web"));
   await Promise.all(["boot.js", "index.html", "pkg/vf_web.js", "pkg/vf_web_bg.wasm"]
     .map(path => readFile(join(webDir, path)).then(() => {}, () => assert.fail(`${webDir} lacks ${path}`))));
   const out = resolve(values.out);
   await mkdir(out, { recursive: true });
   const images = await demoImages();
+  const imagesJson = JSON.stringify(images);
+
+  // Order tasks by (width, height, theme) bucket so each worker tab keeps one viewport and theme.
+  const orderMap = new Map();
+  let idx = 0;
+  for (const scene of scenes) {
+    for (const theme of themes) {
+      for (const [width, height] of sizes) {
+        orderMap.set(`${scene}|${theme}|${width}x${height}`, idx++);
+      }
+    }
+  }
+  const tasks = [];
+  for (const [width, height] of sizes) {
+    for (const theme of themes) {
+      for (const scene of scenes) {
+        tasks.push({
+          scene, theme, width, height,
+          orderIndex: orderMap.get(`${scene}|${theme}|${width}x${height}`),
+        });
+      }
+    }
+  }
 
   const chromeBin = await findChrome();
   const missing = [];
@@ -124,8 +191,8 @@ async function main() {
   let profile = null;
   let chrome = null;
   let cdp = null;
-  let page = null;
-  const rows = [];
+  const rows = new Array(tasks.length);
+  const sessionHandlers = new Map();
   try {
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
@@ -134,78 +201,120 @@ async function main() {
     chrome = launchChrome(chromeBin, profile, "1440,900");
     const port = await chromePort(chrome);
     const version = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
-    cdp = await connectCdp(version.webSocketDebuggerUrl, (method, params, sessionId) => page?.event(method, params, sessionId));
-    for (const scene of scenes) {
-      for (const theme of themes) {
-        for (const [width, height] of sizes) {
-          const errors = { console: [], page: [] };
-          const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
-          const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
-          page = {
-            event(method, params, from) {
-              if (from !== sessionId) return;
-              if (method === "Runtime.consoleAPICalled" && params.type === "error") {
-                errors.console.push(params.args.map(a => a.value ?? a.description ?? "").join(" "));
-              } else if (method === "Runtime.exceptionThrown") {
-                errors.page.push(params.exceptionDetails.exception?.description ?? params.exceptionDetails.text);
-              }
-            },
-          };
-          const send = (method, params) => cdp.send(method, params, sessionId);
-          const evaluate = async expression => {
-            const { result, exceptionDetails } = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
-            if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
-            return result.value;
-          };
-          await send("Runtime.enable");
-          await send("Page.enable");
-          const session = { send: (method, params) => send(method, params) };
-          await configureReplay(session, { width, height, dpr, theme, clockMs: 1000, spinnerPhase: 90 });
-          const missedBefore = missing.length;
-          await send("Page.navigate", { url: `${origin}/?demo=${encodeURIComponent(scene)}&theme=${theme}` });
-          const deadline = performance.now() + 10_000;
-          while (!(await evaluate("Boolean(window.__vfLastFrame)").catch(() => false))) {
-            assert(performance.now() < deadline,
-              `${scene}: no fixture frame. Build the Web package with --features visual-fixture`);
-            await delay(40);
+    cdp = await connectCdp(version.webSocketDebuggerUrl, (method, params, sessionId) => {
+      sessionHandlers.get(sessionId)?.(method, params);
+    });
+
+    const workerCount = Math.min(concurrency, tasks.length);
+    const slices = Array.from({ length: workerCount }, () => []);
+    const baseSize = Math.floor(tasks.length / workerCount);
+    const extra = tasks.length % workerCount;
+    let cursor = 0;
+    for (let w = 0; w < workerCount; w += 1) {
+      const count = baseSize + (w < extra ? 1 : 0);
+      slices[w] = tasks.slice(cursor, cursor + count);
+      cursor += count;
+    }
+
+    const runWorker = async (workerTasks) => {
+      if (workerTasks.length === 0) return;
+      let targetId = null;
+      let sessionId = null;
+      let activeErrors = { console: [], page: [] };
+      try {
+        ({ targetId } = await cdp.send("Target.createTarget", { url: "about:blank" }));
+        ({ sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true }));
+        sessionHandlers.set(sessionId, (method, params) => {
+          if (method === "Runtime.consoleAPICalled" && params.type === "error") {
+            activeErrors.console.push(params.args.map(a => a.value ?? a.description ?? "").join(" "));
+          } else if (method === "Runtime.exceptionThrown") {
+            activeErrors.page.push(params.exceptionDetails.exception?.description ?? params.exceptionDetails.text);
           }
-          await evaluate(`(${registerImages.toString()})(${JSON.stringify(images)})`);
-          // Step the fixture clock past entry motion, then let fonts and the corrective frame paint.
-          // One painted frame per step, so the steps never merge into one render.
-          for (let i = 0; i < 3; i += 1) {
-            await evaluate("advanceFixtureClock(1000); new Promise(r => requestAnimationFrame(() => r(true)))");
+        });
+        const send = (method, params) => cdp.send(method, params, sessionId);
+        const evaluate = async expression => {
+          const { result, exceptionDetails } = await send("Runtime.evaluate", {
+            expression, awaitPromise: true, returnByValue: true,
+          });
+          if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+          return result.value;
+        };
+        await send("Runtime.enable");
+        await send("Page.enable");
+        const first = workerTasks[0];
+        let curWidth = first.width;
+        let curHeight = first.height;
+        let curTheme = first.theme;
+        const session = { send: (method, params) => send(method, params) };
+        await configureReplay(session, {
+          width: curWidth, height: curHeight, dpr, theme: curTheme, clockMs: 1000, spinnerPhase: 90,
+        });
+        const bootMissed = missing.length;
+        const bootErrors = activeErrors;
+        await send("Page.navigate", { url: `${origin}/?demo=${encodeURIComponent(first.scene)}&theme=${first.theme}` });
+        const deadline = performance.now() + 15_000;
+        while (!(await evaluate("Boolean(window.__vfLastFrame && typeof window.__vfRenderFixture === 'function')").catch(() => false))) {
+          assert(performance.now() < deadline,
+            `${first.scene}: no fixture frame. Build the Web package with --features visual-fixture`);
+          await delay(40);
+        }
+
+        for (let taskIdx = 0; taskIdx < workerTasks.length; taskIdx += 1) {
+          const { scene, theme, width, height, orderIndex } = workerTasks[taskIdx];
+          if (width !== curWidth || height !== curHeight) {
+            await send("Emulation.setDeviceMetricsOverride", {
+              width, height, deviceScaleFactor: dpr, mobile: false,
+            });
+            curWidth = width;
+            curHeight = height;
           }
-          await evaluate(`(async () => {
-            await document.fonts.ready;
-            await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-          })()`);
+          if (theme !== curTheme) {
+            await send("Emulation.setEmulatedMedia", {
+              features: [{ name: "prefers-color-scheme", value: theme }],
+            });
+            curTheme = theme;
+          }
+          const errors = taskIdx === 0 ? bootErrors : { console: [], page: [] };
+          activeErrors = errors;
+          const missedBefore = taskIdx === 0 ? bootMissed : missing.length;
+          await evaluate(`(${renderSceneInTab.toString()})(${JSON.stringify(scene)}, ${theme === "dark"}, ${width}, ${height}, ${imagesJson})`);
           const { data } = await send("Page.captureScreenshot", { format: "png" });
           const png = Buffer.from(data, "base64");
           assert.equal(png.readUInt32BE(16), Math.round(width * dpr), `${scene}: screenshot width`);
           assert.equal(png.readUInt32BE(20), Math.round(height * dpr), `${scene}: screenshot height`);
           const file = `${scene}.${theme}.${width}x${height}.png`;
           await writeFile(join(out, file), png);
-          const row = { scene, theme, width, height, file, bytes: png.length,
-            consoleErrors: errors.console, pageErrors: errors.page, missing: missing.slice(missedBefore) };
-          rows.push(row);
+          const row = {
+            scene, theme, width, height, file, bytes: png.length,
+            consoleErrors: errors.console, pageErrors: errors.page, missing: missing.slice(missedBefore),
+          };
+          rows[orderIndex] = row;
           const ok = !row.consoleErrors.length && !row.pageErrors.length && !row.missing.length;
           console.log(`${ok ? "ok  " : "FAIL"} ${file} ${(png.length / 1024).toFixed(1)} KB` +
             (ok ? "" : ` console.error ${row.consoleErrors.length}, pageerror ${row.pageErrors.length}, missing ${JSON.stringify(row.missing)}`));
           for (const message of [...row.consoleErrors, ...row.pageErrors]) console.log(`     ${message.split("\n")[0]}`);
-          page = null;
-          await cdp.send("Target.closeTarget", { targetId });
         }
+      } finally {
+        if (sessionId) sessionHandlers.delete(sessionId);
+        if (targetId) await cdp.send("Target.closeTarget", { targetId }).catch(() => {});
       }
-    }
+    };
+
+    await Promise.all(slices.map(runWorker));
   } finally {
     await closeChrome(chrome, cdp);
     server.close();
     if (profile) await rm(profile, { recursive: true, force: true });
   }
   await writeFile(join(out, "manifest.json"), `${JSON.stringify({ dpr, rows }, null, 2)}\n`);
+  if (values.tar) {
+    const tarPath = resolve(values.tar);
+    await mkdir(dirname(tarPath), { recursive: true });
+    await execFile("tar", ["-czf", tarPath, "-C", out, "."]);
+  }
   const failed = rows.filter(r => r.consoleErrors.length || r.pageErrors.length || r.missing.length);
   console.log(`${rows.length} captures in ${out}, ${failed.length} failed`);
-  if (failed.length) process.exitCode = 1;
+  if (failed.length || missing.length) process.exitCode = 1;
 }
 
 if (import.meta.main) await main();

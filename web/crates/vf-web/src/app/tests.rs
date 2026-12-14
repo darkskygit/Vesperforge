@@ -5351,3 +5351,92 @@ fn the_mention_popover_covers_the_btw_card_and_a_narrow_drawer_does_too() {
     let top = hit_test(&frame.scene.hit_regions, cx, cy).map(|r| r.action.clone()).unwrap_or_default();
     assert!(!top.starts_with("btw:"), "the narrow drawer takes the click, not the card ({top})");
 }
+
+#[test]
+fn workbench_controls_stay_stable_under_hover_micro_jitter() {
+    let mut app = rich_app(false);
+    app.dispatch_ui_event(UiEvent::ComposerInput { text: "draft text".into() });
+    app.now_ms = 5_000;
+    let initial = app.render_frame(1440.0, 900.0, 1.0);
+    let wanted: &[&str] = &[
+        "composer:attach",
+        "composer:pick_attachments",
+        "composer:model_menu",
+        "composer:toggle_model_menu",
+        "composer:perm_menu",
+        "composer:toggle_permission_menu",
+        "composer:usage_menu",
+        "composer:toggle_usage_popover",
+        "topbar:cmdk",
+        "topbar:sidebar",
+        "ring0:toggle_host_menu",
+        "topbar:details",
+        "composer:send",
+    ];
+    let targets: Vec<_> = initial
+        .scene
+        .hit_regions
+        .iter()
+        .filter(|h| h.cursor == vf_gpui::input::CursorKind::Pointer && wanted.contains(&h.action.as_str()))
+        .cloned()
+        .collect();
+    assert!(targets.len() >= 8, "expected workbench hover controls, got {}", targets.len());
+
+    let assert_jitter_stable = |app: &mut VfWebApp, label: &str, rect: Rect| {
+        let cx = rect.x + rect.w * 0.5;
+        let cy = rect.y + rect.h * 0.5;
+        app.dispatch_ui_event(UiEvent::PointerMove { x: cx, y: cy });
+        let _ = app.render_frame(1440.0, 900.0, 1.0);
+        // Step past both hover ease-in (120 ms) and tooltip dwell (500 ms) so geometry is settled.
+        app.now_ms += 700;
+        let settled = app.render_frame(1440.0, 900.0, 1.0);
+        let settled_commands = serde_json::to_value(&settled.scene.commands).unwrap_or_else(|e| panic!("{e}"));
+        let settled_overlay = serde_json::to_value(&settled.scene.overlay).unwrap_or_else(|e| panic!("{e}"));
+        for i in 0..6 {
+            let dx = if i % 2 == 0 { 0.5 } else { -0.5 };
+            let dy = if i % 2 == 0 { -0.3 } else { 0.3 };
+            app.now_ms += 16;
+            app.dispatch_ui_event(UiEvent::PointerMove { x: cx + dx, y: cy + dy });
+            let frame = app.render_frame(1440.0, 900.0, 1.0);
+            let cmds = serde_json::to_value(&frame.scene.commands).unwrap_or_else(|e| panic!("{e}"));
+            let ov = serde_json::to_value(&frame.scene.overlay).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(cmds, settled_commands, "{label}: content commands drifted on micro-jitter step {i}");
+            assert_eq!(ov, settled_overlay, "{label}: overlay commands drifted on micro-jitter step {i}");
+        }
+        assert!(
+            app.compute_next_timer_ms().is_none(),
+            "{label}: settled hover still schedules a timer ({:?})",
+            app.compute_next_timer_ms()
+        );
+    };
+
+    for target in &targets {
+        app.dispatch_ui_event(UiEvent::PointerMove { x: 5.0, y: 5.0 });
+        app.now_ms += 300;
+        let _ = app.render_frame(1440.0, 900.0, 1.0);
+        assert_jitter_stable(&mut app, &target.action, target.rect);
+    }
+
+    // Prompt hover actions must also remain stable under sub-pixel pointer jitter.
+    app.dispatch_ui_event(UiEvent::PointerMove { x: 5.0, y: 5.0 });
+    app.now_ms += 300;
+    let base = app.render_frame(1440.0, 900.0, 1.0);
+    let card = base
+        .scene
+        .hit_regions
+        .iter()
+        .find(|h| h.action == "turn:hover")
+        .cloned()
+        .unwrap_or_else(|| panic!("prompt card hit region"));
+    app.dispatch_ui_event(UiEvent::PointerMove { x: card.rect.x + 20.0, y: card.rect.y + 10.0 });
+    app.now_ms += 250;
+    let hovered = app.render_frame(1440.0, 900.0, 1.0);
+    let copy = hovered
+        .scene
+        .hit_regions
+        .iter()
+        .find(|h| h.action == "turn:copy")
+        .cloned()
+        .unwrap_or_else(|| panic!("turn:copy hit region"));
+    assert_jitter_stable(&mut app, "turn:copy", copy.rect);
+}

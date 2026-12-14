@@ -3,15 +3,18 @@
 // and checks that a still pointer over a control paints the same pixels on every frame.
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { mkdir, mkdtemp, open as openFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { parseArgs } from "node:util";
-import { spawn } from "node:child_process";
+import { parseArgs, promisify } from "node:util";
+import { execFile as execFileCb, spawn } from "node:child_process";
 
 import { chromePort, closeChrome, findChrome, launchChrome } from "./harness_web_e2e.mjs";
+
+const execFile = promisify(execFileCb);
 
 const CODE_REPLY = [
   "我当前的运行目录是下面这个路径，这一段中文没有任何空格并且足够长，用来检查换行不会越过右侧边界也不会卡住页面的渲染循环，同时还要保证每一行的宽度都在正文的最大宽度以内。",
@@ -75,7 +78,7 @@ async function until(description, probe, ms = 15_000) {
   while (performance.now() < deadline) {
     const result = await probe();
     if (result) return result;
-    await delay(40);
+    await delay(15);
   }
   throw new Error(`Timed out waiting for ${description}`);
 }
@@ -140,19 +143,6 @@ function observeFrames() {
     for (let i = 0; i < data.length; i += 1) hash = Math.imul(hash ^ data[i], 16777619) >>> 0;
     return hash;
   };
-  // Hashes a region on every animation frame for `ms` and returns [t, hash, renders] samples.
-  globalThis.vfSampleRegion = (rect, ms) => new Promise(done => {
-    const samples = [];
-    const start = performance.now();
-    const pad = 6;
-    const step = () => {
-      const t = performance.now() - start;
-      samples.push([Math.round(t), vfHashRegion(rect.x - pad, rect.y - pad, rect.w + 2 * pad, rect.h + 2 * pad), observed.renders]);
-      if (t < ms) requestAnimationFrame(step);
-      else done(samples);
-    };
-    requestAnimationFrame(step);
-  });
 }
 
 function modelServer(state) {
@@ -188,7 +178,7 @@ function modelServer(state) {
         { call: ["read", { path: "fixture.txt" }] },
         { text: "ONE_DONE 里面只有一行 `before`。" },
       ] : lastUser.includes("SLOW") ? [
-        { think: "Run the slow check.", text: "SLOW_NOTE 我先跑一下慢命令。", call: ["bash", { command: "sleep 2; echo slow-done" }] },
+        { think: "Run the slow check.", text: "SLOW_NOTE 我先跑一下慢命令。", call: ["bash", { command: `cat ${JSON.stringify(state.slowGate)} > /dev/null; echo slow-done` }] },
         { text: "SLOW_DONE 跑完了。" },
       ] : null;
       if (script) {
@@ -204,7 +194,7 @@ function modelServer(state) {
           })}\n\n`);
           first = false;
         };
-        if (step.think) for (const part of step.think.split(" ")) { chunk({ reasoning_content: part + " " }, null); await delay(40); }
+        if (step.think) for (const part of step.think.split(" ")) chunk({ reasoning_content: part + " " }, null);
         if (step.text) chunk({ content: step.text }, null);
         if (step.call) {
           chunk({ tool_calls: [{ index: 0, id: `fixture-${step.call[0]}-${state.requests.length}`, type: "function",
@@ -231,7 +221,6 @@ function modelServer(state) {
           const thought = step === 0 ? "Look at the folder first." : "Now read the fixture file.";
           for (const [i, part] of thought.split(" ").entries()) {
             chunk(i === 0 ? { role: "assistant", reasoning_content: part + " " } : { reasoning_content: part + " " }, null);
-            await delay(40);
           }
           if (step === 0) chunk({ content: "TEXT_ONE 我先看看当前目录。" }, null);
           if (step === 0) call(`fixture-bash-${state.requests.length}`, "bash", { command: "ls" });
@@ -240,7 +229,6 @@ function modelServer(state) {
         } else {
           for (const [i, part] of (FINAL_MD.match(/[\s\S]{1,32}/g) ?? []).entries()) {
             chunk(i === 0 ? { role: "assistant", content: part } : { content: part }, null);
-            await delay(10);
           }
           chunk({}, "stop", { prompt_tokens: 3400, completion_tokens: 90, total_tokens: 3490 });
         }
@@ -267,7 +255,6 @@ function modelServer(state) {
       const parts = text.match(/[\s\S]{1,24}/g) ?? [];
       for (const [i, part] of parts.entries()) {
         chunk(i === 0 ? { role: "assistant", content: part } : { content: part }, null);
-        await delay(15);
       }
       chunk({}, "stop", { prompt_tokens: 3300, completion_tokens: 70, total_tokens: 3370 });
       res.end("data: [DONE]\n\n");
@@ -284,11 +271,14 @@ async function main() {
     "harness-bin": { type: "string" }, "web-dir": { type: "string" }, report: { type: "string" },
     shots: { type: "string" },
   } });
-  assert(values["harness-bin"], "Usage: node tools/harness_interaction_e2e.mjs --harness-bin PATH [--web-dir DIR] [--report FILE] [--shots DIR]");
-  const harnessBin = resolve(values["harness-bin"]);
+  const harnessBinRaw = values["harness-bin"] ?? process.env.VF_HARNESS_BIN;
+  assert(harnessBinRaw, "Usage: node tools/harness_interaction_e2e.mjs [--harness-bin PATH | VF_HARNESS_BIN=PATH] [--web-dir DIR] [--report FILE] [--shots DIR]");
+  const harnessBin = resolve(harnessBinRaw);
   const webDir = values["web-dir"] ? resolve(values["web-dir"]) : null;
   const tmp = await mkdtemp(join(tmpdir(), "vf-interaction-"));
-  const state = { requests: [], mockErrors: [], consoleErrors: [], pageErrors: [] };
+  const slowGate = join(tmp, "slow.gate");
+  await execFile("mkfifo", [slowGate]);
+  const state = { requests: [], mockErrors: [], consoleErrors: [], pageErrors: [], slowGate };
   const report = [];
   const failures = [];
   const log = line => { report.push(line); console.log(line); };
@@ -355,6 +345,25 @@ async function main() {
     const hits = () => evaluate("vfObserved.frame?.scene.hit_regions ?? []");
     const hit = (action, payload) => evaluate(`(vfObserved.frame?.scene.hit_regions ?? []).findLast(
       h => h.action === ${JSON.stringify(action)} && (${JSON.stringify(payload ?? null)} === null || h.payload === ${JSON.stringify(payload ?? null)})) ?? null`);
+    const waitFrames = (n = 2) => evaluate(`new Promise(done => {
+      let left = ${n};
+      const step = () => { if (--left <= 0) done(true); else requestAnimationFrame(step); };
+      requestAnimationFrame(step);
+    })`);
+    const waitIdleFrames = async label => {
+      await until(`${label} settled`, async () => {
+        const before = await evaluate("vfObserved.frame && vfObserved.frame.next_timer_ms == null ? vfObserved.renders : -1");
+        if (before < 0) return false;
+        await waitFrames(2);
+        const after = await evaluate("vfObserved.frame && vfObserved.frame.next_timer_ms == null ? vfObserved.renders : -1");
+        return after === before;
+      }, 5000);
+      const before = await evaluate("vfObserved.renders");
+      await waitFrames(4);
+      const after = await evaluate("vfObserved.renders");
+      const nextTimer = await evaluate("vfObserved.frame?.next_timer_ms ?? null");
+      return { renders: after - before, nextTimer };
+    };
     const texts = () => evaluate("[...(vfObserved.frame?.scene.commands ?? []), ...(vfObserved.frame?.scene.overlay ?? [])].filter(c => c.op === 'text').map(c => c.text)");
     const hasText = async needle => (await texts()).some(t => t.includes(needle));
     const move = async (x, y) => cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
@@ -439,7 +448,7 @@ async function main() {
       const snap = await api(`/v1/sessions/${failSession.session}/branches/${failSession.branch}`);
       return !snap.run;
     }, 20_000);
-    await delay(300);
+    await until("failure card rendered", () => hasText("multimodal"), 5000).catch(() => null);
     await shot("fail-session");
 
     // Switching to the session with prose and code renders quickly and goes idle.
@@ -449,11 +458,9 @@ async function main() {
     const switchMs = performance.now() - switchStart;
     const textsNow = await texts();
     check(textsNow.some(t => t.includes("println")), `fenced code renders as a code block (switch ${switchMs.toFixed(0)} ms)`);
-    await delay(400);
-    const idleBefore = await evaluate("vfObserved.renders");
-    await delay(1000);
-    const idleRenders = (await evaluate("vfObserved.renders")) - idleBefore;
-    check(idleRenders <= 2, `an idle session renders ${idleRenders} frames in 1 s`);
+    const idleCheck = await waitIdleFrames("idle session");
+    check(idleCheck.renders === 0 && idleCheck.nextTimer === null,
+      `an idle session renders ${idleCheck.renders} frames after settling (next_timer_ms=${idleCheck.nextTimer})`);
 
     // Prose stays inside the canvas.
     const overflow = await evaluate(`(() => {
@@ -462,49 +469,45 @@ async function main() {
     })()`);
     check(overflow === 0, `no text starts outside the viewport (${overflow})`);
 
-    // Hover stability on the deck controls, the topbar and the actions of a prompt. A resting hand
-    // still sends sub-pixel pointer moves, so the pointer jitters by half a pixel on every frame.
+    // Representative browser pixel check for hover stability under sub-pixel pointer jitter.
+    // Exhaustive coverage across all deck/topbar controls lives in vf-web unit tests.
     const hoverStable = async (target, label) => {
       const [x, y] = center(target);
       await move(x, y);
-      let jitter = true;
-      const jittering = (async () => {
-        let i = 0;
-        while (jitter) {
-          await move(x + (i % 2 ? 0.5 : -0.5), y);
-          i += 1;
-          await delay(16);
-        }
-      })();
-      const samples = await evaluate(`vfSampleRegion(${JSON.stringify(target.rect)}, 600)`);
-      jitter = false;
-      await jittering;
-      const late = samples.filter(([t]) => t >= 150);
-      const hashes = new Set(late.map(([, h]) => h));
-      const early = new Set(samples.filter(([t]) => t < 150).map(([, h]) => h)).size;
-      check(hashes.size === 1, `hover ${label}: ${early} distinct frames while easing in, ${hashes.size} distinct frames over the last 450 ms`);
-      if (hashes.size !== 1) {
-        const changes = samples.filter((s, i) => i === 0 || s[1] !== samples[i - 1][1]).map(([t, h, r]) => `${t}ms:${h}:r${r}`);
-        log(`  frame changes ${changes.join(" ")}`);
+      await until(`hover ${label} settled`, () => evaluate(
+        "Boolean(vfObserved.frame && (vfObserved.frame.next_timer_ms == null || vfObserved.frame.next_timer_ms >= 100))",
+      ), 3000);
+      await waitFrames(2);
+      const pad = 6;
+      const rx = target.rect.x - pad;
+      const ry = target.rect.y - pad;
+      const rw = target.rect.w + 2 * pad;
+      const rh = target.rect.h + 2 * pad;
+      const hashes = new Set();
+      for (let i = 0; i < 6; i += 1) {
+        await move(x + (i % 2 ? 0.5 : -0.5), y);
+        await waitFrames(1);
+        hashes.add(await evaluate(`vfHashRegion(${rx}, ${ry}, ${rw}, ${rh})`));
       }
+      check(hashes.size === 1, `hover ${label}: ${hashes.size} distinct pixel hashes across 6 jitter frames`);
     };
     const hoverTargets = (await hits()).filter(h => h.cursor === "pointer" &&
       ["composer:attach", "composer:pick_attachments", "composer:model_menu", "composer:toggle_model_menu",
         "composer:perm_menu", "composer:toggle_permission_menu", "composer:usage_menu", "composer:toggle_usage_popover",
         "topbar:cmdk", "topbar:sidebar", "ring0:toggle_host_menu", "topbar:details", "composer:send"].includes(h.action));
-    for (const target of hoverTargets) {
+    check(hoverTargets.length >= 8, `workbench exposes ${hoverTargets.length} hoverable controls`);
+    if (hoverTargets.length > 0) {
       await move(5, 5);
-      await delay(250);
-      await hoverStable(target, target.action);
+      await waitFrames(2);
+      await hoverStable(hoverTargets[0], hoverTargets[0].action);
     }
     // Prompt actions appear while the pointer is over the prompt.
     await move(5, 5);
-    await delay(250);
+    await waitFrames(2);
     const promptCard = await hit("turn:hover");
     if (promptCard) {
       await move(promptCard.rect.x + 20, promptCard.rect.y + 10);
-      await delay(200);
-      const copy = await hit("turn:copy");
+      const copy = await until("prompt copy action", () => hit("turn:copy"), 3000).catch(() => null);
       check(Boolean(copy), "prompt actions appear on hover");
       if (copy) await hoverStable(copy, "turn:copy");
     }
@@ -551,14 +554,18 @@ async function main() {
       return bad;
     };
     await move(5, 5);
-    await delay(300);
-    const rest = await rowGeometry(failSession.session);
+    const rest = await until("failed row at rest", async () => {
+      const g = await rowGeometry(failSession.session);
+      return g && g.icons.some(i => i.id === "x") ? g : null;
+    }, 3000).catch(() => rowGeometry(failSession.session));
     check(rest && overlaps(rest) === 0 && rest.icons.some(i => i.id === "x"),
       `failed row at rest: ${JSON.stringify(rest?.texts.map(t => t.text))} + ${JSON.stringify(rest?.icons.map(i => i.id))}, ${rest ? overlaps(rest) : "?"} overlaps`);
     if (rest) {
       await move(rest.r.x + 40, rest.r.y + rest.r.h / 2);
-      await delay(300);
-      const hovered = await rowGeometry(failSession.session);
+      const hovered = await until("failed row hovered", async () => {
+        const g = await rowGeometry(failSession.session);
+        return g && g.more && !g.icons.some(i => i.id === "x") ? g : null;
+      }, 3000).catch(() => rowGeometry(failSession.session));
       check(hovered && hovered.more && overlaps(hovered) === 0 && !hovered.icons.some(i => i.id === "x"),
         `failed row hovered: menu button alone, ${hovered ? overlaps(hovered) : "?"} overlaps`);
       await click("sessions:menu", failSession.session);
@@ -613,10 +620,10 @@ async function main() {
     await until("details drawer", () => hasText("Details"), 3000).catch(() => null);
     const det = (await texts()).join(" ");
     check(det.includes("Details") && det.includes("Workspace") && det.includes("mock-1"), "details drawer shows the session");
-    await delay(300);
+    await until("details drawer settled", () => evaluate("vfObserved.frame?.next_timer_ms == null"), 3000).catch(() => null);
     await shot("details");
     await click("inspector:close");
-    await delay(300);
+    await until("details drawer closed", async () => !(await hit("inspector:close")), 3000).catch(() => null);
     check(!(await hit("inspector:close")), "details drawer closes");
 
     // Command palette: open, search, run with Enter, close.
@@ -627,7 +634,8 @@ async function main() {
     await until("palette", () => hit("palette:close"), 3000).catch(() => null);
     check(Boolean(await hit("palette:close")), "⌘K opens the palette");
     await cdp.send("Input.insertText", { text: "FAIL" });
-    await delay(200);
+    await until("palette search finds failed session", async () =>
+      (await hits()).some(h => h.action === "sessions:open" && h.payload === failSession.session && h.rect.y < 400), 3000).catch(() => null);
     const paletteHits = (await hits()).filter(h => h.action === "sessions:open" && h.payload === failSession.session && h.rect.y < 400);
     check(paletteHits.length > 0, "palette search finds the failed session");
     await shot("palette");
@@ -640,7 +648,7 @@ async function main() {
     check(Boolean(await hit("palette:close")), "the ⌘K chip opens the palette");
     await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
     await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
-    await delay(300);
+    await until("palette closed", async () => !(await hit("palette:close")), 3000).catch(() => null);
     check(!(await hit("palette:close")), "Escape closes the palette");
     const key = async (keyName, code, vk) => {
       await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: keyName, code, windowsVirtualKeyCode: vk });
@@ -676,7 +684,7 @@ async function main() {
     check(toolSnap.nodes.filter(n => n.kind === "tool_call").length === 2, "the fixture turn ran bash and read");
     await open(toolSession);
     await until("final reply on canvas", () => hasText("FINAL_TWO"), 8000).catch(() => null);
-    await delay(400);
+    await waitFrames(2);
     // Closed by default: one 28 px row above the answer, no step on canvas.
     const closedBoxes = await textBoxes();
     const stepsBox = closedBoxes.find(b => b.text === "steps");
@@ -689,7 +697,8 @@ async function main() {
     check(leaked.length === 0, `no step or narration shows while folded (${JSON.stringify(leaked.map(b => b.text))})`);
     await shot("collapsed");
     await click("turn:toggle_work");
-    await delay(200);
+    await until("steps expanded", () => hasText("TEXT_ONE"), 3000).catch(() => null);
+    await waitFrames(2);
     const boxes = await textBoxes();
     const yOf = pred => boxes.find(pred)?.y ?? NaN;
     const thoughts = boxes.filter(b => /^Thought/.test(b.text));
@@ -721,15 +730,13 @@ async function main() {
     await shot("expanded");
     await click("turn:toggle_step", String(bashNode?.id));
     await click("turn:toggle_work");
-    await delay(200);
+    await until("steps folded", async () => !(await hasText("TEXT_ONE")), 3000).catch(() => null);
     check(!(await hasText("TEXT_ONE")) && (await hasText("steps")), "a second click folds the steps again");
     // The fold motion ends: a folded stream at rest paints no more frames.
     await move(5, 5);
-    await delay(400);
-    const foldIdle = await evaluate("vfObserved.renders");
-    await delay(1000);
-    const foldRenders = (await evaluate("vfObserved.renders")) - foldIdle;
-    check(foldRenders <= 2, `after folding, the stream renders ${foldRenders} frames in 1 s`);
+    const foldIdle = await waitIdleFrames("folded stream");
+    check(foldIdle.renders === 0 && foldIdle.nextTimer === null,
+      `after folding, the stream renders ${foldIdle.renders} frames after settling (next_timer_ms=${foldIdle.nextTimer})`);
     check(!(await hits()).some(h => (h.action === "topbar:changes" || h.action === "diff:revert_file") && h.payload === "fixture.txt"),
       "the read call has no Diff chip");
     check(!boxes.some(b => b.text.includes("**") || b.text.includes("|---") || /^#+ /.test(b.text) || b.text.trim() === "|"),
@@ -750,7 +757,7 @@ async function main() {
     await waitIdle(editSession, "edit turn done");
     await open(editSession);
     await until("edit reply", () => hasText("EDITS_DONE"), 8000).catch(() => null);
-    await delay(300);
+    await waitFrames(2);
     const editTexts = await texts();
     const pill = await hit("topbar:changes");
     const editRow = await hit("turn:toggle_work");
@@ -762,25 +769,25 @@ async function main() {
     check(redMarks === 1 && !editTexts.includes("exit 3"), "a failed command marks the folded row with one red cross and stays folded");
     await shot("edits-folded");
     await click("turn:toggle_work");
-    await delay(200);
+    await until("edits open", () => hasText("echo checking; exit 3"), 3000).catch(() => null);
     const openTexts = await texts();
     check(openTexts.includes("write") && openTexts.includes("echo checking; exit 3") && openTexts.includes("+2"),
       "opened, the write row shows its changed lines and the command row its command");
     await shot("edits-open");
     await click("topbar:changes", pill?.payload);
-    await delay(300);
+    await until("changes drawer open", async () => (await hits()).some(h => h.action === "diff:revert_file"), 3000).catch(() => null);
     check((await hits()).some(h => h.action === "diff:revert_file"), "the change pill opens the Changes drawer");
     await shot("edits-changes");
     const lineHit = (await hits()).find(h => h.action === "diff:mention_line");
     if (lineHit) {
       await click("diff:mention_line", lineHit.payload);
-      await delay(150);
+      await until("mention inserted", () => evaluate('(document.getElementById("vf-composer")?.value || "").includes(":L")'), 3000).catch(() => null);
       const val = await evaluate('document.getElementById("vf-composer")?.value || ""');
       check(val.includes("@") && val.includes(":L"), `clicking a diff line inserts mention into Deck (${val})`);
       await evaluate('const c = document.getElementById("vf-composer"); if (c) { c.value = ""; c.dispatchEvent(new Event("input", { bubbles: true })); }');
     }
     await click("topbar:details");
-    await delay(300);
+    await until("changes drawer closed", async () => !(await hits()).some(h => h.action === "diff:revert_file"), 3000).catch(() => null);
     check(!(await hits()).some(h => h.action === "diff:revert_file"), "the inspector button closes the Changes drawer");
 
     // One step is its own row, never wrapped in a work row.
@@ -790,7 +797,7 @@ async function main() {
     await waitIdle(oneSession, "single step turn done");
     await open(oneSession);
     await until("single step reply", () => hasText("ONE_DONE"), 8000).catch(() => null);
-    await delay(300);
+    await waitFrames(2);
     check(!(await hit("turn:toggle_work")) && (await texts()).includes("read"), "a single step shows as its own row");
     await shot("single-step");
     // Rewind without file changes: no dialog, the head moves back and the prompt returns. A first
@@ -799,12 +806,12 @@ async function main() {
     await waitIdle(oneSession, "second single step turn done");
     await open(oneSession);
     await until("second reply", async () => (await texts()).filter(t => t.includes("ONE_DONE")).length >= 2, 8000).catch(() => null);
-    await delay(300);
+    await waitFrames(2);
     const oneBefore = await api(`/v1/sessions/${oneSession.session}/branches/${oneSession.branch}`);
     const onePrompt = oneBefore.nodes.filter(n => n.kind === "user").at(-1);
     const oneCard = await hit("turn:hover", String(onePrompt.id));
     await move(oneCard.rect.x + 20, oneCard.rect.y + 10);
-    await delay(200);
+    await until("rewind button", () => hit("turn:rewind", String(onePrompt.id)), 3000).catch(() => null);
     await click("turn:rewind", String(onePrompt.id));
     const rewound = await until("rewound", async () => {
       const snap = await api(`/v1/sessions/${oneSession.session}/branches/${oneSession.branch}`);
@@ -825,7 +832,7 @@ async function main() {
     const slowSession = await api("/v1/sessions", { cwd: workspace });
     await open(slowSession);
     await sendPrompt("SLOW 跑一个慢命令");
-    const liveSeen = await until("live work row", async () => (await texts()).some(t => t.startsWith("sleep 2")), 8000).catch(() => false);
+    const liveSeen = await until("live work row", async () => (await texts()).some(t => t.startsWith("cat ") || t.includes("slow-done")), 8000).catch(() => false);
     const liveTexts = await texts();
     const liveRow = await hit("turn:toggle_work");
     check(Boolean(liveSeen) && liveTexts.includes("steps") && liveTexts.some(t => t.includes("SLOW_NOTE")) && liveRow?.rect.h === 28,
@@ -835,7 +842,7 @@ async function main() {
     await evaluate('document.getElementById("vf-composer").focus()');
     await cdp.send("Input.insertText", { text: "QUEUED 跑完再说" });
     await until("draft synced", () => evaluate(`document.getElementById("vf-composer").value === "QUEUED 跑完再说"`));
-    await delay(100);
+    await until("steer hint", async () => (await texts()).includes("steer"), 3000).catch(() => null);
     const hintTexts = await texts();
     check(hintTexts.includes("steer") && hintTexts.includes("queue") && !hintTexts.some(t => t === "⌥↵ steer"),
       "a running deck with a draft shows ↵ steer and ⌥↵ queue");
@@ -853,7 +860,8 @@ async function main() {
       await optionEnter();
       await until("draft cleared", () => evaluate('document.getElementById("vf-composer").value === ""'));
     }
-    await delay(400);
+    await until("three queued rows", async () => (await hits()).filter(h => h.action === "queue:focus").length === 3, 3000).catch(() => null);
+    await waitFrames(2);
     const queueRows = (await hits()).filter(h => h.action === "queue:focus");
     const tray = queueRows.reduce((top, h) => Math.min(top, h.rect.y), Infinity);
     const tail = (await textBoxes()).filter(b => b.text.includes("SLOW_NOTE")).map(b => b.y).at(-1) ?? NaN;
@@ -861,6 +869,21 @@ async function main() {
     await shot("running-queued");
     const queuedSent = state.requests.length;
     await click("turn:toggle_work");
+    // Unblock the FIFO-gated bash step without blocking libuv if no reader is attached yet.
+    await until("slow gate reader", async () => {
+      try {
+        const fh = await openFile(slowGate, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK);
+        try {
+          await fh.writeFile("go\n");
+        } finally {
+          await fh.close();
+        }
+        return true;
+      } catch (err) {
+        if (err?.code === "ENXIO") return false;
+        throw err;
+      }
+    }, 5000);
     await waitIdle(slowSession, "slow turn done");
     await until("slow reply", () => hasText("SLOW_DONE"), 5000).catch(() => null);
     const relayed = await until("queued follow-ups sent", async () => {
@@ -869,7 +892,7 @@ async function main() {
     }, 25_000).catch(() => null);
     check(Boolean(relayed) && state.requests.length > queuedSent, "the queued follow-ups are sent one at a time when each run ends");
     await waitIdle(slowSession, "queued turns done");
-    await delay(400);
+    await until("queue tray empty", async () => !(await hits()).some(h => h.action === "queue:focus"), 3000).catch(() => null);
     check(!(await hits()).some(h => h.action === "queue:focus"), "the tray empties once the follow-up is sent");
     check((await texts()).some(t => /^Thought/.test(t)), "a row opened during the run stays open after it ends");
     await shot("running-opened-then-done");
@@ -888,7 +911,7 @@ async function main() {
     check(!/fetch|backoff|first timeo|3 steps/.test(mapTexts), "the branch map has no placeholder text");
     const beforePin = { res: await resources(), model: state.requests.length };
     await click("map:pin");
-    await delay(300);
+    await waitFrames(2);
     const afterPin = { res: await resources(), model: state.requests.length };
     check(afterPin.res === beforePin.res && afterPin.model === beforePin.model && !(await hasText("Request failed")),
       `pin sends no request (${beforePin.res} -> ${afterPin.res} resources)`);
@@ -897,13 +920,13 @@ async function main() {
     check(Boolean(await hit("map:pin")), "a pinned map stays open after a click outside");
     await click("map:pin");
     await clickAt(700, 600);
-    await delay(250);
+    await until("unpinned map closed", async () => !(await hit("map:pin")), 3000).catch(() => null);
     check(!(await hit("map:pin")), "an unpinned map closes on a click outside");
     await click("topbar:branch");
     await until("branch map again", () => hit("map:pin"), 3000);
     await click("map:pin");
     await key("Escape", "Escape", 27);
-    await delay(250);
+    await until("pinned map closed", async () => !(await hit("map:pin")), 3000).catch(() => null);
     check(!(await hit("map:pin")), "Escape closes a pinned map");
     await click("topbar:branch");
     await until("branch map to pick", () => hit("tree:checkout", forked.branch), 3000);
@@ -919,7 +942,7 @@ async function main() {
       await click(opener);
       const opened = Boolean(await hit(probe));
       await clickAt(700, 300);
-      await delay(200);
+      await until(`${opener} closed`, async () => !(await hit(probe)), 3000).catch(() => null);
       check(opened && !(await hit(probe)), `${opener} closes on a click outside`);
     }
 
@@ -927,7 +950,12 @@ async function main() {
     await click("topbar:details");
     for (const tab of ["details", "trail", "changes"]) {
       await click("inspector:tab", tab);
-      await delay(250);
+      await until(`drawer tab ${tab}`, async () => {
+        const t = (await texts()).join(" | ");
+        return tab === "details" ? t.includes("Workspace")
+          : tab === "trail" ? t.includes("在当前文件夹试用一下工具")
+          : t.includes("No modified files") || (await hits()).some(h => h.action === "diff:revert_file");
+      }, 3000).catch(() => null);
       const t = (await texts()).join(" | ");
       const ok = tab === "details" ? t.includes("Workspace")
         : tab === "trail" ? t.includes("在当前文件夹试用一下工具")
@@ -937,7 +965,7 @@ async function main() {
       await shot(`drawer-${tab}`);
     }
     await click("inspector:close");
-    await delay(300);
+    await until("drawer closed", async () => !(await hit("inspector:close")), 3000).catch(() => null);
 
     // The permission mode switches during the session, survives a reload and governs the next call.
     await click("composer:perm_menu");
@@ -947,14 +975,14 @@ async function main() {
     check((await texts()).includes("Ask") && !(await hit("topbar:danger_badge")), "the deck shows Ask and the Full access badge goes away");
     await navigate(`/?${new URLSearchParams({ session: toolSession.session, branch: toolSession.branch })}`);
     await until("reloaded deck", () => hit("composer:perm_menu"), 8000);
-    await delay(300);
+    await until("Ask shown", () => hasText("Ask"), 3000).catch(() => null);
     check((await texts()).includes("Ask"), "Ask survives a reload");
     await click("topbar:details");
-    await delay(250);
+    await until("details Ask", () => hasText("Details"), 3000).catch(() => null);
     const detailText = (await texts()).join(" | ");
     check(/Approval \| Ask|Ask/.test(detailText), "the details drawer shows Ask");
     await click("inspector:close");
-    await delay(250);
+    await until("details closed", async () => !(await hit("inspector:close")), 3000).catch(() => null);
     await shot("permission-ask-after-reload");
     await sendPrompt("TOOLS ask before bash");
     const asked = await until("approval requested", async () =>
@@ -974,7 +1002,7 @@ async function main() {
     await click("composer:perm_menu");
     await click("composer:set_permission", "full-access");
     await until("full access saved", async () => (await api(`/v1/sessions/${toolSession.session}/branches/${toolSession.branch}`)).permissions?.mode === "full-access", 5000);
-    await delay(250);
+    await until("Full access shown", () => hasText("Full access"), 3000).catch(() => null);
     check((await texts()).includes("Full access"), "switching back shows Full access");
     await shot("permission-full-access");
 
@@ -985,7 +1013,7 @@ async function main() {
     await shot("cmdk-open");
     check(!(await texts()).some(t => t.startsWith("Search")), "the open palette draws no canvas placeholder");
     await cdp.send("Input.insertText", { text: "TOOLS" });
-    await delay(250);
+    await waitFrames(2);
     const escChip = await hit("palette:close");
     const panel = await hit("palette:panel");
     // Only the query itself counts: the stream behind the scrim may have any text at that height.
@@ -994,7 +1022,7 @@ async function main() {
     check(inInput.length === 0, `the typed query is drawn once, by the input (${JSON.stringify(inInput.map(b => b.text))})`);
     await shot("cmdk-typed");
     await key("Escape", "Escape", 27);
-    await delay(250);
+    await until("palette closed", async () => !(await hit("palette:close")), 3000).catch(() => null);
     // `@` mention popup opens on `@` at token boundary and closes on Escape.
     const deck = await hit("composer:input");
     if (deck) {
@@ -1003,19 +1031,19 @@ async function main() {
       await until("at mention popup", () => hit("mention:select"), 3000).catch(() => null);
       check(Boolean(await hit("mention:select")), "typing @ opens the unified mention popup");
       await key("Escape", "Escape", 27);
-      await delay(150);
+      await until("mention closed", async () => !(await hit("mention:select")), 3000).catch(() => null);
     }
     await move(5, 5);
-    await delay(200);
+    await waitFrames(2);
     const toolRow = await hit("sessions:open", toolSession.session);
     if (toolRow) {
       await move(toolRow.rect.x + 40, toolRow.rect.y + toolRow.rect.h / 2);
-      await delay(250);
+      await until("tool row menu", () => hit("sessions:menu", toolSession.session), 3000).catch(() => null);
       await click("sessions:menu", toolSession.session);
       await click("sessions:rename", toolSession.session);
       await until("rename field", () => evaluate("Boolean(document.querySelector('.vf-title-field'))"), 3000);
       await cdp.send("Input.insertText", { text: " renamed" });
-      await delay(250);
+      await waitFrames(2);
       const rowBox = toolRow.rect;
       const under = (await textBoxes()).filter(b => b.y >= rowBox.y - 2 && b.y <= rowBox.y + rowBox.h && b.x < rowBox.x + rowBox.w);
       check(under.length === 0, `no canvas text under the rename field (${JSON.stringify(under.map(b => b.text))})`);
@@ -1074,14 +1102,16 @@ async function main() {
     await shot("image-stream");
     await click("viewer:open");
     await until("viewer open", () => hit("viewer:close"), 3000);
-    await delay(350);
-    let viewerImage = await hit("viewer:image");
+    let viewerImage = await until("viewer image sized", async () => {
+      const v = await hit("viewer:image");
+      return v && v.rect.w === 640 && v.rect.h === 400 ? v : null;
+    }, 3000).catch(() => hit("viewer:image"));
     check(viewerImage?.rect.w === 640 && viewerImage?.rect.h === 400, `the viewer fits a small image at its own size (${JSON.stringify(viewerImage?.rect)})`);
     const viewerCaption = (await texts()).find(t => t.includes("640×400"));
     check(Boolean(viewerCaption?.endsWith("KB")), `the viewer shows the image's size and bytes (${viewerCaption})`);
     await shot("image-viewer");
     await key("Escape", "Escape", 27);
-    await delay(350);
+    await until("viewer closed", async () => !(await hit("viewer:close")) && !(await hit("viewer:image")), 3000).catch(() => null);
     check(!(await hit("viewer:close")) && !(await hit("viewer:image")), "Escape closes the viewer");
 
     // A handoff preset reaches the kernel and survives a reload.
@@ -1092,14 +1122,14 @@ async function main() {
     check(Boolean(saved), "the 40% preset is stored on the branch");
     await open(imageSession);
     await click("composer:usage_menu");
-    await delay(250);
+    await until("handoff_now", () => hit("composer:handoff_now"), 3000).catch(() => null);
     check(Boolean(await hit("composer:handoff_now")) && (await texts()).includes("Context"), "the context popover offers an immediate handoff");
     await shot("context-popover-after-reload");
     await clickAt(700, 300);
 
     // The model menu shows the server's residency and wired memory.
     await click("composer:model_menu");
-    await delay(300);
+    await until("model residency", () => hasText("21.4 GB"), 3000).catch(() => null);
     const menuTexts = await texts();
     check(menuTexts.includes("21.4 GB") && menuTexts.includes("21.4 / 192 GB"), `the model menu shows resident memory and the limit (${menuTexts.filter(t => t.includes("GB")).join(", ")})`);
     await shot("model-menu-live");
@@ -1117,6 +1147,7 @@ async function main() {
     failures.push(String(error));
   } finally {
     if (values.report) await writeFile(values.report, report.join("\n") + "\n");
+    await openFile(slowGate, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK).then(fh => fh.close()).catch(() => {});
     await Promise.allSettled([closeChrome(chrome, cdp), stop(server)]);
     if (mock.listening) {
       mock.closeAllConnections();

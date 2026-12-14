@@ -183,7 +183,6 @@ paper = "${projectBackground}"
   assert(tab, "Chromium started without a page");
   cdp = await connectCdp(tab.webSocketDebuggerUrl);
   await Promise.all(["Page", "Runtime", "Network"].map(domain => cdp.send(`${domain}.enable`)));
-  await cdp.send("Network.setCacheDisabled", { cacheDisabled: true });
   if (replay) {
     await configureReplay(cdp, replay);
   } else {
@@ -279,11 +278,11 @@ paper = "${projectBackground}"
       slashFixture.frame.safe_mode === ${safe} &&
       !slashFixture.frame.composer_disabled && !slashFixture.frame.security_dialog_open &&
       performance.getEntriesByType("resource").some(entry =>
-        new URL(entry.name).pathname === "/pkg/vf_web_bg.wasm" && entry.responseStatus === 200) &&
+        new URL(entry.name).pathname === "/pkg/vf_web_bg.wasm" && (entry.responseStatus === 200 || entry.responseStatus === 304)) &&
       performance.getEntriesByType("resource").some(entry =>
         new URL(entry.name).pathname === ${JSON.stringify(branchPath(address))} && entry.responseStatus === 200)`);
     assert(cdp.responses.slice(responseStart).some(response =>
-      new URL(response.url).pathname === "/pkg/vf_web_bg.wasm" && response.status === 200));
+      new URL(response.url).pathname === "/pkg/vf_web_bg.wasm" && (response.status === 200 || response.status === 304)));
   }
 
   async function navigate(address) {

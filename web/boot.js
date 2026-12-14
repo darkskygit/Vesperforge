@@ -114,7 +114,10 @@ globalThis.__vfMeasureText = function vfMeasureText(text, sizePx, mono, weight) 
   return w;
 };
 
-function seedTextWidths() {
+let cachedTextWidthsJson = null;
+
+function buildTextWidthsJson() {
+  if (cachedTextWidthsJson !== null) return cachedTextWidthsJson;
   const ascii = Array.from({ length: 95 }, (_, index) => String.fromCodePoint(0x20 + index)).join("");
   const chars = ascii + "…·—–→←↑↓⌘⇧⌥⏎↵✓×−中😀";
   const glyphs = [...chars];
@@ -134,7 +137,12 @@ function seedTextWidths() {
   } finally {
     ctx.restore();
   }
-  client.set_measured_widths_json(jsonBody({ faces }));
+  cachedTextWidthsJson = jsonBody({ faces });
+  return cachedTextWidthsJson;
+}
+
+function seedTextWidths() {
+  client.set_measured_widths_json(buildTextWidthsJson());
 }
 
 // Icon outlines on a 16 px grid as [stroke, fill] SVG path data. The ids match `IconId` in vf-gpui.
@@ -3395,14 +3403,78 @@ async function boot() {
       // Fixture scenes name images by fixed handles. The screenshot host registers a picture for
       // each, kept at full size so the viewer's 100% frame shows real pixels.
       window.__vfDemoImage = async (hash, blob) => {
+        const prev = localPreviews.get(hash);
+        if (prev?.bitmap) prev.bitmap.close();
         localPreviews.set(hash, { bitmap: await createImageBitmap(blob) });
         sceneImageRevision += 1;
         scheduleRender();
       };
+      window.__vfHasDemoImage = (hash) => localPreviews.has(hash);
       window.__vfDemoTrigger = (action) => {
         client.set_now_ms(Math.floor(performance.now()));
         client.trigger_demo_action(action);
         renderFrame(false);
+      };
+      window.__vfRenderNow = () => {
+        renderFrame(false);
+        return window.__vfLastFrame;
+      };
+      // Rebuilds a clean WasmClient in place on the loaded Wasm module so sequential fixture
+      // captures never inherit state from an earlier scene.
+      window.__vfRenderFixture = (scene, dark, _width, _height) => {
+        window.clearTimeout(frameTimer);
+        frameTimer = null;
+        if (frameRaf !== null) {
+          window.cancelAnimationFrame(frameRaf);
+          frameRaf = null;
+        }
+        scheduledWidthCorrection = null;
+        if (client) {
+          client.free();
+          client = null;
+        }
+        measuredKeys.clear();
+        glassCache = null;
+        glassWarmupFrames = 0;
+        glassSlowStreak = 0;
+        autoGlassTooSlow = false;
+        securityDialogOpen = false;
+        clearSceneImages();
+        for (const [id, entry] of surfaceFrames.entries()) {
+          entry.port?.close?.();
+          entry.iframe.remove();
+          surfaceFrames.delete(id);
+        }
+        if (textarea) {
+          textarea.value = "";
+          if (document.activeElement === textarea) textarea.blur();
+          InputAnchorPool.park(textarea);
+        }
+        if (ephemeralInput) {
+          ephemeralInput.value = "";
+          if (document.activeElement === ephemeralInput) ephemeralInput.blur();
+          InputAnchorPool.park(ephemeralInput);
+        }
+        InputAnchorPool.composerParked = true;
+        InputAnchorPool.composerBlurPending = false;
+        InputAnchorPool.ephemeralId = null;
+        InputAnchorPool.ephemeralPurpose = "";
+        InputAnchorPool.ephemeralComposing = false;
+        window.__vfLastFrame = null;
+
+        const isDark = Boolean(dark);
+        themePreference = isDark ? "dark" : "light";
+        client = new WasmClient(isDark, false);
+        seedTextWidths();
+        client.set_control_is_mod(!macKeyboard);
+        client.set_op_prefix(instanceOpPrefix);
+        client.set_reduced_motion(reducedMotionQuery.matches);
+        client.set_now_ms(Math.floor(performance.now()));
+        client.set_dark_mode(isDark);
+        client.set_connection_connected();
+        client.load_demo_state(scene);
+        renderFrame(false);
+        return window.__vfLastFrame;
       };
       client.set_connection_connected();
       client.load_demo_state(demoParam);

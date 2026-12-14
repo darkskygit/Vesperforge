@@ -19,13 +19,14 @@ export async function fixtureOptions(script, sceneViewports, webFixtures = false
     ["harness-bin", "web-dir", "screenshots-dir", "scene", ...fixtureFlags]
       .map(flag => [flag, { type: "string" }]),
   ) });
-  assert(values["harness-bin"],
-    `Usage: node ${script} --harness-bin PATH [--web-dir PATH] [--screenshots-dir DIR]\n` +
+  const harnessBinRaw = values["harness-bin"] ?? process.env.VF_HARNESS_BIN;
+  assert(harnessBinRaw,
+    `Usage: node ${script} [--harness-bin PATH | VF_HARNESS_BIN=PATH] [--web-dir PATH] [--screenshots-dir DIR]\n` +
     `  [--scene ${Object.keys(sceneViewports).join("|")} --viewport WIDTHxHEIGHT --dpr NUMBER --theme light|dark\n` +
     "   --clock-ms MS --spinner-phase DEGREES --stream-frame 1|2|3]" +
     (webFixtures ? "\n  [--font-scale 1.0..1.5] [--text-run-sample PATH]" : ""));
   const options = {
-    harnessBin: resolve(values["harness-bin"]),
+    harnessBin: resolve(harnessBinRaw),
     webDir: values["web-dir"] === undefined ? null : resolve(values["web-dir"]),
     screenshotsDir: values["screenshots-dir"],
     replay: null,
@@ -89,6 +90,9 @@ function installFixtureClock(clockMs, spinnerPhase) {
   globalThis.advanceFixtureClock = (ms) => {
     now += ms;
     window.dispatchEvent(new Event("resize"));
+  };
+  globalThis.resetFixtureClock = (ms = clockMs) => {
+    now = ms;
   };
   const parse = JSON.parse;
   JSON.parse = function (...args) {
