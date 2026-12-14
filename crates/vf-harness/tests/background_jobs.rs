@@ -235,22 +235,37 @@ async fn spawn_http(kernel: SessionKernel) -> (String, tokio::task::JoinHandle<(
     (format!("http://{addr}"), handle)
 }
 
-/// Spawns a blocking thread that opens `fifo` for reading and waits until all writers close (EOF).
-fn watch_fifo_eof(fifo: PathBuf) -> tokio::sync::oneshot::Receiver<()> {
+/// Spawns a blocking thread that opens `fifo` for reading and waits until all writers close.
+/// It sends `Ok(())` at EOF and the error when `open` or `read` fails.
+fn watch_fifo_eof(fifo: PathBuf) -> tokio::sync::oneshot::Receiver<std::io::Result<()>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
-        if let Ok(mut file) = fs::File::open(&fifo) {
-            let mut buf = [0u8; 64];
-            loop {
-                match file.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
-                }
-            }
-        }
-        let _ = tx.send(());
+        let _ = tx.send(read_to_eof(&fifo));
     });
     rx
+}
+
+fn read_to_eof(path: &Path) -> std::io::Result<()> {
+    let mut file = fs::File::open(path)?;
+    let mut buf = [0u8; 64];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[tokio::test]
+async fn watch_fifo_eof_reports_open_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = watch_fifo_eof(dir.path().join("missing.fifo"))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
 }
 
 #[tokio::test]
@@ -456,7 +471,10 @@ async fn job_start_wait_live_output_rollback_interlock_and_hunk_revert() {
     assert_eq!(stopped_view.status, JobStatus::Stopped);
 
     // Grandchild process group must be gone -> `done` FIFO reaches EOF immediately.
-    done_eof.await.expect("done FIFO must reach EOF on stop");
+    done_eof
+        .await
+        .unwrap()
+        .expect("done FIFO must reach EOF on stop");
 
     // Idempotent second stop returns 200 Stopped.
     let stop_again = client.post(&stop_url).send().await.unwrap();
@@ -759,7 +777,10 @@ async fn job_archive_kills_grandchildren_without_wake() {
         )
         .unwrap();
     assert_eq!(updated.running_jobs, 0);
-    done_eof.await.expect("archive must kill grandchildren (EOF)");
+    done_eof
+        .await
+        .unwrap()
+        .expect("archive must kill grandchildren (EOF)");
 
     let snap = kernel.snapshot(&addr).unwrap();
     assert_eq!(snap.jobs.len(), 1);
@@ -1657,5 +1678,6 @@ async fn reaper_kills_same_pgrp_orphan_after_leader_exits() {
     // The same-pgrp orphan must be killed by the reaper so `done` reaches EOF immediately.
     done_eof
         .await
+        .unwrap()
         .expect("reaper must kill same-pgrp orphan after leader exits");
 }

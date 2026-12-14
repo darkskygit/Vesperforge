@@ -146,16 +146,25 @@ function observeFrames() {
   };
 }
 
+const MOCK_MODELS = [
+  { id: "mock-1", object: "model", context_window: 131072, max_position_embeddings: 131072,
+    state: "loaded", resident_wired_bytes: 21400000000, active_lanes: 0, input_modalities: ["text", "image"] },
+  { id: "mock-2", object: "model", context_window: 262144 },
+];
+
 function modelServer(state) {
   return createServer(async (req, res) => {
     try {
       if (req.method === "GET" && req.url === "/v1/models") {
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ object: "list", wired_limit_bytes: 192000000000, data: [
-          { id: "mock-1", object: "model", context_window: 131072, max_position_embeddings: 131072,
-            state: "loaded", resident_wired_bytes: 21400000000, active_lanes: 0, input_modalities: ["text", "image"] },
-          { id: "mock-2", object: "model", context_window: 262144 },
-        ] }));
+        res.end(JSON.stringify({ object: "list", wired_limit_bytes: 192000000000, data: MOCK_MODELS }));
+        return;
+      }
+      // The harness reads one model snapshot while a chat response head is pending.
+      const snapshot = req.method === "GET" && MOCK_MODELS.find(m => req.url === `/v1/models/${m.id}`);
+      if (snapshot) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(snapshot));
         return;
       }
       if (req.method === "POST" && req.url === "/vf/v1/cache/probe") {
@@ -163,6 +172,9 @@ function modelServer(state) {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ status: "estimated", input_tokens: 1200, reusable_tokens: 900 }));
         return;
+      }
+      if (req.method !== "POST" || req.url !== "/v1/chat/completions") {
+        throw new Error("no mock route");
       }
       let body = "";
       for await (const part of req) body += part;
@@ -294,7 +306,7 @@ function modelServer(state) {
       chunk({}, "stop", { prompt_tokens: 3300, completion_tokens: 70, total_tokens: 3370 });
       res.end("data: [DONE]\n\n");
     } catch (error) {
-      state.mockErrors.push(String(error));
+      state.mockErrors.push(`${req.method} ${req.url}: ${error}`);
       if (!res.headersSent) res.writeHead(500);
       res.end();
     }
@@ -1586,31 +1598,29 @@ async function main() {
 
     await sendPrompt("MORE_PROCESSES");
     await waitIdle(processSession, "two more processes are ready");
-    if (values.shots) {
-      await open(processSession);
-      await until("short process tails on the desktop", async () => {
-        const visible = await texts();
-        return visible.includes("another watcher") && visible.includes("watcher ready")
-          && (await hits()).filter(h => h.action === "proc:stop").length === 2;
-      });
-      await shot("process-compact-output");
-      await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: false });
-      for (const theme of ["light", "dark"]) {
-        await navigate(`/?${new URLSearchParams({ session: processSession.session, branch: processSession.branch, theme })}`);
-        await until(`390px ${theme} process chip`, () => hit("proc:toggle"));
-        await shot(`process-390-${theme}`);
-        await click("proc:toggle");
-        const row = await until(`390px ${theme} list`, () => hit("proc:locate"));
-        assert.equal(row.rect.x, 12);
-        assert.equal(row.rect.w, 366);
-        assert.equal(row.rect.h, 44);
-        assert.equal((await hit("proc:stop", row.payload))?.rect.h, 44);
-        assert(await hit("proc:stop_all"));
-        await shot(`process-390-list-${theme}`);
-      }
-      await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
-      await navigate(`/?${new URLSearchParams({ session: processSession.session, branch: processSession.branch, theme: "light" })}`);
+    await open(processSession);
+    await until("short process tails on the desktop", async () => {
+      const visible = await texts();
+      return visible.includes("another watcher") && visible.includes("watcher ready")
+        && (await hits()).filter(h => h.action === "proc:stop").length === 2;
+    });
+    await shot("process-compact-output");
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: false });
+    for (const theme of ["light", "dark"]) {
+      await navigate(`/?${new URLSearchParams({ session: processSession.session, branch: processSession.branch, theme })}`);
+      await until(`390px ${theme} process chip`, () => hit("proc:toggle"));
+      await shot(`process-390-${theme}`);
+      await click("proc:toggle");
+      const row = await until(`390px ${theme} list`, () => hit("proc:locate"));
+      assert.equal(row.rect.x, 12);
+      assert.equal(row.rect.w, 366);
+      assert.equal(row.rect.h, 44);
+      assert.equal((await hit("proc:stop", row.payload))?.rect.h, 44);
+      assert(await hit("proc:stop_all"));
+      await shot(`process-390-list-${theme}`);
     }
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
+    await open(processSession);
     await click("proc:toggle");
     await shot("process-popover-all");
     await click("proc:stop_all");
@@ -1917,7 +1927,7 @@ async function main() {
 
     check(state.consoleErrors.length === 0, `console.error ${state.consoleErrors.length}: ${JSON.stringify(state.consoleErrors.slice(0, 5))}`);
     check(state.pageErrors.length === 0, `pageerror ${state.pageErrors.length}: ${JSON.stringify(state.pageErrors.slice(0, 5))}`);
-    log(`mock errors ${JSON.stringify(state.mockErrors)}`);
+    check(state.mockErrors.length === 0, `mock errors ${state.mockErrors.length}: ${JSON.stringify(state.mockErrors.slice(0, 5))}`);
     log(`hit actions ${JSON.stringify([...new Set((await hits()).map(h => h.action))])}`);
   } catch (error) {
     log(`ERROR ${error.stack}`);

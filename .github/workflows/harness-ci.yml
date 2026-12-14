@@ -37,11 +37,12 @@ defaults:
     shell: bash
 
 jobs:
-  harness:
+  changes:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    env:
-      RUSTFLAGS: '-D warnings'
+    timeout-minutes: 5
+    outputs:
+      harness: ${{ steps.changes.outputs.harness }}
+      macos: ${{ steps.changes.outputs.macos }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -59,14 +60,33 @@ jobs:
           fi
           if [[ -z "$base" ]] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
             echo "harness=true" >> "$GITHUB_OUTPUT"
+            echo "macos=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           changed=$(git -c core.quotepath=false diff --name-only "$base" HEAD)
-          if printf '%s\n' "$changed" | grep -qE '^(crates/|web/assets/theme-tokens\.json$|Cargo\.toml$|Cargo\.lock$|\.github/workflows/harness-ci\.yml$)'; then
+          matches() { printf '%s\n' "$changed" | grep -qE "$1"; }
+          workspace='|Cargo\.toml$|Cargo\.lock$|web/assets/theme-tokens\.json$|\.github/workflows/harness-ci\.yml$'
+          if matches "^(crates/${workspace})"; then
             echo "harness=true" >> "$GITHUB_OUTPUT"
           else
             echo "harness=false" >> "$GITHUB_OUTPUT"
           fi
+          if matches "^(crates/vf-harness/|crates/vf-harness-proto/${workspace})"; then
+            echo "macos=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "macos=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  harness:
+    needs: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: '-D warnings'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v7
         with:
@@ -85,10 +105,15 @@ jobs:
           shared-key: harness
 
       - name: Test the harness
-        if: steps.changes.outputs.harness == 'true'
+        if: needs.changes.outputs.harness == 'true'
         env:
           VF_REQUIRE_OS_SANDBOX: '1'
         run: cargo test -p vf-harness-proto -p vf-harness --locked
+
+      # The architecture test also holds the wall clock gate for the browser scripts.
+      - name: Test the harness architecture
+        if: needs.changes.outputs.harness != 'true'
+        run: cargo test -p vf-harness --test architecture --locked
 
       - name: Build the harness binary
         run: cargo build -p vf-harness --bin vesperforge-harness --locked
@@ -135,3 +160,27 @@ jobs:
           node tools/harness_web_e2e.mjs --web-dir web
           node web/harness_slash_e2e.mjs --web-dir web
           node tools/harness_interaction_e2e.mjs --web-dir web
+
+  harness-macos:
+    needs: changes
+    if: needs.changes.outputs.macos == 'true'
+    runs-on: macos-26
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: '-D warnings'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: harness-macos
+
+      - name: Test the harness
+        run: cargo test -p vf-harness-proto -p vf-harness --locked
