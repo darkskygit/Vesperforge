@@ -11,15 +11,21 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use vf_harness::builtin::{self, guard::PermissionMode, llm::AdapterModel};
+use vf_harness::builtin::{
+    self,
+    guard::PermissionMode,
+    llm::AdapterModel,
+    mcp::{McpConfig, McpHandle},
+};
 use vf_harness::front::web::AccessToken;
-use vf_harness::kernel::{Secret, SessionKernel};
+use vf_harness::kernel::{KernelConfig, Secret, SessionKernel};
 
 const USAGE: &str = "usage: vesperforge-harness <serve | acp | js-worker> [options]
        vesperforge-harness --version
 
 serve and acp options:
   --data-dir DIR            database and lock directory (default ~/.vesperforge/state/harness)
+  --mcp-config FILE         trusted MCP configuration (default ~/.vesperforge/mcp.json)
   --base-url URL            model endpoint (default http://127.0.0.1:8080/v1)
   --model NAME              model ID (optional, repeat for pinned selectable IDs)
   --protocol NAME           responses, chat, anthropic or gemini (default responses)
@@ -156,6 +162,7 @@ struct Args {
     protocol: String,
     permission: PermissionMode,
     streams: Option<NonZeroUsize>,
+    mcp: McpConfig,
 }
 
 impl Args {
@@ -170,6 +177,7 @@ impl Args {
         let mut protocol = "responses".to_owned();
         let mut permission = PermissionMode::SandboxAuto;
         let mut streams = None;
+        let mut mcp_config = None;
         let mut iter = args.into_iter();
         while let Some(flag) = iter.next() {
             let flag = flag
@@ -193,6 +201,7 @@ impl Args {
                     let expanded = vf_harness::kernel::home::expand_tilde(&PathBuf::from(value()?))?;
                     data_dir = Some(expanded);
                 }
+                "--mcp-config" => mcp_config = Some(PathBuf::from(value()?)),
                 "--base-url" => base_url = Some(value()?),
                 "--model" => {
                     let model = iter
@@ -241,11 +250,14 @@ impl Args {
             protocol,
             permission,
             streams,
+            mcp: McpConfig::load(mcp_config.as_deref())?,
         })
     }
 
     /// Starts the kernel with the built-in tools and the model endpoint.
-    fn kernel(self) -> Result<(SessionKernel, String, Option<PathBuf>, bool), String> {
+    async fn kernel(
+        self,
+    ) -> Result<(SessionKernel, McpHandle, String, Option<PathBuf>, bool), String> {
         if !self.data_dir.join("harness.sqlite").exists()
             && let Some(legacy) = vf_harness::kernel::home::legacy_sqlite_path()
             && legacy.exists()
@@ -266,14 +278,33 @@ impl Args {
             api_key,
             reqwest::Client::new(),
         )?;
-        let kernel = builtin::start_kernel(
-            self.data_dir,
-            Arc::new(model),
-            self.permission,
-            self.streams,
-        )
-        .map_err(|err| err.to_string())?;
-        Ok((kernel, self.listen, self.default_workspace, self.service))
+        let (registry, mcp) = self
+            .mcp
+            .install(builtin::core_contributions(self.permission))
+            .await;
+        let kernel = SessionKernel::start_with_permission_mode(
+            KernelConfig {
+                data_dir: self.data_dir,
+                model: Arc::new(model),
+                registry: Arc::new(registry),
+                streams: self.streams,
+                log_poll: None,
+            },
+            Some(self.permission),
+        );
+        match kernel {
+            Ok(kernel) => Ok((
+                kernel,
+                mcp,
+                self.listen,
+                self.default_workspace,
+                self.service,
+            )),
+            Err(err) => {
+                mcp.shutdown().await;
+                Err(err.to_string())
+            }
+        }
     }
 }
 
@@ -334,15 +365,17 @@ fn acp(args: Args) -> ExitCode {
         }
     });
     let code = runtime.block_on(async move {
-        let kernel = match args.kernel() {
-            Ok((kernel, _, _, _)) => kernel,
+        let (kernel, mcp) = match args.kernel().await {
+            Ok((kernel, mcp, _, _, _)) => (kernel, mcp),
             Err(msg) => {
                 eprintln!("vesperforge-harness acp: {msg}");
                 return ExitCode::FAILURE;
             }
         };
         let reader = tokio::io::BufReader::new(input);
-        match vf_harness::front::acp::serve(kernel, reader, output).await {
+        let result = vf_harness::front::acp::serve(kernel, reader, output).await;
+        mcp.shutdown().await;
+        match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("vesperforge-harness acp: {err}");
@@ -383,56 +416,60 @@ fn serve(args: Args) -> ExitCode {
     };
     runtime.block_on(async move {
         let web_dir = args.web_dir.clone();
-        let (kernel, listen, default_workspace, service) = match args.kernel() {
+        let (kernel, mcp, listen, default_workspace, service) = match args.kernel().await {
             Ok(started) => started,
             Err(msg) => {
                 eprintln!("vesperforge-harness serve: {msg}");
                 return ExitCode::FAILURE;
             }
         };
-        let listener = match tokio::net::TcpListener::bind(&listen).await {
-            Ok(listener) => listener,
-            Err(err) => {
-                eprintln!("vesperforge-harness serve: bind {}: {err}", listen);
-                return ExitCode::FAILURE;
+        let result = async {
+            let listener = match tokio::net::TcpListener::bind(&listen).await {
+                Ok(listener) => listener,
+                Err(err) => {
+                    eprintln!("vesperforge-harness serve: bind {}: {err}", listen);
+                    return ExitCode::FAILURE;
+                }
+            };
+            // The policy checks the address the socket really got, after name resolution. A refused
+            // listener is dropped before it accepts a connection.
+            let app = listener
+                .local_addr()
+                .map_err(|err| format!("bind {listen}: {err}"))
+                .and_then(|addr| {
+                    let app = vf_harness::front::web::serve_router(
+                        kernel,
+                        web_dir,
+                        default_workspace,
+                        service,
+                    );
+                    vf_harness::front::web::guard(app, addr, token).map(|app| (addr, app))
+                });
+            let (addr, app) = match app {
+                Ok(bound) => bound,
+                Err(msg) => {
+                    eprintln!("vesperforge-harness serve: {msg}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            eprintln!("vesperforge-harness: listening on http://{addr}");
+            let shutdown = async {
+                // A failed signal hook leaves only process termination as the way out, which is safe.
+                let _ = tokio::signal::ctrl_c().await;
+            };
+            match axum::serve(listener, app)
+                .with_graceful_shutdown(shutdown)
+                .await
+            {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("vesperforge-harness serve: {err}");
+                    ExitCode::FAILURE
+                }
             }
-        };
-        // The policy checks the address the socket really got, after name resolution. A refused
-        // listener is dropped before it accepts a connection.
-        let app = listener
-            .local_addr()
-            .map_err(|err| format!("bind {listen}: {err}"))
-            .and_then(|addr| {
-                let app = vf_harness::front::web::serve_router(
-                    kernel,
-                    web_dir,
-                    default_workspace,
-                    service,
-                );
-                vf_harness::front::web::guard(app, addr, token).map(|app| (addr, app))
-            });
-        let (addr, app) = match app {
-            Ok(bound) => bound,
-            Err(msg) => {
-                eprintln!("vesperforge-harness serve: {msg}");
-                return ExitCode::FAILURE;
-            }
-        };
-        eprintln!("vesperforge-harness: listening on http://{addr}");
-        let shutdown = async {
-            // A failed signal hook leaves only process termination as the way out, which is safe.
-            let _ = tokio::signal::ctrl_c().await;
-        };
-        match axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown)
-            .await
-        {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("vesperforge-harness serve: {err}");
-                ExitCode::FAILURE
-            }
-        }
+        }.await;
+        mcp.shutdown().await;
+        result
     })
 }
 

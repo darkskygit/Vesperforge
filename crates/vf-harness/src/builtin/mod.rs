@@ -7,6 +7,7 @@ pub(crate) mod history;
 pub(crate) mod job_tools;
 pub(crate) mod plan_tools;
 pub mod llm;
+pub mod mcp;
 pub mod rules_skills;
 mod search;
 pub(crate) mod session;

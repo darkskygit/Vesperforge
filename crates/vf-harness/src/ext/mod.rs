@@ -655,15 +655,22 @@ impl Overlay {
     }
 }
 
+pub(crate) type WorkspaceItems = BTreeMap<PathBuf, (BTreeSet<String>, Vec<Contribution>)>;
+
 /// Global contributions plus one in-memory `Origin::Session` overlay per session branch.
 pub struct Registry {
     counter: AtomicU64,
     global: RwLock<Arc<Layer>>,
+    workspace_items: WorkspaceItems,
     overlays: RwLock<HashMap<SessionAddr, Overlay>>,
 }
 
 impl Registry {
     pub fn new(global: Vec<Contribution>) -> Self {
+        Self::with_workspace_items(global, BTreeMap::new())
+    }
+
+    pub(crate) fn with_workspace_items(global: Vec<Contribution>, workspace_items: WorkspaceItems) -> Self {
         assert!(
             global.iter().filter(|item| external_driver(item)).count() <= 1,
             "{DRIVER_CONFLICT}"
@@ -675,6 +682,7 @@ impl Registry {
                 items: sorted(global).into(),
                 plugins: BTreeMap::new(),
             })),
+            workspace_items,
             overlays: RwLock::new(HashMap::new()),
         }
     }
@@ -822,7 +830,7 @@ impl Registry {
     }
 
     /// Replaces the session overlay of `addr`. Every item becomes `Origin::Session`. A session
-    /// tool may not shadow a tool of a lower origin.
+    /// tool may not shadow a core tool.
     pub fn publish_overlay(
         &self,
         addr: &SessionAddr,
@@ -884,7 +892,7 @@ impl Registry {
                 let shadowed = global
                     .items
                     .iter()
-                    .any(|g| matches!(&g.item, Item::Tool(t) if &t.spec().name == name));
+                    .any(|g| g.origin == Origin::Core && matches!(&g.item, Item::Tool(t) if &t.spec().name == name));
                 if shadowed {
                     return Err(OverlayError(format!(
                         "session tool {name} would shadow a registered tool"
@@ -1018,7 +1026,12 @@ impl Registry {
                 .map(|overlay| overlay.layer.clone());
             (global.clone(), overlay)
         };
-        let mut items = global.items.to_vec();
+        let mut items = match workspace.and_then(|path| self.workspace_items.get(path)) {
+            Some((shadowed, scoped)) => global.items.iter()
+                .filter(|item| item.origin != Origin::UserGlobal || !shadowed.contains(&item.plugin_id))
+                .chain(scoped).cloned().collect(),
+            None => global.items.to_vec(),
+        };
         let mut rev = global.rev;
         if let Some(layer) = overlay {
             items.extend(layer.items.iter().cloned());

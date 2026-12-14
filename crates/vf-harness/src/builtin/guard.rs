@@ -37,6 +37,9 @@ impl ToolGuard for CoreGuard {
             (ExecClass::FsWrite, Some(preset), _) if preset.access == SandboxMode::ReadOnly => {
                 ToolDecision::Deny
             }
+            (ExecClass::Mcp, Some(preset), _) if preset != crate::sandbox::RunPolicy::HOST => {
+                ToolDecision::Deny
+            }
             (_, Some(_), _) | (_, None, PermissionMode::FullAccess) => ToolDecision::Allow,
             (ExecClass::Shell, None, PermissionMode::Plan) if input.tool == "bash" => {
                 ToolDecision::Allow
@@ -80,7 +83,7 @@ fn workspace_file(root: &Path, raw: &str) -> Option<PathBuf> {
     let lexical = super::tools::resolve(root, raw).ok()?;
     let target = real_path(&lexical)?;
     let rel = target.strip_prefix(root).ok()?;
-    (!has_control_dir(rel) && !has_control_dir(lexical.strip_prefix(root).ok()?))
+    (!has_control_path(rel) && !has_control_path(lexical.strip_prefix(root).ok()?))
         .then_some(target)
 }
 
@@ -222,13 +225,14 @@ pub fn parse_safe_simple_argv(cmd: &str) -> Option<SafeCommandKey> {
 }
 
 /// Directories that steer tools, hooks, plugins or CI. A write under one always asks.
-const CONTROL_DIRS: &[&str] = &[".git", ".vf", ".agents", ".claude", ".github", ".husky"];
+const CONTROL_DIRS: &[&str] = &[".git", ".vf", ".agents", ".claude", ".github", ".husky", ".vesperforge"];
 
-fn has_control_dir(rel: &Path) -> bool {
+fn has_control_path(rel: &Path) -> bool {
     rel.components().any(|part| {
         part.as_os_str()
             .to_str()
-            .is_none_or(|name| CONTROL_DIRS.iter().any(|dir| name.eq_ignore_ascii_case(dir)))
+            .is_none_or(|name| name.eq_ignore_ascii_case(".mcp.json")
+                || CONTROL_DIRS.iter().any(|dir| name.eq_ignore_ascii_case(dir)))
     })
 }
 

@@ -3567,11 +3567,12 @@ pub(super) fn retain_session_tools(
     let member = team::member_for(conn, session)?.is_some();
     let leads = team::leads(conn, session)?;
     let names = super::sessions::names_itself(conn, session)?;
+    let mcp = !member || team::run_policy(conn, session)? == Some(RunPolicy::HOST);
     tools.retain(|tool| match tool.name.as_str() {
         SEND | WAIT_FOR => member,
         START_MEMBER | RETIRE_MEMBER => leads,
         SET_TITLE => names,
-        _ => true,
+        _ => tool.class != ExecClass::Mcp || mcp,
     });
     Ok(())
 }

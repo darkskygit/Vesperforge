@@ -233,11 +233,10 @@ tokio::task_local! {
 pub(crate) fn kill_process_group(pgid: u32) {
     #[cfg(unix)]
     if let Some(pgid) = i32::try_from(pgid).ok().filter(|&id| id > 1) {
-        const SIGKILL: i32 = 9;
-        // SAFETY: `kill` only sends a signal. The group id came from a child spawned as a group
+        // SAFETY: `killpg` only sends a signal. The group id came from a child spawned as a group
         // leader (`process_group(0)`). An empty group returns ESRCH, which is harmless.
         unsafe {
-            kill(-pgid, SIGKILL);
+            libc::killpg(pgid, libc::SIGKILL);
         }
     }
     #[cfg(not(unix))]
@@ -949,12 +948,7 @@ struct BashTool {
 }
 
 /// Kills the command's process group on drop while a group ID is set.
-struct ProcessGroup(Option<u32>);
-
-#[cfg(unix)]
-unsafe extern "C" {
-    fn kill(pid: i32, sig: i32) -> i32;
-}
+pub(super) struct ProcessGroup(pub(super) Option<u32>);
 
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
@@ -1442,7 +1436,7 @@ mod tests {
             fn drop(&mut self) {
                 if let Some(pid) = self.0.filter(|&id| id > 1) {
                     // SAFETY: `pid` is the background child captured by the test, guarded to > 1.
-                    unsafe { kill(pid, 9) };
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
                 }
             }
         }
