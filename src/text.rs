@@ -2932,14 +2932,25 @@ impl TextModel {
         let limits = crate::bench_memory::wired_limits();
         let host = host_memory_bytes().unwrap_or(0);
         let wired = load_policy::current_wired_limit();
+        let glm = model.glm_prefill_width.is_some();
         // The GLM NextN layer is a trunk-named layer that loads only with the head.
-        let oqh_heads: &[&str] =
-            if model.glm_prefill_width.is_some() { &crate::glm53::NEXTN_PREFIXES } else { &[] };
+        let oqh_heads: &[&str] = if glm { &crate::glm53::NEXTN_PREFIXES } else { &[] };
+        if glm && let Some(index) = loading.index() {
+            let index: Index = serde_json::from_slice(index)
+                .map_err(|err| file_error(&path.join("model.safetensors.index.json"), err))?;
+            crate::glm53::check_names(index.weight_map.keys().map(String::as_str), |name| {
+                oqh::model_name(name).unwrap_or_else(|| name.to_owned())
+            })
+            .map_err(TextError::other)?;
+        }
         if let Some((metadata, mut shards)) = read_text_checkpoint_index(path, loading.index(), &accepts, needs_index)? {
+            // Rotations and quantization entries resolve under the stored names, so that each
+            // entry keeps its own module. The model then reads them under its names.
             let masks = take_oqh_masks(quant, &mut shards, &accepts, oqh_heads, pinned)?;
             let layouts = quant
                 .packed_layouts(loaded_names(shards.iter().flat_map(|(_, names)| names)).iter().map(String::as_str))
                 .map_err(TextError::other)?;
+            let layouts = model_layouts(layouts, glm)?;
             let conversion_target = if hf_convert {
                 metadata.as_deref().and_then(|meta| meta.conversion_target.as_deref())
             } else {
@@ -3048,6 +3059,7 @@ impl TextModel {
             let layouts = quant
                 .packed_layouts(loaded_names(rotated[0].1.iter()).iter().map(String::as_str))
                 .map_err(TextError::other)?;
+            let layouts = model_layouts(layouts, glm)?;
             model.effective_weight_fingerprint = crate::session_cache::effective_weights_fingerprint(
                 None,
                 defaults,
@@ -3133,6 +3145,16 @@ impl TextModel {
         Ok(model)
     }
 
+    /// The name under which the model reads the stored tensor or module `name`. A GLM model
+    /// reads the canonical layout, so mlx-vlm names take it here (see `glm53::model_name`).
+    fn model_key(&self, name: &str) -> String {
+        if self.glm_prefill_width.is_some() {
+            crate::glm53::model_name(name).unwrap_or_else(|| name.to_owned())
+        } else {
+            name.to_owned()
+        }
+    }
+
     /// Send the sign masks of the rotated projections and mix them into the effective weight
     /// fingerprint. A checkpoint without `"omlx_oqh"` sends nothing.
     fn send_oqh(&mut self, quant: &Quantization, masks: &[oqh::Mask]) -> Result<(), TextError> {
@@ -3140,7 +3162,7 @@ impl TextModel {
             return Ok(());
         };
         for mask in masks {
-            let prefix = cstring(mask.prefix.as_bytes())?;
+            let prefix = cstring(self.model_key(&mask.prefix).as_bytes())?;
             native_call(|err, cap| unsafe {
                 vf_text_oqh_mask(
                     self.native.as_ptr(),
@@ -4343,7 +4365,7 @@ impl TextShardLoad {
     }
 
     fn step(&mut self, model: &TextModel, names: &[String]) -> Result<(), TextError> {
-        let keys = loaded_names(names.iter());
+        let keys: Vec<_> = loaded_names(names.iter()).iter().map(|name| model.model_key(name)).collect();
         let keys = keys.iter().map(|key| cstring(key.as_bytes())).collect::<Result<Vec<_>, _>>()?;
         let names = names.iter().map(|name| cstring(name.as_bytes())).collect::<Result<Vec<_>, _>>()?;
         let key_ptrs: Vec<_> = keys.iter().map(|key| key.as_ptr()).collect();
@@ -7138,8 +7160,27 @@ fn single_shard_names<'a>(names: impl Iterator<Item = &'a String>, accepts: &dyn
 }
 
 /// The names under which the model reads `names` (rotated groups lose their `oqh_` prefix).
+/// GLM names then take the canonical layout ([`TextModel::model_key`]).
 fn loaded_names<'a>(names: impl Iterator<Item = &'a String>) -> Vec<String> {
     names.map(|name| oqh::model_name(name).unwrap_or_else(|| name.clone())).collect()
+}
+
+/// The quantization layouts of stored module names under the names the model reads.
+fn model_layouts(
+    layouts: BTreeMap<String, QuantSpec>,
+    glm: bool,
+) -> Result<BTreeMap<String, QuantSpec>, TextError> {
+    if !glm {
+        return Ok(layouts);
+    }
+    let mut renamed = BTreeMap::new();
+    for (prefix, spec) in layouts {
+        let key = crate::glm53::model_name(&prefix).unwrap_or_else(|| prefix.clone());
+        if renamed.insert(key.clone(), spec).is_some() {
+            return Err(TextError::other(format!("two quantized modules load as {key}")));
+        }
+    }
+    Ok(renamed)
 }
 
 /// Check the rotation tensors among the accepted `shards`, read and pack the signs of each
@@ -13064,6 +13105,118 @@ mod tests {
         let plain = Quantization::from_config(&serde_json::json!({"quantization": {"group_size": 64, "bits": 4}})).unwrap();
         let mut shards = vec![(path.clone(), names(&path))];
         assert!(take_oqh_masks(&plain, &mut shards, &accepts, &[], |path: &Path| PinnedShard::open(path)).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Write one SafeTensors shard holding `tensors` (name, dtype, shape, bytes).
+    fn write_named_shard(path: &Path, tensors: &[(String, &str, Vec<usize>, Vec<u8>)]) {
+        use std::io::Write;
+        let mut header = serde_json::Map::new();
+        let mut cursor = 0usize;
+        for (name, dtype, shape, bytes) in tensors {
+            header.insert(
+                name.clone(),
+                serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [cursor, cursor + bytes.len()]}),
+            );
+            cursor += bytes.len();
+        }
+        let header = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+        let mut file = fs::File::create(path).unwrap();
+        file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(&header).unwrap();
+        for (_, _, _, bytes) in tensors {
+            file.write_all(bytes).unwrap();
+        }
+    }
+
+    #[test]
+    fn glm_mlx_vlm_layout_resolves_layouts_and_rotations_under_stored_names() {
+        let dir = std::env::temp_dir().join(format!("vf-glm-vlm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let attn = "language_model.model.layers.0.self_attn";
+        let gate = "language_model.model.layers.3.mlp.switch_mlp.gate_proj";
+        let nextn = "language_model.mtp.0.block.mlp.switch_mlp.gate_proj";
+        let signs: Vec<u8> = (0..256).flat_map(|c: u16| (if c % 5 == 0 { 0xbc00u16 } else { 0x3c00 }).to_le_bytes()).collect();
+        let packed = |prefix: &str, scale: &str| -> Vec<(String, &'static str, Vec<usize>, Vec<u8>)> {
+            vec![
+                (format!("{prefix}.weight"), "U32", vec![4, 32], vec![0x11; 4 * 32 * 4]),
+                (format!("{prefix}.{scale}scales"), "BF16", vec![4, 4], vec![0x22; 4 * 4 * 2]),
+                (format!("{prefix}.{scale}biases"), "BF16", vec![4, 4], vec![0x33; 4 * 4 * 2]),
+            ]
+        };
+        let rotated = |prefix: &str| -> Vec<(String, &'static str, Vec<usize>, Vec<u8>)> {
+            vec![
+                (format!("{prefix}.weight"), "U32", vec![2, 4, 32], vec![0x44; 2 * 4 * 32 * 4]),
+                (format!("{prefix}.oqh_scales"), "BF16", vec![2, 4, 2], vec![0x55; 2 * 4 * 2 * 2]),
+                (format!("{prefix}.oqh_biases"), "BF16", vec![2, 4, 2], vec![0x66; 2 * 4 * 2 * 2]),
+                (format!("{prefix}.oqh_signs"), "F16", vec![1, 256], signs.clone()),
+            ]
+        };
+        let mut tensors = Vec::new();
+        tensors.extend(packed(&format!("{attn}.forget_gate.f_a_proj"), ""));
+        tensors.extend(packed(&format!("{attn}.q_proj"), ""));
+        tensors.extend(rotated(gate));
+        tensors.extend(rotated(nextn));
+        tensors.push(("language_model.mtp.0.eh_proj.weight".into(), "BF16", vec![2, 2], vec![0x77; 8]));
+        tensors.push(("vision_model.blocks.0.attn.qkv.weight".into(), "BF16", vec![2, 2], vec![0x78; 8]));
+        tensors.push(("language_model.lm_head.weight".into(), "BF16", vec![2, 2], vec![0x79; 8]));
+        let path = dir.join("model-00001-of-00001.safetensors");
+        write_named_shard(&path, &tensors);
+        let spec = serde_json::json!({"bits": 4, "block": 256, "group_size": 128});
+        // The 8-bit entry names the forget gate module, as mlx-vlm stores it. Renaming that
+        // entry to the model name would widen it to every self_attn projection.
+        let quant = Quantization::from_config(&serde_json::json!({
+            "quantization": {"group_size": 64, "bits": 4,
+                             (format!("{attn}.forget_gate")): {"group_size": 64, "bits": 8}},
+            "omlx_oqh": {"version": 1, "tensors": {gate: spec, nextn: spec}},
+        }))
+        .unwrap();
+        let all: Vec<String> = tensors.iter().map(|(name, ..)| name.clone()).collect();
+        crate::glm53::check_names(all.iter().map(String::as_str), |name| {
+            oqh::model_name(name).unwrap_or_else(|| name.to_owned())
+        })
+        .unwrap();
+        let heads = &crate::glm53::NEXTN_PREFIXES;
+        for (mtp, expected) in [(false, 1), (true, 2)] {
+            let accepts = |name: &str| crate::glm53::text_tensor_with_mtp(name, mtp);
+            let mut shards = vec![(path.clone(), all.iter().filter(|name| accepts(name)).cloned().collect::<Vec<_>>())];
+            assert!(shards[0].1.iter().all(|name| !name.starts_with("vision_model.")));
+            assert_eq!(shards[0].1.contains(&"language_model.mtp.0.eh_proj.weight".to_owned()), mtp);
+            let masks = take_oqh_masks(&quant, &mut shards, &accepts, heads, |path: &Path| PinnedShard::open(path)).unwrap();
+            assert_eq!(masks.len(), expected, "mtp={mtp}");
+            assert_eq!(masks[0].prefix, gate);
+            assert_eq!(crate::glm53::model_name(&masks[0].prefix).as_deref(),
+                       Some("model.language_model.layers.3.mlp.switch_mlp.gate_proj"));
+            if mtp {
+                assert_eq!(crate::glm53::model_name(&masks[1].prefix).as_deref(),
+                           Some("model.language_model.layers.45.mlp.switch_mlp.gate_proj"));
+            }
+            // The fingerprint reads the stored names of the config and the masks.
+            let base = [7u8; 32];
+            let fingerprint = oqh::fingerprint(base, quant.oqh.as_ref().unwrap(), &masks);
+            assert_ne!(fingerprint, base);
+            assert_eq!(fingerprint, oqh::fingerprint(base, quant.oqh.as_ref().unwrap(), &masks));
+            let layouts = quant.packed_layouts(loaded_names(shards[0].1.iter()).iter().map(String::as_str)).unwrap();
+            let layouts = model_layouts(layouts, true).unwrap();
+            let layer0 = "model.language_model.layers.0.self_attn";
+            assert_eq!(layouts[&format!("{layer0}.f_a_proj")], QuantSpec::affine(64, 8));
+            assert_eq!(layouts[&format!("{layer0}.q_proj")], QuantSpec::affine(64, 4));
+            assert_eq!(layouts["model.language_model.layers.3.mlp.switch_mlp.gate_proj"], QuantSpec::affine(128, 4));
+            assert!(layouts.keys().all(|key| key.starts_with("model.language_model.layers.")));
+            // The loaded bytes count every accepted tensor, under the stored names.
+            let expected_bytes: usize = tensors.iter()
+                .filter(|(name, ..)| accepts(name) && !name.ends_with(".oqh_signs"))
+                .map(|(_, _, _, bytes)| bytes.len())
+                .sum();
+            let bytes = accepted_checkpoint_bytes(&shards, |path: &Path| PinnedShard::open(path), &mut 0).unwrap();
+            assert_eq!(bytes, expected_bytes as u64, "mtp={mtp}");
+        }
+        // Two stored modules that load under one name stop the load.
+        let mut twin = BTreeMap::new();
+        twin.insert(format!("{attn}.forget_gate.f_a_proj"), QuantSpec::affine(64, 8));
+        twin.insert(format!("{attn}.f_a_proj"), QuantSpec::affine(64, 8));
+        assert!(model_layouts(twin, true).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

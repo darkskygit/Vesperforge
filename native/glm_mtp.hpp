@@ -907,7 +907,7 @@ inline void prewarm_pair(Weights& w) {
             const auto normalized = glm_proj::random_rows({2, norm.shape(0)}, 0x6d747032u);
             mla_pair_projections(w, x, input_names);
             mla_pair_projections(w, normalized, query_names);
-            if (i == 3 && !packed_kv_b(w, p) && w.has(p + "kv_b_proj.weight")) {
+            if (i == 3 && !packed_kv_b(w, p) && (w.has(p + "kv_b_proj.weight") || split_mla_heads(w, p))) {
                 std::optional<Array> key, value;
                 prepare_mla_weights(w, key, value, p);
                 mla_hoist_status(w, p, *key, *value);

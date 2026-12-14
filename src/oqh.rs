@@ -246,7 +246,9 @@ mod tests {
         let trunk = "model.language_model.layers.3.mlp.switch_mlp.gate_proj";
         let no_nextn = |name: &str| crate::glm53::text_tensor(name);
         for head in heads {
-            let nextn = format!("{head}mlp.switch_mlp.down_proj");
+            // The mlx-vlm roots store the NextN layer under `block.`.
+            let block = if head.contains("mtp.") { "block." } else { "" };
+            let nextn = format!("{head}{block}mlp.switch_mlp.down_proj");
             let config = OqhConfig {
                 tensors: [trunk, nextn.as_str()].into_iter().map(|prefix| (prefix.to_owned(), SPEC)).collect(),
             };
@@ -255,8 +257,10 @@ mod tests {
             let names: Vec<String> =
                 [".weight", SCALES, BIASES, SIGNS].iter().map(|suffix| format!("{trunk}{suffix}")).collect();
             check_names(Some(&config), names.iter().map(String::as_str), &no_nextn, &heads).unwrap();
-            // Other models keep treating the same prefix as a trunk layer that must load.
-            assert!(loads(&nextn, &no_nextn, &[]).is_err(), "{head}");
+            // Other models keep treating a layer prefix as a trunk layer that must load.
+            if block.is_empty() {
+                assert!(loads(&nextn, &no_nextn, &[]).is_err(), "{head}");
+            }
             // With the head, its rotations load and need every tensor.
             let with_nextn = |name: &str| crate::glm53::text_tensor_with_mtp(name, true);
             assert_eq!(loads(&nextn, &with_nextn, &heads), Ok(true), "{head}");

@@ -164,15 +164,16 @@ impl Checkpoint {
         let bailing = crate::bailing_loader::BailingConfig::recognizes(&config);
         let model_type = config["model_type"].as_str();
         let glm = model_type == Some("glm5_next");
+        // NextN under any of its stored names (see `glm53::model_name`).
         let glm_nextn = glm
             && read("model.safetensors.index.json").is_some_and(|index| {
-                [
-                    "model.language_model.layers.45.eh_proj.weight",
-                    "language_model.model.layers.45.eh_proj.weight",
-                    "model.layers.45.eh_proj.weight",
-                ]
-                .iter()
-                .any(|name| index["weight_map"].get(*name).is_some_and(Value::is_string))
+                index["weight_map"].as_object().is_some_and(|map| {
+                    map.iter().any(|(name, shard)| {
+                        shard.is_string()
+                            && crate::glm53::model_name(name).as_deref()
+                                == Some("model.language_model.layers.45.eh_proj.weight")
+                    })
+                })
             });
         Self {
             glm, flash_next: model_type == Some("qwen4_exp"), qwen4_moe: model_type == Some("qwen4_moe"),
@@ -1860,12 +1861,22 @@ mod tests {
         assert_eq!(Checkpoint::probe(&dir), Checkpoint::default());
         std::fs::write(dir.join("config.json"), r#"{"model_type":"glm5_next"}"#).unwrap();
         assert_eq!(Checkpoint::probe(&dir), GLM_NO_NEXTN);
+        for name in ["model.layers.45.eh_proj.weight", "model.language_model.layers.45.eh_proj.weight",
+                     "language_model.model.layers.45.eh_proj.weight", "language_model.mtp.0.eh_proj.weight",
+                     "mtp.0.eh_proj.weight"] {
+            std::fs::write(
+                dir.join("model.safetensors.index.json"),
+                format!(r#"{{"weight_map":{{"{name}":"a.safetensors"}}}}"#),
+            )
+            .unwrap();
+            assert_eq!(Checkpoint::probe(&dir), GLM, "{name}");
+        }
         std::fs::write(
             dir.join("model.safetensors.index.json"),
-            r#"{"weight_map":{"model.layers.45.eh_proj.weight":"a.safetensors"}}"#,
+            r#"{"weight_map":{"language_model.mtp.0.block.mlp.gate.weight":"a.safetensors"}}"#,
         )
         .unwrap();
-        assert_eq!(Checkpoint::probe(&dir), GLM);
+        assert_eq!(Checkpoint::probe(&dir), GLM_NO_NEXTN);
         std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_exp"}"#).unwrap();
         assert_eq!(Checkpoint::probe(&dir), FLASH);
         std::fs::remove_dir_all(&dir).unwrap();

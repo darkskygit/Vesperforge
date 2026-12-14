@@ -6837,6 +6837,7 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
             if (model.mtp_requested) {
                 vf::glm_mtp::canonicalize(model.weights);
             }
+            vf::glm53::check_layout(weights, model.mtp_requested);
             if (weights.oqh) {
                 vf::check_glm_oqh(model);
             }

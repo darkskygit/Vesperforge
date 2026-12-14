@@ -331,24 +331,142 @@ pub(crate) fn text_tensor(name: &str) -> bool {
     text_tensor_with_mtp(name, false)
 }
 
-/// The prefixes of the NextN layer: the canonical one and the two aliases oMLX recognizes.
-pub(crate) const NEXTN_PREFIXES: [&str; 3] =
-    ["model.language_model.layers.45.", "language_model.model.layers.45.", "model.layers.45."];
+/// The prefixes of the NextN layer: the canonical layer, the two layer aliases oMLX recognizes
+/// and the `mtp.0` roots of the mlx-vlm layout.
+pub(crate) const NEXTN_PREFIXES: [&str; 7] = [
+    "model.language_model.layers.45.",
+    "language_model.model.layers.45.",
+    "model.layers.45.",
+    "language_model.mtp.0.",
+    "model.language_model.mtp.0.",
+    "model.mtp.0.",
+    "mtp.0.",
+];
 
-pub(crate) fn text_tensor_with_mtp(name: &str, include_mtp: bool) -> bool {
-    if include_mtp && NEXTN_PREFIXES.iter().any(|&prefix| name.starts_with(prefix)) {
-        return true;
+const TRUNK: &str = "model.language_model.";
+const NEXTN: &str = "model.language_model.layers.45.";
+
+/// The model name of a GLM text tensor. The model reads the canonical layout
+/// (`model.language_model.*`, `lm_head*`, NextN as layer 45). mlx-vlm checkpoints store the
+/// trunk under `language_model.model.*` and `language_model.lm_head*`, NextN under
+/// `language_model.mtp.0.*` (its block as `block.*`, its final norm as `norm`), the hyper
+/// connections as `attn_hc.*` and `ffn_hc.*`, the KDA forget gate under `forget_gate.*` and
+/// the joined KDA convolution as `qkv_conv.conv.*`. `None` marks a name outside the text model
+/// (vision tensors) or a text name this layout does not know.
+pub(crate) fn model_name(name: &str) -> Option<String> {
+    if name == "lm_head" || name.starts_with("lm_head.") {
+        return Some(name.to_owned());
     }
+    if let Some(rest) = name.strip_prefix("language_model.lm_head")
+        && (rest.is_empty() || rest.starts_with('.'))
+    {
+        return Some(format!("lm_head{rest}"));
+    }
+    for root in ["language_model.mtp.0.", "model.language_model.mtp.0.", "model.mtp.0.", "mtp.0."] {
+        if let Some(rest) = name.strip_prefix(root) {
+            let tail = if let Some(block) = rest.strip_prefix("block.") {
+                block.to_owned()
+            } else if rest == "norm" || rest.starts_with("norm.") {
+                format!("shared_head.{rest}")
+            } else if ["eh_proj", "enorm", "hnorm", "shared_head.norm"]
+                .iter()
+                .any(|part| rest == *part || rest.starts_with(&format!("{part}.")))
+            {
+                rest.to_owned()
+            } else {
+                return None;
+            };
+            return Some(layer_tensor(&format!("{NEXTN}{tail}")));
+        }
+    }
+    let canonical = if let Some(rest) = name.strip_prefix("language_model.model.") {
+        format!("{TRUNK}{rest}")
+    } else if name.starts_with(TRUNK) {
+        name.to_owned()
+    } else if let Some(rest) = name.strip_prefix("model.layers.45.") {
+        format!("{NEXTN}{rest}")
+    } else {
+        return None;
+    };
+    Some(layer_tensor(&canonical))
+}
+
+/// Rename the mlx-vlm parts of a canonical layer tensor name.
+fn layer_tensor(name: &str) -> String {
+    let Some(layer) = name.strip_prefix("model.language_model.layers.") else {
+        return name.to_owned();
+    };
+    let Some((index, sub)) = layer.split_once('.') else {
+        return name.to_owned();
+    };
+    let sub = if let Some(rest) = sub.strip_prefix("attn_hc.") {
+        format!("hc_attn_{rest}")
+    } else if let Some(rest) = sub.strip_prefix("ffn_hc.") {
+        format!("hc_ffn_{rest}")
+    } else if let Some(rest) = sub.strip_prefix("self_attn.forget_gate.") {
+        format!("self_attn.{rest}")
+    } else if let Some(rest) = sub.strip_prefix("self_attn.qkv_conv.conv.") {
+        format!("self_attn.conv1d.{rest}")
+    } else {
+        sub.to_owned()
+    };
+    format!("model.language_model.layers.{index}.{sub}")
+}
+
+/// Whether `name` stores a tensor of the text model or its optional speculative layer, as
+/// opposed to the vision tower.
+fn text_root(name: &str) -> bool {
+    !(name.starts_with("vision_model.") || name.starts_with("vision_tower.") || name.starts_with("model.visual."))
+        && (name.starts_with("language_model.") || name.starts_with("model.") || name.starts_with("lm_head")
+            || name.starts_with("mtp."))
+}
+
+/// Whether the canonical `name` is a tensor of the trunk, or of the NextN layer with `include_mtp`.
+fn canonical_text_tensor(name: &str, include_mtp: bool) -> bool {
     if let Some(tensor) = name.strip_prefix("model.language_model.layers.") {
         return tensor
             .split_once('.')
             .and_then(|(i, _)| i.parse::<usize>().ok())
-            .is_some_and(|i| i < 45);
+            .is_some_and(|i| i < 45 || (include_mtp && i == 45));
     }
     name.starts_with("model.language_model.embed_tokens")
         || name.starts_with("model.language_model.norm.")
         || name == "lm_head"
         || name.starts_with("lm_head.")
+}
+
+pub(crate) fn text_tensor_with_mtp(name: &str, include_mtp: bool) -> bool {
+    model_name(name).is_some_and(|canonical| canonical_text_tensor(&canonical, include_mtp))
+}
+
+/// Check every tensor name of a GLM checkpoint before it loads. A text tensor must map to a
+/// model name (see [`model_name`]), and no two stored tensors may map to the same name, so
+/// that no text tensor is dropped or replaced unseen. `key` gives the name a stored tensor
+/// loads under before the layout rename (rotated groups lose their `oqh_` prefix).
+pub(crate) fn check_names<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    key: impl Fn(&str) -> String,
+) -> Result<(), String> {
+    let mut seen = std::collections::BTreeMap::new();
+    for name in names {
+        if !text_root(name) {
+            continue;
+        }
+        let Some(canonical) = model_name(&key(name)) else {
+            return Err(format!("{name} is not a GLM-5.3-Flash text tensor"));
+        };
+        let layer = canonical
+            .strip_prefix("model.language_model.layers.")
+            .and_then(|rest| rest.split_once('.'))
+            .map(|(index, _)| index.parse::<usize>().ok().filter(|i| *i <= 45));
+        if layer == Some(None) {
+            return Err(format!("{name} is not a GLM-5.3-Flash text tensor"));
+        }
+        if let Some(other) = seen.insert(canonical.clone(), name) {
+            return Err(format!("{other} and {name} both load as {canonical}"));
+        }
+    }
+    Ok(())
 }
 
 /// Match the GLM chat configured EOS IDs so a speculative pair cannot cross EOS.
@@ -419,6 +537,89 @@ fn nextn_weights_require_explicit_opt_in() {
             true
         ));
     }
+    for root in ["language_model.mtp.0", "model.language_model.mtp.0", "model.mtp.0", "mtp.0"] {
+        for tail in ["block.mlp.gate.weight", "eh_proj.weight", "enorm.weight", "hnorm.weight", "norm.weight"] {
+            let name = format!("{root}.{tail}");
+            assert!(!text_tensor(&name), "{name}");
+            assert!(text_tensor_with_mtp(&name, true), "{name}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn model_name_maps_the_mlx_vlm_layout() {
+    let cases = [
+        ("language_model.lm_head.weight", "lm_head.weight"),
+        ("language_model.lm_head", "lm_head"),
+        ("lm_head.scales", "lm_head.scales"),
+        ("language_model.model.embed_tokens.biases", "model.language_model.embed_tokens.biases"),
+        ("language_model.model.norm.weight", "model.language_model.norm.weight"),
+        ("language_model.model.layers.0.attn_hc.fn", "model.language_model.layers.0.hc_attn_fn"),
+        ("language_model.model.layers.7.attn_hc.base", "model.language_model.layers.7.hc_attn_base"),
+        ("language_model.model.layers.7.ffn_hc.scale", "model.language_model.layers.7.hc_ffn_scale"),
+        ("language_model.model.layers.1.self_attn.forget_gate.A_log", "model.language_model.layers.1.self_attn.A_log"),
+        ("language_model.model.layers.1.self_attn.forget_gate.f_a_proj.scales",
+         "model.language_model.layers.1.self_attn.f_a_proj.scales"),
+        ("language_model.model.layers.1.self_attn.qkv_conv.conv.weight",
+         "model.language_model.layers.1.self_attn.conv1d.weight"),
+        ("language_model.model.layers.1.self_attn.conv1d.weight", "model.language_model.layers.1.self_attn.conv1d.weight"),
+        ("language_model.model.layers.3.self_attn.embed_q.weight", "model.language_model.layers.3.self_attn.embed_q.weight"),
+        ("language_model.model.layers.3.mlp.switch_mlp.gate_proj.oqh_signs",
+         "model.language_model.layers.3.mlp.switch_mlp.gate_proj.oqh_signs"),
+        ("language_model.mtp.0.block.self_attn.unembed_out.weight",
+         "model.language_model.layers.45.self_attn.unembed_out.weight"),
+        ("language_model.mtp.0.block.mlp.switch_mlp.down_proj.weight",
+         "model.language_model.layers.45.mlp.switch_mlp.down_proj.weight"),
+        ("language_model.mtp.0.norm.weight", "model.language_model.layers.45.shared_head.norm.weight"),
+        ("mtp.0.shared_head.norm.weight", "model.language_model.layers.45.shared_head.norm.weight"),
+        ("model.mtp.0.eh_proj.scales", "model.language_model.layers.45.eh_proj.scales"),
+        ("language_model.mtp.0.enorm.weight", "model.language_model.layers.45.enorm.weight"),
+        ("model.layers.45.hnorm.weight", "model.language_model.layers.45.hnorm.weight"),
+        ("language_model.model.layers.45.eh_proj.weight", "model.language_model.layers.45.eh_proj.weight"),
+    ];
+    for (name, expected) in cases {
+        assert_eq!(model_name(name).as_deref(), Some(expected), "{name}");
+        // Canonical names map to themselves.
+        assert_eq!(model_name(expected).as_deref(), Some(expected), "{expected}");
+    }
+    for name in ["vision_model.blocks.0.attn.qkv.weight", "vision_tower.merger.proj.weight", "model.visual.x",
+                 "language_model.mtp.0.unknown.weight", "language_model.foo", "model.norm.weight",
+                 "model.layers.3.mlp.gate.weight", "mtp.1.eh_proj.weight"] {
+        assert_eq!(model_name(name), None, "{name}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn check_names_refuses_unknown_text_tensors_and_collisions() {
+    let plain = |name: &str| name.to_owned();
+    let names = [
+        "language_model.model.layers.0.attn_hc.fn",
+        "language_model.mtp.0.norm.weight",
+        "vision_model.blocks.0.attn.qkv.weight",
+        "vision_tower.blocks.0.attn.qkv.weight",
+        "model.visual.blocks.0.attn.qkv.weight",
+    ];
+    check_names(names, plain).unwrap();
+    for unknown in ["language_model.foo.weight", "model.norm.weight", "mtp.0.unknown.weight",
+                    "language_model.model.layers.46.mlp.gate.weight", "lm_headless.weight"] {
+        let err = check_names([unknown], plain).unwrap_err();
+        assert!(err.contains(unknown), "{err}");
+    }
+    for pair in [
+        ["language_model.model.layers.0.attn_hc.fn", "model.language_model.layers.0.hc_attn_fn"],
+        ["language_model.mtp.0.norm.weight", "model.language_model.layers.45.shared_head.norm.weight"],
+        ["language_model.model.layers.1.self_attn.forget_gate.A_log", "language_model.model.layers.1.self_attn.A_log"],
+        ["language_model.lm_head.weight", "lm_head.weight"],
+    ] {
+        assert!(check_names(pair, plain).unwrap_err().contains("both load as"), "{pair:?}");
+    }
+    // Rotated groups collide with plain groups of the same projection.
+    let gate = "language_model.model.layers.3.mlp.switch_mlp.gate_proj";
+    let rotated = |name: &str| crate::oqh::model_name(name).unwrap_or_else(|| name.to_owned());
+    let pair = [format!("{gate}.oqh_scales"), format!("{gate}.scales")];
+    assert!(check_names(pair.iter().map(String::as_str), rotated).is_err());
 }
 
 #[cfg(test)]

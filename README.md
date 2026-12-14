@@ -97,6 +97,10 @@ Each format loads every variant except these:
   (`.rscale`), rotated GGUF checkpoints, and DeepSeek-V4.1-Flash rotated
   checkpoints fail at load.
 - A GLM-5.3-Flash SafeTensors checkpoint needs `model.safetensors.index.json`.
+  It loads in the canonical layout or the mlx-vlm layout (`language_model.model.*`,
+  `language_model.lm_head`, NextN under `language_model.mtp.0.*`, joined KDA
+  `conv1d.weight`, and MLA `embed_q` / `unembed_out` in place of `kv_b_proj`).
+  Vision tower tensors stay unloaded. Any other text tensor stops the load.
   Official `FP8` snapshots convert during load, while headline benchmarks run
   the 4-bit quantized MLX SafeTensors checkpoint.
 - DeepSeek-V4.1-Flash loads MLX `affine` 2-bit and 3-bit (`g64`), `mxfp8` and

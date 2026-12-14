@@ -1102,13 +1102,69 @@ KdaInput project_kda(const std::string& prefix, const Array& x, Linear&& linear)
     return {combined, forget, beta, gate};
 }
 
+// The logical [..., out, in] shape of the projection `name`, packed or not.
+inline mx::Shape logical_shape(const Weights& w, const std::string& name) {
+    auto shape = w.get(name + ".weight").shape();
+    if (w.has(name + ".scales")) {
+        shape.back() = shape.back() * 32 / w.quant(name).bits;
+    }
+    return shape;
+}
+
+// Each GLM layer stores one of two attention layouts, checked at load. A KDA layer joins its
+// q, k and v convolutions in `conv1d.weight` [3 * heads * kda_dim, 4, 1] or keeps them apart.
+// An MLA layer (and the NextN layer) keeps `kv_b_proj` or splits it into `embed_q`
+// [heads, rank, q_dim] and `unembed_out` [heads, q_dim, rank]. A layer never mixes the two
+// or keeps part of one. A layer that stores neither is left to the forward pass.
+inline void check_layout(const Weights& w, bool nextn) {
+    const auto count = [&](const std::string& p, std::initializer_list<const char*> names) {
+        int found = 0;
+        for (const auto* name : names) {
+            found += w.has(p + name + std::string(".weight"));
+        }
+        return found;
+    };
+    for (int layer = 0; layer < layers + int(nextn); ++layer) {
+        const auto p = layer_name(layer) + ".self_attn.";
+        const auto where = " in GLM layer " + std::to_string(layer);
+        if (layer == layers || sparse(layer)) {
+            const bool kv_b = w.has(p + "kv_b_proj.weight");
+            const int split = count(p, {"embed_q", "unembed_out"});
+            if ((kv_b && split != 0) || split == 1) {
+                throw std::runtime_error("kv_b_proj or both embed_q and unembed_out are needed" + where);
+            }
+            if (split && (logical_shape(w, p + "embed_q") != mx::Shape{heads, rank, q_dim} ||
+                          logical_shape(w, p + "unembed_out") != mx::Shape{heads, q_dim, rank})) {
+                throw std::runtime_error("invalid embed_q or unembed_out shape" + where);
+            }
+            continue;
+        }
+        const bool joined = w.has(p + "conv1d.weight");
+        const int apart = count(p, {"q_conv1d", "k_conv1d", "v_conv1d"});
+        if ((joined && apart != 0) || apart == 1 || apart == 2) {
+            throw std::runtime_error("conv1d or all of q_conv1d, k_conv1d and v_conv1d are needed" + where);
+        }
+        if (joined) {
+            const auto& conv = w.get(p + "conv1d.weight");
+            if (conv.shape() != mx::Shape{3 * heads * kda_dim, 4, 1} || w.has(p + "conv1d.scales") ||
+                !mx::issubdtype(conv.dtype(), mx::floating)) {
+                throw std::runtime_error("invalid KDA conv1d weight" + where);
+            }
+        }
+    }
+}
+
+// The q, k and v convolutions of a KDA layer as one [3 * heads * kda_dim, 4, 1] weight. An
+// mlx-vlm checkpoint stores it joined as `conv1d.weight` in this layout.
 inline const Array& kda_conv_weight(const Weights& w, Parameters& params, int layer,
                                     const std::string& p) {
     auto& weight = params.conv[layer];
     if (!weight) {
-        weight = mx::concatenate({mx::swapaxes(w.get(p+"q_conv1d.weight"),1,2),
-                                  mx::swapaxes(w.get(p+"k_conv1d.weight"),1,2),
-                                  mx::swapaxes(w.get(p+"v_conv1d.weight"),1,2)}, 0);
+        weight = w.has(p + "conv1d.weight")
+            ? w.get(p + "conv1d.weight")
+            : mx::concatenate({mx::swapaxes(w.get(p+"q_conv1d.weight"),1,2),
+                               mx::swapaxes(w.get(p+"k_conv1d.weight"),1,2),
+                               mx::swapaxes(w.get(p+"v_conv1d.weight"),1,2)}, 0);
     }
     return *weight;
 }
@@ -1965,21 +2021,37 @@ inline Array indexed_prefill(const Array& embedded, const Array& latent, const A
     return out;
 }
 
+// Whether the MLA layer at `p` stores its head projections split, as mlx-vlm does:
+// `embed_q` [heads, rank, q_dim] and `unembed_out` [heads, q_dim, rank] in place of `kv_b_proj`.
+inline bool split_mla_heads(const Weights& w, const std::string& p) {
+    return w.has(p + "embed_q.weight");
+}
+
+// The weight of `name` as stored, or dequantized when packed.
+inline Array dense_weight(const Weights& w, const std::string& name) {
+    const auto quant = w.quant(name);
+    auto dense = w.get(name + ".weight");
+    if (w.has(name + ".scales")) {
+        dense = w.affine(name)
+            ? mx::dequantize(dense, w.get(name + ".scales"), w.biases(name), quant.group_size, quant.bits)
+            : mx::dequantize(dense, w.get(name + ".scales"), std::nullopt, quant.group_size, quant.bits,
+                             mode_name(w.mode(name)), w.global_scale(name), mx::bfloat16);
+    }
+    return dense;
+}
+
+// The absorbed key [heads, q_dim, rank] and value [heads, q_dim, rank] head weights.
 inline void prepare_mla_weights(const Weights& w, std::optional<Array>& key_weight,
                                 std::optional<Array>& value_weight, const std::string& p) {
     if (!key_weight) {
-        const auto kv = p + "kv_b_proj";
-        const auto quant = w.quant(kv);
-        auto dense = w.get(kv + ".weight");
-        if (w.has(kv + ".scales")) {
-            dense = w.affine(kv)
-                ? mx::dequantize(dense, w.get(kv + ".scales"), w.biases(kv), quant.group_size, quant.bits)
-                : mx::dequantize(dense, w.get(kv + ".scales"), std::nullopt, quant.group_size, quant.bits,
-                                 mode_name(w.mode(kv)), w.global_scale(kv), mx::bfloat16);
+        if (split_mla_heads(w, p)) {
+            key_weight = mx::contiguous(mx::swapaxes(dense_weight(w, p + "embed_q"), -1, -2));
+            value_weight = mx::contiguous(dense_weight(w, p + "unembed_out"));
+        } else {
+            auto dense = mx::reshape(dense_weight(w, p + "kv_b_proj"), {heads, 2 * q_dim, rank});
+            key_weight = mx::contiguous(mx::slice(dense,{0,0,0},{heads,q_dim,rank}));
+            value_weight = mx::contiguous(mx::slice(dense,{0,q_dim,0},{heads,2*q_dim,rank}));
         }
-        dense = mx::reshape(dense,{heads,2*q_dim,rank});
-        key_weight = mx::contiguous(mx::slice(dense,{0,0,0},{heads,q_dim,rank}));
-        value_weight = mx::contiguous(mx::slice(dense,{0,q_dim,0},{heads,2*q_dim,rank}));
         mx::eval(*key_weight,*value_weight);
     }
 }
