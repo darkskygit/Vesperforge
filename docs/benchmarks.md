@@ -96,9 +96,8 @@ default `8K W=1` run recorded `+0.50 MiB` host swap delta.
    The retained `W=4` `256K` point is within the native context. The retained
    `512K` and `1M` points use 4× YaRN, with 998,000 tokens per stream at `1M`.
 
-   M5 Ultra `DeepSeek-V4.1-Flash` has v0.0.35 measurements from `8K` to
-   `200K` at `W=1` and from `8K` to `128K` at `W=4`. The four-stream
-   `200K` point retains its v0.0.22 measurement.
+   M5 Ultra `DeepSeek-V4.1-Flash` has v0.0.49 measurements from `8K` to
+   `200K` at `W=1` and `W=4`.
 
    The original v0.0.22 `Ling-3.2-air` and `Inkling-2-Mini` runs used
    re-tokenized prompts capped at `target - 256` (`7,936`, `199,744`, `999,744`).
@@ -355,16 +354,16 @@ recorded version when known.
 
 | Context | W | Engine | TTFT min (s) | TTFT max (s) | Batch E2E (s) | Steady Decode (TG_active) | TG_union | Peak Memory (GiB) |
 | --- | --: | --- | --: | --: | --: | --: | --: | --: |
-| 8K | 1 | Vesperforge | 6.5 | 6.5 | 9.1 | 48.5 | 48.4 | 210.8 |
-| 32K | 1 | Vesperforge | 25.0 | 25.0 | 27.0 | 62.4 | 62.2 | 211.1 |
-| 64K | 1 | Vesperforge | 48.2 | 48.2 | 51.2 | 42.5 | 42.3 | 211.3 |
-| 128K | 1 | Vesperforge | 94.7 | 94.7 | 98.2 | 36.3 | 36.2 | 212.2 |
-| 200K | 1 | Vesperforge | 143.5 | 143.5 | 146.6 | 41.2 | 41.1 | 213.0 |
-| 8K | 4 | Vesperforge | 39.7 | 39.7 | 46.1 | 78.6 | 78.6 | 205.7 |
-| 32K | 4 | Vesperforge | 92.4 | 92.4 | 99.1 | 76.4 | 76.4 | 205.9 |
-| 64K | 4 | Vesperforge | 175.6 | 175.6 | 182.7 | 71.9 | 71.8 | 205.9 |
-| 128K | 4 | Vesperforge | 374.1 | 374.1 | 382.0 | 64.4 | 64.4 | 207.2 |
-| 200K | 4 | Vesperforge | 564.6 | 564.6 | 572.8 | 61.7 | 61.7 | 208.7 |
+| 8K | 1 | Vesperforge | 8.6 | 8.6 | 11.3 | 47.3 | 47.3 | 211.0 |
+| 32K | 1 | Vesperforge | 25.0 | 25.0 | 26.8 | 69.9 | 69.6 | 211.2 |
+| 64K | 1 | Vesperforge | 47.7 | 47.7 | 49.3 | 75.7 | 75.4 | 211.2 |
+| 128K | 1 | Vesperforge | 95.0 | 95.0 | 98.1 | 41.0 | 40.9 | 212.0 |
+| 200K | 1 | Vesperforge | 145.2 | 145.2 | 147.4 | 58.4 | 58.3 | 213.1 |
+| 8K | 4 | Vesperforge | 29.2 | 29.2 | 35.4 | 82.5 | 82.5 | 205.7 |
+| 32K | 4 | Vesperforge | 88.8 | 88.8 | 95.6 | 74.1 | 74.1 | 205.9 |
+| 64K | 4 | Vesperforge | 186.6 | 186.6 | 193.3 | 75.8 | 75.7 | 206.0 |
+| 128K | 4 | Vesperforge | 366.0 | 366.0 | 372.9 | 74.0 | 74.0 | 207.4 |
+| 200K | 4 | Vesperforge | 542.0 | 542.0 | 550.1 | 62.4 | 62.4 | 208.5 |
 
 #### Ling-3.2-air
 
