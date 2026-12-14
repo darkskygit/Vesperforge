@@ -14,6 +14,16 @@ use crate::stream::{
 use super::changes::edit_counts;
 use super::{exec_changed_path, exec_command_str};
 
+/// The `Implement` turn's prompt node, which the stream draws as the plan row instead.
+fn plan_implement(node: &vf_harness_proto::tree::Node) -> bool {
+    node.meta.as_ref().and_then(|m| m.get("plan_action")).and_then(serde_json::Value::as_str) == Some("implement")
+}
+
+/// A prompt the person typed: no background job wake and no `Implement` turn.
+pub(crate) fn typed_prompt(node: &vf_harness_proto::tree::Node) -> bool {
+    node.kind == NodeKind::User && !plan_implement(node) && node.meta.as_ref().is_none_or(|m| m.get("job_wake").is_none())
+}
+
 pub(crate) fn prompt_attachments(node: &vf_harness_proto::tree::Node) -> Vec<StreamAttachment> {
     node
         .blobs
@@ -61,12 +71,7 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
                 if let Some(prev) = current.take() {
                     turns.push(prev);
                 }
-                let hide_prompt = node
-                    .meta
-                    .as_ref()
-                    .and_then(|m| m.get("plan_action"))
-                    .and_then(serde_json::Value::as_str)
-                    == Some("implement");
+                let hide_prompt = plan_implement(node);
                 let (sib_idx, sibs) = super::tree::siblings(state, node.id)
                     .map_or((1, 1), |(pos, siblings)| (pos + 1, siblings.len()));
                 let attachments = prompt_attachments(node);

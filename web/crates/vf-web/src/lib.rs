@@ -13,6 +13,7 @@ pub(crate) mod deck_vm;
 #[cfg(feature = "visual-fixture")]
 pub mod demo;
 pub mod dialogs;
+pub mod draft_store;
 pub mod inspector;
 pub mod launchpad;
 pub mod lightbox;

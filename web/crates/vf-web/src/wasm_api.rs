@@ -501,6 +501,26 @@ impl WasmClient {
             .to_owned()
     }
 
+    /// Whether the composer takes this arrow key for the prompt history or the queue.
+    pub fn composer_takes_arrow(&self, key: &str, modified: bool, inner: bool) -> bool {
+        self.app.recall_step(key, modified, inner).is_some()
+    }
+
+    /// Takes the stored drafts as JSON `[key, value]` pairs. Each draft call returns storage writes
+    /// as JSON, or an empty string.
+    pub fn load_drafts(&mut self, raw: &str) -> String {
+        draft_writes_json(self.app.load_drafts(serde_json::from_str(raw).unwrap_or_default()))
+    }
+
+    pub fn take_draft_writes(&mut self, force: bool) -> String {
+        draft_writes_json(self.app.take_draft_writes(force))
+    }
+
+    /// Storage refused a write: returns the JSON list of older keys to remove before one retry.
+    pub fn draft_storage_full(&mut self, key: &str) -> String {
+        serde_json::to_string(&self.app.draft_store.oldest(key, true)).unwrap_or_default()
+    }
+
     pub fn composer_has_slash_matches(&self) -> bool {
         self.app.composer_has_slash_matches()
     }
@@ -654,4 +674,8 @@ struct PromptResponseInput {
     message: Option<String>,
     #[serde(default)]
     run_id: Option<i64>,
+}
+
+fn draft_writes_json(w: crate::draft_store::Writes) -> String {
+    if w.is_empty() { String::new() } else { serde_json::to_string(&w).unwrap_or_default() }
 }

@@ -1773,6 +1773,13 @@ spec = { slot = { slot = "composer_dock" }, root = { kind = "text", value = "Lin
   await navigate(appQuery());
   await until("reconnected event stream", () =>
     responses(`${branchPath()}/events`).slice(evBefore2).some(r => r.status === 200));
+  await until("the unsent draft comes back after the reload", () =>
+    evaluate("document.getElementById('vf-composer').value === 'Draft kept through sign-in'"));
+  await evaluate(`(() => {
+    const composer = document.getElementById("vf-composer");
+    composer.value = "";
+    composer.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
   const afterRestart = await readBranch();
   assert.equal(afterRestart.usage.used, 40);
   await prompt("Second browser prompt", "Fixture reply 2");

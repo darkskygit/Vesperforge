@@ -345,8 +345,18 @@ paper = "${projectBackground}"
     assert.deepEqual(users.map(node => node.body), Array(count).fill("Review this fixture"));
   }
 
+  // A draft left on a branch comes back after a reload, so this starts from an empty composer.
+  async function typeFresh(text) {
+    await evaluate(`(() => {
+      const input = document.getElementById("vf-composer");
+      input.value = "";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await type(text);
+  }
+
   async function assertBuiltinsOnly() {
-    await type("/");
+    await typeFresh("/");
     await visible("built-in tree command", hit("/tree"));
     assert.equal(await evaluate(`Boolean(${hit("/audit")})`), false);
   }
@@ -458,7 +468,7 @@ paper = "${projectBackground}"
   await assertBackground(defaultBackground);
   await toggleSafeMode(addr, false);
   await assertBackground(projectBackground);
-  await type("/");
+  await typeFresh("/");
   await visible("re-enabled project command", hit("/audit"));
   await rm(manifestPath);
   await api(branchPath(addr));

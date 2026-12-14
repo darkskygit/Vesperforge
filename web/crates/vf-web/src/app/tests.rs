@@ -123,7 +123,7 @@ fn composer_escape_closes_a_surface_before_counting_and_ime_clears_the_count() {
     app.composer.model_menu_open = true;
     app.now_ms = 10_000;
     let press = |app: &mut VfWebApp| app.dispatch_ui_event(UiEvent::ComposerKeyDown {
-        key: "Escape".into(), shift: false, key_code: 27, is_composing: false,
+        key: "Escape".into(), shift: false, key_code: 27, is_composing: false, modified: false, inner: false,
     });
     assert!(press(&mut app).is_empty());
     assert!(!app.composer.model_menu_open);
@@ -422,7 +422,7 @@ fn queue_keys_steer_queue_edit_in_place_and_undo_a_delete() {
     seed_queue(&mut app, 2);
     app.composer.focused = true;
     let key = |app: &mut VfWebApp, key: &str| {
-        app.dispatch_ui_event(UiEvent::ComposerKeyDown { key: key.to_owned(), shift: false, key_code: 0, is_composing: false })
+        app.dispatch_ui_event(UiEvent::ComposerKeyDown { key: key.to_owned(), shift: false, key_code: 0, is_composing: false, modified: false, inner: false })
     };
     // Up in an empty draft opens the last queued item, Enter puts it back in place.
     key(&mut app, "ArrowUp");
@@ -1436,7 +1436,7 @@ fn project_slash_expands_once_and_preserves_attachments_and_ring_zero() {
         key: "Enter".to_owned(),
         shift: false,
         key_code,
-        is_composing: false,
+        is_composing: false, modified: false, inner: false,
     };
     assert!(app.dispatch_ui_event(enter(229)).is_empty());
     assert_eq!(
@@ -1625,7 +1625,7 @@ fn failed_prompt_restores_draft_attachments_and_reuses_op_id_until_acked() {
         key: "Enter".to_owned(),
         shift: false,
         key_code: 13,
-        is_composing: false,
+        is_composing: false, modified: false, inner: false,
     });
     let Some(ClientIntent::Submit {
         submit: SubmitKind::Prompt,
@@ -1678,7 +1678,7 @@ fn failed_prompt_restores_draft_attachments_and_reuses_op_id_until_acked() {
         key: "Enter".to_owned(),
         shift: false,
         key_code: 13,
-        is_composing: false,
+        is_composing: false, modified: false, inner: false,
     });
     let Some(ClientIntent::Submit {
         submit: SubmitKind::Prompt,
@@ -1728,7 +1728,7 @@ fn failed_prompt_restores_draft_attachments_and_reuses_op_id_until_acked() {
         key: "Enter".to_owned(),
         shift: false,
         key_code: 13,
-        is_composing: false,
+        is_composing: false, modified: false, inner: false,
     });
     let Some(ClientIntent::Submit {
         submit: SubmitKind::Prompt,
@@ -1769,7 +1769,7 @@ fn failed_prompt_restores_draft_attachments_and_reuses_op_id_until_acked() {
         key: "Enter".to_owned(),
         shift: false,
         key_code: 13,
-        is_composing: false,
+        is_composing: false, modified: false, inner: false,
     });
     let Some(ClientIntent::Submit {
         submit: SubmitKind::Prompt,
@@ -5287,7 +5287,7 @@ fn ask_user_escape_blur_no_stop_and_allow_custom_send_state() {
         key: "Escape".to_owned(),
         shift: false,
         key_code: 27,
-        is_composing: false,
+        is_composing: false, modified: false, inner: false,
     });
     assert!(!app.ask_other_active);
     assert!(!app.composer.focused);
@@ -5350,7 +5350,7 @@ fn ask_user_escape_blur_no_stop_and_allow_custom_send_state() {
         key: "Escape".to_owned(),
         shift: false,
         key_code: 27,
-        is_composing: false,
+        is_composing: false, modified: false, inner: false,
     });
     assert!(
         stop_intents
@@ -5411,7 +5411,7 @@ fn composer_enter(app: &mut VfWebApp) -> Vec<ClientIntent> {
         key: "Enter".to_owned(),
         shift: false,
         key_code: 13,
-        is_composing: false,
+        is_composing: false, modified: false, inner: false,
     })
 }
 
@@ -7975,4 +7975,157 @@ fn memory_write_approval_card_renders_full_wrapped_text_without_truncation() {
     let add_color = find_text(&f_write, "+").expect("rewrite must draw + gutter marker");
     let del_color = find_text(&f_remove, "\u{2212}").expect("remove must draw Unicode minus gutter marker");
     assert_ne!(add_color, del_color, "add and delete gutter markers must use distinct colors");
+}
+
+fn arrow(app: &mut VfWebApp, key: &str, shift: bool, modified: bool, is_composing: bool) -> Vec<ClientIntent> {
+    app.dispatch_ui_event(UiEvent::ComposerKeyDown {
+        key: key.to_owned(), shift, key_code: 0, is_composing, modified, inner: false,
+    })
+}
+
+#[test]
+fn arrows_follow_the_prompt_history_table() {
+    // (queue, draft before, browsing index, key, composer takes the key, draft after, index after)
+    let rows: [(usize, &str, Option<usize>, &str, bool, &str, Option<usize>); 9] = [
+        (2, "", None, "ArrowUp", true, "follow up 1", None),
+        (0, "", None, "ArrowUp", true, "third prompt", Some(0)),
+        (0, "", None, "ArrowDown", false, "", None),
+        (0, "third prompt", Some(0), "ArrowUp", true, "second prompt", Some(1)),
+        (0, "first prompt", Some(2), "ArrowUp", true, "first prompt", Some(2)),
+        (0, "second prompt", Some(1), "ArrowDown", true, "third prompt", Some(0)),
+        (0, "third prompt", Some(0), "ArrowDown", true, "", None),
+        (0, "third prompt!", Some(0), "ArrowUp", false, "third prompt!", Some(0)),
+        (0, "my own text", None, "ArrowDown", false, "my own text", None),
+    ];
+    for (queue, before, index, key, takes, after, index_after) in rows {
+        let mut app = rich_app(false);
+        seed_queue(&mut app, queue);
+        app.composer.set_draft_text("rich", "main", before.to_owned());
+        app.recall = index.map(|i| ("rich".to_owned(), "main".to_owned(), i));
+        assert_eq!(app.recall_step(key, false, false).is_some(), takes, "{key} on {before:?}");
+        arrow(&mut app, key, false, false, false);
+        let draft = app.composer.draft_for("rich", "main");
+        assert_eq!(draft.text, after, "{key} on {before:?}");
+        assert_eq!(app.recall.as_ref().map(|r| r.2), index_after, "{key} on {before:?}");
+        assert!(draft.editing_fork.is_none(), "history never opens a fork edit");
+    }
+}
+
+#[test]
+fn arrows_stay_native_under_ime_menus_modifiers_cards_and_answers() {
+    type Setup = fn(&mut VfWebApp);
+    let cases: [(&str, Setup, bool, bool, bool); 10] = [
+        ("IME", |_| {}, false, false, true),
+        ("IME flag", |app| app.composer.is_composing = true, false, false, false),
+        ("shift", |_| {}, true, false, false),
+        ("modifier", |_| {}, false, true, false),
+        ("menu", |app| app.mention_open = true, false, false, false),
+        ("card", |app| app.composer.deny_and_steer_focused = true, false, false, false),
+        ("answer", |app| app.ask_other_active = true, false, false, false),
+        ("slash menu", |app| app.composer.slash_menu_open = true, false, false, false),
+        ("plan revision", |app| app.plan_revising = true, false, false, false),
+        ("focused card", |app| app.fold.pause_focus = Some(crate::stream::PauseFocus::Ask(7)), false, false, false),
+    ];
+    for (name, setup, shift, modified, ime) in cases {
+        let mut app = rich_app(false);
+        setup(&mut app);
+        assert!(app.recall_step("ArrowUp", shift || modified || ime, false).is_none(), "{name}");
+        arrow(&mut app, "ArrowUp", shift, modified, ime);
+        assert_eq!(app.composer.draft_for("rich", "main").text, "", "{name}");
+    }
+}
+
+#[test]
+fn a_recalled_prompt_sends_on_the_head_and_never_forks() {
+    let mut app = rich_app(false);
+    let branches = app.state.branches.len();
+    arrow(&mut app, "ArrowUp", false, false, false);
+    arrow(&mut app, "ArrowUp", false, false, false);
+    assert_eq!(app.composer.draft_for("rich", "main").text, "second prompt");
+    let intents = arrow(&mut app, "Enter", false, false, false);
+    assert!(matches!(intents.as_slice(), [ClientIntent::Submit { submit: SubmitKind::Prompt, head_node_id: Some(9), text, .. }]
+        if text == "second prompt"), "{intents:?}");
+    assert!(app.pending_fork_edit.is_none());
+    assert_eq!(app.state.branches.len(), branches);
+}
+
+#[test]
+fn team_arrows_step_through_own_posts() {
+    let mut app = rich_app(false);
+    let mut snap: team::TeamSnapshot =
+        serde_json::from_str(include_str!("../../../../fixtures/team/tool-and-run-outcomes.json")).unwrap();
+    for (message, from, body) in [(2, Some("s-lead"), "lead reply"), (3, None, "Ship it"), (4, None, "Ship it")] {
+        snap.main.push(team::TeamMainEntry::Post(serde_json::from_value(json!({
+            "message": message, "from": from, "to": "lead", "body": body, "created_ms": message,
+        })).unwrap()));
+    }
+    app.load_team_snapshot(snap);
+    assert_eq!(app.prompt_history(), ["Ship it", "Verify the preview"]);
+    arrow(&mut app, "ArrowUp", false, false, false);
+    arrow(&mut app, "ArrowUp", false, false, false);
+    assert_eq!(app.composer.draft_for("team:1", "main").text, "Verify the preview");
+    arrow(&mut app, "ArrowDown", false, false, false);
+    arrow(&mut app, "ArrowDown", false, false, false);
+    assert_eq!(app.composer.draft_for("team:1", "main").text, "");
+    if let Some(team) = app.team.as_mut() { team.question_focus = Some(1); }
+    assert!(app.recall_step("ArrowUp", false, false).is_none(), "a focused team question keeps the key");
+}
+
+#[test]
+fn history_skips_job_wakes_and_implement_turns_and_a_multiline_prompt_moves_the_caret_first() {
+    let mut app = rich_app(false);
+    for (id, meta) in [(1, json!({"plan_action": "implement"})), (6, json!({"job_wake": {"job_id": "j1"}}))] {
+        if let Some(node) = app.state.nodes.get_mut(&id) { node.meta = Some(meta); }
+    }
+    assert_eq!(app.prompt_history(), ["third prompt"]);
+    if let Some(node) = app.state.nodes.get_mut(&6) { node.meta = None; }
+    if let Some(node) = app.state.nodes.get_mut(&9) { node.body = "line one\nline two".to_owned(); }
+    arrow(&mut app, "ArrowUp", false, false, false);
+    assert_eq!(app.composer.draft_for("rich", "main").text, "line one\nline two");
+    // The caret sits at the end, below a newline: the first `ArrowUp` moves it, the next one steps.
+    assert!(app.recall_step("ArrowUp", false, true).is_none());
+    assert!(app.recall_step("ArrowDown", false, true).is_none());
+    app.dispatch_ui_event(UiEvent::ComposerKeyDown {
+        key: "ArrowUp".to_owned(), shift: false, key_code: 0, is_composing: false, modified: false, inner: true,
+    });
+    assert_eq!(app.composer.draft_for("rich", "main").text, "line one\nline two");
+    arrow(&mut app, "ArrowUp", false, false, false);
+    assert_eq!(app.composer.draft_for("rich", "main").text, "second prompt");
+}
+
+#[test]
+fn stored_drafts_come_back_and_leave_only_after_a_confirmed_send() {
+    let mut app = rich_app(false);
+    app.local_clock_ms = 1_000_000;
+    let stored = |t: &str| serde_json::json!({"t": t, "at": 999_000}).to_string();
+    let writes = app.load_drafts(vec![
+        ("vf.draft:rich:main".to_owned(), stored("unsent words")),
+        ("vf.draft:rich:alt".to_owned(), stored("third prompt, other try")),
+    ]);
+    assert!(writes.is_empty(), "{writes:?}");
+    assert_eq!(app.composer.draft_for("rich", "main").text, "unsent words");
+    // The alt draft equals the last prompt of its branch, so that send went through.
+    if let Some(session) = app.state.session.as_mut() { session.active_branch = "alt".to_owned(); }
+    let writes = app.take_draft_writes(true);
+    assert_eq!(app.composer.draft_for("rich", "alt").text, "");
+    assert_eq!(writes.remove, ["vf.draft:rich:alt"]);
+    if let Some(session) = app.state.session.as_mut() { session.active_branch = "main".to_owned(); }
+    let _ = app.take_draft_writes(true);
+    assert_eq!(app.composer.draft_for("rich", "main").text, "unsent words", "a different draft stays");
+    let Some(ClientIntent::Submit { op_id, .. }) = arrow(&mut app, "Enter", false, false, false).into_iter().next() else {
+        panic!("the draft sends");
+    };
+    assert!(app.take_draft_writes(true).is_empty(), "the stored draft stays until the server confirms");
+    app.handle_prompt_response(&op_id, true, false, None, Some(4));
+    assert_eq!(app.take_draft_writes(false).remove, ["vf.draft:rich:main"]);
+    app.composer.set_draft_text("rich", "main", "after".to_owned());
+    let mut intents = Vec::new();
+    app.state.can_sign_out = true;
+    app.handle_hit_action("ring0:sign_out", "", &mut intents);
+    let writes = app.take_draft_writes(true);
+    assert!(writes.clear && writes.set.is_empty(), "{writes:?}");
+    // Signing in again without a page load writes again from the next snapshot.
+    app.draft_store.signed_in();
+    app.composer.set_draft_text("rich", "main", "after sign in".to_owned());
+    assert_eq!(app.take_draft_writes(true).set.len(), 1);
 }

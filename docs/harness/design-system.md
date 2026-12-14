@@ -346,7 +346,7 @@ The host menu, the session row menu and the Deck menus share one solid container
 | Details (rolled back) | Expands the 4 stage result (section 8.4) in place. |
 | Live update | Rows update in place while open. A row that becomes healthy fades out after 1 s into the folded group. |
 
-The host menu offers no control to relax a host limit. Permissions and the sandbox show in the Deck's permission menu, and the context hard cap shows on hover over the used figure of the context popover. When the branch snapshot reports `can_sign_out: true`, the menu includes an in-app `Sign out` action that posts `POST /auth/logout?app=true` to revoke only the current browser lease (`Revoke all` remains on `/recovery`). Both explicit sign-out and `401` responses immediately close and fence the active event stream so stale SSE events cannot mutate state while preserving any in-progress composer draft across re-authentication and stream reconnection.
+The host menu offers no control to relax a host limit. Permissions and the sandbox show in the Deck's permission menu, and the context hard cap shows on hover over the used figure of the context popover. When the branch snapshot reports `can_sign_out: true`, the menu includes an in-app `Sign out` action that posts `POST /auth/logout?app=true` to revoke only the current browser lease (`Revoke all` remains on `/recovery`). Both explicit sign-out and `401` responses immediately close and fence the active event stream so stale SSE events cannot mutate state while preserving any in-progress composer draft in memory across re-authentication and stream reconnection. Sign out removes the drafts the browser stored (section 9.6).
 
 ### 8.3 Slot error boundary
 
@@ -584,12 +584,13 @@ The queue tray holds two kinds of rows for the active session and branch: steers
 Input rules:
 
 - `↵` hands the draft to the model now: it sends when no run works and steers the running turn otherwise. `⌥↵` while a run works puts the draft in the queue. `⇧↵` inserts a newline. During IME composition (`isComposing` or key code 229) `↵` confirms the candidate and never sends.
-- `↑` in an empty composer edits the last queued item, or with no queue the last prompt on this branch.
+- `↑` in an empty composer edits the last queued item. With no queue it brings back the newest of your own prompts on this branch path (your own posts in a team) as the text of a new message, with the caret at the end. Sending it adds a turn at the head and never forks. While the draft still equals the item brought back and no text is selected, `↑` on the first line goes one older and stops at the oldest, and `↓` on the last line goes one newer and past the newest leaves the draft empty. Lines count by newline, so on a multiline item the keys first move the caret. History holds text only, with repeats in a row counted once, and skips the input a background job wake wrote and the `Implement` turn. A draft that is not empty and not such an item keeps the native caret moves. IME composition, an open `/` or `@` menu, any modifier key, a focused card and an answer to `Other` leave the keys to the text area. To redo the last turn, rewind it (section 9.5).
 - `Esc` closes the current layer, clears a text selection, leaves an edit, or stops a run. With none of these active it blurs the composer. A second press within 400 ms opens the tree at the last prompt when the draft is empty and nothing is running (section 9.5).
 - Queued follow-ups go strictly one at a time after the run ends with `Done` while connected. A cancelled or failed run, or a failed queued send, holds the queue and turns its first key into send now. Offline and snapshot reloads never guess that a run succeeded.
 - `/` at the start opens the command menu above the deck: up to 16 rows of 28 px, built-in commands first, then project commands from the active registration by name and plugin ID. Arrow keys move, `Tab` completes the name and `↵` runs a built-in command or expands a project command into the composer. The built-in commands are `/tree`, `/fork`, `/safe`, `/recovery`, `/clear`, `/new`, `/model`, `/plan`, `/memory`, `/rewind`, `/handoff` and `/btw`. `/memory` stages a prompt to show project memory and is hidden in team and read-only member views.
 - Paste or drop of an image creates an upload lease and shows its thumbnail in the tray at once. Send waits for pending uploads.
 - The draft and the queue live per session and branch and survive branch switches and layout changes.
+- The browser keeps the draft text, never attachments, the queue or a retry, in `localStorage` under `vf.draft:<session_uid>:<branch_id>` (a team uses its composer key) as `{"t": text, "at": ms}`. It writes 400 ms after typing stops, at once when the page hides or unloads and when the view moves to another session, and removes the key for an empty draft once the server confirms its send. Before the first frame it reads every key back without replacing a draft already in memory, and drops one equal to the last prompt of its branch, since that send went through. An entry over 64 KiB is not kept, at most 50 entries stay with the oldest dropped first, and entries older than 30 days go at load. A full storage drops the oldest half once and then gives up without a message. Archiving keeps the entries. Sign out removes every `vf.draft:` key. Tabs do not sync live, the last write wins. No saved notice, restore banner or rail mark shows.
 
 One submit path handles every message from the composer. The run and wait state of the branch pick the command: an idle branch starts a prompt with a fresh `turn_key`, a running branch or one parked on an approval steers with the run's known `turn_key`, and a branch parked for user input replies by steering with its `resume_turn_key`. When a running turn has no known `turn_key`, or a parent run waits on a subtask, the composer does not steer. Submitting never resolves a pending approval.
 
@@ -862,6 +863,7 @@ For a container, SSH or VM backend, `runner_crashed` means the provider could no
 | `Esc` `Esc` | Open the tree at the last prompt when the presses are within 400 ms, the draft is empty, no run is active, and no run was stopped by `Esc` in the last second | No |
 | `↵`, `⌥↵` | In the composer: send, or steer a running turn. Queue the draft while a run works. On a focused question card: confirm the cursor option or submit selected options | No |
 | `Tab` | Move focus between the composer and a pending Plan or Question card, or drill down into the selected directory with `/` in the Launchpad workspace path editor | No |
+| `Up`, `Down` | In the composer: edit the last queued item, or step through your own prompts on this branch path (section 9.6) | No |
 | `Up`, `Down`, `1` to `4`, `Space` | On a focused Question card: move the option cursor, pick or toggle options 1 to 4, or toggle the focused multi-select option. In the Launchpad workspace path editor: `Up` and `Down` move the candidate cursor, `Enter` confirms a selectable directory or drills down into a non-selectable ancestor | No |
 | `Mod+Alt+S` | Toggle Safe mode | Yes |
 | `Mod+Enter` | Approve in an armed security dialog or focused approval card, implement an armed pending Plan card, or send in the composer | Yes in security dialogs |
@@ -902,6 +904,7 @@ For a container, SSH or VM backend, `runner_crashed` means the provider could no
 | `Enter` | Send a post, start the team from the Launchpad, or confirm the focused question option |
 | `Esc` | Close the open menu, clear a reply binding, or leave team mode on an empty Launchpad draft |
 | `Tab` | Move between the composer and the latest unanswered question |
+| `Up`, `Down` | In the composer: step through your own posts in this team |
 | `Up`, `Down`, `1` to `4`, `Space` | Move the question cursor and choose or toggle options |
 | `End` | Return to the latest post |
 | `Mod+Alt+B` | Open the Team drawer or close it |

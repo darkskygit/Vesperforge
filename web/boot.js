@@ -387,6 +387,7 @@ function renderFrame(widthCorrection) {
     console.error("render_frame failed", err);
     return;
   }
+  flushDrafts(false);
   const detail = addressLoad ? null : client.take_turn_detail_request();
   if (detail) void fetchTurnDetail(JSON.parse(detail), addressGeneration);
   document.title = frame.title || "VF Harness";
@@ -2147,6 +2148,7 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       break;
     }
     case "sign_out": {
+      flushDrafts(true);
       addressGeneration += 1;
       canLoadImages = false;
       clearSceneImages();
@@ -3049,12 +3051,44 @@ async function postJsonWithStatus(url, body) {
 // its snapshot was still loading.
 let cachedAddress = null;
 
+const DRAFT_PREFIX = "vf.draft:";
+const draftKeys = () => Object.keys(localStorage).filter(key => key.startsWith(DRAFT_PREFIX));
+
+// Puts the drafts kept in this browser into the client before the first frame.
+function loadDrafts() {
+  const clock = localClock();
+  client.set_local_clock_ms(clock.localMs, clock.offsetMs);
+  let entries;
+  try { entries = draftKeys().map(key => [key, localStorage.getItem(key)]); } catch (_) { return; }
+  applyDraftWrites(client.load_drafts(JSON.stringify(entries)));
+}
+
+function flushDrafts(force) {
+  if (client) applyDraftWrites(client.take_draft_writes(force));
+}
+
+// A full storage drops the oldest half of the drafts once, then gives up quietly.
+function applyDraftWrites(raw) {
+  if (!raw) return;
+  const { clear, remove, set } = JSON.parse(raw);
+  try {
+    for (const key of [...(clear ? draftKeys() : []), ...remove]) localStorage.removeItem(key);
+    for (const [key, value] of set) {
+      try { localStorage.setItem(key, JSON.stringify(value)); } catch (_) {
+        for (const old of JSON.parse(client.draft_storage_full(key))) localStorage.removeItem(old);
+        try { localStorage.setItem(key, JSON.stringify(value)); } catch (_) {}
+      }
+    }
+  } catch (_) {}
+}
+
 // A cached page keeps its streams open, and each one holds one of the few connections the browser
 // allows per host. Leaving closes the stream and drops a pending address load, so nothing reopens
 // a stream while the page is away.
 function leavePage() {
   clearSceneImages();
   if (!client) return;
+  flushDrafts(true);
   const activeTeam = client.active_team_id();
   if (addressLoad) {
     cachedAddress = activeTeam != null
@@ -3449,6 +3483,7 @@ function copyCanvasSelection() {
 function wireDomListeners() {
   window.addEventListener("resize", () => scheduleRender());
   document.addEventListener("visibilitychange", () => {
+    if (document.hidden) flushDrafts(true);
     dispatchAndExecute({ type: "visibility", hidden: document.hidden });
   });
   reducedTransparencyQuery.addEventListener("change", () => scheduleRender());
@@ -3650,9 +3685,14 @@ function wireDomListeners() {
       return;
     }
 
+    const modified = ev.metaKey || ev.ctrlKey || ev.altKey;
+    const { selectionStart: start, selectionEnd: end, value } = textarea;
+    const inner = start !== end || (ev.key === "ArrowUp" && value.slice(0, start).includes("\n")) ||
+      (ev.key === "ArrowDown" && value.slice(end).includes("\n"));
     if ((ev.key === "Enter" && !ev.shiftKey) ||
         ((ev.key === "Tab" || ev.key === "ArrowUp" || ev.key === "ArrowDown") &&
-         client?.composer_has_slash_matches())) {
+         client?.composer_has_slash_matches()) ||
+        client?.composer_takes_arrow(ev.key, modified || ev.shiftKey, inner)) {
       ev.preventDefault();
     }
     if (ev.key === "Enter" && ev.repeat) return;
@@ -3663,6 +3703,8 @@ function wireDomListeners() {
       shift: ev.shiftKey,
       key_code: ev.keyCode || 0,
       is_composing: Boolean(ev.isComposing),
+      modified,
+      inner,
     });
   });
 
@@ -3873,6 +3915,7 @@ async function boot() {
     client.set_op_prefix(instanceOpPrefix);
     client.set_reduced_motion(reducedMotionQuery.matches);
     client.set_now_ms(Math.floor(performance.now()));
+    if (!(params.get("demo") && typeof client.load_demo_state === "function")) loadDrafts();
     if (bootRing0) {
       bootRing0.style.display = "none";
     }

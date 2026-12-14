@@ -1592,9 +1592,8 @@ impl VfWebApp {
             "ring0:sign_out" => {
                 if self.state.can_sign_out {
                     self.host_menu_open = false;
-                    self.state.fence_stream_for_sign_in(
-                        "Signed out. Sign in through Recovery; your draft is preserved.",
-                    );
+                    self.state.fence_stream_for_sign_in("Signed out. Sign in through Recovery.");
+                    self.draft_store.clear();
                     intents.push(ClientIntent::SignOut);
                 }
             }

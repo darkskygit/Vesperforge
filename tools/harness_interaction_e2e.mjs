@@ -1261,6 +1261,67 @@ async function main() {
     }, 5000).catch(() => null);
     check(Boolean(undone), "Undo puts the head back");
 
+    // A draft survives a reload, and `↑` brings back an earlier prompt as a new message that
+    // adds a turn on the same branch.
+    const draftSession = await api("/v1/sessions", { cwd: workspace });
+    await open(draftSession);
+    const multiline = "ONE 草稿第二问\n第二行";
+    for (const prompt of ["ONE 草稿第一问", multiline]) {
+      await sendPrompt(prompt);
+      await waitIdle(draftSession, prompt);
+    }
+    const draftPath = `/v1/sessions/${draftSession.session}/branches/${draftSession.branch}`;
+    const draftKey = JSON.stringify(`vf.draft:${draftSession.session}:${draftSession.branch}`);
+    const composerValue = () => evaluate('document.getElementById("vf-composer").value');
+    const clearComposer = () => evaluate(`(() => {
+      const composer = document.getElementById("vf-composer");
+      composer.value = "";
+      composer.dispatchEvent(new Event("input", { bubbles: true }));
+      composer.focus();
+    })()`);
+    const arrowKey = async (name, expected) => {
+      await key(name, name, name === "ArrowUp" ? 38 : 40);
+      await until(`${name} shows ${JSON.stringify(expected)}`, async () => (await composerValue()) === expected, 5000);
+    };
+    await evaluate('document.getElementById("vf-composer").focus()');
+    await cdp.send("Input.insertText", { text: "未发送的草稿" });
+    await until("unsent draft synced", async () => (await composerValue()) === "未发送的草稿");
+    await open(draftSession);
+    await until("the draft comes back after a reload", async () => (await composerValue()) === "未发送的草稿", 5000);
+    check(await evaluate(`JSON.parse(localStorage.getItem(${draftKey}))?.t === "未发送的草稿"`),
+      "the draft text is stored under its session and branch");
+    await clearComposer();
+    await until("an empty draft leaves storage", () => evaluate(`localStorage.getItem(${draftKey}) === null`), 5000);
+    // A recalled multiline prompt keeps the caret moves until the caret reaches its first line.
+    const caretToFirstLine = async () => {
+      await arrowKey("ArrowUp", multiline);
+      await until("ArrowUp moves the caret to the first line", () => evaluate(
+        `document.getElementById("vf-composer").selectionStart <= ${multiline.indexOf("\n")}`), 5000);
+    };
+    await arrowKey("ArrowUp", multiline);
+    await caretToFirstLine();
+    await arrowKey("ArrowUp", "ONE 草稿第一问");
+    await arrowKey("ArrowUp", "ONE 草稿第一问");
+    await arrowKey("ArrowDown", multiline);
+    await arrowKey("ArrowDown", "");
+    await arrowKey("ArrowUp", multiline);
+    await caretToFirstLine();
+    await arrowKey("ArrowUp", "ONE 草稿第一问");
+    const draftBefore = await api(draftPath);
+    const sentBefore = state.requests.length;
+    await click("composer:send");
+    await until("the recalled prompt sends", async () =>
+      state.requests.length > sentBefore && (await composerValue()) === "", 10_000);
+    const draftAfter = await waitIdle(draftSession, "recalled prompt done");
+    const usersBefore = draftBefore.nodes.filter(n => n.kind === "user");
+    const usersAfter = draftAfter.nodes.filter(n => n.kind === "user");
+    check(usersAfter.length === usersBefore.length + 1 && usersAfter.at(-1).body === "ONE 草稿第一问" &&
+      usersAfter.at(-1).parent_id === draftBefore.head && draftAfter.branches.length === draftBefore.branches.length,
+      `a recalled prompt adds one turn and no branch (${draftBefore.branches.length} -> ${draftAfter.branches.length})`);
+    await open(draftSession);
+    await until("the sent draft stays gone after a reload", async () =>
+      (await composerValue()) === "" && await evaluate(`localStorage.getItem(${draftKey}) === null`), 5000);
+
     // A live run is one row naming the running step, with the model's last remark below it.
     const slowSession = await api("/v1/sessions", { cwd: workspace });
     await open(slowSession);
@@ -2294,6 +2355,15 @@ async function main() {
       const scene = (await texts()).join(" ");
       return ["团队发布检查", "Ship the build", "failed", "stopped"].every(value => scene.includes(value));
     });
+    // The team composer keeps its draft across a reload and steps through your own posts.
+    await evaluate('document.getElementById("vf-composer").focus()');
+    await cdp.send("Input.insertText", { text: "团队草稿" });
+    await until("team draft synced", async () => (await composerValue()) === "团队草稿");
+    await navigate(`/?team=${teamId}`);
+    await until("the team draft comes back after a reload", async () => (await composerValue()) === "团队草稿", 5000);
+    await clearComposer();
+    await arrowKey("ArrowUp", brief);
+    await arrowKey("ArrowDown", "");
     await click("topbar:details");
     const teamTabs = (await hits()).filter(h => h.action === "inspector:tab").map(h => h.payload).sort();
     check(JSON.stringify(teamTabs) === JSON.stringify(["changes", "team"]), "the team drawer has Team and Changes tabs");

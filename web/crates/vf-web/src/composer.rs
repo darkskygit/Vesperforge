@@ -283,7 +283,6 @@ pub enum ComposerKeyOutcome {
     CloseSlashMenu,
     MoveSlashSelection,
     InterruptOrBlur,
-    EditLastUserMessage,
     PassThrough,
 }
 
@@ -1032,7 +1031,6 @@ impl ComposerState {
             "Enter" if shift => ComposerKeyOutcome::InsertNewline,
             "Enter" => ComposerKeyOutcome::Submit,
             "Escape" => ComposerKeyOutcome::InterruptOrBlur,
-            "ArrowUp" if current_text.is_empty() => ComposerKeyOutcome::EditLastUserMessage,
             _ => ComposerKeyOutcome::PassThrough,
         }
     }

@@ -249,6 +249,7 @@ impl VfWebApp {
                 pending.message = id;
             }
             team.sync_questions(self.now_ms);
+            self.draft_store.poke(self.now_ms);
             return;
         }
         let (_, post) = team.pending_posts.remove(index);

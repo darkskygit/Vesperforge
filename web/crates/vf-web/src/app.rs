@@ -53,6 +53,7 @@ use crate::view_renderer::ViewButtonAction;
 mod actions;
 mod turn_detail;
 mod composer_flow;
+mod draft_flow;
 mod keys;
 mod team_flow;
 pub(crate) use team_flow::{ArchiveTeam, RetireMember};
@@ -172,6 +173,12 @@ pub enum UiEvent {
         shift: bool,
         key_code: u32,
         is_composing: bool,
+        /// `Alt`, `Ctrl` or `Meta` is held.
+        #[serde(default)]
+        modified: bool,
+        /// Text is selected, or the caret has a newline before it (`ArrowUp`) or after it (`ArrowDown`).
+        #[serde(default)]
+        inner: bool,
     },
     ComposerPasteFiles {
         files: Vec<AttachmentMeta>,
@@ -576,6 +583,10 @@ pub struct VfWebApp {
     /// outlives the toast that announced it and clears when the view moves elsewhere.
     pending_rollback_toast: Option<(String, String, i64)>,
     pub local_clock_ms: u64,
+    pub(crate) draft_store: crate::draft_store::DraftStore,
+    /// The prompt history item the composer shows, as `(session, branch, index)`.
+    pub(crate) recall: Option<(String, String, usize)>,
+    draft_view: Option<(String, String)>,
     pub(crate) processes: crate::proc_popover::Processes,
     pub(crate) frame_intents: Vec<ClientIntent>,
     pub(crate) needs_rerender: bool,
@@ -851,6 +862,9 @@ impl VfWebApp {
             archive_undo: None,
             pending_rollback_toast: None,
             local_clock_ms: 0,
+            draft_store: Default::default(),
+            recall: None,
+            draft_view: None,
             processes: crate::proc_popover::Processes::default(),
             frame_intents: Vec::new(),
             needs_rerender: false,
@@ -1542,6 +1556,7 @@ impl VfWebApp {
 
     pub fn load_snapshot(&mut self, snap: SessionSnapshot) {
         self.address_loading = false;
+        self.draft_store.signed_in();
         self.team = None;
         self.team_create = None;
         self.launchpad_team = None;
@@ -1568,6 +1583,7 @@ impl VfWebApp {
 
     pub fn load_team_snapshot(&mut self, snap: team::TeamSnapshot) {
         self.address_loading = false;
+        self.draft_store.signed_in();
         self.sessions.stale = true;
         if let Some(team) = self.team.as_mut().filter(|team| team.snapshot.team == snap.team) {
             if snap.last_seq >= team.snapshot.last_seq {
@@ -1923,6 +1939,7 @@ impl VfWebApp {
 
     pub fn load_path_snapshot(&mut self, snap: PathSnapshot) {
         self.address_loading = false;
+        self.draft_store.signed_in();
         let is_member = snap.member.is_some();
         if !is_member {
             if self.team.take().is_some() {
@@ -2457,6 +2474,7 @@ impl VfWebApp {
         run_id: Option<i64>,
     ) {
         if ok {
+            self.draft_store.poke(self.now_ms);
             if self.active_deny_and_steer_op_id.as_deref() == Some(op_id) {
                 self.active_deny_and_steer_op_id = None;
             }
@@ -2874,6 +2892,7 @@ impl VfWebApp {
 
     /// Renders a full frame at `(viewport_w, viewport_h, dpr)` and retains hit regions.
     pub fn render_frame(&mut self, viewport_w: f32, viewport_h: f32, dpr: f32) -> RenderedAppFrame {
+        self.sync_drafts();
         if self.team.is_none() { self.sync_pause_cards_before_render(); }
         let frame = crate::workbench::render_workbench_frame(self, viewport_w, viewport_h, dpr);
         if self.team.is_none() { self.sync_pause_cards_after_render(viewport_h); }
@@ -3185,6 +3204,7 @@ impl VfWebApp {
             self.message_search.next_timer_ms(self.now_ms),
             self.locate_next_timer_ms(),
             self.btw.next_timer_ms(self.now_ms),
+            self.draft_store.next_timer_ms(self.now_ms),
         ]
         .into_iter()
         .flatten()
@@ -3767,6 +3787,8 @@ impl VfWebApp {
                 shift,
                 key_code,
                 is_composing,
+                modified,
+                inner,
             } => {
                 if key == "Escape" && shift { return intents; }
                 if !is_composing && self.viewer.is_open() && self.viewer_key(&key) {
@@ -3786,6 +3808,11 @@ impl VfWebApp {
                     }
                 }
                 if self.has_blocking_dialog() {
+                    return intents;
+                }
+                let ime = is_composing || key_code == 229;
+                if let Some(step) = self.recall_step(&key, shift || modified || ime, inner) {
+                    self.apply_recall(step, &mut intents);
                     return intents;
                 }
                 if let Some(tkey) = self.active_team_draft_key() {
@@ -4056,28 +4083,6 @@ impl VfWebApp {
                         } else if !self.escape_twice(&mut intents) {
                             self.composer.focused = false;
                             intents.push(ClientIntent::BlurComposer);
-                        }
-                    }
-                    ComposerKeyOutcome::EditLastUserMessage => {
-                        // `↑` in an empty draft edits the last queued item, or else the last
-                        // prompt.
-                        let last_queued = self
-                            .composer
-                            .draft_for(&session_uid, &branch_id)
-                            .queued
-                            .last()
-                            .map(|q| q.id.clone());
-                        if let Some(id) = last_queued {
-                            self.composer.edit_queued(&session_uid, &branch_id, &id);
-                        } else if let Some(last_user_id) = self
-                            .state
-                            .active_branch_path()
-                            .iter()
-                            .rev()
-                            .find(|n| n.kind == NodeKind::User)
-                            .map(|n| n.id)
-                        {
-                            self.begin_fork_edit_for_node(last_user_id, &mut intents);
                         }
                     }
                     _ => {}
