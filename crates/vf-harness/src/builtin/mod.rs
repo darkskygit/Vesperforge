@@ -4,6 +4,7 @@
 pub(crate) mod fs_write;
 pub mod guard;
 pub(crate) mod history;
+pub(crate) mod plan_tools;
 pub mod llm;
 pub mod rules_skills;
 pub(crate) mod session;
@@ -27,6 +28,7 @@ pub(crate) enum KernelCall {
     StartMember(team::StartArgs),
     WaitFor(i64),
     SetTitle(String),
+    UpdatePlan(plan_tools::PlanArgs),
 }
 
 impl KernelCall {
@@ -38,6 +40,7 @@ impl KernelCall {
                 team::TEAM_TOOLS,
                 team::SEND | team::START_MEMBER | team::WAIT_FOR
             ) | (session::SESSION_TOOLS, session::SET_TITLE)
+                | (plan_tools::PLAN_TOOLS, plan_tools::UPDATE_PLAN)
         )
     }
 
@@ -48,6 +51,7 @@ impl KernelCall {
             team::START_MEMBER => team::StartArgs::parse(args).map(Self::StartMember),
             team::WAIT_FOR => team::parse_wait(args).map(Self::WaitFor),
             session::SET_TITLE => session::parse_title(args).map(Self::SetTitle),
+            plan_tools::UPDATE_PLAN => plan_tools::PlanArgs::parse(args).map(Self::UpdatePlan),
             _ => Err(format!("{name} is not committed by the kernel")),
         }
     }
@@ -113,6 +117,18 @@ fn contributions(guard: Arc<guard::CoreGuard>) -> Vec<Contribution> {
         plugin_id: session::SESSION_TOOLS.to_owned(),
         order: 0,
         item: Item::Tool(Arc::new(session::SetTitle::new())),
+    });
+    out.push(Contribution {
+        origin: Origin::Core,
+        plugin_id: plan_tools::PLAN_TOOLS.to_owned(),
+        order: 0,
+        item: Item::Tool(Arc::new(plan_tools::UpdatePlan::new())),
+    });
+    out.push(Contribution {
+        origin: Origin::Core,
+        plugin_id: plan_tools::PLAN_TOOLS.to_owned(),
+        order: 0,
+        item: Item::Tool(Arc::new(plan_tools::AskUser::new())),
     });
     out.push(Contribution {
         origin: Origin::Core,

@@ -275,6 +275,7 @@ async fn approved_print(host: PluginHost) -> Node {
                 text: "Print the fixture".into(),
             }],
             turn_key: None,
+            plan_implement: false,
         })
         .await
         .unwrap();

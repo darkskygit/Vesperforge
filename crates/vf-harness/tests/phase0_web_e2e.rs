@@ -728,6 +728,7 @@ async fn phase0_http_sse_approval_tool_move_head_and_reconnect_e2e() {
         ],
         expected_head: None,
         turn_key: Some("turn-1".to_owned()),
+        plan_implement: false,
     };
     let prompt_ack_resp = post_json(
         &client,

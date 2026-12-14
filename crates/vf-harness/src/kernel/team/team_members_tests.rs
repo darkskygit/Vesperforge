@@ -157,6 +157,7 @@ async fn started(dir: &Path, asks: bool) -> (Team, SessionAddr) {
             }],
             expected_head: None,
             turn_key: None,
+            plan_implement: false,
         })
         .await
         .unwrap();

@@ -155,6 +155,7 @@ impl Fixture {
             content: vec![ContentPart::Text { text: text.into() }],
             expected_head: None,
             turn_key: None,
+            plan_implement: false,
         };
         self.kernel.dispatch(command).await.unwrap();
         self.done().await;
@@ -385,6 +386,7 @@ async fn automatic_handoff_preserves_pending_input() {
         }],
         expected_head: None,
         turn_key: Some("t1".into()),
+        plan_implement: false,
     };
     f.kernel.dispatch(prompt).await.unwrap();
     f.model.held.notified().await;
@@ -511,6 +513,7 @@ async fn failed_handoff_is_not_retried_and_the_hard_line_stops_the_run() {
         }],
         expected_head: None,
         turn_key: None,
+        plan_implement: false,
     };
     f.kernel.dispatch(prompt).await.unwrap();
     let events = f.done().await;
@@ -557,6 +560,7 @@ async fn failed_handoff_is_not_retried_and_the_hard_line_stops_the_run() {
         }],
         expected_head: None,
         turn_key: None,
+        plan_implement: false,
     };
     f.kernel.dispatch(prompt).await.unwrap();
     let events = f.done().await;

@@ -89,6 +89,7 @@ fn commands(addr: &SessionAddr, call: i64, at: i64) -> Vec<KernelCommand> {
             content: text.clone(),
             expected_head: None,
             turn_key: None,
+            plan_implement: false,
         },
         KernelCommand::Steer {
             addr: addr.clone(),
@@ -719,6 +720,7 @@ async fn member_runs_never_branch_or_park() {
                 }],
                 expected_head: None,
                 turn_key: None,
+                plan_implement: false,
             })
             .await
             .unwrap();

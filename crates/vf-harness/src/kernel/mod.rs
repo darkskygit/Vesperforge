@@ -45,7 +45,7 @@ use vf_harness_proto::events::{
 use vf_harness_proto::ext::SandboxMode;
 use vf_harness_proto::layout::StageLayoutRef;
 use vf_harness_proto::rollback::FileRollbackFileRow;
-use vf_harness_proto::tree::{Branch, Node, NodeKind, OpId, SessionAddr};
+use vf_harness_proto::tree::{Branch, ExecStatus, Node, NodeKind, OpId, SessionAddr};
 
 use crate::builtin::guard::PermissionMode;
 use crate::ext::{Contribution, Item, Origin, Registry};
@@ -350,6 +350,9 @@ pub struct PermissionsView {
     pub allow_network: bool,
     #[serde(default)]
     pub has_wider_project_guards: bool,
+    /// The mode the session had before it entered plan mode, which leaving the plan restores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_plan_mode: Option<PermissionMode>,
 }
 
 /// Read-only team membership metadata attached when a session belongs to a team.
@@ -394,6 +397,12 @@ pub struct PathSnapshot {
     pub selection: Option<ModelSelection>,
     /// What the active run waits for. Empty while it works or when the branch is idle.
     pub wait_for: Vec<WaitFor>,
+    /// The plan of the latest committed `update_plan` call on this path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<vf_harness_proto::plan::PlanSnapshot>,
+    /// `ask_user` calls of the active run that wait for a person's answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<vf_harness_proto::plan::AskUserRequest>,
     /// Steer entries of the latest run on this branch.
     pub steer: Vec<SteerView>,
     /// Latest workspace plugin registrations for this branch.
@@ -465,11 +474,15 @@ struct Inner {
     bus: broadcast::Sender<BusEvent>,
     live: Mutex<HashMap<i64, watch::Sender<bool>>>,
     approvals: Mutex<HashMap<i64, oneshot::Sender<ApprovalDecision>>>,
+    /// Waiting `ask_user` calls by call node. Each receives the result its call commits.
+    questions: Mutex<HashMap<i64, oneshot::Sender<String>>>,
     /// Approvals a person gave for the rest of a session, by session uid. Memory only.
     session_approvals: Mutex<HashMap<String, crate::builtin::guard::SessionApprovals>>,
     /// Labels of the session approvals that let a running call skip its question, by call node,
     /// until its receipt records them.
     rule_hits: Mutex<HashMap<i64, String>>,
+    /// Call nodes whose receipt records a plan mode block, until the receipt commits.
+    plan_blocks: Mutex<std::collections::HashSet<i64>>,
     teams: team::budget::Teams,
 }
 
@@ -494,6 +507,9 @@ pub(crate) struct ActiveRun {
 /// that broadcast, so an indexed read of the branch log after the cursor catches its commits up.
 const LOG_POLL: Duration = Duration::from_millis(500);
 
+/// An exec row `e` of a core `ask_user` call, which waits for an answer and not an approval.
+const QUESTION: &str = "(e.class = 'read' AND EXISTS (SELECT 1 FROM node q WHERE q.id = e.call_node_id
+     AND json_extract(q.meta_json, '$.tool') = 'ask_user'))";
 /// Runs that own their branch. At most one per branch, enforced by a partial unique index.
 const ACTIVE: &str = "status IN ('running', 'parked')";
 /// Runs whose driver may still append. A `fenced` run lost its branch to `MoveHead`: its late
@@ -789,7 +805,9 @@ impl SessionKernel {
         Self::start_with_permission_mode(cfg, None)
     }
 
-    pub(crate) fn start_with_permission_mode(
+    /// Like `start`, for a registry whose core guard votes by `permission_mode`. The kernel then
+    /// keeps a session's switched mode and confines plan mode calls.
+    pub fn start_with_permission_mode(
         cfg: KernelConfig,
         permission_mode: Option<PermissionMode>,
     ) -> Result<Self, KernelError> {
@@ -850,8 +868,10 @@ impl SessionKernel {
                 bus,
                 live: Mutex::new(HashMap::new()),
                 approvals: Mutex::new(HashMap::new()),
+                questions: Mutex::new(HashMap::new()),
                 session_approvals: Mutex::new(HashMap::new()),
                 rule_hits: Mutex::new(HashMap::new()),
+                plan_blocks: Mutex::new(std::collections::HashSet::new()),
                 teams: team::budget::Teams::new(cfg.streams),
             }),
         };
@@ -1242,7 +1262,8 @@ impl SessionKernel {
                 content,
                 expected_head,
                 turn_key,
-            } => self.prompt(addr, op, content, expected_head, turn_key, None),
+                plan_implement,
+            } => self.prompt(addr, op, content, expected_head, turn_key, plan_implement, None),
             KernelCommand::Steer {
                 addr,
                 op,
@@ -1259,6 +1280,14 @@ impl SessionKernel {
                 .set_config(&addr, &op, &key, value, None)
                 .map(|(ack, _)| ack),
             KernelCommand::Resolve { approval, decision } => self.resolve(&approval, decision),
+            KernelCommand::AnswerUser {
+                addr,
+                op,
+                call_node_id,
+                fingerprint,
+                answer,
+                skipped,
+            } => self.answer_user(&addr, &op, call_node_id, &fingerprint, &answer, skipped),
             KernelCommand::SelectModel {
                 addr,
                 op,
@@ -1441,9 +1470,10 @@ impl SessionKernel {
         op: OpId,
         content: Vec<ContentPart>,
     ) -> Result<Ack, KernelError> {
-        self.prompt(overlay.addr.clone(), op, content, None, None, Some(overlay))
+        self.prompt(overlay.addr.clone(), op, content, None, None, false, Some(overlay))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prompt(
         &self,
         addr: SessionAddr,
@@ -1451,21 +1481,23 @@ impl SessionKernel {
         content: Vec<ContentPart>,
         expected_head: Option<i64>,
         turn_key: Option<String>,
+        plan_implement: bool,
         overlay: Option<&HostOverlay>,
     ) -> Result<Ack, KernelError> {
         if content.is_empty() {
             return Err(KernelError::Invalid("prompt content is empty".to_owned()));
         }
         let text = content_text(&content);
-        let request = op_fingerprint(
-            "prompt",
-            json!({
-                "addr": addr,
-                "content": content,
-                "expected_head": expected_head,
-                "turn_key": turn_key
-            }),
-        );
+        let mut fields = json!({
+            "addr": addr,
+            "content": content,
+            "expected_head": expected_head,
+            "turn_key": turn_key
+        });
+        if plan_implement {
+            fields["plan_implement"] = json!(true);
+        }
+        let request = op_fingerprint("prompt", fields);
         let (ack, envs, start) = self.write(|tx| {
             let s = tree::session(tx, &addr.session)?;
             team::admit_write(tx, s.id)?;
@@ -1497,7 +1529,10 @@ impl SessionKernel {
                 None,
                 None,
                 text.clone(),
-                content_meta(&content, None),
+                content_meta(
+                    &content,
+                    plan_implement.then(|| json!({ "plan_action": "implement" })),
+                ),
             );
             let interactive = overlay.is_none();
             let (start, ids, op_event) = self.open_turn_in_tx(
@@ -2067,7 +2102,8 @@ impl SessionKernel {
             }
             let sql = format!(
                 "SELECT e.run_id, r.owner FROM exec e JOIN run r ON r.id = e.run_id
-                 WHERE e.call_node_id = ?1 AND e.state = 'awaiting' AND e.approval_fp = ?2 AND r.{ACTIVE}"
+                 WHERE e.call_node_id = ?1 AND e.state = 'awaiting' AND e.approval_fp = ?2 AND r.{ACTIVE}
+                 AND NOT {QUESTION}"
             );
             let pending: Option<(i64, String)> = tx
                 .query_row(&sql, params![approval.call_node_id, approval.fingerprint], |row| {
@@ -2082,6 +2118,14 @@ impl SessionKernel {
             if owner != self.inner.owner {
                 return Err(KernelError::Conflict(
                     "the approval belongs to a turn driven by another process".to_owned(),
+                ));
+            }
+            if decision == ApprovalDecision::AllowSession
+                && let Some(session) = session
+                && self.plan_mode(tx, session)?
+            {
+                return Err(KernelError::Invalid(
+                    "plan mode remembers no approvals. Allow the call once instead".to_owned(),
                 ));
             }
             let grant = (decision == ApprovalDecision::AllowSession)
@@ -2106,6 +2150,119 @@ impl SessionKernel {
             status: Some(state.to_owned()),
             ..Ack::default()
         })
+    }
+
+    /// Whether session `session` decides its calls in plan mode now.
+    pub(crate) fn plan_mode(&self, conn: &Connection, session: i64) -> Result<bool, KernelError> {
+        let stored: Option<String> = conn.query_row(
+            "SELECT permission_mode FROM session WHERE id = ?1",
+            [session],
+            |row| row.get(0),
+        )?;
+        let mode = stored
+            .as_deref()
+            .and_then(PermissionMode::parse)
+            .or(self.inner.permission_mode);
+        Ok(mode == Some(PermissionMode::Plan))
+    }
+
+    /// Answers the `ask_user` call `call_node` of a run this process drives. The call commits the
+    /// answers as its result, so a retry of the same op returns the first receipt and an answer
+    /// to a call that no longer waits is stale.
+    fn answer_user(
+        &self,
+        addr: &SessionAddr,
+        op: &OpId,
+        call_node: i64,
+        fingerprint: &str,
+        answer: &vf_harness_proto::plan::AskUserAnswer,
+        skipped: bool,
+    ) -> Result<Ack, KernelError> {
+        let request = op_fingerprint(
+            "answer_user",
+            json!({
+                "addr": addr,
+                "call_node_id": call_node,
+                "fingerprint": fingerprint,
+                "answer": answer,
+                "skipped": skipped,
+            }),
+        );
+        let (ack, envs, receipt) = self.write(|tx| {
+            let s = tree::session(tx, &addr.session)?;
+            team::admit_write(tx, s.id)?;
+            if let Some(env) = tree::claim_op(tx, s.id, &op.0, &request)? {
+                return Ok((duplicate_ack(&env), Vec::new(), None));
+            }
+            let sql = format!(
+                "SELECT e.run_id, r.owner, e.final_args_json FROM exec e
+                 JOIN run r ON r.id = e.run_id
+                 WHERE e.call_node_id = ?1 AND e.state = 'awaiting' AND e.approval_fp = ?2
+                 AND r.session_id = ?3 AND r.branch_id = ?4 AND r.{ACTIVE} AND {QUESTION}"
+            );
+            let pending: Option<(i64, String, Option<String>)> = tx
+                .query_row(&sql, params![call_node, fingerprint, s.id, addr.branch], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .optional()?;
+            let Some((run, owner, args)) = pending else {
+                return Err(KernelError::Stale(
+                    "the question is no longer pending or its call changed".to_owned(),
+                ));
+            };
+            if owner != self.inner.owner {
+                return Err(KernelError::Conflict(
+                    "the question belongs to a turn driven by another process".to_owned(),
+                ));
+            }
+            if !skipped {
+                let args: Value = args
+                    .as_deref()
+                    .and_then(|args| serde_json::from_str(args).ok())
+                    .unwrap_or_default();
+                let question = crate::builtin::plan_tools::parse_question(&args)
+                    .map_err(KernelError::Invalid)?;
+                crate::builtin::plan_tools::check_answer(&question, answer)
+                    .map_err(KernelError::Invalid)?;
+            }
+            tx.execute(
+                "UPDATE exec SET state = 'approved' WHERE call_node_id = ?1 AND state = 'awaiting'",
+                [call_node],
+            )?;
+            let env = tree::log(
+                tx,
+                s.id,
+                Some(&op.0),
+                addr,
+                Some(run),
+                ServerEvent::ToolCallUpdated {
+                    session_uid: addr.session.clone(),
+                    branch_id: addr.branch.clone(),
+                    run_id: run,
+                    call_node_id: call_node,
+                    tool: crate::builtin::plan_tools::ASK_USER.to_owned(),
+                    status: ExecStatus::Approved,
+                },
+            )?;
+            let ack = Ack {
+                seq: env.seq,
+                run: Some(run),
+                node: Some(call_node),
+                branch: Some(addr.branch.clone()),
+                status: Some(if skipped { "skipped" } else { "answered" }.to_owned()),
+                duplicate: false,
+                result: None,
+            };
+            Ok((ack, vec![env], Some(crate::builtin::plan_tools::answer_receipt(answer, skipped))))
+        })?;
+        self.emit(envs);
+        if let Some(receipt) = receipt
+            && let Some(waiter) = lock(&self.inner.questions).remove(&call_node)
+        {
+            // The waiting call may have been cancelled. The durable state already says so.
+            let _ = waiter.send(receipt);
+        }
+        Ok(ack)
     }
 
     fn fork(&self, addr: &SessionAddr, op: &OpId, at: i64, name: &str) -> Result<Ack, KernelError> {
@@ -2348,6 +2505,8 @@ impl SessionKernel {
                 wait_for.extend(driver::subtask::wait_for(conn, s.id, run.id)?);
             }
             let approvals = driver::subtask::approvals(conn, s.id, addr)?;
+            let questions = pending_questions(conn, s.id, &addr.branch)?;
+            let plan = branch_plan(&nodes);
             let failure = conn
                 .query_row(
                     "SELECT r.id, (SELECT json_extract(payload_json, '$.ev.message') FROM change_log
@@ -2439,6 +2598,8 @@ impl SessionKernel {
                     wired_limit_bytes: self.wired_limit_bytes(),
                     selection,
                     wait_for,
+                    plan,
+                    questions,
                     steer,
                     plugins,
                     branches,
@@ -2474,7 +2635,8 @@ impl SessionKernel {
             && let Ok(policy) = self.inner.plugin_host.policy_for(Path::new(&workspace))
         {
             let session = self.with_db(|conn| Ok(tree::session(conn, &addr.session)?.id))?;
-            let mode = self.approval_mode(session)?.unwrap_or(launch);
+            let (mode, pre_plan_mode) = self.approval_modes(session)?;
+            let mode = mode.unwrap_or(launch);
             let workspace_path = Path::new(&workspace);
             let has_wider_project_guards = self
                 .inner
@@ -2498,6 +2660,7 @@ impl SessionKernel {
                 sandbox: policy.mode,
                 allow_network: policy.allow_network,
                 has_wider_project_guards,
+                pre_plan_mode: pre_plan_mode.filter(|_| mode == PermissionMode::Plan),
             });
         }
         for node in &mut snapshot.nodes {
@@ -2796,6 +2959,58 @@ impl SessionKernel {
     }
 }
 
+/// The plan of the latest successful `update_plan` receipt on `path`. A fork or a rewind reads
+/// the plan of its own path, and a receipt that cleared the plan leaves none.
+fn branch_plan(path: &[Node]) -> Option<vf_harness_proto::plan::PlanSnapshot> {
+    let plan = path.iter().rev().find_map(|node| {
+        let meta = node.meta.as_ref()?;
+        (node.kind == NodeKind::ToolResult
+            && meta["tool"] == crate::builtin::plan_tools::UPDATE_PLAN
+            && meta["is_error"] != true)
+            .then(|| meta.get("plan"))
+            .flatten()
+    })?;
+    let plan: vf_harness_proto::plan::PlanSnapshot = serde_json::from_value(plan.clone()).ok()?;
+    (!plan.items.is_empty() || plan.title.is_some() || plan.summary.is_some()).then_some(plan)
+}
+
+/// The `ask_user` calls the active run of a branch waits on, with their frozen question.
+fn pending_questions(
+    conn: &Connection,
+    session: i64,
+    branch: &str,
+) -> Result<Vec<vf_harness_proto::plan::AskUserRequest>, KernelError> {
+    let sql = format!(
+        "SELECT e.call_node_id, e.approval_fp, e.run_id, e.final_args_json FROM exec e
+         JOIN run r ON r.id = e.run_id
+         WHERE r.session_id = ?1 AND r.branch_id = ?2 AND r.{ACTIVE} AND e.state = 'awaiting'
+         AND {QUESTION} ORDER BY e.call_node_id"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = stmt
+        .query_map(params![session, branch], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(call_node_id, fingerprint, run_id, args)| {
+            let args: Value = serde_json::from_str(args.as_deref()?).ok()?;
+            Some(vf_harness_proto::plan::AskUserRequest {
+                call_node_id,
+                fingerprint: fingerprint.unwrap_or_default(),
+                run_id,
+                question: crate::builtin::plan_tools::parse_question(&args).ok()?,
+            })
+        })
+        .collect())
+}
+
 /// Blob access for front ends that serve or accept attachments.
 pub struct Blobs {
     kernel: SessionKernel,
@@ -2973,6 +3188,7 @@ mod tests {
                 }],
                 expected_head: None,
                 turn_key: Some("question".into()),
+                plan_implement: false,
             })
             .await
             .unwrap();

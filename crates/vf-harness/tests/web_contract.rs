@@ -798,6 +798,7 @@ fn command_variant(command: &KernelCommand) -> &'static str {
         KernelCommand::Cancel { .. } => "Cancel",
         KernelCommand::SetConfig { .. } => "SetConfig",
         KernelCommand::Resolve { .. } => "Resolve",
+        KernelCommand::AnswerUser { .. } => "AnswerUser",
         KernelCommand::SelectModel { .. } => "SelectModel",
         KernelCommand::Compact { .. } => "Compact",
         KernelCommand::Fork { .. } => "Fork",
@@ -837,6 +838,11 @@ fn command_examples_cover_every_kernel_variant_and_wire_name() {
             "Resolve",
             "resolve",
             json!({"approval": {"call_node_id": 1, "fingerprint": "fp"}, "decision": "deny"}),
+        ),
+        (
+            "AnswerUser",
+            "answer_user",
+            json!({"addr": addr, "op": "au", "call_node_id": 4, "fingerprint": "fp", "selected": ["a"], "custom_text": "and b", "skipped": false}),
         ),
         (
             "SelectModel",

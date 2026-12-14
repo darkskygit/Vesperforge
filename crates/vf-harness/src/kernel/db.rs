@@ -88,7 +88,9 @@ CREATE TABLE IF NOT EXISTS session (
     -- Set once the session claimed its one generated title, so a title is never made twice.
     title_attempted INTEGER NOT NULL DEFAULT 0,
     -- Approval mode a person chose for the session. NULL keeps the launch mode.
-    permission_mode TEXT CHECK (permission_mode IN ('ask', 'full-access'))
+    permission_mode TEXT CHECK (permission_mode IN ('plan', 'ask', 'full-access')),
+    -- The mode the session had before it entered plan mode, so it can go back to it.
+    pre_plan_mode   TEXT CHECK (pre_plan_mode IN ('ask', 'full-access'))
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS session_plugin_disabled (
@@ -505,21 +507,6 @@ pub fn ensure_schema(conn: &mut Connection, lock: &ProcLock) -> Result<(), Kerne
                     ))?;
                 }
             }
-            for (name, sql) in protocol_triggers() {
-                let stored: Option<String> = tx
-                    .query_row(
-                        "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = ?1",
-                        [&name],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                if stored.as_deref() != Some(sql.as_str()) {
-                    if stored.is_some() {
-                        tx.execute_batch(&format!("DROP TRIGGER {name}"))?;
-                    }
-                    tx.execute_batch(&sql)?;
-                }
-            }
             if !has_column(tx, "session", "meta_rev")? {
                 // A title from an older build came from a person, so nothing generated replaces
                 // it. The protocol row lets the update reach a team member session.
@@ -551,6 +538,42 @@ pub fn ensure_schema(conn: &mut Connection, lock: &ProcLock) -> Result<(), Kerne
                     "ALTER TABLE session ADD COLUMN permission_mode TEXT
                      CHECK (permission_mode IN ('ask', 'full-access'));",
                 )?;
+            }
+            // A column check cannot change in place, so an older session table moves to a new
+            // one that also takes plan mode. Its member triggers go with it and come back below.
+            let session_sql: Option<String> = tx
+                .query_row(
+                    "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'session'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if session_sql.is_some_and(|sql| !sql.contains("'plan'")) {
+                tx.execute_batch("ALTER TABLE session RENAME TO old_session")?;
+                tx.execute_batch(SCHEMA)?;
+                tx.execute_batch(
+                    "INSERT INTO session (id, uid, workspace_root, title, active_branch, created_ms,
+                         archived, meta_rev, title_source, title_attempted, permission_mode)
+                     SELECT id, uid, workspace_root, title, active_branch, created_ms, archived,
+                         meta_rev, title_source, title_attempted, permission_mode
+                     FROM old_session;
+                     DROP TABLE old_session;",
+                )?;
+            }
+            for (name, sql) in protocol_triggers() {
+                let stored: Option<String> = tx
+                    .query_row(
+                        "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = ?1",
+                        [&name],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if stored.as_deref() != Some(sql.as_str()) {
+                    if stored.is_some() {
+                        tx.execute_batch(&format!("DROP TRIGGER {name}"))?;
+                    }
+                    tx.execute_batch(&sql)?;
+                }
             }
             if !has_column(tx, "host_action_pending", "state")? {
                 tx.execute_batch(

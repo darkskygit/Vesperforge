@@ -104,6 +104,7 @@ impl Fixture {
                 }],
                 expected_head: None,
                 turn_key: None,
+                plan_implement: false,
             })
             .await
             .unwrap();

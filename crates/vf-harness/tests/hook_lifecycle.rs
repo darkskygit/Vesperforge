@@ -289,6 +289,7 @@ impl Fixture {
                 content: vec![ContentPart::Text { text: text.into() }],
                 expected_head: None,
                 turn_key: Some(text.into()),
+                plan_implement: false,
             })
             .await
             .unwrap();
@@ -534,6 +535,7 @@ async fn park_resumes_once_at_steer_and_cancel_releases_the_branch() {
                 }],
                 expected_head: None,
                 turn_key: None,
+                plan_implement: false,
             })
             .await
             .unwrap();
@@ -953,6 +955,7 @@ async fn overrides_keep_the_image_and_compaction_sees_only_the_latest_projected_
                     mime: "image/png".into(),
                 },
             ],
+            plan_implement: false,
         })
         .await
         .unwrap();
@@ -1679,6 +1682,7 @@ async fn policy_change_during_the_sandbox_retry_lock_keeps_the_receipt_without_f
             content: vec![ContentPart::Text { text: hold.clone() }],
             expected_head: None,
             turn_key: Some(hold),
+            plan_implement: false,
         })
         .await
         .unwrap();

@@ -326,6 +326,7 @@ async fn waiting_member_releases_lane() {
                 }],
                 expected_head: None,
                 turn_key: None,
+                plan_implement: false,
             })
             .await
             .unwrap();
@@ -464,6 +465,7 @@ async fn unbounded_streams_run_team_steps_together() {
                 }],
                 expected_head: None,
                 turn_key: None,
+                plan_implement: false,
             })
             .await
             .unwrap();
@@ -756,6 +758,7 @@ async fn titles_in_a_team_run_only_on_a_free_stream() {
                     }],
                     expected_head: None,
                     turn_key: None,
+                    plan_implement: false,
                 })
                 .await
                 .unwrap();
@@ -964,6 +967,7 @@ async fn a_handoff_and_the_step_after_it_share_one_stream() {
                     }],
                     expected_head: None,
                     turn_key: None,
+                    plan_implement: false,
                 })
                 .await
                 .unwrap();

@@ -240,7 +240,8 @@ pub(in crate::kernel) fn approvals(
     ) SELECT e.call_node_id, e.approval_fp, e.run_id, n.meta_json, e.final_args_json, r.branch_id
       FROM waiting w JOIN exec e ON e.run_id = w.id JOIN node n ON n.id = e.call_node_id
       JOIN run r ON r.id = e.run_id
-      WHERE e.state = 'awaiting' ORDER BY e.call_node_id");
+      WHERE e.state = 'awaiting' AND NOT {question} ORDER BY e.call_node_id",
+        question = crate::kernel::QUESTION);
     let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map(params![session, addr.branch], |row| {
         let json = |i: usize| -> rusqlite::Result<Value> {
@@ -312,19 +313,27 @@ pub(in crate::kernel) fn principal(
     Ok(principal.label())
 }
 
-/// Registered waits of one parked run: its own pending approvals and the subtask it joins.
+/// Registered waits of one parked run: its own pending approvals and questions, and the subtask
+/// it joins.
 pub(in crate::kernel) fn wait_for(
     conn: &Connection,
     session: i64,
     run: i64,
 ) -> Result<Vec<WaitFor>, KernelError> {
+    let sql = format!(
+        "SELECT e.call_node_id, {} FROM exec e WHERE e.run_id = ?1 AND e.state = 'awaiting'
+         ORDER BY e.call_node_id",
+        crate::kernel::QUESTION
+    );
     let mut edges = conn
-        .prepare_cached(
-            "SELECT call_node_id FROM exec WHERE run_id = ?1 AND state = 'awaiting' ORDER BY call_node_id",
-        )?
+        .prepare_cached(&sql)?
         .query_map([run], |row| {
             Ok(WaitFor {
-                kind: WaitKind::Approval,
+                kind: if row.get(1)? {
+                    WaitKind::Question
+                } else {
+                    WaitKind::Approval
+                },
                 target: None,
                 request_id: Some(row.get(0)?),
             })

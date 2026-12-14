@@ -250,6 +250,7 @@ impl Session {
                 content: vec![ContentPart::Text { text: text.into() }],
                 expected_head: None,
                 turn_key: None,
+                plan_implement: false,
             })
             .await
             .unwrap();

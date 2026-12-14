@@ -119,6 +119,7 @@ async fn prompt_with_op(kernel: &SessionKernel, addr: &SessionAddr, op: &str) ->
             ],
             expected_head: None,
             turn_key: None,
+            plan_implement: false,
         })
         .await
         .unwrap();
@@ -1293,6 +1294,7 @@ async fn image_sizes_follow_stored_content() {
                 .collect(),
             expected_head: None,
             turn_key: None,
+            plan_implement: false,
         })
         .await
         .unwrap();

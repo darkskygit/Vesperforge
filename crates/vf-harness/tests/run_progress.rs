@@ -128,6 +128,7 @@ async fn progress_of_one_prompt(kernel: &SessionKernel, dir: &std::path::Path) -
             }],
             expected_head: None,
             turn_key: None,
+            plan_implement: false,
         })
         .await
         .unwrap();

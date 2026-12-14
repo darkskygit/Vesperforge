@@ -137,6 +137,7 @@ async fn policy_is_run_local_and_never_prompts() {
                 }],
                 expected_head: None,
                 turn_key: None,
+                plan_implement: false,
             })
             .await
             .unwrap();

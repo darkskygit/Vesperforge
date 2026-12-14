@@ -1179,6 +1179,7 @@ impl ClientIntent {
                         content,
                         expected_head: *head_node_id,
                         turn_key: Some(turn_key.clone()),
+                        plan_implement: false,
                     },
                     SubmitKind::Steer => KernelCommand::Steer {
                         addr,
@@ -2513,6 +2514,8 @@ impl ClientState {
                 }
                 self.apply_rollback_outcomes(node_id, &outcomes);
             }
+            // The client shows no plan or question yet.
+            ServerEvent::PlanUpdated { .. } | ServerEvent::UserQuestionRequested { .. } => {}
             ServerEvent::Error {
                 code,
                 message,

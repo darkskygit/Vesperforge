@@ -23,7 +23,7 @@ serve and acp options:
   --base-url URL            model endpoint, such as a local vesperforge-serve (required)
   --model NAME              model ID (required, repeat for selectable IDs, the first is the default)
   --protocol NAME           responses, chat, anthropic or gemini (default responses)
-  --permission-mode MODE    ask or full-access (default ask)
+  --permission-mode MODE    plan, ask or full-access (default ask)
   --streams N               model steps of team runs that run at once, shared fairly between
                             teams (default unbounded, for a backend that batches concurrent
                             streams)
@@ -149,11 +149,9 @@ impl Args {
                 }
                 "--protocol" => protocol = value()?,
                 "--permission-mode" => {
-                    permission = match value()?.as_str() {
-                        "ask" => PermissionMode::Ask,
-                        "full-access" => PermissionMode::FullAccess,
-                        other => return Err(format!("unknown permission mode {other}")),
-                    }
+                    let name = value()?;
+                    permission = PermissionMode::parse(&name)
+                        .ok_or_else(|| format!("unknown permission mode {name}"))?;
                 }
                 "--streams" => {
                     streams = Some(

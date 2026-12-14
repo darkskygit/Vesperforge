@@ -275,6 +275,7 @@ fn prompt(addr: &SessionAddr) -> KernelCommand {
         }],
         expected_head: None,
         turn_key: None,
+        plan_implement: false,
     }
 }
 
@@ -799,6 +800,7 @@ async fn new_prompt_on_child_branch_does_not_steal_a_late_receipt_or_a_completed
                 }],
                 expected_head: None,
                 turn_key: None,
+                plan_implement: false,
             })
             .await
             .unwrap();

@@ -737,8 +737,18 @@ impl Tool for BashTool {
             .and_then(|prepared| prepared.into_command())
             {
                 Ok(cmd) => cmd,
+                // A read-only call never falls back to an unconfined shell.
+                Err(err) if policy.mode == SandboxMode::ReadOnly => {
+                    let mut out = backend_policy_error(kind, err);
+                    out.content.push_str(". The read-only shell needs a sandbox. Use the read tool instead.");
+                    return out;
+                }
                 Err(err) => return backend_policy_error(kind, err),
             };
+            if policy.mode == SandboxMode::ReadOnly {
+                // Git then reads status without taking the index lock it cannot write.
+                cmd.env("GIT_OPTIONAL_LOCKS", "0");
+            }
             let child = match cmd.spawn() {
                 Ok(child) => child,
                 Err(err) if kind.is_provider() || policy.mode != SandboxMode::DangerFullAccess => {

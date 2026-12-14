@@ -1,6 +1,5 @@
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vf_harness_proto::events::{SessionRuleKind, SessionRuleView};
 use vf_harness_proto::ext::{SandboxMode, SandboxPolicy};
@@ -10,19 +9,13 @@ use crate::ext::{GuardInput, ToolDecision, ToolGuard};
 
 /// Approval mode of a fine-grained session. The launch flag sets the default. A person can switch
 /// one session through the host API. A model or tool payload never can.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum PermissionMode {
-    /// Reads run, every side effect asks a human.
-    Ask,
-    /// Side effects run without asking. Other guards can still deny or ask.
-    FullAccess,
-}
+pub use vf_harness_proto::plan::PermissionMode;
 
 /// Core vote on every call. It never relaxes another guard because votes merge strictest first.
 ///
 /// A fine-grained session votes by its own approval mode, or the launch `mode` when a person never
-/// switched it. A team run votes by its preset instead:
+/// switched it. Plan mode allows reads and the core shell, which then runs under a read-only
+/// sandbox, and denies every other side effect. A team run votes by its preset instead:
 /// the run never waits for a person, so every call its sandbox can confine runs, and a file
 /// write in a read-only preset is denied as its sandbox would refuse it.
 pub struct CoreGuard {
@@ -37,25 +30,12 @@ impl ToolGuard for CoreGuard {
                 ToolDecision::Deny
             }
             (_, Some(_), _) | (_, None, PermissionMode::FullAccess) => ToolDecision::Allow,
+            (ExecClass::Shell, None, PermissionMode::Plan) if input.tool == "bash" => {
+                ToolDecision::Allow
+            }
+            (_, None, PermissionMode::Plan) => ToolDecision::Deny,
             (_, None, PermissionMode::Ask) => ToolDecision::AskHuman,
         })
-    }
-}
-
-impl PermissionMode {
-    /// The stored and wire name of the mode.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Ask => "ask",
-            Self::FullAccess => "full-access",
-        }
-    }
-
-    /// Parses a stored mode name.
-    pub fn parse(name: &str) -> Option<Self> {
-        [Self::Ask, Self::FullAccess]
-            .into_iter()
-            .find(|mode| mode.as_str() == name)
     }
 }
 
@@ -673,19 +653,39 @@ mod tests {
                 })
                 .unwrap()
         };
-        use PermissionMode::{Ask, FullAccess};
+        use PermissionMode::{Ask, FullAccess, Plan};
         let cases = [
             (Ask, None, ExecClass::Shell, ToolDecision::AskHuman),
             (Ask, Some(FullAccess), ExecClass::Shell, ToolDecision::Allow),
             (FullAccess, None, ExecClass::FsWrite, ToolDecision::Allow),
             (FullAccess, Some(Ask), ExecClass::FsWrite, ToolDecision::AskHuman),
             (Ask, Some(Ask), ExecClass::Read, ToolDecision::Allow),
+            (Ask, Some(Plan), ExecClass::Shell, ToolDecision::Allow),
+            (FullAccess, Some(Plan), ExecClass::FsWrite, ToolDecision::Deny),
+            (FullAccess, Some(Plan), ExecClass::Plugin, ToolDecision::Deny),
+            (FullAccess, Some(Plan), ExecClass::Mcp, ToolDecision::Deny),
+            (Plan, None, ExecClass::Read, ToolDecision::Allow),
+            (Plan, Some(FullAccess), ExecClass::FsWrite, ToolDecision::Allow),
         ];
         for (launch, approval, class, expected) in cases {
             assert_eq!(vote(launch, approval, class), expected, "{launch:?} {approval:?} {class:?}");
         }
-        for mode in [Ask, FullAccess] {
+        for mode in [Plan, Ask, FullAccess] {
             assert_eq!(PermissionMode::parse(mode.as_str()), Some(mode));
         }
+        let plan_vote = |tool| {
+            CoreGuard { mode: Plan }
+                .decide(&GuardInput {
+                    principal: &principal,
+                    tool,
+                    class: ExecClass::Shell,
+                    args: &args,
+                    preset: None,
+                    approval: None,
+                })
+                .unwrap()
+        };
+        assert_eq!(plan_vote("bash"), ToolDecision::Allow);
+        assert_eq!(plan_vote("shell_helper"), ToolDecision::Deny, "only the core shell runs");
     }
 }

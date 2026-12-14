@@ -91,6 +91,7 @@ fn prompt(addr: &SessionAddr, op: &str, content: Vec<ContentPart>) -> KernelComm
         content,
         expected_head: None,
         turn_key: None,
+        plan_implement: false,
     }
 }
 

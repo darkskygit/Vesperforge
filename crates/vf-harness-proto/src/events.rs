@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::layout::StageLayoutRef;
+use crate::plan::{AskUserAnswer, AskUserRequest, PlanSnapshot};
 use crate::rollback::{FileRollbackOutcomeEntry, FileRollbackSelection};
 use crate::tree::{ExecStatus, Node, OpId, SessionAddr};
 
@@ -135,6 +136,20 @@ pub enum ServerEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_rule: Option<SessionRuleView>,
     },
+    /// A committed `update_plan` call changed the plan of the branch.
+    PlanUpdated {
+        session_uid: String,
+        branch_id: String,
+        run_id: i64,
+        plan: PlanSnapshot,
+    },
+    /// An interactive run waits for a person to answer `request` with `AnswerUser`.
+    UserQuestionRequested {
+        session_uid: String,
+        branch_id: String,
+        run_id: i64,
+        request: AskUserRequest,
+    },
     FileRollbackSettled {
         session_uid: String,
         branch_id: String,
@@ -173,6 +188,8 @@ pub enum WaitKind {
     User,
     /// A tool call waits for a human decision. `request_id` is the call node.
     Approval,
+    /// An `ask_user` call waits for a person's answer. `request_id` is the call node.
+    Question,
     /// The run waits for the subtask on branch `target`.
     Join,
 }
@@ -319,6 +336,10 @@ pub enum KernelCommand {
         expected_head: Option<i64>,
         #[serde(default)]
         turn_key: Option<String>,
+        /// Marks the prompt as the person's go-ahead for the branch plan. The user node records
+        /// `plan_action: "implement"`, so a client can hide it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        plan_implement: bool,
     },
     Steer {
         addr: SessionAddr,
@@ -338,6 +359,18 @@ pub enum KernelCommand {
     Resolve {
         approval: ApprovalId,
         decision: ApprovalDecision,
+    },
+    /// Answers the `ask_user` call `call_node_id` that waits with `fingerprint`. `skipped` returns
+    /// no answer, and the run goes on with its own assumptions.
+    AnswerUser {
+        addr: SessionAddr,
+        op: OpId,
+        call_node_id: i64,
+        fingerprint: String,
+        #[serde(flatten)]
+        answer: AskUserAnswer,
+        #[serde(default)]
+        skipped: bool,
     },
     /// Picks a model of the launch catalog and a reasoning effort for the next run of an idle
     /// branch. `effort` names one of the model's efforts or `auto`. Without it a model change
@@ -728,6 +761,11 @@ mod tests {
                 request_id: Some(12),
             },
             WaitFor {
+                kind: WaitKind::Question,
+                target: None,
+                request_id: Some(13),
+            },
+            WaitFor {
                 kind: WaitKind::Join,
                 target: Some("b1".to_owned()),
                 request_id: None,
@@ -736,6 +774,7 @@ mod tests {
         let wire = json!([
             {"kind": "user"},
             {"kind": "approval", "request_id": 12},
+            {"kind": "question", "request_id": 13},
             {"kind": "join", "target": "b1"},
         ]);
         assert_eq!(serde_json::to_value(&edges)?, wire);
@@ -804,6 +843,7 @@ mod tests {
                 ],
                 expected_head: Some(3),
                 turn_key: Some("t1".to_owned()),
+                plan_implement: false,
             },
             KernelCommand::Steer {
                 addr: addr.clone(),

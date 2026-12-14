@@ -136,6 +136,7 @@ impl Harness {
                     text: "Run tool".to_owned(),
                 }],
                 turn_key: None,
+                plan_implement: false,
             })
             .await
             .unwrap();

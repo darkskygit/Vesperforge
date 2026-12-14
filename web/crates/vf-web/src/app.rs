@@ -390,6 +390,7 @@ where
                         content,
                         expected_head: *head_node_id,
                         turn_key: Some(turn_key.clone()),
+                        plan_implement: false,
                     },
                     SubmitKind::Steer => KernelCommand::Steer {
                         addr,

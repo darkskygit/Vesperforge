@@ -212,6 +212,7 @@ fn prompt(addr: &SessionAddr, op: &str, t: &str, turn_key: Option<&str>) -> Kern
         content: text(t),
         expected_head: None,
         turn_key: turn_key.map(str::to_owned),
+        plan_implement: false,
     }
 }
 

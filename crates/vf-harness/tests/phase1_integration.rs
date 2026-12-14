@@ -157,6 +157,7 @@ impl Harness {
                     text: "Run the fixture".to_owned(),
                 }],
                 turn_key: None,
+                plan_implement: false,
             })
             .await
             .unwrap();

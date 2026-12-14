@@ -32,7 +32,8 @@ use super::team::budget::{self, RunLane, StreamPermit};
 use super::tree::{self, NewNode};
 use super::{KernelError, SessionKernel, branch_moved, db, fingerprint, lock, run_state};
 use crate::builtin::KernelCall;
-use crate::builtin::guard::{ApprovalBinding, SessionApprovals, SessionGrant};
+use crate::builtin::guard::{ApprovalBinding, PermissionMode, SessionApprovals, SessionGrant};
+use crate::builtin::plan_tools::{ASK_USER, ASK_USER_UNAVAILABLE};
 use vf_harness_proto::events::SessionRuleView;
 use crate::builtin::history::HISTORY_TOOLS;
 use crate::builtin::session::SET_TITLE;
@@ -42,6 +43,12 @@ use crate::ext::{
     GuardInput, Origin, Principal, RegistrySnapshot, ToolCtx, ToolDecision, ToolOutput,
 };
 use crate::sandbox::RunPolicy;
+
+/// The boundary of a call in plan mode: reads only, no network.
+const PLAN_RUN: RunPolicy = RunPolicy {
+    access: SandboxMode::ReadOnly,
+    network: false,
+};
 
 /// How often a streaming draft is written to `run.draft_json` for crash recovery.
 const DRAFT_INTERVAL: Duration = Duration::from_millis(500);
@@ -309,6 +316,7 @@ async fn cancelled(rx: &mut watch::Receiver<bool>) {
 struct PinnedDriver {
     kernel: SessionKernel,
     addr: SessionAddr,
+    start: RunStart,
     id: String,
     origin: Origin,
     grant: u64,
@@ -318,7 +326,11 @@ struct PinnedDriver {
 impl LoopDriver for PinnedDriver {
     fn available(&self) -> bool {
         self.provider.available()
-            && self.kernel.pin_workspace(&self.addr).is_ok_and(|snap| {
+            && self
+                .kernel
+                .pin_workspace(&self.addr)
+                .and_then(|snap| self.kernel.confine(&self.start, snap))
+                .is_ok_and(|snap| {
                 snap.alternate_driver_with_origin()
                     .is_some_and(|(id, origin, provider)| {
                         id == self.id
@@ -358,6 +370,7 @@ async fn pin_driver(
             Some(Arc::new(PinnedDriver {
                 kernel: kernel.clone(),
                 addr: addr.clone(),
+                start: start.clone(),
                 id: id.to_owned(),
                 origin,
                 grant,
@@ -671,7 +684,8 @@ async fn step_loop(
                     },
                     (None, _) => None,
                 };
-                let (req, step_base_seq) = kernel.build_request(addr, start, &snap)?;
+                let view = kernel.request_view(addr, start)?;
+                let (req, step_base_seq) = kernel.build_request(addr, start, &view)?;
                 let draft = Mutex::new(Draft::sent_now());
                 let sink =
                     |delta: Delta| kernel.on_delta(addr, start, &draft, step_base_seq, delta);
@@ -911,12 +925,33 @@ impl SessionKernel {
     }
 
     /// Confines a snapshot to the run. A team run never borrows a plugin published under a
-    /// wider boundary than its own.
+    /// wider boundary than its own. A run in plan mode borrows none published under a boundary
+    /// wider than read-only, so their hooks, driver and tools stay out of the run.
     fn confine(
         &self,
         start: &RunStart,
         snap: RegistrySnapshot,
     ) -> Result<RegistrySnapshot, KernelError> {
+        Ok(match self.team_run(start)? {
+            Some(team) => snap.for_run(&team.boundary),
+            None if self.with_db(|conn| self.plan_mode(conn, start.session_id))? => {
+                snap.for_run(&SandboxPolicy::read_only())
+            }
+            None => snap,
+        })
+    }
+
+    /// What the next request of the run shows the model. Plan mode keeps the same tools and
+    /// sections, so the request keeps its prefix when the mode changes. A team run sees only
+    /// what its boundary lets it use.
+    fn request_view(
+        &self,
+        addr: &SessionAddr,
+        start: &RunStart,
+    ) -> Result<RegistrySnapshot, KernelError> {
+        let snap = self
+            .pin_workspace(addr)?
+            .with_session_guards(&start.inherited_guards);
         Ok(match self.team_run(start)? {
             Some(team) => snap.for_run(&team.boundary),
             None => snap,
@@ -1035,16 +1070,53 @@ async fn run_tool(
     lane: Option<Arc<RunLane>>,
     mut cancel: watch::Receiver<bool>,
 ) -> Result<bool, KernelError> {
+    if !kernel.owns_run(&addr, &start)? {
+        return Ok(true);
+    }
+    let team = kernel.team_run(&start)?;
+    // Read once per call so a mode a person switches during the run governs every later call.
+    let approval = kernel.approval_mode(start.session_id)?;
+    // Plan mode confines a fine-grained run to reads: a plugin published under a wider boundary
+    // stays out of the call and the call runs under a read-only boundary without network.
+    let mut plan = team.is_none()
+        && approval.or(kernel.inner.permission_mode) == Some(PermissionMode::Plan);
+    let snap = if plan {
+        snap.for_run(&SandboxPolicy::read_only())
+    } else {
+        snap
+    };
     let hooks = Hooks {
         kernel: &kernel,
         addr: &addr,
         start: &start,
         snap: &snap,
     };
-    if !kernel.owns_run(&addr, &start)? {
-        return Ok(true);
-    }
     let Some((tool_id, origin, tool)) = snap.tool_with_origin(&call.name) else {
+        // A plugin tool that plan mode keeps out of the run is denied by policy, not unknown.
+        if plan
+            && let Some((_, _, wider)) = kernel
+                .pin_workspace(&addr)?
+                .with_session_guards(&start.inherited_guards)
+                .tool_with_origin(&call.name)
+        {
+            let fp = fingerprint(
+                &principal.label(),
+                &call.args,
+                &call.name,
+                start.run_id,
+                start.epoch,
+                &snap.policy_revision(),
+            );
+            lock(&kernel.inner.plan_blocks).insert(call_node);
+            return kernel.commit_result(
+                &addr,
+                &start,
+                call_node,
+                &call,
+                ToolOutput::error("Denied by policy (plan mode runs only core read tools)"),
+                Some(Denial::Guard(wider.spec().class, &fp)),
+            );
+        }
         return kernel.commit_result(
             &addr,
             &start,
@@ -1055,9 +1127,10 @@ async fn run_tool(
         );
     };
     let class = tool.spec().class;
-    let team = kernel.team_run(&start)?;
     let commits = origin == Origin::Core && KernelCall::commits(tool_id, &call.name);
+    // Plan mode denies a call that has side effects by policy below, whoever makes it.
     let refused = match call.name.as_str() {
+        _ if plan && class != ExecClass::Read => None,
         SEND if commits && team.is_none() => Some("only a team member can send"),
         WAIT_FOR if commits && team.is_none() => Some("only a team member can wait"),
         START_MEMBER
@@ -1067,6 +1140,17 @@ async fn run_tool(
         }
         // A synchronous call works for its parent, so it never names the parent's session.
         SET_TITLE if commits && !principal.is_root() => Some("a subtask cannot rename its session"),
+        // No person answers a team, a subtask or a host without a question card, so the call
+        // fails at once instead of waiting.
+        ASK_USER
+            if origin == Origin::Core
+                && (team.is_some()
+                    || !start.interactive
+                    || !principal.is_root()
+                    || kernel.is_member(start.session_id)?) =>
+        {
+            Some(ASK_USER_UNAVAILABLE)
+        }
         _ => None,
     };
     if let Some(reason) = refused {
@@ -1082,13 +1166,18 @@ async fn run_tool(
     // A call that will not write lets later calls of its batch write at once. A read-only
     // boundary confines a command to reads, so it does not take the write lease either.
     let turn = (writers::writes(class)
+        && !plan
         && team
             .as_ref()
             .is_none_or(|team| team.boundary.mode != SandboxMode::ReadOnly))
     .then_some(turn);
-    let ctx = ToolCtx {
+    let mut ctx = ToolCtx {
         workspace: start.workspace.clone(),
-        run: team.as_ref().map_or(RunPolicy::HOST, |team| team.preset),
+        run: match &team {
+            Some(team) => team.preset,
+            None if plan => PLAN_RUN,
+            None => RunPolicy::HOST,
+        },
     };
     let mut effects = Effects::default();
     let tool_grant = if origin == Origin::Project {
@@ -1162,8 +1251,8 @@ async fn run_tool(
             Some(Denial::Rejected),
         );
     }
-    // Read per call so a mode a person switches during the run governs every later call.
-    let approval = kernel.approval_mode(start.session_id)?;
+    // Set when the session entered plan mode while the call waited for its approval.
+    let mut switched = false;
     let mut verdict = snap.decide(&GuardInput {
         principal: &principal,
         tool: &call.name,
@@ -1174,14 +1263,22 @@ async fn run_tool(
     });
     // An approval a person gave for the rest of this session answers the same question again.
     // Every guard has voted already, so a deny still stands, and the sandbox still confines it.
+    // Plan mode remembers nothing: a rule from before the switch never answers a call in it.
     if verdict.decision == ToolDecision::AskHuman
         && team.is_none()
+        && !plan
         && origin == Origin::Core
         && let Some(rule) =
             kernel.session_allows(&addr.session, &start.workspace, &call.name, &args)
     {
         verdict.decision = ToolDecision::Allow;
         lock(&kernel.inner.rule_hits).insert(call_node, rule.label);
+    }
+    // Plan mode runs only core tools. A plugin or server tool that shares a core name never
+    // takes its place there.
+    if plan && origin != Origin::Core {
+        verdict.decision = ToolDecision::Deny;
+        verdict.reason = "plan mode runs only core read tools".to_owned();
     }
     // A team run never waits for a person, so a final ask denies the call.
     if team.is_some() && verdict.decision == ToolDecision::AskHuman {
@@ -1193,6 +1290,9 @@ async fn run_tool(
     }
     match verdict.decision {
         ToolDecision::Deny => {
+            if plan {
+                lock(&kernel.inner.plan_blocks).insert(call_node);
+            }
             let out = ToolOutput::error(format!("Denied by policy ({})", verdict.reason));
             return kernel.commit_result(
                 &addr,
@@ -1218,6 +1318,31 @@ async fn run_tool(
                 decision = rx => decision.unwrap_or(ApprovalDecision::Deny),
             };
             kernel.unpark(&addr, &start)?;
+            // A person may switch the session to plan mode while the call waits. Then only a
+            // core read or the core shell goes on, and the shell runs read-only.
+            if !plan
+                && team.is_none()
+                && decision != ApprovalDecision::Deny
+                && kernel
+                    .approval_mode(start.session_id)?
+                    .or(kernel.inner.permission_mode)
+                    == Some(PermissionMode::Plan)
+            {
+                if origin != Origin::Core || !(class == ExecClass::Read || call.name == "bash") {
+                    lock(&kernel.inner.plan_blocks).insert(call_node);
+                    return kernel.commit_result(
+                        &addr,
+                        &start,
+                        call_node,
+                        &call,
+                        ToolOutput::error("Denied by policy (plan mode is read-only)"),
+                        Some(Denial::Rejected),
+                    );
+                }
+                plan = true;
+                switched = true;
+                ctx.run = PLAN_RUN;
+            }
             if decision == ApprovalDecision::Deny || !current()? {
                 let reason = if decision == ApprovalDecision::Deny {
                     "Denied by the user"
@@ -1235,6 +1360,9 @@ async fn run_tool(
             }
         }
         ToolDecision::Allow => {}
+    }
+    if origin == Origin::Core && call.name == ASK_USER {
+        return kernel.ask_user(&addr, &start, call_node, &call, &fp, &mut cancel).await;
     }
     if commits {
         // The kernel writes what the call does in the transaction of its receipt, so the call
@@ -1406,7 +1534,8 @@ async fn run_tool(
         }),
     };
     drop(write_gate);
-    if kernel.owns_run(&addr, &start)? && current()? {
+    // Hooks pinned before a switch to plan mode may come from a plugin plan mode keeps out.
+    if !switched && kernel.owns_run(&addr, &start)? && current()? {
         hooks
             .decorate(&call, &out, &mut effects, &mut cancel)
             .await?;
@@ -1415,9 +1544,24 @@ async fn run_tool(
         effects = Effects::default();
     }
     let sandbox = out.sandbox.as_deref();
-    // A team run takes no temporary sandbox exception: its preset is the whole boundary.
+    if plan
+        && matches!(
+            sandbox,
+            Some(
+                crate::sandbox::ToolSandbox::Denied { .. }
+                    | crate::sandbox::ToolSandbox::Failed {
+                        error: crate::sandbox::FailureKind::Unavailable,
+                        ..
+                    }
+            )
+        )
+    {
+        lock(&kernel.inner.plan_blocks).insert(call_node);
+    }
+    // A team run takes no temporary sandbox exception: its preset is the whole boundary. Plan
+    // mode takes none either, so a read-only call never asks to write.
     let exception = sandbox
-        .filter(|_| kernel.sandbox_grants && team.is_none())
+        .filter(|_| kernel.sandbox_grants && team.is_none() && !plan)
         .and_then(|outcome| {
             sandbox_action::file_exception(outcome, &start.workspace, &call.name, &args)
         });
@@ -1733,6 +1877,101 @@ impl ApprovalSlot {
 impl Drop for ApprovalSlot {
     fn drop(&mut self) {
         lock(&self.kernel.inner.approvals).remove(&self.call_node);
+    }
+}
+
+/// Registration of one waiting question. Dropping it removes the waiter, whether the call was
+/// answered or aborted with its task.
+struct QuestionSlot {
+    kernel: SessionKernel,
+    call_node: i64,
+}
+
+impl Drop for QuestionSlot {
+    fn drop(&mut self) {
+        lock(&self.kernel.inner.questions).remove(&self.call_node);
+    }
+}
+
+impl SessionKernel {
+    /// Parks the run on the question of an `ask_user` call and commits the answer a person
+    /// gives as its result. A cancel or a moved branch ends the wait without a result, and the
+    /// next turn settles the call as skipped.
+    async fn ask_user(
+        &self,
+        addr: &SessionAddr,
+        start: &RunStart,
+        call_node: i64,
+        call: &ToolCallReq,
+        fp: &str,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<bool, KernelError> {
+        let question = crate::builtin::plan_tools::parse_question(&call.args)
+            .map_err(KernelError::Invalid)?;
+        let (waiter, answer) = oneshot::channel();
+        lock(&self.inner.questions).insert(call_node, waiter);
+        let _slot = QuestionSlot {
+            kernel: self.clone(),
+            call_node,
+        };
+        let envs = self.write(|tx| {
+            if !owns_head(tx, self.owner(), addr, start)? {
+                return Ok(None);
+            }
+            tx.execute(
+                "INSERT INTO exec (call_node_id, run_id, class, state, final_args_json, approval_fp, lock_protocol)
+                 VALUES (?1, ?2, 'read', 'awaiting', ?3, ?4, ?5)",
+                params![call_node, start.run_id, call.args.to_string(), fp, db::WRITE_LOCK_PROTOCOL],
+            )?;
+            let request = vf_harness_proto::plan::AskUserRequest {
+                call_node_id: call_node,
+                fingerprint: fp.to_owned(),
+                run_id: start.run_id,
+                question,
+            };
+            let mut envs = vec![tree::log(
+                tx,
+                start.session_id,
+                None,
+                addr,
+                Some(start.run_id),
+                ServerEvent::UserQuestionRequested {
+                    session_uid: addr.session.clone(),
+                    branch_id: addr.branch.clone(),
+                    run_id: start.run_id,
+                    request,
+                },
+            )?];
+            // The run takes no free reply while it waits: only `AnswerUser` resumes it.
+            let parked = tx.execute(
+                "UPDATE run SET status = 'parked' WHERE id = ?1 AND status = 'running'",
+                [start.run_id],
+            )?;
+            if parked == 1 {
+                envs.push(tree::log(
+                    tx,
+                    start.session_id,
+                    None,
+                    addr,
+                    Some(start.run_id),
+                    run_state(addr, start.run_id, start.epoch, "parked"),
+                )?);
+            }
+            Ok(Some(envs))
+        })?;
+        let Some(envs) = envs else {
+            return Ok(true);
+        };
+        self.emit(envs);
+        let receipt = tokio::select! {
+            biased;
+            () = cancelled(cancel) => return Ok(false),
+            lost = self.lost_head(addr, start) => { lost?; return Ok(true); },
+            receipt = answer => receipt
+                .unwrap_or_else(|_| crate::builtin::plan_tools::answer_receipt(&Default::default(), true)),
+        };
+        self.unpark(addr, start)?;
+        self.commit_result(addr, start, call_node, call, ToolOutput::ok(receipt), None)
     }
 }
 
@@ -2639,6 +2878,7 @@ impl SessionKernel {
             let active = owns_head(tx,self.owner(),addr,start)?;
             // A kernel change commits only while its run still owns the branch.
             if !active && (denial.is_some() || matches!(outcome, Outcome::Commit(..))) {
+                lock(&self.inner.plan_blocks).remove(&call_node);
                 return Ok((true, envs, false));
             }
             let mut used_copy = false;
@@ -2691,6 +2931,10 @@ impl SessionKernel {
                     committed = super::sessions::title_in_tx(tx, start.session_id, addr, title, &mut envs)?;
                     &committed
                 }
+                Outcome::Commit(KernelCall::UpdatePlan(plan), ..) => {
+                    committed = ToolOutput::ok(plan.receipt());
+                    &committed
+                }
             };
             let state = if denial.is_some() {
                 ExecStatus::Denied
@@ -2712,9 +2956,25 @@ impl SessionKernel {
             if let Some(rule) = lock(&self.inner.rule_hits).remove(&call_node) {
                 meta["approved_by_rule"] = Value::String(rule);
             }
+            // A client shows a plan mode block apart from a failure. The model still reads an
+            // error.
+            if lock(&self.inner.plan_blocks).remove(&call_node) {
+                meta["policy_blocked"] = Value::String("plan".to_owned());
+            }
             if details.as_object().is_some_and(|fields| !fields.is_empty()) {
                 meta["ui_details"] = details;
             }
+            // The receipt carries the plan it commits, so a path reads its plan from its own
+            // nodes. The receipt is the next node of this transaction.
+            let plan = match outcome {
+                Outcome::Commit(KernelCall::UpdatePlan(plan), ..) => {
+                    let next: i64 = tx.query_row("SELECT COALESCE(MAX(id), 0) + 1 FROM node", [], |row| row.get(0))?;
+                    let snapshot = plan.snapshot(&addr.branch, next);
+                    meta["plan"] = serde_json::to_value(&snapshot).map_err(|err| KernelError::Invalid(err.to_string()))?;
+                    Some(snapshot)
+                }
+                _ => None,
+            };
             let node = (
                 NodeKind::ToolResult,
                 None,
@@ -2727,6 +2987,17 @@ impl SessionKernel {
             if ids.is_empty() {
                 // Another owner already closed this run. No receipt means no completion event.
                 return Ok((true, envs, false));
+            }
+            if let Some(plan) = plan {
+                if ids.first() != Some(&plan.updated_node_id) {
+                    return Err(KernelError::Invalid("the plan receipt took another node id".into()));
+                }
+                envs.push(tree::log(tx, start.session_id, None, addr, Some(start.run_id), ServerEvent::PlanUpdated {
+                    session_uid: addr.session.clone(),
+                    branch_id: addr.branch.clone(),
+                    run_id: start.run_id,
+                    plan,
+                })?);
             }
             if let Some(Denial::Guard(class,fp))=denial {
                 tx.execute(
