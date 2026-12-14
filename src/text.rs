@@ -1286,6 +1286,8 @@ impl TextModel {
             ModelKind::Bailing => {
                 let seg = if sessions.len() == 1 {
                     bailing_prefill_chunk(host_memory_bytes())
+                } else if order == CohortOrder::Fair {
+                    2048
                 } else {
                     1024
                 };
@@ -9171,7 +9173,7 @@ mod tests {
             (ModelKind::Qwen27, 1, 1024, 1024, false),
             (ModelKind::Ernie55, 1, 1024, 1024, false),
             (ModelKind::Glm53, 4, 4096, 1024, false),
-            (ModelKind::Bailing, 1, 4096, 1024, false),
+            (ModelKind::Bailing, 1, 4096, 2048, false),
             (ModelKind::Inkling2, 1, 4096, 2048, false),
             (ModelKind::DeepSeek41, 1, 4096, 1024, false),
         ] {
@@ -9199,8 +9201,6 @@ mod tests {
                 if kind == ModelKind::DeepSeek41 {
                     assert_eq!(offline, lengths.into_iter().enumerate()
                         .map(|(lane, len)| (lane, 0..len.min(segment))).collect::<Vec<_>>());
-                } else if lengths[0] == 1024 && kind == ModelKind::Bailing {
-                    assert_eq!(offline, [(0, 0..1024), (1, 0..1024), (2, 0..1024), (3, 0..1024)]);
                 } else {
                     assert!(offline.iter().all(|(lane, _)| *lane >= short_count), "{kind:?}: {offline:?}");
                 }
@@ -9265,6 +9265,55 @@ mod tests {
             }
         }
         assert!(prompts.iter().all(|prompt| prompt.remaining() == 0));
+    }
+
+    #[test]
+    fn fair_cohort_layout_bailing_2048_four_lane_rotation_bounds_wait() {
+        let mut prompts = [16 * 1024; 4].map(|len| pending_prompt(len, 4096));
+        let mut queue = [0usize, 1, 2, 3];
+        let mut waited = [0usize; 4];
+        let mut max_waited = [0usize; 4];
+        let mut last_cursors = [0usize; 4];
+
+        for beat in 0..16 {
+            let pending: Vec<&TextPrefill> = queue.iter().map(|&lane| &prompts[lane]).collect();
+            let layout = fair_cohort_layout(ModelKind::Bailing, &pending, 1, 4096, 2048, false);
+            assert_eq!(layout.len(), 2, "beat {beat}: {layout:?}");
+            assert_eq!(layout.iter().map(|(_, r)| r.len()).sum::<usize>(), 4096);
+            let mut ran = [false; 4];
+            for (pos, range) in layout {
+                assert_eq!(range.len(), 2048);
+                let lane = queue[pos];
+                assert_eq!(prompts[lane].cursor, range.start);
+                prompts[lane].cursor = range.end;
+                ran[lane] = true;
+            }
+            for lane in 0..4 {
+                if ran[lane] {
+                    waited[lane] = 0;
+                } else {
+                    waited[lane] += 1;
+                    max_waited[lane] = max_waited[lane].max(waited[lane]);
+                    assert!(waited[lane] <= 2, "lane {lane} waited {} beats", waited[lane]);
+                }
+            }
+            queue.rotate_left(1);
+            if (beat + 1) % 4 == 0 {
+                for lane in 0..4 {
+                    assert_eq!(prompts[lane].cursor - last_cursors[lane], 4096);
+                    last_cursors[lane] = prompts[lane].cursor;
+                }
+            }
+        }
+        assert!(prompts.iter().all(|prompt| prompt.remaining() == 0));
+        assert!(max_waited.iter().all(|&w| w <= 2));
+
+        // On smaller hosts with a 1024-token grid, cohort_step_rows clamps each lane back to 1024.
+        let small = [16 * 1024; 4].map(|len| pending_prompt(len, 1024));
+        assert_eq!(
+            fair_cohort_layout(ModelKind::Bailing, &small.each_ref(), 1, 4096, 2048, false),
+            [(0, 0..1024), (1, 0..1024), (2, 0..1024), (3, 0..1024)],
+        );
     }
 
     #[test]
