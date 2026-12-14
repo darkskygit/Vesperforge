@@ -1104,6 +1104,14 @@ pub enum ClientIntent {
         session_uid: String,
         expected_meta_rev: u64,
     },
+    RevertSessionDiff {
+        session_uid: String,
+        request: vf_harness_proto::workspace::RevertDiffRequest,
+    },
+    UndoSessionDiffRevert {
+        session_uid: String,
+        undo_id: String,
+    },
 }
 
 /// Result status of a read-only context cache probe.
@@ -1508,7 +1516,9 @@ impl ClientIntent {
             | Self::DownloadText { .. }
             | Self::FetchExportSnapshot { .. }
             | Self::SetNotifyAway { .. }
-            | Self::NotifyAway { .. } => return serde_json::to_value(self),
+            | Self::NotifyAway { .. }
+            | Self::RevertSessionDiff { .. }
+            | Self::UndoSessionDiffRevert { .. } => return serde_json::to_value(self),
         };
         let Some(session) = state.session.as_ref().filter(|session| {
             !session.uid.is_empty()
@@ -1623,6 +1633,8 @@ pub struct ClientState {
     pub run_failures: BTreeMap<String, (i64, String)>,
     pub workspace_diff: Option<vf_harness_proto::workspace::GitDiffView>,
     pub worktree_info: Option<vf_harness_proto::workspace::WorktreeInfo>,
+    /// True on Linux/Windows where `Control` is the primary shortcut modifier.
+    pub control_is_mod: bool,
     op_prefix: String,
     next_op_counter: u64,
     next_branch_counter: u64,
@@ -1729,6 +1741,7 @@ impl ClientState {
             run_failures: BTreeMap::new(),
             workspace_diff: None,
             worktree_info: None,
+            control_is_mod: false,
             op_prefix: default_op_prefix(),
             next_op_counter: 1,
             next_branch_counter: 1,
@@ -2756,8 +2769,9 @@ impl ClientState {
         self.head_state = HeadState::Switching {
             target_branch: branch_id.clone(),
         };
+        let undo_key = crate::ui::Keycaps::new(self.control_is_mod).chord("Mod+Z");
         self.toast = Some(ToastMessage {
-            text: "Head moved. The previous tip is kept in the tree. Mod+Z to undo.".to_owned(),
+            text: format!("Head moved. The previous tip is kept in the tree. {undo_key} to undo."),
             tone: Tone::Default,
         });
         let op_id = self.next_op_id();

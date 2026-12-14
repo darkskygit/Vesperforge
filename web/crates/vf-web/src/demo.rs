@@ -70,6 +70,22 @@ pub struct DemoOverride {
     pub model_menu_open: bool,
     /// Opens the viewer on a prompt image (`node`, `index`), at 100% when `true`.
     pub viewer: Option<(i64, usize, bool)>,
+    /// Per-hunk revert eligibility `(path, hunk_idx) -> can_revert`.
+    pub hunk_revertable: std::collections::BTreeMap<(String, usize), bool>,
+    /// Workspace has an active writer; revert buttons render disabled at 40% opacity.
+    pub workspace_busy: bool,
+    /// In-flight revert `(path, Some(hunk_idx) | None, started_ms)`.
+    pub pending_revert: Option<(String, Option<usize>, u64)>,
+    /// Fixed narrow drawer animation progress (`0.0..=1.0`) for mid-slide fixture shots.
+    pub drawer_progress: Option<f32>,
+    /// Pre-focused diff line `(path, line_idx)` for touch/keyboard fixture shots.
+    pub focused_diff_line: Option<(String, usize)>,
+    /// Pre-hovered hit id for diff hover fixture shots.
+    pub hovered_hit: Option<String>,
+    /// Plain or danger toast shown in the top-right slot.
+    pub toast: Option<(String, vf_harness_proto::view::Tone)>,
+    /// Opens the 3-line Ring 0 irreversible revert confirmation dialog.
+    pub irreversible_revert_dialog: bool,
 }
 
 fn queued(n: usize) -> Vec<QueuedMessage> {
@@ -219,16 +235,21 @@ pub const DEMO_SCENES: &[&str] = &[
     "approval-split-menu", "approval-split-menu-bottom", "archive-dirty-worktree", "at-empty-query",
     "at-files", "at-folder-drill", "at-team-members", "bento-12", "bento-4", "bento-6", "changes",
     "changes-3-open", "changes-8-collapsed", "changes-apply-header", "changes-bash-file",
-    "changes-binary", "changes-line-hover", "changes-long-path", "changes-maximized", "cmdk-error",
+    "changes-binary", "changes-file-key-hover", "changes-hunk-hover", "changes-hunk-key-hover",
+    "changes-hunk-pending", "changes-line-hover", "changes-long-path", "changes-maximized",
+    "changes-revert-conflict", "changes-revert-running", "changes-revert-toast", "cmdk-error",
     "cmdk-prefix-at", "cmdk-prefix-slash", "context", "ctx-popover-full", "ctx-popover-no-kv",
-    "ctx-popover-no-window", "ctx-popover-pending", "danger", "deck-running-empty",
-    "deck-running-typing", "deck-states", "dialog-keycap", "empty", "hover-four-classes",
-    "launchpad-inplace", "launchpad-resident", "launchpad-worktree-chip", "map",
-    "model-menu-3-states", "model-menu-evict-busy", "model-menu-no-state", "narrow", "peek-running",
-    "perm-menu-rules", "prompt-with-mentions", "rail-menu-export", "rail-worktree-row",
-    "rewind-dialog-default", "rewind-dialog-files-only", "rewind-dialog-untracked",
-    "rewind-no-files-toast", "slash-with-skills", "step-durations", "step-rule-marker",
-    "stream-thumbs", "team", "topbar-worktree-crumb", "tray-attach-1", "tray-attach-5-scroll",
+    "ctx-popover-no-window", "ctx-popover-pending", "danger", "deck-narrow-long-model",
+    "deck-running-empty", "deck-running-typing", "deck-states", "dialog-keycap",
+    "drawer-narrow-apply-row", "drawer-narrow-changes", "drawer-narrow-details",
+    "drawer-narrow-line-focused", "drawer-narrow-mid", "drawer-narrow-peek", "drawer-narrow-team",
+    "empty", "hover-four-classes", "launchpad-inplace", "launchpad-resident",
+    "launchpad-worktree-chip", "map", "model-menu-3-states", "model-menu-evict-busy",
+    "model-menu-no-state", "narrow", "peek-running", "perm-menu-rules", "prompt-with-mentions",
+    "rail-menu-export", "rail-worktree-row", "revert-irreversible-dialog", "rewind-dialog-default",
+    "rewind-dialog-files-only", "rewind-dialog-untracked", "rewind-no-files-toast",
+    "slash-with-skills", "step-durations", "step-rule-marker", "stream-thumbs", "team",
+    "topbar-narrow-full-access", "topbar-worktree-crumb", "tray-attach-1", "tray-attach-5-scroll",
     "tray-attach-failed", "tray-attach-unsupported", "tray-attach-uploading", "tray-queue-1",
     "tray-queue-3", "tray-queue-6-fold", "tray-queue-6-open", "tray-queue-and-attach",
     "tray-queue-editing", "tray-queue-paused", "viewer-100", "viewer-fit", "work-row-open",
@@ -1303,6 +1324,121 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
             d.state_name = name.to_owned();
             d.workspace_git = true;
             d.workspace_worktree = name == "launchpad-worktree-chip";
+            d
+        }
+        "drawer-narrow-changes" | "drawer-narrow-apply-row" | "drawer-narrow-mid"
+        | "drawer-narrow-line-focused" | "changes-hunk-hover" | "changes-hunk-key-hover"
+        | "changes-file-key-hover" | "changes-hunk-pending" | "changes-revert-toast"
+        | "changes-revert-conflict" | "changes-revert-running" | "revert-irreversible-dialog" => {
+            let mut d = load_demo("changes", mode);
+            d.state_name = name.to_owned();
+            // Two distinct hunks in `src/net.rs` so hunk hover, range bar, pending, and focus are clear.
+            d.changed_files[0].preview_lines = vec![
+                DiffPreviewLine { line_no: Some(12), sign: ' ', text: "const MAX_RETRIES: usize = 3;".to_owned(), is_hunk_sep: false },
+                DiffPreviewLine { line_no: Some(13), sign: '-', text: "const BASE_MS: u64 = 100;".to_owned(), is_hunk_sep: false },
+                DiffPreviewLine { line_no: Some(13), sign: '+', text: "const BASE_MS: u64 = 200;".to_owned(), is_hunk_sep: false },
+                DiffPreviewLine { line_no: None, sign: ' ', text: String::new(), is_hunk_sep: true },
+                DiffPreviewLine { line_no: Some(41), sign: ' ', text: "pub async fn fetch(&self, req: Request) -> Result<Response> {".to_owned(), is_hunk_sep: false },
+                DiffPreviewLine { line_no: Some(42), sign: '-', text: "    self.send(req).await".to_owned(), is_hunk_sep: false },
+                DiffPreviewLine { line_no: Some(42), sign: '+', text: "    let mut delay = Duration::from_millis(BASE_MS);".to_owned(), is_hunk_sep: false },
+                DiffPreviewLine { line_no: Some(43), sign: '+', text: "    for _ in 0..MAX_RETRIES {".to_owned(), is_hunk_sep: false },
+            ];
+            d.hunk_revertable.insert(("src/net.rs".to_owned(), 0), true);
+            d.hunk_revertable.insert(("src/net.rs".to_owned(), 1), true);
+            // Reverting is only reachable while idle; keep the running pulse only for `changes-revert-running`.
+            if matches!(
+                name,
+                "changes-hunk-hover"
+                    | "changes-hunk-key-hover"
+                    | "changes-file-key-hover"
+                    | "changes-hunk-pending"
+                    | "changes-revert-toast"
+                    | "changes-revert-conflict"
+                    | "revert-irreversible-dialog"
+            ) {
+                d.pulse = None;
+            }
+            match name {
+                "drawer-narrow-mid" => {
+                    d.drawer_progress = Some(0.55);
+                }
+                "drawer-narrow-line-focused" => {
+                    d.focused_diff_line = Some(("src/net.rs".to_owned(), 1));
+                }
+                "changes-hunk-hover" => {
+                    d.hovered_hit = Some("diff:line:src/net.rs:1".to_owned());
+                    d.hovered.push("diff:line:src/net.rs:1".to_owned());
+                }
+                "changes-hunk-key-hover" => {
+                    d.hovered_hit = Some("diff:revert_hunk:src/net.rs:0".to_owned());
+                    d.hovered.push("diff:revert_hunk:src/net.rs:0".to_owned());
+                }
+                "changes-file-key-hover" => {
+                    d.hovered_hit = Some("diff:revert_file:src/net.rs".to_owned());
+                    d.hovered.push("diff:revert_file:src/net.rs".to_owned());
+                }
+                "changes-hunk-pending" => {
+                    d.pending_revert = Some(("src/net.rs".to_owned(), Some(0), 0));
+                }
+                "changes-revert-toast" => {
+                    d.undo_toast = Some(("Reverted".to_owned(), "Undo".to_owned()));
+                }
+                "changes-revert-conflict" => {
+                    d.toast = Some((
+                        "File changed on disk. Nothing reverted.".to_owned(),
+                        vf_harness_proto::view::Tone::Danger,
+                    ));
+                }
+                "changes-revert-running" => {
+                    d.workspace_busy = true;
+                    d.hovered_hit = Some("diff:line:src/net.rs:1".to_owned());
+                    d.hovered.push("diff:line:src/net.rs:1".to_owned());
+                }
+                "revert-irreversible-dialog" => {
+                    d.irreversible_revert_dialog = true;
+                }
+                _ => {}
+            }
+            d
+        }
+        "drawer-narrow-details" => {
+            let mut d = load_demo("active", mode);
+            d.state_name = name.to_owned();
+            d.right_stage = RightStageMode::Details;
+            d
+        }
+        "drawer-narrow-team" => {
+            let mut d = load_demo("team", mode);
+            d.state_name = name.to_owned();
+            d.right_stage = RightStageMode::Team;
+            d
+        }
+        "drawer-narrow-peek" => {
+            let mut d = load_demo("team", mode);
+            d.state_name = name.to_owned();
+            d.right_stage = RightStageMode::MemberPeek {
+                session_uid: "m-2".to_owned(),
+            };
+            d
+        }
+        "deck-narrow-long-model" => {
+            let mut d = load_demo("active", mode);
+            d.state_name = name.to_owned();
+            d.catalog = Some((
+                vec![demo_model(
+                    "Qwen3.8-27B-Instruct-256K-Q4_K_M-Speculative",
+                    serde_json::json!({"state": "loaded", "resident_wired_bytes": 21_400_000_000u64}),
+                )],
+                Some(256_000_000_000),
+                "Qwen3.8-27B-Instruct-256K-Q4_K_M-Speculative".to_owned(),
+            ));
+            d
+        }
+        "topbar-narrow-full-access" => {
+            let mut d = load_demo("active", mode);
+            d.state_name = name.to_owned();
+            d.permission_full_access = true;
+            d.branch_count = 3;
             d
         }
         "changes-3-open" | "changes-line-hover" | "changes-maximized" | "changes-apply-header"

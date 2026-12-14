@@ -133,6 +133,13 @@ pub struct InspectorDiffViewState<'a> {
     pub worktree_active: bool,
     pub has_team: bool,
     pub scroll_y: f32,
+    pub narrow: bool,
+    pub workspace_busy: bool,
+    pub hunk_revertable: Option<&'a BTreeMap<(String, usize), bool>>,
+    /// Active revert request: `(path, Some(hunk_idx) | None for file, started_ms)`.
+    pub pending_revert: Option<(&'a str, Option<usize>, u64)>,
+    /// File whose narrow `···` header action menu is expanded.
+    pub file_action_menu: Option<&'a str>,
 }
 
 /// Options controlling `render_diff_file_card` across Changes drawer, Member Peek, and Work Stream.
@@ -146,6 +153,12 @@ pub struct DiffCardRenderOpts<'a> {
     pub hovered_hit_id: Option<&'a str>,
     pub focused_line: Option<(&'a str, usize)>,
     pub flash_line: Option<(&'a str, usize)>,
+    pub allow_revert: bool,
+    pub workspace_busy: bool,
+    pub hunk_revertable: Option<&'a BTreeMap<(String, usize), bool>>,
+    pub pending_revert: Option<(&'a str, Option<usize>, u64)>,
+    pub file_action_menu_open: bool,
+    pub now_ms: u64,
 }
 
 /// Measured scroll bounds emitted by `render_right_stage` for `Changes` and `MemberPeek`.
@@ -180,18 +193,25 @@ pub fn render_right_stage(
     scene.line(rect.x + 0.5, rect.y, rect.x + 0.5, rect.bottom(), pal.line, 1.0);
     block_hits(scene, rect, "inspector:bg");
 
-    // Draggable left edge handle
-    let edge_rect = Rect::new(rect.x - 3.0, rect.y, 6.0, rect.h);
-    scene.push_hit(HitRegion {
-        id: "inspector:divider".to_owned(),
-        rect: edge_rect,
-        cursor: CursorKind::ColResize,
-        action: "inspector:resize".to_owned(),
-        payload: String::new(),
-    });
+    // Draggable left edge handle (desktop docked mode only)
+    if !diff_state.narrow {
+        let edge_rect = Rect::new(rect.x - 3.0, rect.y, 6.0, rect.h);
+        scene.push_hit(HitRegion {
+            id: "inspector:divider".to_owned(),
+            rect: edge_rect,
+            cursor: CursorKind::ColResize,
+            action: "inspector:resize".to_owned(),
+            payload: String::new(),
+        });
+    }
 
-    // Unified Right Stage Header (`40px`) shared across Changes, MemberPeek, Map, and PluginPanel.
-    let head = Rect::new(rect.x, rect.y, rect.w, TOPBAR_H);
+    // Unified Right Stage Header (`40px` desktop, `44px` narrow)
+    let head_h = if diff_state.narrow {
+        crate::tokens::TOPBAR_H_NARROW
+    } else {
+        TOPBAR_H
+    };
+    let head = Rect::new(rect.x, rect.y, rect.w, head_h);
     scene.line(head.x, head.bottom() - 0.5, head.right(), head.bottom() - 0.5, pal.line, 1.0);
 
     let ui_tm = TypeRole::Ui.metrics();
@@ -200,34 +220,47 @@ pub fn render_right_stage(
     let lx = head.x + 17.0;
     let mut rx = head.right() - 6.0;
 
-    // Close button `[×]`
-    let close_rect = Rect::new(rx - 28.0, cy - 14.0, 28.0, 28.0);
-    draw_icon_btn(scene, pal, close_rect, IconId::X, "inspector:close");
-    rx = close_rect.x - 8.0;
+    // Close button `[×]` (`44×44` hit target on narrow, `28×28` on desktop)
+    if diff_state.narrow {
+        let close_hit = Rect::new(head.right() - 44.0, head.y, 44.0, 44.0);
+        let close_vis = Rect::new(close_hit.x + 8.0, close_hit.y + 8.0, 28.0, 28.0);
+        let motion = scene.motion("inspector:close");
+        if motion.hover > 0.0 {
+            scene.fill_rect(close_vis, pal.hover.faded(motion.hover), R_CHIP);
+        }
+        scene.mark_hit_styled("inspector:close");
+        scene.icon(IconId::X, Rect::new(close_vis.x + 6.0, close_vis.y + 6.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
+        hit(scene, close_hit, "inspector:close", "");
+        rx = close_hit.x - 4.0;
+    } else {
+        let close_rect = Rect::new(rx - 28.0, cy - 14.0, 28.0, 28.0);
+        draw_icon_btn(scene, pal, close_rect, IconId::X, "inspector:close");
+        rx = close_rect.x - 8.0;
 
-    // Maximize button
-    let max_rect = Rect::new(rx - 28.0, cy - 14.0, 28.0, 28.0);
-    draw_icon_btn(
-        scene,
-        pal,
-        max_rect,
-        if maximized { IconId::ChevRight } else { IconId::Maximize },
-        "inspector:maximize",
-    );
-    rx = max_rect.x - 8.0;
-
-    // Worktree header actions: 28x28 Copy patch icon + 24px Apply primary button (Changes only; MemberPeek puts them in sub-header)
-    if matches!(mode, RightStageMode::Changes) && diff_state.worktree_active {
-        rx = draw_apply_header_actions(
+        // Maximize button (desktop only)
+        let max_rect = Rect::new(rx - 28.0, cy - 14.0, 28.0, 28.0);
+        draw_icon_btn(
             scene,
             pal,
-            measurer,
-            rx,
-            cy,
-            "worktree:apply",
-            "worktree:copy_patch",
-            "",
+            max_rect,
+            if maximized { IconId::ChevRight } else { IconId::Maximize },
+            "inspector:maximize",
         );
+        rx = max_rect.x - 8.0;
+
+        // Worktree header actions: 28x28 Copy patch icon + 24px Apply primary button (desktop Changes only; narrow puts them in 40px sub-bar)
+        if matches!(mode, RightStageMode::Changes) && diff_state.worktree_active {
+            rx = draw_apply_header_actions(
+                scene,
+                pal,
+                measurer,
+                rx,
+                cy,
+                "worktree:apply",
+                "worktree:copy_patch",
+                "",
+            );
+        }
     }
 
     render_tabs(
@@ -311,9 +344,58 @@ pub fn render_right_stage(
             return metrics;
         }
         RightStageMode::Changes => {
-            let start_y = body.y + 16.0 - diff_state.scroll_y;
+            let changes_body = if diff_state.narrow && diff_state.worktree_active {
+                let sub = Rect::new(body.x, body.y, body.w, 40.0);
+                let sy = sub.y + 20.0;
+                let total_add: usize = changes.iter().map(|f| f.added).sum();
+                let total_del: usize = changes.iter().map(|f| f.removed).sum();
+                let mono_tm = TypeRole::Mono.metrics();
+                let mut sx = sub.x + 16.0;
+                let add_s = format!("+{total_add}");
+                let del_s = format!("−{total_del}");
+                scene.text(
+                    sx,
+                    sy - mono_tm.line_height * 0.5,
+                    &add_s,
+                    pal.green,
+                    mono_tm.size,
+                    mono_tm.line_height,
+                    true,
+                    FontWeight::Regular,
+                    false,
+                    None,
+                );
+                sx += measurer.measure_width(&add_s, mono_tm.size, true) + 6.0;
+                scene.text(
+                    sx,
+                    sy - mono_tm.line_height * 0.5,
+                    &del_s,
+                    pal.red,
+                    mono_tm.size,
+                    mono_tm.line_height,
+                    true,
+                    FontWeight::Regular,
+                    false,
+                    None,
+                );
+                let _ = draw_apply_header_actions(
+                    scene,
+                    pal,
+                    measurer,
+                    sub.right() - 10.0,
+                    sy,
+                    "worktree:apply",
+                    "worktree:copy_patch",
+                    "",
+                );
+                scene.line(sub.x, sub.bottom() - 0.5, sub.right(), sub.bottom() - 0.5, pal.line, 1.0);
+                Rect::new(body.x, sub.bottom(), body.w, (body.h - sub.h).max(0.0))
+            } else {
+                body
+            };
+            let start_y = changes_body.y + 16.0 - diff_state.scroll_y;
             let mut y = start_y;
-            let card_w = (body.w - 32.0).max(160.0);
+            let card_w = (changes_body.w - 32.0).max(160.0);
             let default_open = changes.len() <= 3;
             let mut diff_max_scroll_x = BTreeMap::new();
             for file in changes {
@@ -331,24 +413,30 @@ pub fn render_right_stage(
                     is_stream: false,
                     expanded,
                     full_expanded,
-                    narrow: false,
+                    narrow: diff_state.narrow,
                     scroll_x,
                     hovered_hit_id: diff_state.hovered_hit_id,
                     focused_line: diff_state.focused_line,
                     flash_line: diff_state.flash_line,
+                    allow_revert: true,
+                    workspace_busy: diff_state.workspace_busy,
+                    hunk_revertable: diff_state.hunk_revertable,
+                    pending_revert: diff_state.pending_revert,
+                    file_action_menu_open: diff_state.file_action_menu == Some(file.path.as_str()),
+                    now_ms,
                 };
-                let (next_y, max_x) = render_diff_file_card_measured(scene, pal, measurer, file, body.x + 16.0, y, card_w, &opts);
+                let (next_y, max_x) = render_diff_file_card_measured(scene, pal, measurer, file, changes_body.x + 16.0, y, card_w, &opts);
                 diff_max_scroll_x.insert(file.path.clone(), max_x);
                 y = next_y + 10.0;
             }
             if changes.is_empty() {
-                scene.text(body.x + 16.0, body.y + 16.0, "No modified files", pal.fg3, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
+                scene.text(changes_body.x + 16.0, changes_body.y + 16.0, "No modified files", pal.fg3, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
             }
             let max_scroll_y = if changes.is_empty() {
                 0.0
             } else {
                 let content_h = (y - start_y) + 22.0;
-                (content_h - body.h).max(0.0)
+                (content_h - changes_body.h).max(0.0)
             };
             scene.pop_clip();
             let _ = INSPECTOR_MAX_W;
@@ -746,11 +834,17 @@ fn render_member_peek_body(
             is_stream: false,
             expanded,
             full_expanded,
-            narrow: false,
+            narrow: diff_state.narrow,
             scroll_x,
             hovered_hit_id: diff_state.hovered_hit_id,
             focused_line: diff_state.focused_line,
             flash_line: diff_state.flash_line,
+            allow_revert: false,
+            workspace_busy: false,
+            hunk_revertable: None,
+            pending_revert: None,
+            file_action_menu_open: false,
+            now_ms,
         };
         let (next_y, max_x) = render_diff_file_card_measured(scene, pal, measurer, f, px, y, pw, &opts);
         diff_max_scroll_x.insert(f.path.clone(), max_x);
@@ -885,8 +979,15 @@ fn render_diff_file_card_measured(
         None,
     );
 
-    // Right stats & reserved 2x22 action slot
-    let slot_w = if opts.is_stream && opts.narrow { 22.0 } else { 46.0 };
+    // Right stats & reserved action slot (`22px` for collapsed narrow `···`, `46px` otherwise)
+    let can_revert_file = opts.allow_revert && file.has_revert;
+    let slot_w = if opts.narrow && (opts.is_stream || !opts.file_action_menu_open) {
+        22.0
+    } else if can_revert_file || !opts.narrow {
+        46.0
+    } else {
+        22.0
+    };
     let mut rx = card.right() - 8.0 - slot_w - 6.0;
     if file.binary {
         let bw = measurer.measure_width("binary", mono_tm.size, true);
@@ -998,25 +1099,53 @@ fn render_diff_file_card_measured(
     scene.mark_hit_styled(&head_id);
     hit(scene, head_r, head_action, &file.path);
 
-    // Reserved 2x22 action slot: `@` mention + optional `Undo` revert (no revert if no pre-image)
+    // Reserved 2x22 action slot: `@` mention + optional `Undo` revert (follows backend `can_revert`)
     let slot_rx = card.right() - 8.0;
     let mention_id = format!("diff:mention_file:{}", file.path);
     let revert_id = format!("diff:revert_file:{}", file.path);
+    let menu_id = format!("diff:file_menu:{}", file.path);
+    let file_pending_started = opts
+        .pending_revert
+        .and_then(|(p, h, started)| (p == file.path && h.is_none()).then_some(started));
     let header_hovered = opts.hovered_hit_id.is_some_and(|id| {
-        id == head_id || id == mention_id || id == revert_id
+        id == head_id || id == mention_id || id == revert_id || id == menu_id
     }) || scene.motion(&head_id).hover > 0.0
         || scene.motion(&mention_id).hover > 0.0
         || scene.motion(&revert_id).hover > 0.0;
+    let file_revert_hovered = can_revert_file
+        && !opts.workspace_busy
+        && file_pending_started.is_none()
+        && (opts.hovered_hit_id == Some(revert_id.as_str())
+            || scene.motion(&revert_id).hover > 0.0);
 
-    if !(opts.is_stream && opts.narrow) {
+    if opts.narrow && !opts.is_stream && can_revert_file && !opts.file_action_menu_open {
+        let menu_r = Rect::new(slot_rx - 22.0, cy - 11.0, 22.0, 22.0);
+        let mm = scene.motion(&menu_id);
+        if mm.hover > 0.0 {
+            scene.fill_rect(menu_r, pal.hover.faded(mm.hover), R_CHIP);
+        }
+        scene.icon(
+            IconId::More,
+            Rect::new(menu_r.x + 4.0, cy - 7.0, 14.0, 14.0),
+            pal.fg2,
+            ICON_STROKE,
+        );
+        scene.mark_hit_styled(&menu_id);
+        hit(scene, menu_r, "diff:file_menu", &file.path);
+    } else if !(opts.is_stream && opts.narrow) {
+        // On narrow viewports, a non-revertable file has only `@`, so show it directly without a 1-item `···` menu.
+        let show_actions = header_hovered
+            || opts.file_action_menu_open
+            || file_pending_started.is_some()
+            || (opts.narrow && !opts.is_stream && !can_revert_file);
         let revert_r = Rect::new(slot_rx - 22.0, cy - 11.0, 22.0, 22.0);
-        let mention_x = if file.has_revert {
+        let mention_x = if can_revert_file {
             revert_r.x - 2.0 - 22.0
         } else {
             slot_rx - 22.0
         };
         let mention_r = Rect::new(mention_x, cy - 11.0, 22.0, 22.0);
-        if header_hovered {
+        if show_actions {
             let mm = scene.motion(&mention_id);
             if mm.hover > 0.0 {
                 scene.fill_rect(mention_r, pal.hover.faded(mm.hover), R_CHIP);
@@ -1031,25 +1160,50 @@ fn render_diff_file_card_measured(
         scene.mark_hit_styled(&mention_id);
         hit_with_tooltip(scene, mention_r, "diff:mention_file", &file.path, "Mention file", Some("@"));
 
-        if file.has_revert {
-            if header_hovered {
-                let rm = scene.motion(&revert_id);
-                if rm.hover > 0.0 {
-                    scene.fill_rect(revert_r, pal.hover.faded(rm.hover), R_CHIP);
+        if can_revert_file {
+            if let Some(started_ms) = file_pending_started {
+                if opts.now_ms.saturating_sub(started_ms) >= 150 {
+                    let phase = ((opts.now_ms as f32 / 900.0) * 360.0) % 360.0;
+                    scene.spinner(revert_r.x + 11.0, cy, 5.0, pal.accent, phase);
+                } else {
+                    scene.icon(
+                        IconId::Undo,
+                        Rect::new(revert_r.x + 4.0, cy - 7.0, 14.0, 14.0),
+                        pal.fg2.faded(0.4),
+                        ICON_STROKE,
+                    );
                 }
-                scene.icon(
-                    IconId::Undo,
-                    Rect::new(revert_r.x + 4.0, cy - 7.0, 14.0, 14.0),
-                    pal.fg2,
-                    ICON_STROKE,
-                );
+            } else if opts.workspace_busy {
+                if show_actions {
+                    scene.icon(
+                        IconId::Undo,
+                        Rect::new(revert_r.x + 4.0, cy - 7.0, 14.0, 14.0),
+                        pal.fg2.faded(0.4),
+                        ICON_STROKE,
+                    );
+                }
+                crate::ui::inert_with_tooltip(scene, revert_r, &revert_id, &revert_id, "Running");
+            } else {
+                if show_actions {
+                    let rm = scene.motion(&revert_id);
+                    if rm.hover > 0.0 || file_revert_hovered {
+                        scene.fill_rect(revert_r, pal.hover.faded(rm.hover.max(if file_revert_hovered { 1.0 } else { 0.0 })), R_CHIP);
+                    }
+                    scene.icon(
+                        IconId::Undo,
+                        Rect::new(revert_r.x + 4.0, cy - 7.0, 14.0, 14.0),
+                        if file_revert_hovered { pal.fg1 } else { pal.fg2 },
+                        ICON_STROKE,
+                    );
+                }
+                scene.mark_hit_styled(&revert_id);
+                hit_with_tooltip(scene, revert_r, "diff:revert_file", &file.path, "Revert file", Some("z"));
             }
-            scene.mark_hit_styled(&revert_id);
-            hit_with_tooltip(scene, revert_r, "diff:revert_file", &file.path, "Revert file", Some("z"));
         }
     }
 
     let mut max_scroll_x = 0.0_f32;
+    let mut footer_range_bar = false;
     if body_h > 0.0 {
         let code_rect = Rect::new(card.x + 1.0, card.y + head_h, card.w - 2.0, body_h);
         if foot_h == 0.0 {
@@ -1074,6 +1228,9 @@ fn render_diff_file_card_measured(
         );
 
         let mut ly = card.y + head_h + 4.0;
+        let mut cur_hunk_idx = 0usize;
+        // `(hunk_idx, first_y, last_bottom, any_line_hovered_or_focused)`
+        let mut hunk_spans: Vec<(usize, f32, f32, bool)> = Vec::new();
         for (idx, line) in visible_lines.iter().enumerate() {
             if line.is_hunk_sep {
                 let sep_w = measurer.measure_width("⋯", meta_tm.size, true);
@@ -1090,6 +1247,7 @@ fn render_diff_file_card_measured(
                     None,
                 );
                 ly += 12.0;
+                cur_hunk_idx += 1;
                 continue;
             }
             let row_h = if foot_h == 0.0 && idx + 1 == visible_lines.len() {
@@ -1099,14 +1257,25 @@ fn render_diff_file_card_measured(
             };
             let row_r = Rect::new(code_rect.x, ly, code_rect.w, row_h);
             let line_hit_id = format!("diff:line:{}:{idx}", file.path);
+            let hunk_pending = opts
+                .pending_revert
+                .is_some_and(|(p, h, _)| p == file.path && (h.is_none() || h == Some(cur_hunk_idx)));
             let is_hovered = !opts.is_stream
+                && !hunk_pending
                 && (opts.hovered_hit_id == Some(line_hit_id.as_str())
                     || scene.motion(&line_hit_id).hover > 0.0);
-            let is_focused = !opts.is_stream && opts.focused_line == Some((file.path.as_str(), idx));
+            let is_focused = !opts.is_stream && !hunk_pending && opts.focused_line == Some((file.path.as_str(), idx));
             let is_flashing = !opts.is_stream
                 && line
                     .line_no
                     .is_some_and(|no| opts.flash_line == Some((file.path.as_str(), no)));
+
+            if let Some(last) = hunk_spans.last_mut().filter(|s| s.0 == cur_hunk_idx) {
+                last.2 = ly + row_h;
+                last.3 |= is_hovered || is_focused;
+            } else {
+                hunk_spans.push((cur_hunk_idx, ly, ly + row_h, is_hovered || is_focused));
+            }
 
             if line.sign == '+' {
                 scene.fill_rect(row_r, pal.add_bg, 0.0);
@@ -1180,17 +1349,34 @@ fn render_diff_file_card_measured(
             max_scroll_x = max_scroll_x.max((line_w + 16.0 - code_clip.w).max(0.0));
             scene.pop_clip();
 
-            if !opts.is_stream
+            if hunk_pending {
+                // Dim pending hunk rows to 40% visual contrast and suppress all hits.
+                scene.fill_rect(row_r, pal.well.faded(0.6), 0.0);
+            } else if !opts.is_stream
                 && let Some(no) = line.line_no
             {
                 scene.mark_hit_styled(&line_hit_id);
-                scene.push_hit(HitRegion {
-                    id: line_hit_id,
-                    rect: row_r,
-                    cursor: CursorKind::Pointer,
-                    action: "diff:mention_line".to_owned(),
-                    payload: format!("{}:{no}", file.path),
-                });
+                if opts.narrow {
+                    scene.push_hit(HitRegion {
+                        id: line_hit_id,
+                        rect: row_r,
+                        cursor: CursorKind::Pointer,
+                        action: "diff:focus_line".to_owned(),
+                        payload: format!("{}:{idx}", file.path),
+                    });
+                    if is_focused {
+                        let gutter_r = Rect::new(code_rect.x, ly, num_col_w, row_h);
+                        hit(scene, gutter_r, "diff:mention_line", format!("{}:{no}", file.path));
+                    }
+                } else {
+                    scene.push_hit(HitRegion {
+                        id: line_hit_id,
+                        rect: row_r,
+                        cursor: CursorKind::Pointer,
+                        action: "diff:mention_line".to_owned(),
+                        payload: format!("{}:{no}", file.path),
+                    });
+                }
             }
             ly += 20.0;
         }
@@ -1199,6 +1385,115 @@ fn render_diff_file_card_measured(
             pal.well.faded(0.0),
             pal.well,
         );
+
+        // 2px `accent` range bar for hovered file-level revert button (inset above bottom-left corner radius)
+        if file_revert_hovered {
+            let bar_h = if foot_h > 0.0 {
+                footer_range_bar = true;
+                code_rect.h
+            } else {
+                (code_rect.h - (R_CARD - 2.0)).max(1.0)
+            };
+            scene.fill_rect(Rect::new(code_rect.x, code_rect.y, 2.0, bar_h), pal.accent, 0.0);
+        }
+
+        // Per-hunk revert button (pushed after line hits so it wins over line click)
+        let last_visible_hunk_continues = foot_h > 0.0
+            && file
+                .preview_lines
+                .get(shown_count)
+                .is_some_and(|next| !next.is_hunk_sep);
+        let last_visible_hunk_idx = hunk_spans.last().map(|s| s.0);
+        if opts.allow_revert && !file.binary {
+            for &(hunk_idx, first_y, last_bottom, hunk_active) in &hunk_spans {
+                let can_revert_hunk = opts
+                    .hunk_revertable
+                    .is_some_and(|m| m.get(&(file.path.clone(), hunk_idx)).copied().unwrap_or(false));
+                if !can_revert_hunk {
+                    continue;
+                }
+                let hunk_btn_id = format!("diff:revert_hunk:{}:{hunk_idx}", file.path);
+                let hunk_btn_r = Rect::new(code_rect.right() - 8.0 - 20.0, first_y, 20.0, 20.0);
+                let hunk_pending_started = opts.pending_revert.and_then(|(p, h, started)| {
+                    (p == file.path && h == Some(hunk_idx)).then_some(started)
+                });
+                let btn_hovered = opts.hovered_hit_id == Some(hunk_btn_id.as_str())
+                    || scene.motion(&hunk_btn_id).hover > 0.0;
+                let show_btn = hunk_active || btn_hovered || hunk_pending_started.is_some();
+
+                if btn_hovered && !opts.workspace_busy && hunk_pending_started.is_none() {
+                    let extends_footer = last_visible_hunk_continues
+                        && last_visible_hunk_idx == Some(hunk_idx);
+                    let bar_bottom = if extends_footer {
+                        footer_range_bar = true;
+                        code_rect.bottom()
+                    } else if foot_h == 0.0 && last_visible_hunk_idx == Some(hunk_idx) {
+                        last_bottom.min(code_rect.bottom() - (R_CARD - 2.0))
+                    } else {
+                        last_bottom
+                    };
+                    scene.fill_rect(
+                        Rect::new(code_rect.x, first_y, 2.0, (bar_bottom - first_y).max(1.0)),
+                        pal.accent,
+                        0.0,
+                    );
+                }
+
+                if show_btn {
+                    if let Some(started_ms) = hunk_pending_started {
+                        scene.fill_rect(hunk_btn_r, pal.raised, 5.0);
+                        scene.stroke_rect(hunk_btn_r, pal.line2, 1.0, 5.0, false);
+                        if opts.now_ms.saturating_sub(started_ms) >= 150 {
+                            let phase = ((opts.now_ms as f32 / 900.0) * 360.0) % 360.0;
+                            scene.spinner(hunk_btn_r.x + 10.0, hunk_btn_r.y + 10.0, 4.5, pal.accent, phase);
+                        } else {
+                            scene.icon(
+                                IconId::Undo,
+                                Rect::new(hunk_btn_r.x + 4.0, hunk_btn_r.y + 4.0, 12.0, 12.0),
+                                pal.fg2.faded(0.4),
+                                ICON_STROKE,
+                            );
+                        }
+                    } else if opts.workspace_busy {
+                        scene.fill_rect(hunk_btn_r, pal.raised.faded(0.4), 5.0);
+                        scene.stroke_rect(hunk_btn_r, pal.line2.faded(0.4), 1.0, 5.0, false);
+                        scene.icon(
+                            IconId::Undo,
+                            Rect::new(hunk_btn_r.x + 4.0, hunk_btn_r.y + 4.0, 12.0, 12.0),
+                            pal.fg2.faded(0.4),
+                            ICON_STROKE,
+                        );
+                        crate::ui::inert_with_tooltip(scene, hunk_btn_r, &hunk_btn_id, &hunk_btn_id, "Running");
+                    } else {
+                        scene.fill_rect(hunk_btn_r, pal.raised, 5.0);
+                        let bm = scene.motion(&hunk_btn_id);
+                        if bm.hover > 0.0 || btn_hovered {
+                            scene.fill_rect(
+                                hunk_btn_r,
+                                pal.hover.faded(bm.hover.max(if btn_hovered { 1.0 } else { 0.0 })),
+                                5.0,
+                            );
+                        }
+                        scene.stroke_rect(hunk_btn_r, pal.line2, 1.0, 5.0, false);
+                        scene.icon(
+                            IconId::Undo,
+                            Rect::new(hunk_btn_r.x + 4.0, hunk_btn_r.y + 4.0, 12.0, 12.0),
+                            if btn_hovered { pal.fg1 } else { pal.fg2 },
+                            ICON_STROKE,
+                        );
+                        scene.mark_hit_styled(&hunk_btn_id);
+                        hit_with_tooltip(
+                            scene,
+                            hunk_btn_r,
+                            "diff:revert_hunk",
+                            format!("{}:{hunk_idx}", file.path),
+                            "Revert hunk",
+                            Some("z"),
+                        );
+                    }
+                }
+            }
+        }
         scene.pop_clip();
     }
 
@@ -1208,6 +1503,10 @@ fn render_diff_file_card_measured(
         let inner_r = (R_CARD - 1.0).max(0.0);
         scene.fill_rect(foot_r, pal.well, inner_r);
         scene.fill_rect(Rect::new(foot_r.x, foot_r.y, foot_r.w, inner_r.min(foot_r.h)), pal.well, 0.0);
+        if footer_range_bar {
+            let bar_h = (foot_r.h - (R_CARD - 2.0)).max(1.0);
+            scene.fill_rect(Rect::new(foot_r.x, foot_r.y, 2.0, bar_h), pal.accent, 0.0);
+        }
         scene.icon(
             IconId::ChevDown,
             Rect::new(card.x + 44.0, fy + 7.0, 12.0, 12.0),
@@ -1662,4 +1961,160 @@ pub fn render_archive_worktree_dialog(
     scene.text(disc_r.x + 14.0, by + 5.0, disc_lbl, pal.red, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
     hit(scene, disc_r, "worktree:archive_discard", "");
     scene.set_layer(vf_gpui::scene::LayerId::Content);
+}
+
+/// Ring 0 confirmation shown only when the kernel cannot record an undo snapshot for a revert.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IrreversibleRevertDialog {
+    pub session_uid: String,
+    pub hunk_idx: Option<usize>,
+    pub request: vf_harness_proto::workspace::RevertDiffRequest,
+    pub opened_at_ms: u64,
+    pub hint_until_ms: Option<u64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_irreversible_revert_dialog(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    dlg: &IrreversibleRevertDialog,
+    scrim: vf_gpui::theme::Color,
+    now_ms: u64,
+    vw: f32,
+    vh: f32,
+    keys: Keycaps,
+) {
+    let prev = scene.layer();
+    scene.set_layer(vf_gpui::scene::LayerId::Overlay);
+    scene.fill_rect(Rect::new(0.0, 0.0, vw, vh), scrim, 0.0);
+    block_hits(scene, Rect::new(0.0, 0.0, vw, vh), "dialog:surface");
+
+    let ui_tm = TypeRole::Ui.metrics();
+    let meta_tm = TypeRole::mono_meta();
+    let w = 420.0_f32.min((vw - 32.0).max(280.0));
+    let show_hint = dlg.hint_until_ms.is_some_and(|u| now_ms < u);
+    let h = if show_hint { 150.0 } else { 130.0 };
+    let r = Rect::new((vw - w) * 0.5, (vh - h) * 0.5, w, h);
+    scene.shadow(r, 12.0, 12.0, 32.0, pal.shadow_float);
+    scene.fill_rect(r, pal.raised, 12.0);
+    scene.stroke_rect(r, pal.line2, 1.0, 12.0, false);
+
+    let raw_path = match &dlg.request {
+        vf_harness_proto::workspace::RevertDiffRequest::File { path, .. }
+        | vf_harness_proto::workspace::RevertDiffRequest::Hunk { path, .. } => path.as_str(),
+    };
+    let prefix_w = measurer.measure_weighted("Revert ?", 15.0, false, FontWeight::Semibold);
+    let path_max_w = (w - 40.0 - prefix_w).max(60.0);
+    let (dir, name) = truncate_diff_path(measurer, raw_path, 15.0, path_max_w);
+    let title = format!("Revert {dir}{name}?");
+    scene.text(
+        r.x + 20.0,
+        r.y + 18.0,
+        &title,
+        pal.fg1,
+        15.0,
+        22.0,
+        false,
+        FontWeight::Semibold,
+        false,
+        Some(w - 40.0),
+    );
+    scene.text(
+        r.x + 20.0,
+        r.y + 46.0,
+        "This cannot be undone.",
+        pal.fg2,
+        ui_tm.size,
+        ui_tm.line_height,
+        false,
+        FontWeight::Regular,
+        false,
+        None,
+    );
+
+    let by = r.bottom() - if show_hint { 62.0 } else { 44.0 };
+    let white = vf_gpui::theme::Color::rgb(255, 255, 255);
+    let armed = now_ms.saturating_sub(dlg.opened_at_ms) >= 500;
+    let confirm_key = keys.chord("Mod+Enter");
+    let kbd_w = measurer.measure_width(&confirm_key, meta_tm.size, true) + 8.0;
+    let rev_lbl_w = measurer.measure_weighted("Revert", ui_tm.size, false, FontWeight::Medium);
+    let rev_w = 14.0 + rev_lbl_w + 8.0 + kbd_w + 10.0;
+    let rev_r = Rect::new(r.right() - 20.0 - rev_w, by, rev_w, 28.0);
+    scene.fill_rect(
+        rev_r,
+        if armed { pal.accent_bg } else { pal.accent_bg.faded(0.55) },
+        R_CHIP,
+    );
+    scene.text(
+        rev_r.x + 14.0,
+        by + 5.0,
+        "Revert",
+        white,
+        ui_tm.size,
+        ui_tm.line_height,
+        false,
+        FontWeight::Medium,
+        false,
+        None,
+    );
+    let kr = Rect::new(rev_r.x + 14.0 + rev_lbl_w + 8.0, by + 5.5, kbd_w, 17.0);
+    scene.stroke_rect(kr, white.faded(0.32), 1.0, 4.0, false);
+    scene.text(
+        kr.x + 4.0,
+        by + 6.0,
+        &confirm_key,
+        white.faded(0.85),
+        meta_tm.size,
+        meta_tm.line_height,
+        true,
+        FontWeight::Regular,
+        false,
+        None,
+    );
+    if armed {
+        hit_styled(
+            scene,
+            rev_r,
+            "diff:revert_confirm_apply",
+            "",
+            HitHoverStyle::Solid { radius: R_CHIP },
+        );
+    }
+
+    let cancel_w = 14.0 + measurer.measure_width("Cancel", ui_tm.size, false) + 14.0;
+    let cancel_r = Rect::new(rev_r.x - 8.0 - cancel_w, by, cancel_w, 28.0);
+    scene.stroke_rect(cancel_r, pal.line2, 1.0, R_CHIP, false);
+    scene.text(
+        cancel_r.x + 14.0,
+        by + 5.0,
+        "Cancel",
+        pal.fg1,
+        ui_tm.size,
+        ui_tm.line_height,
+        false,
+        FontWeight::Regular,
+        false,
+        None,
+    );
+    hit(scene, cancel_r, "diff:revert_confirm_cancel", "");
+
+    if show_hint {
+        let hint = format!("Press {confirm_key} to confirm");
+        let hw = measurer.measure_width(&hint, meta_tm.size, false);
+        scene.text(
+            r.right() - 20.0 - hw,
+            by + 34.0,
+            &hint,
+            pal.fg2,
+            meta_tm.size,
+            meta_tm.line_height,
+            false,
+            FontWeight::Regular,
+            false,
+            None,
+        );
+    }
+
+    scene.set_layer(prev);
 }

@@ -85,7 +85,8 @@ pub fn render_workbench_frame(
         }
     };
     let map_popover_open = matches!(active_right, RightStageMode::Map);
-    let right_open = !narrow && !matches!(active_right, RightStageMode::Closed | RightStageMode::Map);
+    let right_drawer_open = active_right.is_drawer();
+    let right_open = !narrow && right_drawer_open;
     let right_w = if right_open {
         if app.inspector_maximized {
             (vw - left_w - 320.0).max(INSPECTOR_DEFAULT_W)
@@ -100,7 +101,8 @@ pub fn render_workbench_frame(
         || app.approval_dialog_open
         || app.rollback.is_some()
         || app.apply_dialog.is_some()
-        || app.archive_worktree_dialog.is_some();
+        || app.archive_worktree_dialog.is_some()
+        || app.irreversible_revert_dialog.is_some();
     let palette_open = {
         #[cfg(feature = "visual-fixture")]
         {
@@ -117,7 +119,8 @@ pub fn render_workbench_frame(
         || app.shortcuts_open
         || app.create_team_dialog.open
         || app.copy_member_dialog.open
-        || (narrow && app.panels.drawer_left_open);
+        || (narrow && app.panels.drawer_left_open)
+        || (narrow && right_drawer_open);
     // Until the branch snapshot arrives there is no session to send to, so the composer takes no
     // input instead of dropping it.
     let composer_blocked = overlay_obscuring || app.address_loading;
@@ -283,7 +286,80 @@ pub fn render_workbench_frame(
         &mut scene,
     );
 
-    // On-demand Right Stage (below Topbar, slides smoothly on open & close)
+    // Shared diff revert metadata for both docked desktop and narrow overlay Right Stage.
+    let hunk_revertable_map = {
+        #[cfg(feature = "visual-fixture")]
+        if app.demo.active {
+            if !app.demo.hunk_revertable.is_empty() {
+                app.demo.hunk_revertable.clone()
+            } else {
+                let mut m = std::collections::BTreeMap::new();
+                for f in &changed_files {
+                    if !f.binary && f.has_revert {
+                        let hunks = f.preview_lines.iter().filter(|l| l.is_hunk_sep).count() + 1;
+                        for hi in 0..hunks {
+                            m.insert((f.path.clone(), hi), true);
+                        }
+                    }
+                }
+                m
+            }
+        } else {
+            app.state
+                .workspace_diff
+                .as_ref()
+                .map(crate::bridge::hunk_revertable_map)
+                .unwrap_or_default()
+        }
+        #[cfg(not(feature = "visual-fixture"))]
+        {
+            app.state
+                .workspace_diff
+                .as_ref()
+                .map(crate::bridge::hunk_revertable_map)
+                .unwrap_or_default()
+        }
+    };
+    let diff_workspace_busy = {
+        #[cfg(feature = "visual-fixture")]
+        if app.demo.active {
+            app.demo.workspace_busy
+        } else {
+            app.run_busy()
+                || app
+                    .state
+                    .workspace_diff
+                    .as_ref()
+                    .is_some_and(|d| d.workspace_busy)
+        }
+        #[cfg(not(feature = "visual-fixture"))]
+        {
+            app.run_busy()
+                || app
+                    .state
+                    .workspace_diff
+                    .as_ref()
+                    .is_some_and(|d| d.workspace_busy)
+        }
+    };
+    let diff_pending_revert: Option<(String, Option<usize>, u64)> = {
+        #[cfg(feature = "visual-fixture")]
+        if app.demo.active {
+            app.demo.pending_revert.clone()
+        } else {
+            app.pending_diff_revert
+                .as_ref()
+                .map(|p| (p.path.clone(), p.hunk_idx, p.started_ms))
+        }
+        #[cfg(not(feature = "visual-fixture"))]
+        {
+            app.pending_diff_revert
+                .as_ref()
+                .map(|p| (p.path.clone(), p.hunk_idx, p.started_ms))
+        }
+    };
+
+    // On-demand Right Stage (below Topbar on wide viewports; slides smoothly on open & close)
     let drawer_target_w = if app.inspector_maximized {
         (vw - left_w - 320.0).max(INSPECTOR_DEFAULT_W)
     } else {
@@ -342,11 +418,24 @@ pub fn render_workbench_frame(
             RightStageMode::MemberPeek { session_uid } => Some(session_uid.as_str()),
             _ => None,
         };
-        let members = app
-            .team
-            .as_ref()
-            .map(|t| crate::bridge::build_bento_agents(t, peeked))
-            .unwrap_or_default();
+        let members = {
+            #[cfg(feature = "visual-fixture")]
+            if app.demo.active && !app.demo.bento.is_empty() {
+                app.demo.bento.clone()
+            } else {
+                app.team
+                    .as_ref()
+                    .map(|t| crate::bridge::build_bento_agents(t, peeked))
+                    .unwrap_or_default()
+            }
+            #[cfg(not(feature = "visual-fixture"))]
+            {
+                app.team
+                    .as_ref()
+                    .map(|t| crate::bridge::build_bento_agents(t, peeked))
+                    .unwrap_or_default()
+            }
+        };
         let slide_dx = (1.0 - drawer_t) * drawer_target_w;
         let flash_line = app.mention_flash.as_ref().and_then(|(p, line, started)| {
             (app.now_ms.saturating_sub(*started) < 120).then_some((p.as_str(), *line))
@@ -371,6 +460,13 @@ pub fn render_workbench_frame(
             worktree_active,
             has_team,
             scroll_y: app.diff_scroll_y,
+            narrow: false,
+            workspace_busy: diff_workspace_busy,
+            hunk_revertable: Some(&hunk_revertable_map),
+            pending_revert: diff_pending_revert
+                .as_ref()
+                .map(|(p, h, s)| (p.as_str(), *h, *s)),
+            file_action_menu: None,
         };
         let right_metrics = render_right_stage(
             &mut scene,
@@ -388,7 +484,7 @@ pub fn render_workbench_frame(
             &diff_state,
         );
         app.right_stage_metrics = right_metrics;
-    } else {
+    } else if !narrow {
         app.right_stage_metrics = crate::inspector::RightStageMetrics::default();
     }
 
@@ -692,8 +788,10 @@ pub fn render_workbench_frame(
         crate::stream::render_deferred_split_menu(&mut scene, &pal, &measurer, &app.fold, keys);
     }
 
-    // Narrow drawer rail
+    // Narrow left drawer rail (`Overlay` layer, restores previous layer on exit)
     if narrow && app.panels.drawer_left_open {
+        let prev_layer = scene.layer();
+        scene.set_layer(vf_gpui::scene::LayerId::Overlay);
         scene.fill_rect(Rect::new(0.0, 0.0, vw, vh), pal.scrim, 0.0);
         render_run_rail(
             &mut scene,
@@ -709,6 +807,170 @@ pub fn render_workbench_frame(
             true,
             keys,
         );
+        scene.set_layer(prev_layer);
+    }
+
+    // Narrow right stage slide-in overlay drawer (`<900px`, single source of truth: `right_drawer_open`)
+    let narrow_drawer_t = {
+        #[cfg(feature = "visual-fixture")]
+        let demo_t = if app.demo.active { app.demo.drawer_progress } else { None };
+        #[cfg(not(feature = "visual-fixture"))]
+        let demo_t: Option<f32> = None;
+
+        if let Some(t) = demo_t {
+            if narrow { t.clamp(0.0, 1.0) } else { 0.0 }
+        } else if narrow && (right_drawer_open || app.drawer_anim.is_active(app.now_ms, app.reduced_motion)) {
+            app.drawer_anim.progress(right_drawer_open, app.now_ms, app.reduced_motion)
+        } else {
+            0.0
+        }
+    };
+    if narrow && (right_drawer_open || narrow_drawer_t > 0.001) {
+        let prev_layer = scene.layer();
+        scene.set_layer(vf_gpui::scene::LayerId::Overlay);
+        scene.fill_rect(Rect::new(0.0, 0.0, vw, vh), pal.scrim.faded(narrow_drawer_t), 0.0);
+        if right_drawer_open {
+            scene.push_hit(vf_gpui::input::HitRegion {
+                id: "inspector:scrim".to_owned(),
+                rect: Rect::new(0.0, 0.0, vw, vh),
+                cursor: vf_gpui::input::CursorKind::Default,
+                action: "inspector:scrim".to_owned(),
+                payload: String::new(),
+            });
+        }
+        let peek_data = {
+            #[cfg(feature = "visual-fixture")]
+            if app.demo.active {
+                app.demo.peek.clone()
+            } else if let RightStageMode::MemberPeek { session_uid } = &active_right {
+                app.team
+                    .as_ref()
+                    .and_then(|t| build_member_peek(t, session_uid))
+            } else {
+                None
+            }
+            #[cfg(not(feature = "visual-fixture"))]
+            if let RightStageMode::MemberPeek { session_uid } = &active_right {
+                app.team
+                    .as_ref()
+                    .and_then(|t| build_member_peek(t, session_uid))
+            } else {
+                None
+            }
+        };
+        if right_drawer_open {
+            app.last_drawer_mode = active_right.clone();
+        }
+        let render_mode = if right_drawer_open {
+            active_right.clone()
+        } else {
+            app.last_drawer_mode.clone()
+        };
+        let details = if matches!(render_mode, RightStageMode::Details) {
+            crate::bridge::build_session_details(&app.state, &app.current_workspace().unwrap_or_default())
+        } else {
+            Vec::new()
+        };
+        let trail = if matches!(render_mode, RightStageMode::Trail) {
+            crate::bridge::build_trail(&app.state)
+        } else {
+            Vec::new()
+        };
+        let peeked = match &render_mode {
+            RightStageMode::MemberPeek { session_uid } => Some(session_uid.as_str()),
+            _ => None,
+        };
+        let members = {
+            #[cfg(feature = "visual-fixture")]
+            if app.demo.active && !app.demo.bento.is_empty() {
+                app.demo.bento.clone()
+            } else {
+                app.team
+                    .as_ref()
+                    .map(|t| crate::bridge::build_bento_agents(t, peeked))
+                    .unwrap_or_default()
+            }
+            #[cfg(not(feature = "visual-fixture"))]
+            {
+                app.team
+                    .as_ref()
+                    .map(|t| crate::bridge::build_bento_agents(t, peeked))
+                    .unwrap_or_default()
+            }
+        };
+        let drawer_w = (vw - 44.0).min(INSPECTOR_DEFAULT_W).max(240.0);
+        let slide_dx = (1.0 - narrow_drawer_t) * drawer_w;
+        let drawer_rect = Rect::new(vw - drawer_w + slide_dx, 0.0, drawer_w, vh);
+        let flash_line = app.mention_flash.as_ref().and_then(|(p, line, started)| {
+            (app.now_ms.saturating_sub(*started) < 120).then_some((p.as_str(), *line))
+        });
+        let focused_line = app
+            .focused_diff_line
+            .as_ref()
+            .map(|(p, idx)| (p.as_str(), *idx));
+        let worktree_active = app
+            .state
+            .worktree_info
+            .as_ref()
+            .is_some_and(|w| w.kind == vf_harness_proto::workspace::IsolationKind::Worktree);
+        let diff_state = crate::inspector::InspectorDiffViewState {
+            expanded_diffs: Some(&app.expanded_diffs),
+            collapsed_diffs: Some(&app.collapsed_diffs),
+            full_diffs: Some(&app.full_diffs),
+            diff_scroll_x: Some(&app.diff_scroll_x),
+            hovered_hit_id: app.hovered_hit_id.as_deref(),
+            focused_line,
+            flash_line,
+            worktree_active,
+            has_team,
+            scroll_y: app.diff_scroll_y,
+            narrow: true,
+            workspace_busy: diff_workspace_busy,
+            hunk_revertable: Some(&hunk_revertable_map),
+            pending_revert: diff_pending_revert
+                .as_ref()
+                .map(|(p, h, s)| (p.as_str(), *h, *s)),
+            file_action_menu: app.file_action_menu.as_deref(),
+        };
+        if right_drawer_open {
+            app.right_stage_metrics = render_right_stage(
+                &mut scene,
+                &pal,
+                &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+                &render_mode,
+                drawer_rect,
+                &changed_files,
+                peek_data.as_ref(),
+                &trail,
+                &members,
+                &details,
+                app.now_ms,
+                false,
+                &diff_state,
+            );
+        } else {
+            scene.with_hits_inert(|scene| {
+                let _ = render_right_stage(
+                    scene,
+                    &pal,
+                    &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+                    &render_mode,
+                    drawer_rect,
+                    &changed_files,
+                    peek_data.as_ref(),
+                    &trail,
+                    &members,
+                    &details,
+                    app.now_ms,
+                    false,
+                    &diff_state,
+                );
+            });
+            app.right_stage_metrics = crate::inspector::RightStageMetrics::default();
+        }
+        scene.set_layer(prev_layer);
+    } else if narrow {
+        app.right_stage_metrics = crate::inspector::RightStageMetrics::default();
     }
 
     // Floating Branch Map popover below topbar branch chip (`2026-x-map-light.png`)
@@ -833,7 +1095,19 @@ pub fn render_workbench_frame(
     }
 
     // Security / Rollback / Worktree / Team dialogs
-    if let Some(dlg) = app.apply_dialog.as_ref() {
+    if let Some(dlg) = app.irreversible_revert_dialog.as_ref() {
+        crate::inspector::render_irreversible_revert_dialog(
+            &mut scene,
+            &pal,
+            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            dlg,
+            app.theme.scrim(app.mode),
+            app.now_ms,
+            vw,
+            vh,
+            keys,
+        );
+    } else if let Some(dlg) = app.apply_dialog.as_ref() {
         crate::inspector::render_apply_preflight_dialog(
             &mut scene,
             &pal,
@@ -885,8 +1159,10 @@ pub fn render_workbench_frame(
         );
     }
 
-    // Top-right safe-slot Toast (never overlaps first prompt message!). A toast with `Undo` takes
-    // the slot over a plain one.
+    // Top-right safe-slot Toast (never overlaps first prompt message or docked/narrow drawer controls).
+    // A toast with `Undo` takes the slot over a plain one.
+    let toast_stage_right = stage.right();
+    let toast_narrow_drawer = narrow && right_drawer_open;
     if let Some(toast) = &app.undo_toast {
         let action = crate::state::ToastAction {
             label: toast.action_label.clone(),
@@ -899,9 +1175,13 @@ pub fn render_workbench_frame(
             &pal,
             &crate::browser_measure::LiveMeasurer::new(&app.measurer),
             &toast.text,
+            toast.tone,
             Some(&action),
             vw,
+            vh,
             topbar_h,
+            toast_stage_right,
+            toast_narrow_drawer,
         );
     } else if let Some(toast) = &app.state.toast {
         render_top_right_toast(
@@ -909,9 +1189,13 @@ pub fn render_workbench_frame(
             &pal,
             &crate::browser_measure::LiveMeasurer::new(&app.measurer),
             &toast.text,
+            toast.tone,
             app.state.toast_action.as_ref(),
             vw,
+            vh,
             topbar_h,
+            toast_stage_right,
+            toast_narrow_drawer,
         );
     }
 
@@ -1168,21 +1452,29 @@ fn render_deck_states_showcase(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_top_right_toast(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     measurer: &dyn vf_gpui::text::TextMeasurer,
     text: &str,
+    tone: vf_harness_proto::view::Tone,
     action: Option<&crate::state::ToastAction>,
     vw: f32,
+    vh: f32,
     topbar_h: f32,
+    stage_right: f32,
+    narrow_right_drawer_open: bool,
 ) {
+    let prev = scene.layer();
+    scene.set_layer(vf_gpui::scene::LayerId::Overlay);
     let ui_tm = TypeRole::Ui.metrics();
     let close_w = 24.0;
     let action_w = action
         .map(|a| measurer.measure_weighted(&a.label, ui_tm.size, false, FontWeight::Medium) + 20.0)
         .unwrap_or(0.0);
-    let max_text_w = (vw - 32.0 - 28.0 - close_w - action_w).clamp(120.0, 440.0);
+    let avail_w = if narrow_right_drawer_open { vw } else { stage_right };
+    let max_text_w = (avail_w - 32.0 - 28.0 - close_w - action_w).clamp(120.0, 440.0);
     let lines = measurer.wrap_lines(text, max_text_w, ui_tm.size, false);
     let text_w = lines
         .iter()
@@ -1190,16 +1482,24 @@ fn render_top_right_toast(
         .fold(0.0_f32, f32::max);
     let tw = text_w + 28.0 + action_w + close_w;
     let th = 16.0 + ui_tm.line_height * lines.len().max(1) as f32;
-    let r = Rect::new(vw - 16.0 - tw, topbar_h + 12.0, tw, th);
+    let (rx, ry) = if narrow_right_drawer_open {
+        ((vw - 16.0 - tw).max(16.0), (vh - 16.0 - th).max(topbar_h + 12.0))
+    } else {
+        ((stage_right - 16.0 - tw).max(16.0), topbar_h + 12.0)
+    };
+    let r = Rect::new(rx, ry, tw, th);
+    let is_danger = tone == vf_harness_proto::view::Tone::Danger;
+    let border_col = if is_danger { pal.red.faded(0.55) } else { pal.line2 };
+    let text_col = if is_danger { pal.red } else { pal.fg1 };
     scene.shadow(r, 8.0, 6.0, 20.0, pal.shadow_float);
     scene.glass(r, 8.0, GlassTier::Thick);
-    scene.stroke_rect(r, pal.line2, 1.0, 8.0, false);
+    scene.stroke_rect(r, border_col, 1.0, 8.0, false);
     for (i, line) in lines.iter().enumerate() {
         scene.text(
             r.x + 14.0,
             r.y + 8.0 + ui_tm.line_height * i as f32,
             line,
-            pal.fg1,
+            text_col,
             ui_tm.size,
             ui_tm.line_height,
             false,
@@ -1234,6 +1534,7 @@ fn render_top_right_toast(
         vf_gpui::scene::ICON_STROKE,
     );
     crate::ui::hit(scene, close, "toast:dismiss", "");
+    scene.set_layer(prev);
 }
 
 #[cfg(all(test, feature = "visual-fixture"))]

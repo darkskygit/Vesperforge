@@ -362,6 +362,12 @@ impl VfWebApp {
                     self.state.popover_overflow_plugin = None;
                 } else if self.panels.drawer_left_open {
                     self.panels.drawer_left_open = false;
+                } else if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT
+                    && self.right_stage.is_drawer()
+                {
+                    self.right_stage = crate::inspector::RightStageMode::Closed;
+                    self.file_action_menu = None;
+                    self.drawer_anim.trigger(false, self.now_ms, self.reduced_motion);
                 } else if let Some(intent) = self.stop_active_run(session_uid, branch_id) {
                     self.escape_stopped_ms = Some(self.now_ms);
                     self.last_escape_ms = Some(self.now_ms);
@@ -424,7 +430,7 @@ impl VfWebApp {
             KeyRouteResult::Host(HostAction::UndoHeadMove) => {
                 if let Some(t) = self
                     .undo_toast
-                    .take_if(|t| t.action == "turn:undo_rewind")
+                    .take_if(|t| t.action == "diff:undo_revert" || t.action == "turn:undo_rewind")
                 {
                     self.handle_hit_action(&t.action, &t.payload, &mut intents);
                 } else if let Some(intent) = self.state.undo_last_head_move() {
@@ -463,6 +469,12 @@ impl VfWebApp {
             KeyRouteResult::Host(HostAction::SessionSwitcher) => {
                 self.panels.sidebar_left = true;
                 self.panels.drawer_left_open = true;
+                if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT
+                    && self.right_stage.is_drawer()
+                {
+                    self.right_stage = crate::inspector::RightStageMode::Closed;
+                    self.drawer_anim.trigger(false, self.now_ms, self.reduced_motion);
+                }
                 true
             }
             KeyRouteResult::Host(HostAction::NewSession) => {
@@ -710,6 +722,21 @@ impl VfWebApp {
         if self.dialogs.is_open() {
             return None;
         }
+        if let Some(dlg) = self.irreversible_revert_dialog.as_mut() {
+            if is_esc || (plain && key == "Enter" && !repeat) {
+                self.irreversible_revert_dialog = None;
+                return Some(intents);
+            }
+            if mod_primary && key == "Enter" && !repeat {
+                if self.now_ms.saturating_sub(dlg.opened_at_ms) >= 500 {
+                    self.handle_hit_action("diff:revert_confirm_apply", "", &mut intents);
+                } else {
+                    dlg.hint_until_ms = Some(self.now_ms.saturating_add(2_000));
+                }
+                return Some(intents);
+            }
+            return Some(intents);
+        }
         if let Some(dlg) = self.apply_dialog.as_ref() {
             if is_esc {
                 self.apply_dialog = None;
@@ -796,8 +823,24 @@ impl VfWebApp {
                     }
                     "z" => {
                         if let Some(pos) = cur_pos {
-                            let path = rows[pos].0.clone();
-                            self.handle_hit_action("diff:revert_file", &path, &mut intents);
+                            let (path, idx, _) = rows[pos].clone();
+                            if let Some(line_idx) = idx {
+                                let hunk_idx = files
+                                    .iter()
+                                    .find(|f| f.path == path)
+                                    .map(|f| {
+                                        f.preview_lines
+                                            .iter()
+                                            .take(line_idx)
+                                            .filter(|l| l.is_hunk_sep)
+                                            .count()
+                                    })
+                                    .unwrap_or(0);
+                                let payload = format!("{path}:{hunk_idx}");
+                                self.handle_hit_action("diff:revert_hunk", &payload, &mut intents);
+                            } else {
+                                self.handle_hit_action("diff:revert_file", &path, &mut intents);
+                            }
                             return Some(intents);
                         }
                     }

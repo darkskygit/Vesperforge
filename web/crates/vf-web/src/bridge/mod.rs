@@ -4,7 +4,7 @@ mod sessions;
 mod stream;
 mod team;
 
-pub use changes::{build_changes, format_unified_patch, from_git_diff_view};
+pub use changes::{build_changes, format_unified_patch, from_git_diff_view, hunk_revertable_map};
 pub use models::{
     build_launchpad_models, build_model_menu, build_pulse_state, draft_blocked_by_modality,
     format_gb, model_residency, selected_model, unload_blocked, wired_usage,

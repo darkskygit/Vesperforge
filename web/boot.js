@@ -2049,6 +2049,104 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
     case "fetch_session_diff":
       await fetchSessionDiffAndWorktree(intent.session_uid);
       break;
+    case "revert_session_diff": {
+      if (!intent.session_uid || !intent.request) break;
+      let res;
+      try {
+        res = await postTextJson(
+          `/v1/sessions/${encodeURIComponent(intent.session_uid)}/diff/revert-hunk`,
+          intent.request,
+        );
+      } catch {
+        if (intentGeneration !== addressGeneration) break;
+        if (client) {
+          client.handle_revert_diff_result_json(
+            intent.session_uid,
+            false,
+            0,
+            JSON.stringify({ message: "Could not reach the server." }),
+          );
+          scheduleRender();
+        }
+        break;
+      }
+      if (intentGeneration !== addressGeneration) break;
+      if (res.status === 401) {
+        if (client) {
+          client.handle_revert_diff_result_json(
+            intent.session_uid,
+            false,
+            401,
+            JSON.stringify({ message: "Sign in required." }),
+          );
+          scheduleRender();
+        }
+        requireSignIn(intentGeneration);
+        break;
+      }
+      if (client) {
+        const nextIntents = JSON.parse(
+          client.handle_revert_diff_result_json(
+            intent.session_uid,
+            res.ok,
+            res.status,
+            res.text || JSON.stringify({ message: `HTTP ${res.status}` }),
+          ),
+        );
+        scheduleRender();
+        for (const next of nextIntents) await executeIntent(next, intentGeneration);
+      }
+      break;
+    }
+    case "undo_session_diff_revert": {
+      if (!intent.session_uid || !intent.undo_id) break;
+      let res;
+      try {
+        res = await postTextJson(
+          `/v1/sessions/${encodeURIComponent(intent.session_uid)}/diff/undo-revert`,
+          { undo_id: intent.undo_id },
+        );
+      } catch {
+        if (intentGeneration !== addressGeneration) break;
+        if (client) {
+          client.handle_undo_diff_revert_result_json(
+            intent.session_uid,
+            false,
+            0,
+            JSON.stringify({ message: "Could not reach the server." }),
+          );
+          scheduleRender();
+        }
+        break;
+      }
+      if (intentGeneration !== addressGeneration) break;
+      if (res.status === 401) {
+        if (client) {
+          client.handle_undo_diff_revert_result_json(
+            intent.session_uid,
+            false,
+            401,
+            JSON.stringify({ message: "Sign in required." }),
+          );
+          scheduleRender();
+        }
+        requireSignIn(intentGeneration);
+        break;
+      }
+      if (client) {
+        const nextIntents = JSON.parse(
+          client.handle_undo_diff_revert_result_json(
+            intent.session_uid,
+            res.ok,
+            res.status,
+            res.text || JSON.stringify({ message: `HTTP ${res.status}` }),
+          ),
+        );
+        scheduleRender();
+        for (const next of nextIntents) await executeIntent(next, intentGeneration);
+      }
+      break;
+    }
     case "fetch_worktree_info":
       await fetchWorktreeInfo(intent.session_uid);
       break;

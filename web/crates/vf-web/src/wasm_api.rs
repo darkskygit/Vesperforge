@@ -53,6 +53,7 @@ impl WasmClient {
 
     pub fn set_control_is_mod(&mut self, enabled: bool) {
         self.app.key_router.set_control_is_mod(enabled);
+        self.app.state.control_is_mod = enabled;
     }
 
     pub fn begin_address_load(&mut self) {
@@ -254,6 +255,34 @@ impl WasmClient {
         let mut intents = Vec::new();
         self.app
             .handle_apply_patch_result(target_kind, target_id, ok, res, &mut intents);
+        serde_json::to_string(&self.project_intents(&intents)?)
+            .map_err(|err| JsValue::from_str(&format!("serialize intents: {err}")))
+    }
+
+    pub fn handle_revert_diff_result_json(
+        &mut self,
+        session_uid: &str,
+        ok: bool,
+        status: u16,
+        raw: &str,
+    ) -> Result<String, JsValue> {
+        let mut intents = Vec::new();
+        self.app
+            .handle_revert_diff_result(session_uid, ok, status, raw, &mut intents);
+        serde_json::to_string(&self.project_intents(&intents)?)
+            .map_err(|err| JsValue::from_str(&format!("serialize intents: {err}")))
+    }
+
+    pub fn handle_undo_diff_revert_result_json(
+        &mut self,
+        session_uid: &str,
+        ok: bool,
+        status: u16,
+        raw: &str,
+    ) -> Result<String, JsValue> {
+        let mut intents = Vec::new();
+        self.app
+            .handle_undo_diff_revert_result(session_uid, ok, status, raw, &mut intents);
         serde_json::to_string(&self.project_intents(&intents)?)
             .map_err(|err| JsValue::from_str(&format!("serialize intents: {err}")))
     }

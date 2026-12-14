@@ -552,6 +552,10 @@ pub struct VfWebApp {
     pub last_shift_down: bool,
     pub apply_dialog: Option<crate::inspector::ApplyPreflightDialog>,
     pub archive_worktree_dialog: Option<crate::inspector::ArchiveWorktreeDialog>,
+    pub irreversible_revert_dialog: Option<crate::inspector::IrreversibleRevertDialog>,
+    pub pending_diff_revert: Option<PendingDiffRevert>,
+    pub last_diff_undo: Option<DiffUndoSlot>,
+    pub file_action_menu: Option<String>,
     pub pending_archive_check: Option<(String, u64)>,
     pub selection: vf_gpui::selection::SelectionIndex,
     pub queue_tray: crate::tray_queue::QueueTrayState,
@@ -570,12 +574,32 @@ pub struct VfWebApp {
     away_busy: bool,
 }
 
+/// In-flight diff revert request tracked so its hunk/file dims immediately and spins after 150ms.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingDiffRevert {
+    pub session_uid: String,
+    pub path: String,
+    pub hunk_idx: Option<usize>,
+    pub request: vf_harness_proto::workspace::RevertDiffRequest,
+    pub started_ms: u64,
+}
+
+/// Single-slot undo handle returned by the last diff revert (valid up to 60s for `Mod+Z`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffUndoSlot {
+    pub session_uid: String,
+    pub undo_id: String,
+    pub expires_at_ms: u64,
+}
+
 /// Two `Escape` presses this close open a rewind of the last turn.
 const ESCAPE_TWICE_MS: u64 = 400;
 /// An `Escape` this soon after one that stopped a run never opens a rewind.
 const ESCAPE_AFTER_STOP_MS: u64 = 1_000;
 /// How long a toast with `Undo` stays.
 const UNDO_TOAST_MS: u64 = 6_000;
+/// How long `Mod+Z` can undo the last diff revert.
+const DIFF_UNDO_TTL_MS: u64 = 60_000;
 
 impl VfWebApp {
     pub fn composer_has_slash_matches(&self) -> bool {
@@ -691,6 +715,10 @@ impl VfWebApp {
             last_shift_down: false,
             apply_dialog: None,
             archive_worktree_dialog: None,
+            irreversible_revert_dialog: None,
+            pending_diff_revert: None,
+            last_diff_undo: None,
+            file_action_menu: None,
             pending_archive_check: None,
             selection: vf_gpui::selection::SelectionIndex::new(),
             queue_tray: crate::tray_queue::QueueTrayState::default(),
@@ -831,14 +859,37 @@ impl VfWebApp {
         // On a narrow screen the rail is a drawer, so a fixture with an open row menu opens it.
         self.panels.drawer_left_open = self.demo.rail_menu.is_some();
         self.inspector_maximized = name == "changes-maximized";
-        self.hovered_hit_id = if name == "changes-line-hover" {
-            Some("diff:line:src/net.rs:1".to_owned())
+        self.hovered_hit_id = self.demo.hovered_hit.clone().or_else(|| {
+            (name == "changes-line-hover").then(|| "diff:line:src/net.rs:1".to_owned())
+        });
+        self.focused_diff_line = self.demo.focused_diff_line.clone();
+        self.file_action_menu = None;
+        self.pending_diff_revert = None;
+        self.last_diff_undo = None;
+        if let Some((text, tone)) = self.demo.toast.clone() {
+            self.state.toast = Some(ToastMessage { text, tone });
+            self.state.toast_action = None;
         } else {
-            None
-        };
+            self.state.toast = None;
+        }
+        self.irreversible_revert_dialog = self.demo.irreversible_revert_dialog.then(|| {
+            crate::inspector::IrreversibleRevertDialog {
+                session_uid: "demo".to_owned(),
+                hunk_idx: None,
+                request: vf_harness_proto::workspace::RevertDiffRequest::File {
+                    path: "src/net.rs".to_owned(),
+                    confirm_irreversible: false,
+                },
+                opened_at_ms: 0,
+                hint_until_ms: None,
+            }
+        });
         self.state.worktree_info = if matches!(
             name,
-            "topbar-worktree-crumb" | "changes-apply-header" | "rail-worktree-row"
+            "topbar-worktree-crumb"
+                | "changes-apply-header"
+                | "rail-worktree-row"
+                | "drawer-narrow-apply-row"
         ) {
             Some(vf_harness_proto::workspace::WorktreeInfo {
                 kind: vf_harness_proto::workspace::IsolationKind::Worktree,
@@ -1036,6 +1087,13 @@ impl VfWebApp {
             .is_some_and(|t| self.now_ms >= t.until_ms)
         {
             self.undo_toast = None;
+        }
+        if self
+            .last_diff_undo
+            .as_ref()
+            .is_some_and(|u| self.now_ms >= u.expires_at_ms)
+        {
+            self.last_diff_undo = None;
         }
         if self
             .pending_rollback_toast
@@ -1446,8 +1504,7 @@ impl VfWebApp {
             }
         }
         if let Some(diff) = diff {
-            let empty = BTreeSet::new();
-            let (_, files) = crate::bridge::from_git_diff_view(&diff, &empty);
+            let (_, files) = crate::bridge::from_git_diff_view(&diff);
             cache.files = files;
         }
         team.peek_cache.insert(session_uid.to_owned(), cache);
@@ -1625,6 +1682,13 @@ impl VfWebApp {
             self.last_mention = None;
             self.apply_dialog = None;
             self.archive_worktree_dialog = None;
+            self.irreversible_revert_dialog = None;
+            self.pending_diff_revert = None;
+            self.file_action_menu = None;
+            self.last_diff_undo = None;
+            if self.undo_toast.as_ref().is_some_and(|t| t.action == "diff:undo_revert") {
+                self.undo_toast = None;
+            }
             self.launchpad_worktree = false;
         }
     }
@@ -2236,6 +2300,13 @@ impl VfWebApp {
         self.pending_deny_and_steer = None;
         self.composer.deny_and_steer_focused = false;
         self.composer.slash_completed();
+        self.irreversible_revert_dialog = None;
+        self.pending_diff_revert = None;
+        self.file_action_menu = None;
+        self.last_diff_undo = None;
+        if self.undo_toast.as_ref().is_some_and(|t| t.action == "diff:undo_revert") {
+            self.undo_toast = None;
+        }
         self.sync_project_declarations();
     }
 
@@ -2450,6 +2521,25 @@ impl VfWebApp {
                 at(arm_at.saturating_sub(self.now_ms).max(1));
             }
         }
+        if let Some(d) = &self.irreversible_revert_dialog {
+            let arm_at = d.opened_at_ms.saturating_add(500);
+            if self.now_ms < arm_at {
+                at(arm_at.saturating_sub(self.now_ms).max(1));
+            }
+            if let Some(h) = d.hint_until_ms
+                && self.now_ms < h
+            {
+                at(h.saturating_sub(self.now_ms).max(1));
+            }
+        }
+        if let Some(p) = &self.pending_diff_revert {
+            let spin_at = p.started_ms.saturating_add(150);
+            if self.now_ms < spin_at {
+                at(spin_at.saturating_sub(self.now_ms).max(1));
+            } else if !self.reduced_motion {
+                at(50);
+            }
+        }
         next
     }
 
@@ -2590,13 +2680,75 @@ impl VfWebApp {
                     .and_then(|f| hit_test(&f.hit_regions, x, y))
                     .map(|r| (r.action.clone(), r.id.clone(), r.payload.clone()));
                 let over = hit_info.as_ref().map_or("", |(a, _, _)| a.as_str()).to_owned();
-                let in_right_drawer = matches!(
-                    self.right_stage,
-                    crate::inspector::RightStageMode::Changes
-                        | crate::inspector::RightStageMode::MemberPeek { .. }
-                ) && x >= self.last_viewport.0 - self.inspector_w;
+                let narrow = self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT;
+                if self.right_stage.is_drawer() {
+                    let drawer_w = if narrow {
+                        (self.last_viewport.0 - 44.0)
+                            .min(crate::tokens::INSPECTOR_DEFAULT_W)
+                            .max(240.0)
+                    } else if self.inspector_maximized {
+                        let left_w = if self.rail_open_override.unwrap_or_else(|| {
+                            !crate::rail::should_auto_collapse_rail(
+                                &self.sessions,
+                                self.team.is_some() || self.is_demo_team(),
+                                self.state.session.as_ref().map(|s| s.uid.as_str()),
+                                self.last_viewport.0,
+                            )
+                        }) {
+                            crate::tokens::RAIL_WIDTH
+                        } else {
+                            0.0
+                        };
+                        (self.last_viewport.0 - left_w - 320.0)
+                            .max(crate::tokens::INSPECTOR_DEFAULT_W)
+                    } else {
+                        self.inspector_w
+                            .clamp(crate::tokens::INSPECTOR_MIN_W, crate::tokens::INSPECTOR_MAX_W)
+                    };
+                    let in_right_drawer = x >= self.last_viewport.0 - drawer_w;
+                    if in_right_drawer {
+                        if matches!(
+                            self.right_stage,
+                            crate::inspector::RightStageMode::Changes
+                                | crate::inspector::RightStageMode::MemberPeek { .. }
+                        ) {
+                            if delta_x.abs() > 0.1
+                                && let Some((_, id, payload)) = &hit_info
+                            {
+                                let path = if id.starts_with("diff:line:") {
+                                    payload.split_once(':').map(|(p, _)| p)
+                                } else if id.starts_with("diff:") {
+                                    Some(payload.as_str())
+                                } else {
+                                    None
+                                };
+                                if let Some(p) = path {
+                                    let max_x = self
+                                        .right_stage_metrics
+                                        .diff_max_scroll_x
+                                        .get(p)
+                                        .copied()
+                                        .unwrap_or(0.0);
+                                    let cur = self.diff_scroll_x.get(p).copied().unwrap_or(0.0);
+                                    self.diff_scroll_x
+                                        .insert(p.to_owned(), (cur + delta_x).clamp(0.0, max_x));
+                                    return intents;
+                                }
+                            }
+                            if delta_y.abs() > 0.1 {
+                                let max_y = self.right_stage_metrics.max_scroll_y;
+                                self.diff_scroll_y = (self.diff_scroll_y + delta_y).clamp(0.0, max_y);
+                            }
+                        }
+                        return intents;
+                    }
+                    // Narrow overlay scrim swallows wheel so the underlying stream never scrolls.
+                    if narrow {
+                        return intents;
+                    }
+                }
                 if over == "team:bento_scroll"
-                    || (over == "team:peek" && self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT)
+                    || (over == "team:peek" && narrow)
                 {
                     let dx = if delta_x.abs() > 0.1 { delta_x } else { delta_y };
                     let count = self.team.as_ref().map_or(0, |t| t.snapshot.members.len());
@@ -2604,33 +2756,6 @@ impl VfWebApp {
                     let content_w = (slots as f32) * 160.0 + (slots.saturating_sub(1) as f32) * 8.0;
                     let max_bento = (content_w - (self.last_viewport.0 - 20.0)).max(0.0);
                     self.bento_scroll_x = (self.bento_scroll_x + dx).clamp(0.0, max_bento);
-                    return intents;
-                }
-                if in_right_drawer && delta_x.abs() > 0.1 {
-                    if let Some((_, id, payload)) = &hit_info {
-                        let path = if id.starts_with("diff:line:") {
-                            payload.split_once(':').map(|(p, _)| p)
-                        } else if id.starts_with("diff:") {
-                            Some(payload.as_str())
-                        } else {
-                            None
-                        };
-                        if let Some(p) = path {
-                            let max_x = self
-                                .right_stage_metrics
-                                .diff_max_scroll_x
-                                .get(p)
-                                .copied()
-                                .unwrap_or(0.0);
-                            let cur = self.diff_scroll_x.get(p).copied().unwrap_or(0.0);
-                            self.diff_scroll_x.insert(p.to_owned(), (cur + delta_x).clamp(0.0, max_x));
-                            return intents;
-                        }
-                    }
-                }
-                if in_right_drawer && delta_y.abs() > 0.1 {
-                    let max_y = self.right_stage_metrics.max_scroll_y;
-                    self.diff_scroll_y = (self.diff_scroll_y + delta_y).clamp(0.0, max_y);
                     return intents;
                 }
                 if matches!(
@@ -3547,15 +3672,180 @@ impl VfWebApp {
             self.panels.sidebar_left = !current;
         } else {
             self.panels.drawer_left_open = !self.panels.drawer_left_open;
+            if self.panels.drawer_left_open && self.right_stage.is_drawer() {
+                self.right_stage = crate::inspector::RightStageMode::Closed;
+                self.drawer_anim.trigger(false, self.now_ms, self.reduced_motion);
+            }
         }
     }
 
     /// Shows or hides the on-demand Right Stage (`Changes` / `Closed`).
     fn toggle_sidebar_right(&mut self) {
-        if matches!(self.right_stage, crate::inspector::RightStageMode::Closed) {
+        let opening = !self.right_stage.is_drawer();
+        if opening {
             self.right_stage = crate::inspector::RightStageMode::Changes;
+            if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT {
+                self.panels.drawer_left_open = false;
+            }
         } else {
             self.right_stage = crate::inspector::RightStageMode::Closed;
+        }
+        self.drawer_anim.trigger(opening, self.now_ms, self.reduced_motion);
+    }
+
+    /// Settles `POST /v1/sessions/:id/diff/revert-hunk`.
+    pub fn handle_revert_diff_result(
+        &mut self,
+        session_uid: &str,
+        ok: bool,
+        status: u16,
+        raw: &str,
+        intents: &mut Vec<ClientIntent>,
+    ) {
+        let pending = self
+            .pending_diff_revert
+            .take_if(|p| p.session_uid == session_uid);
+        let is_current = self
+            .state
+            .session
+            .as_ref()
+            .is_some_and(|s| s.uid == session_uid);
+        if !is_current {
+            return;
+        }
+        if ok {
+            if let Ok(res) = serde_json::from_str::<vf_harness_proto::workspace::RevertDiffResult>(raw) {
+                self.state.workspace_diff = Some(res.diff);
+                if res.needs_confirm {
+                    if let Some(p) = pending {
+                        self.irreversible_revert_dialog = Some(crate::inspector::IrreversibleRevertDialog {
+                            session_uid: p.session_uid,
+                            hunk_idx: p.hunk_idx,
+                            request: p.request,
+                            opened_at_ms: self.now_ms,
+                            hint_until_ms: None,
+                        });
+                    }
+                    return;
+                }
+                if res.reverted {
+                    if let Some(undo_id) = res.undo_id.filter(|id| !id.is_empty()) {
+                        self.last_diff_undo = Some(DiffUndoSlot {
+                            session_uid: session_uid.to_owned(),
+                            undo_id: undo_id.clone(),
+                            expires_at_ms: self.now_ms.saturating_add(DIFF_UNDO_TTL_MS),
+                        });
+                        self.state.toast = None;
+                        self.state.toast_action = None;
+                        self.undo_toast = Some(UndoToast {
+                            text: "Reverted".to_owned(),
+                            action_label: "Undo".to_owned(),
+                            action: "diff:undo_revert".to_owned(),
+                            payload: undo_id,
+                            until_ms: self.now_ms.saturating_add(UNDO_TOAST_MS),
+                            tone: Tone::Default,
+                        });
+                    } else {
+                        self.last_diff_undo = None;
+                        self.undo_toast = None;
+                        self.state.toast_action = None;
+                        self.state.toast = Some(ToastMessage {
+                            text: "Reverted".to_owned(),
+                            tone: Tone::Default,
+                        });
+                    }
+                }
+            }
+            return;
+        }
+        if status == 401 {
+            return;
+        }
+        let parsed = serde_json::from_str::<Value>(raw).ok();
+        let code = parsed
+            .as_ref()
+            .and_then(|v| v.get("code").and_then(Value::as_str))
+            .unwrap_or("");
+        let msg = parsed
+            .as_ref()
+            .and_then(|v| v.get("message").and_then(Value::as_str))
+            .filter(|s| !s.is_empty());
+        self.undo_toast = None;
+        self.state.toast_action = None;
+        let text = if matches!(code, "hunk_conflict" | "hunk_truncated" | "file_changed") || status == 409 {
+            "File changed on disk. Nothing reverted.".to_owned()
+        } else {
+            msg.unwrap_or("Could not revert.").to_owned()
+        };
+        self.state.toast = Some(ToastMessage {
+            text,
+            tone: Tone::Danger,
+        });
+        if !session_uid.is_empty() && status != 0 {
+            intents.push(ClientIntent::FetchSessionDiff {
+                session_uid: session_uid.to_owned(),
+            });
+        }
+    }
+
+    /// Settles `POST /v1/sessions/:id/diff/undo-revert`.
+    pub fn handle_undo_diff_revert_result(
+        &mut self,
+        session_uid: &str,
+        ok: bool,
+        status: u16,
+        raw: &str,
+        intents: &mut Vec<ClientIntent>,
+    ) {
+        let is_current = self
+            .state
+            .session
+            .as_ref()
+            .is_some_and(|s| s.uid == session_uid);
+        if !is_current {
+            return;
+        }
+        if ok {
+            if let Ok(res) = serde_json::from_str::<vf_harness_proto::workspace::RevertDiffResult>(raw) {
+                self.state.workspace_diff = Some(res.diff);
+            }
+            self.last_diff_undo = None;
+            self.undo_toast = None;
+            return;
+        }
+        self.last_diff_undo = None;
+        self.undo_toast = None;
+        if status == 401 {
+            return;
+        }
+        let parsed = serde_json::from_str::<Value>(raw).ok();
+        let code = parsed
+            .as_ref()
+            .and_then(|v| v.get("code").and_then(Value::as_str))
+            .unwrap_or("");
+        if code == "undo_expired" {
+            // Expired undo slot is silently dropped.
+            return;
+        }
+        self.state.toast_action = None;
+        let text = if code == "file_changed" {
+            "File changed on disk. Nothing restored.".to_owned()
+        } else {
+            parsed
+                .as_ref()
+                .and_then(|v| v.get("message").and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Could not restore.")
+                .to_owned()
+        };
+        self.state.toast = Some(ToastMessage {
+            text,
+            tone: Tone::Danger,
+        });
+        if !session_uid.is_empty() && status != 0 {
+            intents.push(ClientIntent::FetchSessionDiff {
+                session_uid: session_uid.to_owned(),
+            });
         }
     }
 
@@ -3591,7 +3881,7 @@ impl VfWebApp {
     }
 
     /// Whether a run of the active branch is running or parked.
-    fn run_busy(&self) -> bool {
+    pub(crate) fn run_busy(&self) -> bool {
         self.state
             .active_branch_id()
             .and_then(|b| self.state.active_runs.get(b))

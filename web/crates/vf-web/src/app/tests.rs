@@ -2706,6 +2706,16 @@ fn diff_line_mention_reads_the_real_git_diff_and_settles_without_repaint() {
                     }],
                 }],
             },
+            GitFileDiff {
+                path: "non_revertable.rs".to_owned(),
+                status: GitFileStatus::Modified,
+                added: 1,
+                removed: 0,
+                binary: false,
+                truncated: false,
+                can_revert: false,
+                hunks: Vec::new(),
+            },
         ],
     };
     app.set_session_diff("rich", diff);
@@ -2714,7 +2724,8 @@ fn diff_line_mention_reads_the_real_git_diff_and_settles_without_repaint() {
     app.set_reduced_motion(false);
     let frame = app.render_frame(1440.0, 900.0, 1.0);
     assert!(frame.scene.hit_regions.iter().any(|h| h.action == "diff:revert_file" && h.payload == "src/lib.rs"));
-    assert!(!frame.scene.hit_regions.iter().any(|h| h.action == "diff:revert_file" && h.payload == "bash_only.rs"));
+    assert!(frame.scene.hit_regions.iter().any(|h| h.action == "diff:revert_file" && h.payload == "bash_only.rs"));
+    assert!(!frame.scene.hit_regions.iter().any(|h| h.action == "diff:revert_file" && h.payload == "non_revertable.rs"));
     assert!(frame.scene.hit_regions.iter().any(|h| h.action == "diff:mention_line" && h.payload == "src/lib.rs:42"));
 
     let mut intents = Vec::new();
@@ -3490,5 +3501,618 @@ fn approval_and_mention_scenes_keep_chrome_copy_to_the_whitelist() {
         app.load_demo_state(scene_name);
         let frame = app.render_frame(1440.0, 900.0, 1.0);
         crate::ui::assert_chrome_copy_whitelist(&frame.scene, None, &fixture_data, &allowed);
+    }
+}
+
+#[test]
+fn narrow_right_drawer_overlay_wins_hits_and_exits_inert() {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.now_ms = 1_000;
+    app.render_frame(390.0, 844.0, 1.0);
+
+    // Open Changes drawer on narrow viewport.
+    let mut intents = Vec::new();
+    app.handle_hit_action("topbar:changes", "", &mut intents);
+    app.now_ms = 1_300;
+    let open = app.render_frame(390.0, 844.0, 1.0);
+    assert!(open.composer_disabled, "narrow right drawer obscures composer");
+    let scrim = open
+        .scene
+        .hit_regions
+        .iter()
+        .find(|r| r.action == "inspector:scrim")
+        .expect("narrow right drawer registers inspector:scrim");
+    assert_eq!(
+        scrim.cursor,
+        CursorKind::Default,
+        "scrim must use CursorKind::Default to avoid hover tint"
+    );
+    crate::ui::assert_overlay_wins_hit_and_restores_layer(
+        &open.scene,
+        "inspector:bg",
+        &[
+            "inspector:close",
+            "inspector:tab",
+            "diff:toggle_file",
+            "diff:file_menu",
+            "diff:focus_line",
+            "diff:mention_line",
+            "diff:mention_file",
+            "diff:revert_file",
+            "diff:revert_hunk",
+            "diff:expand",
+            "worktree:apply",
+            "worktree:copy_patch",
+        ],
+        None,
+    );
+
+    // Trigger close via scrim: on first exit frame, scrim and drawer hits must be inert.
+    app.handle_hit_action("inspector:scrim", "", &mut intents);
+    app.now_ms = 1_316;
+    let exiting = app.render_frame(390.0, 844.0, 1.0);
+    assert!(
+        !exiting.scene.hit_regions.iter().any(|r| r.action == "inspector:scrim"),
+        "inspector:scrim must vanish on first exit frame"
+    );
+    assert!(
+        !exiting
+            .scene
+            .hit_regions
+            .iter()
+            .any(|r| r.action.starts_with("inspector:") || r.action.starts_with("diff:")),
+        "exiting drawer must render with_hits_inert"
+    );
+
+    // After M_DRAWER (240 ms) finishes, animation settles with zero continuous repaint.
+    app.now_ms = 1_700;
+    let settled = app.render_frame(390.0, 844.0, 1.0);
+    assert!(!app.drawer_anim.is_active(app.now_ms, app.reduced_motion));
+    assert_eq!(settled.next_timer_ms, None, "settled drawer requests no further frame");
+}
+
+#[test]
+fn narrow_left_and_right_drawers_mutex_escape_and_900px_crossover() {
+    let mut app = VfWebApp::new(ThemeMode::Dark, false);
+    app.now_ms = 500;
+    app.render_frame(390.0, 844.0, 1.0);
+    let mut intents = Vec::new();
+
+    // Open left drawer, then opening right drawer closes left drawer.
+    app.handle_hit_action("topbar:sidebar", "", &mut intents);
+    assert!(app.panels.drawer_left_open);
+    app.handle_hit_action("topbar:details", "", &mut intents);
+    assert!(!app.panels.drawer_left_open, "opening right drawer closes left drawer");
+    assert!(app.right_stage.is_drawer());
+
+    // Opening left drawer closes right drawer.
+    app.handle_hit_action("topbar:sidebar", "", &mut intents);
+    assert!(app.panels.drawer_left_open);
+    assert!(!app.right_stage.is_drawer(), "opening left drawer closes right drawer");
+
+    // Reopen right drawer, widen across 900px: stays open as docked without scrim.
+    app.handle_hit_action("topbar:changes", "", &mut intents);
+    assert!(app.right_stage.is_drawer());
+    let wide = app.render_frame(1200.0, 900.0, 1.0);
+    assert!(
+        !wide.scene.hit_regions.iter().any(|r| r.action == "inspector:scrim"),
+        "docked drawer above 900px has no scrim"
+    );
+    assert!(
+        wide.scene.hit_regions.iter().any(|r| r.action == "inspector:bg"),
+        "docked drawer renders immediately when widened across 900px"
+    );
+
+    // Narrow again and press Escape: closes narrow right drawer.
+    app.render_frame(390.0, 844.0, 1.0);
+    let _ = app.dispatch_ui_event(UiEvent::KeyDown {
+        mod_primary: false,
+        ctrl: false,
+        alt: false,
+        shift: false,
+        key: "Escape".to_owned(),
+        repeat: false,
+    });
+    assert!(!app.right_stage.is_drawer(), "Escape closes narrow right drawer");
+}
+
+#[test]
+fn diff_revert_hunk_file_undo_conflict_and_irreversible_confirm() {
+    use vf_harness_proto::workspace::{
+        GitDiffHunk, GitDiffLine, GitDiffView, GitFileDiff, GitFileStatus, GitLineKind,
+        RevertDiffRequest, RevertDiffResult,
+    };
+
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.now_ms = 2_000;
+    app.state.session = Some(vf_harness_proto::tree::SessionMeta {
+        uid: "s-1".to_owned(),
+        workspace_root: "/tmp/ws".to_owned(),
+        title: "Session".to_owned(),
+        active_branch: "main".to_owned(),
+        created_ms: 0,
+        archived: false,
+    });
+    let hunk = GitDiffHunk {
+        old_start: 1,
+        old_lines: 1,
+        new_start: 1,
+        new_lines: 1,
+        can_revert: true,
+        lines: vec![
+            GitDiffLine {
+                kind: GitLineKind::Removed,
+                old_line: Some(1),
+                new_line: None,
+                text: "old".to_owned(),
+                no_newline: false,
+            },
+            GitDiffLine {
+                kind: GitLineKind::Added,
+                old_line: None,
+                new_line: Some(1),
+                text: "new".to_owned(),
+                no_newline: false,
+            },
+        ],
+    };
+    app.state.workspace_diff = Some(GitDiffView {
+        git: true,
+        has_baseline: true,
+        workspace_busy: false,
+        base: Some("abc".to_owned()),
+        files: vec![GitFileDiff {
+            path: "src/lib.rs".to_owned(),
+            status: GitFileStatus::Modified,
+            added: 1,
+            removed: 1,
+            binary: false,
+            truncated: false,
+            can_revert: true,
+            hunks: vec![hunk.clone()],
+        }],
+        truncated: false,
+    });
+
+    // 1. Direct hunk revert emits RevertSessionDiff and sets pending state.
+    let mut intents = Vec::new();
+    app.handle_hit_action("diff:revert_hunk", "src/lib.rs:0", &mut intents);
+    assert!(matches!(
+        intents.last(),
+        Some(ClientIntent::RevertSessionDiff {
+            session_uid,
+            request: RevertDiffRequest::Hunk { path, confirm_irreversible: false, .. }
+        }) if session_uid == "s-1" && path == "src/lib.rs"
+    ));
+
+    // 2. Success with undo_id shows 6s Undo toast and allows Mod+Z within 60s.
+    let ok_res = RevertDiffResult {
+        reverted: true,
+        path: "src/lib.rs".to_owned(),
+        needs_confirm: false,
+        undo_id: Some("undo-1".to_owned()),
+        diff: GitDiffView::default(),
+    };
+    app.handle_revert_diff_result(
+        "s-1",
+        true,
+        200,
+        &serde_json::to_string(&ok_res).unwrap(),
+        &mut intents,
+    );
+    assert_eq!(app.undo_toast.as_ref().map(|t| t.text.as_str()), Some("Reverted"));
+    assert_eq!(app.undo_toast.as_ref().map(|t| t.action_label.as_str()), Some("Undo"));
+
+    // Mod+Z triggers UndoSessionDiffRevert while the Reverted Undo toast is visible.
+    let undo_intents = app.dispatch_ui_event(UiEvent::KeyDown {
+        mod_primary: true,
+        ctrl: false,
+        alt: false,
+        shift: false,
+        key: "z".to_owned(),
+        repeat: false,
+    });
+    assert!(matches!(
+        undo_intents.last(),
+        Some(ClientIntent::UndoSessionDiffRevert { session_uid, undo_id })
+            if session_uid == "s-1" && undo_id == "undo-1"
+    ));
+
+    // Once the 6s Undo toast expires, Mod+Z no longer triggers UndoSessionDiffRevert.
+    app.handle_revert_diff_result(
+        "s-1",
+        true,
+        200,
+        &serde_json::to_string(&ok_res).unwrap(),
+        &mut intents,
+    );
+    app.now_ms += 7_000;
+    app.tick_timers();
+    assert!(app.undo_toast.is_none());
+    let after_expire = app.dispatch_ui_event(UiEvent::KeyDown {
+        mod_primary: true,
+        ctrl: false,
+        alt: false,
+        shift: false,
+        key: "z".to_owned(),
+        repeat: false,
+    });
+    assert!(
+        !after_expire
+            .iter()
+            .any(|i| matches!(i, ClientIntent::UndoSessionDiffRevert { .. })),
+        "Mod+Z must not undo a diff revert after the visible Undo toast disappears"
+    );
+
+    // 3. undo_expired is silently dropped with no error toast.
+    app.handle_undo_diff_revert_result(
+        "s-1",
+        false,
+        409,
+        r#"{"code":"undo_expired","message":"expired"}"#,
+        &mut intents,
+    );
+    assert!(app.state.toast.is_none(), "undo_expired must be silent");
+
+    // 4. file_changed on undo shows red toast.
+    app.handle_undo_diff_revert_result(
+        "s-1",
+        false,
+        409,
+        r#"{"code":"file_changed","message":"changed"}"#,
+        &mut intents,
+    );
+    assert_eq!(
+        app.state.toast.as_ref().map(|t| (t.text.as_str(), t.tone)),
+        Some(("File changed on disk. Nothing restored.", Tone::Danger))
+    );
+
+    // 5. needs_confirm opens 3-line Ring 0 dialog preserving real hunk_idx, shows hint during 500ms arming,
+    // and resends with confirm_irreversible: true once armed.
+    app.state.workspace_diff = Some(GitDiffView {
+        git: true,
+        has_baseline: true,
+        workspace_busy: false,
+        base: Some("abc".to_owned()),
+        files: vec![GitFileDiff {
+            path: "src/lib.rs".to_owned(),
+            status: GitFileStatus::Modified,
+            added: 2,
+            removed: 2,
+            binary: false,
+            truncated: false,
+            can_revert: true,
+            hunks: vec![hunk.clone(), hunk.clone()],
+        }],
+        truncated: false,
+    });
+    app.handle_hit_action("diff:revert_hunk", "src/lib.rs:1", &mut intents);
+    let need_confirm = RevertDiffResult {
+        reverted: false,
+        path: "src/lib.rs".to_owned(),
+        needs_confirm: true,
+        undo_id: None,
+        diff: GitDiffView::default(),
+    };
+    app.handle_revert_diff_result(
+        "s-1",
+        true,
+        200,
+        &serde_json::to_string(&need_confirm).unwrap(),
+        &mut intents,
+    );
+    assert_eq!(
+        app.irreversible_revert_dialog.as_ref().and_then(|d| d.hunk_idx),
+        Some(1)
+    );
+    // Mod+Enter during 500ms arming delay shows hint instead of confirming.
+    let early = app.dispatch_ui_event(UiEvent::KeyDown {
+        mod_primary: true,
+        ctrl: false,
+        alt: false,
+        shift: false,
+        key: "Enter".to_owned(),
+        repeat: false,
+    });
+    assert!(early.is_empty());
+    assert!(
+        app.irreversible_revert_dialog
+            .as_ref()
+            .and_then(|d| d.hint_until_ms)
+            .is_some()
+    );
+    app.now_ms += 600;
+    let confirm_intents = app.dispatch_ui_event(UiEvent::KeyDown {
+        mod_primary: true,
+        ctrl: false,
+        alt: false,
+        shift: false,
+        key: "Enter".to_owned(),
+        repeat: false,
+    });
+    assert!(matches!(
+        confirm_intents.last(),
+        Some(ClientIntent::RevertSessionDiff {
+            request: RevertDiffRequest::Hunk { confirm_irreversible: true, .. },
+            ..
+        })
+    ));
+    assert_eq!(
+        app.pending_diff_revert.as_ref().and_then(|p| p.hunk_idx),
+        Some(1)
+    );
+
+    // 6. Stale session callback is ignored without mutating the current session.
+    app.state.toast = None;
+    app.undo_toast = None;
+    let mut stale_intents = Vec::new();
+    app.handle_revert_diff_result(
+        "other-session",
+        false,
+        409,
+        r#"{"code":"hunk_conflict","message":"conflict"}"#,
+        &mut stale_intents,
+    );
+    assert!(app.state.toast.is_none());
+    assert!(stale_intents.is_empty());
+
+    // begin_address_load clears transient revert state and diff undo toast.
+    app.undo_toast = Some(UndoToast {
+        text: "Reverted".to_owned(),
+        action_label: "Undo".to_owned(),
+        action: "diff:undo_revert".to_owned(),
+        payload: "undo-2".to_owned(),
+        until_ms: app.now_ms + 6_000,
+        tone: Tone::Default,
+    });
+    app.file_action_menu = Some("src/lib.rs".to_owned());
+    app.begin_address_load();
+    assert!(app.pending_diff_revert.is_none());
+    assert!(app.irreversible_revert_dialog.is_none());
+    assert!(app.file_action_menu.is_none());
+    assert!(app.last_diff_undo.is_none());
+    assert!(app.undo_toast.is_none());
+
+    // 6. Plain Reverted when undo_id is None.
+    let no_undo = RevertDiffResult {
+        reverted: true,
+        path: "src/lib.rs".to_owned(),
+        needs_confirm: false,
+        undo_id: None,
+        diff: GitDiffView::default(),
+    };
+    app.handle_revert_diff_result(
+        "s-1",
+        true,
+        200,
+        &serde_json::to_string(&no_undo).unwrap(),
+        &mut intents,
+    );
+    assert!(app.undo_toast.is_none());
+    assert_eq!(app.state.toast.as_ref().map(|t| t.text.as_str()), Some("Reverted"));
+
+    // 7. Conflict on revert shows red toast.
+    app.handle_revert_diff_result(
+        "s-1",
+        false,
+        409,
+        r#"{"code":"hunk_conflict","message":"conflict"}"#,
+        &mut intents,
+    );
+    assert_eq!(
+        app.state.toast.as_ref().map(|t| (t.text.as_str(), t.tone)),
+        Some(("File changed on disk. Nothing reverted.", Tone::Danger))
+    );
+
+    // 8. MoveHead toast uses platform Keycaps.
+    app.state.branches.insert(
+        "main".to_owned(),
+        vf_harness_proto::tree::Branch {
+            session_uid: "s-1".to_owned(),
+            id: "main".to_owned(),
+            name: "main".to_owned(),
+            head_node_id: Some(2),
+            rev: 1,
+            updated_ms: 0,
+        },
+    );
+    app.state.control_is_mod = false;
+    let _ = app.state.move_active_head(1);
+    assert!(app.state.toast.as_ref().unwrap().text.contains("⌘Z"));
+    app.state.control_is_mod = true;
+    let _ = app.state.move_active_head(1);
+    assert!(app.state.toast.as_ref().unwrap().text.contains("Ctrl+Z"));
+}
+
+#[test]
+fn wheel_routing_covers_narrow_drawer_scrim_and_maximized_right_stage() {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.last_viewport = (390.0, 844.0, 1.0);
+    app.last_transcript_viewport_h = 800.0;
+    app.last_transcript_metrics = vec![vf_gpui::virtual_list::VirtualItemMetrics {
+        id: "stream".to_owned(),
+        height: 2400.0,
+    }];
+    app.transcript_scroll.follow_tail = false;
+    app.transcript_scroll.scroll_y = 200.0;
+    app.right_stage_metrics.max_scroll_y = 600.0;
+
+    // 1. Narrow Changes drawer: wheel inside drawer scrolls diff_scroll_y; wheel on scrim swallows without moving stream.
+    app.right_stage = crate::inspector::RightStageMode::Changes;
+    let _ = app.dispatch_ui_event(UiEvent::Wheel {
+        x: 200.0,
+        y: 300.0,
+        delta_x: 0.0,
+        delta_y: 80.0,
+        delta_mode: 0,
+    });
+    assert_eq!(app.diff_scroll_y, 80.0);
+    assert_eq!(app.transcript_scroll.scroll_y, 200.0);
+
+    let _ = app.dispatch_ui_event(UiEvent::Wheel {
+        x: 16.0,
+        y: 300.0,
+        delta_x: 0.0,
+        delta_y: 120.0,
+        delta_mode: 0,
+    });
+    assert_eq!(app.diff_scroll_y, 80.0);
+    assert_eq!(app.transcript_scroll.scroll_y, 200.0, "scrim must swallow wheel");
+
+    // 2. Narrow Details drawer: wheel inside drawer does not leak to underlying stream.
+    app.right_stage = crate::inspector::RightStageMode::Details;
+    let _ = app.dispatch_ui_event(UiEvent::Wheel {
+        x: 200.0,
+        y: 300.0,
+        delta_x: 0.0,
+        delta_y: 120.0,
+        delta_mode: 0,
+    });
+    assert_eq!(app.transcript_scroll.scroll_y, 200.0, "narrow Details drawer must not leak wheel");
+
+    // 3. Desktop maximized Changes drawer: wheel in the expanded left portion scrolls diff_scroll_y, not stream.
+    app.last_viewport = (1440.0, 900.0, 1.0);
+    app.rail_open_override = Some(true);
+    app.right_stage = crate::inspector::RightStageMode::Changes;
+    app.inspector_maximized = true;
+    app.diff_scroll_y = 0.0;
+    let _ = app.dispatch_ui_event(UiEvent::Wheel {
+        x: 700.0,
+        y: 300.0,
+        delta_x: 0.0,
+        delta_y: 90.0,
+        delta_mode: 0,
+    });
+    assert_eq!(app.diff_scroll_y, 90.0, "maximized Changes drawer handles wheel across full width");
+    assert_eq!(app.transcript_scroll.scroll_y, 200.0);
+}
+
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn narrow_drawer_and_revert_fixtures_pass_copy_whitelist_and_layout() {
+    let fixture_data = [
+        "vesperforge",
+        "Qwen3.8-27B",
+        "Qwen3.8-27B-Instruct-256K-Q4_K_M-Speculative",
+        "src/net.rs",
+        "tests/net_retry.rs",
+        "src/rollback.rs",
+        "tests/rb.rs",
+        "Lead",
+        "Coordinating 2 tasks",
+        "Needs approval",
+        "cargo test -p kernel",
+        "worker-1",
+        "worker-2",
+        "Read 4 files",
+        "Revert src/net.rs?",
+    ];
+
+    // Strict per-screen whitelists matching the wave2 design copy budget.
+    let drawer_tabs: &[&str] = &["Details", "Trail", "Changes", "Team"];
+    let narrow_drawer_cases: &[(&str, &[&str])] = &[
+        ("drawer-narrow-changes", drawer_tabs),
+        ("drawer-narrow-mid", drawer_tabs),
+        ("drawer-narrow-line-focused", drawer_tabs),
+        ("drawer-narrow-apply-row", &["Details", "Trail", "Changes", "Team", "Apply"]),
+        ("drawer-narrow-details", &["Details", "Trail", "Changes", "Team", "Model", "Workspace"]),
+        ("drawer-narrow-team", &["Details", "Trail", "Changes", "Team", "lead"]),
+        ("drawer-narrow-peek", &["Details", "Trail", "Changes", "Team", "Apply"]),
+    ];
+    for (name, allowed) in narrow_drawer_cases {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.now_ms = 1_000;
+        app.load_demo_state(name);
+        let frame = app.render_frame(390.0, 844.0, 1.0);
+        let mut overlay_only = frame.scene.clone();
+        overlay_only.commands.clear();
+        crate::ui::assert_chrome_copy_whitelist(&overlay_only, None, &fixture_data, allowed);
+    }
+
+    // Narrow Topbar with Full access: icon-only danger pill and no overflow.
+    {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.now_ms = 1_000;
+        app.load_demo_state("topbar-narrow-full-access");
+        let frame = app.render_frame(390.0, 844.0, 1.0);
+        let danger = frame
+            .scene
+            .hit_regions
+            .iter()
+            .find(|r| r.action == "topbar:danger_badge")
+            .expect("narrow danger badge exists");
+        assert!(danger.rect.w <= 30.0, "narrow danger pill must be icon-only, got {}", danger.rect.w);
+        assert!(
+            !frame.scene.commands.iter().any(|c| matches!(
+                c,
+                vf_gpui::scene::DrawCommand::Text { y, text, .. } if *y < 44.0 && text == "Full access"
+            )),
+            "narrow topbar danger pill must omit label text"
+        );
+    }
+
+    // Narrow Deck with long model name: truncates model name and hides context ruler when tight.
+    {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.now_ms = 1_000;
+        app.load_demo_state("deck-narrow-long-model");
+        let frame = app.render_frame(390.0, 844.0, 1.0);
+        let model = frame
+            .scene
+            .hit_regions
+            .iter()
+            .find(|r| r.action == "composer:model_menu")
+            .expect("model chip exists");
+        let primary = frame
+            .scene
+            .hit_regions
+            .iter()
+            .find(|r| r.action == "composer:stop" || r.action == "composer:send")
+            .expect("primary button exists");
+        assert!(
+            model.rect.x + model.rect.w < primary.rect.x,
+            "truncated model chip ({:?}) must not overlap primary button ({:?})",
+            model.rect,
+            primary.rect
+        );
+        let tight = app.render_frame(320.0, 844.0, 1.0);
+        assert!(
+            !tight.scene.hit_regions.iter().any(|r| r.action == "composer:usage_menu"),
+            "context ruler hides when remaining model name width falls below 48px"
+        );
+    }
+
+    let wide_cases: &[(&str, Rect, bool, &[&str])] = &[
+        ("changes-hunk-hover", Rect::new(1020.0, 40.0, 420.0, 860.0), false, drawer_tabs),
+        ("changes-hunk-key-hover", Rect::new(1020.0, 40.0, 420.0, 860.0), false, drawer_tabs),
+        ("changes-file-key-hover", Rect::new(1020.0, 40.0, 420.0, 860.0), false, drawer_tabs),
+        ("changes-hunk-pending", Rect::new(1020.0, 40.0, 420.0, 860.0), false, drawer_tabs),
+        ("changes-revert-running", Rect::new(1020.0, 40.0, 420.0, 860.0), false, drawer_tabs),
+        ("changes-revert-toast", Rect::new(0.0, 0.0, 1440.0, 900.0), true, &["Reverted", "Undo"]),
+        (
+            "changes-revert-conflict",
+            Rect::new(0.0, 0.0, 1440.0, 900.0),
+            true,
+            &["File changed on disk. Nothing reverted."],
+        ),
+        (
+            "revert-irreversible-dialog",
+            Rect::new(0.0, 0.0, 1440.0, 900.0),
+            true,
+            &["This cannot be undone.", "Cancel", "Revert"],
+        ),
+    ];
+    for (name, region, overlay_only_check, allowed) in wide_cases {
+        let mut app = VfWebApp::new(ThemeMode::Dark, false);
+        app.now_ms = 1_000;
+        app.load_demo_state(name);
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        if *overlay_only_check {
+            let mut overlay_only = frame.scene.clone();
+            overlay_only.commands.clear();
+            crate::ui::assert_chrome_copy_whitelist(&overlay_only, None, &fixture_data, allowed);
+        } else {
+            crate::ui::assert_chrome_copy_whitelist(&frame.scene, Some(*region), &fixture_data, allowed);
+        }
     }
 }

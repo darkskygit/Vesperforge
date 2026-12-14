@@ -30,6 +30,14 @@ impl VfWebApp {
             let narrow = self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT;
             if narrow {
                 self.panels.drawer_left_open = !self.panels.drawer_left_open;
+                if self.panels.drawer_left_open && self.right_stage.is_drawer() {
+                    self.right_stage = crate::inspector::RightStageMode::Closed;
+                    #[cfg(feature = "visual-fixture")]
+                    if self.demo.active {
+                        self.demo.right_stage = crate::inspector::RightStageMode::Closed;
+                    }
+                    self.drawer_anim.trigger(false, self.now_ms, self.reduced_motion);
+                }
             } else {
                 let current = self.rail_open_override.unwrap_or_else(|| {
                     !crate::rail::should_auto_collapse_rail(
@@ -57,6 +65,9 @@ impl VfWebApp {
             if !payload.is_empty() {
                 let was_open = self.right_stage.is_drawer();
                 self.right_stage = crate::inspector::RightStageMode::Changes;
+                if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT {
+                    self.panels.drawer_left_open = false;
+                }
                 self.expanded_diffs.insert(payload.to_owned());
                 self.collapsed_diffs.remove(payload);
                 #[cfg(feature = "visual-fixture")]
@@ -94,6 +105,9 @@ impl VfWebApp {
             let opening = matches!(next, crate::inspector::RightStageMode::Changes);
             let was_open = self.right_stage.is_drawer();
             self.right_stage = next.clone();
+            if opening && self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT {
+                self.panels.drawer_left_open = false;
+            }
             #[cfg(feature = "visual-fixture")]
             if self.demo.active {
                 self.demo.right_stage = next;
@@ -139,10 +153,11 @@ impl VfWebApp {
             self.run_palette_command(payload, &session_uid, &branch_id, intents);
             return true;
         }
-        if action == "inspector:close" {
+        if action == "inspector:close" || action == "inspector:scrim" {
             let was_map = matches!(self.right_stage, crate::inspector::RightStageMode::Map);
             self.right_stage = crate::inspector::RightStageMode::Closed;
             self.inspector_maximized = false;
+            self.file_action_menu = None;
             #[cfg(feature = "visual-fixture")]
             if self.demo.active {
                 self.demo.right_stage = crate::inspector::RightStageMode::Closed;
@@ -164,6 +179,9 @@ impl VfWebApp {
             };
             let opening = !self.right_stage.is_drawer();
             self.right_stage = next.clone();
+            if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT {
+                self.panels.drawer_left_open = false;
+            }
             #[cfg(feature = "visual-fixture")]
             if self.demo.active {
                 self.demo.right_stage = next;
@@ -174,11 +192,18 @@ impl VfWebApp {
             return true;
         }
         if action == "team:peek" {
+            let opening = !self.right_stage.is_drawer();
             let next = crate::inspector::RightStageMode::MemberPeek {
                 session_uid: payload.to_owned(),
             };
             self.right_stage = next.clone();
             self.diff_scroll_y = 0.0;
+            if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT {
+                self.panels.drawer_left_open = false;
+            }
+            if opening {
+                self.drawer_anim.trigger(true, self.now_ms, self.reduced_motion);
+            }
             #[cfg(feature = "visual-fixture")]
             if self.demo.active {
                 self.demo.right_stage = next;
@@ -209,8 +234,31 @@ impl VfWebApp {
             }
             return true;
         }
+        if action == "diff:file_menu" {
+            self.file_action_menu = if self.file_action_menu.as_deref() == Some(payload) {
+                None
+            } else {
+                Some(payload.to_owned())
+            };
+            return true;
+        }
+        if action == "diff:focus_line" {
+            if let Some((path, idx_s)) = payload.rsplit_once(':')
+                && let Ok(idx) = idx_s.parse::<usize>()
+            {
+                self.focused_diff_line = Some((path.to_owned(), idx));
+            }
+            return true;
+        }
         if action == "diff:mention_file" {
+            self.file_action_menu = None;
             self.insert_mention(payload, None, false, intents);
+            if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT && self.right_stage.is_drawer() {
+                self.right_stage = crate::inspector::RightStageMode::Closed;
+                self.drawer_anim.trigger(false, self.now_ms, self.reduced_motion);
+                self.composer.focused = true;
+                intents.push(ClientIntent::FocusComposer);
+            }
             return true;
         }
         if action == "diff:mention_line" {
@@ -218,6 +266,12 @@ impl VfWebApp {
                 && let Ok(line_no) = line_s.parse::<usize>()
             {
                 self.insert_mention(path, Some(line_no), self.last_shift_down, intents);
+                if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT && self.right_stage.is_drawer() {
+                    self.right_stage = crate::inspector::RightStageMode::Closed;
+                    self.drawer_anim.trigger(false, self.now_ms, self.reduced_motion);
+                    self.composer.focused = true;
+                    intents.push(ClientIntent::FocusComposer);
+                }
             }
             return true;
         }
@@ -246,7 +300,14 @@ impl VfWebApp {
             return true;
         }
         if action == "launchpad:review_modified" {
+            let opening = !self.right_stage.is_drawer();
             self.right_stage = crate::inspector::RightStageMode::Changes;
+            if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT {
+                self.panels.drawer_left_open = false;
+            }
+            if opening {
+                self.drawer_anim.trigger(true, self.now_ms, self.reduced_motion);
+            }
             return true;
         }
         if action == "pulse:jump_approval" {
@@ -1632,6 +1693,9 @@ impl VfWebApp {
                 // The inspector button opens the drawer on Details and closes it from any tab.
                 let opening = !self.right_stage.is_drawer();
                 self.right_stage = if opening {
+                    if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT {
+                        self.panels.drawer_left_open = false;
+                    }
                     crate::inspector::RightStageMode::Details
                 } else {
                     crate::inspector::RightStageMode::Closed
@@ -1692,21 +1756,126 @@ impl VfWebApp {
                 return self.handle_hit_action("tree:checkout", payload, intents);
             }
             "diff:revert_file" => {
-                let call = self
+                self.file_action_menu = None;
+                let busy = self.run_busy()
+                    || self.state.workspace_diff.as_ref().is_some_and(|d| d.workspace_busy);
+                if busy || self.pending_diff_revert.is_some() || session_uid.is_empty() || payload.is_empty() {
+                    return true;
+                }
+                let can_revert = self
                     .state
-                    .execs
-                    .iter()
-                    .rev()
-                    .find(|(_, exec)| {
-                        exec.ui_details
-                            .get("path")
-                            .or_else(|| exec.ui_details.get("file"))
-                            .and_then(Value::as_str)
-                            == Some(payload)
-                    })
-                    .map(|(id, _)| *id);
-                if let Some(call) = call {
-                    self.open_rollback_for_node(call, intents);
+                    .workspace_diff
+                    .as_ref()
+                    .and_then(|d| d.files.iter().find(|f| f.path == payload))
+                    .map_or(true, |f| f.can_revert);
+                if !can_revert {
+                    return true;
+                }
+                let request = vf_harness_proto::workspace::RevertDiffRequest::File {
+                    path: payload.to_owned(),
+                    confirm_irreversible: false,
+                };
+                self.pending_diff_revert = Some(PendingDiffRevert {
+                    session_uid: session_uid.clone(),
+                    path: payload.to_owned(),
+                    hunk_idx: None,
+                    request: request.clone(),
+                    started_ms: self.now_ms,
+                });
+                intents.push(ClientIntent::RevertSessionDiff {
+                    session_uid,
+                    request,
+                });
+            }
+            "diff:revert_hunk" => {
+                let busy = self.run_busy()
+                    || self.state.workspace_diff.as_ref().is_some_and(|d| d.workspace_busy);
+                if busy || self.pending_diff_revert.is_some() || session_uid.is_empty() {
+                    return true;
+                }
+                if let Some((path, idx_s)) = payload.rsplit_once(':')
+                    && let Ok(hunk_idx) = idx_s.parse::<usize>()
+                    && let Some(hunk) = self
+                        .state
+                        .workspace_diff
+                        .as_ref()
+                        .and_then(|d| d.files.iter().find(|f| f.path == path))
+                        .and_then(|f| f.hunks.get(hunk_idx))
+                        .filter(|h| h.can_revert)
+                        .cloned()
+                {
+                    let request = vf_harness_proto::workspace::RevertDiffRequest::Hunk {
+                        path: path.to_owned(),
+                        hunk,
+                        confirm_irreversible: false,
+                    };
+                    self.pending_diff_revert = Some(PendingDiffRevert {
+                        session_uid: session_uid.clone(),
+                        path: path.to_owned(),
+                        hunk_idx: Some(hunk_idx),
+                        request: request.clone(),
+                        started_ms: self.now_ms,
+                    });
+                    intents.push(ClientIntent::RevertSessionDiff {
+                        session_uid,
+                        request,
+                    });
+                }
+            }
+            "diff:undo_revert" => {
+                self.undo_toast = None;
+                let undo_id = if !payload.is_empty() {
+                    Some(payload.to_owned())
+                } else {
+                    self.last_diff_undo
+                        .as_ref()
+                        .filter(|u| u.session_uid == session_uid && self.now_ms < u.expires_at_ms)
+                        .map(|u| u.undo_id.clone())
+                };
+                self.last_diff_undo = None;
+                if let Some(undo_id) = undo_id
+                    && !session_uid.is_empty()
+                {
+                    intents.push(ClientIntent::UndoSessionDiffRevert {
+                        session_uid,
+                        undo_id,
+                    });
+                }
+            }
+            "diff:revert_confirm_cancel" => {
+                self.irreversible_revert_dialog = None;
+            }
+            "diff:revert_confirm_apply" => {
+                if let Some(dlg) = self.irreversible_revert_dialog.take() {
+                    let hunk_idx = dlg.hunk_idx;
+                    let (path, request) = match dlg.request {
+                        vf_harness_proto::workspace::RevertDiffRequest::File { path, .. } => (
+                            path.clone(),
+                            vf_harness_proto::workspace::RevertDiffRequest::File {
+                                path,
+                                confirm_irreversible: true,
+                            },
+                        ),
+                        vf_harness_proto::workspace::RevertDiffRequest::Hunk { path, hunk, .. } => (
+                            path.clone(),
+                            vf_harness_proto::workspace::RevertDiffRequest::Hunk {
+                                path,
+                                hunk,
+                                confirm_irreversible: true,
+                            },
+                        ),
+                    };
+                    self.pending_diff_revert = Some(PendingDiffRevert {
+                        session_uid: dlg.session_uid.clone(),
+                        path,
+                        hunk_idx,
+                        request: request.clone(),
+                        started_ms: self.now_ms,
+                    });
+                    intents.push(ClientIntent::RevertSessionDiff {
+                        session_uid: dlg.session_uid,
+                        request,
+                    });
                 }
             }
             "turn:copy" => {
@@ -1783,6 +1952,10 @@ impl VfWebApp {
                         &self.last_transcript_metrics,
                         self.last_transcript_viewport_h,
                     );
+                    if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT && self.right_stage.is_drawer() {
+                        self.right_stage = crate::inspector::RightStageMode::Closed;
+                        self.drawer_anim.trigger(false, self.now_ms, self.reduced_motion);
+                    }
                 }
             }
             "turn:toggle_step" => {

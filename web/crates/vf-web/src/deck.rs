@@ -221,15 +221,72 @@ pub fn render_command_deck(
         lx = rr.right() + 4.0;
     }
 
-    // Model + Effort selector (`● Qwen3.8-27B High ▾`)
+    // Model + Effort selector (`● Qwen3.8-27B High ▾`) with 390px overflow fallback:
+    // Priority: Primary button > Permission > Model (min 48px name) > Context Ruler.
+    let mut show_context_ruler = !vm.is_team && !(narrow && vm.is_launchpad && vm.workspace_git);
     if !vm.is_team {
+        let primary_w = if vm.running {
+            let stop_lbl = "Stop";
+            31.0 + measurer.measure_weighted(stop_lbl, ui_tm.size, false, FontWeight::Medium)
+                + if narrow { 10.0 } else { 6.0 + 30.0 + 8.0 }
+        } else {
+            let send_lbl = if vm.queue_editing { "Save" } else { "Send" };
+            12.0 + measurer.measure_weighted(send_lbl, ui_tm.size, false, FontWeight::Medium)
+                + if narrow { 12.0 } else { 8.0 + 18.0 + 8.0 }
+        };
+        let perm_text_est = if narrow { "" } else { vm.permission_label.as_str() };
+        let perm_w_est = 8.0
+            + 16.0
+            + if perm_text_est.is_empty() {
+                0.0
+            } else {
+                6.0 + measurer.measure_width(perm_text_est, ui_tm.size, false)
+            }
+            + 24.0;
+        let ws_w_est = if vm.is_launchpad && vm.workspace_git {
+            let ws_t = if narrow {
+                ""
+            } else if vm.workspace_worktree {
+                "Worktree"
+            } else {
+                "In place"
+            };
+            8.0 + 16.0
+                + if ws_t.is_empty() {
+                    0.0
+                } else {
+                    6.0 + measurer.measure_width(ws_t, ui_tm.size, false)
+                }
+                + 24.0
+                + 4.0
+        } else {
+            0.0
+        };
         let eff_text = if narrow { "" } else { vm.model_effort.as_deref().unwrap_or("") };
-        let nm_w = measurer.measure_width(&vm.model_name, ui_tm.size, false);
+        let full_nm_w = measurer.measure_width(&vm.model_name, ui_tm.size, false);
         let eff_w = if eff_text.is_empty() { 0.0 } else { 6.0 + measurer.measure_width(eff_text, ui_tm.size, false) };
         let is_loading = matches!(vm.model_residency, Some(ModelResidency::Loading { .. }));
         let dot_extra = if is_loading { 2.0 } else { 0.0 };
         let dot_w = if vm.model_residency.is_some() { 14.0 + dot_extra } else { 0.0 };
-        let mw = 8.0 + dot_w + nm_w + eff_w + 24.0;
+        let model_overhead = 8.0 + dot_w + eff_w + 24.0;
+        let left_limit = ctl.right() - 6.0 - primary_w - 8.0;
+        let avail_model_and_ruler = (left_limit - lx - perm_w_est - 4.0 - ws_w_est - 4.0).max(0.0);
+        let ruler_need = if show_context_ruler { 50.0 } else { 0.0 };
+        let (shown_model_name, nm_w) = if model_overhead + full_nm_w + ruler_need <= avail_model_and_ruler {
+            (vm.model_name.clone(), full_nm_w)
+        } else if show_context_ruler && (avail_model_and_ruler - model_overhead - 50.0) >= 48.0 {
+            let max_nm = avail_model_and_ruler - model_overhead - 50.0;
+            let clipped = crate::tokens::truncate_end(measurer, &vm.model_name, ui_tm.size, false, max_nm);
+            let w = measurer.measure_width(&clipped, ui_tm.size, false).min(max_nm);
+            (clipped, w)
+        } else {
+            show_context_ruler = false;
+            let max_nm = (avail_model_and_ruler - model_overhead).max(48.0);
+            let clipped = crate::tokens::truncate_end(measurer, &vm.model_name, ui_tm.size, false, max_nm);
+            let w = measurer.measure_width(&clipped, ui_tm.size, false).min(max_nm);
+            (clipped, w)
+        };
+        let mw = model_overhead + nm_w;
         let mr = Rect::new(lx, cy - 14.0, mw, 28.0);
         draw_pb_hover(scene, pal, mr, "composer:model_menu");
         let dot_r = Rect::new(mr.x + 8.0, cy - 3.5, 7.0, 7.0);
@@ -242,7 +299,7 @@ pub fn render_command_deck(
             None => {}
         }
         let mut tx = mr.x + 8.0 + dot_w;
-        scene.text(tx, cy - ui_tm.line_height * 0.5, &vm.model_name, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
+        scene.text(tx, cy - ui_tm.line_height * 0.5, &shown_model_name, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, Some(nm_w));
         tx += nm_w;
         if !eff_text.is_empty() {
             scene.text(tx + 6.0, cy - ui_tm.line_height * 0.5, eff_text, pal.fg3, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
@@ -333,8 +390,8 @@ pub fn render_command_deck(
         let knob_x = if vm.external_enabled { tog_r.right() - 14.0 } else { tog_r.x + 2.0 };
         scene.fill_rect(Rect::new(knob_x, tog_r.y + 2.0, 12.0, 12.0), pal.bg1, 6.0);
         hit(scene, er, "team:toggle_external", "");
-    } else if !(narrow && vm.is_launchpad && vm.workspace_git) {
-        // `34×4` Context Ruler (omitted on narrow Launchpad when workspace chip is shown)
+    } else if show_context_ruler {
+        // `34×4` Context Ruler (hidden when narrow Launchpad shows workspace chip or long model name overflows)
         let ruler_btn = Rect::new(lx, cy - 14.0, 50.0, 28.0);
         if vm.context_popover_open {
             scene.fill_rect(ruler_btn, pal.sel, R_DECK_BTN);

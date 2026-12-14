@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use vf_harness_proto::workspace::{GitDiffView, GitFileStatus, GitLineKind};
 
@@ -23,10 +23,7 @@ pub(super) fn edit_counts(exec: &ExecOverlay) -> (usize, usize) {
 }
 
 /// Converts a backend `GitDiffView` into `TopbarChanges` and `Vec<ChangedFileSummary>`.
-pub fn from_git_diff_view(
-    diff: &GitDiffView,
-    revertable_paths: &BTreeSet<String>,
-) -> (TopbarChanges, Vec<ChangedFileSummary>) {
+pub fn from_git_diff_view(diff: &GitDiffView) -> (TopbarChanges, Vec<ChangedFileSummary>) {
     let mut files = Vec::with_capacity(diff.files.len());
     for f in &diff.files {
         let status_char = match f.status {
@@ -67,7 +64,7 @@ pub fn from_git_diff_view(
             removed: f.removed as usize,
             binary: f.binary,
             truncated: f.truncated,
-            has_revert: revertable_paths.contains(&f.path),
+            has_revert: f.can_revert,
             preview_lines,
         });
     }
@@ -124,7 +121,12 @@ pub fn format_unified_patch(diff: &GitDiffView) -> String {
 /// Computes `TopbarChanges` and `Vec<ChangedFileSummary>` from real backend `GitDiffView` when
 /// available, falling back to `ClientState` exec ledger with per-file accumulation.
 pub fn build_changes(state: &ClientState) -> (TopbarChanges, Vec<ChangedFileSummary>) {
-    let mut revertable_paths = BTreeSet::new();
+    if let Some(diff) = &state.workspace_diff
+        && (diff.git || diff.has_baseline)
+    {
+        return from_git_diff_view(diff);
+    }
+
     let mut fallback: BTreeMap<String, ChangedFileSummary> = BTreeMap::new();
     // Only calls that wrote a file change it. A read names a path too.
     for exec in state.execs.values().filter(|e| {
@@ -138,7 +140,6 @@ pub fn build_changes(state: &ClientState) -> (TopbarChanges, Vec<ChangedFileSumm
             )
     }) {
         if let Some(path) = exec_changed_path(exec) {
-            revertable_paths.insert(path.clone());
             let (added, removed) = edit_counts(exec);
             let entry = fallback.entry(path.clone()).or_insert_with(|| ChangedFileSummary {
                 path,
@@ -175,12 +176,6 @@ pub fn build_changes(state: &ClientState) -> (TopbarChanges, Vec<ChangedFileSumm
         }
     }
 
-    if let Some(diff) = &state.workspace_diff
-        && (diff.git || diff.has_baseline)
-    {
-        return from_git_diff_view(diff, &revertable_paths);
-    }
-
     let files: Vec<ChangedFileSummary> = fallback.into_values().collect();
     let summary = TopbarChanges {
         files: files.len(),
@@ -188,4 +183,18 @@ pub fn build_changes(state: &ClientState) -> (TopbarChanges, Vec<ChangedFileSumm
         removed: files.iter().map(|f| f.removed).sum(),
     };
     (summary, files)
+}
+
+/// Maps `(file_path, hunk_index)` to the backend's `hunk.can_revert` flag.
+pub fn hunk_revertable_map(diff: &GitDiffView) -> BTreeMap<(String, usize), bool> {
+    let mut map = BTreeMap::new();
+    for f in &diff.files {
+        if f.binary {
+            continue;
+        }
+        for (idx, h) in f.hunks.iter().enumerate() {
+            map.insert((f.path.clone(), idx), h.can_revert);
+        }
+    }
+    map
 }

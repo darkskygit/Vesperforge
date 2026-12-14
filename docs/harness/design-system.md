@@ -246,8 +246,8 @@ The workbench is one column of work with its controls around it. Every part belo
 | Topbar | 40 px, 44 px narrow. Breadcrumb of workspace and session, the branch chip that opens the branch map, the `+A −D` chip that opens Changes, the `⌘K` chip, the drawer button and the host menu button. |
 | Work Stream | One axis, centered in the stage, the width of the Command Deck. It scrolls under the deck, which keeps a 150 px fade above it. Section 9.3. |
 | Command Deck | Floats 16 px above the stage bottom (10 px narrow), radius 14. From the top: the Pulse Bar while a run works, the tray, the composer text area and a 40 px control row. The tray and the Pulse Bar grow the deck upward, so the text area never moves. Section 9.6. |
-| Right Stage | A drawer under the Topbar with the `Details`, `Trail`, `Changes` and `Team` tabs. It slides in over `M_DRAWER` and the stage narrows with it. On narrow screens it is not shown. |
-| Toasts | Top right, 12 px under the Topbar. A toast that offers an action (`Undo`, `Retry`, `View`) takes the slot over a plain one and stays for its own time, 6 s for `Undo`. |
+| Right Stage | A drawer under the Topbar with the `Details`, `Trail`, `Changes` and `Team` tabs. On wide viewports it slides in over `M_DRAWER` and the stage narrows with it; below 900 px it opens as a full-height overlay drawer over a scrim. Section 9.8. |
+| Toasts | Top right of the stage, 12 px under the Topbar (left of the docked Right Stage when open, or 16 px above the bottom when the narrow right drawer is open). A toast that offers an action (`Undo`, `Retry`, `View`) takes the slot over a plain one and stays for its own time, 6 s for `Undo`. |
 | Hidden page | While the page is hidden, a run that waits for the reader or ends marks the tab: the title gets a `● ` or `✓ ` prefix and the site icon a 6 px amber or green dot in its lower right. Coming back to the page clears both. Section 9.9. |
 
 Motion uses the tokens in `tokens.rs`: `M_PRESS` 80 ms, `M_HOVER` 120 ms, `M_EXIT` 100 ms smoothstep, `M_ENTER` 160 ms ease out cubic and `M_DRAWER` 240 ms. With `reduced_motion` every transition goes straight to its end. Once a transition ends the frame asks for no further frame: only a running spinner, the Pulse Bar speed line and streaming text keep repainting. `PathSnapshot.stage_layout` remains on the wire for compatibility.
@@ -558,7 +558,7 @@ The composer is a native DOM `<textarea>` that GPUI positions and sizes every fr
 | Pulse Bar | Shown while a run works: the phase (`Loading weights`, `Prefilling`, `Decoding`), `tok/s` with a speed line, `KV` and `prefill`. It opens over `M_ENTER` and pushes the deck top up. |
 | Tray | Between the Pulse Bar and the text area. The queue rows come first, then the attachment thumbnails. Its height tweens over `M_ENTER` when it grows and `M_EXIT` when it shrinks. |
 | Text area | `Prompt` text. Placeholder `Ask, or type / for commands`, or `Steer or queue` while a run works. A draft that wraps grows the deck upward a line at a time, up to 40 percent of the stage height, then scrolls with no visible scroll bar. |
-| Control row | 40 px. Left: `+` attachment picker, model and effort, permission, the 34 by 4 context ruler. Right: `Send ↵` in `accent_bg`, or `Stop esc` in `fg1` while a run works. While a run works and the draft is not empty, `↵ steer` and `⌥↵ queue` show left of `Stop` in 12 px `fg3` with key caps. Narrow screens drop the hints. |
+| Control row | 40 px. Left: `+` attachment picker, model and effort, permission, the 34 by 4 context ruler. Right: `Send ↵` in `accent_bg`, or `Stop esc` in `fg1` while a run works. While a run works and the draft is not empty, `↵ steer` and `⌥↵ queue` show left of `Stop` in 12 px `fg3` with key caps. Narrow screens drop the hints, keep priority primary button > permission > model (min 48 px name) > context ruler (hiding the ruler if needed), and collapse the Topbar `Full access` / `Safe mode` danger pill to its icon with a tooltip. |
 
 The queue tray holds two kinds of rows for the active session and branch: steers sent to the running turn that the kernel has not picked up yet, and follow-ups that wait for the run to end.
 
@@ -594,6 +594,10 @@ Inspecting a team member session opens the read-only `MemberView`, reusing the w
 Opening a team loads `TeamSnapshot` (`GET /v1/teams/{id}`) and subscribes to `GET /v1/teams/{id}/events?after=…` under the same session authentication and `401`/sign-out stream fencing as branch streams. The single-axis work stream renders the Bento member strip above published human posts, posts addressed to the person, and stopped or failed run notices, never member-to-member messages, tool calls, reasoning, or handoff checkpoints. The Right Stage `Team` tab lists members with their Lead badge, status, context bar, individual `Stop` control, and wait chain, opening the read-only `MemberPeek` drawer on click, while `Changes` summarizes workspace diffs.
 
 From the Run Rail or host menu, users can open the Create team dialog (`TeamView::render_create_dialog`) to choose a permission preset (`Read-only`, `Workspace write`, or `Full`), inspect read-only host budget limits, and review an explicit warning before requesting full host and network access. The Command Deck offers a recipient selector (`Lead`, `Everyone`, or external team leads in the same harness), an independent external inbox toggle, and a `Stop all` control. Inside `MemberPeek`, users can copy committed history up to the selected node into a new fine-grained session whose permission mode resets to `Ask`, leaving the source member running untouched on both success and failure.
+
+Below 900 px the Right Stage opens as a full-height overlay drawer (`min(viewport width - 44, 420)`, square corners, 44 px header with a 44 by 44 close target, no maximize or resize handle) on the `Overlay` layer over a `scrim` that uses `CursorKind::Default` and swallows wheel events. The left rail drawer and narrow right drawer are mutually exclusive; exiting renders `with_hits_inert` from the first frame with the scrim removed, and crossing 900 px switches between docked and overlay forms without animation. Isolated worktree sessions place `+A −D`, `Copy patch` and `Apply` in a 40 px sub-bar below the narrow header. On touch/narrow viewports, revertable file headers collapse `@` and revert into `···` (non-revertable headers show `@` directly), and tapping a diff line focuses it to reveal `@` in the gutter and the hunk revert key on the right.
+
+In `Changes`, reverting a file or a single hunk executes directly against the workspace baseline and shows a 6 s `Reverted` toast with `Undo` (`Mod+Z` triggers it while visible; conflicts show `File changed on disk. Nothing reverted.` and stale restores show `File changed on disk. Nothing restored.`). Hovering a hunk or focusing a line reveals a 20 by 20 revert key on its first line; hovering a revert key draws a 2 px `accent` range bar down the affected lines (extending through `+N lines` when the hunk continues into folded lines). While a run holds a write lease, revert keys render at 40 percent opacity with a `Running` tooltip. When the kernel cannot record an undo snapshot, it returns `needs_confirm` and opens the 3-line Ring 0 `Revert <path>?` dialog (section 13).
 
 ### 9.9 Copy, export and away notices
 
@@ -784,8 +788,8 @@ For a container, SSH or VM backend, `runner_crashed` means the provider could no
 | `Mod+Alt+B` | Toggle Right Stage | No |
 | `Mod+Up`, `Mod+Down` | Previous or next user turn | No |
 | `End` | Jump to latest | No |
-| `Mod+Z` | Undo the last rewind or head move | No |
-| `z` | Rewind to before the focused prompt, or roll back files to before the focused step | No |
+| `Mod+Z` | Undo the visible `Reverted` or rewind `Undo` toast, or the last head move | No |
+| `z` | Rewind to before the focused prompt, roll back files to before the focused step, or in `Changes` revert the focused hunk or file | No |
 | `r` | Toggle Raw on the focused tool card | Yes, host owned |
 
 Plugin bindings that collide with a reserved key are dropped at load with a `keybinding_conflict` diagnostic naming both sources.
@@ -797,7 +801,7 @@ Plugin bindings that collide with a reserved key are dropped at load with a `key
 
 ## 13. Security dialogs and workspace plugin trust
 
-Both security dialogs (workspace plugin trust in section 13.1 and sandbox allow once in section 10.3) are Ring 0 dialogs. They follow one contract so a user learns it once.
+Both security dialogs (workspace plugin trust in section 13.1 and sandbox allow once in section 10.3), plus the 3-line irreversible diff revert confirmation (`Revert <path>?` / `This cannot be undone.` / `Cancel` / `Revert ⌘↵`), are Ring 0 dialogs. They follow one contract so a user learns it once.
 
 | Rule | Spec |
 |---|---|
