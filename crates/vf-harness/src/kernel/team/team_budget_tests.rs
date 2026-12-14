@@ -873,7 +873,7 @@ impl Model for Relay {
                 output: Some(100),
                 ..Usage::default()
             };
-            if request.tools.is_empty() {
+            if request.disable_tool_calls {
                 self.log.lock().unwrap().push((session, "note"));
                 self.note_held.send_replace(true);
                 let _ = self.note_gate.clone().wait_for(|open| *open).await;

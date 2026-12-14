@@ -57,11 +57,14 @@ fn bound_tool_results(messages: &mut [Message]) {
     }
 }
 
-/// The request for a note: the request of the next step without tools and with bounded tool
-/// results, plus the instruction.
-pub fn build_handoff(mut request: ModelRequest) -> ModelRequest {
-    request.tools.clear();
-    bound_tool_results(&mut request.messages);
+/// The request for a note: keeps session tools for prefix alignment, disables tool calls, and
+/// bounds tool results only when `bound_results` is true.
+pub fn build_handoff(mut request: ModelRequest, bound_results: bool) -> ModelRequest {
+    request.disable_tool_calls = true;
+    request.ephemeral_store = true;
+    if bound_results {
+        bound_tool_results(&mut request.messages);
+    }
     request.messages.push(Message::User {
         text: instruction(),
         steered: false,
@@ -70,13 +73,24 @@ pub fn build_handoff(mut request: ModelRequest) -> ModelRequest {
     request
 }
 
-fn branch_summary_instruction(focus: Option<&str>) -> String {
+fn branch_summary_instruction(
+    abandoned_turns: u64,
+    first_abandoned_prompt: Option<&str>,
+    focus: Option<&str>,
+) -> String {
     let mut prompt = String::from(
         "The user is leaving this branch path and returning to an earlier point in the session. \
          Write a concise summary of what was tried on this abandoned path, the key findings or \
          conclusions, any files modified, and what should not be repeated. Keep it factual and \
          compact. Do not call tools and do not continue the task.",
     );
+    if let Some(first) = first_abandoned_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+        let turns = abandoned_turns.max(1);
+        let noun = if turns == 1 { "turn" } else { "turns" };
+        prompt.push_str(&format!(
+            "\n\nSummarize only the final {turns} abandoned {noun} starting from this user message: \"{first}\"."
+        ));
+    }
     if let Some(focus) = focus.map(str::trim).filter(|f| !f.is_empty()) {
         prompt.push_str("\n\nFocus especially on: ");
         prompt.push_str(focus);
@@ -84,16 +98,21 @@ fn branch_summary_instruction(focus: Option<&str>) -> String {
     prompt
 }
 
-/// Builds a bounded summarization request for an abandoned branch segment using the same tool
-/// result limits as handoff notes.
+/// Builds a branch summary request that keeps session tools for prefix alignment.
 pub fn build_abandoned_branch_summary(
     mut request: ModelRequest,
+    bound_results: bool,
+    abandoned_turns: u64,
+    first_abandoned_prompt: Option<&str>,
     focus: Option<&str>,
 ) -> ModelRequest {
-    request.tools.clear();
-    bound_tool_results(&mut request.messages);
+    request.disable_tool_calls = true;
+    request.ephemeral_store = true;
+    if bound_results {
+        bound_tool_results(&mut request.messages);
+    }
     request.messages.push(Message::User {
-        text: branch_summary_instruction(focus),
+        text: branch_summary_instruction(abandoned_turns, first_abandoned_prompt, focus),
         steered: false,
         images: Vec::new(),
     });
@@ -111,34 +130,91 @@ pub fn validate_branch_summary(summary: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Accepts a note with every heading of `SECTIONS` within `MAX_NOTE_BYTES`.
-pub fn validate_note(note: &str) -> Result<(), String> {
-    if note.trim().is_empty() {
-        return Err("the note is empty".to_owned());
+fn match_section(line: &str) -> Option<usize> {
+    let t = line.trim();
+    let mut s = if t.starts_with('#') {
+        let h = t.bytes().take_while(|&b| b == b'#').count();
+        (h <= 4).then(|| t[h..].trim().trim_end_matches('#').trim())?
+    } else {
+        let inner = t.strip_prefix("**")?.strip_suffix("**").or_else(|| t.strip_prefix("**")?.strip_suffix("**:"))?;
+        (!inner.contains("**")).then_some(inner.trim())?
+    };
+    loop {
+        let prev = s;
+        s = s.trim().trim_end_matches(':').trim();
+        for d in ["**", "`"] {
+            s = s.strip_prefix(d).and_then(|x| x.strip_suffix(d)).map_or(s, str::trim);
+        }
+        let n = s.bytes().take_while(u8::is_ascii_digit).count();
+        if n > 0 && let Some(rest) = s[n..].strip_prefix('.').or_else(|| s[n..].strip_prefix(')')) {
+            s = rest.trim();
+        }
+        if s == prev { break; }
     }
-    if note.len() > MAX_NOTE_BYTES {
+    let norm = s.to_ascii_lowercase().replace('&', " and ").split_whitespace().collect::<Vec<_>>().join(" ");
+    match norm.as_str() {
+        "goal and acceptance" | "goal" => Some(0),
+        "corrections in force" | "corrections" => Some(1),
+        "done and evidence" | "done" => Some(2),
+        "files and side effects" | "files" => Some(3),
+        "open items and waits" | "open items" => Some(4),
+        "next step" | "next steps" => Some(5),
+        "do not redo" | "do not repeat" => Some(6),
+        _ => None,
+    }
+}
+
+/// Normalizes a handoff note and fills up to three omitted empty sections with `None`.
+pub fn normalize_note(raw: &str) -> Result<String, String> {
+    if raw.len() > MAX_NOTE_BYTES {
         return Err(format!("the note is larger than {MAX_NOTE_BYTES} bytes"));
     }
-    let headings: Vec<String> = note
-        .lines()
-        .map(str::trim_start)
-        .filter(|line| line.starts_with('#'))
-        .map(|line| line.trim_start_matches('#').trim().to_ascii_lowercase())
-        .collect();
-    let missing: Vec<&str> = SECTIONS
-        .iter()
-        .copied()
-        .filter(|title| {
-            !headings
-                .iter()
-                .any(|heading| heading == &title.to_ascii_lowercase())
-        })
-        .collect();
-    if missing.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("the note misses {}", missing.join(", ")))
+    let trimmed = raw.trim();
+    let body = match (trimmed.lines().next(), trimmed.lines().next_back()) {
+        (Some(f), Some(l)) if f.trim().starts_with("```") && !f.trim()[3..].contains('`') && l.trim() == "```" && trimmed.len() > f.len() => {
+            let inner = trimmed[f.len()..].trim_start_matches(['\r', '\n']).strip_suffix(l).map(|s| s.trim_end_matches(['\r', '\n']).trim());
+            match inner {
+                Some(s) if !s.lines().any(|line| line.trim_start().starts_with("```")) => s,
+                _ => trimmed,
+            }
+        }
+        _ => trimmed,
+    };
+    if body.is_empty() {
+        return Err("the note is empty".to_owned());
     }
+    let (mut seen, mut out_lines, mut in_fence) = ([false; SECTIONS.len()], Vec::new(), false);
+    for line in body.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            out_lines.push(line.to_owned());
+        } else if !in_fence && let Some(idx) = match_section(line) {
+            seen[idx] = true;
+            out_lines.push(format!("## {}", SECTIONS[idx]));
+        } else {
+            out_lines.push(line.to_owned());
+        }
+    }
+    if !seen[0] || !seen[5] || seen.iter().filter(|&&hit| hit).count() < 4 {
+        let missing: Vec<&str> = SECTIONS.iter().enumerate().filter_map(|(i, t)| (!seen[i]).then_some(*t)).collect();
+        return Err(format!("the note misses {}", missing.join(", ")));
+    }
+    let mut out = out_lines.join("\n");
+    for (_, title) in SECTIONS.iter().enumerate().filter(|(i, _)| !seen[*i]) {
+        out.push_str(&format!("\n## {title}\nNone"));
+    }
+    if raw.ends_with('\n') && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    if out.len() > MAX_NOTE_BYTES {
+        return Err(format!("the note is larger than {MAX_NOTE_BYTES} bytes"));
+    }
+    Ok(out)
+}
+
+/// Accepts a note that normalizes cleanly within `MAX_NOTE_BYTES`.
+pub fn validate_note(note: &str) -> Result<(), String> {
+    normalize_note(note).map(|_| ())
 }
 
 #[cfg(test)]
@@ -156,40 +232,20 @@ mod tests {
     }
 
     #[test]
-    fn notes_need_every_section_and_requests_carry_no_tools() {
-        assert_eq!(validate_note(&note(None)), Ok(()));
-        let shouted = note(None).replace("## Next step", "### NEXT STEP");
-        assert_eq!(validate_note(&shouted), Ok(()));
-        let missing = validate_note(&note(Some("Do not redo"))).unwrap_err();
-        assert!(missing.contains("Do not redo"), "{missing}");
-        assert!(validate_note("  \n").is_err());
-        assert!(validate_note(&"x".repeat(MAX_NOTE_BYTES + 1)).is_err());
-        let inline = note(None).replace("## Next step", "Next step");
-        assert!(
-            validate_note(&inline).is_err(),
-            "a heading needs its own heading line"
-        );
-
-        let request = build_handoff(ModelRequest {
-            selection: None,
-            messages: vec![Message::System {
-                text: "rules".into(),
-            }],
-            tools: vec![ToolSpec {
-                name: "write".into(),
-                description: String::new(),
-                parameters: json!({"type": "object"}),
-                class: vf_harness_proto::tree::ExecClass::FsWrite,
-            }],
-            cache_key: Some("s".into()),
-            disable_tool_calls: false,
-            ephemeral_store: false,
-        });
-        assert!(request.tools.is_empty());
+    fn build_handoff_keeps_tools_and_bounds_results_only_when_requested() {
+        let tool = ToolSpec {
+            name: "write".into(),
+            description: String::new(),
+            parameters: json!({"type": "object"}),
+            class: vf_harness_proto::tree::ExecClass::FsWrite,
+        };
         let big = format!("{}é{}", "a".repeat(RESULT_BYTES), "z".repeat(RESULT_TAIL));
-        let bounded = build_handoff(ModelRequest {
+        let base = ModelRequest {
             selection: None,
             messages: vec![
+                Message::System {
+                    text: "rules".into(),
+                },
                 Message::ToolResult {
                     call_id: "c1".into(),
                     content: big.clone(),
@@ -201,12 +257,29 @@ mod tests {
                     is_error: false,
                 },
             ],
-            tools: Vec::new(),
-            cache_key: None,
+            tools: vec![tool.clone()],
+            cache_key: Some("s".into()),
             disable_tool_calls: false,
             ephemeral_store: false,
-        });
+        };
+
+        let unbounded = build_handoff(base.clone(), false);
+        assert_eq!(unbounded.tools, vec![tool.clone()]);
+        assert!(unbounded.disable_tool_calls);
+        assert!(unbounded.ephemeral_store);
+        assert_eq!(unbounded.cache_key.as_deref(), Some("s"));
+        assert_eq!(unbounded.messages[..3], base.messages[..]);
+        let Some(Message::User { text, .. }) = unbounded.messages.last() else {
+            panic!("the instruction comes last");
+        };
+        assert!(SECTIONS.iter().all(|t| text.contains(&format!("## {t}"))));
+
+        let bounded = build_handoff(base, true);
+        assert_eq!(bounded.tools, vec![tool]);
+        assert!(bounded.disable_tool_calls);
+        assert!(bounded.ephemeral_store);
         let [
+            Message::System { .. },
             Message::ToolResult { content: first, .. },
             Message::ToolResult {
                 content: second, ..
@@ -227,14 +300,80 @@ mod tests {
             "{first}"
         );
         assert_eq!(second, "small");
-        assert_eq!(request.cache_key.as_deref(), Some("s"));
-        let Some(Message::User { text, .. }) = request.messages.last() else {
-            panic!("the instruction comes last");
-        };
-        assert!(
-            SECTIONS
-                .iter()
-                .all(|title| text.contains(&format!("## {title}")))
-        );
+    }
+
+    #[test]
+    fn normalize_note_repairs_heading_drift_and_fills_missing_sections() {
+        assert_eq!(normalize_note(&note(None)).unwrap(), note(None));
+        let shouted = note(None).replace("## Next step", "### NEXT STEP");
+        assert_eq!(normalize_note(&shouted).unwrap(), note(None));
+
+        let drifted = "\
+```markdown
+#### 1. **Goal & Acceptance:**
+Ship prefix alignment.
+
+**2) Done & evidence**:
+Updated handoff builder.
+
+### `Files & side effects`:
+handoff.rs
+
+**Next steps:**
+Run full harness tests.
+```";
+        let normalized = normalize_note(drifted).unwrap();
+        for section in SECTIONS {
+            assert!(
+                normalized.contains(&format!("## {section}")),
+                "missing {section} in:\n{normalized}"
+            );
+        }
+        assert!(normalized.contains("## Corrections in force\nNone"));
+        assert!(normalized.contains("## Open items and waits\nNone"));
+        assert!(normalized.contains("## Do not redo\nNone"));
+        assert!(!normalized.contains("```"));
+
+        let two_blocks = "\
+```txt
+leading block
+```
+## Goal and acceptance
+Keep both code blocks intact.
+## Done and evidence
+Added fence guard.
+## Files and side effects
+handoff.rs
+## Next step
+```sh
+cargo test -p vf-harness
+```";
+        let preserved = normalize_note(two_blocks).unwrap();
+        assert!(preserved.contains("leading block"));
+        assert!(preserved.contains("cargo test -p vf-harness"));
+        assert!(preserved.contains("## Corrections in force\nNone"));
+    }
+
+    #[test]
+    fn normalize_note_rejects_broken_outputs() {
+        let too_few = "## Goal and acceptance\nA\n## Done\nB\n## Next step\nC\n";
+        let missing_goal = note(Some("Goal and acceptance"));
+        let missing_next = note(Some("Next step"));
+        let inline_only = "Goal and acceptance\nDone\nFiles\nNext step\n";
+        let huge = "x".repeat(MAX_NOTE_BYTES + 1);
+        for (label, input) in [
+            ("empty", "  \n"),
+            ("empty_fence", "```markdown\n   \n```"),
+            ("too_few", too_few),
+            ("missing_goal", &missing_goal),
+            ("missing_next", &missing_next),
+            ("inline_only", inline_only),
+            ("oversized", &huge),
+        ] {
+            assert!(
+                normalize_note(input).is_err(),
+                "expected Err for case {label}"
+            );
+        }
     }
 }

@@ -10,14 +10,16 @@ use serde_json::json;
 use tokio::sync::Notify;
 use vf_harness::builtin::{self, guard::PermissionMode};
 use vf_harness::ext::{BoxFuture, Registry};
-use vf_harness::kernel::handoff::SECTIONS;
+use vf_harness::kernel::handoff::{RESULT_BYTES, SECTIONS};
 use vf_harness::kernel::model::{
-    Delta, Message, Model, ModelCatalog, ModelError, ModelRequest, ModelTurn, ModelWindows,
-    ToolCallReq, Usage,
+    CacheProbe, ContextProbeQuery, Delta, Message, Model, ModelCatalog, ModelError, ModelRequest,
+    ModelTurn, ModelWindows, ToolCallReq, Usage,
 };
 use vf_harness::kernel::{Cursor, EventStream, HostInjection, KernelConfig, SessionKernel, db};
 use vf_harness_proto::events::{ContentPart, KernelCommand, RunPhase, ServerEvent};
-use vf_harness_proto::tree::{NodeKind, OpId, SessionAddr};
+use vf_harness_proto::tree::{
+    NodeKind, OpId, SessionAddr, TreeNavigateMode, TreeNavigatePlacement, TreeNavigateRequest,
+};
 
 fn note() -> String {
     SECTIONS
@@ -26,12 +28,13 @@ fn note() -> String {
         .collect()
 }
 
-/// Answers prompts, and writes a handoff note for a request without tools.
+/// Answers prompts, and writes a handoff note for a request with tool calls disabled.
 struct Writer {
     catalog: ModelCatalog,
     /// The window `fixture-a` reports, if any.
     window: Option<u64>,
     requests: Mutex<Vec<ModelRequest>>,
+    probed: Mutex<Vec<ModelRequest>>,
     /// Turns that answer the next step requests, in order, before the plain answer.
     steps: Mutex<VecDeque<ModelTurn>>,
     /// Holds the next handoff request until the test releases it.
@@ -56,13 +59,20 @@ impl Model for Writer {
         Box::pin(async { Some(ModelWindows::from([("fixture-a".to_owned(), self.window)])) })
     }
 
+    fn probe_context<'a>(&'a self, request: ModelRequest) -> BoxFuture<'a, CacheProbe> {
+        Box::pin(async move {
+            self.probed.lock().unwrap().push(request);
+            CacheProbe::unknown()
+        })
+    }
+
     fn complete<'a>(
         &'a self,
         request: ModelRequest,
         _: &'a (dyn Fn(Delta) + Send + Sync),
     ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
         Box::pin(async move {
-            let handoff = request.tools.is_empty();
+            let handoff = request.disable_tool_calls;
             self.requests.lock().unwrap().push(request);
             let hold = if handoff { &self.hold } else { &self.hold_step };
             if hold.swap(false, Ordering::SeqCst) {
@@ -107,11 +117,16 @@ impl Fixture {
     }
 
     async fn with_window(window: Option<u64>) -> Self {
+        Self::with_mode(window, PermissionMode::Ask).await
+    }
+
+    async fn with_mode(window: Option<u64>, mode: PermissionMode) -> Self {
         let data = tempfile::tempdir().unwrap();
         let model = Arc::new(Writer {
             catalog: ModelCatalog::new(vec!["fixture-a".into()], |_| Vec::new()).unwrap(),
             window,
             requests: Mutex::default(),
+            probed: Mutex::default(),
             steps: Mutex::default(),
             hold: AtomicBool::new(false),
             hold_step: AtomicBool::new(false),
@@ -119,13 +134,10 @@ impl Fixture {
             release: Notify::new(),
             broken: AtomicBool::new(false),
         });
-        // The built-in contributions bring tools, so a handoff request is the one without them.
         let kernel = SessionKernel::start(KernelConfig {
             data_dir: data.path().join("data"),
             model: model.clone(),
-            registry: Arc::new(Registry::new(builtin::core_contributions(
-                PermissionMode::Ask,
-            ))),
+            registry: Arc::new(Registry::new(builtin::core_contributions(mode))),
             streams: None,
             log_poll: None,
         })
@@ -320,7 +332,9 @@ async fn manual_handoff_fences_changed_head() {
     {
         let requests = f.model.requests.lock().unwrap();
         let request = requests.last().unwrap();
-        assert!(request.tools.is_empty());
+        assert!(!request.tools.is_empty());
+        assert!(request.disable_tool_calls);
+        assert!(request.ephemeral_store);
         assert!(request.messages.iter().any(
             |message| matches!(message, Message::User { text, .. } if text == "first question")
         ));
@@ -417,7 +431,9 @@ async fn automatic_handoff_preserves_pending_input() {
         let requests = f.model.requests.lock().unwrap();
         assert_eq!(requests.len(), 3, "a step, the note and the step after it");
         let handoff = &requests[1];
-        assert!(handoff.tools.is_empty());
+        assert!(!handoff.tools.is_empty());
+        assert!(handoff.disable_tool_calls);
+        assert!(handoff.ephemeral_store);
         assert!(handoff.messages.iter().any(|m| says(m, "first task")));
         assert!(
             !handoff.messages.iter().any(|m| says(m, "also check")),
@@ -535,7 +551,7 @@ async fn failed_handoff_is_not_retried_and_the_hard_line_stops_the_run() {
             .lock()
             .unwrap()
             .iter()
-            .filter(|request| request.tools.is_empty())
+            .filter(|request| request.disable_tool_calls)
             .count()
     };
     assert_eq!(handoffs(&f), 1, "two steps past the line, one attempt");
@@ -685,4 +701,255 @@ async fn workspace_rules_survive_a_compaction() {
             >= 3,
         "rules lead the request after a compaction"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handoff_preserves_prefix_below_hard_line_including_plan_mode() {
+    let big_notes = "a".repeat(24 * 1024);
+    for mode in [PermissionMode::Ask, PermissionMode::Plan] {
+        let mut f = Fixture::with_mode(Some(200_000), mode).await;
+        if mode == PermissionMode::Plan {
+            let workspace = f.data.path().join("workspace").canonicalize().unwrap();
+            let plugin_dir = workspace.join(".vf/plugins/tool");
+            std::fs::create_dir_all(&plugin_dir).unwrap();
+            std::fs::write(
+                plugin_dir.join("plugin.toml"),
+                "id = \"fixture.tool\"\nversion = \"1\"\ncapabilities = [\"L0\"]\n\n\
+                 [[cli_tool]]\nname = \"fixture_print\"\ndescription = \"Print one argument\"\n\
+                 argv = [\"/usr/bin/printf\", \"<%s>\", { param = \"text\" }]\n",
+            )
+            .unwrap();
+            f.kernel.refresh_workspace_plugins(&f.addr).await.unwrap();
+            let preview =
+                vf_harness::ext::reload::PluginPreview::read(&workspace, &plugin_dir).unwrap();
+            let trust = KernelCommand::Action {
+                addr: f.addr.clone(),
+                op: f.op(),
+                instance: "host".into(),
+                view_revision: f.kernel.view_revision(&f.addr).unwrap(),
+                action_id: "trust_plugin".into(),
+                input: json!({
+                    "plugin_id": "fixture.tool",
+                    "content_hash": preview.content_hash,
+                }),
+            };
+            f.kernel.dispatch(trust).await.unwrap();
+        }
+        f.windows().await;
+        f.set_cap(5_000).await;
+        std::fs::write(f.data.path().join("workspace/notes.txt"), &big_notes).unwrap();
+        f.read_step("c1", 4_000);
+        f.prompt("prefix alignment task").await;
+
+        let snap = f.kernel.snapshot(&f.addr).unwrap();
+        let tool_result_id = snap
+            .nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::ToolResult)
+            .unwrap()
+            .id;
+        f.kernel
+            .probe_context(
+                &f.addr,
+                ContextProbeQuery {
+                    head: Some(tool_result_id),
+                    handoff: false,
+                },
+            )
+            .await
+            .unwrap();
+
+        let requests = f.model.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3, "step, handoff, step after handoff");
+        let step_req = &requests[0];
+        let handoff_req = &requests[1];
+        assert!(!step_req.tools.is_empty());
+        if mode == PermissionMode::Plan {
+            assert!(
+                step_req.tools.iter().any(|t| t.name == "fixture_print"),
+                "plan mode step request keeps wider plugin tool via request_view"
+            );
+        }
+        assert_eq!(handoff_req.tools, step_req.tools);
+        assert!(handoff_req.disable_tool_calls);
+        assert!(handoff_req.ephemeral_store);
+        assert_eq!(handoff_req.cache_key, step_req.cache_key);
+
+        let probed = f.model.probed.lock().unwrap();
+        let step_before_compact = probed.last().unwrap();
+        assert_eq!(
+            &handoff_req.messages[..handoff_req.messages.len() - 1],
+            step_before_compact.messages.as_slice()
+        );
+        let tool_output = handoff_req
+            .messages
+            .iter()
+            .find_map(|m| match m {
+                Message::ToolResult { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(tool_output.len(), big_notes.len());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handoff_bounds_oversized_results_at_hard_line_or_unknown_window() {
+    let big_notes = "b".repeat(24 * 1024);
+
+    // Known window with used >= hard (20_000 - 16_384 = 3_616) bounds oversized results.
+    let mut f = Fixture::with_window(Some(20_000)).await;
+    f.windows().await;
+    std::fs::write(f.data.path().join("workspace/notes.txt"), &big_notes).unwrap();
+    f.read_step("c1", 4_500);
+    f.prompt("hard line task").await;
+    {
+        let requests = f.model.requests.lock().unwrap();
+        let handoff_req = requests.iter().find(|r| r.disable_tool_calls).unwrap();
+        let tool_output = handoff_req
+            .messages
+            .iter()
+            .find_map(|m| match m {
+                Message::ToolResult { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(tool_output.len() <= RESULT_BYTES + 200, "{}", tool_output.len());
+        assert!(tool_output.contains("are left out here"));
+    }
+
+    // Unknown window also bounds oversized results as a safety fallback.
+    let mut f = Fixture::with_window(None).await;
+    f.set_cap(5_000).await;
+    std::fs::write(f.data.path().join("workspace/notes.txt"), &big_notes).unwrap();
+    f.read_step("c1", 4_000);
+    f.prompt("unknown window task").await;
+    {
+        let requests = f.model.requests.lock().unwrap();
+        let handoff_req = requests.iter().find(|r| r.disable_tool_calls).unwrap();
+        let tool_output = handoff_req
+            .messages
+            .iter()
+            .find_map(|m| match m {
+                Message::ToolResult { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(tool_output.len() <= RESULT_BYTES + 200, "{}", tool_output.len());
+        assert!(tool_output.contains("are left out here"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_context_handoff_matches_prefix_and_tools() {
+    let big_notes = "c".repeat(24 * 1024);
+    let mut f = Fixture::with_window(Some(200_000)).await;
+    f.windows().await;
+    std::fs::write(f.data.path().join("workspace/notes.txt"), &big_notes).unwrap();
+    f.read_step("c1", 1_000);
+    f.prompt("probe task").await;
+
+    f.kernel
+        .probe_context(
+            &f.addr,
+            ContextProbeQuery {
+                head: None,
+                handoff: false,
+            },
+        )
+        .await
+        .unwrap();
+    f.kernel
+        .probe_context(
+            &f.addr,
+            ContextProbeQuery {
+                head: None,
+                handoff: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    let probed = f.model.probed.lock().unwrap();
+    assert_eq!(probed.len(), 2);
+    let normal = &probed[0];
+    let handoff = &probed[1];
+    assert!(!normal.tools.is_empty());
+    assert_eq!(handoff.tools, normal.tools);
+    assert!(handoff.disable_tool_calls);
+    assert!(handoff.ephemeral_store);
+    assert_eq!(
+        &handoff.messages[..handoff.messages.len() - 1],
+        normal.messages.as_slice()
+    );
+    let tool_output = handoff
+        .messages
+        .iter()
+        .find_map(|m| match m {
+            Message::ToolResult { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(tool_output.len(), big_notes.len());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tree_summarize_abandoned_reuses_abandoned_branch_prefix() {
+    let mut f = Fixture::with_window(Some(200_000)).await;
+    f.windows().await;
+    f.prompt("turn one prompt").await;
+    let turn1_tip = f.kernel.snapshot(&f.addr).unwrap().head.unwrap();
+    f.prompt("turn two abandoned root").await;
+    f.prompt("turn three leaf").await;
+    let turn3_tip = f.kernel.snapshot(&f.addr).unwrap().head;
+
+    f.kernel
+        .probe_context(
+            &f.addr,
+            ContextProbeQuery {
+                head: turn3_tip,
+                handoff: false,
+            },
+        )
+        .await
+        .unwrap();
+    let expected = f.model.probed.lock().unwrap().last().unwrap().clone();
+
+    let nav = f
+        .kernel
+        .navigate_tree(
+            &f.addr.session,
+            None,
+            TreeNavigateRequest {
+                target_node_id: turn1_tip,
+                mode: TreeNavigateMode::RewindInPlace,
+                placement: TreeNavigatePlacement::After,
+                branch_name: None,
+                expected_rev: None,
+                restore_files: false,
+                summarize_abandoned: true,
+                summary_focus: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(nav.nav.summary_run_id.is_some());
+    f.done().await;
+
+    let requests = f.model.requests.lock().unwrap();
+    let summary_req = requests.last().unwrap();
+    assert!(!expected.tools.is_empty());
+    assert_eq!(summary_req.tools, expected.tools);
+    assert!(summary_req.disable_tool_calls);
+    assert!(summary_req.ephemeral_store);
+    assert_eq!(summary_req.cache_key, expected.cache_key);
+    assert_eq!(
+        &summary_req.messages[..summary_req.messages.len() - 1],
+        expected.messages.as_slice()
+    );
+    let Some(Message::User { text, .. }) = summary_req.messages.last() else {
+        panic!("branch summary instruction comes last");
+    };
+    assert!(text.contains("turn two abandoned root"), "{text}");
+    assert!(text.contains("2 abandoned turns"), "{text}");
 }

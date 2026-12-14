@@ -912,6 +912,34 @@ impl SessionKernel {
         (outcome, self.refresh_models().await)
     }
 
+    /// Keeps full tool results when the window is known and usage is below the hard line.
+    pub(super) fn handoff_bounds_results(
+        &self,
+        conn: &rusqlite::Connection,
+        addr: &vf_harness_proto::tree::SessionAddr,
+        head: Option<i64>,
+        selection: Option<&ModelSelection>,
+    ) -> Result<bool, KernelError> {
+        let Some(model) = selection.map(|s| s.model.as_str()) else {
+            return Ok(true);
+        };
+        let Some(window) = self
+            .cached_model_windows()
+            .and_then(|w| w.get(model).copied().flatten())
+        else {
+            return Ok(true);
+        };
+        let (user, _) = self.user_limits(model);
+        let full = super::tree::path(conn, &addr.session, head)?;
+        let policy = super::context::resolve_policy(&[
+            (super::context::LimitSource::User, user),
+            (super::context::LimitSource::Branch, super::branch_limits(&full)),
+        ]);
+        let lines = super::context::lines(Some(window), policy.cap, policy.ratio, policy.reserve);
+        let (used, _) = super::path_input(conn, addr, head)?;
+        Ok(!matches!((lines.hard, used), (Some(hard), Some(u)) if u < hard))
+    }
+
     pub async fn probe_context(
         &self,
         addr: &vf_harness_proto::tree::SessionAddr,
@@ -975,7 +1003,10 @@ impl SessionKernel {
             ephemeral_store: false,
         };
         if query.handoff {
-            request = super::handoff::build_handoff(request);
+            let bound = self.with_db(|conn| {
+                self.handoff_bounds_results(conn, addr, target_head, request.selection.as_ref())
+            })?;
+            request = super::handoff::build_handoff(request, bound);
         }
         let probe = self.inner.model.probe_context(request).await;
         Ok(ContextProbe {

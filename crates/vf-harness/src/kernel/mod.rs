@@ -2960,13 +2960,14 @@ impl SessionKernel {
         struct SummaryLaunch {
             session_id: i64,
             dest_addr: SessionAddr,
+            abandoned_addr: SessionAddr,
             run_id: i64,
             epoch: i64,
             expected_head: Option<i64>,
             abandoned_head: Option<i64>,
             lca_node_id: Option<i64>,
             abandoned_turns: u64,
-            abandoned_nodes: Vec<Node>,
+            first_abandoned_prompt: Option<String>,
             selection: Option<ModelSelection>,
             focus: Option<String>,
             cancel_rx: watch::Receiver<bool>,
@@ -3120,6 +3121,11 @@ impl SessionKernel {
                 .iter()
                 .filter(|n| tree::is_turn_start(n.kind, n.meta.as_ref()))
                 .count() as u64;
+            let first_abandoned_prompt = abandoned_nodes
+                .iter()
+                .find(|n| tree::is_turn_start(n.kind, n.meta.as_ref()))
+                .map(|n| n.body.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect::<String>())
+                .filter(|s| !s.is_empty());
             let (prefill_prompt, prefill_blobs) = if tree::is_turn_start(
                 target_node.kind,
                 target_node.meta.as_ref(),
@@ -3246,13 +3252,14 @@ impl SessionKernel {
                 Some(SummaryLaunch {
                     session_id: s.id,
                     dest_addr: dest_addr.clone(),
+                    abandoned_addr: current_addr.clone(),
                     run_id,
                     epoch,
                     expected_head: final_head,
                     abandoned_head: current.head,
                     lca_node_id,
                     abandoned_turns,
-                    abandoned_nodes,
+                    first_abandoned_prompt,
                     selection,
                     focus: req.summary_focus.clone(),
                     cancel_rx,
@@ -3292,13 +3299,14 @@ impl SessionKernel {
                     .run_fenced_branch_summary(
                         launch.session_id,
                         launch.dest_addr,
+                        launch.abandoned_addr,
                         launch.run_id,
                         launch.epoch,
                         launch.expected_head,
                         launch.abandoned_head,
                         launch.lca_node_id,
                         launch.abandoned_turns,
-                        launch.abandoned_nodes,
+                        launch.first_abandoned_prompt,
                         launch.selection,
                         launch.focus,
                         launch.cancel_rx,
@@ -3331,39 +3339,30 @@ impl SessionKernel {
         &self,
         session_id: i64,
         addr: SessionAddr,
+        abandoned_addr: SessionAddr,
         run_id: i64,
         epoch: i64,
         expected_head: Option<i64>,
         abandoned_head: Option<i64>,
         lca_node_id: Option<i64>,
         abandoned_turns: u64,
-        abandoned_nodes: Vec<Node>,
+        first_abandoned_prompt: Option<String>,
         selection: Option<ModelSelection>,
         focus: Option<String>,
         mut cancel: watch::Receiver<bool>,
     ) {
-        let empty_opaque = HashMap::new();
-        let empty_replayable = std::collections::HashSet::new();
-        let empty_images = HashMap::new();
-        let messages = model::project(&model::ProjectionInput {
-            path: &abandoned_nodes,
-            opaque: &empty_opaque,
-            replayable: &empty_replayable,
-            sections: &[],
-            images: &empty_images,
-            rules: &[],
+        let family = self.inner.model.family().to_owned();
+        let identity = self.inner.model.identity(selection.as_ref());
+        let memory_enabled = self.inner.registry.has_core_tool(memory::MEMORY_READ);
+        let built = self.with_db(|conn| {
+            let snap = self.pin_workspace_in(conn, &abandoned_addr)?;
+            let mut tools = snap.tools();
+            driver::retain_session_tools(conn, session_id, &mut tools)?;
+            let sections = snap.sections();
+            let messages = self.project_path(conn, &abandoned_addr, session_id, abandoned_head, (&family, identity), &sections, memory_enabled)?;
+            let bound = self.handoff_bounds_results(conn, &abandoned_addr, abandoned_head, selection.as_ref())?;
+            Ok((snap.rev, tools, messages, bound))
         });
-        let model_req = handoff::build_abandoned_branch_summary(
-            model::ModelRequest {
-                selection: selection.clone(),
-                messages,
-                tools: Vec::new(),
-                cache_key: Some(addr.session.clone()),
-                disable_tool_calls: true,
-                ephemeral_store: true,
-            },
-            focus.as_deref(),
-        );
         let outcome = tokio::select! {
             biased;
             _ = async {
@@ -3376,13 +3375,24 @@ impl SessionKernel {
                     }
                 }
             } => None,
-            res = self.side_request(
-                session_id,
-                0,
-                0,
-                None,
-                self.inner.model.complete(model_req, &|_| {}),
-            ) => Some(res),
+            res = async {
+                let (rev, tools, messages, bound) = built?;
+                let req = handoff::build_abandoned_branch_summary(
+                    model::ModelRequest {
+                        selection: selection.clone(),
+                        messages,
+                        tools,
+                        cache_key: Some(addr.session.clone()),
+                        disable_tool_calls: true,
+                        ephemeral_store: true,
+                    },
+                    bound,
+                    abandoned_turns,
+                    first_abandoned_prompt.as_deref(),
+                    focus.as_deref(),
+                );
+                self.side_request(session_id, rev, 0, None, self.inner.model.complete(req, &|_| {})).await
+            } => Some(res),
         };
 
         let envs = self.write(|tx| {

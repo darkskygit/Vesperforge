@@ -228,7 +228,8 @@ async fn web_front_serves_recovery_blobs_commands_and_events() {
         2,
         "the model wrote the handoff note"
     );
-    assert!(model.0.lock().unwrap()[1].tools.is_empty());
+    assert!(model.0.lock().unwrap()[1].disable_tool_calls);
+    assert!(model.0.lock().unwrap()[1].ephemeral_store);
     assert_eq!(summary["meta"]["covered_through"], snap["head"]);
     assert_eq!(summary["parent_id"], snap["head"]);
     assert_eq!(summary["id"], compacted["head"]);

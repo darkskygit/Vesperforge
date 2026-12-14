@@ -1158,7 +1158,7 @@ impl SessionKernel {
     /// What the next request of the run shows the model. Plan mode keeps the same tools and
     /// sections, so the request keeps its prefix when the mode changes. A team run sees only
     /// what its boundary lets it use.
-    fn request_view(
+    pub(super) fn request_view(
         &self,
         addr: &SessionAddr,
         start: &RunStart,

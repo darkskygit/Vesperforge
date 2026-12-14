@@ -545,8 +545,8 @@ impl SessionKernel {
 
     /// Writes a handoff checkpoint on an idle branch whose calls have settled. A trusted
     /// compactor writes it when one answers. Otherwise the current model writes a note in
-    /// its own context with a request that offers no tools. A note that fails its check, or a
-    /// branch that changed meanwhile, leaves the branch as it was.
+    /// its own context with the same tools, tool calls disabled, and ephemeral storage. A note
+    /// that fails its check, or a branch that changed meanwhile, leaves the branch as it was.
     pub(super) async fn compact(&self, addr: &SessionAddr, op: &OpId) -> Result<Ack, KernelError> {
         let fingerprint = op_fingerprint("compact", json!(addr));
         let base = self.with_db(|conn| {
@@ -589,7 +589,7 @@ impl SessionKernel {
         };
         self.refresh_workspace_plugins(addr).await?;
         let snap = self.pin_workspace(addr)?;
-        let note = self.generate_handoff(addr, &snap, &base, None).await?;
+        let note = self.generate_handoff(addr, &snap, &snap, &base, None).await?;
         let (ack, envs) = self.write(|tx| {
             if let Some(env) = tree::claim_op(tx, base.session, &op.0, &fingerprint)? {
                 return Ok((duplicate_ack(&env), Vec::new()));
@@ -665,7 +665,10 @@ impl SessionKernel {
                     .and_then(|raw| serde_json::from_str(&raw).ok()),
             })
         })?;
-        let note = self.generate_handoff(addr, snap, &base, held).await?;
+        let prompt_view = self.request_view(addr, start)?;
+        let note = self
+            .generate_handoff(addr, snap, &prompt_view, &base, held)
+            .await?;
         let envs = self.write(|tx| {
             if let Some((provider, grant)) = &note.provider
                 && self.hook_grant_in(tx, addr, provider).ok() != Some(*grant)
@@ -708,12 +711,13 @@ impl SessionKernel {
     async fn generate_handoff<'a>(
         &self,
         addr: &SessionAddr,
-        snap: &'a RegistrySnapshot,
+        hook_snap: &'a RegistrySnapshot,
+        prompt_view: &RegistrySnapshot,
         base: &HandoffBase,
         held: Option<&super::team::budget::StreamPermit>,
     ) -> Result<HandoffNote<'a>, KernelError> {
         let input = json!({ "messages": base.messages });
-        for binding in snap.hooks(HookPoint::Compact) {
+        for binding in hook_snap.hooks(HookPoint::Compact) {
             let Some(grant) = self.hook_grant(addr, &binding) else {
                 continue;
             };
@@ -734,10 +738,10 @@ impl SessionKernel {
         let selection = base.selection.clone();
         let family = self.inner.model.family().to_owned();
         let identity = self.inner.model.identity(selection.as_ref());
-        let sections = snap.sections();
+        let sections = prompt_view.sections();
         let memory_enabled = self.inner.registry.has_core_tool(super::memory::MEMORY_READ);
-        let messages = self.with_db(|conn| {
-            self.project_path(
+        let (messages, tools, bound) = self.with_db(|conn| {
+            let messages = self.project_path(
                 conn,
                 addr,
                 base.session,
@@ -745,27 +749,32 @@ impl SessionKernel {
                 (&family, identity),
                 &sections,
                 memory_enabled,
-            )
+            )?;
+            let mut tools = prompt_view.tools();
+            super::driver::retain_session_tools(conn, base.session, &mut tools)?;
+            let bound = self.handoff_bounds_results(conn, addr, base.head, selection.as_ref())?;
+            Ok((messages, tools, bound))
         })?;
-        let request = super::handoff::build_handoff(super::model::ModelRequest {
+        let request = super::model::ModelRequest {
             selection: selection.clone(),
             messages,
-            tools: Vec::new(),
+            tools,
             cache_key: Some(addr.session.clone()),
             disable_tool_calls: false,
             ephemeral_store: false,
-        });
+        };
+        let request = super::handoff::build_handoff(request, bound);
         let (turn, gen_id) = self
             .side_request(
                 base.session,
-                snap.rev,
+                prompt_view.rev,
                 base.before.unwrap_or_default(),
                 held,
                 self.inner.model.complete(request, &|_| {}),
             )
             .await?;
         // A model that cannot write a usable note fails the handoff instead of an excerpt.
-        super::handoff::validate_note(&turn.text).map_err(|reason| KernelError::Model {
+        let body = super::handoff::normalize_note(&turn.text).map_err(|reason| KernelError::Model {
             kind: "handoff".to_owned(),
             message: reason,
         })?;
@@ -774,7 +783,7 @@ impl SessionKernel {
                 "model": selection.as_ref().map(|selection| &selection.model),
                 "effort": selection.as_ref().map(|selection| selection.effort),
             }),
-            body: turn.text,
+            body,
             provider: None,
             gen_id: Some(gen_id),
         })
