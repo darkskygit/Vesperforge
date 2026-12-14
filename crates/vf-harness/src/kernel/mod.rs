@@ -545,6 +545,8 @@ struct Inner {
     /// Call nodes explicitly approved once by a human, until their receipt commits.
     human_approved: Mutex<std::collections::HashSet<i64>>,
     teams: team::budget::Teams,
+    /// Serializes member wakes of this process. Held only across one wake's short transaction.
+    wake_gate: Mutex<()>,
     team_pulses: team::activity::Pulses,
     jobs: jobs::JobManager,
     log_poll: Duration,
@@ -960,6 +962,7 @@ impl SessionKernel {
                 plan_blocks: Mutex::new(std::collections::HashSet::new()),
                 human_approved: Mutex::new(std::collections::HashSet::new()),
                 teams: team::budget::Teams::new(cfg.streams),
+                wake_gate: Mutex::new(()),
                 team_pulses: team::activity::Pulses::default(),
                 jobs: jobs::JobManager::default(),
                 log_poll: cfg

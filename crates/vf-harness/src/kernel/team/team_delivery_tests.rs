@@ -380,6 +380,51 @@ async fn archived_member_refuses_waiting_posts() {
     assert!(team.history(&team.kernel).is_empty());
 }
 
+/// Wakes of one process never skip a member because another wake of the process holds its
+/// admission: every concurrent wake checks the waiting post.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_member_wakes_each_check_the_waiting_post() {
+    const WAKES: usize = 8;
+    let dir = tempfile::tempdir().unwrap();
+    let mut team = team(dir.path()).await;
+    db::write_tx(&mut team.conn, |tx| {
+        tx.execute(
+            r#"UPDATE team SET budget = '{"wakes": 0}' WHERE id = 1"#,
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let (lead, member) = team.ids;
+    team.send(Some(team.call), member, "a", "one");
+
+    let barrier = Arc::new(std::sync::Barrier::new(WAKES));
+    let wakes: Vec<_> = (0..WAKES)
+        .map(|_| {
+            let kernel = team.kernel.clone();
+            let barrier = barrier.clone();
+            tokio::task::spawn_blocking(move || {
+                barrier.wait();
+                kernel.wake_team(lead);
+            })
+        })
+        .collect();
+    for wake in wakes {
+        wake.await.unwrap();
+    }
+
+    let refusals = format!(
+        "SELECT count(*) FROM change_log WHERE session_id = {member}
+         AND json_extract(payload_json, '$.ev.scope') = 'team_wake'"
+    );
+    assert_eq!(team.value(&refusals), WAKES as i64);
+    assert_eq!(
+        team.count("SELECT count(*) FROM run WHERE session_id = ?1"),
+        0
+    );
+    assert_eq!(team.deliveries(), [("delivered".to_owned(), None)]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn member_wakes_stop_at_the_limit_and_a_person_resets_them() {
     let dir = tempfile::tempdir().unwrap();

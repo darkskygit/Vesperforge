@@ -102,14 +102,16 @@ enum Launch {
 }
 
 enum End {
-    Done(Option<TitleClaim>),
+    /// The run closed as `done`. The envelopes of the close wait until the run's cleanup ends.
+    Done(Option<TitleClaim>, Vec<Envelope>),
     Fenced,
     Cancelled,
 }
 
 pub(super) enum IdleFinish {
     Busy,
-    Done(Option<TitleClaim>),
+    /// The run closed as `done`. The caller emits the envelopes of the close.
+    Done(Option<TitleClaim>, Vec<Envelope>),
 }
 
 /// The shortest decode window a step's output rate is measured over, in seconds.
@@ -264,12 +266,12 @@ async fn finish_drive(
     start: &RunStart,
     outcome: Result<End, KernelError>,
 ) {
-    let done = matches!(outcome, Ok(End::Done(_)));
-    let (title_claim, status, reason, error) = match outcome {
-        Ok(End::Done(claim)) => (claim, None, None, None),
-        Ok(End::Fenced) => (None, Some("interrupted"), Some("forked"), None),
-        Ok(End::Cancelled) => (None, Some("aborted"), Some("cancelled"), None),
-        Err(err) => (None, Some("failed"), Some("failed"), Some(err)),
+    let done = matches!(outcome, Ok(End::Done(..)));
+    let (title_claim, mut closed_envs, status, reason, error) = match outcome {
+        Ok(End::Done(claim, envs)) => (claim, envs, None, None, None),
+        Ok(End::Fenced) => (None, Vec::new(), Some("interrupted"), Some("forked"), None),
+        Ok(End::Cancelled) => (None, Vec::new(), Some("aborted"), Some("cancelled"), None),
+        Err(err) => (None, Vec::new(), Some("failed"), Some("failed"), Some(err)),
     };
     if let Some(status) = status {
         let closed = kernel.write(|tx| {
@@ -292,7 +294,7 @@ async fn finish_drive(
             Ok(envs)
         });
         match closed {
-            Ok(envs) => kernel.emit(envs),
+            Ok(envs) => closed_envs = envs,
             Err(err) => eprintln!("vf-harness: could not close run {}: {err}", start.run_id),
         }
     }
@@ -307,6 +309,9 @@ async fn finish_drive(
         kernel.member_idle(addr, start, stats);
         kernel.wake_team(start.session_id);
     }
+    // A listener that sees the run end may act on the team at once, so the end is broadcast
+    // only after the run left the live set and woke its team.
+    kernel.emit(closed_envs);
     if done {
         kernel.drain_pending_job_wake(addr);
     } else {
@@ -379,10 +384,10 @@ impl SessionKernel {
                     Ok(End::Cancelled)
                 } else if fenced {
                     Ok(End::Fenced)
-                } else if let IdleFinish::Done(claim) =
+                } else if let IdleFinish::Done(claim, envs) =
                     kernel.finish_if_idle(&addr, &start, None, true)?
                 {
-                    Ok(End::Done(claim))
+                    Ok(End::Done(claim, envs))
                 } else {
                     Ok(End::Fenced)
                 }
@@ -959,10 +964,10 @@ async fn step_loop(
                 }
                 // A member that asked to wait ends its turn here, unless a post already came.
                 if kernel.waited(&waits)?
-                    && let IdleFinish::Done(claim) = kernel
+                    && let IdleFinish::Done(claim, envs) = kernel
                         .finish_if_idle(addr, start, None, principal.is_root())?
                 {
-                    return Ok(End::Done(claim));
+                    return Ok(End::Done(claim, envs));
                 }
             }
             CheckedDirective::Park => {
@@ -982,10 +987,10 @@ async fn step_loop(
                     CheckedDirective::AwaitUser { question } => Some(question),
                     _ => None,
                 };
-                if let IdleFinish::Done(claim) = kernel
+                if let IdleFinish::Done(claim, envs) = kernel
                     .finish_if_idle(addr, start, question, principal.is_root())?
                 {
-                    return Ok(End::Done(claim));
+                    return Ok(End::Done(claim, envs));
                 }
             }
         }
@@ -2635,9 +2640,12 @@ impl SessionKernel {
     }
 
     /// Opens a turn of an idle member whose inputs are its waiting posts, and adopts them in the
-    /// same transaction.
+    /// same transaction. Wakes in this process wait for each other, so a wake never skips a
+    /// member only because another wake of this process holds its admission. A held admission
+    /// then means a long session change, which wakes the team again when it ends.
     fn wake(&self, member: &str) -> Result<(), KernelError> {
-        let Some(_admission) = self.try_member_admission(member)? else {
+        let wake = lock(&self.inner.wake_gate);
+        let Some(admission) = self.try_member_admission(member)? else {
             return Ok(());
         };
         let addr = SessionAddr {
@@ -2685,6 +2693,8 @@ impl SessionKernel {
             team::mail::adopted_in_tx(tx, team_id, s.id, &addr, &posts, &ids, &mut envs)?;
             Ok((Some(start), envs))
         })?;
+        drop(admission);
+        drop(wake);
         self.emit(envs);
         if let Some(start) = start {
             self.start_driver(addr, start);
@@ -2702,9 +2712,9 @@ impl SessionKernel {
         question: Option<String>,
         is_root: bool,
     ) -> Result<IdleFinish, KernelError> {
-        let (finish, envs) = self.write(|tx| {
+        self.write(|tx| {
             if !owns_head(tx, self.owner(), addr, start)? {
-                return Ok((IdleFinish::Busy, Vec::new()));
+                return Ok(IdleFinish::Busy);
             }
             let queued: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM steer_queue WHERE run_id = ?1 AND status = 'queued'",
@@ -2712,7 +2722,7 @@ impl SessionKernel {
                 |row| row.get(0),
             )?;
             if queued > 0 || team::mail::waiting(tx, start.session_id)? {
-                return Ok((IdleFinish::Busy, Vec::new()));
+                return Ok(IdleFinish::Busy);
             }
             let mut envs = Vec::new();
             if let Some(question) = question {
@@ -2775,10 +2785,8 @@ impl SessionKernel {
             } else {
                 None
             };
-            Ok((IdleFinish::Done(title_claim), envs))
-        })?;
-        self.emit(envs);
-        Ok(finish)
+            Ok(IdleFinish::Done(title_claim, envs))
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
