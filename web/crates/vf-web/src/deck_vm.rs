@@ -109,6 +109,8 @@ pub(crate) fn build_deck_vm(
         "Ask, or type / for commands".to_owned()
     };
 
+    let show_model_controls = !app.state.model_catalog_unavailable();
+
     DeckViewModel {
         pulse,
         keys: crate::ui::Keycaps::new(app.key_router.control_is_mod()),
@@ -133,6 +135,7 @@ pub(crate) fn build_deck_vm(
         model_name,
         model_effort,
         model_residency: deck_residency(app),
+        show_model_controls,
         permission_label: perm_label,
         has_session_rules: !app.state.session_rules.is_empty(),
         external_enabled: {
@@ -175,7 +178,7 @@ pub(crate) fn build_deck_vm(
             .editing_queue_id
             .is_some(),
         input_extra_h: 0.0,
-        model_menu: (app.composer.model_menu_open && !is_team).then(|| {
+        model_menu: (app.composer.model_menu_open && !is_team && show_model_controls).then(|| {
             let draft_has_image = draft_attachments(app).iter().any(|a| a.mime.starts_with("image/"));
             crate::bridge::build_model_menu(&app.state, draft_has_image)
         }),
@@ -210,6 +213,16 @@ fn deck_residency(app: &VfWebApp) -> Option<ModelResidency> {
 /// The send key waits for uploads and refuses a draft the model cannot read.
 fn send_state(app: &VfWebApp) -> crate::deck::SendState {
     use crate::composer::AttachmentUploadState;
+    if app.state.model_catalog_unavailable() {
+        let reason = if !app.state.models_reachable {
+            "Engine unreachable"
+        } else {
+            "No model"
+        };
+        return crate::deck::SendState::Blocked {
+            reason: reason.to_owned(),
+        };
+    }
     let attachments = draft_attachments(app);
     if attachments
         .iter()

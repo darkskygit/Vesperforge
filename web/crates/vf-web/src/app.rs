@@ -189,6 +189,11 @@ pub enum UiEvent {
         #[serde(default)]
         error: Option<String>,
     },
+    /// Directory completions returned by `GET /v1/fs/dirs`.
+    FsDirsLoaded {
+        seq: u64,
+        response: crate::state::FsDirsResponse,
+    },
     /// The first page of `GET /v1/sessions`, read at wall clock `now_ms`.
     SessionsLoaded {
         page: SessionPage,
@@ -611,6 +616,9 @@ pub struct VfWebApp {
     pub recipient_menu_open: bool,
     pub workspace_menu_open: bool,
     pub launchpad_worktree: bool,
+    pub workspace_editor: Option<WorkspaceEditorState>,
+    pub model_poll_at: Option<u64>,
+    pub model_poll_in_flight: bool,
     pub mention_open: bool,
     pub mention_selected: usize,
     pub last_files_query_sent: Option<String>,
@@ -825,6 +833,9 @@ impl VfWebApp {
             recipient_menu_open: false,
             workspace_menu_open: false,
             launchpad_worktree: false,
+            workspace_editor: None,
+            model_poll_at: None,
+            model_poll_in_flight: false,
             mention_open: false,
             mention_selected: 0,
             last_files_query_sent: None,
@@ -939,11 +950,18 @@ impl VfWebApp {
         if let Some((models, wired, selected)) = self.demo.catalog.clone() {
             self.state.models = models;
             self.state.wired_limit_bytes = wired;
+            self.state.models_reachable = true;
+            self.state.models_checked = false;
             self.state.model_selection = Some(crate::state::PathModelSelection {
                 model: selected,
                 effort: String::new(),
             });
         }
+        if let Some(page) = self.demo.empty_catalog_page.clone() {
+            self.state.apply_model_catalog(page);
+            self.state.model_selection = None;
+        }
+        self.workspace_editor = self.demo.workspace_editor.clone();
         if let Some((context, usage)) = self.demo.context.clone() {
             self.state.context = Some(context);
             self.state.usage_detail = usage;
@@ -1337,6 +1355,14 @@ impl VfWebApp {
         }
         if self.sessions.archived_stale && let Some(intent) = self.sessions.request_archived() {
             self.frame_intents.push(intent);
+        }
+        if self.needs_model_poll()
+            && !self.model_poll_in_flight
+            && self.model_poll_at.is_some_and(|at| self.now_ms >= at)
+        {
+            self.model_poll_in_flight = true;
+            self.model_poll_at = None;
+            self.frame_intents.push(ClientIntent::RefreshModels);
         }
         if let Some((_, _, shown_at)) = self.state.reload_success
             && self.now_ms.saturating_sub(shown_at) >= 3000
@@ -1960,6 +1986,11 @@ impl VfWebApp {
                 self.undo_toast = None;
             }
             self.launchpad_worktree = false;
+            self.workspace_editor = None;
+        }
+        self.model_poll_in_flight = false;
+        if self.needs_model_poll() && self.model_poll_at.is_none() {
+            self.model_poll_at = Some(self.now_ms.saturating_add(MODEL_POLL_INTERVAL_MS));
         }
     }
 
@@ -1993,6 +2024,27 @@ impl VfWebApp {
                 }
                 if let Some(title) = value.get("title").and_then(Value::as_str) {
                     self.sessions.apply_title(session_uid, title, meta_rev.unwrap_or(0));
+                }
+                if let Some(rev) = meta_rev
+                    && self.state.session.as_ref().is_some_and(|s| &s.uid == session_uid)
+                {
+                    self.state.session_meta_rev = Some(rev);
+                }
+                let patched_workspace = if key.as_deref() == Some("workspace") {
+                    value
+                        .as_str()
+                        .or_else(|| value.get("workspace").and_then(Value::as_str))
+                } else {
+                    value.get("workspace").and_then(Value::as_str)
+                };
+                if let Some(ws) = patched_workspace
+                    && self.state.session.as_ref().is_some_and(|s| &s.uid == session_uid && s.workspace_root != ws)
+                {
+                    if let Some(session) = self.state.session.as_mut() {
+                        session.workspace_root = ws.to_owned();
+                    }
+                    self.launchpad_worktree = false;
+                    self.sessions.stale = true;
                 }
                 // Every client of the session follows a switched approval mode.
                 if let Some(mode) = value
@@ -2994,6 +3046,24 @@ impl VfWebApp {
         if let Some(refresh) = self.sessions.refresh_at {
             at(refresh.saturating_sub(self.now_ms).max(1));
         }
+        if self.needs_model_poll()
+            && !self.model_poll_in_flight
+            && let Some(poll_at) = self.model_poll_at
+        {
+            at(poll_at.saturating_sub(self.now_ms).max(1));
+        }
+        if let Some(started) = self
+            .workspace_editor
+            .as_ref()
+            .and_then(|editor| editor.submitting_since_ms)
+        {
+            let show_at = started.saturating_add(WORKSPACE_SPINNER_DELAY_MS);
+            if self.now_ms < show_at {
+                at(show_at.saturating_sub(self.now_ms).max(1));
+            } else if !self.reduced_motion {
+                at(16);
+            }
+        }
         if let Some((_, _, shown_at)) = self.state.reload_success {
             let exp = shown_at.saturating_add(3000);
             if self.now_ms < exp {
@@ -3853,8 +3923,15 @@ impl VfWebApp {
                 self.page_hidden = hidden;
                 self.away = None;
                 self.away_busy = self.run_busy();
-                if !hidden {
+                if hidden {
+                    self.model_poll_at = None;
+                } else {
                     self.resync_review(&mut intents);
+                    if self.needs_model_poll() && !self.model_poll_in_flight {
+                        self.model_poll_in_flight = true;
+                        self.model_poll_at = None;
+                        intents.push(ClientIntent::RefreshModels);
+                    }
                 }
             }
             UiEvent::EventStreamOpened => self.resync_review(&mut intents),
@@ -3876,14 +3953,46 @@ impl VfWebApp {
                 self.state.notify_when_away = enabled;
             }
             UiEvent::ModelsLoaded { page, error } => {
-                // A host without a selectable catalog answers with no models. The snapshot's
-                // list stays then.
-                if !page.models.is_empty() {
-                    self.state.models = page.models;
-                    self.state.wired_limit_bytes = page.wired_limit_bytes;
-                }
+                self.model_poll_in_flight = false;
                 if let Some(text) = error {
+                    // A failed action (such as an unload the server refused) keeps the existing list.
+                    if !page.models.is_empty() {
+                        self.state.models = page.models;
+                        self.state.wired_limit_bytes = page.wired_limit_bytes;
+                    }
                     self.state.toast = Some(ToastMessage { text, tone: Tone::Warning });
+                    if self.needs_model_poll() {
+                        self.model_poll_at = Some(self.now_ms.saturating_add(MODEL_POLL_INTERVAL_MS));
+                    }
+                } else {
+                    self.state.apply_model_catalog(page);
+                    if self.state.model_catalog_unavailable() {
+                        self.composer.model_menu_open = false;
+                        self.model_poll_at = (!self.page_hidden)
+                            .then(|| self.now_ms.saturating_add(MODEL_POLL_INTERVAL_MS));
+                    } else {
+                        self.model_poll_at = None;
+                    }
+                }
+            }
+            UiEvent::FsDirsLoaded { seq, response } => {
+                if let Some(editor) = self.workspace_editor.as_mut()
+                    && editor.edited
+                    && seq >= editor.applied_seq
+                {
+                    editor.applied_seq = seq;
+                    editor.fetched_dirs = response
+                        .dirs
+                        .into_iter()
+                        .map(|d| crate::launchpad::WorkspaceCandidate {
+                            path: d.path,
+                            display: d.display,
+                            selectable: d.selectable,
+                        })
+                        .collect();
+                    editor.selected = 0;
+                    editor.selection_active = false;
+                    self.needs_rerender = true;
                 }
             }
             UiEvent::EphemeralInput {
@@ -3915,6 +4024,19 @@ impl VfWebApp {
                             session_uid: session_uid.clone(),
                         });
                     }
+                } else if purpose == "workspace"
+                    && let Some(editor) = self.workspace_editor.as_mut()
+                {
+                    editor.text = text.clone();
+                    editor.edited = true;
+                    editor.error = None;
+                    editor.submitting_since_ms = None;
+                    editor.selected = 0;
+                    editor.selection_active = false;
+                    editor.next_seq = editor.next_seq.saturating_add(1);
+                    let seq = editor.next_seq;
+                    intents.push(ClientIntent::FetchFsDirs { seq, prefix: text });
+                    self.needs_rerender = true;
                 }
             }
             UiEvent::EphemeralKeyDown {
@@ -3952,6 +4074,57 @@ impl VfWebApp {
                                 self.palette_anim.trigger(false, self.now_ms, self.reduced_motion);
                                 self.handle_hit_action(&act, &payload, &mut intents);
                             }
+                        }
+                        _ => {}
+                    }
+                    self.needs_rerender = true;
+                } else if purpose == "workspace" && self.workspace_editor.is_some() {
+                    let rows = self.workspace_editor_rows();
+                    let visible_len = rows.len().min(8);
+                    match key.as_str() {
+                        "ArrowDown" => {
+                            if let Some(editor) = self.workspace_editor.as_mut()
+                                && visible_len > 0
+                            {
+                                if editor.selection_active {
+                                    editor.selected = (editor.selected + 1) % visible_len;
+                                } else {
+                                    editor.selected = 0;
+                                    editor.selection_active = true;
+                                }
+                            }
+                        }
+                        "ArrowUp" => {
+                            if let Some(editor) = self.workspace_editor.as_mut()
+                                && visible_len > 0
+                            {
+                                if editor.selection_active {
+                                    editor.selected = if editor.selected == 0 {
+                                        visible_len - 1
+                                    } else {
+                                        editor.selected - 1
+                                    };
+                                } else {
+                                    editor.selected = visible_len - 1;
+                                    editor.selection_active = true;
+                                }
+                            }
+                        }
+                        "Tab" => {
+                            let target = self
+                                .workspace_editor
+                                .as_ref()
+                                .and_then(|e| rows.get(e.selected).or_else(|| rows.first()))
+                                .map(|r| r.display.clone());
+                            if let Some(display) = target {
+                                self.drill_down_workspace(&display, &mut intents);
+                            }
+                        }
+                        "Enter" => {
+                            self.confirm_workspace_editor(&mut intents);
+                        }
+                        "Escape" => {
+                            self.workspace_editor = None;
                         }
                         _ => {}
                     }
@@ -4010,8 +4183,29 @@ impl VfWebApp {
                 if !row.is_some_and(|row| row.meta_rev > summary.meta_rev) {
                     let archive_changed = row.is_none_or(|row| row.archived != summary.archived);
                     let open_changed = self.update_open_session_archive(&summary.uid, summary.archived);
+                    let workspace_changed = self
+                        .state
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.uid == summary.uid && s.workspace_root != summary.workspace);
+                    let ws_edit_settled = self
+                        .workspace_editor
+                        .as_ref()
+                        .is_some_and(|e| e.submitting_since_ms.is_some())
+                        && self.state.session.as_ref().is_some_and(|s| s.uid == summary.uid);
                     if let Some(session) = self.state.session.as_mut().filter(|s| s.uid == summary.uid) {
                         session.workspace_root.clone_from(&summary.workspace);
+                        self.state.session_meta_rev = Some(summary.meta_rev);
+                    }
+                    if workspace_changed || ws_edit_settled {
+                        self.workspace_editor = None;
+                        self.launchpad_worktree = false;
+                        self.sessions.stale = true;
+                        let reload_branch = self.state.active_branch_id().unwrap_or("main").to_owned();
+                        intents.push(ClientIntent::CheckoutBranch {
+                            session_uid: summary.uid.clone(),
+                            branch_id: reload_branch,
+                        });
                     }
                     if archive_changed || open_changed || archive_requested {
                         self.sessions.archive_changed();
@@ -4043,15 +4237,23 @@ impl VfWebApp {
                     tone: Tone::Danger,
                 });
             }
-            UiEvent::SessionUpdateFailed { code, message, .. } => {
+            UiEvent::SessionUpdateFailed { session_uid: failed_uid, code, message } => {
                 // A stale row reloads, so the next try starts from the current metadata.
                 if code.as_deref() == Some("session_meta_stale") {
                     self.sessions.archive_changed();
                 }
-                self.state.toast = Some(ToastMessage {
-                    text: message,
-                    tone: Tone::Danger,
-                });
+                if self.state.session.as_ref().is_some_and(|s| s.uid == failed_uid)
+                    && let Some(editor) = self.workspace_editor.as_mut()
+                    && editor.submitting_since_ms.is_some()
+                {
+                    editor.submitting_since_ms = None;
+                    editor.error = Some(format_workspace_error(&message));
+                } else {
+                    self.state.toast = Some(ToastMessage {
+                        text: message,
+                        tone: Tone::Danger,
+                    });
+                }
             }
             UiEvent::SessionTitleEdited {
                 session_uid: uid,
@@ -4068,6 +4270,7 @@ impl VfWebApp {
                         expected_meta_rev: row.meta_rev,
                         title: Some(title),
                         archived: None,
+                        cwd: None,
                     });
                 }
             }
@@ -4666,6 +4869,272 @@ fn markdown_intent(text: String, copy: bool, file_name: String) -> ClientIntent 
     }
 }
 
+
+/// Delay before the inline workspace editor shows its trailing validation spinner.
+pub const WORKSPACE_SPINNER_DELAY_MS: u64 = 150;
+
+/// Polling cadence for `/v1/models` while the catalog is empty or the engine is unreachable.
+pub const MODEL_POLL_INTERVAL_MS: u64 = 5_000;
+
+/// State of the Launchpad inline workspace path editor.
+#[derive(Clone, Debug, Default)]
+pub struct WorkspaceEditorState {
+    pub text: String,
+    /// False while still showing the untouched pre-filled path (shows recent workspaces).
+    pub edited: bool,
+    /// Directory completions returned by `GET /v1/fs/dirs`.
+    pub fetched_dirs: Vec<crate::launchpad::WorkspaceCandidate>,
+    pub next_seq: u64,
+    pub applied_seq: u64,
+    pub selected: usize,
+    /// True once the user moved selection with Up/Down arrows.
+    pub selection_active: bool,
+    /// Frame clock when `PATCH /v1/sessions/{uid}` started. Spinner shows after 150 ms.
+    pub submitting_since_ms: Option<u64>,
+    pub error: Option<String>,
+}
+
+fn format_workspace_error(message: &str) -> String {
+    let trimmed = message.trim();
+    if trimmed.starts_with("No such directory:") {
+        "No such directory".to_owned()
+    } else if trimmed.starts_with("Not a directory:") {
+        "Not a directory".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+impl VfWebApp {
+    /// True when the client should poll `/v1/models` for auto-recovery.
+    pub(crate) fn needs_model_poll(&self) -> bool {
+        #[cfg(feature = "visual-fixture")]
+        if self.demo.active {
+            return false;
+        }
+        self.state.model_catalog_unavailable() && !self.page_hidden
+    }
+
+    /// Computes the honest empty/unreachable notice for Launchpad, or `None` when models exist.
+    pub(crate) fn empty_catalog_notice(&self) -> Option<crate::launchpad::EmptyCatalogNotice> {
+        use crate::launchpad::EmptyCatalogNotice;
+        if !self.state.model_catalog_unavailable() {
+            return None;
+        }
+        if !self.state.models_reachable {
+            return Some(EmptyCatalogNotice::Unreachable {
+                endpoint: self.state.models_endpoint.clone(),
+                error: self.state.models_error.clone(),
+            });
+        }
+        if let Some(dir) = self.state.models_dir.as_deref().filter(|s| !s.is_empty()) {
+            return Some(EmptyCatalogNotice::ModelsDir {
+                display: abbreviate_home(dir, None),
+                full_path: dir.to_owned(),
+            });
+        }
+        if let Some(cfg) = self.state.models_config_path.as_deref().filter(|s| !s.is_empty()) {
+            return Some(EmptyCatalogNotice::ConfigPath {
+                display: abbreviate_home(cfg, None),
+                full_path: cfg.to_owned(),
+            });
+        }
+        Some(EmptyCatalogNotice::NoModels)
+    }
+
+    /// Opens the Launchpad inline workspace path editor pre-filled with the current workspace.
+    pub(crate) fn open_workspace_editor(&mut self) {
+        if !self.is_empty_launchpad() {
+            return;
+        }
+        self.workspace_menu_open = false;
+        self.composer.model_menu_open = false;
+        self.permission_menu_open = false;
+        self.host_menu_open = false;
+        let raw_path = self.current_workspace().unwrap_or_default();
+        let prefill = if raw_path.is_empty() {
+            self.workspace_identity().1
+        } else {
+            abbreviate_home(&raw_path, None)
+        };
+        self.workspace_editor = Some(WorkspaceEditorState {
+            text: prefill,
+            edited: false,
+            fetched_dirs: Vec::new(),
+            next_seq: 0,
+            applied_seq: 0,
+            selected: 0,
+            selection_active: false,
+            submitting_since_ms: None,
+            error: None,
+        });
+        self.needs_rerender = true;
+    }
+
+    /// Candidate rows currently shown in the workspace editor dropdown.
+    pub(crate) fn workspace_editor_rows(&self) -> Vec<crate::launchpad::WorkspaceCandidate> {
+        let Some(editor) = self.workspace_editor.as_ref() else {
+            return Vec::new();
+        };
+        if editor.edited {
+            return editor.fetched_dirs.clone();
+        }
+        let current_ws = self.current_workspace().unwrap_or_default();
+        let mut recent: Vec<(&str, i64)> = self
+            .sessions
+            .rows
+            .iter()
+            .filter_map(|r| {
+                let ws = r.source_workspace.as_deref().unwrap_or(&r.workspace);
+                (!ws.is_empty() && ws != current_ws).then_some((ws, r.updated_ms))
+            })
+            .collect();
+        recent.sort_by(|a, b| b.1.cmp(&a.1));
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for (ws, _) in recent {
+            if seen.insert(ws) {
+                out.push(crate::launchpad::WorkspaceCandidate {
+                    path: ws.to_owned(),
+                    display: abbreviate_home(ws, None),
+                    selectable: true,
+                });
+            }
+        }
+        out
+    }
+
+    /// Completes `display` into the workspace editor with a trailing `/` and queries `/v1/fs/dirs`.
+    pub(crate) fn drill_down_workspace(
+        &mut self,
+        display: &str,
+        intents: &mut Vec<ClientIntent>,
+    ) {
+        let Some(editor) = self.workspace_editor.as_mut() else {
+            return;
+        };
+        let next_text = if display.ends_with('/') {
+            display.to_owned()
+        } else {
+            format!("{display}/")
+        };
+        editor.text = next_text.clone();
+        editor.edited = true;
+        editor.error = None;
+        editor.submitting_since_ms = None;
+        editor.selected = 0;
+        editor.selection_active = false;
+        editor.next_seq = editor.next_seq.saturating_add(1);
+        let seq = editor.next_seq;
+        intents.push(ClientIntent::FetchFsDirs {
+            seq,
+            prefix: next_text,
+        });
+        self.needs_rerender = true;
+    }
+
+    /// Handles clicking row `idx` in the workspace editor dropdown.
+    pub(crate) fn pick_workspace_candidate(
+        &mut self,
+        idx: usize,
+        intents: &mut Vec<ClientIntent>,
+    ) {
+        if self
+            .workspace_editor
+            .as_ref()
+            .is_some_and(|e| e.submitting_since_ms.is_some())
+        {
+            return;
+        }
+        let rows = self.workspace_editor_rows();
+        let Some(row) = rows.get(idx).cloned() else {
+            return;
+        };
+        if !row.selectable {
+            self.drill_down_workspace(&row.display, intents);
+        } else {
+            self.submit_workspace_cwd(row.path, intents);
+        }
+    }
+
+    /// Handles pressing `Enter` in the workspace editor.
+    pub(crate) fn confirm_workspace_editor(&mut self, intents: &mut Vec<ClientIntent>) {
+        let Some(editor) = self.workspace_editor.as_ref() else {
+            return;
+        };
+        if editor.submitting_since_ms.is_some() {
+            return;
+        }
+        let selection_active = editor.selection_active;
+        let selected = editor.selected;
+        let typed = editor.text.trim().to_owned();
+        let rows = self.workspace_editor_rows();
+        if selection_active
+            && let Some(row) = rows.get(selected)
+        {
+            if !row.selectable {
+                self.drill_down_workspace(&row.display, intents);
+            } else {
+                self.submit_workspace_cwd(row.path.clone(), intents);
+            }
+            return;
+        }
+        let typed_norm = typed.trim_end_matches('/');
+        if let Some(non_sel) = rows.iter().find(|r| {
+            !r.selectable
+                && (r.display.trim_end_matches('/') == typed_norm
+                    || r.path.trim_end_matches('/') == typed_norm)
+        }) {
+            self.drill_down_workspace(&non_sel.display, intents);
+            return;
+        }
+        self.submit_workspace_cwd(typed, intents);
+    }
+
+    /// Sends `PATCH /v1/sessions/{uid}` with `cwd` for the active empty session.
+    pub(crate) fn submit_workspace_cwd(&mut self, cwd: String, intents: &mut Vec<ClientIntent>) {
+        if self
+            .workspace_editor
+            .as_ref()
+            .is_some_and(|e| e.submitting_since_ms.is_some())
+        {
+            return;
+        }
+        let trimmed = cwd.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let current_raw = self.current_workspace().unwrap_or_default();
+        let current_short = abbreviate_home(&current_raw, None);
+        if !current_raw.is_empty() && (trimmed == current_raw || trimmed == current_short) {
+            self.workspace_editor = None;
+            self.needs_rerender = true;
+            return;
+        }
+        let Some(session_uid) = self.state.session.as_ref().map(|s| s.uid.clone()) else {
+            self.workspace_editor = None;
+            return;
+        };
+        let expected_meta_rev = self
+            .sessions
+            .row(&session_uid)
+            .map(|r| r.meta_rev)
+            .or(self.state.session_meta_rev)
+            .unwrap_or(0);
+        if let Some(editor) = self.workspace_editor.as_mut() {
+            editor.submitting_since_ms = Some(self.now_ms);
+            editor.error = None;
+        }
+        intents.push(ClientIntent::UpdateSession {
+            session_uid,
+            expected_meta_rev,
+            title: None,
+            archived: None,
+            cwd: Some(trimmed.to_owned()),
+        });
+        self.needs_rerender = true;
+    }
+}
 
 #[cfg(test)]
 mod tests;

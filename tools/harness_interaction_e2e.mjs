@@ -1745,6 +1745,81 @@ async function main() {
     await shot("review-partial-tooltip");
     await move(700, 400);
 
+    // Launchpad inline workspace switcher: invalid path error, /v1/fs/dirs completion, and in-place switch.
+    const wsSession = await api("/v1/sessions", { cwd: appWeb });
+    await open(wsSession);
+    await until("launchpad workspace row clickable", () => hit("launchpad:workspace_edit"));
+    await click("launchpad:workspace_edit");
+    await until("workspace inline input focused", () => evaluate(`(() => {
+      const el = document.getElementById("vf-ephemeral-input");
+      return Boolean(el && document.activeElement === el && !el.classList.contains("vf-anchor-parked"));
+    })()`));
+    const missingDir = join(tmp, "does-not-exist-dir");
+    await evaluate(`(() => {
+      const el = document.getElementById("vf-ephemeral-input");
+      el.value = ${JSON.stringify(missingDir)};
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    await until("inline No such directory error shown", () => hasText("No such directory"));
+    const libPrefix = join(tmp, "lib") + "/";
+    await evaluate(`(() => {
+      const el = document.getElementById("vf-ephemeral-input");
+      el.value = ${JSON.stringify(libPrefix)};
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await until("fs dirs completion list shown", () => hit("launchpad:ws_pick", "0"));
+    await click("launchpad:ws_pick", "0");
+    await until("workspace switched in place to libWeb", async () => (await listed(wsSession)).workspace === libWeb);
+
+    // Empty model catalog and unreachable engine states with visibility-driven auto-recovery.
+    await evaluate(`(() => {
+      window.__vfOrigFetchModels = window.fetch;
+      window.__vfMockModels = {
+        models: [],
+        wired_limit_bytes: null,
+        reachable: true,
+        config_path: "/Users/lin/.vesperforge/vesperforge.toml",
+        endpoint: "http://127.0.0.1:8080/v1",
+      };
+      window.fetch = async (input, options) => {
+        const url = new URL(typeof input === "string" ? input : input.url, location.href);
+        if (url.pathname === "/v1/models" && window.__vfMockModels) {
+          return new Response(JSON.stringify(window.__vfMockModels), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return window.__vfOrigFetchModels(input, options);
+      };
+    })()`);
+    await click("composer:model_menu");
+    await until("empty catalog notice and hidden deck controls", async () => {
+      const hasCopy = Boolean(await hit("launchpad:copy_model_path"));
+      const hasBlocked = Boolean(await hit("composer:send_blocked"));
+      const noPill = !(await hit("composer:model_menu"));
+      const noRuler = !(await hit("composer:usage_menu"));
+      return hasCopy && hasBlocked && noPill && noRuler;
+    });
+    await evaluate(`(() => {
+      window.__vfMockModels = {
+        models: [],
+        wired_limit_bytes: null,
+        reachable: false,
+        error: "connection refused",
+        endpoint: "http://127.0.0.1:8080/v1",
+      };
+      document.dispatchEvent(new Event("visibilitychange"));
+    })()`);
+    await until("unreachable engine notice shown", () => hasText("http://127.0.0.1:8080/v1"));
+    await evaluate(`(() => {
+      window.__vfMockModels = null;
+      window.fetch = window.__vfOrigFetchModels;
+      document.dispatchEvent(new Event("visibilitychange"));
+    })()`);
+    await until("model catalog auto-recovered", () => hit("composer:model_menu"));
+
     check(state.consoleErrors.length === 0, `console.error ${state.consoleErrors.length}: ${JSON.stringify(state.consoleErrors.slice(0, 5))}`);
     check(state.pageErrors.length === 0, `pageerror ${state.pageErrors.length}: ${JSON.stringify(state.pageErrors.slice(0, 5))}`);
     log(`mock errors ${JSON.stringify(state.mockErrors)}`);

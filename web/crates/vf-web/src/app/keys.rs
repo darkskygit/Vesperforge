@@ -70,6 +70,10 @@ impl VfWebApp {
         if self.escape_closes_map(&key) {
             return (true, Vec::new());
         }
+        if key == "Escape" && self.workspace_editor.is_some() {
+            self.workspace_editor = None;
+            return (true, Vec::new());
+        }
         if self.state.is_read_only_member() {
             if key == "Escape" && (self.host_menu_open || self.shortcuts_open) {
                 self.host_menu_open = false;
@@ -612,6 +616,7 @@ impl VfWebApp {
                 self.command_palette_open = !self.command_palette_open;
                 self.command_palette_selected = 0;
                 if self.command_palette_open {
+                    self.workspace_editor = None;
                     self.processes.open = false;
                     self.shortcuts_open = false;
                     self.host_menu_open = false;
@@ -626,6 +631,7 @@ impl VfWebApp {
                 true
             }
             KeyRouteResult::Host(HostAction::SessionSwitcher) => {
+                self.workspace_editor = None;
                 self.panels.sidebar_left = true;
                 self.panels.drawer_left_open = true;
                 if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT
@@ -642,6 +648,7 @@ impl VfWebApp {
                 true
             }
             KeyRouteResult::Host(HostAction::NewTeam) => {
+                self.workspace_editor = None;
                 self.processes.open = false;
                 self.open_create_team_dialog();
                 true
@@ -649,6 +656,7 @@ impl VfWebApp {
             KeyRouteResult::Host(HostAction::KeyboardShortcuts) => {
                 self.shortcuts_open = !self.shortcuts_open;
                 if self.shortcuts_open {
+                    self.workspace_editor = None;
                     self.processes.open = false;
                     self.command_palette_open = false;
                     self.host_menu_open = false;

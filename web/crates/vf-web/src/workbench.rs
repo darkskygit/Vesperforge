@@ -130,6 +130,9 @@ pub fn render_workbench_frame(
         app.processes.open = false;
     }
     let overlay_obscuring = overlay_obscuring || app.processes.open;
+    if overlay_obscuring {
+        app.workspace_editor = None;
+    }
     // Until the branch snapshot arrives there is no session to send to, so the composer takes no
     // input instead of dropping it.
     let composer_blocked = overlay_obscuring || app.address_loading;
@@ -581,18 +584,52 @@ pub fn render_workbench_frame(
         let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
         let attachments_target_h = crate::tray_attachments::measure_height(app);
         let (_, attachments_h) = app.deck_tray.sync(0.0, attachments_target_h, app.now_ms);
-        let deck_rect = render_launchpad(
+        let ws_editor_rows = app.workspace_editor_rows();
+        let ws_editor_view = app.workspace_editor.as_ref().map(|editor| {
+            let show_spinner = editor.submitting_since_ms.is_some_and(|started| {
+                app.now_ms >= started.saturating_add(crate::app::WORKSPACE_SPINNER_DELAY_MS)
+            });
+            crate::launchpad::WorkspaceEditorView {
+                text: &editor.text,
+                edited: editor.edited,
+                rows: &ws_editor_rows,
+                selected: editor.selection_active.then_some(editor.selected),
+                show_spinner,
+                error: editor.error.as_deref(),
+                live_input: !demo_active,
+            }
+        });
+        let empty_catalog = app.empty_catalog_notice();
+        let launchpad_drawn = render_launchpad(
             &mut scene,
             &pal,
             &measurer,
             stage,
             &ws_name,
             &ws_path,
+            ws_editor_view.as_ref(),
             &starters,
             &models,
+            empty_catalog.as_ref(),
             attachments_h,
+            app.now_ms,
             narrow,
         );
+        let deck_rect = launchpad_drawn.deck_rect;
+        if let (Some(input_rect), Some(editor)) =
+            (launchpad_drawn.workspace_input_rect, app.workspace_editor.as_ref())
+            && !demo_active
+            && !palette_open
+            && !security_dialog_open
+        {
+            scene.push_anchor(vf_gpui::anchor::DomAnchor::ephemeral_input(
+                "vf-ws-edit",
+                "workspace",
+                input_rect,
+                "",
+                &editor.text,
+            ));
+        }
         let vm = build_deck_vm(app, PulseState::Idle, draft_text.clone(), composer_blocked, false, true);
         active_deck_rect = Some(deck_rect);
         let drawn = render_command_deck(
@@ -616,8 +653,21 @@ pub fn render_workbench_frame(
         }
         composer_pointer_inert |= drawn.overlays.context.is_some()
             || drawn.overlays.menu.is_some()
+            || app.workspace_editor.is_some()
             || app.fold.deferred_split_menu.is_some();
         crate::deck::render_deck_overlays(&mut scene, &pal, &measurer, &vm, drawn.overlays);
+        if let (Some(field), Some(editor)) =
+            (launchpad_drawn.workspace_field_rect, ws_editor_view.as_ref())
+        {
+            crate::launchpad::render_workspace_editor_overlay(
+                &mut scene,
+                &pal,
+                &measurer,
+                field,
+                editor,
+                narrow,
+            );
+        }
         crate::stream::render_deferred_split_menu(&mut scene, &pal, &measurer, &app.fold, keys);
     } else {
         // Active / Team / Completed Single-Axis Work Stream
@@ -1542,6 +1592,7 @@ fn render_deck_states_showcase(
                     context_label: "1M".to_owned(),
                 }
             }),
+            show_model_controls: true,
             permission_label: "Ask".to_owned(),
             has_session_rules: false,
             external_enabled: false,

@@ -100,6 +100,10 @@ pub struct DemoOverride {
     pub review_focus: Option<String>,
     /// A right drawer width other than the default.
     pub inspector_w: Option<f32>,
+    /// Pre-populated empty or unreachable `/v1/models` page for Launchpad fixtures.
+    pub empty_catalog_page: Option<crate::state::ModelCatalogPage>,
+    /// Pre-opened inline Launchpad workspace path editor for visual fixtures.
+    pub workspace_editor: Option<crate::app::WorkspaceEditorState>,
 }
 
 /// One finding of the fixture review.
@@ -597,7 +601,9 @@ pub const DEMO_SCENES: &[&str] = &[
     "drawer-narrow-changes", "drawer-narrow-details", "drawer-narrow-line-focused",
     "drawer-narrow-mid", "drawer-narrow-peek", "drawer-narrow-team", "empty", "host-menu", "host-menu-plugins", "host-menu-reconnecting", "host-menu-sign-in",
     "host-menu-sign-out", "hover-four-classes",
-    "launchpad-inplace", "launchpad-resident", "launchpad-worktree-chip", "locate-wash", "map",
+    "launchpad-empty-config", "launchpad-inplace", "launchpad-resident", "launchpad-unreachable",
+    "launchpad-worktree-chip", "launchpad-ws-edit", "launchpad-ws-error", "launchpad-ws-hover",
+    "locate-wash", "map",
     "model-menu-3-states", "model-menu-evict-busy", "model-menu-no-state", "narrow",
     "pause-out-of-view", "peek-running", "perm-menu-plan", "perm-menu-rules",
     "plan-card-collapse-mid", "plan-card-long", "plan-card-no-steps", "plan-card-pending",
@@ -810,6 +816,87 @@ fn load_engine_and_media_demo(name: &str) -> Option<DemoOverride> {
             d.models = Vec::new();
             d
         }
+        "launchpad-ws-hover" => {
+            let mut d = load_demo("empty", ThemeMode::Light);
+            d.hovered = vec!["launchpad:workspace_edit".to_owned()];
+            d
+        }
+        "launchpad-ws-edit" => {
+            let mut d = load_demo("empty", ThemeMode::Light);
+            d.workspace_editor = Some(crate::app::WorkspaceEditorState {
+                text: "~/Source/v".to_owned(),
+                edited: true,
+                fetched_dirs: vec![
+                    crate::launchpad::WorkspaceCandidate {
+                        path: "/Users/lin/.vesperforge".to_owned(),
+                        display: "~/.vesperforge".to_owned(),
+                        selectable: false,
+                    },
+                    crate::launchpad::WorkspaceCandidate {
+                        path: "/Users/lin/Source/vesperforge".to_owned(),
+                        display: "~/Source/vesperforge".to_owned(),
+                        selectable: true,
+                    },
+                    crate::launchpad::WorkspaceCandidate {
+                        path: "/Users/lin/Source/vector-bench".to_owned(),
+                        display: "~/Source/vector-bench".to_owned(),
+                        selectable: true,
+                    },
+                ],
+                next_seq: 1,
+                applied_seq: 1,
+                selected: 1,
+                selection_active: true,
+                submitting_since_ms: None,
+                error: None,
+            });
+            d
+        }
+        "launchpad-ws-error" => {
+            let mut d = load_demo("empty", ThemeMode::Light);
+            d.workspace_editor = Some(crate::app::WorkspaceEditorState {
+                text: "~/Source/missing-dir".to_owned(),
+                edited: true,
+                fetched_dirs: Vec::new(),
+                next_seq: 1,
+                applied_seq: 1,
+                selected: 0,
+                selection_active: false,
+                submitting_since_ms: None,
+                error: Some("No such directory".to_owned()),
+            });
+            d
+        }
+        "launchpad-empty-config" => {
+            let mut d = load_demo("empty", ThemeMode::Light);
+            d.models = Vec::new();
+            d.catalog = None;
+            d.empty_catalog_page = Some(crate::state::ModelCatalogPage {
+                models: Vec::new(),
+                wired_limit_bytes: None,
+                reachable: true,
+                error: None,
+                models_dir: None,
+                endpoint: Some("http://127.0.0.1:8080/v1".to_owned()),
+                config_path: Some("/Users/lin/.vesperforge/vesperforge.toml".to_owned()),
+            });
+            d
+        }
+        "launchpad-unreachable" => {
+            let mut d = load_demo("empty", ThemeMode::Light);
+            d.models = Vec::new();
+            d.catalog = None;
+            d.empty_catalog_page = Some(crate::state::ModelCatalogPage {
+                models: Vec::new(),
+                wired_limit_bytes: None,
+                reachable: false,
+                error: Some("connection refused".to_owned()),
+                models_dir: None,
+                endpoint: Some("http://127.0.0.1:8080/v1".to_owned()),
+                config_path: None,
+            });
+            d
+        }
         "ctx-popover-full" => DemoOverride {
             context: Some(demo_context(Some(507_000), true, false)),
             context_popover_open: true,
@@ -869,7 +956,7 @@ fn load_engine_and_media_demo(name: &str) -> Option<DemoOverride> {
         _ => return None,
     };
     demo.state_name = name.to_owned();
-    if demo.catalog.is_none() && demo.models.is_empty() {
+    if demo.catalog.is_none() && demo.models.is_empty() && demo.empty_catalog_page.is_none() {
         demo.catalog = Some(demo_catalog(false));
     }
     Some(demo)

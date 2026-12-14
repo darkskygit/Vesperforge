@@ -638,7 +638,10 @@ impl VfWebApp {
 
     pub(super) fn submit_composer(&mut self, session_uid: &str, branch_id: &str) -> Option<ClientIntent> {
         let offline = self.is_offline();
-        if self.composer.is_composing || !self.composer.can_send(session_uid, branch_id, offline) {
+        if self.composer.is_composing
+            || self.state.model_catalog_unavailable()
+            || !self.composer.can_send(session_uid, branch_id, offline)
+        {
             return None;
         }
         let draft = self.composer.draft_for(session_uid, branch_id);

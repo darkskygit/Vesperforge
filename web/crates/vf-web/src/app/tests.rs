@@ -2218,6 +2218,7 @@ fn archive_undo_survives_the_first_page_and_expires_at_six_seconds() {
         expected_meta_rev: summary.meta_rev,
         title: None,
         archived: Some(false),
+        cwd: None,
     }]);
 
     app.dispatch_ui_event(UiEvent::SessionUpdated { summary, archive_requested: true });
@@ -2525,6 +2526,7 @@ fn session_list_freezes_hover_order() {
             expected_meta_rev: 3,
             title: Some("Gamma notes".to_owned()),
             archived: None,
+            cwd: None,
         }]
     );
     assert!(
@@ -2543,6 +2545,7 @@ fn session_list_freezes_hover_order() {
             expected_meta_rev: 3,
             title: None,
             archived: Some(true),
+            cwd: None,
         }]
     );
     let mut archived = summary("s-d", "Delta", 40);
@@ -6445,4 +6448,406 @@ mod review_flow {
         assert!(intents.is_empty());
         assert_eq!(app.state.toast.as_ref().map(|t| t.text.as_str()), Some("No changes to review"));
     }
+}
+
+#[test]
+fn launchpad_workspace_editor_lists_recent_completes_and_guards_non_selectable() {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_now_ms(1_000);
+    app.load_path_snapshot(
+        serde_json::from_value(json!({
+            "addr": { "session": "s-empty", "branch": "main" },
+            "rev": 1,
+            "last_seq": 1,
+            "title": "New session",
+            "workspace": "/Users/lin/Source/Vesperforge",
+            "models": [{ "id": "model-a", "efforts": [] }]
+        }))
+        .unwrap(),
+    );
+    let make_summary = |uid: &str, title: &str, workspace: &str, updated_ms: i64, meta_rev: u64| -> SessionSummary {
+        serde_json::from_value(json!({
+            "uid": uid,
+            "title": title,
+            "workspace": workspace,
+            "updated_ms": updated_ms,
+            "meta_rev": meta_rev,
+            "archived": false,
+            "branch_count": 1,
+            "preview": "",
+            "status": "idle"
+        }))
+        .unwrap()
+    };
+    app.sessions.rows = vec![
+        make_summary("s-empty", "New session", "/Users/lin/Source/Vesperforge", 2_000, 2),
+        make_summary("s-other", "Older", "/Users/lin/Source/alpha", 3_000, 1),
+    ];
+    app.launchpad_worktree = true;
+
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(
+        frame.scene.hit_regions.iter().any(|h| h.action == "launchpad:workspace_edit"),
+        "Launchpad workspace row is clickable"
+    );
+
+    let mut intents = Vec::new();
+    app.handle_hit_action("launchpad:workspace_edit", "", &mut intents);
+    let editor = app.workspace_editor.as_ref().expect("workspace editor opened");
+    assert_eq!(editor.text, "~/Source/Vesperforge");
+    assert!(!editor.edited);
+    let recent = app.workspace_editor_rows();
+    assert_eq!(recent.len(), 1, "recent list omits the current workspace");
+    assert_eq!(recent[0].display, "~/Source/alpha");
+
+    // Pressing Enter immediately on the untouched prefill closes without PATCH.
+    let close_intents = app.dispatch_ui_event(UiEvent::EphemeralKeyDown {
+        id: "vf-ws-edit".to_owned(),
+        purpose: "workspace".to_owned(),
+        key: "Enter".to_owned(),
+        shift: false,
+        mod_primary: false,
+    });
+    assert!(close_intents.is_empty());
+    assert!(app.workspace_editor.is_none());
+
+    // Reopen, type without arrows: no row highlighted, Enter submits typed text.
+    app.handle_hit_action("launchpad:workspace_edit", "", &mut intents);
+    let intents = app.dispatch_ui_event(UiEvent::EphemeralInput {
+        id: "vf-ws-edit".to_owned(),
+        purpose: "workspace".to_owned(),
+        text: "~/.v".to_owned(),
+    });
+    assert_eq!(
+        intents,
+        vec![ClientIntent::FetchFsDirs {
+            seq: 1,
+            prefix: "~/.v".to_owned(),
+        }]
+    );
+    app.dispatch_ui_event(UiEvent::FsDirsLoaded {
+        seq: 1,
+        response: crate::state::FsDirsResponse {
+            dirs: vec![
+                crate::state::FsDirEntry {
+                    path: "/Users/lin/.vesperforge".to_owned(),
+                    display: "~/.vesperforge".to_owned(),
+                    selectable: false,
+                },
+                crate::state::FsDirEntry {
+                    path: "/Users/lin/Source/alpha".to_owned(),
+                    display: "~/Source/alpha".to_owned(),
+                    selectable: true,
+                },
+            ],
+        },
+    });
+    // Stale lower sequence is ignored.
+    app.dispatch_ui_event(UiEvent::FsDirsLoaded {
+        seq: 0,
+        response: crate::state::FsDirsResponse { dirs: vec![] },
+    });
+    assert_eq!(app.workspace_editor_rows().len(), 2);
+    assert!(!app.workspace_editor.as_ref().unwrap().selection_active);
+
+    // ArrowDown highlights row 0 (non-selectable) and Enter drills down instead of submitting.
+    let _ = app.dispatch_ui_event(UiEvent::EphemeralKeyDown {
+        id: "vf-ws-edit".to_owned(),
+        purpose: "workspace".to_owned(),
+        key: "ArrowDown".to_owned(),
+        shift: false,
+        mod_primary: false,
+    });
+    assert!(app.workspace_editor.as_ref().unwrap().selection_active);
+    let enter_non_sel = app.dispatch_ui_event(UiEvent::EphemeralKeyDown {
+        id: "vf-ws-edit".to_owned(),
+        purpose: "workspace".to_owned(),
+        key: "Enter".to_owned(),
+        shift: false,
+        mod_primary: false,
+    });
+    assert_eq!(
+        enter_non_sel,
+        vec![ClientIntent::FetchFsDirs {
+            seq: 2,
+            prefix: "~/.vesperforge/".to_owned(),
+        }]
+    );
+    assert!(app.workspace_editor.as_ref().unwrap().submitting_since_ms.is_none());
+
+    // Confirming a selectable row sends PATCH with cwd and arms the 150 ms spinner timer.
+    app.dispatch_ui_event(UiEvent::FsDirsLoaded {
+        seq: 2,
+        response: crate::state::FsDirsResponse {
+            dirs: vec![crate::state::FsDirEntry {
+                path: "/Users/lin/Source/alpha".to_owned(),
+                display: "~/Source/alpha".to_owned(),
+                selectable: true,
+            }],
+        },
+    });
+    let mut submit_intents = Vec::new();
+    app.handle_hit_action("launchpad:ws_pick", "0", &mut submit_intents);
+    assert_eq!(
+        submit_intents,
+        vec![ClientIntent::UpdateSession {
+            session_uid: "s-empty".to_owned(),
+            expected_meta_rev: 2,
+            title: None,
+            archived: None,
+            cwd: Some("/Users/lin/Source/alpha".to_owned()),
+        }]
+    );
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    assert_eq!(app.compute_next_timer_ms(), Some(WORKSPACE_SPINNER_DELAY_MS));
+    app.set_now_ms(1_000 + WORKSPACE_SPINNER_DELAY_MS);
+    assert_eq!(app.compute_next_timer_ms(), Some(16));
+
+    // 400 error renders inline in red without a duplicate global toast.
+    app.dispatch_ui_event(UiEvent::SessionUpdateFailed {
+        session_uid: "s-empty".to_owned(),
+        code: Some("invalid".to_owned()),
+        message: "No such directory: /Users/lin/Source/missing".to_owned(),
+    });
+    assert_eq!(
+        app.workspace_editor.as_ref().and_then(|e| e.error.as_deref()),
+        Some("No such directory")
+    );
+    assert!(app.state.toast.is_none());
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    assert_eq!(app.compute_next_timer_ms(), None);
+
+    // 409 workspace_overlap displays backend short sentence verbatim.
+    app.workspace_editor.as_mut().unwrap().submitting_since_ms = Some(1_200);
+    app.dispatch_ui_event(UiEvent::SessionUpdateFailed {
+        session_uid: "s-empty".to_owned(),
+        code: Some("workspace_overlap".to_owned()),
+        message: "Choose a project folder, not /, your home or a Vesperforge data folder".to_owned(),
+    });
+    assert_eq!(
+        app.workspace_editor.as_ref().and_then(|e| e.error.as_deref()),
+        Some("Choose a project folder, not /, your home or a Vesperforge data folder")
+    );
+
+    // Successful SessionUpdated closes editor, resets worktree capsule, and reloads snapshot.
+    app.workspace_editor.as_mut().unwrap().submitting_since_ms = Some(1_300);
+    let updated_intents = app.dispatch_ui_event(UiEvent::SessionUpdated {
+        summary: make_summary("s-empty", "New session", "/Users/lin/Source/alpha", 4_000, 3),
+        archive_requested: false,
+    });
+    assert!(app.workspace_editor.is_none());
+    assert!(!app.launchpad_worktree);
+    assert_eq!(
+        app.state.session.as_ref().map(|s| s.workspace_root.as_str()),
+        Some("/Users/lin/Source/alpha")
+    );
+    assert!(updated_intents.iter().any(|i| matches!(
+        i,
+        ClientIntent::CheckoutBranch { session_uid, branch_id }
+            if session_uid == "s-empty" && branch_id == "main"
+    )));
+}
+
+#[test]
+fn empty_and_unreachable_model_catalog_hides_deck_controls_and_polls_deterministically() {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_now_ms(1_000);
+    app.load_path_snapshot(
+        serde_json::from_value(json!({
+            "addr": { "session": "s-empty", "branch": "main" },
+            "rev": 1,
+            "last_seq": 1,
+            "title": "New session",
+            "workspace": "/Users/lin/Source/Vesperforge"
+        }))
+        .unwrap(),
+    );
+    app.composer.set_draft_text("s-empty", "main", "hello draft".to_owned());
+
+    // Empty catalog with config_path.
+    app.dispatch_ui_event(UiEvent::ModelsLoaded {
+        page: crate::state::ModelCatalogPage {
+            models: vec![],
+            wired_limit_bytes: None,
+            reachable: true,
+            error: None,
+            models_dir: None,
+            endpoint: Some("http://127.0.0.1:8080/v1".to_owned()),
+            config_path: Some("/Users/lin/.vesperforge/vesperforge.toml".to_owned()),
+        },
+        error: None,
+    });
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(!frame.scene.hit_regions.iter().any(|h| h.action == "composer:model_menu"));
+    assert!(!frame.scene.hit_regions.iter().any(|h| h.action == "composer:usage_menu"));
+    assert!(frame.scene.hit_regions.iter().any(|h| h.action == "composer:send_blocked"));
+    assert_eq!(
+        frame.scene.tooltips.get("composer:send_blocked").map(|t| t.label.as_str()),
+        Some("No model")
+    );
+    assert!(frame.scene.hit_regions.iter().any(|h| h.action == "launchpad:copy_model_path"));
+    assert!(app.submit_composer("s-empty", "main").is_none(), "Enter does not send without a model");
+    assert_eq!(app.composer.draft_for("s-empty", "main").text, "hello draft");
+
+    // Copy button copies full config_path.
+    let mut copy_intents = Vec::new();
+    app.handle_hit_action(
+        "launchpad:copy_model_path",
+        "/Users/lin/.vesperforge/vesperforge.toml",
+        &mut copy_intents,
+    );
+    assert_eq!(
+        copy_intents,
+        vec![ClientIntent::CopyText {
+            text: "/Users/lin/.vesperforge/vesperforge.toml".to_owned(),
+        }]
+    );
+
+    // 5000 ms timer fires RefreshModels deterministically.
+    assert_eq!(app.compute_next_timer_ms(), Some(MODEL_POLL_INTERVAL_MS));
+    app.set_now_ms(1_000 + MODEL_POLL_INTERVAL_MS);
+    let polled = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(polled.intents.iter().any(|i| matches!(i, ClientIntent::RefreshModels)));
+
+    // Unreachable engine renders Cannot reach notice with error tooltip.
+    app.dispatch_ui_event(UiEvent::ModelsLoaded {
+        page: crate::state::ModelCatalogPage {
+            models: vec![],
+            wired_limit_bytes: None,
+            reachable: false,
+            error: Some("connection refused".to_owned()),
+            models_dir: None,
+            endpoint: Some("http://127.0.0.1:8080/v1".to_owned()),
+            config_path: None,
+        },
+        error: None,
+    });
+    let unreachable_frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert_eq!(
+        unreachable_frame
+            .scene
+            .tooltips
+            .get("launchpad:engine_unreachable")
+            .map(|t| t.label.as_str()),
+        Some("connection refused")
+    );
+
+    // Hidden tab pauses poll. Returning to foreground polls immediately.
+    let hide_intents = app.dispatch_ui_event(UiEvent::Visibility { hidden: true });
+    assert!(hide_intents.is_empty());
+    assert_eq!(app.compute_next_timer_ms(), None);
+    let show_intents = app.dispatch_ui_event(UiEvent::Visibility { hidden: false });
+    assert_eq!(show_intents, vec![ClientIntent::RefreshModels]);
+
+    // Switching sessions while a poll is in flight resets the in-flight latch and keeps polling.
+    app.load_path_snapshot(
+        serde_json::from_value(json!({
+            "addr": { "session": "s-other", "branch": "main" },
+            "rev": 1,
+            "last_seq": 1,
+            "title": "Other",
+            "workspace": "/Users/lin/Source/Vesperforge",
+            "models": [{ "id": "stale-cached", "efforts": [] }]
+        }))
+        .unwrap(),
+    );
+    assert!(!app.model_poll_in_flight);
+    assert!(app.model_poll_at.is_some());
+    // Unreachable engine wins over cached models and reports Engine unreachable on Send.
+    let cached_unreachable = app.render_frame(1440.0, 900.0, 1.0);
+    assert_eq!(
+        cached_unreachable
+            .scene
+            .tooltips
+            .get("composer:send_blocked")
+            .map(|t| t.label.as_str()),
+        Some("Engine unreachable")
+    );
+    assert!(
+        cached_unreachable
+            .scene
+            .tooltips
+            .contains_key("launchpad:engine_unreachable"),
+        "unreachable notice takes precedence over stale cached models"
+    );
+
+    // Model arrives: auto-recovers and stops polling completely.
+    app.dispatch_ui_event(UiEvent::ModelsLoaded {
+        page: crate::state::ModelCatalogPage {
+            models: vec![crate::state::PathModelOption {
+                id: "qwen3".to_owned(),
+                efforts: vec![],
+                status: Default::default(),
+            }],
+            wired_limit_bytes: None,
+            reachable: true,
+            error: None,
+            models_dir: None,
+            endpoint: Some("http://127.0.0.1:8080/v1".to_owned()),
+            config_path: None,
+        },
+        error: None,
+    });
+    assert_eq!(app.compute_next_timer_ms(), None);
+    app.composer.set_draft_text("s-other", "main", "recovered draft".to_owned());
+    let recovered = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(recovered.scene.hit_regions.iter().any(|h| h.action == "composer:model_menu"));
+    assert!(recovered.scene.hit_regions.iter().any(|h| h.action == "composer:send"));
+}
+
+#[test]
+fn host_menu_sign_in_label_narrow_plugin_hash_and_no_trailing_separator() {
+    use crate::state::ConnectionStatus;
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.state.connection = ConnectionStatus::LoadError {
+        message: "Sign in required.".to_owned(),
+    };
+    app.host_menu_open = true;
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    let overlay_texts: Vec<&str> = frame
+        .scene
+        .overlay
+        .iter()
+        .filter_map(|cmd| match cmd {
+            vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(overlay_texts.contains(&"Sign in required"));
+    assert!(overlay_texts.contains(&"Sign in"));
+    assert!(!overlay_texts.contains(&"Reconnect"));
+
+    // Narrow 390 px hides plugin content hash and omits trailing separator after last group item.
+    app.state.connection = ConnectionStatus::Connected;
+    let hash = "abcdef1234567890abcdef1234567890";
+    let diag = || vf_gpui::boundary::SlotDiagnostic {
+        stage: "render".to_owned(),
+        code: "eval_limit".to_owned(),
+        message: "boom".to_owned(),
+        pointer: None,
+    };
+    for _ in 0..3 {
+        app.state.boundary.record_failure("long-plugin-name-demo", hash, diag());
+    }
+    let narrow_frame = app.render_frame(390.0, 844.0, 1.0);
+    let narrow_texts: Vec<&str> = narrow_frame
+        .scene
+        .overlay
+        .iter()
+        .filter_map(|cmd| match cmd {
+            vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !narrow_texts.iter().any(|t| t.contains("abcdef1")),
+        "390 px plugin row hides content hash: {narrow_texts:?}"
+    );
+    let line_count = narrow_frame
+        .scene
+        .overlay
+        .iter()
+        .filter(|cmd| matches!(cmd, vf_gpui::scene::DrawCommand::Line { .. }))
+        .count();
+    assert_eq!(line_count, 0, "single last plugin row has no trailing separator line");
 }

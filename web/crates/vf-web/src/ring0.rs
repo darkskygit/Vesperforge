@@ -815,15 +815,19 @@ fn draw_host_menu(
     scene.push_clip(body_rect);
     let mut cy = body_rect.y - *scroll_y;
 
-    for (label, list) in groups {
+    let last_non_empty_group = groups.iter().rposition(|(_, list)| !list.is_empty());
+    for (group_idx, (label, list)) in groups.iter().enumerate() {
         if list.is_empty() {
             continue;
         }
-        scene.text(rect.x + 12.0, cy + 2.0 * u, label, pal.fg3, meta.size, meta.line_height, false, FontWeight::Regular, false, Some(pop_w - 24.0));
+        scene.text(rect.x + 12.0, cy + 2.0 * u, *label, pal.fg3, meta.size, meta.line_height, false, FontWeight::Regular, false, Some(pop_w - 24.0));
         cy += 2.0 * u + meta.line_height + u;
-        for rec in list {
+        let is_last_group = last_non_empty_group == Some(group_idx) && healthy.is_empty();
+        for (row_idx, rec) in list.iter().enumerate() {
             cy = render_popover_row(state, rec, rect.x, cy, rect.w, theme, mode, measurer, scene);
-            scene.line(rect.x + 8.0, cy, rect.x + rect.w - 8.0, cy, pal.line, 1.0);
+            if !(is_last_group && row_idx + 1 == list.len()) {
+                scene.line(rect.x + 8.0, cy, rect.x + rect.w - 8.0, cy, pal.line, 1.0);
+            }
         }
     }
 
@@ -1010,7 +1014,7 @@ fn render_menu_rows(
         let cy = row.y + row.h * 0.5;
         let dot = if signed_out { pal.red } else { pal.amber_dot };
         scene.fill_rect(Rect::new(row.x + MENU_TEXT_X, cy - 3.0, 6.0, 6.0), dot, 3.0);
-        let key = "Reconnect";
+        let key = if signed_out { "Sign in" } else { "Reconnect" };
         let kw = measurer.measure_width(key, meta.size, false) + 16.0;
         let key_rect = Rect::new(row_right(row) - kw, cy - 11.0, kw, 22.0);
         scene.text(
@@ -1187,7 +1191,9 @@ fn render_popover_row(
         col,
         ICON_STROKE,
     );
-    let id_text = truncate_middle(&rec.plugin_id, 18);
+    let show_hash = w >= 400.0;
+    let id_text = truncate_middle(&rec.plugin_id, if show_hash { 18 } else { 24 });
+    let id_max_w = if show_hash { 132.0 } else { 184.0 };
     scene.text(
         x + pad_x + 24.0,
         y + 5.0,
@@ -1198,33 +1204,49 @@ fn render_popover_row(
         false,
         FontWeight::Medium,
         false,
-        Some(132.0),
+        Some(id_max_w),
     );
-    let hash_x = x + pad_x + 160.0;
-    scene.text(
-        hash_x,
-        y + 6.0,
-        rec.short_hash(),
-        theme.default_color(mode, "ink-3"),
-        xs.size,
-        xs.line_height,
-        true,
-        FontWeight::Regular,
-        false,
-        Some(64.0),
-    );
-    scene.text(
-        hash_x + 68.0,
-        y + 5.0,
-        state_word,
-        col,
-        sm.size,
-        sm.line_height,
-        false,
-        FontWeight::Regular,
-        false,
-        Some((w - pad_x - 234.0).max(60.0)),
-    );
+    if show_hash {
+        let hash_x = x + pad_x + 160.0;
+        scene.text(
+            hash_x,
+            y + 6.0,
+            rec.short_hash(),
+            theme.default_color(mode, "ink-3"),
+            xs.size,
+            xs.line_height,
+            true,
+            FontWeight::Regular,
+            false,
+            Some(64.0),
+        );
+        scene.text(
+            hash_x + 68.0,
+            y + 5.0,
+            state_word,
+            col,
+            sm.size,
+            sm.line_height,
+            false,
+            FontWeight::Regular,
+            false,
+            Some((w - pad_x - 234.0).max(60.0)),
+        );
+    } else {
+        let state_x = x + pad_x + 24.0 + id_max_w + 8.0;
+        scene.text(
+            state_x,
+            y + 5.0,
+            state_word,
+            col,
+            sm.size,
+            sm.line_height,
+            false,
+            FontWeight::Regular,
+            false,
+            Some((x + w - pad_x - state_x).max(60.0)),
+        );
+    }
 
     let mut cy = y + 28.0;
 

@@ -1384,10 +1384,15 @@ const InputAnchorPool = {
     if (anchor && anchor.visible && anchor.rect.h > 0) {
       const { purpose, placeholder, text } = anchor.kind;
       const opening = this.ephemeralId !== anchor.id;
+      const isWorkspace = purpose === "workspace";
       this.place(ephemeralInput, anchor);
       ephemeralInput.style.color = frame.composer_theme.foreground;
-      ephemeralInput.style.fontFamily = frame.composer_theme.font_sans;
-      ephemeralInput.style.fontSize = `${frame.composer_theme.font_size_px}px`;
+      ephemeralInput.style.fontFamily = isWorkspace
+        ? (frame.composer_theme.font_mono || MONO_FONT)
+        : frame.composer_theme.font_sans;
+      ephemeralInput.style.fontSize = isWorkspace
+        ? "13px"
+        : `${frame.composer_theme.font_size_px}px`;
       ephemeralInput.style.lineHeight = `${anchor.rect.h}px`;
       ephemeralInput.placeholder = placeholder;
       if (opening) {
@@ -1395,9 +1400,16 @@ const InputAnchorPool = {
         this.ephemeralPurpose = purpose;
         this.ephemeralComposing = false;
         ephemeralInput.value = text;
-        if (!securityDialogOpen) ephemeralInput.focus({ preventScroll: true });
+        if (!securityDialogOpen) {
+          ephemeralInput.focus({ preventScroll: true });
+          if (isWorkspace) ephemeralInput.select();
+        }
       } else if (!this.ephemeralComposing && ephemeralInput.value !== text) {
         ephemeralInput.value = text;
+        if (isWorkspace && !securityDialogOpen) {
+          ephemeralInput.focus({ preventScroll: true });
+          ephemeralInput.setSelectionRange(text.length, text.length);
+        }
       }
       return;
     }
@@ -1646,6 +1658,9 @@ async function loadBranchSnapshot(sessionUid, branchId) {
       fetchSessionDiffAndWorktree(uid);
       // The next frame reads the session list. Rust keeps one read in flight at a time.
       dispatchAndExecute({ type: "sessions_stale" });
+      if (!Array.isArray(snap.models) || snap.models.length === 0 || !lastModelsReachable) {
+        readModelCatalog(() => fetch("/v1/models"), addressGeneration);
+      }
       scheduleRender();
       return true;
     }
@@ -1854,6 +1869,29 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
         await dispatchAndExecute({
           type: "session_rule_op_failed",
           message: data?.message || (res ? `HTTP ${res.status}` : "Could not restore session rule."),
+        });
+      }
+      break;
+    }
+    case "fetch_fs_dirs": {
+      let res = null;
+      let data = null;
+      try {
+        res = await fetch(
+          `/v1/fs/dirs?prefix=${encodeURIComponent(intent.prefix || "")}&limit=20`,
+          { credentials: "same-origin" },
+        );
+        const text = await res.text();
+        data = text ? JSON.parse(text) : null;
+      } catch (_) {}
+      if (res?.status === 401) {
+        requireSignIn(intentGeneration);
+      } else if (intentGeneration === addressGeneration) {
+        const dirs = res?.ok && Array.isArray(data?.dirs) ? data.dirs : [];
+        await dispatchAndExecute({
+          type: "fs_dirs_loaded",
+          seq: Number(intent.seq || 0),
+          response: { dirs },
         });
       }
       break;
@@ -2681,12 +2719,13 @@ async function loadSessionList(generation, archived = false) {
 }
 
 async function updateSession(
-  { session_uid: sessionUid, expected_meta_rev: expectedMetaRev, title, archived },
+  { session_uid: sessionUid, expected_meta_rev: expectedMetaRev, title, archived, cwd },
   generation,
 ) {
   const body = { expected_meta_rev: expectedMetaRev };
   if (title != null) body.title = title;
   if (archived != null) body.archived = archived;
+  if (cwd != null) body.cwd = cwd;
   let res = null;
   let data = null;
   try {
@@ -3512,6 +3551,7 @@ async function uploadAttachment(id) {
 // applied is dropped, so a slow read never puts back a state the person already moved past.
 let modelCatalogSeq = 0;
 let modelCatalogApplied = 0;
+let lastModelsReachable = true;
 
 async function readModelCatalog(request, generation, failure = null) {
   const seq = ++modelCatalogSeq;
@@ -3524,17 +3564,33 @@ async function readModelCatalog(request, generation, failure = null) {
   try {
     page = res ? await res.json() : null;
   } catch (_) {}
-  if (seq < modelCatalogApplied || generation !== addressGeneration) return;
+  if (seq < modelCatalogApplied) return;
   // A failed unload still answers with the list the server holds now.
   if (Array.isArray(page?.models)) {
     modelCatalogApplied = seq;
+    const reachable = page.reachable ?? true;
+    lastModelsReachable = reachable;
     await dispatchAndExecute({
       type: "models_loaded",
-      page: { models: page.models, wired_limit_bytes: page.wired_limit_bytes ?? null },
+      page: {
+        models: page.models,
+        wired_limit_bytes: page.wired_limit_bytes ?? null,
+        reachable,
+        error: page.error ?? null,
+        models_dir: page.models_dir ?? null,
+        endpoint: page.endpoint ?? null,
+        config_path: page.config_path ?? null,
+      },
       error: res?.ok ? null : failure,
     });
-  } else if (!res?.ok && failure) {
-    await dispatchAndExecute({ type: "models_loaded", page: { models: [], wired_limit_bytes: null }, error: failure });
+  } else if (!res?.ok) {
+    modelCatalogApplied = seq;
+    const reason = failure || (res ? `HTTP ${res.status}` : "Network error");
+    await dispatchAndExecute({
+      type: "models_loaded",
+      page: { models: [], wired_limit_bytes: null },
+      error: reason,
+    });
   }
 }
 

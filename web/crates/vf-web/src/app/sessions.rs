@@ -360,6 +360,7 @@ impl super::VfWebApp {
                 expected_meta_rev,
                 title: None,
                 archived: Some(false),
+                cwd: None,
             });
         }
     }

@@ -1326,6 +1326,7 @@ impl VfWebApp {
                             expected_meta_rev: row.meta_rev,
                             title: None,
                             archived: Some(true),
+                            cwd: None,
                         });
                     }
                 }
@@ -1335,6 +1336,21 @@ impl VfWebApp {
                 self.palette_query.clear();
                 let cwd = self.current_workspace().unwrap_or_else(|| ".".to_owned());
                 intents.push(ClientIntent::NewWorktreeSession { cwd });
+            }
+            "launchpad:workspace_edit" => {
+                self.open_workspace_editor();
+            }
+            "launchpad:ws_pick" => {
+                if let Ok(idx) = payload.parse::<usize>() {
+                    self.pick_workspace_candidate(idx, intents);
+                }
+            }
+            "launchpad:copy_model_path" => {
+                if !payload.is_empty() {
+                    intents.push(ClientIntent::CopyText {
+                        text: payload.to_owned(),
+                    });
+                }
             }
             "launchpad:workspace_menu" => {
                 self.composer.model_menu_open = false;
@@ -1414,6 +1430,7 @@ impl VfWebApp {
                             expected_meta_rev: dlg.expected_meta_rev,
                             title: None,
                             archived: Some(true),
+                            cwd: None,
                         }
                     });
                 }
@@ -1710,7 +1727,8 @@ impl VfWebApp {
                 }
             }
             "composer:send_blocked" | "composer:send_waiting" | "composer:send_empty" | "composer:evict_blocked"
-            | "launchpad:evict_blocked" | "tray:attachments" | "viewer:closing"
+            | "launchpad:evict_blocked" | "launchpad:ws_input_bg" | "launchpad:ws_menu_bg"
+            | "launchpad:engine_unreachable" | "tray:attachments" | "viewer:closing"
             | "turn:attachment" | "turn:receipt" => {}
             "viewer:open" | "viewer:open_draft" => {
                 self.open_viewer(action, payload);
@@ -2348,6 +2366,12 @@ impl VfWebApp {
         }
         if !matches!(action, "launchpad:workspace_menu" | "launchpad:set_workspace" | "composer:menu_bg") {
             self.workspace_menu_open = false;
+        }
+        if !matches!(
+            action,
+            "launchpad:workspace_edit" | "launchpad:ws_input_bg" | "launchpad:ws_menu_bg" | "launchpad:ws_pick"
+        ) {
+            self.workspace_editor = None;
         }
         if action != "shortcuts:close" {
             self.shortcuts_open = false;

@@ -515,6 +515,22 @@ fn default_true() -> bool {
     true
 }
 
+/// One directory entry returned by `GET /v1/fs/dirs`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsDirEntry {
+    pub path: String,
+    pub display: String,
+    #[serde(default = "default_true")]
+    pub selectable: bool,
+}
+
+/// Response returned by `GET /v1/fs/dirs`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsDirsResponse {
+    #[serde(default)]
+    pub dirs: Vec<FsDirEntry>,
+}
+
 /// `GET /v1/models`: the catalog with fresh status and the server's wired memory limit.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelCatalogPage {
@@ -906,6 +922,13 @@ pub enum ClientIntent {
         expected_meta_rev: u64,
         title: Option<String>,
         archived: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
+    /// Sends `GET /v1/fs/dirs?prefix=...&limit=20`.
+    FetchFsDirs {
+        seq: u64,
+        prefix: String,
     },
     ForkBranch {
         session_uid: String,
@@ -1664,6 +1687,7 @@ impl ClientIntent {
             | Self::RemoveWorktreeAndArchive { .. }
             | Self::EditSessionTitle { .. }
             | Self::UpdateSession { .. }
+            | Self::FetchFsDirs { .. }
             | Self::ForkBranch { .. }
             | Self::MoveHead { .. }
             | Self::ResolveApproval { .. }
@@ -1759,6 +1783,20 @@ pub struct ClientState {
     pub models: Vec<PathModelOption>,
     /// The inference server's wired memory limit, when it reports one.
     pub wired_limit_bytes: Option<u64>,
+    /// Whether the inference endpoint answered the last `/v1/models` read.
+    pub models_reachable: bool,
+    /// Failure reason reported by `/v1/models` when unreachable.
+    pub models_error: Option<String>,
+    /// Auto-scanned checkpoint directory when the endpoint reports one.
+    pub models_dir: Option<String>,
+    /// Sanitized model endpoint URL reported by `/v1/models`.
+    pub models_endpoint: Option<String>,
+    /// Loopback server config path reported by `/v1/models`.
+    pub models_config_path: Option<String>,
+    /// True once `/v1/models` has answered at least once (or a fixture set the catalog state).
+    pub models_checked: bool,
+    /// Last known `meta_rev` of the open session, used as fallback before the session list loads.
+    pub session_meta_rev: Option<u64>,
     pub model_selection: Option<PathModelSelection>,
     pub permissions: Option<PermissionsView>,
     pub session_rules: Vec<SessionRuleView>,
@@ -1882,6 +1920,13 @@ impl ClientState {
             expanded_compactions: BTreeSet::new(),
             models: Vec::new(),
             wired_limit_bytes: None,
+            models_reachable: true,
+            models_error: None,
+            models_dir: None,
+            models_endpoint: None,
+            models_config_path: None,
+            models_checked: false,
+            session_meta_rev: None,
             model_selection: None,
             permissions: None,
             session_rules: Vec::new(),
@@ -1979,6 +2024,33 @@ impl ClientState {
     pub fn active_branch(&self) -> Option<&Branch> {
         let bid = self.active_branch_id()?;
         self.branches.get(bid)
+    }
+
+    /// True once `/v1/models` has confirmed the catalog is empty or the engine is unreachable.
+    pub fn model_catalog_unavailable(&self) -> bool {
+        self.models_checked && (!self.models_reachable || self.models.is_empty())
+    }
+
+    /// Applies a completed `/v1/models` response.
+    pub fn apply_model_catalog(&mut self, page: ModelCatalogPage) {
+        self.models = page.models;
+        self.wired_limit_bytes = page.wired_limit_bytes;
+        self.models_reachable = page.reachable;
+        self.models_error = page.error;
+        self.models_dir = page.models_dir;
+        self.models_endpoint = page.endpoint;
+        self.models_config_path = page.config_path;
+        self.models_checked = true;
+        if self.models_reachable
+            && !self.models.is_empty()
+            && self.model_selection.is_none()
+            && let Some(first) = self.models.first()
+        {
+            self.model_selection = Some(PathModelSelection {
+                model: first.id.clone(),
+                effort: String::new(),
+            });
+        }
     }
 
     pub fn has_pending_approval(&self) -> bool {
@@ -2362,6 +2434,9 @@ impl ClientState {
         self.branch_map = branch_map;
         self.can_sign_out = can_sign_out;
         self.member_view = member;
+        if !same_session {
+            self.session_meta_rev = None;
+        }
         self.stream_fenced = false;
         for row in rollback_files {
             self.rollback_rows.entry(row.node_id).or_default().push(row);

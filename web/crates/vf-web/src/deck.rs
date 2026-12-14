@@ -29,6 +29,9 @@ pub struct DeckViewModel {
     pub model_effort: Option<String>,
     /// `None` when the endpoint reports no model lifecycle: the chip has no dot.
     pub model_residency: Option<ModelResidency>,
+    /// False when the catalog is known to be empty or the engine is unreachable: hides the model
+    /// capsule and context ruler.
+    pub show_model_controls: bool,
     pub permission_label: String,
     pub has_session_rules: bool,
     pub external_enabled: bool,
@@ -223,8 +226,9 @@ pub fn render_command_deck(
 
     // Model + Effort selector (`● Qwen3.8-27B High ▾`) with 390px overflow fallback:
     // Priority: Primary button > Permission > Model (min 48px name) > Context Ruler.
-    let mut show_context_ruler = !vm.is_team && !(narrow && vm.is_launchpad && vm.workspace_git);
-    if !vm.is_team {
+    let mut show_context_ruler =
+        !vm.is_team && vm.show_model_controls && !(narrow && vm.is_launchpad && vm.workspace_git);
+    if !vm.is_team && vm.show_model_controls {
         let primary_w = if vm.running {
             let stop_lbl = "Stop";
             31.0 + measurer.measure_weighted(stop_lbl, ui_tm.size, false, FontWeight::Medium)
@@ -584,6 +588,7 @@ mod tests {
             model_residency: Some(ModelResidency::Hot {
                 context_label: "1M".to_owned(),
             }),
+            show_model_controls: true,
             permission_label: "Ask".to_owned(),
             has_session_rules: false,
             external_enabled: false,
@@ -653,6 +658,7 @@ mod tests {
             model_name: "Qwen3.8-27B".to_owned(),
             model_effort: None,
             model_residency: Some(ModelResidency::Cold),
+            show_model_controls: true,
             permission_label: "Ask".to_owned(),
             external_enabled: false,
             context_fraction: 0.2,
