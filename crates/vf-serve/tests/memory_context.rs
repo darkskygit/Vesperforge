@@ -41,6 +41,12 @@ impl Harness {
             serde_json::from_slice(&std::fs::read(&tokenizer_path).unwrap()).unwrap();
         tokenizer["pre_tokenizer"] = json!({"type": "Whitespace"});
         std::fs::write(&tokenizer_path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
+        // Raise max_position_embeddings so a 4096-token chunk + tail fits on 256 GiB hosts too.
+        let config_path = root.join("config.json");
+        let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        config["max_position_embeddings"] = json!(8192);
+        config["text_config"]["max_position_embeddings"] = json!(8192);
+        std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
         let native = NativeText::load(TextModelConfig {
             id: "ling-memory".into(),
             checkpoint: root,
@@ -96,9 +102,11 @@ impl Harness {
     }
 }
 
-/// About 1,100 prompt tokens. Prompts of one `base` share all but the words `tail` changes.
+/// About 4,160 prompt tokens. That passes one prefill chunk on every host (1024 tokens below 128 GiB, 4096 at
+/// 128 GiB and above), so the first chunk boundary stores a snapshot and a differing tail follows it.
+/// Prompts of one `base` share all but the words `tail` changes.
 fn prompt(base: u32, tail: u32) -> String {
-    let mut words: Vec<String> = (0..1100u32).map(|i| format!("token{}", 3 + (i * 7 + base) % 27)).collect();
+    let mut words: Vec<String> = (0..4160u32).map(|i| format!("token{}", 3 + (i * 7 + base) % 27)).collect();
     for (offset, word) in words.iter_mut().rev().take(8).enumerate() {
         *word = format!("token{}", 3 + (tail * 5 + offset as u32) % 27);
     }
