@@ -256,8 +256,10 @@ fn send_state(app: &VfWebApp) -> crate::deck::SendState {
 }
 
 /// The context popover reads the window, the line, a pending preset and the cache: a fresh
-/// probe first, then the last model call's usage.
+/// probe first, then the last model call's usage. A probe that reports the cache off wins over
+/// usage counts.
 pub(crate) fn build_context_popover(app: &VfWebApp, fraction: f32, running: bool) -> crate::deck_popovers::ContextPopover {
+    use crate::deck_popovers::CacheLine;
     use crate::state::CacheProbeStatus;
     let ctx = app.state.context.as_ref();
     let window = ctx.and_then(|c| c.window).filter(|&w| w > 0);
@@ -269,9 +271,12 @@ pub(crate) fn build_context_popover(app: &VfWebApp, fraction: f32, running: bool
         .filter(|_| running);
     let preset = ctx.map_or(60, |c| c.ratio);
     let probe = app.state.context_probe.as_ref().map(|(_, p)| p);
-    let usage = match probe.map(|p| p.status) {
-        Some(CacheProbeStatus::Disabled) => None,
-        _ => probe
+    // A finished model call leaves usage behind. Before it, a zero share is the first turn.
+    let ran = app.state.usage_detail.is_some();
+    let cache = if probe.is_some_and(|p| p.status == CacheProbeStatus::Disabled) {
+        Some(CacheLine::Off)
+    } else {
+        probe
             .filter(|p| p.status == CacheProbeStatus::Estimated)
             .and_then(|p| Some((p.reusable_tokens?, p.input_tokens.filter(|&t| t > 0)?)))
             .or_else(|| {
@@ -279,26 +284,35 @@ pub(crate) fn build_context_popover(app: &VfWebApp, fraction: f32, running: bool
                 let read = u.cache_read_tokens?;
                 let prompt = crate::state::prompt_token_total(u.input_tokens, u.cache_read_tokens, u.cache_write_tokens);
                 (prompt > 0).then_some((read, prompt))
-            }),
+            })
+            .and_then(|(reused, prompt)| {
+                if reused > 0 {
+                    let percent = ((reused as f64 / prompt as f64) * 100.0).round().clamp(0.0, 100.0) as u8;
+                    Some(CacheLine::Hit { percent, tokens: reused })
+                } else {
+                    ran.then_some(CacheLine::Zero)
+                }
+            })
     };
-    let kv = usage.map(|(reused, prompt)| {
-        let pct = ((reused as f64 / prompt as f64) * 100.0).round().clamp(0.0, 100.0) as u8;
-        (pct, reused)
-    });
     let handoff_fraction = app.handoff_tick.value(
         window.map_or(0.6, |_| f32::from(preset) / 100.0),
         app.now_ms,
         app.reduced_motion,
     );
+    let cached_fraction = match (window, cache) {
+        (Some(w), Some(CacheLine::Hit { tokens, .. })) => Some(tokens as f32 / w as f32),
+        _ => None,
+    };
     crate::deck_popovers::ContextPopover {
         fraction,
-        cached_fraction: window.zip(kv).map(|(w, (_, reused))| reused as f32 / w as f32),
+        cached_fraction,
         handoff_fraction,
         preset,
         pending,
         used: ctx.and_then(|c| c.used),
         window,
-        kv,
+        hard: ctx.and_then(|c| c.hard),
+        cache,
         running,
     }
 }

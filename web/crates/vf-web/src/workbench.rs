@@ -1068,24 +1068,6 @@ pub fn render_workbench_frame(
         }
     }
 
-    // Ring 0 Host Menu
-    if app.host_menu_open {
-        let anchor = Rect::new(vw - 44.0, 4.0, 36.0, 32.0);
-        render_host_menu(
-            &app.state,
-            anchor,
-            !app.state.safe_mode && !security_dialog_open,
-            &mut app.popover_scroll_y,
-            &mut app.popover_max_scroll_y,
-            vw,
-            vh,
-            &app.theme,
-            app.mode,
-            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
-            &mut scene,
-        );
-    }
-
     // Create Team / Copy Member dialogs
     if app.create_team_dialog.open && !security_dialog_open {
         crate::app::team::TeamView::render_create_dialog(
@@ -1169,6 +1151,35 @@ pub fn render_workbench_frame(
             app.mode,
             &crate::browser_measure::LiveMeasurer::new(&app.measurer),
             keys,
+            &mut scene,
+        );
+    }
+
+    // Ring 0: the host menu and, over a security dialog's scrim, its button are drawn after
+    // every dialog, so Safe mode and Recovery stay reachable.
+    let host_button = crate::topbar::host_menu_button(vw);
+    if security_dialog_open {
+        let prev = scene.layer();
+        scene.set_layer(vf_gpui::scene::LayerId::Overlay);
+        crate::topbar::draw_host_menu_button(&mut scene, &pal, host_button);
+        scene.set_layer(prev);
+    }
+    if app.host_menu_open {
+        render_host_menu(
+            &app.state,
+            host_button,
+            !app.state.safe_mode && !security_dialog_open,
+            &mut app.popover_scroll_y,
+            &mut app.popover_max_scroll_y,
+            vw,
+            vh,
+            topbar_h + 4.0,
+            &app.theme,
+            app.mode,
+            &app.host_menu_motion,
+            app.now_ms,
+            app.reduced_motion,
+            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
             &mut scene,
         );
     }
@@ -1369,7 +1380,17 @@ fn render_deck_states_showcase(
 ) {
     let (_axis_x, axis_w) = crate::tokens::single_axis_bounds(stage.x, stage.w, narrow);
     let states: [(&str, PulseState, bool); 6] = [
-        ("Idle", PulseState::Idle, false),
+        (
+            "Prefill, no progress",
+            PulseState::Prefilling {
+                progress: None,
+                tok_s: None,
+                sparkline: Vec::new(),
+                cached_percent: Some(54),
+                elapsed_s: 1.2,
+            },
+            true,
+        ),
         (
             "Loading weights, determinate",
             PulseState::LoadingWeights {
@@ -1382,7 +1403,9 @@ fn render_deck_states_showcase(
             "Prefill, determinate",
             PulseState::Prefilling {
                 progress: Some((64_000, 140_000)),
-                kv_percent: Some(54),
+                tok_s: Some(1_900.0),
+                sparkline: vec![1_620.0, 1_780.0, 1_850.0, 1_910.0, 1_880.0, 1_900.0],
+                cached_percent: Some(54),
                 elapsed_s: 3.2,
             },
             true,
@@ -1390,10 +1413,10 @@ fn render_deck_states_showcase(
         (
             "Decoding",
             PulseState::Decoding {
-                tok_s: 47.3,
+                tok_s: Some(47.3),
                 sparkline: vec![38.0, 41.0, 44.0, 40.0, 46.0, 49.0, 47.0, 51.0, 48.0, 45.0, 47.0, 50.0, 46.0, 48.0, 47.0],
-                kv_percent: Some(94),
-                prefill_k: Some(18.4),
+                cached_percent: Some(94),
+                prefill_tok_s: Some(1_900.0),
                 elapsed_s: 12.4,
             },
             true,
@@ -1682,7 +1705,7 @@ mod tests {
         use crate::ui::assert_chrome_copy_whitelist;
         use vf_gpui::layout::Rect;
         // (scene, hit region whose rect bounds the checked copy, allowed labels, settles)
-        let scenes: [(&str, &str, &[&str], bool); 16] = [
+        let scenes: [(&str, &str, &[&str], bool); 18] = [
             ("tray-attach-1", "tray:attachments", &[], true),
             ("tray-attach-5-scroll", "tray:attachments", &[], true),
             ("tray-attach-uploading", "tray:attachments", &[], false),
@@ -1695,10 +1718,12 @@ mod tests {
             ("model-menu-no-state", "composer:menu_bg", &[], true),
             ("model-menu-evict-busy", "composer:menu_bg", &[], false),
             ("launchpad-resident", "composer:select_model", &["Warm"], true),
-            ("ctx-popover-full", "composer:usage_popover", &["Context", "KV"], true),
+            ("ctx-popover-full", "composer:usage_popover", &["Context", "Cached"], true),
             ("ctx-popover-no-kv", "composer:usage_popover", &["Context"], true),
+            ("ctx-popover-zero", "composer:usage_popover", &["Context", "Cached"], true),
+            ("ctx-popover-off", "composer:usage_popover", &["Context", "Cached"], true),
             ("ctx-popover-no-window", "composer:usage_popover", &["Context"], true),
-            ("ctx-popover-pending", "composer:usage_popover", &["Context", "KV"], false),
+            ("ctx-popover-pending", "composer:usage_popover", &["Context", "Cached"], false),
         ];
         let long = "DeepSeek-V4.1-Terminus-Long-Context-Preview";
         // A long model name is data in any of its shortened forms.
@@ -1754,7 +1779,7 @@ mod tests {
                 // The copy this slice removed stays gone anywhere on the page.
                 let all = texts_of(&frame.scene);
                 for cut in ["Hand off at", "Handoff line", "Handoff threshold", "Uploading", "ready", "Drop to attach",
-                    "cold", "warm", "wired", "Pin", "Queued for next safe step", "Cache read", "Cache write"] {
+                    "cold", "warm", "wired", "Pin", "Queued for next safe step", "Cache read", "Cache write", "KV"] {
                     assert!(!all.iter().any(|t| t == cut), "{name} at {vw} draws removed copy {cut:?}");
                 }
                 if settles {

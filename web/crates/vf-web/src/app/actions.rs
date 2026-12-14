@@ -1627,10 +1627,7 @@ impl VfWebApp {
             }
             "composer:send_blocked" | "composer:send_waiting" | "composer:send_empty" | "composer:evict_blocked"
             | "launchpad:evict_blocked" | "tray:attachments" | "viewer:closing"
-            | "turn:attachment" => {}
-            "turn:receipt" => {
-                return self.handle_hit_action("turn:toggle_work", payload, intents);
-            }
+            | "turn:attachment" | "turn:receipt" => {}
             "viewer:open" | "viewer:open_draft" => {
                 self.open_viewer(action, payload);
             }

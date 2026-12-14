@@ -56,14 +56,27 @@ pub struct ContextPopover {
     pub pending: Option<u8>,
     pub used: Option<u64>,
     pub window: Option<u64>,
-    /// Cache reuse in percent and the reused tokens.
-    pub kv: Option<(u8, u64)>,
+    /// The host's hard cap on the context, named on hover over the used figure.
+    pub hard: Option<u64>,
+    /// The `Cached` line. `None` before the first model call and while the cache is unknown.
+    pub cache: Option<CacheLine>,
     pub running: bool,
+}
+
+/// What the next request finds in the context cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheLine {
+    /// Prompt tokens the next request reuses, in percent and in tokens.
+    Hit { percent: u8, tokens: u64 },
+    /// The session ran, and the next request reuses nothing.
+    Zero,
+    /// The engine runs without a context cache.
+    Off,
 }
 
 impl ContextPopover {
     pub fn height(&self) -> f32 {
-        match (self.window, self.kv) {
+        match (self.window, self.cache) {
             (None, _) => 38.0,
             (Some(_), None) => 86.0,
             (Some(_), Some(_)) => 104.0,
@@ -116,9 +129,7 @@ pub(crate) fn render_model_menu(
     let w = w.min(scene.viewport_width() - 16.0);
     let x = anchor.x.min(scene.viewport_width() - 8.0 - w).max(8.0);
     let r = Rect::new(x, anchor.y - h - 6.0, w, h);
-    scene.shadow(r, 10.0, 8.0, 24.0, pal.shadow_float);
-    scene.fill_rect(r, pal.raised, 10.0);
-    scene.stroke_rect(r, pal.line2, 1.0, 10.0, false);
+    crate::menu::draw_menu_surface(scene, pal, r);
     block_hits(scene, r, "composer:menu_bg");
 
     let mut y = r.y + 4.0;
@@ -248,16 +259,14 @@ pub(crate) fn render_deck_menu(
     } else {
         &[]
     };
-    let w = (widest + 52.0)
+    let w = (widest + 54.0)
         .max(crate::perm_rules::session_rules_min_width(measurer, rules))
         .clamp(180.0, 360.0);
     let h = 8.0
         + row_h * menu.items.len().max(1) as f32
         + crate::perm_rules::session_rules_extra_height(rules);
     let r = Rect::new(anchor.x, anchor.y - h - 6.0, w, h);
-    scene.shadow(r, 10.0, 8.0, 24.0, pal.shadow_float);
-    scene.fill_rect(r, pal.raised, 10.0);
-    scene.stroke_rect(r, pal.line2, 1.0, 10.0, false);
+    crate::menu::draw_menu_surface(scene, pal, r);
     block_hits(scene, r, "composer:menu_bg");
     for (i, item) in menu.items.iter().enumerate() {
         let row = Rect::new(r.x + 4.0, r.y + 4.0 + row_h * i as f32, r.w - 8.0, row_h);
@@ -274,12 +283,12 @@ pub(crate) fn render_deck_menu(
             scene.fill_rect(Rect::new(row.x + 8.0, row.y, row.w - 16.0, 1.0), pal.line, 0.0);
         }
         if item.checked {
-            scene.icon(IconId::Check, Rect::new(row.x + 8.0, cy - 7.0, 14.0, 14.0), pal.fg1, ICON_STROKE);
+            scene.icon(IconId::Check, Rect::new(row.x + 8.0, cy - 8.0, 16.0, 16.0), pal.fg1, ICON_STROKE);
         }
         let fg = if item.action.is_some() { pal.fg1 } else { pal.fg3 };
-        scene.text(row.x + 30.0, cy - ui_tm.line_height * 0.5, &item.label, fg, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
+        scene.text(row.x + 32.0, cy - ui_tm.line_height * 0.5, &item.label, fg, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
         if let Some(detail) = &item.detail {
-            let dx = row.x + 30.0 + measurer.measure_width(&item.label, ui_tm.size, false) + 12.0;
+            let dx = row.x + 32.0 + measurer.measure_width(&item.label, ui_tm.size, false) + 12.0;
             scene.text(dx, cy - meta_tm.line_height * 0.5, detail, pal.fg3, meta_tm.size, meta_tm.line_height, false, FontWeight::Regular, false, Some((row.right() - 8.0 - dx).max(20.0)));
         }
         if let Some((action, payload)) = &item.action {
@@ -353,6 +362,11 @@ fn draw_context_popover(
     );
     let of_w = measurer.measure_width(&of_s, meta_tm.size, true);
     scene.text(pop.right() - 12.0 - of_w, pop.y + 11.5, &of_s, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+    if let Some(hard) = ctx.hard {
+        let r = Rect::new(pop.right() - 16.0 - of_w, pop.y + 6.0, of_w + 8.0, 24.0);
+        let tip = format!("Hard cap {}", crate::composer::format_tokens(hard));
+        crate::ui::inert_with_tooltip(scene, r, "composer:context_cap", "composer:usage_popover", &tip);
+    }
 
     // The cached prefix is the darker part of the fill.
     let bar = Rect::new(pop.x + 12.0, pop.y + 34.5, pop.w - 24.0, 6.0);
@@ -406,42 +420,83 @@ fn draw_context_popover(
         hit_with_tooltip(scene, hr, "composer:handoff_now", "", "Hand off now", None);
     }
 
-    if let Some((pct, tokens)) = ctx.kv {
-        let ky = pop.y + 80.0;
-        let mut kx = pop.x + 12.0;
-        scene.text(kx, ky, "KV", pal.fg3, label_tm.size, label_tm.line_height, false, FontWeight::Regular, false, None);
-        kx += measurer.measure_width("KV", label_tm.size, false) + 5.0;
-        scene.text(kx, ky - 2.0, &format!("{pct}%"), pal.fg1, val_tm.size, val_tm.line_height, true, FontWeight::Regular, false, None);
+    if let Some(line) = ctx.cache {
+        draw_cache_line(scene, pal, measurer, pop, line);
+    }
+}
+
+/// The `Cached` line: a swatch in the color of the bar's cached part, the label, the share and
+/// the cached tokens. Its tooltip says what the share means.
+fn draw_cache_line(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasurer, pop: Rect, line: CacheLine) {
+    let label_tm = TypeRole::Meta.metrics();
+    let val_tm = TypeRole::Mono.metrics();
+    let meta_tm = TypeRole::mono_meta();
+    let ky = pop.y + 80.0;
+    let (swatch, value, value_fg, tokens, tip) = match line {
+        CacheLine::Hit { percent, tokens } => (
+            pal.fg2,
+            format!("{percent}%"),
+            pal.fg1,
+            Some(tokens),
+            "Prompt tokens already in the KV cache",
+        ),
+        CacheLine::Zero => (pal.line2, "0%".to_owned(), pal.fg3, None, "Nothing to reuse. The next request prefills everything."),
+        CacheLine::Off => (pal.line2, "off".to_owned(), pal.fg3, None, "The engine runs without --context-cache"),
+    };
+    let mut kx = pop.x + 12.0;
+    scene.fill_rect(Rect::new(kx, ky + (label_tm.line_height - 6.0) * 0.5, 6.0, 6.0), swatch, 1.5);
+    kx += 6.0 + 6.0;
+    scene.text(kx, ky, "Cached", pal.fg3, label_tm.size, label_tm.line_height, false, FontWeight::Regular, false, None);
+    kx += measurer.measure_width("Cached", label_tm.size, false) + 5.0;
+    scene.text(kx, ky - 2.0, &value, value_fg, val_tm.size, val_tm.line_height, true, FontWeight::Regular, false, None);
+    if let Some(tokens) = tokens {
         let t = crate::composer::format_tokens(tokens);
         let tw = measurer.measure_width(&t, meta_tm.size, true);
         scene.text(pop.right() - 12.0 - tw, ky + 0.5, &t, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
     }
+    let row = Rect::new(pop.x + 8.0, ky - 4.0, pop.w - 16.0, 24.0);
+    crate::ui::inert_with_tooltip(scene, row, "composer:context_cache", "composer:usage_popover", tip);
 }
 
-/// Slides the handoff tick to a new preset over `M_ENTER`. It eases out and settles, so a
-/// still popover requests no frames.
-#[derive(Debug, Default)]
+/// Slides a value to a new target over a fixed time, such as the handoff tick over `M_ENTER`
+/// or a menu thumb over `M_HOVER`. It eases out and settles, so a still value requests no
+/// frames.
+#[derive(Debug)]
 pub struct TickTween {
     /// `(from, to, start_ms)` of the last move.
     state: std::cell::Cell<Option<(f32, f32, u64)>>,
     reduced: std::cell::Cell<bool>,
+    dur_ms: u64,
+}
+
+impl Default for TickTween {
+    fn default() -> Self {
+        Self::new(crate::tokens::M_ENTER)
+    }
 }
 
 impl TickTween {
-    fn at(from: f32, to: f32, start: u64, now_ms: u64) -> f32 {
-        let t = (now_ms.saturating_sub(start) as f32 / crate::tokens::M_ENTER as f32).clamp(0.0, 1.0);
+    pub fn new(dur_ms: u64) -> Self {
+        Self {
+            state: std::cell::Cell::new(None),
+            reduced: std::cell::Cell::new(false),
+            dur_ms: dur_ms.max(1),
+        }
+    }
+
+    fn at(&self, from: f32, to: f32, start: u64, now_ms: u64) -> f32 {
+        let t = (now_ms.saturating_sub(start) as f32 / self.dur_ms as f32).clamp(0.0, 1.0);
         let e = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
         from + (to - from) * e
     }
 
-    /// The tick position for `target` at `now_ms`. A new target starts a slide from where the
-    /// tick is.
+    /// The value for `target` at `now_ms`. A new target starts a slide from where the value is.
     pub fn value(&self, target: f32, now_ms: u64, reduced_motion: bool) -> f32 {
         self.reduced.set(reduced_motion);
         let next = match self.state.get() {
-            None => (target, target, now_ms.saturating_sub(crate::tokens::M_ENTER)),
+            None => (target, target, now_ms.saturating_sub(self.dur_ms)),
             Some((from, to, start)) if (to - target).abs() > f32::EPSILON => {
-                let cur = if reduced_motion { target } else { Self::at(from, to, start, now_ms) };
+                let cur = if reduced_motion { target } else { self.at(from, to, start, now_ms) };
                 (cur, target, now_ms)
             }
             Some(same) => same,
@@ -450,13 +505,13 @@ impl TickTween {
         if reduced_motion {
             return target;
         }
-        Self::at(next.0, next.1, next.2, now_ms)
+        self.at(next.0, next.1, next.2, now_ms)
     }
 
     pub fn is_animating(&self, now_ms: u64) -> bool {
         !self.reduced.get()
             && self.state.get().is_some_and(|(from, to, start)| {
-                (from - to).abs() > f32::EPSILON && now_ms.saturating_sub(start) < crate::tokens::M_ENTER
+                (from - to).abs() > f32::EPSILON && now_ms.saturating_sub(start) < self.dur_ms
             })
     }
 }
@@ -466,6 +521,7 @@ impl Clone for TickTween {
         Self {
             state: std::cell::Cell::new(self.state.get()),
             reduced: std::cell::Cell::new(self.reduced.get()),
+            dur_ms: self.dur_ms,
         }
     }
 }

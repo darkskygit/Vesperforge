@@ -556,6 +556,7 @@ pub struct VfWebApp {
     pub(crate) tray_attachments: std::cell::RefCell<crate::tray_attachments::TrayAttachmentsState>,
     pub(crate) viewer: crate::lightbox::ViewerState,
     pub(crate) handoff_tick: crate::deck_popovers::TickTween,
+    pub(crate) host_menu_motion: crate::ring0::HostMenuMotion,
     pub(crate) streaming_reveal: crate::ui::StreamingReveal,
     pub(crate) last_transcript_metrics: Vec<VirtualItemMetrics>,
     pub(crate) last_transcript_viewport_h: f32,
@@ -771,6 +772,7 @@ impl VfWebApp {
             tray_attachments: std::cell::RefCell::default(),
             viewer: crate::lightbox::ViewerState::default(),
             handoff_tick: crate::deck_popovers::TickTween::default(),
+            host_menu_motion: crate::ring0::HostMenuMotion::default(),
             streaming_reveal: crate::ui::StreamingReveal::default(),
             last_transcript_metrics: Vec::new(),
             last_transcript_viewport_h: 400.0,
@@ -915,6 +917,46 @@ impl VfWebApp {
         if let Some((context, usage)) = self.demo.context.clone() {
             self.state.context = Some(context);
             self.state.usage_detail = usage;
+        }
+        self.state.context_probe = self.demo.cache_probe.map(|status| {
+            let sid = self.state.session.as_ref().map_or_else(String::new, |s| s.uid.clone());
+            let branch = self.state.active_branch_id().unwrap_or("main").to_owned();
+            (
+                crate::state::ContextProbeFence {
+                    session_uid: sid,
+                    branch_id: branch,
+                    head_node_id: None,
+                    branch_rev: 0,
+                    model: None,
+                },
+                crate::state::ContextProbeResult {
+                    status,
+                    input_tokens: None,
+                    reusable_tokens: None,
+                    head_node_id: None,
+                    branch_rev: 0,
+                    model: None,
+                },
+            )
+        });
+        self.host_menu_open = self.demo.host_menu_open;
+        self.state.can_sign_out = self.demo.can_sign_out;
+        if let Some(connection) = self.demo.connection.clone() {
+            self.state.connection = connection;
+        } else if self.is_offline() {
+            self.state.connection = crate::state::ConnectionStatus::Connected;
+        }
+        let demo_plugins = self
+            .state
+            .boundary
+            .records()
+            .iter()
+            .any(|r| crate::demo::DEMO_PLUGINS.contains(&r.plugin_id.as_str()));
+        if demo_plugins || self.demo.plugin_failures {
+            self.state.boundary = vf_gpui::boundary::SlotBoundaryRegistry::new();
+            if self.demo.plugin_failures {
+                crate::demo::record_plugin_failures(&mut self.state.boundary);
+            }
         }
         if let Some((node, index, actual)) = self.demo.viewer {
             self.open_viewer("viewer:open", &format!("{node}:{index}"));
@@ -1849,6 +1891,12 @@ impl VfWebApp {
         }
     }
 
+    /// Whether `session_uid` and `branch_id` are the branch on screen.
+    fn is_active_branch(&self, session_uid: &str, branch_id: &str) -> bool {
+        self.state.session.as_ref().is_some_and(|s| s.uid == session_uid)
+            && self.state.active_branch_id() == Some(branch_id)
+    }
+
     pub fn ingest_server_event(&mut self, env: ServerEventEnvelope) {
         match &env.event {
             // The agent renamed the session: the row changes in place.
@@ -1878,28 +1926,72 @@ impl VfWebApp {
                 }
             }
             // A run starting, waiting or ending changes the row's status and preview.
-            vf_harness_proto::events::ServerEvent::RunState { phase, .. } => {
+            vf_harness_proto::events::ServerEvent::RunState {
+                session_uid,
+                branch_id,
+                run_id,
+                phase,
+                ..
+            } => {
                 self.sessions.stale = true;
-                if *phase == RunPhase::Running && self.telemetry.run_started_ms.is_none() {
-                    self.telemetry.reset_for_run(self.now_ms);
+                if *phase == RunPhase::Running && self.is_active_branch(session_uid, branch_id) {
+                    self.telemetry.ensure_run((session_uid, branch_id, *run_id), self.now_ms);
                 }
             }
-            vf_harness_proto::events::ServerEvent::TokenDelta { delta, .. }
-            | vf_harness_proto::events::ServerEvent::ReasoningDelta { delta, .. } => {
-                let approx = ((delta.len() as u64) + 3) / 4;
-                self.telemetry.record_delta(approx.max(1), self.now_ms);
+            // Live rates belong to the branch on screen and to its current run only.
+            vf_harness_proto::events::ServerEvent::TokenDelta {
+                session_uid,
+                branch_id,
+                run_id,
+                ..
+            }
+            | vf_harness_proto::events::ServerEvent::ReasoningDelta {
+                session_uid,
+                branch_id,
+                run_id,
+                ..
+            } if self.is_active_branch(session_uid, branch_id) => {
+                self.telemetry.ensure_run((session_uid, branch_id, *run_id), self.now_ms);
+                self.telemetry.record_delta(self.now_ms);
+            }
+            vf_harness_proto::events::ServerEvent::RunProgress {
+                session_uid,
+                branch_id,
+                run_id,
+                stage: vf_harness_proto::events::RunProgressStage::Prefilling,
+                completed: Some(completed),
+                ..
+            } if self.is_active_branch(session_uid, branch_id) => {
+                self.telemetry.ensure_run((session_uid, branch_id, *run_id), self.now_ms);
+                self.telemetry.record_prefill(*completed, self.now_ms);
+            }
+            // A tool step, or a prefill without chunk counts, starts the next model call of the
+            // run: its rates start over.
+            vf_harness_proto::events::ServerEvent::RunProgress {
+                session_uid,
+                branch_id,
+                run_id,
+                stage:
+                    vf_harness_proto::events::RunProgressStage::RunningTool
+                    | vf_harness_proto::events::RunProgressStage::Prefilling,
+                ..
+            } if self.is_active_branch(session_uid, branch_id) => {
+                if !self.telemetry.ensure_run((session_uid, branch_id, *run_id), self.now_ms) {
+                    self.telemetry.begin_step();
+                }
             }
             vf_harness_proto::events::ServerEvent::UsageUpdated {
+                session_uid,
+                branch_id,
                 input_tokens,
                 cache_read_tokens,
                 cache_write_tokens,
                 ..
-            } => {
+            } if self.is_active_branch(session_uid, branch_id) => {
                 let cached = cache_read_tokens.unwrap_or(0);
                 let total = crate::state::prompt_token_total(*input_tokens, *cache_read_tokens, *cache_write_tokens);
-                self.telemetry.kv_percent = (total > 0)
+                self.telemetry.cached_percent = (total > 0)
                     .then(|| ((cached as f64 / total as f64) * 100.0).round() as u8);
-                self.telemetry.prefill_k = (total > 0).then_some(total as f32 / 1000.0);
             }
             _ => {}
         }
@@ -2004,6 +2096,12 @@ impl VfWebApp {
                     self.composer.pause_queue(&sid, &bid);
                 }
                 RunPhase::Running | RunPhase::Parked => {}
+            }
+            // The receipt of the finished turn fades in as the Pulse Bar closes.
+            if !matches!(phase, RunPhase::Running | RunPhase::Parked)
+                && self.state.active_branch_id() == Some(bid.as_str())
+            {
+                self.fold.receipt_in = Some(self.now_ms);
             }
         }
         self.reconcile_external_approval(previous_approval);
@@ -2800,6 +2898,7 @@ impl VfWebApp {
             || self.tray_attachments.borrow().is_animating(self.now_ms)
             || self.viewer.is_animating(self.now_ms)
             || self.handoff_tick.is_animating(self.now_ms)
+            || (self.host_menu_open && self.host_menu_motion.is_animating(self.now_ms))
             || self.send_waits_for_upload()
             || self.streaming_reveal.is_animating()
             || (self.launchpad_transition.is_animating(self.now_ms) && !self.reduced_motion)

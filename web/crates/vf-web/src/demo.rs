@@ -10,7 +10,7 @@ use crate::state::{SessionStatus, SessionSummary, TeamListing};
 use crate::composer::{BranchDraft, DraftAttachment, QueuedMessage, SentSteerItem, AttachmentUploadState};
 use crate::stream::{
     BentoAgentCard, ChangedFile, StreamAttachment, StreamCard, StreamMilestone, StreamTurn,
-    ToolStatus, ToolStep, TurnBlock,
+    ToolStatus, ToolStep, TurnBlock, TurnReceipt,
 };
 use crate::topbar::TopbarChanges;
 
@@ -68,6 +68,15 @@ pub struct DemoOverride {
     /// Context lines, the last call's usage and whether a preset waits, loaded into the state.
     pub context: Option<(PathContext, Option<PathUsage>)>,
     pub model_menu_open: bool,
+    /// A context cache probe status loaded with the context.
+    pub cache_probe: Option<crate::state::CacheProbeStatus>,
+    /// Opens the host menu, with `Sign out` when `can_sign_out` is set.
+    pub host_menu_open: bool,
+    pub can_sign_out: bool,
+    /// A connection state other than the fixture's own.
+    pub connection: Option<crate::state::ConnectionStatus>,
+    /// Plugin records: one isolated after three failures and one degraded.
+    pub plugin_failures: bool,
     /// Opens the viewer on a prompt image (`node`, `index`), at 100% when `true`.
     pub viewer: Option<(i64, usize, bool)>,
     /// Per-hunk revert eligibility `(path, hunk_idx) -> can_revert`.
@@ -120,6 +129,23 @@ fn queued(n: usize) -> Vec<QueuedMessage> {
             },
         })
         .collect()
+}
+
+/// Plugin ids of the plugin health fixture.
+pub const DEMO_PLUGINS: [&str; 2] = ["lint-panel", "canvas-view"];
+
+/// Records `lint-panel` isolated after three failures and `canvas-view` degraded.
+pub fn record_plugin_failures(boundary: &mut vf_gpui::boundary::SlotBoundaryRegistry) {
+    let diag = |code: &str, pointer: &str| vf_gpui::boundary::SlotDiagnostic {
+        stage: "render".to_owned(),
+        code: code.to_owned(),
+        message: "view evaluation exceeded its budget".to_owned(),
+        pointer: Some(pointer.to_owned()),
+    };
+    for _ in 0..3 {
+        boundary.record_failure(DEMO_PLUGINS[0], "c21f7b0e9a4d", diag("eval_limit", "/root/children/2"));
+    }
+    boundary.record_degraded(DEMO_PLUGINS[1], "9d40e8a1b2c3", diag("missing_token", "/theme/ink"));
 }
 
 /// A workspace plugin waiting for trust.
@@ -426,11 +452,13 @@ pub const DEMO_SCENES: &[&str] = &[
     "changes-revert-toast", "cmdk-error", "cmdk-messages", "cmdk-messages-indexing",
     "cmdk-messages-only", "cmdk-messages-pinyin", "cmdk-messages-preview", "cmdk-prefix-at",
     "cmdk-prefix-slash", "cmdk-search-unavailable", "context", "ctx-popover-full",
-    "ctx-popover-no-kv", "ctx-popover-no-window", "ctx-popover-pending", "danger",
+    "ctx-popover-no-kv", "ctx-popover-no-window", "ctx-popover-off", "ctx-popover-pending",
+    "ctx-popover-zero", "danger",
     "deck-narrow-long-model", "deck-plan-idle", "deck-plan-narrow", "deck-running-empty",
     "deck-running-typing", "deck-states", "dialog-keycap", "drawer-narrow-apply-row",
     "drawer-narrow-changes", "drawer-narrow-details", "drawer-narrow-line-focused",
-    "drawer-narrow-mid", "drawer-narrow-peek", "drawer-narrow-team", "empty", "hover-four-classes",
+    "drawer-narrow-mid", "drawer-narrow-peek", "drawer-narrow-team", "empty", "host-menu", "host-menu-plugins", "host-menu-reconnecting", "host-menu-sign-in",
+    "host-menu-sign-out", "hover-four-classes",
     "launchpad-inplace", "launchpad-resident", "launchpad-worktree-chip", "locate-wash", "map",
     "model-menu-3-states", "model-menu-evict-busy", "model-menu-no-state", "narrow",
     "pause-out-of-view", "peek-running", "perm-menu-plan", "perm-menu-rules",
@@ -530,7 +558,9 @@ fn with_selected(
     (models, wired, selected.to_owned())
 }
 
-fn demo_context(kv: bool, window: bool, pending: bool) -> (PathContext, Option<PathUsage>) {
+/// Context lines and the last call's usage. `cached` is the cache read of that call, `None`
+/// when no call ran.
+fn demo_context(cached: Option<u64>, window: bool, pending: bool) -> (PathContext, Option<PathUsage>) {
     let ctx = serde_json::json!({
         "model": "Qwen3.8-27B",
         "used": 540_000,
@@ -541,13 +571,13 @@ fn demo_context(kv: bool, window: bool, pending: bool) -> (PathContext, Option<P
         "source": "default",
         "pending": if pending { serde_json::json!({"ratio": 80}) } else { serde_json::Value::Null },
     });
-    let usage = kv.then(|| PathUsage {
+    let usage = cached.map(|read| PathUsage {
         used: 540_000,
         size: window.then_some(1_048_576),
         window_source: None,
-        input_tokens: Some(26_000),
+        input_tokens: Some(533_000 - read),
         output_tokens: Some(1_800),
-        cache_read_tokens: Some(507_000),
+        cache_read_tokens: Some(read),
         cache_write_tokens: Some(7_000),
     });
     (serde_json::from_value(ctx).unwrap_or_else(|_| unreachable_context()), usage)
@@ -638,22 +668,58 @@ fn load_engine_and_media_demo(name: &str) -> Option<DemoOverride> {
             d
         }
         "ctx-popover-full" => DemoOverride {
-            context: Some(demo_context(true, true, false)),
+            context: Some(demo_context(Some(507_000), true, false)),
             context_popover_open: true,
             ..idle()
         },
         "ctx-popover-no-kv" => DemoOverride {
-            context: Some(demo_context(false, true, false)),
+            context: Some(demo_context(None, true, false)),
             context_popover_open: true,
             ..idle()
         },
+        "ctx-popover-zero" => DemoOverride {
+            context: Some(demo_context(Some(0), true, false)),
+            context_popover_open: true,
+            ..idle()
+        },
+        "ctx-popover-off" => DemoOverride {
+            context: Some(demo_context(Some(507_000), true, false)),
+            cache_probe: Some(crate::state::CacheProbeStatus::Disabled),
+            context_popover_open: true,
+            ..idle()
+        },
+        "host-menu" => DemoOverride {
+            host_menu_open: true,
+            right_stage: RightStageMode::Details,
+            ..idle()
+        },
+        "host-menu-sign-out" => DemoOverride {
+            host_menu_open: true,
+            can_sign_out: true,
+            ..idle()
+        },
+        "host-menu-reconnecting" => DemoOverride {
+            host_menu_open: true,
+            connection: Some(crate::state::ConnectionStatus::Reconnecting { retry_in_s: 4 }),
+            ..idle()
+        },
+        "host-menu-sign-in" => DemoOverride {
+            host_menu_open: true,
+            connection: Some(crate::state::ConnectionStatus::LoadError { message: "401".to_owned() }),
+            ..idle()
+        },
+        "host-menu-plugins" => DemoOverride {
+            host_menu_open: true,
+            plugin_failures: true,
+            ..idle()
+        },
         "ctx-popover-no-window" => DemoOverride {
-            context: Some(demo_context(false, false, false)),
+            context: Some(demo_context(None, false, false)),
             context_popover_open: true,
             ..idle()
         },
         "ctx-popover-pending" => DemoOverride {
-            context: Some(demo_context(true, true, true)),
+            context: Some(demo_context(Some(507_000), true, true)),
             context_popover_open: true,
             ..active()
         },
@@ -861,7 +927,9 @@ pub fn load_demo(name: &str, mode: ThemeMode) -> DemoOverride {
         "prefill-unreported" => DemoOverride {
             pulse: Some(PulseState::Prefilling {
                 progress: None,
-                kv_percent: Some(90),
+                tok_s: None,
+                sparkline: Vec::new(),
+                cached_percent: Some(90),
                 elapsed_s: 1.2,
             }),
             ..base(mode)
@@ -988,7 +1056,7 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                         trailing_prose: "Ready to run the test command.".to_owned(),
                         show_caret: false,
                         caret_alpha: 0.0,
-                        receipt: Some("3 steps · 4.1s".to_owned()),
+                        receipt: Some(demo_receipt(4_100, Some(1_700.0), Some(49.2), None)),
                         cards: Vec::new(),
                     });
                 }
@@ -1188,7 +1256,7 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                     trailing_prose: String::new(),
                     show_caret: false,
                     caret_alpha: 0.0,
-                    receipt: Some("TTFT 0.9 s · 50 tok/s · KV 88%".to_owned()),
+                    receipt: Some(demo_receipt(9_800, Some(2_100.0), Some(50.4), Some(88))),
                     cards: vec![
                         StreamCard::Diff {
                             file: ChangedFileSummary {
@@ -1817,10 +1885,10 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                 removed: 1,
             },
             pulse: Some(PulseState::Decoding {
-                tok_s: 47.3,
+                tok_s: Some(47.3),
                 sparkline: vec![38.0, 41.0, 44.0, 40.0, 46.0, 49.0, 47.0, 51.0, 48.0, 45.0, 47.0, 50.0, 46.0, 48.0, 47.0],
-                kv_percent: Some(94),
-                prefill_k: Some(18.4),
+                cached_percent: Some(94),
+                prefill_tok_s: Some(1_900.0),
                 elapsed_s: 12.4,
             }),
             right_stage: match name {
@@ -1884,7 +1952,7 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                     trailing_prose: String::new(),
                     show_caret: false,
                     caret_alpha: 0.0,
-                    receipt: Some("TTFT 0.8 s · 52 tok/s · KV 91%".to_owned()),
+                    receipt: Some(demo_receipt(12_400, Some(1_900.0), Some(47.3), Some(94))),
                     cards: Vec::new(),
                 },
                 DemoTurn {
@@ -2391,10 +2459,10 @@ fn load_plan_and_ask_demo(name: &str) -> Option<DemoOverride> {
             Some(base_shell(
                 vec![t],
                 Some(PulseState::Decoding {
-                    tok_s: 44.2,
+                    tok_s: Some(44.2),
                     sparkline: vec![39.0, 42.0, 44.0, 43.0, 45.0, 44.2],
-                    kv_percent: Some(92),
-                    prefill_k: Some(14.2),
+                    cached_percent: Some(92),
+                    prefill_tok_s: Some(2_300.0),
                     elapsed_s: 8.4,
                 }),
             ))
@@ -2647,7 +2715,7 @@ struct DemoTurn {
     trailing_prose: String,
     show_caret: bool,
     caret_alpha: f32,
-    receipt: Option<String>,
+    receipt: Option<TurnReceipt>,
     cards: Vec<StreamCard>,
 }
 
@@ -2668,6 +2736,17 @@ enum StreamStepRow {
         time: String,
         is_fork: bool,
     },
+}
+
+/// A finished turn's receipt with fixed figures.
+fn demo_receipt(duration_ms: u64, prefill: Option<f64>, decode: Option<f64>, cached: Option<u8>) -> TurnReceipt {
+    TurnReceipt {
+        duration_ms: Some(duration_ms),
+        prefill_tok_s: prefill,
+        decode_tok_s: decode,
+        cached_percent: cached,
+        detail: Some("18.4k in · 412 out · TTFT 0.8 s".to_owned()),
+    }
 }
 
 fn demo_turns(turns: Vec<DemoTurn>) -> Vec<StreamTurn> {

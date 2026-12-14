@@ -260,9 +260,7 @@ fn render_row_menu(scene: &mut SceneBuilder, pal: &Palette2026, uid: &str, row: 
     let below = row.bottom() + 2.0;
     let y = if below + h <= bounds.bottom() { below } else { row.y - 2.0 - h };
     let r = Rect::new(x, y, w, h);
-    scene.shadow(r, 10.0, 8.0, 24.0, pal.shadow_float);
-    scene.fill_rect(r, pal.raised, 10.0);
-    scene.stroke_rect(r, pal.line2, 1.0, 10.0, false);
+    crate::menu::draw_menu_surface(scene, pal, r);
     scene.push_hit(HitRegion {
         id: "sessions:menu_bg".to_owned(),
         rect: r,

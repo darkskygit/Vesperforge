@@ -1168,9 +1168,12 @@ fn uploads_hold_the_send_key_and_unreadable_images_block_it_with_a_reason() {
 }
 
 #[test]
-fn a_work_row_time_carries_the_run_receipt() {
+fn a_finished_turn_carries_its_receipt() {
     let turns = crate::bridge::build_stream_turns(&rich_app(false).state, 0);
-    assert_eq!(turns.first().and_then(|t| t.receipt.as_deref()), Some("TTFT 0.8 s · 41 tok/s"));
+    let receipt = turns.first().and_then(|t| t.receipt.clone()).unwrap_or_else(|| panic!("no receipt"));
+    assert_eq!(receipt.decode_tok_s, Some(41.2));
+    assert_eq!(receipt.detail.as_deref(), Some("TTFT 0.8 s"));
+    assert!(receipt.items(false).contains(&"decode 41.2 tok/s".to_owned()));
 }
 
 #[test]
@@ -1516,7 +1519,7 @@ fn invalid_manifest_is_visible_in_the_degraded_health_group() {
     app.host_menu_open = true;
     app.state.popover_overflow_plugin = Some("broken".to_owned());
     let frame = app.render_frame(1440.0, 1000.0, 1.0);
-    for expected in ["degraded", "DEGRADED", "/view/0/title"] {
+    for expected in ["degraded", "Degraded", "/view/0/title"] {
         assert!(
             frame.scene.all_commands().any(|command| matches!(command,
                 vf_gpui::scene::DrawCommand::Text { text, .. } if text.contains(expected)
@@ -1996,6 +1999,9 @@ fn the_run_spinner_requests_frames_only_while_running() {
     app.ingest_server_event(event(12, RunPhase::Running));
     assert_eq!(app.compute_next_timer_ms(), Some(16));
     app.ingest_server_event(event(13, RunPhase::Done));
+    // The receipt fades in as the Pulse Bar closes, then nothing asks for frames.
+    assert_eq!(app.compute_next_timer_ms(), Some(16));
+    app.set_now_ms(app.now_ms + crate::tokens::M_ENTER);
     assert_eq!(app.compute_next_timer_ms(), None);
 }
 
@@ -2020,8 +2026,8 @@ fn prefill_counts_require_positive_reported_total_and_completed_tokens() {
         (None, None),
         (Some((None, Some(140_000))), None),
         (Some((Some(0), Some(0))), None),
-        (Some((Some(200), Some(400))), Some(("200", "of 400"))),
-        (Some((Some(64_000), Some(140_000))), Some(("64k", "of 140k"))),
+        (Some((Some(200), Some(400))), Some("200 of 400")),
+        (Some((Some(64_000), Some(140_000))), Some("64k of 140k")),
     ] {
         app.state.active_runs.get_mut("main").unwrap().progress =
             progress.map(|(completed, total)| crate::state::RunProgressState {
@@ -2036,11 +2042,9 @@ fn prefill_counts_require_positive_reported_total_and_completed_tokens() {
             matches!(cmd, DrawCommand::Text { text, .. } if text == label)
         });
         assert!(text("Prefilling"));
-        assert!(!text("0k") && !text("of 0k"), "{progress:?}");
-        for (completed, total) in [("200", "of 400"), ("64k", "of 140k")] {
-            let expected = shown == Some((completed, total));
-            assert_eq!(text(completed), expected, "{progress:?}");
-            assert_eq!(text(total), expected, "{progress:?}");
+        assert!(!text("0k of 0k") && !text("0 of 0"), "{progress:?}");
+        for label in ["200 of 400", "64k of 140k"] {
+            assert_eq!(text(label), shown == Some(label), "{progress:?}");
         }
     }
 }
@@ -2049,12 +2053,12 @@ fn prefill_counts_require_positive_reported_total_and_completed_tokens() {
 fn usage_counts_cache_reads_and_writes_in_the_prompt_total() {
     use vf_harness_proto::events::ServerEvent;
     let mut app = phase_two_app();
-    for (seq, input, cached, written, percent, prefill) in [
-        (10, Some(1000), Some(9000), None, Some(90), Some(10.0)),
-        (11, Some(1000), Some(3000), Some(2000), Some(50), Some(6.0)),
-        (12, Some(0), Some(9000), None, Some(100), Some(9.0)),
-        (13, Some(0), Some(0), None, None, None),
-        (14, None, None, None, None, None),
+    for (seq, input, cached, written, percent) in [
+        (10, Some(1000), Some(9000), None, Some(90)),
+        (11, Some(1000), Some(3000), Some(2000), Some(50)),
+        (12, Some(0), Some(9000), None, Some(100)),
+        (13, Some(0), Some(0), None, None),
+        (14, None, None, None, None),
     ] {
         app.ingest_server_event(ServerEventEnvelope {
             seq,
@@ -2074,45 +2078,70 @@ fn usage_counts_cache_reads_and_writes_in_the_prompt_total() {
                 decode_tok_s: None,
             },
         });
-        assert_eq!(app.telemetry.kv_percent, percent);
-        assert_eq!(app.telemetry.prefill_k, prefill);
-        assert_eq!(crate::deck_vm::build_context_popover(&app, 0.0, false).kv, percent.zip(cached));
+        assert_eq!(app.telemetry.cached_percent, percent);
+        let line = percent
+            .zip(cached)
+            .map(|(percent, tokens)| crate::deck_popovers::CacheLine::Hit { percent, tokens });
+        assert_eq!(crate::deck_vm::build_context_popover(&app, 0.0, false).cache, line);
     }
 }
 
 #[test]
-fn a_disabled_cache_probe_hides_kv_even_when_usage_has_counts() {
+fn the_cached_line_follows_the_probe_and_whether_a_call_ran() {
+    use crate::deck_popovers::CacheLine;
     use crate::state::{CacheProbeStatus, ContextProbeFence, ContextProbeResult, PathUsage};
-    let mut app = phase_two_app();
-    app.state.usage_detail = Some(PathUsage {
+    let usage = |read: u64| PathUsage {
         used: 1000,
         size: Some(8000),
         window_source: None,
-        input_tokens: Some(1000),
+        input_tokens: Some(1000 - read),
         output_tokens: None,
-        cache_read_tokens: Some(0),
+        cache_read_tokens: Some(read),
         cache_write_tokens: None,
-    });
-    app.state.context_probe = Some((
-        ContextProbeFence {
-            session_uid: "s2".to_owned(),
-            branch_id: "main".to_owned(),
-            head_node_id: Some(3),
-            branch_rev: 4,
-            model: None,
-        },
-        ContextProbeResult {
-            status: CacheProbeStatus::Disabled,
-            input_tokens: None,
-            reusable_tokens: None,
-            head_node_id: Some(3),
-            branch_rev: 4,
-            model: None,
-        },
-    ));
-    assert_eq!(crate::deck_vm::build_context_popover(&app, 0.0, false).kv, None);
-    app.state.context_probe.as_mut().unwrap().1.status = CacheProbeStatus::Unknown;
-    assert_eq!(crate::deck_vm::build_context_popover(&app, 0.0, false).kv, Some((0, 0)));
+    };
+    let probe = |status: CacheProbeStatus, reusable: Option<u64>| {
+        (
+            ContextProbeFence {
+                session_uid: "s2".to_owned(),
+                branch_id: "main".to_owned(),
+                head_node_id: Some(3),
+                branch_rev: 4,
+                model: None,
+            },
+            ContextProbeResult {
+                status,
+                input_tokens: reusable.map(|_| 1000),
+                reusable_tokens: reusable,
+                head_node_id: Some(3),
+                branch_rev: 4,
+                model: None,
+            },
+        )
+    };
+    // (last call's cache read, probe, line)
+    let cases = [
+        // A hit names its share and tokens, from the probe before the usage.
+        (Some(0), Some(probe(CacheProbeStatus::Estimated, Some(940))), Some(CacheLine::Hit { percent: 94, tokens: 940 })),
+        (Some(250), None, Some(CacheLine::Hit { percent: 25, tokens: 250 })),
+        // Nothing to reuse after a call ran.
+        (Some(0), Some(probe(CacheProbeStatus::Estimated, Some(0))), Some(CacheLine::Zero)),
+        (Some(0), Some(probe(CacheProbeStatus::Unknown, None)), Some(CacheLine::Zero)),
+        // The first turn has no line.
+        (None, Some(probe(CacheProbeStatus::Estimated, Some(0))), None),
+        // A disabled cache wins over usage counts.
+        (Some(900), Some(probe(CacheProbeStatus::Disabled, None)), Some(CacheLine::Off)),
+        (None, Some(probe(CacheProbeStatus::Disabled, None)), Some(CacheLine::Off)),
+        // Unknown without counts has no line.
+        (None, Some(probe(CacheProbeStatus::Unknown, None)), None),
+    ];
+    for (read, probe, line) in cases {
+        let mut app = phase_two_app();
+        app.state.usage_detail = read.map(usage);
+        app.state.context_probe = probe;
+        let pop = crate::deck_vm::build_context_popover(&app, 0.1, false);
+        assert_eq!(pop.cache, line, "{read:?}");
+        assert_eq!(pop.cached_fraction.is_some(), matches!(line, Some(CacheLine::Hit { .. })) && pop.window.is_some());
+    }
 }
 
 #[test]
@@ -2632,11 +2661,33 @@ fn signout_keeps_draft_and_fences_stream() {
             .any(|h| h.action == "ring0:sign_out"),
         "Sign out must be hidden when can_sign_out is false"
     );
-    // Limits are shown read-only (no edit-hard-limit action in host menu).
-    assert!(frame_no_signout.scene.all_commands().any(|c| matches!(
-        c,
-        vf_gpui::scene::DrawCommand::Text { text, .. } if text.contains("111k hard cap")
-    )));
+    // The menu keeps only its controls: no health, limits, ceiling or empty plugin copy.
+    for cut in ["Health", "Connected", "Limits", "Ceiling", "Plugins", "No plugins registered.", "111k hard cap"] {
+        assert!(
+            !frame_no_signout.scene.all_commands().any(|c| matches!(
+                c,
+                vf_gpui::scene::DrawCommand::Text { text, .. } if text == cut
+            )),
+            "host menu draws {cut:?}"
+        );
+    }
+    let menu = frame_no_signout
+        .scene
+        .hit_regions
+        .iter()
+        .find(|h| h.id == "host_menu:bg")
+        .map(|h| h.rect)
+        .unwrap_or_else(|| panic!("no host menu"));
+    assert_eq!((menu.w, menu.h), (256.0, 167.0));
+    // The hard cap moved to the hover of the context popover's used figure.
+    app.host_menu_open = false;
+    app.composer.usage_popover_open = true;
+    let frame_ctx = app.render_frame(1440.0, 857.0, 1.0);
+    assert_eq!(
+        frame_ctx.scene.tooltips.get("composer:context_cap").map(|t| t.label.as_str()),
+        Some("Hard cap 111k")
+    );
+    app.composer.usage_popover_open = false;
     assert!(
         !frame_no_signout
             .scene
@@ -3152,7 +3203,7 @@ fn bento_and_changes_scenes_keep_chrome_copy_to_the_whitelist() {
         "Add a retry with backoff to fetch() and keep the tests green.",
         "Compare against this screenshot and list what is still off.",
         "Steer or queue", "Ask, or type / for commands", "Direct the team",
-        "Decoding", "KV", "prefill", "steer", "lanes", "tok",
+        "Decoding", "cached", "prefill", "steer", "lanes", "tok",
         "Allow once", "Deny", "Deny and steer", "workspace write",
         "Read 4 files", "Lead", "Coordinating 2 tasks",
         "fetch retry backoff", "Port CLI flags to derive", "Release 0.9 checklist",
@@ -4461,7 +4512,7 @@ fn plan_and_ask_fixtures_honor_copy_whitelist_and_zero_repaint_at_rest() {
         "Stop",
         "esc",
         "steps",
-        "KV",
+        "cached",
         "prefill",
     ];
     let static_scenes = [
@@ -5596,4 +5647,111 @@ fn workbench_controls_stay_stable_under_hover_micro_jitter() {
         .cloned()
         .unwrap_or_else(|| panic!("turn:copy hit region"));
     assert_jitter_stable(&mut app, "turn:copy", copy.rect);
+}
+
+#[test]
+fn the_host_menu_and_its_button_stay_above_a_security_dialog() {
+    let mut app = phase_two_app();
+    app.dialogs.enqueue_trust(
+        crate::state::TrustRequest {
+            plugin_id: "lint-bot".to_owned(),
+            content_hash: "3f9a".repeat(16),
+            manifest_path: ".vesperforge/plugins/lint-bot/plugin.toml".to_owned(),
+            tier: crate::state::PluginTier::B,
+            capabilities: Vec::new(),
+            permissions: Vec::new(),
+            sandbox_summary: String::new(),
+            previous_trust: None,
+        },
+        0,
+        None,
+    );
+    for (vw, vh) in [(1440.0, 900.0), (390.0, 844.0)] {
+        app.host_menu_open = false;
+        let closed = app.render_frame(vw, vh, 1.0);
+        let button = crate::topbar::host_menu_button(vw);
+        let top = closed
+            .scene
+            .hit_regions
+            .iter()
+            .rev()
+            .find(|r| r.rect.contains(button.x + 14.0, button.y + 14.0))
+            .map(|r| r.action.as_str());
+        assert_eq!(top, Some("ring0:toggle_host_menu"), "the menu button is under the dialog scrim at {vw}");
+
+        app.host_menu_open = true;
+        let frame = app.render_frame(vw, vh, 1.0);
+        crate::ui::assert_overlay_wins_hit_and_restores_layer(
+            &frame.scene,
+            "health_pop:noop",
+            &[
+                "ring0:set_theme",
+                "ring0:set_glass",
+                "ring0:toggle_notify_away",
+                "ring0:toggle_safe_mode",
+                "ring0:open_recovery",
+                "ring0:reconnect",
+                "ring0:sign_out",
+            ],
+            None,
+        );
+        let menu = frame.scene.hit_regions.iter().find(|h| h.id == "host_menu:bg").map(|h| h.rect);
+        let topbar_h = if vw < crate::tokens::NARROW_BREAKPOINT { crate::tokens::TOPBAR_H_NARROW } else { crate::tokens::TOPBAR_H };
+        assert_eq!(menu.map(|m| (m.y, m.x + m.w)), Some((topbar_h + 4.0, button.x + button.w)));
+    }
+}
+
+#[test]
+fn a_tool_step_restarts_the_live_rates_of_the_run() {
+    use vf_harness_proto::events::{RunProgressStage, ServerEvent};
+    let mut app = phase_two_app();
+    let mut seq = 10;
+    let mut send = |app: &mut VfWebApp, event: ServerEvent| {
+        seq += 1;
+        app.ingest_server_event(ServerEventEnvelope { seq, event });
+    };
+    let progress = |stage, completed: Option<u64>| ServerEvent::RunProgress {
+        session_uid: "s2".to_owned(),
+        branch_id: "main".to_owned(),
+        run_id: 7,
+        epoch: 1,
+        stage,
+        completed,
+        total: completed.map(|_| 8_000),
+        percent: None,
+        detail: None,
+    };
+    let delta = || ServerEvent::TokenDelta {
+        session_uid: "s2".to_owned(),
+        branch_id: "main".to_owned(),
+        run_id: 7,
+        epoch: 1,
+        delta: "tok".to_owned(),
+    };
+    app.set_now_ms(1_000);
+    send(&mut app, progress(RunProgressStage::Prefilling, Some(0)));
+    app.set_now_ms(2_000);
+    send(&mut app, progress(RunProgressStage::Prefilling, Some(4_000)));
+    for i in 0..10 {
+        app.set_now_ms(3_000 + i * 50);
+        send(&mut app, delta());
+    }
+    assert_eq!(app.telemetry.prefill_tok_s, Some(4_000.0));
+    assert_eq!(app.telemetry.tok_per_sec(), Some(20.0));
+
+    app.set_now_ms(4_000);
+    send(&mut app, progress(RunProgressStage::RunningTool, None));
+    // A delta of another session leaves the rates alone.
+    app.set_now_ms(30_000);
+    send(&mut app, ServerEvent::TokenDelta {
+        session_uid: "other".to_owned(),
+        branch_id: "main".to_owned(),
+        run_id: 7,
+        epoch: 1,
+        delta: "x".to_owned(),
+    });
+    send(&mut app, delta());
+    assert_eq!(app.telemetry.prefill_tok_s, None, "the last call's prefill rate does not carry over");
+    assert_eq!(app.telemetry.tok_per_sec(), None, "the first frame of the next call shows no collapsed rate");
+    assert!(app.telemetry.sparkline.is_empty());
 }

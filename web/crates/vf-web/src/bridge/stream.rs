@@ -268,52 +268,166 @@ pub fn build_stream_turns(state: &ClientState, now_ms: u64) -> Vec<StreamTurn> {
         turns.push(last);
     }
 
-    // Cache reuse is known for the latest model call only, so only the last turn shows it.
-    let kv = state.usage_detail.as_ref().and_then(|u| {
+    // Cache reuse and token counts are known for the latest model call only, so only the last
+    // turn shows them.
+    let usage = state.usage_detail.as_ref();
+    let cached = usage.and_then(|u| {
         let read = u.cache_read_tokens?;
         let prompt = crate::state::prompt_token_total(u.input_tokens, u.cache_read_tokens, u.cache_write_tokens);
         (prompt > 0).then(|| ((read as f64 / prompt as f64) * 100.0).round() as u8)
     });
     let last_id = turns.last().map(|t| t.node_id);
     for turn in &mut turns {
-        let kv = if Some(turn.node_id) == last_id && !turn.is_live { kv } else { None };
-        turn.receipt = timing.receipt(turn.node_id, kv);
+        if turn.is_live {
+            turn.receipt = None;
+            continue;
+        }
+        let last = Some(turn.node_id) == last_id;
+        let duration_ms = turn
+            .ends_ms
+            .iter()
+            .copied()
+            .max()
+            .filter(|&end| turn.start_ms > 0 && end > turn.start_ms)
+            .map(|end| (end - turn.start_ms) as u64);
+        let tokens = if last {
+            usage.map(|u| {
+                let prompt = crate::state::prompt_token_total(u.input_tokens, u.cache_read_tokens, u.cache_write_tokens);
+                ((prompt > 0).then_some(prompt), u.output_tokens)
+            })
+        } else {
+            None
+        };
+        turn.receipt = timing.receipt(turn.node_id, duration_ms, if last { cached } else { None }, tokens.unwrap_or_default());
     }
     turns
 }
 
-/// The first reply's time to first token and the last reply's output rate of each turn.
+/// Prefill or decode rate of a turn over its model calls, weighted by tokens. A call that
+/// reports its rate and tokens counts its tokens at that rate, so one call shows its own rate.
+/// A call with tokens and time but no rate counts only when it is long enough to measure. A
+/// call with a rate alone sets the fallback rate.
+#[derive(Clone, Copy, Debug, Default)]
+struct RateSum {
+    tokens: f64,
+    ms: f64,
+    last: Option<f64>,
+}
+
+/// The meta keys of one rate and the shortest call it can be measured from.
+struct RateKeys {
+    tokens: &'static str,
+    ms: &'static str,
+    rates: &'static [&'static str],
+    min_tokens: f64,
+    min_ms: f64,
+    /// Decode time starts at the first token, so that token is not part of the rate.
+    skip_first: bool,
+}
+
+const PREFILL_KEYS: RateKeys = RateKeys {
+    tokens: "prefill_tokens",
+    ms: "prefill_ms",
+    rates: &["prefill_tok_s"],
+    min_tokens: 1.0,
+    min_ms: 20.0,
+    skip_first: false,
+};
+
+const DECODE_KEYS: RateKeys = RateKeys {
+    tokens: "decode_tokens",
+    ms: "decode_ms",
+    rates: &["decode_tok_s", "tok_s"],
+    min_tokens: 2.0,
+    min_ms: 50.0,
+    skip_first: true,
+};
+
+impl RateSum {
+    fn note(&mut self, meta: &serde_json::Value, keys: &RateKeys) {
+        let num = |k: &str| meta.get(k).and_then(serde_json::Value::as_f64);
+        let tokens = num(keys.tokens).filter(|&t| t > 0.0);
+        let rate = keys.rates.iter().find_map(|k| num(k)).filter(|&r| r > 0.0);
+        match (tokens, rate, num(keys.ms)) {
+            (Some(tokens), Some(rate), _) => {
+                self.tokens += tokens;
+                self.ms += tokens / rate * 1000.0;
+            }
+            (Some(tokens), None, Some(ms)) if tokens >= keys.min_tokens && ms >= keys.min_ms => {
+                self.tokens += if keys.skip_first { tokens - 1.0 } else { tokens };
+                self.ms += ms;
+            }
+            (_, Some(rate), _) => self.last = Some(rate),
+            _ => {}
+        }
+    }
+
+    fn rate(&self) -> Option<f64> {
+        if self.ms > 0.0 && self.tokens > 0.0 {
+            Some(self.tokens / (self.ms / 1000.0))
+        } else {
+            self.last
+        }
+    }
+}
+
+/// What the model calls of each turn measured: the first reply's time to first token, the
+/// prefill and decode rates and the decoded tokens.
 #[derive(Default)]
 struct TurnTiming {
-    turns: std::collections::BTreeMap<i64, (Option<u64>, Option<f64>)>,
+    turns: std::collections::BTreeMap<i64, TurnRates>,
+}
+
+#[derive(Default)]
+struct TurnRates {
+    ttft_ms: Option<u64>,
+    prefill: RateSum,
+    decode: RateSum,
+    /// Decoded tokens over the turn's calls.
+    out_tokens: u64,
 }
 
 impl TurnTiming {
     fn note(&mut self, turn: i64, meta: Option<&serde_json::Value>) {
         let Some(meta) = meta else { return };
         let entry = self.turns.entry(turn).or_default();
-        if entry.0.is_none() {
-            entry.0 = meta.get("ttft_ms").and_then(serde_json::Value::as_u64);
+        if entry.ttft_ms.is_none() {
+            entry.ttft_ms = meta.get("ttft_ms").and_then(serde_json::Value::as_u64);
         }
-        if let Some(rate) = meta.get("tok_s").and_then(serde_json::Value::as_f64) {
-            entry.1 = Some(rate);
-        }
+        entry.prefill.note(meta, &PREFILL_KEYS);
+        entry.decode.note(meta, &DECODE_KEYS);
+        entry.out_tokens += meta.get("decode_tokens").and_then(serde_json::Value::as_u64).unwrap_or(0);
     }
 
-    /// `TTFT 0.8 s · 41 tok/s · KV 94%`, leaving out what is unknown.
-    fn receipt(&self, turn: i64, kv: Option<u8>) -> Option<String> {
-        let (ttft, rate) = self.turns.get(&turn).copied().unwrap_or_default();
-        let mut parts = Vec::new();
-        if let Some(ms) = ttft {
-            parts.push(format!("TTFT {:.1} s", ms as f64 / 1000.0));
+    /// The turn's receipt with its hover detail `18.4k in · 412 out · TTFT 0.8 s`. `None` when
+    /// nothing is known.
+    fn receipt(
+        &self,
+        turn: i64,
+        duration_ms: Option<u64>,
+        cached_percent: Option<u8>,
+        (input, output): (Option<u64>, Option<u64>),
+    ) -> Option<crate::stream::TurnReceipt> {
+        let rates = self.turns.get(&turn);
+        let decoded = rates.map(|r| r.out_tokens).filter(|&t| t > 0);
+        let mut detail = Vec::new();
+        if let Some(input) = input {
+            detail.push(format!("{} in", crate::composer::format_tokens(input)));
         }
-        if let Some(rate) = rate {
-            parts.push(format!("{rate:.0} tok/s"));
+        if let Some(out) = decoded.or(output) {
+            detail.push(format!("{out} out"));
         }
-        if let Some(kv) = kv {
-            parts.push(format!("KV {kv}%"));
+        if let Some(ms) = rates.and_then(|r| r.ttft_ms) {
+            detail.push(format!("TTFT {:.1} s", ms as f64 / 1000.0));
         }
-        (!parts.is_empty()).then(|| parts.join(" · "))
+        let receipt = crate::stream::TurnReceipt {
+            duration_ms,
+            prefill_tok_s: rates.and_then(|r| r.prefill.rate()),
+            decode_tok_s: rates.and_then(|r| r.decode.rate()),
+            cached_percent: cached_percent.filter(|&p| p > 0),
+            detail: (!detail.is_empty()).then(|| detail.join(" · ")),
+        };
+        (!receipt.items(false).is_empty()).then_some(receipt)
     }
 }
 
@@ -557,4 +671,54 @@ fn split_error_code(message: &str) -> (String, String) {
         return (format!("HTTP {status}"), reason.to_owned());
     }
     (String::new(), rest.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_rates_weight_calls_by_tokens_and_fall_back_to_the_last_rate() {
+        let mut timing = TurnTiming::default();
+        // Two calls with tokens and time but no rate: 3000 prefill tokens in 2 s, then 1000 in
+        // 1 s. Decode skips each call's first token: 99 in 2 s, then 299 in 6 s.
+        timing.note(1, Some(&serde_json::json!({
+            "ttft_ms": 800, "prefill_tokens": 3000, "prefill_ms": 2000, "decode_tokens": 100, "decode_ms": 2000
+        })));
+        timing.note(1, Some(&serde_json::json!({
+            "prefill_tokens": 1000, "prefill_ms": 1000, "decode_tokens": 300, "decode_ms": 6000
+        })));
+        // Calls that report rates only keep the last one.
+        timing.note(2, Some(&serde_json::json!({"prefill_tok_s": 1500.0, "tok_s": 40.0})));
+        timing.note(2, Some(&serde_json::json!({"decode_tok_s": 47.3})));
+        // One call with an authoritative rate shows exactly that rate.
+        timing.note(3, Some(&serde_json::json!({
+            "prefill_tokens": 4096, "prefill_ms": 300, "prefill_tok_s": 12800.0,
+            "decode_tokens": 1024, "decode_ms": 9000, "decode_tok_s": 100.0
+        })));
+        // A one token reply measures no rate.
+        timing.note(4, Some(&serde_json::json!({"prefill_tokens": 1, "prefill_ms": 1, "decode_tokens": 1, "decode_ms": 1})));
+
+        let first = timing.receipt(1, Some(12_400), Some(94), (Some(18_400), Some(7))).unwrap_or_default();
+        assert_eq!(first.prefill_tok_s.map(|r| r.round()), Some(1333.0));
+        assert_eq!(first.decode_tok_s.map(|r| (r * 100.0).round() / 100.0), Some(49.75));
+        assert_eq!(first.detail.as_deref(), Some("18k in · 400 out · TTFT 0.8 s"), "the turn's decoded tokens win over the last call's usage");
+        assert_eq!(
+            first.items(false),
+            ["12.4s", "prefill 1.3k tok/s", "decode 49.8 tok/s", "cached 94%"].map(str::to_owned)
+        );
+
+        let second = timing.receipt(2, None, Some(0), (None, None)).unwrap_or_default();
+        assert_eq!((second.prefill_tok_s, second.decode_tok_s), (Some(1500.0), Some(47.3)));
+        assert_eq!(second.items(false), ["prefill 1.5k tok/s", "decode 47.3 tok/s"].map(str::to_owned));
+
+        let third = timing.receipt(3, None, None, (None, None)).unwrap_or_default();
+        assert_eq!(third.prefill_tok_s.map(|r| r.round()), Some(12800.0));
+        assert_eq!(third.decode_tok_s.map(|r| r.round()), Some(100.0));
+
+        let one = timing.receipt(4, None, None, (None, None));
+        assert_eq!(one.as_ref().map(|r| (r.prefill_tok_s, r.decode_tok_s)), None, "{one:?}");
+
+        assert_eq!(timing.receipt(5, None, None, (None, None)), None, "a turn without figures has no line");
+    }
 }

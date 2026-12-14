@@ -107,10 +107,47 @@ pub struct StreamTurn {
     pub ends_ms: Vec<i64>,
     pub show_caret: bool,
     pub caret_alpha: f32,
-    /// What the run measured, such as `TTFT 0.8 s · 41 tok/s · KV 94%`. It shows on the work
-    /// row's time.
-    pub receipt: Option<String>,
+    /// What the turn measured. It shows as one faint line under a finished turn.
+    pub receipt: Option<TurnReceipt>,
 }
+
+/// The measured figures of one turn. A missing figure is left out of the line.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TurnReceipt {
+    pub duration_ms: Option<u64>,
+    pub prefill_tok_s: Option<f64>,
+    pub decode_tok_s: Option<f64>,
+    /// Cache share of the prompt, shown only above zero.
+    pub cached_percent: Option<u8>,
+    /// The hover text, such as `18.4k in · 412 out · TTFT 0.8 s`.
+    pub detail: Option<String>,
+}
+
+impl TurnReceipt {
+    /// The line's items: `12.4s`, `prefill 1.9k tok/s`, `decode 47.3 tok/s`, `cached 94%`.
+    /// Narrow screens leave out `cached`.
+    pub fn items(&self, narrow: bool) -> Vec<String> {
+        let mut items = Vec::with_capacity(4);
+        if let Some(ms) = self.duration_ms {
+            items.push(format!("{:.1}s", ms as f64 / 1000.0));
+        }
+        if let Some(rate) = self.prefill_tok_s {
+            items.push(format!("prefill {} tok/s", crate::pulse::format_prefill_rate(rate as f32)));
+        }
+        if let Some(rate) = self.decode_tok_s {
+            items.push(format!("decode {rate:.1} tok/s"));
+        }
+        if !narrow && let Some(pct) = self.cached_percent.filter(|&p| p > 0) {
+            items.push(format!("cached {pct}%"));
+        }
+        items
+    }
+}
+
+/// Space between a turn's last block and its receipt line.
+const RECEIPT_GAP: f32 = 6.0;
+/// Space between receipt items.
+const RECEIPT_ITEM_GAP: f32 = 14.0;
 
 /// One piece of a reply.
 #[derive(Clone, Debug, PartialEq)]
@@ -300,6 +337,10 @@ pub struct StreamFold {
     pub copied: Option<(i64, u64)>,
     /// Prompts that fade in as the tray hands them over, with when the fade starts.
     pub relay_in: BTreeMap<i64, u64>,
+    /// When the run ended, so the receipt of the newest turn fades in as the Pulse Bar closes.
+    pub receipt_in: Option<u64>,
+    /// The newest turn of the last frame, whose receipt fades in.
+    newest_turn: Option<i64>,
     pub reduced_motion: bool,
     /// The piece at the top edge of the viewport last frame and its content offset. Content
     /// above it that changes height moves the scroll offset by the same amount.
@@ -336,6 +377,8 @@ impl Default for StreamFold {
             anims: BTreeMap::new(),
             copied: None,
             relay_in: BTreeMap::new(),
+            receipt_in: None,
+            newest_turn: None,
             reduced_motion: false,
             anchor: None,
             piece_tops: Vec::new(),
@@ -932,6 +975,7 @@ pub fn render_work_stream(
     keys: Keycaps,
 ) -> StreamLayout {
     turn_tops.clear();
+    fold.newest_turn = turns.last().map(|t| t.node_id);
     fold.deferred_split_menu = None;
     fold.approval_collapse.begin_frame();
     fold.pause_collapse.set_reduced_motion(fold.reduced_motion);
@@ -1110,7 +1154,7 @@ pub fn render_work_stream(
                     let key = (turn.node_id, seg.ordinal);
                     let opened = fold.work.contains(&key);
                     let current = fold.hold_current(key, seg.current.clone(), now_ms);
-                    y = render_work_row(scene, pal, measurer, &seg, current.as_ref(), turn.node_id, turn.receipt.as_deref(), axis_x, y, axis_w, opened);
+                    y = render_work_row(scene, pal, measurer, &seg, current.as_ref(), turn.node_id, axis_x, y, axis_w, opened);
                     let fkey = FoldKey::Work(key.0, key.1);
                     let shown = fold.revealed(fkey, opened, now_ms);
                     if shown > 0.0 {
@@ -1140,6 +1184,13 @@ pub fn render_work_stream(
                     }
                 },
             }
+        }
+
+        if !turn.is_live
+            && let Some(receipt) = turn.receipt.as_ref()
+        {
+            let alpha = fold.receipt_alpha(turn.node_id, now_ms);
+            y = render_receipt(scene, pal, measurer, receipt, turn.node_id, axis_x, y + RECEIPT_GAP, axis_w, narrow, alpha);
         }
 
         let turn_bottom = y;
@@ -1857,6 +1908,7 @@ impl StreamFold {
         let relay = self
             .relay_in
             .values()
+            .chain(self.receipt_in.as_ref())
             .any(|&at| now_ms < at.saturating_add(crate::tokens::M_ENTER));
         fold || relay || self.copy_check(0, now_ms).is_some()
     }
@@ -1869,6 +1921,9 @@ impl StreamFold {
         });
         self.relay_in
             .retain(|_, at| now_ms < at.saturating_add(crate::tokens::M_ENTER));
+        if self.receipt_in.is_some_and(|at| now_ms >= at.saturating_add(crate::tokens::M_ENTER)) {
+            self.receipt_in = None;
+        }
         if self
             .copied
             .is_some_and(|(_, at)| now_ms >= at.saturating_add(COPIED_MS))
@@ -1893,6 +1948,18 @@ impl StreamFold {
         let fade = crate::tokens::M_HOVER as f32;
         let a = (elapsed as f32 / fade).min((COPIED_MS - elapsed) as f32 / fade);
         Some(a.clamp(0.0, 1.0))
+    }
+
+    /// Opacity of a turn's receipt line: the newest turn's fades in over `M_ENTER` after its
+    /// run ends.
+    fn receipt_alpha(&self, turn: i64, now_ms: u64) -> f32 {
+        match self.receipt_in {
+            Some(at) if !self.reduced_motion && self.newest_turn == Some(turn) => {
+                let t = (now_ms.saturating_sub(at) as f32 / crate::tokens::M_ENTER as f32).clamp(0.0, 1.0);
+                1.0 - (1.0 - t).powi(3)
+            }
+            _ => 1.0,
+        }
     }
 
     /// Opacity of a prompt that fades in as the tray hands it over.
@@ -2131,7 +2198,6 @@ fn render_work_row(
     seg: &WorkSegment,
     current: Option<&(String, String)>,
     turn_node: i64,
-    receipt: Option<&str>,
     axis_x: f32,
     y: f32,
     axis_w: f32,
@@ -2165,12 +2231,10 @@ fn render_work_row(
 
     // Right side, from the edge inward: time, failures, then the change pill.
     let mut rx = axis_x + axis_w;
-    let mut time_rect = None;
     if let Some(ms) = seg.duration_ms {
         let t = format_duration_ms(ms);
         let tw = measurer.measure_width(&t, meta_tm.size, true);
         scene.text(rx - tw, cy - meta_tm.line_height * 0.5, &t, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
-        time_rect = Some(Rect::new(rx - tw - 4.0, row.y, tw + 8.0, row.h));
         rx -= tw + 10.0;
     }
     if seg.failed > 0 {
@@ -2218,15 +2282,47 @@ fn render_work_row(
             }
         }
     }
-    hit(scene, row, "turn:toggle_work", payload.clone());
-    // The run's timing is a tooltip on the time, so the row keeps one number.
-    if let (Some(rect), Some(receipt)) = (time_rect, receipt) {
-        crate::ui::hit_with_tooltip(scene, rect, "turn:receipt", payload, receipt, None);
-    }
+    hit(scene, row, "turn:toggle_work", payload);
     if let Some((rect, path)) = pill {
         hit(scene, rect, "topbar:changes", path);
     }
     row.bottom()
+}
+
+/// The receipt line under a finished turn, faint mono text on the prose axis. The whole line
+/// shows the detail on hover. Returns its bottom, or `y` less the gap when nothing is known.
+#[allow(clippy::too_many_arguments)]
+fn render_receipt(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    receipt: &TurnReceipt,
+    turn_node: i64,
+    axis_x: f32,
+    y: f32,
+    axis_w: f32,
+    narrow: bool,
+    alpha: f32,
+) -> f32 {
+    let items = receipt.items(narrow);
+    if items.is_empty() {
+        return y - RECEIPT_GAP;
+    }
+    let tm = TypeRole::mono_meta();
+    let mut x = axis_x;
+    for item in &items {
+        let w = measurer.measure_width(item, tm.size, true);
+        if x + w > axis_x + axis_w {
+            break;
+        }
+        scene.text(x, y, item, pal.fg3.faded(alpha), tm.size, tm.line_height, true, FontWeight::Regular, false, None);
+        x += w + RECEIPT_ITEM_GAP;
+    }
+    if let Some(detail) = receipt.detail.as_deref() {
+        let line = Rect::new(axis_x, y, (x - RECEIPT_ITEM_GAP - axis_x).max(0.0), tm.line_height);
+        crate::ui::inert_with_tooltip(scene, line, &format!("turn:receipt:{turn_node}"), "turn:receipt", detail);
+    }
+    y + tm.line_height
 }
 
 fn tool_icon(tool: &str) -> IconId {
@@ -2831,9 +2927,7 @@ pub fn render_deferred_split_menu(
 
     let prev_layer = scene.layer();
     scene.set_layer(vf_gpui::scene::LayerId::Overlay);
-    scene.shadow(menu_r, R_CARD, 8.0, 24.0, pal.shadow_float);
-    scene.fill_rect(menu_r, pal.raised, R_CARD);
-    scene.stroke_rect(menu_r, pal.line2, 1.0, R_CARD, false);
+    crate::menu::draw_menu_surface(scene, pal, menu_r);
     crate::ui::block_hits(scene, menu_r, "approval:split_menu_bg");
 
     let row0 = Rect::new(menu_r.x + 4.0, menu_r.y + 4.0, menu_r.w - 8.0, row_h);
@@ -3152,6 +3246,67 @@ mod tests {
     fn prompt_y(frame: &vf_gpui::scene::SceneFrame, node: i64) -> Option<f32> {
         let id = format!("turn:prompt:{node}");
         frame.hit_regions.iter().find(|h| h.id == id).map(|h| h.rect.y)
+    }
+
+    fn texts(frame: &vf_gpui::scene::SceneFrame) -> Vec<String> {
+        frame
+            .all_commands()
+            .filter_map(|c| match c {
+                vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_finished_turn_ends_with_one_receipt_line_that_fades_in() {
+        let mut turns = vec![turn(&[B::Text("plain answer")], false)];
+        turns[0].node_id = 1;
+        turns[0].receipt = Some(TurnReceipt {
+            duration_ms: Some(12_400),
+            prefill_tok_s: Some(1_900.0),
+            decode_tok_s: Some(47.3),
+            cached_percent: Some(94),
+            detail: Some("18.4k in · 412 out · TTFT 0.8 s".to_owned()),
+        });
+        let mut fold = StreamFold::default();
+        let (bare, _, _) = {
+            let mut plain = turns.clone();
+            plain[0].receipt = None;
+            draw(&mut StreamFold::default(), &plain, 0.0, 0, false)
+        };
+        let (with, _, frame) = draw(&mut fold, &turns, 0.0, 0, false);
+        let shown = texts(&frame);
+        for item in ["12.4s", "prefill 1.9k tok/s", "decode 47.3 tok/s", "cached 94%"] {
+            assert!(shown.iter().any(|t| t == item), "{item} missing from {shown:?}");
+        }
+        assert_eq!(with.total_h - bare.total_h, RECEIPT_GAP + TypeRole::mono_meta().line_height);
+        assert_eq!(
+            frame.tooltips.get("turn:receipt:1").map(|t| t.label.as_str()),
+            Some("18.4k in · 412 out · TTFT 0.8 s")
+        );
+        assert!(frame.hit_regions.iter().any(|h| h.id == "turn:receipt:1" && h.cursor == CursorKind::Default));
+
+        // The run ending starts a fade that settles.
+        fold.receipt_in = Some(1_000);
+        let _ = draw(&mut fold, &turns, 0.0, 1_000, false);
+        assert!(fold.receipt_alpha(1, 1_000) < 0.01);
+        assert!(fold.is_animating(1_000 + crate::tokens::M_ENTER - 1));
+        let _ = draw(&mut fold, &turns, 0.0, 1_000 + crate::tokens::M_ENTER, false);
+        assert!(!fold.is_animating(1_000 + crate::tokens::M_ENTER));
+        assert_eq!(fold.receipt_alpha(1, 1_000 + crate::tokens::M_ENTER), 1.0);
+
+        // A live turn has no line, and a narrow screen leaves out `cached`.
+        let mut live = turns.clone();
+        live[0].is_live = true;
+        let (_, _, live_frame) = draw(&mut StreamFold::default(), &live, 0.0, 0, false);
+        assert!(!texts(&live_frame).iter().any(|t| t == "12.4s"));
+        assert_eq!(
+            turns[0].receipt.as_ref().map(|r| r.items(true)),
+            Some(vec!["12.4s".to_owned(), "prefill 1.9k tok/s".to_owned(), "decode 47.3 tok/s".to_owned()])
+        );
+        let zero = TurnReceipt { cached_percent: Some(0), ..TurnReceipt::default() };
+        assert!(zero.items(false).is_empty());
     }
 
     #[test]

@@ -18,6 +18,37 @@ pub struct TopbarChanges {
     pub removed: usize,
 }
 
+/// The topbar's `···` host menu button at the right end of a viewport `viewport_w` wide.
+pub fn host_menu_button(viewport_w: f32) -> Rect {
+    let narrow = viewport_w < NARROW_BREAKPOINT;
+    let h = if narrow { TOPBAR_H_NARROW } else { TOPBAR_H };
+    let right = viewport_w - if narrow { 8.0 } else { 10.0 };
+    Rect::new(right - 28.0, h * 0.5 - 14.0, 28.0, 28.0)
+}
+
+/// Draws the `···` host menu button with its hit region. A security dialog's scrim lies under
+/// a second copy, so Safe mode and Recovery stay one click away.
+pub fn draw_host_menu_button(scene: &mut SceneBuilder, pal: &Palette2026, menu_rect: Rect) {
+    let menu_m = scene.motion("ring0:menu");
+    if menu_m.hover > 0.0 {
+        scene.fill_rect(menu_rect, pal.hover.faded(menu_m.hover), R_CHIP);
+    }
+    scene.mark_hit_styled("ring0:menu");
+    scene.icon(
+        IconId::More,
+        Rect::new(menu_rect.x + 6.0, menu_rect.y + 6.0, 16.0, 16.0),
+        pal.fg2,
+        ICON_STROKE,
+    );
+    scene.push_hit(vf_gpui::input::HitRegion {
+        id: "ring0:menu".to_owned(),
+        rect: menu_rect,
+        cursor: vf_gpui::input::CursorKind::Pointer,
+        action: "ring0:toggle_host_menu".to_owned(),
+        payload: String::new(),
+    });
+}
+
 /// Renders the solid `40px` (`44px` narrow) Ring 0 Topbar matching `r2-fable-unified.md` §1.3 & §4.1.
 #[allow(clippy::too_many_arguments)]
 pub fn render_topbar(
@@ -65,24 +96,7 @@ pub fn render_topbar(
 
     // `···` host menu
     let menu_rect = Rect::new(rx - 28.0, cy - 14.0, 28.0, 28.0);
-    let menu_m = scene.motion("ring0:menu");
-    if menu_m.hover > 0.0 {
-        scene.fill_rect(menu_rect, pal.hover.faded(menu_m.hover), R_CHIP);
-    }
-    scene.mark_hit_styled("ring0:menu");
-    scene.icon(
-        IconId::More,
-        Rect::new(menu_rect.x + 6.0, menu_rect.y + 6.0, 16.0, 16.0),
-        pal.fg2,
-        ICON_STROKE,
-    );
-    scene.push_hit(vf_gpui::input::HitRegion {
-        id: "ring0:menu".to_owned(),
-        rect: menu_rect,
-        cursor: vf_gpui::input::CursorKind::Pointer,
-        action: "ring0:toggle_host_menu".to_owned(),
-        payload: String::new(),
-    });
+    draw_host_menu_button(scene, pal, menu_rect);
     rx = menu_rect.x - 4.0;
 
     // Session details drawer toggle, on every session.

@@ -632,10 +632,10 @@ mod tests {
         let stage = Rect::new(232.0, 40.0, 1048.0, 760.0);
         let pulse = if running {
             PulseState::Decoding {
-                tok_s: 40.0,
+                tok_s: Some(40.0),
                 sparkline: vec![40.0; 8],
-                kv_percent: Some(90),
-                prefill_k: Some(2.0),
+                cached_percent: Some(90),
+                prefill_tok_s: Some(2_000.0),
                 elapsed_s: 3.0,
             }
         } else {

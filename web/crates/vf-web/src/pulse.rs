@@ -18,15 +18,21 @@ pub enum PulseState {
         elapsed_s: f32,
     },
     Prefilling {
+        /// `completed` of `total` prompt tokens, when the engine reports chunk progress.
         progress: Option<(u64, u64)>,
-        kv_percent: Option<u8>,
+        /// Prefill rate from the last two progress events. `None` before the second one.
+        tok_s: Option<f32>,
+        sparkline: Vec<f32>,
+        cached_percent: Option<u8>,
         elapsed_s: f32,
     },
     Decoding {
-        tok_s: f32,
+        /// Decode rate. `None` before two stream frames arrived.
+        tok_s: Option<f32>,
         sparkline: Vec<f32>,
-        kv_percent: Option<u8>,
-        prefill_k: Option<f32>,
+        cached_percent: Option<u8>,
+        /// The final prefill rate of this model call.
+        prefill_tok_s: Option<f32>,
         elapsed_s: f32,
     },
     RunningTool {
@@ -62,63 +68,142 @@ impl PulseState {
     }
 }
 
-/// Sliding-window telemetry tracker computing live `tok/s`, TTFT, and sparkline samples
-/// from SSE `TokenDelta` / `ReasoningDelta` / `UsageUpdated` events.
+/// Rate window of the live `tok/s` figures. A window always keeps its last two points, so a
+/// slow chunked prefill still has a rate.
+const RATE_WINDOW_MS: u64 = 2500;
+const SPARK_SAMPLE_MS: u64 = 250;
+const SPARK_LEN: usize = 24;
+
+/// Live rates of the active branch's run: decode `tok/s` counted from stream delta frames and
+/// prefill `tok/s` from chunk progress events, each with its speed line samples.
 #[derive(Clone, Debug, Default)]
 pub struct TelemetryTracker {
+    /// The run the figures belong to: session, branch and run id.
+    pub run: Option<(String, String, i64)>,
     pub run_started_ms: Option<u64>,
     pub first_token_ms: Option<u64>,
-    pub last_sample_ms: u64,
+    pub last_sample_ms: Option<u64>,
     pub total_tokens: u64,
     pub window: VecDeque<(u64, u64)>,
     pub sparkline: Vec<f32>,
-    pub kv_percent: Option<u8>,
-    pub prefill_k: Option<f32>,
+    /// `(ms, completed)` of recent prefill progress events.
+    pub prefill_points: VecDeque<(u64, u64)>,
+    pub prefill_sparkline: Vec<f32>,
+    pub prefill_tok_s: Option<f32>,
+    pub cached_percent: Option<u8>,
+}
+
+fn push_sample(line: &mut Vec<f32>, value: f32) {
+    line.push(value);
+    if line.len() > SPARK_LEN {
+        line.remove(0);
+    }
 }
 
 impl TelemetryTracker {
-    pub fn reset_for_run(&mut self, now_ms: u64) {
-        self.run_started_ms = Some(now_ms);
-        self.first_token_ms = None;
-        self.last_sample_ms = now_ms;
-        self.total_tokens = 0;
-        self.window.clear();
-        self.sparkline.clear();
-        self.kv_percent = None;
-        self.prefill_k = None;
+    /// Starts fresh figures when `run` is not the run they belong to. Returns whether it did.
+    pub fn ensure_run(&mut self, run: (&str, &str, i64), now_ms: u64) -> bool {
+        if self
+            .run
+            .as_ref()
+            .is_some_and(|(s, b, id)| s == run.0 && b == run.1 && *id == run.2)
+        {
+            return false;
+        }
+        *self = Self {
+            run: Some((run.0.to_owned(), run.1.to_owned(), run.2)),
+            run_started_ms: Some(now_ms),
+            ..Self::default()
+        };
+        true
     }
 
-    pub fn record_delta(&mut self, approx_tokens: u64, now_ms: u64) {
+    /// Counts one stream delta frame. The engine sends about one token per frame, so the frame
+    /// count is the token count. The first rate, at the second frame, records a speed line
+    /// sample at once.
+    pub fn record_delta(&mut self, now_ms: u64) {
         if self.first_token_ms.is_none() {
             self.first_token_ms = Some(now_ms);
         }
-        let delta = approx_tokens.max(1);
-        self.total_tokens = self.total_tokens.saturating_add(delta);
-        self.window.push_back((now_ms, delta));
-        while let Some(&(ts, _)) = self.window.front() {
-            if now_ms.saturating_sub(ts) > 2500 {
-                self.window.pop_front();
-            } else {
-                break;
-            }
+        self.total_tokens = self.total_tokens.saturating_add(1);
+        self.window.push_back((now_ms, 1));
+        while self.window.len() > 2
+            && self
+                .window
+                .front()
+                .is_some_and(|&(ts, _)| now_ms.saturating_sub(ts) > RATE_WINDOW_MS)
+        {
+            self.window.pop_front();
         }
-        if now_ms.saturating_sub(self.last_sample_ms) >= 250 {
-            self.last_sample_ms = now_ms;
-            let tps = self.tok_per_sec(now_ms);
-            self.sparkline.push(tps);
-            if self.sparkline.len() > 24 {
-                self.sparkline.remove(0);
-            }
+        if self
+            .last_sample_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= SPARK_SAMPLE_MS)
+            && let Some(tps) = self.tok_per_sec()
+        {
+            self.last_sample_ms = Some(now_ms);
+            push_sample(&mut self.sparkline, tps);
         }
     }
 
-    pub fn tok_per_sec(&self, now_ms: u64) -> f32 {
-        let Some(&(oldest, _)) = self.window.front() else {
-            return 0.0;
-        };
-        let span_ms = now_ms.saturating_sub(oldest).max(250) as f32;
+    /// The decode rate over the window: frames after the first one over the time between the
+    /// first and the newest. `None` until two frames arrived at different times.
+    pub fn tok_per_sec(&self) -> Option<f32> {
+        let (&(oldest, first), &(newest, _)) = (self.window.front()?, self.window.back()?);
+        if self.window.len() < 2 || newest <= oldest {
+            return None;
+        }
         let sum: u64 = self.window.iter().map(|&(_, t)| t).sum();
-        (sum as f32) / (span_ms / 1000.0)
+        Some((sum - first) as f32 / ((newest - oldest) as f32 / 1000.0))
+    }
+
+    /// Starts the rates of the next model call of the same run, after a tool step. The run, its
+    /// start and the cache share stay.
+    pub fn begin_step(&mut self) {
+        *self = Self {
+            run: self.run.take(),
+            run_started_ms: self.run_started_ms,
+            cached_percent: self.cached_percent,
+            ..Self::default()
+        };
+    }
+
+    /// Records a prefill progress event. A count lower than the last one is the next model
+    /// call, which starts a new rate.
+    pub fn record_prefill(&mut self, completed: u64, now_ms: u64) {
+        if self.prefill_points.back().is_some_and(|&(_, c)| completed < c) {
+            self.prefill_points.clear();
+            self.prefill_sparkline.clear();
+            self.prefill_tok_s = None;
+        }
+        if self.prefill_points.back().is_some_and(|&(_, c)| c == completed) {
+            return;
+        }
+        self.prefill_points.push_back((now_ms, completed));
+        while self.prefill_points.len() > 2
+            && self
+                .prefill_points
+                .front()
+                .is_some_and(|&(ts, _)| now_ms.saturating_sub(ts) > RATE_WINDOW_MS)
+        {
+            self.prefill_points.pop_front();
+        }
+        if let (Some(&(t0, c0)), Some(&(t1, c1))) = (self.prefill_points.front(), self.prefill_points.back())
+            && self.prefill_points.len() >= 2
+            && t1 > t0
+        {
+            let rate = (c1 - c0) as f32 / ((t1 - t0) as f32 / 1000.0);
+            self.prefill_tok_s = Some(rate);
+            push_sample(&mut self.prefill_sparkline, rate);
+        }
+    }
+}
+
+/// A prefill rate: `1.9k` from 1000 up, else a whole number.
+pub fn format_prefill_rate(tok_s: f32) -> String {
+    if tok_s >= 1000.0 {
+        format!("{:.1}k", tok_s / 1000.0)
+    } else {
+        format!("{tok_s:.0}")
     }
 }
 
@@ -171,53 +256,86 @@ pub fn render_pulse_bar(
         }
         PulseState::Prefilling {
             progress,
-            kv_percent,
+            tok_s,
+            sparkline,
+            cached_percent,
             elapsed_s,
         } => {
-            let frac = progress.map_or(0.0, |(completed, total)| (completed as f32 / total as f32).clamp(0.0, 1.0));
+            // Without chunk progress the whole stage segment is solid and only the timer moves.
+            let frac = progress.map_or(1.0, |(completed, total)| (completed as f32 / total as f32).clamp(0.0, 1.0));
             let tx = row.alloc_left(STAGE_TRACK_W, None);
             draw_stage_track(scene, pal, tx, cy, 1, frac * 100.0);
             row.left_text(scene, measurer, "Prefilling", pal.fg1, 12.0, ui_tm.line_height, false, FontWeight::Medium, None);
+            let el_s = format!("{elapsed_s:.1}s");
             if let Some((completed, total)) = progress {
-                let cur_s = crate::composer::format_tokens(*completed);
-                row.left_text(scene, measurer, &cur_s, pal.fg1, 13.0, mono_tm.line_height, true, FontWeight::Semibold, None);
-                let of_s = format!("of {}", crate::composer::format_tokens(*total));
-                row.left_text(scene, measurer, &of_s, pal.fg3, 12.0, mono_tm.line_height, false, FontWeight::Regular, Some(4.0));
+                if let Some(rate) = tok_s {
+                    let num = format_prefill_rate(*rate);
+                    row.left_text(scene, measurer, &num, pal.fg1, 13.0, mono_tm.line_height, true, FontWeight::Semibold, if narrow { Some(9.0) } else { None });
+                    row.left_text(scene, measurer, "tok/s", pal.fg3, 12.0, mono_tm.line_height, false, FontWeight::Regular, Some(3.5));
+                }
+                let sx = row.alloc_left(SPARK_W, if narrow { Some(9.0) } else { None });
+                draw_speed_line(scene, pal, Rect::new(sx, cy - 7.0, SPARK_W, 14.0), sparkline);
                 scene.fill_rect(Rect::new(rect.x, rect.bottom() - 2.0, rect.w * frac, 2.0), pal.accent, 1.0);
+                if narrow {
+                    row.right_text(scene, measurer, &el_s, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, None);
+                } else {
+                    let of_s = format!(
+                        "{} of {}",
+                        crate::composer::format_tokens(*completed),
+                        crate::composer::format_tokens(*total)
+                    );
+                    let cached = positive_percent(*cached_percent);
+                    let mut pairs: Vec<(Option<&str>, &str)> = vec![(None, &of_s)];
+                    if let Some(c) = cached.as_deref() {
+                        pairs.push((Some("cached"), c));
+                    }
+                    pairs.push((None, &el_s));
+                    draw_right_metric_pairs(scene, pal, measurer, rx, cy, &pairs);
+                }
+            } else if narrow {
+                row.right_text(scene, measurer, &el_s, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, None);
+            } else {
+                let cached = positive_percent(*cached_percent);
+                let mut pairs: Vec<(Option<&str>, &str)> = Vec::new();
+                if let Some(c) = cached.as_deref() {
+                    pairs.push((Some("cached"), c));
+                }
+                pairs.push((None, &el_s));
+                draw_right_metric_pairs(scene, pal, measurer, rx, cy, &pairs);
             }
-            draw_right_kv_elapsed(scene, pal, measurer, rx, cy, *kv_percent, None, *elapsed_s);
         }
         PulseState::Decoding {
             tok_s,
             sparkline,
-            kv_percent,
-            prefill_k,
+            cached_percent,
+            prefill_tok_s,
             elapsed_s,
         } => {
             let tx = row.alloc_left(STAGE_TRACK_W, None);
             draw_stage_track(scene, pal, tx, cy, 2, 100.0);
             row.left_text(scene, measurer, "Decoding", pal.fg1, 12.0, ui_tm.line_height, false, FontWeight::Medium, None);
-            let tps_num = format!("{tok_s:.1}");
-            row.left_text(scene, measurer, &tps_num, pal.fg1, 13.0, mono_tm.line_height, true, FontWeight::Semibold, if narrow { Some(9.0) } else { None });
-            row.left_text(scene, measurer, "tok/s", pal.fg3, 12.0, mono_tm.line_height, false, FontWeight::Regular, Some(3.5));
-            if !sparkline.is_empty() {
-                let sx = row.alloc_left(64.0, if narrow { Some(9.0) } else { None });
-                draw_sparkline(scene, Rect::new(sx, cy - 7.0, 64.0, 14.0), sparkline, pal.accent);
+            if let Some(rate) = tok_s {
+                let tps_num = format!("{rate:.1}");
+                row.left_text(scene, measurer, &tps_num, pal.fg1, 13.0, mono_tm.line_height, true, FontWeight::Semibold, if narrow { Some(9.0) } else { None });
+                row.left_text(scene, measurer, "tok/s", pal.fg3, 12.0, mono_tm.line_height, false, FontWeight::Regular, Some(3.5));
             }
+            let sx = row.alloc_left(SPARK_W, if narrow { Some(9.0) } else { None });
+            draw_speed_line(scene, pal, Rect::new(sx, cy - 7.0, SPARK_W, 14.0), sparkline);
+            let el_s = format!("{elapsed_s:.1}s");
             if narrow {
-                let el_s = format!("{elapsed_s:.1}s");
                 row.right_text(scene, measurer, &el_s, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, None);
             } else {
-                draw_right_kv_elapsed(
-                    scene,
-                    pal,
-                    measurer,
-                    rx,
-                    cy,
-                    *kv_percent,
-                    *prefill_k,
-                    *elapsed_s,
-                );
+                let prefill = prefill_tok_s.map(|r| format!("{} tok/s", format_prefill_rate(r)));
+                let cached = positive_percent(*cached_percent);
+                let mut pairs: Vec<(Option<&str>, &str)> = Vec::new();
+                if let Some(p) = prefill.as_deref() {
+                    pairs.push((Some("prefill"), p));
+                }
+                if let Some(c) = cached.as_deref() {
+                    pairs.push((Some("cached"), c));
+                }
+                pairs.push((None, &el_s));
+                draw_right_metric_pairs(scene, pal, measurer, rx, cy, &pairs);
             }
         }
         PulseState::RunningTool { command, elapsed_s } => {
@@ -472,29 +590,22 @@ fn draw_sparkline(
     scene.path(&path, color, Some(1.5));
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_right_kv_elapsed(
-    scene: &mut SceneBuilder,
-    pal: &Palette2026,
-    measurer: &dyn TextMeasurer,
-    rx: f32,
-    cy: f32,
-    kv_percent: Option<u8>,
-    prefill_k: Option<f32>,
-    elapsed_s: f32,
-) {
-    let kv_val = kv_percent.map(|kv| format!("{kv}%"));
-    let pk_val = prefill_k.map(|pk| format!("{pk:.1}k"));
-    let el_val = format!("{elapsed_s:.1}s");
-    let mut pairs: Vec<(Option<&str>, &str)> = Vec::new();
-    if let Some(ref kv) = kv_val {
-        pairs.push((Some("KV"), kv.as_str()));
+/// `94%` for a cache share above zero. A zero share is explained only in the context popover.
+fn positive_percent(percent: Option<u8>) -> Option<String> {
+    percent.filter(|&p| p > 0).map(|p| format!("{p}%"))
+}
+
+/// Width of the speed line slot. The slot stays while a rate shows, so nothing moves when the
+/// line appears.
+const SPARK_W: f32 = 64.0;
+
+/// The speed line, or a muted baseline until it has two samples.
+fn draw_speed_line(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, samples: &[f32]) {
+    if samples.len() < 2 {
+        scene.fill_rect(Rect::new(rect.x, rect.y + rect.h * 0.5 - 0.75, rect.w, 1.5), pal.line2, 0.75);
+    } else {
+        draw_sparkline(scene, rect, samples, pal.accent);
     }
-    if let Some(ref pk) = pk_val {
-        pairs.push((Some("prefill"), pk.as_str()));
-    }
-    pairs.push((None, &el_val));
-    draw_right_metric_pairs(scene, pal, measurer, rx, cy, &pairs);
 }
 
 fn draw_right_metric_pairs(
@@ -541,5 +652,135 @@ fn draw_right_metric_pairs(
         if idx > 0 {
             rx -= 12.0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vf_gpui::scene::DrawCommand;
+
+    struct Fixed;
+
+    impl TextMeasurer for Fixed {
+        fn measure_width(&self, text: &str, size: f32, _mono: bool) -> f32 {
+            text.chars().count() as f32 * size * 0.55
+        }
+
+        fn measure_weighted(&self, text: &str, size: f32, mono: bool, _weight: FontWeight) -> f32 {
+            self.measure_width(text, size, mono)
+        }
+    }
+
+    fn draw(pulse: &PulseState, narrow: bool) -> vf_gpui::scene::SceneFrame {
+        let pal = Palette2026::for_mode(vf_gpui::theme::ThemeMode::Light);
+        let mut scene = SceneBuilder::new(900.0, 200.0, 1.0);
+        render_pulse_bar(&mut scene, &pal, &Fixed, pulse, Rect::new(0.0, 0.0, if narrow { 390.0 } else { 760.0 }, PULSE_BAR_H), 0, narrow, Keycaps::default());
+        scene.finish()
+    }
+
+    fn texts(frame: &vf_gpui::scene::SceneFrame) -> Vec<String> {
+        frame
+            .all_commands()
+            .filter_map(|c| match c {
+                DrawCommand::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn paths(frame: &vf_gpui::scene::SceneFrame) -> usize {
+        frame.all_commands().filter(|c| matches!(c, DrawCommand::Path { .. })).count()
+    }
+
+    #[test]
+    fn telemetry_counts_frames_from_the_second_frame_and_starts_fresh_per_run() {
+        let mut t = TelemetryTracker::default();
+        assert!(t.ensure_run(("s", "main", 1), 1_000));
+        t.record_delta(1_000);
+        assert_eq!((t.tok_per_sec(), t.sparkline.len()), (None, 0), "one frame has no rate and no sample");
+        t.record_delta(1_100);
+        assert_eq!((t.tok_per_sec(), t.sparkline.len()), (Some(10.0), 1), "the second frame samples at once");
+        for i in 2..=10 {
+            t.record_delta(1_000 + i * 100);
+        }
+        assert_eq!(t.total_tokens, 11);
+        assert_eq!(t.tok_per_sec(), Some(10.0));
+        assert!(!t.ensure_run(("s", "main", 1), 2_000));
+        assert!(t.ensure_run(("s", "main", 2), 3_000));
+        assert_eq!((t.total_tokens, t.sparkline.len(), t.run_started_ms), (0, 0, Some(3_000)));
+    }
+
+    #[test]
+    fn a_tool_step_starts_the_next_calls_rates_within_one_run() {
+        let mut t = TelemetryTracker::default();
+        t.ensure_run(("s", "main", 1), 0);
+        t.cached_percent = Some(90);
+        t.record_prefill(0, 0);
+        t.record_prefill(4_000, 2_000);
+        for i in 0..20 {
+            t.record_delta(3_000 + i * 50);
+        }
+        assert_eq!(t.prefill_tok_s, Some(2_000.0));
+        assert_eq!(t.tok_per_sec(), Some(20.0));
+        t.begin_step();
+        assert_eq!((t.run.clone(), t.run_started_ms, t.cached_percent), (Some(("s".to_owned(), "main".to_owned(), 1)), Some(0), Some(90)));
+        assert_eq!((t.prefill_tok_s, t.tok_per_sec()), (None, None));
+        assert!(t.sparkline.is_empty() && t.prefill_sparkline.is_empty());
+        // The first frame of the next call, long after the last one, adds no collapsed rate.
+        t.record_delta(60_000);
+        assert_eq!((t.tok_per_sec(), t.sparkline.len()), (None, 0));
+        t.record_delta(60_025);
+        assert_eq!(t.tok_per_sec(), Some(40.0));
+    }
+
+    #[test]
+    fn prefill_rate_needs_two_points_keeps_a_slow_pair_and_restarts_per_call() {
+        let mut t = TelemetryTracker::default();
+        t.record_prefill(0, 0);
+        assert_eq!(t.prefill_tok_s, None);
+        t.record_prefill(8_000, 4_000);
+        assert_eq!(t.prefill_tok_s, Some(2_000.0), "points further apart than the window still give a rate");
+        t.record_prefill(8_000, 4_500);
+        assert_eq!(t.prefill_points.len(), 2, "a repeated count adds no point");
+        t.record_prefill(12_000, 6_000);
+        assert_eq!(t.prefill_tok_s, Some(2_000.0));
+        t.record_prefill(1_000, 7_000);
+        assert_eq!((t.prefill_tok_s, t.prefill_sparkline.len()), (None, 0), "a lower count is the next call");
+        assert_eq!(format_prefill_rate(1_934.0), "1.9k");
+        assert_eq!(format_prefill_rate(812.4), "812");
+    }
+
+    #[test]
+    fn prefill_and_decode_share_one_phrase_with_a_fixed_speed_line_slot() {
+        // No chunk progress: only the stage name, the solid segment and the timer.
+        let bare = draw(&PulseState::Prefilling { progress: None, tok_s: None, sparkline: Vec::new(), cached_percent: Some(0), elapsed_s: 1.2 }, false);
+        let words = texts(&bare);
+        assert!(words.iter().any(|t| t == "Prefilling") && words.iter().any(|t| t == "1.2s"));
+        assert!(!words.iter().any(|t| t == "tok/s" || t.contains(" of ") || t == "cached" || t == "0%"), "{words:?}");
+        assert_eq!(paths(&bare), 0);
+
+        // The first progress point: no rate yet, the slot shows a baseline.
+        let first = draw(&PulseState::Prefilling { progress: Some((0, 140_000)), tok_s: None, sparkline: Vec::new(), cached_percent: Some(54), elapsed_s: 0.4 }, false);
+        let words = texts(&first);
+        assert!(words.iter().any(|t| t == "0 of 140k") && words.iter().any(|t| t == "cached"));
+        assert!(!words.iter().any(|t| t == "tok/s"));
+        assert_eq!(paths(&first), 0);
+
+        let steady = draw(&PulseState::Prefilling { progress: Some((64_000, 140_000)), tok_s: Some(1_900.0), sparkline: vec![1_800.0, 1_900.0], cached_percent: Some(54), elapsed_s: 3.2 }, false);
+        let words = texts(&steady);
+        assert!(words.iter().any(|t| t == "1.9k") && words.iter().any(|t| t == "tok/s") && words.iter().any(|t| t == "64k of 140k"));
+        assert_eq!(paths(&steady), 1);
+
+        let decoding = |sparkline: Vec<f32>, narrow: bool| draw(&PulseState::Decoding { tok_s: Some(47.3), sparkline, cached_percent: Some(94), prefill_tok_s: Some(1_900.0), elapsed_s: 12.4 }, narrow);
+        let start = decoding(vec![4.0], false);
+        assert_eq!(paths(&start), 0, "one sample draws the baseline");
+        let words = texts(&start);
+        for w in ["Decoding", "47.3", "tok/s", "prefill", "1.9k tok/s", "cached", "94%", "12.4s"] {
+            assert!(words.iter().any(|t| t == w), "{w} missing from {words:?}");
+        }
+        assert_eq!(paths(&decoding(vec![40.0, 47.0], false)), 1);
+        let narrow = texts(&decoding(vec![40.0, 47.0], true));
+        assert!(!narrow.iter().any(|t| t == "prefill" || t == "cached"), "{narrow:?}");
     }
 }

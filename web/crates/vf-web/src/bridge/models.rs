@@ -37,7 +37,7 @@ pub fn build_pulse_state(
                 .map_or(0, |s| (now_ms.saturating_sub(s) / 1000) as u32);
             return PulseState::TeamRunning {
                 running_count: running,
-                tok_s: telemetry.tok_per_sec(now_ms),
+                tok_s: telemetry.tok_per_sec().unwrap_or(0.0),
                 sparkline: telemetry.sparkline.clone(),
                 lanes_active: running,
                 lanes_total: t.snapshot.members.len().max(1),
@@ -91,16 +91,18 @@ pub fn build_pulse_state(
                 let progress = prog.completed.zip(prog.total).filter(|&(_, total)| total > 0);
                 return PulseState::Prefilling {
                     progress,
-                    kv_percent: telemetry.kv_percent,
+                    tok_s: progress.and(telemetry.prefill_tok_s),
+                    sparkline: telemetry.prefill_sparkline.clone(),
+                    cached_percent: telemetry.cached_percent,
                     elapsed_s,
                 };
             }
             vf_harness_proto::events::RunProgressStage::Decoding => {
                 return PulseState::Decoding {
-                    tok_s: telemetry.tok_per_sec(now_ms),
+                    tok_s: telemetry.tok_per_sec(),
                     sparkline: telemetry.sparkline.clone(),
-                    kv_percent: telemetry.kv_percent,
-                    prefill_k: telemetry.prefill_k,
+                    cached_percent: telemetry.cached_percent,
+                    prefill_tok_s: telemetry.prefill_tok_s,
                     elapsed_s,
                 };
             }
@@ -136,17 +138,19 @@ pub fn build_pulse_state(
 
     if !run.streaming_text.is_empty() || !run.streaming_reasoning.is_empty() {
         return PulseState::Decoding {
-            tok_s: telemetry.tok_per_sec(now_ms),
+            tok_s: telemetry.tok_per_sec(),
             sparkline: telemetry.sparkline.clone(),
-            kv_percent: telemetry.kv_percent,
-            prefill_k: telemetry.prefill_k,
+            cached_percent: telemetry.cached_percent,
+            prefill_tok_s: telemetry.prefill_tok_s,
             elapsed_s,
         };
     }
 
     PulseState::Prefilling {
         progress: None,
-        kv_percent: telemetry.kv_percent,
+        tok_s: None,
+        sparkline: Vec::new(),
+        cached_percent: telemetry.cached_percent,
         elapsed_s,
     }
 }
