@@ -8,6 +8,7 @@ pub(crate) mod job_tools;
 pub(crate) mod plan_tools;
 pub mod llm;
 pub mod rules_skills;
+mod search;
 pub(crate) mod session;
 pub(crate) mod team;
 pub mod tools;
@@ -61,8 +62,8 @@ impl KernelCall {
 /// Static core system instructions. Keep free of dynamic values so the KV prefix stays stable.
 pub const CORE_SYSTEM_PROMPT: &str = "\
 Work directly and verify every change against real tool output.
-Issue independent read-only tool calls (such as `read` or read-only `bash`) in parallel in a single turn.
-Search codebases with `rg` or `find` in one command instead of walking directories step by step with `ls`.
+Issue independent `read`, `glob`, and `grep` calls in parallel in a single turn.
+Use `glob` to find files and `grep` to search their contents. Prefer them to running `find`, `ls`, or `rg` in `bash`.
 Read the target files before editing them and keep edits minimal and focused.
 Run the narrowest check or test that verifies your change before reporting completion.
 Report concrete facts, file paths, and observed outputs rather than assumptions.";
@@ -100,7 +101,12 @@ fn contributions(guard: Arc<guard::CoreGuard>) -> Vec<Contribution> {
         .into_iter()
         .map(|tool| Contribution {
             origin: Origin::Core,
-            plugin_id: "core".to_owned(),
+            plugin_id: if matches!(tool.spec().name.as_str(), "glob" | "grep") {
+                search::SEARCH_TOOLS
+            } else {
+                "core"
+            }
+            .to_owned(),
             order: 0,
             item: Item::Tool(tool),
         })

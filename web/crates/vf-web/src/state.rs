@@ -4434,7 +4434,7 @@ pub fn slot_storage_key(slot: &ViewSlot) -> String {
 
 fn infer_exec_class(tool_name: &str) -> ExecClass {
     match tool_name {
-        "read" => ExecClass::Read,
+        "read" | "glob" | "grep" => ExecClass::Read,
         "edit" | "write" => ExecClass::FsWrite,
         "bash" => ExecClass::Shell,
         name if name.starts_with("mcp__") || name == "mcp" => ExecClass::Mcp,
@@ -4666,6 +4666,13 @@ pub fn format_fingerprint_16(hex: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn search_tools_infer_read_execution() {
+        for tool in ["glob", "grep"] {
+            assert_eq!(super::infer_exec_class(tool), super::ExecClass::Read);
+        }
+    }
+
     use super::*;
     use vf_harness_proto::view::ViewSpec;
 

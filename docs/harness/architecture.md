@@ -417,6 +417,10 @@ launching side effects. Trusted local file writers acquire their path lock befor
 keep it through file-image capture. A fenced run can retain receipts for completed work but cannot advance
 the branch or commit plugin state.
 
+Concurrent tool results enter the tree as each call settles. The model projection presents each
+consecutive group of results in the owning generation's tool call order. Metadata nodes do not
+split a group, and a rule reminder stays with the result that reached it.
+
 ### Driver decisions and subtasks
 
 One optional alternate driver is pinned when the run starts. If it fails, returns an illegal
@@ -567,6 +571,10 @@ The policy carries a mode (`ReadOnly`, `WorkspaceWrite` or `DangerFullAccess`), 
 denied reads and a network flag. A workspace-write policy without a primary root does not gain
 one during command preparation. The shipped binary selects native macOS Seatbelt or Linux
 Landlock/seccomp. Built-in file tools and exact-read grants use local file operations.
+The read-only `glob` and `grep` tools skip denied paths and special files. In Git workspaces they
+use the tracked and unignored file list. Elsewhere they bound traversal and skip directory symlinks.
+They return workspace-relative paths, or absolute paths for other allowed roots, in UTF-8 byte
+order. Pages fit within 32 KiB, or 64 KiB with an explicit limit.
 
 Each run gets one sandbox boundary from `effective_run_policy`. It starts from the host ceiling,
 which is the configured sandbox policy, or workspace write at the session workspace when the host

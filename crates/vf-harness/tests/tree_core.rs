@@ -1622,3 +1622,129 @@ async fn oversized_tool_result_is_capped_in_detail_and_complete_on_the_raw_route
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());
 }
+
+#[tokio::test]
+async fn concurrent_results_commit_by_completion_and_replay_by_call() {
+    use tokio::sync::Barrier;
+    use vf_harness::ext::{Contribution, Item, Origin, Tool, ToolCtx, ToolOutput, ToolSpec};
+    use vf_harness::kernel::model::Message;
+    use vf_harness_proto::tree::ExecClass;
+
+    struct ReadPair {
+        spec: ToolSpec,
+        both_entered: Barrier,
+        allow_first: Notify,
+    }
+
+    impl Tool for ReadPair {
+        fn spec(&self) -> &ToolSpec {
+            &self.spec
+        }
+
+        fn call<'a>(&'a self, args: Value, _: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
+            Box::pin(async move {
+                self.both_entered.wait().await;
+                if args["first"] == true {
+                    self.allow_first.notified().await;
+                    ToolOutput::ok("first")
+                } else {
+                    ToolOutput::ok("second")
+                }
+            })
+        }
+    }
+
+    let store = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let tool = Arc::new(ReadPair {
+        spec: ToolSpec {
+            name: "read_pair".into(),
+            description: "Read a test value".into(),
+            parameters: json!({"type": "object", "properties": {"first": {"type": "boolean"}}}),
+            class: ExecClass::Read,
+        },
+        both_entered: Barrier::new(2),
+        allow_first: Notify::new(),
+    });
+    let call = |call_id: &str, first| ToolCallReq {
+        name: "read_pair".into(),
+        call_id: call_id.into(),
+        args: json!({"first": first}),
+        thought: None,
+    };
+    let model = Arc::new(ScriptedModel::new(vec![
+        ModelTurn {
+            tool_calls: vec![call("call_1", true), call("call_2", false)],
+            ..ModelTurn::default()
+        },
+        ModelTurn {
+            text: "done".into(),
+            ..ModelTurn::default()
+        },
+    ]));
+    let mut contributions = builtin::core_contributions(builtin::guard::PermissionMode::Ask);
+    contributions.push(Contribution {
+        origin: Origin::Core,
+        plugin_id: "fixture.read".into(),
+        order: 0,
+        item: Item::Tool(tool.clone()),
+    });
+    let kernel = SessionKernel::start(KernelConfig {
+        data_dir: store.path().to_path_buf(),
+        model: model.clone(),
+        registry: Arc::new(Registry::new(contributions)),
+        streams: None,
+        log_poll: None,
+    })
+    .unwrap();
+    let addr = kernel
+        .open(workspace.path().to_path_buf(), HostInjection::default())
+        .await
+        .unwrap();
+    let mut events = kernel.subscribe(&addr, Cursor::Live).unwrap();
+    kernel
+        .dispatch(KernelCommand::Prompt {
+            addr: addr.clone(),
+            op: OpId("read-pair".into()),
+            content: vec![ContentPart::Text {
+                text: "read both".into(),
+            }],
+            expected_head: None,
+            turn_key: None,
+            plan_implement: false,
+        })
+        .await
+        .unwrap();
+    let mut committed = Vec::new();
+    loop {
+        match events.next().await.expect("event stream").ev {
+            ServerEvent::NodeCommitted { node, .. } if node.kind == NodeKind::ToolResult => {
+                if committed.is_empty() {
+                    assert_eq!(node.call_id.as_deref(), Some("call_2"));
+                    tool.allow_first.notify_one();
+                }
+                committed.push(node.call_id.unwrap());
+            }
+            ServerEvent::RunState { phase, .. } if phase != RunPhase::Running => {
+                assert_eq!(phase, RunPhase::Done);
+                break;
+            }
+            ServerEvent::ApprovalRequested { .. } => panic!("reads require no approval"),
+            _ => {}
+        }
+    }
+    assert_eq!(committed, ["call_2", "call_1"]);
+    let seen = model.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    let results: Vec<_> = seen[1]
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::ToolResult {
+                call_id, content, ..
+            } => Some((call_id.as_str(), content.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, [("call_1", "first"), ("call_2", "second")]);
+}

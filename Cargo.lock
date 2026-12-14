@@ -2427,6 +2427,7 @@ dependencies = [
  "libc",
  "llm_adapter",
  "memory-indexer",
+ "regex",
  "reqwest",
  "rquickjs",
  "rusqlite",

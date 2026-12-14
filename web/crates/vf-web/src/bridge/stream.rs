@@ -467,7 +467,19 @@ fn push_prose(blocks: &mut Vec<TurnBlock>, body: &str) {
     blocks.push(TurnBlock::Prose(body.to_owned()));
 }
 
+pub(crate) fn search_summary(args: &serde_json::Value) -> Option<String> {
+    let pattern = args.get("pattern")?.as_str()?.lines().next().filter(|s| !s.is_empty())?;
+    let path = args.get("path").and_then(serde_json::Value::as_str).and_then(|s| s.lines().next());
+    Some(match path.filter(|p| *p != ".") {
+        Some(path) => format!("{pattern} in {path}"),
+        None => pattern.to_owned(),
+    })
+}
+
 fn tool_summary(details: &serde_json::Value, args: Option<&serde_json::Value>) -> String {
+    if let Some(summary) = args.and_then(search_summary).or_else(|| search_summary(details)) {
+        return summary;
+    }
     let pick = |v: &serde_json::Value| -> Option<String> {
         for key in ["path", "title", "query", "command", "message", "name", "pattern", "url"] {
             if let Some(s) = v
@@ -696,6 +708,14 @@ fn split_error_code(message: &str) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_tool_summary_prefers_pattern_and_shows_nondefault_path() {
+        let args = serde_json::json!({"pattern": "needle", "path": "src"});
+        assert_eq!(tool_summary(&serde_json::json!({"path": "generic"}), Some(&args)), "needle in src");
+        let args = serde_json::json!({"pattern": "*.rs", "path": "."});
+        assert_eq!(tool_summary(&serde_json::Value::Null, Some(&args)), "*.rs");
+    }
 
     #[test]
     fn turn_rates_weight_calls_by_tokens_and_fall_back_to_the_last_rate() {

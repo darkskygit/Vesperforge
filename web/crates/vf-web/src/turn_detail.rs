@@ -70,6 +70,14 @@ fn cache(prompt: u64, read: u64, write: u64) -> String {
     ])
 }
 
+fn step_arg(args: &serde_json::Value) -> Option<std::borrow::Cow<'_, str>> {
+    crate::bridge::search_summary(args).map(std::borrow::Cow::Owned).or_else(|| {
+        ["command", "path", "query"].iter().find_map(|key| {
+            Some(std::borrow::Cow::Borrowed(args.get(*key)?.as_str()?.lines().next()?))
+        })
+    })
+}
+
 fn tool_args(tool: &TurnToolCallDetail) -> String {
     if tool.tool == "bash"
         && let Some(cmd) = tool.args.get("command").and_then(|v| v.as_str())
@@ -280,10 +288,9 @@ impl Draw<'_> {
         let title = title.lines().next().unwrap_or("");
         self.text(x, center - 9.0, title, ink, TypeRole::Ui, right - x - 5.0);
         if let Content::Tool(tool) = content {
-            let arg = ["command", "path", "query"].iter().find_map(|key| tool.args.get(*key)?.as_str()?.lines().next());
-            if let Some(arg) = arg {
+            if let Some(arg) = step_arg(&tool.args) {
                 let x = x + self.measure.measure_width(title, TypeRole::Ui.metrics().size, false) + 8.0;
-                self.text(x, center - 10.0, arg, self.pal.fg2, TypeRole::Mono, right - x - 5.0);
+                self.text(x, center - 10.0, &arg, self.pal.fg2, TypeRole::Mono, right - x - 5.0);
             }
             hit(self.scene, rect, "detail:step", id.to_string());
         } else {
@@ -663,4 +670,17 @@ pub(crate) fn interact(ui: &mut TurnInspector, view: &TurnDetailView, action: &s
         _ => {}
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn search_step_header_includes_pattern_and_path() {
+        for (args, expected) in [
+            (serde_json::json!({"pattern": "abc", "path": "src"}), "abc in src"),
+            (serde_json::json!({"pattern": "*.rs", "path": "."}), "*.rs"),
+        ] {
+            assert_eq!(super::step_arg(&args).as_deref(), Some(expected));
+        }
+    }
 }

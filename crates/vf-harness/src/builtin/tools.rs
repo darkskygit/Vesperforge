@@ -395,6 +395,8 @@ pub fn core_tools_with_sandbox_backend(
             ),
             policy.clone(),
         )),
+        Arc::new(super::search::Search::new(false, policy.clone())),
+        Arc::new(super::search::Search::new(true, policy.clone())),
         Arc::new(Edit(
             spec(
                 "edit",
@@ -438,7 +440,7 @@ pub fn core_tools_with_sandbox_backend(
     ]
 }
 
-fn spec(name: &str, description: &str, class: ExecClass, parameters: Value) -> ToolSpec {
+pub(super) fn spec(name: &str, description: &str, class: ExecClass, parameters: Value) -> ToolSpec {
     ToolSpec {
         name: name.to_owned(),
         description: description.to_owned(),
@@ -584,7 +586,7 @@ pub fn resolve(workspace: &Path, raw: &str) -> Result<PathBuf, ToolOutput> {
     Ok(clean)
 }
 
-fn effective_policy(
+pub(super) fn effective_policy(
     policy: Option<&SandboxPolicy>,
     ctx: &ToolCtx,
 ) -> Result<SandboxPolicy, SandboxError> {
@@ -639,7 +641,7 @@ fn filesystem_denial(policy: &SandboxPolicy, path: &Path, write: bool, reason: &
     }
 }
 
-fn resolve_for_tool(
+pub(super) fn resolve_for_tool(
     ctx: &ToolCtx,
     raw: &str,
     policy: Option<&SandboxPolicy>,

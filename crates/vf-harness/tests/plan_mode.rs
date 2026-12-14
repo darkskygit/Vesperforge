@@ -1749,3 +1749,108 @@ async fn a_team_preset_decides_its_runs_under_a_sandbox_auto_launch() {
         "a workspace write preset writes a control directory without asking"
     );
 }
+
+#[tokio::test]
+async fn search_runs_without_approval_in_plan_and_read_only_members() {
+    use vf_harness::ext::Item::Tool;
+
+    let registered = builtin::core_contributions(PermissionMode::Plan);
+    for name in ["glob", "grep"] {
+        let item = registered
+            .iter()
+            .find(|c| matches!(&c.item, Tool(t) if t.spec().name == name))
+            .unwrap();
+        assert_eq!(item.origin, Origin::Core);
+        assert_eq!(item.plugin_id, "core.tools");
+        assert!(matches!(&item.item, Tool(t) if t.spec().class == ExecClass::Read));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = workspace(dir.path());
+    let kernel = builtin::start_kernel(
+        dir.path().join("data"),
+        Arc::new(Script),
+        PermissionMode::Plan,
+        None,
+    )
+    .unwrap();
+    let mut plan = Session::open(&kernel, &workspace, Vec::new()).await;
+    for (name, args, expected, summary) in [
+        (
+            "glob",
+            json!({"pattern": "*.txt", "path": "."}),
+            "src/a.txt",
+            "glob: *.txt",
+        ),
+        (
+            "grep",
+            json!({"pattern": "before", "path": "src"}),
+            "src/a.txt:1:before",
+            "grep: before in src",
+        ),
+    ] {
+        assert!(matches!(
+            plan.call(&kernel, name, args.clone()).await,
+            Step::Ended(RunPhase::Done)
+        ));
+        let (body, meta) = plan.last_result(&kernel);
+        assert_eq!(body, expected);
+        assert_eq!(meta["is_error"], false);
+        let tree = kernel.session_tree(&plan.addr.session, None, 100).unwrap();
+        assert!(
+            tree.nodes
+                .iter()
+                .flat_map(|n| &n.items)
+                .any(|item| item.summary == summary)
+        );
+
+        let brief = format!("call {name} {args}");
+        let member_args = json!({"name": name, "brief": brief});
+        let ack = kernel
+            .dispatch(KernelCommand::CreateTeam {
+                op: OpId(format!("team-{name}")),
+                workspace: workspace.to_string_lossy().into_owned(),
+                preset: TeamPreset::ReadOnly,
+                brief: format!("call start_member {member_args}"),
+                selection: None,
+                session_uid: None,
+            })
+            .await
+            .unwrap();
+        let lead = SessionAddr {
+            session: ack.result.unwrap()["lead"].as_str().unwrap().into(),
+            branch: "main".into(),
+        };
+        let mut events = kernel.subscribe(&lead, Cursor::After(0)).unwrap();
+        assert!(matches!(
+            next_step(&mut events).await,
+            Step::Ended(RunPhase::Done)
+        ));
+        let conn = db::open(&dir.path().join("data/harness.sqlite")).unwrap();
+        let session = conn
+            .query_row(
+                "SELECT s.uid FROM member m JOIN session s ON s.id = m.session_id
+             WHERE m.started_by IS NOT NULL AND s.title = ?1",
+                [name],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let addr = SessionAddr {
+            session,
+            branch: "main".into(),
+        };
+        let events = kernel.subscribe(&addr, Cursor::After(0)).unwrap();
+        let mut member = Session {
+            addr,
+            events,
+            ops: 0,
+        };
+        assert!(matches!(
+            next_step(&mut member.events).await,
+            Step::Ended(RunPhase::Done)
+        ));
+        let (body, meta) = member.last_result(&kernel);
+        assert_eq!(body, expected);
+        assert_eq!(meta["is_error"], false);
+        assert!(member.snapshot(&kernel).approvals.is_empty());
+    }
+}

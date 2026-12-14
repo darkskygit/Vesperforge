@@ -1439,11 +1439,16 @@ pub(crate) fn session_tree(
                     .as_ref()
                     .and_then(|m| m.get("args"))
                     .and_then(|a| {
-                        a.get("path")
-                            .or_else(|| a.get("command"))
-                            .and_then(Value::as_str)
+                        let path = a.get("path").and_then(Value::as_str);
+                        if let Some(pattern) = a.get("pattern").and_then(Value::as_str) {
+                            return Some(match path.filter(|p| !p.is_empty() && *p != ".") {
+                                Some(path) => format!("{pattern} in {path}"),
+                                None => pattern.to_owned(),
+                            });
+                        }
+                        path.or_else(|| a.get("command").and_then(Value::as_str)).map(str::to_owned)
                     })
-                    .map(|s| preview_line(s, 80))
+                    .map(|s| preview_line(&s, 80))
                     .unwrap_or_default();
                 let summary = if arg_hint.is_empty() {
                     tool.to_owned()

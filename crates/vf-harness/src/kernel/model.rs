@@ -1127,11 +1127,22 @@ pub fn project(input: &ProjectionInput<'_>) -> Vec<Message> {
     );
     let live_start = compaction_start(input.path);
     let mut open_gen: Option<i64> = None;
+    let mut call_order = Vec::new();
+    let mut pending_results: Vec<(Option<i64>, Message)> = Vec::new();
+    let flush = |out: &mut Vec<Message>, pending: &mut Vec<(Option<i64>, Message)>, order: &[i64]| {
+        pending.sort_by_key(|(call, _)| {
+            call.and_then(|id| order.iter().position(|&c| c == id))
+                .unwrap_or(usize::MAX)
+        });
+        out.extend(pending.drain(..).map(|(_, message)| message));
+    };
     for (index, node) in input.path.iter().enumerate() {
         let same_gen = node.gen_id == open_gen;
         match node.kind {
             NodeKind::Reasoning | NodeKind::Assistant | NodeKind::ToolCall => {
+                flush(&mut out, &mut pending_results, &call_order);
                 if !same_gen || !matches!(out.last(), Some(Message::Assistant { .. })) {
+                    call_order.clear();
                     out.push(Message::Assistant {
                         reasoning: String::new(),
                         opaque: None,
@@ -1149,6 +1160,9 @@ pub fn project(input: &ProjectionInput<'_>) -> Vec<Message> {
                 else {
                     continue;
                 };
+                if node.kind == NodeKind::ToolCall {
+                    call_order.push(node.id);
+                }
                 let replay = node.gen_id.is_some_and(|g| input.replayable.contains(&g));
                 match node.kind {
                     NodeKind::Reasoning => {
@@ -1195,7 +1209,7 @@ pub fn project(input: &ProjectionInput<'_>) -> Vec<Message> {
                         rule.text
                     ));
                 }
-                out.push(Message::ToolResult {
+                let message = Message::ToolResult {
                     call_id: node.call_id.clone().unwrap_or_default(),
                     content,
                     is_error: shown
@@ -1204,14 +1218,16 @@ pub fn project(input: &ProjectionInput<'_>) -> Vec<Message> {
                         .and_then(|m| m.get("is_error"))
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
-                });
-
+                };
+                pending_results.push((node.call_node_id, message));
             }
             NodeKind::User
             | NodeKind::Inject
             | NodeKind::Summary
             | NodeKind::Compaction
             | NodeKind::FileRollback => {
+                flush(&mut out, &mut pending_results, &call_order);
+                call_order.clear();
                 open_gen = None;
                 let steered = node
                     .meta
@@ -1238,6 +1254,8 @@ pub fn project(input: &ProjectionInput<'_>) -> Vec<Message> {
                 });
             }
             NodeKind::System => {
+                flush(&mut out, &mut pending_results, &call_order);
+                call_order.clear();
                 open_gen = None;
                 out.push(Message::System {
                     text: node.body.clone(),
@@ -1246,6 +1264,7 @@ pub fn project(input: &ProjectionInput<'_>) -> Vec<Message> {
             NodeKind::Config | NodeKind::Override | NodeKind::PluginStatePatch => {}
         }
     }
+    flush(&mut out, &mut pending_results, &call_order);
     out
 }
 
@@ -1370,6 +1389,85 @@ mod tests {
             &truncated[1],
             Message::Assistant { opaque: None, tool_calls, .. } if tool_calls[0].thought.is_none()
         ));
+    }
+
+    #[test]
+    fn projection_orders_results_by_call_with_overrides_and_reminders() {
+        let call = |id, name| node(id, Some(1), NodeKind::ToolCall, Some(name), "", None);
+        let result = |id, call, name| Node {
+            call_node_id: call,
+            ..node(id, None, NodeKind::ToolResult, Some(name), name, None)
+        };
+        let prefix = [call(1, "c1"), call(2, "c2")];
+        let first = result(4, Some(1), "c1");
+        let second = result(3, Some(2), "c2");
+        let override_node = node(
+            5,
+            None,
+            NodeKind::Override,
+            None,
+            "edited",
+            Some(json!({"target": 4})),
+        );
+        let config = node(6, None, NodeKind::Config, None, "", None);
+        let patch = node(7, None, NodeKind::PluginStatePatch, None, "", None);
+        let unknown = result(8, Some(42), "unknown");
+        let missing = result(9, None, "missing");
+        let rules = [RuleNote {
+            call: Some(1),
+            text: "workspace rule".into(),
+        }];
+        let render = |suffix| {
+            let path: Vec<Node> = prefix.iter().cloned().chain(suffix).collect();
+            project(&ProjectionInput {
+                path: &path,
+                opaque: &HashMap::new(),
+                replayable: &HashSet::new(),
+                sections: &[],
+                images: &HashMap::new(),
+                rules: &rules,
+            })
+        };
+        let expected = render([
+            first.clone(),
+            second.clone(),
+            override_node.clone(),
+            config.clone(),
+            unknown.clone(),
+            patch.clone(),
+            missing.clone(),
+        ]);
+        let reversed = render([
+            second,
+            override_node,
+            config,
+            unknown,
+            patch,
+            missing,
+            first,
+        ]);
+        assert_eq!(expected, reversed);
+        let results: Vec<_> = reversed
+            .iter()
+            .filter_map(|message| match message {
+                Message::ToolResult {
+                    call_id, content, ..
+                } => Some((call_id.as_str(), content.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            results,
+            [
+                (
+                    "c1",
+                    "edited\n\n<system-reminder>\nworkspace rule\n</system-reminder>"
+                ),
+                ("c2", "c2"),
+                ("unknown", "unknown"),
+                ("missing", "missing"),
+            ]
+        );
     }
 
     fn blob(hash: &str, mime: &str) -> BlobRef {
