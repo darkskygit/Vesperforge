@@ -2,14 +2,41 @@
 
 #include "deepseek41_calib.hpp"
 
+#include "deepseek41_gptq.hpp"
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
 #include <cstring>
-#include <fstream>
+#include <filesystem>
+#include <future>
+#include <limits>
 #include <stdexcept>
 
 namespace vf::dsv41::calib {
 namespace {
 
 constexpr char kMagic[8] = {'V', 'F', 'D', 'S', 'C', 'A', 'L', '1'};
+
+void sync_parent(const std::string& path) {
+    auto parent = std::filesystem::path(path).parent_path();
+    if (parent.empty()) {
+        parent = ".";
+    }
+    const int fd = ::open(parent.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        throw std::runtime_error("cannot open " + parent.string() + ": " + std::strerror(errno));
+    }
+    const int status = ::fsync(fd);
+    ::close(fd);
+    if (status != 0) {
+        throw std::runtime_error("cannot sync " + parent.string() + ": " + std::strerror(errno));
+    }
+}
 
 int dtype_code(mx::Dtype dtype) {
     if (dtype == mx::bfloat16) return 1;
@@ -35,15 +62,41 @@ mx::Dtype dtype_of(int code) {
     throw std::runtime_error("calibration state file holds an unknown dtype");
 }
 
+std::string os_error(const std::string& what, const std::string& path) {
+    return what + " " + path + ": " + std::strerror(errno);
+}
+
+// Buffered writes to `path.part`, bypassing the page cache. `commit` makes the file durable
+// and renames it over `path`.
 class Writer {
 public:
-    explicit Writer(const std::string& path) : out_(path, std::ios::binary | std::ios::trunc) {
-        if (!out_) {
-            throw std::runtime_error("cannot write calibration state " + path);
+    explicit Writer(std::string path) : path_(std::move(path)), part_(path_ + ".part") {
+        fd_ = ::open(part_.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd_ < 0) {
+            throw std::runtime_error(os_error("cannot write calibration state", part_));
+        }
+        ::fcntl(fd_, F_NOCACHE, 1);
+        buffer_.reserve(kBuffer);
+    }
+    Writer(const Writer&) = delete;
+    Writer& operator=(const Writer&) = delete;
+    ~Writer() {
+        if (fd_ >= 0) {
+            ::close(fd_);
+            ::unlink(part_.c_str());
         }
     }
     void bytes(const void* data, size_t size) {
-        out_.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+        const auto* p = static_cast<const uint8_t*>(data);
+        while (size > 0) {
+            const size_t take = std::min(size, kBuffer - buffer_.size());
+            buffer_.insert(buffer_.end(), p, p + take);
+            p += take;
+            size -= take;
+            if (buffer_.size() == kBuffer) {
+                flush();
+            }
+        }
     }
     void u64(uint64_t value) { bytes(&value, sizeof(value)); }
     void i32(int32_t value) { bytes(&value, sizeof(value)); }
@@ -70,29 +123,102 @@ public:
             array(a);
         }
     }
-    void finish() {
-        out_.flush();
-        if (!out_) {
-            throw std::runtime_error("short write of calibration state");
+    void commit() {
+        flush();
+        if (::fcntl(fd_, F_FULLFSYNC) != 0 && ::fsync(fd_) != 0) {
+            throw std::runtime_error(os_error("cannot sync calibration state", part_));
         }
+        const int fd = fd_;
+        fd_ = -1;
+        if (::close(fd) != 0) {
+            ::unlink(part_.c_str());
+            throw std::runtime_error(os_error("cannot close calibration state", part_));
+        }
+        if (::rename(part_.c_str(), path_.c_str()) != 0) {
+            ::unlink(part_.c_str());
+            throw std::runtime_error(os_error("cannot rename calibration state", path_));
+        }
+        sync_parent(path_);
     }
 
 private:
-    std::ofstream out_;
+    static constexpr size_t kBuffer = size_t(8) << 20;
+
+    void flush() {
+        size_t done = 0;
+        while (done < buffer_.size()) {
+            const ssize_t n = ::write(fd_, buffer_.data() + done, buffer_.size() - done);
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            if (n <= 0) {
+                throw std::runtime_error(os_error("short write of calibration state", part_));
+            }
+            done += size_t(n);
+        }
+        buffer_.clear();
+    }
+
+    std::string path_;
+    std::string part_;
+    int fd_ = -1;
+    std::vector<uint8_t> buffer_;
 };
 
+// Reads that never pass the end of the file: every count and size is checked against the
+// bytes left before anything is allocated.
 class Reader {
 public:
-    explicit Reader(const std::string& path) : in_(path, std::ios::binary) {
-        if (!in_) {
-            throw std::runtime_error("cannot read calibration state " + path);
+    explicit Reader(const std::string& path) : path_(path) {
+        fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd_ < 0) {
+            throw std::runtime_error(os_error("cannot read calibration state", path));
+        }
+        struct stat info {};
+        if (::fstat(fd_, &info) != 0) {
+            ::close(fd_);
+            throw std::runtime_error(os_error("cannot stat calibration state", path));
+        }
+        ::fcntl(fd_, F_NOCACHE, 1);
+        left_ = uint64_t(info.st_size);
+    }
+    Reader(const Reader&) = delete;
+    Reader& operator=(const Reader&) = delete;
+    ~Reader() { ::close(fd_); }
+
+    uint64_t left() const { return left_; }
+
+    void bytes(void* data, uint64_t size) {
+        need(size);
+        auto* p = static_cast<uint8_t*>(data);
+        while (size > 0) {
+            const size_t take = size_t(std::min<uint64_t>(size, uint64_t(1) << 30));
+            const ssize_t n = ::pread(fd_, p, take, off_t(offset_));
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            if (n <= 0) {
+                throw std::runtime_error(os_error("cannot read calibration state", path_));
+            }
+            p += n;
+            size -= uint64_t(n);
+            offset_ += uint64_t(n);
+            left_ -= uint64_t(n);
         }
     }
-    void bytes(void* data, size_t size) {
-        in_.read(static_cast<char*>(data), static_cast<std::streamsize>(size));
-        if (!in_) {
-            throw std::runtime_error("truncated calibration state");
+    // Fail unless `size` bytes remain.
+    void need(uint64_t size) const {
+        if (size > left_) {
+            throw std::runtime_error("truncated calibration state " + path_);
         }
+    }
+    // A count of items that take at least `min_bytes` each.
+    uint64_t count(uint64_t min_bytes) {
+        const uint64_t n = u64();
+        if (min_bytes > 0 && n > left_ / min_bytes) {
+            throw std::runtime_error("calibration state count passes the end of " + path_);
+        }
+        return n;
     }
     uint64_t u64() {
         uint64_t v = 0;
@@ -111,19 +237,23 @@ public:
             throw std::runtime_error("calibration state array rank out of range");
         }
         mx::Shape shape(ndim);
-        size_t elements = 1;
+        uint64_t elements = 1;
         for (auto& dim : shape) {
             dim = i32();
-            if (dim < 0) {
-                throw std::runtime_error("calibration state array has a negative dimension");
+            if (dim < 0 || __builtin_mul_overflow(elements, uint64_t(dim), &elements)) {
+                throw std::runtime_error("calibration state array has an invalid shape");
             }
-            elements *= size_t(dim);
+        }
+        uint64_t expected = 0;
+        if (__builtin_mul_overflow(elements, uint64_t(mx::size_of(dtype)), &expected)) {
+            throw std::runtime_error("calibration state array has an invalid shape");
         }
         const uint64_t size = u64();
-        if (size != elements * mx::size_of(dtype)) {
+        if (size != expected) {
             throw std::runtime_error("calibration state array size does not match its shape");
         }
-        auto buffer = mx::allocator::malloc(std::max<size_t>(size, 1));
+        need(size);
+        auto buffer = mx::allocator::malloc(std::max<size_t>(size_t(size), 1));
         bytes(buffer.buffer().raw_ptr(), size);
         return Array(std::move(buffer), shape, dtype);
     }
@@ -134,29 +264,27 @@ public:
         return array();
     }
     std::vector<Array> arrays() {
-        const uint64_t count = u64();
-        if (count > (uint64_t(1) << 24)) {
-            throw std::runtime_error("calibration state array list too long");
-        }
+        // An array takes at least its dtype, rank and size fields.
+        const uint64_t n = count(16);
         std::vector<Array> list;
-        list.reserve(count);
-        for (uint64_t i = 0; i < count; ++i) {
+        list.reserve(n);
+        for (uint64_t i = 0; i < n; ++i) {
             list.push_back(array());
         }
         return list;
     }
     std::vector<uint8_t> blob() {
-        const uint64_t size = u64();
-        if (size > (uint64_t(1) << 40)) {
-            throw std::runtime_error("calibration state blob too large");
-        }
+        const uint64_t size = count(1);
         std::vector<uint8_t> out(size);
         bytes(out.data(), size);
         return out;
     }
 
 private:
-    std::ifstream in_;
+    std::string path_;
+    int fd_ = -1;
+    uint64_t offset_ = 0;
+    uint64_t left_ = 0;
 };
 
 // copy_planar_rows_into writes the main bytes, then the index bytes.
@@ -216,6 +344,10 @@ void run_layer(const Model& model, int layer, CalibWindowState& state, const Eng
     if (state.pools.size() != cfg.kv_sources.size()) {
         throw std::invalid_argument("calibration state does not match the model's KV sources");
     }
+    const bool reads_engram = cfg.has_engram(layer);
+    if (reads_engram && !engram) {
+        throw std::invalid_argument("layer " + std::to_string(layer) + " reads Engram and has no Engram inputs");
+    }
     Session session(cfg);
     for (size_t i = 0; i < state.pools.size(); ++i) {
         const auto& rows = state.pools[i];
@@ -237,15 +369,20 @@ void run_layer(const Model& model, int layer, CalibWindowState& state, const Eng
         probe = probe || (chunk_tap && chunk_tap->pass_a_only);
         ChunkState next = chunk;
         session.cursor = chunk.start;
+        const EngramBatchInput* inputs = reads_engram ? engram(c) : nullptr;
+        if (reads_engram && !inputs) {
+            throw std::invalid_argument("layer " + std::to_string(layer) + " has no Engram inputs for chunk " +
+                                        std::to_string(c));
+        }
         auto [h, pre_mix] = forward_prefill_layer(model, layer, chunk.h, chunk.pre_mix, session, next.shared,
-                                                  engram ? engram(c) : nullptr, plan, chunk_tap);
+                                                  inputs, plan, chunk_tap);
         next.h = std::move(h);
         next.pre_mix = std::move(pre_mix);
         eval_chunk(next, session);
         if (chunk_tap) {
             std::vector<Array> taps;
-            for (const auto* a : {&chunk_tap->x_ffn, &chunk_tap->indices, &chunk_tap->weighted_act,
-                                  &chunk_tap->expert_ids}) {
+            for (const auto* a : {&chunk_tap->x_ffn, &chunk_tap->indices, &chunk_tap->route_weights,
+                                  &chunk_tap->weighted_act, &chunk_tap->expert_ids}) {
                 if (*a) {
                     taps.push_back(**a);
                 }
@@ -310,7 +447,7 @@ void write_window(const CalibWindowState& state, const std::string& path) {
         out.u64(pool.index.size());
         out.bytes(pool.index.data(), pool.index.size());
     }
-    out.finish();
+    out.commit();
 }
 
 CalibWindowState read_window(const std::string& path) {
@@ -322,9 +459,10 @@ CalibWindowState read_window(const std::string& path) {
     }
     CalibWindowState state;
     state.next_layer = in.i32();
-    state.tokens.resize(in.u64());
+    state.tokens.resize(in.count(sizeof(int32_t)));
     in.bytes(state.tokens.data(), state.tokens.size() * sizeof(int32_t));
-    const uint64_t chunks = in.u64();
+    // A chunk takes at least its start, length, two arrays and the shared fields.
+    const uint64_t chunks = in.count(8 + 2 * 16 + 3 * 4 + 3 * 8 + 4);
     for (uint64_t c = 0; c < chunks; ++c) {
         ChunkState chunk;
         chunk.start = in.i32();
@@ -338,13 +476,22 @@ CalibWindowState read_window(const std::string& path) {
         chunk.shared.cand_blocks_by_row = in.arrays();
         chunk.shared.cand_by_row = in.arrays();
         chunk.shared.swa_valid_start = in.i32();
+        if (chunk.start < 0 || chunk.length <= 0 || uint64_t(chunk.start) + uint64_t(chunk.length) > state.tokens.size()) {
+            throw std::runtime_error("calibration state chunk lies outside its window");
+        }
         state.chunks.push_back(std::move(chunk));
     }
-    state.pools.resize(in.u64());
+    state.pools.resize(in.count(4 + 2 * 8));
     for (auto& pool : state.pools) {
         pool.rows = in.i32();
         pool.main = in.blob();
         pool.index = in.blob();
+        if (pool.rows < 0) {
+            throw std::runtime_error("calibration state pool has negative rows");
+        }
+    }
+    if (in.left() != 0) {
+        throw std::runtime_error(path + " has bytes after the calibration state");
     }
     return state;
 }
@@ -429,6 +576,421 @@ ExpertGrams expert_grams(const HessianTap& tap, int experts) {
     mx::eval(grams.h_in);
     mx::eval(grams.h_mid);
     return grams;
+}
+
+GramGroup gram_group(const Config& cfg, int first, int count) {
+    if (first < 0 || count <= 0 || first + count > cfg.moe_experts) {
+        throw std::invalid_argument("expert group out of range");
+    }
+    GramGroup group;
+    group.first = first;
+    group.count = count;
+    group.h_in = mx::zeros({count, cfg.hidden_size, cfg.hidden_size}, mx::float32);
+    group.h_mid = mx::zeros({count, cfg.moe_inter_dim, cfg.moe_inter_dim}, mx::float32);
+    group.samples.assign(size_t(count), 0);
+    mx::eval(group.h_in, group.h_mid);
+    return group;
+}
+
+void accumulate(GramGroup& group, const HessianTap& tap) {
+    if (!tap.x_ffn || !tap.indices || !tap.weighted_act || !tap.expert_ids) {
+        throw std::invalid_argument("the Hessian tap is incomplete");
+    }
+    auto indices = mx::astype(*tap.indices, mx::int32);
+    auto ids = mx::astype(*tap.expert_ids, mx::int32);
+    mx::eval(indices, ids);
+    const int n = indices.shape(0);
+    const int top_k = indices.shape(1);
+    const int32_t* routed = indices.data<int32_t>();
+    const int32_t* sorted = ids.data<int32_t>();
+    // Rows of x and of the weighted activations for each expert of the group. A padded slot
+    // points at an appended zero row.
+    std::vector<std::vector<int32_t>> x_rows(size_t(group.count));
+    for (int r = 0; r < n; ++r) {
+        for (int k = 0; k < top_k; ++k) {
+            const int e = routed[r * top_k + k] - group.first;
+            if (e >= 0 && e < group.count) {
+                x_rows[size_t(e)].push_back(r);
+            }
+        }
+    }
+    std::vector<std::vector<int32_t>> act_rows(size_t(group.count));
+    for (int i = 0; i < n * top_k; ++i) {
+        const int e = sorted[i] - group.first;
+        if (i > 0 && sorted[i] < sorted[i - 1]) {
+            throw std::runtime_error("weighted activations are not grouped by routed expert");
+        }
+        if (e >= 0 && e < group.count) {
+            act_rows[size_t(e)].push_back(i);
+        }
+    }
+    size_t widest = 0;
+    for (int e = 0; e < group.count; ++e) {
+        if (x_rows[size_t(e)].size() != act_rows[size_t(e)].size()) {
+            throw std::runtime_error("routes and weighted activations disagree");
+        }
+        widest = std::max(widest, x_rows[size_t(e)].size());
+        group.samples[size_t(e)] += int64_t(x_rows[size_t(e)].size());
+    }
+    if (widest == 0) {
+        return;
+    }
+    const int width = int(widest);
+    std::vector<int32_t> x_index(size_t(group.count) * widest, n);
+    std::vector<int32_t> act_index(size_t(group.count) * widest, n * top_k);
+    for (int e = 0; e < group.count; ++e) {
+        std::copy(x_rows[size_t(e)].begin(), x_rows[size_t(e)].end(), x_index.begin() + size_t(e) * widest);
+        std::copy(act_rows[size_t(e)].begin(), act_rows[size_t(e)].end(), act_index.begin() + size_t(e) * widest);
+    }
+    const auto padded = [](const Array& rows) {
+        auto f = mx::astype(rows, mx::float32);
+        return mx::concatenate({f, mx::zeros({1, f.shape(1)}, mx::float32)}, 0);
+    };
+    auto x = mx::take(padded(*tap.x_ffn), mx::array(x_index.data(), {group.count, width}, mx::int32), 0);
+    auto y = mx::take(padded(*tap.weighted_act), mx::array(act_index.data(), {group.count, width}, mx::int32), 0);
+    group.h_in = mx::add(group.h_in, mx::matmul(mx::transpose(x, {0, 2, 1}), x));
+    group.h_mid = mx::add(group.h_mid, mx::matmul(mx::transpose(y, {0, 2, 1}), y));
+    mx::eval(group.h_in, group.h_mid);
+}
+
+void gram_pass(const Model& model, int layer, CalibWindowState& state, const EngramForChunk& engram,
+               vf::precision::Plan plan, GramGroup& group) {
+    std::vector<HessianTap> taps(state.chunks.size());
+    for (auto& tap : taps) {
+        tap.pass_a_only = true;
+    }
+    run_layer(model, layer, state, engram, plan, [&](size_t c) { return &taps[c]; });
+    for (auto& tap : taps) {
+        accumulate(group, tap);
+        tap = HessianTap{};
+    }
+}
+
+namespace {
+
+namespace gq = vf::dsv41_gptq;
+
+// FP32 [count, rows, cols] of experts [first, first + count) of the bank `prefix`.
+Array dequantize_bank(const Weights& weights, const std::string& prefix, int first, int count) {
+    const auto& weight = weights.get(prefix + ".weight");
+    const auto slice = [&](const Array& a) {
+        auto start = mx::Shape(size_t(a.ndim()), 0);
+        auto stop = a.shape();
+        start[0] = first;
+        stop[0] = first + count;
+        return mx::slice(a, start, stop);
+    };
+    if (weight.dtype() == mx::float32 || weight.dtype() == mx::bfloat16 || weight.dtype() == mx::float16) {
+        return mx::astype(slice(weight), mx::float32);
+    }
+    const auto quant = weights.quant(prefix);
+    std::optional<Array> biases;
+    if (auto b = weights.biases(prefix)) {
+        biases = slice(*b);
+    }
+    return mx::dequantize(slice(weight), slice(weights.get(prefix + ".scales")), biases, quant.group_size, quant.bits,
+                          mode_name(weights.mode(prefix)), std::nullopt, mx::float32);
+}
+
+// Matrices [first, first + count) of `count` row-major [d, d] FP32 matrices at `data`.
+std::vector<float> matrices(const float* data, int d, int first, int count) {
+    const size_t size = size_t(d) * size_t(d);
+    return std::vector<float>(data + size_t(first) * size, data + size_t(first + count) * size);
+}
+
+struct BatchFactors {
+    gq::Prepared gate_up;
+    gq::Prepared down;
+};
+
+void add(LayerQuant& out, const std::string& name, const gq::Part& part, int first_row, int rows) {
+    const int batch = part.packed.shape(0);
+    const auto rows_of = [&](const Array& a) {
+        return mx::slice(a, {0, first_row - part.first_row, 0}, {batch, first_row - part.first_row + rows, a.shape(2)});
+    };
+    out.parts[name + ".weight"].push_back(mx::contiguous(rows_of(part.packed)));
+    out.parts[name + ".scales"].push_back(mx::contiguous(rows_of(part.scales)));
+    out.parts[name + ".biases"].push_back(mx::contiguous(rows_of(part.biases)));
+}
+
+}  // namespace
+
+void solve_group(const Model& model, int layer, const GramGroup& group, LayerQuant& out, int batch) {
+    const Config& cfg = model.config;
+    const int inter = cfg.moe_inter_dim;
+    const int hidden = cfg.hidden_size;
+    if (batch <= 0) {
+        throw std::invalid_argument("GPTQ batch must be positive");
+    }
+    if (model.weights.rotation(model.layer_key(layer) + ".ffn.experts")) {
+        throw std::invalid_argument("rotated expert banks cannot be calibrated");
+    }
+    const std::string ep = model.layer_key(layer) + ".ffn.experts";
+    const int batches = (group.count + batch - 1) / batch;
+    // The worker thread reads host memory only: a thread that calls MLX gets a stream of its
+    // own, so all MLX work stays on this thread.
+    const auto h_in = mx::contiguous(group.h_in);
+    const auto h_mid = mx::contiguous(group.h_mid);
+    mx::eval(h_in, h_mid);
+    const float* in = h_in.data<float>();
+    const float* mid = h_mid.data<float>();
+    const auto prepare = [&](int k) {
+        const int first = k * batch;
+        const int count = std::min(batch, group.count - first);
+        const std::vector<int64_t> samples(group.samples.begin() + first, group.samples.begin() + first + count);
+        return BatchFactors{gq::prepare(matrices(in, hidden, first, count), count, hidden, samples, false),
+                            gq::prepare(matrices(mid, inter, first, count), count, inter, samples, true)};
+    };
+    // Factors of batch k + 1 run on a CPU thread while the GPU sweeps batch k.
+    std::future<BatchFactors> next = std::async(std::launch::async, prepare, 0);
+    for (int k = 0; k < batches; ++k) {
+        BatchFactors factors = next.get();
+        if (k + 1 < batches) {
+            next = std::async(std::launch::async, prepare, k + 1);
+        }
+        const int first = group.first + k * batch;
+        const int count = std::min(batch, group.count - k * batch);
+        auto w1 = dequantize_bank(model.weights, ep + ".w1", first, count);
+        auto w3 = dequantize_bank(model.weights, ep + ".w3", first, count);
+        auto w2 = dequantize_bank(model.weights, ep + ".w2", first, count);
+        // Gate and up in one sweep: w1 and w3 at 2 bits, then w1 and w3 at 3 bits.
+        auto gate_up = mx::concatenate({w1, w3, w1, w3}, 1);
+        const auto gu = gq::solve(gate_up, factors.gate_up, gq::Options{2 * inter, 2, 3, false, true, false});
+        add(out, "gu2/w1", gu.parts[0], 0, inter);
+        add(out, "gu2/w3", gu.parts[0], inter, inter);
+        add(out, "gu3/w1", gu.parts[1], 2 * inter, inter);
+        add(out, "gu3/w3", gu.parts[1], 3 * inter, inter);
+        const auto down = gq::solve(w2, factors.down, gq::Options{0, 3, 3, true, true, false});
+        add(out, "base/w2", down.parts[0], 0, hidden);
+        for (auto path : factors.gate_up.factor.paths) {
+            ++out.paths[size_t(path)];
+        }
+        for (auto path : factors.down.factor.paths) {
+            ++out.paths[3 + size_t(path)];
+        }
+        for (auto& [name, parts] : out.parts) {
+            mx::eval(parts.back());
+        }
+    }
+}
+
+void finish(LayerQuant& quant) {
+    for (auto& [name, parts] : quant.parts) {
+        auto joined = parts.size() == 1 ? parts[0] : mx::concatenate(parts, 0);
+        joined = mx::contiguous(joined);
+        mx::eval(joined);
+        quant.tensors.insert_or_assign(name, std::move(joined));
+    }
+    quant.parts.clear();
+}
+
+namespace {
+
+// The FFN weights of `layer` with the routed experts of one candidate: gate and up from
+// `variant`, down from `base`.
+Weights candidate(const Model& model, int layer, const LayerQuant& quant, const std::string& variant) {
+    const std::string fp = model.layer_key(layer) + ".ffn.";
+    const std::string ep = fp + "experts";
+    Weights weights;
+    for (const auto& [name, tensor] : model.weights.tensors) {
+        if (name.starts_with(fp) && !name.starts_with(ep + ".")) {
+            weights.tensors.emplace(name, tensor);
+        }
+    }
+    weights.overrides = model.weights.overrides;
+    weights.modes = model.weights.modes;
+    weights.defaults = model.weights.defaults;
+    weights.default_mode = model.weights.default_mode;
+    for (const auto& [projection, from, bits] :
+         {std::tuple{"w1", variant, variant == "gu2" ? 2 : 3}, std::tuple{"w3", variant, variant == "gu2" ? 2 : 3},
+          std::tuple{"w2", std::string("base"), 3}}) {
+        const std::string prefix = ep + "." + projection;
+        for (const char* part : {"weight", "scales", "biases"}) {
+            weights.tensors.insert_or_assign(prefix + "." + part,
+                                             quant.tensors.at(from + "/" + projection + "." + part));
+        }
+        weights.overrides.insert_or_assign(prefix, Quant{gq::group_size, bits});
+        weights.modes.insert_or_assign(prefix, QuantMode::affine);
+    }
+    return weights;
+}
+
+double squared_error(const Array& a, const Array& b) {
+    auto d = mx::subtract(mx::astype(a, mx::float32), mx::astype(b, mx::float32));
+    return double(mx::sum(mx::multiply(d, d)).item<float>());
+}
+
+}  // namespace
+
+void advance(const Model& model, int layer, CalibWindowState& state, const EngramForChunk& engram,
+             vf::precision::Plan plan, const LayerQuant* quant, DeltaSums* delta) {
+    if (!delta) {
+        run_layer(model, layer, state, engram, plan);
+        return;
+    }
+    if (!quant || quant->tensors.empty()) {
+        throw std::invalid_argument("the candidate comparison needs the finished layer codes");
+    }
+    std::vector<HessianTap> taps(state.chunks.size());
+    run_layer(model, layer, state, engram, plan, [&](size_t c) { return &taps[c]; });
+    const Config& cfg = model.config;
+    const auto gu2 = candidate(model, layer, *quant, "gu2");
+    const auto gu3 = candidate(model, layer, *quant, "gu3");
+    const std::string fp = model.layer_key(layer) + ".ffn";
+    for (auto& tap : taps) {
+        const int n = tap.x_ffn->shape(0);
+        GateSelection sel{*tap.indices, *tap.route_weights};
+        auto teacher = moe_forward_routed(*tap.x_ffn, sel, model.weights, fp, cfg, false, n);
+        auto y2 = moe_forward_routed(*tap.x_ffn, sel, gu2, fp, cfg, false, n);
+        auto y3 = moe_forward_routed(*tap.x_ffn, sel, gu3, fp, cfg, false, n);
+        mx::eval(teacher, y2, y3);
+        delta->gu2 += squared_error(y2, teacher);
+        delta->gu3 += squared_error(y3, teacher);
+        delta->values += int64_t(teacher.size());
+        tap = HessianTap{};
+    }
+}
+
+namespace {
+
+void put_u32(std::vector<uint8_t>& out, uint32_t v) {
+    const auto* p = reinterpret_cast<const uint8_t*>(&v);
+    out.insert(out.end(), p, p + 4);
+}
+
+void put_f32(std::vector<uint8_t>& out, float v) {
+    uint32_t bits;
+    std::memcpy(&bits, &v, 4);
+    put_u32(out, bits);
+}
+
+Array log_probs(const Model& model, const ChunkState& chunk) {
+    auto logits = mx::astype(forward_readout(model, chunk.h, chunk.pre_mix), mx::float32);
+    return mx::subtract(logits, mx::logsumexp(logits, -1, true));
+}
+
+}  // namespace
+
+std::vector<uint8_t> top_records(const Model& model, const CalibWindowState& state) {
+    if (state.next_layer != model.config.num_layers) {
+        throw std::logic_error("the readout needs every layer to have run");
+    }
+    if (model.config.vocab_size <= kTopTokens) {
+        throw std::invalid_argument("the vocabulary is not larger than the top tokens kept");
+    }
+    std::vector<uint8_t> out;
+    for (const auto& chunk : state.chunks) {
+        auto logp = log_probs(model, chunk);
+        auto order = mx::argsort(mx::negative(logp), -1);
+        auto sorted = mx::take_along_axis(logp, order, -1);
+        const int rows = logp.shape(0);
+        const int vocab = logp.shape(1);
+        auto top_ids = mx::astype(mx::slice(order, {0, 0}, {rows, kTopTokens}), mx::uint32);
+        auto top = mx::slice(sorted, {0, 0}, {rows, kTopTokens});
+        auto tail = mx::slice(sorted, {0, kTopTokens}, {rows, vocab});
+        auto p = mx::exp(tail);
+        auto tail_prob = mx::sum(p, -1);
+        auto tail_neg_ent = mx::sum(mx::multiply(p, tail), -1);
+        top_ids = mx::contiguous(top_ids);
+        top = mx::contiguous(top);
+        mx::eval(top_ids, top, tail_prob, tail_neg_ent);
+        const auto* ids = top_ids.data<uint32_t>();
+        const auto* lp = top.data<float>();
+        for (int r = 0; r < rows; ++r) {
+            for (int k = 0; k < kTopTokens; ++k) {
+                put_u32(out, ids[size_t(r) * kTopTokens + k]);
+            }
+            for (int k = 0; k < kTopTokens; ++k) {
+                put_f32(out, lp[size_t(r) * kTopTokens + k]);
+            }
+            put_f32(out, tail_prob.data<float>()[r]);
+            put_f32(out, tail_neg_ent.data<float>()[r]);
+        }
+    }
+    return out;
+}
+
+void score_log_probs(const Array& logq, std::span<const uint8_t> teacher, StudentScores& out) {
+    if (logq.ndim() != 2) {
+        throw std::invalid_argument("student log probabilities must be [rows, vocab]");
+    }
+    const int rows = logq.shape(0);
+    const int vocab = logq.shape(1);
+    if (teacher.size() != size_t(rows) * kTopRecordBytes) {
+        throw std::invalid_argument("teacher records do not match the rows");
+    }
+    std::vector<int32_t> ids(size_t(rows) * kTopTokens);
+    std::vector<uint8_t> top_mask(size_t(rows) * size_t(vocab), 0);
+    for (int r = 0; r < rows; ++r) {
+        const uint8_t* rec = teacher.data() + size_t(r) * kTopRecordBytes;
+        for (int k = 0; k < kTopTokens; ++k) {
+            uint32_t id;
+            std::memcpy(&id, rec + 4 * k, 4);
+            if (id >= uint32_t(vocab)) {
+                throw std::invalid_argument("teacher token id out of range");
+            }
+            ids[size_t(r) * kTopTokens + k] = int32_t(id);
+            top_mask[size_t(r) * vocab + id] = 1;
+        }
+    }
+    auto mask = mx::array(reinterpret_cast<const bool*>(top_mask.data()), {rows, vocab}, mx::bool_);
+    auto q_top = mx::take_along_axis(logq, mx::array(ids.data(), {rows, kTopTokens}, mx::int32), -1);
+    // The tail stays in the log domain: its probability can be below the FP32 range.
+    const auto minus_inf = mx::array(-std::numeric_limits<float>::infinity());
+    auto log_q_tail = mx::logsumexp(mx::where(mask, minus_inf, logq), -1);
+    auto q_min = mx::min(mx::where(mask, mx::array(std::numeric_limits<float>::infinity()), logq), -1);
+    auto student_top = mx::astype(mx::slice(mx::argsort(mx::negative(logq), -1), {0, 0}, {rows, 5}), mx::int32);
+    q_top = mx::contiguous(q_top);
+    student_top = mx::contiguous(student_top);
+    mx::eval(q_top, log_q_tail, q_min, student_top);
+    for (int r = 0; r < rows; ++r) {
+        const uint8_t* rec = teacher.data() + size_t(r) * kTopRecordBytes;
+        float lp[kTopTokens];
+        std::memcpy(lp, rec + 4 * kTopTokens, sizeof(lp));
+        float tail_prob, tail_neg_ent;
+        std::memcpy(&tail_prob, rec + 8 * kTopTokens, 4);
+        std::memcpy(&tail_neg_ent, rec + 8 * kTopTokens + 4, 4);
+        double top_terms = 0;
+        for (int k = 0; k < kTopTokens; ++k) {
+            const double p = std::exp(double(lp[k]));
+            top_terms += p * (double(lp[k]) - double(q_top.data<float>()[size_t(r) * kTopTokens + k]));
+        }
+        const double pt = tail_prob;
+        const double log_qt = log_q_tail.data<float>()[r];
+        const double tail_bucket = pt > 0 ? pt * (std::log(pt) - log_qt) : 0.0;
+        const double tail_upper = pt > 0 ? double(tail_neg_ent) - pt * double(q_min.data<float>()[r]) : 0.0;
+        // Rounding can push the divergence of two nearly equal rows just below zero.
+        out.bucket += std::max(0.0, top_terms + tail_bucket);
+        out.upper += std::max(0.0, top_terms + tail_upper);
+        const int32_t* st = student_top.data<int32_t>() + size_t(r) * 5;
+        const int32_t* tt = ids.data() + size_t(r) * kTopTokens;
+        out.top1 += st[0] == tt[0];
+        for (int i = 0; i < 5; ++i) {
+            for (int j = 0; j < 5; ++j) {
+                out.top5 += tt[i] == st[j];
+            }
+        }
+        ++out.rows;
+    }
+}
+
+void score(const Model& model, const CalibWindowState& state, std::span<const uint8_t> teacher, StudentScores& out) {
+    if (state.next_layer != model.config.num_layers) {
+        throw std::logic_error("the readout needs every layer to have run");
+    }
+    size_t total_rows = 0;
+    for (const auto& chunk : state.chunks) {
+        total_rows += size_t(chunk.length);
+    }
+    if (teacher.size() != total_rows * kTopRecordBytes) {
+        throw std::invalid_argument("teacher records do not match the window");
+    }
+    size_t record = 0;
+    for (const auto& chunk : state.chunks) {
+        const size_t bytes = size_t(chunk.length) * kTopRecordBytes;
+        score_log_probs(log_probs(model, chunk), teacher.subspan(record, bytes), out);
+        record += bytes;
+    }
 }
 
 }  // namespace vf::dsv41::calib

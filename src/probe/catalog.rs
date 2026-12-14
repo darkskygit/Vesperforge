@@ -775,7 +775,7 @@ fn gptq(groups: &mut Vec<Group>) {
                     ("down_order", json!("act")),
                 ]),
                 bytes: 0,
-                flops: batch * (factor + 2 * sweep),
+                flops: batch * (factor + sweep),
                 metric: Metric::Compute,
             }],
         });

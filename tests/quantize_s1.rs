@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use vesperforge::{
     deepseek41_loader::DeepSeek41Manifest,
     moss_lora::{hex_sha256, sha256_bytes},
-    quantize::{self, Command, Options, Point, Source, Stop, Target},
+    quantize::{self, Command, Options, Point, Recipe, Source, Stop, Target},
 };
 
 // ---------------------------------------------------------------------------------------
@@ -642,15 +642,19 @@ fn command_line_checks() {
     assert!(error(&["--model", "m", "--out", "x", "--in-place"]).contains("exactly one of --out or --in-place"));
     assert!(error(&["--repo", "a/b", "--in-place"]).contains("only with --model"));
     assert!(error(&["--repo", "a", "--out", "x"]).contains("OWNER/NAME"));
-    for calibrated in [&["--bpw", "3.0"][..], &["--target-memory-gib", "200"], &["--recipe", "oqh"], &["--calib", "c.jsonl"], &["--calib-tokens", "1000"]] {
+    for calibrated in [&["--bpw", "3.0"][..], &["--calib", "c.jsonl"], &["--calib-tokens", "1000"], &["--verify"]] {
         let mut args = vec!["--model", "m", "--out", "x"];
         args.extend_from_slice(calibrated);
-        assert!(error(&args).contains("not available yet"), "{calibrated:?}");
-        args.push("--dry-run");
-        assert!(options(&args).dry_run);
+        assert!(error(&args).contains("needs --recipe oqe"), "{calibrated:?}");
     }
-    assert!(error(&["--model", "m", "--out", "x", "--bpw", "3", "--target-memory-gib", "2", "--dry-run"]).contains("not both"));
-    assert!(error(&["--model", "m", "--out", "x", "--recipe", "q4"]).contains("oqe or oqh"));
+    assert!(error(&["--model", "m", "--out", "x", "--recipe", "oqe"]).contains("needs --calib"));
+    let oqe = options(&["--model", "m", "--out", "x", "--recipe", "oqe", "--calib", "c.jsonl", "--bpw", "2.5", "--verify"]);
+    assert_eq!(
+        (oqe.calibration.recipe, oqe.calibration.bpw, oqe.calibration.calib_tokens, oqe.calibration.verify),
+        (Recipe::Oqe, 2.5, 1 << 20, true)
+    );
+    assert_eq!(options(&["--model", "m", "--out", "x", "--recipe", "lossless"]).calibration.recipe, Recipe::Lossless);
+    assert!(error(&["--model", "m", "--out", "x", "--recipe", "q4"]).contains("lossless or oqe"));
     let with_env = quantize::parse_args(
         ["--repo", "a/b", "--out", "x"].map(Into::into),
         |name| (name == "HF_ENDPOINT").then(|| "http://mirror.example".to_owned()).or_else(|| (name == "HF_TOKEN").then(|| "hf_fictional".to_owned())),

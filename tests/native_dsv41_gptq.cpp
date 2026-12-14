@@ -19,6 +19,10 @@
 //       natural groups bound from the unquantized weights, codes back in natural order
 //   S3  round-to-nearest experts (no samples, zero Hessian) equal the baseline bit for bit,
 //       in both orders
+//   F2  Hessians with a NaN or an infinity off the diagonal fall back to round to nearest
+//       with a finite factor, and factoring twice in parallel gives the same bits
+//   S4  a width that is not a multiple of 128 runs 64-column panels with the same bounds,
+//       and solving from `prepare` equals solving from the Hessians bit for bit
 
 #include "deepseek41_gptq.hpp"
 
@@ -278,6 +282,54 @@ void s3_round_to_nearest() {
     }
 }
 
+void f2_overflow_and_repeat() {
+    std::printf("== F2 non-finite Hessians, repeated parallel factor\n");
+    const int d = 128;
+    auto batch = hessians(d);
+    // Experts 3 and 4 take samples and a NaN or an infinity in one symmetric pair.
+    batch.h = std::vector<float>(batch.h.begin(), batch.h.begin() + size_t(3) * d * d);
+    for (float bad : {NAN, INFINITY}) {
+        auto h = correlated(d, 16, 5);
+        h[size_t(70) * d + 9] = bad;
+        h[size_t(9) * d + 70] = bad;
+        batch.h.insert(batch.h.end(), h.begin(), h.end());
+    }
+    batch.samples[3] = 4096;
+    const auto first = gq::inverse_factor(batch.h, 5, d, batch.samples);
+    const auto second = gq::inverse_factor(batch.h, 5, d, batch.samples);
+    bool finite = true;
+    for (float x : first.u) {
+        finite = finite && std::isfinite(x);
+    }
+    std::printf("   NaN expert path %d, infinity expert path %d, factors finite %d\n", int(first.paths[3]),
+                int(first.paths[4]), int(finite));
+    CHECK(finite, "a factor has a non-finite entry");
+    CHECK(first.paths[3] == gq::Path::rtn && first.paths[4] == gq::Path::rtn, "non-finite experts took paths %d %d",
+          int(first.paths[3]), int(first.paths[4]));
+    CHECK(first.u == second.u && first.paths == second.paths, "parallel factor is not repeatable");
+}
+
+void s4_narrow_panels() {
+    std::printf("== S4 64-column panels and prepared factors\n");
+    const int d = 192;
+    const auto batch = hessians(d);
+    auto w = weights(5, 64, d, 41);
+    for (bool act_order : {false, true}) {
+        gq::Options options{act_order ? 0 : 32, act_order ? 3 : 2, 3, act_order, true, true};
+        const auto gptq = gq::solve(w, batch.h, batch.samples, options);
+        const auto prepared = gq::prepare(batch.h, 5, d, batch.samples, act_order);
+        const auto again = gq::solve(w, prepared, options);
+        options.feedback = false;
+        const auto rtn = gq::solve(w, batch.h, batch.samples, options);
+        check_recorded(act_order ? "d=192 act order" : "d=192", gptq);
+        ratios(act_order ? "d=192 act order" : "d=192", w, gptq, rtn, batch.h, gptq.paths);
+        for (size_t p = 0; p < gptq.parts.size(); ++p) {
+            CHECK(bit_mismatches(gq::dequantize(gptq.parts[p]), gq::dequantize(again.parts[p])) == 0,
+                  "act order %d part %zu: prepared solve differs", int(act_order), p);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -287,6 +339,8 @@ int main() {
         s1_gate_up();
         s2_down_act_order();
         s3_round_to_nearest();
+        f2_overflow_and_repeat();
+        s4_narrow_panels();
     } catch (const std::exception& error) {
         CHECK(false, "exception: %s", error.what());
     }

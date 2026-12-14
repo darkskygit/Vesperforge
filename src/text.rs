@@ -917,6 +917,143 @@ unsafe extern "C" fn deepseek_engram_start_deferred(reader: *const c_void) -> bo
     }
 }
 
+/// A DeepSeek-V4.1 model that holds the tensors the caller loads and no others, for the
+/// layer by layer passes of `vesperforge quantize`. Engram reads go through the checkpoint's
+/// own tables.
+pub(crate) struct DeepSeekLayerHost {
+    native: NonNull<c_void>,
+    manifest: DeepSeek41Manifest,
+    pinned_files: BTreeMap<PathBuf, PinnedShard>,
+    _engram: Box<DeepSeekEngram>,
+}
+
+impl DeepSeekLayerHost {
+    pub(crate) fn open(path: &Path) -> Result<Self, TextError> {
+        let pinned = DeepSeek41Manifest::inspect_pinned(path, false).map_err(|err| file_error(path, err))?;
+        let manifest = pinned.manifest;
+        let pinned_files = pinned.files;
+        manifest.config.validate_native_geometry().map_err(|err| file_error(path, err))?;
+        let native_context = i32::try_from(manifest.config.max_position_embeddings)
+            .map_err(|_| TextError::context_limit("DeepSeek context exceeds native index range".into()))?;
+        let ratios: Vec<i32> = manifest.config.compress_ratios[..manifest.config.num_hidden_layers]
+            .iter()
+            .map(|&ratio| i32::try_from(ratio))
+            .collect::<Result<_, _>>()
+            .map_err(|err| file_error(path, err))?;
+        let tokenizer_path = path.join("tokenizer.json");
+        let image_token_id = manifest.config.image_token_id();
+        let hasher = DeepSeek41EngramHasher::from_tokenizer_cancellable(
+            &tokenizer_path,
+            manifest.config.vocab_size,
+            manifest.config.engram_compressed_vocab_size,
+            None,
+        )
+        .map_err(|err| file_error(&tokenizer_path, err))?
+        .with_image_token_id(image_token_id);
+        let engram = Box::new(DeepSeekEngram::open_pinned_with_hasher(path, &manifest, &pinned_files, hasher)?);
+        let mut native = std::ptr::null_mut();
+        native_call(|err, cap| unsafe {
+            vf_dsv41_model_new(native_context, ratios.as_ptr(), ratios.len(), false, image_token_id as i32,
+                               &mut native, err, cap)
+        })?;
+        let host = Self {
+            native: NonNull::new(native).expect("successful DeepSeek model creation"),
+            manifest,
+            pinned_files,
+            _engram: engram,
+        };
+        for key in host.manifest.tensors().keys() {
+            if let Some(projection) = key.strip_suffix(".scales")
+                && let Some(spec) = host.manifest.quantization(projection)
+            {
+                let name = cstring(projection.as_bytes())?;
+                native_call(|err, cap| unsafe {
+                    vf_text_quantization(host.native.as_ptr(), name.as_ptr(), spec.group_size, spec.bits,
+                                         spec.mode.code(), err, cap)
+                })?;
+            }
+        }
+        unsafe {
+            vf_dsv41_finish(host.native.as_ptr(), (&*host._engram as *const DeepSeekEngram).cast(),
+                            deepseek_engram_read, deepseek_engram_start_deferred, 0, 0);
+        }
+        Ok(host)
+    }
+
+    pub(crate) fn manifest(&self) -> &DeepSeek41Manifest {
+        &self.manifest
+    }
+
+    pub(crate) fn native(&self) -> *mut c_void {
+        self.native.as_ptr()
+    }
+
+    /// Load the tensors whose keys `keep` accepts, with the MXFP8 attention output the
+    /// engine adopts for each loaded layer.
+    pub(crate) fn load(&self, keep: impl Fn(&str) -> bool) -> Result<(), TextError> {
+        let mut shards = BTreeMap::<PathBuf, Vec<(String, String)>>::new();
+        for (key, tensor) in self.manifest.tensors() {
+            if keep(key) {
+                shards.entry(tensor.path.clone()).or_default().push((key.clone(), tensor.name.clone()));
+            }
+        }
+        // VESPERFORGE_DSV41_WOA8=0 keeps BF16 attention output projections, as in serving.
+        let woa8_enabled = env::var_os("VESPERFORGE_DSV41_WOA8").is_none_or(|v| v != "0");
+        for (file, tensors) in shards {
+            let Some(shard) = self.pinned_files.get(&file) else {
+                return Err(TextError::other(format!("unpinned DeepSeek shard {}", file.display())));
+            };
+            let filename = cstring(file.as_os_str().as_bytes())?;
+            let names = tensors.iter().map(|(_, name)| cstring(name.as_bytes())).collect::<Result<Vec<_>, _>>()?;
+            let keys = tensors.iter().map(|(key, _)| cstring(key.as_bytes())).collect::<Result<Vec<_>, _>>()?;
+            let names_ptr: Vec<_> = names.iter().map(|v| v.as_ptr()).collect();
+            let keys_ptr: Vec<_> = keys.iter().map(|v| v.as_ptr()).collect();
+            native_call(|err, cap| unsafe {
+                vf_dsv41_load_shard(self.native.as_ptr(), shard.file.as_raw_fd(), filename.as_ptr(),
+                                    names_ptr.as_ptr(), keys_ptr.as_ptr(), keys.len(), err, cap)
+            })?;
+            if !woa8_enabled {
+                continue;
+            }
+            for (key, _) in &tensors {
+                let Some(layer) = key
+                    .strip_prefix("layers.")
+                    .and_then(|rest| rest.strip_suffix(".attn.wo_a.weight"))
+                    .and_then(|n| n.parse::<usize>().ok())
+                else {
+                    continue;
+                };
+                let tensor = &self.manifest.tensors()[key];
+                let mut bytes = vec![0; tensor.bytes() as usize];
+                crate::weight_digest::read_exact_aligned_at(&shard.file, tensor.range.start, &mut bytes)
+                    .map_err(|err| file_error(&tensor.path, err))?;
+                let Some(encoded) = self.manifest.woa8_reencode_layer(layer, &bytes, tensor.shape[0], tensor.shape[1])
+                else {
+                    continue;
+                };
+                let mut adopted = false;
+                native_call(|err, cap| unsafe {
+                    vf_dsv41_try_woa8(self.native.as_ptr(), layer as i32, encoded.weight_codes().as_ptr(),
+                                      encoded.scale_codes().as_ptr(), &mut adopted, err, cap)
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Drop the tensors whose keys start with `prefix` and release their memory.
+    pub(crate) fn unload(&self, prefix: &str) -> Result<(), TextError> {
+        let prefix = cstring(prefix.as_bytes())?;
+        native_call(|err, cap| unsafe { vf_dsv41_calib_unload(self.native.as_ptr(), prefix.as_ptr(), err, cap) })
+    }
+}
+
+impl Drop for DeepSeekLayerHost {
+    fn drop(&mut self) {
+        unsafe { vf_text_model_free(self.native.as_ptr()) }
+    }
+}
+
 struct PleTableMeta {
     disk_bytes: u64,
     repacked_bytes: u64,
@@ -8343,6 +8480,7 @@ unsafe extern "C" {
         model: *mut c_void, layer: i32, codes: *const u8, exponents: *const u8,
         adopted: *mut bool, error: *mut c_char, capacity: usize,
     ) -> i32;
+    fn vf_dsv41_calib_unload(model: *mut c_void, prefix: *const c_char, error: *mut c_char, capacity: usize) -> i32;
     fn vf_dsv41_finish(
         model: *mut c_void, reader: *const c_void, read: DeepSeekEngramRead,
         start_deferred: unsafe extern "C" fn(*const c_void) -> bool, weight_digest: u64, config_digest: u64,

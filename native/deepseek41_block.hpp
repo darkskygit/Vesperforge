@@ -704,6 +704,7 @@ struct HessianTap {
     bool pass_a_only = false;
     std::optional<Array> x_ffn;         // BF16 [N, hidden], the router and w1/w3 input
     std::optional<Array> indices;       // [N, top_k] routed expert of each token
+    std::optional<Array> route_weights; // FP32 [N, top_k] routing weight of each of those
     std::optional<Array> weighted_act;  // BF16 [N * top_k, inter], the w2 input in expert order
     std::optional<Array> expert_ids;    // [N * top_k] expert of each weighted_act row, ascending
 };
@@ -842,6 +843,7 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
     if (tap) {
         tap->x_ffn = x_ffn;
         tap->indices = combined.indices;
+        tap->route_weights = combined.weights;
     }
     auto ffn_out = moe_forward_routed(x_ffn, combined, weights, lp + ".ffn", cfg, exact_lanes,
                                       min_lane_len, tap);

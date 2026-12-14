@@ -83,6 +83,9 @@ pub(crate) struct JournalState {
     pub done: BTreeMap<String, OutputFile>,
     /// Source shards that no later step reads and that the run deleted or let go.
     pub released: BTreeSet<String>,
+    /// Committed step outputs that a calibrated recipe replaced and deleted.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub replaced: BTreeSet<String>,
     pub phase: Phase,
 }
 

@@ -4,13 +4,17 @@
 // of 64 columns with BF16 scales and biases, from FP32 weights and one input Hessian per
 // expert.
 //
-// The CPU factors each damped Hessian with Accelerate (AMX). The Cholesky factor of the
-// reversed matrix A = J H J (J reverses the order) gives the upper factor U of the inverse
-// with U^T U = H^-1 as J L^-1 J, so a factorization and a triangular inverse replace the
-// explicit inverse and its second factorization. The GPU then sweeps the columns in panels
-// of 128: one kernel quantizes a panel row by row, rounding each group's scale and bias to
-// BF16 before it quantizes, and spreads every column's error over the rest of the panel.
-// One batched matmul applies the panel's error to the remaining columns.
+// The CPU factors each damped Hessian with Accelerate (AMX), one expert per thread. The
+// Cholesky factor of the reversed matrix A = J H J (J reverses the order) gives the upper
+// factor U of the inverse with U^T U = H^-1 as J L^-1 J, so a factorization and a triangular
+// inverse replace the explicit inverse and its second factorization. A factor with a
+// non-finite entry takes the next damping step. `prepare` returns the factors of a batch,
+// so a caller can factor the next batch while the GPU sweeps this one.
+//
+// The GPU sweeps the columns in panels of 128, or 64 when the width is not a multiple of
+// 128: one kernel quantizes a panel row by row, rounding each group's scale and bias to BF16
+// before it quantizes, and spreads every column's error over the rest of the panel. One
+// batched matmul applies the panel's error to the remaining columns.
 //
 // Rows below `split` take `lo_bits`, the others `hi_bits`, so the 2- and 3-bit candidates
 // of gate and up share one factor and one sweep. With `act_order` the columns are solved
@@ -53,7 +57,27 @@ struct Factor {
 };
 
 // Upper factors of the damped inverse Hessians. `h` holds `batch` row-major [d, d] matrices.
+// Experts factor in parallel on the CPU. A factor with a non-finite entry takes the next
+// damping step.
 Factor inverse_factor(const std::vector<float>& h, int batch, int d, const std::vector<int64_t>& samples);
+
+// Factors and column order of one batch, computed on the CPU. `prepare` can run for the next
+// batch while the GPU sweeps the current one.
+struct Prepared {
+    int batch = 0;
+    int d = 0;
+    bool act_order = false;
+    // False for `identity`: the sweep then skips the error feedback.
+    bool feedback = true;
+    std::vector<int32_t> perm;  // [batch, d] solve order of the columns
+    Factor factor;              // of the Hessians in that order
+};
+
+Prepared prepare(const std::vector<float>& h, int batch, int d, const std::vector<int64_t>& samples,
+                 bool act_order);
+
+// Round to nearest with the same group rule (U = I). Act order needs the Hessians for the order.
+Prepared identity(int batch, int d, const std::vector<float>* act_order_h);
 
 struct Timings {
     double factor_ms = 0;
@@ -67,7 +91,8 @@ struct Options {
     int lo_bits = 2;
     int hi_bits = 3;
     bool act_order = false;
-    // False gives the round-to-nearest baseline with the same group rule.
+    // False gives the round-to-nearest baseline with the same group rule. Only the solve from
+    // Hessians reads it. A solve from `Prepared` follows `Prepared::feedback`.
     bool feedback = true;
     // Keep the dequantized values the sweep used, in natural column order.
     bool record = false;
@@ -89,9 +114,15 @@ struct Result {
     std::vector<mx::array> recorded;
 };
 
-// Quantize `w` (float32 [batch, rows, d]) against `h` (`batch` row-major [d, d] Hessians).
+// Quantize `w` ([batch, rows, d], cast to float32) against `h` (`batch` row-major [d, d]
+// Hessians). The width needs a multiple of 64: panels take 128 columns, or 64 when the width
+// is not a multiple of 128.
 Result solve(const mx::array& w, const std::vector<float>& h, const std::vector<int64_t>& samples,
              const Options& options, Timings* timings = nullptr);
+
+// The same with factors from `prepare` or `identity`. `Prepared::feedback` decides the
+// error feedback.
+Result solve(const mx::array& w, const Prepared& prepared, const Options& options, Timings* timings = nullptr);
 
 // `mx::dequantize` of one part, float32 [batch, rows, d].
 mx::array dequantize(const Part& part);

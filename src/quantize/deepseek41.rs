@@ -70,8 +70,28 @@ pub(crate) struct Step {
     pub bytes: u64,
 }
 
-/// Bits of each packed projection by output prefix, for the `config.json` layouts.
-pub(crate) type Layouts = BTreeMap<String, u32>;
+/// The packing of one projection, for its `config.json` entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Layout {
+    pub group_size: u32,
+    pub bits: u32,
+    pub mode: &'static str,
+}
+
+impl Layout {
+    /// MXFP4 or MXFP8 in groups of 32.
+    pub(crate) fn mx(bits: u32) -> Self {
+        Self { group_size: MX as u32, bits, mode: if bits == 4 { "mxfp4" } else { "mxfp8" } }
+    }
+
+    /// MLX affine in groups of 64.
+    pub(crate) fn affine(bits: u32) -> Self {
+        Self { group_size: 64, bits, mode: "affine" }
+    }
+}
+
+/// The packing of each packed projection by output prefix.
+pub(crate) type Layouts = BTreeMap<String, Layout>;
 
 fn bytes_of(dtype: &str, shape: &[usize]) -> u64 {
     let size = match dtype {
@@ -186,7 +206,7 @@ pub(crate) fn plan(config: &[u8], shards: &[ShardInfo]) -> Result<(Vec<Step>, La
                             spec: scales,
                             recipe: Recipe::RowScales { start: scale.start, rows, cols: cols / MX },
                         });
-                        layouts.insert(out_stem, 8);
+                        layouts.insert(out_stem, Layout::mx(8));
                     }
                 }
                 "F8_E8M0" => return Err(err("exponents without a weight")),
@@ -215,7 +235,7 @@ pub(crate) fn plan(config: &[u8], shards: &[ShardInfo]) -> Result<(Vec<Step>, La
             text.insert(spec.name.clone(), OutTensor { spec, recipe: Recipe::Copy(members.values().map(|(w, _)| (w.start, w.end)).collect()) });
             let spec = TensorSpec { name: format!("{stem}.scales"), dtype: "U8", shape: vec![count, rows, cols / MX], bytes: (count * rows * cols / MX) as u64 };
             text.insert(spec.name.clone(), OutTensor { spec, recipe: Recipe::Copy(members.values().map(|(_, s)| (s.start, s.end)).collect()) });
-            layouts.insert(stem, 4);
+            layouts.insert(stem, Layout::mx(4));
         }
         for (kind, tensors, output) in [
             (StepKind::Vision, vision, format!("vision-{}", shard.name)),
@@ -249,7 +269,7 @@ pub(crate) fn plan(config: &[u8], shards: &[ShardInfo]) -> Result<(Vec<Step>, La
 }
 
 /// The static name of a SafeTensors dtype the output may carry.
-fn dtype_name(dtype: &str) -> Result<&'static str, String> {
+pub(crate) fn dtype_name(dtype: &str) -> Result<&'static str, String> {
     Ok(match dtype {
         "BF16" => "BF16",
         "F16" => "F16",
@@ -362,9 +382,11 @@ pub(crate) fn output_config(raw: &[u8], layouts: &Layouts) -> Result<Vec<u8>, St
     let mut quantization = serde_json::Map::new();
     quantization.insert("group_size".into(), MX.into());
     quantization.insert("bits".into(), 8.into());
-    for (prefix, bits) in layouts {
-        let mode = if *bits == 4 { "mxfp4" } else { "mxfp8" };
-        quantization.insert(prefix.clone(), serde_json::json!({"group_size": MX, "bits": bits, "mode": mode}));
+    for (prefix, layout) in layouts {
+        quantization.insert(
+            prefix.clone(),
+            serde_json::json!({"group_size": layout.group_size, "bits": layout.bits, "mode": layout.mode}),
+        );
     }
     object.insert("quantization".into(), serde_json::Value::Object(quantization));
     serde_json::to_vec_pretty(&config).map_err(|err| err.to_string())

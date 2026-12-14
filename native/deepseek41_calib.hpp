@@ -21,12 +21,25 @@
 // chunks of the window run in order. `CalibWindowState` holds the rest and writes to and
 // reads from a deterministic binary file, so a calibration run can keep one window state
 // per layer step on disk.
+//
+// One layer of the calibrated 2/3-bit recipe runs in three passes over the windows:
+//
+//   A  for each group of experts, the routed inputs of every training window add up into
+//      FP32 Gram matrices, and the GPTQ solver turns the group into 2-bit and 3-bit gate and
+//      up projections and a 3-bit down projection
+//   B  every window advances by the layer. On the evaluation windows the MoE output of the
+//      2-bit and the 3-bit candidates is compared with the teacher's. The difference of the
+//      two errors ranks the layers that keep 3-bit gate and up projections.
+//   R  after the last layer, the teacher's top 128 log probabilities of the evaluation rows
+//      are kept for the student check.
 
 #include "deepseek41.hpp"
 
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <map>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -64,7 +77,8 @@ using EngramForChunk = std::function<const EngramBatchInput*(size_t chunk)>;
 // A tap for one chunk, or null.
 using TapForChunk = std::function<HessianTap*(size_t chunk)>;
 
-// Run `layer` over every chunk of the window. `model` needs that layer's tensors only.
+// Run `layer` over every chunk of the window. `model` needs that layer's tensors only. A
+// layer that reads Engram throws std::invalid_argument without Engram inputs for a chunk.
 void run_layer(const Model& model, int layer, CalibWindowState& state, const EngramForChunk& engram,
                vf::precision::Plan plan, const TapForChunk& tap = {});
 
@@ -72,7 +86,10 @@ void run_layer(const Model& model, int layer, CalibWindowState& state, const Eng
 // Needs the final norm and the head.
 std::vector<Array> readout(const Model& model, const CalibWindowState& state);
 
+// Write `path` through `path.part` with F_NOCACHE, F_FULLFSYNC and a rename, then sync the
+// directory, so a crash leaves the old file or the new one.
 void write_window(const CalibWindowState& state, const std::string& path);
+// Every count and size in the file is checked against the file size before it is used.
 CalibWindowState read_window(const std::string& path);
 
 // A model that holds only the tensors whose names start with one of `prefixes`, with the
@@ -88,5 +105,68 @@ struct ExpertGrams {
     std::vector<int64_t> samples;
 };
 ExpertGrams expert_grams(const HessianTap& tap, int experts);
+
+// FP32 Gram matrices of experts [first, first + count), summed over the taps added so far.
+struct GramGroup {
+    int first = 0;
+    int count = 0;
+    Array h_in{0.0f};   // [count, hidden, hidden]
+    Array h_mid{0.0f};  // [count, inter, inter]
+    std::vector<int64_t> samples;
+};
+GramGroup gram_group(const Config& cfg, int first, int count);
+// Add the routes of one tapped chunk to the experts of `group`.
+void accumulate(GramGroup& group, const HessianTap& tap);
+// Pass A of `layer` over the chunks of a window. The window is unchanged.
+void gram_pass(const Model& model, int layer, CalibWindowState& state, const EngramForChunk& engram,
+               vf::precision::Plan plan, GramGroup& group);
+
+// GPTQ codes of one layer's routed experts, group after group, in expert order. Tensor names
+// are `<variant>/<projection>.<weight|scales|biases>`: `gu2/w1` and `gu2/w3` (2 bits),
+// `gu3/w1` and `gu3/w3` (3 bits) and `base/w2` (3 bits), MLX affine in groups of 64.
+struct LayerQuant {
+    std::map<std::string, std::vector<Array>> parts;
+    std::map<std::string, Array> tensors;  // after `finish`
+    // Experts by solver path (GPTQ, damped, round to nearest), gate/up then down.
+    std::array<int64_t, 6> paths{};
+};
+// Quantize the experts of `group` from the teacher bank of `layer`. The CPU factors batch
+// k + 1 while the GPU sweeps batch k.
+void solve_group(const Model& model, int layer, const GramGroup& group, LayerQuant& out, int batch);
+void finish(LayerQuant& quant);
+
+// Squared MoE output errors of both candidates against the teacher, summed.
+struct DeltaSums {
+    double gu2 = 0;
+    double gu3 = 0;
+    int64_t values = 0;
+};
+// Pass B: run `layer` over the window. With `delta`, also compare the candidates of `quant`
+// on every chunk.
+void advance(const Model& model, int layer, CalibWindowState& state, const EngramForChunk& engram,
+             vf::precision::Plan plan, const LayerQuant* quant, DeltaSums* delta);
+
+// One teacher row of the evaluation readout: the top 128 token ids, their log
+// probabilities, the probability of the other tokens and their sum of p log p.
+inline constexpr int kTopTokens = 128;
+inline constexpr size_t kTopRecordBytes = kTopTokens * 8 + 8;
+std::vector<uint8_t> top_records(const Model& model, const CalibWindowState& state);
+
+// Student scores against the teacher records of the same rows.
+//   bucket: KL over the 128 teacher tokens and one bucket for the rest, a lower bound of
+//           the full KL divergence
+//   upper:  the same terms with the rest bounded by the student's smallest tail log
+//           probability, an upper bound of the full KL divergence
+struct StudentScores {
+    double bucket = 0;
+    double upper = 0;
+    int64_t top1 = 0;  // rows whose argmax matches
+    int64_t top5 = 0;  // teacher top 5 tokens found in the student top 5
+    int64_t rows = 0;
+};
+void score(const Model& model, const CalibWindowState& state, std::span<const uint8_t> teacher, StudentScores& out);
+// The same for FP32 student log probabilities [rows, vocab] and the teacher records of
+// those rows.
+void score_log_probs(const Array& logq, std::span<const uint8_t> teacher, StudentScores& out);
 
 }  // namespace vf::dsv41::calib

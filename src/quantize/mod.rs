@@ -6,9 +6,10 @@
 //! deleted (`--in-place`) or let go (a fetched shard) only after every step that reads it is
 //! committed. Rerunning the same command after a crash continues from the first step the
 //! journal does not hold. The finished output passes the loader's own manifest check before
-//! one `rename` puts it in place. The lossless DeepSeek-V4.1-Flash repack is the only recipe.
-//! Calibrated low-bit recipes build on this pipeline.
+//! one `rename` puts it in place. The default recipe is the lossless DeepSeek-V4.1-Flash
+//! repack. `--recipe oqe` calibrates 2/3-bit routed experts on top of it (`calibrate`).
 
+pub(crate) mod calibrate;
 pub(crate) mod deepseek41;
 pub(crate) mod journal;
 pub(crate) mod source;
@@ -32,13 +33,17 @@ use crate::moss_lora::{hex_sha256, sha256_bytes};
 
 const HELP: &str = "Usage: vesperforge quantize (--model PATH | --repo OWNER/NAME[@REV]) (--out DIR | --in-place)
                            [--reuse-engram DIR] [--dry-run] [--fresh]
-                           [--recipe oqe|oqh] [--bpw FLOAT | --target-memory-gib N]
-                           [--calib PATH] [--calib-tokens N]
+                           [--recipe lossless|oqe] [--calib PATH] [--calib-tokens N]
+                           [--bpw FLOAT] [--verify]
 
 Converts the official DeepSeek-V4.1-Flash checkpoint into the layout Vesperforge loads.
 Dense FP8 weights become MXFP8, attention output weights become BF16 and the FP4 routed
 experts become stacked MXFP4 banks, all bit for bit. Engram tables move to engram/ without
 a copy. A rerun of the same command after an interruption continues where it stopped.
+
+--recipe oqe then calibrates the routed experts to MLX affine 2 and 3 bits with GPTQ on a
+text corpus, one layer at a time. Every down projection takes 3 bits. Gate and up take 3
+bits in the layers where that lowers the MoE output error most, and 2 bits elsewhere.
 
 Options:
       --model PATH         Read a local checkpoint directory
@@ -51,8 +56,16 @@ Options:
       --reuse-engram DIR   Take Engram shards from DIR instead of fetching or copying them
       --dry-run            Print the plan, disk and memory budget, and write nothing
       --fresh              Discard an unfinished run of this target and start over
-      --recipe, --bpw, --target-memory-gib, --calib, --calib-tokens
-                           Calibrated low-bit quantization (not available yet)
+      --recipe lossless|oqe
+                           The lossless repack (default), or calibrated 2/3-bit experts
+      --calib PATH         Calibration corpus for oqe: JSON lines with a \"text\" field
+                           (.jsonl) or plain text
+      --calib-tokens N     Calibration tokens to use (default 1048576). The last
+                           windows only score the candidates.
+      --bpw FLOAT          Bits per routed expert weight, scales and biases included
+                           (default 3.0: 3-bit gate and up in a quarter of the layers)
+      --verify             Score the result against the teacher on the evaluation windows
+                           and write quantize_report.json into the output
   -h, --help               Show this help";
 
 const CHUNK_BYTES: u64 = 64 * 1024 * 1024;
@@ -69,24 +82,28 @@ pub enum Target {
     InPlace,
 }
 
-/// Calibrated quantization settings, accepted now so the command line does not change
-/// when they take effect.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Calibration {
-    pub recipe: Option<String>,
-    pub bpw: Option<f64>,
-    pub target_memory_gib: Option<f64>,
-    pub calib: Option<PathBuf>,
-    pub calib_tokens: Option<u64>,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Recipe {
+    /// The bit-exact repack.
+    #[default]
+    Lossless,
+    /// Calibrated MLX affine 2/3-bit routed experts.
+    Oqe,
 }
 
-impl Calibration {
-    fn requested(&self) -> bool {
-        self.recipe.is_some()
-            || self.bpw.is_some()
-            || self.target_memory_gib.is_some()
-            || self.calib.is_some()
-            || self.calib_tokens.is_some()
+/// Settings of the calibrated recipe.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Calibration {
+    pub recipe: Recipe,
+    pub calib: Option<PathBuf>,
+    pub calib_tokens: u64,
+    pub bpw: f64,
+    pub verify: bool,
+}
+
+impl Default for Calibration {
+    fn default() -> Self {
+        Self { recipe: Recipe::Lossless, calib: None, calib_tokens: 1 << 20, bpw: 3.0, verify: false }
     }
 }
 
@@ -183,6 +200,7 @@ pub fn parse_args(
     let mut in_place = false;
     let mut reuse_engram = None;
     let mut calibration = Calibration::default();
+    let mut calibrated = Vec::new();
     let mut dry_run = false;
     let mut fresh = false;
     let value = |args: &mut dyn Iterator<Item = OsString>, flag: &str| {
@@ -201,29 +219,24 @@ pub fn parse_args(
             "--dry-run" => dry_run = true,
             "--fresh" => fresh = true,
             "--recipe" => {
-                let recipe = text(value(&mut args, &flag)?, &flag)?;
-                if !matches!(recipe.as_str(), "oqe" | "oqh") {
-                    return Err(format!("--recipe must be oqe or oqh, not {recipe}"));
-                }
-                calibration.recipe = Some(recipe);
+                calibration.recipe = match text(value(&mut args, &flag)?, &flag)?.as_str() {
+                    "lossless" => Recipe::Lossless,
+                    "oqe" => Recipe::Oqe,
+                    other => return Err(format!("--recipe must be lossless or oqe, not {other}")),
+                };
             }
             "--bpw" => {
                 let bpw: f64 = text(value(&mut args, &flag)?, &flag)?.parse().map_err(|_| "--bpw needs a number")?;
                 if !(bpw.is_finite() && bpw > 0.0) {
                     return Err("--bpw must be positive".into());
                 }
-                calibration.bpw = Some(bpw);
+                calibration.bpw = bpw;
+                calibrated.push("--bpw");
             }
-            "--target-memory-gib" => {
-                let gib: f64 = text(value(&mut args, &flag)?, &flag)?
-                    .parse()
-                    .map_err(|_| "--target-memory-gib needs a number")?;
-                if !(gib.is_finite() && gib > 0.0) {
-                    return Err("--target-memory-gib must be positive".into());
-                }
-                calibration.target_memory_gib = Some(gib);
+            "--calib" => {
+                calibration.calib = Some(PathBuf::from(value(&mut args, &flag)?));
+                calibrated.push("--calib");
             }
-            "--calib" => calibration.calib = Some(PathBuf::from(value(&mut args, &flag)?)),
             "--calib-tokens" => {
                 let tokens = text(value(&mut args, &flag)?, &flag)?
                     .parse()
@@ -231,13 +244,22 @@ pub fn parse_args(
                 if tokens == 0 {
                     return Err("--calib-tokens needs a positive integer".into());
                 }
-                calibration.calib_tokens = Some(tokens);
+                calibration.calib_tokens = tokens;
+                calibrated.push("--calib-tokens");
+            }
+            "--verify" => {
+                calibration.verify = true;
+                calibrated.push("--verify");
             }
             other => return Err(format!("unknown quantize option {other} (see --help)")),
         }
     }
-    if calibration.bpw.is_some() && calibration.target_memory_gib.is_some() {
-        return Err("pass --bpw or --target-memory-gib, not both".into());
+    match calibration.recipe {
+        Recipe::Lossless if !calibrated.is_empty() => {
+            return Err(format!("{} needs --recipe oqe", calibrated.join(", ")));
+        }
+        Recipe::Oqe if calibration.calib.is_none() => return Err("--recipe oqe needs --calib PATH".into()),
+        _ => {}
     }
     let source = match (model, repo) {
         (Some(path), None) => Source::Model(path),
@@ -261,11 +283,6 @@ pub fn parse_args(
         (None, true) => return Err("--in-place works only with --model".into()),
         _ => return Err("pass exactly one of --out or --in-place".into()),
     };
-    if calibration.requested() && !dry_run {
-        return Err("calibrated quantization (--recipe, --bpw, --target-memory-gib, --calib, --calib-tokens) \
-                    is not available yet. Without these options the run repacks losslessly."
-            .into());
-    }
     let mut options = Options::new(source, target);
     options.reuse_engram = reuse_engram;
     options.calibration = calibration;
@@ -323,9 +340,10 @@ fn gib(bytes: u64) -> String {
 }
 
 fn plan_fingerprint(options: &Options, source: &str) -> String {
+    // The lossless repack only. A calibration keeps its own settings in its journal, so a
+    // rerun with other calibration settings reuses the repack.
     let plan = serde_json::json!({
         "tool": concat!("vesperforge ", env!("CARGO_PKG_VERSION")),
-        "recipe": "lossless",
         "source": source,
         "in_place": options.target == Target::InPlace,
         "reuse_engram": options.reuse_engram.as_ref().map(|path| path.display().to_string()),
@@ -372,9 +390,6 @@ pub fn run(options: &Options, log: &mut dyn Write) -> Result<Report, String> {
     if options.dry_run {
         return dry_run(options, &target, &work, log);
     }
-    if options.calibration.requested() {
-        return Err("calibrated quantization is not available yet".into());
-    }
     let _lock = WorkLock::acquire(&work)?;
     let mut journal = Journal::load(&work)?;
     if options.fresh {
@@ -385,7 +400,7 @@ pub fn run(options: &Options, log: &mut dyn Write) -> Result<Report, String> {
         {
             return Err("this in-place run already deleted or moved source files, so it can only resume (drop --fresh)".into());
         }
-        for entry in ["out", ".src", journal::JOURNAL] {
+        for entry in ["out", ".src", "oqe", journal::JOURNAL] {
             let path = work.join(entry);
             let _ = if path.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
         }
@@ -457,6 +472,21 @@ pub fn run(options: &Options, log: &mut dyn Write) -> Result<Report, String> {
     };
     let out = work.join("out");
     fs::create_dir_all(out.join("engram")).map_err(|err| format!("{}: {err}", out.display()))?;
+    let calibration = &options.calibration;
+    let settings = match (calibration.recipe, calibration.calib.as_deref()) {
+        (Recipe::Oqe, Some(calib)) => Some(calibrate::Settings {
+            calib,
+            tokens: calibration.calib_tokens,
+            bpw: calibration.bpw,
+            verify: calibration.verify,
+        }),
+        (Recipe::Oqe, None) => return Err("--recipe oqe needs --calib PATH".into()),
+        (Recipe::Lossless, _) => None,
+    };
+    // A corpus that cannot calibrate stops the run before any source shard is let go.
+    if let Some(settings) = &settings {
+        calibrate::preflight(&source, &out, settings)?;
+    }
     writer::write_atomic(&out.join(journal::INCOMPLETE), b"").map_err(|err| err.to_string())?;
     journal::remove_parts(&out)?;
 
@@ -466,7 +496,7 @@ pub fn run(options: &Options, log: &mut dyn Write) -> Result<Report, String> {
     }
     let mut report = Report { target: target.clone(), ..Report::default() };
     for (index, step) in steps.iter().enumerate() {
-        if journal.state.done.contains_key(&step.output) {
+        if journal.state.done.contains_key(&step.output) || journal.state.replaced.contains(&step.output) {
             report.steps_skipped += 1;
         } else {
             let engram_dest = matches!(source, ShardSource::Hf(_))
@@ -540,8 +570,17 @@ pub fn run(options: &Options, log: &mut dyn Write) -> Result<Report, String> {
         }
     }
 
-    options.stop.check(&Point::Finalizing)?;
-    finalize(&source, &out)?;
+    match &settings {
+        None => {
+            calibrate::abandon(&work, &out)?;
+            options.stop.check(&Point::Finalizing)?;
+            finalize(&source, &out)?;
+        }
+        Some(settings) => {
+            calibrate::run(options, settings, &source, &work, &out, &mut journal, log)?;
+            options.stop.check(&Point::Finalizing)?;
+        }
+    }
     journal.state.phase = Phase::Swapping;
     journal.save()?;
     let swapped = swap(options, &target, &work, &journal)?;
@@ -553,31 +592,43 @@ pub fn run(options: &Options, log: &mut dyn Write) -> Result<Report, String> {
 /// Write the index, `config.json` and the extra files, then check the output with the
 /// loader's manifest.
 fn finalize(source: &ShardSource, out: &Path) -> Result<(), String> {
-    for name in source.extra_files() {
-        source.copy_extra(name, &out.join(name))?;
-    }
-    let mut weight_map = BTreeMap::new();
-    let mut layouts = deepseek41::Layouts::new();
-    let mut total = 0u64;
     let mut names: Vec<String> = fs::read_dir(out)
         .map_err(|err| err.to_string())?
         .filter_map(|entry| entry.ok().map(|entry| entry.file_name().to_string_lossy().into_owned()))
         .filter(|name| name.ends_with(".safetensors"))
         .collect();
     names.sort();
-    for name in &names {
+    write_index(source, out, &names)
+}
+
+/// Write the extra files, the index of the shards `names` and `config.json` with the layout
+/// of every packed projection, then check the output with the loader's manifest.
+fn write_index(source: &ShardSource, out: &Path, names: &[String]) -> Result<(), String> {
+    for name in source.extra_files() {
+        source.copy_extra(name, &out.join(name))?;
+    }
+    let mut weight_map = BTreeMap::new();
+    let mut layouts = deepseek41::Layouts::new();
+    let mut total = 0u64;
+    for name in names {
         let path = out.join(name);
         let size = fs::metadata(&path).map_err(|err| err.to_string())?.len();
         let header = source::parse_header(name, &read_header(&path)?, size)?;
         for (tensor, info) in &header.tensors {
-            weight_map.insert(tensor.clone(), name.clone());
+            if let Some(other) = weight_map.insert(tensor.clone(), name.clone()) {
+                return Err(format!("{tensor} is in both {other} and {name}"));
+            }
             total += info.end - info.start;
             if let Some(stem) = tensor.strip_suffix(".scales")
-                && info.dtype == "U8"
                 && let Some(weight) = header.tensors.get(&format!("{stem}.weight"))
                 && let (Some(&words), Some(&groups)) = (weight.shape.last(), info.shape.last())
             {
-                layouts.insert(stem.to_owned(), (words * 32 / (groups * 32)) as u32);
+                let layout = match info.dtype.as_str() {
+                    "U8" => deepseek41::Layout::mx((words * 32 / (groups * 32)) as u32),
+                    "BF16" => deepseek41::Layout::affine((words * 32 / (groups * 64)) as u32),
+                    _ => continue,
+                };
+                layouts.insert(stem.to_owned(), layout);
             }
         }
     }
@@ -701,10 +752,20 @@ fn dry_run(options: &Options, target: &Path, work: &Path, log: &mut dyn Write) -
         writeln!(log, "fetch: {} once, in {} range requests", gib(source_bytes), source_bytes.div_ceil(options.chunk_bytes)).ok();
     }
     writeln!(log, "recipe: lossless repack ({} MXFP8 and {} MXFP4 projections)",
-        layouts.values().filter(|&&bits| bits == 8).count(),
-        layouts.values().filter(|&&bits| bits == 4).count()).ok();
-    if options.calibration.requested() {
-        writeln!(log, "calibration: not available yet, the run would refuse these options").ok();
+        layouts.values().filter(|layout| layout.bits == 8).count(),
+        layouts.values().filter(|layout| layout.bits == 4).count()).ok();
+    if options.calibration.recipe == Recipe::Oqe {
+        let layers = serde_json::from_slice::<serde_json::Value>(source.config())
+            .ok()
+            .and_then(|config| {
+                config["text_config"]["num_hidden_layers"].as_u64().or_else(|| config["num_hidden_layers"].as_u64())
+            })
+            .unwrap_or(0) as usize;
+        writeln!(log, "then oqe: up to {} calibration tokens, {} bits per routed expert weight, 3-bit gate and up in {} of {layers} layers{}",
+            options.calibration.calib_tokens, options.calibration.bpw,
+            calibrate::kept_layers(options.calibration.bpw, layers),
+            if options.calibration.verify { ", verified" } else { "" }).ok();
+        writeln!(log, "oqe disk: the lossless repack stays in the work directory until the calibrated layers replace it").ok();
     }
     writeln!(log, "output: {} ({} in engram/)", gib(output_bytes),
         gib(steps.iter().filter(|step| step.kind == StepKind::Engram).map(|step| step.bytes).sum())).ok();

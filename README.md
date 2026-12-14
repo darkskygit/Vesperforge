@@ -673,7 +673,28 @@ vesperforge quantize --model ~/models/DeepSeek-V4.1-Flash-1214 --in-place
 The lossless output of DeepSeek-V4.1-Flash-1214 takes about 477 GiB on disk:
 288 GiB of main shards that stay resident and 189 GiB of Engram tables that
 stream from disk. It does not fit a 256 GB Mac, which needs the calibrated
-low-bit recipes.
+recipe.
+
+`--recipe oqe --calib corpus.jsonl` calibrates the routed experts to MLX
+affine 2 and 3 bits in groups of 64 after the lossless repack, one layer at a
+time, so only one layer's weights are resident. The corpus is JSON lines with
+a `"text"` field (`.jsonl`) or plain text, tokenized with the checkpoint's
+tokenizer, and `--calib-tokens` (default 1048576) sets how much of it runs in
+windows of up to 4096 tokens. GPTQ quantizes each group of experts against
+Gram matrices of its routed inputs on the training windows. Every down
+projection takes 3 bits. Gate and up take 3 bits in the layers where the 3-bit
+candidate lowers the MoE output error on the evaluation windows (the last
+sixteenth) the most, and 2 bits elsewhere. `--bpw` (default 3.0) counts bits
+per routed expert weight with scales and biases and sets how many layers keep
+3 bits: a quarter of them at 3.0. Each layer becomes
+`model-layer-LL-base.safetensors` with its other tensors and the down
+projection, plus a 2-bit or 3-bit gate and up file. `--verify` runs the result
+over the evaluation windows and writes `quantize_report.json`: the KL
+divergence to the teacher over its top 128 tokens and one bucket for the rest
+(`kld_top128_tail_bucket`, a lower bound), an upper bound of the full KL
+divergence (`kld_strict_upper_bound`), top 1 agreement, top 5 recall and the
+gain of each layer. The lossless repack stays in the work directory until the
+calibrated layers replace it, so the run needs room for both.
 
 The run stages its output in `<target>.vf-quantize.work/` on the same volume
 and commits each finished shard to a journal there. Run the same command again
@@ -682,9 +703,13 @@ every output that reads it is durable, so the peak disk use stays near the size
 of the checkpoint, and the original weights are gone afterwards. The output
 passes the loader's checkpoint check before one `rename` puts it in place.
 `--reuse-engram DIR` takes the Engram shards from DIR instead of fetching them,
-and `--dry-run` prints the steps with the disk and memory budget. Calibrated
-low-bit recipes (`--recipe`, `--bpw`, `--target-memory-gib`, `--calib`) are
-not available yet and stop the run with an error.
+and `--dry-run` prints the steps with the disk and memory budget. An
+interrupted calibrated run continues from the first layer its journal does not
+hold and writes the same bytes. The run checks the corpus before it touches a
+source shard. A rerun with other calibration settings or another corpus keeps
+the lossless repack and calibrates again, until the calibrated layers have
+replaced it. `--verify` scores the result before the lossless layers go, and a
+non-finite score stops the run with them in place.
 
 ## Repository layout
 

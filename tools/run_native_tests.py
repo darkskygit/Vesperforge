@@ -169,7 +169,8 @@ def discover() -> list[Suite]:
         inlined = {p.name for p in included if p.parent == NATIVE.resolve()}
         sources = [s for s in dict.fromkeys(sources) if s not in inlined]
         if "text.cpp" in inlined or "text.cpp" in sources:
-            for dependency in ("deepseek41.cpp", "bailing.cpp", "inkling2.cpp", "ernie55.cpp"):
+            for dependency in ("deepseek41.cpp", "deepseek41_calib.cpp", "deepseek41_gptq.cpp", "bailing.cpp",
+                               "inkling2.cpp", "ernie55.cpp"):
                 if dependency not in sources and dependency not in inlined:
                     sources.append(dependency)
         suites.append(Suite(

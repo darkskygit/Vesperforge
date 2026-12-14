@@ -7,6 +7,8 @@
 #define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
 
+#include <dispatch/dispatch.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -76,7 +78,7 @@ inline void vf_group_params(P values, float qmax, thread float& scale, thread fl
 }
 )metal";
 
-// One panel of 128 columns. A threadgroup of 32 threads holds 32 rows in threadgroup
+// One panel of P (128, or 64 for widths that are not a multiple of 128) columns. A threadgroup of 32 threads holds 32 rows in threadgroup
 // memory and each thread sweeps its row. Template MODE 0 binds a group's scale and bias at
 // its first column from the current values, MODE 1 reads them through `gidx`. The error of
 // column j, scaled by 1 / U[j, j], updates columns k > j of the panel with U[j, k].
@@ -100,10 +102,10 @@ const mx::fast::CustomKernelFunction& panel_kernel() {
         const uint D = meta[1];
         const uint split = meta[2];
         const uint G = uint(pscale_shape[2]);
-        threadgroup float tile[32][129];
-        for (uint i = lane; i < 32u * 128u; i += 32u) {
-            const uint rr = i / 128u;
-            const uint kk = i % 128u;
+        threadgroup float tile[32][P + 1];
+        for (uint i = lane; i < 32u * uint(P); i += 32u) {
+            const uint rr = i / uint(P);
+            const uint kk = i % uint(P);
             const uint row = row0 + rr;
             tile[rr][kk] = row < R ? w[(size_t(e) * R + row) * width + kk] : 0.0f;
         }
@@ -114,14 +116,14 @@ const mx::fast::CustomKernelFunction& panel_kernel() {
         }
         const float qmax = float((1u << (r < split ? meta[3] : meta[4])) - 1u);
         const size_t ubase = size_t(e) * D * D;
-        const size_t out = (size_t(e) * R + r) * 128u;
+        const size_t out = (size_t(e) * R + r) * uint(P);
         float scale = 1.0f;
         float bias = 0.0f;
-        for (uint j = 0; j < 128u; ++j) {
+        for (uint j = 0; j < uint(P); ++j) {
             if (MODE == 0) {
                 if ((j & 63u) == 0u) {
                     vf_group_params(&tile[lane][j], qmax, scale, bias);
-                    const size_t g = (size_t(e) * R + r) * 2u + (j >> 6);
+                    const size_t g = (size_t(e) * R + r) * uint(P / 64) + (j >> 6);
                     gscale[g] = vf_bf16_bits(scale);
                     gbias[g] = vf_bf16_bits(bias);
                 }
@@ -140,7 +142,7 @@ const mx::fast::CustomKernelFunction& panel_kernel() {
             if (RECORD) {
                 deq[out + j] = value;
             }
-            for (uint k = j + 1u; k < 128u; ++k) {
+            for (uint k = j + 1u; k < uint(P); ++k) {
                 tile[lane][k] -= error * u[ujj + (k - j)];
             }
         }
@@ -229,6 +231,79 @@ std::vector<int> descending_diagonal(const float* h, int d) {
 
 }  // namespace
 
+namespace {
+
+// Factor one expert into `ue` with the [d, d] work buffer `work`, so experts factor in
+// parallel. Nothing here allocates or throws: it runs inside a C callback.
+void factor_expert(const float* he, float* ue, float* work, int d, int64_t samples, Path& path, float& damped) {
+    double trace = 0;
+    for (int i = 0; i < d; ++i) {
+        trace += he[size_t(i) * d + i];
+    }
+    const double mean = trace / d;
+    if (samples > 0 && mean > 1e-30 && std::isfinite(mean)) {
+        float* a = work;
+        for (size_t step = 0; step < std::size(damping); ++step) {
+            const float lambda = float(damping[step] * mean);
+            // Column-major A = J H J + lambda I. A is symmetric, so only the order of
+            // rows and columns matters.
+            for (int j = 0; j < d; ++j) {
+                const float* src = he + size_t(d - 1 - j) * d;
+                float* col = a + size_t(j) * d;
+                for (int i = 0; i < d; ++i) {
+                    col[i] = src[d - 1 - i];
+                }
+                col[j] += lambda;
+            }
+            const __LAPACK_int n = d;
+            __LAPACK_int info = 0;
+            spotrf_("L", &n, a, &n, &info);
+            if (info != 0) {
+                continue;
+            }
+            strtri_("L", "N", &n, a, &n, &info);
+            if (info != 0) {
+                continue;
+            }
+            // A factor that overflowed takes the next damping step.
+            bool finite = true;
+            for (int j = 0; j < d && finite; ++j) {
+                const float* col = a + size_t(j) * d;
+                for (int i = j; i < d; ++i) {
+                    finite = finite && std::isfinite(col[i]);
+                }
+            }
+            if (!finite) {
+                continue;
+            }
+            // U(i, j) = M(d-1-i, d-1-j) for j >= i, with M = L^-1 in the lower triangle
+            // of the column-major buffer. Tiles of 64 keep both sides in cache.
+            constexpr int tile = 64;
+            for (int i0 = 0; i0 < d; i0 += tile) {
+                for (int j0 = i0 - i0 % tile; j0 < d; j0 += tile) {
+                    for (int j = j0; j < std::min(d, j0 + tile); ++j) {
+                        const float* col = a + size_t(d - 1 - j) * d;
+                        for (int i = i0; i < std::min({d, i0 + tile, j + 1}); ++i) {
+                            ue[size_t(i) * d + j] = col[d - 1 - i];
+                        }
+                    }
+                }
+            }
+            path = step == 0 ? Path::gptq : Path::damped;
+            damped = damping[step];
+            return;
+        }
+    }
+    std::fill(ue, ue + size_t(d) * d, 0.0f);
+    for (int i = 0; i < d; ++i) {
+        ue[size_t(i) * d + i] = 1.0f;
+    }
+    path = Path::rtn;
+    damped = 0.0f;
+}
+
+}  // namespace
+
 Factor inverse_factor(const std::vector<float>& h, int batch, int d, const std::vector<int64_t>& samples) {
     if (h.size() != size_t(batch) * d * d || samples.size() != size_t(batch)) {
         throw std::invalid_argument("Hessian batch does not match its shape");
@@ -237,128 +312,131 @@ Factor inverse_factor(const std::vector<float>& h, int batch, int d, const std::
     factor.u.assign(size_t(batch) * d * d, 0.0f);
     factor.paths.assign(batch, Path::rtn);
     factor.damping.assign(batch, 0.0f);
-    std::vector<float> a(size_t(d) * d);
+    // Each expert factors on its own thread. LAPACK calls on disjoint buffers are thread safe.
+    // The work buffers exist before the callbacks run, so no allocation fails inside them.
+    std::vector<float> scratch(size_t(batch) * d * d);
+    struct Work {
+        const float* h;
+        float* u;
+        float* scratch;
+        const int64_t* samples;
+        Path* paths;
+        float* damping;
+        int d;
+    } work{h.data(), factor.u.data(), scratch.data(), samples.data(), factor.paths.data(), factor.damping.data(), d};
+    dispatch_apply_f(size_t(batch), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &work,
+                     [](void* context, size_t e) {
+                         auto& w = *static_cast<Work*>(context);
+                         const size_t offset = e * size_t(w.d) * w.d;
+                         factor_expert(w.h + offset, w.u + offset, w.scratch + offset, w.d, w.samples[e], w.paths[e],
+                                       w.damping[e]);
+                     });
+    return factor;
+}
+
+Prepared prepare(const std::vector<float>& h, int batch, int d, const std::vector<int64_t>& samples,
+                 bool act_order) {
+    Prepared prepared;
+    prepared.batch = batch;
+    prepared.d = d;
+    prepared.act_order = act_order;
+    prepared.perm.resize(size_t(batch) * d);
+    if (!act_order) {
+        for (int e = 0; e < batch; ++e) {
+            std::iota(prepared.perm.begin() + size_t(e) * d, prepared.perm.begin() + size_t(e + 1) * d, 0);
+        }
+        prepared.factor = inverse_factor(h, batch, d, samples);
+        return prepared;
+    }
+    std::vector<float> permuted(h.size());
     for (int e = 0; e < batch; ++e) {
         const float* he = h.data() + size_t(e) * d * d;
-        float* ue = factor.u.data() + size_t(e) * d * d;
-        double trace = 0;
+        const auto order = descending_diagonal(he, d);
+        float* pe = permuted.data() + size_t(e) * d * d;
         for (int i = 0; i < d; ++i) {
-            trace += he[size_t(i) * d + i];
-        }
-        const double mean = trace / d;
-        bool solved = false;
-        if (samples[e] > 0 && mean > 1e-30 && std::isfinite(mean)) {
-            for (size_t step = 0; step < std::size(damping) && !solved; ++step) {
-                const float lambda = float(damping[step] * mean);
-                // Column-major A = J H J + lambda I. A is symmetric, so only the order of
-                // rows and columns matters.
-                for (int j = 0; j < d; ++j) {
-                    const float* src = he + size_t(d - 1 - j) * d;
-                    float* col = a.data() + size_t(j) * d;
-                    for (int i = 0; i < d; ++i) {
-                        col[i] = src[d - 1 - i];
-                    }
-                    col[j] += lambda;
-                }
-                const __LAPACK_int n = d;
-                __LAPACK_int info = 0;
-                spotrf_("L", &n, a.data(), &n, &info);
-                if (info != 0) {
-                    continue;
-                }
-                strtri_("L", "N", &n, a.data(), &n, &info);
-                if (info != 0) {
-                    continue;
-                }
-                // U(i, j) = M(d-1-i, d-1-j) for j >= i, with M = L^-1 in the lower triangle
-                // of the column-major buffer. Tiles of 64 keep both sides in cache.
-                constexpr int tile = 64;
-                for (int i0 = 0; i0 < d; i0 += tile) {
-                    for (int j0 = i0 - i0 % tile; j0 < d; j0 += tile) {
-                        for (int j = j0; j < std::min(d, j0 + tile); ++j) {
-                            const float* col = a.data() + size_t(d - 1 - j) * d;
-                            for (int i = i0; i < std::min({d, i0 + tile, j + 1}); ++i) {
-                                ue[size_t(i) * d + j] = col[d - 1 - i];
-                            }
-                        }
-                    }
-                }
-                factor.paths[e] = step == 0 ? Path::gptq : Path::damped;
-                factor.damping[e] = damping[step];
-                solved = true;
-            }
-        }
-        if (!solved) {
-            std::fill(ue, ue + size_t(d) * d, 0.0f);
-            for (int i = 0; i < d; ++i) {
-                ue[size_t(i) * d + i] = 1.0f;
+            prepared.perm[size_t(e) * d + i] = order[i];
+            for (int j = 0; j < d; ++j) {
+                pe[size_t(i) * d + j] = he[size_t(order[i]) * d + order[j]];
             }
         }
     }
-    return factor;
+    prepared.factor = inverse_factor(permuted, batch, d, samples);
+    return prepared;
 }
 
 Result solve(const mx::array& w_in, const std::vector<float>& h, const std::vector<int64_t>& samples,
              const Options& options, Timings* timings) {
-    if (w_in.ndim() != 3 || w_in.dtype() != mx::float32) {
-        throw std::invalid_argument("GPTQ weights must be float32 [batch, rows, d]");
+    if (w_in.ndim() != 3) {
+        throw std::invalid_argument("GPTQ weights must be [batch, rows, d]");
     }
+    const auto start = std::chrono::steady_clock::now();
+    Prepared prepared;
+    if (options.feedback) {
+        prepared = prepare(h, w_in.shape(0), w_in.shape(2), samples, options.act_order);
+    } else {
+        prepared = identity(w_in.shape(0), w_in.shape(2), options.act_order ? &h : nullptr);
+    }
+    if (timings) {
+        timings->factor_ms += since_ms(start);
+    }
+    return solve(w_in, prepared, options, timings);
+}
+
+Prepared identity(int batch, int d, const std::vector<float>* act_order_h) {
+    Prepared prepared;
+    prepared.batch = batch;
+    prepared.d = d;
+    prepared.act_order = act_order_h != nullptr;
+    prepared.feedback = false;
+    prepared.perm.resize(size_t(batch) * d);
+    for (int e = 0; e < batch; ++e) {
+        if (act_order_h) {
+            const auto order = descending_diagonal(act_order_h->data() + size_t(e) * d * d, d);
+            std::copy(order.begin(), order.end(), prepared.perm.begin() + size_t(e) * d);
+        } else {
+            std::iota(prepared.perm.begin() + size_t(e) * d, prepared.perm.begin() + size_t(e + 1) * d, 0);
+        }
+    }
+    prepared.factor.u.assign(size_t(batch) * d * d, 0.0f);
+    for (int e = 0; e < batch; ++e) {
+        for (int i = 0; i < d; ++i) {
+            prepared.factor.u[(size_t(e) * d + i) * d + i] = 1.0f;
+        }
+    }
+    prepared.factor.paths.assign(batch, Path::rtn);
+    prepared.factor.damping.assign(batch, 0.0f);
+    return prepared;
+}
+
+Result solve(const mx::array& w_raw, const Prepared& prepared, const Options& options, Timings* timings) {
+    if (w_raw.ndim() != 3) {
+        throw std::invalid_argument("GPTQ weights must be [batch, rows, d]");
+    }
+    const auto w_in = w_raw.dtype() == mx::float32 ? w_raw : mx::astype(w_raw, mx::float32);
     const int batch = w_in.shape(0);
     const int rows = w_in.shape(1);
     const int d = w_in.shape(2);
-    if (d % panel_cols != 0) {
-        throw std::invalid_argument("GPTQ input width must be a multiple of 128");
+    if (d % group_size != 0) {
+        throw std::invalid_argument("GPTQ input width must be a multiple of 64");
+    }
+    if (prepared.batch != batch || prepared.d != d || prepared.act_order != options.act_order) {
+        throw std::invalid_argument("GPTQ factors do not match the weights");
     }
     if (options.split < 0 || options.split > rows || (options.act_order && options.split != 0)) {
         throw std::invalid_argument("act order takes one bit width for every row");
     }
+    const int panel = d % panel_cols == 0 ? panel_cols : group_size;
     Timings local;
     Timings& time = timings ? *timings : local;
     const int groups = d / group_size;
     auto w = w_in;
-
-    // Column order and the Hessians in that order.
-    std::vector<int32_t> perm(size_t(batch) * d);
-    const std::vector<float>* hp = &h;
-    std::vector<float> permuted;
-    if (options.act_order) {
-        permuted.resize(h.size());
-        for (int e = 0; e < batch; ++e) {
-            const float* he = h.data() + size_t(e) * d * d;
-            const auto order = descending_diagonal(he, d);
-            float* pe = permuted.data() + size_t(e) * d * d;
-            for (int i = 0; i < d; ++i) {
-                perm[size_t(e) * d + i] = order[i];
-                for (int j = 0; j < d; ++j) {
-                    pe[size_t(i) * d + j] = he[size_t(order[i]) * d + order[j]];
-                }
-            }
-        }
-        hp = &permuted;
-    } else {
-        for (int e = 0; e < batch; ++e) {
-            std::iota(perm.begin() + size_t(e) * d, perm.begin() + size_t(e + 1) * d, 0);
-        }
-    }
+    const auto& perm = prepared.perm;
 
     Result result;
     auto start = std::chrono::steady_clock::now();
-    Factor factor;
-    if (options.feedback) {
-        factor = inverse_factor(*hp, batch, d, samples);
-    } else {
-        factor.u.assign(size_t(batch) * d * d, 0.0f);
-        for (int e = 0; e < batch; ++e) {
-            for (int i = 0; i < d; ++i) {
-                factor.u[(size_t(e) * d + i) * d + i] = 1.0f;
-            }
-        }
-        factor.paths.assign(batch, Path::rtn);
-    }
-    result.paths = factor.paths;
-    auto u = mx::array(factor.u.data(), {batch, d, d}, mx::float32);
+    result.paths = prepared.factor.paths;
+    auto u = mx::array(prepared.factor.u.data(), {batch, d, d}, mx::float32);
     mx::eval(u);
-    factor.u = {};
     time.factor_ms += since_ms(start);
 
     auto perm_array = mx::array(perm.data(), {batch, d}, mx::int32);
@@ -380,17 +458,17 @@ Result solve(const mx::array& w_in, const std::vector<float>& h, const std::vect
     }
 
     std::vector<mx::array> codes, gscale, gbias, deq;
-    const int panels = d / panel_cols;
+    const int panels = d / panel;
     for (int p = 0; p < panels; ++p) {
-        const int col = p * panel_cols;
+        const int col = p * panel;
         start = std::chrono::steady_clock::now();
         auto out = panel_kernel()(
             {w, u, gidx, pscale, pbias, panel_meta(col, d, options.split, options.lo_bits, options.hi_bits)},
-            {{batch, rows, panel_cols}, {batch, rows, panel_cols}, {batch, rows, 2}, {batch, rows, 2},
-             options.record ? mx::Shape{batch, rows, panel_cols} : mx::Shape{1}},
+            {{batch, rows, panel}, {batch, rows, panel}, {batch, rows, panel / group_size},
+             {batch, rows, panel / group_size}, options.record ? mx::Shape{batch, rows, panel} : mx::Shape{1}},
             {mx::uint8, mx::float32, mx::uint16, mx::uint16, mx::float32},
             {(rows + 31) / 32 * 32, batch, 1}, {32, 1, 1},
-            {{"MODE", options.act_order ? 1 : 0}, {"RECORD", options.record}}, std::nullopt, false, {});
+            {{"MODE", options.act_order ? 1 : 0}, {"RECORD", options.record}, {"P", panel}}, std::nullopt, false, {});
         mx::eval(out);
         time.panel_ms += since_ms(start);
         codes.push_back(out[0]);
@@ -400,11 +478,11 @@ Result solve(const mx::array& w_in, const std::vector<float>& h, const std::vect
             deq.push_back(out[4]);
         }
         start = std::chrono::steady_clock::now();
-        const int rest = d - col - panel_cols;
+        const int rest = d - col - panel;
         if (rest > 0) {
-            auto remaining = mx::slice(w, {0, 0, panel_cols}, {batch, rows, d - col});
-            if (options.feedback) {
-                auto u_rest = mx::slice(u, {0, col, col + panel_cols}, {batch, col + panel_cols, d});
+            auto remaining = mx::slice(w, {0, 0, panel}, {batch, rows, d - col});
+            if (prepared.feedback) {
+                auto u_rest = mx::slice(u, {0, col, col + panel}, {batch, col + panel, d});
                 w = mx::addmm(remaining, out[1], u_rest, -1.0f, 1.0f);
             } else {
                 w = mx::contiguous(remaining);

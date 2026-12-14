@@ -3,7 +3,8 @@
 // Standalone build and run command (macOS Apple silicon, MLX_ROOT set):
 //   clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native -isystem "$MLX_ROOT/include" \
 //     -isystem "$MLX_ROOT/include/metal_cpp" \
-//     native/deepseek41.cpp native/deepseek41_calib.cpp tests/native_dsv41_calib_stepper.cpp \
+//     native/deepseek41.cpp native/deepseek41_calib.cpp native/deepseek41_gptq.cpp \
+//     tests/native_dsv41_calib_stepper.cpp -framework Accelerate \
 //     -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_dsv41_calib_stepper
 //   /tmp/native_dsv41_calib_stepper
 //
@@ -19,6 +20,19 @@
 //       weighted activations equal those of the full pass bit for bit, the per expert Gram
 //       matrices are symmetric and positive semidefinite, the sample counts sum to rows x
 //       top_k, and the taps leave the forward unchanged (P2 runs tapped)
+//   F1  window files: no `.part` file stays behind, and a truncated file, a file with extra
+//       bytes and a file whose token count passes the end are refused
+//   E1  an Engram layer without Engram inputs throws std::invalid_argument
+//   G1  grouped Gram accumulation over two expert groups equals the per expert Gram
+//       matrices of the same taps, with the same sample counts
+//   Q1  the layer solve opens no MLX stream on its factor thread and gives 2-bit and 3-bit
+//       gate and up banks and a 3-bit down bank of the teacher shapes, and the 3-bit gate and
+//       up candidate is closer to the teacher's MoE output than the 2-bit one. The compared pass B advances the window as run_layer does,
+//       bit for bit.
+//   K1  teacher top 128 records hold 1,032 bytes per row. The teacher scored against itself
+//       has zero divergence and full top 1 and top 5 agreement, and against another
+//       window's records 0 <= bucket <= upper. A student tail far below the FP32 range of
+//       its sum keeps both bounds finite and ordered.
 
 #include "deepseek41.hpp"
 #include "deepseek41_calib.hpp"
@@ -28,6 +42,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <tuple>
 #include <unistd.h>
 #include <string>
@@ -260,6 +275,237 @@ std::vector<int32_t> window_tokens(const Config& cfg, int w) {
     return tokens;
 }
 
+bool throws_invalid(const std::function<void()>& f) {
+    try {
+        f();
+    } catch (const std::invalid_argument&) {
+        return true;
+    } catch (...) {
+    }
+    return false;
+}
+
+bool throws_any(const std::function<void()>& f) {
+    try {
+        f();
+    } catch (...) {
+        return true;
+    }
+    return false;
+}
+
+void calibration_checks(const Model& model, const std::vector<std::vector<int32_t>>& tokens,
+                        const std::vector<std::vector<EngramBatchInput>>& engram, vf::precision::Plan plan,
+                        const std::filesystem::path& dir) {
+    const auto& cfg = model.config;
+    const int windows = int(tokens.size());
+    auto file = [&](const std::string& name) { return (dir / name).string(); };
+
+    std::printf("== F1 window files\n");
+    {
+        const auto path = file("window_0.bin");
+        CHECK(!std::filesystem::exists(path + ".part"), "a .part file stayed behind");
+        const auto bytes = std::filesystem::file_size(path);
+        std::filesystem::copy_file(path, file("cut.bin"));
+        std::filesystem::resize_file(file("cut.bin"), bytes - 1);
+        CHECK(throws_any([&] { cal::read_window(file("cut.bin")); }), "a truncated window file was read");
+        std::filesystem::copy_file(path, file("long.bin"));
+        std::filesystem::resize_file(file("long.bin"), bytes + 1);
+        CHECK(throws_any([&] { cal::read_window(file("long.bin")); }), "a window file with extra bytes was read");
+        std::filesystem::copy_file(path, file("count.bin"));
+        {
+            FILE* f = std::fopen(file("count.bin").c_str(), "r+b");
+            const uint64_t huge = uint64_t(1) << 60;
+            std::fseek(f, 8 + 4, SEEK_SET);
+            std::fwrite(&huge, sizeof(huge), 1, f);
+            std::fclose(f);
+        }
+        CHECK(throws_any([&] { cal::read_window(file("count.bin")); }), "a token count past the end was read");
+        std::printf("   truncated, extended and oversized count files refused\n");
+    }
+
+    // Windows after layer 0, for layer 1 (Engram, KV owner).
+    std::vector<cal::CalibWindowState> at1;
+    for (int w = 0; w < windows; ++w) {
+        auto state = cal::begin_window(model, tokens[size_t(w)], kChunk);
+        cal::run_layer(model, 0, state, {}, plan);
+        at1.push_back(std::move(state));
+    }
+    const auto engram_for = [&](int w) {
+        return cal::EngramForChunk([&engram, w](size_t c) { return &engram[size_t(w)][c]; });
+    };
+
+    std::printf("== E1 Engram inputs required\n");
+    {
+        auto state = at1[0];
+        const bool empty = throws_invalid([&] { cal::run_layer(model, 1, state, {}, plan); });
+        const bool null = throws_invalid(
+            [&] { cal::run_layer(model, 1, state, [](size_t) -> const EngramBatchInput* { return nullptr; }, plan); });
+        std::printf("   no callback throws %d, null inputs throw %d\n", int(empty), int(null));
+        CHECK(empty && null, "an Engram layer ran without Engram inputs");
+    }
+
+    std::printf("== G1 grouped Gram accumulation\n");
+    const int half = cfg.moe_experts / 2;
+    std::vector<cal::GramGroup> groups{cal::gram_group(cfg, 0, half), cal::gram_group(cfg, half, half)};
+    {
+        std::vector<Array> h_in(size_t(cfg.moe_experts), mx::zeros({cfg.hidden_size, cfg.hidden_size}));
+        std::vector<Array> h_mid(size_t(cfg.moe_experts), mx::zeros({cfg.moe_inter_dim, cfg.moe_inter_dim}));
+        std::vector<int64_t> samples(size_t(cfg.moe_experts), 0);
+        for (int w = 0; w < windows; ++w) {
+            auto state = at1[size_t(w)];
+            std::vector<HessianTap> taps(state.chunks.size());
+            for (auto& t : taps) t.pass_a_only = true;
+            cal::run_layer(model, 1, state, engram_for(w), plan, [&](size_t c) { return &taps[c]; });
+            for (const auto& t : taps) {
+                const auto grams = cal::expert_grams(t, cfg.moe_experts);
+                for (int e = 0; e < cfg.moe_experts; ++e) {
+                    h_in[size_t(e)] = h_in[size_t(e)] + grams.h_in[size_t(e)];
+                    h_mid[size_t(e)] = h_mid[size_t(e)] + grams.h_mid[size_t(e)];
+                    samples[size_t(e)] += grams.samples[size_t(e)];
+                }
+            }
+            for (auto& group : groups) {
+                cal::gram_pass(model, 1, state, engram_for(w), plan, group);
+            }
+            CHECK(state.next_layer == 1, "a Gram pass advanced the window");
+        }
+        double worst = 0;
+        bool same_samples = true;
+        for (const auto& group : groups) {
+            for (int i = 0; i < group.count; ++i) {
+                const int e = group.first + i;
+                same_samples = same_samples && group.samples[size_t(i)] == samples[size_t(e)];
+                for (const auto& [got, want] :
+                     {std::pair{mx::squeeze(mx::slice(group.h_in, {i, 0, 0}, {i + 1, cfg.hidden_size, cfg.hidden_size}), 0),
+                                h_in[size_t(e)]},
+                      std::pair{mx::squeeze(mx::slice(group.h_mid, {i, 0, 0},
+                                                      {i + 1, cfg.moe_inter_dim, cfg.moe_inter_dim}), 0),
+                                h_mid[size_t(e)]}}) {
+                    const float scale = std::max(1e-30f, mx::max(mx::abs(want)).item<float>());
+                    worst = std::max(worst, double(mx::max(mx::abs(got - want)).item<float>() / scale));
+                }
+            }
+        }
+        std::printf("   two groups of %d experts: max relative difference %.2e, samples equal %d\n", half, worst,
+                    int(same_samples));
+        CHECK(worst <= 1e-5 && same_samples, "grouped Gram matrices differ from the per expert ones");
+    }
+
+    std::printf("== Q1 layer solve and candidate comparison\n");
+    cal::LayerQuant quant;
+    const size_t streams_before = mx::get_streams().size();
+    for (const auto& group : groups) {
+        cal::solve_group(model, 1, group, quant, 3);
+    }
+    cal::finish(quant);
+    const size_t streams_after = mx::get_streams().size();
+    std::printf("   MLX streams before the solves %zu, after %zu\n", streams_before, streams_after);
+    CHECK(streams_after == streams_before, "the solve opened MLX streams on another thread");
+    {
+        const int e = cfg.moe_experts;
+        const int inter = cfg.moe_inter_dim;
+        const int hidden = cfg.hidden_size;
+        const std::vector<std::tuple<std::string, mx::Shape>> want{
+            {"gu2/w1.weight", {e, inter, hidden * 2 / 32}}, {"gu2/w3.weight", {e, inter, hidden * 2 / 32}},
+            {"gu3/w1.weight", {e, inter, hidden * 3 / 32}}, {"gu3/w3.weight", {e, inter, hidden * 3 / 32}},
+            {"base/w2.weight", {e, hidden, inter * 3 / 32}}, {"base/w2.scales", {e, hidden, inter / 64}},
+            {"gu2/w1.biases", {e, inter, hidden / 64}}};
+        for (const auto& [name, shape] : want) {
+            CHECK(quant.tensors.contains(name) && quant.tensors.at(name).shape() == shape, "%s shape", name.c_str());
+        }
+        CHECK(quant.tensors.size() == 15, "%zu layer tensors", quant.tensors.size());
+        int64_t experts = 0;
+        for (int i = 0; i < 3; ++i) experts += quant.paths[size_t(i)];
+        CHECK(experts == e, "solver paths cover %lld experts", (long long)experts);
+        std::printf("   15 tensors, gate/up paths %lld/%lld/%lld, down paths %lld/%lld/%lld\n",
+                    (long long)quant.paths[0], (long long)quant.paths[1], (long long)quant.paths[2],
+                    (long long)quant.paths[3], (long long)quant.paths[4], (long long)quant.paths[5]);
+
+        auto plain = at1[1];
+        cal::run_layer(model, 1, plain, engram_for(1), plan);
+        auto compared = at1[1];
+        cal::DeltaSums delta;
+        cal::advance(model, 1, compared, engram_for(1), plan, &quant, &delta);
+        uint64_t diff = 0;
+        for (size_t c = 0; c < plain.chunks.size(); ++c) {
+            diff += bit_mismatches(plain.chunks[c].h, compared.chunks[c].h) +
+                    bit_mismatches(plain.chunks[c].pre_mix, compared.chunks[c].pre_mix);
+        }
+        for (size_t i = 0; i < plain.pools.size(); ++i) {
+            diff += plain.pools[i].main != compared.pools[i].main || plain.pools[i].index != compared.pools[i].index;
+        }
+        const double mse2 = delta.gu2 / double(delta.values);
+        const double mse3 = delta.gu3 / double(delta.values);
+        std::printf("   MoE output MSE: 2-bit %.3e, 3-bit %.3e over %lld values, delta %.3e, state mismatches %llu\n",
+                    mse2, mse3, (long long)delta.values, mse2 - mse3, (unsigned long long)diff);
+        CHECK(delta.values == int64_t(kWindow) * hidden, "compared %lld values", (long long)delta.values);
+        CHECK(mse2 > mse3 && mse3 > 0, "the 3-bit candidate is not closer to the teacher");
+        CHECK(diff == 0 && compared.next_layer == 2, "the compared pass B changed the forward");
+    }
+
+    std::printf("== K1 top 128 records and student scores\n");
+    {
+        std::vector<cal::CalibWindowState> done;
+        for (int w = 0; w < windows; ++w) {
+            done.push_back(cal::read_window(file("window_" + std::to_string(w) + ".bin")));
+        }
+        const auto own = cal::top_records(model, done[0]);
+        const auto other = cal::top_records(model, done[1]);
+        CHECK(own.size() == size_t(kWindow) * 1032, "%zu record bytes", own.size());
+        cal::StudentScores same;
+        cal::score(model, done[0], own, same);
+        cal::StudentScores cross;
+        cal::score(model, done[0], other, cross);
+        const double rows = double(same.rows);
+        std::printf("   self: bucket %.3e, upper %.3e, top1 %.3f, top5 %.3f\n", same.bucket / rows, same.upper / rows,
+                    same.top1 / rows, same.top5 / (5 * rows));
+        std::printf("   other window: bucket %.3e, upper %.3e, top1 %.3f, top5 %.3f\n", cross.bucket / rows,
+                    cross.upper / rows, cross.top1 / rows, cross.top5 / (5 * rows));
+        CHECK(same.bucket / rows < 1e-6 && same.top1 == same.rows && same.top5 == 5 * same.rows,
+              "the teacher does not match itself");
+        CHECK(same.upper >= same.bucket, "self upper bound below the bucket bound");
+        CHECK(cross.bucket > 0 && cross.upper >= cross.bucket && std::isfinite(cross.upper),
+              "cross window bounds out of order");
+
+        // A confident student whose tail log probabilities sit near -120, below the FP32
+        // range of their sum: the tail bucket must stay finite.
+        const int vocab = cfg.vocab_size;
+        const int tail_rows = 2;
+        std::vector<uint8_t> records;
+        std::vector<float> logq(size_t(tail_rows) * size_t(vocab));
+        const double tail_prob = 1e-3;
+        const int tail = vocab - cal::kTopTokens;
+        for (int r = 0; r < tail_rows; ++r) {
+            const auto put = [&](const void* p) {
+                const auto* b = static_cast<const uint8_t*>(p);
+                records.insert(records.end(), b, b + 4);
+            };
+            for (uint32_t k = 0; k < uint32_t(cal::kTopTokens); ++k) {
+                put(&k);
+            }
+            for (int k = 0; k < cal::kTopTokens; ++k) {
+                const float lp = float(std::log((1.0 - tail_prob) / cal::kTopTokens));
+                put(&lp);
+            }
+            const float tp = float(tail_prob);
+            const float ne = float(tail_prob * std::log(tail_prob / tail));
+            put(&tp);
+            put(&ne);
+            for (int v = 0; v < vocab; ++v) {
+                logq[size_t(r) * vocab + v] =
+                    v < cal::kTopTokens ? float(-std::log(double(cal::kTopTokens))) : -110.0f - float(v % 16);
+            }
+        }
+        cal::StudentScores extreme;
+        cal::score_log_probs(Array(logq.data(), {tail_rows, vocab}, mx::float32), records, extreme);
+        std::printf("   tail near -120: bucket %.4e, upper %.4e per row\n", extreme.bucket / tail_rows, extreme.upper / tail_rows);
+        CHECK(std::isfinite(extreme.bucket) && 0 <= extreme.bucket && extreme.bucket <= extreme.upper &&
+                  std::isfinite(extreme.upper),
+              "an underflowing student tail breaks the bounds");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -421,6 +667,7 @@ int main() {
                       "window %d pool %zu differs", w, i);
             }
         }
+        calibration_checks(model, tokens, engram, plan, dir);
         std::filesystem::remove_all(dir);
     } catch (const std::exception& error) {
         CHECK(false, "exception: %s", error.what());

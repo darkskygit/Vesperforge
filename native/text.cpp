@@ -2,6 +2,7 @@
 #include "inkling2.hpp"
 #include "ernie55.hpp"
 #include "deepseek41.hpp"
+#include "deepseek41_calib.hpp"
 #include "deepseek41_quant.hpp"
 #include "cohort_types.hpp"
 #include "flash_geometry.hpp"
@@ -51,6 +52,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <fcntl.h>
 #include <cstdlib>
 #include <limits>
 #include <map>
@@ -5864,6 +5866,62 @@ float relative_frobenius_distance(const std::vector<Array>& cand_states, Session
 }
 }
 
+namespace vf {
+namespace {
+
+// Engram inputs of every chunk of a window: each chunk reads its tokens and the three
+// tokens before it in the window.
+struct CalibEngram {
+    std::vector<std::array<int32_t, 3>> history;
+    std::array<uint8_t, 3> history_image{0, 0, 0};
+    std::vector<DeepSeekEngramLane> lanes;
+    std::vector<dsv41::EngramBatchInput> inputs;
+
+    CalibEngram(const Model& model, const dsv41::calib::CalibWindowState& state) {
+        if (!model.deepseek_read) {
+            return;
+        }
+        history.reserve(state.chunks.size());
+        lanes.reserve(state.chunks.size());
+        for (const auto& chunk : state.chunks) {
+            std::array<int32_t, 3> before{-1, -1, -1};
+            for (int k = 0; k < 3; ++k) {
+                const int pos = chunk.start - 3 + k;
+                if (pos >= 0) {
+                    before[size_t(k)] = state.tokens[size_t(pos)];
+                }
+            }
+            history.push_back(before);
+        }
+        for (size_t c = 0; c < state.chunks.size(); ++c) {
+            const auto& chunk = state.chunks[c];
+            lanes.push_back({state.tokens.data() + chunk.start, size_t(chunk.length), history[c].data(),
+                             history_image.data()});
+        }
+        for (const auto& lane : lanes) {
+            inputs.push_back(deepseek_engram(model, {&lane, 1}));
+        }
+    }
+
+    dsv41::calib::EngramForChunk callback() const {
+        if (inputs.empty()) {
+            return {};
+        }
+        return [this](size_t c) { return &inputs.at(c); };
+    }
+};
+
+const dsv41::Model& calib_model(void* handle) {
+    auto* model = static_cast<Model*>(handle);
+    if (!model || !model->deepseek) {
+        throw std::invalid_argument("calibration needs a DeepSeek model");
+    }
+    return *model->deepseek;
+}
+
+}  // namespace
+}  // namespace vf
+
 extern "C" {
 int vf_glm_model_new_managed(int group_size, int bits, int mode, bool clamp_cache,
                              void** output, char* error, size_t capacity) noexcept {
@@ -6458,6 +6516,169 @@ void vf_dsv41_finish(void* handle, const void* reader, vf::DeepSeekEngramRead re
     model.deepseek_start_deferred = start_deferred;
     model.deepseek_identity.weight_digest = weight_digest;
     model.deepseek_identity.config_digest = config_digest;
+}
+
+// Calibrated 2/3-bit quantization of DeepSeek-V4.1 (`vesperforge quantize --recipe oqe`).
+// Rust loads one layer's tensors at a time into a model from vf_dsv41_model_new and drives
+// the passes of deepseek41_calib.hpp over window files on disk.
+
+// Drop the tensors whose names start with `prefix`, wait for the GPU and release the cache.
+int vf_dsv41_calib_unload(void* handle, const char* prefix, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        auto& weights = static_cast<vf::Model*>(handle)->deepseek->weights;
+        const std::string head(prefix);
+        std::erase_if(weights.tensors, [&](const auto& entry) { return entry.first.starts_with(head); });
+        vf::mx::synchronize();
+        vf::mx::clear_cache();
+    });
+}
+
+// Embed a window and write its state before layer 0. Needs the embedding.
+int vf_dsv41_calib_begin(void* handle, const int32_t* tokens, size_t count, int chunk_rows, const char* path,
+                         char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        const auto& model = vf::calib_model(handle);
+        for (size_t i = 0; i < count; ++i) {
+            if (tokens[i] < 0 || tokens[i] >= model.config.vocab_size) {
+                throw std::invalid_argument("calibration token out of range");
+            }
+        }
+        vf::dsv41::calib::write_window(vf::dsv41::calib::begin_window(model, {tokens, count}, chunk_rows), path);
+    });
+}
+
+int vf_dsv41_calib_gram_new(void* handle, int first, int count, void** output, char* error,
+                            size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        *output = new vf::dsv41::calib::GramGroup(
+            vf::dsv41::calib::gram_group(vf::calib_model(handle).config, first, count));
+    });
+}
+
+void vf_dsv41_calib_gram_free(void* group) noexcept {
+    delete static_cast<vf::dsv41::calib::GramGroup*>(group);
+}
+
+// Pass A of `layer` over the window file `path` for the experts of `group`.
+int vf_dsv41_calib_gram_add(void* handle, int layer, const char* path, void* group, char* error,
+                            size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        const auto& model = vf::calib_model(handle);
+        auto state = vf::dsv41::calib::read_window(path);
+        const vf::CalibEngram engram(*static_cast<vf::Model*>(handle), state);
+        vf::dsv41::calib::gram_pass(model, layer, state, engram.callback(), vf::precision::exact,
+                                    *static_cast<vf::dsv41::calib::GramGroup*>(group));
+    });
+}
+
+void* vf_dsv41_calib_quant_new() noexcept {
+    return new (std::nothrow) vf::dsv41::calib::LayerQuant();
+}
+
+void vf_dsv41_calib_quant_free(void* quant) noexcept {
+    delete static_cast<vf::dsv41::calib::LayerQuant*>(quant);
+}
+
+int vf_dsv41_calib_solve(void* handle, int layer, void* group, void* quant, int batch, char* error,
+                         size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        vf::dsv41::calib::solve_group(vf::calib_model(handle), layer,
+                                      *static_cast<const vf::dsv41::calib::GramGroup*>(group),
+                                      *static_cast<vf::dsv41::calib::LayerQuant*>(quant), batch);
+    });
+}
+
+// Join the groups and report the tensor count and the solver paths (six counts).
+int vf_dsv41_calib_quant_finish(void* quant, size_t* count, int64_t* paths, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        auto& q = *static_cast<vf::dsv41::calib::LayerQuant*>(quant);
+        vf::dsv41::calib::finish(q);
+        *count = q.tensors.size();
+        std::copy(q.paths.begin(), q.paths.end(), paths);
+    });
+}
+
+// Tensor `index` of a finished layer, in name order. `dtype` is 0 for U32 and 1 for BF16.
+// The bytes stay valid until the layer is freed.
+int vf_dsv41_calib_quant_tensor(void* quant, size_t index, char* name, size_t name_capacity, int32_t* dtype,
+                                int32_t* shape, const uint8_t** data, size_t* bytes, char* error,
+                                size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        const auto& q = *static_cast<const vf::dsv41::calib::LayerQuant*>(quant);
+        if (index >= q.tensors.size()) {
+            throw std::out_of_range("layer tensor index out of range");
+        }
+        auto it = std::next(q.tensors.begin(), std::ptrdiff_t(index));
+        const auto& [key, tensor] = *it;
+        if (key.size() + 1 > name_capacity || tensor.ndim() != 3) {
+            throw std::invalid_argument("layer tensor does not fit");
+        }
+        std::memcpy(name, key.c_str(), key.size() + 1);
+        *dtype = tensor.dtype() == vf::mx::uint32 ? 0 : tensor.dtype() == vf::mx::bfloat16 ? 1 : -1;
+        if (*dtype < 0) {
+            throw std::invalid_argument("layer tensor has an unexpected dtype");
+        }
+        for (int i = 0; i < 3; ++i) {
+            shape[i] = tensor.shape(i);
+        }
+        *data = tensor.data<uint8_t>();
+        *bytes = tensor.nbytes();
+    });
+}
+
+// Pass B: run `layer` over the window file `input` and write it to `output`. With `sums`
+// (gu2, gu3, values), compare the candidates of `quant`. With `top`, also write the teacher
+// top 128 records of the window after the last layer.
+int vf_dsv41_calib_advance(void* handle, int layer, const char* input, const char* output, const void* quant,
+                           double* sums, const char* top, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        const auto& model = vf::calib_model(handle);
+        auto state = vf::dsv41::calib::read_window(input);
+        {
+            const vf::CalibEngram engram(*static_cast<vf::Model*>(handle), state);
+            vf::dsv41::calib::DeltaSums delta;
+            vf::dsv41::calib::advance(model, layer, state, engram.callback(), vf::precision::exact,
+                                      static_cast<const vf::dsv41::calib::LayerQuant*>(quant),
+                                      sums ? &delta : nullptr);
+            if (sums) {
+                sums[0] += delta.gu2;
+                sums[1] += delta.gu3;
+                sums[2] += double(delta.values);
+            }
+        }
+        if (top) {
+            const auto records = vf::dsv41::calib::top_records(model, state);
+            const std::string part = std::string(top) + ".part";
+            FILE* file = std::fopen(part.c_str(), "wb");
+            if (!file) {
+                throw std::runtime_error("cannot write " + part);
+            }
+            const bool written = std::fwrite(records.data(), 1, records.size(), file) == records.size();
+            const bool synced = std::fflush(file) == 0 && ::fcntl(fileno(file), F_FULLFSYNC) == 0;
+            if (std::fclose(file) != 0 || !written || !synced || std::rename(part.c_str(), top) != 0) {
+                std::remove(part.c_str());
+                throw std::runtime_error(std::string("cannot write ") + top);
+            }
+        }
+        vf::dsv41::calib::write_window(state, output);
+        vf::mx::clear_cache();
+    });
+}
+
+// Score a window after the last layer against teacher records of the same rows. `out` takes
+// the sums bucket, upper, top 1 and top 5 matches, and rows.
+int vf_dsv41_calib_score(void* handle, const char* path, const uint8_t* teacher, size_t bytes, double* out,
+                         char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        const auto state = vf::dsv41::calib::read_window(path);
+        vf::dsv41::calib::StudentScores scores;
+        vf::dsv41::calib::score(vf::calib_model(handle), state, {teacher, bytes}, scores);
+        out[0] += scores.bucket;
+        out[1] += scores.upper;
+        out[2] += double(scores.top1);
+        out[3] += double(scores.top5);
+        out[4] += double(scores.rows);
+    });
 }
 
 int vf_text_quantization(void* model, const char* name, int group_size, int bits, int mode,

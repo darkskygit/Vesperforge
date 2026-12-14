@@ -1,0 +1,935 @@
+//! `--recipe oqe`: calibrated 2/3-bit routed experts for DeepSeek-V4.1.
+//!
+//! The lossless repack in the staging directory is the teacher. Calibration windows run
+//! through it one layer at a time (`native/deepseek41_calib.hpp`), so only one layer's
+//! weights are resident:
+//!
+//! 1. The routed inputs of the training windows add up into FP32 Gram matrices, one group
+//!    of experts at a time, and GPTQ turns each group into 2-bit and 3-bit gate and up
+//!    projections and a 3-bit down projection.
+//! 2. Every window advances by the layer. On the evaluation windows (the last ones) the MoE
+//!    output error of the 2-bit gate and up candidate minus that of the 3-bit one is the
+//!    layer's gain `delta`.
+//! 3. The layer's files are written and committed: `model-layer-LL-base.safetensors`
+//!    (every other tensor of the layer and the 3-bit down projection), `-gu2` (2-bit gate and
+//!    up) and `-gu3` (3-bit gate and up). Only the layers with the K largest gains keep a
+//!    3-bit file. The journal is durable before an evicted 3-bit file is unlinked.
+//!
+//! After the last layer the index points the K kept layers at their 3-bit files and the rest
+//! at their 2-bit files, the lossless layer shards and the unused 2-bit files go, and
+//! `--verify` scores the student on the evaluation windows against the teacher's top 128
+//! log probabilities. A rerun continues from the first layer the journal does not hold and
+//! writes the same bytes.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::{CString, c_char, c_int, c_void},
+    fs::{self, File},
+    io::Write,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+
+use super::{
+    Options, Point, deepseek41,
+    journal::{self, Journal, OutputFile},
+    source, writer,
+    writer::{SafeTensorsWriter, TensorSpec},
+};
+use crate::{
+    moss_lora::{hex_sha256, sha256_bytes},
+    text::{DeepSeekLayerHost, native_call},
+};
+
+/// Rows of one prefill chunk. A window is a whole number of chunks.
+const CHUNK_ROWS: usize = 256;
+/// The longest calibration window.
+const MAX_WINDOW: usize = 4096;
+/// Experts per GPTQ solve. The CPU factors the next batch while the GPU sweeps this one.
+const GPTQ_BATCH: c_int = 8;
+/// Bytes of one teacher row: 128 ids, 128 log probabilities, tail probability and tail p log p.
+pub(crate) const TOP_RECORD_BYTES: usize = 1032;
+const JOURNAL: &str = "calib.json";
+
+unsafe extern "C" {
+    fn vf_dsv41_calib_begin(
+        model: *mut c_void, tokens: *const i32, count: usize, chunk_rows: c_int, path: *const c_char,
+        error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_dsv41_calib_gram_new(
+        model: *mut c_void, first: c_int, count: c_int, output: *mut *mut c_void, error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_dsv41_calib_gram_free(group: *mut c_void);
+    fn vf_dsv41_calib_gram_add(
+        model: *mut c_void, layer: c_int, path: *const c_char, group: *mut c_void, error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_dsv41_calib_quant_new() -> *mut c_void;
+    fn vf_dsv41_calib_quant_free(quant: *mut c_void);
+    fn vf_dsv41_calib_solve(
+        model: *mut c_void, layer: c_int, group: *mut c_void, quant: *mut c_void, batch: c_int, error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_dsv41_calib_quant_finish(
+        quant: *mut c_void, count: *mut usize, paths: *mut i64, error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_dsv41_calib_quant_tensor(
+        quant: *mut c_void, index: usize, name: *mut c_char, name_capacity: usize, dtype: *mut i32, shape: *mut i32,
+        data: *mut *const u8, bytes: *mut usize, error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_dsv41_calib_advance(
+        model: *mut c_void, layer: c_int, input: *const c_char, output: *const c_char, quant: *const c_void,
+        sums: *mut f64, top: *const c_char, error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_dsv41_calib_score(
+        model: *mut c_void, path: *const c_char, teacher: *const u8, bytes: usize, out: *mut f64,
+        error: *mut c_char, capacity: usize,
+    ) -> i32;
+}
+
+fn call(f: impl FnOnce(*mut c_char, usize) -> i32) -> Result<(), String> {
+    native_call(f).map_err(|err| err.to_string())
+}
+
+fn c_path(path: &Path) -> Result<CString, String> {
+    CString::new(path.as_os_str().as_bytes()).map_err(|_| format!("{} holds a NUL byte", path.display()))
+}
+
+struct Gram(*mut c_void);
+
+impl Drop for Gram {
+    fn drop(&mut self) {
+        unsafe { vf_dsv41_calib_gram_free(self.0) }
+    }
+}
+
+/// The GPTQ codes of one layer, in native memory.
+struct LayerCodes(*mut c_void);
+
+impl Drop for LayerCodes {
+    fn drop(&mut self) {
+        unsafe { vf_dsv41_calib_quant_free(self.0) }
+    }
+}
+
+struct CodeTensor<'a> {
+    /// `<variant>/<projection>.<part>`.
+    name: String,
+    dtype: &'static str,
+    shape: Vec<usize>,
+    data: &'a [u8],
+}
+
+impl LayerCodes {
+    fn tensors(&self, count: usize) -> Result<Vec<CodeTensor<'_>>, String> {
+        let mut out = Vec::with_capacity(count);
+        for index in 0..count {
+            let mut name = [0 as c_char; 128];
+            let mut dtype = 0i32;
+            let mut shape = [0i32; 3];
+            let mut data = std::ptr::null();
+            let mut bytes = 0usize;
+            call(|err, cap| unsafe {
+                vf_dsv41_calib_quant_tensor(self.0, index, name.as_mut_ptr(), name.len(), &mut dtype,
+                                            shape.as_mut_ptr(), &mut data, &mut bytes, err, cap)
+            })?;
+            let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }.to_string_lossy().into_owned();
+            out.push(CodeTensor {
+                name,
+                dtype: if dtype == 0 { "U32" } else { "BF16" },
+                shape: shape.iter().map(|&d| d as usize).collect(),
+                // SAFETY: the native layer keeps the evaluated tensor until it is freed.
+                data: unsafe { std::slice::from_raw_parts(data, bytes) },
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// Layers that keep 3-bit gate and up projections for `bpw` bits per routed expert weight.
+/// Down projections take 3 bits, gate and up 2 or 3, and each group of 64 weights adds a
+/// BF16 scale and bias (0.5 bits), so `bpw = (2 (2 + K / L) + 3) / 3 + 0.5`.
+pub(crate) fn kept_layers(bpw: f64, layers: usize) -> usize {
+    let fraction = (3.0 * bpw - 8.5) / 2.0;
+    (fraction * layers as f64).round().clamp(0.0, layers as f64) as usize
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct LayerDone {
+    /// MoE output MSE of the 2-bit gate and up candidate minus that of the 3-bit one.
+    delta: f64,
+    mse_gu2: f64,
+    mse_gu3: f64,
+    /// Experts by solver path (GPTQ, damped, round to nearest), gate/up then down.
+    paths: [i64; 6],
+    /// Written files by name.
+    files: BTreeMap<String, OutputFile>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Stage {
+    #[default]
+    Calibrating,
+    /// Every layer and every rest shard is written in `oqe/layers/`.
+    Staged,
+    /// The new files are in the output and the index points at them.
+    Indexed,
+    /// The lossless layer shards and the unused 2-bit files are gone.
+    Cleaned,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct CalibState {
+    version: u32,
+    /// Identity of the settings and the calibration tokens.
+    plan: String,
+    windows: usize,
+    window_tokens: usize,
+    eval_windows: usize,
+    /// The window files before layer 0 exist.
+    began: bool,
+    layers: BTreeMap<usize, LayerDone>,
+    /// Layers that hold a 3-bit gate and up file, best first.
+    kept: Vec<usize>,
+    /// Shards written from the non-layer tensors of mixed lossless shards.
+    rest: BTreeMap<String, OutputFile>,
+    stage: Stage,
+}
+
+struct CalibJournal {
+    path: PathBuf,
+    state: CalibState,
+}
+
+impl CalibJournal {
+    fn save(&self) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(&self.state).map_err(|err| err.to_string())?;
+        writer::write_atomic(&self.path, &bytes).map_err(|err| format!("{}: {err}", self.path.display()))
+    }
+}
+
+/// Settings of an `oqe` run.
+pub(crate) struct Settings<'a> {
+    pub calib: &'a Path,
+    pub tokens: u64,
+    pub bpw: f64,
+    pub verify: bool,
+}
+
+/// Token ids of the corpus: the `"text"` of each JSON line of a `.jsonl` file, or the whole
+/// file as plain text, without special tokens, up to `limit`.
+fn corpus_tokens(tokenizer: &Path, corpus: &Path, limit: usize) -> Result<Vec<u32>, String> {
+    let tokenizer = tokenizers::Tokenizer::from_file(tokenizer).map_err(|err| format!("{}: {err}", tokenizer.display()))?;
+    let raw = fs::read_to_string(corpus).map_err(|err| format!("{}: {err}", corpus.display()))?;
+    let encode = |text: &str| -> Result<Vec<u32>, String> {
+        Ok(tokenizer.encode(text, false).map_err(|err| format!("{}: {err}", corpus.display()))?.get_ids().to_vec())
+    };
+    let mut tokens = Vec::new();
+    if corpus.extension().is_some_and(|ext| ext == "jsonl") {
+        for (number, line) in raw.lines().enumerate() {
+            if tokens.len() >= limit {
+                break;
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            let value: serde_json::Value = serde_json::from_str(line)
+                .map_err(|err| format!("{}:{}: {err}", corpus.display(), number + 1))?;
+            let text = value["text"]
+                .as_str()
+                .ok_or_else(|| format!("{}:{}: no \"text\" string", corpus.display(), number + 1))?;
+            tokens.extend(encode(text)?);
+        }
+    } else {
+        tokens = encode(&raw)?;
+    }
+    tokens.truncate(limit);
+    Ok(tokens)
+}
+
+/// Window length and count for `tokens` calibration tokens: at least two windows, the
+/// longest whole number of chunks up to 4096, and the tokens after the last window dropped.
+fn windows_for(tokens: usize) -> Result<(usize, usize), String> {
+    let window = (tokens / 2 / CHUNK_ROWS * CHUNK_ROWS).min(MAX_WINDOW);
+    if window == 0 {
+        return Err(format!(
+            "the calibration corpus gives {tokens} tokens and needs at least {} for two windows",
+            2 * CHUNK_ROWS
+        ));
+    }
+    Ok((window, tokens / window))
+}
+
+fn layer_file(layer: usize, variant: &str) -> String {
+    format!("model-layer-{layer:02}-{variant}.safetensors")
+}
+
+fn state_dir(dir: &Path, layer: usize) -> PathBuf {
+    dir.join("state").join(format!("L{layer:02}"))
+}
+
+fn window_path(dir: &Path, window: usize) -> PathBuf {
+    dir.join(format!("w{window:05}.bin"))
+}
+
+fn output_file(name: &str, written: &writer::Written) -> OutputFile {
+    OutputFile {
+        path: name.to_owned(),
+        size: written.size,
+        sha256: hex_sha256(&written.sha256),
+        payload: Some((written.payload_start, hex_sha256(&written.payload_sha256))),
+    }
+}
+
+fn read_range(file: &File, start: u64, len: usize) -> Result<Vec<u8>, String> {
+    let mut bytes = vec![0u8; len];
+    crate::weight_digest::read_exact_aligned_at(file, start, &mut bytes).map_err(|err| err.to_string())?;
+    Ok(bytes)
+}
+
+/// Copy `tensors` (name, dtype, shape, file, byte range) into a new SafeTensors file.
+fn copy_tensors(path: &Path, tensors: &[(String, &'static str, Vec<usize>, PathBuf, u64, u64)]) -> Result<writer::Written, String> {
+    let specs = tensors
+        .iter()
+        .map(|(name, dtype, shape, _, start, end)| TensorSpec { name: name.clone(), dtype, shape: shape.clone(), bytes: end - start })
+        .collect();
+    let io = |err: std::io::Error| format!("{}: {err}", path.display());
+    let mut out = SafeTensorsWriter::create(path, specs).map_err(io)?;
+    let mut files: BTreeMap<&Path, File> = BTreeMap::new();
+    for (_, _, _, source, start, end) in tensors {
+        if !files.contains_key(source.as_path()) {
+            files.insert(source, File::open(source).map_err(|err| format!("{}: {err}", source.display()))?);
+        }
+        let file = &files[source.as_path()];
+        out.next_tensor().map_err(io)?;
+        let mut offset = *start;
+        while offset < *end {
+            let take = (end - offset).min(64 << 20);
+            out.write(&read_range(file, offset, take as usize)?).map_err(io)?;
+            offset += take;
+        }
+    }
+    out.finish().map_err(io)
+}
+
+fn write_codes(path: &Path, prefix: &str, codes: &[CodeTensor<'_>], variant: &str,
+               extra: Vec<(String, &'static str, Vec<usize>, PathBuf, u64, u64)>) -> Result<writer::Written, String> {
+    // The layer's own tensors first, then the codes, each set in name order.
+    let chosen: Vec<&CodeTensor<'_>> = codes.iter().filter(|code| code.name.starts_with(&format!("{variant}/"))).collect();
+    let mut specs: Vec<TensorSpec> = extra
+        .iter()
+        .map(|(name, dtype, shape, _, start, end)| TensorSpec { name: name.clone(), dtype, shape: shape.clone(), bytes: end - start })
+        .collect();
+    for code in &chosen {
+        let name = format!("{prefix}.{}", &code.name[variant.len() + 1..]);
+        specs.push(TensorSpec { name, dtype: code.dtype, shape: code.shape.clone(), bytes: code.data.len() as u64 });
+    }
+    let io = |err: std::io::Error| format!("{}: {err}", path.display());
+    let mut out = SafeTensorsWriter::create(path, specs).map_err(io)?;
+    let mut files: BTreeMap<PathBuf, File> = BTreeMap::new();
+    for (_, _, _, source, start, end) in &extra {
+        if !files.contains_key(source) {
+            files.insert(source.clone(), File::open(source).map_err(|err| format!("{}: {err}", source.display()))?);
+        }
+        out.next_tensor().map_err(io)?;
+        out.write(&read_range(&files[source], *start, (end - start) as usize)?).map_err(io)?;
+    }
+    for code in &chosen {
+        out.next_tensor().map_err(io)?;
+        out.write(code.data).map_err(io)?;
+    }
+    out.finish().map_err(io)
+}
+
+/// Rank committed layers by gain, ties to the lower layer, and keep the first `k`.
+fn rank(layers: &BTreeMap<usize, LayerDone>, k: usize) -> Vec<usize> {
+    let mut order: Vec<(usize, f64)> = layers.iter().map(|(&layer, done)| (layer, done.delta)).collect();
+    order.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    order.into_iter().take(k).map(|(layer, _)| layer).collect()
+}
+
+fn remove_if_present(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {err}", path.display())),
+        _ => Ok(()),
+    }
+}
+
+/// Run or continue the calibrated recipe. `out` holds the finished lossless repack. On
+/// return it holds the calibrated checkpoint and `main_journal` lists its files.
+/// Check the corpus before the run changes anything: the checkpoint's tokenizer goes to
+/// `out`, and the corpus must give at least two windows.
+pub(crate) fn preflight(source: &source::ShardSource, out: &Path, settings: &Settings<'_>) -> Result<(), String> {
+    if !source.extra_files().iter().any(|name| name == "tokenizer.json") {
+        return Err("--recipe oqe needs the checkpoint's tokenizer.json".into());
+    }
+    source.copy_extra("tokenizer.json", &out.join("tokenizer.json"))?;
+    let tokens = corpus_tokens(&out.join("tokenizer.json"), settings.calib, settings.tokens as usize)?;
+    windows_for(tokens.len()).map(|_| ())
+}
+
+/// Remove a calibration that has not replaced the lossless layers: its files that already
+/// moved into `out` and its directory.
+fn discard(state: &CalibState, dir: &Path, out: &Path) -> Result<(), String> {
+    let files = state.layers.values().flat_map(|done| done.files.keys()).chain(state.rest.keys());
+    for name in files {
+        remove_if_present(&out.join(name))?;
+    }
+    match fs::remove_dir_all(dir) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {err}", dir.display())),
+        _ => Ok(()),
+    }
+}
+
+/// Drop a calibration that has not replaced any lossless file, so a lossless run can finish
+/// the repack. A calibration past that point can only resume.
+pub(crate) fn abandon(work: &Path, out: &Path) -> Result<(), String> {
+    let dir = work.join("oqe");
+    let path = dir.join(JOURNAL);
+    match fs::read(&path) {
+        Ok(bytes) => {
+            let state: CalibState = serde_json::from_slice(&bytes).map_err(|err| format!("{}: {err}", path.display()))?;
+            if state.stage >= Stage::Indexed {
+                return Err(format!(
+                    "{} holds a calibrated run that already replaced the lossless layers, so it can only resume with --recipe oqe",
+                    work.display()
+                ));
+            }
+            discard(&state, &dir, out)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("{}: {err}", path.display())),
+    }
+}
+
+/// Run or continue the calibrated recipe. `out` holds the finished lossless repack. On
+/// return it holds the calibrated checkpoint and `main_journal` lists its files.
+pub(crate) fn run(
+    options: &Options,
+    settings: &Settings<'_>,
+    source: &source::ShardSource,
+    work: &Path,
+    out: &Path,
+    main_journal: &mut Journal,
+    log: &mut dyn Write,
+) -> Result<(), String> {
+    let dir = work.join("oqe");
+    let tokens = corpus_tokens(&out.join("tokenizer.json"), settings.calib, settings.tokens as usize)?;
+    let (window, windows) = windows_for(tokens.len())?;
+    let eval = (windows / 16).max(1);
+    let used = &tokens[..window * windows];
+    let mut ids = Vec::with_capacity(used.len() * 4);
+    for token in used {
+        ids.extend_from_slice(&token.to_le_bytes());
+    }
+    let plan = hex_sha256(&sha256_bytes(
+        serde_json::json!({
+            "recipe": "oqe",
+            "bpw": settings.bpw,
+            "window": window,
+            "tokens": hex_sha256(&sha256_bytes(&ids)),
+        })
+        .to_string()
+        .as_bytes(),
+    ));
+    let path = dir.join(JOURNAL);
+    let fresh = CalibState { version: 1, plan: plan.clone(), windows, window_tokens: window, eval_windows: eval, ..CalibState::default() };
+    let state = match fs::read(&path) {
+        Ok(bytes) => {
+            let state: CalibState = serde_json::from_slice(&bytes).map_err(|err| format!("{}: {err}", path.display()))?;
+            if state.plan == plan {
+                Some(state)
+            } else if state.stage < Stage::Indexed {
+                // The lossless teacher is intact: calibrate again with the new settings.
+                writeln!(log, "calibration settings or corpus changed, calibrating again").ok();
+                discard(&state, &dir, out)?;
+                None
+            } else {
+                return Err(format!(
+                    "{} holds a calibration of other settings or another corpus that already replaced the lossless \
+                     layers. Rerun that command, or pass --fresh to start over from the source.",
+                    work.display()
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(format!("{}: {err}", path.display())),
+    };
+    let staged = dir.join("layers");
+    fs::create_dir_all(&staged).map_err(|err| format!("{}: {err}", staged.display()))?;
+    journal::remove_parts(&staged)?;
+    let mut cj = CalibJournal { path, state: state.unwrap_or(fresh) };
+    cj.save()?;
+    if cj.state.stage == Stage::Calibrating {
+        super::finalize(source, out)?;
+        calibrate(options, settings, out, &dir, used, &mut cj, log)?;
+        stage_rest(out, main_journal, &staged, &mut cj)?;
+        cj.state.stage = Stage::Staged;
+        cj.save()?;
+    }
+    if cj.state.stage == Stage::Staged {
+        index(source, out, main_journal, &staged, &cj)?;
+        cj.state.stage = Stage::Indexed;
+        cj.save()?;
+    }
+    if cj.state.stage == Stage::Indexed {
+        // The student is scored while the lossless teacher is still on disk.
+        if settings.verify {
+            let metrics = verify(out, &dir, &cj, used, log)?;
+            let finite = ["kld_top128_tail_bucket", "kld_strict_upper_bound", "top1_agreement", "top5_recall"]
+                .iter()
+                .all(|key| metrics[*key].as_f64().is_some_and(f64::is_finite));
+            if !finite {
+                return Err(format!("the calibrated checkpoint scores non-finite metrics, the lossless layers stay: {metrics}"));
+            }
+            write_report(out, settings, &cj, used.len(), metrics)?;
+        }
+        clean(out, main_journal, &cj)?;
+        cj.state.stage = Stage::Cleaned;
+        cj.save()?;
+    }
+    Ok(())
+}
+
+fn write_report(out: &Path, settings: &Settings<'_>, cj: &CalibJournal, tokens: usize, metrics: serde_json::Value) -> Result<(), String> {
+    let layers: Vec<_> = cj
+        .state
+        .layers
+        .iter()
+        .map(|(layer, done)| {
+            serde_json::json!({
+                "layer": layer,
+                "delta": done.delta,
+                "mse_gu2": done.mse_gu2,
+                "mse_gu3": done.mse_gu3,
+                "gu3": cj.state.kept.contains(layer),
+                "solver_paths": {
+                    "gate_up": {"gptq": done.paths[0], "damped": done.paths[1], "rtn": done.paths[2]},
+                    "down": {"gptq": done.paths[3], "damped": done.paths[4], "rtn": done.paths[5]},
+                },
+            })
+        })
+        .collect();
+    let mut kept = cj.state.kept.clone();
+    kept.sort_unstable();
+    let report = serde_json::json!({
+        "recipe": "oqe",
+        "bpw": settings.bpw,
+        "calib_tokens": tokens,
+        "window_tokens": cj.state.window_tokens,
+        "windows": cj.state.windows,
+        "eval_windows": cj.state.eval_windows,
+        "gu3_layers": kept,
+        "layers": layers,
+        "metrics": metrics,
+    });
+    writer::write_atomic(&out.join("quantize_report.json"), &serde_json::to_vec_pretty(&report).map_err(|err| err.to_string())?)
+        .map_err(|err| err.to_string())
+}
+
+fn calibrate(
+    options: &Options,
+    settings: &Settings<'_>,
+    out: &Path,
+    dir: &Path,
+    tokens: &[u32],
+    cj: &mut CalibJournal,
+    log: &mut dyn Write,
+) -> Result<(), String> {
+    let host = DeepSeekLayerHost::open(out).map_err(|err| err.to_string())?;
+    let config = &host.manifest().config;
+    let layers = config.num_hidden_layers;
+    let k = kept_layers(settings.bpw, layers);
+    let windows = cj.state.windows;
+    let window = cj.state.window_tokens;
+    let eval_from = windows - cj.state.eval_windows;
+    let shape = |key: &str| host.manifest().tensors().get(key).map(|tensor| tensor.shape.clone());
+    let gate = shape("layers.0.ffn.gate.weight").ok_or("the checkpoint has no layer 0 router")?;
+    let w1 = shape("layers.0.ffn.experts.w1.weight").ok_or("the checkpoint has no layer 0 routed experts")?;
+    let (experts, hidden, inter) = (gate[0], gate[1], w1[1]);
+    // A group's Gram matrices, the update and the new sum hold three copies at once, which
+    // stay under an eighth of the memory.
+    let budget = crate::text::host_memory_bytes().unwrap_or(64 << 30) / 24;
+    let per_expert = 4 * (hidden * hidden + inter * inter) as u64;
+    let group = ((budget / per_expert) as usize).clamp(1, experts);
+    writeln!(log, "calibration: {windows} windows of {window} tokens ({} for evaluation), {k} of {layers} layers keep 3-bit gate and up, {} experts per Gram group",
+             cj.state.eval_windows, group).ok();
+    let staged = dir.join("layers");
+    let top_dir = dir.join("top");
+
+    if !cj.state.began {
+        let _ = fs::remove_dir_all(dir.join("state"));
+        let first = state_dir(dir, 0);
+        fs::create_dir_all(&first).map_err(|err| err.to_string())?;
+        host.load(|key| key.starts_with("embed.")).map_err(|err| err.to_string())?;
+        for w in 0..windows {
+            let ids: Vec<i32> = tokens[w * window..(w + 1) * window].iter().map(|&t| t as i32).collect();
+            let path = c_path(&window_path(&first, w))?;
+            call(|err, cap| unsafe {
+                vf_dsv41_calib_begin(host.native(), ids.as_ptr(), ids.len(), CHUNK_ROWS as c_int, path.as_ptr(), err, cap)
+            })?;
+        }
+        host.unload("embed.").map_err(|err| err.to_string())?;
+        writer::sync_dir(&first).map_err(|err| err.to_string())?;
+        cj.state.began = true;
+        cj.save()?;
+    }
+
+    for layer in 0..layers {
+        if cj.state.layers.contains_key(&layer) {
+            continue;
+        }
+        let last = layer + 1 == layers;
+        let layer_prefix = format!("layers.{layer}.");
+        host.load(|key| key.starts_with(&layer_prefix) || (last && (key.starts_with("norm.") || key.starts_with("head."))))
+            .map_err(|err| err.to_string())?;
+        let input = state_dir(dir, layer);
+        let output = state_dir(dir, layer + 1);
+        let _ = fs::remove_dir_all(&output);
+        fs::create_dir_all(&output).map_err(|err| err.to_string())?;
+
+        // Pass A and the solve, one expert group at a time.
+        let codes = LayerCodes(unsafe { vf_dsv41_calib_quant_new() });
+        if codes.0.is_null() {
+            return Err("out of memory for the layer codes".into());
+        }
+        let mut first = 0;
+        while first < experts {
+            let count = group.min(experts - first);
+            let mut raw = std::ptr::null_mut();
+            call(|err, cap| unsafe {
+                vf_dsv41_calib_gram_new(host.native(), first as c_int, count as c_int, &mut raw, err, cap)
+            })?;
+            let gram = Gram(raw);
+            for w in 0..eval_from {
+                let path = c_path(&window_path(&input, w))?;
+                call(|err, cap| unsafe {
+                    vf_dsv41_calib_gram_add(host.native(), layer as c_int, path.as_ptr(), gram.0, err, cap)
+                })?;
+            }
+            call(|err, cap| unsafe {
+                vf_dsv41_calib_solve(host.native(), layer as c_int, gram.0, codes.0, GPTQ_BATCH, err, cap)
+            })?;
+            first += count;
+        }
+        let mut count = 0usize;
+        let mut paths = [0i64; 6];
+        call(|err, cap| unsafe { vf_dsv41_calib_quant_finish(codes.0, &mut count, paths.as_mut_ptr(), err, cap) })?;
+
+        // Pass B: advance every window, compare the candidates on the evaluation windows.
+        let mut sums = [0f64; 3];
+        if last {
+            let _ = fs::remove_dir_all(&top_dir);
+            fs::create_dir_all(&top_dir).map_err(|err| err.to_string())?;
+        }
+        for w in 0..windows {
+            let eval = w >= eval_from;
+            let from = c_path(&window_path(&input, w))?;
+            let to = c_path(&window_path(&output, w))?;
+            let top = if last && eval { Some(c_path(&window_path(&top_dir, w))?) } else { None };
+            call(|err, cap| unsafe {
+                vf_dsv41_calib_advance(
+                    host.native(), layer as c_int, from.as_ptr(), to.as_ptr(),
+                    if eval { codes.0.cast_const() } else { std::ptr::null() },
+                    if eval { sums.as_mut_ptr() } else { std::ptr::null_mut() },
+                    top.as_ref().map_or(std::ptr::null(), |top| top.as_ptr()), err, cap,
+                )
+            })?;
+        }
+        writer::sync_dir(&output).map_err(|err| err.to_string())?;
+        if last {
+            let mut records = Vec::new();
+            for w in eval_from..windows {
+                records.extend(fs::read(window_path(&top_dir, w)).map_err(|err| err.to_string())?);
+            }
+            writer::write_atomic(&dir.join("teacher_eval_top128.bin"), &records).map_err(|err| err.to_string())?;
+        }
+        let mse_gu2 = sums[0] / sums[2];
+        let mse_gu3 = sums[1] / sums[2];
+        let delta = mse_gu2 - mse_gu3;
+
+        // The layer's files. A 3-bit gate and up file only when the layer ranks in the top k.
+        let mut done = LayerDone { delta, mse_gu2, mse_gu3, paths, files: BTreeMap::new() };
+        let mut ranked = cj.state.layers.clone();
+        ranked.insert(layer, done.clone());
+        let kept = rank(&ranked, k);
+        let tensors = codes.tensors(count)?;
+        let bank = format!("language_model.layers.{layer}.ffn.experts");
+        let mut own = Vec::new();
+        for (key, tensor) in host.manifest().tensors() {
+            if key.starts_with(&layer_prefix) && !key.starts_with(&format!("{layer_prefix}ffn.experts.")) {
+                own.push((tensor.name.clone(), deepseek41::dtype_name(&tensor.dtype)?, tensor.shape.clone(),
+                          tensor.path.clone(), tensor.range.start, tensor.range.end));
+            }
+        }
+        own.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut variants = vec![("base", own), ("gu2", Vec::new())];
+        if kept.contains(&layer) {
+            variants.push(("gu3", Vec::new()));
+        }
+        for (variant, extra) in variants {
+            let name = layer_file(layer, variant);
+            let written = write_codes(&staged.join(&name), &bank, &tensors, variant, extra)?;
+            done.files.insert(name.clone(), output_file(&name, &written));
+        }
+        drop(tensors);
+        drop(codes);
+        writeln!(log, "[layer {}/{layers}] delta {delta:.4e} (MSE 2-bit {mse_gu2:.4e}, 3-bit {mse_gu3:.4e})", layer + 1).ok();
+
+        // Commit, then unlink the 3-bit file of a layer that left the top k.
+        let evicted: Vec<usize> = cj.state.kept.iter().copied().filter(|l| !kept.contains(l)).collect();
+        for &l in &evicted {
+            cj.state.layers.get_mut(&l).expect("committed layer").files.remove(&layer_file(l, "gu3"));
+        }
+        cj.state.layers.insert(layer, done);
+        cj.state.kept = kept;
+        cj.save()?;
+        for l in evicted {
+            remove_if_present(&staged.join(layer_file(l, "gu3")))?;
+        }
+        writer::sync_dir(&staged).map_err(|err| err.to_string())?;
+        let _ = fs::remove_dir_all(&input);
+        host.unload(&layer_prefix).map_err(|err| err.to_string())?;
+        if last {
+            host.unload("norm.").map_err(|err| err.to_string())?;
+            host.unload("head.").map_err(|err| err.to_string())?;
+        }
+        options.stop.check(&Point::Committed { output: &layer_file(layer, "base") })?;
+    }
+    let _ = fs::remove_dir_all(dir.join("state"));
+    let _ = fs::remove_dir_all(&top_dir);
+    Ok(())
+}
+
+/// Lossless shards by kind: only layer tensors, mixed, or no layer tensor.
+fn lossless_shards(out: &Path, main_journal: &Journal) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut layer_only = Vec::new();
+    let mut mixed = Vec::new();
+    for name in main_journal.state.done.keys() {
+        if name.starts_with("engram/") || !name.ends_with(".safetensors") {
+            continue;
+        }
+        let path = out.join(name);
+        let size = fs::metadata(&path).map_err(|err| format!("{}: {err}", path.display()))?.len();
+        let header = source::parse_header(name, &super::read_header(&path)?, size)?;
+        let layers = header.tensors.keys().filter(|tensor| tensor.starts_with("language_model.layers.")).count();
+        if layers == header.tensors.len() {
+            layer_only.push(name.clone());
+        } else if layers > 0 {
+            mixed.push(name.clone());
+        }
+    }
+    Ok((layer_only, mixed))
+}
+
+/// Write the non-layer tensors of each mixed lossless shard to `rest-<name>`.
+fn stage_rest(out: &Path, main_journal: &Journal, staged: &Path, cj: &mut CalibJournal) -> Result<(), String> {
+    let (_, mixed) = lossless_shards(out, main_journal)?;
+    for name in mixed {
+        let rest = format!("rest-{name}");
+        if cj.state.rest.contains_key(&rest) {
+            continue;
+        }
+        let path = out.join(&name);
+        let size = fs::metadata(&path).map_err(|err| err.to_string())?.len();
+        let header = source::parse_header(&name, &super::read_header(&path)?, size)?;
+        let mut tensors = Vec::new();
+        for (tensor, info) in &header.tensors {
+            if !tensor.starts_with("language_model.layers.") {
+                tensors.push((tensor.clone(), deepseek41::dtype_name(&info.dtype)?, info.shape.clone(), path.clone(),
+                              info.start, info.end));
+            }
+        }
+        let written = copy_tensors(&staged.join(&rest), &tensors)?;
+        cj.state.rest.insert(rest.clone(), output_file(&rest, &written));
+        cj.save()?;
+    }
+    Ok(())
+}
+
+/// Move the staged files into the output, then write the index and `config.json` of the
+/// calibrated checkpoint and check them with the loader.
+fn index(source: &source::ShardSource, out: &Path, main_journal: &Journal, staged: &Path, cj: &CalibJournal) -> Result<(), String> {
+    let mut moved = Vec::new();
+    for done in cj.state.layers.values() {
+        moved.extend(done.files.keys().cloned());
+    }
+    moved.extend(cj.state.rest.keys().cloned());
+    for name in &moved {
+        let from = staged.join(name);
+        if from.exists() {
+            fs::rename(&from, out.join(name)).map_err(|err| format!("{}: {err}", out.join(name).display()))?;
+        } else if !out.join(name).exists() {
+            return Err(format!("{name} is missing from the staged calibration output"));
+        }
+    }
+    writer::sync_dir(out).map_err(|err| err.to_string())?;
+    let (layer_only, mixed) = lossless_shards(out, main_journal)?;
+    let dropped: BTreeSet<&String> = layer_only.iter().chain(&mixed).collect();
+    let mut files: Vec<String> = main_journal
+        .state
+        .done
+        .keys()
+        .filter(|name| !name.starts_with("engram/") && name.ends_with(".safetensors") && !dropped.contains(name))
+        .cloned()
+        .collect();
+    files.extend(cj.state.rest.keys().cloned());
+    for (layer, done) in &cj.state.layers {
+        let gate_up = if cj.state.kept.contains(layer) { "gu3" } else { "gu2" };
+        for variant in ["base", gate_up] {
+            let name = layer_file(*layer, variant);
+            if !done.files.contains_key(&name) {
+                return Err(format!("{name} is missing from the calibration journal"));
+            }
+            files.push(name);
+        }
+    }
+    files.sort();
+    super::write_index(source, out, &files)
+}
+
+/// Delete what the index does not name: the lossless layer shards, the mixed shards whose
+/// rest files replace them and the 2-bit files of kept layers. The main journal then lists
+/// the files of the calibrated checkpoint.
+fn clean(out: &Path, main_journal: &mut Journal, cj: &CalibJournal) -> Result<(), String> {
+    let index_path = out.join("model.safetensors.index.json");
+    let index: serde_json::Value = serde_json::from_slice(&fs::read(&index_path).map_err(|err| err.to_string())?)
+        .map_err(|err| format!("{}: {err}", index_path.display()))?;
+    let named: BTreeSet<String> = index["weight_map"]
+        .as_object()
+        .ok_or("the index has no weight map")?
+        .values()
+        .filter_map(|file| file.as_str().map(str::to_owned))
+        .collect();
+    let lossless: Vec<String> = main_journal
+        .state
+        .done
+        .keys()
+        .filter(|name| !name.starts_with("engram/") && name.ends_with(".safetensors") && !named.contains(*name))
+        .cloned()
+        .collect();
+    for name in lossless {
+        remove_if_present(&out.join(&name))?;
+        main_journal.state.done.remove(&name);
+        main_journal.state.replaced.insert(name);
+    }
+    let calibrated = cj.state.layers.values().flat_map(|done| &done.files).chain(&cj.state.rest);
+    for (name, file) in calibrated {
+        if named.contains(name) {
+            main_journal.state.done.insert(name.clone(), file.clone());
+        } else {
+            remove_if_present(&out.join(name))?;
+        }
+    }
+    writer::sync_dir(out).map_err(|err| err.to_string())?;
+    main_journal.save()?;
+    for include_mtp in [true, false] {
+        crate::deepseek41_loader::DeepSeek41Manifest::inspect(out, include_mtp)
+            .map_err(|err| format!("the calibrated checkpoint fails the loader check: {err}"))?;
+    }
+    Ok(())
+}
+
+/// Run the calibrated checkpoint over the evaluation windows and score its last layer
+/// output against the teacher's top 128 records.
+fn verify(out: &Path, dir: &Path, cj: &CalibJournal, tokens: &[u32], log: &mut dyn Write) -> Result<serde_json::Value, String> {
+    let teacher = fs::read(dir.join("teacher_eval_top128.bin")).map_err(|err| err.to_string())?;
+    let student = dir.join("student");
+    let _ = fs::remove_dir_all(&student);
+    let host = DeepSeekLayerHost::open(out).map_err(|err| err.to_string())?;
+    let layers = host.manifest().config.num_hidden_layers;
+    let window = cj.state.window_tokens;
+    let eval_from = cj.state.windows - cj.state.eval_windows;
+    if teacher.len() != cj.state.eval_windows * window * TOP_RECORD_BYTES {
+        return Err("the teacher records do not match the evaluation windows".into());
+    }
+    let first = state_dir(&student, 0);
+    fs::create_dir_all(&first).map_err(|err| err.to_string())?;
+    host.load(|key| key.starts_with("embed.")).map_err(|err| err.to_string())?;
+    for (i, w) in (eval_from..cj.state.windows).enumerate() {
+        let ids: Vec<i32> = tokens[w * window..(w + 1) * window].iter().map(|&t| t as i32).collect();
+        let path = c_path(&window_path(&first, i))?;
+        call(|err, cap| unsafe {
+            vf_dsv41_calib_begin(host.native(), ids.as_ptr(), ids.len(), CHUNK_ROWS as c_int, path.as_ptr(), err, cap)
+        })?;
+    }
+    host.unload("embed.").map_err(|err| err.to_string())?;
+    for layer in 0..layers {
+        let last = layer + 1 == layers;
+        let prefix = format!("layers.{layer}.");
+        host.load(|key| key.starts_with(&prefix) || (last && (key.starts_with("norm.") || key.starts_with("head."))))
+            .map_err(|err| err.to_string())?;
+        let input = state_dir(&student, layer);
+        let output = state_dir(&student, layer + 1);
+        fs::create_dir_all(&output).map_err(|err| err.to_string())?;
+        for i in 0..cj.state.eval_windows {
+            let from = c_path(&window_path(&input, i))?;
+            let to = c_path(&window_path(&output, i))?;
+            call(|err, cap| unsafe {
+                vf_dsv41_calib_advance(host.native(), layer as c_int, from.as_ptr(), to.as_ptr(), std::ptr::null(),
+                                       std::ptr::null_mut(), std::ptr::null(), err, cap)
+            })?;
+        }
+        let _ = fs::remove_dir_all(&input);
+        // The final norm and the head stay for the scores.
+        host.unload(&prefix).map_err(|err| err.to_string())?;
+    }
+    let mut sums = [0f64; 5];
+    let done = state_dir(&student, layers);
+    let rows = window * TOP_RECORD_BYTES;
+    for i in 0..cj.state.eval_windows {
+        let path = c_path(&window_path(&done, i))?;
+        let records = &teacher[i * rows..(i + 1) * rows];
+        call(|err, cap| unsafe {
+            vf_dsv41_calib_score(host.native(), path.as_ptr(), records.as_ptr(), records.len(), sums.as_mut_ptr(), err, cap)
+        })?;
+    }
+    drop(host);
+    let _ = fs::remove_dir_all(&student);
+    let rows = sums[4];
+    let metrics = serde_json::json!({
+        "rows": rows as u64,
+        "kld_top128_tail_bucket": sums[0] / rows,
+        "kld_strict_upper_bound": sums[1] / rows,
+        "top1_agreement": sums[2] / rows,
+        "top5_recall": sums[3] / (5.0 * rows),
+    });
+    writeln!(log, "verify: {metrics}").ok();
+    Ok(metrics)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bits_per_weight_sets_the_kept_layers() {
+        assert_eq!(kept_layers(3.0, 40), 10);
+        assert_eq!(kept_layers(3.0, 4), 1);
+        assert_eq!(kept_layers(2.84, 40), 0);
+        assert_eq!(kept_layers(3.5, 40), 40);
+        assert_eq!(kept_layers(9.0, 40), 40);
+    }
+
+    #[test]
+    fn windows_are_whole_chunks_and_at_least_two() {
+        assert_eq!(windows_for(1024).unwrap(), (512, 2));
+        assert_eq!(windows_for(1300).unwrap(), (512, 2));
+        assert_eq!(windows_for(1 << 20).unwrap(), (4096, 256));
+        assert!(windows_for(511).unwrap_err().contains("at least 512"));
+    }
+
+    #[test]
+    fn ranking_keeps_the_largest_gains_and_breaks_ties_by_layer() {
+        let layers: BTreeMap<usize, LayerDone> = [(0, 1.0), (1, 3.0), (2, 3.0), (3, -1.0)]
+            .into_iter()
+            .map(|(layer, delta)| (layer, LayerDone { delta, ..LayerDone::default() }))
+            .collect();
+        assert_eq!(rank(&layers, 2), vec![1, 2]);
+        assert_eq!(rank(&layers, 3), vec![1, 2, 0]);
+        assert!(rank(&layers, 0).is_empty());
+    }
+}
