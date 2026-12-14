@@ -1515,6 +1515,50 @@ void test_multimodal_3d_mrope_and_rope_pos_decoupling() {
     std::cout << "PASS test_multimodal_3d_mrope_and_rope_pos_decoupling\n";
 }
 
+void test_want_readout_parity() {
+    auto cfg = BailingV3Config::mini_air();
+    BailingModel model = build_synth_model(cfg, 888, false);
+    std::vector<int32_t> p0(20), p1(20);
+    for (int i = 0; i < 20; ++i) {
+        p0[static_cast<size_t>(i)] = (3 * i + 1) % cfg.vocab_size;
+        p1[static_cast<size_t>(i)] = (5 * i + 2) % cfg.vocab_size;
+    }
+
+    // 1. Single-lane want_readout = false returns 0 rows, retains last_hidden, and keeps 0-ULP state.
+    BailingSession ref0(cfg, LatentKvMode::bf16);
+    (void)forward_prefill(model, ref0, {p0.data(), 16}, vf::precision::exact, false, true);
+    Array ref0_h16 = ref0.last_hidden();
+    Array ref0_cont = forward_prefill(model, ref0, {p0.data() + 16, 4}, vf::precision::exact, false, true);
+
+    BailingSession skip0(cfg, LatentKvMode::bf16);
+    Array empty0 = forward_prefill(model, skip0, {p0.data(), 16}, vf::precision::exact, false, false);
+    check(empty0.shape(0) == 0, "bailing single-lane want_readout=false must return 0 rows");
+    check(skip0.has_last_hidden(), "bailing want_readout=false must still populate last_hidden");
+    check(bits_equal(skip0.last_hidden(), ref0_h16),
+          "bailing want_readout=false last_hidden must match 0-ULP");
+    Array got0_cont = forward_prefill(model, skip0, {p0.data() + 16, 4}, vf::precision::exact, false, true);
+    check(bits_equal(got0_cont, ref0_cont), "bailing want_readout=false continuation must match 0-ULP");
+
+    // 2. Cohort all-skip returns 0 rows, and mixed {false, true} keeps lane-indexed rows with 0-ULP parity.
+    BailingSession all_a(cfg, LatentKvMode::bf16), all_b(cfg, LatentKvMode::bf16);
+    std::array<PrefillLane, 2> all_skip{{{&all_a, {p0.data(), 16}, false}, {&all_b, {p1.data(), 16}, false}}};
+    Array all_empty = forward_prefill_cohort(model, all_skip, vf::precision::exact, false);
+    check(all_empty.shape(0) == 0, "bailing all-skip cohort must return 0 rows");
+
+    BailingSession ref1(cfg, LatentKvMode::bf16);
+    Array ref1_logits = forward_prefill(model, ref1, {p1.data(), 16}, vf::precision::exact, false, true);
+    BailingSession mix_a(cfg, LatentKvMode::bf16), mix_b(cfg, LatentKvMode::bf16);
+    std::array<PrefillLane, 2> mixed{{{&mix_a, {p0.data(), 16}, false}, {&mix_b, {p1.data(), 16}, true}}};
+    Array mixed_logits = forward_prefill_cohort(model, mixed, vf::precision::exact, false);
+    check(mixed_logits.shape(0) == 2, "bailing mixed cohort must keep lane-indexed rows");
+    Array mix_row1 = mx::slice(mixed_logits, {1, 0}, {2, cfg.vocab_size});
+    check(bits_equal(mix_row1, ref1_logits), "bailing mixed cohort emitted lane must match 0-ULP");
+    Array mix_a_cont = forward_prefill(model, mix_a, {p0.data() + 16, 4}, vf::precision::exact, false, true);
+    check(bits_equal(mix_a_cont, ref0_cont), "bailing mixed cohort skipped lane continuation must match 0-ULP");
+
+    std::cout << "PASS test_want_readout_parity\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1537,6 +1581,7 @@ int main() {
     test_mla_prefill_precision_plan();
     test_mtp_draft_and_verify_batch_parity();
     test_multimodal_3d_mrope_and_rope_pos_decoupling();
+    test_want_readout_parity();
     std::cout << "ALL native_bailing TESTS PASSED\n";
     return 0;
 }

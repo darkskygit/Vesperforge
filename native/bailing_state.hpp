@@ -565,36 +565,74 @@ public:
         length_ = 0;
     }
 
-    // Read raw stored rows [row_start, row_start + count) without dequantizing,
-    // returning a contiguous evaluated array ([count, latent_dim] BF16 or
-    // [count, q8_row_bytes] uint8).
-    Array read_raw_rows_eval(int row_start, int count) const {
+    // Copy raw stored rows [row_start, row_start + count) synchronously into `writer`
+    // across arbitrary `page_rows_` boundaries without allocating intermediate MLX arrays.
+    template <typename WriterT>
+    void copy_raw_rows_into(int row_start, int count, WriterT& writer) const {
         if (row_start < 0 || count < 0 || row_start + count > length_) {
             throw std::out_of_range("latent KV raw read out of range");
         }
         if (count == 0) {
-            return mode_ == LatentKvMode::bf16
-                       ? mx::zeros({0, latent_dim()}, mx::bfloat16)
-                       : mx::zeros({0, q8_row_bytes()}, mx::uint8);
+            return;
         }
-        const int cols = mode_ == LatentKvMode::bf16 ? latent_dim() : q8_row_bytes();
-        std::vector<Array> parts;
+        struct SliceSpan {
+            const LatentKvPage* page;
+            int page_off;
+            int take;
+        };
+        std::vector<SliceSpan> spans;
+        std::vector<Array> pending_eval;
         int pos = row_start;
         int remaining = count;
         while (remaining > 0) {
             const size_t page_idx = static_cast<size_t>(pos / page_rows_);
             const int page_off = pos % page_rows_;
-            const auto& page = *pages_.at(page_idx);
+            const LatentKvPage& page = *pages_.at(page_idx);
             const int take = std::min(remaining, page.capacity_rows - page_off);
             const Array& storage = mode_ == LatentKvMode::bf16 ? page.bf16_latent : page.q8_packed;
-            parts.push_back(mx::slice(storage, {page_off, 0}, {page_off + take, cols}));
+            if (!storage.is_available()) {
+                pending_eval.push_back(storage);
+            }
+            spans.push_back({&page, page_off, take});
             pos += take;
             remaining -= take;
         }
-        Array joined = parts.size() == 1 ? std::move(parts[0]) : mx::concatenate(parts, 0);
-        Array out = mx::contiguous(joined);
-        mx::eval(out);
-        return out;
+        if (!pending_eval.empty()) {
+            mx::eval(pending_eval);
+        }
+
+        const int expected_cols = mode_ == LatentKvMode::bf16 ? latent_dim() : q8_row_bytes();
+        const mx::Dtype expected_dtype = mode_ == LatentKvMode::bf16 ? mx::bfloat16 : mx::uint8;
+        const size_t row_bytes = static_cast<size_t>(raw_row_bytes());
+        for (const auto& s : spans) {
+            const LatentKvPage& page = *s.page;
+            const Array& storage = mode_ == LatentKvMode::bf16 ? page.bf16_latent : page.q8_packed;
+            const size_t expected_bytes = static_cast<size_t>(page.capacity_rows) * row_bytes;
+            if (!storage.is_available()) {
+                throw std::runtime_error("latent KV page is not evaluated");
+            }
+            if (storage.dtype() != expected_dtype) {
+                throw std::runtime_error("latent KV page dtype mismatch");
+            }
+            if (!storage.flags().row_contiguous) {
+                throw std::runtime_error("latent KV page must be row-contiguous");
+            }
+            if (storage.ndim() != 2 || storage.shape(0) != page.capacity_rows ||
+                storage.shape(1) != expected_cols || storage.nbytes() != expected_bytes) {
+                throw std::runtime_error("latent KV page geometry mismatch");
+            }
+            if (storage.template data<void>() == nullptr) {
+                throw std::runtime_error("latent KV page data pointer is null");
+            }
+        }
+
+        for (const auto& s : spans) {
+            const Array& storage =
+                mode_ == LatentKvMode::bf16 ? s.page->bf16_latent : s.page->q8_packed;
+            const auto* base = static_cast<const uint8_t*>(storage.template data<void>());
+            writer.bytes(base + static_cast<size_t>(s.page_off) * row_bytes,
+                         static_cast<size_t>(s.take) * row_bytes);
+        }
     }
 
     void install_page(size_t page_idx, std::shared_ptr<LatentKvPage> page) {

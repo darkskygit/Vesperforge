@@ -23,8 +23,8 @@
 namespace vf::bailing {
 
 inline constexpr int kSnapshotBlockTokens = 256;
-inline constexpr uint32_t kBlockMagic = 0x33424656u;   // "VFB3"
-inline constexpr uint32_t kAnchorMagic = 0x33414656u;  // "VFA3"
+inline constexpr uint32_t kBlockMagic = 0x32424C42u;   // "BLB2"
+inline constexpr uint32_t kAnchorMagic = 0x32414C42u;  // "BLA2"
 inline constexpr uint32_t kSnapshotVersion = 1;
 
 struct SnapshotIdentity {
@@ -50,6 +50,7 @@ inline uint64_t fnv1a_64(const uint8_t* data, size_t len, uint64_t seed = 146959
 
 class Writer {
 public:
+    void reserve(size_t n) { buf_.reserve(n); }
     void u8(uint8_t v) { buf_.push_back(v); }
     void u32(uint32_t v) { append_pod(v); }
     void i32(int32_t v) { append_pod(v); }
@@ -58,9 +59,7 @@ public:
 
     void bytes(const uint8_t* p, size_t n) {
         if (n > 0) {
-            const size_t off = buf_.size();
-            buf_.resize(off + n);
-            std::memcpy(buf_.data() + off, p, n);
+            buf_.insert(buf_.end(), p, p + n);
         }
     }
 
@@ -72,18 +71,13 @@ public:
         u32(id.format_version);
     }
 
-    std::vector<uint8_t> finish_with_checksum() {
-        const uint64_t csum = fnv1a_64(buf_.data(), buf_.size());
-        u64(csum);
-        return std::move(buf_);
-    }
+    std::vector<uint8_t> finish() { return std::move(buf_); }
 
 private:
     template <typename T>
     void append_pod(T v) {
-        const size_t off = buf_.size();
-        buf_.resize(off + sizeof(T));
-        std::memcpy(buf_.data() + off, &v, sizeof(T));
+        const auto* raw = reinterpret_cast<const uint8_t*>(&v);
+        buf_.insert(buf_.end(), raw, raw + sizeof(T));
     }
 
     std::vector<uint8_t> buf_;
@@ -91,19 +85,7 @@ private:
 
 class Reader {
 public:
-    explicit Reader(std::span<const uint8_t> data) : data_(data) {
-        if (data_.size() < sizeof(uint64_t)) {
-            throw std::invalid_argument("bailing snapshot: truncated record");
-        }
-        const size_t payload_len = data_.size() - sizeof(uint64_t);
-        uint64_t stored = 0;
-        std::memcpy(&stored, data_.data() + payload_len, sizeof(uint64_t));
-        const uint64_t computed = fnv1a_64(data_.data(), payload_len);
-        if (stored != computed) {
-            throw std::invalid_argument("bailing snapshot: checksum mismatch");
-        }
-        payload_end_ = payload_len;
-    }
+    explicit Reader(std::span<const uint8_t> data) : data_(data), payload_end_(data.size()) {}
 
     uint8_t u8() { return read_pod<uint8_t>(); }
     uint32_t u32() { return read_pod<uint32_t>(); }
@@ -255,7 +237,7 @@ inline uint64_t config_digest(const BailingV3Config& cfg) {
     for (float v : cfg.routed_swiglu_limits) w.f32(v);
     w.u32(static_cast<uint32_t>(cfg.shared_swiglu_limits.size()));
     for (float v : cfg.shared_swiglu_limits) w.f32(v);
-    auto bytes = w.finish_with_checksum();
+    auto bytes = w.finish();
     return snap_detail::fnv1a_64(bytes.data(), bytes.size());
 }
 
@@ -296,7 +278,28 @@ inline std::vector<uint8_t> export_block(const BailingSession& session,
     const int tok_start = tok_end - kSnapshotBlockTokens;
     const auto mla_layers = snap_detail::trunk_mla_layers(cfg);
 
+    const bool has_mtp_kv = session.mtp_enabled && cfg.num_nextn_layers > 0;
+    const int mtp_start = tok_start == 0 ? 0 : tok_start - 1;
+    const int mtp_end = tok_end - 1;
+    const int mtp_count = mtp_end - mtp_start;
+    if (has_mtp_kv && mtp_end > session.mla_kv(cfg.num_hidden_layers).length()) {
+        throw std::invalid_argument("bailing snapshot: MTP KV shorter than trunk position");
+    }
+
+    // Precompute exact serialized byte length so Writer allocates once.
+    constexpr size_t kBlockHeaderBytes = 4u + 4u + 22u + 1u + 4u + 4u + 4u;
+    size_t exact_bytes = kBlockHeaderBytes + 1u;
+    for (int layer : mla_layers) {
+        const size_t rb = static_cast<size_t>(session.mla_kv(layer).raw_row_bytes());
+        exact_bytes += 8u + static_cast<size_t>(kSnapshotBlockTokens) * rb;
+    }
+    if (has_mtp_kv) {
+        const size_t rb = static_cast<size_t>(session.mla_kv(cfg.num_hidden_layers).raw_row_bytes());
+        exact_bytes += 12u + static_cast<size_t>(mtp_count) * rb;
+    }
+
     snap_detail::Writer w;
+    w.reserve(exact_bytes);
     w.u32(kBlockMagic);
     w.u32(kSnapshotVersion);
     w.write_identity(identity);
@@ -308,38 +311,21 @@ inline std::vector<uint8_t> export_block(const BailingSession& session,
     for (int layer : mla_layers) {
         const auto& pool = session.mla_kv(layer);
         const int row_bytes = pool.raw_row_bytes();
-        Array raw = pool.read_raw_rows_eval(tok_start, kSnapshotBlockTokens);
-        const size_t total = static_cast<size_t>(kSnapshotBlockTokens) * static_cast<size_t>(row_bytes);
-        if (raw.nbytes() != total) {
-            throw std::logic_error("bailing snapshot: trunk MLA row byte mismatch");
-        }
         w.i32(kSnapshotBlockTokens);
         w.i32(row_bytes);
-        w.bytes(static_cast<const uint8_t*>(raw.data<void>()), total);
+        pool.copy_raw_rows_into(tok_start, kSnapshotBlockTokens, w);
     }
 
-    const bool has_mtp_kv = session.mtp_enabled && cfg.num_nextn_layers > 0;
     w.u8(has_mtp_kv ? 1 : 0);
     if (has_mtp_kv) {
         const auto& pool = session.mla_kv(cfg.num_hidden_layers);
-        const int mtp_start = tok_start == 0 ? 0 : tok_start - 1;
-        const int mtp_end = tok_end - 1;
-        const int mtp_count = mtp_end - mtp_start;
-        if (mtp_end > pool.length()) {
-            throw std::invalid_argument("bailing snapshot: MTP KV shorter than trunk position");
-        }
         const int row_bytes = pool.raw_row_bytes();
-        Array raw = pool.read_raw_rows_eval(mtp_start, mtp_count);
-        const size_t total = static_cast<size_t>(mtp_count) * static_cast<size_t>(row_bytes);
-        if (raw.nbytes() != total) {
-            throw std::logic_error("bailing snapshot: MTP MLA row byte mismatch");
-        }
         w.i32(mtp_start);
         w.i32(mtp_count);
         w.i32(row_bytes);
-        w.bytes(static_cast<const uint8_t*>(raw.data<void>()), total);
+        pool.copy_raw_rows_into(mtp_start, mtp_count, w);
     }
-    return w.finish_with_checksum();
+    return w.finish();
 }
 
 inline std::vector<uint8_t> export_anchor(const BailingSession& session,
@@ -366,44 +352,6 @@ inline std::vector<uint8_t> export_anchor(const BailingSession& session,
 
     const int block_end = (pos / kSnapshotBlockTokens) * kSnapshotBlockTokens;
     const int tail_rows = pos - block_end;
-
-    snap_detail::Writer w;
-    w.u32(kAnchorMagic);
-    w.u32(kSnapshotVersion);
-    w.write_identity(identity);
-    w.i32(pos);
-    w.u8(session.mtp_enabled ? 1 : 0);
-
-    // Optional tail MLA rows when pos is not a multiple of 256.
-    w.u32(static_cast<uint32_t>(mla_layers.size()));
-    for (int layer : mla_layers) {
-        const auto& pool = session.mla_kv(layer);
-        const int row_bytes = pool.raw_row_bytes();
-        w.i32(tail_rows);
-        w.i32(row_bytes);
-        if (tail_rows > 0) {
-            Array raw = pool.read_raw_rows_eval(block_end, tail_rows);
-            const size_t total = static_cast<size_t>(tail_rows) * static_cast<size_t>(row_bytes);
-            w.bytes(static_cast<const uint8_t*>(raw.data<void>()), total);
-        }
-    }
-
-    w.u8(has_mtp_kv ? 1 : 0);
-    if (has_mtp_kv) {
-        const auto& pool = session.mla_kv(cfg.num_hidden_layers);
-        const int mtp_tail_start = block_end == 0 ? 0 : block_end - 1;
-        const int mtp_tail_end = pos > 0 ? pos - 1 : 0;
-        const int mtp_tail_rows = mtp_tail_end - mtp_tail_start;
-        const int row_bytes = pool.raw_row_bytes();
-        w.i32(mtp_tail_start);
-        w.i32(mtp_tail_rows);
-        w.i32(row_bytes);
-        if (mtp_tail_rows > 0) {
-            Array raw = pool.read_raw_rows_eval(mtp_tail_start, mtp_tail_rows);
-            const size_t total = static_cast<size_t>(mtp_tail_rows) * static_cast<size_t>(row_bytes);
-            w.bytes(static_cast<const uint8_t*>(raw.data<void>()), total);
-        }
-    }
 
     // Batch-evaluate last_hidden and all KDA states once before reading host pointers.
     const auto kda_ids = snap_detail::kda_layers(cfg);
@@ -437,6 +385,61 @@ inline std::vector<uint8_t> export_anchor(const BailingSession& session,
         mx::eval(eval_list);
     }
 
+    const int mtp_tail_start = block_end == 0 ? 0 : block_end - 1;
+    const int mtp_tail_end = pos > 0 ? pos - 1 : 0;
+    const int mtp_tail_rows = mtp_tail_end - mtp_tail_start;
+
+    size_t exact_bytes = (4u + 4u + 22u + 4u + 1u) + 4u;
+    for (int layer : mla_layers) {
+        const size_t rb = static_cast<size_t>(session.mla_kv(layer).raw_row_bytes());
+        exact_bytes += 8u + static_cast<size_t>(tail_rows) * rb;
+    }
+    exact_bytes += 1u;
+    if (has_mtp_kv) {
+        const size_t rb = static_cast<size_t>(session.mla_kv(cfg.num_hidden_layers).raw_row_bytes());
+        exact_bytes += 12u + static_cast<size_t>(mtp_tail_rows) * rb;
+    }
+    exact_bytes += 1u;
+    if (session.has_last_hidden()) {
+        exact_bytes += 4u + last_h.nbytes();
+    }
+    exact_bytes += 4u;
+    for (const auto& ke : kda_evals) {
+        exact_bytes += ke.cq.nbytes() + ke.ck.nbytes() + ke.cv.nbytes() + ke.rec.nbytes();
+    }
+
+    snap_detail::Writer w;
+    w.reserve(exact_bytes);
+    w.u32(kAnchorMagic);
+    w.u32(kSnapshotVersion);
+    w.write_identity(identity);
+    w.i32(pos);
+    w.u8(session.mtp_enabled ? 1 : 0);
+
+    // Optional tail MLA rows when pos is not a multiple of 256.
+    w.u32(static_cast<uint32_t>(mla_layers.size()));
+    for (int layer : mla_layers) {
+        const auto& pool = session.mla_kv(layer);
+        const int row_bytes = pool.raw_row_bytes();
+        w.i32(tail_rows);
+        w.i32(row_bytes);
+        if (tail_rows > 0) {
+            pool.copy_raw_rows_into(block_end, tail_rows, w);
+        }
+    }
+
+    w.u8(has_mtp_kv ? 1 : 0);
+    if (has_mtp_kv) {
+        const auto& pool = session.mla_kv(cfg.num_hidden_layers);
+        const int row_bytes = pool.raw_row_bytes();
+        w.i32(mtp_tail_start);
+        w.i32(mtp_tail_rows);
+        w.i32(row_bytes);
+        if (mtp_tail_rows > 0) {
+            pool.copy_raw_rows_into(mtp_tail_start, mtp_tail_rows, w);
+        }
+    }
+
     w.u8(session.has_last_hidden() ? 1 : 0);
     if (session.has_last_hidden()) {
         w.u32(static_cast<uint32_t>(cfg.hidden_size));
@@ -451,7 +454,7 @@ inline std::vector<uint8_t> export_anchor(const BailingSession& session,
         w.bytes(static_cast<const uint8_t*>(ke.rec.data<void>()), ke.rec.nbytes());
     }
 
-    return w.finish_with_checksum();
+    return w.finish();
 }
 
 // Streaming per-block importer that assembles each 4096-row latent KV page once
@@ -663,6 +666,9 @@ public:
             const int target_len = (has_mtp_kv && i + 1 == stages_.size())
                                        ? (expected_length_ > 0 ? expected_length_ - 1 : 0)
                                        : expected_length_;
+            if (stages_[i].expected_next_row != target_len) {
+                throw std::invalid_argument("bailing snapshot: total imported rows mismatch");
+            }
             pool.set_length(target_len);
         }
         staged_.set_position(expected_length_);
@@ -679,16 +685,31 @@ private:
         int row_bytes = 0;
         int page_idx = -1;
         int page_rows = 0;
-        std::vector<uint8_t> buf;
+        int written_rows = 0;
+        int expected_next_row = 0;
+        std::optional<Array> arr;
     };
 
     void flush_stage(PageStage& st, std::vector<Array>* batch_eval = nullptr) {
-        if (st.page_idx < 0) return;
+        if (st.page_idx < 0 || !st.arr.has_value()) return;
         auto& pool = staged_.mla_kv(st.layer);
         const LatentKvMode mode = pool.mode();
-        Array data = mode == LatentKvMode::bf16
-                         ? snap_detail::array_from_bytes(st.buf, {st.page_rows, pool.latent_dim()}, mx::bfloat16)
-                         : snap_detail::array_from_bytes(st.buf, {st.page_rows, pool.q8_row_bytes()}, mx::uint8);
+        if (st.written_rows < st.page_rows) {
+            const size_t written_bytes =
+                static_cast<size_t>(st.written_rows) * static_cast<size_t>(st.row_bytes);
+            const size_t total_bytes =
+                static_cast<size_t>(st.page_rows) * static_cast<size_t>(st.row_bytes);
+            if (total_bytes > st.arr->nbytes() || written_bytes > total_bytes) {
+                throw std::runtime_error("bailing snapshot: page tail zero-fill out of bounds");
+            }
+            auto* dst = static_cast<uint8_t*>(st.arr->data<void>());
+            if (!dst) {
+                throw std::runtime_error("bailing snapshot: page buffer pointer is null");
+            }
+            std::memset(dst + written_bytes, 0, total_bytes - written_bytes);
+        }
+        Array data = std::move(*st.arr);
+        st.arr.reset();
         if (batch_eval) {
             batch_eval->push_back(data);
         } else {
@@ -698,11 +719,25 @@ private:
                           std::make_shared<LatentKvPage>(st.page_rows, std::move(data), mode));
         st.page_idx = -1;
         st.page_rows = 0;
-        st.buf.clear();
+        st.written_rows = 0;
     }
 
     void write_stage_rows(PageStage& st, int row_start, int count, std::span<const uint8_t> src) {
+        if (row_start < 0 || count < 0) {
+            throw std::invalid_argument("bailing snapshot: negative row range");
+        }
+        if (row_start != st.expected_next_row) {
+            throw std::invalid_argument("bailing snapshot: non-contiguous block row sequence");
+        }
+        const size_t expected_src =
+            static_cast<size_t>(count) * static_cast<size_t>(st.row_bytes);
+        if (src.size() != expected_src) {
+            throw std::invalid_argument("bailing snapshot: source byte count mismatch");
+        }
         const auto& pool = staged_.mla_kv(st.layer);
+        const LatentKvMode mode = pool.mode();
+        const mx::Dtype expected_dtype = mode == LatentKvMode::bf16 ? mx::bfloat16 : mx::uint8;
+        const int expected_cols = mode == LatentKvMode::bf16 ? pool.latent_dim() : pool.q8_row_bytes();
         const int page_cap = pool.page_rows();
         const int max_rows = pool.max_rows();
         int off = 0;
@@ -718,18 +753,33 @@ private:
                 flush_stage(st);
                 st.page_idx = p_idx;
                 st.page_rows = p_rows;
-                st.buf.assign(static_cast<size_t>(p_rows) * static_cast<size_t>(st.row_bytes), 0);
+                st.written_rows = 0;
+                const size_t p_bytes =
+                    static_cast<size_t>(p_rows) * static_cast<size_t>(st.row_bytes);
+                auto buf = mx::allocator::malloc(std::max<size_t>(p_bytes, 1));
+                st.arr.emplace(std::move(buf), mx::Shape{p_rows, expected_cols}, expected_dtype);
+            }
+            if (!st.arr.has_value() || st.arr->dtype() != expected_dtype ||
+                !st.arr->flags().row_contiguous || st.arr->data<void>() == nullptr) {
+                throw std::runtime_error("bailing snapshot: invalid staging page array");
             }
             const int take = std::min(count - off, st.page_rows - p_off);
             const size_t nbytes = static_cast<size_t>(take) * static_cast<size_t>(st.row_bytes);
-            std::memcpy(st.buf.data() + static_cast<size_t>(p_off) * static_cast<size_t>(st.row_bytes),
-                        src.data() + static_cast<size_t>(off) * static_cast<size_t>(st.row_bytes),
+            const size_t dst_off = static_cast<size_t>(p_off) * static_cast<size_t>(st.row_bytes);
+            const size_t src_off = static_cast<size_t>(off) * static_cast<size_t>(st.row_bytes);
+            if (dst_off + nbytes > st.arr->nbytes() || src_off + nbytes > src.size()) {
+                throw std::runtime_error("bailing snapshot: staging copy out of bounds");
+            }
+            std::memcpy(static_cast<uint8_t*>(st.arr->data<void>()) + dst_off,
+                        src.data() + src_off,
                         nbytes);
+            st.written_rows = std::max(st.written_rows, p_off + take);
             off += take;
             if (p_off + take == st.page_rows) {
                 flush_stage(st);
             }
         }
+        st.expected_next_row += count;
     }
 
     BailingSession& target_;

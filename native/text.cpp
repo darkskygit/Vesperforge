@@ -1519,7 +1519,7 @@ void bailing_forward(Session& state, std::span<const uint32_t> ids, const int32_
         Array tok_arr(tokens.data(), {static_cast<int>(tokens.size())}, mx::int32);
         Array emb = embed_vision(mx::take(model.word_embeddings, tok_arr, 0), vision);
         const auto scores = bailing::forward_prefill_multimodal(
-            model, session, emb, positions, next_rope_pos, plan);
+            model, session, emb, positions, next_rope_pos, plan, false, seed != nullptr);
         if (seed) *seed = read_scores(scores, logits);
         return;
     }
@@ -1536,7 +1536,7 @@ void bailing_forward(Session& state, std::span<const uint32_t> ids, const int32_
     std::vector<bailing::BailingSession*> sessions{&session};
     const auto scores = decoding
         ? bailing::forward_decode_batch(model, sessions, tokens, plan)
-        : bailing::forward_prefill(model, session, tokens, plan);
+        : bailing::forward_prefill(model, session, tokens, plan, false, seed != nullptr);
     if (seed) *seed = read_scores(scores, logits);
 }
 
@@ -2588,7 +2588,8 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
             const std::span<const uint32_t> ids{segment.tokens, segment.rows};
             bailing_validate(*state, ids, segment.positions, 3);
             tokens.emplace_back(ids.begin(), ids.end());
-            lanes.push_back({&*state->bailing, tokens.back()});
+            const bool want_readout = (segment.flags & vf_cohort_emit_seed) != 0;
+            lanes.push_back({&*state->bailing, tokens.back(), want_readout});
         }
         const auto logits = bailing::forward_prefill_cohort(*model.bailing, lanes, plan);
         for (size_t i = 0; i < seeds.size(); ++i) {

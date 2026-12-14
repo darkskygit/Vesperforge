@@ -190,6 +190,7 @@ const DEEPSEEK_PREFILL_CHUNK: usize = 1024;
 /// from different prefill arithmetic or chunk geometry.
 const DEEPSEEK_PREFILL_VERSION: u8 = 3;
 const INKLING2_SNAPSHOT_VERSION: u8 = 5;
+const BAILING_SNAPSHOT_VERSION: u8 = 2;
 
 pub(crate) fn deepseek41_prefill_rows(config: &crate::deepseek41_loader::DeepSeek41Config) -> usize {
     if config.num_hidden_layers == 4 { SNAPSHOT_BLOCK } else { DEEPSEEK_PREFILL_CHUNK }
@@ -4462,6 +4463,8 @@ impl TextLayout {
             bytes.push(DEEPSEEK_PREFILL_VERSION);
         } else if self.kind == ModelKind::Inkling2 {
             bytes.push(INKLING2_SNAPSHOT_VERSION);
+        } else if self.kind == ModelKind::Bailing {
+            bytes.push(BAILING_SNAPSHOT_VERSION);
         }
         if ragged {
             bytes.push(1);
@@ -14097,6 +14100,26 @@ mod tests {
             layout_1024.session_cache_domain(weights, Plan::EXACT, true, false),
             layout_2048.session_cache_domain(weights, Plan::EXACT, true, false),
         );
+    }
+
+    #[test]
+    fn bailing_snapshot_identity_includes_version_byte_2_without_ragged_collision() {
+        let weights = [0x55_u8; 32];
+        let legacy_no_version = TextLayout {
+            kind: ModelKind::Ernie55,
+            mtp: true,
+            schedule: PrefillChunks::Full(1024),
+            source_weights: Some(weights),
+            effective_weights: weights,
+        };
+        let bailing = TextLayout { kind: ModelKind::Bailing, ..legacy_no_version };
+        let legacy_ragged = legacy_no_version.snapshot_identity_with_qsa_override(Plan::EXACT, true, true, None);
+        let bailing_canon = bailing.snapshot_identity_with_qsa_override(Plan::EXACT, true, false, None);
+        let bailing_ragged = bailing.snapshot_identity_with_qsa_override(Plan::EXACT, true, true, None);
+        assert_eq!(bailing_canon.last().copied(), Some(BAILING_SNAPSHOT_VERSION));
+        assert_ne!(bailing_canon, legacy_ragged);
+        assert_ne!(bailing_canon, bailing_ragged);
+        assert_eq!(bailing_ragged.last().copied(), Some(1));
     }
 
     #[test]

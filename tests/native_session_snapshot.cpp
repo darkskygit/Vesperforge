@@ -605,6 +605,40 @@ void test_bailing() {
             vf::bailing::forward_prefill(*model->bailing, *ref_s.bailing, {i32_prompt.data(), 256}, vf::precision::exact);
             vf::bailing::forward_prefill(*model->bailing, *ref_s.bailing, {i32_prompt.data() + 256, 256}, vf::precision::exact);
             const Snapshot snap = capture(ref, snap_len);
+            require(snap.blocks[0].size() >= 4 && snap.blocks[0][0] == 'B' && snap.blocks[0][1] == 'L' &&
+                        snap.blocks[0][2] == 'B' && snap.blocks[0][3] == '2',
+                    "bailing block must emit BLB2 magic");
+            require(snap.anchor.size() >= 4 && snap.anchor[0] == 'B' && snap.anchor[1] == 'L' &&
+                        snap.anchor[2] == 'A' && snap.anchor[3] == '2',
+                    "bailing anchor must emit BLA2 magic");
+
+            // L1: want_readout = false must produce byte-identical blocks and anchor.
+            void* noread = nullptr;
+            check(vf_text_session_new_bounded(model.get(), 1024, &noread, error, sizeof error), "bailing noread");
+            auto& noread_s = *static_cast<vf::Session*>(noread);
+            noread_s.bailing->mtp_enabled = mtp;
+            Array skip0 = vf::bailing::forward_prefill(
+                *model->bailing, *noread_s.bailing, {i32_prompt.data(), 256}, vf::precision::exact, false, false);
+            Array skip1 = vf::bailing::forward_prefill(
+                *model->bailing, *noread_s.bailing, {i32_prompt.data() + 256, 256}, vf::precision::exact, false, false);
+            require(skip0.shape(0) == 0 && skip1.shape(0) == 0, "bailing want_readout=false must return 0 rows");
+            require(capture(noread, snap_len) == snap,
+                    "bailing want_readout=false snapshot must match want_readout=true byte-for-byte");
+            vf_text_session_free(noread);
+
+            // Legacy VFA3/VFB3 magic must be rejected (breaking upgrade to BLA2/BLB2).
+            Snapshot legacy_anchor = snap;
+            legacy_anchor.anchor[0] = 'V';
+            legacy_anchor.anchor[1] = 'F';
+            legacy_anchor.anchor[2] = 'A';
+            legacy_anchor.anchor[3] = '3';
+            require(restore(fresh, legacy_anchor) != 0, "bailing must reject legacy VFA3 anchor magic");
+            Snapshot legacy_block = snap;
+            legacy_block.blocks[0][0] = 'V';
+            legacy_block.blocks[0][1] = 'F';
+            legacy_block.blocks[0][2] = 'B';
+            legacy_block.blocks[0][3] = '3';
+            require(restore(fresh, legacy_block) != 0, "bailing must reject legacy VFB3 block magic");
 
             // Restore into fresh session and verify bit-exact re-export.
             check(restore(fresh, snap), "bailing restore");
@@ -710,8 +744,99 @@ void test_bailing() {
                 "bailing tail post-restore logits differ");
         vf_text_session_free(tfresh);
         vf_text_session_free(tref);
+
+        // G1: async_eval in-flight page export matches evaluated export byte-for-byte.
+        {
+            vf::bailing::PagedLatentKvPool eval_pool(
+                tail_model->bailing->config.kv_lora_rank,
+                tail_model->bailing->config.qk_rope_dim,
+                64, 512, kv_mode);
+            vf::bailing::PagedLatentKvPool lazy_pool(
+                tail_model->bailing->config.kv_lora_rank,
+                tail_model->bailing->config.qk_rope_dim,
+                64, 512, kv_mode);
+            Array c_kv = mx::astype(
+                mx::reshape(mx::arange(0, 150 * tail_model->bailing->config.kv_lora_rank, mx::float32),
+                            {150, tail_model->bailing->config.kv_lora_rank}) * 0.001f,
+                mx::bfloat16);
+            Array k_pe = mx::astype(
+                mx::reshape(mx::arange(0, 150 * tail_model->bailing->config.qk_rope_dim, mx::float32),
+                            {150, tail_model->bailing->config.qk_rope_dim}) * -0.002f,
+                mx::bfloat16);
+            mx::eval({c_kv, k_pe});
+            eval_pool.append(c_kv, k_pe);
+            std::vector<Array> eval_roots;
+            eval_pool.retain_append_roots(0, eval_roots);
+            mx::eval(eval_roots);
+
+            lazy_pool.append(c_kv + Array(0.0f, mx::bfloat16), k_pe + Array(0.0f, mx::bfloat16));
+            std::vector<Array> lazy_roots;
+            lazy_pool.retain_append_roots(0, lazy_roots);
+            mx::async_eval(lazy_roots);
+
+            vf::bailing::snap_detail::Writer w_eval;
+            vf::bailing::snap_detail::Writer w_lazy;
+            eval_pool.copy_raw_rows_into(13, 120, w_eval);
+            lazy_pool.copy_raw_rows_into(13, 120, w_lazy);
+            require(w_eval.finish() == w_lazy.finish(),
+                    "bailing async_eval cross-page copy_raw_rows_into must match evaluated bytes");
+        }
+
+        // L4: MTP enabled with length crossing the 4096-row page boundary (trunk=4352, MTP=4351).
+        {
+            auto cross_model = make_bailing_model(kv_mode, 20261288u);
+            cross_model->bailing->config.kv_page_rows = 4096;
+            cross_model->bailing->config.max_position_embeddings = 8192;
+            cross_model->bailing_identity = vf::bailing::compute_identity(*cross_model->bailing, kv_mode);
+            const int cross_snap = 4352;  // 17 * 256: crosses 4096 page boundary on both trunk and MTP (-1).
+            const int cross_cont = 16;
+            const auto cross_prompt = random_prompt(
+                static_cast<size_t>(cross_snap + cross_cont),
+                static_cast<uint32_t>(cross_model->bailing->config.vocab_size), 123u);
+            std::vector<int32_t> i32_cross(cross_prompt.begin(), cross_prompt.end());
+
+            void* cref = nullptr;
+            void* cfresh = nullptr;
+            check(vf_text_session_new_bounded(cross_model.get(), 8192, &cref, error, sizeof error), "cross ref");
+            check(vf_text_session_new_bounded(cross_model.get(), 8192, &cfresh, error, sizeof error), "cross fresh");
+            auto& cref_s = *static_cast<vf::Session*>(cref);
+            auto& cfresh_s = *static_cast<vf::Session*>(cfresh);
+            cref_s.bailing->mtp_enabled = true;
+            cfresh_s.bailing->mtp_enabled = true;
+            for (int off = 0; off < cross_snap; off += 1024) {
+                const int take = std::min(1024, cross_snap - off);
+                (void)vf::bailing::forward_prefill(
+                    *cross_model->bailing, *cref_s.bailing,
+                    {i32_cross.data() + off, static_cast<size_t>(take)},
+                    vf::precision::exact, false, false);
+            }
+            const Snapshot csnap = capture(cref, cross_snap);
+            require(csnap.blocks.size() == 17, "expected 17 blocks for 4352-token cross-4096 snapshot");
+            check(restore(cfresh, csnap), "bailing cross-4096 MTP restore");
+            require(capture(cfresh, cross_snap) == csnap, "bailing cross-4096 MTP re-export differs");
+            Array cl_ref = vf::bailing::forward_prefill(
+                *cross_model->bailing, *cref_s.bailing,
+                {i32_cross.data() + cross_snap, static_cast<size_t>(cross_cont)}, vf::precision::exact);
+            Array cl_got = vf::bailing::forward_prefill(
+                *cross_model->bailing, *cfresh_s.bailing,
+                {i32_cross.data() + cross_snap, static_cast<size_t>(cross_cont)}, vf::precision::exact);
+            mx::eval({cl_ref, cl_got});
+            require(mx::array_equal(mx::view(cl_ref, mx::uint32), mx::view(cl_got, mx::uint32)).item<bool>(),
+                    "bailing cross-4096 MTP post-restore logits differ");
+            int32_t ctok = mx::argmax(cl_ref, -1).item<int32_t>();
+            auto cd_ref = vf::bailing::forward_mtp_draft(
+                *cross_model->bailing, *cref_s.bailing, cref_s.bailing->last_hidden(), ctok,
+                cref_s.bailing->position() - 1, vf::precision::exact);
+            auto cd_got = vf::bailing::forward_mtp_draft(
+                *cross_model->bailing, *cfresh_s.bailing, cfresh_s.bailing->last_hidden(), ctok,
+                cfresh_s.bailing->position() - 1, vf::precision::exact);
+            require(cd_ref.draft_token == cd_got.draft_token,
+                    "bailing cross-4096 MTP draft token differs");
+            vf_text_session_free(cfresh);
+            vf_text_session_free(cref);
+        }
     }
-    std::printf("PASS bailing (bf16 + q8_0, mtp off/on, tail, rejections + abort)\n");
+    std::printf("PASS bailing (bf16 + q8_0, mtp off/on, tail, cross-4096, async_eval, want_readout, rejections + abort)\n");
 }
 
 // ---------------------------------------------------------------------------------------

@@ -531,8 +531,9 @@ Array forward_prefill(const BailingModel& model,
                       BailingSession& session,
                       std::span<const int32_t> tokens,
                       vf::precision::Plan plan,
-                      bool full_logits) {
-    const PrefillLane lane{&session, tokens};
+                      bool full_logits,
+                      bool want_readout) {
+    const PrefillLane lane{&session, tokens, want_readout};
     return forward_prefill_cohort(model, {&lane, 1}, plan, full_logits);
 }
 
@@ -542,7 +543,8 @@ Array forward_prefill_multimodal(const BailingModel& model,
                                  const int32_t* positions_3d,
                                  int next_rope_pos,
                                  vf::precision::Plan plan,
-                                 bool full_logits) {
+                                 bool full_logits,
+                                 bool want_readout) {
     vf::precision::check(plan);
     if (plan != vf::precision::exact) {
         throw std::invalid_argument("Bailing multimodal prefill requires Plan::exact");
@@ -604,9 +606,14 @@ Array forward_prefill_multimodal(const BailingModel& model,
     session.set_last_hidden(last);
     session.collect_state_roots(pending);
     session.set_positions(kv_start_pos + seq_len, next_rope_pos);
-    Array head_in = full_logits ? h_norm : last;
-    Array logits = linear_project(head_in, model.lm_head, true, mx::float32);
-    pending.push_back(logits);
+    Array logits(0.0f);
+    if (full_logits || want_readout) {
+        Array head_in = full_logits ? h_norm : last;
+        logits = linear_project(head_in, model.lm_head, true, mx::float32);
+        pending.push_back(logits);
+    } else {
+        logits = mx::zeros({0, cfg.vocab_size}, mx::float32);
+    }
     mx::eval(pending);
     return logits;
 }
@@ -668,9 +675,51 @@ Array forward_prefill_cohort(const BailingModel& model, std::span<const PrefillL
         session.collect_state_roots(pending);
         session.set_position(session.position() + static_cast<int>(lanes[i].tokens.size()));
     }
-    Array head_in = full_logits ? h_norm : last.size() == 1 ? last[0] : mx::concatenate(last, 0);
-    Array logits = linear_project(head_in, model.lm_head, exact_lanes, mx::float32);
-    pending.push_back(logits);
+    Array logits(0.0f);
+    if (full_logits) {
+        logits = linear_project(h_norm, model.lm_head, exact_lanes, mx::float32);
+        pending.push_back(logits);
+    } else {
+        std::vector<size_t> emit_lanes;
+        emit_lanes.reserve(lanes.size());
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            if (lanes[i].want_readout) emit_lanes.push_back(i);
+        }
+        if (emit_lanes.empty()) {
+            logits = mx::zeros({0, cfg.vocab_size}, mx::float32);
+        } else {
+            Array head_in(0.0f);
+            if (emit_lanes.size() == 1) {
+                head_in = last[emit_lanes[0]];
+            } else {
+                std::vector<Array> emitted_last;
+                emitted_last.reserve(emit_lanes.size());
+                for (size_t i : emit_lanes) emitted_last.push_back(last[i]);
+                head_in = mx::concatenate(emitted_last, 0);
+            }
+            Array emitted = linear_project(head_in, model.lm_head, exact_lanes, mx::float32);
+            if (emit_lanes.size() == lanes.size()) {
+                logits = emitted;
+            } else {
+                std::vector<Array> rows;
+                rows.reserve(lanes.size());
+                size_t emit_pos = 0;
+                Array zero_row = mx::zeros({1, cfg.vocab_size}, mx::float32);
+                for (size_t i = 0; i < lanes.size(); ++i) {
+                    if (emit_pos < emit_lanes.size() && emit_lanes[emit_pos] == i) {
+                        rows.push_back(mx::slice(emitted,
+                                                 {static_cast<int>(emit_pos), 0},
+                                                 {static_cast<int>(emit_pos + 1), cfg.vocab_size}));
+                        ++emit_pos;
+                    } else {
+                        rows.push_back(zero_row);
+                    }
+                }
+                logits = mx::concatenate(rows, 0);
+            }
+            pending.push_back(logits);
+        }
+    }
     mx::eval(pending);
     return logits;
 }
