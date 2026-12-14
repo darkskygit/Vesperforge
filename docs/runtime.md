@@ -30,8 +30,10 @@ operations.
 
 ## Text scheduler
 
-In `vesperforge-serve` (`src/text_engine.rs`), a tick exports at most one due
-prompt snapshot and then runs one decode step or one prefill step. Wall-clock
+In `vesperforge-serve` (`src/text_engine.rs`), a tick exports due prompt
+snapshots and then runs one decode step or one prefill step. A prefill tick
+exports every due snapshot first, so lanes that reach a snapshot boundary
+together keep prefilling as one cohort. A decode tick exports at most one. Wall-clock
 deficit round robin gives decode and prefill equal device time while both have
 work and all of it to the side with work when the other has none. A decoding
 lane waits at most one prefill step between two of its decode steps. In a mixed

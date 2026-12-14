@@ -1,7 +1,9 @@
 //! Device-thread scheduler for concurrent text lanes.
 //!
 //! A [`TextEngine`] owns the lanes of one model and advances them one tick at a time. A tick
-//! first exports at most one due snapshot, then runs one decode step or one prefill step.
+//! first exports due snapshots, then runs one decode step or one prefill step. A prefill tick
+//! exports every due snapshot, so lanes that reach a boundary together prefill on together. A
+//! decode tick exports at most one, which bounds the copy work between two decode steps.
 //! Wall-clock deficit round robin picks the step: decode and prefill get equal device time
 //! while both have work, and all of it goes to the side that has work when the other has
 //! none. A ready lane therefore waits at most one prefill step between two decode steps, and
@@ -595,7 +597,10 @@ impl TextEngine {
 
     pub fn tick(&mut self) -> Vec<Event> {
         let mut events = Vec::new();
-        self.capture(&mut events);
+        // Prefill runs this tick when nothing decodes or prefill is owed device time. Read the
+        // ready lanes again after the exports, which can fail and close lanes.
+        let prefill_turn = self.ready_decode().is_empty() || self.balance > 0;
+        self.capture(prefill_turn, &mut events);
         let decode = self.ready_decode();
         let prefill = self.ready_prefill();
         let both = !decode.is_empty() && !prefill.is_empty();
@@ -702,24 +707,32 @@ impl TextEngine {
             .collect()
     }
 
-    /// Export the snapshot of one lane at its prefill boundary. Other due lanes wait a tick,
-    /// which bounds the copy work of one tick.
-    fn capture(&mut self, events: &mut Vec<Event>) {
+    /// Export the snapshots of lanes at their prefill boundaries. `drain` exports every due
+    /// lane, so a cohort that reached a boundary together prefills its next chunk together.
+    /// Otherwise one lane exports and the others wait for a later tick, which bounds the copy
+    /// work before a decode step. A stalled lane exports once it resumes, before its next chunk.
+    fn capture(&mut self, drain: bool, events: &mut Vec<Event>) {
         let due: Vec<usize> = self
             .open_slots()
             .filter(|&slot| {
-                matches!(self.lanes[slot].as_ref().expect("open lane").phase, Phase::Prefill)
-                    && self.device.facts(slot).capture_due
+                let lane = self.lanes[slot].as_ref().expect("open lane");
+                matches!(lane.phase, Phase::Prefill) && !lane.stalled && self.device.facts(slot).capture_due
             })
             .collect();
-        let Some(slot) = rotated(&due, self.capture_cursor).next() else { return };
-        self.capture_cursor = slot + 1;
+        let order: Vec<usize> = rotated(&due, self.capture_cursor).take(if drain { due.len() } else { 1 }).collect();
+        if order.is_empty() {
+            return;
+        }
         self.release_retired("prefill");
-        let ragged = self.slot(slot).ragged;
-        match self.device.capture(slot, ragged) {
-            Ok(Some(tip)) => events.push(Event::Captured { lane: self.id(slot), tip }),
-            Ok(None) => {}
-            Err(error) => self.prefill_error(slot, error, events),
+        for slot in order {
+            self.capture_cursor = slot + 1;
+            let ragged = self.slot(slot).ragged;
+            match self.device.capture(slot, ragged) {
+                Ok(Some(tip)) => events.push(Event::Captured { lane: self.id(slot), tip }),
+                Ok(None) => {}
+                // A failure closes or restarts only this lane.
+                Err(error) => self.prefill_error(slot, error, events),
+            }
         }
     }
 
@@ -1798,6 +1811,8 @@ mod tests {
         drafted: bool,
         next: u32,
         boundary: Option<usize>,
+        /// With snapshots, every multiple of this many rows is a boundary instead of `boundary`.
+        every: Option<usize>,
         exported: Option<usize>,
         cohort: Option<u64>,
         has_media: bool,
@@ -1859,6 +1874,11 @@ mod tests {
         retired: Option<Vec<usize>>,
         /// What the device answers when asked whether retired state can wait.
         due: Rc<RefCell<Option<&'static str>>>,
+        /// Lanes with snapshots capture at every multiple of this many rows (only at row 100
+        /// when unset).
+        snapshot_every: Option<usize>,
+        /// The id of every cohort the device starts, in order.
+        started_cohorts: Rc<RefCell<Vec<u64>>>,
     }
 
     impl Fake {
@@ -1924,6 +1944,7 @@ mod tests {
                 cohorts.next += 1;
                 let id = cohorts.next;
                 cohorts.widths.insert(id, slots.len());
+                self.started_cohorts.borrow_mut().push(id);
                 for &slot in slots {
                     self.lane(slot).cohort = Some(id);
                 }
@@ -1955,6 +1976,7 @@ mod tests {
                 drafted: false,
                 next: 0,
                 boundary: open.context.map(|_| 100),
+                every: open.context.and(self.snapshot_every),
                 exported: None,
                 cohort: None,
                 has_media: !open.media.is_empty(),
@@ -2003,7 +2025,13 @@ mod tests {
                 prefill_remaining: lane.prompt.saturating_sub(lane.cursor),
                 mtp_ready: lane.mtp && lane.cursor == lane.prompt,
                 copy_ready: self.copy_ready && lane.cursor == lane.prompt,
-                capture_due: lane.boundary.is_some_and(|at| lane.cursor == at && lane.exported != Some(at)),
+                capture_due: match lane.every {
+                    Some(every) => lane.cursor > 0
+                        && lane.cursor.is_multiple_of(every)
+                        && lane.cursor < lane.prompt
+                        && lane.exported != Some(lane.cursor),
+                    None => lane.boundary.is_some_and(|at| lane.cursor == at && lane.exported != Some(at)),
+                },
                 prefill_cohort: lane.cohort,
                 has_media: lane.has_media && lane.cursor < lane.prompt,
             }
@@ -2148,7 +2176,7 @@ mod tests {
             }
             self.check_snapshot(slot, SnapshotFaultAt::Capture)?;
             let lane = self.lane(slot);
-            lane.exported = lane.boundary;
+            lane.exported = if lane.every.is_some() { Some(lane.cursor) } else { lane.boundary };
             if self.fail_capture == Some(slot) {
                 return Err(TextError::other("changed weights".into()));
             }
@@ -3277,7 +3305,7 @@ mod tests {
     }
 
     #[test]
-    fn stalled_lanes_join_no_call_and_captures_run_one_per_tick() {
+    fn stalled_lanes_join_no_call_and_export_before_their_next_chunk() {
         let (mut engine, calls) = engine();
         let capture = |engine: &mut TextEngine| {
             let mut spec = spec(300, 2, PrecisionMode::Exact, true, false);
@@ -3305,6 +3333,161 @@ mod tests {
                 .filter(|(_, call)| **call == Call::Prefill(slot)).map(|(i, _)| i).collect();
             assert!(chunks[0] < exported && chunks[1] > exported);
             assert_eq!(tokens_of(&events, lane).len(), 2);
+        }
+    }
+
+    /// A greedy `auto` lane of `prompt` tokens that writes snapshots.
+    fn snapshot_spec(prompt: usize, limit: u64) -> LaneSpec {
+        let mut lane = spec(prompt, limit, PrecisionMode::Auto, true, false);
+        lane.open.context = Some(prompt + limit as usize + 8);
+        lane
+    }
+
+    /// The captures that run between two device steps, for each run of captures.
+    fn capture_runs(calls: &[Call]) -> Vec<(Vec<usize>, Option<Call>)> {
+        let mut runs = Vec::new();
+        let mut run = Vec::new();
+        for call in calls {
+            match call {
+                Call::Capture(slot, _) => run.push(*slot),
+                other if !run.is_empty() => runs.push((std::mem::take(&mut run), Some(other.clone()))),
+                _ => {}
+            }
+        }
+        if !run.is_empty() {
+            runs.push((run, None));
+        }
+        runs
+    }
+
+    #[test]
+    fn a_snapshot_cohort_exports_every_boundary_and_never_splits() {
+        // With and without the DeepSeek deferred cohort model.
+        for cohorts in [Some(Cohorts::default()), None] {
+            let modeled = cohorts.is_some();
+            let device = Fake { snapshot_every: Some(100), cohorts, ..Fake::default() };
+            let started = device.started_cohorts.clone();
+            let (mut engine, calls) = engine_with(device);
+            let lanes: Vec<_> = (0..4).map(|_| engine.admit(snapshot_spec(500, 2)).unwrap().0).collect();
+            let events = run(&mut engine);
+            let calls = calls.borrow();
+            assert!(!calls.iter().any(|call| matches!(call, Call::Prefill(_))), "{calls:?}");
+            let cohorts: Vec<&Call> = calls.iter().filter(|call| matches!(call, Call::Cohort(_))).collect();
+            assert_eq!(cohorts.len(), 5);
+            assert!(cohorts.iter().all(|call| matches!(call, Call::Cohort(slots) if slots.len() == 4)));
+            // Each of the four inner boundaries exports every lane once, before the next chunk.
+            let runs = capture_runs(&calls);
+            assert_eq!(runs.len(), 4);
+            for (slots, next) in runs {
+                assert_eq!(slots.iter().copied().collect::<BTreeSet<_>>(), BTreeSet::from([0, 1, 2, 3]));
+                assert!(matches!(next, Some(Call::Cohort(_))));
+            }
+            for lane in lanes {
+                assert_eq!(tokens_of(&events, lane).len(), 2);
+            }
+            if modeled {
+                assert_eq!(started.borrow().len(), 1, "the lanes keep one cohort");
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_exports_keep_the_decode_and_prefill_balance() {
+        // Two lanes decode while four lanes prefill. Snapshots must not change how many decode
+        // steps run between two prefill steps, and a decode tick exports at most one snapshot.
+        let schedule = |snapshots: bool| {
+            let (mut engine, calls) = engine_with(Fake { snapshot_every: Some(100), ..Fake::default() });
+            let decoders: Vec<_> = (0..2)
+                .map(|_| engine.admit(spec(100, 80, PrecisionMode::Auto, true, false)).unwrap().0)
+                .collect();
+            while decoders.iter().any(|&lane| engine.tokens(lane) < Some(102)) {
+                engine.tick();
+            }
+            calls.borrow_mut().clear();
+            for _ in 0..4 {
+                let lane = if snapshots { snapshot_spec(600, 1) } else { spec(600, 1, PrecisionMode::Auto, true, false) };
+                engine.admit(lane).unwrap();
+            }
+            run(&mut engine);
+            let calls = calls.borrow().clone();
+            calls
+        };
+        let decode_between = |calls: &[Call]| {
+            let mut gaps = Vec::new();
+            let mut decodes = 0;
+            for call in calls {
+                match call {
+                    Call::Decode(_) => decodes += 1,
+                    Call::Cohort(_) | Call::Prefill(_) => gaps.push(std::mem::take(&mut decodes)),
+                    _ => {}
+                }
+            }
+            gaps
+        };
+        let with = schedule(true);
+        let without = schedule(false);
+        assert!(!with.iter().any(|call| matches!(call, Call::Prefill(_))), "{with:?}");
+        assert_eq!(decode_between(&with), decode_between(&without));
+        for (slots, next) in capture_runs(&with) {
+            if matches!(next, Some(Call::Decode(_))) {
+                assert_eq!(slots.len(), 1, "a decode tick exports one snapshot");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_cancelled_or_stalled_due_lane_leaves_its_peers_one_cohort() {
+        for case in ["changed weights", "snapshot fault", "cancel", "stall"] {
+            let device = Fake {
+                snapshot_every: Some(100),
+                fail_capture: (case == "changed weights").then_some(0),
+                snapshot_fault_at: (case == "snapshot fault").then_some(SnapshotFaultAt::Capture),
+                ..Fake::default()
+            };
+            let (mut engine, calls) = engine_with(device);
+            let lanes: Vec<_> = (0..4).map(|_| engine.admit(snapshot_spec(400, 1)).unwrap().0).collect();
+            // The first cohort chunk takes every lane to its first boundary.
+            engine.tick();
+            match case {
+                "cancel" => {
+                    engine.release(lanes[0]);
+                }
+                "stall" => engine.set_stalled(lanes[0], true),
+                _ => {}
+            }
+            engine.tick();
+            {
+                let calls = calls.borrow();
+                // The peers keep prefilling together. A lane restarted from zero may join them.
+                let last = calls.iter().rev().find(|call| matches!(call, Call::Cohort(_) | Call::Prefill(_)));
+                assert!(
+                    matches!(last, Some(Call::Cohort(slots)) if [1, 2, 3].iter().all(|slot| slots.contains(slot))),
+                    "{case}: {calls:?}"
+                );
+            }
+            if case == "stall" {
+                engine.set_stalled(lanes[0], false);
+            }
+            let mut ticks = 0;
+            while engine.has_work() {
+                engine.tick();
+                ticks += 1;
+                assert!(ticks < 100, "{case}: the engine must finish");
+            }
+            let calls = calls.borrow();
+            let singles: Vec<_> = calls.iter().filter(|call| matches!(call, Call::Prefill(slot) if *slot != 0)).collect();
+            assert!(singles.is_empty(), "{case}: {calls:?}");
+            if case == "stall" {
+                // The resumed lane exports its boundary before its next chunk.
+                let exported = calls.iter().position(|call| *call == Call::Capture(0, true)).unwrap();
+                let first = calls.iter().position(|call| matches!(call, Call::Cohort(_))).unwrap();
+                let next = first + 1 + calls[first + 1..].iter().position(|call| match call {
+                    Call::Cohort(slots) => slots.contains(&0),
+                    Call::Prefill(slot) => *slot == 0,
+                    _ => false,
+                }).unwrap();
+                assert!(exported < next, "{calls:?}");
+            }
         }
     }
 

@@ -491,10 +491,23 @@ async fn exact_lanes_prefill_alone_and_capture_only_canonical_state() {
         _ => None,
     }).collect();
     assert_eq!(captures, BTreeSet::from([(1, true), (2, true), (3, false), (4, true)]));
-    // Every lane waits for its export: one capture per lane, and none in one tick with another.
-    for pair in calls.windows(2) {
-        assert!(!(matches!(pair[0], Call::Capture(..)) && matches!(pair[1], Call::Capture(..))));
+    // Every lane exports at its boundary before its next chunk: exactly one chunk of it runs
+    // before the export. The due lanes export in one tick, so after the first cohort the auto
+    // lanes never fall back to a prefill of their own.
+    for (tag, _) in &captures {
+        let exported = calls.iter().position(|call| matches!(call, Call::Capture(t, _) if t == tag)).unwrap();
+        let chunks_before = calls[..exported].iter().filter(|call| match call {
+            Call::Cohort(tags) => tags.contains(tag),
+            Call::Prefill(t) => t == tag,
+            _ => false,
+        }).count();
+        assert_eq!(chunks_before, 1, "lane {tag} ran {chunks_before} chunks before its export");
     }
+    let first_cohort = calls.iter().position(|call| matches!(call, Call::Cohort(_))).unwrap();
+    assert!(
+        !calls[first_cohort..].iter().any(|call| matches!(call, Call::Prefill(tag) if *tag != 3)),
+        "{calls:?}"
+    );
     h.idle().await;
 }
 

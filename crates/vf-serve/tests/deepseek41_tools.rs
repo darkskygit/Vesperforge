@@ -2036,3 +2036,146 @@ fn native_start_device_batches_deepseek41_copy_through_arbiter_and_owned_device(
         );
     }
 }
+
+/// Four greedy `auto` lanes that all write snapshots on the native device. Every lane exports
+/// each 256-token boundary before the next shared chunk, so the lanes keep one cohort across
+/// all boundaries and answer with the tokens of lanes without snapshots. A second round over
+/// the same prompts restores every lane and prefills the rest as one cohort again. When one
+/// prompt is shorter, the others form one cohort after it leaves.
+#[test]
+fn native_snapshot_lanes_keep_one_cohort_across_boundaries() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use vesperforge::{
+        session_cache::{CacheScope, Domain, SessionCache},
+        text_engine::{Event, LaneId, Snapshots, TextEngine},
+    };
+    use vf_serve::{config::TextModelConfig, native::NativeText};
+
+    let (fixture, _) = checkpoint_fixture::Fixture::new();
+    let native = NativeText::load(TextModelConfig {
+        id: "deepseek-snapshot-cohort".into(),
+        checkpoint: fixture.0.clone(),
+        lane_base_bytes: 1,
+        lane_bytes_per_token: 1,
+        lane_reserve_tokens: 32,
+        precision: PrecisionMode::Auto,
+        convert_target: None,
+        quant_cache_dir: Some(fixture.0.join("cache")),
+    })
+    .unwrap();
+    let spy = CohortSpy::new(native.start_device(None, Some(8 << 20), 4).unwrap(), &[]);
+    let cohorts = spy.cohorts.clone();
+    let mut engine = TextEngine::new(Box::new(spy));
+    // Each round reads the store a fresh open recovers, so no record waits in the writer.
+    let store_dir = fixture.0.join("snapshots");
+    let cache = std::cell::RefCell::new(Some(Arc::new(SessionCache::open(&store_dir).unwrap())));
+    let reopen = || {
+        let old = cache.borrow_mut().take().unwrap();
+        Arc::into_inner(old).expect("no lane holds the store").finish().unwrap();
+        *cache.borrow_mut() = Some(Arc::new(SessionCache::open(&store_dir).unwrap()));
+    };
+    let canonical = Domain::new([9; 32], vec![1]);
+    let ragged = Domain::new([9; 32], vec![2]);
+    let prompt = |lane: u32, len: u32| -> Vec<u32> { (0..len).map(|t| 9 + (t * 7 + lane * 31) % 190).collect() };
+
+    // Run one round. Return each lane's tokens and restored rows, and the cohorts the lanes
+    // that were still prefilling reported after each tick.
+    struct Round {
+        tokens: Vec<Vec<u32>>,
+        restored: Vec<usize>,
+        ticks: Vec<BTreeMap<usize, Option<u64>>>,
+    }
+    let round = |engine: &mut TextEngine, lens: &[u32], salt: u32, snapshots: bool| -> Round {
+        let mut ids: Vec<LaneId> = Vec::new();
+        let mut restored = Vec::new();
+        for (lane, &len) in lens.iter().enumerate() {
+            let tokens = prompt(lane as u32 + salt, len);
+            let snapshots = snapshots.then(|| {
+                let scope = CacheScope::durable(cache.borrow().clone().unwrap());
+                let boundaries: Vec<usize> = (1..=tokens.len() / 256).map(|i| i * 256).filter(|&end| end < tokens.len()).collect();
+                let plan = scope.probe_ragged(&canonical, &ragged, &tokens, &boundaries).map(|plan| (plan, true));
+                let mut snapshots = Snapshots {
+                    scope,
+                    canonical: canonical.clone(),
+                    ragged: ragged.clone(),
+                    plan,
+                    restored: None,
+                    weights: Default::default(),
+                };
+                snapshots.load_restored().unwrap();
+                snapshots
+            });
+            let open = SessionOpen {
+                prompt: tokens,
+                context: None,
+                stop_ids: Vec::new(),
+                mode: PrecisionMode::Auto,
+                plan: Plan::EXACT,
+                mtp: false,
+                snapshots, media: Vec::new() };
+            let readout = Readout { spec: SamplingSpec::default(), mask: None };
+            let (id, opened) = engine.admit(LaneSpec { open, readout, limit: 4 }).unwrap();
+            ids.push(id);
+            restored.push(opened.cached_tokens);
+        }
+        let mut tokens: Vec<Vec<u32>> = vec![Vec::new(); lens.len()];
+        let mut started = BTreeSet::new();
+        let mut ticks = Vec::new();
+        while engine.has_work() {
+            for event in engine.tick() {
+                let lane = |id: LaneId| ids.iter().position(|&other| other == id).unwrap();
+                match event {
+                    Event::Started { lane: id, token } => {
+                        started.insert(lane(id));
+                        tokens[lane(id)].push(token);
+                    }
+                    Event::Tokens { lane: id, tokens: more } => tokens[lane(id)].extend(more),
+                    Event::Failed { error, .. } => panic!("lane failed: {error}"),
+                    _ => {}
+                }
+            }
+            let reported = cohorts.lock().unwrap();
+            ticks.push((0..lens.len()).filter(|lane| !started.contains(lane)).map(|lane| (lane, reported[&lane])).collect());
+        }
+        for id in ids {
+            engine.release(id);
+        }
+        Round { tokens, restored, ticks }
+    };
+    // The cohorts that two or more prefilling lanes shared after each tick.
+    let shared = |round: &Round| -> Vec<BTreeSet<Option<u64>>> {
+        round.ticks.iter().filter(|tick| tick.len() >= 2).map(|tick| tick.values().copied().collect()).collect()
+    };
+
+    let equal = [1100; 4];
+    let reference = round(&mut engine, &equal, 0, false);
+    let first = round(&mut engine, &equal, 0, true);
+    assert_eq!(first.tokens, reference.tokens, "snapshots keep the tokens exact");
+    assert_eq!(first.restored, [0; 4]);
+    // Four 256-token boundaries pass while the four lanes share a single cohort.
+    let first_shared = shared(&first);
+    assert!(first_shared.len() >= 3, "{first_shared:?}");
+    let ids: BTreeSet<Option<u64>> = first_shared.iter().flatten().copied().collect();
+    assert_eq!(ids.len(), 1, "the lanes kept one cohort: {first_shared:?}");
+    assert!(ids.iter().all(Option::is_some));
+
+    // The longer prompts restore the stored prefix and prefill past three more boundaries.
+    reopen();
+    let second = round(&mut engine, &[1900; 4], 0, true);
+    assert!(second.restored.iter().all(|&rows| rows > 0), "{:?}", second.restored);
+    let second_shared = shared(&second);
+    assert!(second_shared.len() >= 2, "{second_shared:?}");
+    assert!(second_shared.iter().all(|cohort| cohort.len() == 1), "{second_shared:?}");
+    reopen();
+
+    let unequal = [1100, 1100, 1100, 600];
+    let ragged_round = round(&mut engine, &unequal, 10, true);
+    // After the short lane leaves, the other three run one new cohort together. Each lane
+    // takes its state back when it exports its anchor at the start of its last chunk.
+    let after_short: Vec<_> = ragged_round.ticks.iter().filter(|tick| tick.len() == 3).collect();
+    assert!(
+        after_short.iter().any(|tick| tick.values().all(|cohort| cohort.is_some())
+            && tick.values().copied().collect::<BTreeSet<_>>().len() == 1),
+        "{after_short:?}"
+    );
+}
