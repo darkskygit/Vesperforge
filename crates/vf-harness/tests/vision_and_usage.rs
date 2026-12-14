@@ -801,6 +801,8 @@ async fn adapter_model_sends_images_and_cache_markers_and_reads_usage_on_every_p
         ],
         tools: Vec::new(),
         cache_key: Some("session-1".to_owned()),
+        disable_tool_calls: false,
+        ephemeral_store: false,
     };
     let data_uri = format!("data:image/png;base64,{PNG_BASE64}");
     for name in ["chat", "responses", "anthropic", "gemini"] {

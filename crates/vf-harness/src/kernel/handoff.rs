@@ -137,6 +137,8 @@ mod tests {
                 class: vf_harness_proto::tree::ExecClass::FsWrite,
             }],
             cache_key: Some("s".into()),
+            disable_tool_calls: false,
+            ephemeral_store: false,
         });
         assert!(request.tools.is_empty());
         let big = format!("{}é{}", "a".repeat(RESULT_BYTES), "z".repeat(RESULT_TAIL));
@@ -156,6 +158,8 @@ mod tests {
             ],
             tools: Vec::new(),
             cache_key: None,
+            disable_tool_calls: false,
+            ephemeral_store: false,
         });
         let [
             Message::ToolResult { content: first, .. },

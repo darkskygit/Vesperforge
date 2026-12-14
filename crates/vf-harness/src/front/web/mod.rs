@@ -24,15 +24,16 @@ use axum::{Extension, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use vf_harness_proto::events::{ActionResponse, KernelCommand};
+use vf_harness_proto::events::{ActionResponse, BtwFrame, BtwRequest, KernelCommand};
 use vf_harness_proto::rollback::{
     FileRollbackDiffRequest, FileRollbackPreflight, FileRollbackUndoPreflight,
 };
+use vf_harness_proto::search::SearchQuery;
 use vf_harness_proto::tree::SessionAddr;
 use vf_harness_proto::workspace::{ApplyPatchRequest, ApplyPatchResult};
 
 use self::session::{AuthSource, COOKIE_NAME, Sessions};
-use crate::kernel::model::ContextProbeQuery;
+use crate::kernel::model::{ContextProbeQuery, Delta};
 use crate::kernel::sessions::{SessionQuery, SessionUpdate};
 use crate::kernel::{Cursor, HostInjection, KernelError, PathSnapshot, Secret, SessionKernel};
 
@@ -42,6 +43,10 @@ const MAX_BLOB_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PROBE_BODY_BYTES: usize = 16 * 1024;
 /// Maximum concurrent read-only context probes served by one web router.
 const MAX_CONCURRENT_PROBES: usize = 8;
+/// Largest accepted side question JSON body.
+const MAX_BTW_BODY_BYTES: usize = 64 * 1024;
+/// Maximum concurrent side questions served by one web router.
+const MAX_CONCURRENT_BTW: usize = 4;
 
 /// Types a browser may render inline. Every other type, HTML and SVG included, is served as an
 /// opaque download so stored bytes never run as script on this origin.
@@ -55,6 +60,7 @@ struct AppState {
     data_tickets: plugin_data::Tickets,
     recovery_nonces: std::sync::Arc<std::sync::Mutex<recovery::Nonces>>,
     probe_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    btw_slots: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 /// Bearer token that a listener asks of every request. It keeps only the SHA-256 of the token,
@@ -344,6 +350,7 @@ fn router_with_assets(kernel: SessionKernel, web_assets: assets::Source) -> Rout
         recovery_nonces: Default::default(),
         data_tickets: Default::default(),
         probe_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PROBES)),
+        btw_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BTW)),
     };
     let mut app = Router::new()
         .route("/recovery", get(recovery::page))
@@ -404,6 +411,11 @@ fn router_with_assets(kernel: SessionKernel, web_assets: assets::Source) -> Rout
             "/v1/sessions/{session}/branches/{branch}/context/probe",
             post(context_probe).layer(DefaultBodyLimit::max(MAX_PROBE_BODY_BYTES)),
         )
+        .route(
+            "/v1/sessions/{session}/branches/{branch}/btw",
+            post(btw).layer(DefaultBodyLimit::max(MAX_BTW_BODY_BYTES)),
+        )
+        .route("/v1/search", get(search))
         .route("/v1/models", get(list_models))
         .route("/v1/models/{id}/warm", post(warm_model))
         .route("/v1/models/{id}/evict", post(evict_model))
@@ -758,6 +770,128 @@ async fn context_probe(
 /// Asks the model backend to load one catalog model. A backend without a load control answers
 /// `200` with `supported: false`, so a client can hide its warm action. A load request that the
 /// backend refused or did not answer is `502` with `status: failed`.
+/// Answers a side question about a branch as a stream of `BtwFrame` events. The answer is never
+/// written. Closing the connection drops the model stream.
+async fn btw(
+    State(state): State<AppState>,
+    Path((session, branch)): Path<(String, String)>,
+    body: Result<Json<BtwRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Json(request) = match body {
+        Ok(body) => body,
+        Err(err) => return error(KernelError::Invalid(err.body_text())),
+    };
+    let Ok(permit) = state.btw_slots.clone().try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({
+                "code": "rate_limit",
+                "message": "too many concurrent side questions",
+            })),
+        )
+            .into_response();
+    };
+    let addr = SessionAddr { session, branch };
+    let kernel = state.kernel.clone();
+    let prepared = tokio::task::spawn_blocking(move || kernel.prepare_btw(&addr, &request)).await;
+    let call = match prepared {
+        Ok(Ok(call)) => call,
+        Ok(Err(err)) => return error(err),
+        Err(err) => return error(KernelError::Io(std::io::Error::other(err))),
+    };
+    let anchor = call.anchor_node_id;
+    let started = BtwFrame::Started {
+        anchor_node_id: anchor,
+        model: call.model.clone(),
+    };
+    let (frames, received) = tokio::sync::mpsc::unbounded_channel();
+    let kernel = state.kernel.clone();
+    let run: std::pin::Pin<Box<dyn std::future::Future<Output = BtwFrame> + Send>> =
+        Box::pin(async move {
+            let sink = move |delta: Delta| {
+                let frame = match delta {
+                    Delta::Text(delta) => BtwFrame::TokenDelta { delta },
+                    Delta::Reasoning(delta) => BtwFrame::ReasoningDelta { delta },
+                    Delta::Progress(_) => return,
+                };
+                let _ = frames.send(frame);
+            };
+            match kernel.run_btw(call, &sink).await {
+                Ok(turn) => BtwFrame::Done {
+                    anchor_node_id: anchor,
+                    text: turn.text,
+                    cached_tokens: turn.usage.cache_read,
+                    output_tokens: turn.usage.output,
+                },
+                Err(err) => BtwFrame::Error {
+                    code: err.code().to_owned(),
+                    message: err.to_string(),
+                },
+            }
+        });
+    let stream = BtwStream {
+        started: Some(started),
+        received,
+        run: Some(run),
+        last: None,
+        _permit: permit,
+    };
+    let body = futures_util::stream::unfold(stream, |mut stream| async move {
+        let frame = stream.next().await?;
+        let event = Event::default().data(serde_json::to_string(&frame).unwrap_or_default());
+        Some((Ok::<Event, Infallible>(event), stream))
+    });
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Sse::new(body).keep_alive(KeepAlive::default()),
+    )
+        .into_response()
+}
+
+/// Frames of one side question: `Started`, the deltas in order, then `Done` or `Error`.
+struct BtwStream {
+    started: Option<BtwFrame>,
+    received: tokio::sync::mpsc::UnboundedReceiver<BtwFrame>,
+    run: Option<std::pin::Pin<Box<dyn std::future::Future<Output = BtwFrame> + Send>>>,
+    last: Option<BtwFrame>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl BtwStream {
+    async fn next(&mut self) -> Option<BtwFrame> {
+        if let Some(frame) = self.started.take() {
+            return Some(frame);
+        }
+        if let Some(run) = self.run.as_mut() {
+            let last = tokio::select! {
+                biased;
+                Some(frame) = self.received.recv() => return Some(frame),
+                last = run => last,
+            };
+            self.run = None;
+            self.last = Some(last);
+        }
+        // The model call ended and dropped its sender, so the deltas left are all buffered.
+        match self.received.try_recv() {
+            Ok(frame) => Some(frame),
+            Err(_) => self.last.take(),
+        }
+    }
+}
+
+/// Searches session titles and conversation text across sessions.
+async fn search(
+    State(state): State<AppState>,
+    query: Result<Query<SearchQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(err) => return error(KernelError::Invalid(err.body_text())),
+    };
+    blocking_query(move || state.kernel.search(&query)).await
+}
+
 async fn warm_model(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let outcome = state.kernel.warm_model(&id).await;
     let status = if outcome.status == "failed" {

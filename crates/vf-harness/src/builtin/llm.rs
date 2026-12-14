@@ -11,9 +11,9 @@ use llm_adapter::backend::{
     build_http_request,
 };
 use llm_adapter::core::{
-    CoreContent, CoreMessage, CorePromptCache, CoreRequest, CoreRole, CoreToolDefinition,
-    CoreUsage, ModelReasoningMode, ReasoningConfig, ReasoningOrigin, StreamEvent,
-    model_reasoning_mode,
+    CoreContent, CoreMessage, CorePromptCache, CoreRequest, CoreRole, CoreToolChoice,
+    CoreToolChoiceMode, CoreToolDefinition, CoreUsage, ModelReasoningMode, ReasoningConfig,
+    ReasoningOrigin, StreamEvent, model_reasoning_mode,
 };
 use llm_adapter::stream::{SseFrame, SseFrameDecoder};
 use llm_adapter::target::EgressPolicy;
@@ -258,7 +258,9 @@ impl AdapterModel {
                     parameters: t.parameters.clone(),
                 })
                 .collect(),
-            tool_choice: None,
+            // The tools stay in the prompt so its prefix matches a run step's.
+            tool_choice: (req.disable_tool_calls && !req.tools.is_empty())
+                .then_some(CoreToolChoice::Mode(CoreToolChoiceMode::None)),
             include: None,
             reasoning: (selected.effort != Effort::Auto)
                 .then(|| ReasoningConfig::explicit_effort(selected.effort.as_str()).to_value()),
@@ -280,13 +282,19 @@ impl AdapterModel {
             return Err(config_error("the model or reasoning effort is unavailable"));
         }
         let config = backend_config(&self.base_url, self.api_key.expose());
-        let http = build_http_request(
+        let mut http = build_http_request(
             &config,
             &self.protocol,
             &self.core_request(req, selected),
             true,
         )
         .map_err(|_| config_error("could not encode the model request"))?;
+        if req.ephemeral_store
+            && self.protocol == ChatProtocol::OpenaiResponses
+            && let HttpBody::Json(Value::Object(body)) = &mut http.body
+        {
+            body.insert("store".to_owned(), Value::Bool(false));
+        }
         if selected.effort != Effort::Auto
             && !encodes_effort(&http.body, self.protocol, selected.effort)
         {
@@ -1083,6 +1091,8 @@ fn title_request(selection: Option<&ModelSelection>, input: &TitleInput) -> Mode
         messages: title_messages(input),
         tools: Vec::new(),
         cache_key: None,
+        disable_tool_calls: false,
+        ephemeral_store: false,
     }
 }
 
@@ -1360,6 +1370,8 @@ mod tests {
             }],
             tools: Vec::new(),
             cache_key: None,
+            disable_tool_calls: false,
+            ephemeral_store: false,
         };
         let replayed = model.core_request(&assistant(turn.opaque.clone()), &selected);
         assert_eq!(replayed.messages[0].content, expected);
@@ -1403,6 +1415,8 @@ mod tests {
                         }],
                         tools: Vec::new(),
                         cache_key: None,
+                        disable_tool_calls: false,
+                        ephemeral_store: false,
                     };
                     if effort != Effort::Auto && !expected.contains(&effort) {
                         assert!(
@@ -1480,6 +1494,8 @@ mod tests {
                 ],
                 tools: Vec::new(),
                 cache_key: Some("s".to_owned()),
+                disable_tool_calls: false,
+                ephemeral_store: false,
             },
             &model.catalog.default_selection(),
         );
@@ -1530,6 +1546,8 @@ mod tests {
             }],
             tools: Vec::new(),
             cache_key: Some("s".to_owned()),
+            disable_tool_calls: false,
+            ephemeral_store: false,
         };
         let anthropic = AdapterModel::new(
             ChatProtocol::AnthropicMessages,

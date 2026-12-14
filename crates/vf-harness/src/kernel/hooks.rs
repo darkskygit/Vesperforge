@@ -750,6 +750,8 @@ impl SessionKernel {
             messages,
             tools: Vec::new(),
             cache_key: Some(addr.session.clone()),
+            disable_tool_calls: false,
+            ephemeral_store: false,
         });
         let (turn, gen_id) = self
             .side_request(

@@ -462,6 +462,58 @@ pub enum KernelCommand {
         node: i64,
         cwd: String,
     },
+    /// Keeps a side question and its answer as a new named branch under `anchor_head`, the
+    /// complete turn boundary the side question answered from. The branch of `addr` keeps its head.
+    KeepBtw {
+        addr: SessionAddr,
+        op: OpId,
+        /// Exact `anchor_node_id` returned by `BtwFrame::Done`.
+        anchor_head: Option<i64>,
+        /// Branch display name. Defaults to `btw-<short id>`.
+        #[serde(default)]
+        name: Option<String>,
+        question: String,
+        answer: String,
+    },
+}
+
+/// A side question about a branch. It never writes the branch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BtwRequest {
+    pub question: String,
+    /// Branch head the client saw. The kernel moves back to the nearest complete turn boundary.
+    #[serde(default)]
+    pub head: Option<i64>,
+}
+
+/// One frame of a side question stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BtwFrame {
+    Started {
+        /// Complete turn boundary the answer reads up to. `KeepBtw` needs it.
+        anchor_node_id: Option<i64>,
+        model: String,
+    },
+    ReasoningDelta {
+        delta: String,
+    },
+    TokenDelta {
+        delta: String,
+    },
+    Done {
+        anchor_node_id: Option<i64>,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cached_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_tokens: Option<u64>,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
 }
 
 /// Kernel event addressed to one branch. `seq` is set when the event is durable in the change log
@@ -936,6 +988,14 @@ mod tests {
                 op: op(),
                 node: 9,
                 cwd: "/elsewhere".to_owned(),
+            },
+            KernelCommand::KeepBtw {
+                addr: addr.clone(),
+                op: op(),
+                anchor_head: Some(4),
+                name: None,
+                question: "why?".to_owned(),
+                answer: "because".to_owned(),
             },
         ];
         for cmd in commands {

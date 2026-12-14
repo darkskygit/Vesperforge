@@ -7,6 +7,7 @@
 
 mod actions;
 pub mod blob;
+mod btw;
 pub mod context;
 pub mod db;
 mod driver;
@@ -20,6 +21,7 @@ pub mod lock;
 pub mod model;
 mod rollback;
 mod sandbox_action;
+mod search;
 pub mod secret;
 pub mod sessions;
 mod team;
@@ -56,6 +58,7 @@ use model::{
 };
 use tree::NewNode;
 
+pub use btw::{BTW_REMINDER, BtwCall};
 pub use secret::Secret;
 pub use tree::BranchSummary;
 
@@ -484,6 +487,9 @@ struct Inner {
     /// Call nodes whose receipt records a plan mode block, until the receipt commits.
     plan_blocks: Mutex<std::collections::HashSet<i64>>,
     teams: team::budget::Teams,
+    search: Arc<search::SearchStore>,
+    /// Wakes the thread that brings the search index up to committed rows.
+    search_wake: std::sync::mpsc::SyncSender<()>,
 }
 
 /// The transport independent session kernel. Clones share one instance.
@@ -848,6 +854,14 @@ impl SessionKernel {
             }
         };
         let (bus, _) = broadcast::channel(1024);
+        let search = match search::SearchStore::open(&cfg.data_dir) {
+            Ok(search) => Arc::new(search),
+            Err(err) => {
+                let _ = lock.retire();
+                return Err(err);
+            }
+        };
+        let (search_wake, search_woken) = std::sync::mpsc::sync_channel(1);
         let kernel = Self {
             sandbox_grants: true,
             model_windows: Arc::default(),
@@ -873,8 +887,20 @@ impl SessionKernel {
                 rule_hits: Mutex::new(HashMap::new()),
                 plan_blocks: Mutex::new(std::collections::HashSet::new()),
                 teams: team::budget::Teams::new(cfg.streams),
+                search: search.clone(),
+                search_wake,
             }),
         };
+        // A start catches up with the rows written since the checkpoint. A rebuild of a store
+        // with sessions runs on the sync thread, and searches answer from what it indexed so far.
+        let background = search.rebuilding() && !search.database_is_empty().unwrap_or(false);
+        if !background && let Err(err) = search.catch_up() {
+            eprintln!("search index sync failed: {err}");
+        }
+        search::spawn_sync(search, search_woken);
+        if background {
+            kernel.sync_search();
+        }
         kernel.recover_dead_runs()?;
         drop(kernel.cached_model_windows());
         Ok(kernel)
@@ -948,6 +974,26 @@ impl SessionKernel {
                 step_base_seq: None,
             });
         }
+        self.sync_search();
+    }
+
+    /// Asks the search thread to index rows committed since its last sync. It never waits.
+    fn sync_search(&self) {
+        let _ = self.inner.search_wake.try_send(());
+    }
+
+    /// Searches session titles and conversation text across sessions. Blocks on SQLite and the
+    /// index, so an async caller runs it on a blocking thread.
+    pub fn search(
+        &self,
+        query: &vf_harness_proto::search::SearchQuery,
+    ) -> Result<vf_harness_proto::search::SearchResponse, KernelError> {
+        self.inner.search.search(query)
+    }
+
+    /// Indexes committed rows and writes the search checkpoint when it changed.
+    pub fn persist_search_index(&self) -> Result<(), KernelError> {
+        self.inner.search.persist()
     }
 
     /// Creates a session with a `main` branch. The host overlay is published before the session
@@ -1380,6 +1426,14 @@ impl SessionKernel {
                 node,
                 cwd,
             } => self.copy_path_once(&addr, &op, node, &cwd),
+            KernelCommand::KeepBtw {
+                addr,
+                op,
+                anchor_head,
+                name,
+                question,
+                answer,
+            } => self.keep_btw(&addr, &op, anchor_head, name.as_deref(), &question, &answer),
         }
     }
 

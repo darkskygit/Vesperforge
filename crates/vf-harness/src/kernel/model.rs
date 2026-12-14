@@ -284,6 +284,11 @@ pub struct ModelRequest {
     pub tools: Vec<ToolSpec>,
     /// Stable per session key that routes requests sharing a prefix to one provider cache.
     pub cache_key: Option<String>,
+    /// Sends the same `tools` with `tool_choice: "none"`, so the prompt prefix stays the one a
+    /// run step renders while the model answers in text only.
+    pub disable_tool_calls: bool,
+    /// Asks the backend not to keep the request or its context (`store: false`).
+    pub ephemeral_store: bool,
 }
 
 /// Volatile streaming output. It never touches the tree.
@@ -853,6 +858,8 @@ impl SessionKernel {
             messages,
             tools,
             cache_key: Some(addr.session.clone()),
+            disable_tool_calls: false,
+            ephemeral_store: false,
         };
         if query.handoff {
             request = super::handoff::build_handoff(request);

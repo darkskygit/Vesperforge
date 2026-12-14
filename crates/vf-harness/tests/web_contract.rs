@@ -227,6 +227,15 @@ const ROUTES: &[ExpectedRoute] = routes![
     (
         "mod",
         "POST",
+        "/v1/sessions/{session}/branches/{branch}/btw",
+        "btw",
+        "/v1/sessions/s/branches/b/btw",
+        Always
+    ),
+    ("mod", "GET", "/v1/search", "search", "/v1/search", Always),
+    (
+        "mod",
+        "POST",
         "/v1/sessions/{session}/permissions",
         "set_permissions",
         "/v1/sessions/s/permissions",
@@ -811,6 +820,7 @@ fn command_variant(command: &KernelCommand) -> &'static str {
         KernelCommand::StopMembers { .. } => "StopMembers",
         KernelCommand::SetExternalInbox { .. } => "SetExternalInbox",
         KernelCommand::CopyPath { .. } => "CopyPath",
+        KernelCommand::KeepBtw { .. } => "KeepBtw",
     }
 }
 
@@ -899,6 +909,11 @@ fn command_examples_cover_every_kernel_variant_and_wire_name() {
             "CopyPath",
             "copy_path",
             json!({"addr": addr, "op": "copy", "node": 3, "cwd": "/elsewhere"}),
+        ),
+        (
+            "KeepBtw",
+            "keep_btw",
+            json!({"addr": addr, "op": "keep", "anchor_head": 4, "name": "aside", "question": "why?", "answer": "because"}),
         ),
     ];
     let mut covered = BTreeSet::new();

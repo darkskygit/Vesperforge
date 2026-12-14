@@ -2234,6 +2234,8 @@ impl SessionKernel {
                     messages,
                     tools,
                     cache_key: Some(addr.session.clone()),
+                    disable_tool_calls: false,
+                    ephemeral_store: false,
                 },
                 step_base_seq,
             ))

@@ -7,6 +7,7 @@ pub mod layout;
 pub mod models;
 pub mod plan;
 pub mod rollback;
+pub mod search;
 pub mod theme;
 pub mod tree;
 pub mod view;
