@@ -2376,6 +2376,12 @@ impl VfWebApp {
         if action != "shortcuts:close" {
             self.shortcuts_open = false;
         }
+        if action != "turn:more_menu" {
+            self.turn_menu = None;
+        }
+        if action != "diff:file_menu" {
+            self.file_action_menu = None;
+        }
     }
 
     /// Handles toast, card menu and rollback hit actions. Returns whether it did.

@@ -154,8 +154,7 @@ pub(crate) fn build_deck_vm(
         context_popover_open: app.composer.usage_popover_open,
         context_popover: build_context_popover(app, ctx_frac, running),
         menu: build_deck_menu(app, is_team, is_launchpad),
-        // The viewer covers the page, so the text field steps out from under it.
-        disabled: disabled || app.viewer.is_open(),
+        disabled,
         is_launchpad,
         workspace_git: {
             #[cfg(feature = "visual-fixture")]

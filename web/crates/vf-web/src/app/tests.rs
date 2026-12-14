@@ -6851,3 +6851,151 @@ fn host_menu_sign_in_label_narrow_plugin_hash_and_no_trailing_separator() {
         .count();
     assert_eq!(line_count, 0, "single last plugin row has no trailing separator line");
 }
+
+fn open_test_viewer(app: &mut VfWebApp) {
+    let item = crate::lightbox::ViewerItem {
+        hash: "fictional-hash".to_owned(),
+        name: "shot.png".to_owned(),
+        size: Some([640, 480]),
+        byte_len: 1024,
+    };
+    app.viewer.open(vec![item], 0, None, app.now_ms);
+}
+
+fn open_test_workspace_editor(app: &mut VfWebApp) {
+    app.workspace_editor = Some(WorkspaceEditorState {
+        text: "~/fictional".to_owned(),
+        edited: false,
+        fetched_dirs: Vec::new(),
+        next_seq: 0,
+        applied_seq: 0,
+        selected: 0,
+        selection_active: false,
+        submitting_since_ms: None,
+        error: None,
+    });
+}
+
+#[test]
+fn every_overlay_blocks_changes_drawer_single_keys() {
+    let overlays: &[(&str, fn(&mut VfWebApp))] = &[
+        ("workspace editor", open_test_workspace_editor),
+        ("processes", |a| a.processes.open = true),
+        ("command palette", |a| a.command_palette_open = true),
+        ("shortcuts", |a| a.shortcuts_open = true),
+        ("host menu", |a| a.host_menu_open = true),
+        ("permission menu", |a| a.permission_menu_open = true),
+        ("workspace menu", |a| a.workspace_menu_open = true),
+        ("model menu", |a| a.composer.model_menu_open = true),
+        ("usage popover", |a| a.composer.usage_popover_open = true),
+        ("mention menu", |a| a.mention_open = true),
+        ("slash menu", |a| a.composer.slash_menu_open = true),
+        ("create team dialog", |a| a.create_team_dialog.open = true),
+        ("copy member dialog", |a| a.copy_member_dialog.open = true),
+        ("image viewer", open_test_viewer),
+        ("turn menu", |a| a.turn_menu = Some(1)),
+        ("file action menu", |a| a.file_action_menu = Some("src/lib.rs".to_owned())),
+    ];
+    let drawer_app = || {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.right_stage = crate::inspector::RightStageMode::Changes;
+        app.review_ui.focus = Some("finding-1".to_owned());
+        app
+    };
+    for key in ["r", "Enter", "Backspace"] {
+        let mut app = drawer_app();
+        assert!(!app.has_drawer_blocking_overlay());
+        assert!(
+            app.route_phase_two_key(false, false, false, false, key, false).is_some(),
+            "{key} must reach the Changes drawer with no overlay open"
+        );
+    }
+    for (name, open) in overlays {
+        for key in ["r", "n", "Enter", "Backspace"] {
+            let mut app = drawer_app();
+            open(&mut app);
+            assert!(app.has_drawer_blocking_overlay(), "{name} must block the drawer");
+            assert!(
+                app.route_phase_two_key(false, false, false, false, key, false).is_none(),
+                "{key} leaked through {name} into the Changes drawer"
+            );
+        }
+    }
+}
+
+#[test]
+fn modal_overlay_closes_lower_overlays_and_disables_composer() {
+    let modals: &[(&str, fn(&mut VfWebApp))] = &[
+        ("approval dialog", |a| a.approval_dialog_open = true),
+        ("command palette", |a| a.command_palette_open = true),
+        ("shortcuts", |a| a.shortcuts_open = true),
+        ("host menu", |a| a.host_menu_open = true),
+        ("create team dialog", |a| a.create_team_dialog.open = true),
+        ("copy member dialog", |a| a.copy_member_dialog.open = true),
+        ("image viewer", open_test_viewer),
+    ];
+    for (name, open) in modals {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.processes.open = true;
+        open_test_workspace_editor(&mut app);
+        open(&mut app);
+        assert!(app.reconcile_overlays_for_frame(false, false, 3), "{name} must obscure the composer");
+        assert!(!app.processes.open, "{name} must close the process list");
+        assert!(app.workspace_editor.is_none(), "{name} must close the workspace editor");
+    }
+
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.processes.open = true;
+    open_test_workspace_editor(&mut app);
+    assert!(app.reconcile_overlays_for_frame(false, false, 3), "an open process list obscures the composer");
+    assert!(app.processes.open);
+    assert!(app.workspace_editor.is_none());
+
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    open_test_workspace_editor(&mut app);
+    assert!(!app.reconcile_overlays_for_frame(false, true, 0), "a wide drawer leaves the composer usable");
+    assert!(app.workspace_editor.is_some());
+    assert!(app.reconcile_overlays_for_frame(true, true, 0), "a narrow drawer obscures the composer");
+    assert!(app.workspace_editor.is_none());
+}
+
+#[test]
+fn global_hotkeys_close_transient_overlays() {
+    for (key, shift) in [("k", false), ("/", false), ("n", true)] {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.processes.open = true;
+        app.permission_menu_open = true;
+        app.workspace_menu_open = true;
+        app.composer.model_menu_open = true;
+        app.host_menu_open = true;
+        app.turn_menu = Some(1);
+        app.file_action_menu = Some("src/lib.rs".to_owned());
+        open_test_viewer(&mut app);
+        open_test_workspace_editor(&mut app);
+        let (handled, _) = app.route_key_down(true, false, false, shift, key.to_owned(), "s1", "main");
+        assert!(handled && app.has_modal_overlay(), "Mod+{key} must open its modal");
+        assert!(!app.processes.open && !app.permission_menu_open && !app.workspace_menu_open);
+        assert!(!app.composer.model_menu_open && !app.host_menu_open);
+        assert!(app.turn_menu.is_none() && app.file_action_menu.is_none() && !app.viewer.is_open());
+        assert!(app.workspace_editor.is_none());
+    }
+}
+
+#[test]
+fn outside_press_and_escape_close_turn_and_file_menus() {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.turn_menu = Some(1);
+    app.file_action_menu = Some("src/lib.rs".to_owned());
+    app.close_transient_menus("turn:more_menu");
+    assert_eq!(app.turn_menu, Some(1), "its own toggle keeps the turn menu for the hit action");
+    assert!(app.file_action_menu.is_none());
+    app.file_action_menu = Some("src/lib.rs".to_owned());
+    app.close_transient_menus("diff:file_menu");
+    assert!(app.turn_menu.is_none());
+    assert!(app.file_action_menu.is_some(), "its own toggle keeps the file menu for the hit action");
+
+    app.turn_menu = Some(1);
+    let (handled, _) = app.route_key_down(false, false, false, false, "Escape".to_owned(), "s1", "main");
+    assert!(handled);
+    assert!(app.turn_menu.is_none() && app.file_action_menu.is_none());
+}

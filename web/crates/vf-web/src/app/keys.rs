@@ -301,11 +301,7 @@ impl VfWebApp {
         }
 
         // Inline pause cards (Plan card & `ask_user` question card) keyboard navigation.
-        let overlay_open = self.composer.slash_menu_open
-            || self.mention_open
-            || self.permission_menu_open
-            || self.composer.model_menu_open
-            || self.composer.usage_popover_open;
+        let overlay_open = self.has_composer_popover();
 
         // `Mod+Enter` implements a pending armed Plan card when the card is focused or the Deck
         // draft is empty.
@@ -508,6 +504,9 @@ impl VfWebApp {
             KeyRouteResult::Reserved(ReservedAction::InterruptOrClose) => {
                 if self.fold.split_menu_for.is_some() {
                     self.fold.split_menu_for = None;
+                } else if self.turn_menu.is_some() || self.file_action_menu.is_some() {
+                    self.turn_menu = None;
+                    self.file_action_menu = None;
                 } else if self.mention_open {
                     self.mention_open = false;
                     self.mention_selected = 0;
@@ -613,15 +612,11 @@ impl VfWebApp {
                 true
             }
             KeyRouteResult::Host(HostAction::CommandPalette) => {
-                self.command_palette_open = !self.command_palette_open;
+                let open = !self.command_palette_open;
+                self.close_transient_overlays();
+                self.command_palette_open = open;
                 self.command_palette_selected = 0;
-                if self.command_palette_open {
-                    self.workspace_editor = None;
-                    self.processes.open = false;
-                    self.shortcuts_open = false;
-                    self.host_menu_open = false;
-                    self.composer.model_menu_open = false;
-                    self.composer.usage_popover_open = false;
+                if open {
                     if !self.state.skills_loaded && !session_uid.is_empty() {
                         intents.push(ClientIntent::FetchWorkspaceSkills {
                             session_uid: session_uid.to_owned(),
@@ -631,7 +626,7 @@ impl VfWebApp {
                 true
             }
             KeyRouteResult::Host(HostAction::SessionSwitcher) => {
-                self.workspace_editor = None;
+                self.close_transient_overlays();
                 self.panels.sidebar_left = true;
                 self.panels.drawer_left_open = true;
                 if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT
@@ -648,21 +643,13 @@ impl VfWebApp {
                 true
             }
             KeyRouteResult::Host(HostAction::NewTeam) => {
-                self.workspace_editor = None;
-                self.processes.open = false;
                 self.open_create_team_dialog();
                 true
             }
             KeyRouteResult::Host(HostAction::KeyboardShortcuts) => {
-                self.shortcuts_open = !self.shortcuts_open;
-                if self.shortcuts_open {
-                    self.workspace_editor = None;
-                    self.processes.open = false;
-                    self.command_palette_open = false;
-                    self.host_menu_open = false;
-                    self.composer.model_menu_open = false;
-                    self.composer.usage_popover_open = false;
-                }
+                let open = !self.shortcuts_open;
+                self.close_transient_overlays();
+                self.shortcuts_open = open;
                 true
             }
             KeyRouteResult::Plugin(command) => {
@@ -933,17 +920,8 @@ impl VfWebApp {
             return None;
         }
         // A palette, menu or dialog above the drawer owns the keys.
-        let overlay_open = self.command_palette_open
-            || self.shortcuts_open
-            || self.host_menu_open
-            || self.create_team_dialog.open
-            || self.copy_member_dialog.open
-            || self.composer.model_menu_open
-            || self.composer.usage_popover_open
-            || self.mention_open
-            || self.processes.open;
         if !self.composer.focused
-            && !overlay_open
+            && !self.has_drawer_blocking_overlay()
             && matches!(self.right_stage, crate::inspector::RightStageMode::Changes)
             && (plain || key == "@")
             && !repeat

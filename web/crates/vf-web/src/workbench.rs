@@ -97,12 +97,7 @@ pub fn render_workbench_frame(
         0.0
     };
 
-    let security_dialog_open = app.dialogs.is_open()
-        || app.approval_dialog_open
-        || app.rollback.is_some()
-        || app.apply_dialog.is_some()
-        || app.archive_worktree_dialog.is_some()
-        || app.irreversible_revert_dialog.is_some();
+    let security_dialog_open = app.has_blocking_dialog();
     let palette_open = {
         #[cfg(feature = "visual-fixture")]
         {
@@ -118,21 +113,7 @@ pub fn render_workbench_frame(
     } else {
         0
     };
-    let overlay_obscuring = security_dialog_open
-        || palette_open
-        || app.host_menu_open
-        || app.shortcuts_open
-        || app.create_team_dialog.open
-        || app.copy_member_dialog.open
-        || (narrow && app.panels.drawer_left_open)
-        || (narrow && right_drawer_open);
-    if process_count == 0 || overlay_obscuring {
-        app.processes.open = false;
-    }
-    let overlay_obscuring = overlay_obscuring || app.processes.open;
-    if overlay_obscuring {
-        app.workspace_editor = None;
-    }
+    let overlay_obscuring = app.reconcile_overlays_for_frame(narrow, right_drawer_open, process_count);
     // Until the branch snapshot arrives there is no session to send to, so the composer takes no
     // input instead of dropping it.
     let composer_blocked = overlay_obscuring || app.address_loading;
