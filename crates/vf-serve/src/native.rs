@@ -2179,7 +2179,7 @@ fn reasoning_enabled(reasoning: &Value) -> bool {
     if let Some(effort) = reasoning["effort"].as_str() {
         return !matches!(effort, "none" | "off");
     }
-    reasoning["summary"].is_string()
+    true
 }
 
 fn render_dialect_prompt(
@@ -2197,7 +2197,7 @@ fn render_dialect_prompt(
         HistoryItem::System(text) => Some(text.as_str()),
         _ => None,
     }).collect();
-    let explicit_off = !reasoning.is_null() && !options.thinking;
+    let explicit_off = !options.thinking;
     let qwen4_off = explicit_off && dialect.kind == DialectKind::Qwen4;
     if qwen4_off {
         systems.insert(0, "Reasoning effort is set to off.");
@@ -5294,7 +5294,7 @@ fn native_inkling2_reasoning_controls_prompt_effort() {
     let codec = ChatCodec(&chat);
     let items = [HistoryItem::User("test".into())];
     for (reasoning, expected) in [
-        (Value::Null, "0"),
+        (Value::Null, "0.9"),
         (json!(false), "0"),
         (json!({"effort": "off"}), "0"),
         (json!(true), "0.9"),
@@ -5605,7 +5605,7 @@ fn native_bailing_stream_stops_at_the_literal_marker() {
         model: native.models().remove(0),
         input: json!("prompt"),
         instructions: None,
-        reasoning: Value::Null,
+        reasoning: json!(false),
         history: Vec::new(),
         tools: Vec::new(),
         tool_choice: json!("none"),
@@ -6715,6 +6715,48 @@ fn dialect_renderer_merges_instructions_and_system_roles_in_order() {
     assert!(prompt.contains("Request instructions\n\nDeveloper policy\n\nLater system policy"));
     assert!(plan.ids.ends_with(&[dialect.ids.think_open, dialect.ids.think_close]));
     assert!(!plan.starts_in_reasoning);
+}
+
+#[cfg(test)]
+#[test]
+fn omitted_reasoning_keeps_the_model_default_thinking() {
+    struct ByteCodec;
+    impl Codec for ByteCodec {
+        fn encode_text(&self, text: &str) -> Vec<u32> {
+            text.bytes().map(u32::from).collect()
+        }
+        fn decode(&self, tokens: &[u32]) -> String {
+            tokens.iter().filter_map(|&token| u8::try_from(token).ok().map(char::from)).collect()
+        }
+    }
+    let kind = DialectKind::Qwen38;
+    let next = std::cell::Cell::new(300);
+    let ids = ControlIds::resolve(kind, |_| {
+        next.set(next.get() + 1);
+        Some(next.get())
+    }, &[500]).unwrap();
+    let dialect = Dialect::new(kind, ids).unwrap();
+    let history = [HistoryItem::User("Question".into())];
+    let think = [dialect.ids.think_open, u32::from(b'\n')];
+    let off = [dialect.ids.think_open, dialect.ids.think_close];
+    for (reasoning, thinking) in [
+        (Value::Null, true),
+        (json!({}), true),
+        (json!({"summary": "auto"}), true),
+        (json!(true), true),
+        (json!(false), false),
+        (json!({"effort": "none"}), false),
+        (json!({"effort": "off"}), false),
+    ] {
+        assert_eq!(reasoning_enabled(&reasoning), thinking, "{reasoning}");
+        let plan = render_dialect_prompt(&dialect, &history, vec![], &reasoning, true, &ByteCodec).unwrap();
+        assert_eq!(plan.starts_in_reasoning, thinking, "{reasoning}");
+        let tail = if thinking { think } else { off };
+        assert!(plan.ids.ends_with(&tail), "{reasoning}: {:?}", &plan.ids[plan.ids.len() - 4..]);
+        if thinking {
+            assert_eq!(plan.reasoning_prefix, think, "{reasoning}");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -220,6 +220,10 @@ Read the actual reuse from the response usage:
 
 ## Dialects and replay
 
+Thinking is on unless the request turns it off. A request that omits
+`reasoning`, or sends an object without `effort`, keeps the model's default
+thinking. `reasoning: false` or an `effort` of `none` or `off` turns it off.
+
 The text dialects interpret control tokens by token ID. The active
 template decides whether historical reasoning is kept, dropped or rendered as
 an empty pair relative to the last real user query. Content and tool call
