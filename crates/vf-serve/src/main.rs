@@ -157,8 +157,9 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
 }
 
 impl Options {
-    fn into_config(self) -> StartupResult<(Config, bool)> {
+    fn into_config(self) -> StartupResult<(Config, bool, bool)> {
         let mut create_state_dir = false;
+        let implicit_preload = self.model.is_some() && !self.no_preload;
         let mut config = if let Some(path) = self.model {
             let id = match self.model_id {
                 Some(id) => id,
@@ -184,7 +185,6 @@ impl Options {
             };
             let mut entry = self.model_entry;
             entry.path = Some(path);
-            entry.preload = Some(!self.no_preload);
             Config { database, models: BTreeMap::from([(id, entry)]), ..Config::default() }
         } else {
             Config::load(self.config.as_deref().unwrap_or_else(|| Path::new("vesperforge.toml")))?
@@ -207,8 +207,22 @@ impl Options {
         if self.context_max_bytes.is_some() {
             config.context_store_max_bytes = self.context_max_bytes;
         }
-        Ok((config, create_state_dir))
+        Ok((config, create_state_dir, implicit_preload))
     }
+}
+
+fn should_auto_preload(spec: &vf_serve::registry::ModelSpec, budget: &DualGateBudget) -> bool {
+    if spec.kind != ModelKind::Text {
+        return false;
+    }
+    let resident = if spec.l1_reclaimable_bytes > 0 {
+        spec.min_memory()
+    } else {
+        spec.full_memory()
+    };
+    let wired = spec.load_peak_wired_bytes.max(resident.wired);
+    let peak = spec.load_peak_bytes.max(resident.peak);
+    wired <= budget.metal_cap_bytes && peak <= budget.policy_cap_bytes
 }
 
 fn default_database() -> StartupResult<PathBuf> {
@@ -266,7 +280,7 @@ async fn main() -> ExitCode {
 }
 
 async fn serve(opts: Options) -> StartupResult<()> {
-    let (config, create_state_dir) = opts.into_config()?;
+    let (config, create_state_dir, implicit_preload) = opts.into_config()?;
     let token = config
         .bearer_token_env
         .as_deref()
@@ -321,6 +335,14 @@ async fn serve(opts: Options) -> StartupResult<()> {
                 upscale_models.insert(spec.id.clone(), (spec.path.clone(), lane_memory));
             }
         }
+    }
+    let auto_preload_spec = implicit_preload.then(|| registry.specs().next().cloned()).flatten();
+    if let Some(spec) = auto_preload_spec
+        && should_auto_preload(&spec, &budget)
+    {
+        let mut updated = (*spec).clone();
+        updated.preload = true;
+        registry.insert_or_replace(updated);
     }
     registry.validate_static_budgets(&budget).map_err(fault)?;
 
@@ -527,16 +549,52 @@ mod tests {
         let Command::Serve(opts) = parse_args(["--model", "/tmp/inkling2"].map(OsString::from)).unwrap() else {
             panic!("expected serve command");
         };
-        let (config, _) = opts.into_config().unwrap();
-        assert_eq!(config.models["inkling2"].preload, Some(true));
+        let (config, _, implicit_preload) = opts.into_config().unwrap();
+        assert!(implicit_preload);
+        assert_eq!(config.models["inkling2"].preload, None);
 
         let Command::Serve(opts) = parse_args(["--model", "/tmp/inkling2", "--no-preload"].map(OsString::from)).unwrap() else {
             panic!("expected serve command");
         };
-        let (config, _) = opts.into_config().unwrap();
-        assert_eq!(config.models["inkling2"].preload, Some(false));
+        let (config, _, implicit_preload) = opts.into_config().unwrap();
+        assert!(!implicit_preload);
+        assert_eq!(config.models["inkling2"].preload, None);
 
         let err = parse_args(["--no-preload"].map(OsString::from)).err().unwrap();
         assert_eq!(err, "--no-preload requires --model");
+    }
+
+    #[test]
+    fn auto_preload_only_enables_single_text_models_that_fit_static_budget() {
+        let gib = 1u64 << 30;
+        let ample = DualGateBudget::for_host_memory(64 * gib);
+        let tiny_vm = DualGateBudget::for_host_memory(7 * gib);
+
+        let temp = tempfile::tempdir().unwrap();
+        let make_spec = |kind: ModelKind, wired: u64, peak: u64| {
+            let entry = ModelEntryConfig {
+                path: Some(temp.path().to_path_buf()),
+                kind: match kind {
+                    ModelKind::Text => ModelKindConfig::Text,
+                    ModelKind::Image => ModelKindConfig::MossImage,
+                    ModelKind::Upscale => ModelKindConfig::Upscale,
+                },
+                ..Default::default()
+            };
+            let mut spec = vf_serve::registry::ModelSpec::from_config_entry("m", &entry, &Config::default()).unwrap();
+            spec.kind = kind;
+            spec.full_wired_bytes = wired;
+            spec.full_peak_bytes = peak;
+            spec.min_wired_bytes = wired;
+            spec.min_peak_bytes = peak;
+            spec.load_peak_wired_bytes = wired;
+            spec.load_peak_bytes = peak;
+            spec
+        };
+
+        assert!(!should_auto_preload(&make_spec(ModelKind::Upscale, 128 << 20, 256 << 20), &ample));
+        assert!(!should_auto_preload(&make_spec(ModelKind::Image, 128 << 20, 256 << 20), &ample));
+        assert!(should_auto_preload(&make_spec(ModelKind::Text, 4 * gib, 6 * gib), &ample));
+        assert!(!should_auto_preload(&make_spec(ModelKind::Text, 4 * gib, 6 * gib), &tiny_vm));
     }
 }

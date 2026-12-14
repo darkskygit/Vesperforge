@@ -12,10 +12,11 @@ vesperforge-serve --model /models/checkpoint
 ```
 
 The daemon listens on `127.0.0.1:8080`, detects the model kind from the
-checkpoint, and preloads it at startup so `/readyz` waits until loading
-finishes. Pass `--no-preload` to defer loading until the first request. Use
-`--kind` to override detection and `--model-id` to override the name derived
-from the path. Quickstart stores its SQLite database in
+checkpoint, and preloads a text checkpoint at startup when it fits the memory
+budget so `/readyz` waits until loading finishes. Pass `--no-preload` to defer
+loading until the first request. Use `--kind` to override detection and
+`--model-id` to override the name derived from the path. Quickstart stores its
+SQLite database in
 `$VESPERFORGE_STATE_DIR/serve.sqlite`, then
 `$XDG_STATE_HOME/vesperforge/serve.sqlite` if the first variable is unset, or
 `~/Library/Application Support/vesperforge/serve.sqlite` on macOS when both
