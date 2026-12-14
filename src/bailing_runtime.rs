@@ -232,7 +232,7 @@ fn projection_id(projection: ExpertProjection) -> i32 {
     }
 }
 
-async fn load_weights(handle: *mut c_void, manifest: &BailingManifest) -> Result<usize, String> {
+async fn load_weights(handle: *mut c_void, manifest: &BailingManifest) -> Result<(), String> {
     let paired_scales: std::collections::BTreeSet<_> = manifest
         .tensors
         .iter()
@@ -341,7 +341,7 @@ async fn load_weights(handle: *mut c_void, manifest: &BailingManifest) -> Result
         file.verify_unchanged()?;
         yield_load_step().await;
     }
-    let banks = manifest
+    manifest
         .stream_expert_bank_steps(|bank| {
             // The native call copies directly into the resident Metal arrays.
             let dims = |shape: [usize; 3]| {
@@ -376,7 +376,7 @@ async fn load_weights(handle: *mut c_void, manifest: &BailingManifest) -> Result
         .await?;
     native_call(|err, cap| unsafe { vf_bailing_finish(handle, err, cap) })
         .map_err(|e| e.to_string())?;
-    Ok(banks.banks_emitted)
+    Ok(())
 }
 
 impl TextModel {
@@ -566,7 +566,6 @@ impl TextModel {
             last_memory_probe_ns: AtomicU64::new(0),
             last_kv_probe_bucket: AtomicU64::new(0),
             glm_prefill_width: None,
-            air_fp8_bf16: false,
             streams,
             mtp: manifest.has_mtp_weights(),
             policy_cap_bytes: None,
@@ -584,24 +583,9 @@ impl TextModel {
                 hasher.finalize()
             },
         };
-        let fp8_banks = load_weights(native, &manifest)
+        load_weights(native, &manifest)
             .await
             .map_err(|err| file_error(path, err))?;
-        // Count assembled block-FP8 banks, excluding packed quantized checkpoints.
-        // The GPU Flash-MLA route requires the three head dimensions below.
-        model.air_fp8_bf16 = cfg.variant == crate::bailing_loader::BailingVariant::Air
-            && cfg.num_hidden_layers == 42
-            && cfg.layer_group_size == 6
-            && cfg.num_attention_heads == 32
-            && cfg.kv_lora_rank == 512
-            && cfg.qk_nope_head_dim == 128
-            && cfg.qk_rope_head_dim == 64
-            && cfg.v_head_dim == 128
-            && cfg.num_experts == 512
-            && cfg.num_experts_per_tok == 8
-            && cfg.first_k_dense_replace == 2
-            && fp8_banks == 3 * (cfg.total_layers() - cfg.first_k_dense_replace)
-            && !kv_q8;
         model.loaded_weight_bytes = unsafe { vf_text_model_weight_bytes(native) }
             .saturating_add(manifest.mla_expansion_bytes());
         Ok(model)

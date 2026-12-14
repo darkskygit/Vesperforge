@@ -14,9 +14,6 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-#[path = "air_pairs.rs"]
-mod air_pairs;
-pub use air_pairs::AirPairs;
 #[path = "bailing_runtime.rs"]
 mod bailing_runtime;
 #[path = "ernie55_runtime.rs"]
@@ -961,7 +958,6 @@ pub struct TextModel {
     last_memory_probe_ns: AtomicU64,
     last_kv_probe_bucket: AtomicU64,
     glm_prefill_width: Option<usize>,
-    air_fp8_bf16: bool,
     streams: usize,
     mtp: bool,
     policy_cap_bytes: Option<u64>,
@@ -1269,27 +1265,17 @@ impl TextModel {
         sessions: &mut [&mut TextSession<'_>],
         order: CohortOrder,
     ) -> Result<Vec<CohortPrefill>, TextError> {
-        self.run_cohort(sessions, order, None)
-    }
-
-    fn run_cohort(
-        &self,
-        sessions: &mut [&mut TextSession<'_>],
-        order: CohortOrder,
-        pair: Option<[usize; 2]>,
-    ) -> Result<Vec<CohortPrefill>, TextError> {
         let plan = sessions.first().ok_or_else(|| TextError::other("empty prefill cohort".into()))?.plan;
         let (rounds, rows, max_segment) = match self.kind() {
             ModelKind::DeepSeek41 => (1, 4096, DEEPSEEK_PREFILL_CHUNK),
             ModelKind::Inkling2 => (1, 4096, inkling2_prefill_chunk()),
             ModelKind::Ernie55 => (1, 1024, 1024),
             ModelKind::Bailing => {
-                let seg = if sessions.len() == 1 {
-                    bailing_prefill_chunk(host_memory_bytes())
-                } else if order == CohortOrder::Fair {
+                // Offline cohorts take the host's prefill chunk: 4096 at 128 GiB and above, 1024 below.
+                let seg = if sessions.len() > 1 && order == CohortOrder::Fair {
                     2048
                 } else {
-                    1024
+                    bailing_prefill_chunk(host_memory_bytes())
                 };
                 (1, 4096, seg)
             }
@@ -1317,13 +1303,6 @@ impl TextModel {
         let pending: Vec<_> = sessions.iter().map(|s| s.pending_prefill.as_ref().unwrap()).collect();
         let mut layout = if order == CohortOrder::Fair {
             fair_cohort_layout(self.kind, &pending, rounds, rows, max_segment, self.is_flash_next())
-        } else if let Some(pair) = pair {
-            pair.into_iter()
-                .map(|lane| {
-                    let start = pending[lane].cursor;
-                    (lane, start..start + 2048)
-                })
-                .collect()
         } else if self.kind == ModelKind::DeepSeek41 {
             deepseek_cohort_layout(&pending)
         } else if matches!(
@@ -2023,7 +2002,6 @@ impl TextModel {
             last_memory_probe_ns: AtomicU64::new(0),
             last_kv_probe_bucket: AtomicU64::new(0),
             glm_prefill_width: None,
-            air_fp8_bf16: false,
             streams: mode.streams(),
             mtp,
             policy_cap_bytes: options.policy_cap_bytes,
@@ -2370,7 +2348,6 @@ impl TextModel {
             last_memory_probe_ns: AtomicU64::new(0),
             last_kv_probe_bucket: AtomicU64::new(0),
             glm_prefill_width: None,
-            air_fp8_bf16: false,
             streams,
             // TextModel::mtp is reserved for Qwen/Flash/GLM vf_text_mtp_* hooks.
             // DeepSeek DSpark runs through vf_dsv41_copy_step instead.
@@ -2621,7 +2598,6 @@ impl TextModel {
             mtp,
             policy_cap_bytes: options.policy_cap_bytes,
             glm_prefill_width: Some(width),
-            air_fp8_bf16: false,
             streams: 1,
             source_weight_fingerprint: None,
             source: None,
@@ -4660,7 +4636,13 @@ fn flash_cohort_tail_layout(
             .copied()
             .enumerate()
             .max_by_key(|&(lane, rem)| (rem, std::cmp::Reverse(lane)))?;
-        if (1025..=max_segment).contains(&head)
+        // A trimmed head never exceeds the lane's own prefill chunk.
+        let cap = match pending[target].schedule {
+            PrefillChunks::Full(width) => max_segment.min(width),
+            _ => 0,
+        };
+        if cap > 1024
+            && (1025..=cap).contains(&head)
             && rems
                 .iter()
                 .enumerate()
@@ -9270,6 +9252,70 @@ mod tests {
     }
 
     #[test]
+    fn bailing_longest_remaining_4096_cohorts_finish_within_budget() {
+        // Mirror the offline batch: rotate the lead lane, tail packing first, then longest-remaining.
+        // A 1024-token schedule (hosts below 128 GiB) must cap every segment at 1024 even when
+        // a caller passes a wider segment limit.
+        let cases: [&[usize]; 5] = [
+            &[16_384; 4],
+            &[20_000, 13_000, 9_100, 4_500],
+            &[4_088, 4_079, 4_072, 4_091],
+            &[131_064, 131_055, 131_048, 131_067],
+            &[3_430, 9_000, 3_360, 3_401],
+        ];
+        for (schedule, segment) in [(4096, 4096), (1024, 1024), (1024, 4096)] {
+            let limit = schedule.min(segment);
+            for lengths in cases {
+                let mut prompts: Vec<_> = lengths.iter().map(|&len| pending_prompt(len, schedule)).collect();
+                let mut lead = 0;
+                let mut steps = 0;
+                loop {
+                    let width = prompts.len();
+                    let selected: Vec<usize> = (0..width)
+                        .map(|offset| (lead + offset) % width)
+                        .filter(|&slot| prompts[slot].remaining() > 0)
+                        .collect();
+                    if selected.is_empty() {
+                        break;
+                    }
+                    let pending: Vec<_> = selected.iter().map(|&slot| &prompts[slot]).collect();
+                    let layout = if pending.len() >= 2 {
+                        flash_cohort_tail_layout(&pending, segment)
+                            .unwrap_or_else(|| cohort_layout_with_max(&pending, 1, 4096, segment, false))
+                    } else {
+                        cohort_layout_with_max(&pending, 1, 4096, segment, false)
+                    };
+                    assert!(!layout.is_empty());
+                    assert!(layout.iter().map(|(_, r)| r.len()).sum::<usize>() <= 4096, "{layout:?}");
+                    lead = (selected[0] + 1) % width;
+                    for (lane, range) in layout {
+                        let prompt = &mut prompts[selected[lane]];
+                        assert_eq!(prompt.cursor, range.start);
+                        assert!(range.len() <= limit, "{schedule} {segment} {lengths:?} {range:?}");
+                        assert!(range.end == prompt.tokens.len() || range.len() % 64 == 0, "{range:?}");
+                        prompt.cursor = range.end;
+                    }
+                    steps += 1;
+                    assert!(steps < 10_000);
+                }
+                let rows: usize = lengths.iter().sum();
+                assert!(steps <= rows.div_ceil(1024) + 2 * lengths.len(), "{schedule} {lengths:?}: {steps}");
+            }
+        }
+
+        // An equal cohort hands one whole segment to the longest lane per step.
+        let equal = [16_384; 4].map(|len| pending_prompt(len, 4096));
+        assert_eq!(cohort_layout_with_max(&equal.each_ref(), 1, 4096, 4096, false), [(0, 0..4096)]);
+        assert_eq!(flash_cohort_tail_layout(&equal.each_ref(), 4096), None);
+        // A 1024-token schedule (hosts below 128 GiB) caps every segment at 1024.
+        let small = [16_384; 4].map(|len| pending_prompt(len, 1024));
+        assert_eq!(
+            cohort_layout_with_max(&small.each_ref(), 1, 4096, 4096, false),
+            [(0, 0..1024), (1, 0..1024), (2, 0..1024), (3, 0..1024)],
+        );
+    }
+
+    #[test]
     fn fair_cohort_layout_bailing_2048_four_lane_rotation_bounds_wait() {
         let mut prompts = [16 * 1024; 4].map(|len| pending_prompt(len, 4096));
         let mut queue = [0usize, 1, 2, 3];
@@ -10215,7 +10261,6 @@ mod tests {
             last_memory_probe_ns: AtomicU64::new(0),
             last_kv_probe_bucket: AtomicU64::new(0),
             glm_prefill_width: None,
-            air_fp8_bf16: false,
             streams: 1,
             mtp: false,
             policy_cap_bytes: None,
@@ -10715,7 +10760,6 @@ mod tests {
                 last_memory_probe_ns: AtomicU64::new(0),
                 last_kv_probe_bucket: AtomicU64::new(0),
                 glm_prefill_width: None,
-                air_fp8_bf16: false,
                 streams: 1,
                 mtp: false,
                 policy_cap_bytes: None,
@@ -11272,7 +11316,6 @@ mod tests {
             last_memory_probe_ns: AtomicU64::new(0),
             last_kv_probe_bucket: AtomicU64::new(0),
             glm_prefill_width: None,
-            air_fp8_bf16: false,
             streams: 1,
             mtp: true,
             policy_cap_bytes: None,
@@ -12257,7 +12300,6 @@ mod tests {
                 last_memory_probe_ns: AtomicU64::new(0),
                 last_kv_probe_bucket: AtomicU64::new(0),
                 glm_prefill_width: None,
-                air_fp8_bf16: false,
                 streams: 1,
                 mtp: false,
                 policy_cap_bytes: None,
@@ -12524,7 +12566,6 @@ mod tests {
             last_memory_probe_ns: AtomicU64::new(0),
             last_kv_probe_bucket: AtomicU64::new(0),
             glm_prefill_width: None,
-            air_fp8_bf16: false,
             streams: 1,
             mtp: false,
             policy_cap_bytes: None,
@@ -12722,7 +12763,6 @@ mod tests {
                 last_memory_probe_ns: AtomicU64::new(0),
                 last_kv_probe_bucket: AtomicU64::new(0),
                 glm_prefill_width: None,
-                air_fp8_bf16: false,
                 streams: 1,
                 mtp: false,
                 policy_cap_bytes: None,
@@ -12880,7 +12920,6 @@ mod tests {
                 last_memory_probe_ns: AtomicU64::new(0),
                 last_kv_probe_bucket: AtomicU64::new(0),
                 glm_prefill_width: None,
-                air_fp8_bf16: false,
                 streams: 1,
                 mtp: false,
                 policy_cap_bytes: None,
@@ -13399,7 +13438,6 @@ mod tests {
             last_memory_probe_ns: AtomicU64::new(0),
             last_kv_probe_bucket: AtomicU64::new(0),
             glm_prefill_width: None,
-            air_fp8_bf16: false,
             streams: 1,
             mtp: false,
             policy_cap_bytes: None,
