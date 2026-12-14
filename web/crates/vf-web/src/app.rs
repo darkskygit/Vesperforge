@@ -193,11 +193,24 @@ pub enum UiEvent {
         now_ms: u64,
     },
     SessionsFailed,
+    ArchivedSessionsLoaded {
+        page: SessionPage,
+    },
+    ArchivedSessionsFailed,
+    SessionListAborted {
+        archived: bool,
+    },
+    SessionArchiveStale,
+    RestoreCollapsedGroups {
+        groups: Vec<String>,
+    },
     /// The list may be out of date. The next frame reads it unless a read is in flight.
     SessionsStale,
     /// The row `PATCH /v1/sessions/{uid}` returned.
     SessionUpdated {
         summary: SessionSummary,
+        #[serde(default)]
+        archive_requested: bool,
     },
     SessionUpdateFailed {
         session_uid: String,
@@ -539,6 +552,8 @@ pub struct VfWebApp {
     /// and the turn a rewind moves back from.
     pub rollback_queued: Option<(FileRollbackPlan, RollbackRequest, Option<i64>, Option<i64>)>,
     pub undo_toast: Option<UndoToast>,
+    /// The archived row's revision when Undo was offered, even if a later page omits it.
+    archive_undo: Option<(String, u64)>,
     /// Session, branch and record of a rollback whose settlement still owes a receipt toast. It
     /// outlives the toast that announced it and clears when the view moves elsewhere.
     pending_rollback_toast: Option<(String, String, i64)>,
@@ -757,6 +772,7 @@ impl VfWebApp {
             rollback_retry: None,
             rollback_queued: None,
             undo_toast: None,
+            archive_undo: None,
             pending_rollback_toast: None,
             local_clock_ms: 0,
             frame_intents: Vec::new(),
@@ -891,6 +907,11 @@ impl VfWebApp {
             return;
         }
         self.sessions = crate::demo::build_demo_sessions();
+        self.sessions.reduced_motion = self.reduced_motion;
+        let rail_fixture = crate::demo::configure_rail_fixture(name, &mut self.sessions);
+        if let Some(session) = rail_fixture.as_ref().and_then(|fixture| fixture.session.clone()) {
+            self.state.session = Some(session);
+        }
         self.demo = crate::demo::load_demo(name, self.mode);
         self.command_palette_open = self.demo.palette_open;
         self.palette_query = self.demo.palette_query.clone();
@@ -977,10 +998,10 @@ impl VfWebApp {
         self.undo_toast = self.demo.undo_toast.clone().map(|(text, action_label)| UndoToast {
             text,
             action_label,
-            action: "toast:dismiss".to_owned(),
+            action: if name == "rail-archive-undo" { "sessions:unarchive" } else { "toast:dismiss" }.to_owned(),
             payload: String::new(),
             until_ms: u64::MAX,
-            tone: Tone::Success,
+            tone: if name == "rail-archive-undo" { Tone::Default } else { Tone::Success },
         });
         self.rollback = self.demo.rewind.clone().and_then(|(plan, files_only)| {
             let plan: FileRollbackPlan = serde_json::from_value(plan).ok()?;
@@ -1007,9 +1028,12 @@ impl VfWebApp {
         for key in self.demo.open_work.clone() {
             self.fold.work.insert(key);
         }
-        self.sessions.menu = self.demo.rail_menu.clone();
-        // On a narrow screen the rail is a drawer, so a fixture with an open row menu opens it.
-        self.panels.drawer_left_open = self.demo.rail_menu.is_some();
+        if let Some(fixture) = rail_fixture {
+            self.panels.drawer_left_open = fixture.drawer;
+        } else {
+            self.sessions.menu = self.demo.rail_menu.clone();
+            self.panels.drawer_left_open = self.demo.rail_menu.is_some();
+        }
         self.inspector_maximized = name == "changes-maximized";
         self.hovered_hit_id = self.demo.hovered_hit.clone().or_else(|| {
             (name == "changes-line-hover").then(|| "diff:line:src/net.rs:1".to_owned())
@@ -1268,6 +1292,7 @@ impl VfWebApp {
             .is_some_and(|t| self.now_ms >= t.until_ms)
         {
             self.undo_toast = None;
+            self.archive_undo = None;
         }
         if self
             .last_diff_undo
@@ -1291,6 +1316,9 @@ impl VfWebApp {
             self.sessions.stale = false;
             self.sessions.refresh_at = None;
             self.frame_intents.push(ClientIntent::LoadSessions);
+        }
+        if self.sessions.archived_stale && let Some(intent) = self.sessions.request_archived() {
+            self.frame_intents.push(intent);
         }
         if let Some((_, _, shown_at)) = self.state.reload_success
             && self.now_ms.saturating_sub(shown_at) >= 3000
@@ -1374,6 +1402,7 @@ impl VfWebApp {
 
     pub fn set_reduced_motion(&mut self, reduced: bool) {
         self.reduced_motion = reduced;
+        self.sessions.reduced_motion = reduced;
         self.interaction.set_reduced_motion(reduced);
         self.overlays.set_reduced_motion(reduced);
         self.deck_tray.set_reduced_motion(reduced);
@@ -1833,6 +1862,9 @@ impl VfWebApp {
         self.rollback_queued = None;
         self.state.rollback_checking = None;
         let session_changed = prev_session != session;
+        if let Some(row) = session.as_deref().and_then(|uid| self.sessions.row(uid)) {
+            self.sessions.seen.insert(row.uid.clone(), row.updated_ms);
+        }
         // A jump waits for its own branch. Another branch loading cancels it.
         if self
             .locate
@@ -1903,12 +1935,22 @@ impl VfWebApp {
             vf_harness_proto::events::ServerEvent::DocPatch {
                 session_uid,
                 scope,
+                key,
                 value,
                 ..
             } if scope == "session_meta" => {
+                let meta_rev = value.get("meta_rev").and_then(Value::as_u64);
+                let archived = if key.as_deref() == Some("archived") && value.is_boolean() {
+                    // Opening a turn clears the flag with a scalar patch.
+                    value.as_bool()
+                } else {
+                    value.get("archived").and_then(Value::as_bool)
+                };
+                if let Some(archived) = archived {
+                    self.apply_archive_event(session_uid, archived, meta_rev);
+                }
                 if let Some(title) = value.get("title").and_then(Value::as_str) {
-                    let meta_rev = value.get("meta_rev").and_then(Value::as_u64).unwrap_or(0);
-                    self.sessions.apply_title(session_uid, title, meta_rev);
+                    self.sessions.apply_title(session_uid, title, meta_rev.unwrap_or(0));
                 }
                 // Every client of the session follows a switched approval mode.
                 if let Some(mode) = value
@@ -2555,6 +2597,7 @@ impl VfWebApp {
 
     pub fn begin_address_load(&mut self) {
         self.address_loading = true;
+        self.pending_archive_check = None;
         self.set_focused_node(None);
         self.deny_and_steer_binding = None;
         self.pending_deny_and_steer = None;
@@ -2822,9 +2865,38 @@ impl VfWebApp {
         }
     }
 
+    fn rail_is_visible(&self) -> bool {
+        let width = self.last_viewport.0;
+        if width < crate::tokens::NARROW_BREAKPOINT {
+            return self.panels.drawer_left_open;
+        }
+        self.rail_open_override.unwrap_or_else(|| {
+            !crate::rail::should_auto_collapse_rail(
+                &self.sessions,
+                self.team.is_some(),
+                self.state.session.as_ref().map(|s| s.uid.as_str()),
+                width,
+            )
+        })
+    }
+
     fn has_live_spinner(&self) -> bool {
         use vf_harness_proto::tree::ExecStatus;
 
+        #[cfg(feature = "visual-fixture")]
+        let demo = self.demo.active;
+        #[cfg(not(feature = "visual-fixture"))]
+        let demo = false;
+        if !demo && self.rail_is_visible() {
+            let current = self.state.session.as_ref().map(|s| s.uid.as_str());
+            if (self.sessions.archived_open && self.sessions.archived_loading)
+                || self.sessions.rows.iter().any(|row| {
+                    Some(row.uid.as_str()) != current && row.status == crate::state::SessionStatus::Running
+                })
+            {
+                return true;
+            }
+        }
         if self.team.as_ref().is_some_and(|team| {
             team.snapshot.members.iter().any(|m| {
                 m.run.as_ref().is_some_and(|r| r.status == "running")
@@ -2905,6 +2977,7 @@ impl VfWebApp {
             || self.any_surface_anim_active()
             || self.btw.is_animating(self.now_ms)
             || (!self.reduced_motion && self.has_live_spinner())
+            || (self.rail_is_visible() && self.sessions.groups_animating(self.now_ms))
             || (self.command_palette_open && self.message_search.indexing() && !self.reduced_motion)
         {
             at(16);
@@ -3810,22 +3883,65 @@ impl VfWebApp {
             UiEvent::EphemeralBlur { id: _, purpose: _ } => {}
             UiEvent::SessionsLoaded { page, now_ms } => {
                 let current = (!session_uid.is_empty()).then_some(session_uid.as_str());
-                self.sessions.apply_page(page, now_ms, current);
-                self.sessions.refresh_at = self
-                    .sessions
-                    .has_live_rows(current)
-                    .then(|| self.now_ms.saturating_add(LIVE_REFRESH_MS));
+                if std::mem::take(&mut self.sessions.list_archive_changed) {
+                    self.sessions.loading = false;
+                } else {
+                    self.sessions.clock_sample_ms = self.now_ms;
+                    self.sessions.apply_page(page, now_ms, current);
+                    self.sessions.refresh_at = self
+                        .sessions
+                        .has_live_rows(current)
+                        .then(|| self.now_ms.saturating_add(LIVE_REFRESH_MS));
+                }
             }
             UiEvent::SessionsStale => {
                 self.sessions.stale = true;
             }
+            UiEvent::ArchivedSessionsLoaded { page } => self.sessions.apply_archived_page(page, self.now_ms),
+            UiEvent::ArchivedSessionsFailed => self.sessions.archived_loading = false,
+            UiEvent::SessionListAborted { archived: true } => {
+                self.sessions.archived_loading = false;
+                self.sessions.archived_stale = true;
+            }
+            UiEvent::SessionListAborted { archived: false } => {
+                self.sessions.loading = false;
+                self.sessions.list_archive_changed = false;
+                self.sessions.refresh_at = None;
+                self.sessions.stale = true;
+            }
+            UiEvent::SessionArchiveStale => self.sessions.archive_changed(),
+            UiEvent::RestoreCollapsedGroups { groups } => self.sessions.collapsed = groups.into_iter().collect(),
             UiEvent::SessionsFailed => {
                 self.sessions.loading = false;
+                self.sessions.list_archive_changed = false;
                 self.sessions.failed = true;
                 self.sessions.refresh_at = Some(self.now_ms.saturating_add(LIVE_REFRESH_MS));
             }
-            UiEvent::SessionUpdated { summary } => {
-                self.sessions.apply_update(summary);
+            UiEvent::SessionUpdated { summary, archive_requested } => {
+                let row = self.sessions.row(&summary.uid);
+                if !row.is_some_and(|row| row.meta_rev > summary.meta_rev) {
+                    let archive_changed = row.is_none_or(|row| row.archived != summary.archived);
+                    let open_changed = self.update_open_session_archive(&summary.uid, summary.archived);
+                    if let Some(session) = self.state.session.as_mut().filter(|s| s.uid == summary.uid) {
+                        session.workspace_root.clone_from(&summary.workspace);
+                    }
+                    if archive_changed || open_changed || archive_requested {
+                        self.sessions.archive_changed();
+                    }
+                    if archive_requested && summary.archived {
+                        self.state.toast = None;
+                        self.archive_undo = Some((summary.uid.clone(), summary.meta_rev));
+                        self.undo_toast = Some(UndoToast {
+                            text: "Archived".to_owned(),
+                            action_label: "Undo".to_owned(),
+                            action: "sessions:unarchive".to_owned(),
+                            payload: summary.uid.clone(),
+                            until_ms: self.now_ms.saturating_add(UNDO_TOAST_MS),
+                            tone: Tone::Default,
+                        });
+                    }
+                    self.sessions.apply_update(summary);
+                }
             }
             UiEvent::SessionCreateFailed { message } => {
                 if matches!(
@@ -3842,7 +3958,7 @@ impl VfWebApp {
             UiEvent::SessionUpdateFailed { code, message, .. } => {
                 // A stale row reloads, so the next try starts from the current metadata.
                 if code.as_deref() == Some("session_meta_stale") {
-                    self.sessions.stale = true;
+                    self.sessions.archive_changed();
                 }
                 self.state.toast = Some(ToastMessage {
                     text: message,

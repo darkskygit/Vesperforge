@@ -213,6 +213,10 @@ async fn user_title_survives_stale_patch() {
     assert_eq!(renamed["title"], "Release notes");
     assert_eq!(renamed["meta_rev"], 1);
     assert_eq!(f.title_source(&newer), "user");
+    let snapshot = f.kernel.snapshot(&newer).unwrap();
+    assert_eq!(snapshot.title, "Release notes");
+    assert!(!snapshot.archived);
+    assert!(f.kernel.snapshot(&older).unwrap().title.is_empty());
 
     // A patch from the view read before the rename fails and keeps the title.
     let (status, stale) = f
@@ -351,12 +355,15 @@ async fn prompt_restores_archived_session_and_reports_its_run_start() {
     let other = f.open("also archived", 1_000).await;
     for session in [&addr, &other] {
         assert_eq!(
-            f.patch(session, json!({"expected_meta_rev": 0, "archived": true}))
+            f.patch(session, json!({"expected_meta_rev": 0, "archived": true, "title": "Saved session"}))
                 .await
                 .0,
             200,
         );
     }
+    let snapshot = f.kernel.snapshot(&addr).unwrap();
+    assert_eq!(snapshot.title, "Saved session");
+    assert!(snapshot.archived);
     let (_, active) = f.get("").await;
     assert_eq!(active["archived_count"], 2);
     assert_eq!(active["sessions"], json!([]));

@@ -1557,6 +1557,8 @@ fn failed_prompt_restores_draft_attachments_and_reuses_op_id_until_acked() {
     let mut app = VfWebApp::new(ThemeMode::Dark, false);
     app.state.set_op_prefix("test-inst");
     app.load_path_snapshot(PathSnapshot {
+        archived: false,
+        title: String::new(),
         addr: vf_harness_proto::tree::SessionAddr {
             session: "s1".to_owned(),
             branch: "main".to_owned(),
@@ -1793,6 +1795,8 @@ fn plugin_trust_tombstone_closes_pending_trust_dialog_and_clears_capsule() {
         "root": { "kind": "text", "value": "Widget" }
     }});
     app.load_path_snapshot(PathSnapshot {
+        archived: false,
+        title: String::new(),
         addr: vf_harness_proto::tree::SessionAddr {
             session: "s-trust".to_owned(),
             branch: "main".to_owned(),
@@ -1903,6 +1907,8 @@ fn load_path_snapshot_reprompts_untrusted_plugins_after_dialog_reset() {
     use vf_harness_proto::tree::SessionAddr;
 
     let make_snap = |branch: &str| PathSnapshot {
+        archived: false,
+        title: String::new(),
         addr: SessionAddr {
             session: "s-reprompt".to_owned(),
             branch: branch.to_owned(),
@@ -2006,6 +2012,158 @@ fn the_run_spinner_requests_frames_only_while_running() {
     assert_eq!(app.compute_next_timer_ms(), Some(16));
     app.set_now_ms(app.now_ms + crate::tokens::M_ENTER);
     assert_eq!(app.compute_next_timer_ms(), None);
+}
+
+#[test]
+fn visible_rail_animates_only_for_another_running_session() {
+    use crate::state::SessionStatus;
+
+    let mut app = rich_app(false);
+    app.sessions.rows[1].status = SessionStatus::Running;
+    app.needs_rerender = false;
+    assert_eq!(app.compute_next_timer_ms(), Some(16));
+
+    app.set_reduced_motion(true);
+    assert_eq!(app.compute_next_timer_ms(), None);
+    app.set_reduced_motion(false);
+    app.rail_open_override = Some(false);
+    assert_eq!(app.compute_next_timer_ms(), None);
+    app.rail_open_override = None;
+    app.last_viewport.0 = 390.0;
+    assert_eq!(app.compute_next_timer_ms(), None);
+    app.panels.drawer_left_open = true;
+    assert_eq!(app.compute_next_timer_ms(), Some(16));
+
+    app.sessions.rows[1].status = SessionStatus::AsksYou;
+    assert_eq!(app.compute_next_timer_ms(), None);
+    app.sessions.rows[1].status = SessionStatus::Idle;
+    app.sessions.rows[1].running_jobs = 2;
+    app.sessions.rows[0].status = SessionStatus::Running;
+    assert_eq!(app.compute_next_timer_ms(), None, "the active row alone does not drive the rail clock");
+}
+
+#[test]
+fn workspace_groups_keep_their_order_when_the_selected_workspace_changes() {
+    let mut app = rich_app(false);
+    app.sessions.rows[0].workspace = "/repos/z/web".to_owned();
+    app.sessions.rows[1].workspace = "/repos/a/web".to_owned();
+    let mut middle = app.sessions.rows[1].clone();
+    middle.uid = "docs".to_owned();
+    middle.workspace = "/repos/docs".to_owned();
+    app.sessions.rows.push(middle);
+    app.sessions.sync_order();
+
+    let group_order = |app: &mut VfWebApp| {
+        app.render_frame(1440.0, 900.0, 1.0)
+            .scene.hit_regions.into_iter()
+            .filter(|hit| hit.action == "sessions:toggle_group")
+            .map(|hit| hit.payload)
+            .collect::<Vec<_>>()
+    };
+    let expected = ["/repos/a/web", "/repos/docs", "/repos/z/web"];
+    assert_eq!(group_order(&mut app), expected);
+
+    app.load_path_snapshot(serde_json::from_value(json!({
+        "addr": { "session": "other", "branch": "main" },
+        "head": null,
+        "rev": 0,
+    })).unwrap());
+    assert_eq!(group_order(&mut app), expected);
+}
+
+#[test]
+fn abandoned_session_reads_restart_on_the_next_frame_without_failure_backoff() {
+    let mut app = rich_app(false);
+    app.sessions.archived_count = 1;
+    app.sessions.archived_open = true;
+    app.sessions.stale = true;
+    app.sessions.archived_stale = true;
+    let loads = [ClientIntent::LoadSessions, ClientIntent::LoadArchivedSessions];
+    app.tick_timers();
+    assert_eq!(app.frame_intents, loads);
+    assert!(app.sessions.loading && app.sessions.archived_loading);
+    app.frame_intents.clear();
+
+    app.dispatch_ui_event(UiEvent::SessionListAborted { archived: false });
+    assert!(!app.sessions.loading && app.sessions.archived_loading);
+    assert!(app.sessions.stale && !app.sessions.failed);
+    assert!(app.sessions.refresh_at.is_none());
+    app.dispatch_ui_event(UiEvent::SessionListAborted { archived: true });
+    assert!(!app.sessions.archived_loading && app.sessions.archived_stale);
+
+    app.tick_timers();
+    assert_eq!(app.frame_intents, loads);
+}
+
+#[test]
+fn archive_undo_survives_the_first_page_and_expires_at_six_seconds() {
+    let mut app = rich_app(false);
+    let mut summary = app.sessions.row("other").unwrap().clone();
+    summary.archived = true;
+    summary.meta_rev += 1;
+    app.set_now_ms(100);
+    app.dispatch_ui_event(UiEvent::SessionUpdated { summary: summary.clone(), archive_requested: true });
+    assert_eq!(app.undo_toast.as_ref().unwrap().until_ms, 6100);
+    assert!(app.sessions.has_archived());
+    assert!(!app.sessions.archived_open);
+
+    app.sessions.archived_open = true;
+    assert_eq!(app.sessions.request_archived(), Some(ClientIntent::LoadArchivedSessions));
+    let page = SessionPage {
+        sessions: (0..50).map(|i| crate::state::SessionSummary {
+            uid: format!("archived-{i}"),
+            ..summary.clone()
+        }).collect(),
+        archived_count: 51,
+        next: Some("next".to_owned()),
+    };
+    app.dispatch_ui_event(UiEvent::ArchivedSessionsLoaded { page });
+    assert!(app.sessions.row(&summary.uid).is_none());
+
+    let mut intents = Vec::new();
+    app.handle_hit_action("toast:action", "", &mut intents);
+    assert_eq!(intents, vec![ClientIntent::UpdateSession {
+        session_uid: summary.uid.clone(),
+        expected_meta_rev: summary.meta_rev,
+        title: None,
+        archived: Some(false),
+    }]);
+
+    app.dispatch_ui_event(UiEvent::SessionUpdated { summary, archive_requested: true });
+    app.set_now_ms(6099);
+    app.tick_timers();
+    assert!(app.undo_toast.is_some());
+    app.set_now_ms(6100);
+    app.tick_timers();
+    assert!(app.undo_toast.is_none());
+}
+
+#[test]
+fn archive_event_restores_the_open_session_and_reads_fresh_worktree_metadata() {
+    let mut app = rich_app(false);
+    let mut archived = app.sessions.row("rich").unwrap().clone();
+    archived.archived = true;
+    archived.meta_rev = 3;
+    app.dispatch_ui_event(UiEvent::SessionUpdated { summary: archived, archive_requested: true });
+    app.frame_intents.clear();
+    assert!(app.state.session.as_ref().unwrap().archived);
+
+    app.ingest_server_event(ServerEventEnvelope {
+        seq: 10,
+        event: vf_harness_proto::events::ServerEvent::DocPatch {
+            session_uid: "rich".to_owned(),
+            scope: "session_meta".to_owned(),
+            plugin_id: "session".to_owned(),
+            branch_id: Some("main".to_owned()),
+            key: Some("archived".to_owned()),
+            value: json!(false),
+        },
+    });
+    assert!(!app.state.session.as_ref().unwrap().archived);
+    assert!(app.sessions.rows.iter().any(|row| row.uid == "rich" && row.meta_rev == 4));
+    assert!(!app.sessions.has_archived());
+    assert!(app.undo_toast.is_none());
+    assert_eq!(app.frame_intents, vec![ClientIntent::FetchWorktreeInfo { session_uid: "rich".to_owned() }]);
 }
 
 #[test]
@@ -2298,7 +2456,7 @@ fn session_list_freezes_hover_order() {
     );
     let mut archived = summary("s-d", "Delta", 40);
     archived.archived = true;
-    app.dispatch_ui_event(UiEvent::SessionUpdated { summary: archived });
+    app.dispatch_ui_event(UiEvent::SessionUpdated { summary: archived, archive_requested: true });
     assert_eq!(row_order(&mut app), vec!["s-c", "s-a", "s-b"]);
 
     // Opening another row remembers this branch and checks out the other session.
@@ -3101,6 +3259,8 @@ fn approval_collapse_stops_redrawing_after_its_duration() {
 fn approval_request_fills_the_session_rule_and_sends_allow_in_session() {
     let mut app = VfWebApp::new(ThemeMode::Dark, false);
     app.load_path_snapshot(PathSnapshot {
+        archived: false,
+        title: String::new(),
         addr: vf_harness_proto::tree::SessionAddr {
             session: "s1".to_owned(),
             branch: "main".to_owned(),
@@ -4586,6 +4746,8 @@ fn plan_card_projection_implement_and_rewind_restoration() {
         "plan": plan,
     });
     app.load_path_snapshot(PathSnapshot {
+        archived: false,
+        title: String::new(),
         addr: SessionAddr {
             session: "s-plan".to_owned(),
             branch: "main".to_owned(),
@@ -4776,6 +4938,8 @@ fn ask_user_keyboard_and_slash_plan_flows() {
     use vf_harness_proto::tree::SessionAddr;
     let mut app = VfWebApp::new(ThemeMode::Light, false);
     app.load_path_snapshot(PathSnapshot {
+        archived: false,
+        title: String::new(),
         addr: SessionAddr {
             session: "s-ask".to_owned(),
             branch: "main".to_owned(),
@@ -4893,6 +5057,8 @@ fn ask_user_escape_blur_no_stop_and_allow_custom_send_state() {
     use vf_harness_proto::tree::SessionAddr;
     let mut app = VfWebApp::new(ThemeMode::Light, false);
     app.load_path_snapshot(PathSnapshot {
+        archived: false,
+        title: String::new(),
         addr: SessionAddr {
             session: "s-esc".to_owned(),
             branch: "main".to_owned(),

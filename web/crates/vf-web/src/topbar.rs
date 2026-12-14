@@ -293,10 +293,12 @@ pub fn render_topbar(
         14.0 + measurer.measure_width(lbl, meta_tm.size, true) + 16.0
     });
     let chev_w = if is_empty { 0.0 } else { 16.0 };
-    let title_max_w = (max_crumb_w - ws_w - wt_w - chev_w - 12.0).max(40.0);
+    let archived = state.session.as_ref().is_some_and(|s| s.archived);
+    let archive_w = if archived { 16.0 } else { 0.0 };
+    let title_max_w = (max_crumb_w - ws_w - wt_w - archive_w - chev_w - 12.0).max(40.0);
     let clipped_title = truncate_end(measurer, session_title, ui_tm.size, false, title_max_w);
     let title_w = measurer.measure_weighted(&clipped_title, ui_tm.size, false, FontWeight::Medium);
-    let crumb_w = (6.0 + ws_w + wt_w + title_w + chev_w + 6.0).min(max_crumb_w);
+    let crumb_w = (6.0 + ws_w + wt_w + archive_w + title_w + chev_w + 6.0).min(max_crumb_w);
     let crumb_rect = Rect::new(lx, cy - 14.0, crumb_w, 28.0);
     let crumb_motion = scene.motion("topbar:crumb");
     if crumb_motion.hover > 0.0 {
@@ -378,6 +380,14 @@ pub fn render_topbar(
         );
         cx += 10.0;
     }
+    let archive_icon = if archived {
+        let icon = Rect::new(cx, cy - 6.0, 12.0, 12.0);
+        scene.icon(IconId::Box, icon, pal.fg3, ICON_STROKE);
+        cx += archive_w;
+        Some(icon)
+    } else {
+        None
+    };
     scene.text(
         cx,
         cy - ui_tm.line_height * 0.5,
@@ -400,6 +410,10 @@ pub fn render_topbar(
         );
     }
     hit(scene, crumb_rect, "topbar:crumb", "");
+    if let Some(icon) = archive_icon {
+        scene.mark_hit_styled("topbar:crumb:archived");
+        hit_with_tooltip(scene, icon, "topbar:crumb", "archived", "Archived", None);
+    }
     lx = crumb_rect.right() + 7.0;
 
     if branch_count > 1 {

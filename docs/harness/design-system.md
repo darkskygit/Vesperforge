@@ -242,12 +242,12 @@ The workbench is one column of work with its controls around it. Every part belo
 
 | Part | Spec |
 |---|---|
-| Run Rail | 232 px on the left. Sessions grouped by workspace, newest first, one state per row (`Asks you`, running, failed, unread, then the age). The row `···` menu holds `Rename`, `Copy as Markdown`, `Export Markdown` and `Archive`. It collapses on narrow screens and opens as a drawer over a scrim. |
-| Topbar | 40 px, 44 px narrow. Breadcrumb of workspace and session, the branch chip that opens the branch map, the `+A −D` chip that opens Changes, the `⌘K` chip, the drawer button and the host menu button. |
+| Run Rail | 232 px on the left. Worktrees share their source workspace group. Workspace headings use the last directory name, with the parent directory added when names repeat. Hover shows the full path with `~` for home. Workspaces keep their order by displayed name when the selection changes. The `Active` group stays open above them. Click a workspace heading to fold its rows. The browser remembers the choice. A folded group with unread sessions shows an unread dot beside its chevron. Row status follows this order: `Asks you`, running, failed, unread, background processes, then age alone. The unread status is a filled dot next to the age. The row `···` menu holds `Rename`, `Copy as Markdown`, `Export Markdown` and `Archive`. When there are archived sessions, the last group is `Archived`. It starts folded on each load and reads its rows on expansion. Archived rows offer `Unarchive`, `Copy as Markdown` and `Export Markdown`. The rail opens as a drawer over a scrim on narrow screens. |
+| Topbar | 40 px, 44 px narrow. Breadcrumb of workspace and session, the branch chip that opens the branch map, the `+A −D` chip that opens Changes, the `⌘K` chip, the drawer button and the host menu button. An archived session shows a 12 px `Box` before its title with the tooltip `Archived`. |
 | Work Stream | One axis, centered in the stage, the width of the Command Deck. It scrolls under the deck, which keeps a 150 px fade above it. Section 9.3. |
 | Command Deck | Floats 16 px above the stage bottom (10 px narrow), radius 14. From the top: the Pulse Bar while a run works, the tray, the composer text area and a 40 px control row. The tray and the Pulse Bar grow the deck upward, so the text area never moves. Section 9.6. |
 | Right Stage | A drawer under the Topbar with the `Details`, `Trail`, `Changes` and `Team` tabs. On wide viewports it slides in over `M_DRAWER` and the stage narrows with it; below 900 px it opens as a full-height overlay drawer over a scrim. Section 9.8. |
-| Toasts | Top right of the stage, 12 px under the Topbar (left of the docked Right Stage when open, or 16 px above the bottom when the narrow right drawer is open). A toast that offers an action (`Undo`, `Retry`, `View`) takes the slot over a plain one and stays for its own time, 6 s for `Undo`. |
+| Toasts | Top right of the stage, 12 px under the Topbar (left of the docked Right Stage when open, or 16 px above the bottom when the narrow right drawer is open). A toast that offers an action (`Undo`, `Retry`, `View`) takes the slot over a plain one and stays for its own time. Archiving a session shows `Archived` with an `Undo` action for 6 s. The archive toast uses the bottom slot when the narrow rail drawer is open. |
 | Hidden page | While the page is hidden, a run that waits for the reader or ends marks the tab: the title gets a `● ` or `✓ ` prefix and the site icon a 6 px amber or green dot in its lower right. Coming back to the page clears both. Section 9.9. |
 
 Motion uses the tokens in `tokens.rs`: `M_PRESS` 80 ms, `M_HOVER` 120 ms, `M_EXIT` 100 ms smoothstep, `M_ENTER` 160 ms ease out cubic and `M_DRAWER` 240 ms. With `reduced_motion` every transition goes straight to its end. Once a transition ends the frame asks for no further frame: only a running spinner, the Pulse Bar speed line and streaming text keep repainting. `PathSnapshot.stage_layout` remains on the wire for compatibility.
@@ -819,7 +819,7 @@ For a container, SSH or VM backend, `runner_crashed` means the provider could no
 | `Mod+P` | Session switcher | No |
 | `Mod+Shift+B` | Branch menu | No |
 | `Mod+Shift+T` | Focus the tree | No |
-| `Mod+B` | Toggle Run Rail | No |
+| `Mod+B` | Toggle the Run Rail or its narrow drawer. | No |
 | `Mod+Alt+B` | Toggle Right Stage | No |
 | `Mod+Up`, `Mod+Down` | Previous or next user turn | No |
 | `End` | Jump to latest | No |

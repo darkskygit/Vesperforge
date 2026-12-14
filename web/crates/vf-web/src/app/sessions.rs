@@ -8,7 +8,9 @@ use vf_gpui::layout::Rect;
 use vf_harness_proto::tree::NodeKind;
 use vf_harness_proto::view::Tone;
 
+use crate::layout_row::SurfaceAnim;
 use crate::state::{ClientIntent, SessionPage, SessionStatus, SessionSummary, ToastMessage};
+use crate::tokens::{M_ENTER, M_EXIT};
 
 /// How often the list refreshes while another session runs or waits for a person.
 pub const LIVE_REFRESH_MS: u64 = 10_000;
@@ -21,7 +23,26 @@ pub enum RowEnd {
     Failed,
     /// Finished since this browser last showed the session.
     Unread,
+    Processes(u32),
     Time,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GroupMotion {
+    animation: SurfaceAnim,
+    from: f32,
+}
+
+impl GroupMotion {
+    fn progress(self, now_ms: u64, reduced_motion: bool) -> f32 {
+        let open = self.animation.opening;
+        let t = self.animation.progress(open, now_ms, reduced_motion);
+        if open {
+            self.from + (1.0 - self.from) * t
+        } else {
+            self.from * t
+        }
+    }
 }
 
 /// State of the session list. Rows keep their order on screen while the pointer is over the
@@ -31,6 +52,16 @@ pub struct SessionListView {
     pub rows: Vec<SessionSummary>,
     /// Row order on screen.
     pub order: Vec<String>,
+    pub collapsed: BTreeSet<String>,
+    pub archived_rows: Vec<SessionSummary>,
+    pub archived_count: u64,
+    pub archived_open: bool,
+    pub archived_loading: bool,
+    pub archived_loaded: bool,
+    pub archived_stale: bool,
+    pub list_archive_changed: bool,
+    group_motion: BTreeMap<Option<String>, GroupMotion>,
+    pub reduced_motion: bool,
     pub hovering: bool,
     pub hovered_row: Option<String>,
     pub loading: bool,
@@ -39,6 +70,8 @@ pub struct SessionListView {
     pub failed: bool,
     /// Wall clock time of the last page, for relative times.
     pub loaded_at_ms: u64,
+    /// Frame clock when the wall time was sampled.
+    pub clock_sample_ms: u64,
     /// `now_ms` after which the list refreshes on its own.
     pub refresh_at: Option<u64>,
     /// Last `updated_ms` this browser showed for each session.
@@ -56,7 +89,84 @@ pub struct SessionListView {
 
 impl SessionListView {
     pub fn row(&self, uid: &str) -> Option<&SessionSummary> {
-        self.rows.iter().find(|row| row.uid == uid)
+        self.rows
+            .iter()
+            .chain(&self.archived_rows)
+            .find(|row| row.uid == uid)
+    }
+
+    pub fn has_archived(&self) -> bool {
+        self.archived_count > 0 || !self.archived_rows.is_empty()
+    }
+
+    pub fn group_progress(&self, group: Option<&str>, open: bool, now_ms: u64) -> f32 {
+        let key = group.map(str::to_owned);
+        self.group_motion
+            .get(&key)
+            .map_or(if open { 1.0 } else { 0.0 }, |motion| motion.progress(now_ms, self.reduced_motion))
+    }
+
+    pub fn groups_animating(&self, now_ms: u64) -> bool {
+        self.group_motion.values().any(|motion| motion.animation.is_active(now_ms, self.reduced_motion))
+    }
+
+    pub fn toggle_group(&mut self, group: Option<&str>, now_ms: u64) {
+        let open = group.map_or(self.archived_open, |key| !self.collapsed.contains(key));
+        let from = self.group_progress(group, open, now_ms);
+        if let Some(key) = group {
+            if open {
+                self.collapsed.insert(key.to_owned());
+            } else {
+                self.collapsed.remove(key);
+            }
+        } else {
+            self.archived_open = !open;
+        }
+        self.menu = None;
+        self.group_motion.retain(|_, motion| motion.animation.is_active(now_ms, self.reduced_motion));
+        let mut animation = SurfaceAnim::new(if open { M_EXIT } else { M_ENTER });
+        animation.trigger(!open, now_ms, self.reduced_motion);
+        self.group_motion.insert(group.map(str::to_owned), GroupMotion { animation, from });
+    }
+
+    pub fn request_archived(&mut self) -> Option<ClientIntent> {
+        if self.has_archived() && self.archived_open && !self.archived_loaded && !self.archived_loading {
+            self.archived_loading = true;
+            self.archived_stale = false;
+            Some(ClientIntent::LoadArchivedSessions)
+        } else {
+            None
+        }
+    }
+
+    pub fn archive_changed(&mut self) {
+        self.stale = true;
+        self.list_archive_changed = self.loading;
+        self.archived_loaded = false;
+        self.archived_stale = true;
+    }
+
+    pub fn apply_archived_page(&mut self, page: SessionPage, now_ms: u64) {
+        self.archived_loading = false;
+        if self.archived_stale {
+            return;
+        }
+        if self.archived_open && self.archived_rows.is_empty() && !page.sessions.is_empty() {
+            let mut animation = SurfaceAnim::new(M_ENTER);
+            animation.trigger(true, now_ms, self.reduced_motion);
+            self.group_motion.insert(None, GroupMotion { animation, from: 0.0 });
+        }
+        self.archived_loaded = true;
+        self.archived_count = page.archived_count;
+        self.archived_rows = page.sessions;
+        if !self.has_archived() {
+            self.archived_open = false;
+            self.group_motion.remove(&None);
+        }
+    }
+
+    pub fn wall_now(&self, now_ms: u64) -> u64 {
+        self.loaded_at_ms.saturating_add(now_ms.saturating_sub(self.clock_sample_ms))
     }
 
     /// Adopts a fresh first page. The open session counts as seen.
@@ -65,6 +175,15 @@ impl SessionListView {
         self.loaded = true;
         self.failed = false;
         self.loaded_at_ms = now_ms;
+        self.archived_count = page.archived_count;
+        if self.archived_count == 0 {
+            self.archived_rows.clear();
+            self.archived_loaded = false;
+            self.archived_open = false;
+            self.group_motion.remove(&None);
+        } else {
+            self.archived_rows.retain(|row| !page.sessions.iter().any(|live| live.uid == row.uid));
+        }
         self.rows = page.sessions;
         for row in &self.rows {
             let first_sight = !self.seen.contains_key(&row.uid);
@@ -75,24 +194,51 @@ impl SessionListView {
         self.sync_order();
     }
 
-    /// Replaces one row after a change a person made. An archived row leaves the list.
+    /// Replaces one row after a change, moving it between the two lists as needed.
     pub fn apply_update(&mut self, summary: SessionSummary) {
+        let previous = self.row(&summary.uid);
+        if previous.is_some_and(|row| row.meta_rev > summary.meta_rev) {
+            return;
+        }
+        let was_archived = previous.is_some_and(|row| row.archived);
         if summary.archived {
+            if previous.is_some_and(|row| !row.archived) {
+                self.archived_count = self.archived_count.saturating_add(1);
+            }
             self.rows.retain(|row| row.uid != summary.uid);
-            self.order.retain(|uid| *uid != summary.uid);
-        } else if let Some(row) = self.rows.iter_mut().find(|row| row.uid == summary.uid) {
-            *row = summary;
+            if let Some(row) = self.archived_rows.iter_mut().find(|row| row.uid == summary.uid) {
+                *row = summary;
+            } else {
+                let index = self.archived_rows.partition_point(|row| row.updated_ms > summary.updated_ms);
+                self.archived_rows.insert(index, summary);
+            }
         } else {
-            self.rows.insert(0, summary);
+            if was_archived {
+                self.archived_count = self.archived_count.saturating_sub(1);
+                self.archived_rows.retain(|row| row.uid != summary.uid);
+                if !self.has_archived() {
+                    self.archived_open = false;
+                    self.archived_loaded = false;
+                    self.group_motion.remove(&None);
+                }
+            }
+            if let Some(row) = self.rows.iter_mut().find(|row| row.uid == summary.uid) {
+                *row = summary;
+            } else {
+                let index = self.rows.partition_point(|row| row.updated_ms > summary.updated_ms);
+                self.rows.insert(index, summary);
+            }
         }
         self.sync_order();
     }
 
     /// Sets the title of `uid` in place from a server event. Order and times stay.
     pub fn apply_title(&mut self, uid: &str, title: &str, meta_rev: u64) {
-        if let Some(row) = self.rows.iter_mut().find(|row| row.uid == uid) {
+        if let Some(row) = self.rows.iter_mut().chain(&mut self.archived_rows).find(|row| row.uid == uid)
+            && meta_rev >= row.meta_rev
+        {
             row.title = title.to_owned();
-            row.meta_rev = row.meta_rev.max(meta_rev);
+            row.meta_rev = meta_rev;
         }
     }
 
@@ -131,20 +277,22 @@ impl SessionListView {
         }
     }
 
+    pub fn is_unread(&self, row: &SessionSummary, current: Option<&str>) -> bool {
+        !row.archived
+            && Some(row.uid.as_str()) != current
+            && self.seen.get(&row.uid).is_some_and(|&seen| row.updated_ms > seen)
+    }
+
     pub fn row_end(&self, row: &SessionSummary, current: Option<&str>) -> RowEnd {
+        if row.archived {
+            return RowEnd::Time;
+        }
         match row.status {
             SessionStatus::AsksYou => RowEnd::AsksYou,
             SessionStatus::Running => RowEnd::Running,
             SessionStatus::Failed => RowEnd::Failed,
-            SessionStatus::Idle
-                if Some(row.uid.as_str()) != current
-                    && self
-                        .seen
-                        .get(&row.uid)
-                        .is_some_and(|&seen| row.updated_ms > seen) =>
-            {
-                RowEnd::Unread
-            }
+            SessionStatus::Idle if self.is_unread(row, current) => RowEnd::Unread,
+            SessionStatus::Idle if row.running_jobs > 0 => RowEnd::Processes(row.running_jobs),
             SessionStatus::Idle => RowEnd::Time,
         }
     }
@@ -195,6 +343,62 @@ pub enum LocatePhase {
 }
 
 impl super::VfWebApp {
+    pub(super) fn unarchive_session(
+        &mut self,
+        uid: &str,
+        undo_revision: Option<u64>,
+        intents: &mut Vec<ClientIntent>,
+    ) {
+        self.sessions.menu = None;
+        let revision = match self.sessions.row(uid) {
+            Some(row) => row.archived.then_some(row.meta_rev),
+            None => undo_revision,
+        };
+        if let Some(expected_meta_rev) = revision {
+            intents.push(ClientIntent::UpdateSession {
+                session_uid: uid.to_owned(),
+                expected_meta_rev,
+                title: None,
+                archived: Some(false),
+            });
+        }
+    }
+
+    /// Applies the archive flag to the open session before refreshing its workspace metadata.
+    pub(crate) fn update_open_session_archive(&mut self, uid: &str, archived: bool) -> bool {
+        if !archived && self.undo_toast.as_ref().is_some_and(|toast| {
+            toast.action == "sessions:unarchive" && toast.payload == uid
+        }) {
+            self.undo_toast = None;
+            self.archive_undo = None;
+        }
+        if let Some(session) = self.state.session.as_mut().filter(|session| session.uid == uid)
+            && session.archived != archived
+        {
+            session.archived = archived;
+            self.state.worktree_info = None;
+            self.frame_intents.push(ClientIntent::FetchWorktreeInfo { session_uid: uid.to_owned() });
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn apply_archive_event(&mut self, uid: &str, archived: bool, meta_rev: Option<u64>) {
+        let previous = self.sessions.row(uid);
+        if meta_rev.is_some_and(|rev| previous.is_some_and(|row| row.meta_rev > rev)) {
+            return;
+        }
+        let row_changed = previous.is_some_and(|row| row.archived != archived);
+        if !archived && let Some(mut restored) = previous.filter(|row| row.archived).cloned() {
+            restored.archived = false;
+            restored.meta_rev = meta_rev.unwrap_or_else(|| restored.meta_rev.saturating_add(1));
+            self.sessions.apply_update(restored);
+        }
+        if self.update_open_session_archive(uid, archived) || row_changed {
+            self.sessions.archive_changed();
+        }
+    }
+
     /// The `⌘K` rows for the current query: local matches and message hits.
     pub(crate) fn palette_list(&self) -> crate::palette::PaletteList {
         let project_cmds = self.composer.project_commands.clone();
@@ -559,7 +763,7 @@ mod tests {
     }
 
     #[test]
-    fn row_end_ranks_asks_you_over_running_failed_unread_and_time() {
+    fn row_end_ranks_asks_you_running_failed_unread_processes_and_time() {
         let mut view = SessionListView::default();
         let page = |rows| SessionPage {
             sessions: rows,
@@ -573,6 +777,7 @@ mod tests {
                 row("c", 3, SessionStatus::Failed),
                 row("d", 2, SessionStatus::Idle),
                 row("e", 1, SessionStatus::Idle),
+                row("f", 1, SessionStatus::Idle),
             ]),
             0,
             Some("e"),
@@ -589,6 +794,10 @@ mod tests {
             0,
             Some("e"),
         );
+        view.rows.push(row("f", 1, SessionStatus::Idle));
+        for row in &mut view.rows[..5] {
+            row.running_jobs = 2;
+        }
         let ends: Vec<RowEnd> = view
             .rows
             .iter()
@@ -601,9 +810,31 @@ mod tests {
                 RowEnd::Running,
                 RowEnd::Failed,
                 RowEnd::Unread,
+                RowEnd::Processes(2),
                 RowEnd::Time
             ]
         );
         assert!(view.has_live_rows(Some("e")));
+        let mut archived = view.rows[0].clone();
+        archived.archived = true;
+        assert_eq!(view.row_end(&archived, None), RowEnd::Time);
+    }
+
+    #[test]
+    fn collapsing_reverses_without_a_jump_and_respects_reduced_motion() {
+        let mut view = SessionListView::default();
+        let key = Some("/repo");
+        assert_eq!(view.group_progress(key, true, 100), 1.0);
+        view.toggle_group(key, 100);
+        let part = view.group_progress(key, false, 140);
+        assert!((0.0..1.0).contains(&part));
+        view.toggle_group(key, 140);
+        assert_eq!(view.group_progress(key, true, 140), part);
+        assert_eq!(view.group_progress(key, true, 140 + M_ENTER), 1.0);
+        assert!(!view.groups_animating(140 + M_ENTER));
+        view.reduced_motion = true;
+        view.toggle_group(key, 400);
+        assert_eq!(view.group_progress(key, false, 400), 0.0);
+        assert!(!view.groups_animating(400));
     }
 }

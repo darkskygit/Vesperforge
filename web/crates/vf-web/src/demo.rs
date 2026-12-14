@@ -464,7 +464,9 @@ pub const DEMO_SCENES: &[&str] = &[
     "pause-out-of-view", "peek-running", "perm-menu-plan", "perm-menu-rules",
     "plan-card-collapse-mid", "plan-card-long", "plan-card-no-steps", "plan-card-pending",
     "plan-card-superseded", "plan-row-done", "plan-row-live", "plan-row-open",
-    "prefill-unreported", "prompt-with-mentions", "rail-menu-export", "rail-worktree-row", "revert-irreversible-dialog",
+    "prefill-unreported", "prompt-with-mentions", "rail-archive-collapsed", "rail-archive-loading",
+    "rail-archive-menu", "rail-archive-open", "rail-archive-session", "rail-archive-undo",
+    "rail-groups", "rail-groups-collapsed", "rail-menu-export", "rail-worktree-row", "revert-irreversible-dialog",
     "rewind-dialog-default", "rewind-dialog-files-only", "rewind-dialog-untracked",
     "rewind-no-files-toast", "slash-with-skills", "step-blocked-in-plan", "step-durations",
     "step-rule-marker", "sticky-plan-progress", "stream-thumbs", "team",
@@ -875,9 +877,106 @@ pub fn build_demo_sessions() -> SessionListView {
         },
     ];
     view.rows = rows;
+    view.loaded_at_ms = anchor as u64 + 12_000;
     view.sync_order();
     view.loaded = true;
     view
+}
+
+pub struct RailFixture {
+    pub drawer: bool,
+    pub session: Option<vf_harness_proto::tree::SessionMeta>,
+}
+
+pub fn configure_rail_fixture(name: &str, view: &mut SessionListView) -> Option<RailFixture> {
+    let source = "/home/lin/Code/app/web";
+    let other = "/home/lin/Code/lib/web";
+    let mut fixture = RailFixture { drawer: true, session: None };
+    match name {
+        "rail-groups" | "rail-groups-collapsed" => {
+            let updated_ms = view.loaded_at_ms as i64 - 12_000;
+            let row = |uid: &str, workspace: &str, title: &str, status| SessionSummary {
+                uid: uid.to_owned(),
+                workspace: workspace.to_owned(),
+                source_workspace: None,
+                title: title.to_owned(),
+                archived: false,
+                meta_rev: 1,
+                branch_count: 1,
+                preview: String::new(),
+                status,
+                running_jobs: 0,
+                run_started_ms: None,
+                updated_ms,
+                team: None,
+                isolation: None,
+            };
+            let worktree = |uid, path, title| SessionSummary {
+                source_workspace: Some(source.to_owned()),
+                isolation: Some(vf_harness_proto::workspace::IsolationKind::Worktree),
+                ..row(uid, path, title, SessionStatus::Idle)
+            };
+            view.rows = vec![
+                row("demo-cli", source, "Review migration plan", SessionStatus::AsksYou),
+                SessionSummary {
+                    run_started_ms: Some(updated_ms),
+                    ..row("demo-fetch", source, "Retry failed fetches", SessionStatus::Running)
+                },
+                row("demo-unknown-run", source, "Build the plugin", SessionStatus::Running),
+                SessionSummary {
+                    team: Some(TeamListing { id: 1, members: 4, running_members: 1, last_from: None }),
+                    ..row("demo-team", source, "Release checklist", SessionStatus::Idle)
+                },
+                row("demo-sched", source, "Explain scheduler admission", SessionStatus::Idle),
+                worktree("demo-worktree", "/tmp/admission-check", "Check admission thresholds"),
+                worktree("demo-worktree-two", "/tmp/admission-retries", "Tune admission retries"),
+                row("demo-glass", other, "Glass alignment check", SessionStatus::Failed),
+                row("demo-cold", other, "Profile cold start", SessionStatus::Idle),
+                SessionSummary {
+                    running_jobs: 2,
+                    ..row("demo-index", other, "Index export bench", SessionStatus::Idle)
+                },
+                row("demo-mob", "/home/lin/Code/tools", "Table selection", SessionStatus::Idle),
+            ];
+            view.seen.insert("demo-cold".to_owned(), updated_ms - 1);
+            if name == "rail-groups-collapsed" {
+                view.collapsed.insert(other.to_owned());
+            }
+            fixture.session = Some(rail_fixture_session("demo-sched", source, false));
+            view.sync_order();
+        }
+        "rail-archive-collapsed" | "rail-archive-loading" | "rail-archive-menu"
+        | "rail-archive-open" | "rail-archive-session" | "rail-archive-undo" => {
+            let mut archived = view.row("demo-glass")?.clone();
+            archived.archived = true;
+            view.apply_update(archived.clone());
+            view.archived_open = !matches!(name, "rail-archive-collapsed" | "rail-archive-undo");
+            view.archived_loading = name == "rail-archive-loading";
+            if view.archived_loading {
+                view.archived_rows.clear();
+            }
+            if name == "rail-archive-menu" {
+                view.menu = Some(archived.uid.clone());
+            }
+            if name == "rail-archive-session" {
+                fixture.drawer = false;
+                fixture.session = Some(rail_fixture_session(&archived.uid, &archived.workspace, true));
+            }
+        }
+        _ => return None,
+    }
+    Some(fixture)
+}
+
+fn rail_fixture_session(uid: &str, workspace_root: &str, archived: bool) -> vf_harness_proto::tree::SessionMeta {
+    vf_harness_proto::tree::SessionMeta {
+        uid: uid.to_owned(),
+        workspace_root: workspace_root.to_owned(),
+        title: String::new(),
+        active_branch: "main".to_owned(),
+        created_ms: 0,
+        archived,
+    }
 }
 
 /// Loads a fixture by name. The queue, rewind, stream and export fixtures build on `active`.
@@ -958,6 +1057,18 @@ pub fn load_demo(name: &str, mode: ThemeMode) -> DemoOverride {
         "rewind-dialog-untracked" => DemoOverride { pulse: None, rewind: Some((rewind_plan(true), false)), ..base(mode) },
         "work-row-open" => DemoOverride { pulse: None, turns: work_turns(), open_work: vec![(1, 0)], ..base(mode) },
         "step-durations" => DemoOverride { pulse: None, turns: work_turns(), ..base(mode) },
+        "rail-archive-undo" => DemoOverride {
+            pulse: None,
+            undo_toast: Some(("Archived".to_owned(), "Undo".to_owned())),
+            ..base(mode)
+        },
+        "rail-archive-session" => DemoOverride {
+            pulse: None,
+            session_title: "Glass alignment check".to_owned(),
+            ..base(mode)
+        },
+        "rail-archive-collapsed" | "rail-archive-loading" | "rail-archive-open" | "rail-archive-menu"
+        | "rail-groups" | "rail-groups-collapsed" => DemoOverride { pulse: None, ..base(mode) },
         "rail-menu-export" => DemoOverride { pulse: None, rail_menu: Some("demo-fetch".to_owned()), ..base(mode) },
         _ => return load_base_demo(name, mode),
     };

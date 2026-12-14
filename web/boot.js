@@ -350,6 +350,17 @@ function writeNotifyAway(enabled) {
   }
 }
 
+const COLLAPSED_GROUPS_KEY = "vf.collapsedSessionGroups";
+
+function readCollapsedGroups() {
+  try {
+    const groups = JSON.parse(window.localStorage.getItem(COLLAPSED_GROUPS_KEY));
+    return Array.isArray(groups) ? groups.filter((key) => typeof key === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
 function renderFrame(widthCorrection) {
   if (!client || !ctx) return;
   const started = realNow();
@@ -2140,7 +2151,17 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       await loadBranchSnapshot(intent.session_uid, intent.branch_id);
       break;
     case "load_sessions":
-      await loadSessionList();
+      await loadSessionList(intentGeneration);
+      break;
+    case "load_archived_sessions":
+      await loadSessionList(intentGeneration, true);
+      break;
+    case "save_collapsed_groups":
+      try {
+        window.localStorage.setItem(COLLAPSED_GROUPS_KEY, JSON.stringify(intent.groups));
+      } catch {
+        // The rail preserves the current choice while the page is open.
+      }
       break;
     case "new_session": {
       const generation = addressGeneration;
@@ -2279,7 +2300,7 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       break;
     }
     case "fetch_worktree_info":
-      await fetchWorktreeInfo(intent.session_uid);
+      await fetchWorktreeInfo(intent.session_uid, intentGeneration);
       break;
     case "load_member_peek": {
       if (!intent.session_uid) break;
@@ -2351,6 +2372,7 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
     case "check_archive_worktree": {
       if (!intent.session_uid) break;
       const res = await getText(`/v1/sessions/${encodeURIComponent(intent.session_uid)}/diff`);
+      if (intentGeneration !== addressGeneration) break;
       if (res.status === 401) {
         requireSignIn(intentGeneration);
         break;
@@ -2368,7 +2390,7 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       break;
     }
     case "remove_worktree_and_archive": {
-      if (!intent.session_uid) break;
+      if (!intent.session_uid || intentGeneration !== addressGeneration) break;
       try {
         const delRes = await fetch(`/v1/sessions/${encodeURIComponent(intent.session_uid)}/worktree`, {
           method: "DELETE",
@@ -2397,14 +2419,14 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
         session_uid: intent.session_uid,
         expected_meta_rev: intent.expected_meta_rev,
         archived: true,
-      });
+      }, intentGeneration);
       break;
     }
     case "edit_session_title":
       editSessionTitle(intent);
       break;
     case "update_session":
-      await updateSession(intent);
+      if (intentGeneration === addressGeneration) await updateSession(intent, intentGeneration);
       break;
     case "fork_branch": {
       if (addressLoad || !client ||
@@ -2533,20 +2555,37 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
   }
 }
 
-async function loadSessionList() {
-  const generation = addressGeneration;
-  let page = null;
-  try {
-    const res = await fetch("/v1/sessions?limit=100");
-    if (res.ok) page = await res.json();
-    else if (res.status === 401) requireSignIn(generation);
-  } catch (_) {}
-  await dispatchAndExecute(page
-    ? { type: "sessions_loaded", page, now_ms: Date.now() }
-    : { type: "sessions_failed" });
+let sessionListRequest = 0;
+let archivedListRequest = 0;
+
+async function loadSessionList(generation, archived = false) {
+  const request = archived ? ++archivedListRequest : ++sessionListRequest;
+  const failed = { type: archived ? "archived_sessions_failed" : "sessions_failed" };
+  const query = archived ? "archived=true&limit=50" : "limit=100";
+  const res = await getText(`/v1/sessions?${query}`);
+  if (request !== (archived ? archivedListRequest : sessionListRequest)) return;
+  if (generation !== addressGeneration) {
+    await dispatchAndExecute({ type: "session_list_aborted", archived });
+    return;
+  }
+  let page;
+  if (res.ok) {
+    try {
+      page = JSON.parse(res.text);
+    } catch (_) {}
+  }
+  await dispatchAndExecute(page ? {
+    type: archived ? "archived_sessions_loaded" : "sessions_loaded",
+    page,
+    now_ms: Date.now(),
+  } : failed);
+  if (res.status === 401) requireSignIn(generation);
 }
 
-async function updateSession({ session_uid: sessionUid, expected_meta_rev: expectedMetaRev, title, archived }) {
+async function updateSession(
+  { session_uid: sessionUid, expected_meta_rev: expectedMetaRev, title, archived },
+  generation,
+) {
   const body = { expected_meta_rev: expectedMetaRev };
   if (title != null) body.title = title;
   if (archived != null) body.archived = archived;
@@ -2561,8 +2600,18 @@ async function updateSession({ session_uid: sessionUid, expected_meta_rev: expec
     const text = await res.text();
     data = text ? JSON.parse(text) : null;
   } catch (_) {}
+  if (generation !== addressGeneration) {
+    if (res?.ok) await dispatchAndExecute({
+      type: archived == null ? "sessions_stale" : "session_archive_stale",
+    });
+    return;
+  }
   if (res?.ok && data?.uid === sessionUid) {
-    await dispatchAndExecute({ type: "session_updated", summary: data });
+    await dispatchAndExecute({
+      type: "session_updated",
+      summary: data,
+      archive_requested: archived === true,
+    });
   } else {
     await dispatchAndExecute({
       type: "session_update_failed",
@@ -2570,6 +2619,7 @@ async function updateSession({ session_uid: sessionUid, expected_meta_rev: expec
       code: data?.code ?? null,
       message: data?.message || (res ? `HTTP ${res.status}` : "The session could not be changed."),
     });
+    if (res?.status === 401) requireSignIn(generation);
   }
 }
 
@@ -2671,10 +2721,16 @@ async function refreshSessionDiff(sessionUid) {
   }
 }
 
-async function fetchWorktreeInfo(sessionUid) {
-  if (!client || !sessionUid) return;
+let worktreeInfoRequest = 0;
+
+async function fetchWorktreeInfo(sessionUid, generation = addressGeneration) {
+  if (!client || !sessionUid || generation !== addressGeneration ||
+      client.active_session_uid() !== sessionUid) return;
+  const request = ++worktreeInfoRequest;
   const res = await getText(`/v1/sessions/${encodeURIComponent(sessionUid)}/worktree`);
-  if (!client || client.active_session_uid() !== sessionUid) return;
+  if (!client || request !== worktreeInfoRequest || generation !== addressGeneration ||
+      client.active_session_uid() !== sessionUid) return;
+  if (res.status === 401) requireSignIn(generation);
   try {
     client.set_worktree_info_json(sessionUid, res.ok ? res.text : null);
     scheduleRender();
@@ -3400,6 +3456,7 @@ async function boot() {
     wireDomListeners();
     if (document.hidden) dispatchAndExecute({ type: "visibility", hidden: true });
     if (readNotifyAway()) dispatchAndExecute({ type: "notify_away", enabled: true });
+    dispatchAndExecute({ type: "restore_collapsed_groups", groups: readCollapsedGroups() });
 
     const demoParam = params.get("demo");
     const themeParam = params.get("theme");

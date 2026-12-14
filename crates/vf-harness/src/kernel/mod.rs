@@ -391,6 +391,9 @@ pub struct MemberDetailMeta {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PathSnapshot {
     pub addr: SessionAddr,
+    pub archived: bool,
+    /// The session's title. Empty when the session is unnamed.
+    pub title: String,
     pub head: Option<i64>,
     pub rev: u64,
     pub view_revision: u64,
@@ -2706,9 +2709,16 @@ impl SessionKernel {
                     }
                     meta
                 });
+            let title = conn.query_row(
+                "SELECT title FROM session WHERE id = ?1",
+                [s.id],
+                |row| row.get(0),
+            )?;
             Ok((
                 PathSnapshot {
                     addr: addr.clone(),
+                    archived: s.archived,
+                    title,
                     head: b.head,
                     rev: b.rev,
                     view_revision: last_seq + 1,

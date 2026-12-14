@@ -354,6 +354,10 @@ pub struct SessionSnapshot {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PathSnapshot {
     pub addr: SessionAddr,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub title: String,
     pub head: Option<i64>,
     pub rev: u64,
     #[serde(default)]
@@ -838,6 +842,10 @@ pub enum ClientIntent {
     },
     /// Reads the first page of the session list.
     LoadSessions,
+    LoadArchivedSessions,
+    SaveCollapsedGroups {
+        groups: Vec<String>,
+    },
     /// Opens a new session in `cwd` and switches to it.
     NewSession {
         cwd: String,
@@ -1570,6 +1578,8 @@ impl ClientIntent {
             | Self::StopRun { .. }
             | Self::CheckoutBranch { .. }
             | Self::LoadSessions
+            | Self::LoadArchivedSessions
+            | Self::SaveCollapsedGroups { .. }
             | Self::NewSession { .. }
             | Self::NewWorktreeSession { .. }
             | Self::FetchSessionDiff { .. }
@@ -2231,10 +2241,10 @@ impl ClientState {
             session: SessionMeta {
                 uid: session_uid.clone(),
                 workspace_root,
-                title: session_uid.clone(),
+                title: snap.title,
                 active_branch: branch_id.clone(),
                 created_ms: 0,
-                archived: false,
+                archived: snap.archived,
             },
             branches,
             nodes: snap.nodes,
@@ -4950,6 +4960,8 @@ mod tests {
     fn handles_h0c_tool_call_updated_approval_usage_and_fenced_events() {
         let mut st = ClientState::new(false);
         st.load_path_snapshot(PathSnapshot {
+            archived: false,
+            title: String::new(),
             addr: SessionAddr {
                 session: "s1".to_owned(),
                 branch: "main".to_owned(),
@@ -5191,6 +5203,8 @@ mod tests {
     fn terminal_run_state_clears_stale_pending_approvals_on_replay() {
         let mut st = ClientState::new(false);
         st.load_path_snapshot(PathSnapshot {
+            archived: false,
+            title: String::new(),
             addr: SessionAddr {
                 session: "s-replay".to_owned(),
                 branch: "main".to_owned(),
@@ -5378,6 +5392,8 @@ mod tests {
     fn plugin_trust_tombstone_removes_plugin_and_same_hash_reenable_restores() {
         let mut st = ClientState::new(false);
         st.load_path_snapshot(PathSnapshot {
+            archived: false,
+            title: String::new(),
             addr: SessionAddr {
                 session: "s-plugin".to_owned(),
                 branch: "main".to_owned(),

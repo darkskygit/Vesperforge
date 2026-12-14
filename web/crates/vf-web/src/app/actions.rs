@@ -22,6 +22,10 @@ impl VfWebApp {
         let branch_id = self.state.active_branch_id().unwrap_or("main").to_owned();
 
         if action == "toast:dismiss" {
+            if self.undo_toast.as_ref().is_some_and(|toast| toast.action == "sessions:unarchive") {
+                self.undo_toast = None;
+                self.archive_undo = None;
+            }
             self.state.toast = None;
             self.state.toast_action = None;
             return true;
@@ -1236,6 +1240,17 @@ impl VfWebApp {
                     self.sessions.editing = Some(payload.to_owned());
                 }
             }
+            "sessions:toggle_group" => {
+                self.sessions.toggle_group(Some(payload), self.now_ms);
+                intents.push(ClientIntent::SaveCollapsedGroups {
+                    groups: self.sessions.collapsed.iter().cloned().collect(),
+                });
+            }
+            "sessions:toggle_archived" => {
+                self.sessions.toggle_group(None, self.now_ms);
+                intents.extend(self.sessions.request_archived());
+            }
+            "sessions:unarchive" => self.unarchive_session(payload, None, intents),
             "sessions:archive" => {
                 self.sessions.menu = None;
                 if let Some(row) = self.sessions.row(payload).cloned() {
@@ -2277,8 +2292,15 @@ impl VfWebApp {
         match action {
             "rollback:noop" | "card:menu_noop" | "tree:menu_noop" => {}
             "toast:action" => {
-                if let Some(t) = self.undo_toast.take() {
-                    self.handle_hit_action(&t.action, &t.payload, intents);
+                if let Some(toast) = self.undo_toast.take() {
+                    if toast.action == "sessions:unarchive" {
+                        let revision = self.archive_undo.take()
+                            .filter(|(uid, _)| uid == &toast.payload)
+                            .map(|(_, revision)| revision);
+                        self.unarchive_session(&toast.payload, revision, intents);
+                    } else {
+                        self.handle_hit_action(&toast.action, &toast.payload, intents);
+                    }
                 }
             }
             "card:menu" => {

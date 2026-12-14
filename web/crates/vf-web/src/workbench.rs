@@ -198,7 +198,6 @@ pub fn render_workbench_frame(
             Rect::new(0.0, 0.0, left_w, vh),
             is_empty,
             demo_selected_uid,
-            &ws_name,
             app.now_ms,
             false,
             keys,
@@ -831,7 +830,6 @@ pub fn render_workbench_frame(
             Rect::new(0.0, 0.0, RAIL_WIDTH.min(vw - 44.0), vh),
             is_empty,
             demo_selected_uid,
-            &ws_name,
             app.now_ms,
             true,
             keys,
@@ -1189,6 +1187,7 @@ pub fn render_workbench_frame(
     let toast_stage_right = stage.right();
     let toast_narrow_drawer = narrow && right_drawer_open;
     if let Some(toast) = &app.undo_toast {
+        let archive = toast.action == "sessions:unarchive";
         let action = crate::state::ToastAction {
             label: toast.action_label.clone(),
             action: "toast:action".to_owned(),
@@ -1206,7 +1205,8 @@ pub fn render_workbench_frame(
             vh,
             topbar_h,
             toast_stage_right,
-            toast_narrow_drawer,
+            toast_narrow_drawer || (archive && narrow && app.panels.drawer_left_open),
+            archive,
         );
     } else if let Some(toast) = &app.state.toast {
         render_top_right_toast(
@@ -1221,6 +1221,7 @@ pub fn render_workbench_frame(
             topbar_h,
             toast_stage_right,
             toast_narrow_drawer,
+            false,
         );
     }
 
@@ -1516,7 +1517,8 @@ fn render_top_right_toast(
     vh: f32,
     topbar_h: f32,
     stage_right: f32,
-    narrow_right_drawer_open: bool,
+    narrow_drawer_open: bool,
+    opaque: bool,
 ) {
     let prev = scene.layer();
     scene.set_layer(vf_gpui::scene::LayerId::Overlay);
@@ -1525,7 +1527,7 @@ fn render_top_right_toast(
     let action_w = action
         .map(|a| measurer.measure_weighted(&a.label, ui_tm.size, false, FontWeight::Medium) + 20.0)
         .unwrap_or(0.0);
-    let avail_w = if narrow_right_drawer_open { vw } else { stage_right };
+    let avail_w = if narrow_drawer_open { vw } else { stage_right };
     let max_text_w = (avail_w - 32.0 - 28.0 - close_w - action_w).clamp(120.0, 440.0);
     let lines = measurer.wrap_lines(text, max_text_w, ui_tm.size, false);
     let text_w = lines
@@ -1534,7 +1536,7 @@ fn render_top_right_toast(
         .fold(0.0_f32, f32::max);
     let tw = text_w + 28.0 + action_w + close_w;
     let th = 16.0 + ui_tm.line_height * lines.len().max(1) as f32;
-    let (rx, ry) = if narrow_right_drawer_open {
+    let (rx, ry) = if narrow_drawer_open {
         ((vw - 16.0 - tw).max(16.0), (vh - 16.0 - th).max(topbar_h + 12.0))
     } else {
         ((stage_right - 16.0 - tw).max(16.0), topbar_h + 12.0)
@@ -1544,7 +1546,11 @@ fn render_top_right_toast(
     let border_col = if is_danger { pal.red.faded(0.55) } else { pal.line2 };
     let text_col = if is_danger { pal.red } else { pal.fg1 };
     scene.shadow(r, 8.0, 6.0, 20.0, pal.shadow_float);
-    scene.glass(r, 8.0, GlassTier::Thick);
+    if opaque {
+        scene.fill_rect(r, pal.raised, 8.0);
+    } else {
+        scene.glass(r, 8.0, GlassTier::Thick);
+    }
     scene.stroke_rect(r, border_col, 1.0, 8.0, false);
     for (i, line) in lines.iter().enumerate() {
         scene.text(

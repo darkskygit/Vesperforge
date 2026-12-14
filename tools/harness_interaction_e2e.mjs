@@ -337,9 +337,9 @@ async function main() {
       await cdp.send("Page.navigate", { url: base + path });
       await until(`document ${path}`, () => evaluate("!globalThis.vfLeft && document.readyState === 'complete'"));
     };
-    const api = async (path, body) => evaluate(`(async () => {
+    const api = async (path, body, method = "POST") => evaluate(`(async () => {
       const r = await fetch(${JSON.stringify(path)}, ${JSON.stringify(body === undefined ? {} : {
-        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })});
+        method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) })});
       return { status: r.status, body: await r.text() };
     })()`).then(r => { assert.equal(r.status, 200, `${path}: ${r.body}`); return JSON.parse(r.body); });
     const hits = () => evaluate("vfObserved.frame?.scene.hit_regions ?? []");
@@ -1200,6 +1200,157 @@ async function main() {
     check(menuTexts.includes("21.4 GB") && menuTexts.includes("21.4 / 192 GB"), `the model menu shows resident memory and the limit (${menuTexts.filter(t => t.includes("GB")).join(", ")})`);
     await shot("model-menu-live");
     await clickAt(700, 300);
+
+    // Source workspaces, unread arrivals, lazy archive, and all three restore paths.
+    const appWeb = join(tmp, "app", "web");
+    const libWeb = join(tmp, "lib", "web");
+    await mkdir(appWeb, { recursive: true });
+    await mkdir(libWeb, { recursive: true });
+    await execFile("git", ["init", "-q", appWeb]);
+    await execFile("git", ["-C", appWeb, "-c", "user.name=Fixture", "-c", "user.email=lin@example.com",
+      "commit", "-q", "--allow-empty", "-m", "Create test repository"]);
+    const appSession = await api("/v1/sessions", { cwd: appWeb });
+    const libSession = await api("/v1/sessions", { cwd: libWeb });
+    const isolated = await api("/v1/sessions", { cwd: appWeb, worktree: true });
+    const railList = () => api("/v1/sessions?limit=100");
+    const listed = async addr => (await railList()).sessions.find(row => row.uid === addr.session);
+    const rename = async (addr, title) => api(`/v1/sessions/${addr.session}`,
+      { title, expected_meta_rev: (await listed(addr)).meta_rev }, "PATCH");
+    await rename(appSession, "Session grouping");
+    await rename(libSession, "Library notes");
+    await rename(isolated, "Isolated web changes");
+
+    const group = path => hit("sessions:toggle_group", path);
+    const row = addr => hit("sessions:open", addr.session);
+    const openRailMenu = async addr => {
+      const r = await until("rail row", () => row(addr));
+      await move(r.rect.x + 30, r.rect.y + r.rect.h / 2);
+      await click("sessions:menu", addr.session);
+    };
+    const rowMark = async (addr, size) => {
+      const r = await row(addr);
+      if (!r) return false;
+      return evaluate(`vfObserved.frame.scene.commands.some(c =>
+        c.op === "fill_rect" && c.rect.w === ${size} && c.rect.h === ${size} &&
+        c.rect.x > ${r.rect.x + r.rect.w / 2} && c.rect.x < ${r.rect.x + r.rect.w} &&
+        c.rect.y >= ${r.rect.y} && c.rect.y < ${r.rect.y + r.rect.h})`);
+    };
+
+    await open(appSession);
+    await until("source groups and worktree", async () => (await group(appWeb)) && (await group(libWeb)) && (await row(isolated)));
+    const sourcePositions = async () => [(await group(appWeb)).rect.y, (await group(libWeb)).rect.y];
+    const beforeSelection = await sourcePositions();
+    check(beforeSelection[0] < beforeSelection[1], "workspace groups sort by their displayed names");
+    check(await hasText("app/web") && await hasText("lib/web"), "same-named workspace labels include their parent");
+    const sourceHeader = await group(appWeb);
+    await move(sourceHeader.rect.x + 24, sourceHeader.rect.y + sourceHeader.rect.h / 2);
+    await until("workspace tooltip shows the full path", () => evaluate(
+      `vfObserved.frame?.scene.overlay.some(c => c.op === "text" && c.text === ${JSON.stringify(appWeb)})`));
+    await shot("rail-workspace-tooltip");
+    const isolatedBefore = await listed(isolated);
+    check(isolatedBefore.source_workspace === appWeb && isolatedBefore.workspace !== appWeb &&
+      !(await group(isolatedBefore.workspace)), "the isolated row uses the source group, not its own worktree");
+    await click("sessions:toggle_group", appWeb);
+    await until("the whole source workspace collapses", async () => !(await row(isolated)) && !(await row(appSession)));
+    await open(appSession);
+    await until("restored groups", () => group(appWeb));
+    check(!(await row(isolated)) && !(await row(appSession)), "a reload preserves the source group's collapsed state");
+    await click("sessions:toggle_group", appWeb);
+    await until("source workspace expands", () => row(isolated));
+
+    const libBefore = await listed(libSession);
+    await api("/v1/commands", {
+      type: "prompt", addr: libSession, op: "unread-rail-fixture", expected_head: null,
+      content: [{ type: "text", text: "Update the library notes" }],
+    });
+    await waitIdle(libSession, "background library turn done");
+    check((await listed(libSession)).updated_ms > libBefore.updated_ms, "the background turn advanced the library session");
+    await sendPrompt("Refresh the grouping session");
+    await waitIdle(appSession, "foreground turn done");
+    await move(700, 400);
+    await until("unread dot for the updated library row", () => rowMark(libSession, 6));
+    await click("sessions:open", libSession.session);
+    await until("library session opened", async () => (await evaluate("location.search")).includes(libSession.session));
+    await move(700, 400);
+    await until("opening the library session clears its unread dot", async () => await row(libSession) && !(await rowMark(libSession, 6)));
+    const afterSelection = await sourcePositions();
+    check(afterSelection[0] < afterSelection[1], "selecting the later workspace leaves the workspace order unchanged");
+
+    const archiveHeader = () => hit("sessions:toggle_archived");
+    const archiveReads = () => evaluate(`performance.getEntriesByType("resource").filter(
+      e => new URL(e.name).search === "?archived=true&limit=50").length`);
+    const archiveFromRow = async addr => {
+      await openRailMenu(addr);
+      await click("sessions:archive", addr.session);
+      await until("Archived Undo toast and collapsed group", async () => (await archiveHeader()) && (await hit("toast:action")));
+      check(await archiveReads() === 0 && !(await row(addr)), "archiving exposes a collapsed group without fetching it");
+    };
+    check(!(await archiveHeader()), "the rail has no archive header when the archive is empty");
+    await archiveFromRow(appSession);
+    await shot("rail-archive-undo");
+    await click("toast:action");
+    await until("Undo restored the session", async () => await row(appSession) && !(await archiveHeader()));
+    check((await listed(appSession)).meta_rev > 1, "Undo restored the session through its current revision");
+
+    await archiveFromRow(isolated);
+    await click("sessions:toggle_archived");
+    await until("archived worktree row loaded", () => row(isolated));
+    check(await archiveReads() === 1, "the first expansion reads the archive once");
+    await openRailMenu(isolated);
+    const archiveMenu = (await hits()).filter(h => h.payload === isolated.session && [
+      "sessions:unarchive", "sessions:copy_md", "sessions:export_md", "sessions:rename", "sessions:archive",
+    ].includes(h.action)).map(h => h.action);
+    assert.deepEqual(archiveMenu, ["sessions:unarchive", "sessions:copy_md", "sessions:export_md"]);
+    await shot("rail-archive-menu");
+    await click("sessions:unarchive", isolated.session);
+    await until("menu restored the session and hid the archive", async () => await listed(isolated) && !(await archiveHeader()));
+    check((await listed(isolated)).workspace === appWeb && !(await listed(isolated)).isolation, "the restored session has no stale worktree");
+
+    await open(libSession);
+    await until("restored isolated session is in the rail", () => row(isolated));
+    await archiveFromRow(isolated);
+    await evaluate(`(() => {
+      const fetchList = window.fetch;
+      const hold = new Promise(resolve => { window.releaseArchivedList = resolve; });
+      window.fetch = async (input, options) => {
+        if (new URL(input, location.href).searchParams.get("archived") !== "true") {
+          return fetchList(input, options);
+        }
+        window.fetch = fetchList;
+        const reply = await fetchList(input, options);
+        window.heldArchivedList = true;
+        await hold;
+        return reply;
+      };
+    })()`);
+    await click("sessions:toggle_archived");
+    await until("archive response held", () => evaluate("window.heldArchivedList"));
+    await click("sessions:open", appSession.session);
+    await until("switched sessions during the archive read", async () =>
+      (await evaluate("location.search")).includes(appSession.session));
+    await evaluate("window.releaseArchivedList()");
+    await until("archive read restarts and leaves the group expanded", async () =>
+      (await archiveReads()) === 2 && (await row(isolated)));
+    await click("sessions:open", isolated.session);
+    await until("archived Topbar icon", () => hit("topbar:crumb", "archived"));
+    await open(isolated);
+    await until("archived Topbar icon and title on direct open", async () =>
+      (await hit("topbar:crumb", "archived")) && (await hasText("Isolated web changes")));
+    await until("collapsed archive after direct open", () => archiveHeader());
+    check(await archiveReads() === 0 && !(await row(isolated)), "reloading an archived session keeps its badge and collapses the archive");
+    await shot("rail-archive-session");
+    const worktreeReads = () => evaluate(`performance.getEntriesByType("resource").filter(
+      e => new URL(e.name).pathname.endsWith("/worktree")).length`);
+    await until("initial worktree metadata read", async () => (await worktreeReads()) > 0);
+    const initialReads = await worktreeReads();
+    await sendPrompt("Continue the archived session");
+    await waitIdle(isolated, "archived continuation done");
+    await until("auto-restored row visible", async () => await row(isolated) && !(await hit("topbar:crumb", "archived")) && !(await archiveHeader()));
+    await until("worktree metadata refreshed after restoration", async () => (await worktreeReads()) > initialReads);
+    check((await listed(isolated)).workspace === appWeb, "sending restores the session in its source workspace");
+    await move(700, 400);
+    await waitFrames(2);
+    await shot("rail-archive-restored");
 
     check(state.consoleErrors.length === 0, `console.error ${state.consoleErrors.length}: ${JSON.stringify(state.consoleErrors.slice(0, 5))}`);
     check(state.pageErrors.length === 0, `pageerror ${state.pageErrors.length}: ${JSON.stringify(state.pageErrors.slice(0, 5))}`);
