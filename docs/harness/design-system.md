@@ -16,7 +16,7 @@ Interaction density, foldable tool cards and branch navigation take cues from ex
 
 ## 2. Palette
 
-The palette is neutral. One blue carries what is running and the one primary action, amber means a person must act, red means something failed and green means an explicit pass. Selection is always neutral. Surfaces, the topbar, the rail and the run dock are solid. Glass is only for the command palette, popovers and notifications, at most two or three at once. No font ships in the binary: the stacks in section 4 use the system faces, so pixel baselines hold only on macOS.
+The palette is neutral. One blue carries what is running and the one primary action, amber means a person must act, red means something failed and green means an explicit pass. Control selection uses neutral colors. Surfaces, the topbar, the rail and the run dock are solid. Glass is only for the command palette, popovers and notifications, at most two or three at once. No font ships in the binary: the stacks in section 4 use the system faces, so pixel baselines hold only on macOS.
 
 | Color | Used only for |
 |---|---|
@@ -520,6 +520,10 @@ The stream follows the end while the reader is at the bottom. Opening or closing
 
 Assistant replies lay out Markdown on the stream column. Headings, lists, inline code, fenced code and tables use the same line breaks for measurement and painting. Fenced code uses the code face and syntax colors, and a copy key copies its contents. Explicit HTTP and HTTPS links use `accent` and open in a new tab with no opener. The renderer paints HTML as text.
 
+Use the pointer to drag across prompt text, replies, code and expanded output. The stream auto-scrolls when the drag crosses its top or bottom edge. Touch selection is unavailable on the canvas. Links and controls keep their pointer cursor and click behavior. The canvas text highlight follows the system convention of a blue selection, as an exception to the neutral selection palette. It follows the text during scrolling and stays between the Topbar and Command Deck.
+
+`Mod+C` or the browser's Copy command copies plain text with the original spacing across soft wraps and newlines between paragraphs and code lines. Focusing the composer or an inline input, switching sessions or branches, and opening a modal over the stream clear the canvas selection. Copy in the composer uses the native draft selection.
+
 ### 9.4 Cards in the stream
 
 | Card | Spec |
@@ -842,6 +846,10 @@ For a container, SSH or VM backend, `runner_crashed` means the provider could no
 | `Up`, `Down`, `1` to `4`, `Space` | On a focused Question card: move the option cursor, pick or toggle options 1 to 4, or toggle the focused multi-select option. In the Launchpad workspace path editor: `Up` and `Down` move the candidate cursor, `Enter` confirms a selectable directory or drills down into a non-selectable ancestor | No |
 | `Mod+Alt+S` | Toggle Safe mode | Yes |
 | `Mod+Enter` | Approve in an armed security dialog or focused approval card, implement an armed pending Plan card, or send in the composer | Yes in security dialogs |
+| `Mod+C` | Copy the selected canvas text or the native selection in an input | Yes, host owned |
+| `Shift+Click` | Extend the current canvas text selection | No |
+| Double-click | Select the word under the pointer in the stream | No |
+| Triple-click | Select a visual line in the stream | No |
 | `Mod+K` | Command palette | No |
 | `Mod+P` | Session switcher | No |
 | `Mod+Shift+B` | Branch menu | No |

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::anchor::{DomAnchor, DomAnchorKind};
 use crate::input::{ControlMotion, CursorKind, HitRegion};
 use crate::layout::Rect;
+use crate::selection::{SpanBreak, TextSpanBox};
 use crate::text::{INLINE_CODE_PADDING, TextRunLine};
 use crate::theme::{Color, ThemeMode, ThemeTokenStore};
 
@@ -624,6 +625,13 @@ impl HitHoverStyle {
 const SOLID_HOVER: Color = Color::rgba(255, 255, 255, 26);
 const SOLID_PRESS: Color = Color::rgba(0, 0, 0, 26);
 
+#[derive(Debug)]
+struct SelectableText {
+    clip_depth: usize,
+    owner: (i64, u32),
+    spans: Vec<TextSpanBox>,
+}
+
 /// Accumulates layered draw commands, interactive hit regions, and DOM overlay anchors.
 #[derive(Debug)]
 pub struct SceneBuilder {
@@ -646,6 +654,7 @@ pub struct SceneBuilder {
     press_fill: Color,
     hits_inert: bool,
     tooltips: BTreeMap<String, TooltipSpec>,
+    selectable: Option<SelectableText>,
 }
 
 impl SceneBuilder {
@@ -674,6 +683,7 @@ impl SceneBuilder {
             press_fill: Color::rgba(0, 0, 0, 0),
             hits_inert: false,
             tooltips: BTreeMap::new(),
+            selectable: None,
         }
     }
 
@@ -974,6 +984,84 @@ impl SceneBuilder {
             max_width,
             align: TextAlign::Left,
         });
+    }
+
+    /// Capture selected text calls within the stream. Clips opened after this point apply to
+    /// each fragment. The outer viewport clip stays separate so scrolling keeps offscreen text.
+    pub fn begin_selectable_text(&mut self) {
+        self.selectable = Some(SelectableText {
+            clip_depth: self.scopes.len(),
+            owner: (0, 0),
+            spans: Vec::new(),
+        });
+    }
+
+    pub fn set_selectable_owner(&mut self, turn: i64, block: u32) {
+        if let Some(text) = &mut self.selectable {
+            text.owner = (turn, block);
+        }
+    }
+
+    pub fn take_selectable_text(&mut self) -> Vec<TextSpanBox> {
+        self.selectable.take().map_or_else(Vec::new, |text| text.spans)
+    }
+
+    pub fn selectable_len(&self) -> usize {
+        self.selectable.as_ref().map_or(0, |text| text.spans.len())
+    }
+
+    /// Set the separator after the last fragment painted since `start`.
+    pub fn selectable_break(&mut self, start: usize, after: SpanBreak) {
+        if let Some(text) = &mut self.selectable
+            && text.spans.len() > start
+            && let Some(last) = text.spans.last_mut()
+        {
+            last.break_after = after;
+        }
+    }
+
+    pub fn record_selectable_text(
+        &mut self,
+        rect: Rect,
+        text: &str,
+        measurer: &dyn crate::text::TextMeasurer,
+        metrics: crate::text::TypeMetrics,
+        weight: FontWeight,
+    ) {
+        let Some(capture) = &mut self.selectable else {
+            return;
+        };
+        let clip = self.scopes.iter().skip(capture.clip_depth).filter_map(|scope| match scope {
+            Scope::Clip { rect, .. } => Some(*rect),
+            Scope::Layer(_) => None,
+        }).reduce(Rect::intersect);
+        if clip.is_some_and(|clip| rect.y + rect.h <= clip.y || rect.y >= clip.y + clip.h) {
+            return;
+        }
+        let mut span = TextSpanBox::measured(
+            rect, text, measurer, metrics.size, metrics.mono, weight, SpanBreak::None,
+        );
+        span.clip = clip;
+        span.owner = capture.owner;
+        capture.spans.push(span);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn selectable_text(
+        &mut self,
+        rect: Rect,
+        text: &str,
+        color: Color,
+        measurer: &dyn crate::text::TextMeasurer,
+        metrics: crate::text::TypeMetrics,
+        weight: FontWeight,
+        italic: bool,
+        max_width: Option<f32>,
+    ) {
+        self.text(
+            rect.x, rect.y, text, color, metrics.size, rect.h, metrics.mono, weight, italic, max_width,
+        );
+        self.record_selectable_text(rect, text, measurer, metrics, weight);
     }
 
     /// Draws one line of text inside `rect`: vertically centered on its cap height, placed by

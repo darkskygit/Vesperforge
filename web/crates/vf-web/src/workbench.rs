@@ -534,6 +534,18 @@ pub fn render_workbench_frame(
         || app.sessions.menu.is_some()
         || app.viewer.is_open();
 
+    let selection_enabled = !demo_deck_showcase
+        && !is_empty
+        && !app.has_modal_overlay()
+        && !app.address_loading
+        && !app.processes.open
+        && !(narrow && (app.panels.drawer_left_open || right_drawer_open));
+    let selection_scrolled = selection_enabled && app.scroll_text_selection();
+    app.selection_bounds = Rect::default();
+    if !selection_enabled {
+        app.selection.set_spans(Vec::new());
+    }
+
     if demo_deck_showcase {
         #[cfg(feature = "visual-fixture")]
         render_deck_states_showcase(&mut scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer), stage, app.now_ms, narrow, keys);
@@ -802,6 +814,7 @@ pub fn render_workbench_frame(
             anchoring,
             app.state.is_read_only_member(),
             keys,
+            selection_enabled,
         );
         let total_h = layout.total_h;
         app.locate_after_stream(stage, total_h, total_h - bottom_pad);
@@ -837,12 +850,24 @@ pub fn render_workbench_frame(
             scene.pop_clip();
         }
 
-        // Stream text selection highlight sits on Content below the deck and all overlays/dialogs.
-        let sel_rects = app.selection.highlight_rects();
-        if !sel_rects.is_empty() {
-            let sel_bg = Color::rgba(pal.accent.r, pal.accent.g, pal.accent.b, 56);
-            for r in sel_rects {
-                scene.fill_rect(r, sel_bg, 2.0);
+        if selection_enabled {
+            app.selection.set_spans(scene.take_selectable_text());
+            let deck_top = btw_layout.as_ref().map_or(deck_rect.y, |layout| layout.rect.y);
+            app.selection_bounds = stage.intersect(Rect::new(
+                stage.x, layout.sticky_bottom, stage.w, (deck_top - layout.sticky_bottom).max(0.0),
+            ));
+            if selection_scrolled {
+                app.extend_text_selection();
+            }
+            let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
+            let sel_rects = app.selection.highlight_rects(&measurer);
+            if !sel_rects.is_empty() {
+                let sel_bg = Color::rgba(pal.accent.r, pal.accent.g, pal.accent.b, 56);
+                scene.push_clip(stage);
+                for rect in sel_rects {
+                    scene.fill_rect(rect.intersect(app.selection_bounds), sel_bg, 0.0);
+                }
+                scene.pop_clip();
             }
         }
 
@@ -1987,46 +2012,183 @@ mod tests {
 }
 
 #[cfg(test)]
-mod selection_layer_tests {
+mod selection_tests {
+    use vf_gpui::input::CursorKind;
     use vf_gpui::scene::DrawCommand;
     use vf_gpui::theme::{Color, ThemeMode};
     use vf_harness_proto::rollback::FileRollbackPlan;
 
-    use crate::app::VfWebApp;
+    use crate::app::{UiEvent, VfWebApp};
     use crate::rollback::{RollbackDialog, RollbackRequest};
-    use crate::state::PathSnapshot;
-    use crate::tokens::Palette2026;
+    use crate::state::{ClientIntent, PathSnapshot};
+    use crate::tokens::{Palette2026, RectExt};
 
-    #[test]
-    fn selection_highlight_renders_on_content_below_rollback_dialog() {
-        let mut app = VfWebApp::new(ThemeMode::Dark, false);
-        let snap: PathSnapshot = serde_json::from_value(serde_json::json!({
-            "addr": { "session": "sel-1", "branch": "main" },
+    const REPLY: &str = "中文 reply with `inline` and [docs](https://example.com).\n\n```rust\nlet x = 1;\n\nlet y = 2;\n```";
+
+    fn snapshot(session: &str, branch: &str, reply: &str) -> PathSnapshot {
+        serde_json::from_value(serde_json::json!({
+            "addr": { "session": session, "branch": branch },
             "head": 2,
             "rev": 1,
             "workspace": "/tmp/ws",
-            "branches": [{ "session_uid": "sel-1", "id": "main", "name": "main", "head_node_id": 2, "rev": 1, "updated_ms": 0 }],
+            "branches": [{ "session_uid": session, "id": branch, "name": branch, "head_node_id": 2, "rev": 1, "updated_ms": 0 }],
             "nodes": [
-                { "id": 1, "session_uid": "sel-1", "kind": "user", "body": "Check the retry timeout", "created_ms": 10 },
-                { "id": 2, "session_uid": "sel-1", "parent_id": 1, "kind": "assistant", "body": "The retry timeout is capped at 5s.", "created_ms": 20 }
+                { "id": 1, "session_uid": session, "kind": "user", "body": "Check 中文", "created_ms": 10 },
+                { "id": 2, "session_uid": session, "parent_id": 1, "kind": "assistant", "body": reply, "created_ms": 20 }
             ]
-        }))
-        .unwrap_or_else(|err| panic!("invalid snapshot fixture: {err}"));
-        app.load_path_snapshot(snap);
-        let _ = app.render_frame(1440.0, 900.0, 2.0);
-        let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
-        app.selection.set_spans(vec![vf_gpui::selection::TextSpanBox::measured(
-            vf_gpui::layout::Rect::new(420.0, 180.0, 240.0, 20.0),
-            "The retry timeout is capped at 5s.",
-            &measurer,
-            14.0,
-            false,
-            vf_gpui::scene::FontWeight::Regular,
-            vf_gpui::selection::SpanBreak::Line,
-        )]);
-        app.selection.select_all();
-        assert!(!app.selection.highlight_rects().is_empty(), "expected stream selection rects");
+        })).unwrap()
+    }
 
+    fn app(reply: &str, height: f32) -> VfWebApp {
+        let mut app = VfWebApp::new(ThemeMode::Dark, false);
+        app.load_path_snapshot(snapshot("selection", "main", reply));
+        app.transcript_scroll.follow_tail = false;
+        app.render_frame(1440.0, height, 1.0);
+        app
+    }
+
+    fn press(x: f32, y: f32) -> UiEvent {
+        UiEvent::PointerDown { x, y, clicks: 1, shift: false, button: 0, touch: false }
+    }
+
+    #[test]
+    fn drag_from_prompt_through_prose_and_fenced_code_copies_in_reading_order() {
+        let mut app = app(REPLY, 900.0);
+        let first = app.selection.spans().first().unwrap();
+        assert_eq!(first.text, "Check 中文");
+        let (x, y) = (first.boundary(6, &app.measurer), first.rect.y + first.rect.h * 0.5);
+        let last = app.selection.spans().last().unwrap();
+        let (end_x, end_y) = (last.rect.right(), last.rect.y + last.rect.h * 0.5);
+
+        app.dispatch_ui_event(UiEvent::PointerMove { x, y });
+        assert_eq!(app.current_cursor, CursorKind::Text);
+        app.dispatch_ui_event(press(x, y));
+        app.dispatch_ui_event(UiEvent::PointerMove { x: x + 2.0, y });
+        assert_eq!(app.selection.selected_text(), "");
+        app.dispatch_ui_event(UiEvent::PointerMove { x: end_x, y: end_y });
+        app.dispatch_ui_event(UiEvent::PointerUp { x: end_x, y: end_y });
+        assert_eq!(app.selection.selected_text(),
+            "中文\n\n中文 reply with inline and docs.\n\nlet x = 1;\n\nlet y = 2;");
+    }
+
+    #[test]
+    fn selection_starts_to_the_right_of_a_line_without_a_text_cursor() {
+        let mut app = app(REPLY, 900.0);
+        let first = app.selection.spans().first().unwrap().rect;
+        let x = first.right() + 50.0;
+        let y = first.y + first.h * 0.5;
+        let next = app.selection.spans()[1].rect;
+        app.dispatch_ui_event(UiEvent::PointerMove { x, y });
+        assert_eq!(app.current_cursor, CursorKind::Default);
+        app.dispatch_ui_event(press(x, y));
+        app.dispatch_ui_event(UiEvent::PointerUp { x, y });
+        assert!(app.selection.selected_text().is_empty());
+        app.dispatch_ui_event(press(x, y));
+        app.dispatch_ui_event(UiEvent::PointerMove { x: next.right(), y: next.y + next.h * 0.5 });
+        app.dispatch_ui_event(UiEvent::PointerUp { x: next.right(), y: next.y + next.h * 0.5 });
+        assert_eq!(app.selection.selected_text(), "\n\n中文 reply with ");
+    }
+
+    #[test]
+    fn selection_autoscroll_stops_inside_the_stream_and_on_release() {
+        let reply = "Visible line 中文\n".repeat(50);
+        let mut app = app(&reply, 500.0);
+        app.set_reduced_motion(true);
+        app.render_frame(1440.0, 500.0, 1.0);
+        let first = app.selection.spans().first().unwrap().rect;
+        let x = first.x + 2.0;
+        let y = first.y + first.h * 0.5;
+        let below = app.selection_bounds.bottom() + 30.0;
+        app.dispatch_ui_event(press(x, y));
+        app.dispatch_ui_event(UiEvent::PointerMove { x, y: below });
+        let before = app.transcript_scroll.scroll_y;
+        let frame = app.render_frame(1440.0, 500.0, 1.0);
+        assert_eq!(frame.next_timer_ms, Some(16));
+        let scrolled = app.transcript_scroll.scroll_y;
+        assert!(scrolled > before);
+        assert!(app.selection.has_selection());
+
+        let inside = app.selection_bounds.bottom() - 20.0;
+        app.dispatch_ui_event(UiEvent::PointerMove { x, y: inside });
+        let frame = app.render_frame(1440.0, 500.0, 1.0);
+        assert_eq!(frame.next_timer_ms, None);
+        assert_eq!(app.transcript_scroll.scroll_y, scrolled);
+
+        app.dispatch_ui_event(UiEvent::PointerMove { x, y: below });
+        app.dispatch_ui_event(UiEvent::PointerUp { x, y: below });
+        let frame = app.render_frame(1440.0, 500.0, 1.0);
+        assert_eq!(frame.next_timer_ms, None);
+        assert_eq!(app.transcript_scroll.scroll_y, scrolled);
+    }
+
+    #[test]
+    fn a_link_and_code_button_keep_their_cursor_and_click_actions() {
+        let mut app = app(REPLY, 900.0);
+        for (action, expected) in [("prose:link", "https://example.com"), ("prose:copy_code", "let x = 1;\n\nlet y = 2;")] {
+            let region = app.last_frame.as_ref().unwrap().hit_regions.iter().find(|h| h.action == action).unwrap();
+            let x = region.rect.x + region.rect.w * 0.5;
+            let y = region.rect.y + region.rect.h * 0.5;
+            app.dispatch_ui_event(UiEvent::PointerMove { x, y });
+            assert_eq!(app.current_cursor, CursorKind::Pointer);
+            let intents = app.dispatch_ui_event(press(x, y));
+            assert!(intents.iter().any(|intent| match intent {
+                ClientIntent::OpenTarget { target, .. } if action == "prose:link" => target == expected,
+                ClientIntent::CopyText { text } if action == "prose:copy_code" => text == expected,
+                _ => false,
+            }));
+            assert!(!app.selection.is_dragging());
+        }
+    }
+
+    #[test]
+    fn scrolling_moves_highlights_with_the_text_and_clips_them_to_the_stream() {
+        let reply = format!("{REPLY}\n\n{}", "Row 中文\n".repeat(30));
+        let mut app = app(&reply, 500.0);
+        app.selection.select_all();
+        let text = app.selection.selected_text();
+        let before = app.selection.highlight_rects(&app.measurer);
+        app.transcript_scroll.scroll_y += 90.0;
+        let frame = app.render_frame(1440.0, 500.0, 1.0);
+        assert_eq!(app.selection.selected_text(), text);
+        let after = app.selection.highlight_rects(&app.measurer);
+        assert_eq!(after.len(), before.len());
+        assert!(after.iter().zip(before).all(|(a, b)| (a.y - b.y + 90.0).abs() < 0.01));
+
+        let pal = Palette2026::for_mode(ThemeMode::Dark);
+        let color = Color::rgba(pal.accent.r, pal.accent.g, pal.accent.b, 56).to_css();
+        let mut clips = Vec::new();
+        let mut count = 0;
+        for cmd in &frame.scene.commands {
+            match cmd {
+                DrawCommand::PushClip { rect } => clips.push(*rect),
+                DrawCommand::PopClip => { clips.pop(); }
+                DrawCommand::FillRect { rect, color: fill, .. } if *fill == color => {
+                    count += 1;
+                    let clip = clips.last().unwrap();
+                    assert_eq!(rect.intersect(*clip), *rect);
+                    assert!(rect.y >= app.selection_bounds.y - 0.5);
+                    assert!(rect.bottom() <= app.selection_bounds.bottom() + 0.5);
+                }
+                _ => {}
+            }
+        }
+        assert!(count > 0);
+    }
+
+    #[test]
+    fn changing_session_or_branch_or_opening_a_dialog_clears_selection() {
+        let mut app = app(REPLY, 900.0);
+        app.selection.select_all();
+        assert!(app.selection.has_selection());
+        app.load_path_snapshot(snapshot("selection", "fork", REPLY));
+        assert!(app.selection.selected_text().is_empty());
+        app.render_frame(1440.0, 900.0, 1.0);
+        app.selection.select_all();
+        assert!(app.selection.has_selection());
+        app.load_path_snapshot(snapshot("different", "fork", REPLY));
+        assert!(app.selection.selected_text().is_empty());
+        app.render_frame(1440.0, 900.0, 1.0);
+        app.selection.select_all();
         let plan: FileRollbackPlan = serde_json::from_value(serde_json::json!({
             "kind": "file_rollback_plan",
             "plan_id": "rb-sel",
@@ -2035,54 +2197,12 @@ mod selection_layer_tests {
             "files": [],
             "untracked": [],
             "blocked": "no_tracked_files"
-        }))
-        .unwrap_or_else(|err| panic!("invalid rollback plan: {err}"));
+        })).unwrap();
         app.rollback = Some(RollbackDialog::open(
-            plan,
-            RollbackRequest::Range { anchor: Some(1), tip: 2 },
-            &app.state,
-            1_000,
-            None,
+            plan, RollbackRequest::Range { anchor: Some(1), tip: 2 }, &app.state, 1000, None,
         ));
-
-        let frame = app.render_frame(1440.0, 900.0, 2.0);
-        let pal = Palette2026::for_mode(ThemeMode::Dark);
-        let sel_css = Color::rgba(pal.accent.r, pal.accent.g, pal.accent.b, 56).to_css();
-
-        assert!(
-            !frame.scene.overlay.iter().any(|c| matches!(c, DrawCommand::FillRect { color, .. } if color == &sel_css)),
-            "selection highlight must stay off the Overlay layer"
-        );
-        let last_sel_idx = frame
-            .scene
-            .commands
-            .iter()
-            .rposition(|c| matches!(c, DrawCommand::FillRect { color, .. } if color == &sel_css));
-        let Some(last_sel_idx) = last_sel_idx else {
-            panic!("expected selection highlight FillRect on Content layer");
-        };
-        let dialog_rect = frame
-            .scene
-            .hit_regions
-            .iter()
-            .find(|h| h.action == "rollback:noop")
-            .map(|h| h.rect)
-            .unwrap_or_else(|| panic!("expected rollback dialog hit region"));
-        let dialog_fill_idx = frame.scene.commands.iter().rposition(|c| {
-            matches!(
-                c,
-                DrawCommand::FillRect { rect, .. }
-                    if (rect.x - dialog_rect.x).abs() < 2.0
-                        && (rect.y - dialog_rect.y).abs() < 2.0
-                        && (rect.w - dialog_rect.w).abs() < 2.0
-            )
-        });
-        let Some(dialog_fill_idx) = dialog_fill_idx else {
-            panic!("expected rollback dialog surface FillRect on Content layer");
-        };
-        assert!(
-            dialog_fill_idx > last_sel_idx,
-            "rollback dialog FillRect ({dialog_fill_idx}) must render after selection highlight ({last_sel_idx})"
-        );
+        app.render_frame(1440.0, 900.0, 1.0);
+        assert!(app.selection.spans().is_empty());
+        assert!(app.selection.selected_text().is_empty());
     }
 }

@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, HitHoverStyle, ICON_STROKE, IconId, PathData, SceneBuilder};
-use vf_gpui::text::TextMeasurer;
+use vf_gpui::selection::SpanBreak;
+use vf_gpui::text::{TextMeasurer, TypeMetrics, wrap_text_lines_with_breaks};
 
 use crate::inspector::{ChangedFileSummary, DiffCardRenderOpts, render_diff_file_card};
 use crate::tokens::{
@@ -994,6 +995,7 @@ pub struct StreamLayout {
     /// Height of the whole content, padding included.
     pub total_h: f32,
     pub sticky: Option<(usize, f32, f32)>,
+    pub sticky_bottom: f32,
     /// How far content above the viewport grew this frame. Adding it to the scroll offset keeps
     /// what the reader sees in place.
     pub scroll_delta: f32,
@@ -1021,6 +1023,7 @@ pub fn render_work_stream(
     anchoring: bool,
     read_only: bool,
     keys: Keycaps,
+    collect_selection: bool,
 ) -> StreamLayout {
     turn_tops.clear();
     fold.newest_turn = turns.last().map(|t| t.node_id);
@@ -1030,6 +1033,9 @@ pub fn render_work_stream(
     fold.pause_collapse.begin_frame();
     let (axis_x, axis_w) = single_axis_bounds(stage.x, stage.w, narrow);
     scene.push_clip(stage);
+    if collect_selection {
+        scene.begin_selectable_text();
+    }
 
     let mut y = stage.y + 16.0 - scroll_y;
     let mut start_y = y;
@@ -1096,6 +1102,7 @@ pub fn render_work_stream(
         let mut turn_top = y;
         turn_tops.push((turn.node_id, turn_top - start_y));
 
+        scene.set_selectable_owner(turn.node_id, 0);
         // 1. Prompt block. Hidden for `Implement` turns where the Plan row stands in as proxy.
         let prompt_bottom = if turn.hide_prompt {
             turn_top
@@ -1152,6 +1159,7 @@ pub fn render_work_stream(
             }
             match piece {
                 TurnPiece::Block(bi) => {
+                    scene.set_selectable_owner(turn.node_id, (bi + 1) as u32);
                     let block = &turn.blocks[bi];
                     y += gap(PieceKind::of(block));
                     match block {
@@ -1197,6 +1205,7 @@ pub fn render_work_stream(
                         && let TurnBlock::Prose(text) = &turn.blocks[t]
                     {
                         y += gap(PieceKind::Prose);
+                        scene.set_selectable_owner(turn.node_id, (t + 1) as u32);
                         y = crate::prose::render(scene, pal, measurer, text, axis_x, y, prose_w, None);
                     }
                 }
@@ -1221,11 +1230,13 @@ pub fn render_work_stream(
                         && let TurnBlock::Prose(text) = &turn.blocks[t]
                     {
                         y += gap(PieceKind::Prose);
+                        scene.set_selectable_owner(turn.node_id, (t + 1) as u32);
                         y = crate::prose::render(scene, pal, measurer, text, axis_x, y, prose_w, None);
                     }
                 }
                 TurnPiece::Exposed(bi) => match exposed_card(&turn.blocks[bi]) {
                     Some(card) => {
+                        scene.set_selectable_owner(turn.node_id, (bi + 1) as u32);
                         y += gap(PieceKind::Card);
                         y = render_stream_card(scene, pal, measurer, &card, turn.node_id, axis_x, y, axis_w, fold, now_ms, narrow, keys);
                     }
@@ -1340,11 +1351,13 @@ pub fn render_work_stream(
         }
     }
 
+    let mut sticky_bottom = stage.y;
     if let Some((t_idx, _, push_up)) = sticky_candidate
         && let Some(turn) = turns.get(t_idx)
         && turn.wake.is_none()
     {
         render_sticky_prompt_bar(scene, pal, measurer, turn, stage, axis_x, axis_w, push_up, narrow);
+        sticky_bottom += STICKY_HEADER_H - push_up;
     }
 
     scene.pop_clip();
@@ -1363,6 +1376,7 @@ pub fn render_work_stream(
     StreamLayout {
         total_h,
         sticky: sticky_candidate,
+        sticky_bottom,
         scroll_delta,
     }
 }
@@ -1420,18 +1434,8 @@ fn render_prompt_line_with_mentions(
                 if i > plain_start
                     && let Some(plain) = line.get(plain_start..i)
                 {
-                    scene.text(
-                        x,
-                        y,
-                        plain,
-                        pal.fg1,
-                        prompt_tm.size,
-                        prompt_tm.line_height,
-                        false,
-                        FontWeight::Medium,
-                        false,
-                        None,
-                    );
+                    scene.selectable_text(Rect::new(x, y, 0.0, prompt_tm.line_height), plain,
+                        pal.fg1, measurer, prompt_tm, FontWeight::Medium, false, None);
                     x += measurer.measure_weighted(plain, prompt_tm.size, false, FontWeight::Medium);
                 }
                 let pw = measurer.measure_width(tok, mono_tm.size, true) + 8.0;
@@ -1449,6 +1453,8 @@ fn render_prompt_line_with_mentions(
                     false,
                     None,
                 );
+                scene.record_selectable_text(Rect::new(pill_r.x + 4.0, y, 0.0, prompt_tm.line_height),
+                    tok, measurer, mono_tm, FontWeight::Regular);
                 if let Some(rest) = tok.strip_prefix('@')
                     && rest != "diff"
                 {
@@ -1471,18 +1477,11 @@ fn render_prompt_line_with_mentions(
     if plain_start < line.len()
         && let Some(tail) = line.get(plain_start..)
     {
-        scene.text(
-            x,
-            y,
-            tail,
-            pal.fg1,
-            prompt_tm.size,
-            prompt_tm.line_height,
-            false,
-            FontWeight::Medium,
-            false,
-            None,
-        );
+        scene.selectable_text(Rect::new(x, y, 0.0, prompt_tm.line_height), tail,
+            pal.fg1, measurer, prompt_tm, FontWeight::Medium, false, None);
+    } else if line.is_empty() {
+        scene.record_selectable_text(Rect::new(x, y, 0.0, prompt_tm.line_height), "",
+            measurer, prompt_tm, FontWeight::Medium);
     }
 }
 
@@ -1517,7 +1516,9 @@ fn render_prompt_block(
     } else {
         0.0
     };
-    let lines = measurer.wrap_lines(&turn.prompt, (text_max_w - prefix_w).max(80.0), prompt_tm.size, false);
+    let lines: Vec<_> = wrap_text_lines_with_breaks(
+        measurer, &turn.prompt, (text_max_w - prefix_w).max(80.0), prompt_tm.size, false,
+    ).collect();
     let text_h = (lines.len().max(1) as f32) * prompt_tm.line_height;
     let thumbs = thumb_layout(&turn.attachments, w - pad_l - pad_r, narrow);
     let att_h = thumbs.iter().map(|r| r.bottom()).fold(0.0_f32, f32::max);
@@ -1558,7 +1559,9 @@ fn render_prompt_block(
         tx += rw + 6.0;
     }
 
-    for (li, line) in lines.iter().enumerate() {
+    let start = scene.selectable_len();
+    for (li, (line, after)) in lines.into_iter().enumerate() {
+        let line_start = scene.selectable_len();
         let lx = if li == 0 { tx } else { card.x + pad_l };
         render_prompt_line_with_mentions(
             scene,
@@ -1568,7 +1571,9 @@ fn render_prompt_block(
             lx,
             ty + (li as f32) * prompt_tm.line_height,
         );
+        scene.selectable_break(line_start, SpanBreak::from_whitespace(after));
     }
+    scene.selectable_break(start, SpanBreak::Block);
 
     // Thumbnails, 8 px below the text. A click or Space opens the viewer.
     let ay = ty + text_h + 8.0;
@@ -2164,6 +2169,7 @@ fn render_step(
                 y = reveal_body(scene, stage, top, shown, opened, |scene| {
                     let mut y = render_narration(scene, pal, measurer, turn, narration, x, top, w);
                     if !detail.is_empty() {
+                        scene.set_selectable_owner(turn.node_id, (idx + 1) as u32);
                         y = render_step_detail(scene, pal, measurer, detail, x + 18.0, y, w.min(PROSE_MAX_W) - 18.0);
                     }
                     y
@@ -2200,6 +2206,7 @@ fn render_step(
                     y = reveal_body(scene, stage, top, shown, opened, |scene| {
                         let mut y = render_narration(scene, pal, measurer, turn, narration, x, top, w);
                         if !step.output.is_empty() {
+                            scene.set_selectable_owner(turn.node_id, (idx + 1) as u32);
                             y = render_tool_output(scene, pal, measurer, &step.output, step.tool == "bash", x + 18.0, y, w - 18.0);
                         }
                         y
@@ -2230,16 +2237,13 @@ fn render_narration(
     mut y: f32,
     w: f32,
 ) -> f32 {
-    let tm = TypeRole::Ui.metrics();
     let wrap_w = (w.min(PROSE_MAX_W) - 40.0).max(120.0);
     for &i in narration {
         let TurnBlock::Prose(text) = &turn.blocks[i] else { continue };
+        scene.set_selectable_owner(turn.node_id, (i + 1) as u32);
         let plain = text.trim().replace("**", "").replace('`', "");
         y += 5.0;
-        for line in measurer.wrap_lines(&plain, wrap_w, tm.size, false) {
-            scene.text(x + 40.0, y, &line, pal.fg2, tm.size, tm.line_height, false, FontWeight::Regular, false, None);
-            y += tm.line_height;
-        }
+        y = render_selectable_lines(scene, pal, measurer, &plain, x + 40.0, y, wrap_w, usize::MAX);
         y += 5.0;
     }
     y
@@ -2579,11 +2583,16 @@ fn render_tool_output(
         scene.text(card.x + 12.0, ly, n, pal.fg3, 12.0, 20.0, false, FontWeight::Regular, false, None);
         ly += 20.0;
     }
+    let start = scene.selectable_len();
     for line in shown {
+        let line_start = scene.selectable_len();
         let clipped = truncate_end(measurer, line, mono_tm.size, true, w - 24.0);
-        scene.text(card.x + 12.0, ly, clipped, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+        scene.selectable_text(Rect::new(card.x + 12.0, ly, 0.0, mono_tm.line_height), &clipped,
+            pal.fg2, measurer, mono_tm, FontWeight::Regular, false, None);
+        scene.selectable_break(line_start, SpanBreak::Line);
         ly += 20.0;
     }
+    scene.selectable_break(start, SpanBreak::Block);
     if !tail && let Some(n) = &note {
         scene.text(card.x + 12.0, ly, n, pal.fg3, 12.0, 20.0, false, FontWeight::Regular, false, None);
     }
@@ -2641,12 +2650,32 @@ fn render_step_detail(
     mut y: f32,
     w: f32,
 ) -> f32 {
+    y = render_selectable_lines(scene, pal, measurer, detail, x, y, w.max(120.0), 40);
+    y + 6.0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_selectable_lines(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    text: &str,
+    x: f32,
+    mut y: f32,
+    w: f32,
+    max_lines: usize,
+) -> f32 {
     let tm = TypeRole::Ui.metrics();
-    for line in measurer.wrap_lines(detail, w.max(120.0), tm.size, false).iter().take(40) {
-        scene.text(x, y, line, pal.fg2, tm.size, tm.line_height, false, FontWeight::Regular, false, None);
+    let start = scene.selectable_len();
+    for (line, after) in wrap_text_lines_with_breaks(measurer, text, w, tm.size, false).take(max_lines) {
+        let line_start = scene.selectable_len();
+        scene.selectable_text(Rect::new(x, y, 0.0, tm.line_height), line, pal.fg2,
+            measurer, tm, FontWeight::Regular, false, None);
+        scene.selectable_break(line_start, SpanBreak::from_whitespace(after));
         y += tm.line_height;
     }
-    y + 6.0
+    scene.selectable_break(start, SpanBreak::Block);
+    y
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2719,13 +2748,19 @@ fn render_job_card(
                 ((tail_h - 12.0).max(0.0) / 20.0).ceil() as usize
             };
             let first = tail.len().saturating_sub(lines_to_draw);
+            let start = scene.selectable_len();
+            let tm = TypeMetrics { size: 12.0, line_height: 20.0, mono: true };
             for (idx, line) in tail.iter().enumerate().skip(first) {
                 let ly = text_top + idx as f32 * 20.0;
                 if ly + 20.0 > inset.y && ly < inset.bottom() {
                     let clipped = truncate_end(measurer, line, 12.0, true, w - 24.0);
-                    scene.text(x + 12.0, ly, clipped, pal.fg2, 12.0, 20.0, true, FontWeight::Regular, false, Some(w - 24.0));
+                    let line_start = scene.selectable_len();
+                    scene.selectable_text(Rect::new(x + 12.0, ly, 0.0, tm.line_height), &clipped,
+                        pal.fg2, measurer, tm, FontWeight::Regular, false, Some(w - 24.0));
+                    scene.selectable_break(line_start, SpanBreak::Line);
                 }
             }
+            scene.selectable_break(start, SpanBreak::Block);
             if state.expanded {
                 let fade = 16.0_f32.min(inset.h * 0.5);
                 if state.scroll_max - state.offset_from_bottom > 0.5 {
@@ -2876,11 +2911,16 @@ fn render_stream_card(
                 let tail_r = Rect::new(card.x + 1.0, card.y + head_h, card.w - 2.0, tail_h - 1.0);
                 scene.fill_rect(tail_r, pal.well, 0.0);
                 scene.line(card.x, card.y + head_h, card.right(), card.y + head_h, pal.line, 1.0);
+                let start = scene.selectable_len();
                 for (idx, line) in tail.iter().take(5).enumerate() {
+                    let line_start = scene.selectable_len();
                     let ly = card.y + head_h + 6.0 + (idx as f32) * 20.0;
                     let clipped = truncate_end(measurer, line, mono_tm.size, true, w - 24.0);
-                    scene.text(card.x + 12.0, ly, clipped, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, Some(w - 24.0));
+                    scene.selectable_text(Rect::new(card.x + 12.0, ly, 0.0, mono_tm.line_height), &clipped,
+                        pal.fg2, measurer, mono_tm, FontWeight::Regular, false, Some(w - 24.0));
+                    scene.selectable_break(line_start, SpanBreak::Line);
                 }
+                scene.selectable_break(start, SpanBreak::Block);
             }
 
             card.bottom()
@@ -3510,8 +3550,41 @@ mod tests {
         let mut scene = SceneBuilder::new(1280.0, 400.0, 1.0);
         let mut tops = Vec::new();
         let stage = Rect::new(0.0, 40.0, 1280.0, 360.0);
-        let layout = render_work_stream(&mut scene, &pal, &Fixed, stage, scroll_y, 0.0, &[], turns, None, None, fold, &mut tops, now_ms, false, 100.0, anchoring, false, Keycaps::default());
+        let layout = render_work_stream(&mut scene, &pal, &Fixed, stage, scroll_y, 0.0, &[], turns, None, None, fold, &mut tops, now_ms, false, 100.0, anchoring, false, Keycaps::default(), false);
         (layout, tops, scene.finish())
+    }
+
+    #[test]
+    fn selection_copies_open_step_details_and_command_output_in_stream_order() {
+        let mut turn = turn(&[B::T, B::Tool("read", ToolStatus::Done, false), B::Text("reply")], false);
+        turn.blocks.push(TurnBlock::Card(StreamCard::Command {
+            call_node_id: 20,
+            job: Some(CommandJob {
+                id: "command".to_owned(),
+                status: vf_harness_proto::jobs::JobStatus::Running,
+                tail_base: 0,
+            }),
+            cmd: "echo fixture".to_owned(),
+            passed_label: None,
+            elapsed: String::new(),
+            running: true,
+            tail: vec!["line one".to_owned(), "中文".to_owned()],
+        }));
+        let mut fold = StreamFold { reduced_motion: true, ..StreamFold::default() };
+        fold.toggle_work((turn.node_id, 0), 0);
+        fold.toggle_step(10, 0);
+        fold.toggle_step(11, 0);
+        let stage = Rect::new(0.0, 40.0, 1280.0, 560.0);
+        let mut scene = SceneBuilder::new(1280.0, 600.0, 1.0);
+        let pal = Palette2026::for_mode(vf_gpui::theme::ThemeMode::Light);
+        render_work_stream(
+            &mut scene, &pal, &Fixed, stage, 0.0, 0.0, &[], &[turn], None, None, &mut fold,
+            &mut Vec::new(), 0, false, 100.0, false, false, Keycaps::default(), true,
+        );
+        let mut selection = vf_gpui::selection::SelectionIndex::new();
+        selection.set_spans(scene.take_selectable_text());
+        selection.select_all();
+        assert_eq!(selection.selected_text(), "p\n\nwhy\n\nout\n\nreply\n\nline one\n中文");
     }
 
     fn prompt_y(frame: &vf_gpui::scene::SceneFrame, node: i64) -> Option<f32> {

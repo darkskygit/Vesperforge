@@ -575,7 +575,7 @@ fn the_branch_map_shows_the_session_branches_and_its_pin_stays_local() {
     assert!(app.handle_hit_action("map:pin", "", &mut intents));
     assert!(app.map_pinned && intents.is_empty(), "the pin sends nothing: {intents:?}");
     // A click outside a pinned map leaves it open. Escape closes it.
-    let _ = app.dispatch_ui_event(UiEvent::PointerDown { x: 700.0, y: 600.0, clicks: 1, shift: false, button: 0 });
+    let _ = app.dispatch_ui_event(UiEvent::PointerDown { x: 700.0, y: 600.0, clicks: 1, shift: false, button: 0, touch: false });
     assert!(matches!(app.right_stage, crate::inspector::RightStageMode::Map));
     let _ = app.dispatch_ui_event(UiEvent::KeyDown {
         mod_primary: false, ctrl: false, alt: false, shift: false, key: "Escape".to_owned(), repeat: false,
@@ -584,7 +584,7 @@ fn the_branch_map_shows_the_session_branches_and_its_pin_stays_local() {
     // Unpinned, a click outside closes it.
     assert!(app.handle_hit_action("topbar:branch", "", &mut intents));
     let _ = app.render_frame(1440.0, 900.0, 1.0);
-    let _ = app.dispatch_ui_event(UiEvent::PointerDown { x: 700.0, y: 600.0, clicks: 1, shift: false, button: 0 });
+    let _ = app.dispatch_ui_event(UiEvent::PointerDown { x: 700.0, y: 600.0, clicks: 1, shift: false, button: 0, touch: false });
     assert!(matches!(app.right_stage, crate::inspector::RightStageMode::Closed));
 }
 
@@ -612,6 +612,7 @@ fn closing_branch_map_registers_no_hit_regions() {
         clicks: 1,
         shift: false,
         button: 0,
+        touch: false,
     });
     assert!(matches!(app.right_stage, crate::inspector::RightStageMode::Closed));
 
@@ -1122,7 +1123,7 @@ fn the_viewer_opens_from_a_prompt_thumbnail_steps_and_closes_with_escape() {
     let thumb = frame.scene.hit_regions.iter().find(|r| r.action == "viewer:open").map(|r| r.rect);
     let Some(thumb) = thumb else { panic!("the prompt shows its image as a thumbnail") };
     assert!((thumb.h - 64.0).abs() < 0.01 && thumb.w >= 48.0 && thumb.w <= 112.0);
-    app.dispatch_ui_event(UiEvent::PointerDown { x: thumb.x + 4.0, y: thumb.y + 4.0, clicks: 1, shift: false, button: 0 });
+    app.dispatch_ui_event(UiEvent::PointerDown { x: thumb.x + 4.0, y: thumb.y + 4.0, clicks: 1, shift: false, button: 0, touch: false });
     assert!(app.viewer.is_open());
     app.now_ms += crate::tokens::M_MOVE;
     let frame = app.render_frame(1440.0, 900.0, 1.0);
@@ -3092,6 +3093,7 @@ fn tooltip_dispatch_ui_event_lifecycle() {
         clicks: 1,
         shift: false,
         button: 0,
+        touch: false,
     });
     assert!(app.tooltip.active_render(1_620, false).is_none());
 

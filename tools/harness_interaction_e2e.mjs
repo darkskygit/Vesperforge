@@ -449,6 +449,7 @@ async function main() {
       globalThis.vfTrace = [];
       const dispatch = proto.dispatch_ui_event_json;
       proto.dispatch_ui_event_json = function (raw) {
+        vfObserved.client = this;
         const out = dispatch.call(this, raw);
         const ev = JSON.parse(raw);
         if (ev.type !== "tick" && ev.type !== "pointer_move") vfTrace.push([ev.type, out.slice(0, 300)]);
@@ -481,6 +482,61 @@ async function main() {
     const failSession = await api("/v1/sessions", { cwd: workspace });
     const open = addr => navigate(`/?${new URLSearchParams({ session: addr.session, branch: addr.branch })}`);
 
+    const dragReplyAcrossCode = async () => {
+      const points = await evaluate(`(() => {
+        const { commands } = vfObserved.frame.scene;
+        const start = commands.find(c => c.op === "text" && c.text.startsWith("我当前的运行目录"));
+        const end = commands.find(c => c.op === "text" && c.mono && c.text === "}");
+        if (!start || !end) return null;
+        const width = __vfMeasureText(end.text, end.size, end.mono, end.weight);
+        return [start.x + 0.1, start.y + start.line_height / 2,
+          end.x + width - 0.1, end.y + end.line_height / 2];
+      })()`);
+      assert(points, "rendered reply and last code glyph provide drag coordinates");
+      const [x, y, endX, endY] = points;
+      const pixel = `vfHashRegion(${x + 2}, ${y - 5}, 14, 10)`;
+      await move(x, y);
+      await waitFrames();
+      assert.equal(await evaluate('document.getElementById("vf-layer-content").style.cursor'), "text");
+      const before = await evaluate(pixel);
+      await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", buttons: 1, clickCount: 1, x, y });
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", button: "left", buttons: 1, x: endX, y: endY });
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, x: endX, y: endY });
+      await waitFrames();
+      assert.equal(await evaluate("vfObserved.client.selection_text()"), CODE_REPLY.split("\n").slice(0, 2)
+        .concat(CODE_REPLY.split("\n").slice(3, 6)).join("\n"));
+      assert.notEqual(await evaluate(pixel), before, "the text selection changes the painted pixels");
+      const highlights = await evaluate(`(() => {
+        const frame = vfObserved.frame;
+        const clips = [];
+        const rects = [];
+        for (const c of frame.scene.commands) {
+          if (c.op === "push_clip") clips.push(c.rect);
+          if (c.op === "pop_clip") clips.pop();
+          if (c.op === "fill_rect" && c.radius === 0 && c.color.endsWith(", 0.22)")) {
+            rects.push({ rect: c.rect, clip: clips.at(-1) });
+          }
+        }
+        return { rects, deckY: frame.scene.hit_regions.find(h => h.id === "deck:bg")?.rect.y };
+      })()`);
+      assert(highlights.rects.length >= 4, "highlight spans the prose and the three code lines");
+      for (const { rect, clip } of highlights.rects) {
+        assert(clip && rect.y >= clip.y && rect.y + rect.h <= clip.y + clip.h,
+          "the highlight stays inside the Work Stream clip");
+        assert(rect.y + rect.h <= highlights.deckY, "the highlight ends above the Command Deck");
+      }
+    };
+    const copyChord = async () => {
+      const modifiers = await evaluate('/Mac|iPhone|iPad|iPod/.test(navigator.platform)') ? 4 : 2;
+      await cdp.send("Input.dispatchKeyEvent", {
+        type: "keyDown", key: "c", code: "KeyC", modifiers, windowsVirtualKeyCode: 67,
+      });
+      await cdp.send("Input.dispatchKeyEvent", {
+        type: "keyUp", key: "c", code: "KeyC", modifiers, windowsVirtualKeyCode: 67,
+      });
+      await waitFrames();
+    };
+
     // A real reply with Chinese prose, a fenced code block and an unpaired backtick.
     await open(codeSession);
     await sendPrompt("CODE 请回复中文和代码块");
@@ -491,6 +547,45 @@ async function main() {
     check(state.requests.length >= 1, "a real streamed reply reached the fixture model");
     await until("code reply on canvas", () => hasText("println"), 5000).catch(() => null);
     await shot("code-session");
+    await cdp.send("Browser.grantPermissions", {
+      origin: base, permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"],
+    });
+    await dragReplyAcrossCode();
+    assert.equal(await evaluate("document.activeElement.id"), "vf-layer-content");
+    await copyChord();
+    assert.equal(await evaluate("navigator.clipboard.readText()"),
+      await evaluate("vfObserved.client.selection_text()"), "Mod+C writes the exact canvas text");
+    const editMenuCopy = await evaluate(`(() => {
+      const data = new DataTransfer();
+      const event = new ClipboardEvent("copy", { bubbles: true, cancelable: true, clipboardData: data });
+      document.activeElement.dispatchEvent(event);
+      return { handled: event.defaultPrevented, text: data.getData("text/plain") };
+    })()`);
+    assert.deepEqual(editMenuCopy, { handled: true, text: await evaluate("vfObserved.client.selection_text()") },
+      "the browser Edit menu copy event uses the canvas text");
+    const inputPoint = await evaluate(`(() => {
+      const r = document.getElementById("vf-composer").getBoundingClientRect();
+      return { x: r.x + 10, y: r.y + 10 };
+    })()`);
+    await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, ...inputPoint });
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, ...inputPoint });
+    await waitFrames();
+    assert.equal(await evaluate("document.activeElement.id"), "vf-composer");
+    assert.equal(await evaluate("vfObserved.client.selection_text()"), "");
+    assert.equal(await evaluate(`vfObserved.frame.scene.commands.some(c =>
+      c.op === "fill_rect" && c.radius === 0 && c.color.endsWith(", 0.22)"))`), false);
+    await cdp.send("Input.insertText", { text: "draft 中文" });
+    await evaluate('document.getElementById("vf-composer").select()');
+    await copyChord();
+    assert.equal(await evaluate("navigator.clipboard.readText()"), "draft 中文",
+      "the composer keeps native copy after clearing the canvas selection");
+    await evaluate(`(() => {
+      const composer = document.getElementById("vf-composer");
+      composer.value = "";
+      composer.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    log("PASS canvas drag selection across Chinese prose and code, clipboard copy, and native composer copy");
+
 
     // A failed run, with the full reason readable.
     await open(failSession);

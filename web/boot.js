@@ -3222,10 +3222,10 @@ function isCopyChord(ev, modPrimary) {
 
 // Writes the canvas text selection to the system clipboard. Returns whether there was one.
 function copyCanvasSelection() {
-  if (!client) return false;
+  if (!client || !navigator.clipboard) return false;
   const text = client.selection_text();
   if (!text) return false;
-  navigator.clipboard?.writeText(text).catch((err) => console.error("copy failed", err));
+  navigator.clipboard.writeText(text).catch((err) => console.error("copy failed", err));
   return true;
 }
 
@@ -3267,9 +3267,15 @@ function wireDomListeners() {
         ev.preventDefault();
       }
     }
-    dispatchAndExecute({ type: "pointer_down", ...pointerFields(ev), button: ev.button, clicks: clickCount(ev) });
+    dispatchAndExecute({
+      type: "pointer_down", ...pointerFields(ev), button: ev.button, clicks: clickCount(ev),
+      touch: ev.pointerType === "touch",
+    });
   });
   window.addEventListener("pointerup", (ev) => {
+    dispatchAndExecute({ type: "pointer_up", ...pointerFields(ev) });
+  });
+  canvas.addEventListener("pointercancel", (ev) => {
     dispatchAndExecute({ type: "pointer_up", ...pointerFields(ev) });
   });
   canvas.addEventListener("pointerleave", () => {
@@ -3286,17 +3292,28 @@ function wireDomListeners() {
     });
   }, { passive: false });
 
+  document.addEventListener("copy", (ev) => {
+    if (document.activeElement !== canvas || !ev.clipboardData) return;
+    const text = client?.selection_text();
+    if (!text) return;
+    ev.clipboardData.setData("text/plain", text);
+    ev.preventDefault();
+  });
+
   window.addEventListener("keydown", async (ev) => {
     if (document.activeElement === textarea || document.activeElement === ephemeralInput ||
         ev.isComposing || ev.keyCode === 229 || imeComposing) return;
     const modPrimary = macKeyboard ? ev.metaKey : ev.ctrlKey;
-    if (isCopyChord(ev, modPrimary) && copyCanvasSelection()) {
+    if (document.activeElement === canvas && isCopyChord(ev, modPrimary) && copyCanvasSelection()) {
       ev.preventDefault();
       return;
     }
     await dispatchShortcutEvent(ev, modPrimary);
   });
 
+  ephemeralInput.addEventListener("focus", () => {
+    dispatchAndExecute({ type: "clear_text_selection" });
+  });
   ephemeralInput.addEventListener("input", () => {
     InputAnchorPool.ephemeralEvent("ephemeral_input", { text: ephemeralInput.value });
   });
@@ -3363,12 +3380,6 @@ function wireDomListeners() {
     const lowerKey = ev.key.toLowerCase();
     const isNativeEdit =
       modPrimary && !ev.altKey && !ev.shiftKey && ["a", "c", "v", "x", "z", "y"].includes(lowerKey);
-    // With nothing selected in the draft, Mod+C copies the canvas text selection.
-    if (isCopyChord(ev, modPrimary) && textarea.selectionStart === textarea.selectionEnd &&
-        copyCanvasSelection()) {
-      ev.preventDefault();
-      return;
-    }
     if ((modPrimary || ev.ctrlKey || ev.altKey) && !isNativeEdit) {
       if (await dispatchShortcutEvent(ev, modPrimary)) {
         return;

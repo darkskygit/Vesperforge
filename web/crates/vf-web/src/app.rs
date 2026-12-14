@@ -105,6 +105,8 @@ pub enum UiEvent {
         shift: bool,
         #[serde(default)]
         button: u8,
+        #[serde(default)]
+        touch: bool,
     },
     PointerUp {
         x: f32,
@@ -154,6 +156,7 @@ pub enum UiEvent {
     ComposerInput {
         text: String,
     },
+    ClearTextSelection,
     ComposerFocus {
         focused: bool,
     },
@@ -645,6 +648,8 @@ pub struct VfWebApp {
     pub file_action_menu: Option<String>,
     pub pending_archive_check: Option<(String, u64)>,
     pub selection: vf_gpui::selection::SelectionIndex,
+    pub(crate) selection_bounds: Rect,
+    selection_pointer: Option<(f32, f32)>,
     pub queue_tray: crate::tray_queue::QueueTrayState,
     /// The queued item the last delete removed, for its `Undo`.
     queue_undo: Option<(String, String, usize, crate::composer::QueuedMessage)>,
@@ -932,6 +937,8 @@ impl VfWebApp {
             file_action_menu: None,
             pending_archive_check: None,
             selection: vf_gpui::selection::SelectionIndex::new(),
+            selection_bounds: Rect::default(),
+            selection_pointer: None,
             queue_tray: crate::tray_queue::QueueTrayState::default(),
             queue_undo: None,
             last_escape_ms: None,
@@ -1995,6 +2002,8 @@ impl VfWebApp {
             self.processes = crate::proc_popover::Processes::default();
         }
         if session_changed || prev_branch != branch {
+            self.selection.set_spans(Vec::new());
+            self.selection_pointer = None;
             self.fold.commands.clear();
         }
         self.sync_job_count();
@@ -3159,6 +3168,7 @@ impl VfWebApp {
             at(d);
         }
         if self.needs_rerender
+            || self.selection_scroll_delta() != 0.0
             || self.interaction.is_animating()
             || self.overlays.is_animating(self.now_ms)
             || self.deck_tray.is_animating(self.now_ms)
@@ -3254,6 +3264,51 @@ impl VfWebApp {
         next
     }
 
+    fn can_start_selection_at(&self, x: f32, y: f32, hit: Option<&vf_gpui::input::HitRegion>) -> bool {
+        hit.is_none_or(|region| matches!(region.action.as_str(), "turn:hover" | "proc:output"))
+            && self.selection_bounds.w > 0.0
+            && self.selection_bounds.h > 0.0
+            && self.selection_bounds.contains(x, y)
+    }
+
+    fn over_stream_text(&self, x: f32, y: f32, hit: Option<&vf_gpui::input::HitRegion>) -> bool {
+        self.can_start_selection_at(x, y, hit) && self.selection.contains(x, y)
+    }
+
+    fn selection_scroll_delta(&self) -> f32 {
+        let Some((_, y)) = self.selection_pointer else { return 0.0 };
+        let bounds = self.selection_bounds;
+        if !self.selection.is_dragging() || bounds.h <= 0.0 || (y >= bounds.y && y <= bounds.y + bounds.h) {
+            return 0.0;
+        }
+        let height: f32 = self.last_transcript_metrics.iter().map(|item| item.height).sum();
+        let max_y = (height - self.last_transcript_viewport_h).max(0.0);
+        let scroll_y = self.transcript_scroll.scroll_y;
+        (scroll_y + self.selection.autoscroll_speed(y, bounds)).clamp(0.0, max_y) - scroll_y
+    }
+
+    /// Scrolls before layout, so dragging can extend to the newly visible text after layout.
+    pub(crate) fn scroll_text_selection(&mut self) -> bool {
+        let delta = self.selection_scroll_delta();
+        if delta == 0.0 {
+            return false;
+        }
+        self.transcript_scroll.scroll_by(delta, &self.last_transcript_metrics, self.last_transcript_viewport_h);
+        true
+    }
+
+    pub(crate) fn extend_text_selection(&mut self) {
+        if let Some((x, y)) = self.selection_pointer {
+            let measurer = crate::browser_measure::LiveMeasurer::new(&self.measurer);
+            self.selection.drag(x, y, &measurer, Some(self.selection_bounds));
+        }
+    }
+
+    fn clear_text_selection(&mut self) {
+        self.selection.clear();
+        self.selection_pointer = None;
+    }
+
     /// Processes a user interaction event and returns outbound intents for transport.
     pub fn dispatch_ui_event(&mut self, event: UiEvent) -> Vec<ClientIntent> {
         let mut intents = Vec::new();
@@ -3272,13 +3327,18 @@ impl VfWebApp {
         match event {
             UiEvent::PointerMove { x, y } => {
                 if self.selection.is_dragging() {
-                    self.selection.drag(x, y);
+                    self.selection_pointer = Some((x, y));
+                    self.extend_text_selection();
                 }
                 let hit = self
                     .last_frame
                     .as_ref()
                     .and_then(|frame| hit_test(&frame.hit_regions, x, y));
-                let cursor = hit.map_or(CursorKind::Default, |r| r.cursor);
+                let cursor = if self.over_stream_text(x, y, hit) {
+                    CursorKind::Text
+                } else {
+                    hit.map_or(CursorKind::Default, |r| r.cursor)
+                };
                 self.hovered_hit_id = hit.map(|r| r.id.clone());
                 let tooltip_target = hit.and_then(|r| {
                     let spec = self.last_frame.as_ref()?.tooltips.get(&r.id)?;
@@ -3329,6 +3389,7 @@ impl VfWebApp {
                 clicks,
                 shift,
                 button,
+                touch,
             } => {
                 self.tooltip.dismiss(self.now_ms);
                 self.last_shift_down = shift;
@@ -3337,8 +3398,13 @@ impl VfWebApp {
                     .as_ref()
                     .and_then(|f| hit_test(&f.hit_regions, x, y))
                     .cloned();
-                if let Some(region) = hit {
-                    self.selection.clear();
+                if button == 0 && !touch && self.can_start_selection_at(x, y, hit.as_ref()) {
+                    let measurer = crate::browser_measure::LiveMeasurer::new(&self.measurer);
+                    let pressed = self.selection.press(x, y, clicks.max(1).into(), shift, &measurer);
+                    self.selection_pointer = pressed.then_some((x, y));
+                    self.close_transient_overlays();
+                } else if let Some(region) = hit {
+                    self.clear_text_selection();
                     if region.cursor == CursorKind::Pointer {
                         self.interaction
                             .set_pressed(Some(region.id.clone()), self.now_ms);
@@ -3356,7 +3422,7 @@ impl VfWebApp {
                     }
                 } else {
                     if button == 0 {
-                        self.selection.press(x, y, clicks.max(1).into(), shift);
+                        self.clear_text_selection();
                     }
                     if !self.dialogs.is_open() {
                         self.close_transient_overlays();
@@ -3365,6 +3431,7 @@ impl VfWebApp {
             }
             UiEvent::PointerUp { .. } => {
                 self.selection.release();
+                self.selection_pointer = None;
                 self.inspector_drag = None;
                 self.interaction.set_pressed(None, self.now_ms);
             }
@@ -3619,7 +3686,11 @@ impl VfWebApp {
                     }
                 }
             }
+            UiEvent::ClearTextSelection => self.clear_text_selection(),
             UiEvent::ComposerFocus { focused } => {
+                if focused {
+                    self.clear_text_selection();
+                }
                 self.composer.focused = focused;
                 if !focused {
                     self.composer.deny_and_steer_focused = false;

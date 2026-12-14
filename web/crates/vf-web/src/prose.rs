@@ -13,6 +13,7 @@ use std::rc::Rc;
 
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
+use vf_gpui::selection::SpanBreak;
 use vf_gpui::text::{TextMeasurer, TextRun, TypeMetrics, wrap_text_runs};
 use vf_gpui::theme::Color;
 
@@ -99,6 +100,7 @@ enum Item {
         y: f32,
         h: f32,
         spans: Vec<Span>,
+        after: SpanBreak,
     },
     Fill {
         rect: Rect,
@@ -702,7 +704,12 @@ impl Ctx<'_> {
             })
         };
         let mut cy = y;
-        for line in wrap_text_runs(self.measurer, &runs, width) {
+        let source: String = pieces.iter().map(|piece| piece.text.as_str()).collect();
+        let mut lines = wrap_text_runs(self.measurer, &runs, width).into_iter().peekable();
+        while let Some(line) = lines.next() {
+            let after = lines.peek().map_or(SpanBreak::Line, |next| {
+                SpanBreak::from_whitespace(&source[line.source.end..next.source.start])
+            });
             let h = line.height.max(base.line_height);
             let mut dx = 0.0;
             let spans: Vec<Span> = line
@@ -728,7 +735,7 @@ impl Ctx<'_> {
                 })
                 .collect();
             self.out.caret = Some((x + dx, cy, h));
-            self.out.items.push(Item::Text { x, y: cy, h, spans });
+            self.out.items.push(Item::Text { x, y: cy, h, spans, after });
             cy += h;
         }
         cy - y
@@ -738,7 +745,7 @@ impl Ctx<'_> {
     fn blocks(&mut self, blocks: &[Block], x: f32, mut y: f32, width: f32, role: Role) -> f32 {
         let body = TypeRole::Prose.metrics();
         let mut prev: Option<&Block> = None;
-        for block in blocks {
+        for (index, block) in blocks.iter().enumerate() {
             if let Some(p) = prev {
                 y += match (p, block) {
                     (Block::Item { .. }, Block::Item { .. }) => ITEM_GAP,
@@ -750,6 +757,7 @@ impl Ctx<'_> {
                 };
             }
             prev = Some(block);
+            let start = self.out.items.len();
             match block {
                 Block::Para(lines) => {
                     for line in lines {
@@ -797,6 +805,7 @@ impl Ctx<'_> {
                                 x: text_x - 6.0 - w,
                                 y,
                                 h: body.line_height,
+                                after: SpanBreak::Space,
                                 spans: vec![Span {
                                     text: n.clone(),
                                     dx: 0.0,
@@ -854,6 +863,14 @@ impl Ctx<'_> {
                     });
                     y += 7.0;
                 }
+            }
+            if let Some(Item::Text { after, .. }) =
+                self.out.items[start..].iter_mut().rfind(|item| matches!(item, Item::Text { .. } | Item::Code { .. }))
+            {
+                *after = match (block, blocks.get(index + 1)) {
+                    (Block::Item { .. }, Some(Block::Item { .. })) => SpanBreak::Line,
+                    _ => SpanBreak::Block,
+                };
             }
         }
         y
@@ -941,6 +958,22 @@ impl Ctx<'_> {
                     self.pieces(&pieces, cx + CELL_PAD_X, cy + CELL_PAD_Y, inner_w, body, FontWeight::Regular, role)
                 };
                 row_h = row_h.max(h);
+                if self.out.items.len() == cell_start {
+                    self.out.items.push(Item::Text {
+                        x: cx + CELL_PAD_X,
+                        y: cy + CELL_PAD_Y,
+                        h: body.line_height,
+                        spans: Vec::new(),
+                        after: SpanBreak::None,
+                    });
+                }
+                if let Some(Item::Text { after, .. }) = self.out.items.last_mut() {
+                    *after = if c + 1 < cols {
+                        SpanBreak::from_whitespace("\t")
+                    } else {
+                        SpanBreak::Line
+                    };
+                }
                 cell_ranges.push((cell_start, self.out.items.len(), inner_w));
                 cx += w;
             }
@@ -1128,20 +1161,28 @@ fn paint(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasure
                     scene.stroke_rect(r, pal.line3, 1.2, 3.0, false);
                 }
             }
-            Item::Text { x, y, h, spans } => {
+            Item::Text { x, y, h, spans, after } => {
+                let start = scene.selectable_len();
                 let lx = x + ox;
                 let ly = y + oy;
+                if spans.is_empty() {
+                    scene.record_selectable_text(
+                        Rect::new(lx, ly, 0.0, *h), "", measurer, TypeRole::Prose.metrics(), FontWeight::Regular,
+                    );
+                }
                 for span in spans {
                     let sx = lx + span.dx;
                     let color = span.role.color(pal);
-                    if span.style.code {
+                    let (offset, ink, weight) = if span.style.code {
                         let bh = (span.size + 6.0).min(*h);
                         scene.fill_rect(Rect::new(sx, ly + (h - bh) * 0.5, span.width, bh), pal.bg2, 4.0);
-                        scene.text(sx + CODE_INSET, ly, span.text.as_str(), pal.fg1, span.size, *h, true, FontWeight::Regular, false, None);
+                        (CODE_INSET, pal.fg1, FontWeight::Regular)
                     } else {
-                        let weight = span.weight;
-                        scene.text(sx, ly, span.text.as_str(), color, span.size, *h, span.mono, weight, span.style.italic, None);
-                    }
+                        (0.0, color, span.weight)
+                    };
+                    let metrics = TypeMetrics { size: span.size, line_height: *h, mono: span.mono };
+                    scene.selectable_text(Rect::new(sx + offset, ly, 0.0, *h), &span.text, ink,
+                        measurer, metrics, weight, span.style.italic && !span.style.code, None);
                     let text_w = if span.style.code { span.width } else { measurer.measure_weighted(span.text.trim_end(), span.size, span.mono, span.weight) };
                     if span.style.strike {
                         let sy = ly + h * 0.5 + 0.5;
@@ -1153,6 +1194,7 @@ fn paint(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasure
                         hit(scene, Rect::new(sx, ly, span.width, *h), "prose:link", url.as_str());
                     }
                 }
+                scene.selectable_break(start, after.clone());
             }
             Item::Code { rect, lang, lines } => {
                 let card = Rect::new(rect.x + ox, rect.y + oy, rect.w, rect.h);
@@ -1170,13 +1212,19 @@ fn paint(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasure
                 for (idx, line) in lines.iter().enumerate() {
                     let ly = card.y + CODE_HEAD_H + (idx as f32) * CODE_LINE_H;
                     let mut tx = card.x + 12.0;
+                    let start = scene.selectable_len();
                     for span in highlight_line(lang_id, line) {
                         let seg = line.get(span.start..span.end).unwrap_or("");
                         if !seg.is_empty() {
-                            scene.text(tx, ly, seg, syntax_color(span.kind, pal), mono.size, CODE_LINE_H, true, FontWeight::Regular, false, None);
+                            scene.selectable_text(Rect::new(tx, ly, 0.0, CODE_LINE_H), seg,
+                                syntax_color(span.kind, pal), measurer, mono, FontWeight::Regular, false, None);
                             tx += measurer.measure_width(seg, mono.size, true);
                         }
                     }
+                    if line.is_empty() {
+                        scene.record_selectable_text(Rect::new(tx, ly, 0.0, CODE_LINE_H), "", measurer, mono, FontWeight::Regular);
+                    }
+                    scene.selectable_break(start, if idx + 1 == lines.len() { SpanBreak::Block } else { SpanBreak::Line });
                 }
                 scene.pop_clip();
             }
@@ -1202,6 +1250,20 @@ fn visible_text(layout: &ProseLayout) -> Vec<String> {
 mod tests {
     use super::*;
     use vf_gpui::text::CachedTextMeasurer;
+
+    #[test]
+    fn table_selection_preserves_empty_cells_and_row_breaks() {
+        let text = "| A | B | C |\n|---|---|---|\n| 甲 | | |\n| | beta | 丙 |\n| last | |\n\nAfter.";
+        let mut scene = SceneBuilder::new(800.0, 600.0, 1.0);
+        let measurer = CachedTextMeasurer::new();
+        let pal = Palette2026::for_mode(vf_gpui::theme::ThemeMode::Light);
+        scene.begin_selectable_text();
+        render(&mut scene, &pal, &measurer, text, 0.0, 0.0, 600.0, None);
+        let mut selection = vf_gpui::selection::SelectionIndex::new();
+        selection.set_spans(scene.take_selectable_text());
+        selection.select_all();
+        assert_eq!(selection.selected_text(), "A\tB\tC\n甲\t\t\n\tbeta\t丙\nlast\t\t\n\nAfter.");
+    }
 
     fn styles(src: &str) -> Vec<(String, Style, Option<String>)> {
         parse_inline(src)

@@ -51,6 +51,7 @@
     }
     #vf-layer-content {
       z-index: 0;
+      outline: 0;
     }
     #vf-layer-overlay {
       z-index: 6;
@@ -117,7 +118,7 @@
       <a href="/recovery">Recovery</a>
     </div>
   </div>
-  <canvas id="vf-layer-content"></canvas>
+  <canvas id="vf-layer-content" tabindex="-1"></canvas>
   <div id="vf-surfaces"></div>
   <canvas id="vf-layer-overlay" aria-hidden="true"></canvas>
   <div id="vf-live-region" aria-live="polite" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;"></div>

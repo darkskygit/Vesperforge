@@ -431,6 +431,8 @@ pub struct TextRunLine<'a> {
     pub height: f32,
     /// Baseline offset from the top of the line box.
     pub baseline: f32,
+    /// Byte range in the concatenation of the original runs.
+    pub source: Range<usize>,
 }
 
 /// Wraps a paragraph without breaking at style boundaries that fall inside a word.
@@ -474,7 +476,7 @@ pub fn wrap_text_runs<'a, M: TextMeasurer + ?Sized>(
     wrap_ranges(&text, max_width.max(min_width), measure)
         .into_iter()
         .map(|range| {
-            let runs_on_line: Vec<_> = fragments(range)
+            let runs_on_line: Vec<_> = fragments(range.clone())
                 .filter(|span| !span.run.text.is_empty())
                 .collect();
             let line_metrics = |metrics: TypeMetrics| {
@@ -491,6 +493,7 @@ pub fn wrap_text_runs<'a, M: TextMeasurer + ?Sized>(
                 runs: runs_on_line,
                 height: baseline + below,
                 baseline,
+                source: range,
             }
         })
         .collect()
@@ -504,12 +507,28 @@ pub fn wrap_text_lines<M: TextMeasurer + ?Sized>(
     size_px: f32,
     mono: bool,
 ) -> Vec<String> {
-    wrap_ranges(text, max_width.max(size_px.max(12.0)), |range| {
+    wrap_text_lines_with_breaks(measurer, text, max_width, size_px, mono)
+        .map(|(line, _)| line.to_owned())
+        .collect()
+}
+
+/// Wraps plain text and returns each painted line with the original whitespace after it.
+pub fn wrap_text_lines_with_breaks<'a, M: TextMeasurer + ?Sized>(
+    measurer: &M,
+    text: &'a str,
+    max_width: f32,
+    size_px: f32,
+    mono: bool,
+) -> impl Iterator<Item = (&'a str, &'a str)> {
+    let mut ranges = wrap_ranges(text, max_width.max(size_px.max(12.0)), |range| {
         measurer.measure_width(slice_text(text, range), size_px, mono)
+    }).into_iter().peekable();
+    std::iter::from_fn(move || {
+        let range = ranges.next()?;
+        let end = range.end;
+        let next = ranges.peek().map_or(text.len(), |r| r.start);
+        Some((slice_text(text, range), slice_text(text, end..next)))
     })
-    .into_iter()
-    .map(|range| slice_text(text, range).to_owned())
-    .collect()
 }
 
 fn slice_text(text: &str, range: Range<usize>) -> &str {

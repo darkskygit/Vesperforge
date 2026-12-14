@@ -5,12 +5,14 @@
 //! extends a selection by character, word or line, returns the highlight rectangles and builds
 //! the text that `Mod+C` copies.
 
+use std::cell::OnceCell;
+
 use crate::layout::Rect;
 use crate::scene::FontWeight;
 use crate::text::TextMeasurer;
 
 /// What follows a span when the selection is copied.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum SpanBreak {
     /// The next span continues the same run of text, such as the next style on a line.
     #[default]
@@ -21,15 +23,28 @@ pub enum SpanBreak {
     Line,
     /// The end of a paragraph or block.
     Block,
+    /// Original whitespace omitted by wrapping.
+    Whitespace(String),
 }
 
 impl SpanBreak {
-    fn as_str(self) -> &'static str {
+    pub fn from_whitespace(text: &str) -> Self {
+        match text {
+            "" => Self::None,
+            " " => Self::Space,
+            "\n" => Self::Line,
+            "\n\n" => Self::Block,
+            _ => Self::Whitespace(text.to_owned()),
+        }
+    }
+
+    fn as_str(&self) -> &str {
         match self {
             Self::None => "",
             Self::Space => " ",
             Self::Line => "\n",
             Self::Block => "\n\n",
+            Self::Whitespace(text) => text,
         }
     }
 }
@@ -40,17 +55,21 @@ pub struct TextSpanBox {
     /// Line box of the fragment. Spans of one visual line share `rect.y` and `rect.h`.
     pub rect: Rect,
     pub text: String,
-    /// X position of every character boundary, `text.chars().count() + 1` values starting at
-    /// `rect.x`.
-    pub boundaries: Vec<f32>,
+    /// Stable turn and block identifiers, independent of spans in other blocks.
+    pub owner: (i64, u32),
     pub break_after: SpanBreak,
+    pub clip: Option<Rect>,
+    size_px: f32,
+    mono: bool,
+    weight: FontWeight,
+    boundaries: OnceCell<Vec<f32>>,
 }
 
 impl TextSpanBox {
-    /// Builds a span whose boundaries come from per-character advances.
+    /// Measures the painted run. Individual character positions are only needed on interaction.
     #[allow(clippy::too_many_arguments)]
     pub fn measured<M: TextMeasurer + ?Sized>(
-        rect: Rect,
+        mut rect: Rect,
         text: impl Into<String>,
         measurer: &M,
         size_px: f32,
@@ -59,31 +78,58 @@ impl TextSpanBox {
         break_after: SpanBreak,
     ) -> Self {
         let text = text.into();
-        let mut boundaries = Vec::with_capacity(text.len() + 1);
-        let mut x = rect.x;
-        boundaries.push(x);
-        let mut buf = [0u8; 4];
-        for ch in text.chars() {
-            x += measurer.measure_weighted(ch.encode_utf8(&mut buf), size_px, mono, weight);
-            boundaries.push(x);
-        }
+        rect.w = measurer.measure_weighted(&text, size_px, mono, weight);
         Self {
             rect,
             text,
-            boundaries,
+            owner: (0, 0),
             break_after,
+            clip: None,
+            size_px,
+            mono,
+            weight,
+            boundaries: OnceCell::new(),
         }
     }
 
     fn char_count(&self) -> usize {
-        self.boundaries.len().saturating_sub(1)
+        self.boundaries.get().map_or_else(|| self.text.chars().count(), |xs| xs.len() - 1)
+    }
+
+    fn boundaries(&self, measurer: &dyn TextMeasurer) -> &[f32] {
+        self.boundaries.get_or_init(|| {
+            let mut boundaries = Vec::with_capacity(self.text.len() + 1);
+            let mut advance = 0.0;
+            boundaries.push(self.rect.x);
+            let mut buf = [0u8; 4];
+            for ch in self.text.chars() {
+                advance += measurer.measure_weighted(
+                    ch.encode_utf8(&mut buf), self.size_px, self.mono, self.weight,
+                );
+                boundaries.push(self.rect.x + advance);
+            }
+            // Keep the last boundary at the painted width, including kerning.
+            if advance > 0.0 {
+                let scale = self.rect.w / advance;
+                for boundary in &mut boundaries {
+                    *boundary = self.rect.x + (*boundary - self.rect.x) * scale;
+                }
+            }
+            boundaries
+        })
     }
 
     /// Character offset whose boundary is nearest to `x`.
-    fn offset_at(&self, x: f32) -> usize {
+    fn offset_at(&self, x: f32, measurer: &dyn TextMeasurer) -> usize {
+        if x <= self.rect.x {
+            return 0;
+        }
+        if x >= self.rect.x + self.rect.w {
+            return self.char_count();
+        }
         let mut best = 0;
         let mut best_dist = f32::INFINITY;
-        for (idx, bx) in self.boundaries.iter().enumerate() {
+        for (idx, bx) in self.boundaries(measurer).iter().enumerate() {
             let dist = (bx - x).abs();
             if dist < best_dist {
                 best = idx;
@@ -93,11 +139,14 @@ impl TextSpanBox {
         best
     }
 
-    fn boundary(&self, offset: usize) -> f32 {
-        self.boundaries
-            .get(offset.min(self.char_count()))
-            .copied()
-            .unwrap_or(self.rect.x)
+    pub fn boundary(&self, offset: usize, measurer: &dyn TextMeasurer) -> f32 {
+        if offset == 0 {
+            return self.rect.x;
+        }
+        if offset >= self.char_count() {
+            return self.rect.x + self.rect.w;
+        }
+        self.boundaries(measurer).get(offset).copied().unwrap_or(self.rect.x)
     }
 
     fn slice(&self, start: usize, end: usize) -> String {
@@ -167,6 +216,7 @@ pub struct SelectionIndex {
     origin: Option<(TextPos, TextPos)>,
     granularity: Granularity,
     dragging: bool,
+    drag_start: Option<(f32, f32)>,
 }
 
 impl SelectionIndex {
@@ -174,20 +224,66 @@ impl SelectionIndex {
         Self::default()
     }
 
-    /// Replaces the spans with the ones laid out this frame. Keep the same order and span count
-    /// between frames to keep the selection. A selection past the new spans is dropped.
+    /// Replaces the screen geometry and maps endpoints within their own blocks. Earlier
+    /// blocks can grow, fold or scroll without changing a later block's selection.
     pub fn set_spans(&mut self, spans: Vec<TextSpanBox>) {
-        self.spans = spans;
-        let fits = |pos: TextPos, spans: &[TextSpanBox]| {
-            spans
-                .get(pos.span)
-                .is_some_and(|span| pos.offset <= span.char_count())
-        };
-        if let Some(range) = self.range
-            && !(fits(range.anchor, &self.spans) && fits(range.focus, &self.spans))
-        {
-            self.clear();
+        if let Some(range) = self.range {
+            let remap = |pos| self.remap_endpoint(&spans, pos);
+            let range = remap(range.anchor).zip(remap(range.focus));
+            let origin = self.origin.map(|(a, b)| remap(a).zip(remap(b)));
+            if let Some((anchor, focus)) = range
+                && !matches!(origin, Some(None))
+            {
+                self.range = Some(SelectionRange { anchor, focus });
+                self.origin = origin.flatten();
+            } else {
+                self.clear();
+            }
         }
+        self.spans = spans;
+    }
+
+    fn remap_endpoint(&self, spans: &[TextSpanBox], pos: TextPos) -> Option<TextPos> {
+        let old = self.spans.get(pos.span)?;
+        let old_start = self.spans[..pos.span].iter().rposition(|span| span.owner != old.owner)
+            .map_or(0, |i| i + 1);
+        let new_start = spans.iter().position(|span| span.owner == old.owner)?;
+        let new = &spans[new_start..];
+        let relative = pos.span - old_start;
+        let before = &self.spans[old_start..pos.span];
+        let endpoint = old.slice(0, pos.offset);
+        if let Some((new_end, new_before)) = new.get(..=relative).and_then(|items| items.split_last())
+            && new_end.owner == old.owner
+            && new_end.text.starts_with(&endpoint)
+            && before.iter().zip(new_before).all(|(a, b)| {
+                a.owner == b.owner && a.text == b.text && a.break_after == b.break_after
+            })
+        {
+            return Some(TextPos { span: new_start + relative, offset: pos.offset });
+        }
+
+        let mut prefix = String::new();
+        for span in before {
+            prefix.push_str(&span.text);
+            prefix.push_str(span.break_after.as_str());
+        }
+        prefix.push_str(&endpoint);
+        let mut rest = prefix.as_str();
+        for (span, item) in new.iter().take_while(|span| span.owner == old.owner).enumerate() {
+            if item.text.starts_with(rest) {
+                return Some(TextPos { span: new_start + span, offset: rest.chars().count() });
+            }
+            rest = rest.strip_prefix(&item.text)?.strip_prefix(item.break_after.as_str())?;
+        }
+        None
+    }
+
+    /// True only over painted text. A drag can still extend through the gaps between spans.
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        self.spans.iter().any(|span| {
+            span.rect.w > 0.0 && span.rect.contains(x, y)
+                && span.clip.is_none_or(|clip| clip.contains(x, y))
+        })
     }
 
     pub fn spans(&self) -> &[TextSpanBox] {
@@ -210,6 +306,7 @@ impl SelectionIndex {
         self.range = None;
         self.origin = None;
         self.dragging = false;
+        self.drag_start = None;
         self.granularity = Granularity::Char;
     }
 
@@ -231,7 +328,7 @@ impl SelectionIndex {
 
     /// Text position under or nearest to `(x, y)`. A point above or below all text snaps to the
     /// nearest line, and a point beside a line snaps to its nearest end.
-    pub fn hit(&self, x: f32, y: f32) -> Option<TextPos> {
+    pub fn hit(&self, x: f32, y: f32, measurer: &dyn TextMeasurer) -> Option<TextPos> {
         let mut line_dist = f32::INFINITY;
         let mut line_y = None;
         for span in &self.spans {
@@ -253,8 +350,8 @@ impl SelectionIndex {
             if span.rect.y != ly || span.rect.h != lh {
                 continue;
             }
-            let left = span.boundary(0);
-            let right = span.boundary(span.char_count());
+            let left = span.rect.x;
+            let right = span.rect.x + span.rect.w;
             let dist = if x < left {
                 left - x
             } else if x > right {
@@ -267,19 +364,22 @@ impl SelectionIndex {
             }
         }
         let (span, _) = best?;
-        let offset = self.spans.get(span)?.offset_at(x);
+        let offset = self.spans.get(span)?.offset_at(x, measurer);
         Some(TextPos { span, offset })
     }
 
     /// Starts a selection at a press. `clicks` is the click count: 2 selects a word and 3 a
     /// line. With `shift` the press moves the focus of the current selection instead.
     /// Returns `false` when no text is near enough, which leaves the selection cleared.
-    pub fn press(&mut self, x: f32, y: f32, clicks: u32, shift: bool) -> bool {
-        let Some(pos) = self.hit(x, y) else {
+    pub fn press(&mut self, x: f32, y: f32, clicks: u32, shift: bool, measurer: &dyn TextMeasurer) -> bool {
+        let Some(pos) = self.hit(x, y, measurer) else {
             self.clear();
             return false;
         };
+        self.drag_start = None;
         if shift && let Some(range) = self.range {
+            self.origin = None;
+            self.granularity = Granularity::Char;
             self.range = Some(SelectionRange {
                 anchor: range.anchor,
                 focus: pos,
@@ -292,6 +392,9 @@ impl SelectionIndex {
             2 => Granularity::Word,
             _ => Granularity::Line,
         };
+        if self.granularity == Granularity::Char {
+            self.drag_start = Some((x, y));
+        }
         let (start, end) = self.unit_at(pos);
         self.origin = (self.granularity != Granularity::Char).then_some((start, end));
         self.range = Some(SelectionRange {
@@ -303,11 +406,19 @@ impl SelectionIndex {
     }
 
     /// Moves the focus to the pointer while dragging. Returns `true` when the range changed.
-    pub fn drag(&mut self, x: f32, y: f32) -> bool {
+    pub fn drag(&mut self, x: f32, y: f32, measurer: &dyn TextMeasurer, viewport: Option<Rect>) -> bool {
         if !self.dragging {
             return false;
         }
-        let (Some(pos), Some(range)) = (self.hit(x, y), self.range) else {
+        if let Some((px, py)) = self.drag_start {
+            const DRAG_THRESHOLD: f32 = 4.0;
+            if (px - x).hypot(py - y) < DRAG_THRESHOLD {
+                return false;
+            }
+            self.drag_start = None;
+        }
+        let hit_y = viewport.map_or(y, |bounds| y.clamp(bounds.y, bounds.y + bounds.h));
+        let (Some(pos), Some(range)) = (self.hit(x, hit_y, measurer), self.range) else {
             return false;
         };
         let next = match self.origin {
@@ -338,6 +449,8 @@ impl SelectionIndex {
     /// Ends a drag. A single click that selected nothing clears the selection.
     pub fn release(&mut self) {
         self.dragging = false;
+        self.drag_start = None;
+        self.origin = None;
         if self.range.is_some_and(SelectionRange::is_collapsed) {
             self.range = None;
         }
@@ -346,7 +459,7 @@ impl SelectionIndex {
     /// Scroll speed in CSS pixels per frame while a drag holds the pointer past the top or
     /// bottom edge of `bounds`. Negative scrolls up. Zero inside.
     pub fn autoscroll_speed(&self, y: f32, bounds: Rect) -> f32 {
-        if !self.dragging {
+        if !self.dragging || self.drag_start.is_some() {
             return 0.0;
         }
         const EDGE: f32 = 24.0;
@@ -465,7 +578,7 @@ impl SelectionIndex {
     }
 
     /// Highlight rectangles of the selection, one per line, each the full line box height.
-    pub fn highlight_rects(&self) -> Vec<Rect> {
+    pub fn highlight_rects(&self, measurer: &dyn TextMeasurer) -> Vec<Rect> {
         let Some(range) = self.range.filter(|range| !range.is_collapsed()) else {
             return Vec::new();
         };
@@ -481,24 +594,26 @@ impl SelectionIndex {
             } else {
                 span.char_count()
             };
-            let x0 = span.boundary(from);
-            let mut x1 = span.boundary(to);
+            let x0 = span.boundary(from, measurer);
+            let mut x1 = span.boundary(to, measurer);
             // A selected line break shows as a sliver past the last glyph.
             if idx != end.span && span.break_after != SpanBreak::None && to == span.char_count() {
                 x1 += span.rect.h * 0.25;
             }
-            if x1 <= x0 {
+            let rect = Rect::new(x0, span.rect.y, x1 - x0, span.rect.h);
+            let rect = span.clip.map_or(rect, |clip| rect.intersect(clip));
+            if rect.w <= 0.0 || rect.h <= 0.0 {
                 continue;
             }
             match rects.last_mut() {
                 Some(last)
-                    if last.y == span.rect.y
-                        && last.h == span.rect.h
-                        && (x0 - (last.x + last.w)).abs() < 0.5 =>
+                    if last.y == rect.y
+                        && last.h == rect.h
+                        && (rect.x - (last.x + last.w)).abs() < 0.5 =>
                 {
-                    last.w = x1 - last.x;
+                    last.w = rect.x + rect.w - last.x;
                 }
-                _ => rects.push(Rect::new(x0, span.rect.y, x1 - x0, span.rect.h)),
+                _ => rects.push(rect),
             }
         }
         rects
@@ -542,15 +657,18 @@ fn is_ideograph(ch: char) -> bool {
 mod tests {
     use super::*;
 
-    /// Monospaced boundaries, 10 px per character.
-    fn span(x: f32, y: f32, text: &str, break_after: SpanBreak) -> TextSpanBox {
-        let n = text.chars().count();
-        TextSpanBox {
-            rect: Rect::new(x, y, n as f32 * 10.0, 20.0),
-            text: text.to_owned(),
-            boundaries: (0..=n).map(|i| x + i as f32 * 10.0).collect(),
-            break_after,
+    struct Fixed;
+
+    impl TextMeasurer for Fixed {
+        fn measure_weighted(&self, text: &str, size: f32, _: bool, _: FontWeight) -> f32 {
+            text.chars().count() as f32 * size
         }
+    }
+
+    fn span(x: f32, y: f32, text: &str, break_after: SpanBreak) -> TextSpanBox {
+        TextSpanBox::measured(
+            Rect::new(x, y, 0.0, 20.0), text, &Fixed, 10.0, false, FontWeight::Regular, break_after,
+        )
     }
 
     fn index() -> SelectionIndex {
@@ -568,12 +686,12 @@ mod tests {
     #[test]
     fn drag_across_spans_and_lines_copies_with_breaks() {
         let mut index = index();
-        assert!(index.press(45.0, 10.0, 1, false));
-        assert!(index.drag(23.0, 50.0));
+        assert!(index.press(45.0, 10.0, 1, false, &Fixed));
+        assert!(index.drag(23.0, 50.0, &Fixed, None));
         index.release();
         assert_eq!(index.selected_text(), "value = compute(x);\nwrapped prose ta");
         assert_eq!(
-            index.highlight_rects(),
+            index.highlight_rects(&Fixed),
             vec![
                 Rect::new(40.0, 0.0, 195.0, 20.0),
                 Rect::new(0.0, 20.0, 135.0, 20.0),
@@ -585,17 +703,17 @@ mod tests {
     #[test]
     fn drag_backwards_selects_the_same_text() {
         let mut index = index();
-        index.press(23.0, 50.0, 1, false);
-        index.drag(45.0, 10.0);
+        index.press(23.0, 50.0, 1, false, &Fixed);
+        index.drag(45.0, 10.0, &Fixed, None);
         assert_eq!(index.selected_text(), "value = compute(x);\nwrapped prose ta");
     }
 
     #[test]
     fn double_click_selects_word_and_drag_extends_by_words() {
         let mut index = index();
-        index.press(133.0, 5.0, 2, false);
+        index.press(133.0, 5.0, 2, false, &Fixed);
         assert_eq!(index.selected_text(), "compute");
-        index.drag(52.0, 5.0);
+        index.drag(52.0, 5.0, &Fixed, None);
         assert_eq!(index.selected_text(), "value = compute");
         index.release();
         assert!(index.has_selection());
@@ -604,25 +722,25 @@ mod tests {
     #[test]
     fn double_click_on_cjk_selects_one_ideograph() {
         let mut index = index();
-        index.press(14.0, 85.0, 2, false);
+        index.press(14.0, 85.0, 2, false, &Fixed);
         assert_eq!(index.selected_text(), "文");
     }
 
     #[test]
     fn triple_click_selects_the_visual_line() {
         let mut index = index();
-        index.press(5.0, 5.0, 3, false);
+        index.press(5.0, 5.0, 3, false, &Fixed);
         assert_eq!(index.selected_text(), "let value = compute(x);");
     }
 
     #[test]
     fn shift_click_extends_the_current_selection() {
         let mut index = index();
-        index.press(0.0, 25.0, 1, false);
-        index.drag(70.0, 25.0);
+        index.press(0.0, 25.0, 1, false, &Fixed);
+        index.drag(70.0, 25.0, &Fixed, None);
         index.release();
         assert_eq!(index.selected_text(), "wrapped");
-        index.press(40.0, 45.0, 1, true);
+        index.press(40.0, 45.0, 1, true, &Fixed);
         index.release();
         assert_eq!(index.selected_text(), "wrapped prose tail");
     }
@@ -630,20 +748,20 @@ mod tests {
     #[test]
     fn click_without_drag_and_press_far_from_text_clear() {
         let mut index = index();
-        index.press(45.0, 10.0, 1, false);
+        index.press(45.0, 10.0, 1, false, &Fixed);
         index.release();
         assert!(!index.has_selection());
         assert_eq!(index.selected_text(), "");
         let mut empty = SelectionIndex::new();
-        assert!(!empty.press(10.0, 10.0, 1, false));
+        assert!(!empty.press(10.0, 10.0, 1, false, &Fixed));
     }
 
     #[test]
     fn points_outside_text_snap_to_nearest_line_and_end() {
         let index = index();
-        assert_eq!(index.hit(500.0, 5.0), Some(TextPos { span: 1, offset: 11 }));
-        assert_eq!(index.hit(-30.0, -100.0), Some(TextPos { span: 0, offset: 0 }));
-        assert_eq!(index.hit(16.0, 500.0), Some(TextPos { span: 4, offset: 2 }));
+        assert_eq!(index.hit(500.0, 5.0, &Fixed), Some(TextPos { span: 1, offset: 11 }));
+        assert_eq!(index.hit(-30.0, -100.0, &Fixed), Some(TextPos { span: 0, offset: 0 }));
+        assert_eq!(index.hit(16.0, 500.0, &Fixed), Some(TextPos { span: 4, offset: 2 }));
     }
 
     #[test]
@@ -656,33 +774,105 @@ mod tests {
     }
 
     #[test]
+    fn append_can_rewrap_the_active_span_without_moving_utf8_endpoints() {
+        let mut index = SelectionIndex::new();
+        index.set_spans(vec![span(0.0, 0.0, "one 中文 three", SpanBreak::None)]);
+        index.press(40.0, 10.0, 1, false, &Fixed);
+        index.drag(120.0, 10.0, &Fixed, None);
+        index.release();
+        assert_eq!(index.selected_text(), "中文 three");
+
+        index.set_spans(vec![
+            span(0.0, 0.0, "one 中文", SpanBreak::Space),
+            span(0.0, 20.0, "three 四", SpanBreak::None),
+        ]);
+        assert_eq!(index.selected_text(), "中文 three");
+        index.set_spans(vec![span(0.0, 0.0, "新", SpanBreak::None)]);
+        assert!(index.selected_text().is_empty());
+    }
+
+    #[test]
+    fn selection_word_and_line_remap_during_drag_and_after_release() {
+        for clicks in [2, 3] {
+            let mut index = SelectionIndex::new();
+            index.set_spans(vec![span(0.0, 0.0, "one word", SpanBreak::None)]);
+            index.press(50.0, 10.0, clicks, false, &Fixed);
+            let selected = if clicks == 2 { "word" } else { "one word" };
+            index.set_spans(vec![
+                span(0.0, 0.0, "one", SpanBreak::Space),
+                span(0.0, 20.0, "word", SpanBreak::None),
+            ]);
+            assert!(index.is_dragging());
+            assert_eq!(index.selected_text(), selected);
+            index.drag(10.0, 10.0, &Fixed, None);
+            assert_eq!(index.selected_text(), "one word");
+            index.release();
+            assert!(index.origin.is_none());
+            index.set_spans(vec![span(0.0, 0.0, "one word and more", SpanBreak::None)]);
+            assert_eq!(index.selected_text(), "one word");
+        }
+    }
+
+    #[test]
+    fn selection_survives_changed_output_in_an_earlier_owner() {
+        let owned = |owner, y, text, after| {
+            let mut span = span(0.0, y, text, after);
+            span.owner = owner;
+            span
+        };
+        let mut index = SelectionIndex::new();
+        index.set_spans(vec![
+            owned((1, 1), 0.0, "earlier command output", SpanBreak::Block),
+            owned((2, 1), 20.0, "later reply", SpanBreak::Block),
+            owned((2, 2), 40.0, "tail text", SpanBreak::None),
+        ]);
+        index.press(60.0, 30.0, 1, false, &Fixed);
+        index.drag(40.0, 50.0, &Fixed, None);
+        index.release();
+        index.set_spans(vec![
+            owned((1, 1), 0.0, "tail of running command", SpanBreak::Line),
+            owned((1, 1), 20.0, "new output", SpanBreak::Block),
+            owned((2, 1), 40.0, "later reply", SpanBreak::Block),
+            owned((2, 2), 60.0, "tail text", SpanBreak::None),
+        ]);
+        assert_eq!(index.selected_text(), "reply\n\ntail");
+        assert_eq!(index.highlight_rects(&Fixed)[0].y, 40.0);
+    }
+
+    #[test]
     fn autoscroll_speeds_up_past_the_edges_only_while_dragging() {
         let mut index = index();
         let bounds = Rect::new(0.0, 100.0, 400.0, 400.0);
         assert_eq!(index.autoscroll_speed(90.0, bounds), 0.0);
-        index.press(5.0, 5.0, 1, false);
+        index.press(5.0, 5.0, 1, false, &Fixed);
+        assert_eq!(index.autoscroll_speed(90.0, bounds), 0.0);
+        index.drag(15.0, 5.0, &Fixed, None);
         assert_eq!(index.autoscroll_speed(300.0, bounds), 0.0);
         assert!(index.autoscroll_speed(110.0, bounds) < 0.0);
         assert_eq!(index.autoscroll_speed(10_000.0, bounds), 28.0);
     }
 
     #[test]
-    fn measured_span_sums_character_advances() {
-        struct Fixed;
-        impl TextMeasurer for Fixed {
+    fn character_boundaries_are_measured_only_on_demand() {
+        use std::cell::Cell;
+
+        struct Counting(Cell<usize>);
+        impl TextMeasurer for Counting {
             fn measure_weighted(&self, text: &str, size: f32, _: bool, _: FontWeight) -> f32 {
-                text.chars().count() as f32 * size * 0.5
+                self.0.set(self.0.get() + 1);
+                text.chars().count() as f32 * size
             }
         }
+        let measurer = Counting(Cell::new(0));
         let span = TextSpanBox::measured(
-            Rect::new(5.0, 0.0, 30.0, 20.0),
-            "ab中",
-            &Fixed,
-            10.0,
-            false,
-            FontWeight::Regular,
-            SpanBreak::None,
+            Rect::new(5.0, 0.0, 30.0, 20.0), "ab中", &measurer, 5.0,
+            false, FontWeight::Regular, SpanBreak::None,
         );
-        assert_eq!(span.boundaries, vec![5.0, 10.0, 15.0, 20.0]);
+        assert_eq!(measurer.0.get(), 1);
+        assert_eq!(span.boundary(3, &measurer), 20.0);
+        assert_eq!(measurer.0.get(), 1);
+        assert_eq!(span.offset_at(14.0, &measurer), 2);
+        assert_eq!(span.boundaries(&measurer), &[5.0, 10.0, 15.0, 20.0]);
+        assert_eq!(measurer.0.get(), 4);
     }
 }
