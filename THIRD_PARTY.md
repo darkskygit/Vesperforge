@@ -21,6 +21,7 @@ source.
 | `native/vendor/kq_verify_nax.hpp` | MIT | Split-K affine projection with FP32 scaling after each quantization group and the `16×32×16` cooperative tensor mapping adapted from [asher/mlx-kquant](https://github.com/asher/mlx-kquant/blob/b871506d95d97344b486cfe038ee8fb5273e1f00/metal/mlx/backend/metal/kernels/kq_verify_nax.h), SHA-256 `66222cfdfacc9bcf8b86b280388fa10418665cc7eab61a22da23e4acc73084cf` and full MIT notice in the header |
 | `tests/fixtures/deepseek41/chat_template_0909.jinja` | MIT | Chat template from `deepseek-ai/DeepSeek-V4.1-Flash` at revision `314113f8a7`, copyright DeepSeek, license text in `tests/fixtures/deepseek41/LICENSE` |
 | `tests/fixtures/deepseek41/chat_template_1017.jinja` | MIT | Chat template from `deepseek-ai/DeepSeek-V4.1-Flash-1017` at revision `08c8657f02`, copyright DeepSeek, license text in `tests/fixtures/deepseek41/LICENSE` |
+| `tests/fixtures/deepseek41/chat_template_1214.jinja`, `tests/fixtures/deepseek41/1214/` | MIT | Chat template and encoder test cases (`encoding/tests/`) from `deepseek-ai/DeepSeek-V4.1-Flash-1214` at revision `8108c1f4`, copyright DeepSeek, license text in `tests/fixtures/deepseek41/LICENSE` |
 
 Vendored kernel headers identify their Apache-2.0 or MIT license and record
 their upstream source hashes.
@@ -82,7 +83,7 @@ oMLX `0.8.4` (app build `3980`, commit
 | MiniMax-H3-Image, `native/h3_*.{hpp,cpp}`, `tools/h3_export_reference.py` | `huggingface/diffusers` at commit `9e047a04` (Apache-2.0), Hugging Face Transformers `Qwen3-VL` text backbone (Apache-2.0), and `sgl-project/sglang` at commit `4c7038ea` (Apache-2.0, AdaLN precomputation cache) |
 | Anima, `native/image_text_encoder.{hpp,cpp}`, `native/image_vae_qwen16.{hpp,cpp}`, `native/anima.{hpp,cpp}`, `src/anima.rs`, `src/image_flow.rs`, `tools/anima_export_reference.py` | `huggingface/diffusers` at commit `e502c0c5da` (Apache-2.0, `AnimaPipeline`, `AnimaTextConditioner`, `CosmosTransformer3DModel`, `AutoencoderKLQwenImage`, `FlowMatchEulerDiscreteScheduler`), Hugging Face Transformers `Qwen3` text backbone (Apache-2.0), `filipstrand/mflux` at commit `a2874f24d1` (MIT, `AnimaScheduler` and `AnimaErSdeSampler` mathematical formulation), and ER-SDE-Solver-3 (Cui et al., arXiv:2309.06169) |
 | Krea 2 and Conference-4 `W8A8 INT8` projection engine, `native/image_projection.{hpp,cpp}`, `native/krea2.{hpp,cpp}`, `src/krea2.rs`, `tools/krea2_export_reference.py` | `huggingface/diffusers` at commit `e502c0c5da` (Apache-2.0, `Krea2Pipeline`, `Krea2Transformer2DModel`, `AutoencoderKLQwenImage`, dynamic exponential time shift), Hugging Face Transformers `Qwen3-VL` text backbone (Apache-2.0), Paley order-4 Conference orthogonal block transform $H_{256} = \frac{1}{16} H_4^{\otimes 4}$, and Apple MLX `0.32.5` (MIT, Metal 4 `mpp::tensor_ops::matmul2d` NAX primitives) |
-| DeepSeek-V4.1-Flash model graph, sparse attention, MoE, Engram and DSML parser, `native/deepseek41*.{hpp,cpp}`, `src/deepseek41_*.rs`, `src/stream_parser.rs` | `deepseek-ai/DeepSeek-V4.1-Flash` at revision `314113f8a7` (MIT), `deepseek-ai/DeepSeek-V4.1-Flash-1017` at revision `08c8657f02` (MIT) and Apple MLX `0.32.5` (MIT) |
+| DeepSeek-V4.1-Flash model graph, sparse attention, MoE, Engram and DSML parser, `native/deepseek41*.{hpp,cpp}`, `src/deepseek41_*.rs`, `src/stream_parser.rs` | `deepseek-ai/DeepSeek-V4.1-Flash` at revision `314113f8a7` (MIT), `deepseek-ai/DeepSeek-V4.1-Flash-1017` at revision `08c8657f02` (MIT), the `deepseek-ai/DeepSeek-V4.1-Flash-1214` chat template and `encoding/encoding.py` control-token spans (`tokenize_prompt`, `_assistant_content`) at revision `8108c1f4` (MIT) and Apple MLX `0.32.5` (MIT) |
 
 ### Source hashes
 
@@ -115,12 +116,23 @@ Paths relative to oMLX
 | `vendor/mlx_vlm/models/qwen4_exp/qsa_fast.py` | `72e5dba28c36cd6a4d25682cbb96acd3097111465e7d4c797be0a28fabbc96e3` |
 | `vendor/mlx_vlm/models/qwen4_exp/qsa_nax.py` | `a9329b45bcff249297c902b83c919488aeda4a820125ce983bae99d1373b8857` |
 
-Chat templates copied verbatim from `deepseek-ai/DeepSeek-V4.1-Flash` (`314113f8a7`, MIT) and `deepseek-ai/DeepSeek-V4.1-Flash-1017` (`08c8657f02`, MIT):
+Chat templates and encoder test cases copied verbatim from `deepseek-ai/DeepSeek-V4.1-Flash` (`314113f8a7`, MIT), `deepseek-ai/DeepSeek-V4.1-Flash-1017` (`08c8657f02`, MIT) and `deepseek-ai/DeepSeek-V4.1-Flash-1214` (`8108c1f4`, MIT):
 
 | Path | SHA-256 |
 | --- | --- |
 | `tests/fixtures/deepseek41/chat_template_0909.jinja` | `d959d804d5101b79a49b6ff1bf3c54cd5affa9a5a78c503d925f3090040b31c3` |
 | `tests/fixtures/deepseek41/chat_template_1017.jinja` | `95b7033a693b321ceaefb6f89ad07d1e0cf2b095305711f934a4ac649456739d` |
+| `tests/fixtures/deepseek41/chat_template_1214.jinja` | `fdcec095c496ddd4f7bf5272d906814a2f59c781a9a5075feefa6eae337b9910` |
+| `tests/fixtures/deepseek41/1214/test_input_1.json` | `6a5a86694e47169c8f0c9243a7e24cc5db05447be0d3d3a9891034e913c518de` |
+| `tests/fixtures/deepseek41/1214/test_input_2.json` | `fd985cda88e8640b8e2404d8e659f7006cad204eb41f73c9e6662b1f218c01aa` |
+| `tests/fixtures/deepseek41/1214/test_input_3.json` | `4207613f15c79b95ad92074bdb8b2b81c5ce9cfdf15b7a67f58ded6bb3ec4fa5` |
+| `tests/fixtures/deepseek41/1214/test_input_4.json` | `4c3890a7bc042ec6396d98d024a39a73cdcffbe1d0253e852da0c35e65296f3e` |
+| `tests/fixtures/deepseek41/1214/test_input_5.json` | `88289b0aac8d650aa55c4ffeb392818fff3a0ac83c2293ddfd90546804d5e5c4` |
+| `tests/fixtures/deepseek41/1214/test_output_1.txt` | `91f79aa955717b414a82aabfb38bcd83ab5a998bd47db89d2a26338e8d3de550` |
+| `tests/fixtures/deepseek41/1214/test_output_2.txt` | `9fa162587b73ab9b315be5c88d433f9e0e681b4b36926952f289099ed9bc1dab` |
+| `tests/fixtures/deepseek41/1214/test_output_3.txt` | `cf2b801d0738c88abb691bf4a096000c0e0737faab8a54a4ba5243c5513a3711` |
+| `tests/fixtures/deepseek41/1214/test_output_4.txt` | `94433b68370dcc69fa61efc5011b5d0e28685e4716fee1ee77fbbfc0c9935b54` |
+| `tests/fixtures/deepseek41/1214/test_output_5.txt` | `4d673091746553d1cb2e40a3fc01dc09a7c53c40627096a3e49c97a269a81f64` |
 
 ### Vendored kernels
 

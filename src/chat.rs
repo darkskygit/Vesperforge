@@ -518,6 +518,10 @@ pub struct Chat {
     gguf_tokens: Option<(Option<String>, String)>,
     is_deepseek41: bool,
     inkling2_ordinary: Option<Tokenizer>,
+    /// DeepSeek-V4.1 text encoder without the added-token table, so prompt text never
+    /// produces a control ID (`special: false` added tokens match even with special
+    /// tokens off).
+    deepseek41_literal: Option<Tokenizer>,
 }
 
 struct PromptCodec<'a>(&'a Chat);
@@ -545,6 +549,23 @@ fn is_deepseek41_template(template: &str) -> bool {
     template.contains("<｜DSML｜ calls>")
         || template.contains("｜DSML｜")
         || template.contains("<!effort=")
+}
+
+/// Copy of a Hugging Face tokenizer with no added tokens, padding or truncation, or `None`
+/// when it has no added tokens. The original tokenizer keeps its table for decoding.
+#[allow(dead_code)]
+fn literal_tokenizer(tokenizer: &ChatTokenizer) -> CliResult<Option<Tokenizer>> {
+    let ChatTokenizer::Hf(tokenizer) = tokenizer else {
+        return Ok(None);
+    };
+    let mut json: Value = serde_json::from_str(&tokenizer.to_string(false)?)?;
+    if json["added_tokens"].as_array().is_none_or(Vec::is_empty) {
+        return Ok(None);
+    }
+    json["added_tokens"] = json!([]);
+    json["padding"] = Value::Null;
+    json["truncation"] = Value::Null;
+    Ok(Some(Tokenizer::from_bytes(serde_json::to_vec(&json)?)?))
 }
 
 impl Chat {
@@ -671,6 +692,7 @@ impl Chat {
             _ if is_inkling2 => return Err("Inkling 2 requires its Hugging Face tokenizer".into()),
             _ => None,
         };
+        let deepseek41_literal = if is_deepseek41 && !raw { literal_tokenizer(&tokenizer)? } else { None };
         Ok(Self {
             tokenizer,
             eos_token_ids,
@@ -685,6 +707,7 @@ impl Chat {
             },
             is_deepseek41,
             inkling2_ordinary,
+            deepseek41_literal,
         })
     }
 
@@ -717,6 +740,7 @@ impl Chat {
         let bos_id = checkpoint.get("tokenizer.ggml.bos_token_id").as_u64();
         let bos = bos_id.and_then(|id| tokens.get(id as usize)).map(|token| token.to_string());
         let eos = tokens[eos_token_ids[0] as usize].to_owned();
+        let deepseek41_literal = if is_deepseek41 && !raw { literal_tokenizer(&tokenizer)? } else { None };
         Ok(Self {
             tokenizer,
             eos_token_ids,
@@ -731,18 +755,43 @@ impl Chat {
             },
             is_deepseek41,
             inkling2_ordinary: None,
+            deepseek41_literal,
         })
     }
 
-    /// Encode prompt payloads with the tokenizer's dedicated control IDs disabled for Inkling 2.
+    /// Encode prompt payloads with the tokenizer's dedicated control IDs disabled for Inkling 2
+    /// and DeepSeek-V4.1.
     pub fn encode_dialect_text(&self, text: &str) -> CliResult<Vec<u32>> {
         if let ChatTemplate::Ernie55(tokenizer) = &self.template {
             return Ok(tokenizer.encode_text(text)?);
         }
-        if let Some(tokenizer) = &self.inkling2_ordinary {
+        if let Some(tokenizer) = self.inkling2_ordinary.as_ref().or(self.deepseek41_literal.as_ref()) {
             return Ok(tokenizer.encode(text, false)?.get_ids().to_vec());
         }
         Ok(self.tokenizer.encode(text, false)?.get_ids().to_vec())
+    }
+
+    /// Encode a rendered DeepSeek-V4.1 prompt: control spans become their IDs and the text
+    /// between them encodes as ordinary text.
+    pub fn encode_deepseek41_prompt(&self, prompt: &Ds41Prompt) -> CliResult<Vec<u32>> {
+        let mut ids = Vec::new();
+        let mut cursor = 0;
+        for &(start, end) in &prompt.special_spans {
+            if start > cursor {
+                ids.extend(self.encode_dialect_text(&prompt.text[cursor..start])?);
+            }
+            let token = &prompt.text[start..end];
+            ids.push(
+                self.tokenizer
+                    .token_to_id(token)
+                    .ok_or_else(|| format!("Tokenizer does not define control token {token}"))?,
+            );
+            cursor = end;
+        }
+        if cursor < prompt.text.len() {
+            ids.extend(self.encode_dialect_text(&prompt.text[cursor..])?);
+        }
+        Ok(ids)
     }
 
     #[allow(dead_code)]
@@ -808,7 +857,7 @@ impl Chat {
                 let plan = dialect.assemble_with_effort(&history, &options, effort, &PromptCodec(self))?;
                 (self.tokenizer.decode(&plan.ids, false)?, plan.ids)
             }
-            ChatTemplate::DeepSeek41 => {
+            ChatTemplate::DeepSeek41 | ChatTemplate::Jinja(..) if self.is_deepseek41 => {
                 let mut messages = Vec::new();
                 if let Some(system) = system {
                     messages.push(json!({ "role": "system", "content": system }));
@@ -822,74 +871,27 @@ impl Chat {
                 };
                 messages.push(json!({ "role": "user", "content": content }));
                 let effort = reasoning_effort.map(|s| json!(s));
-                let prompt = render_deepseek41_1017(
-                    &messages,
-                    None,
-                    thinking,
-                    effort.as_ref(),
-                    true,
-                    true,
-                )?;
-                let recognize_special = matches!(self.tokenizer, ChatTokenizer::Tiktoken(_));
-                let encoded = self.tokenizer.encode(&prompt, recognize_special)?;
-                let mut tokens = match encoded {
-                    EncodedIds::Tiktoken(ids) => ids,
-                    hf => hf.get_ids().to_vec(),
-                };
-                if let Some(bos_id) = self.tokenizer.token_to_id("<｜begin▁of▁sentence｜>") {
-                    while tokens.len() >= 2 && tokens[0] == bos_id && tokens[1] == bos_id {
-                        tokens.remove(0);
-                    }
-                }
-                (prompt, tokens)
+                let prompt = render_deepseek41(&messages, None, thinking, effort.as_ref(), true, true)?;
+                let tokens = self.encode_deepseek41_prompt(&prompt)?;
+                (prompt.text, tokens)
             }
+            ChatTemplate::DeepSeek41 => unreachable!("the built-in DeepSeek-V4.1 template implies its checkpoint"),
             ChatTemplate::Jinja(template, path) => {
-                let prompt = if self.is_deepseek41 {
-                    let mut messages = Vec::new();
-                    if let Some(system) = system {
-                        messages.push(json!({ "role": "system", "content": system }));
-                    }
-                    let content = if image_count == 0 {
-                        json!(user)
-                    } else {
-                        let mut parts = vec![json!({ "type": "image" }); image_count];
-                        parts.push(json!({ "type": "text", "text": user }));
-                        json!(parts)
-                    };
-                    messages.push(json!({ "role": "user", "content": content }));
-                    let effort = reasoning_effort.map(|s| json!(s));
-                    render_deepseek41_1017(
-                        &messages,
-                        None,
-                        thinking,
-                        effort.as_ref(),
-                        true,
-                        true,
-                    )?
-                } else {
-                    self.render_jinja(
-                        template,
-                        path,
-                        user,
-                        system,
-                        image_count,
-                        thinking.unwrap_or(true),
-                    )?
-                };
-                let mut tokens = self.encode_jinja_prompt(
+                let prompt = self.render_jinja(
+                    template,
+                    path,
+                    user,
+                    system,
+                    image_count,
+                    thinking.unwrap_or(true),
+                )?;
+                let tokens = self.encode_jinja_prompt(
                     &prompt,
                     user,
                     system,
                     image_count,
                     thinking.unwrap_or(true),
                 )?;
-                if self.is_deepseek41
-                    && let Some(bos_id) = self.tokenizer.token_to_id("<｜begin▁of▁sentence｜>")
-                {
-                    while tokens.len() >= 2 && tokens[0] == bos_id && tokens[1] == bos_id {
-                        tokens.remove(0);
-                    }
-                }
                 (prompt, tokens)
             }
             ChatTemplate::Qwen4 => {
@@ -942,15 +944,13 @@ impl Chat {
         match &self.tokenizer {
             ChatTokenizer::Hf(tokenizer) => Ok(tokenizer.encode(prompt, false)?.get_ids().to_vec()),
             ChatTokenizer::Tiktoken(tokenizer) => {
-                if !self.is_deepseek41 {
-                    // Recover the native control boundaries only when every rendered byte matches.
-                    let segments = qwen4_prompt_segments(user, system, image_count, thinking);
-                    let suffix = segments
-                        .iter()
-                        .try_fold(prompt, |rest, &(text, _)| rest.strip_prefix(text));
-                    if suffix == Some("") {
-                        return encode_qwen4_segments(tokenizer, &segments);
-                    }
+                // Recover the native control boundaries only when every rendered byte matches.
+                let segments = qwen4_prompt_segments(user, system, image_count, thinking);
+                let suffix = segments
+                    .iter()
+                    .try_fold(prompt, |rest, &(text, _)| rest.strip_prefix(text));
+                if suffix == Some("") {
+                    return encode_qwen4_segments(tokenizer, &segments);
                 }
                 tokenizer.encode_segment(prompt, true)
             }
@@ -985,9 +985,6 @@ impl Chat {
     fn render_jinja_messages(
         &self, template: &str, path: &Path, messages: &[Value], thinking: bool,
     ) -> CliResult<String> {
-        if self.is_deepseek41 {
-            return render_deepseek41_1017(messages, None, Some(thinking), None, true, true);
-        }
         let mut environment = Environment::new();
         environment.set_auto_escape_callback(|_| AutoEscape::None);
         environment.set_trim_blocks(true);
@@ -1020,25 +1017,112 @@ impl Chat {
 #[allow(dead_code)]
 const DS41_IMG: &str = "<｜deepseek_image｜>";
 
+/// A rendered DeepSeek-V4.1 prompt and the byte spans of its control tokens. Text outside the
+/// spans encodes as ordinary text, so control spellings that callers supply never become IDs.
 #[allow(dead_code)]
-fn ds41_joined_text(blocks: &[Value]) -> CliResult<String> {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ds41Prompt {
+    pub text: String,
+    pub special_spans: Vec<(usize, usize)>,
+}
+
+#[allow(dead_code)]
+impl Ds41Prompt {
+    fn push_text(&mut self, text: &str) {
+        self.text.push_str(text);
+    }
+
+    fn push_special(&mut self, token: &str) {
+        let start = self.text.len();
+        self.text.push_str(token);
+        self.special_spans.push((start, self.text.len()));
+    }
+
+    /// Assistant text keeps the grounding markers the model may generate.
+    fn push_assistant_text(&mut self, text: &str) {
+        vesperforge::dialect::split_deepseek41_grounding(text, |piece, marker| match marker {
+            Some(_) => self.push_special(piece),
+            None => self.push_text(piece),
+        });
+    }
+
+    fn push_prompt(&mut self, prompt: &Ds41Prompt, assistant: bool) {
+        let mut cursor = 0;
+        for &(start, end) in &prompt.special_spans {
+            self.push_plain(&prompt.text[cursor..start], assistant);
+            self.push_special(&prompt.text[start..end]);
+            cursor = end;
+        }
+        self.push_plain(&prompt.text[cursor..], assistant);
+    }
+
+    fn push_plain(&mut self, text: &str, assistant: bool) {
+        if assistant {
+            self.push_assistant_text(text);
+        } else {
+            self.push_text(text);
+        }
+    }
+
+    /// Template text whose `｜DSML｜`, `<think>` and `</think>` spellings are control tokens.
+    fn push_template(&mut self, text: &str) {
+        let mut rest = text;
+        while !rest.is_empty() {
+            let next = ["｜DSML｜", "<think>", "</think>"]
+                .into_iter()
+                .filter_map(|token| rest.find(token).map(|at| (at, token)))
+                .min_by_key(|&(at, _)| at);
+            let Some((at, token)) = next else {
+                self.push_text(rest);
+                break;
+            };
+            self.push_text(&rest[..at]);
+            self.push_special(token);
+            rest = &rest[at + token.len()..];
+        }
+    }
+
+    fn join(parts: Vec<Ds41Prompt>, separator: &str) -> Ds41Prompt {
+        let mut out = Ds41Prompt::default();
+        for (i, part) in parts.iter().enumerate() {
+            if i > 0 {
+                out.push_text(separator);
+            }
+            out.push_prompt(part, false);
+        }
+        out
+    }
+}
+
+#[allow(dead_code)]
+fn ds41_image_text_error() -> Box<dyn Error + Send + Sync> {
+    format!("Text block contains image placeholder {DS41_IMG}. Images should be separate content blocks.").into()
+}
+
+/// Text of the text and image blocks, joined by blank lines. Other block types are dropped.
+#[allow(dead_code)]
+fn ds41_joined_text(blocks: &[Value]) -> CliResult<Ds41Prompt> {
     let mut parts = Vec::new();
     for block in blocks {
         match block["type"].as_str() {
             Some("text") => {
                 let text = block["text"].as_str().unwrap_or("");
                 if text.contains(DS41_IMG) {
-                    return Err(format!(
-                        "Text block contains image placeholder {DS41_IMG}. Images should be separate content blocks."
-                    ).into());
+                    return Err(ds41_image_text_error());
                 }
-                parts.push(text.to_owned());
+                let mut part = Ds41Prompt::default();
+                part.push_text(text);
+                parts.push(part);
             }
-            Some("image" | "image_url") => parts.push(DS41_IMG.to_owned()),
+            Some("image" | "image_url") => {
+                let mut part = Ds41Prompt::default();
+                part.push_special(DS41_IMG);
+                parts.push(part);
+            }
             _ => {}
         }
     }
-    Ok(parts.join("\n\n"))
+    Ok(Ds41Prompt::join(parts, "\n\n"))
 }
 
 #[allow(dead_code)]
@@ -1075,7 +1159,7 @@ fn ds41_qualified_name(name: &str, ns: Option<&Value>) -> CliResult<String> {
 }
 
 #[allow(dead_code)]
-fn ds41_render_tools(tools: &[Value]) -> CliResult<String> {
+fn ds41_render_tools(out: &mut Ds41Prompt, tools: &[Value]) -> CliResult<()> {
     let mut schemas = Vec::with_capacity(tools.len());
     for tool in tools {
         let fn_obj = tool.get("function").unwrap_or(tool);
@@ -1098,21 +1182,40 @@ fn ds41_render_tools(tools: &[Value]) -> CliResult<String> {
         }
         schemas.push(vesperforge::dialect::template_json(&Value::Object(schema)));
     }
-    Ok(format!(
-        "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n",
-        schemas.join("\n")
-    ))
+    out.push_template(vesperforge::dialect::DEEPSEEK41_TOOLS_HEAD);
+    out.push_text(&schemas.join("\n"));
+    out.push_text("\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n");
+    Ok(())
 }
 
+/// Tool call arguments as an object. JSON strings, including double-encoded ones, are
+/// decoded first. Anything else is wrapped as `{"arguments": value}`.
 #[allow(dead_code)]
-pub fn render_deepseek41_1017(
+fn ds41_call_arguments(raw: &Value) -> serde_json::Map<String, Value> {
+    let mut value = raw.clone();
+    for _ in 0..2 {
+        let Some(text) = value.as_str() else { break };
+        match serde_json::from_str::<Value>(text) {
+            Ok(decoded) => value = decoded,
+            Err(_) => break,
+        }
+    }
+    match value {
+        Value::Object(map) => map,
+        _ => serde_json::Map::from_iter([("arguments".to_owned(), raw.clone())]),
+    }
+}
+
+/// Render a DeepSeek-V4.1 conversation the way the `1214` chat template and encoder do.
+#[allow(dead_code)]
+pub fn render_deepseek41(
     messages: &[Value],
     tools: Option<&[Value]>,
     thinking: Option<bool>,
     reasoning_effort: Option<&Value>,
     drop_thinking: bool,
     add_generation_prompt: bool,
-) -> CliResult<String> {
+) -> CliResult<Ds41Prompt> {
     let effort = match reasoning_effort {
         None | Some(Value::Null) => json!("high"),
         Some(v) => v.clone(),
@@ -1170,10 +1273,10 @@ pub fn render_deepseek41_1017(
         }
 
         if role == "tool" {
-            let block_content = if let Some(arr) = content.as_array() {
-                ds41_joined_text(arr)?
+            let block_content = if content.is_array() {
+                content
             } else {
-                content.as_str().unwrap_or("").to_owned()
+                json!(content.as_str().unwrap_or(""))
             };
             let tblock = json!({
                 "type": "tool_result",
@@ -1302,21 +1405,31 @@ pub fn render_deepseek41_1017(
     let effective_drop = drop_thinking && !has_tools;
 
     // 4. Render prompt with single BOS.
-    let mut out = String::from("<｜begin▁of▁sentence｜>");
+    let mut out = Ds41Prompt::default();
+    out.push_special("<｜begin▁of▁sentence｜>");
     for (idx, m) in ordered_msgs.iter().enumerate() {
         let role = m["role"].as_str().unwrap_or("");
-        let content_str = if let Some(arr) = m["content"].as_array() {
+        let mut content_value = &m["content"];
+        if role != "user"
+            && !content_value.is_string()
+            && m["content_blocks"].as_array().is_some_and(|a| !a.is_empty())
+        {
+            content_value = &m["content_blocks"];
+        }
+        let content = if let Some(arr) = content_value.as_array() {
             ds41_joined_text(arr)?
         } else {
-            m["content"].as_str().unwrap_or("").to_owned()
+            let mut text = Ds41Prompt::default();
+            text.push_text(content_value.as_str().unwrap_or(""));
+            text
         };
 
         if idx == 0 {
             if thinking_mode || role == "system" {
-                out.push_str("<｜System｜>");
+                out.push_special("<｜System｜>");
             }
             if thinking_mode {
-                out.push_str(&format!(
+                out.push_text(&format!(
                     "Reasoning Effort: {budget} (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
                 ));
             }
@@ -1325,59 +1438,72 @@ pub fn render_deepseek41_1017(
         match role {
             "system" => {
                 if idx > 0 {
-                    out.push_str("<｜System｜>");
+                    out.push_special("<｜System｜>");
                 }
-                out.push_str(&content_str);
+                out.push_prompt(&content, false);
                 if let Some(tlist) = m["tools"].as_array().filter(|t| !t.is_empty()) {
-                    out.push_str("\n\n");
-                    out.push_str(&ds41_render_tools(tlist)?);
+                    out.push_text("\n\n");
+                    ds41_render_tools(&mut out, tlist)?;
                 }
                 if !m["response_format"].is_null() {
-                    out.push_str("\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n");
-                    out.push_str(&vesperforge::dialect::template_json(&m["response_format"]));
+                    out.push_text("\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n");
+                    out.push_text(&vesperforge::dialect::template_json(&m["response_format"]));
                 }
             }
             "user" => {
-                out.push_str("<｜User｜>");
+                out.push_special("<｜User｜>");
                 let mut parts = Vec::new();
                 if let Some(blocks) = m["content_blocks"].as_array() {
                     for b in blocks {
+                        let mut part = Ds41Prompt::default();
                         match b["type"].as_str().unwrap_or("") {
                             "text" => {
                                 let text = b["text"].as_str().unwrap_or("");
                                 if text.contains(DS41_IMG) {
-                                    return Err(format!(
-                                        "Text block contains image placeholder {DS41_IMG}. Images should be separate content blocks."
-                                    ).into());
+                                    return Err(ds41_image_text_error());
                                 }
-                                parts.push(text.to_owned());
+                                part.push_text(text);
                             }
-                            "image" | "image_url" => parts.push(DS41_IMG.to_owned()),
+                            "image" | "image_url" => part.push_special(DS41_IMG),
                             "tool_result" => {
-                                let tc = if let Some(arr) = b["content"].as_array() {
+                                part.push_text("<tool_result>");
+                                if let Some(arr) = b["content"].as_array() {
                                     let mut sub = Vec::new();
                                     for s in arr {
+                                        let mut piece = Ds41Prompt::default();
                                         match s["type"].as_str().unwrap_or("") {
-                                            "text" => sub.push(s["text"].as_str().unwrap_or("").to_owned()),
-                                            "image" | "image_url" => sub.push(DS41_IMG.to_owned()),
-                                            other => sub.push(format!("[Unsupported {other}]")),
+                                            "text" => {
+                                                let text = s["text"].as_str().unwrap_or("");
+                                                if text.contains(DS41_IMG) {
+                                                    return Err(ds41_image_text_error());
+                                                }
+                                                piece.push_text(text);
+                                            }
+                                            "image" | "image_url" => piece.push_special(DS41_IMG),
+                                            other => piece.push_text(&format!("[Unsupported {other}]")),
                                         }
+                                        sub.push(piece);
                                     }
-                                    sub.join("\n\n")
+                                    part.push_prompt(&Ds41Prompt::join(sub, "\n\n"), false);
                                 } else {
-                                    b["content"].as_str().unwrap_or("").to_owned()
-                                };
-                                parts.push(format!("<tool_result>{tc}</tool_result>"));
+                                    let text = b["content"].as_str().unwrap_or("");
+                                    if text.contains(DS41_IMG) {
+                                        return Err(ds41_image_text_error());
+                                    }
+                                    part.push_text(text);
+                                }
+                                part.push_text("</tool_result>");
                             }
-                            other => parts.push(format!("[Unsupported {other}]")),
+                            other => part.push_text(&format!("[Unsupported {other}]")),
                         }
+                        parts.push(part);
                     }
                 }
-                out.push_str(&parts.join("\n\n"));
+                out.push_prompt(&Ds41Prompt::join(parts, "\n\n"), false);
             }
             "latest_reminder" => {
-                out.push_str("<｜latest_reminder｜>");
-                out.push_str(&content_str);
+                out.push_special("<｜latest_reminder｜>");
+                out.push_prompt(&content, false);
             }
             "assistant" => {
                 let prev_has_task = idx > 0 && !ordered_msgs[idx - 1]["task"].is_null();
@@ -1388,51 +1514,45 @@ pub fn render_deepseek41_1017(
                         .or_else(|| m.get("thinking").filter(|v| !v.is_null()))
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    out.push_str(rc);
-                    out.push_str("</think>");
+                    out.push_assistant_text(rc);
+                    out.push_special("</think>");
                 }
-                out.push_str(&content_str);
+                out.push_prompt(&content, true);
                 if let Some(tcs) = m["tool_calls"].as_array().filter(|t| !t.is_empty()) {
-                    let mut invokes = Vec::with_capacity(tcs.len());
-                    for tc in tcs {
+                    out.push_template("\n\n<｜DSML｜ calls>\n");
+                    for (i, tc) in tcs.iter().enumerate() {
+                        if i > 0 {
+                            out.push_text("\n");
+                        }
                         let fn_obj = &tc["function"];
-                        let raw_args = &fn_obj["arguments"];
-                        if raw_args.is_string() {
-                            return Err("Tool call arguments must be a dict, not a JSON string".into());
-                        }
-                        let args_obj;
-                        let args_map = if let Some(map) = raw_args.as_object() {
-                            map
-                        } else {
-                            args_obj = json!({ "arguments": raw_args });
-                            args_obj.as_object().unwrap()
-                        };
-                        let mut params = Vec::with_capacity(args_map.len());
-                        for (k, v) in args_map {
-                            let (is_str, val) = match v {
-                                Value::String(s) => ("true", s.clone()),
-                                other => ("false", vesperforge::dialect::template_json(other)),
-                            };
-                            params.push(format!(
-                                "<｜DSML｜ parameter name=\"{k}\" string=\"{is_str}\">{val}</｜DSML｜ parameter>"
-                            ));
-                        }
                         let ns = tc
                             .get("namespace")
                             .filter(|v| !v.is_null())
                             .or_else(|| fn_obj.get("namespace"));
                         let name = ds41_qualified_name(fn_obj["name"].as_str().unwrap_or(""), ns)?;
-                        invokes.push(format!(
-                            "<｜DSML｜ invoke name=\"{name}\">\n{}\n</｜DSML｜ invoke>",
-                            params.join("\n")
-                        ));
+                        out.push_template("<｜DSML｜ invoke name=\"");
+                        out.push_text(&name);
+                        out.push_text("\">\n");
+                        for (j, (k, v)) in ds41_call_arguments(&fn_obj["arguments"]).iter().enumerate() {
+                            if j > 0 {
+                                out.push_text("\n");
+                            }
+                            let (is_str, val) = match v {
+                                Value::String(s) => ("true", s.clone()),
+                                other => ("false", vesperforge::dialect::template_json(other)),
+                            };
+                            out.push_template("<｜DSML｜ parameter name=\"");
+                            out.push_assistant_text(k);
+                            out.push_text(&format!("\" string=\"{is_str}\">"));
+                            out.push_assistant_text(&val);
+                            out.push_template("</｜DSML｜ parameter>");
+                        }
+                        out.push_template("\n</｜DSML｜ invoke>");
                     }
-                    out.push_str("\n\n<｜DSML｜ calls>\n");
-                    out.push_str(&invokes.join("\n"));
-                    out.push_str("\n</｜DSML｜ calls>");
+                    out.push_template("\n</｜DSML｜ calls>");
                 }
                 if !m["wo_eos"].as_bool().unwrap_or(false) {
-                    out.push_str("<｜end▁of▁sentence｜>");
+                    out.push_special("<｜end▁of▁sentence｜>");
                 }
             }
             other => return Err(format!("Unknown role: {other}").into()),
@@ -1456,18 +1576,18 @@ pub fn render_deepseek41_1017(
                     other => return Err(format!("Invalid task: '{other}'").into()),
                 };
                 if task == "action" {
-                    out.push_str("<｜Assistant｜>");
-                    out.push_str(if thinking_mode { "<think>" } else { "</think>" });
+                    out.push_special("<｜Assistant｜>");
+                    out.push_special(if thinking_mode { "<think>" } else { "</think>" });
                 }
-                out.push_str(task_token);
+                out.push_special(task_token);
             } else if (role == "user" || (role == "system" && idx > 0))
                 && (add_generation_prompt || !is_last)
             {
-                out.push_str("<｜Assistant｜>");
+                out.push_special("<｜Assistant｜>");
                 if thinking_mode && (!effective_drop || idx as isize >= last_user) {
-                    out.push_str("<think>");
+                    out.push_special("<think>");
                 } else {
-                    out.push_str("</think>");
+                    out.push_special("</think>");
                 }
             }
         }
@@ -1724,6 +1844,7 @@ mod tests {
             gguf_tokens: Some((None, "<|im_end|>".into())),
             is_deepseek41: false,
             inkling2_ordinary: None,
+            deepseek41_literal: None,
         }
     }
 
@@ -1972,7 +2093,7 @@ mod tests {
     }
 
     #[test]
-    fn deepseek41_1017_auto_detects_effort_and_preserves_tool_loop_thinking() {
+    fn deepseek41_auto_detects_effort_and_preserves_tool_loop_thinking() {
         let path =
             std::env::temp_dir().join(format!("vesperforge-ds41-chat-{}", std::process::id()));
         fs::create_dir_all(&path).unwrap();
@@ -2064,14 +2185,14 @@ mod tests {
                 json!({"role": "tool", "tool_call_id": "c2", "content": "Tokyo: 18C"}),
                 json!({"role": "tool", "tool_call_id": "c1", "content": "Paris: 12C"}),
             ];
-            let rendered = render_deepseek41_1017(&history, None, None, None, true, true)?;
+            let rendered = render_deepseek41(&history, None, None, None, true, true)?.text;
             assert!(!rendered.contains("OldR"));
             assert!(rendered.contains("<｜Assistant｜><think>LoopR</think>"));
             assert!(rendered.contains(
                 "<｜User｜><tool_result>Paris: 12C</tool_result>\n\n<tool_result>Tokyo: 18C</tool_result><｜Assistant｜><think>"
             ));
 
-            // Checkpoints without an embedded Jinja chat_template fall back to the built-in 1017 renderer.
+            // Checkpoints without an embedded Jinja chat_template fall back to the built-in renderer.
             let _ = fs::remove_file(path.join("chat_template.jinja"));
             fs::write(
                 path.join("tokenizer_config.json"),

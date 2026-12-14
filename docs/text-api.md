@@ -230,7 +230,13 @@ an empty pair relative to the last real user query. Content and tool call
 segments may replay server-issued token IDs only when the item hash verifies
 structural equivalence. Tool schemas are canonicalized before rendering.
 DeepSeek-V4.1 uses DSML tool syntax and maps the request's reasoning effort
-into the prompt. Tool-result turns preserve relevant assistant reasoning.
+into the prompt. Tool-result turns preserve relevant assistant reasoning, and
+with thinking off no earlier reasoning is rendered. Its prompt encodes only
+template markers as control IDs. Control spellings in system, user, tool and
+schema text encode as ordinary text, and the eight grounding markers such as
+`<｜box｜>` keep their IDs only in assistant content, reasoning and tool call
+arguments. A message's `content_blocks` stands in for `content` on a `user`
+message, and on other roles when `content` is not a string.
 
 The constrained path masks tokens by grammar state and applies
 position-keyed sampling. The token selection key includes the seed, absolute

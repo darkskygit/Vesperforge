@@ -1906,6 +1906,16 @@ fn normalize_video_part(part: &Value) -> Result<Value> {
     Ok(obj)
 }
 
+/// Structured `content_blocks` stand in for `content` as in the DeepSeek-V4.1 template:
+/// always for a user, and for other roles only when `content` is not a string.
+fn adopt_content_blocks(msg: &mut Value, role: &str) {
+    if let Some(blocks) = msg["content_blocks"].as_array()
+        && (role == "user" || (!msg["content"].is_string() && !blocks.is_empty()))
+    {
+        msg["content"] = msg["content_blocks"].take();
+    }
+}
+
 /// Map a Chat Completions request to the text request it runs.
 fn chat_request(app: &App, chat: Chat) -> Result<Create> {
     if chat.messages.is_empty() {
@@ -1945,7 +1955,10 @@ fn chat_request(app: &App, chat: Chat) -> Result<Create> {
     for mut msg in chat.messages {
         let role = msg["role"]
             .as_str()
-            .ok_or_else(|| invalid("A message is missing its role"))?;
+            .ok_or_else(|| invalid("A message is missing its role"))?
+            .to_owned();
+        let role = role.as_str();
+        adopt_content_blocks(&mut msg, role);
         match role {
             "system" | "developer" | "user" | "tool" if msg["content"].is_null() => {
                 return Err(invalid(format!("A {role} message requires non-null content")));
@@ -2254,6 +2267,24 @@ mod tests {
         let plain = projection.finish(completed, 0, None).pop().unwrap()["response"]["usage"].clone();
         assert!(plain.get("vf_timings").is_none());
         assert!(chat_usage(&plain).get("vf_timings").is_none());
+    }
+
+    #[test]
+    fn content_blocks_replace_user_content_and_non_string_content_of_other_roles() {
+        let blocks = json!([{"type": "text", "text": "from blocks"}]);
+        for (role, content, extra, adopted) in [
+            ("user", json!("text"), blocks.clone(), true),
+            ("user", Value::Null, json!([]), true),
+            ("assistant", Value::Null, blocks.clone(), true),
+            ("system", json!([]), blocks.clone(), true),
+            ("assistant", json!("text"), blocks.clone(), false),
+            ("tool", Value::Null, json!([]), false),
+            ("assistant", Value::Null, Value::Null, false),
+        ] {
+            let mut msg = json!({"role": role, "content": content.clone(), "content_blocks": extra.clone()});
+            adopt_content_blocks(&mut msg, role);
+            assert_eq!(msg["content"], if adopted { extra } else { content }, "{role}");
+        }
     }
 
     #[test]

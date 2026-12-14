@@ -125,6 +125,9 @@ impl DialectKind {
     }
 }
 
+/// Head of the DeepSeek-V4.1 tool block up to the tool schemas.
+pub const DEEPSEEK41_TOOLS_HEAD: &str = "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n";
+
 /// Dedicated control-token IDs of one tokenizer. Ordinary BPE pieces that spell the same
 /// text never match these IDs, which is what keeps code samples such as a literal
 /// `<tool_call>` in a reply from opening a call.
@@ -155,6 +158,52 @@ pub struct ControlIds {
     pub inkling2: Option<Inkling2ControlIds>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vision: Option<VisionControlIds>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deepseek41: Option<DeepSeek41ControlIds>,
+}
+
+/// DeepSeek-V4.1 grounding markers. The assistant may generate them, so only assistant text
+/// and tool call arguments encode them as their IDs. The order follows the official encoder.
+pub const DEEPSEEK41_GROUNDING_TOKENS: [&str; 8] = [
+    "<｜/polygon｜>",
+    "<｜polygon｜>",
+    "<｜/point｜>",
+    "<｜point｜>",
+    "<｜/box｜>",
+    "<｜box｜>",
+    "<｜/ref｜>",
+    "<｜ref｜>",
+];
+
+/// Split `text` at DeepSeek-V4.1 grounding markers. `emit` gets each run of plain text with
+/// `None` and each marker with its index in [`DEEPSEEK41_GROUNDING_TOKENS`].
+pub fn split_deepseek41_grounding(text: &str, mut emit: impl FnMut(&str, Option<usize>)) {
+    let mut done = 0;
+    for (at, _) in text.match_indices("<｜") {
+        if at < done {
+            continue;
+        }
+        let Some(index) = DEEPSEEK41_GROUNDING_TOKENS.iter().position(|token| text[at..].starts_with(token)) else {
+            continue;
+        };
+        if at > done {
+            emit(&text[done..at], None);
+        }
+        let end = at + DEEPSEEK41_GROUNDING_TOKENS[index].len();
+        emit(&text[at..end], Some(index));
+        done = end;
+    }
+    if done < text.len() {
+        emit(&text[done..], None);
+    }
+}
+
+/// DeepSeek-V4.1 IDs that the template spells inside text: `｜DSML｜` and the grounding
+/// markers. A tokenizer without one of them renders that spelling as text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeepSeek41ControlIds {
+    pub dsml: Option<u32>,
+    pub grounding: [Option<u32>; 8],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,6 +327,7 @@ impl ControlIds {
             stop: stop_vec,
             inkling2: None,
             vision: None,
+            deepseek41: None,
         };
         match kind {
             DialectKind::Qwen4 | DialectKind::Qwen38 => {
@@ -314,6 +364,10 @@ impl ControlIds {
                         .ok_or_else(|| error("tokenizer lacks control token <｜end▁of▁sentence｜>"))?,
                 );
                 ids.prompt_prefix = vec![need("<｜begin▁of▁sentence｜>")?];
+                ids.deepseek41 = Some(DeepSeek41ControlIds {
+                    dsml: lookup("｜DSML｜"),
+                    grounding: DEEPSEEK41_GROUNDING_TOKENS.map(&lookup),
+                });
             }
             DialectKind::Bailing => {
                 ids.arg_key_open = lookup("<arg_key>");
@@ -936,7 +990,7 @@ impl Dialect {
                 out.ctrl(self.ids.tool_close);
             }
             DialectKind::DeepSeek41 => {
-                out.text("## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n");
+                self.ds41_template(out, DEEPSEEK41_TOOLS_HEAD);
                 for (i, tool) in tools.iter().enumerate() {
                     if i > 0 {
                         out.text("\n");
@@ -1001,13 +1055,47 @@ impl Dialect {
         }
     }
 
+    /// Render template text whose `｜DSML｜`, `<think>` and `</think>` spellings are control
+    /// tokens in the official encoder.
+    fn ds41_template(&self, out: &mut Pieces<'_>, text: &str) {
+        let dsml = self.ids.deepseek41.and_then(|ids| ids.dsml);
+        let mut rest = text;
+        while !rest.is_empty() {
+            let next = [("｜DSML｜", dsml), ("<think>", Some(self.ids.think_open)), ("</think>", Some(self.ids.think_close))]
+                .into_iter()
+                .filter_map(|(spelling, id)| rest.find(spelling).map(|at| (at, spelling, id)))
+                .min_by_key(|&(at, _, _)| at);
+            let Some((at, spelling, id)) = next else {
+                out.text(rest);
+                break;
+            };
+            out.text(&rest[..at]);
+            Self::ctrl_or_text(out, id, spelling);
+            rest = &rest[at + spelling.len()..];
+        }
+    }
+
+    /// Assistant text: grounding markers it may generate keep their IDs, everything else is text.
+    fn ds41_assistant_text(&self, out: &mut Pieces<'_>, text: &str) {
+        let Some(ids) = self.ids.deepseek41 else {
+            out.text(text);
+            return;
+        };
+        split_deepseek41_grounding(text, |piece, marker| match marker {
+            Some(index) => Self::ctrl_or_text(out, ids.grounding[index], piece),
+            None => out.text(piece),
+        });
+    }
+
     fn dsml_invoke(&self, out: &mut Pieces<'_>, call: &ToolCallItem) -> Result<(), DialectError> {
         let value: Value = serde_json::from_str(&call.arguments_json)
             .map_err(|e| error(format!("tool call {} arguments: {e}", call.call_id)))?;
         let args = value.as_object().ok_or_else(|| error("tool arguments must be a JSON object"))?;
         let mut keys: Vec<&String> = args.keys().collect();
         keys.sort();
-        out.text(&format!("<｜DSML｜ invoke name=\"{}\">\n", call.name));
+        self.ds41_template(out, "<｜DSML｜ invoke name=\"");
+        out.text(&call.name);
+        out.text("\">\n");
         for (i, key) in keys.iter().enumerate() {
             if i > 0 {
                 out.text("\n");
@@ -1017,11 +1105,13 @@ impl Dialect {
                 Value::String(text) => ("true", text.clone()),
                 other => ("false", template_json(other)),
             };
-            out.text(&format!(
-                "<｜DSML｜ parameter name=\"{key}\" string=\"{is_str}\">{rendered}</｜DSML｜ parameter>"
-            ));
+            self.ds41_template(out, "<｜DSML｜ parameter name=\"");
+            self.ds41_assistant_text(out, key);
+            out.text(&format!("\" string=\"{is_str}\">"));
+            self.ds41_assistant_text(out, &rendered);
+            self.ds41_template(out, "</｜DSML｜ parameter>");
         }
-        out.text("\n</｜DSML｜ invoke>");
+        self.ds41_template(out, "\n</｜DSML｜ invoke>");
         Ok(())
     }
 
@@ -1034,9 +1124,9 @@ impl Dialect {
             return Ok(());
         }
         if self.kind == DialectKind::DeepSeek41 {
-            out.text("<｜DSML｜ calls>\n");
+            self.ds41_template(out, "<｜DSML｜ calls>\n");
             self.dsml_invoke(out, call)?;
-            out.text("\n</｜DSML｜ calls>");
+            self.ds41_template(out, "\n</｜DSML｜ calls>");
             return Ok(());
         }
         let value: Value = serde_json::from_str(&call.arguments_json)
@@ -1343,7 +1433,12 @@ impl Dialect {
                 }
                 HistoryItem::Assistant(turn) => {
                     let after_last_user = last_user.is_none_or(|user| i > user);
-                    let retention = self.retention(options.history_reasoning, after_last_user);
+                    // The chat-mode template renders no reasoning for any assistant turn.
+                    let retention = if self.kind == DialectKind::DeepSeek41 && !ds_thinking {
+                        ThinkingRetention::Drop
+                    } else {
+                        self.retention(options.history_reasoning, after_last_user)
+                    };
                     plan.retention.push(retention);
                     if self.assistant(&mut out, turn, retention)? {
                         plan.replayed_turns += 1;
@@ -1963,19 +2058,20 @@ impl Dialect {
         if self.kind == DialectKind::Qwen38 && kept {
             out.text("\n\n");
         }
-        out.text(content);
         if self.kind == DialectKind::DeepSeek41 {
+            self.ds41_assistant_text(out, content);
             if !turn.tool_calls.is_empty() {
-                out.text("\n\n<｜DSML｜ calls>\n");
+                self.ds41_template(out, "\n\n<｜DSML｜ calls>\n");
                 for (i, call) in turn.tool_calls.iter().enumerate() {
                     if i > 0 {
                         out.text("\n");
                     }
                     self.dsml_invoke(out, call)?;
                 }
-                out.text("\n</｜DSML｜ calls>");
+                self.ds41_template(out, "\n</｜DSML｜ calls>");
             }
         } else {
+            out.text(content);
             for (i, call) in turn.tool_calls.iter().enumerate() {
                 if self.kind == DialectKind::Qwen38 {
                     if i > 0 {
@@ -2008,6 +2104,8 @@ impl Dialect {
             out.text("\n");
             out.text(text.trim_matches('\n'));
             out.text("\n");
+        } else if self.kind == DialectKind::DeepSeek41 {
+            self.ds41_assistant_text(out, text);
         } else {
             out.text(text);
         }

@@ -116,20 +116,9 @@ mod tokenizer {
                 }
                 return Ok(ids);
             }
-            if let ChatTemplate::DeepSeek41 = self.template {
-                let rendered = render_deepseek41_1017(messages, None, Some(thinking), None, true, true)?;
-                let recognize_special = matches!(self.tokenizer, ChatTokenizer::Tiktoken(_));
-                let mut tokens = self
-                    .tokenizer
-                    .encode(&rendered, recognize_special)?
-                    .get_ids()
-                    .to_vec();
-                if let Some(bos_id) = self.tokenizer.token_to_id("<｜begin▁of▁sentence｜>") {
-                    while tokens.len() >= 2 && tokens[0] == bos_id && tokens[1] == bos_id {
-                        tokens.remove(0);
-                    }
-                }
-                return Ok(tokens);
+            if self.is_deepseek41 && matches!(self.template, ChatTemplate::DeepSeek41 | ChatTemplate::Jinja(..)) {
+                let rendered = render_deepseek41(messages, None, Some(thinking), None, true, true)?;
+                return self.encode_deepseek41_prompt(&rendered);
             }
             let ChatTemplate::Jinja(template, path) = &self.template else {
                 unreachable!()
@@ -170,6 +159,7 @@ mod tokenizer {
             gguf_tokens: None,
             is_deepseek41: false,
             inkling2_ordinary: None,
+            deepseek41_literal: None,
         };
         let messages = [
             json!({"role":"system","content":"Fixture instructions"}),
@@ -7857,13 +7847,14 @@ mod multimodal_tests {
             assert_eq!(err.code, "invalid_request");
         }
 
-        // 5. Pure-text literal <｜deepseek_image｜> succeeds without 400 drift.
-        assert!(native
+        // 5. Pure-text literal <｜deepseek_image｜> succeeds without 400 drift and adds no image token.
+        let literal = native
             .render(&req(json!([{
                 "role": "user",
                 "content": "reading source <｜deepseek_image｜> ok"
-            }])))
-            .is_ok());
+            }])));
+        assert!(literal.is_ok());
+        assert_eq!(literal.unwrap().ids.iter().filter(|&&id| id == 250).count(), 0);
     }
 
     #[test]
