@@ -1592,6 +1592,7 @@ fn failed_prompt_restores_draft_attachments_and_reuses_op_id_until_acked() {
         member: None,
         jobs: Vec::new(),
         review: None,
+        turn_summaries: Vec::new(),
     });
 
     app.dispatch_ui_event(UiEvent::ComposerInput {
@@ -1842,6 +1843,7 @@ fn plugin_trust_tombstone_closes_pending_trust_dialog_and_clears_capsule() {
         member: None,
         jobs: Vec::new(),
         review: None,
+        turn_summaries: Vec::new(),
     });
 
     assert!(app.dialogs.is_open());
@@ -1951,6 +1953,7 @@ fn load_path_snapshot_reprompts_untrusted_plugins_after_dialog_reset() {
         member: None,
         jobs: Vec::new(),
         review: None,
+        turn_summaries: Vec::new(),
     };
 
     let mut app = VfWebApp::new(ThemeMode::Dark, false);
@@ -3025,6 +3028,8 @@ fn signout_keeps_draft_and_fences_stream() {
                 call_node_id: None,
                 call_id: None,
                 body: "Stale event from old stream".to_owned(),
+                body_bytes: None,
+                body_truncated: false,
                 meta: None,
                 blobs: Vec::new(),
                 created_ms: 3000,
@@ -3389,6 +3394,7 @@ fn approval_request_fills_the_session_rule_and_sends_allow_in_session() {
         member: None,
         jobs: Vec::new(),
         review: None,
+        turn_summaries: Vec::new(),
     });
     let rule = vf_harness_proto::events::SessionRuleView {
         id: "cmd:cargo test".to_owned(),
@@ -4873,6 +4879,8 @@ fn plan_card_projection_implement_and_rewind_restoration() {
                 call_node_id: None,
                 call_id: None,
                 body: "Plan the change".to_owned(),
+                body_bytes: None,
+                body_truncated: false,
                 meta: None,
                 created_ms: 100,
                 blobs: Vec::new(),
@@ -4886,6 +4894,8 @@ fn plan_card_projection_implement_and_rewind_restoration() {
                 call_node_id: None,
                 call_id: Some("c-plan".to_owned()),
                 body: "{}".to_owned(),
+                body_bytes: None,
+                body_truncated: false,
                 meta: Some(serde_json::json!({ "tool": "update_plan" })),
                 created_ms: 110,
                 blobs: Vec::new(),
@@ -4899,6 +4909,8 @@ fn plan_card_projection_implement_and_rewind_restoration() {
                 call_node_id: Some(2),
                 call_id: Some("c-plan".to_owned()),
                 body: "ok".to_owned(),
+                body_bytes: None,
+                body_truncated: false,
                 meta: Some(plan_meta),
                 created_ms: 120,
                 blobs: Vec::new(),
@@ -4934,6 +4946,7 @@ fn plan_card_projection_implement_and_rewind_restoration() {
         member: None,
         jobs: Vec::new(),
         review: None,
+        turn_summaries: Vec::new(),
     });
     assert!(app.state.plan_is_pending());
 
@@ -4999,6 +5012,8 @@ fn plan_card_projection_implement_and_rewind_restoration() {
                 call_node_id: None,
                 call_id: None,
                 body: "Implement the plan.".to_owned(),
+                body_bytes: None,
+                body_truncated: false,
                 meta: Some(serde_json::json!({ "plan_action": "implement" })),
                 created_ms: 200,
                 blobs: Vec::new(),
@@ -5122,6 +5137,7 @@ fn ask_user_keyboard_and_slash_plan_flows() {
         member: None,
         jobs: Vec::new(),
         review: None,
+        turn_summaries: Vec::new(),
     });
 
     // Pending `ask_user` triggers AwayMark::Waiting (`●`).
@@ -5243,6 +5259,7 @@ fn ask_user_escape_blur_no_stop_and_allow_custom_send_state() {
         member: None,
         jobs: Vec::new(),
         review: None,
+        turn_summaries: Vec::new(),
     });
 
     // Directly shows "Answer" placeholder when allow_custom is true.

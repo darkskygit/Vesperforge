@@ -19,6 +19,7 @@ use vf_harness_proto::rollback::{
 };
 use vf_harness_proto::tree::{
     Branch, ExecClass, ExecRecord, ExecStatus, Node, NodeKind, SessionAddr, SessionMeta,
+    TurnSummary,
 };
 use vf_harness_proto::view::{PluginView, Tone, ViewSlot, validate_view_spec, validate_view_title};
 
@@ -415,6 +416,9 @@ pub struct PathSnapshot {
     /// The latest review of the branch.
     #[serde(default)]
     pub review: Option<vf_harness_proto::review::ReviewView>,
+    /// Per-turn telemetry and file change summaries along this branch path.
+    #[serde(default)]
+    pub turn_summaries: Vec<TurnSummary>,
 }
 
 /// Read-only metadata for inspecting a single team member session.
@@ -2966,6 +2970,7 @@ impl ClientState {
                     self.review = Some(review);
                 }
             }
+            ServerEvent::TreeUpdated { .. } => {}
             ServerEvent::PlanUpdated {
                 session_uid,
                 branch_id,
@@ -4918,6 +4923,8 @@ mod tests {
             call_node_id: None,
             call_id: None,
             body: body.to_owned(),
+            body_bytes: None,
+            body_truncated: false,
             meta: None,
             blobs: Vec::new(),
             created_ms: id * 1000,
@@ -5259,6 +5266,7 @@ mod tests {
             member: None,
             jobs: Vec::new(),
             review: None,
+            turn_summaries: Vec::new(),
         });
         assert_eq!(
             st.active_runs.get("main").map(|r| r.phase),
@@ -5497,6 +5505,7 @@ mod tests {
             member: None,
             jobs: Vec::new(),
             review: None,
+            turn_summaries: Vec::new(),
         });
 
         st.apply_server_event(ServerEventEnvelope {
@@ -5513,6 +5522,8 @@ mod tests {
                     call_node_id: None,
                     call_id: Some("c1".to_owned()),
                     body: "{\"command\":\"false\"}".to_owned(),
+                    body_bytes: None,
+                    body_truncated: false,
                     meta: Some(json!({ "tool": "bash", "args": { "command": "false" } })),
                     blobs: Vec::new(),
                     created_ms: 100,
@@ -5574,6 +5585,8 @@ mod tests {
                     call_node_id: Some(2),
                     call_id: Some("c1".to_owned()),
                     body: "\n[stderr]\nboom\n[exit 2]".to_owned(),
+                    body_bytes: None,
+                    body_truncated: false,
                     meta: Some(json!({ "tool": "bash", "is_error": true })),
                     blobs: Vec::new(),
                     created_ms: 101,
@@ -5687,6 +5700,7 @@ mod tests {
             member: None,
             jobs: Vec::new(),
             review: None,
+            turn_summaries: Vec::new(),
         });
 
         let view_json = json!({"id": "bar", "title": "Bar", "spec": {

@@ -6,7 +6,7 @@ use crate::layout::StageLayoutRef;
 use crate::plan::{AskUserAnswer, AskUserRequest, PlanSnapshot};
 use crate::review::ReviewView;
 use crate::rollback::{FileRollbackOutcomeEntry, FileRollbackSelection};
-use crate::tree::{ExecStatus, Node, OpId, SessionAddr};
+use crate::tree::{ExecStatus, Node, OpId, SessionAddr, TurnSiblingsUpdate, TurnSummary};
 
 /// Lifecycle state reported for a fenced run on a branch.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -196,6 +196,17 @@ pub enum ServerEvent {
         session_uid: String,
         branch_id: String,
         review: ReviewView,
+    },
+    /// The session causal tree structure or a node bookmark changed. Clients invalidate cached
+    /// tree views when `tree_rev` advances, and apply incremental sibling or turn summary updates
+    /// without reloading the page.
+    TreeUpdated {
+        session_uid: String,
+        tree_rev: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        updated_siblings: Vec<TurnSiblingsUpdate>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_summary: Option<TurnSummary>,
     },
     Error {
         code: String,
@@ -523,6 +534,14 @@ pub enum KernelCommand {
         question: String,
         answer: String,
     },
+    /// Sets or clears a bookmark label on any immutable session node without mutating the node row.
+    LabelNode {
+        session_uid: String,
+        op: OpId,
+        node_id: i64,
+        #[serde(default)]
+        label: Option<String>,
+    },
 }
 
 /// A side question about a branch. It never writes the branch.
@@ -732,6 +751,8 @@ mod tests {
                     call_node_id: None,
                     call_id: None,
                     body: "done".to_owned(),
+                    body_bytes: None,
+                    body_truncated: false,
                     meta: None,
                     blobs: Vec::new(),
                     created_ms: 100,

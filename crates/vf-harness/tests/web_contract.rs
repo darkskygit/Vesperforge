@@ -139,6 +139,54 @@ const ROUTES: &[ExpectedRoute] = routes![
     (
         "mod",
         "GET",
+        "/v1/sessions/{session}/tree",
+        "session_tree",
+        "/v1/sessions/s/tree",
+        Always
+    ),
+    (
+        "mod",
+        "GET",
+        "/v1/sessions/{session}/tree/preview",
+        "tree_preview",
+        "/v1/sessions/s/tree/preview",
+        Always
+    ),
+    (
+        "mod",
+        "POST",
+        "/v1/sessions/{session}/tree/navigate",
+        "navigate_tree",
+        "/v1/sessions/s/tree/navigate",
+        Always
+    ),
+    (
+        "mod",
+        "PUT",
+        "/v1/sessions/{session}/nodes/{node}/label",
+        "label_node",
+        "/v1/sessions/s/nodes/1/label",
+        Always
+    ),
+    (
+        "mod",
+        "GET",
+        "/v1/sessions/{session}/nodes/{node}/raw",
+        "node_raw_body",
+        "/v1/sessions/s/nodes/1/raw",
+        Always
+    ),
+    (
+        "mod",
+        "GET",
+        "/v1/sessions/{session}/turns/{turn_node_id}",
+        "session_turn_detail",
+        "/v1/sessions/s/turns/1",
+        Always
+    ),
+    (
+        "mod",
+        "GET",
         "/v1/sessions/{session}/diff",
         "session_diff",
         "/v1/sessions/s/diff",
@@ -214,6 +262,14 @@ const ROUTES: &[ExpectedRoute] = routes![
         "/v1/sessions/{session}/branches/{branch}",
         "snapshot",
         "/v1/sessions/s/branches/b",
+        Always
+    ),
+    (
+        "mod",
+        "GET",
+        "/v1/sessions/{session}/branches/{branch}/turns/{turn_node_id}",
+        "turn_detail",
+        "/v1/sessions/s/branches/b/turns/1",
         Always
     ),
     (
@@ -528,7 +584,7 @@ impl RouteScan<'_> {
             _ => panic!("expected a direct method router on {path}"),
         };
         assert!(
-            matches!(name.as_str(), "get" | "post" | "delete" | "patch"),
+            matches!(name.as_str(), "get" | "post" | "put" | "delete" | "patch"),
             "unknown method {name} on {path}"
         );
         assert_eq!(args.len(), 1, "expected one handler for {name} on {path}");
@@ -903,6 +959,7 @@ fn command_variant(command: &KernelCommand) -> &'static str {
         KernelCommand::SetExternalInbox { .. } => "SetExternalInbox",
         KernelCommand::CopyPath { .. } => "CopyPath",
         KernelCommand::KeepBtw { .. } => "KeepBtw",
+        KernelCommand::LabelNode { .. } => "LabelNode",
     }
 }
 
@@ -996,6 +1053,11 @@ fn command_examples_cover_every_kernel_variant_and_wire_name() {
             "KeepBtw",
             "keep_btw",
             json!({"addr": addr, "op": "keep", "anchor_head": 4, "name": "aside", "question": "why?", "answer": "because"}),
+        ),
+        (
+            "LabelNode",
+            "label_node",
+            json!({"session_uid": "s", "op": "label", "node_id": 4, "label": "checkpoint"}),
         ),
     ];
     let mut covered = BTreeSet::new();

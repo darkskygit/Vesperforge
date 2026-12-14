@@ -33,6 +33,7 @@ const MEMBER_ROWS: &[(&str, &str)] = &[
     ("session_kv", "{row}.session_id"),
     ("session_plugin_disabled", "{row}.session_id"),
     ("background_job", "{row}.session_id"),
+    ("node_label", "{row}.session_id"),
 ];
 
 /// Triggers that depend on the write protocol, as `(name, sql)`. The SQL matches the text SQLite
@@ -116,7 +117,13 @@ CREATE TABLE IF NOT EXISTS generation (
     tokens_in       INTEGER,
     tokens_out      INTEGER,
     cache_read      INTEGER,
-    cache_write     INTEGER
+    cache_write     INTEGER,
+    ttft_ms         INTEGER,
+    prefill_tokens  INTEGER,
+    prefill_ms      INTEGER,
+    decode_ms       INTEGER,
+    duration_ms     INTEGER,
+    effort          TEXT
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS node (
@@ -149,6 +156,14 @@ CREATE TABLE IF NOT EXISTS branch (
     updated_ms      INTEGER NOT NULL,
     PRIMARY KEY (session_id, id)
 ) STRICT;
+
+CREATE TABLE IF NOT EXISTS node_label (
+    session_id      INTEGER NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+    node_id         INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
+    label           TEXT NOT NULL,
+    updated_ms      INTEGER NOT NULL,
+    PRIMARY KEY (session_id, node_id)
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS provider_opaque (
     node_id         INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
@@ -654,6 +669,18 @@ pub fn ensure_schema(conn: &mut Connection, lock: &ProcLock) -> Result<(), Kerne
             }
             if !has_column(tx, "run", "started_ms")? {
                 tx.execute_batch("ALTER TABLE run ADD COLUMN started_ms INTEGER")?;
+            }
+            for (col, ty) in [
+                ("ttft_ms", "INTEGER"),
+                ("prefill_tokens", "INTEGER"),
+                ("prefill_ms", "INTEGER"),
+                ("decode_ms", "INTEGER"),
+                ("duration_ms", "INTEGER"),
+                ("effort", "TEXT"),
+            ] {
+                if !has_column(tx, "generation", col)? {
+                    tx.execute_batch(&format!("ALTER TABLE generation ADD COLUMN {col} {ty}"))?;
+                }
             }
             for (name, sql) in protocol_triggers() {
                 let stored: Option<String> = tx

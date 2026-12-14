@@ -129,11 +129,42 @@ struct Draft {
     first_output: Option<Instant>,
 }
 
+/// Timing metrics captured for one model generation step.
+#[derive(Clone, Copy, Debug, Default)]
+struct StepTiming {
+    ttft_ms: Option<u64>,
+    prefill_tokens: Option<u64>,
+    prefill_ms: Option<u64>,
+    decode_ms: Option<u64>,
+    duration_ms: Option<u64>,
+}
+
 impl Draft {
     fn sent_now() -> Self {
         Self {
             sent: Some(Instant::now()),
             ..Self::default()
+        }
+    }
+
+    fn step_timing(&self, usage: &Usage) -> StepTiming {
+        let ttft_ms = self.sent.zip(self.first_output).map(|(sent, first)| {
+            u64::try_from(first.saturating_duration_since(sent).as_millis()).unwrap_or(u64::MAX)
+        });
+        let decode_ms = usage.decode_ms.or_else(|| {
+            self.first_output.map(|first| {
+                u64::try_from(first.elapsed().as_millis()).unwrap_or(u64::MAX)
+            })
+        });
+        let duration_ms = self
+            .sent
+            .map(|sent| u64::try_from(sent.elapsed().as_millis()).unwrap_or(u64::MAX));
+        StepTiming {
+            ttft_ms,
+            prefill_tokens: usage.prefill_tokens,
+            prefill_ms: usage.prefill_ms,
+            decode_ms,
+            duration_ms,
         }
     }
 
@@ -779,12 +810,23 @@ async fn step_loop(
                     kind: err.kind,
                     message: err.message,
                 })?;
-                let (thought_ms, reply_meta) = {
+                let (thought_ms, reply_meta, step_timing) = {
                     let d = lock(&draft);
-                    (d.thought_ms(), d.reply_meta(&turn.usage))
+                    (
+                        d.thought_ms(),
+                        d.reply_meta(&turn.usage),
+                        d.step_timing(&turn.usage),
+                    )
                 };
-                let (committed, fenced) =
-                    kernel.commit_turn(addr, start, &snap, &turn, thought_ms, reply_meta)?;
+                let (committed, fenced) = kernel.commit_turn(
+                    addr,
+                    start,
+                    &snap,
+                    &turn,
+                    thought_ms,
+                    reply_meta,
+                    step_timing,
+                )?;
                 if let Some(hold) = hold {
                     estimate = hold.settle(budget::spent_tokens(&turn.usage));
                 }
@@ -2690,6 +2732,37 @@ impl SessionKernel {
                     &mut envs,
                 )?;
             }
+            let b = tree::branch(tx, start.session_id, addr)?;
+            let turn_summary = tree::latest_turn_summary(
+                tx,
+                start.session_id,
+                &addr.session,
+                &addr.branch,
+                b.head,
+            )?;
+            let updated_siblings = tree::siblings_updates_for_head(
+                tx,
+                start.session_id,
+                &addr.session,
+                &addr.branch,
+                b.head,
+            )?;
+            if turn_summary.is_some() || !updated_siblings.is_empty() {
+                let tree_rev = tree::last_seq(tx, start.session_id, &addr.branch)? + 1;
+                envs.push(tree::log(
+                    tx,
+                    start.session_id,
+                    None,
+                    addr,
+                    Some(start.run_id),
+                    ServerEvent::TreeUpdated {
+                        session_uid: addr.session.clone(),
+                        tree_rev,
+                        updated_siblings,
+                        turn_summary,
+                    },
+                )?);
+            }
             envs.extend(self.close_run(tx, addr, start.run_id, start.epoch, "done", None)?);
             let title_claim = if is_root {
                 match self.claim_title_in_tx(tx, addr, start.session_id) {
@@ -2708,6 +2781,7 @@ impl SessionKernel {
         Ok(finish)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn commit_turn(
         &self,
         addr: &SessionAddr,
@@ -2716,13 +2790,16 @@ impl SessionKernel {
         turn: &ModelTurn,
         thought_ms: Option<u64>,
         reply_meta: Option<Value>,
+        timing: StepTiming,
     ) -> Result<(Vec<(i64, ToolCallReq)>, bool), KernelError> {
         let family = self.inner.model.family().to_owned();
+        let effort = start.selection.as_ref().map(|s| s.effort.as_str());
         let (calls, fenced, envs) = self.write(|tx| {
             tx.execute(
                 "INSERT INTO generation (session_id, registry_rev, provider, protocol, model, response_id,
-                     tokens_in, tokens_out, cache_read, cache_write)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                     tokens_in, tokens_out, cache_read, cache_write,
+                     ttft_ms, prefill_tokens, prefill_ms, decode_ms, duration_ms, effort)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
                     start.session_id,
                     i64::try_from(snap.rev).unwrap_or(i64::MAX),
@@ -2734,26 +2811,52 @@ impl SessionKernel {
                     turn.usage.output.and_then(|v| i64::try_from(v).ok()),
                     turn.usage.cache_read.and_then(|v| i64::try_from(v).ok()),
                     turn.usage.cache_write.and_then(|v| i64::try_from(v).ok()),
+                    timing.ttft_ms.and_then(|v| i64::try_from(v).ok()),
+                    timing.prefill_tokens.and_then(|v| i64::try_from(v).ok()),
+                    timing.prefill_ms.and_then(|v| i64::try_from(v).ok()),
+                    timing.decode_ms.and_then(|v| i64::try_from(v).ok()),
+                    timing.duration_ms.and_then(|v| i64::try_from(v).ok()),
+                    effort,
                 ],
             )?;
             let gen_id = Some(tx.last_insert_rowid());
             let mut nodes = Vec::new();
             let has_reasoning = !turn.reasoning.is_empty() || turn.opaque.is_some();
+            let emit_assistant = !turn.text.is_empty() || (turn.tool_calls.is_empty() && !has_reasoning);
+            let mut pending_reply_meta = reply_meta;
             if has_reasoning {
-                let meta = thought_ms.map(|ms| json!({ "duration_ms": ms }));
+                let mut meta = serde_json::Map::new();
+                if let Some(ms) = thought_ms {
+                    meta.insert("duration_ms".to_owned(), json!(ms));
+                }
+                if !emit_assistant
+                    && let Some(Value::Object(reply)) = pending_reply_meta.take()
+                {
+                    for (k, v) in reply {
+                        meta.entry(k).or_insert(v);
+                    }
+                }
+                let meta = (!meta.is_empty()).then_some(Value::Object(meta));
                 nodes.push((NodeKind::Reasoning, gen_id, None, None, turn.reasoning.clone(), meta));
             }
-            if !turn.text.is_empty() || (turn.tool_calls.is_empty() && !has_reasoning) {
-                nodes.push((NodeKind::Assistant, gen_id, None, None, turn.text.clone(), reply_meta));
+            if emit_assistant {
+                nodes.push((NodeKind::Assistant, gen_id, None, None, turn.text.clone(), pending_reply_meta.take()));
             }
             for call in &turn.tool_calls {
+                let mut meta = serde_json::Map::new();
+                meta.insert("tool".to_owned(), json!(call.name));
+                meta.insert("args".to_owned(), call.args.clone());
+                meta.insert("thought".to_owned(), json!(call.thought));
+                if let Some(Value::Object(reply)) = pending_reply_meta.take() {
+                    meta.insert("reply_meta".to_owned(), Value::Object(reply));
+                }
                 nodes.push((
                     NodeKind::ToolCall,
                     gen_id,
                     None,
                     Some(call.call_id.clone()),
                     call.args.to_string(),
-                    Some(json!({ "tool": call.name, "args": call.args, "thought": call.thought })),
+                    Some(Value::Object(meta)),
                 ));
             }
             let mut envs = Vec::new();
@@ -3235,13 +3338,43 @@ impl SessionKernel {
             if let Some(ms) = ran_ms {
                 meta["duration_ms"] = Value::from(ms);
             }
-            if let Some(rule) = lock(&self.inner.rule_hits).remove(&call_node) {
-                meta["approved_by_rule"] = Value::String(rule);
+            let rule_hit = lock(&self.inner.rule_hits).remove(&call_node);
+            if let Some(rule) = &rule_hit {
+                meta["approved_by_rule"] = Value::String(rule.clone());
             }
-            // A client shows a plan mode block apart from a failure. The model still reads an
-            // error.
-            if lock(&self.inner.plan_blocks).remove(&call_node) {
+            let plan_blocked = lock(&self.inner.plan_blocks).remove(&call_node);
+            if plan_blocked {
                 meta["policy_blocked"] = Value::String("plan".to_owned());
+            }
+            let human_approved = lock(&self.inner.human_approved).remove(&call_node);
+            let approval_source = if plan_blocked {
+                vf_harness_proto::tree::ToolApprovalSource::BlockedInPlan
+            } else if state == ExecStatus::Denied {
+                vf_harness_proto::tree::ToolApprovalSource::Denied
+            } else if let Some(rule) = rule_hit {
+                vf_harness_proto::tree::ToolApprovalSource::AllowedByRule { rule }
+            } else if human_approved {
+                vf_harness_proto::tree::ToolApprovalSource::ApprovedOnce
+            } else {
+                vf_harness_proto::tree::ToolApprovalSource::Auto
+            };
+            if let Ok(val) = serde_json::to_value(&approval_source) {
+                meta["approval_source"] = val;
+            }
+            if call.name == "bash" {
+                let parsed_exit = details
+                    .get("exit_code")
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok())
+                    .or_else(|| {
+                        out.content
+                            .rsplit_once("[exit ")
+                            .and_then(|(_, rest)| rest.strip_suffix(']'))
+                            .and_then(|code| code.trim().parse::<i32>().ok())
+                    });
+                if let Some(code) = parsed_exit {
+                    meta["exit_code"] = Value::from(code);
+                }
             }
             if details.as_object().is_some_and(|fields| !fields.is_empty()) {
                 meta["ui_details"] = details;

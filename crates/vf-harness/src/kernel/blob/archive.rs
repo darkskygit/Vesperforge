@@ -58,6 +58,18 @@ struct Generation {
     tokens_out: Option<i64>,
     cache_read: Option<i64>,
     cache_write: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ttft_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prefill_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prefill_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decode_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
 }
 
 // A null node selects session scope. Keep SQL NULL distinct from the JSON text "null".
@@ -313,8 +325,9 @@ impl Manifest {
         for g in self.generations {
             tx.execute(
                 "INSERT INTO generation (session_id, registry_rev, provider, protocol, model,
-                        weights_digest, tokens_in, tokens_out, cache_read, cache_write)
-                        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                        weights_digest, tokens_in, tokens_out, cache_read, cache_write,
+                        ttft_ms, prefill_tokens, prefill_ms, decode_ms, duration_ms, effort)
+                        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
                 params![
                     session,
                     g.registry_rev,
@@ -325,7 +338,13 @@ impl Manifest {
                     g.tokens_in,
                     g.tokens_out,
                     g.cache_read,
-                    g.cache_write
+                    g.cache_write,
+                    g.ttft_ms,
+                    g.prefill_tokens,
+                    g.prefill_ms,
+                    g.decode_ms,
+                    g.duration_ms,
+                    g.effort
                 ],
             )?;
             gens.insert(g.id, tx.last_insert_rowid());
@@ -444,7 +463,8 @@ fn generations(conn: &Connection, session: i64) -> Result<Vec<Generation>, Kerne
     Ok(conn
         .prepare(
             "SELECT id, registry_rev, provider, protocol, model, weights_digest,
-                tokens_in, tokens_out, cache_read, cache_write
+                tokens_in, tokens_out, cache_read, cache_write,
+                ttft_ms, prefill_tokens, prefill_ms, decode_ms, duration_ms, effort
              FROM generation WHERE session_id = ?1 ORDER BY id",
         )?
         .query_map([session], |r| {
@@ -459,6 +479,12 @@ fn generations(conn: &Connection, session: i64) -> Result<Vec<Generation>, Kerne
                 tokens_out: r.get(7)?,
                 cache_read: r.get(8)?,
                 cache_write: r.get(9)?,
+                ttft_ms: r.get(10)?,
+                prefill_tokens: r.get(11)?,
+                prefill_ms: r.get(12)?,
+                decode_ms: r.get(13)?,
+                duration_ms: r.get(14)?,
+                effort: r.get(15)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?)

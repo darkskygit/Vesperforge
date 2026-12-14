@@ -1982,6 +1982,8 @@ mod tests {
             call_node_id: None,
             call_id: None,
             body: body.to_owned(),
+            body_bytes: None,
+            body_truncated: false,
             meta,
             blobs: Vec::new(),
             created_ms: 0,

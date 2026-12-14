@@ -26,11 +26,27 @@ const DIFF_LINES: u64 = 20_000;
 
 type SavedImage = Image<FileRollbackImage>;
 
-struct FileRange {
+pub(super) struct FileRange {
     before: SavedImage,
     after: SavedImage,
     calls: Vec<i64>,
     edited_between: bool,
+}
+
+/// Prepared safe rollback payload for `navigate_tree(restore_files: true)`, keeping all disk
+/// capture and settlement outside the SQLite write lock.
+pub(super) struct PreparedNavigateRollback {
+    pub workspace: PathBuf,
+    pub range: FileRollbackRange,
+    files: Vec<(String, FileRollbackChange)>,
+    writes: Vec<WritePlan>,
+    targets: Vec<FileIdentity>,
+}
+
+impl PreparedNavigateRollback {
+    pub(super) fn is_empty(&self) -> bool {
+        self.writes.is_empty()
+    }
 }
 
 pub(super) struct CachedPlan {
@@ -964,7 +980,7 @@ fn tool_summary(tool: &str, args: Option<&Value>) -> String {
     summary.chars().take(160).collect()
 }
 
-fn tracked_range(
+pub(super) fn tracked_range(
     conn: &Connection,
     root: &Path,
     nodes: &[Node],
@@ -1750,6 +1766,216 @@ impl SessionKernel {
     }
 }
 
+/// Computes read-only file restore counts and conflict status for `tree_preview` using the same
+/// `before_json`/`after_json` decoding and `NodeKind::FileRollback` folding as `file_rollback`.
+pub(super) fn preview_segment_files(
+    conn: &Connection,
+    root: &Path,
+    abandoned: &[Node],
+    target_after_lca: &[Node],
+) -> Result<(u64, u64, bool), KernelError> {
+    let (abandoned_files, _) = tracked_range(conn, root, abandoned)?;
+    let (target_files, _) = tracked_range(conn, root, target_after_lca)?;
+    let mut conflicted = 0u64;
+    for (rel_path, range) in &abandoned_files {
+        if matches!(range.before, Image::Unavailable) || target_files.contains_key(rel_path) {
+            conflicted += 1;
+            continue;
+        }
+        let on_disk = match fs_write::workspace_image(root, Path::new(rel_path)) {
+            Ok(img) => img.as_ref().map(FileImage::describe),
+            Err(_) => {
+                conflicted += 1;
+                continue;
+            }
+        };
+        let matches_after = match (&range.after, &on_disk) {
+            (Image::Present(expected), Some(actual)) => same_facts(expected, actual),
+            (Image::Missing, None) => true,
+            _ => false,
+        };
+        if !matches_after {
+            conflicted += 1;
+        }
+    }
+    Ok((
+        abandoned_files.len() as u64,
+        conflicted,
+        !target_files.is_empty(),
+    ))
+}
+
+impl SessionKernel {
+    /// Prepares safe file rollback write plans outside the SQLite write lock for
+    /// `navigate_tree(restore_files: true)`. Never treats `Image::Unavailable` as `Missing`.
+    pub(super) fn prepare_navigate_rollback(
+        &self,
+        workspace: &Path,
+        range: FileRollbackRange,
+        originals: BTreeMap<String, FileRange>,
+    ) -> Result<PreparedNavigateRollback, KernelError> {
+        let targets = rollback_targets(workspace, originals.keys());
+        let mut files = Vec::with_capacity(originals.len());
+        let mut writes = Vec::with_capacity(originals.len());
+        for (path, file_range) in originals {
+            let file_change = change(&file_range.before, &file_range.after);
+            files.push((path.clone(), file_change));
+            let mut initial = FileRollbackOutcomeEntry {
+                path: path.clone(),
+                outcome: FileRollbackOutcome::Kept,
+                saved_blob_hash: None,
+                error: None,
+                preserved: Vec::new(),
+            };
+            let mut replaced = None;
+            let mut error = None;
+            let choice;
+            if matches!(file_range.before, Image::Unavailable) {
+                choice = FileRollbackChoice::KeepCurrent;
+                initial.error = Some("no saved copy".to_owned());
+            } else {
+                match fs_write::workspace_image(workspace, Path::new(&path)) {
+                    Ok(on_disk) => {
+                        let facts = on_disk.as_ref().map(FileImage::describe);
+                        let already_restored = match (&file_range.before, &facts) {
+                            (Image::Present(before), Some(cur)) => same_facts(before, cur),
+                            (Image::Missing, None) => true,
+                            _ => false,
+                        };
+                        if already_restored {
+                            choice = FileRollbackChoice::KeepCurrent;
+                        } else {
+                            choice = FileRollbackChoice::RestoreBefore;
+                            initial.outcome = FileRollbackOutcome::Pending;
+                            if let Some(image) = on_disk {
+                                initial.saved_blob_hash = Some(
+                                    self.blobs()
+                                        .put(&image.bytes, "application/octet-stream")?,
+                                );
+                                replaced = facts;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        choice = FileRollbackChoice::RestoreBefore;
+                        initial.outcome = FileRollbackOutcome::Pending;
+                        error = Some(fs_write::error_code(&err));
+                    }
+                }
+            }
+            writes.push(WritePlan {
+                initial,
+                choice,
+                restore: file_range.before,
+                replaced,
+                error,
+            });
+        }
+        Ok(PreparedNavigateRollback {
+            workspace: workspace.to_path_buf(),
+            range,
+            files,
+            writes,
+            targets,
+        })
+    }
+
+    /// Validates workspace concurrency guards and records the `NodeKind::FileRollback` audit node
+    /// and `file_rollback_file` intent rows inside the caller's write transaction.
+    pub(super) fn commit_navigate_rollback_in_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        session_id: i64,
+        parent: Option<i64>,
+        prepared: &PreparedNavigateRollback,
+    ) -> Result<i64, KernelError> {
+        let (own_jobs, other_jobs) =
+            self.running_jobs_in_workspace(tx, session_id, &prepared.workspace)?;
+        if own_jobs > 0 || other_jobs > 0 {
+            return Err(rejected(
+                "background_job_running",
+                "stop running background jobs before rolling back files",
+            ));
+        }
+        if !workspace_runs(tx, &prepared.workspace, &prepared.targets)?.is_empty() {
+            return Err(run_active());
+        }
+        if rollback_intent_conflicts(tx, &prepared.workspace, &prepared.targets)? {
+            return Err(rejected(
+                "rollback_active",
+                "a file rollback is active in this workspace",
+            ));
+        }
+        let meta = FileRollbackMeta {
+            range: prepared.range.clone(),
+            plan_fp: String::new(),
+            files: prepared
+                .files
+                .iter()
+                .zip(&prepared.writes)
+                .map(|((path, change), write)| FileRollbackRecordFile {
+                    path: path.clone(),
+                    change: *change,
+                    choice: write.choice,
+                    saved_blob_hash: write.initial.saved_blob_hash.clone(),
+                })
+                .collect(),
+        };
+        let body = format!(
+            "File rollback through step {}.",
+            meta.range.first_step.saturating_sub(1) + meta.range.steps
+        );
+        let node_id = tree::insert_node(
+            tx,
+            session_id,
+            tree::NewNode {
+                parent,
+                gen_id: None,
+                kind: NodeKind::FileRollback,
+                call_node_id: None,
+                call_id: None,
+                body: &body,
+                meta: Some(json!(meta)),
+            },
+        )?;
+        for write in &prepared.writes {
+            let pending = write.initial.outcome == FileRollbackOutcome::Pending;
+            let outcome = outcome_name(write.initial.outcome);
+            tx.execute(
+                "INSERT INTO file_rollback_file (node_id, file_path, owner, workspace_root, state, outcome,
+                    initial_outcome, saved_blob_hash, updated_ms, restore_json, replaced_mode, lock_protocol)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    node_id,
+                    write.initial.path,
+                    self.inner.owner,
+                    prepared.workspace.to_string_lossy(),
+                    if pending { "intent" } else { "done" },
+                    (!pending).then_some(outcome),
+                    outcome,
+                    write.initial.saved_blob_hash,
+                    db::now_ms(),
+                    encode(&write.restore)?,
+                    write.replaced.as_ref().and_then(|image| image.mode),
+                    db::WRITE_LOCK_PROTOCOL
+                ],
+            )?;
+        }
+        Ok(node_id)
+    }
+
+    /// Settles disk writes for a committed navigation file rollback outside the SQLite write lock.
+    pub(super) async fn settle_navigate_rollback(
+        &self,
+        addr: &SessionAddr,
+        node_id: i64,
+        prepared: PreparedNavigateRollback,
+    ) -> Result<(), KernelError> {
+        self.settle_rollback(addr, node_id, &prepared.workspace, prepared.writes)
+            .await
+    }
+}
+
 fn initial_ack(
     conn: &Connection,
     env: &vf_harness_proto::events::Envelope,
@@ -1783,7 +2009,7 @@ fn initial_ack(
     })
 }
 
-fn diff_lines(from: &str, to: &str) -> Vec<FileRollbackDiffLine> {
+pub(super) fn diff_lines(from: &str, to: &str) -> Vec<FileRollbackDiffLine> {
     use FileRollbackDiffLine::*;
     let old: Vec<_> = from.split_inclusive('\n').collect();
     let new: Vec<_> = to.split_inclusive('\n').collect();

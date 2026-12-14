@@ -511,11 +511,20 @@ impl Conn {
                 env = events.next() => env,
                 Some(_) = asks.join_next(), if !asks.is_empty() => continue,
             };
-            let Some(env) = env else {
+            let Some(mut env) = env else {
                 return Err(rpc_error(SERVER_ERROR, "the event stream closed", None));
             };
             if env.run != Some(run) {
                 continue;
+            }
+            if let ServerEvent::NodeCommitted {
+                session_uid, node, ..
+            } = &mut env.ev
+                && node.body_truncated
+                && let Ok(full_body) = self.kernel.node_raw_body(session_uid, node.id)
+            {
+                node.body = full_body;
+                node.body_truncated = false;
             }
             for update in turn.updates(&env.ev) {
                 self.peer.notify("session/update", update);

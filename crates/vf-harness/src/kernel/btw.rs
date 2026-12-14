@@ -317,6 +317,8 @@ mod tests {
             call_node_id: call,
             call_id: None,
             body: String::new(),
+            body_bytes: None,
+            body_truncated: false,
             meta: None::<Value>,
             blobs: Vec::new(),
             created_ms: 0,

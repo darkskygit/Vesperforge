@@ -802,16 +802,19 @@ impl SessionKernel {
             Some(budget) if held.is_none() => self.teams().stream_turn(budget.team).await,
             _ => None,
         };
+        let started = std::time::Instant::now();
         let turn = call.await.map_err(|err| KernelError::Model {
             kind: err.kind,
             message: err.message,
         })?;
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).ok();
         let usage = &turn.usage;
         let gen_id = self.write(|tx| {
             tx.execute(
                 "INSERT INTO generation (session_id, registry_rev, provider, protocol, model,
-                     response_id, tokens_in, tokens_out, cache_read, cache_write)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                     response_id, tokens_in, tokens_out, cache_read, cache_write,
+                     prefill_tokens, prefill_ms, decode_ms, duration_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 rusqlite::params![
                     session,
                     i64::try_from(registry_rev).unwrap_or(i64::MAX),
@@ -823,6 +826,10 @@ impl SessionKernel {
                     usage.output.and_then(|v| i64::try_from(v).ok()),
                     usage.cache_read.and_then(|v| i64::try_from(v).ok()),
                     usage.cache_write.and_then(|v| i64::try_from(v).ok()),
+                    usage.prefill_tokens.and_then(|v| i64::try_from(v).ok()),
+                    usage.prefill_ms.and_then(|v| i64::try_from(v).ok()),
+                    usage.decode_ms.and_then(|v| i64::try_from(v).ok()),
+                    duration_ms.and_then(|v| i64::try_from(v).ok()),
                 ],
             )?;
             Ok(tx.last_insert_rowid())

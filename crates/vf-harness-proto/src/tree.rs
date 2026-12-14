@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::workspace::{GitFileDiff, GitFileStatus};
+
 /// Session-level metadata stored for a causal conversation tree.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionMeta {
@@ -121,6 +123,12 @@ pub struct BlobRef {
     pub image_size: Option<[u32; 2]>,
 }
 
+/// Maximum inline byte length kept for `NodeKind::ToolResult` bodies in a path snapshot.
+pub const SNAPSHOT_TOOL_RESULT_PREVIEW_BYTES: usize = 4 * 1024;
+
+/// Maximum inline byte length kept for raw tool output in a turn detail response.
+pub const TURN_DETAIL_RAW_OUTPUT_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+
 /// Immutable node entry in a session tree.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Node {
@@ -137,6 +145,10 @@ pub struct Node {
     pub call_id: Option<String>,
     #[serde(default)]
     pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub body_truncated: bool,
     #[serde(default)]
     pub meta: Option<Value>,
     #[serde(default)]
@@ -230,6 +242,307 @@ pub struct ExecRecord {
     pub receipt_recipe: Option<String>,
 }
 
+/// One sibling branch choice sharing the same parent node as a turn on the active path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiblingTurnRef {
+    pub turn_node_id: i64,
+    pub leaf_node_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
+}
+
+/// Updated sibling turn choices emitted when a fork, branch move, or new turn changes a branch point.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnSiblingsUpdate {
+    pub turn_node_id: i64,
+    pub siblings: Vec<SiblingTurnRef>,
+}
+
+/// Aggregated telemetry and change summary for one user turn on a branch path.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TurnSummary {
+    pub turn_node_id: i64,
+    pub tip_node_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Total prompt tokens across all model calls in this turn (`uncached_in + cache_read + cache_write`).
+    pub prompt_tokens: u64,
+    pub uncached_in: u64,
+    pub tokens_out: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    /// Time to first token of the first model call in this turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_tok_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_tok_s: Option<f64>,
+    pub duration_ms: u64,
+    pub tool_count: u32,
+    #[serde(default)]
+    pub changed_files: Vec<String>,
+    /// All sibling user turns sharing this turn's parent node, ordered by `turn_node_id ASC`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub siblings: Vec<SiblingTurnRef>,
+}
+
+/// Compact intra-turn skeleton item (`Assistant` or `ToolCall`) embedded in `TreeTurnNode`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeItemSkeleton {
+    pub node_id: i64,
+    pub kind: NodeKind,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bookmark_label: Option<String>,
+}
+
+/// Lightweight turn skeleton node in a full session causal tree view.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeTurnNode {
+    pub turn_node_id: i64,
+    pub tip_node_id: i64,
+    #[serde(default)]
+    pub parent_node_id: Option<i64>,
+    #[serde(default)]
+    pub user_parent_node_id: Option<i64>,
+    /// Zero-based turn nesting depth from the session root.
+    pub depth: u32,
+    #[serde(default)]
+    pub branch_ids: Vec<String>,
+    pub is_detached_tip: bool,
+    pub on_active_path: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bookmark_label: Option<String>,
+    pub prompt_preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reply_node_id: Option<i64>,
+    pub reply_preview: String,
+    #[serde(default)]
+    pub tool_names: Vec<String>,
+    #[serde(default)]
+    pub changed_files: Vec<String>,
+    /// Number of distinct model generations recorded in this turn. Zero means no generation ran yet.
+    pub steps: u32,
+    /// Total output tokens across all generations in this turn. Zero means no token data was recorded.
+    pub tokens_out: u64,
+    /// Total generation duration in milliseconds across this turn. Zero means no timing data was recorded.
+    pub duration_ms: u64,
+    pub has_compaction: bool,
+    pub has_file_checkpoint: bool,
+    pub created_ms: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<TreeItemSkeleton>,
+}
+
+/// Full session causal tree skeleton covering named branches and detached tips.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionTreeView {
+    pub session_uid: String,
+    pub active_branch: String,
+    #[serde(default)]
+    pub active_head_node_id: Option<i64>,
+    pub tree_rev: u64,
+    #[serde(default)]
+    pub branches: Vec<Branch>,
+    #[serde(default)]
+    pub nodes: Vec<TreeTurnNode>,
+    pub total_nodes: u64,
+    pub truncated: bool,
+}
+
+/// How tree navigation moves or creates a branch head at a target node.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TreeNavigateMode {
+    RewindInPlace,
+    ForkBranch,
+}
+
+/// Whether navigation lands before or after the target node.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TreeNavigatePlacement {
+    Before,
+    #[default]
+    After,
+}
+
+/// Request payload for tree navigation with optional file restore and abandoned branch summary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TreeNavigateRequest {
+    pub target_node_id: i64,
+    pub mode: TreeNavigateMode,
+    #[serde(default)]
+    pub placement: TreeNavigatePlacement,
+    #[serde(default)]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub expected_rev: Option<u64>,
+    #[serde(default)]
+    pub restore_files: bool,
+    #[serde(default)]
+    pub summarize_abandoned: bool,
+    #[serde(default)]
+    pub summary_focus: Option<String>,
+}
+
+/// Wire result returned by tree navigation, including optional prefill, file rollback, and async
+/// branch summary handles.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NavigateTreeResponse {
+    pub branch_id: String,
+    #[serde(default)]
+    pub head_node_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_node_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_run_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_node_id: Option<i64>,
+    pub abandoned_turns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefill_blobs: Vec<BlobRef>,
+}
+
+/// Read-only preview summary for navigating to any node in a solo session tree.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeNavigatePreview {
+    pub target_node_id: i64,
+    #[serde(default)]
+    pub effective_head_node_id: Option<i64>,
+    #[serde(default)]
+    pub lca_node_id: Option<i64>,
+    pub leaves_turns: u64,
+    pub leaves_has_reply: bool,
+    pub joins_other_line: bool,
+    pub restore_files: u64,
+    pub conflicted_files: u64,
+    pub other_line_modified_files: bool,
+    pub running_jobs: u32,
+}
+
+/// Structured approval outcome recorded for a tool call.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ToolApprovalSource {
+    Auto,
+    ApprovedOnce,
+    AllowedByRule { rule: String },
+    Denied,
+    BlockedInPlan,
+}
+
+/// Per-step generation telemetry inside a turn detail view.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TurnStepTelemetry {
+    /// Total prompt tokens for this call (`uncached_in + cache_read + cache_write`).
+    pub prompt_tokens: u64,
+    pub uncached_in: u64,
+    pub tokens_out: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_tok_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_tok_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+/// Compact file change reference attached to a write or edit tool step.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnStepFileRef {
+    pub path: String,
+    pub status: GitFileStatus,
+    pub added: u64,
+    pub removed: u64,
+}
+
+/// Full tool call and output detail inside a single turn step.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TurnToolCallDetail {
+    pub call_node_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_node_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    pub tool: String,
+    pub args: Value,
+    pub output: String,
+    pub output_total_bytes: u64,
+    pub output_truncated: bool,
+    pub is_error: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_source: Option<ToolApprovalSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_file: Option<TurnStepFileRef>,
+}
+
+/// One model generation step inside a turn detail view.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TurnStepDetail {
+    pub step_index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gen_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_node_id: Option<i64>,
+    pub reasoning: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_node_id: Option<i64>,
+    pub text: String,
+    pub telemetry: TurnStepTelemetry,
+    #[serde(default)]
+    pub tool_calls: Vec<TurnToolCallDetail>,
+}
+
+/// Historical file diff reconstructed from stored before and after file blobs for one turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnFileDiff {
+    pub diff: GitFileDiff,
+    #[serde(default)]
+    pub call_node_ids: Vec<i64>,
+}
+
+/// On-demand full detail payload for one turn in a session.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TurnDetailView {
+    pub turn_node_id: i64,
+    pub tip_node_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
+    pub prompt: String,
+    pub created_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bookmark_label: Option<String>,
+    pub summary: TurnSummary,
+    #[serde(default)]
+    pub steps: Vec<TurnStepDetail>,
+    #[serde(default)]
+    pub files: Vec<TurnFileDiff>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,6 +589,8 @@ mod tests {
             call_node_id: Some(40),
             call_id: Some("call_c".to_owned()),
             body: "[Skipped: user branched before execution]".to_owned(),
+            body_bytes: None,
+            body_truncated: false,
             meta: Some(json!({ "is_error": true })),
             blobs: vec![BlobRef {
                 slot: "attachment:0".to_owned(),

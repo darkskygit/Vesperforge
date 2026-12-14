@@ -37,11 +37,8 @@ fn instruction() -> String {
     )
 }
 
-/// The request for a note: the request of the next step without tools and with bounded tool
-/// results, plus the instruction.
-pub fn build_handoff(mut request: ModelRequest) -> ModelRequest {
-    request.tools.clear();
-    for message in &mut request.messages {
+fn bound_tool_results(messages: &mut [Message]) {
+    for message in messages {
         if let Message::ToolResult {
             call_id, content, ..
         } = message
@@ -58,12 +55,60 @@ pub fn build_handoff(mut request: ModelRequest) -> ModelRequest {
             );
         }
     }
+}
+
+/// The request for a note: the request of the next step without tools and with bounded tool
+/// results, plus the instruction.
+pub fn build_handoff(mut request: ModelRequest) -> ModelRequest {
+    request.tools.clear();
+    bound_tool_results(&mut request.messages);
     request.messages.push(Message::User {
         text: instruction(),
         steered: false,
         images: Vec::new(),
     });
     request
+}
+
+fn branch_summary_instruction(focus: Option<&str>) -> String {
+    let mut prompt = String::from(
+        "The user is leaving this branch path and returning to an earlier point in the session. \
+         Write a concise summary of what was tried on this abandoned path, the key findings or \
+         conclusions, any files modified, and what should not be repeated. Keep it factual and \
+         compact. Do not call tools and do not continue the task.",
+    );
+    if let Some(focus) = focus.map(str::trim).filter(|f| !f.is_empty()) {
+        prompt.push_str("\n\nFocus especially on: ");
+        prompt.push_str(focus);
+    }
+    prompt
+}
+
+/// Builds a bounded summarization request for an abandoned branch segment using the same tool
+/// result limits as handoff notes.
+pub fn build_abandoned_branch_summary(
+    mut request: ModelRequest,
+    focus: Option<&str>,
+) -> ModelRequest {
+    request.tools.clear();
+    bound_tool_results(&mut request.messages);
+    request.messages.push(Message::User {
+        text: branch_summary_instruction(focus),
+        steered: false,
+        images: Vec::new(),
+    });
+    request
+}
+
+/// Accepts a non-empty abandoned branch summary within `MAX_NOTE_BYTES`.
+pub fn validate_branch_summary(summary: &str) -> Result<(), String> {
+    if summary.trim().is_empty() {
+        return Err("the branch summary is empty".to_owned());
+    }
+    if summary.len() > MAX_NOTE_BYTES {
+        return Err(format!("the branch summary is larger than {MAX_NOTE_BYTES} bytes"));
+    }
+    Ok(())
 }
 
 /// Accepts a note with every heading of `SECTIONS` within `MAX_NOTE_BYTES`.

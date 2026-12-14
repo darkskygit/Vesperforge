@@ -1,11 +1,21 @@
 //! Append-only node tree, branch heads and the change log.
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde_json::Value;
-use vf_harness_proto::events::{Envelope, ServerEvent};
-use vf_harness_proto::tree::{BlobRef, Branch, Node, NodeKind, SessionAddr};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::{KernelError, UsageView, WindowSource, db};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde_json::{Value, json};
+use vf_harness_proto::events::{Envelope, ServerEvent};
+use vf_harness_proto::rollback::FileRollbackDiffLine;
+use vf_harness_proto::tree::{
+    BlobRef, Branch, Node, NodeKind, SNAPSHOT_TOOL_RESULT_PREVIEW_BYTES, SessionAddr,
+    SessionTreeView, SiblingTurnRef, TURN_DETAIL_RAW_OUTPUT_LIMIT_BYTES, ToolApprovalSource,
+    TreeItemSkeleton, TreeNavigatePlacement, TreeNavigatePreview, TreeTurnNode, TurnDetailView,
+    TurnFileDiff, TurnSiblingsUpdate, TurnStepDetail, TurnStepFileRef, TurnStepTelemetry,
+    TurnSummary, TurnToolCallDetail,
+};
+use vf_harness_proto::workspace::{GitDiffHunk, GitDiffLine, GitFileDiff, GitFileStatus, GitLineKind};
+
+use super::{KernelError, MODEL_SELECTION_SOURCE, UsageView, WindowSource, blob, db, rollback};
 
 pub(crate) struct SessionRow {
     pub id: i64,
@@ -215,6 +225,8 @@ fn node_from_row(row: &rusqlite::Row<'_>, session_uid: &str) -> rusqlite::Result
         call_node_id: row.get(4)?,
         call_id: row.get(5)?,
         body: row.get(6)?,
+        body_bytes: None,
+        body_truncated: false,
         meta: meta.and_then(|m| serde_json::from_str(&m).ok()),
         blobs: Vec::new(),
         created_ms: row.get(8)?,
@@ -711,12 +723,1583 @@ pub(super) fn usage_model(
         .optional()?)
 }
 
-pub(crate) fn node_event(addr: &SessionAddr, node: Node) -> ServerEvent {
+pub(crate) fn node_event(addr: &SessionAddr, mut node: Node) -> ServerEvent {
+    truncate_tool_result_node(&mut node);
     ServerEvent::NodeCommitted {
         session_uid: addr.session.clone(),
         branch_id: addr.branch.clone(),
         node,
     }
+}
+
+fn truncate_tool_result_node(node: &mut Node) {
+    if node.kind == NodeKind::ToolResult && node.body.len() > SNAPSHOT_TOOL_RESULT_PREVIEW_BYTES {
+        let full_bytes = node.body.len() as u64;
+        let end = node.body.floor_char_boundary(SNAPSHOT_TOOL_RESULT_PREVIEW_BYTES);
+        node.body.truncate(end);
+        node.body_bytes = Some(full_bytes);
+        node.body_truncated = true;
+    }
+}
+
+/// Reads the full untruncated `node.body` directly from SQLite for `GET /v1/sessions/{s}/nodes/{id}/raw`.
+pub(crate) fn node_raw_body(
+    conn: &Connection,
+    session_uid: &str,
+    id: i64,
+) -> Result<String, KernelError> {
+    conn.query_row(
+        "SELECT n.body FROM node n JOIN session s ON s.id = n.session_id
+         WHERE n.id = ?1 AND s.uid = ?2",
+        params![id, session_uid],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| KernelError::NotFound(format!("node {id} in session {session_uid}")))
+}
+
+/// Maximum character length of a bookmark label.
+pub(crate) const MAX_LABEL_CHARS: usize = 64;
+/// Default and maximum number of turn nodes returned by `GET /v1/sessions/{s}/tree`.
+pub(crate) const MAX_TREE_NODES: usize = 500;
+const PROMPT_PREVIEW_CHARS: usize = 120;
+const REPLY_PREVIEW_CHARS: usize = 160;
+const MAX_DIFF_BYTES: usize = 2_000_000;
+
+/// Whether a node opens a new user turn (excluding mid-run steering and job wakeups).
+pub(crate) fn is_turn_start(kind: NodeKind, meta: Option<&Value>) -> bool {
+    kind == NodeKind::User
+        && !meta.is_some_and(|m| m["steered"] == true || m.get("job_wake").is_some())
+}
+
+/// Truncates inline `ToolResult` bodies over 4 KiB in a path snapshot while recording full byte
+/// counts so clients can fetch full output on demand via the turn detail route.
+pub(crate) fn truncate_snapshot_tool_results(nodes: &mut [Node]) {
+    for node in nodes {
+        truncate_tool_result_node(node);
+    }
+}
+
+/// Sets or clears a bookmark label on `node_id` without modifying the immutable `node` table.
+pub(crate) fn set_node_label(
+    tx: &Transaction<'_>,
+    session_id: i64,
+    node_id: i64,
+    label: Option<&str>,
+) -> Result<Option<String>, KernelError> {
+    let trimmed = label.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(text) = trimmed {
+        if text.chars().count() > MAX_LABEL_CHARS {
+            return Err(KernelError::Invalid(format!(
+                "label exceeds {MAX_LABEL_CHARS} characters"
+            )));
+        }
+        tx.execute(
+            "INSERT INTO node_label (session_id, node_id, label, updated_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (session_id, node_id) DO UPDATE SET
+                 label = excluded.label,
+                 updated_ms = excluded.updated_ms",
+            params![session_id, node_id, text, db::now_ms()],
+        )?;
+        Ok(Some(text.to_owned()))
+    } else {
+        tx.execute(
+            "DELETE FROM node_label WHERE session_id = ?1 AND node_id = ?2",
+            params![session_id, node_id],
+        )?;
+        Ok(None)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct GenerationRow {
+    model: String,
+    effort: Option<String>,
+    uncached_in: u64,
+    tokens_out: u64,
+    cache_read: u64,
+    cache_write: u64,
+    ttft_ms: Option<u64>,
+    prefill_tokens: Option<u64>,
+    prefill_ms: Option<u64>,
+    decode_ms: Option<u64>,
+    duration_ms: Option<u64>,
+}
+
+fn load_generations(
+    conn: &Connection,
+    session_id: i64,
+) -> Result<HashMap<i64, GenerationRow>, KernelError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, model, tokens_in, tokens_out, cache_read, cache_write,
+                ttft_ms, prefill_tokens, prefill_ms, decode_ms, duration_ms, effort
+         FROM generation WHERE session_id = ?1",
+    )?;
+    let mut map = HashMap::new();
+    let rows = stmt.query_map([session_id], |row| {
+        let opt_u64 = |idx: usize| -> rusqlite::Result<Option<u64>> {
+            Ok(row.get::<_, Option<i64>>(idx)?.and_then(|v| u64::try_from(v).ok()))
+        };
+        Ok((
+            row.get::<_, i64>(0)?,
+            GenerationRow {
+                model: row.get(1)?,
+                uncached_in: opt_u64(2)?.unwrap_or(0),
+                tokens_out: opt_u64(3)?.unwrap_or(0),
+                cache_read: opt_u64(4)?.unwrap_or(0),
+                cache_write: opt_u64(5)?.unwrap_or(0),
+                ttft_ms: opt_u64(6)?,
+                prefill_tokens: opt_u64(7)?,
+                prefill_ms: opt_u64(8)?,
+                decode_ms: opt_u64(9)?,
+                duration_ms: opt_u64(10)?,
+                effort: row.get(11)?,
+            },
+        ))
+    })?;
+    for row in rows {
+        let (id, gen_row) = row?;
+        map.insert(id, gen_row);
+    }
+    Ok(map)
+}
+
+fn load_labels(conn: &Connection, session_id: i64) -> Result<HashMap<i64, String>, KernelError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT node_id, label FROM node_label WHERE session_id = ?1",
+    )?;
+    let mut map = HashMap::new();
+    let rows = stmt.query_map([session_id], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (node_id, label) = row?;
+        map.insert(node_id, label);
+    }
+    Ok(map)
+}
+
+fn load_changed_files_by_call(
+    conn: &Connection,
+    session_id: i64,
+) -> Result<HashMap<i64, Vec<String>>, KernelError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT f.call_node_id, f.file_path
+         FROM fs_write_file f
+         JOIN node n ON n.id = f.call_node_id
+         WHERE n.session_id = ?1
+         ORDER BY f.call_node_id, f.file_path",
+    )?;
+    let mut map: HashMap<i64, Vec<String>> = HashMap::new();
+    let rows = stmt.query_map([session_id], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (call_id, path) = row?;
+        map.entry(call_id).or_default().push(path);
+    }
+    Ok(map)
+}
+
+fn round1(value: f64) -> f64 {
+    (value * 10.0).round() / 10.0
+}
+
+fn rate_tok_s(tokens: u64, ms: u64) -> Option<f64> {
+    if tokens == 0 || ms == 0 {
+        return None;
+    }
+    Some(round1(tokens as f64 / (ms as f64 / 1000.0)))
+}
+
+fn config_effort(node: &Node) -> Option<String> {
+    if node.kind != NodeKind::Config {
+        return None;
+    }
+    let meta = node.meta.as_ref()?;
+    if meta["source"] != MODEL_SELECTION_SOURCE {
+        return None;
+    }
+    meta.get("effort")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+}
+
+fn summarize_turn_slice(
+    turn_node_id: i64,
+    slice: &[Node],
+    fallback_effort: Option<String>,
+    gens: &HashMap<i64, GenerationRow>,
+    changed_by_call: &HashMap<i64, Vec<String>>,
+) -> TurnSummary {
+    let tip_node_id = slice.last().map_or(turn_node_id, |n| n.id);
+    let mut model: Option<String> = None;
+    let mut effort: Option<String> = None;
+    let mut uncached_in = 0u64;
+    let mut tokens_out = 0u64;
+    let mut cache_read = 0u64;
+    let mut cache_write = 0u64;
+    let mut ttft_ms: Option<u64> = None;
+    let mut prefill_tokens_sum = 0u64;
+    let mut prefill_ms_sum = 0u64;
+    let mut decode_tokens_sum = 0u64;
+    let mut decode_ms_sum = 0u64;
+    let mut duration_ms = 0u64;
+    let mut tool_count = 0u32;
+    let mut changed_files: Vec<String> = Vec::new();
+    let mut seen_files: HashSet<String> = HashSet::new();
+    let mut seen_gens: HashSet<i64> = HashSet::new();
+
+    for node in slice {
+        if let Some(gen_id) = node.gen_id
+            && seen_gens.insert(gen_id)
+            && let Some(g) = gens.get(&gen_id)
+        {
+            model = Some(g.model.clone());
+            if g.effort.is_some() {
+                effort = g.effort.clone();
+            }
+            uncached_in = uncached_in.saturating_add(g.uncached_in);
+            tokens_out = tokens_out.saturating_add(g.tokens_out);
+            cache_read = cache_read.saturating_add(g.cache_read);
+            cache_write = cache_write.saturating_add(g.cache_write);
+            if ttft_ms.is_none() {
+                ttft_ms = g.ttft_ms;
+            }
+            if let (Some(pt), Some(pm)) = (g.prefill_tokens, g.prefill_ms)
+                && pm > 0
+            {
+                prefill_tokens_sum = prefill_tokens_sum.saturating_add(pt);
+                prefill_ms_sum = prefill_ms_sum.saturating_add(pm);
+            }
+            if let Some(dm) = g.decode_ms
+                && dm > 0
+                && g.tokens_out > 0
+            {
+                decode_tokens_sum = decode_tokens_sum.saturating_add(g.tokens_out);
+                decode_ms_sum = decode_ms_sum.saturating_add(dm);
+            }
+            let step_dur = g.duration_ms.unwrap_or_else(|| {
+                g.prefill_ms
+                    .unwrap_or(0)
+                    .saturating_add(g.decode_ms.unwrap_or(0))
+            });
+            duration_ms = duration_ms.saturating_add(step_dur);
+        }
+        if node.kind == NodeKind::ToolCall {
+            tool_count = tool_count.saturating_add(1);
+            if let Some(paths) = changed_by_call.get(&node.id) {
+                for p in paths {
+                    if seen_files.insert(p.clone()) {
+                        changed_files.push(p.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let prompt_tokens = uncached_in
+        .saturating_add(cache_read)
+        .saturating_add(cache_write);
+
+    TurnSummary {
+        turn_node_id,
+        tip_node_id,
+        model,
+        effort: effort.or(fallback_effort),
+        prompt_tokens,
+        uncached_in,
+        tokens_out,
+        cache_read,
+        cache_write,
+        ttft_ms,
+        prefill_tok_s: rate_tok_s(prefill_tokens_sum, prefill_ms_sum),
+        decode_tok_s: rate_tok_s(decode_tokens_sum, decode_ms_sum),
+        duration_ms,
+        tool_count,
+        changed_files,
+        siblings: Vec::new(),
+    }
+}
+
+/// Computes per-turn telemetry, file change summaries, and inline sibling branch refs for every
+/// turn on `path`.
+pub(crate) fn turn_summaries(
+    conn: &Connection,
+    session_id: i64,
+    session_uid: &str,
+    active_branch: &str,
+    path: &[Node],
+) -> Result<Vec<TurnSummary>, KernelError> {
+    let gens = load_generations(conn, session_id)?;
+    let changed_by_call = load_changed_files_by_call(conn, session_id)?;
+    let mut siblings_map =
+        turn_siblings_map(conn, session_id, session_uid, active_branch, path)?;
+    let mut out = Vec::new();
+    let mut active_effort: Option<String> = None;
+    let mut turn_starts: Vec<(usize, Option<String>)> = Vec::new();
+
+    for (idx, node) in path.iter().enumerate() {
+        if let Some(effort) = config_effort(node) {
+            active_effort = Some(effort);
+        }
+        if is_turn_start(node.kind, node.meta.as_ref()) {
+            turn_starts.push((idx, active_effort.clone()));
+        }
+    }
+
+    for (pos, (start, effort)) in turn_starts.iter().enumerate() {
+        let end = turn_starts
+            .get(pos + 1)
+            .map_or(path.len(), |(next, _)| *next);
+        let turn_node_id = path[*start].id;
+        let mut summary = summarize_turn_slice(
+            turn_node_id,
+            &path[*start..end],
+            effort.clone(),
+            &gens,
+            &changed_by_call,
+        );
+        if let Some(sibs) = siblings_map.remove(&turn_node_id) {
+            summary.siblings = sibs;
+        }
+        out.push(summary);
+    }
+    Ok(out)
+}
+
+/// Computes incremental sibling updates for all forked turns on `head`'s path.
+pub(crate) fn siblings_updates_for_head(
+    conn: &Connection,
+    session_id: i64,
+    session_uid: &str,
+    active_branch: &str,
+    head: Option<i64>,
+) -> Result<Vec<TurnSiblingsUpdate>, KernelError> {
+    let nodes = path(conn, session_uid, head)?;
+    let map = turn_siblings_map(conn, session_id, session_uid, active_branch, &nodes)?;
+    let mut out: Vec<TurnSiblingsUpdate> = map
+        .into_iter()
+        .map(|(turn_node_id, siblings)| TurnSiblingsUpdate {
+            turn_node_id,
+            siblings,
+        })
+        .collect();
+    out.sort_by_key(|u| u.turn_node_id);
+    Ok(out)
+}
+
+/// Computes the `TurnSummary` of the last turn on `head`'s path for live run completion updates.
+pub(crate) fn latest_turn_summary(
+    conn: &Connection,
+    session_id: i64,
+    session_uid: &str,
+    active_branch: &str,
+    head: Option<i64>,
+) -> Result<Option<TurnSummary>, KernelError> {
+    let nodes = path(conn, session_uid, head)?;
+    let mut summaries = turn_summaries(conn, session_id, session_uid, active_branch, &nodes)?;
+    Ok(summaries.pop())
+}
+
+fn preview_line(body: &str, max_chars: usize) -> String {
+    let first = body
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let mut out = String::new();
+    for (idx, ch) in first.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Computes sibling branch choices (keyed by `turn_node_id`, ordered by `turn_node_id ASC`) for
+/// every turn on `path` that shares its `parent_id` with at least one other turn in the session.
+fn turn_siblings_map(
+    conn: &Connection,
+    session_id: i64,
+    session_uid: &str,
+    active_branch: &str,
+    path: &[Node],
+) -> Result<HashMap<i64, Vec<SiblingTurnRef>>, KernelError> {
+    let path_turns: Vec<(i64, Option<i64>)> = path
+        .iter()
+        .filter(|n| is_turn_start(n.kind, n.meta.as_ref()))
+        .map(|n| (n.id, n.parent_id))
+        .collect();
+    if path_turns.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let active_head = path.last().map(|n| n.id);
+    let active_path_ids: HashSet<i64> = path.iter().map(|n| n.id).collect();
+    let parent_set: HashSet<Option<i64>> = path_turns.iter().map(|(_, p)| *p).collect();
+
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, parent_id, kind, meta_json FROM node WHERE session_id = ?1 ORDER BY id ASC",
+    )?;
+    struct SimpleNode {
+        id: i64,
+        parent_id: Option<i64>,
+        kind: NodeKind,
+        meta: Option<Value>,
+    }
+    let all_nodes: Vec<SimpleNode> = stmt
+        .query_map([session_id], |row| {
+            let kind_str: String = row.get(2)?;
+            let meta_raw: Option<String> = row.get(3)?;
+            Ok(SimpleNode {
+                id: row.get(0)?,
+                parent_id: row.get(1)?,
+                kind: NodeKind::parse(&kind_str).unwrap_or(NodeKind::System),
+                meta: meta_raw.and_then(|s| serde_json::from_str(&s).ok()),
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let mut children_by_parent: HashMap<Option<i64>, Vec<i64>> = HashMap::new();
+    let mut turns_by_parent: HashMap<Option<i64>, Vec<i64>> = HashMap::new();
+    for n in &all_nodes {
+        children_by_parent.entry(n.parent_id).or_default().push(n.id);
+        if parent_set.contains(&n.parent_id) && is_turn_start(n.kind, n.meta.as_ref()) {
+            turns_by_parent.entry(n.parent_id).or_default().push(n.id);
+        }
+    }
+
+    let has_any_fork = turns_by_parent.values().any(|list| list.len() > 1);
+    if !has_any_fork {
+        return Ok(HashMap::new());
+    }
+
+    let branches = branches(conn, session_id, session_uid)?;
+    let mut branches_by_head: HashMap<i64, Vec<String>> = HashMap::new();
+    for b in &branches {
+        if let Some(h) = b.head_node_id {
+            branches_by_head.entry(h).or_default().push(b.id.clone());
+        }
+    }
+
+    let find_leaf = |start_id: i64| -> (i64, Option<String>) {
+        let mut stack = vec![start_id];
+        let mut contains_active = false;
+        let mut best_named: Option<(i64, String)> = None;
+        let mut max_leaf = start_id;
+        while let Some(cur) = stack.pop() {
+            if active_path_ids.contains(&cur) {
+                contains_active = true;
+            }
+            if let Some(names) = branches_by_head.get(&cur)
+                && let Some(first_name) = names.first()
+            {
+                let replace = match &best_named {
+                    None => true,
+                    Some((prev_head, prev_id)) => {
+                        cur > *prev_head || (cur == *prev_head && first_name < prev_id)
+                    }
+                };
+                if replace {
+                    best_named = Some((cur, first_name.clone()));
+                }
+            }
+            let kids = children_by_parent.get(&Some(cur));
+            if kids.is_none_or(Vec::is_empty) && cur > max_leaf {
+                max_leaf = cur;
+            }
+            if cur > max_leaf {
+                max_leaf = cur;
+            }
+            if let Some(kids) = kids {
+                stack.extend(kids.iter().copied());
+            }
+        }
+        if contains_active
+            && let Some(head) = active_head
+        {
+            return (head, Some(active_branch.to_owned()));
+        }
+        if let Some((head, branch_id)) = best_named {
+            return (head, Some(branch_id));
+        }
+        (max_leaf, None)
+    };
+
+    let mut out = HashMap::new();
+    for (turn_id, parent_id) in path_turns {
+        let Some(sib_ids) = turns_by_parent.get(&parent_id) else {
+            continue;
+        };
+        if sib_ids.len() <= 1 {
+            continue;
+        }
+        let mut siblings: Vec<SiblingTurnRef> = sib_ids
+            .iter()
+            .map(|&sid| {
+                let (leaf_node_id, branch_id) = find_leaf(sid);
+                SiblingTurnRef {
+                    turn_node_id: sid,
+                    leaf_node_id,
+                    branch_id,
+                }
+            })
+            .collect();
+        siblings.sort_by_key(|s| s.turn_node_id);
+        out.insert(turn_id, siblings);
+    }
+    Ok(out)
+}
+
+/// Builds the full causal tree skeleton across all named branches and detached tips of a session.
+pub(crate) fn session_tree(
+    conn: &Connection,
+    session_id: i64,
+    session_uid: &str,
+    active_branch: &str,
+    limit: usize,
+) -> Result<SessionTreeView, KernelError> {
+    let branches = branches(conn, session_id, session_uid)?;
+    let active_head_node_id = branches
+        .iter()
+        .find(|b| b.id == active_branch)
+        .and_then(|b| b.head_node_id);
+    let active_path: HashSet<i64> = match active_head_node_id {
+        Some(head) => path_kinds(conn, head)?.into_iter().map(|(id, _)| id).collect(),
+        None => HashSet::new(),
+    };
+    let tree_rev: u64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM change_log WHERE session_id = ?1",
+            [session_id],
+            |row| row.get::<_, i64>(0),
+        )?
+        .max(0) as u64;
+    let gens = load_generations(conn, session_id)?;
+    let labels = load_labels(conn, session_id)?;
+    let changed_by_call = load_changed_files_by_call(conn, session_id)?;
+
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, parent_id, gen_id, kind,
+                CASE WHEN kind IN ('user', 'assistant', 'summary') THEN substr(body, 1, 512) ELSE '' END,
+                meta_json, created_ms
+         FROM node WHERE session_id = ?1 ORDER BY id ASC",
+    )?;
+    struct LightNode {
+        id: i64,
+        parent_id: Option<i64>,
+        gen_id: Option<i64>,
+        kind: NodeKind,
+        body_head: String,
+        meta: Option<Value>,
+        created_ms: i64,
+    }
+    let light_nodes: Vec<LightNode> = stmt
+        .query_map([session_id], |row| {
+            let kind_str: String = row.get(3)?;
+            let meta_raw: Option<String> = row.get(5)?;
+            Ok(LightNode {
+                id: row.get(0)?,
+                parent_id: row.get(1)?,
+                gen_id: row.get(2)?,
+                kind: NodeKind::parse(&kind_str).unwrap_or(NodeKind::System),
+                body_head: row.get(4)?,
+                meta: meta_raw.and_then(|s| serde_json::from_str(&s).ok()),
+                created_ms: row.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+
+    struct GroupBuilder {
+        turn_node_id: i64,
+        tip_node_id: i64,
+        parent_node_id: Option<i64>,
+        user_parent_node_id: Option<i64>,
+        depth: u32,
+        member_ids: Vec<i64>,
+        prompt_preview: String,
+        last_reply_node_id: Option<i64>,
+        reply_preview: String,
+        tool_names: Vec<String>,
+        seen_tools: HashSet<String>,
+        changed_files: Vec<String>,
+        seen_files: HashSet<String>,
+        seen_gens: HashSet<i64>,
+        tokens_out: u64,
+        duration_ms: u64,
+        has_compaction: bool,
+        has_file_checkpoint: bool,
+        created_ms: i64,
+        items: Vec<TreeItemSkeleton>,
+    }
+
+    let mut groups: Vec<GroupBuilder> = Vec::new();
+    let mut node_to_group: HashMap<i64, usize> = HashMap::new();
+
+    for n in &light_nodes {
+        let parent_group = n.parent_id.and_then(|pid| node_to_group.get(&pid).copied());
+        let starts_new_turn = is_turn_start(n.kind, n.meta.as_ref());
+        let is_meta_node = matches!(
+            n.kind,
+            NodeKind::Config | NodeKind::FileRollback | NodeKind::PluginStatePatch
+        );
+        // Trailing meta nodes (Config / FileRollback / PluginStatePatch) stay attached to their
+        // parent turn so model switches or rollbacks never create empty detached tips.
+        let can_extend_parent = !starts_new_turn
+            && parent_group.is_some_and(|g_idx| {
+                is_meta_node || groups[g_idx].tip_node_id == n.parent_id.unwrap_or(-1)
+            })
+            && n.kind != NodeKind::Summary;
+
+        let g_idx = if can_extend_parent {
+            let idx = parent_group.unwrap();
+            let g = &mut groups[idx];
+            if !is_meta_node {
+                g.tip_node_id = n.id;
+            }
+            g.member_ids.push(n.id);
+            idx
+        } else if starts_new_turn || n.kind == NodeKind::Summary || parent_group.is_some() {
+            let (user_parent_node_id, depth) = match parent_group {
+                Some(p_idx) => (Some(groups[p_idx].turn_node_id), groups[p_idx].depth + 1),
+                None => (None, 0),
+            };
+            let prompt_preview = if n.kind == NodeKind::Summary {
+                let p = preview_line(&n.body_head, PROMPT_PREVIEW_CHARS);
+                if p.is_empty() {
+                    "[Branch summary]".to_owned()
+                } else {
+                    p
+                }
+            } else {
+                preview_line(&n.body_head, PROMPT_PREVIEW_CHARS)
+            };
+            let idx = groups.len();
+            groups.push(GroupBuilder {
+                turn_node_id: n.id,
+                tip_node_id: n.id,
+                parent_node_id: n.parent_id,
+                user_parent_node_id,
+                depth,
+                member_ids: vec![n.id],
+                prompt_preview,
+                last_reply_node_id: None,
+                reply_preview: String::new(),
+                tool_names: Vec::new(),
+                seen_tools: HashSet::new(),
+                changed_files: Vec::new(),
+                seen_files: HashSet::new(),
+                seen_gens: HashSet::new(),
+                tokens_out: 0,
+                duration_ms: 0,
+                has_compaction: false,
+                has_file_checkpoint: false,
+                created_ms: n.created_ms,
+                items: Vec::new(),
+            });
+            idx
+        } else {
+            // Leading system/config nodes before the first turn do not create a turn node.
+            continue;
+        };
+
+        node_to_group.insert(n.id, g_idx);
+        let g = &mut groups[g_idx];
+        if n.kind == NodeKind::Assistant && !n.body_head.trim().is_empty() {
+            g.last_reply_node_id = Some(n.id);
+            g.reply_preview = preview_line(&n.body_head, REPLY_PREVIEW_CHARS);
+            g.items.push(TreeItemSkeleton {
+                node_id: n.id,
+                kind: n.kind,
+                summary: g.reply_preview.clone(),
+                bookmark_label: labels.get(&n.id).cloned(),
+            });
+        }
+        if n.kind == NodeKind::Compaction {
+            g.has_compaction = true;
+        }
+        if n.kind == NodeKind::FileRollback {
+            g.has_file_checkpoint = true;
+        }
+        if n.kind == NodeKind::ToolCall {
+            if let Some(tool) = n
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("tool"))
+                .and_then(Value::as_str)
+            {
+                if g.seen_tools.insert(tool.to_owned()) {
+                    g.tool_names.push(tool.to_owned());
+                }
+                let arg_hint = n
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.get("args"))
+                    .and_then(|a| {
+                        a.get("path")
+                            .or_else(|| a.get("command"))
+                            .and_then(Value::as_str)
+                    })
+                    .map(|s| preview_line(s, 80))
+                    .unwrap_or_default();
+                let summary = if arg_hint.is_empty() {
+                    tool.to_owned()
+                } else {
+                    format!("{tool}: {arg_hint}")
+                };
+                g.items.push(TreeItemSkeleton {
+                    node_id: n.id,
+                    kind: n.kind,
+                    summary,
+                    bookmark_label: labels.get(&n.id).cloned(),
+                });
+            }
+            if let Some(files) = changed_by_call.get(&n.id) {
+                if !files.is_empty() {
+                    g.has_file_checkpoint = true;
+                }
+                for file in files {
+                    if g.seen_files.insert(file.clone()) {
+                        g.changed_files.push(file.clone());
+                    }
+                }
+            }
+        }
+        if let Some(gen_id) = n.gen_id
+            && g.seen_gens.insert(gen_id)
+            && let Some(gen_row) = gens.get(&gen_id)
+        {
+            g.tokens_out = g.tokens_out.saturating_add(gen_row.tokens_out);
+            let step_dur = gen_row.duration_ms.unwrap_or_else(|| {
+                gen_row
+                    .prefill_ms
+                    .unwrap_or(0)
+                    .saturating_add(gen_row.decode_ms.unwrap_or(0))
+            });
+            g.duration_ms = g.duration_ms.saturating_add(step_dur);
+        }
+    }
+
+    let mut has_child_turn: HashSet<i64> = HashSet::new();
+    for g in &groups {
+        if let Some(parent_turn) = g.user_parent_node_id {
+            has_child_turn.insert(parent_turn);
+        }
+    }
+
+    let mut branch_heads_by_group: HashMap<usize, Vec<String>> = HashMap::new();
+    for b in &branches {
+        if let Some(head) = b.head_node_id
+            && let Some(&g_idx) = node_to_group.get(&head)
+        {
+            branch_heads_by_group
+                .entry(g_idx)
+                .or_default()
+                .push(b.id.clone());
+        }
+    }
+
+    let mut tree_nodes: Vec<TreeTurnNode> = groups
+        .into_iter()
+        .enumerate()
+        .map(|(g_idx, g)| {
+            let branch_ids = branch_heads_by_group.remove(&g_idx).unwrap_or_default();
+            let is_detached_tip =
+                !has_child_turn.contains(&g.turn_node_id) && branch_ids.is_empty();
+            let on_active_path = active_path.contains(&g.turn_node_id);
+            let bookmark_label = labels
+                .get(&g.turn_node_id)
+                .or_else(|| labels.get(&g.tip_node_id))
+                .or_else(|| g.member_ids.iter().rev().find_map(|id| labels.get(id)))
+                .cloned();
+            TreeTurnNode {
+                turn_node_id: g.turn_node_id,
+                tip_node_id: g.tip_node_id,
+                parent_node_id: g.parent_node_id,
+                user_parent_node_id: g.user_parent_node_id,
+                depth: g.depth,
+                branch_ids,
+                is_detached_tip,
+                on_active_path,
+                bookmark_label,
+                prompt_preview: g.prompt_preview,
+                last_reply_node_id: g.last_reply_node_id,
+                reply_preview: g.reply_preview,
+                tool_names: g.tool_names,
+                changed_files: g.changed_files,
+                steps: g.seen_gens.len() as u32,
+                tokens_out: g.tokens_out,
+                duration_ms: g.duration_ms,
+                has_compaction: g.has_compaction,
+                has_file_checkpoint: g.has_file_checkpoint,
+                created_ms: g.created_ms,
+                items: g.items,
+            }
+        })
+        .collect();
+
+    let total_nodes = tree_nodes.len() as u64;
+    let capped_limit = limit.clamp(1, MAX_TREE_NODES);
+    let truncated = tree_nodes.len() > capped_limit;
+    if truncated {
+        let mut active_indices: Vec<usize> = tree_nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| n.on_active_path.then_some(i))
+            .collect();
+        if active_indices.len() > capped_limit {
+            let drop_count = active_indices.len() - capped_limit;
+            active_indices.drain(..drop_count);
+        }
+        let mut keep: HashSet<usize> = active_indices.into_iter().collect();
+        let remaining = capped_limit.saturating_sub(keep.len());
+        if remaining > 0 {
+            let mut added = 0usize;
+            for idx in (0..tree_nodes.len()).rev() {
+                if !keep.contains(&idx) {
+                    keep.insert(idx);
+                    added += 1;
+                    if added >= remaining {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut retained = Vec::with_capacity(keep.len());
+        for (idx, node) in tree_nodes.into_iter().enumerate() {
+            if keep.contains(&idx) {
+                retained.push(node);
+            }
+        }
+        let kept_turn_ids: HashSet<i64> = retained.iter().map(|n| n.turn_node_id).collect();
+        for node in &mut retained {
+            if let Some(parent_turn) = node.user_parent_node_id
+                && !kept_turn_ids.contains(&parent_turn)
+            {
+                node.user_parent_node_id = None;
+            }
+        }
+        tree_nodes = retained;
+    }
+
+    Ok(SessionTreeView {
+        session_uid: session_uid.to_owned(),
+        active_branch: active_branch.to_owned(),
+        active_head_node_id,
+        tree_rev,
+        branches,
+        nodes: tree_nodes,
+        total_nodes,
+        truncated,
+    })
+}
+
+/// Read-only preview for navigating from `active_branch` to `target_node_id` (even off-path).
+pub(crate) fn tree_preview(
+    conn: &Connection,
+    session_id: i64,
+    session_uid: &str,
+    workspace_root: &std::path::Path,
+    active_branch: &str,
+    target_node_id: i64,
+    placement: TreeNavigatePlacement,
+    running_jobs: u32,
+) -> Result<TreeNavigatePreview, KernelError> {
+    let target = node(conn, session_uid, target_node_id)?;
+    let effective_head_node_id = match placement {
+        TreeNavigatePlacement::Before => target.parent_id,
+        TreeNavigatePlacement::After => Some(target.id),
+    };
+    let current_head = branch(
+        conn,
+        session_id,
+        &SessionAddr {
+            session: session_uid.to_owned(),
+            branch: active_branch.to_owned(),
+        },
+    )?
+    .head;
+    let current_path = path(conn, session_uid, current_head)?;
+    let target_path = path(conn, session_uid, effective_head_node_id)?;
+    let target_ids: HashSet<i64> = target_path.iter().map(|n| n.id).collect();
+    let current_ids: HashSet<i64> = current_path.iter().map(|n| n.id).collect();
+    let joins_other_line = !current_ids.contains(&target_node_id);
+
+    let lca_idx = current_path.iter().rposition(|n| target_ids.contains(&n.id));
+    let lca_node_id = lca_idx.map(|idx| current_path[idx].id);
+    let abandoned_slice = match lca_idx {
+        Some(idx) => &current_path[idx + 1..],
+        None => current_path.as_slice(),
+    };
+    let leaves_turns = abandoned_slice
+        .iter()
+        .filter(|n| is_turn_start(n.kind, n.meta.as_ref()))
+        .count() as u64;
+    let leaves_has_reply = abandoned_slice
+        .iter()
+        .any(|n| n.kind == NodeKind::Assistant && !n.body.trim().is_empty());
+
+    let target_lca_idx = lca_node_id.and_then(|lca| target_path.iter().position(|n| n.id == lca));
+    let target_after_lca = match target_lca_idx {
+        Some(idx) => &target_path[idx + 1..],
+        None => target_path.as_slice(),
+    };
+    let (restore_files, conflicted_files, other_line_modified_files) =
+        rollback::preview_segment_files(conn, workspace_root, abandoned_slice, target_after_lca)?;
+
+    Ok(TreeNavigatePreview {
+        target_node_id,
+        effective_head_node_id,
+        lca_node_id,
+        leaves_turns,
+        leaves_has_reply,
+        joins_other_line,
+        restore_files,
+        conflicted_files,
+        other_line_modified_files,
+        running_jobs,
+    })
+}
+
+fn format_unified_diff(
+    path: &str,
+    before_present: bool,
+    after_present: bool,
+    lines: &[FileRollbackDiffLine],
+) -> (String, Vec<GitDiffHunk>, u64, u64) {
+    let mut added = 0u64;
+    let mut removed = 0u64;
+    let mut changed_indices = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        match line {
+            FileRollbackDiffLine::Add { .. } => {
+                added += 1;
+                changed_indices.push(idx);
+            }
+            FileRollbackDiffLine::Del { .. } => {
+                removed += 1;
+                changed_indices.push(idx);
+            }
+            FileRollbackDiffLine::Context { .. } => {}
+        }
+    }
+    if changed_indices.is_empty() {
+        return (String::new(), Vec::new(), 0, 0);
+    }
+
+    let mut out = String::new();
+    if before_present {
+        out.push_str(&format!("--- a/{path}\n"));
+    } else {
+        out.push_str("--- /dev/null\n");
+    }
+    if after_present {
+        out.push_str(&format!("+++ b/{path}\n"));
+    } else {
+        out.push_str("+++ /dev/null\n");
+    }
+
+    let context_lines = 3usize;
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for idx in changed_indices {
+        let start = idx.saturating_sub(context_lines);
+        let end = (idx + context_lines + 1).min(lines.len());
+        if let Some(last) = ranges.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            ranges.push((start, end));
+        }
+    }
+
+    let mut hunks = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        let slice = &lines[start..end];
+        let old_count = slice
+            .iter()
+            .filter(|l| {
+                matches!(
+                    l,
+                    FileRollbackDiffLine::Context { .. } | FileRollbackDiffLine::Del { .. }
+                )
+            })
+            .count();
+        let new_count = slice
+            .iter()
+            .filter(|l| {
+                matches!(
+                    l,
+                    FileRollbackDiffLine::Context { .. } | FileRollbackDiffLine::Add { .. }
+                )
+            })
+            .count();
+        let old_start = slice
+            .iter()
+            .find_map(|l| match l {
+                FileRollbackDiffLine::Context { old_ln, .. }
+                | FileRollbackDiffLine::Del { old_ln, .. } => Some(*old_ln),
+                FileRollbackDiffLine::Add { .. } => None,
+            })
+            .unwrap_or(0);
+        let new_start = slice
+            .iter()
+            .find_map(|l| match l {
+                FileRollbackDiffLine::Context { new_ln, .. }
+                | FileRollbackDiffLine::Add { new_ln, .. } => Some(*new_ln),
+                FileRollbackDiffLine::Del { .. } => None,
+            })
+            .unwrap_or(0);
+        out.push_str(&format!(
+            "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
+        ));
+        let mut hunk_lines = Vec::with_capacity(slice.len());
+        for line in slice {
+            match line {
+                FileRollbackDiffLine::Context {
+                    old_ln,
+                    new_ln,
+                    text,
+                } => {
+                    out.push(' ');
+                    out.push_str(text);
+                    out.push('\n');
+                    hunk_lines.push(GitDiffLine {
+                        kind: GitLineKind::Context,
+                        old_line: Some(*old_ln),
+                        new_line: Some(*new_ln),
+                        text: text.clone(),
+                        no_newline: false,
+                    });
+                }
+                FileRollbackDiffLine::Del { old_ln, text } => {
+                    out.push('-');
+                    out.push_str(text);
+                    out.push('\n');
+                    hunk_lines.push(GitDiffLine {
+                        kind: GitLineKind::Removed,
+                        old_line: Some(*old_ln),
+                        new_line: None,
+                        text: text.clone(),
+                        no_newline: false,
+                    });
+                }
+                FileRollbackDiffLine::Add { new_ln, text } => {
+                    out.push('+');
+                    out.push_str(text);
+                    out.push('\n');
+                    hunk_lines.push(GitDiffLine {
+                        kind: GitLineKind::Added,
+                        old_line: None,
+                        new_line: Some(*new_ln),
+                        text: text.clone(),
+                        no_newline: false,
+                    });
+                }
+            }
+        }
+        hunks.push(GitDiffHunk {
+            old_start,
+            old_lines: old_count as u64,
+            new_start,
+            new_lines: new_count as u64,
+            can_revert: false,
+            lines: hunk_lines,
+        });
+    }
+    (out, hunks, added, removed)
+}
+
+fn compute_file_diff(
+    conn: &Connection,
+    file_path: &str,
+    before_hash: Option<&str>,
+    after_hash: Option<&str>,
+) -> Result<GitFileDiff, KernelError> {
+    let before_present = before_hash.is_some();
+    let after_present = after_hash.is_some();
+    let status = match (before_present, after_present) {
+        (false, true) => GitFileStatus::Added,
+        (true, false) => GitFileStatus::Deleted,
+        _ => GitFileStatus::Modified,
+    };
+    let before_bytes = match before_hash {
+        Some(hash) => blob::get(conn, hash)?.map(|(b, _)| b).unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let after_bytes = match after_hash {
+        Some(hash) => blob::get(conn, hash)?.map(|(b, _)| b).unwrap_or_default(),
+        None => Vec::new(),
+    };
+    if before_bytes.len() > MAX_DIFF_BYTES || after_bytes.len() > MAX_DIFF_BYTES {
+        return Ok(GitFileDiff {
+            path: file_path.to_owned(),
+            status,
+            added: 0,
+            removed: 0,
+            binary: false,
+            truncated: true,
+            can_revert: false,
+            hunks: Vec::new(),
+        });
+    }
+    let before_text = std::str::from_utf8(&before_bytes)
+        .ok()
+        .filter(|s| !s.contains('\0'));
+    let after_text = std::str::from_utf8(&after_bytes)
+        .ok()
+        .filter(|s| !s.contains('\0'));
+    let (Some(before_str), Some(after_str)) = (before_text, after_text) else {
+        return Ok(GitFileDiff {
+            path: file_path.to_owned(),
+            status,
+            added: 0,
+            removed: 0,
+            binary: true,
+            truncated: false,
+            can_revert: false,
+            hunks: Vec::new(),
+        });
+    };
+    let diff_lines = rollback::diff_lines(before_str, after_str);
+    let (_, hunks, added, removed) =
+        format_unified_diff(file_path, before_present, after_present, &diff_lines);
+    Ok(GitFileDiff {
+        path: file_path.to_owned(),
+        status,
+        added,
+        removed,
+        binary: false,
+        truncated: false,
+        can_revert: false,
+        hunks,
+    })
+}
+
+/// Loads the turn slice for `turn_node_id` in `session_id`. When `tip_node_id` is provided, walks
+/// strictly upward along unique `parent_id` links from `tip_node_id` to `turn_node_id` (zero DAG
+/// branching ambiguity). Otherwise checks `addr.branch` and falls back to session-wide lookup.
+fn load_turn_slice(
+    conn: &Connection,
+    session_id: i64,
+    addr: &SessionAddr,
+    head: Option<i64>,
+    turn_node_id: i64,
+    tip_node_id: Option<i64>,
+) -> Result<(Vec<Node>, Option<String>, Option<String>), KernelError> {
+    if let Some(tip) = tip_node_id {
+        // Verify tip belongs to this session.
+        node(conn, &addr.session, tip)?;
+        let chain = path(conn, &addr.session, Some(tip))?;
+        let start_idx = chain
+            .iter()
+            .position(|n| n.id == turn_node_id && is_turn_start(n.kind, n.meta.as_ref()))
+            .ok_or_else(|| {
+                KernelError::NotFound(format!(
+                    "turn {turn_node_id} is not an ancestor of tip {tip} in session {}",
+                    addr.session
+                ))
+            })?;
+        let end_idx = chain[start_idx + 1..]
+            .iter()
+            .position(|n| is_turn_start(n.kind, n.meta.as_ref()))
+            .map_or(chain.len(), |offset| start_idx + 1 + offset);
+        let effort = chain[..=start_idx].iter().rev().find_map(config_effort);
+        let resolved_branch = if head == Some(tip) {
+            Some(addr.branch.clone())
+        } else {
+            branches(conn, session_id, &addr.session)?
+                .into_iter()
+                .find(|b| b.head_node_id == Some(tip))
+                .map(|b| b.id)
+        };
+        return Ok((chain[start_idx..end_idx].to_vec(), effort, resolved_branch));
+    }
+
+    let branch_nodes = path(conn, &addr.session, head)?;
+    if let Some(start_idx) = branch_nodes
+        .iter()
+        .position(|n| n.id == turn_node_id && is_turn_start(n.kind, n.meta.as_ref()))
+    {
+        let end_idx = branch_nodes[start_idx + 1..]
+            .iter()
+            .position(|n| is_turn_start(n.kind, n.meta.as_ref()))
+            .map_or(branch_nodes.len(), |offset| start_idx + 1 + offset);
+        let effort = branch_nodes[..=start_idx]
+            .iter()
+            .rev()
+            .find_map(config_effort);
+        return Ok((
+            branch_nodes[start_idx..end_idx].to_vec(),
+            effort,
+            Some(addr.branch.clone()),
+        ));
+    }
+
+    // Fallback: locate the turn anywhere in the session tree (off-branch or detached tip).
+    let root_turn = node(conn, &addr.session, turn_node_id)?;
+    if !is_turn_start(root_turn.kind, root_turn.meta.as_ref()) {
+        return Err(KernelError::NotFound(format!(
+            "turn {turn_node_id} not found in session {}",
+            addr.session
+        )));
+    }
+    let ancestors = path(conn, &addr.session, root_turn.parent_id)?;
+    let effort = ancestors.iter().rev().find_map(config_effort);
+
+    let sql = format!(
+        "WITH RECURSIVE down(id) AS (
+             SELECT ?1
+             UNION ALL
+             SELECT n.id FROM node n JOIN down ON n.parent_id = down.id
+             WHERE n.session_id = ?2
+               AND NOT (n.kind = 'user' AND COALESCE(json_extract(n.meta_json, '$.steered'), 0) != 1
+                        AND json_extract(n.meta_json, '$.job_wake') IS NULL)
+               AND n.kind != 'summary'
+         )
+         SELECT {NODE_COLUMNS} FROM node n JOIN down ON n.id = down.id ORDER BY n.id"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut nodes = stmt
+        .query_map(params![turn_node_id, session_id], |row| {
+            node_from_row(row, &addr.session)
+        })?
+        .collect::<rusqlite::Result<Vec<Node>>>()?;
+    for n in &mut nodes {
+        attach_blobs(conn, n)?;
+    }
+    Ok((nodes, effort, None))
+}
+
+/// Builds the full on-demand detail payload for one turn in the session (via `tip_node_id` upward
+/// walk, on `addr.branch`, or off-branch/detached), including 2 MiB inline tool output and
+/// `Changes`-compatible historical `GitFileDiff`s reconstructed from `fs_write_file`.
+pub(crate) fn turn_detail(
+    conn: &Connection,
+    session_id: i64,
+    addr: &SessionAddr,
+    head: Option<i64>,
+    turn_node_id: i64,
+    tip_node_id: Option<i64>,
+) -> Result<TurnDetailView, KernelError> {
+    let (turn_nodes, active_effort, resolved_branch_id) =
+        load_turn_slice(conn, session_id, addr, head, turn_node_id, tip_node_id)?;
+    let turn_slice = turn_nodes.as_slice();
+    let resolved_tip = turn_slice.last().map_or(turn_node_id, |n| n.id);
+
+    let gens = load_generations(conn, session_id)?;
+    let labels = load_labels(conn, session_id)?;
+    let changed_by_call = load_changed_files_by_call(conn, session_id)?;
+    let summary = summarize_turn_slice(
+        turn_node_id,
+        turn_slice,
+        active_effort.clone(),
+        &gens,
+        &changed_by_call,
+    );
+
+    // Index tool results by call_node_id for O(1) lookup.
+    let mut results_by_call: HashMap<i64, &Node> = HashMap::new();
+    for node in turn_slice {
+        if matches!(node.kind, NodeKind::ToolResult | NodeKind::SkippedToolResult)
+            && let Some(call_id) = node.call_node_id
+        {
+            results_by_call.insert(call_id, node);
+        }
+    }
+
+    // Preload fs_write_file rows for every ToolCall in this turn so both per-step changed_file
+    // links and net turn-level GitFileDiffs are built from the same source.
+    let mut file_ranges: BTreeMap<String, (Option<String>, Option<String>, Vec<i64>)> =
+        BTreeMap::new();
+    let mut step_file_refs: HashMap<i64, TurnStepFileRef> = HashMap::new();
+    {
+        let mut fs_stmt = conn.prepare_cached(
+            "SELECT file_path, before_blob_hash, after_blob_hash
+             FROM fs_write_file WHERE call_node_id = ?1 ORDER BY file_path",
+        )?;
+        for node in turn_slice {
+            if node.kind != NodeKind::ToolCall {
+                continue;
+            }
+            let rows = fs_stmt.query_map([node.id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (file_path, before_hash, after_hash) = row?;
+                if !step_file_refs.contains_key(&node.id)
+                    && let Ok(step_diff) = compute_file_diff(
+                        conn,
+                        &file_path,
+                        before_hash.as_deref(),
+                        after_hash.as_deref(),
+                    )
+                {
+                    step_file_refs.insert(
+                        node.id,
+                        TurnStepFileRef {
+                            path: step_diff.path,
+                            status: step_diff.status,
+                            added: step_diff.added,
+                            removed: step_diff.removed,
+                        },
+                    );
+                }
+                file_ranges
+                    .entry(file_path)
+                    .and_modify(|(_, after, calls)| {
+                        *after = after_hash.clone();
+                        if !calls.contains(&node.id) {
+                            calls.push(node.id);
+                        }
+                    })
+                    .or_insert_with(|| (before_hash, after_hash, vec![node.id]));
+            }
+        }
+    }
+
+    let mut exec_stmt = conn.prepare_cached(
+        "SELECT state, final_args_json FROM exec WHERE call_node_id = ?1",
+    )?;
+
+    let mut steps: Vec<TurnStepDetail> = Vec::new();
+    let mut step_by_gen: HashMap<i64, usize> = HashMap::new();
+
+    for node in &turn_slice[1..] {
+        if !matches!(
+            node.kind,
+            NodeKind::Reasoning | NodeKind::Assistant | NodeKind::ToolCall
+        ) {
+            continue;
+        }
+        let step_idx = if let Some(gen_id) = node.gen_id {
+            if let Some(&idx) = step_by_gen.get(&gen_id) {
+                idx
+            } else {
+                let idx = steps.len();
+                let g = gens.get(&gen_id);
+                let telemetry = g.map_or_else(TurnStepTelemetry::default, |g| TurnStepTelemetry {
+                    prompt_tokens: g
+                        .uncached_in
+                        .saturating_add(g.cache_read)
+                        .saturating_add(g.cache_write),
+                    uncached_in: g.uncached_in,
+                    tokens_out: g.tokens_out,
+                    cache_read: g.cache_read,
+                    cache_write: g.cache_write,
+                    ttft_ms: g.ttft_ms,
+                    prefill_tokens: g.prefill_tokens,
+                    prefill_ms: g.prefill_ms,
+                    prefill_tok_s: g
+                        .prefill_tokens
+                        .zip(g.prefill_ms)
+                        .and_then(|(t, ms)| rate_tok_s(t, ms)),
+                    decode_ms: g.decode_ms,
+                    decode_tok_s: g.decode_ms.and_then(|ms| rate_tok_s(g.tokens_out, ms)),
+                    duration_ms: g.duration_ms.or_else(|| {
+                        if g.prefill_ms.is_some() || g.decode_ms.is_some() {
+                            Some(
+                                g.prefill_ms
+                                    .unwrap_or(0)
+                                    .saturating_add(g.decode_ms.unwrap_or(0)),
+                            )
+                        } else {
+                            None
+                        }
+                    }),
+                });
+                steps.push(TurnStepDetail {
+                    step_index: (idx + 1) as u32,
+                    gen_id: Some(gen_id),
+                    model: g.map(|row| row.model.clone()),
+                    effort: g
+                        .and_then(|row| row.effort.clone())
+                        .or_else(|| active_effort.clone()),
+                    reasoning_node_id: None,
+                    reasoning: String::new(),
+                    text_node_id: None,
+                    text: String::new(),
+                    telemetry,
+                    tool_calls: Vec::new(),
+                });
+                step_by_gen.insert(gen_id, idx);
+                idx
+            }
+        } else {
+            let idx = steps.len();
+            steps.push(TurnStepDetail {
+                step_index: (idx + 1) as u32,
+                gen_id: None,
+                model: None,
+                effort: active_effort.clone(),
+                reasoning_node_id: None,
+                reasoning: String::new(),
+                text_node_id: None,
+                text: String::new(),
+                telemetry: TurnStepTelemetry::default(),
+                tool_calls: Vec::new(),
+            });
+            idx
+        };
+
+        let step = &mut steps[step_idx];
+        match node.kind {
+            NodeKind::Reasoning => {
+                if step.reasoning_node_id.is_none() {
+                    step.reasoning_node_id = Some(node.id);
+                }
+                if !step.reasoning.is_empty() && !node.body.is_empty() {
+                    step.reasoning.push('\n');
+                }
+                step.reasoning.push_str(&node.body);
+            }
+            NodeKind::Assistant => {
+                if step.text_node_id.is_none() {
+                    step.text_node_id = Some(node.id);
+                }
+                if !step.text.is_empty() && !node.body.is_empty() {
+                    step.text.push('\n');
+                }
+                step.text.push_str(&node.body);
+            }
+            NodeKind::ToolCall => {
+                let tool = node
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.get("tool"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool")
+                    .to_owned();
+                let exec_row: Option<(String, Option<String>)> = exec_stmt
+                    .query_row([node.id], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .optional()?;
+                let args = exec_row
+                    .as_ref()
+                    .and_then(|(_, raw)| raw.as_deref())
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .or_else(|| node.meta.as_ref().and_then(|m| m.get("args")).cloned())
+                    .or_else(|| serde_json::from_str::<Value>(&node.body).ok())
+                    .unwrap_or_else(|| json!({}));
+
+                let result_node = results_by_call.get(&node.id).copied();
+                let full_output = result_node.map_or("", |r| r.body.as_str());
+                let output_total_bytes = full_output.len() as u64;
+                let output_truncated = full_output.len() > TURN_DETAIL_RAW_OUTPUT_LIMIT_BYTES;
+                let output = if output_truncated {
+                    let end = full_output.floor_char_boundary(TURN_DETAIL_RAW_OUTPUT_LIMIT_BYTES);
+                    full_output[..end].to_owned()
+                } else {
+                    full_output.to_owned()
+                };
+                let result_meta = result_node.and_then(|r| r.meta.as_ref());
+                let is_error = result_meta
+                    .and_then(|m| m.get("is_error"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let exit_code = result_meta
+                    .and_then(|m| {
+                        m.get("exit_code")
+                            .or_else(|| m.get("ui_details").and_then(|d| d.get("exit_code")))
+                    })
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok())
+                    .or_else(|| {
+                        (tool == "bash")
+                            .then(|| {
+                                full_output
+                                    .rsplit_once("[exit ")
+                                    .and_then(|(_, rest)| rest.strip_suffix(']'))
+                                    .and_then(|code| code.trim().parse::<i32>().ok())
+                            })
+                            .flatten()
+                    });
+                let duration_ms = result_meta
+                    .and_then(|m| m.get("duration_ms"))
+                    .and_then(Value::as_u64);
+                let approval_source = result_meta
+                    .and_then(|m| m.get("approval_source"))
+                    .and_then(|v| serde_json::from_value::<ToolApprovalSource>(v.clone()).ok())
+                    .or_else(|| {
+                        if result_meta
+                            .and_then(|m| m.get("policy_blocked"))
+                            .and_then(Value::as_str)
+                            == Some("plan")
+                        {
+                            Some(ToolApprovalSource::BlockedInPlan)
+                        } else if let Some(rule) = result_meta
+                            .and_then(|m| m.get("approved_by_rule"))
+                            .and_then(Value::as_str)
+                        {
+                            Some(ToolApprovalSource::AllowedByRule {
+                                rule: rule.to_owned(),
+                            })
+                        } else if exec_row.as_ref().is_some_and(|(s, _)| s == "denied")
+                            || result_meta.and_then(|m| m.get("status")).and_then(Value::as_str)
+                                == Some("denied")
+                        {
+                            Some(ToolApprovalSource::Denied)
+                        } else if exec_row.as_ref().is_some_and(|(s, _)| s == "approved") {
+                            Some(ToolApprovalSource::ApprovedOnce)
+                        } else if result_node.is_some() {
+                            Some(ToolApprovalSource::Auto)
+                        } else {
+                            None
+                        }
+                    });
+
+                step.tool_calls.push(TurnToolCallDetail {
+                    call_node_id: node.id,
+                    result_node_id: result_node.map(|r| r.id),
+                    call_id: node.call_id.clone(),
+                    tool,
+                    args,
+                    output,
+                    output_total_bytes,
+                    output_truncated,
+                    is_error,
+                    exit_code,
+                    duration_ms,
+                    approval_source,
+                    changed_file: step_file_refs.get(&node.id).cloned(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    let mut files = Vec::with_capacity(file_ranges.len());
+    for (file_path, (before_hash, after_hash, call_node_ids)) in file_ranges {
+        let diff = compute_file_diff(
+            conn,
+            &file_path,
+            before_hash.as_deref(),
+            after_hash.as_deref(),
+        )?;
+        files.push(TurnFileDiff {
+            diff,
+            call_node_ids,
+        });
+    }
+
+    let turn_node = &turn_slice[0];
+    Ok(TurnDetailView {
+        turn_node_id,
+        tip_node_id: resolved_tip,
+        branch_id: resolved_branch_id,
+        prompt: turn_node.body.clone(),
+        created_ms: turn_node.created_ms,
+        bookmark_label: labels.get(&turn_node_id).cloned(),
+        summary,
+        steps,
+        files,
+    })
 }
 
 #[cfg(test)]

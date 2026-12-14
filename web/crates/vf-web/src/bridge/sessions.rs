@@ -653,6 +653,8 @@ mod tests {
             call_node_id,
             call_id: None,
             body: body.to_owned(),
+            body_bytes: None,
+            body_truncated: false,
             meta: Some(json!({"tool_name": "read", "is_error": false})),
             blobs: Vec::new(),
             created_ms: id * 100,

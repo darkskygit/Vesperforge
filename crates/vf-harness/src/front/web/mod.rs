@@ -19,7 +19,7 @@ use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Json, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Extension, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -30,7 +30,7 @@ use vf_harness_proto::rollback::{
 };
 use vf_harness_proto::review::{ReviewFindingUpdate, ReviewRequest};
 use vf_harness_proto::search::SearchQuery;
-use vf_harness_proto::tree::SessionAddr;
+use vf_harness_proto::tree::{SessionAddr, TreeNavigatePlacement, TreeNavigateRequest};
 use vf_harness_proto::workspace::{
     ApplyPatchRequest, ApplyPatchResult, RevertDiffRequest, UndoRevertRequest,
 };
@@ -417,6 +417,12 @@ fn router_with_assets(
         )
         .route("/v1/sessions", get(list_sessions).post(open_session))
         .route("/v1/sessions/{session}", patch(update_session))
+        .route("/v1/sessions/{session}/tree", get(session_tree))
+        .route("/v1/sessions/{session}/tree/preview", get(tree_preview))
+        .route("/v1/sessions/{session}/tree/navigate", post(navigate_tree))
+        .route("/v1/sessions/{session}/nodes/{node}/label", put(label_node))
+        .route("/v1/sessions/{session}/nodes/{node}/raw", get(node_raw_body))
+        .route("/v1/sessions/{session}/turns/{turn_node_id}", get(session_turn_detail))
         .route("/v1/sessions/{session}/diff", get(session_diff))
         .route(
             "/v1/sessions/{session}/diff/revert-hunk",
@@ -452,6 +458,10 @@ fn router_with_assets(
         )
         .route("/v1/commands", post(command))
         .route("/v1/sessions/{session}/branches/{branch}", get(snapshot))
+        .route(
+            "/v1/sessions/{session}/branches/{branch}/turns/{turn_node_id}",
+            get(turn_detail),
+        )
         .route(
             "/v1/sessions/{session}/branches/{branch}/events",
             get(events),
@@ -1382,6 +1392,204 @@ async fn events(
 /// The changes in a session's workspace against its base, for the changes view.
 async fn session_diff(State(state): State<AppState>, Path(session): Path<String>) -> Response {
     blocking_query(move || state.kernel.session_diff(&session)).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionTreeQuery {
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// Full causal tree skeleton for a solo session. Rejects team sessions with 409 `member_session`.
+async fn session_tree(
+    State(state): State<AppState>,
+    Path(session): Path<String>,
+    query: Result<Query<SessionTreeQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(err) => return error(KernelError::Invalid(err.body_text())),
+    };
+    let limit = query.limit.unwrap_or(500);
+    let kernel = state.kernel.clone();
+    match tokio::task::spawn_blocking(move || {
+        kernel.session_tree(&session, query.branch.as_deref(), limit)
+    })
+    .await
+    {
+        Ok(Ok(tree)) => ([(header::CACHE_CONTROL, "no-store")], Json(tree)).into_response(),
+        Ok(Err(err)) => error(err),
+        Err(err) => error(KernelError::Io(std::io::Error::other(err))),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TreePreviewQuery {
+    target: i64,
+    #[serde(default)]
+    placement: TreeNavigatePlacement,
+    #[serde(default)]
+    branch: Option<String>,
+}
+
+/// Read-only preview for navigating to any target node in a solo session tree.
+async fn tree_preview(
+    State(state): State<AppState>,
+    Path(session): Path<String>,
+    query: Result<Query<TreePreviewQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(err) => return error(KernelError::Invalid(err.body_text())),
+    };
+    let kernel = state.kernel.clone();
+    match tokio::task::spawn_blocking(move || {
+        kernel.tree_preview(
+            &session,
+            query.branch.as_deref(),
+            query.target,
+            query.placement,
+        )
+    })
+    .await
+    {
+        Ok(Ok(preview)) => ([(header::CACHE_CONTROL, "no-store")], Json(preview)).into_response(),
+        Ok(Err(err)) => error(err),
+        Err(err) => error(KernelError::Io(std::io::Error::other(err))),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TreeNavigateQuery {
+    #[serde(default)]
+    branch: Option<String>,
+}
+
+/// Navigates a solo session tree by rewinding in place or forking, with optional abandoned summary.
+async fn navigate_tree(
+    State(state): State<AppState>,
+    Path(session): Path<String>,
+    query: Result<Query<TreeNavigateQuery>, axum::extract::rejection::QueryRejection>,
+    body: Result<Json<TreeNavigateRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(err) => return error(KernelError::Invalid(err.body_text())),
+    };
+    let Json(req) = match body {
+        Ok(body) => body,
+        Err(err) => return error(KernelError::Invalid(err.body_text())),
+    };
+    match state
+        .kernel
+        .navigate_tree(&session, query.branch.as_deref(), req)
+        .await
+    {
+        Ok(result) => ([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response(),
+        Err(err) => error(err),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LabelNodeBody {
+    #[serde(default)]
+    label: Option<String>,
+}
+
+/// Sets or clears a bookmark label on a session node without modifying the immutable node row.
+async fn label_node(
+    State(state): State<AppState>,
+    Path((session, node)): Path<(String, i64)>,
+    body: Result<Json<LabelNodeBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Json(body) = match body {
+        Ok(body) => body,
+        Err(err) => return error(KernelError::Invalid(err.body_text())),
+    };
+    blocking_query(move || state.kernel.label_node(&session, node, body.label.as_deref())).await
+}
+
+/// Streams the raw untruncated body of a node as `text/plain; charset=utf-8` without JSON wrapping.
+async fn node_raw_body(
+    State(state): State<AppState>,
+    Path((session, node)): Path<(String, i64)>,
+) -> Response {
+    let kernel = state.kernel.clone();
+    match tokio::task::spawn_blocking(move || kernel.node_raw_body(&session, node)).await {
+        Ok(Ok(body)) => (
+            [
+                (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            body,
+        )
+            .into_response(),
+        Ok(Err(err)) => error(err),
+        Err(err) => error(KernelError::Io(std::io::Error::other(err))),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TurnDetailQuery {
+    #[serde(default)]
+    tip: Option<i64>,
+    #[serde(default)]
+    branch: Option<String>,
+}
+
+/// On-demand full detail view for any turn in a session, walking upward from `tip` when provided.
+async fn session_turn_detail(
+    State(state): State<AppState>,
+    Path((session, turn_node_id)): Path<(String, i64)>,
+    query: Result<Query<TurnDetailQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(err) => return error(KernelError::Invalid(err.body_text())),
+    };
+    let kernel = state.kernel.clone();
+    match tokio::task::spawn_blocking(move || {
+        kernel.session_turn_detail(
+            &session,
+            query.branch.as_deref(),
+            turn_node_id,
+            query.tip,
+        )
+    })
+    .await
+    {
+        Ok(Ok(detail)) => ([(header::CACHE_CONTROL, "no-store")], Json(detail)).into_response(),
+        Ok(Err(err)) => error(err),
+        Err(err) => error(KernelError::Io(std::io::Error::other(err))),
+    }
+}
+
+/// On-demand full detail view for one turn on a branch, including historical file diffs.
+async fn turn_detail(
+    State(state): State<AppState>,
+    Path((session, branch, turn_node_id)): Path<(String, String, i64)>,
+    query: Result<Query<TurnDetailQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(err) => return error(KernelError::Invalid(err.body_text())),
+    };
+    let addr = SessionAddr { session, branch };
+    let kernel = state.kernel.clone();
+    match tokio::task::spawn_blocking(move || kernel.turn_detail(&addr, turn_node_id, query.tip))
+        .await
+    {
+        Ok(Ok(detail)) => ([(header::CACHE_CONTROL, "no-store")], Json(detail)).into_response(),
+        Ok(Err(err)) => error(err),
+        Err(err) => error(KernelError::Io(std::io::Error::other(err))),
+    }
 }
 
 /// Atomically reverts one file or one hunk in a session's workspace and returns the updated diff.

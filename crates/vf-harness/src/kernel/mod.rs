@@ -50,8 +50,12 @@ use vf_harness_proto::events::{
 };
 use vf_harness_proto::ext::SandboxMode;
 use vf_harness_proto::layout::StageLayoutRef;
-use vf_harness_proto::rollback::FileRollbackFileRow;
-use vf_harness_proto::tree::{Branch, ExecStatus, Node, NodeKind, OpId, SessionAddr};
+use vf_harness_proto::rollback::{FileRollbackFileRow, FileRollbackRange};
+use vf_harness_proto::tree::{
+    Branch, ExecStatus, NavigateTreeResponse, Node, NodeKind, OpId, SessionAddr, SessionTreeView,
+    TreeNavigateMode, TreeNavigatePlacement, TreeNavigatePreview, TreeNavigateRequest,
+    TurnDetailView, TurnSummary,
+};
 
 use crate::builtin::guard::PermissionMode;
 use crate::ext::{Contribution, Item, Origin, Registry};
@@ -451,9 +455,29 @@ pub struct PathSnapshot {
     /// Managed background jobs of this session.
     #[serde(default)]
     pub jobs: Vec<vf_harness_proto::jobs::JobView>,
+    /// Per-turn telemetry, file changes, and inline sibling branch refs along this branch path.
+    #[serde(default)]
+    pub turn_summaries: Vec<TurnSummary>,
     /// Sequence of the latest durable event of the branch, read with the state above.
     /// `Cursor::After(last_seq)` continues from this snapshot without replaying it.
     pub last_seq: u64,
+}
+
+/// Response returned after setting or clearing a node bookmark label.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LabelNodeResponse {
+    pub node_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// Result returned by tree navigation, combining the wire `NavigateTreeResponse` fields with the
+/// refreshed snapshot of the destination branch.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TreeNavigateResponse {
+    #[serde(flatten)]
+    pub nav: NavigateTreeResponse,
+    pub snapshot: PathSnapshot,
 }
 
 /// Database facts shown on the recovery page.
@@ -518,6 +542,8 @@ struct Inner {
     rule_hits: Mutex<HashMap<i64, String>>,
     /// Call nodes whose receipt records a plan mode block, until the receipt commits.
     plan_blocks: Mutex<std::collections::HashSet<i64>>,
+    /// Call nodes explicitly approved once by a human, until their receipt commits.
+    human_approved: Mutex<std::collections::HashSet<i64>>,
     teams: team::budget::Teams,
     team_pulses: team::activity::Pulses,
     jobs: jobs::JobManager,
@@ -932,6 +958,7 @@ impl SessionKernel {
                 session_approvals: Mutex::new(HashMap::new()),
                 rule_hits: Mutex::new(HashMap::new()),
                 plan_blocks: Mutex::new(std::collections::HashSet::new()),
+                human_approved: Mutex::new(std::collections::HashSet::new()),
                 teams: team::budget::Teams::new(cfg.streams),
                 team_pulses: team::activity::Pulses::default(),
                 jobs: jobs::JobManager::default(),
@@ -1546,6 +1573,12 @@ impl SessionKernel {
                 question,
                 answer,
             } => self.keep_btw(&addr, &op, anchor_head, name.as_deref(), &question, &answer),
+            KernelCommand::LabelNode {
+                session_uid,
+                op,
+                node_id,
+                label,
+            } => self.label_node_cmd(&session_uid, &op, node_id, label.as_deref()),
         }
     }
 
@@ -1664,7 +1697,7 @@ impl SessionKernel {
             fields["plan_implement"] = json!(true);
         }
         let request = op_fingerprint("prompt", fields);
-        let (ack, envs, start) = self.write(|tx| {
+        let (ack, envs, start, fenced_summary_run) = self.write(|tx| {
             let s = tree::session(tx, &addr.session)?;
             team::admit_write(tx, s.id)?;
             if overlay.is_some_and(|overlay| !overlay.is_open()) {
@@ -1673,7 +1706,7 @@ impl SessionKernel {
                 ));
             }
             if let Some(env) = tree::claim_op(tx, s.id, &op.0, &request)? {
-                return Ok((duplicate_ack(&env), Vec::new(), None));
+                return Ok((duplicate_ack(&env), Vec::new(), None, None));
             }
             let b = tree::branch(tx, s.id, &addr)?;
             if expected_head.is_some() && expected_head != b.head {
@@ -1682,13 +1715,30 @@ impl SessionKernel {
                     b.head
                 )));
             }
-            if active_run(tx, s.id, &addr.branch)?.is_some() {
-                return Err(KernelError::Busy(format!(
-                    "branch {} already has a running turn",
-                    addr.branch
-                )));
-            }
             let mut envs = Vec::new();
+            let mut fenced_summary_run = None;
+            if let Some(run) = active_run(tx, s.id, &addr.branch)? {
+                if run.turn_key.as_deref() == Some("branch_summary") {
+                    tx.execute(
+                        "UPDATE run SET status = 'fenced', updated_ms = ?1 WHERE id = ?2",
+                        params![db::now_ms(), run.id],
+                    )?;
+                    envs.push(tree::log(
+                        tx,
+                        s.id,
+                        None,
+                        &addr,
+                        Some(run.id),
+                        run_state(&addr, run.id, run.epoch, "fenced"),
+                    )?);
+                    fenced_summary_run = Some(run.id);
+                } else {
+                    return Err(KernelError::Busy(format!(
+                        "branch {} already has a running turn",
+                        addr.branch
+                    )));
+                }
+            }
             let user = (
                 NodeKind::User,
                 None,
@@ -1722,9 +1772,14 @@ impl SessionKernel {
                 duplicate: false,
                 result: None,
             };
-            Ok((ack, envs, Some(start)))
+            Ok((ack, envs, Some(start), fenced_summary_run))
         })?;
         self.emit(envs);
+        if let Some(run_id) = fenced_summary_run
+            && let Some(cancel) = lock(&self.inner.live).get(&run_id)
+        {
+            let _ = cancel.send(true);
+        }
         if let Some(start) = start {
             self.start_driver(addr, start);
         }
@@ -1858,14 +1913,33 @@ impl SessionKernel {
                 tree::node_event(addr, node),
             )?);
         }
-        envs.push(tree::log(
+        let moved_ev = tree::log(
             tx,
             s.id,
             None,
             addr,
             Some(run_id),
             branch_moved(addr, Some(tail), b.rev + 1),
-        )?);
+        )?;
+        let moved_seq = moved_ev.seq.unwrap_or(0);
+        envs.push(moved_ev);
+        let updated_siblings =
+            tree::siblings_updates_for_head(tx, s.id, &addr.session, &addr.branch, Some(tail))?;
+        if !updated_siblings.is_empty() {
+            envs.push(tree::log(
+                tx,
+                s.id,
+                None,
+                addr,
+                Some(run_id),
+                ServerEvent::TreeUpdated {
+                    session_uid: addr.session.clone(),
+                    tree_rev: moved_seq + 1,
+                    updated_siblings,
+                    turn_summary: None,
+                },
+            )?);
+        }
         envs.push(tree::log(
             tx,
             s.id,
@@ -1930,8 +2004,23 @@ impl SessionKernel {
                 });
             }
             let run = active_run(tx, s.id, &addr.branch)?
-                .filter(|r| r.turn_key.as_deref() == Some(turn_key))
-                .ok_or_else(|| KernelError::Conflict(format!("no running turn {turn_key} on branch {}", addr.branch)))?;
+                .ok_or_else(|| {
+                    KernelError::Conflict(format!(
+                        "no running turn {turn_key} on branch {}",
+                        addr.branch
+                    ))
+                })?;
+            if run.turn_key.as_deref() == Some("branch_summary") {
+                return Err(KernelError::Conflict(
+                    "cannot steer a branch summary run".to_owned(),
+                ));
+            }
+            if run.turn_key.as_deref() != Some(turn_key) {
+                return Err(KernelError::Conflict(format!(
+                    "no running turn {turn_key} on branch {}",
+                    addr.branch
+                )));
+            }
             tx.execute(
                 "INSERT INTO steer_queue (session_id, run_id, op_id, payload_json, status, created_ms)
                  VALUES (?1, ?2, ?3, ?4, 'queued', ?5)",
@@ -2344,6 +2433,9 @@ impl SessionKernel {
             )?;
             Ok((run, grant))
         })?;
+        if decision == ApprovalDecision::Allow {
+            lock(&self.inner.human_approved).insert(approval.call_node_id);
+        }
         if let Some((session, binding, grant)) = grant {
             self.remember_approval(session, binding, grant);
         }
@@ -2490,8 +2582,24 @@ impl SessionKernel {
                 params![s.id, new_addr.branch, name, at, db::now_ms()],
             )?;
             let env = tree::log(tx, s.id, Some(op.0.as_str()), &new_addr, None, branch_moved(&new_addr, Some(at), 0))?;
+            let tree_rev = env.seq.unwrap_or(0) + 1;
+            let updated_siblings =
+                tree::siblings_updates_for_head(tx, s.id, &addr.session, &new_addr.branch, Some(at))?;
+            let tree_ev = tree::log(
+                tx,
+                s.id,
+                None,
+                &new_addr,
+                None,
+                ServerEvent::TreeUpdated {
+                    session_uid: addr.session.clone(),
+                    tree_rev,
+                    updated_siblings,
+                    turn_summary: None,
+                },
+            )?;
             let ack = Ack { seq: env.seq, node: Some(at), branch: Some(new_addr.branch.clone()), ..Ack::default() };
-            Ok((ack, vec![env]))
+            Ok((ack, vec![env, tree_ev]))
         })?;
         self.emit(envs);
         Ok(ack)
@@ -2522,7 +2630,32 @@ impl SessionKernel {
             if changed != 1 {
                 return Err(KernelError::Stale(format!("branch {} is not at rev {expected_rev}", addr.branch)));
             }
-            let mut envs = vec![tree::log(tx, s.id, Some(op.0.as_str()), addr, None, branch_moved(addr, Some(to), expected_rev + 1))?];
+            let updated_siblings =
+                tree::siblings_updates_for_head(tx, s.id, &addr.session, &addr.branch, Some(to))?;
+            let tree_rev = tree::last_seq(tx, s.id, &addr.branch)? + 1;
+            let tree_ev = tree::log(
+                tx,
+                s.id,
+                None,
+                addr,
+                None,
+                ServerEvent::TreeUpdated {
+                    session_uid: addr.session.clone(),
+                    tree_rev,
+                    updated_siblings,
+                    turn_summary: None,
+                },
+            )?;
+            let moved_ev = tree::log(
+                tx,
+                s.id,
+                Some(op.0.as_str()),
+                addr,
+                None,
+                branch_moved(addr, Some(to), expected_rev + 1),
+            )?;
+            let moved_seq = moved_ev.seq;
+            let mut envs = vec![tree_ev, moved_ev];
             // A run that owned the old head gives up the branch so a new prompt can start at once.
             let mut stopped = None;
             let mut fenced = None;
@@ -2543,7 +2676,7 @@ impl SessionKernel {
                     envs.push(tree::log(tx, s.id, None, addr, Some(run.id), run_state(addr, run.id, run.epoch, "fenced"))?);
                 }
             }
-            let ack = Ack { seq: envs.first().and_then(|e| e.seq), node: Some(to), branch: Some(addr.branch.clone()), ..Ack::default() };
+            let ack = Ack { seq: moved_seq, node: Some(to), branch: Some(addr.branch.clone()), ..Ack::default() };
             Ok((ack, envs, stopped, fenced))
         })?;
         if let Some(run_id) = fenced {
@@ -2557,6 +2690,856 @@ impl SessionKernel {
             let _ = cancel.send(true);
         }
         Ok(ack)
+    }
+
+    /// Sets or clears a bookmark label on a node of a solo session.
+    pub fn label_node(
+        &self,
+        session_uid: &str,
+        node_id: i64,
+        label: Option<&str>,
+    ) -> Result<LabelNodeResponse, KernelError> {
+        let (resp, envs) = self.write(|tx| {
+            let s = tree::session(tx, session_uid)?;
+            team::admit_write(tx, s.id)?;
+            tree::node(tx, session_uid, node_id)?;
+            let active_branch: String = tx.query_row(
+                "SELECT active_branch FROM session WHERE id = ?1",
+                [s.id],
+                |row| row.get(0),
+            )?;
+            let stored = tree::set_node_label(tx, s.id, node_id, label)?;
+            let addr = SessionAddr {
+                session: session_uid.to_owned(),
+                branch: active_branch.clone(),
+            };
+            let env = tree::log(
+                tx,
+                s.id,
+                None,
+                &addr,
+                None,
+                ServerEvent::DocPatch {
+                    session_uid: session_uid.to_owned(),
+                    scope: "node_label".to_owned(),
+                    plugin_id: "core".to_owned(),
+                    branch_id: Some(active_branch),
+                    key: Some(node_id.to_string()),
+                    value: json!({ "node_id": node_id, "label": stored }),
+                },
+            )?;
+            let tree_rev = env.seq.unwrap_or(0) + 1;
+            let tree_ev = tree::log(
+                tx,
+                s.id,
+                None,
+                &addr,
+                None,
+                ServerEvent::TreeUpdated {
+                    session_uid: session_uid.to_owned(),
+                    tree_rev,
+                    updated_siblings: Vec::new(),
+                    turn_summary: None,
+                },
+            )?;
+            Ok((
+                LabelNodeResponse {
+                    node_id,
+                    label: stored,
+                },
+                vec![env, tree_ev],
+            ))
+        })?;
+        self.emit(envs);
+        Ok(resp)
+    }
+
+    fn label_node_cmd(
+        &self,
+        session_uid: &str,
+        op: &OpId,
+        node_id: i64,
+        label: Option<&str>,
+    ) -> Result<Ack, KernelError> {
+        let request = op_fingerprint(
+            "label_node",
+            json!({ "session_uid": session_uid, "node_id": node_id, "label": label }),
+        );
+        let (ack, envs) = self.write(|tx| {
+            let s = tree::session(tx, session_uid)?;
+            team::admit_write(tx, s.id)?;
+            if let Some(env) = tree::claim_op(tx, s.id, &op.0, &request)? {
+                return Ok((duplicate_ack(&env), Vec::new()));
+            }
+            tree::node(tx, session_uid, node_id)?;
+            let active_branch: String = tx.query_row(
+                "SELECT active_branch FROM session WHERE id = ?1",
+                [s.id],
+                |row| row.get(0),
+            )?;
+            let addr = SessionAddr {
+                session: session_uid.to_owned(),
+                branch: active_branch.clone(),
+            };
+            let stored = tree::set_node_label(tx, s.id, node_id, label)?;
+            let env = tree::log(
+                tx,
+                s.id,
+                Some(op.0.as_str()),
+                &addr,
+                None,
+                ServerEvent::DocPatch {
+                    session_uid: session_uid.to_owned(),
+                    scope: "node_label".to_owned(),
+                    plugin_id: "core".to_owned(),
+                    branch_id: Some(active_branch.clone()),
+                    key: Some(node_id.to_string()),
+                    value: json!({ "node_id": node_id, "label": stored }),
+                },
+            )?;
+            let ack = Ack {
+                seq: env.seq,
+                node: Some(node_id),
+                branch: Some(active_branch),
+                result: Some(json!({ "node_id": node_id, "label": stored })),
+                ..Ack::default()
+            };
+            let tree_rev = env.seq.unwrap_or(0) + 1;
+            let tree_ev = tree::log(
+                tx,
+                s.id,
+                None,
+                &addr,
+                None,
+                ServerEvent::TreeUpdated {
+                    session_uid: session_uid.to_owned(),
+                    tree_rev,
+                    updated_siblings: Vec::new(),
+                    turn_summary: None,
+                },
+            )?;
+            Ok((ack, vec![env, tree_ev]))
+        })?;
+        self.emit(envs);
+        Ok(ack)
+    }
+
+    /// Reads the full causal tree skeleton of a solo session. Rejects team sessions with
+    /// `member_session`.
+    pub fn session_tree(
+        &self,
+        session_uid: &str,
+        branch: Option<&str>,
+        limit: usize,
+    ) -> Result<SessionTreeView, KernelError> {
+        self.with_db(|conn| {
+            let tx = conn.transaction()?;
+            let s = tree::session(&tx, session_uid)?;
+            team::admit_write(&tx, s.id)?;
+            let active_branch = match branch {
+                Some(b) => {
+                    tree::branch(
+                        &tx,
+                        s.id,
+                        &SessionAddr {
+                            session: session_uid.to_owned(),
+                            branch: b.to_owned(),
+                        },
+                    )?;
+                    b.to_owned()
+                }
+                None => tx.query_row(
+                    "SELECT active_branch FROM session WHERE id = ?1",
+                    [s.id],
+                    |row| row.get::<_, String>(0),
+                )?,
+            };
+            tree::session_tree(&tx, s.id, session_uid, &active_branch, limit)
+        })
+    }
+
+    /// Read-only preview for navigating a solo session tree to `target_node_id` (even off-path).
+    /// Rejects team sessions with `member_session`.
+    pub fn tree_preview(
+        &self,
+        session_uid: &str,
+        branch: Option<&str>,
+        target_node_id: i64,
+        placement: TreeNavigatePlacement,
+    ) -> Result<TreeNavigatePreview, KernelError> {
+        self.with_db(|conn| {
+            let tx = conn.transaction()?;
+            let s = tree::session(&tx, session_uid)?;
+            team::admit_write(&tx, s.id)?;
+            let active_branch = match branch {
+                Some(b) => {
+                    tree::branch(
+                        &tx,
+                        s.id,
+                        &SessionAddr {
+                            session: session_uid.to_owned(),
+                            branch: b.to_owned(),
+                        },
+                    )?;
+                    b.to_owned()
+                }
+                None => tx.query_row(
+                    "SELECT active_branch FROM session WHERE id = ?1",
+                    [s.id],
+                    |row| row.get::<_, String>(0),
+                )?,
+            };
+            let root = layout::normalized_workspace(Path::new(&s.workspace_root))?;
+            let (running_jobs, other_jobs) = self.running_jobs_in_workspace(&tx, s.id, &root)?;
+            tree::tree_preview(
+                &tx,
+                s.id,
+                session_uid,
+                &root,
+                &active_branch,
+                target_node_id,
+                placement,
+                running_jobs.saturating_add(other_jobs),
+            )
+        })
+    }
+
+    /// Navigates a solo session tree to `target_node_id` by rewinding in place or forking a new
+    /// branch. Restores files modified in `(LCA .. current_head]` when `restore_files` is true
+    /// (never replaying the target line). When `summarize_abandoned` is true and the abandoned
+    /// segment is non-empty, starts a fenced lightweight `branch_summary` run at the destination
+    /// head that appends `NodeKind::Summary` asynchronously if the head remains unchanged.
+    pub async fn navigate_tree(
+        &self,
+        session_uid: &str,
+        branch: Option<&str>,
+        req: TreeNavigateRequest,
+    ) -> Result<TreeNavigateResponse, KernelError> {
+        if req.summarize_abandoned {
+            self.ensure_dynamic_models().await;
+        }
+        struct SummaryLaunch {
+            session_id: i64,
+            dest_addr: SessionAddr,
+            run_id: i64,
+            epoch: i64,
+            expected_head: Option<i64>,
+            abandoned_head: Option<i64>,
+            lca_node_id: Option<i64>,
+            abandoned_turns: u64,
+            abandoned_nodes: Vec<Node>,
+            selection: Option<ModelSelection>,
+            focus: Option<String>,
+            cancel_rx: watch::Receiver<bool>,
+        }
+
+        // Phase 1: if restoring files, prepare safe rollback write plans outside the SQLite write
+        // lock using `rollback::tracked_range` + `fs_write::workspace_image`.
+        let prepared_rollback = if req.restore_files {
+            let prep = self.with_db(|conn| {
+                let tx = conn.transaction()?;
+                let s = tree::session(&tx, session_uid)?;
+                team::admit_write(&tx, s.id)?;
+                let current_branch = match branch {
+                    Some(b) => b.to_owned(),
+                    None => tx.query_row(
+                        "SELECT active_branch FROM session WHERE id = ?1",
+                        [s.id],
+                        |row| row.get::<_, String>(0),
+                    )?,
+                };
+                let current_addr = SessionAddr {
+                    session: session_uid.to_owned(),
+                    branch: current_branch.clone(),
+                };
+                let current = tree::branch(&tx, s.id, &current_addr)?;
+                if let Some(expected_rev) = req.expected_rev
+                    && current.rev != expected_rev
+                {
+                    return Err(KernelError::Stale(format!(
+                        "branch {current_branch} is at rev {}, not {expected_rev}",
+                        current.rev
+                    )));
+                }
+                let target_node = tree::node(&tx, session_uid, req.target_node_id)?;
+                let effective_head = match req.placement {
+                    TreeNavigatePlacement::Before => target_node.parent_id,
+                    TreeNavigatePlacement::After => Some(target_node.id),
+                };
+                let target_ancestors: std::collections::HashSet<i64> = match effective_head {
+                    Some(h) => tree::path_kinds(&tx, h)?
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .collect(),
+                    None => std::collections::HashSet::new(),
+                };
+                let current_path = tree::path(&tx, session_uid, current.head)?;
+                let lca_idx = current_path
+                    .iter()
+                    .rposition(|n| target_ancestors.contains(&n.id));
+                let start = lca_idx.map_or(0, |idx| idx + 1);
+                let abandoned_slice = &current_path[start..];
+                let workspace = layout::normalized_workspace(Path::new(&s.workspace_root))?;
+                let (originals, _) = rollback::tracked_range(&tx, &workspace, abandoned_slice)?;
+                let range = FileRollbackRange {
+                    anchor_node_id: lca_idx.map(|idx| current_path[idx].id),
+                    tip_node_id: current.head.unwrap_or(req.target_node_id),
+                    steps: abandoned_slice.len() as u64,
+                    first_step: start as u64 + 1,
+                };
+                Ok((current.head, workspace, range, originals))
+            })?;
+            let (expected_current_head, workspace, range, originals) = prep;
+            if originals.is_empty() {
+                None
+            } else {
+                Some((
+                    expected_current_head,
+                    self.prepare_navigate_rollback(&workspace, range, originals)?,
+                ))
+            }
+        } else {
+            None
+        };
+
+        let (
+            result_branch_id,
+            result_head_node_id,
+            rollback_node_id,
+            abandoned_turns,
+            prefill_prompt,
+            prefill_blobs,
+            summary_launch,
+            envs,
+        ) = self.write(|tx| {
+            let s = tree::session(tx, session_uid)?;
+            team::admit_write(tx, s.id)?;
+            let current_branch = match branch {
+                Some(b) => b.to_owned(),
+                None => tx.query_row(
+                    "SELECT active_branch FROM session WHERE id = ?1",
+                    [s.id],
+                    |row| row.get::<_, String>(0),
+                )?,
+            };
+            let current_addr = SessionAddr {
+                session: session_uid.to_owned(),
+                branch: current_branch.clone(),
+            };
+            let current = tree::branch(tx, s.id, &current_addr)?;
+            if let Some(expected_rev) = req.expected_rev
+                && current.rev != expected_rev
+            {
+                return Err(KernelError::Stale(format!(
+                    "branch {current_branch} is at rev {}, not {expected_rev}",
+                    current.rev
+                )));
+            }
+            if let Some((expected_head, _)) = &prepared_rollback
+                && current.head != *expected_head
+            {
+                return Err(KernelError::Stale(
+                    "branch moved while preparing file restore".to_owned(),
+                ));
+            }
+            let has_live: bool = tx.query_row(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM run WHERE session_id = ?1 AND branch_id = ?2 AND {LIVE})"
+                ),
+                params![s.id, current_branch],
+                |row| row.get(0),
+            )?;
+            if has_live {
+                return Err(KernelError::Rejected {
+                    code: "run_active",
+                    message: "a run is active on this branch",
+                });
+            }
+            let target_node = tree::node(tx, session_uid, req.target_node_id)?;
+            let effective_head = match req.placement {
+                TreeNavigatePlacement::Before => target_node.parent_id,
+                TreeNavigatePlacement::After => Some(target_node.id),
+            };
+            let target_ancestors: std::collections::HashSet<i64> = match effective_head {
+                Some(h) => tree::path_kinds(tx, h)?
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect(),
+                None => std::collections::HashSet::new(),
+            };
+            let current_path = tree::path(tx, session_uid, current.head)?;
+            let on_active_path = current_path.iter().any(|n| n.id == req.target_node_id);
+            let lca_idx = current_path
+                .iter()
+                .rposition(|n| target_ancestors.contains(&n.id));
+            let lca_node_id = lca_idx.map(|idx| current_path[idx].id);
+            let abandoned_nodes = match lca_idx {
+                Some(idx) => current_path[idx + 1..].to_vec(),
+                None => current_path.clone(),
+            };
+            let abandoned_turns = abandoned_nodes
+                .iter()
+                .filter(|n| tree::is_turn_start(n.kind, n.meta.as_ref()))
+                .count() as u64;
+            let (prefill_prompt, prefill_blobs) = if tree::is_turn_start(
+                target_node.kind,
+                target_node.meta.as_ref(),
+            ) && (req.placement == TreeNavigatePlacement::Before || !on_active_path)
+            {
+                (Some(target_node.body.clone()), target_node.blobs.clone())
+            } else {
+                (None, Vec::new())
+            };
+            let selection = self.model_selection(&current_path).ok().flatten();
+
+            let mut envs = Vec::new();
+            let rollback_node_id = match &prepared_rollback {
+                Some((_, prepared)) if !prepared.is_empty() => Some(
+                    self.commit_navigate_rollback_in_tx(tx, s.id, effective_head, prepared)?,
+                ),
+                _ => None,
+            };
+            let final_head = rollback_node_id.or(effective_head);
+
+            let (dest_branch, dest_rev) = match req.mode {
+                TreeNavigateMode::RewindInPlace => {
+                    let next_rev = current.rev + 1;
+                    tx.execute(
+                        "UPDATE branch SET head_node_id = ?1, rev = ?2, updated_ms = ?3
+                         WHERE session_id = ?4 AND id = ?5",
+                        params![final_head, next_rev as i64, db::now_ms(), s.id, current_branch],
+                    )?;
+                    (current_branch.clone(), next_rev)
+                }
+                TreeNavigateMode::ForkBranch => {
+                    let branch_id = new_branch_id();
+                    let name = req
+                        .branch_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|n| !n.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| branch_id.clone());
+                    tx.execute(
+                        "INSERT INTO branch (session_id, id, name, head_node_id, rev, updated_ms)
+                         VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+                        params![s.id, branch_id, name, final_head, db::now_ms()],
+                    )?;
+                    tx.execute(
+                        "UPDATE session SET active_branch = ?1 WHERE id = ?2",
+                        params![branch_id, s.id],
+                    )?;
+                    (branch_id, 0)
+                }
+            };
+            let dest_addr = SessionAddr {
+                session: session_uid.to_owned(),
+                branch: dest_branch.clone(),
+            };
+            if let Some(rb_id) = rollback_node_id {
+                let rb_node = tree::node(tx, session_uid, rb_id)?;
+                envs.push(tree::log(
+                    tx,
+                    s.id,
+                    None,
+                    &dest_addr,
+                    None,
+                    tree::node_event(&dest_addr, rb_node),
+                )?);
+            }
+            let moved_ev = tree::log(
+                tx,
+                s.id,
+                None,
+                &dest_addr,
+                None,
+                branch_moved(&dest_addr, final_head, dest_rev),
+            )?;
+            let tree_rev = moved_ev.seq.unwrap_or(0) + 1;
+            envs.push(moved_ev);
+            let updated_siblings =
+                tree::siblings_updates_for_head(tx, s.id, session_uid, &dest_branch, final_head)?;
+            envs.push(tree::log(
+                tx,
+                s.id,
+                None,
+                &dest_addr,
+                None,
+                ServerEvent::TreeUpdated {
+                    session_uid: session_uid.to_owned(),
+                    tree_rev,
+                    updated_siblings,
+                    turn_summary: None,
+                },
+            )?);
+
+            let summary_launch = if req.summarize_abandoned && !abandoned_nodes.is_empty() {
+                let epoch = tx.query_row(
+                    "SELECT COALESCE(MAX(epoch), 0) + 1 FROM run WHERE session_id = ?1 AND branch_id = ?2",
+                    params![s.id, dest_branch],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                let now = db::now_ms();
+                tx.execute(
+                    "INSERT INTO run (session_id, branch_id, owner, turn_key, epoch, tail_node_id, status, started_ms, updated_ms, lock_protocol)
+                     VALUES (?1, ?2, ?3, 'branch_summary', ?4, ?5, 'running', ?6, ?6, ?7)",
+                    params![
+                        s.id,
+                        dest_branch,
+                        self.owner(),
+                        epoch,
+                        final_head,
+                        now,
+                        db::WRITE_LOCK_PROTOCOL
+                    ],
+                )?;
+                let run_id = tx.last_insert_rowid();
+                envs.push(tree::log(
+                    tx,
+                    s.id,
+                    None,
+                    &dest_addr,
+                    Some(run_id),
+                    run_state(&dest_addr, run_id, epoch, "running"),
+                )?);
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                lock(&self.inner.live).insert(run_id, cancel_tx);
+                Some(SummaryLaunch {
+                    session_id: s.id,
+                    dest_addr: dest_addr.clone(),
+                    run_id,
+                    epoch,
+                    expected_head: final_head,
+                    abandoned_head: current.head,
+                    lca_node_id,
+                    abandoned_turns,
+                    abandoned_nodes,
+                    selection,
+                    focus: req.summary_focus.clone(),
+                    cancel_rx,
+                })
+            } else {
+                None
+            };
+
+            Ok((
+                dest_branch,
+                final_head,
+                rollback_node_id,
+                abandoned_turns,
+                prefill_prompt,
+                prefill_blobs,
+                summary_launch,
+                envs,
+            ))
+        })?;
+        self.emit(envs);
+
+        // Phase 3: settle disk I/O outside the SQLite write lock via `rollback.rs` safe pipeline.
+        if let (Some(rb_id), Some((_, prepared))) = (rollback_node_id, prepared_rollback) {
+            let dest_addr = SessionAddr {
+                session: session_uid.to_owned(),
+                branch: result_branch_id.clone(),
+            };
+            self.settle_navigate_rollback(&dest_addr, rb_id, prepared)
+                .await?;
+        }
+
+        let summary_run_id = summary_launch.as_ref().map(|l| l.run_id);
+        if let Some(launch) = summary_launch {
+            let kernel = self.clone();
+            tokio::spawn(async move {
+                kernel
+                    .run_fenced_branch_summary(
+                        launch.session_id,
+                        launch.dest_addr,
+                        launch.run_id,
+                        launch.epoch,
+                        launch.expected_head,
+                        launch.abandoned_head,
+                        launch.lca_node_id,
+                        launch.abandoned_turns,
+                        launch.abandoned_nodes,
+                        launch.selection,
+                        launch.focus,
+                        launch.cancel_rx,
+                    )
+                    .await;
+            });
+        }
+
+        let snapshot = self.snapshot(&SessionAddr {
+            session: session_uid.to_owned(),
+            branch: result_branch_id.clone(),
+        })?;
+        Ok(TreeNavigateResponse {
+            nav: NavigateTreeResponse {
+                branch_id: result_branch_id,
+                head_node_id: result_head_node_id,
+                rollback_node_id,
+                summary_run_id,
+                summary_node_id: None,
+                abandoned_turns,
+                prefill_prompt,
+                prefill_blobs,
+            },
+            snapshot,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_fenced_branch_summary(
+        &self,
+        session_id: i64,
+        addr: SessionAddr,
+        run_id: i64,
+        epoch: i64,
+        expected_head: Option<i64>,
+        abandoned_head: Option<i64>,
+        lca_node_id: Option<i64>,
+        abandoned_turns: u64,
+        abandoned_nodes: Vec<Node>,
+        selection: Option<ModelSelection>,
+        focus: Option<String>,
+        mut cancel: watch::Receiver<bool>,
+    ) {
+        let empty_opaque = HashMap::new();
+        let empty_replayable = std::collections::HashSet::new();
+        let empty_images = HashMap::new();
+        let messages = model::project(&model::ProjectionInput {
+            path: &abandoned_nodes,
+            opaque: &empty_opaque,
+            replayable: &empty_replayable,
+            sections: &[],
+            images: &empty_images,
+            rules: &[],
+        });
+        let model_req = handoff::build_abandoned_branch_summary(
+            model::ModelRequest {
+                selection: selection.clone(),
+                messages,
+                tools: Vec::new(),
+                cache_key: Some(addr.session.clone()),
+                disable_tool_calls: true,
+                ephemeral_store: true,
+            },
+            focus.as_deref(),
+        );
+        let outcome = tokio::select! {
+            biased;
+            _ = async {
+                loop {
+                    if *cancel.borrow() {
+                        break;
+                    }
+                    if cancel.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => None,
+            res = self.side_request(
+                session_id,
+                0,
+                0,
+                None,
+                self.inner.model.complete(model_req, &|_| {}),
+            ) => Some(res),
+        };
+
+        let envs = self.write(|tx| {
+            let mut envs = Vec::new();
+            let current_status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM run WHERE id = ?1 AND owner = ?2 AND epoch = ?3",
+                    params![run_id, self.owner(), epoch],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if current_status.as_deref() != Some("running") {
+                return Ok(envs);
+            }
+            let b = tree::branch(tx, session_id, &addr)?;
+            // Fenced check: if head moved since navigation started, drop the late summary.
+            if b.head != expected_head {
+                tx.execute(
+                    "UPDATE run SET status = 'fenced', updated_ms = ?1 WHERE id = ?2",
+                    params![db::now_ms(), run_id],
+                )?;
+                envs.push(tree::log(
+                    tx,
+                    session_id,
+                    None,
+                    &addr,
+                    Some(run_id),
+                    run_state(&addr, run_id, epoch, "fenced"),
+                )?);
+                return Ok(envs);
+            }
+            match outcome {
+                None => {
+                    tx.execute(
+                        "UPDATE run SET status = 'aborted', updated_ms = ?1 WHERE id = ?2",
+                        params![db::now_ms(), run_id],
+                    )?;
+                    envs.push(tree::log(
+                        tx,
+                        session_id,
+                        None,
+                        &addr,
+                        Some(run_id),
+                        run_state(&addr, run_id, epoch, "aborted"),
+                    )?);
+                }
+                Some(Ok((turn, gen_id)))
+                    if handoff::validate_branch_summary(&turn.text).is_ok() =>
+                {
+                    let mut meta = json!({
+                        "source": "branch_summary",
+                        "abandoned_head": abandoned_head,
+                        "lca_node_id": lca_node_id,
+                        "abandoned_turns": abandoned_turns,
+                    });
+                    if let Some(f) = focus.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
+                        meta["focus"] = json!(f);
+                    }
+                    let node_id = tree::insert_node(
+                        tx,
+                        session_id,
+                        NewNode {
+                            parent: expected_head,
+                            gen_id: Some(gen_id),
+                            kind: NodeKind::Summary,
+                            call_node_id: None,
+                            call_id: None,
+                            body: &turn.text,
+                            meta: Some(meta),
+                        },
+                    )?;
+                    let next_rev = b.rev + 1;
+                    tx.execute(
+                        "UPDATE branch SET head_node_id = ?1, rev = ?2, updated_ms = ?3
+                         WHERE session_id = ?4 AND id = ?5",
+                        params![node_id, next_rev as i64, db::now_ms(), session_id, addr.branch],
+                    )?;
+                    tx.execute(
+                        "UPDATE run SET status = 'done', tail_node_id = ?1, updated_ms = ?2 WHERE id = ?3",
+                        params![node_id, db::now_ms(), run_id],
+                    )?;
+                    let committed = tree::node(tx, &addr.session, node_id)?;
+                    envs.push(tree::log(
+                        tx,
+                        session_id,
+                        None,
+                        &addr,
+                        Some(run_id),
+                        tree::node_event(&addr, committed),
+                    )?);
+                    let moved_ev = tree::log(
+                        tx,
+                        session_id,
+                        None,
+                        &addr,
+                        Some(run_id),
+                        branch_moved(&addr, Some(node_id), next_rev),
+                    )?;
+                    let tree_rev = moved_ev.seq.unwrap_or(0) + 1;
+                    envs.push(moved_ev);
+                    envs.push(tree::log(
+                        tx,
+                        session_id,
+                        None,
+                        &addr,
+                        Some(run_id),
+                        ServerEvent::TreeUpdated {
+                            session_uid: addr.session.clone(),
+                            tree_rev,
+                            updated_siblings: Vec::new(),
+                            turn_summary: None,
+                        },
+                    )?);
+                    envs.push(tree::log(
+                        tx,
+                        session_id,
+                        None,
+                        &addr,
+                        Some(run_id),
+                        run_state(&addr, run_id, epoch, "done"),
+                    )?);
+                }
+                Some(Ok(_)) | Some(Err(_)) => {
+                    // Summary failure leaves the completed navigation at `expected_head` intact.
+                    tx.execute(
+                        "UPDATE run SET status = 'failed', updated_ms = ?1 WHERE id = ?2",
+                        params![db::now_ms(), run_id],
+                    )?;
+                    envs.push(tree::log(
+                        tx,
+                        session_id,
+                        None,
+                        &addr,
+                        Some(run_id),
+                        run_state(&addr, run_id, epoch, "failed"),
+                    )?);
+                }
+            }
+            Ok(envs)
+        });
+        lock(&self.inner.live).remove(&run_id);
+        if let Ok(envs) = envs {
+            self.emit(envs);
+        }
+    }
+
+    /// Reads the full on-demand detail for a single turn on a branch (or by `tip_node_id`).
+    /// Read-only and available for both solo and team member sessions.
+    pub fn turn_detail(
+        &self,
+        addr: &SessionAddr,
+        turn_node_id: i64,
+        tip_node_id: Option<i64>,
+    ) -> Result<TurnDetailView, KernelError> {
+        self.with_db(|conn| {
+            let tx = conn.transaction()?;
+            let s = tree::session(&tx, &addr.session)?;
+            let b = tree::branch(&tx, s.id, addr)?;
+            tree::turn_detail(&tx, s.id, addr, b.head, turn_node_id, tip_node_id)
+        })
+    }
+
+    /// Reads the full on-demand detail for any turn in `session_uid`, walking upward from
+    /// `tip_node_id` when provided or falling back to `branch` / `active_branch`. Read-only and
+    /// available for both solo and team member sessions.
+    pub fn session_turn_detail(
+        &self,
+        session_uid: &str,
+        branch: Option<&str>,
+        turn_node_id: i64,
+        tip_node_id: Option<i64>,
+    ) -> Result<TurnDetailView, KernelError> {
+        self.with_db(|conn| {
+            let tx = conn.transaction()?;
+            let s = tree::session(&tx, session_uid)?;
+            let branch_id = match branch {
+                Some(b) => b.to_owned(),
+                None => tx.query_row(
+                    "SELECT active_branch FROM session WHERE id = ?1",
+                    [s.id],
+                    |row| row.get::<_, String>(0),
+                )?,
+            };
+            let addr = SessionAddr {
+                session: session_uid.to_owned(),
+                branch: branch_id,
+            };
+            let b = tree::branch(&tx, s.id, &addr)?;
+            tree::turn_detail(&tx, s.id, &addr, b.head, turn_node_id, tip_node_id)
+        })
+    }
+
+    /// Reads the raw untruncated body of one node directly from SQLite. Read-only and available
+    /// for both solo and team member sessions.
+    pub fn node_raw_body(&self, session_uid: &str, node_id: i64) -> Result<String, KernelError> {
+        self.with_db(|conn| tree::node_raw_body(conn, session_uid, node_id))
     }
 
     /// Streams events of one branch. `Cursor::After(seq)` first replays the durable log.
@@ -2799,6 +3782,9 @@ impl SessionKernel {
                 [s.id],
                 |row| row.get(0),
             )?;
+            let turn_summaries =
+                tree::turn_summaries(conn, s.id, &addr.session, &addr.branch, &nodes)?;
+            tree::truncate_snapshot_tool_results(&mut nodes);
             Ok((
                 PathSnapshot {
                     addr: addr.clone(),
@@ -2830,6 +3816,7 @@ impl SessionKernel {
                     member,
                     review,
                     jobs: self.session_jobs(conn, s.id)?,
+                    turn_summaries,
                     last_seq,
                 },
                 s.workspace_root,

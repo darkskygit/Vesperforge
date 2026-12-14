@@ -129,30 +129,32 @@ impl Fixture {
     async fn history(&self, addr: &SessionAddr, args: Value) -> (String, bool) {
         self.script.calls.lock().unwrap().push_back(args);
         self.prompt(addr, "call").await;
-        let receipt = self
-            .kernel
-            .snapshot(addr)
-            .unwrap()
+        let snap = self.kernel.snapshot(addr).unwrap();
+        let turn_id = snap
             .nodes
-            .into_iter()
+            .iter()
             .rev()
-            .find(|node| node.kind == NodeKind::ToolResult)
+            .find(|node| node.kind == NodeKind::User)
+            .expect("a turn")
+            .id;
+        let detail = self.kernel.turn_detail(addr, turn_id, None).unwrap();
+        let call = detail
+            .steps
+            .iter()
+            .flat_map(|step| step.tool_calls.iter())
+            .last()
             .expect("a receipt");
         assert!(
-            receipt.body.len() <= 8 * 1024,
+            call.output.len() <= 8 * 1024,
             "a page is {} bytes",
-            receipt.body.len()
+            call.output.len()
         );
         assert!(
-            !receipt.body.contains("opaque-replay") && !receipt.body.contains(SIGNATURE),
+            !call.output.contains("opaque-replay") && !call.output.contains(SIGNATURE),
             "{}",
-            receipt.body
+            call.output
         );
-        let error = receipt
-            .meta
-            .as_ref()
-            .is_some_and(|meta| meta["is_error"] == true);
-        (receipt.body, error)
+        (call.output.clone(), call.is_error)
     }
 
     /// Runs one `history` call that must succeed and returns its page.

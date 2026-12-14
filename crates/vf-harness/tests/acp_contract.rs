@@ -2180,3 +2180,56 @@ async fn invalid_mcp_discovery_never_publishes_a_partial_tool_set() {
             .unwrap();
     }
 }
+
+#[tokio::test]
+async fn acp_restores_full_tool_result_body_above_snapshot_preview_limit() {
+    struct BigReadTool {
+        spec: ToolSpec,
+        payload: String,
+    }
+    impl Tool for BigReadTool {
+        fn spec(&self) -> &ToolSpec {
+            &self.spec
+        }
+        fn call<'a>(&'a self, _args: Value, _ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
+            let text = self.payload.clone();
+            Box::pin(async move { ToolOutput::ok(text) })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let payload = format!("{}TAIL-MARKER-9999\n", "0123456789abcdef".repeat(400));
+    assert!(payload.len() > 4 * 1024);
+    let h = start_with_contributions(
+        dir.path(),
+        PermissionMode::Ask,
+        vec![Contribution {
+            plugin_id: "test.big_read".to_owned(),
+            origin: Origin::Core,
+            order: 10,
+            item: Item::Tool(Arc::new(BigReadTool {
+                spec: ToolSpec {
+                    name: "big_read".to_owned(),
+                    description: "returns >4 KiB output".to_owned(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                    class: ExecClass::Read,
+                },
+                payload: payload.clone(),
+            })),
+        }],
+    );
+    let (mut c, task) = connect(&h.kernel);
+    c.initialize(json!({})).await;
+    let session = c.new_session(dir.path()).await;
+    let (resp, updates) = c.prompt(&session, "call big_read").await;
+    assert_eq!(resp["result"]["stopReason"], "end_turn");
+    let saw_full = updates
+        .iter()
+        .any(|u| u.to_string().contains("TAIL-MARKER-9999"));
+    assert!(
+        saw_full,
+        "ACP must receive full untruncated tool output beyond 4 KiB preview limit: {updates:#?}"
+    );
+    c.close_input();
+    task.await.unwrap().unwrap();
+}
