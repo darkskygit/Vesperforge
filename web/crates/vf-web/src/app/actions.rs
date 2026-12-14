@@ -21,9 +21,9 @@ impl VfWebApp {
             .unwrap_or_default();
         let branch_id = self.state.active_branch_id().unwrap_or("main").to_owned();
 
+        if self.tree_action(action, payload, intents) { return true; }
         if (self.team.is_some() || self.state.is_read_only_member())
-            && (action.starts_with("tree:") || action.starts_with("branch:")
-                || matches!(action, "topbar:branch" | "map:pin" | "turn:rewind" | "turn:fork" | "turn:edit" | "rollback:open"))
+            && (matches!(action, "turn:rewind" | "rollback:open"))
         {
             return true;
         }
@@ -183,24 +183,6 @@ impl VfWebApp {
             }
             return true;
         }
-        if action == "topbar:branch" {
-            let next = if matches!(self.right_stage, crate::inspector::RightStageMode::Map) {
-                crate::inspector::RightStageMode::Closed
-            } else {
-                crate::inspector::RightStageMode::Map
-            };
-            let opening = matches!(next, crate::inspector::RightStageMode::Map);
-            if !opening {
-                self.map_pinned = false;
-            }
-            self.right_stage = next.clone();
-            #[cfg(feature = "visual-fixture")]
-            if self.demo.active {
-                self.demo.right_stage = next;
-            }
-            self.map_anim.trigger(opening, self.now_ms, self.reduced_motion);
-            return true;
-        }
         if action == "palette:close" {
             self.command_palette_open = false;
             #[cfg(feature = "visual-fixture")]
@@ -219,7 +201,6 @@ impl VfWebApp {
             return true;
         }
         if action == "inspector:close" || action == "inspector:scrim" {
-            let was_map = matches!(self.right_stage, crate::inspector::RightStageMode::Map);
             self.right_stage = crate::inspector::RightStageMode::Closed;
             self.inspector_maximized = false;
             self.file_action_menu = None;
@@ -227,11 +208,7 @@ impl VfWebApp {
             if self.demo.active {
                 self.demo.right_stage = crate::inspector::RightStageMode::Closed;
             }
-            if was_map {
-                self.map_anim.trigger(false, self.now_ms, self.reduced_motion);
-            } else {
-                self.drawer_anim.trigger(false, self.now_ms, self.reduced_motion);
-            }
+            self.drawer_anim.trigger(false, self.now_ms, self.reduced_motion);
             return true;
         }
         if action == "inspector:maximize" {
@@ -820,41 +797,6 @@ impl VfWebApp {
                     );
                 }
             }
-            "transcript:fork_prev" | "transcript:fork_next" => {
-                if let Ok(nid) = payload.parse::<i64>()
-                    && let Some((pos, _, siblings)) = self.state.inline_fork_info(nid)
-                {
-                    let cur_idx = pos.saturating_sub(1);
-                    let target_idx = if action == "transcript:fork_prev" {
-                        cur_idx
-                            .checked_sub(1)
-                            .unwrap_or_else(|| siblings.len().saturating_sub(1))
-                    } else {
-                        (cur_idx + 1) % siblings.len()
-                    };
-                    if let Some(&target_nid) = siblings.get(target_idx)
-                        && let Some(intent) = self.state.checkout_branch_containing_node(target_nid)
-                    {
-                        intents.push(intent);
-                    }
-                }
-            }
-            "tree:checkout" => {
-                if let Some(intent) = self.state.checkout_branch(payload) {
-                    intents.push(intent);
-                }
-            }
-            "tree:fork" => {
-                let target = payload
-                    .parse::<i64>()
-                    .ok()
-                    .or_else(|| self.state.active_branch().and_then(|b| b.head_node_id));
-                if let Some(nid) = target
-                    && let Some(intent) = self.state.fork_at_node(nid)
-                {
-                    intents.push(intent);
-                }
-            }
             "parallel:adopt" => {
                 if let Ok(v) = serde_json::from_str::<Value>(payload)
                     && let (Some(cid), Some(src)) = (
@@ -1209,9 +1151,6 @@ impl VfWebApp {
                     self.composer
                         .remove_attachment(&session_uid, &branch_id, payload);
                 }
-            }
-            "ring0:branch_menu" => {
-                self.focus_tree();
             }
             "ring0:toggle_host_menu" => {
                 self.host_menu_open = !self.host_menu_open;
@@ -1684,7 +1623,7 @@ impl VfWebApp {
             }
             // Regions that only swallow a click so it does not reach what lies below.
             "deck:bg" | "topbar:bg" | "rail:bg" | "inspector:bg" | "palette:scrim" | "palette:panel"
-            | "map:popover" | "composer:usage_popover" | "composer:menu_bg" | "host_menu:bg"
+            | "composer:usage_popover" | "composer:menu_bg" | "host_menu:bg"
             | "turn:hover" | "dialog:surface" | "team:post_hover" | "team:sticky_surface" | "team:delivery" | "btw:card" => {}
             "composer:attach" => {
                 return self.handle_hit_action("composer:pick_attachments", payload, intents);
@@ -1900,9 +1839,6 @@ impl VfWebApp {
                     text: payload.to_owned(),
                 });
             }
-            "map:pin" => {
-                self.map_pinned = !self.map_pinned;
-            }
             "team:recipient_menu" => {
                 self.recipient_menu_open = self.team.as_ref().is_some_and(|team| team.reply_to.is_none()) && !self.recipient_menu_open;
             }
@@ -1977,15 +1913,6 @@ impl VfWebApp {
                     self.composer.focused = true;
                     intents.push(ClientIntent::FocusComposer);
                 }
-            }
-            "branch:next_sibling" => {
-                return self.handle_hit_action("transcript:fork_next", payload, intents);
-            }
-            "branch:prev_sibling" => {
-                return self.handle_hit_action("transcript:fork_prev", payload, intents);
-            }
-            "branch:checkout" => {
-                return self.handle_hit_action("tree:checkout", payload, intents);
             }
             "diff:revert_file" => {
                 self.file_action_menu = None;
@@ -2125,26 +2052,11 @@ impl VfWebApp {
                     self.rewind_turn(nid, intents);
                 }
             }
-            "turn:undo_rewind" => {
-                self.undo_toast = None;
-                if let Some(intent) = self.state.undo_last_head_move() {
-                    intents.push(intent);
-                }
-                self.state.toast = None;
-                self.composer.clear_branch_draft(&session_uid, &branch_id);
-                // The undo review reads the record on the path of the head, so it waits until the
-                // head is back on it.
-                let rev = self.state.active_branch().map_or(0, |b| b.rev);
-                self.pending_undo_rewind = payload.parse::<i64>().ok().map(|record| (record, rev));
-            }
             "sessions:copy_md" | "sessions:export_md" => {
                 self.sessions.menu = None;
                 self.export_markdown(payload, action == "sessions:copy_md", intents);
             }
-            "turn:fork" => {
-                return self.handle_hit_action("tree:fork", payload, intents);
-            }
-            "turn:edit" | "error:edit_prompt" => {
+            "error:edit_prompt" => {
                 if let Ok(nid) = payload.parse::<i64>() {
                     self.begin_fork_edit_for_node(nid, intents);
                 }
@@ -2296,20 +2208,6 @@ impl VfWebApp {
     }
 
 
-    /// Closes the branch map popover.
-    pub(crate) fn close_map(&mut self) {
-        if !matches!(self.right_stage, crate::inspector::RightStageMode::Map) {
-            return;
-        }
-        self.right_stage = crate::inspector::RightStageMode::Closed;
-        self.map_pinned = false;
-        #[cfg(feature = "visual-fixture")]
-        if self.demo.active {
-            self.demo.right_stage = crate::inspector::RightStageMode::Closed;
-        }
-        self.map_anim.trigger(false, self.now_ms, self.reduced_motion);
-    }
-
     /// Handles toast, card menu and rollback hit actions. Returns whether it did.
     pub(super) fn handle_phase_two_hit(
         &mut self,
@@ -2318,7 +2216,7 @@ impl VfWebApp {
         intents: &mut Vec<ClientIntent>,
     ) -> bool {
         match action {
-            "rollback:noop" | "card:menu_noop" | "tree:menu_noop" => {}
+            "rollback:noop" | "card:menu_noop" => {}
             "toast:action" => {
                 if let Some(toast) = self.undo_toast.take() {
                     if toast.action == "sessions:unarchive" {
@@ -2422,11 +2320,6 @@ impl VfWebApp {
                 }
             }
             "rollback:apply" => self.apply_rollback(intents),
-            "rollback:mode" => {
-                if let Some(d) = self.rollback.as_mut() {
-                    d.files_only = payload == "files";
-                }
-            }
             "rollback:check_again" => {
                 if let Some(d) = self.rollback.take() {
                     self.request_rollback_preflight(d.request, None, intents);

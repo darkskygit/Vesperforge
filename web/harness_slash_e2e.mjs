@@ -474,9 +474,12 @@ paper = "${projectBackground}"
   await type("tree");
   await visible("tree command in the composer", `${draftInput} === "/tree" && (${hit("/tree")})`);
   await key("Enter", 13);
-  await visible("empty composer after opening the tree", `${draftInput} === ""`);
+  await visible("empty draft and focused tree search", `
+    slashFixture.frame.composer_text === "" &&
+    document.activeElement?.getAttribute("aria-label") === "Search session tree"`);
+  await key("Escape", 27);
+  await visible("composer restores the empty draft", `${draftInput} === "" && !(${hitId("nav:panel")})`);
   const draft = "Draft kept on the source branch";
-  await type(draft);
 
   await cdp.send("Fetch.enable", { patterns: [{ urlPattern: `${base}/v1/commands` }] });
 
@@ -489,12 +492,14 @@ paper = "${projectBackground}"
   }
 
   async function pauseFork(source, at) {
-    const button = await visible("tree Fork button", hitId("tree:fork_btn"));
+    await evaluate('document.getElementById("vf-composer").select()');
+    await type("/fork");
+    await visible("built-in fork command", hit("/fork"));
     const replyIndex = await evaluate("slashFixture.forkReplies.length");
     const snapshotIndex = cdp.snapshots.length;
     const [paused] = await Promise.all([
       once(cdp.events, "Fetch.requestPaused", { signal: AbortSignal.timeout(5000) }),
-      click(button.rect),
+      key("Enter", 13),
     ]);
     const [{ requestId, request }] = paused;
     assert.equal(request.method, "POST");
@@ -503,6 +508,7 @@ paper = "${projectBackground}"
     assert.deepEqual(command.addr, source);
     assert.equal(command.at, at);
     await afterPaint();
+    await type(draft);
     await assertAddress(source);
     assert.deepEqual(cdp.snapshots.slice(snapshotIndex), []);
     return { requestId, command, replyIndex, snapshotIndex };
@@ -539,15 +545,16 @@ paper = "${projectBackground}"
   assert.equal((await api(branchPath(forked))).head, source.head);
 
   const stale = await pauseFork(forked, source.head);
-  const checkout = await visible("checkout of the original branch", hitId(`tree:checkout:${addr.branch}`));
+  const checkout = await visible("the other session in the rail", `slashFixture.frame?.scene.hit_regions.find(
+    item => item.action === "sessions:open" && item.payload === ${JSON.stringify(other.session)})`);
   await click(checkout.rect);
-  await visible("original branch active while Fork waits", matchingAddress(addr));
+  await visible("other session active while Fork waits", matchingAddress(other));
   await cdp.send("Fetch.continueRequest", { requestId: stale.requestId });
   const late = await forkReply(stale);
   assert.notEqual(late.branch, addr.branch);
   assert.notEqual(late.branch, forked.branch);
-  await assertAddress(addr);
-  assert.deepEqual(cdp.snapshots.slice(stale.snapshotIndex), [branchPath(addr)]);
+  await assertAddress(other);
+  assert.deepEqual(cdp.snapshots.slice(stale.snapshotIndex), [branchPath(other)]);
   assert.equal((await api(branchPath({ session: addr.session, branch: late.branch }))).head, source.head);
   assert.equal(cdp.prompts.length, 4);
   await cdp.send("Fetch.disable");

@@ -67,8 +67,10 @@ impl VfWebApp {
         if !mod_primary && !ctrl && !alt && self.viewer_key(&key) {
             return (true, Vec::new());
         }
-        if self.escape_closes_map(&key) {
-            return (true, Vec::new());
+        if self.tree_nav.is_visible() && !self.has_blocking_dialog() {
+            let mut intents = Vec::new();
+            let handled = self.tree_key(&key, mod_primary, shift, &mut intents);
+            return (handled || !prefer_text, intents);
         }
         if key == "Escape" && self.workspace_editor.is_some() {
             let surface = if self.launchpad_team.is_some() {
@@ -80,13 +82,17 @@ impl VfWebApp {
                 None
             };
             surface.unwrap_or(SurfaceId::WorkspaceEditor).close(self);
+            self.last_escape_ms = None;
             return (true, Vec::new());
         }
         let mut intents = Vec::new();
+        if mod_primary && !shift && !alt && key.eq_ignore_ascii_case("z") && self.tree_undo_available() {
+            if !repeat { self.handle_hit_action("toast:action", "", &mut intents); }
+            return (true, intents);
+        }
         if self.state.is_read_only_member() {
             if key == "Escape" {
-                if let Some(surface) = self.top_escape_surface() { surface.close(self); return (true, intents); }
-                return (self.close_turn_detail(), intents);
+                return (self.close_escape_layer(), intents);
             }
             if !prefer_text && !alt && !shift && !self.has_drawer_blocking_overlay() {
                 if mod_primary && self.turn_detail_target().is_some() && matches!(key.as_str(), "ArrowUp" | "ArrowDown") {
@@ -502,23 +508,12 @@ impl VfWebApp {
 
         let handled = match self.key_router.route(&chord, ctx, self.state.safe_mode) {
             KeyRouteResult::Reserved(ReservedAction::InterruptOrClose) => {
-                if let Some(surface) = self.top_escape_surface() {
-                    surface.close(self);
-                } else if self.close_turn_detail() {
-                } else if self.panels.drawer_left_open {
-                    self.panels.drawer_left_open = false;
-                } else if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT
-                    && self.right_stage.is_drawer()
-                {
-                    self.right_stage = crate::inspector::RightStageMode::Closed;
-                    self.file_action_menu = None;
-                    self.drawer_anim.trigger(false, self.now_ms, self.reduced_motion);
-                } else if self.dismiss_btw(&mut intents) {
+                if self.close_escape_layer() || self.dismiss_btw(&mut intents) {
                 } else if let Some(intent) = self.stop_active_run(session_uid, branch_id) {
                     self.escape_stopped_ms = Some(self.now_ms);
                     self.last_escape_ms = Some(self.now_ms);
                     intents.push(intent);
-                } else {
+                } else if !repeat {
                     self.escape_twice(&mut intents);
                 }
                 true
@@ -558,7 +553,7 @@ impl VfWebApp {
                 true
             }
             KeyRouteResult::Host(HostAction::FocusTree | HostAction::BranchMenu) => {
-                self.focus_tree();
+                self.open_tree(None, false, &mut intents);
                 true
             }
             KeyRouteResult::Host(HostAction::ToggleSidebarLeft) => {
@@ -576,11 +571,9 @@ impl VfWebApp {
             KeyRouteResult::Host(HostAction::UndoHeadMove) => {
                 if let Some(t) = self
                     .undo_toast
-                    .take_if(|t| t.action == "diff:undo_revert" || t.action == "turn:undo_rewind")
+                    .take_if(|t| t.action == "diff:undo_revert")
                 {
                     self.handle_hit_action(&t.action, &t.payload, &mut intents);
-                } else if let Some(intent) = self.state.undo_last_head_move() {
-                    intents.push(intent);
                 }
                 true
             }
@@ -791,7 +784,10 @@ impl VfWebApp {
             return false;
         }
         match key {
-            "Escape" | " " => self.viewer.close(self.now_ms),
+            "Escape" | " " => {
+                self.viewer.close(self.now_ms);
+                self.last_escape_ms = None;
+            }
             "ArrowLeft" => self.viewer.step(-1),
             "ArrowRight" => self.viewer.step(1),
             _ => return false,
@@ -799,20 +795,32 @@ impl VfWebApp {
         true
     }
 
-    /// Escape closes the branch map even when it is pinned.
-    pub(super) fn escape_closes_map(&mut self, key: &str) -> bool {
-        if key == "Escape" && matches!(self.right_stage, crate::inspector::RightStageMode::Map) {
-            self.close_map();
-            return true;
+    pub(super) fn close_escape_layer(&mut self) -> bool {
+        if let Some(surface) = self.top_escape_surface() {
+            surface.close(self);
+        } else if self.tree_nav.open.is_some() {
+            self.close_tree();
+        } else if self.selection.has_selection() || self.detail_selection.has_selection() {
+            self.clear_text_selection();
+        } else if self.close_turn_detail() {
+        } else if self.panels.drawer_left_open {
+            self.panels.drawer_left_open = false;
+        } else if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT && self.right_stage.is_drawer() {
+            self.right_stage = crate::inspector::RightStageMode::Closed;
+            self.file_action_menu = None;
+            self.drawer_anim.trigger(false, self.now_ms, self.reduced_motion);
+        } else {
+            return false;
         }
-        false
+        self.last_escape_ms = None;
+        true
     }
 
     /// Records an `Escape` that nothing else used. The second one within `ESCAPE_TWICE_MS`, with
     /// no run, an empty draft and no run stopped by `Escape` in the last `ESCAPE_AFTER_STOP_MS`,
-    /// rewinds the last turn. Returns whether it did.
+    /// opens the tree at the last prompt. Returns whether it did.
     pub(super) fn escape_twice(&mut self, intents: &mut Vec<ClientIntent>) -> bool {
-        if self.state.is_read_only_member() {
+        if !self.tree_allowed() {
             return false;
         }
         let now = self.now_ms;
@@ -834,7 +842,7 @@ impl VfWebApp {
             return false;
         };
         self.last_escape_ms = None;
-        self.rewind_turn(nid, intents);
+        self.open_tree(Some(nid), false, intents);
         true
     }
 

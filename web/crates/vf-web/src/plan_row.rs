@@ -198,15 +198,15 @@ pub fn render_plan_row(
         }
 
         if show_proxy_actions || narrow_menu_open {
-            let fork_r = Rect::new(ax, ay, 22.0, 22.0);
+            let tree_r = Rect::new(ax, ay, 22.0, 22.0);
             scene.icon(
-                IconId::Fork,
-                Rect::new(fork_r.x + 4.0, fork_r.y + 4.0, 14.0, 14.0),
+                IconId::Branch,
+                Rect::new(tree_r.x + 4.0, tree_r.y + 4.0, 14.0, 14.0),
                 pal.fg2,
                 ICON_STROKE,
             );
-            scene.set_hit_hover(&format!("turn:fork:{tid}"), HitHoverStyle::Neutral { radius: R_CHIP });
-            hit_with_tooltip(scene, fork_r, "turn:fork", tid.clone(), "Fork", None);
+            scene.set_hit_hover(&format!("nav:show:{tid}"), HitHoverStyle::Neutral { radius: R_CHIP });
+            hit_with_tooltip(scene, tree_r, "nav:show", tid.clone(), "Show in tree", None);
             ax -= 24.0;
 
             let rewind_r = Rect::new(ax, ay, 22.0, 22.0);

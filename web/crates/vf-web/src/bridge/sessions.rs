@@ -1,6 +1,3 @@
-use vf_harness_proto::events::RunPhase;
-use vf_harness_proto::tree::NodeKind;
-
 use crate::app::sessions::SessionListView;
 use crate::composer::{BUILTIN_SLASH_COMMANDS, ProjectSlashCommand};
 use crate::inspector::DetailSection;
@@ -11,7 +8,7 @@ use crate::state::{ClientState, SessionStatus};
 use crate::tokens::format_relative_time;
 
 use super::changes::build_changes;
-use super::{first_line, format_ctx_short, tokens_label};
+use super::{format_ctx_short, tokens_label};
 
 /// Builds Launchpad starter chips strictly from real state (no placeholder chips).
 pub fn build_launchpad_starters(
@@ -91,9 +88,10 @@ pub fn build_palette_items(
         });
     }
     for item in BUILTIN_SLASH_COMMANDS {
+        if item.command == "/tree" && state.is_read_only_member() { continue; }
         out.push(PaletteItem {
             group: PaletteGroup::Commands,
-            title: item.command.to_owned(),
+            title: if item.command == "/tree" { "Session tree".to_owned() } else { item.command.to_owned() },
             tag: None,
             residency: None,
             right_meta: None,
@@ -351,296 +349,11 @@ fn sandbox_label(mode: vf_harness_proto::ext::SandboxMode) -> &'static str {
     }
 }
 
-fn turns_label(turns: u64) -> String {
-    if turns == 1 {
-        "1 turn".to_owned()
-    } else {
-        format!("{turns} turns")
-    }
-}
-
-/// Builds the branch map popover from the loaded path and the snapshot's `branch_map`: the
-/// first prompt, each turn where branches part, every branch with its latest prompt, and the
-/// checked-out branch last.
-pub fn build_branch_map(state: &ClientState, now_ms: u64) -> Vec<crate::inspector::BranchMapRow> {
-    use crate::inspector::BranchMapRow;
-    let path = state.active_branch_path();
-    let position: std::collections::HashMap<i64, usize> =
-        path.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
-    let active_id = state.active_branch_id().unwrap_or("main").to_owned();
-    let running = state
-        .active_runs
-        .get(&active_id)
-        .is_some_and(|r| r.phase == RunPhase::Running);
-    // The turn a path position belongs to: the latest user node at or before it.
-    let turn_at = |pos: usize| path[..=pos].iter().rev().find(|n| n.kind == NodeKind::User);
-    let root = path.iter().find(|n| n.kind == NodeKind::User);
-
-    let summaries: Vec<crate::state::BranchSummary> = if state.branch_map.is_empty() {
-        state
-            .branches
-            .values()
-            .map(|b| crate::state::BranchSummary {
-                id: b.id.clone(),
-                name: b.name.clone(),
-                fork_node_id: None,
-                turns: 0,
-                ahead: 0,
-                latest_prompt: None,
-                updated_ms: b.updated_ms,
-            })
-            .collect()
-    } else {
-        state.branch_map.clone()
-    };
-    let branch_row = |b: &crate::state::BranchSummary, head: bool| BranchMapRow::Branch {
-        id: b.id.clone(),
-        name: b.name.clone(),
-        head,
-        running: head && running,
-        prompt: b.latest_prompt.as_deref().map(first_line).unwrap_or_default(),
-        turns: if b.turns > 0 {
-            turns_label(b.turns)
-        } else {
-            String::new()
-        },
-        time: format_relative_time(b.updated_ms, now_ms),
-    };
-
-    // Other branches grouped by the turn where they leave the loaded path.
-    let mut groups: std::collections::BTreeMap<Option<i64>, Vec<&crate::state::BranchSummary>> =
-        std::collections::BTreeMap::new();
-    for b in summaries.iter().filter(|b| b.id != active_id) {
-        let turn = b
-            .fork_node_id
-            .and_then(|id| position.get(&id).copied())
-            .and_then(turn_at)
-            .map(|n| n.id);
-        groups.entry(turn).or_default().push(b);
-    }
-    for group in groups.values_mut() {
-        group.sort_by(|a, b| {
-            b.updated_ms
-                .cmp(&a.updated_ms)
-                .then_with(|| a.name.cmp(&b.name))
-        });
-    }
-
-    let mut rows = Vec::new();
-    if let Some(root) = root {
-        let forks_here = groups.contains_key(&Some(root.id));
-        rows.push(if forks_here {
-            BranchMapRow::Fork {
-                text: first_line(&root.body),
-                branches: groups[&Some(root.id)].len() + 1,
-            }
-        } else {
-            BranchMapRow::Root {
-                text: first_line(&root.body),
-                time: format_relative_time(root.created_ms, now_ms),
-            }
-        });
-    }
-    if let Some(loose) = groups.remove(&None) {
-        rows.extend(loose.into_iter().map(|b| branch_row(b, false)));
-    }
-    let mut ordered: Vec<(i64, Vec<&crate::state::BranchSummary>)> =
-        groups.into_iter().filter_map(|(k, v)| k.map(|k| (k, v))).collect();
-    ordered.sort_by_key(|(turn, _)| position.get(turn).copied().unwrap_or(usize::MAX));
-    for (turn, group) in ordered {
-        if root.is_none_or(|r| r.id != turn) {
-            let text = state
-                .nodes
-                .get(&turn)
-                .map(|n| first_line(&n.body))
-                .unwrap_or_default();
-            rows.push(BranchMapRow::Fork {
-                text,
-                branches: group.len() + 1,
-            });
-        }
-        rows.extend(group.into_iter().map(|b| branch_row(b, false)));
-    }
-    let active = summaries
-        .iter()
-        .find(|b| b.id == active_id)
-        .cloned()
-        .unwrap_or_else(|| crate::state::BranchSummary {
-            id: active_id.clone(),
-            name: state
-                .active_branch()
-                .map_or_else(|| active_id.clone(), |b| b.name.clone()),
-            fork_node_id: None,
-            turns: path.iter().filter(|n| n.kind == NodeKind::User).count() as u64,
-            ahead: 0,
-            latest_prompt: path
-                .iter()
-                .rev()
-                .find(|n| n.kind == NodeKind::User)
-                .map(|n| n.body.clone()),
-            updated_ms: state.active_branch().map_or(0, |b| b.updated_ms),
-        });
-    rows.push(branch_row(&active, true));
-    rows
-}
-
-/// One turn of the Trail while the tree is walked: the nodes it covers and its markers.
-struct TurnWalk {
-    node_ids: Vec<i64>,
-    depth: usize,
-    on_path: bool,
-    fork: bool,
-    head: bool,
-    labels: Vec<(String, String)>,
-    steps: usize,
-}
-
-/// Builds the Trail tab rows from the known session tree. The active path stays on the first
-/// rail and each side branch starts one level deeper at its fork. A turn folds the steps and
-/// replies that follow its prompt until the next prompt, fork or branch head.
-pub fn build_trail(state: &ClientState) -> Vec<crate::inspector::TrailRow> {
-    use std::collections::{BTreeMap, BTreeSet};
-
-    let active_ids: BTreeSet<i64> = state.active_branch_path().iter().map(|n| n.id).collect();
-    let active = state.active_branch_id().unwrap_or("main");
-    let active_head = state.active_branch().and_then(|b| b.head_node_id);
-    let mut children: BTreeMap<Option<i64>, Vec<i64>> = BTreeMap::new();
-    for node in state.nodes.values() {
-        let parent = node.parent_id.filter(|id| state.nodes.contains_key(id));
-        children.entry(parent).or_default().push(node.id);
-    }
-    let mut heads: BTreeMap<i64, Vec<(String, String)>> = BTreeMap::new();
-    for (bid, branch) in &state.branches {
-        if let Some(id) = branch.head_node_id {
-            heads.entry(id).or_default().push((bid.clone(), branch.name.clone()));
-        }
-    }
-
-    let mut turns: Vec<TurnWalk> = Vec::new();
-    let mut stack: Vec<(i64, usize)> = children
-        .get(&None)
-        .into_iter()
-        .flatten()
-        .rev()
-        .map(|&id| (id, 0))
-        .collect();
-    let mut previous_kind: Option<NodeKind> = None;
-    let mut visited = BTreeSet::new();
-    while let Some((id, depth)) = stack.pop() {
-        if !visited.insert(id) {
-            continue;
-        }
-        let Some(node) = state.nodes.get(&id) else { continue };
-        let kids = children.get(&Some(id)).map_or(&[][..], Vec::as_slice);
-        let fork = kids.len() > 1;
-        if let Some(&primary) = kids.iter().find(|kid| active_ids.contains(kid)).or_else(|| kids.first()) {
-            stack.push((primary, depth));
-            stack.extend(kids.iter().rev().filter(|&&kid| kid != primary).map(|&kid| (kid, depth + 1)));
-        }
-        let mut labels = heads.get(&id).cloned().unwrap_or_default();
-        labels.sort_by_key(|(bid, _)| bid != active);
-        let starts_turn = node.kind == NodeKind::User
-            && !node.meta.as_ref().is_some_and(|meta| meta["steered"] == true);
-        let continues = !starts_turn
-            && turns.last().is_some_and(|t| {
-                t.node_ids.last().copied() == node.parent_id && !t.fork && t.labels.is_empty()
-            });
-        if !continues {
-            previous_kind = None;
-        }
-        // Steps count the rows a turn shows: each tool call, and each run of reasoning.
-        let new_step = node.kind == NodeKind::ToolCall
-            || (node.kind == NodeKind::Reasoning && previous_kind != Some(NodeKind::Reasoning));
-        previous_kind = Some(node.kind);
-        let turn = if continues {
-            turns.last_mut()
-        } else {
-            turns.push(TurnWalk {
-                node_ids: Vec::new(),
-                depth,
-                on_path: active_ids.contains(&id),
-                fork: false,
-                head: false,
-                labels: Vec::new(),
-                steps: 0,
-            });
-            turns.last_mut()
-        };
-        if let Some(turn) = turn {
-            turn.node_ids.push(id);
-            turn.fork = fork;
-            turn.head = active_head == Some(id);
-            turn.labels = labels;
-            turn.steps += usize::from(new_step);
-        }
-    }
-    turns
-        .into_iter()
-        .filter_map(|t| {
-            let first = *t.node_ids.first()?;
-            // A row of steps reads as the reply it ended with.
-            let summary = t
-                .node_ids
-                .iter()
-                .rev()
-                .filter_map(|id| state.nodes.get(id))
-                .find(|n| n.kind == NodeKind::User || n.kind == NodeKind::Assistant)
-                .map(|n| first_line(&n.body).trim_start_matches('#').trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .or_else(|| state.nodes.get(&first).map(|n| node_label(n, state)))
-                .unwrap_or_default();
-            Some(crate::inspector::TrailRow {
-                turn_node_id: first,
-                depth: t.depth,
-                on_path: t.on_path,
-                fork: t.fork,
-                head: t.head,
-                summary,
-                branches: t
-                    .labels
-                    .iter()
-                    .map(|(id, name)| (id.clone(), name.clone(), id == active))
-                    .collect(),
-                steps: t.steps,
-            })
-        })
-        .collect()
-}
-
-/// Names a node that has no text of its own to show.
-fn node_label(node: &vf_harness_proto::tree::Node, state: &ClientState) -> String {
-    let tool = |n: &vf_harness_proto::tree::Node| {
-        state
-            .execs
-            .get(&n.id)
-            .map(|exec| exec.tool_name.clone())
-            .or_else(|| n.meta.as_ref().and_then(|meta| meta["tool"].as_str()).map(ToOwned::to_owned))
-    };
-    match node.kind {
-        NodeKind::Reasoning => "Thinking".to_owned(),
-        NodeKind::ToolCall => tool(node).unwrap_or_else(|| "Tool".to_owned()),
-        NodeKind::ToolResult | NodeKind::SkippedToolResult => node
-            .call_node_id
-            .and_then(|id| state.nodes.get(&id))
-            .and_then(tool)
-            .unwrap_or_else(|| "Tool result".to_owned()),
-        NodeKind::Compaction | NodeKind::Summary => "Compaction".to_owned(),
-        NodeKind::PluginStatePatch => "State patch".to_owned(),
-        NodeKind::Config => "Settings".to_owned(),
-        NodeKind::Inject => "Injected context".to_owned(),
-        NodeKind::Override => "Edit".to_owned(),
-        NodeKind::FileRollback => "File rollback".to_owned(),
-        NodeKind::System => "System".to_owned(),
-        NodeKind::User | NodeKind::Assistant => first_line(&node.body).to_owned(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
     use vf_harness_proto::tree::{Branch, Node, NodeKind, SessionMeta};
 
-    use super::build_trail;
     use crate::state::{ClientIntent, ClientState, ParallelCallBranchStatus, SessionSnapshot};
 
     fn make_node(id: i64, parent_id: Option<i64>, kind: NodeKind, call_node_id: Option<i64>, body: &str) -> Node {
@@ -673,60 +386,6 @@ mod tests {
     }
 
     #[test]
-    fn trail_folds_turns_counts_steps_and_puts_side_branches_one_level_deeper() {
-        use NodeKind::*;
-
-        let mut state = ClientState::new(false);
-        state.session = Some(SessionMeta {
-            uid: "s1".to_owned(),
-            workspace_root: "/repo".to_owned(),
-            title: "Review".to_owned(),
-            active_branch: "main".to_owned(),
-            created_ms: 0,
-            archived: false,
-        });
-        for (id, head) in [("main", 12), ("alternate", 15)] {
-            state.branches.insert(id.to_owned(), branch(id, head));
-        }
-        for (id, parent, kind, call, body) in [
-            (1, None, User, None, "Review files"),
-            (2, Some(1), ToolCall, None, "{}"),
-            (3, Some(2), ToolCall, None, "{}"),
-            (4, Some(3), ToolResult, Some(2), "first receipt"),
-            (5, Some(4), SkippedToolResult, Some(3), "second receipt"),
-            (6, Some(5), Assistant, None, "First report"),
-            (7, Some(6), User, None, "Verify the report"),
-            (8, Some(7), ToolCall, None, "{}"),
-            (9, Some(8), ToolResult, Some(8), "later receipt"),
-            (10, Some(9), User, None, "Check dates too"),
-            (11, Some(10), Assistant, None, "Report verified"),
-            (12, Some(11), Compaction, None, ""),
-            (13, Some(6), User, None, "Compare alternatives"),
-            (14, Some(13), Assistant, None, "Alternative report"),
-            (15, Some(14), Config, None, ""),
-        ] {
-            let mut node = make_node(id, parent, kind, call, body);
-            if id == 10 {
-                node.meta = Some(json!({"steered": true}));
-            }
-            state.nodes.insert(id, node);
-        }
-
-        let trail = build_trail(&state);
-        assert_eq!(
-            trail.iter().map(|r| (r.turn_node_id, r.depth, r.steps)).collect::<Vec<_>>(),
-            [(1, 0, 2), (13, 1, 0), (7, 0, 1)],
-            "steps count tool calls and runs of reasoning, not replies, and a steer stays in its turn",
-        );
-        assert_eq!(trail[0].summary, "First report", "a turn reads as the reply it ended with");
-        assert!(trail[0].fork && trail[0].on_path);
-        assert!(trail[2].head && trail[2].on_path);
-        assert!(!trail[1].on_path);
-        assert_eq!(trail[1].branches, [("alternate".to_owned(), "alternate".to_owned(), false)]);
-        assert_eq!(trail[2].branches, [("main".to_owned(), "main".to_owned(), true)]);
-    }
-
-    #[test]
     fn a_receipt_on_another_branch_can_be_adopted_mid_batch() {
         let mut st = ClientState::new(false);
         st.load_snapshot(SessionSnapshot {
@@ -751,7 +410,6 @@ mod tests {
             plugins: Vec::new(),
             models: Vec::new(),
         });
-        assert!(build_trail(&st).iter().any(|r| r.head));
         assert!(matches!(
             st.parallel_call_status(3),
             ParallelCallBranchStatus::ResultReadyOnOther { ref branch_name, .. } if branch_name == "main"

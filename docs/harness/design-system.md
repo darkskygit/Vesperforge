@@ -226,7 +226,7 @@ The workbench is one column of work with its controls around it. Every part belo
 
 ```text
 +-- Run Rail 232 px --+-- Topbar 40 px (44 px narrow) --------------------------------+-- Right Stage --+
-| workspace           |  workspace / session   [branch v]  [+A -D]      [⌘K]  [i] [=] | Details | Trail |
+| workspace           |  workspace / session   [branch v]  [+A -D]      [⌘K]  [i] [=] | Details | Changes |
 | sessions by group   +-----------------------------------------------------------------+ Changes | Team  |
 | [...] row menu      |                                                    toast  [Undo]|                 |
 |                     |   Work Stream: prompts, work rows, replies, cards               | drawer 360 to   |
@@ -243,10 +243,10 @@ The workbench is one column of work with its controls around it. Every part belo
 | Part | Spec |
 |---|---|
 | Run Rail | 232 px on the left. Worktrees share their source workspace group. Workspace headings use the last directory name, with the parent directory added when names repeat. Hover shows the full path with `~` for home. Workspaces keep their order by displayed name when the selection changes. The `Active` group stays open above them. Click a workspace heading to fold its rows. The browser remembers the choice. A folded group with unread sessions shows an unread dot beside its chevron. Row status follows this order: `Asks you`, running, failed, unread, background processes, then age alone. The unread status is a filled dot next to the age. The row `···` menu holds `Rename`, `Copy as Markdown`, `Export Markdown` and `Archive`. When there are archived sessions, the last group is `Archived`. It starts folded on each load and reads its rows on expansion. Archived rows offer `Unarchive`, `Copy as Markdown` and `Export Markdown`. The rail opens as a drawer over a scrim on narrow screens. |
-| Topbar | 40 px, 44 px narrow. Breadcrumb of workspace and session, the branch chip that opens the branch map, the `+A −D` chip that opens Changes, the `⌘K` chip, the drawer button and the host menu button. An archived session shows a 12 px `Box` before its title with the tooltip `Archived`. |
+| Topbar | 40 px, 44 px narrow. Breadcrumb of workspace and session, the branch chip that opens the session tree, the `+A −D` chip that opens Changes, the `⌘K` chip, the drawer button and the host menu button. An archived session shows a 12 px `Box` before its title with the tooltip `Archived`. |
 | Work Stream | One axis, centered in the stage, the width of the Command Deck. It scrolls under the deck, which keeps a 150 px fade above it. Section 9.3. |
 | Command Deck | Floats 16 px above the stage bottom (10 px narrow), radius 14. From the top: the Pulse Bar while a run works, the tray, the composer text area and a 40 px control row. The tray and the Pulse Bar grow the deck upward, so the text area never moves. Section 9.6. |
-| Right Stage | A drawer under the Topbar with the `Details`, `Trail`, `Changes` and `Team` tabs. On wide viewports it slides in over `M_DRAWER` and the stage narrows with it; below 900 px it opens as a full-height overlay drawer over a scrim. Section 9.8. |
+| Right Stage | A drawer under the Topbar with the `Details`, `Changes` and `Team` tabs. On wide viewports it slides in over `M_DRAWER` and the stage narrows with it; below 900 px it opens as a full-height overlay drawer over a scrim. Section 9.8. |
 | Toasts | Top right of the stage, 12 px under the Topbar (left of the docked Right Stage when open, or 16 px above the bottom when the narrow right drawer is open). A toast that offers an action (`Undo`, `Retry`, `View`) takes the slot over a plain one and stays for its own time. Archiving a session shows `Archived` with an `Undo` action for 6 s. The archive toast uses the bottom slot when the narrow rail drawer is open. |
 | Hidden page | While the page is hidden, a run that waits for the reader or ends marks the tab: the title gets a `● ` or `✓ ` prefix and the site icon a 6 px amber or green dot in its lower right. Coming back to the page clears both. Section 9.9. |
 
@@ -508,7 +508,7 @@ Specified in section 8.1. It is the first host element painted after boot and th
 
 The stream shows the turns on the path from the root to the head of the active branch. A turn is the prompt and the reply the run produced, in the order it produced it.
 
-The prompt is a `bg2` block with radius 10. Pointing at it shows the action keys at its top right, each 22 by 22 with a 14 px icon: copy, rewind, fork and edit. Below 640 px they fold into a `···` key. Copy puts the whole turn on the clipboard as Markdown, the prompt as a quote and the reply text after it, and the copy icon turns into a check for 1.2 s with no toast. Rewind is section 9.5. A prompt the queue tray handed to the run fades in over `M_ENTER`, 80 ms after its tray row starts to fade out.
+The prompt is a `bg2` block with radius 10. Pointing at it shows the action keys at its top right, each 22 by 22 with a 14 px icon: Copy, Details, Rewind and Show in tree. Below 640 px they fold into a `···` key. Copy puts the whole turn on the clipboard as Markdown, the prompt as a quote and the reply text after it, and the copy icon turns into a check for 1.2 s with no toast. Rewind is section 9.5. A prompt the queue tray handed to the run fades in over `M_ENTER`, 80 ms after its tray row starts to fade out.
 
 In a turn, a run of steps folds into one work row. Steps are thoughts and tool calls. Short text between steps (one paragraph, no block Markdown, at most 160 characters) folds with them. Body text and milestones end a run. The work row has the same 28 px geometry as a step row and shows the step count, the wall time once the run ends, a red cross for failed steps, and a `+A −D` pill that opens Changes. Each finished turn with figures, including interrupted and failed ones, ends with one receipt line 6 px below its last block on the prose axis: mono 11/16 in `fg3`, items 14 px apart, in the order turn time, `prefill 1.9k tok/s`, `decode 47.3 tok/s` and `cached 94%`. A missing item is left out. `cached` shows only above zero and drops below 640 px. A turn without figures has no line. The rates come from each reply's node meta. Both rates are weighted by tokens across the turn's calls. A call that reports its tokens and its rate (`prefill_tokens` and `prefill_tok_s`, or `decode_tokens` and `decode_tok_s` or `tok_s`) counts at that rate, so one call shows its own rate. A call with tokens and time but no rate counts when it is long enough to measure: at least 1 token in 20 ms for prefill, and at least 2 tokens in 50 ms for decode, which leaves out the first token. A call with a rate alone sets the rate when no call is weighted. `out` in the hover is the turn's decoded tokens, else the last call's output tokens. Hovering the line shows `18.4k in · 412 out · TTFT 0.8 s` with the default cursor. The newest turn's line fades in over `M_ENTER` as its run ends. While the run streams it names the current step, changing the name at most every 200 ms, and the newest short text stays below it. The row starts closed in every state, and a row the reader opens stays open after the run ends. Opened, it lists its steps on a 1 px rail in path order, and each step row opens its own output, the last 14 lines for a command. A run of one step shows that step's own row. When a turn ends without text, its last step shows in full. Approval and error cards never fold.
 
@@ -537,28 +537,27 @@ Use the pointer to drag across prompt text, replies, code and expanded output. T
 
 `Deny and steer` binds to the session, branch, run, turn key and approval fingerprint, re-arms for 500 ms when it appears or rebinds, sends `ResolveApproval(Deny)` and steers only after the denial succeeds on the same run.
 
-A settled Plan row sits on the stream axis at 28 px with the `Checklist` icon, plan title, and `n/m` progress. Expanding it lists every step with its glyph (pending hollow ring, in-progress spinner while live or hollow ring while idle, completed check, skipped dash) and reveals a `+N lines` summary toggle whenever a summary is present. When a turn starts from `Implement` (`meta["plan_action"] == "implement"`), its prompt bubble is hidden and the Plan row at the top of that turn acts as its proxy with Copy, Rewind and Fork (and a `···` menu on narrow screens, with no Edit). While that turn scrolls past the viewport top, the sticky header shows the `Checklist` icon, plan title and `n/m` at its right edge. A tool step blocked by Plan mode (`ToolResult.meta["policy_blocked"] == "plan"`) renders a 12 px `Eye` marker in `fg3` instead of a red cross, does not increment the work row failure count, and omits `+A -D` change counts.
+A settled Plan row sits on the stream axis at 28 px with the `Checklist` icon, plan title, and `n/m` progress. Expanding it lists every step with its glyph (pending hollow ring, in-progress spinner while live or hollow ring while idle, completed check, skipped dash) and reveals a `+N lines` summary toggle whenever a summary is present. When a turn starts from `Implement` (`meta["plan_action"] == "implement"`), its prompt bubble is hidden and the Plan row at the top of that turn acts as its proxy with Copy, Rewind and Show in tree (and a `···` menu on narrow screens). While that turn scrolls past the viewport top, the sticky header shows the `Checklist` icon, plan title and `n/m` at its right edge. A tool step blocked by Plan mode (`ToolResult.meta["policy_blocked"] == "plan"`) renders a 12 px `Eye` marker in `fg3` instead of a red cross, does not increment the work row failure count, and omits `+A -D` change counts.
 
-A background event starts a turn with a 28 px wake row. It shows the command and the event reason. Click it to locate the command card. Rewind and Fork appear with the row actions. `job_wait` shows a Clock icon, the target and the time spent waiting. The Pulse Bar shows the same static icon, `Waiting`, the target and the timer.
+A background event starts a turn with a 28 px wake row. It shows the command and the event reason. Click it to locate the command card. Rewind and Show in tree appear with the row actions. `job_wait` shows a Clock icon, the target and the time spent waiting. The Pulse Bar shows the same static icon, `Waiting`, the target and the timer.
 
 The Topbar shows a process count beside Changes while the session has live processes. Open it for the session's processes, their elapsed times and Stop controls. On narrow screens each process row and its Stop target are 44 px tall. Select a row to locate its command on its branch. Use Up and Down to select a row, Enter to locate the selection, Backspace to stop the selection, and Escape to close. `Stop all` appears when at least two processes are live. Elapsed times update once per second. An approval for a background command carries the `background` scope tag.
 
 Whole-range file rollback shows the number of processes blocking it in this or other sessions. `Stop them` stops this session's processes and checks the range again. Hunk and file reverts in Changes stay available while only background processes run. Archive and worktree removal confirmations name how many processes the operation stops.
 
-### 9.5 Branches, rewind and the Trail
+### 9.5 Session tree and rewind
 
-Vocabulary used in the interface: **branch** (a named head), **head** (where the next message attaches), **checkout** (make a branch active), **fork** (new branch at a node), **rewind** (move the head to before a turn). None of these create nodes or start runs.
+The stream shows the current causal path. The session tree keeps named branches and the paths left behind by a rewind. Open it with `/tree`, `Mod+Shift+T`, `Mod+Shift+B`, the topbar branch chip, or **Session tree** in the command palette. **Show in tree** on a prompt or in turn details selects that prompt.
 
-The branch chip in the Topbar opens the branch map: one row per branch with its latest prompt, picked to check it out, and a pin that keeps the map open. The `Trail` tab of the Right Stage lists the turns of the session tree, the active path on the first rail and each side branch one level deeper at its fork, with the branch names at their heads. A Trail row scrolls the stream to its turn.
+The tree is centered over the stage at up to 720 px and leaves at least 24 px on each side. It uses the command palette's search input and glass treatment. Below 900 px it fills the screen beneath the topbar, with 44 px rows, an extra filter row and a stacked footer. Long-press a row for **Label** and **Details**.
 
-Rewind moves the head to before a turn and puts its prompt back in the composer. It starts from the `↶` key of a prompt, from `z` on a focused prompt, from `/rewind`, and from `Esc` twice within 400 ms when no run is active and the draft is empty. An `Esc` that stopped a run blocks the double press for 1000 ms. Rewind runs the file rollback preflight first (section 15.1):
+The active path starts in the first column. Side paths appear directly below their fork, indented one column, with the parent line visible beside them. A collapsed side path shows its first prompt and the number of hidden turns. **Prompts** lists questions and terminal replies, **All** includes individual replies and tools, and **Labeled** lists bookmarks. Search matches the visible summaries, branch names and labels across the session. While loading, the tree starts with the path already in the stream.
 
-- With no file changes in the range there is no dialog. The head moves to the parent of the turn, its prompt fills the composer and the toast reads `Rewound` with `Undo`. `Undo` or `Mod+Z` moves the head back and clears the draft.
-- With file changes the 560 px rewind dialog opens: the title (`Rewind?`, or `Roll back files?` for files only), a 28 px switch `Conversation and files` (the default) and `Files only`, one sentence that follows the switch ("Moves the conversation back to before this message and restores N files." or "Restores N files. The conversation stays."), the file list, the one warning about commands when there is one, and `Cancel` (default focus) beside `Rewind` or `Roll back files` with the `⌘↵` keycap. With `Conversation and files` the head moves back once the rollback record is the branch head, and the toast reads `Rewound N files` with `Undo`. `Undo` moves the head back to the record, and once the server reports that move it opens the undo review of the rollback.
-- The rewound prompt returns with its images as ready attachments.
-- Rewinding the first turn of a session, which has no parent, opens its prompt as the edit that starts a new session.
+Selecting a prompt moves the head before it and returns the text and images to the composer. Selecting a reply or tool call places the head after it. The footer previews the turns left behind and shows controls for file restore and summary when available. The previous preview stays in place and dims while the next one loads. Enter waits for the preview of the selected row before applying the move. File restore defaults on and uses the existing comparison drawer for conflicts. It restores abandoned changes and leaves the target path's file changes alone. **Carry a summary** defaults off, is remembered on this browser, and starts an asynchronous summary at the new head. An active run leaves the tree available to browse and blocks navigation.
 
-Conflicts and active runs keep the compare drawer and the read-only review of section 15. They offer no switch. A read-only member view offers only copy on its prompts and no rewind.
+**Rewind** on a prompt, `z`, and `/rewind` act immediately when there are no tracked file changes, and otherwise select the prompt in the tree for confirmation. A successful move offers **Undo** for six seconds. The previous line also remains available in the tree.
+
+The stream's sibling counter uses the server's sibling list. Its arrows move to the neighboring line's tip while leaving the workspace files as they are. The central counter opens the tree at the fork. The arrows are 22 px on desktop and 44 px on narrow screens. The Team stage and member views have no tree, sibling controls, or rewind actions.
 
 ### 9.6 Command Deck
 
@@ -586,7 +585,7 @@ Input rules:
 
 - `↵` hands the draft to the model now: it sends when no run works and steers the running turn otherwise. `⌥↵` while a run works puts the draft in the queue. `⇧↵` inserts a newline. During IME composition (`isComposing` or key code 229) `↵` confirms the candidate and never sends.
 - `↑` in an empty composer edits the last queued item, or with no queue the last prompt on this branch.
-- `Esc` leaves one layer at a time: the slash menu, then an edit of a queued item or a prompt, then the run, which it stops. With nothing left it blurs the composer, and a second `Esc` within 400 ms rewinds (section 9.5).
+- `Esc` closes the current layer, clears a text selection, leaves an edit, or stops a run. With none of these active it blurs the composer. A second press within 400 ms opens the tree at the last prompt when the draft is empty and nothing is running (section 9.5).
 - Queued follow-ups go strictly one at a time after the run ends with `Done` while connected. A cancelled or failed run, or a failed queued send, holds the queue and turns its first key into send now. Offline and snapshot reloads never guess that a run succeeded.
 - `/` at the start opens the command menu above the deck: up to 16 rows of 28 px, built-in commands first, then project commands from the active registration by name and plugin ID. Arrow keys move, `Tab` completes the name and `↵` runs a built-in command or expands a project command into the composer. The built-in commands are `/tree`, `/fork`, `/safe`, `/recovery`, `/clear`, `/new`, `/model`, `/plan`, `/rewind`, `/handoff` and `/btw`.
 - Paste or drop of an image creates an upload lease and shows its thumbnail in the tray at once. Send waits for pending uploads.
@@ -860,7 +859,7 @@ For a container, SSH or VM backend, `runner_crashed` means the provider could no
 | Key | Action | Reserved |
 |---|---|---|
 | `Esc` | Close the top popover, return from turn details to session details, drop an edit, exit `Other` back to the question card, skip a focused question card, drop the `/btw` card, stop the run on the active branch or choose the safe answer in a security dialog | Yes |
-| `Esc` `Esc` | Rewind the last turn: within 400 ms, no run, empty draft, and not within 1000 ms of an `Esc` that stopped a run | No |
+| `Esc` `Esc` | Open the tree at the last prompt when the presses are within 400 ms, the draft is empty, no run is active, and no run was stopped by `Esc` in the last second | No |
 | `↵`, `⌥↵` | In the composer: send, or steer a running turn. Queue the draft while a run works. On a focused question card: confirm the cursor option or submit selected options | No |
 | `Tab` | Move focus between the composer and a pending Plan or Question card, or drill down into the selected directory with `/` in the Launchpad workspace path editor | No |
 | `Up`, `Down`, `1` to `4`, `Space` | On a focused Question card: move the option cursor, pick or toggle options 1 to 4, or toggle the focused multi-select option. In the Launchpad workspace path editor: `Up` and `Down` move the candidate cursor, `Enter` confirms a selectable directory or drills down into a non-selectable ancestor | No |
@@ -872,13 +871,12 @@ For a container, SSH or VM backend, `runner_crashed` means the provider could no
 | Triple-click | Select a visual line in the stream | No |
 | `Mod+K` | Command palette | No |
 | `Mod+P` | Session switcher | No |
-| `Mod+Shift+B` | Branch menu | No |
-| `Mod+Shift+T` | Focus the tree | No |
+| `Mod+Shift+B`, `Mod+Shift+T` | Open the session tree | No |
 | `Mod+B` | Toggle the Run Rail or its narrow drawer. | No |
 | `Mod+Alt+B` | Toggle Right Stage | No |
 | `Mod+Up`, `Mod+Down` | Previous or next user turn. Follow that turn in the open Details drawer | No |
 | `End` | Jump to latest | No |
-| `Mod+Z` | Undo the visible `Reverted` or rewind `Undo` toast, or the last head move | No |
+| `Mod+Z` | Activate the visible file-revert or navigation Undo | No |
 | `z` | Rewind to before the focused prompt, roll back files to before the focused step, or in `Changes` revert the focused hunk or file | No |
 | `r` | Toggle Raw on the focused tool card, or in `Changes` review the changes | Yes, host owned |
 | `i` | Open Details for the focused prompt or step outside text input | Yes, host owned |
@@ -886,6 +884,18 @@ For a container, SSH or VM backend, `runner_crashed` means the provider could no
 | `↵`, `e`, `c` | In turn details, toggle the focused step, toggle all steps, or copy the focused step output | No |
 | `n`, `p` | In `Changes`: focus the next or previous review finding | No |
 | `↵`, `⌫` | In `Changes` on a focused finding: steer it into the Deck, or dismiss it | No |
+
+| Tree key | Action |
+|---|---|
+| `↑`, `↓` | Select the previous or next row |
+| `←`, `→` | Fold or expand a side line, or move to the previous or next fork |
+| `Home`, `End` | Select the first row or the current head |
+| `Tab`, `Shift+Tab` | Cycle the filters forward or back |
+| `Enter` | Rewind or switch to the selection, or close at the current head |
+| `Mod+Enter` | Navigate on a new named branch |
+| `Space` | Open turn details when the search is empty |
+| `Mod+L` | Edit the bookmark. Enter saves, Esc cancels, and saving an empty label removes it |
+| `Esc` | Clear the search or close the tree |
 
 | Team key | Action |
 |---|---|
@@ -1067,9 +1077,7 @@ The kernel computes the plan. The client renders it and never classifies files i
 | Roll back in the header of a successful built-in edit or write | The call's parent through the active head. |
 | Roll back files in a turn's file summary | The turn's user message through its last committed step. |
 | `z` with a step focused | Same as above for that node. |
-| Rewind: the `↶` key of a prompt, `z` on a focused prompt, `/rewind`, `Esc` twice | The prompt's parent through the active head. The dialog opens only when the range changed files, with the `Conversation and files` and `Files only` switch (section 9.5). |
-| Tree node menu `[...]`: "Roll back files to before here" | Same. |
-| Toast after Move head (section 9.5) | When calls between the new head and the old tip changed files, the toast becomes "Head moved. 3 files changed after this point are still on disk. [Roll back files]". Anchor is the new head. Tip is the old tip. |
+| **Restore files** in the session tree | From the common ancestor to the current head. The tree shows the preview and opens the comparison drawer for conflicts. |
 | Command palette "Roll back files" | Uses the focused node, or asks for a node with the tree focused. |
 
 Every trigger opens the preflight first. No trigger writes a file.
@@ -1109,8 +1117,7 @@ Two sizes. Without conflicts it is the 560 px dialog. With at least one conflict
 
 | Part | Spec |
 |---|---|
-| Title | "Roll back files?", or "Rewind?" for a rewind that moves the conversation back. Queue counter as in section 13. |
-| Rewind | A rewind (section 9.5) uses a shorter form of this dialog: no lead, field grid or What happens. Under the title a 28 px switch `Conversation and files` (default) and `Files only`, radius 6, 1 px `sep`, the picked segment on `well` in `ink`, then one sentence that follows the switch, the file list and the warning about commands. |
+| Title | "Roll back files?". Queue counter as in section 13. |
 | Lead | `base` `ink`: "Restore N files to how they were before step K." K is the step index of the anchor child in the transcript. |
 | Field grid | Section 13 grid. `Range`: step count and the summary of the first and last node. `Restore`: counts by change, with the word for what restore does. `Conflicts`: "none", or "2 files changed outside these steps" in `warn` (4.98 Light, 7.84 Dark on `card-raised`). |
 | Not restored | When the range has calls the rollback cannot undo (shell, plugin and MCP calls), one line below the file list: a 14 px `warn` warning icon and "N files changed by commands are not restored." It is the only sentence about them. |

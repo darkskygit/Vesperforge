@@ -74,23 +74,23 @@ fn esc(app: &mut VfWebApp) -> Vec<ClientIntent> {
     app.route_key_down(false, false, false, false, "Escape".to_owned(), "rich", "main").1
 }
 
-fn rewind_preflight(intents: &[ClientIntent]) -> bool {
+fn requests_tree(intents: &[ClientIntent]) -> bool {
     intents.iter().any(|i| {
-        matches!(i, ClientIntent::RollbackPreflight { anchor: Some(8), tip: 9, .. })
+        matches!(i, ClientIntent::SessionTree { .. })
     })
 }
 
 #[test]
-fn escape_twice_rewinds_the_last_turn_but_not_right_after_an_escape_stopped_a_run() {
+fn escape_twice_selects_the_last_prompt_but_not_right_after_an_escape_stopped_a_run() {
     let mut app = rich_app(false);
     let _ = app.render_frame(1440.0, 900.0, 1.0);
     app.now_ms = 10_000;
     assert!(esc(&mut app).is_empty());
     app.now_ms += 500;
-    assert!(!rewind_preflight(&esc(&mut app)), "presses 500 ms apart are not a double press");
+    assert!(!requests_tree(&esc(&mut app)), "presses 500 ms apart are not a double press");
     app.now_ms += ESCAPE_TWICE_MS;
-    assert!(rewind_preflight(&esc(&mut app)), "two presses within 400 ms rewind the last turn");
-    assert!(app.rollback_pending.as_ref().is_some_and(|p| p.rewind && p.node_id == Some(9)));
+    assert!(requests_tree(&esc(&mut app)), "two presses within 400 ms open the tree");
+    assert_eq!(app.tree_nav.open.as_ref().and_then(|p| p.selected), Some(9));
 
     // An Escape that stopped a run blocks the double press for 1000 ms.
     let mut app = rich_app(false);
@@ -99,13 +99,13 @@ fn escape_twice_rewinds_the_last_turn_but_not_right_after_an_escape_stopped_a_ru
     app.escape_stopped_ms = Some(app.now_ms);
     app.last_escape_ms = Some(app.now_ms);
     app.now_ms += 200;
-    assert!(!rewind_preflight(&esc(&mut app)));
+    assert!(!requests_tree(&esc(&mut app)));
     app.now_ms += 200;
-    assert!(!rewind_preflight(&esc(&mut app)));
+    assert!(!requests_tree(&esc(&mut app)));
     app.now_ms += ESCAPE_AFTER_STOP_MS;
     let _ = esc(&mut app);
     app.now_ms += 100;
-    assert!(rewind_preflight(&esc(&mut app)), "after 1000 ms the double press works again");
+    assert!(requests_tree(&esc(&mut app)), "after 1000 ms the double press works again");
 
     // A draft in the composer keeps Escape from rewinding.
     let mut app = rich_app(false);
@@ -113,131 +113,214 @@ fn escape_twice_rewinds_the_last_turn_but_not_right_after_an_escape_stopped_a_ru
     app.now_ms = 30_000;
     let _ = esc(&mut app);
     app.now_ms += 100;
-    assert!(!rewind_preflight(&esc(&mut app)));
-}
-
-fn no_files_plan() -> FileRollbackPlan {
-    serde_json::from_value(json!({
-        "kind": "file_rollback_plan", "plan_id": "p1", "plan_fp": "f1",
-        "range": {"anchor_node_id": 8, "tip_node_id": 9, "steps": 1, "first_step": 9},
-        "files": [], "untracked": [], "blocked": "no_tracked_files"
-    }))
-    .unwrap_or_else(|err| panic!("plan: {err}"))
-}
-
-fn files_plan(untracked: usize) -> FileRollbackPlan {
-    serde_json::from_value(json!({
-        "kind": "file_rollback_plan", "plan_id": "p2", "plan_fp": "f2",
-        "range": {"anchor_node_id": 8, "tip_node_id": 9, "steps": 1, "first_step": 9},
-        "files": [{"path": "src/lib.rs", "change": "modified", "status": "clean",
-            "default_choice": "restore_before", "call_node_ids": [4], "binary": false,
-            "before": {"hash": "a1", "bytes": 10, "lines": 1},
-            "after": {"hash": "b2", "bytes": 12, "lines": 1},
-            "current": {"hash": "b2", "bytes": 12, "lines": 1}}],
-        "untracked": (0..untracked).map(|i| json!({"call_node_id": 3, "tool": "bash", "summary": format!("cmd {i}")})).collect::<Vec<_>>(),
-        "blocked": null
-    }))
-    .unwrap_or_else(|err| panic!("plan: {err}"))
+    assert!(!requests_tree(&esc(&mut app)));
 }
 
 #[test]
-fn a_rewind_without_file_changes_moves_the_head_loads_the_prompt_and_undoes() {
+fn composer_escape_closes_a_surface_before_counting_and_ime_clears_the_count() {
     let mut app = rich_app(false);
-    let mut intents = Vec::new();
-    assert!(app.handle_hit_action("turn:rewind", "9", &mut intents));
-    assert!(rewind_preflight(&intents));
-    app.handle_rollback_plan(no_files_plan());
-    assert!(app.rollback.is_none(), "no dialog without file changes");
-    assert!(app.frame_intents.iter().any(|i| matches!(i, ClientIntent::MoveHead { target_node_id: 8, .. })));
-    assert_eq!(app.composer.draft_for("rich", "main").text, "third prompt");
-    let toast = app.undo_toast.clone().unwrap_or_else(|| panic!("undo toast"));
-    assert_eq!((toast.text.as_str(), toast.action_label.as_str()), ("Rewound", "Undo"));
-    app.frame_intents.clear();
-    let mut intents = Vec::new();
-    assert!(app.handle_hit_action("toast:action", "", &mut intents));
-    assert!(intents.iter().any(|i| matches!(i, ClientIntent::MoveHead { target_node_id: 9, .. })), "Undo moves the head back");
-    assert!(app.composer.draft_for("rich", "main").text.is_empty());
+    app.composer.focused = true;
+    app.composer.model_menu_open = true;
+    app.now_ms = 10_000;
+    let press = |app: &mut VfWebApp| app.dispatch_ui_event(UiEvent::ComposerKeyDown {
+        key: "Escape".into(), shift: false, key_code: 27, is_composing: false,
+    });
+    assert!(press(&mut app).is_empty());
+    assert!(!app.composer.model_menu_open);
+    assert!(app.composer.focused);
+    assert_eq!(app.last_escape_ms, None);
+
+    app.now_ms += 50;
+    assert!(!requests_tree(&press(&mut app)));
+    app.dispatch_ui_event(UiEvent::ComposerComposition { active: true });
+    app.dispatch_ui_event(UiEvent::ComposerComposition { active: false });
+    app.now_ms += 50;
+    assert!(!requests_tree(&press(&mut app)));
+    app.now_ms += 50;
+    assert!(requests_tree(&press(&mut app)));
 }
 
 #[test]
-fn a_rewind_with_file_changes_offers_conversation_or_files_and_moves_back_after_the_rollback() {
+fn escape_clears_canvas_selection_without_counting_as_a_tree_shortcut() {
     let mut app = rich_app(false);
+    app.render_frame(1440.0, 900.0, 1.0);
+    app.selection.select_all();
+    assert!(app.selection.has_selection());
+    app.now_ms = 10_000;
+    assert!(esc(&mut app).is_empty());
+    assert!(!app.selection.has_selection());
+    app.now_ms += 50;
+    assert!(!requests_tree(&esc(&mut app)));
+    app.now_ms += 50;
+    assert!(requests_tree(&esc(&mut app)));
+}
+
+#[test]
+fn tree_requests_cannot_settle_after_closing_or_changing_address() {
+    use crate::bridge::tree::RequestKind;
+    let mut app = rich_app(false);
+    app.set_reduced_motion(true);
     let mut intents = Vec::new();
-    app.handle_hit_action("turn:rewind", "9", &mut intents);
-    app.handle_rollback_plan(files_plan(2));
-    let dialog = app.rollback.as_ref().unwrap_or_else(|| panic!("dialog"));
-    assert_eq!(dialog.rewinds_conversation(), Some(9));
-    assert_eq!(dialog.approve_label(), "Rewind");
-    assert_eq!(
-        crate::rollback::untracked_warning(&dialog.plan).as_deref(),
-        Some("2 files changed by commands are not restored.")
-    );
-    let frame = app.render_frame(1440.0, 900.0, 1.0);
-    let texts: Vec<String> = frame.scene.commands.iter().filter_map(|c| match c {
-        vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.clone()),
+    app.open_tree(Some(9), false, &mut intents);
+    let load = intents.iter().find_map(|i| match i {
+        ClientIntent::SessionTree { request } if request.kind == RequestKind::Load => Some(request.generation),
         _ => None,
-    }).collect();
-    for want in ["Rewind?", "Conversation and files", "Files only", "Rewind",
-        "Moves the conversation back to before this message and restores 1 file."] {
-        assert!(texts.iter().any(|t| t == want), "{want} is drawn");
-    }
-    assert_eq!(texts.iter().filter(|t| t.contains("changed by commands")).count(), 1, "one warning line");
-    for gone in ["Range", "What happens", "Conflicts", "not undone", "The conversation stays."] {
-        assert!(!texts.iter().any(|t| t.contains(gone)), "{gone} is not drawn in a rewind");
-    }
-    // The rewind review keeps its words to the switch, one sentence, the warning and the buttons.
-    let dialog_only = {
-        let theme = app.theme.clone();
-        let mode = app.mode;
-        let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
-        let mut scene = vf_gpui::scene::SceneBuilder::new(1440.0, 900.0, 1.0);
-        let Some(dialog) = app.rollback.as_mut() else { panic!("dialog") };
-        crate::rollback::render_rollback(dialog, 1, 1440.0, 900.0, 0, false, &theme, mode, &measurer, crate::ui::Keycaps::default(), &mut scene);
-        scene.finish()
-    };
-    crate::ui::assert_chrome_copy_whitelist(
-        &dialog_only,
-        None,
-        &["src/lib.rs"],
-        &["Rewind?", "Conversation and files", "Files only", "Cancel", "Rewind",
-            "Restore before", "Moves the conversation back to before this message and restores 1 file.",
-            "2 files changed by commands are not restored."],
-    );
-    assert!(frame.scene.hit_regions.iter().any(|h| h.action == "rollback:mode" && h.payload == "files"));
-    app.handle_hit_action("rollback:mode", "files", &mut intents);
-    let dialog = app.rollback.as_ref().unwrap_or_else(|| panic!("dialog"));
-    assert_eq!((dialog.approve_label().as_str(), dialog.rewinds_conversation()), ("Roll back files", None));
-    assert_eq!(crate::rollback::rewind_fact(dialog), "Restores 1 file. The conversation stays.");
-    app.handle_hit_action("rollback:mode", "conversation", &mut intents);
+    }).expect("tree load");
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(frame.scene.hit_regions.iter().any(|h| h.action == "nav:row" && h.payload == "9"));
+    assert_eq!(app.compute_next_timer_ms(), None);
+    assert!(app.handle_hit_action("nav:close", "", &mut intents));
+    assert!(!app.finish_tree_request(load, false, r#"{"message":"old error"}"#));
+    app.open_tree(Some(9), false, &mut intents);
+    assert!(app.tree_nav.open.as_ref().is_some_and(|p| p.error.is_none()));
+    assert!(!app.discard_tree_request(load));
+    let fresh = app.tree_nav.loading.as_ref().expect("new tree load").generation;
+    assert!(app.discard_tree_request(fresh));
+    assert!(app.tree_nav.loading.is_none());
+    assert!(app.tree_nav.previewing.is_some());
+    assert!(!app.finish_tree_request(fresh, false, r#"{"message":"discarded error"}"#));
+    app.begin_address_load();
+    assert!(!app.finish_tree_request(load, false, r#"{"message":"old error"}"#));
+    assert!(app.tree_nav.open.is_none());
+}
 
-    // The rollback lands as the new head, then the conversation moves back with one undo.
-    app.rollback = None;
-    app.pending_rewind = Some(PendingRewind { record: 11, node_id: 9, files: 1 });
-    app.finish_pending_rewind();
-    assert!(app.pending_rewind.is_some(), "waits until the record is the head");
-    if let Some(b) = app.state.branches.get_mut("main") {
-        b.head_node_id = Some(11);
-    }
-    app.finish_pending_rewind();
-    assert!(app.frame_intents.iter().any(|i| matches!(i, ClientIntent::MoveHead { target_node_id: 8, .. })));
-    let toast = app.undo_toast.clone().unwrap_or_else(|| panic!("toast"));
-    assert_eq!((toast.text.as_str(), toast.payload.as_str()), ("Rewound 1 file", "11"));
-
-    // Undo moves the head back first. The undo review waits for the server to confirm it,
-    // because the review reads the record on the path of the head.
+#[test]
+fn narrow_tree_stacks_header_and_footer_with_44_pixel_targets() {
+    use crate::bridge::tree::RequestKind;
+    let mut app = rich_app(false);
+    app.set_reduced_motion(true);
     let mut intents = Vec::new();
-    app.handle_hit_action("toast:action", "", &mut intents);
-    assert!(intents.iter().any(|i| matches!(i, ClientIntent::MoveHead { target_node_id: 11, .. })));
-    assert!(!intents.iter().any(|i| matches!(i, ClientIntent::RollbackUndoPreflight { .. })), "no review in the same frame");
-    let mut later = Vec::new();
-    app.finish_pending_undo_rewind(&mut later);
-    assert!(later.is_empty(), "the client's own head move is not the server's");
-    if let Some(b) = app.state.branches.get_mut("main") {
-        b.head_node_id = Some(11);
-        b.rev += 1;
+    app.open_tree(Some(9), false, &mut intents);
+    let preview = intents.iter().find_map(|intent| match intent {
+        ClientIntent::SessionTree { request }
+            if matches!(request.kind, RequestKind::Preview { target: 9, .. }) =>
+        {
+            Some(request.generation)
+        }
+        _ => None,
+    }).expect("selected turn preview");
+    app.finish_tree_request(preview, true, &json!({
+        "target_node_id": 9, "effective_head_node_id": 8, "lca_node_id": 8, "leaves_turns": 1,
+        "leaves_has_reply": true, "joins_other_line": false, "restore_files": 1,
+        "conflicted_files": 1, "other_line_modified_files": true, "running_jobs": 0
+    }).to_string());
+
+    let frame = app.render_frame(390.0, 844.0, 1.0);
+    let hits = &frame.scene.hit_regions;
+    let rect = |action: &str| hits.iter().find(|h| h.action == action)
+        .unwrap_or_else(|| panic!("missing {action}")).rect;
+    let panel = rect("nav:panel");
+    assert_eq!((panel.x, panel.w, panel.bottom()), (0.0, 390.0, 844.0));
+    assert_eq!(frame.scene.dom_anchors.iter().find(|a| a.id == "vf-tree-search").unwrap().rect.h, 44.0);
+    assert!(rect("nav:filter").y >= panel.y + 44.0);
+    assert!(rect("nav:row").y >= rect("nav:filter").bottom());
+    assert_eq!(rect("nav:restore").x, rect("nav:summary").x);
+    assert!(rect("nav:restore").bottom() <= rect("nav:summary").y);
+    assert!(rect("nav:summary").bottom() <= rect("nav:commit").y);
+    assert_eq!(rect("nav:commit").w, 366.0);
+    for hit in hits.iter().filter(|h| h.action.starts_with("nav:")) {
+        assert!(hit.rect.h >= 44.0, "{} has height {}", hit.action, hit.rect.h);
     }
-    app.finish_pending_undo_rewind(&mut later);
-    assert!(later.iter().any(|i| matches!(i, ClientIntent::RollbackUndoPreflight { record: 11, .. })));
+    let old_commit = rect("nav:commit");
+    app.tree_action("nav:row", "6", &mut intents);
+    let frame = app.render_frame(390.0, 844.0, 1.0);
+    assert_eq!(frame.scene.hit_regions.iter().find(|h| h.action == "nav:commit").unwrap().rect, old_commit);
+}
+
+#[test]
+fn tree_places_two_forks_next_to_their_parents_with_ancestor_rails() {
+    use crate::bridge::tree::{RequestKind, rows};
+    // Recorded GET /tree for a three-turn active path, a two-turn side line and a second fork.
+    let raw = include_str!("../../../../fixtures/tree-forks-protocol.json");
+    let wire: Value = serde_json::from_str(raw).unwrap();
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.load_path_snapshot(serde_json::from_value(json!({
+        "addr": {"session": wire["session_uid"], "branch": wire["active_branch"]},
+        "branches": wire["branches"], "head": wire["active_head_node_id"], "rev": wire["branches"][0]["rev"],
+    })).unwrap());
+    let mut intents = Vec::new();
+    app.open_tree(None, false, &mut intents);
+    let load = intents.iter().find_map(|i| match i {
+        ClientIntent::SessionTree { request } if request.kind == RequestKind::Load => Some(request.generation),
+        _ => None,
+    }).expect("GET tree");
+    app.finish_tree_request(load, true, raw);
+    let panel = app.tree_nav.open.as_mut().unwrap();
+    panel.expanded.insert(7);
+    let rows = rows(&app.tree_nav, &app.state);
+    let prompts: Vec<_> = rows.iter().filter(|r| r.kind == vf_harness_proto::tree::NodeKind::User)
+        .map(|r| (r.id, r.fork, r.line, r.ancestor_depths().collect::<Vec<_>>())).collect();
+    assert_eq!(prompts, [
+        (1, true, None, vec![]),
+        (7, false, Some(7), vec![0]),
+        (9, false, Some(7), vec![0]),
+        (3, true, None, vec![]),
+        (11, false, Some(11), vec![0]),
+        (5, false, None, vec![]),
+    ]);
+}
+
+#[test]
+fn rewind_uses_branch_revision_and_returns_prompt_with_ready_images() {
+    use crate::bridge::tree::RequestKind;
+    use vf_harness_proto::tree::TreeNavigatePlacement;
+    let mut app = rich_app(false);
+    let mut intents = Vec::new();
+    app.open_tree(Some(9), false, &mut intents);
+    let preview = intents.iter().find_map(|i| match i {
+        ClientIntent::SessionTree { request } if matches!(request.kind, RequestKind::Preview { target: 9, .. }) => Some(request.generation),
+        _ => None,
+    }).expect("rewind preview");
+    intents.clear();
+    app.frame_intents.clear();
+    assert!(app.tree_key("Enter", false, false, &mut intents));
+    assert!(intents.is_empty(), "the write waits for the preview");
+    app.finish_tree_request(preview, true, &json!({
+        "target_node_id": 9, "effective_head_node_id": 8, "lca_node_id": 8, "leaves_turns": 1,
+        "leaves_has_reply": false, "joins_other_line": false, "restore_files": 0,
+        "conflicted_files": 0, "other_line_modified_files": false, "running_jobs": 0
+    }).to_string());
+    let intents = std::mem::take(&mut app.frame_intents);
+    let [ClientIntent::SessionTree { request }] = &intents[..] else { panic!("{intents:?}") };
+    let RequestKind::Navigate { navigation, .. } = &request.kind else { panic!("{request:?}") };
+    assert_eq!((navigation.expected_rev, navigation.placement, navigation.target_node_id),
+        (Some(3), TreeNavigatePlacement::Before, 9));
+    let images = app.state.nodes.get(&9).expect("prompt node").blobs.clone();
+    assert!(app.finish_tree_request(request.generation, true, &json!({
+        "branch_id":"main", "head_node_id": 8, "abandoned_turns": 1,
+        "prefill_prompt":"third prompt", "prefill_blobs":images,
+        "snapshot": {"addr":{"session":"rich","branch":"main"}, "head":8, "rev":4}
+    }).to_string()));
+    let draft = app.composer.draft_for("rich", "main");
+    assert_eq!(draft.text, "third prompt");
+    assert_eq!(draft.attachments[0].state, AttachmentUploadState::Ready { recipe_hash: "00".to_owned() });
+    app.composer.focused = true;
+    let (handled, intents) = app.route_key_down(true, false, false, false, "z".to_owned(), "rich", "main");
+    assert!(handled);
+    assert!(matches!(&intents[..], [ClientIntent::SessionTree { request }] if
+        matches!(&request.kind, RequestKind::Navigate { navigation, .. }
+            if !navigation.restore_files && navigation.target_node_id == 9 && navigation.expected_rev == Some(4))));
+}
+
+#[test]
+fn direct_rewind_keeps_the_composer_visible_until_a_file_preview_is_needed() {
+    use crate::bridge::tree::RequestKind;
+    let mut app = rich_app(false);
+    let mut intents = Vec::new();
+    app.rewind_turn(9, &mut intents);
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(!app.has_modal_overlay());
+    assert!(frame.scene.hit_regions.iter().all(|h| h.action != "nav:panel"));
+    let preview = intents.iter().find_map(|i| match i {
+        ClientIntent::SessionTree { request } if matches!(request.kind, RequestKind::Preview { .. }) => Some(request.generation),
+        _ => None,
+    }).unwrap();
+    app.finish_tree_request(preview, true, &json!({
+        "target_node_id": 9, "effective_head_node_id": 8, "lca_node_id": 8, "leaves_turns": 1,
+        "leaves_has_reply": false, "joins_other_line": false, "restore_files": 1,
+        "conflicted_files": 0, "other_line_modified_files": false, "running_jobs": 0
+    }).to_string());
+    assert!(app.has_modal_overlay());
 }
 
 #[test]
@@ -279,17 +362,6 @@ fn a_short_queued_run_that_ends_before_its_ack_still_sends_the_next_item() {
 }
 
 #[test]
-fn a_rewound_prompt_keeps_its_images() {
-    let mut app = rich_app(false);
-    let mut intents = Vec::new();
-    app.rewind_conversation(9, 0, None, &mut intents);
-    let draft = app.composer.draft_for("rich", "main");
-    assert_eq!(draft.text, "third prompt");
-    assert_eq!(draft.attachments.len(), 1);
-    assert_eq!(draft.attachments[0].state, AttachmentUploadState::Ready { recipe_hash: "00".to_owned() });
-}
-
-#[test]
 fn a_read_only_member_view_offers_no_rewind() {
     let mut app = rich_app(false);
     app.state.member_view = Some(
@@ -298,18 +370,40 @@ fn a_read_only_member_view_offers_no_rewind() {
     );
     assert!(app.state.is_read_only_member());
     let mut intents = Vec::new();
-    for action in ["turn:rewind", "turn:edit", "turn:fork", "turn:undo_rewind"] {
+    for action in ["turn:rewind", "nav:show", "topbar:branch", "branch:next_sibling", "nav:undo"] {
         app.handle_hit_action(action, "9", &mut intents);
     }
-    assert!(intents.is_empty() && app.rollback_pending.is_none());
+    app.execute_slash_command("/tree", "rich", "main", &mut intents);
+    assert!(intents.is_empty() && app.rollback_pending.is_none() && app.tree_nav.open.is_none());
     app.now_ms = 5_000;
     let _ = esc(&mut app);
     app.now_ms += 100;
-    assert!(!rewind_preflight(&esc(&mut app)));
+    assert!(!requests_tree(&esc(&mut app)));
     app.hovered_turn = Some(9);
     let frame = app.render_frame(1440.0, 900.0, 1.0);
     assert!(frame.scene.hit_regions.iter().any(|h| h.action == "turn:copy"));
-    assert!(!frame.scene.hit_regions.iter().any(|h| matches!(h.action.as_str(), "turn:rewind" | "turn:edit" | "turn:fork")));
+    assert!(!frame.scene.hit_regions.iter().any(|h| matches!(h.action.as_str(), "turn:rewind" | "nav:show" | "topbar:branch")));
+}
+
+#[test]
+fn team_stage_rejects_tree_shortcuts_and_actions_before_requesting_data() {
+    let mut app = rich_app(false);
+    let snap = serde_json::from_str(include_str!("../../../../fixtures/team/tool-and-run-outcomes.json")).unwrap();
+    app.load_team_snapshot(snap);
+    let mut intents = Vec::new();
+    for action in ["nav:show", "topbar:branch", "branch:prev_sibling", "turn:rewind"] {
+        app.handle_hit_action(action, "9", &mut intents);
+    }
+    app.execute_slash_command("/tree", "rich", "main", &mut intents);
+    app.now_ms = 10_000;
+    intents.extend(esc(&mut app));
+    app.now_ms += 100;
+    intents.extend(esc(&mut app));
+    assert!(!requests_tree(&intents));
+    assert!(app.tree_nav.open.is_none());
+    let scene = app.render_frame(1440.0, 900.0, 1.0).scene;
+    assert!(scene.hit_regions.iter().all(|h| !h.action.starts_with("nav:")
+        && !h.action.starts_with("branch:") && !matches!(h.action.as_str(), "turn:rewind" | "topbar:branch")));
 }
 
 #[test]
@@ -319,7 +413,7 @@ fn rewind_replaces_rollback_in_the_slash_menu() {
     let mut app = rich_app(false);
     let mut intents = Vec::new();
     app.execute_slash_command("/rewind", "rich", "main", &mut intents);
-    assert!(rewind_preflight(&intents));
+    assert!(requests_tree(&intents));
 }
 
 #[test]
@@ -457,10 +551,6 @@ fn tool_session() -> VfWebApp {
         "permissions": {"mode": "ask", "sandbox": "workspace-write", "allow_network": false},
         "branches": [{"session_uid": "tools", "id": "main", "name": "main", "head_node_id": 10, "rev": 2, "updated_ms": 50},
             {"session_uid": "tools", "id": "b2", "name": "branch-1", "head_node_id": 1, "rev": 1, "updated_ms": 40}],
-        "branch_map": [
-            {"id": "main", "name": "main", "fork_node_id": 10, "turns": 1, "ahead": 0, "latest_prompt": "try the tools", "updated_ms": 50},
-            {"id": "b2", "name": "branch-1", "fork_node_id": 1, "turns": 1, "ahead": 0, "latest_prompt": "try the tools", "updated_ms": 40}
-        ],
         "nodes": [
             {"id": 1, "session_uid": "tools", "kind": "user", "body": "try the tools", "created_ms": 0},
             {"id": 2, "session_uid": "tools", "parent_id": 1, "kind": "reasoning", "body": "look first", "created_ms": 1,
@@ -547,89 +637,6 @@ fn a_turn_keeps_reasoning_text_and_tool_calls_in_path_order() {
 }
 
 #[test]
-fn the_branch_map_shows_the_session_branches_and_its_pin_stays_local() {
-    use crate::inspector::BranchMapRow;
-    let mut app = tool_session();
-    let rows = crate::bridge::build_branch_map(&app.state, 1000);
-    assert!(matches!(&rows[0], BranchMapRow::Fork { text, branches: 2 } if text == "try the tools"), "{rows:?}");
-    assert!(matches!(&rows[1], BranchMapRow::Branch { name, head: false, .. } if name == "branch-1"), "{rows:?}");
-    assert!(matches!(&rows[2], BranchMapRow::Branch { name, head: true, turns, .. } if name == "main" && turns == "1 turn"), "{rows:?}");
-
-    let mut intents = Vec::new();
-    assert!(app.handle_hit_action("topbar:branch", "", &mut intents));
-    let frame = app.render_frame(1440.0, 900.0, 1.0);
-    let texts: Vec<String> = frame
-        .scene
-        .commands
-        .iter()
-        .chain(&frame.scene.overlay)
-        .filter_map(|c| match c {
-            vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.clone()),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        texts.iter().any(|t| t == "branch-1") && !texts.iter().any(|t| t.contains("fetch") || t.contains("backoff")),
-        "{texts:?}"
-    );
-    assert!(app.handle_hit_action("map:pin", "", &mut intents));
-    assert!(app.map_pinned && intents.is_empty(), "the pin sends nothing: {intents:?}");
-    // A click outside a pinned map leaves it open. Escape closes it.
-    let _ = app.dispatch_ui_event(UiEvent::PointerDown { x: 700.0, y: 600.0, clicks: 1, shift: false, button: 0, touch: false });
-    assert!(matches!(app.right_stage, crate::inspector::RightStageMode::Map));
-    let _ = app.dispatch_ui_event(UiEvent::KeyDown {
-        mod_primary: false, ctrl: false, alt: false, shift: false, key: "Escape".to_owned(), repeat: false,
-    });
-    assert!(matches!(app.right_stage, crate::inspector::RightStageMode::Closed) && !app.map_pinned);
-    // Unpinned, a click outside closes it.
-    assert!(app.handle_hit_action("topbar:branch", "", &mut intents));
-    let _ = app.render_frame(1440.0, 900.0, 1.0);
-    let _ = app.dispatch_ui_event(UiEvent::PointerDown { x: 700.0, y: 600.0, clicks: 1, shift: false, button: 0, touch: false });
-    assert!(matches!(app.right_stage, crate::inspector::RightStageMode::Closed));
-}
-
-#[test]
-fn closing_branch_map_registers_no_hit_regions() {
-    let mut app = tool_session();
-    let mut intents = Vec::new();
-    app.now_ms = 1_000;
-    assert!(app.handle_hit_action("topbar:branch", "", &mut intents));
-    let open_frame = app.render_frame(1440.0, 900.0, 1.0);
-    assert!(open_frame.scene.hit_regions.iter().any(|h| h.action == "map:pin"));
-    let Some(checkout_rect) = open_frame
-        .scene
-        .hit_regions
-        .iter()
-        .find(|h| h.action == "tree:checkout")
-        .map(|h| h.rect)
-    else {
-        panic!("branch map renders a checkout hit region");
-    };
-
-    let _ = app.dispatch_ui_event(UiEvent::PointerDown {
-        x: checkout_rect.x + checkout_rect.w * 0.5,
-        y: checkout_rect.y + checkout_rect.h * 0.5,
-        clicks: 1,
-        shift: false,
-        button: 0,
-        touch: false,
-    });
-    assert!(matches!(app.right_stage, crate::inspector::RightStageMode::Closed));
-
-    app.now_ms += 40;
-    let closing_frame = app.render_frame(1440.0, 900.0, 1.0);
-    assert!(
-        !closing_frame
-            .scene
-            .hit_regions
-            .iter()
-            .any(|h| matches!(h.action.as_str(), "map:pin" | "tree:checkout" | "map:popover")),
-        "closing animation must not leave map hits: {:?}",
-        closing_frame.scene.hit_regions
-    );
-}
-
-#[test]
 fn the_permission_menu_switches_the_session_mode_and_follows_the_broadcast() {
     let mut app = tool_session();
     let mut intents = Vec::new();
@@ -667,15 +674,14 @@ fn the_drawer_tabs_switch_without_closing_and_the_changes_chip_opens_changes() {
     let mut intents = Vec::new();
     app.handle_hit_action("topbar:details", "", &mut intents);
     assert_eq!(app.right_stage, RightStageMode::Details);
-    for (tab, mode) in [("trail", RightStageMode::Trail), ("changes", RightStageMode::Changes), ("details", RightStageMode::Details)] {
+    for (tab, mode) in [("changes", RightStageMode::Changes), ("details", RightStageMode::Details)] {
         let frame = app.render_frame(1440.0, 900.0, 1.0);
         assert!(frame.scene.hit_regions.iter().any(|h| h.action == "inspector:tab" && h.payload == tab), "tab {tab} is drawn");
         assert!(app.handle_hit_action("inspector:tab", tab, &mut intents));
         assert_eq!(app.right_stage, mode);
     }
-    app.handle_hit_action("inspector:tab", "trail", &mut intents);
     let frame = app.render_frame(1440.0, 900.0, 1.0);
-    assert!(frame.scene.hit_regions.iter().any(|h| h.action == "turn:scroll_to" && h.payload == "1"), "trail rows scroll to their turn");
+    assert!(!frame.scene.hit_regions.iter().any(|h| h.action == "inspector:tab" && h.payload == "trail"));
     app.handle_hit_action("topbar:changes", "", &mut intents);
     assert_eq!(app.right_stage, RightStageMode::Changes);
     app.handle_hit_action("topbar:details", "", &mut intents);
@@ -694,7 +700,7 @@ fn every_rendered_hit_action_has_a_handler() {
         ("context popover", false, |a| a.composer.usage_popover_open = true),
         ("details", false, |a| a.right_stage = crate::inspector::RightStageMode::Details),
         ("changes", false, |a| a.right_stage = crate::inspector::RightStageMode::Changes),
-        ("branch map", false, |a| a.right_stage = crate::inspector::RightStageMode::Map),
+        ("tree navigator", false, |a| a.open_tree(None, false, &mut Vec::new())),
         ("palette", false, |a| a.command_palette_open = true),
         ("row menu", false, |a| a.sessions.menu = Some("rich".to_owned())),
         ("open steps", false, |a| {
@@ -718,17 +724,12 @@ fn every_rendered_hit_action_has_a_handler() {
         }),
         ("toast", false, |a| a.state.toast = Some(ToastMessage { text: "note".to_owned(), tone: Tone::Default })),
         ("host menu", false, |a| a.host_menu_open = true),
-        ("trail tab", false, |a| a.right_stage = crate::inspector::RightStageMode::Trail),
         ("team tab", false, |a| a.right_stage = crate::inspector::RightStageMode::Team),
         ("launchpad", false, |a| {
             a.load_path_snapshot(serde_json::from_value(json!({
                 "addr": {"session": "launchpad", "branch": "main"}, "rev": 1,
                 "workspace": "/work/demo", "models": [{"id": "model-a"}]
             })).unwrap());
-        }),
-        ("pinned branch map", false, |a| {
-            a.right_stage = crate::inspector::RightStageMode::Map;
-            a.map_pinned = true;
         }),
         ("viewer", false, |a| a.open_viewer("viewer:open", "9:0")),
         ("drafted", false, |a| a.composer.set_draft_text("rich", "main", "next".to_owned())),
@@ -783,8 +784,8 @@ fn every_rendered_hit_action_has_a_handler() {
     for action in ["composer:send", "composer:model_menu", "composer:perm_menu", "composer:usage_menu",
         "composer:attach", "topbar:details", "topbar:cmdk", "topbar:sidebar", "error:switch_model",
         "error:edit_prompt", "error:remove_image_retry", "turn:copy", "sessions:menu", "composer:select_model",
-        "composer:set_permission", "inspector:tab", "map:pin", "tree:checkout", "prose:link", "prose:copy_code",
-        "launchpad:team", "turn:scroll_to", "turn:toggle_work", "turn:toggle_step",
+        "composer:set_permission", "inspector:tab", "nav:show", "nav:close", "nav:filter", "nav:row", "prose:link", "prose:copy_code",
+        "launchpad:team", "turn:toggle_work", "turn:toggle_step",
         "composer:queue_send_now", "composer:queue_edit", "composer:queue_delete", "composer:queue_expand",
         "turn:rewind", "sessions:copy_md", "sessions:export_md", "toast:action", "turn:details",
         "viewer:open", "viewer:close", "viewer:scrim", "viewer:image", "viewer:open_draft",
@@ -1250,10 +1251,9 @@ fn requesting_a_fork_keeps_the_current_branch_and_draft_until_checkout() {
         .unwrap_or_else(|err| panic!("fixture snapshot: {err}"))
     };
     app.load_path_snapshot(snapshot("main"));
-    app.composer
-        .set_draft_text("fixture", "main", "pending draft".to_owned());
     let mut intents = Vec::new();
-    app.handle_hit_action("tree:fork", "1", &mut intents);
+    app.execute_slash_command("/fork", "fixture", "main", &mut intents);
+    app.composer.set_draft_text("fixture", "main", "pending draft".to_owned());
     assert!(
         matches!(intents.as_slice(), [ClientIntent::ForkBranch { session_uid, branch_id, node_id: 1, .. }]
         if session_uid == "fixture" && branch_id == "main")
@@ -1584,7 +1584,6 @@ fn failed_prompt_restores_draft_attachments_and_reuses_op_id_until_acked() {
         questions: Vec::new(),
         plugins: Vec::new(),
         branches: Vec::new(),
-        branch_map: Vec::new(),
         stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
         file_rollback_files: Vec::new(),
         usage: None,
@@ -1835,7 +1834,6 @@ fn plugin_trust_tombstone_closes_pending_trust_dialog_and_clears_capsule() {
             ..PluginRegistration::default()
         }],
         branches: Vec::new(),
-        branch_map: Vec::new(),
         stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
         file_rollback_files: Vec::new(),
         usage: None,
@@ -1945,7 +1943,6 @@ fn load_path_snapshot_reprompts_untrusted_plugins_after_dialog_reset() {
             ..PluginRegistration::default()
         }],
         branches: Vec::new(),
-        branch_map: Vec::new(),
         stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
         file_rollback_files: Vec::new(),
         usage: None,
@@ -3389,7 +3386,6 @@ fn approval_request_fills_the_session_rule_and_sends_allow_in_session() {
         questions: Vec::new(),
         plugins: Vec::new(),
         branches: Vec::new(),
-        branch_map: Vec::new(),
         stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
         file_rollback_files: Vec::new(),
         usage: None,
@@ -3471,7 +3467,7 @@ fn at_mention_ignores_emails_and_drills_into_directories() {
 fn changes_and_launchpad_scenes_keep_chrome_copy_to_the_whitelist() {
     let allowed_chrome: &[&str] = &[
         "New session", "Active", "vesperforge", "northstar",
-        "Details", "Trail", "Changes", "Team", "Apply",
+        "Details", "Changes", "Team", "Apply",
         "Send", "Stop", "Stop all", "Ask", "Full access",
         "In place", "Worktree", "Warm", "Start a team", "External",
         "Needs approval", "Running", "Idle",
@@ -3525,7 +3521,7 @@ fn changes_and_launchpad_scenes_keep_chrome_copy_to_the_whitelist() {
         assert!(!frame.scene.commands.is_empty(), "{name} rendered empty");
         crate::ui::assert_chrome_copy_whitelist(&frame.scene, None, fixture_prose, allowed_chrome);
         if name == "changes-apply-header" {
-            for tab in ["details", "trail", "changes"] {
+            for tab in ["details", "changes"] {
                 assert!(frame.scene.hit_regions.iter().any(|h| h.action == "inspector:tab" && h.payload == tab), "missing tab {tab}");
             }
             assert!(!frame.scene.hit_regions.iter().any(|h| h.action == "inspector:tab" && h.payload == "team"));
@@ -4410,24 +4406,7 @@ fn diff_revert_hunk_file_undo_conflict_and_irreversible_confirm() {
         Some(("File changed on disk. Nothing reverted.", Tone::Danger))
     );
 
-    // 8. MoveHead toast uses platform Keycaps.
-    app.state.branches.insert(
-        "main".to_owned(),
-        vf_harness_proto::tree::Branch {
-            session_uid: "s-1".to_owned(),
-            id: "main".to_owned(),
-            name: "main".to_owned(),
-            head_node_id: Some(2),
-            rev: 1,
-            updated_ms: 0,
-        },
-    );
-    app.state.control_is_mod = false;
-    let _ = app.state.move_active_head(1);
-    assert!(app.state.toast.as_ref().unwrap().text.contains("⌘Z"));
-    app.state.control_is_mod = true;
-    let _ = app.state.move_active_head(1);
-    assert!(app.state.toast.as_ref().unwrap().text.contains("Ctrl+Z"));
+
 }
 
 #[test]
@@ -4518,13 +4497,13 @@ fn narrow_drawer_and_revert_fixtures_pass_copy_whitelist_and_layout() {
     ];
 
     // Strict per-screen whitelists matching the wave2 design copy budget.
-    let drawer_tabs: &[&str] = &["Details", "Trail", "Changes", "Team"];
+    let drawer_tabs: &[&str] = &["Details", "Changes", "Team"];
     let narrow_drawer_cases: &[(&str, &[&str])] = &[
         ("drawer-narrow-changes", drawer_tabs),
         ("drawer-narrow-mid", drawer_tabs),
         ("drawer-narrow-line-focused", drawer_tabs),
-        ("drawer-narrow-apply-row", &["Details", "Trail", "Changes", "Team", "Apply"]),
-        ("drawer-narrow-details", &["Details", "Trail", "Changes", "Team", "Model", "Workspace"]),
+        ("drawer-narrow-apply-row", &["Details", "Changes", "Team", "Apply"]),
+        ("drawer-narrow-details", &["Details", "Changes", "Team", "Model", "Workspace"]),
         ("drawer-narrow-team", &["Changes", "Team", "lead", "Retired", "Activity"]),
         ("drawer-narrow-peek", &["Changes", "Team", "Apply", "No changes yet"]),
     ];
@@ -4935,7 +4914,6 @@ fn plan_card_projection_implement_and_rewind_restoration() {
         questions: Vec::new(),
         plugins: Vec::new(),
         branches: Vec::new(),
-        branch_map: Vec::new(),
         stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
         file_rollback_files: Vec::new(),
         usage: None,
@@ -5126,7 +5104,6 @@ fn ask_user_keyboard_and_slash_plan_flows() {
         }],
         plugins: Vec::new(),
         branches: Vec::new(),
-        branch_map: Vec::new(),
         stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
         file_rollback_files: Vec::new(),
         usage: None,
@@ -5248,7 +5225,6 @@ fn ask_user_escape_blur_no_stop_and_allow_custom_send_state() {
         }],
         plugins: Vec::new(),
         branches: Vec::new(),
-        branch_map: Vec::new(),
         stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
         file_rollback_files: Vec::new(),
         usage: None,
@@ -5499,7 +5475,6 @@ fn btw_opens_a_card_clears_the_deck_and_keeps_the_focus() {
     assert!(app.btw.card.is_none(), "a kept card leaves");
     assert_eq!(app.state.branches.len(), branches_before + 1, "the branch count grows at once");
     assert_eq!(app.state.branches.get("b-9").map(|b| (b.name.as_str(), b.head_node_id)), Some(("why retry?", Some(12))));
-    assert!(app.state.branch_map.iter().any(|b| b.id == "b-9" && b.fork_node_id == Some(8)));
     assert_eq!(app.state.active_branch_id(), Some("main"), "the view stays on its branch");
     let toast = app.undo_toast.clone().unwrap_or_else(|| panic!("toast"));
     assert_eq!((toast.text.as_str(), toast.action_label.as_str()), ("Kept as branch", "Open"));
@@ -7113,7 +7088,7 @@ fn open_test_surface(app: &mut VfWebApp, surface: SurfaceId) {
                 files: Vec::new(),
             });
         }
-        SurfaceId::BranchMap => app.right_stage = crate::inspector::RightStageMode::Map,
+        SurfaceId::TreeNavigator => app.tree_nav.open = Some(Default::default()),
         SurfaceId::Viewer => open_test_viewer(app),
         SurfaceId::WorkspaceEditor => open_test_workspace_editor(app),
         SurfaceId::CommandPalette => app.command_palette_open = true,
@@ -7315,8 +7290,8 @@ fn team_fixtures_render_the_same_frame_through_the_live_snapshot_path() {
                     "the sticky member strip is visible at {width}");
             }
             assert!(first.scene.hit_regions.iter().all(|hit| {
-                !["tree:", "branch:", "map:"].iter().any(|prefix| hit.action.starts_with(prefix))
-                    && !matches!(hit.action.as_str(), "topbar:branch" | "turn:rewind" | "turn:fork" | "turn:edit")
+                !["nav:", "branch:"].iter().any(|prefix| hit.action.starts_with(prefix))
+                    && !matches!(hit.action.as_str(), "topbar:branch" | "turn:rewind" | "nav:show")
             }), "{name} {width}");
         }
     }
@@ -7503,7 +7478,7 @@ fn standalone_member_turn_details_are_read_only_at_both_widths() {
         let hits = &frame.scene.hit_regions;
         assert!(hits.iter().any(|h| h.action == "detail:copy"));
         assert!(!hits.iter().any(|h| matches!(h.action.as_str(),
-            "turn:rewind" | "turn:fork" | "detail:menu" | "diff:mention_line" | "diff:focus_line")));
+            "turn:rewind" | "nav:show" | "detail:menu" | "diff:mention_line" | "diff:focus_line")));
         for key in ["j", "k", "Enter", "e", "c"] {
             assert!(app.route_key_down(false, false, false, false, key.into(), "", "main").0);
         }

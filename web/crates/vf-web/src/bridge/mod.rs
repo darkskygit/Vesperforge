@@ -1,6 +1,7 @@
 mod changes;
 mod models;
 mod sessions;
+pub(crate) mod tree;
 mod stream;
 pub(crate) mod team;
 pub(crate) mod turn_detail;
@@ -11,8 +12,7 @@ pub use models::{
     format_gb, model_residency, selected_model, unload_blocked, wired_usage,
 };
 pub use sessions::{
-    build_branch_map, build_launchpad_starters, build_palette_items, build_session_details,
-    build_trail,
+    build_launchpad_starters, build_palette_items, build_session_details,
 };
 pub use stream::build_stream_turns;
 pub(crate) use stream::{prompt_attachments, turn_wall_ms};

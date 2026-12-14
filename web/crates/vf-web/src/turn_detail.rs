@@ -403,21 +403,28 @@ pub(crate) fn render(
     let nodes = turn_detail::turn_nodes(&app.state, turn);
     let live = app.turn_detail_target().is_some_and(|(_, live)| live);
     let ui = &app.turn_detail;
-    let stored = nodes.last().and_then(|tip| ui.detail(&tip.session_uid, turn, tip.id)).map(AsRef::as_ref);
+    let stored = app.state.session.as_ref().and_then(|s| {
+        let tip = ui.tree_tip.or_else(|| nodes.last().map(|n| n.id))?;
+        ui.detail(&s.uid, turn, tip)
+    }).map(AsRef::as_ref);
     let preview = stored.is_none().then(|| turn_detail::preview(&app.state, &nodes, live)).flatten();
-    let Some(view) = stored.map(|d| &d.wire).or(preview.as_ref()) else { return Default::default() };
+    let Some(view) = stored.map(|d| &d.wire).or(preview.as_ref()) else {
+        scene.text(body.x + 16.0, body.y + 16.0, if ui.failed { "Could not load turn details" } else { "Loading turn details…" },
+            pal.fg3, 13.0, 18.0, false, FontWeight::Regular, false, Some(body.w - 32.0));
+        return Default::default();
+    };
     let row_h = if narrow { 44.0 } else { 28.0 };
     let head_h = if narrow { 44.0 } else { 34.0 };
     let actions = [
         (if ui.copied_at.is_some_and(|at| app.now_ms < at + 1_200) { IconId::Check } else { IconId::Copy }, "detail:copy", "Copy"),
         (IconId::Undo, "turn:rewind", "Rewind"),
-        (IconId::Fork, "turn:fork", "Fork"),
+        (IconId::Branch, "nav:show", "Show in tree"),
     ];
     let read_only = app.state.is_read_only_member();
     let actions = if read_only { &actions[..1] } else { &actions[..] };
     let compact = narrow && body.w < 360.0 && !read_only;
     let head = Rect::new(body.x, body.y, body.w, head_h);
-    let body_top = head.bottom() + if compact && ui.menu { head_h } else { 0.0 };
+    let body_top = head.bottom() + 5.0 + if compact && ui.menu { head_h } else { 0.0 };
     let bounds = Rect::new(body.x, body_top, body.w, (body.bottom() - body_top).max(0.0));
     let mut d = Draw {
         scene,

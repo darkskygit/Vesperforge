@@ -67,9 +67,8 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
                     .and_then(|m| m.get("plan_action"))
                     .and_then(serde_json::Value::as_str)
                     == Some("implement");
-                let (sib_idx, sibs) = state
-                    .inline_fork_info(node.id)
-                    .map_or((1, 1), |(pos, total, _)| (pos.max(1), total.max(1)));
+                let (sib_idx, sibs) = super::tree::siblings(state, node.id)
+                    .map_or((1, 1), |(pos, siblings)| (pos + 1, siblings.len()));
                 let attachments = prompt_attachments(node);
                 let mut blocks = Vec::new();
                 if hide_prompt && let Some(plan) = &last_plan {

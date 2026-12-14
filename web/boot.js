@@ -1399,6 +1399,8 @@ const InputAnchorPool = {
         : `${frame.composer_theme.font_size_px}px`;
       ephemeralInput.style.lineHeight = `${anchor.rect.h}px`;
       ephemeralInput.placeholder = placeholder;
+      ephemeralInput.setAttribute("aria-label", purpose === "tree-label"
+        ? "Bookmark label" : purpose === "tree-search" ? "Search session tree" : placeholder);
       if (opening) {
         this.ephemeralId = anchor.id;
         this.ephemeralPurpose = purpose;
@@ -1547,6 +1549,54 @@ async function fetchTurnDetail(req, intentGeneration) {
   const active = client.turn_detail_is_current(req.generation);
   client.finish_turn_detail_request(req.generation, result.ok, result.text);
   if (active && result.status === 401) requireSignIn(intentGeneration);
+  scheduleRender();
+}
+
+async function sessionTree(req, generation) {
+  const current = () => client && !addressLoad && generation === addressGeneration &&
+    req.session === client.active_session_uid() && req.branch === client.active_branch_id();
+  const discard = () => {
+    if (client?.discard_tree_request(req.generation)) scheduleRender();
+  };
+  if (!current()) { discard(); return; }
+  const base = `/v1/sessions/${encodeURIComponent(req.session)}`;
+  const query = new URLSearchParams({ branch: req.branch });
+  let url = `${base}/tree?${query}`;
+  let options;
+  if (req.operation === "preview") {
+    query.set("target", req.target);
+    query.set("placement", req.placement);
+    url = `${base}/tree/preview?${query}`;
+  } else if (req.operation === "navigate") {
+    url = `${base}/tree/navigate?${query}`;
+    options = { method: "POST", headers: { "content-type": "application/json" }, body: jsonBody(req.navigation) };
+  } else if (req.operation === "label") {
+    url = `${base}/nodes/${req.target}/label`;
+    options = { method: "PUT", headers: { "content-type": "application/json" }, body: jsonBody({ label: req.label }) };
+  }
+  let status = 0, ok = false, body = "";
+  try {
+    const response = await fetch(url, options);
+    status = response.status;
+    ok = response.ok;
+    body = await response.text();
+  } catch (error) {
+    body = jsonBody({ message: String(error) });
+  }
+  if (!current()) { discard(); return; }
+  if (status === 401) {
+    client.discard_tree_request(req.generation);
+    requireSignIn(generation);
+    return;
+  }
+  if (client.finish_tree_request(req.generation, ok, body)) {
+    const snapshot = JSON.parse(body).snapshot;
+    addressGeneration += 1;
+    syncUrlLocation(snapshot.addr.session, snapshot.addr.branch);
+    connectEventStream(snapshot.addr.session, snapshot.addr.branch, snapshot.last_seq);
+    fetchSessionDiffAndWorktree(snapshot.addr.session);
+    dispatchAndExecute({ type: "sessions_stale" });
+  }
   scheduleRender();
 }
 
@@ -2637,14 +2687,11 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       }
       break;
     }
-    case "move_head":
-      await sendCommand({
-        type: "move_head",
-        addr: { session: intent.session_uid, branch: intent.branch_id },
-        op: intent.op_id,
-        to: intent.target_node_id,
-        expected_rev: intent.expected_rev || 0,
-      });
+    case "session_tree":
+      void sessionTree(intent.request, intentGeneration);
+      break;
+    case "save_tree_summary":
+      try { localStorage.setItem("vf.treeSummary", JSON.stringify(intent.enabled)); } catch {}
       break;
     case "host_command": {
       const command = intent.command;
@@ -3358,6 +3405,12 @@ const EPHEMERAL_KEYS = new Set(["Enter", "Tab", "ArrowUp", "ArrowDown", "PageUp"
 const CLICK_SLOP_PX = 4;
 const CLICK_INTERVAL_MS = 500;
 let lastPress = { t: -Infinity, x: 0, y: 0, count: 0 };
+let treeTouch = null;
+
+function endTreeTouch() {
+  if (treeTouch) window.clearTimeout(treeTouch.timer);
+  treeTouch = null;
+}
 
 // Click count of a press: 2 selects a word, 3 a line. Counted here because pointer events do
 // not carry it in every engine.
@@ -3419,6 +3472,12 @@ function wireDomListeners() {
   });
 
   canvas.addEventListener("pointermove", (ev) => {
+    if (treeTouch?.id === ev.pointerId && Math.abs(ev.clientY - treeTouch.y) > CLICK_SLOP_PX) {
+      window.clearTimeout(treeTouch.timer);
+      const deltaY = treeTouch.y - ev.clientY;
+      treeTouch.y = ev.clientY;
+      dispatchAndExecute({ type: "wheel", x: ev.clientX, y: ev.clientY, delta_y: deltaY });
+    }
     dispatchAndExecute({ type: "pointer_move", ...pointerFields(ev) });
   });
   canvas.addEventListener("pointerdown", (ev) => {
@@ -3427,9 +3486,19 @@ function wireDomListeners() {
     if (ev.button === 0) {
       canvas.setPointerCapture(ev.pointerId);
       // A press on a canvas popover keeps the resident composer focused.
-      if (document.activeElement === textarea && textarea.style.pointerEvents === "none") {
+      if (InputAnchorPool.ephemeralPurpose.startsWith("tree-") ||
+          (document.activeElement === textarea && textarea.style.pointerEvents === "none")) {
         ev.preventDefault();
       }
+    }
+    if (ev.button === 0 && ev.pointerType === "touch" && InputAnchorPool.ephemeralPurpose === "tree-search") {
+      endTreeTouch();
+      const fields = pointerFields(ev);
+      treeTouch = { id: ev.pointerId, y: ev.clientY, timer: window.setTimeout(() => {
+        if (InputAnchorPool.ephemeralPurpose === "tree-search") {
+          dispatchAndExecute({ type: "pointer_down", ...fields, button: 2, touch: true });
+        }
+      }, 500) };
     }
     dispatchAndExecute({
       type: "pointer_down", ...pointerFields(ev), button: ev.button, clicks: clickCount(ev),
@@ -3437,12 +3506,15 @@ function wireDomListeners() {
     });
   });
   window.addEventListener("pointerup", (ev) => {
+    endTreeTouch();
     dispatchAndExecute({ type: "pointer_up", ...pointerFields(ev) });
   });
   canvas.addEventListener("pointercancel", (ev) => {
+    endTreeTouch();
     dispatchAndExecute({ type: "pointer_up", ...pointerFields(ev) });
   });
   canvas.addEventListener("pointerleave", () => {
+    endTreeTouch();
     dispatchAndExecute({ type: "pointer_leave" });
   });
   document.documentElement.addEventListener("pointerleave", () => {
@@ -3455,6 +3527,9 @@ function wireDomListeners() {
       delta_x: ev.deltaX, delta_y: ev.deltaY, delta_mode: ev.deltaMode,
     });
   }, { passive: false });
+  canvas.addEventListener("contextmenu", (ev) => {
+    if (InputAnchorPool.ephemeralPurpose.startsWith("tree-")) ev.preventDefault();
+  });
 
   document.addEventListener("copy", (ev) => {
     if (document.activeElement !== canvas || !ev.clipboardData) return;
@@ -3465,7 +3540,9 @@ function wireDomListeners() {
   });
 
   window.addEventListener("keydown", async (ev) => {
-    if (document.activeElement === textarea || document.activeElement === ephemeralInput ||
+    // The composer may blur while this event is still bubbling.
+    if (ev.target === textarea || ev.target === ephemeralInput ||
+        document.activeElement === textarea || document.activeElement === ephemeralInput ||
         ev.isComposing || ev.keyCode === 229 || imeComposing) return;
     const modPrimary = macKeyboard ? ev.metaKey : ev.ctrlKey;
     if (document.activeElement === canvas && isCopyChord(ev, modPrimary) && copyCanvasSelection()) {
@@ -3495,6 +3572,15 @@ function wireDomListeners() {
     ev.stopPropagation();
     if (ev.isComposing || ev.keyCode === 229 || InputAnchorPool.ephemeralComposing) return;
     const modPrimary = macKeyboard ? ev.metaKey : ev.ctrlKey;
+    const treeKey = InputAnchorPool.ephemeralPurpose === "tree-search" && (
+      ["ArrowLeft", "ArrowRight", "Home", "End"].includes(ev.key) ||
+      (ev.key === " " && ephemeralInput.value === "") ||
+      (modPrimary && ev.key.toLowerCase() === "l"));
+    if (treeKey) {
+      ev.preventDefault();
+      InputAnchorPool.ephemeralEvent("ephemeral_key_down", { key: ev.key, shift: ev.shiftKey, mod_primary: modPrimary });
+      return;
+    }
     // Escape is a Ring 0 key, so it keeps its host route here.
     if (ev.key === "Escape") {
       await dispatchShortcutEvent(ev, modPrimary);
@@ -3543,7 +3629,8 @@ function wireDomListeners() {
     }
     const lowerKey = ev.key.toLowerCase();
     const isNativeEdit =
-      modPrimary && !ev.altKey && !ev.shiftKey && ["a", "c", "v", "x", "z", "y"].includes(lowerKey);
+      modPrimary && !ev.altKey && !ev.shiftKey && ["a", "c", "v", "x", "z", "y"].includes(lowerKey) &&
+      !(lowerKey === "z" && client?.tree_undo_available());
     if ((modPrimary || ev.ctrlKey || ev.altKey) && !isNativeEdit) {
       if (await dispatchShortcutEvent(ev, modPrimary)) {
         return;
@@ -3569,6 +3656,7 @@ function wireDomListeners() {
       ev.preventDefault();
     }
     if (ev.key === "Enter" && ev.repeat) return;
+    if (ev.key === "Escape" && (ev.repeat || ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey)) return;
     dispatchAndExecute({
       type: "composer_key_down",
       key: ev.key,
@@ -3779,6 +3867,7 @@ async function boot() {
     await Promise.all([init(), document.fonts.ready]);
     if (!ctx) throw new Error("Canvas 2D is unavailable");
     client = new WasmClient(darkQuery.matches, safeMode);
+    try { client.set_tree_summary(localStorage.getItem("vf.treeSummary") === "true"); } catch {}
     seedTextWidths();
     client.set_control_is_mod(!macKeyboard);
     client.set_op_prefix(instanceOpPrefix);

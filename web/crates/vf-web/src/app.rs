@@ -58,12 +58,12 @@ mod team_flow;
 pub(crate) use team_flow::{ArchiveTeam, RetireMember};
 mod review;
 mod rewind;
+mod tree_flow;
 pub(crate) mod sessions;
 
 use self::composer_flow::{PendingForkEdit, PendingForkEditKind};
 pub use self::rewind::PendingPreflight;
 pub use self::review::ReviewReply;
-use self::rewind::PendingRewind;
 
 
 use self::sessions::{LIVE_REFRESH_MS, SessionListView};
@@ -568,7 +568,7 @@ pub struct VfWebApp {
     pub rollback_retry: Option<PendingPreflight>,
     /// A settled preflight waiting for its dialog: the plan, the request, the focus to return to
     /// and the turn a rewind moves back from.
-    pub rollback_queued: Option<(FileRollbackPlan, RollbackRequest, Option<i64>, Option<i64>)>,
+    pub rollback_queued: Option<(FileRollbackPlan, RollbackRequest, Option<i64>)>,
     pub undo_toast: Option<UndoToast>,
     /// The archived row's revision when Undo was offered, even if a later page omits it.
     archive_undo: Option<(String, u64)>,
@@ -603,9 +603,6 @@ pub struct VfWebApp {
     pub palette_query: String,
     pub launchpad_transition: crate::launchpad::LaunchpadTransition,
     pub drawer_anim: crate::layout_row::SurfaceAnim,
-    pub map_anim: crate::layout_row::SurfaceAnim,
-    /// A pinned branch map stays open when a click lands outside it.
-    pub map_pinned: bool,
     pub palette_anim: crate::layout_row::SurfaceAnim,
     pub pulse_anim: crate::layout_row::SurfaceAnim,
     pub last_active_pulse: Option<crate::pulse::PulseState>,
@@ -665,10 +662,12 @@ pub struct VfWebApp {
     /// When `Escape` last reached the app, and when one stopped a run.
     last_escape_ms: Option<u64>,
     escape_stopped_ms: Option<u64>,
-    pending_rewind: Option<PendingRewind>,
+    pub(crate) tree_nav: crate::bridge::tree::TreeNavigator,
+    tree_after_rollback: Option<(i64, vf_harness_proto::tree::TreeNavigatePlacement, bool, bool)>,
+    tree_rollback_record: Option<(i64, u64)>,
+    tree_undoing_files: bool,
     /// The rollback record whose undo review waits until the server moved the head back onto
     /// it, and the branch revision when `Undo` asked for that move.
-    pending_undo_rewind: Option<(i64, u64)>,
     page_hidden: bool,
     away: Option<AwayMark>,
     /// Whether a run was active at the last check while the page was hidden.
@@ -879,8 +878,6 @@ impl VfWebApp {
             palette_query: String::new(),
             launchpad_transition: crate::launchpad::LaunchpadTransition::default(),
             drawer_anim: crate::layout_row::SurfaceAnim::new(crate::tokens::M_DRAWER),
-            map_anim: crate::layout_row::SurfaceAnim::new(crate::tokens::M_ENTER),
-            map_pinned: false,
             palette_anim: crate::layout_row::SurfaceAnim::new(crate::tokens::M_ENTER),
             pulse_anim: crate::layout_row::SurfaceAnim::new(crate::tokens::M_ENTER),
             last_active_pulse: None,
@@ -931,8 +928,10 @@ impl VfWebApp {
             queue_undo: None,
             last_escape_ms: None,
             escape_stopped_ms: None,
-            pending_rewind: None,
-            pending_undo_rewind: None,
+            tree_nav: Default::default(),
+            tree_after_rollback: None,
+            tree_rollback_record: None,
+            tree_undoing_files: false,
             page_hidden: false,
             away: None,
             away_busy: false,
@@ -1165,17 +1164,15 @@ impl VfWebApp {
             until_ms: u64::MAX,
             tone: if name == "rail-archive-undo" { Tone::Default } else { Tone::Success },
         });
-        self.rollback = self.demo.rewind.clone().and_then(|(plan, files_only)| {
+        self.rollback = self.demo.rollback_plan.clone().and_then(|plan| {
             let plan: FileRollbackPlan = serde_json::from_value(plan).ok()?;
-            let mut dialog = RollbackDialog::open(
+            let dialog = RollbackDialog::open(
                 plan,
                 RollbackRequest::Range { anchor: Some(1), tip: 9 },
                 &self.state,
                 0,
                 None,
             );
-            dialog.set_rewind(Some(1));
-            dialog.files_only = files_only;
             Some(dialog)
         });
         self.dialogs = SecurityDialogQueue::new();
@@ -1605,7 +1602,6 @@ impl VfWebApp {
         self.queue_tray = Default::default();
         self.last_active_pulse = None;
         self.pulse_anim = crate::layout_row::SurfaceAnim::new(crate::tokens::M_ENTER);
-        self.map_anim = crate::layout_row::SurfaceAnim::new(crate::tokens::M_ENTER);
         self.focused_node_id = None;
         self.mention_open = false;
         self.last_files_query_sent = None;
@@ -2343,12 +2339,8 @@ impl VfWebApp {
         if let Some(node_id) = pending_rollback {
             self.show_rollback_receipt(node_id);
         }
-        self.finish_pending_rewind();
-        if self.pending_undo_rewind.is_some() {
-            let mut intents = Vec::new();
-            self.finish_pending_undo_rewind(&mut intents);
-            self.frame_intents.extend(intents);
-        }
+        self.refresh_tree();
+        self.finish_tree_rollback();
         self.sync_away();
         if let Some((_, _, ref mut ts)) = self.state.reload_success
             && *ts == 0
@@ -2778,7 +2770,14 @@ impl VfWebApp {
     }
 
     pub fn begin_address_load(&mut self) {
+        self.last_escape_ms = None;
         self.close_turn_detail();
+        self.close_tree();
+        self.tree_nav.cache = None;
+        self.tree_nav.undo = None;
+        self.tree_after_rollback = None;
+        self.tree_rollback_record = None;
+        self.tree_undoing_files = false;
         self.address_loading = true;
         self.pending_archive_check = None;
         self.set_focused_node(None);
@@ -2910,13 +2909,11 @@ impl VfWebApp {
         let sid = self.state.session.as_ref().map_or("", |s| s.uid.as_str());
         let bid = self.state.active_branch_id().unwrap_or("main");
         let draft_empty = self.composer.draft_for(sid, bid).text.trim().is_empty();
-        let overlay_open = self.command_palette_open
+        let overlay_open = self.has_modal_overlay()
             || self.permission_menu_open
             || self.composer.model_menu_open
             || self.composer.slash_menu_open
-            || self.mention_open
-            || self.dialogs.is_open()
-            || self.rollback.is_some();
+            || self.mention_open;
 
         if self.state.plan_is_pending()
             && let Some(plan) = self.state.plan.as_ref()
@@ -3030,7 +3027,6 @@ impl VfWebApp {
                 .deck_pulse_started_ms
                 .is_some_and(|t| self.now_ms.saturating_sub(t) < 400);
         self.drawer_anim.is_active(self.now_ms, self.reduced_motion)
-            || self.map_anim.is_active(self.now_ms, self.reduced_motion)
             || self.palette_anim.is_active(self.now_ms, self.reduced_motion)
             || self.pulse_anim.is_active(self.now_ms, self.reduced_motion)
             || mention_active
@@ -3127,6 +3123,11 @@ impl VfWebApp {
         };
         if self.turn_detail_target().is_some() && self.turn_detail.loading() && !self.reduced_motion {
             at(50);
+        }
+        if !self.reduced_motion && self.tree_nav.writing.is_some()
+            && self.tree_nav.open.as_ref().is_some_and(|panel| panel.label.is_some())
+        {
+            at(16);
         }
         if self.turn_detail_target().is_some()
             && let Some(until) = self.turn_detail.copied_at.map(|at| at.saturating_add(1_200))
@@ -3466,7 +3467,9 @@ impl VfWebApp {
                         self.host_menu_open = false;
                         self.state.popover_overflow_plugin = None;
                     } else {
-                        self.handle_hit_action(&region.action, &region.payload, &mut intents);
+                        let action = if region.action == "nav:row" && button == 2 { "nav:touch_menu" } else { region.action.as_str() };
+                        self.handle_hit_action(action, &region.payload, &mut intents);
+                        if action == "nav:row" && clicks == 2 { self.tree_key("Enter", false, false, &mut intents); }
                     }
                 } else {
                     if button == 0 {
@@ -3505,6 +3508,12 @@ impl VfWebApp {
                     .and_then(|f| hit_test(&f.hit_regions, x, y))
                     .map(|r| (r.action.clone(), r.id.clone(), r.payload.clone()));
                 let over = hit_info.as_ref().map_or("", |(a, _, _)| a.as_str()).to_owned();
+                if let Some(panel) = &mut self.tree_nav.open && !panel.direct_rewind {
+                    if over.starts_with("nav:") && over != "nav:close" {
+                        panel.scroll = (panel.scroll + delta_y).clamp(0.0, panel.scroll_limit);
+                    }
+                    return intents;
+                }
                 if self.processes.open {
                     return intents;
                 }
@@ -3750,6 +3759,7 @@ impl VfWebApp {
                 }
             }
             UiEvent::ComposerComposition { active } => {
+                self.last_escape_ms = None;
                 self.composer.is_composing = active;
             }
             UiEvent::ComposerKeyDown {
@@ -3758,17 +3768,24 @@ impl VfWebApp {
                 key_code,
                 is_composing,
             } => {
+                if key == "Escape" && shift { return intents; }
                 if !is_composing && self.viewer.is_open() && self.viewer_key(&key) {
                     return intents;
                 }
-                if !is_composing && self.escape_closes_map(&key) {
+                if !is_composing && self.tree_nav.is_visible() && self.tree_key(&key, false, shift, &mut intents) {
                     return intents;
                 }
-                if self.state.is_read_only_member()
-                    || self.dialogs.is_open()
-                    || self.rollback.is_some()
-                    || self.approval_dialog_open
-                {
+                if self.state.is_read_only_member() {
+                    return intents;
+                }
+                if key == "Escape" && !is_composing && !self.composer.is_composing && key_code != 229 {
+                    if self.composer.slash_menu_open || self.mention_open {
+                        self.last_escape_ms = None;
+                    } else if self.close_escape_layer() {
+                        return intents;
+                    }
+                }
+                if self.has_blocking_dialog() {
                     return intents;
                 }
                 if let Some(tkey) = self.active_team_draft_key() {
@@ -4187,7 +4204,9 @@ impl VfWebApp {
                 purpose,
                 text,
             } => {
-                if purpose == "palette" && self.command_palette_open {
+                if purpose.starts_with("tree-") {
+                    self.tree_input(&purpose, text, &mut intents);
+                } else if purpose == "palette" && self.command_palette_open {
                     let trimmed = text.trim().to_owned();
                     self.palette_query = text;
                     self.command_palette_selected = 0;
@@ -4230,10 +4249,12 @@ impl VfWebApp {
                 id: _,
                 purpose,
                 key,
-                shift: _,
-                mod_primary: _,
+                shift,
+                mod_primary,
             } => {
-                if purpose == "palette" && self.command_palette_open {
+                if purpose.starts_with("tree-") {
+                    self.tree_key(&key, mod_primary, shift, &mut intents);
+                } else if purpose == "palette" && self.command_palette_open {
                     match key.as_str() {
                         "ArrowDown" => {
                             self.command_palette_selected =
@@ -4900,13 +4921,6 @@ impl VfWebApp {
             });
         }
     }
-
-    fn focus_tree(&mut self) {
-        if self.team.is_some() || self.state.is_read_only_member() { return; }
-        self.right_stage = crate::inspector::RightStageMode::Map;
-        self.composer.slash_completed();
-    }
-
 
     /// Local wall clock (UTC plus the browser offset) used for failure times.
     pub fn set_local_clock_ms(&mut self, local_ms: u64) {

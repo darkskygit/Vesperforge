@@ -92,7 +92,6 @@ pub fn render_workbench_frame(
         }
     };
     let member_session = app.state.is_read_only_member();
-    let map_popover_open = !has_team && !member_session && matches!(active_right, RightStageMode::Map);
     let right_drawer_open = active_right.is_drawer();
     let right_open = !narrow && right_drawer_open;
     let right_w = if right_open {
@@ -297,7 +296,7 @@ pub fn render_workbench_frame(
         rail_open || (narrow && app.panels.drawer_left_open),
         matches!(active_right, RightStageMode::Changes),
         active_right.is_drawer(),
-        map_popover_open,
+        app.tree_nav.is_visible(),
         Rect::new(left_w, 0.0, vw - left_w, topbar_h),
         vw,
         keys,
@@ -397,7 +396,7 @@ pub fn render_workbench_frame(
         app.inspector_w.clamp(INSPECTOR_MIN_W, INSPECTOR_MAX_W)
     };
     let drawer_t = if !narrow && (right_open || app.drawer_anim.is_active(app.now_ms, app.reduced_motion)) {
-        if right_open && !matches!(active_right, RightStageMode::Changes | RightStageMode::Details | RightStageMode::Trail | RightStageMode::Team) {
+        if right_open && !matches!(active_right, RightStageMode::Changes | RightStageMode::Details | RightStageMode::Team) {
             1.0
         } else {
             app.drawer_anim.progress(right_open, app.now_ms, app.reduced_motion)
@@ -421,11 +420,6 @@ pub fn render_workbench_frame(
         };
         let details = if matches!(render_mode, RightStageMode::Details) {
             crate::bridge::build_session_details(&app.state, &app.current_workspace().unwrap_or_default())
-        } else {
-            Vec::new()
-        };
-        let trail = if matches!(render_mode, RightStageMode::Trail) {
-            crate::bridge::build_trail(&app.state)
         } else {
             Vec::new()
         };
@@ -490,7 +484,6 @@ pub fn render_workbench_frame(
             Rect::new(vw - drawer_target_w + slide_dx, topbar_rect.bottom(), drawer_target_w, vh - topbar_rect.bottom()),
             &changed_files,
             peek_data.as_ref(),
-            &trail,
             &members,
             &details,
             app.now_ms,
@@ -975,11 +968,6 @@ pub fn render_workbench_frame(
         } else {
             Vec::new()
         };
-        let trail = if matches!(render_mode, RightStageMode::Trail) {
-            crate::bridge::build_trail(&app.state)
-        } else {
-            Vec::new()
-        };
         let peeked = match &render_mode {
             RightStageMode::MemberPeek { session_uid } => Some(session_uid.as_str()),
             _ => None,
@@ -1044,7 +1032,6 @@ pub fn render_workbench_frame(
                 drawer_rect,
                 &changed_files,
                 peek_data.as_ref(),
-                &trail,
                 &members,
                 &details,
                 app.now_ms,
@@ -1063,7 +1050,6 @@ pub fn render_workbench_frame(
                     drawer_rect,
                     &changed_files,
                     peek_data.as_ref(),
-                    &trail,
                     &members,
                     &details,
                     app.now_ms,
@@ -1078,32 +1064,9 @@ pub fn render_workbench_frame(
         app.right_stage_metrics = crate::inspector::RightStageMetrics::default();
     }
 
-    // Floating Branch Map popover below topbar branch chip (`2026-x-map-light.png`)
-    let map_t = app.map_anim.progress(map_popover_open, app.now_ms, app.reduced_motion);
-    if !has_team && !member_session && (map_popover_open || map_t > 0.001) && !security_dialog_open {
-        let map_rows = crate::bridge::build_branch_map(&app.state, app.now_ms);
-        let anchor_x = left_w + 277.5;
-        let pop_dy = (1.0 - map_t) * -10.0;
-        let hit_start = scene.hit_count();
-        crate::inspector::render_branch_map_popover(
-            &mut scene,
-            &pal,
-            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
-            anchor_x,
-            topbar_rect.bottom() - 0.5 + pop_dy,
-            vw,
-            &map_rows,
-            app.map_pinned,
-            app.now_ms,
-        );
-        if !map_popover_open {
-            scene.retain_hits_from(hit_start, |_| false);
-        }
-    }
-
     // Omni-Palette (`⌘K`)
     let pal_t = app.palette_anim.progress(palette_open, app.now_ms, app.reduced_motion);
-    if (palette_open || pal_t > 0.001) && !security_dialog_open {
+    if (palette_open || pal_t > 0.001) && !security_dialog_open && !app.tree_nav.is_visible() {
         let query: &str = {
             #[cfg(feature = "visual-fixture")]
             if app.demo.active && app.demo.palette_open {
@@ -1342,6 +1305,12 @@ pub fn render_workbench_frame(
     }
     scene.set_layer(layer_before_popover);
 
+    if app.tree_nav.is_visible() {
+        let previous = scene.layer();
+        scene.set_layer(vf_gpui::scene::LayerId::Overlay);
+        crate::tree_nav::render(app, &mut scene, &pal, stage, keys);
+        scene.set_layer(previous);
+    }
     app.viewer.settle(app.now_ms);
     {
         let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
@@ -1366,9 +1335,9 @@ pub fn render_workbench_frame(
     let mut frame = scene.finish();
     for anchor in &mut frame.dom_anchors {
         if matches!(anchor.kind, vf_gpui::anchor::DomAnchorKind::ComposerTextarea) {
-            // Completion and the branch map can stay open while editing outside their bounds.
+            // Completion menus can stay open while editing outside their bounds.
             anchor.inert = composer_pointer_inert || frame.hit_regions.iter().any(|hit| {
-                if !matches!(hit.action.as_str(), "map:popover" | "composer:slash_menu") {
+                if !matches!(hit.action.as_str(), "composer:slash_menu") {
                     return false;
                 }
                 let overlap = anchor.rect.intersect(hit.rect);
@@ -1736,7 +1705,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_rewind_and_deck_fixtures_keep_to_their_words() {
+    fn queue_and_deck_fixtures_keep_to_their_words() {
         let queued = ["Also cap the retry delay at 5 s", "Then run the whole net test suite", "Rename MAX_RETRIES to RETRY_LIMIT",
             "Add a doc comment on fetch about timeouts", "Log each retry at debug level", "Check the CLI still builds",
             "Bench fetch with a cold server", "Write the changelog line", "Prefer jitter over a fixed delay"];
@@ -1756,29 +1725,7 @@ mod tests {
         let Some(deck) = frame.scene.hit_regions.iter().rev().find(|h| h.action == "deck:bg").map(|h| h.rect) else { panic!("deck") };
         let ctl = vf_gpui::layout::Rect::new(deck.x, deck.y + deck.h - 40.0, deck.w, 40.0);
         crate::ui::assert_chrome_copy_whitelist(&frame.scene, Some(ctl), &["Qwen3.8-27B", "High", "Ask"], &["Stop", "steer", "queue"]);
-        for (name, fact) in [
-            ("rewind-dialog-default", "Moves the conversation back to before this message and restores 2 files."),
-            ("rewind-dialog-files-only", "Restores 2 files. The conversation stays."),
-            ("rewind-dialog-untracked", "Moves the conversation back to before this message and restores 2 files."),
-        ] {
-            let mut app = VfWebApp::new(ThemeMode::Light, false);
-            app.load_demo_state(name);
-            // The dialog alone, without the stream under its scrim.
-            let theme = app.theme.clone();
-            let mode = app.mode;
-            let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
-            let mut scene = vf_gpui::scene::SceneBuilder::new(1440.0, 900.0, 1.0);
-            let Some(dialog) = app.rollback.as_mut() else { panic!("{name}: dialog") };
-            crate::rollback::render_rollback(dialog, 1, 1440.0, 900.0, 0, false, &theme, mode, &measurer, crate::ui::Keycaps::default(), &mut scene);
-            let frame = scene.finish();
-            crate::ui::assert_chrome_copy_whitelist(
-                &frame,
-                None,
-                &[],
-                &["Rewind?", "Roll back files?", "Conversation and files", "Files only", "Cancel", "Rewind", "Roll back files",
-                    "Restore before", "Delete", fact, "2 files changed by commands are not restored."],
-            );
-        }
+
     }
 
     /// Every scene of the engine, cache and image slice renders in both themes and at phone

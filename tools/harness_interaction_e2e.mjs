@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { constants as fsConstants } from "node:fs";
-import { mkdir, mkdtemp, open as openFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open as openFile, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -245,6 +245,9 @@ function modelServer(state) {
           call: ["bash", { command: "i=1; while [ \"$i\" -le 200 ]; do printf 'check line %03d\\n' \"$i\"; i=$((i+1)); done; exit 3" }] },
         { call: ["write", { path: "detail-notes.txt", content: "status: checked\noutput: reviewed\n" }] },
         { text: "Inspection complete. The notes record the result." },
+      ] : lastUser.includes("TREE_ORIGINAL") || lastUser.includes("TREE_ALT") ? [
+        { call: ["write", { path: "tree-proof.txt", content: lastUser.includes("TREE_ALT") ? "alternate\n" : "original\n" }] },
+        { text: "Deployment notes updated." },
       ] : lastUser.includes("DETAIL_RAW") ? [
         { call: ["read", { path: "large-detail.txt" }] },
         { text: "Read complete." },
@@ -431,9 +434,9 @@ async function main() {
       const step = () => { if (--left <= 0) done(true); else requestAnimationFrame(step); };
       requestAnimationFrame(step);
     })`);
-    const key = async (keyName, code, vk) => {
-      await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: keyName, code, windowsVirtualKeyCode: vk });
-      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: keyName, code, windowsVirtualKeyCode: vk });
+    const key = async (keyName, code, vk, modifiers = 0) => {
+      await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: keyName, code, windowsVirtualKeyCode: vk, modifiers });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: keyName, code, windowsVirtualKeyCode: vk, modifiers });
       await waitFrames();
     };
     const waitIdleFrames = async label => {
@@ -1166,7 +1169,7 @@ async function main() {
     await click("turn:details", String(turnId));
     await until("narrow turn details", () => hit("detail:step", callId("bash")));
     await click("detail:menu");
-    const detailHits = (await hits()).filter(h => /^(detail:(step|menu|back|copy|all)|turn:(rewind|fork))$/.test(h.action));
+    const detailHits = (await hits()).filter(h => /^(detail:(step|menu|back|copy|all)|turn:rewind|nav:show)$/.test(h.action));
     assert(detailHits.length && detailHits.every(h => h.rect.h >= 44), "narrow drawer actions have 44 px targets");
     await click("detail:menu");
     await shot("turn-detail-narrow");
@@ -1229,8 +1232,8 @@ async function main() {
     await waitFrames(2);
     check(!(await hit("turn:toggle_work")) && (await texts()).includes("read"), "a single step shows as its own row");
     await shot("single-step");
-    // Rewind without file changes: no dialog, the head moves back and the prompt returns. A first
-    // turn has no parent to move to, so the check rewinds a second one.
+    // Rewind without file changes: the head moves back and the prompt returns. The first
+    // turn remains on the visible path after this rewind.
     await sendPrompt("ONE 再看一次");
     await waitIdle(oneSession, "second single step turn done");
     await open(oneSession);
@@ -1247,10 +1250,11 @@ async function main() {
       return snap.head !== oneBefore.head ? snap : null;
     }, 5000).catch(() => null);
     check(Boolean(rewound) && !(await hit("rollback:cancel")), "a rewind with no file changes opens no dialog and moves the head");
+    await until("rewind response loaded", () => hit("toast:action"));
     check((await evaluate('document.getElementById("vf-composer").value')) === onePrompt.body && (await hasText("Rewound")),
       "the prompt returns to the composer and the toast offers Undo");
     await shot("rewind-no-files");
-    await click("toast:action");
+    await key("z", "KeyZ", 90, process.platform === "darwin" ? 4 : 2);
     const undone = await until("rewind undone", async () => {
       const snap = await api(`/v1/sessions/${oneSession.session}/branches/${oneSession.branch}`);
       return snap.head === oneBefore.head ? snap : null;
@@ -1326,45 +1330,130 @@ async function main() {
     check((await texts()).some(t => /^Thought/.test(t)), "a row opened during the run stays open after it ends");
     await shot("running-opened-then-done");
 
-    // Branches: fork at the first prompt, then read the popover.
-    const userNode = toolSnap.nodes.find(n => n.kind === "user");
-    const forked = await api("/v1/commands", { type: "fork", addr: toolSession, op: `fork-${Date.now()}`, at: userNode.id, name: "retry-ls" });
-    check(Boolean(forked.branch), "a second branch exists");
-    await open(toolSession);
-    await until("branch chip", () => hit("topbar:branch"), 5000);
-    await click("topbar:branch");
-    await until("branch map", () => hit("map:pin"), 3000);
-    const mapTexts = (await texts()).join(" | ");
-    check(mapTexts.includes("retry-ls") && mapTexts.includes("main") && mapTexts.includes("在当前文件夹试用一下工具"),
-      "the branch map lists the real branches and the real prompt");
-    check(!/fetch|backoff|first timeo|3 steps/.test(mapTexts), "the branch map has no placeholder text");
-    const beforePin = { res: await resources(), model: state.requests.length };
-    await click("map:pin");
-    await waitFrames(2);
-    const afterPin = { res: await resources(), model: state.requests.length };
-    check(afterPin.res === beforePin.res && afterPin.model === beforePin.model && !(await hasText("Request failed")),
-      `pin sends no request (${beforePin.res} -> ${afterPin.res} resources)`);
-    await shot("branch-map-pinned");
-    await clickAt(700, 600);
-    check(Boolean(await hit("map:pin")), "a pinned map stays open after a click outside");
-    await click("map:pin");
-    await clickAt(700, 600);
-    await until("unpinned map closed", async () => !(await hit("map:pin")), 3000).catch(() => null);
-    check(!(await hit("map:pin")), "an unpinned map closes on a click outside");
-    await click("topbar:branch");
-    await until("branch map again", () => hit("map:pin"), 3000);
-    await click("map:pin");
+    // The navigator reads a real causal tree, including the detached path left by rewind.
+    const treeWorkspace = join(tmp, "tree-workspace");
+    await mkdir(treeWorkspace);
+    const treeSession = await api("/v1/sessions", { cwd: treeWorkspace });
+    const treeBranch = `/v1/sessions/${treeSession.session}/branches/${treeSession.branch}`;
+    await open(treeSession);
+    for (const prompt of ["Review the release checklist", "TREE_ORIGINAL Check the deployment notes", "Verify the closing note"]) {
+      await sendPrompt(prompt);
+      await waitIdle(treeSession, prompt);
+    }
+    const original = await api(treeBranch);
+    const [, second, last] = original.nodes.filter(n => n.kind === "user");
+    const treeSearch = () => evaluate('document.activeElement?.getAttribute("aria-label") === "Search session tree"');
+    const openWithSlash = async () => {
+      await until("composer available for /tree", () => evaluate(`vfObserved.frame && !vfObserved.frame.composer_disabled &&
+        document.getElementById("vf-composer").getAttribute("aria-hidden") !== "true"`));
+      await evaluate('document.getElementById("vf-composer").focus()');
+      await cdp.send("Input.insertText", { text: "/tree" });
+      await until("/tree completion", () => hit("composer:run_slash", "/tree"));
+      await key("Enter", "Enter", 13);
+      await until("tree search focused", treeSearch);
+    };
+    await openWithSlash();
+    await until("last prompt in the tree", () => hit("nav:row", String(last.id)));
     await key("Escape", "Escape", 27);
-    await until("pinned map closed", async () => !(await hit("map:pin")), 3000).catch(() => null);
-    check(!(await hit("map:pin")), "Escape closes a pinned map");
-    await click("topbar:branch");
-    await until("branch map to pick", () => hit("tree:checkout", forked.branch), 3000);
-    await click("tree:checkout", forked.branch);
-    await until("checked out", async () => (await evaluate("location.search")).includes(forked.branch), 5000).catch(() => null);
-    check((await evaluate("location.search")).includes(forked.branch), "picking a branch checks it out");
-    check(!(await hit("map:pin")), "picking a branch closes the map");
-    await open(toolSession);
+    await until("tree closed", async () => !(await hit("nav:panel")));
+    await key("Escape", "Escape", 27);
+    assert(!(await hit("nav:panel")), "one Escape only leaves the composer");
+    await key("Escape", "Escape", 27);
+    await until("double Escape selects the last prompt", async () => await treeSearch() && await hasText("Leaves 1 turn"));
+    await key("ArrowUp", "ArrowUp", 38);
+    await until("rewind preview includes two turns and a file", async () =>
+      await hasText("Leaves 2 turns") && await hit("nav:restore"));
+    await click("nav:restore");
+    await key("Enter", "Enter", 13);
+    await until("rewind prefills the original prompt", () => evaluate(
+      `document.getElementById("vf-composer").value === ${JSON.stringify(second.body)}`));
+    const rewoundTree = await api(treeBranch);
+    assert.deepEqual(rewoundTree.nodes.filter(n => n.kind === "user").map(n => n.id), [original.nodes.find(n => n.kind === "user").id]);
+    await evaluate('document.getElementById("vf-composer").select()');
+    await sendPrompt("TREE_ALT Check the deployment notes with the new checklist");
+    const alternate = await waitIdle(treeSession, "alternate branch settled");
+    const alternatePrompt = alternate.nodes.filter(n => n.kind === "user").at(-1);
+    await sendPrompt("Record the rollout risks");
+    const alternateTail = (await waitIdle(treeSession, "expanded side line settled")).nodes.filter(n => n.kind === "user").at(-1);
+    await until("tree event adds the newest sibling", () => hasText("2/2"));
+    await open(treeSession);
+    await until("snapshot keeps sibling navigation after reload", () => hit("branch:prev_sibling", String(alternatePrompt.id)));
+    assert.equal(await readFile(join(treeWorkspace, "tree-proof.txt"), "utf8"), "alternate\n");
+    await click("branch:prev_sibling", String(alternatePrompt.id));
+    await until("stream switches to the original line", async () =>
+      (await api(treeBranch)).head === original.head && await hit("branch:next_sibling", String(second.id)));
+    assert.equal(await readFile(join(treeWorkspace, "tree-proof.txt"), "utf8"), "alternate\n");
+    assert(await hasText("1/2"));
+    await shot("tree-stream-siblings");
 
+    await click("nav:fork", String(second.id));
+    await until("sibling count opens navigator at its prompt", async () => await treeSearch() && await hit("nav:commit"));
+    await cdp.send("Input.insertText", { text: "new checklist" });
+    await until("search finds the alternate prompt", async () =>
+      await hit("nav:row", String(alternatePrompt.id)) && !(await hit("nav:row", String(second.id))));
+    await key("l", "KeyL", 76, process.platform === "darwin" ? 4 : 2);
+    await until("bookmark input focused", () => evaluate('document.activeElement?.getAttribute("aria-label") === "Bookmark label"'));
+    await cdp.send("Input.insertText", { text: "发布确认" });
+    await key("Enter", "Enter", 13);
+    await until("bookmark is stored and redrawn", () => hasText("发布确认"));
+    await key("Escape", "Escape", 27);
+    await click("nav:filter", "2");
+    await until("Labeled contains only the bookmarked row", async () =>
+      (await hits()).filter(h => h.action === "nav:row").map(h => h.payload).join() === String(alternatePrompt.id));
+    await clickAt(700, 700);
+    await until("outside press closes the tree", async () => !(await hit("nav:panel")));
+    await click("topbar:details");
+    assert(!(await hit("inspector:tab", "trail")));
+    check(true, "solo tree opens from slash, double Escape and sibling count; rewind, live siblings, reload, file isolation and labels pass");
+
+    const moveTreeHead = async (target_node_id, placement) => api(
+      `/v1/sessions/${treeSession.session}/tree/navigate?branch=${treeSession.branch}`, {
+        target_node_id, placement, mode: "rewind_in_place", expected_rev: (await api(treeBranch)).rev,
+      });
+    await moveTreeHead(last.id, "before");
+    await open(treeSession);
+    await sendPrompt("Verify the backup checklist");
+    const secondSide = (await waitIdle(treeSession, "second fork settled")).nodes.filter(n => n.kind === "user").at(-1);
+    await moveTreeHead(original.head, "after");
+    await open(treeSession);
+    const showBothForks = async () => {
+      await click("nav:fork", String(second.id));
+      await click("nav:toggle", String(alternatePrompt.id));
+      await click("nav:row", String(second.id));
+      await until("both forks and the conflict preview", async () =>
+        await hit("nav:row", String(secondSide.id)) && await hit("nav:row", String(alternateTail.id)) &&
+        await hasText("1 file changed since") && await hasText("Leaves 2 turns") && await hasText("发布确认"));
+    };
+    await showBothForks();
+    const users = [alternatePrompt.id, alternateTail.id, second.id, secondSide.id, last.id].map(String);
+    const treeOrder = (await hits()).filter(h => h.action === "nav:row" && users.includes(h.payload)).map(h => h.payload);
+    assert.deepEqual(treeOrder, users);
+    check(true, "both forks place their side lines directly below the corresponding parent turn");
+
+    if (values.shots) {
+      for (const [theme, width, height, name] of [
+        ["light", 1440, 900, "tree-two-forks-light"],
+        ["dark", 390, 844, "tree-two-forks-narrow-dark"],
+      ]) {
+        await cdp.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 2, mobile: false });
+        await navigate(`/?${new URLSearchParams({ session: treeSession.session, branch: treeSession.branch, theme })}`);
+        await showBothForks();
+        await move(width - 16, height / 2);
+        await shot(name);
+      }
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
+    }
+
+    await open(treeSession);
+    await openWithSlash();
+    await until("current tip is visible", () => hit("nav:row", String(original.head)));
+    await key("Enter", "Enter", 13, process.platform === "darwin" ? 4 : 2);
+    await until("Mod+Enter opens a new named branch", async () =>
+      await evaluate(`new URLSearchParams(location.search).get("branch") !== ${JSON.stringify(treeSession.branch)}`) &&
+      !(await hit("nav:panel")));
+    assert.equal((await api(treeBranch)).head, original.head);
+
+    await open(toolSession);
     // Every other popover closes on a click outside.
     for (const [opener, probe] of [["composer:model_menu", "composer:select_model"], ["composer:perm_menu", "composer:set_permission"],
       ["composer:usage_menu", "composer:set_handoff"]]) {
@@ -1377,20 +1466,14 @@ async function main() {
 
     // Right drawer tabs.
     await click("topbar:details");
-    for (const tab of ["details", "trail", "changes"]) {
+    for (const tab of ["details", "changes"]) {
       await click("inspector:tab", tab);
-      await until(`drawer tab ${tab}`, async () => {
+      const visible = await until(`drawer tab ${tab}`, async () => {
         const t = (await texts()).join(" | ");
         return tab === "details" ? t.includes("Workspace")
-          : tab === "trail" ? t.includes("在当前文件夹试用一下工具")
           : t.includes("No modified files") || (await hits()).some(h => h.action === "diff:revert_file");
       }, 3000).catch(() => null);
-      const t = (await texts()).join(" | ");
-      const ok = tab === "details" ? t.includes("Workspace")
-        : tab === "trail" ? t.includes("在当前文件夹试用一下工具")
-        : tab === "changes" ? t.includes("No modified files") || (await hits()).some(h => h.action === "diff:revert_file")
-        : false;
-      check(ok, `drawer tab ${tab} shows its content`);
+      check(visible, `drawer tab ${tab} shows its content`);
       await shot(`drawer-${tab}`);
     }
     await click("inspector:close");
@@ -1857,7 +1940,8 @@ async function main() {
     await cdp.send("Input.insertText", { text: "/rewind" });
     await until("rewind suggestion", () => hit("composer:run_slash", "/rewind"));
     await click("composer:run_slash", "/rewind");
-    // The latest turn can be rewound even before the job tools write any files.
+    await until("preview with a tracked file", () => hit("nav:commit"));
+    await click("nav:commit");
     await until("rewind shows the current session process block", () => hit("proc:stop_for_rollback"));
     assert(await hasText("2 background processes are running here."));
     assert.equal(await hit("rollback:apply"), null);
@@ -2231,15 +2315,34 @@ async function main() {
     check(await evaluate("vfObserved.frame?.title !== 'Solo control session'"),
       "the team topbar does not use the Solo title");
     await click("topbar:details");
+    await key("Escape", "Escape", 27);
+    await key("Escape", "Escape", 27);
+    const treeShortcut = () => key("T", "KeyT", 84, (process.platform === "darwin" ? 4 : 2) | 8);
+    await treeShortcut();
     const teamHitRegions = await hits();
-    check(!teamHitRegions.some(({ action }) => /^(?:tree:|branch:|map:|turn:(?:rewind|fork|edit|details)$|topbar:branch$)/.test(action)),
+    check(!teamHitRegions.some(({ action }) => /^(?:nav:|branch:|turn:(?:rewind|fork|edit|details)$|topbar:branch$)/.test(action)),
       "team stage has no Tree, Branch, Fork, Rewind or turn detail hits");
-    await click("team:peek", createdTeam.members.find(member => !member.lead).session);
-    check(!(await hits()).some(({ action }) => action === "team:branch_member" || action.startsWith("tree:") || action === "turn:details"),
+    const viewedMember = createdTeam.members.find(member => !member.lead);
+    await click("team:peek", viewedMember.session);
+    check(!(await hits()).some(({ action }) => action === "team:branch_member" || action.startsWith("nav:") || action === "turn:details"),
       "member preview has no Tree, Branch or turn detail hits");
+    await shot("tree-team-isolation");
     const teamRequests = await evaluate("window.vfTeamRequests");
     check(!teamRequests.some(path => /\/(?:branches|tree|turns)(?:\/|$)/.test(path)),
       "opening a team and its member preview issues no Tree, Branch or turn detail requests");
+    const memberPath = `/v1/sessions/${viewedMember.session}/branches/main`;
+    assert.equal((await api(memberPath)).member?.session_uid, viewedMember.session);
+    await open({ session: viewedMember.session, branch: "main" });
+    await until("read-only member snapshot loaded", () => evaluate(`vfObserved.frame &&
+      performance.getEntriesByType("resource").some(e => new URL(e.name).pathname === ${JSON.stringify(memberPath)} &&
+      e.responseStatus === 200)`));
+    await key("Escape", "Escape", 27);
+    await key("Escape", "Escape", 27);
+    await treeShortcut();
+    check(!(await hits()).some(({ action }) => /^(?:nav:|branch:|turn:rewind$|topbar:branch$)/.test(action)),
+      "read-only member has no tree actions after double Escape and Mod+Shift+T");
+    check(await evaluate(`!performance.getEntriesByType("resource").some(e =>
+      new URL(e.name).pathname.split("/").includes("tree"))`), "read-only member issued zero tree requests");
 
     check(state.consoleErrors.length === 0, `console.error ${state.consoleErrors.length}: ${JSON.stringify(state.consoleErrors.slice(0, 5))}`);
     check(state.pageErrors.length === 0, `pageerror ${state.pageErrors.length}: ${JSON.stringify(state.pageErrors.slice(0, 5))}`);

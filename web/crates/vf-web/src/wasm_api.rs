@@ -150,6 +150,22 @@ impl WasmClient {
             .map_err(|err| JsValue::from_str(&format!("serialize frame: {err}")))
     }
 
+    pub fn discard_tree_request(&mut self, generation: u32) -> bool {
+        self.app.discard_tree_request(generation)
+    }
+
+    pub fn finish_tree_request(&mut self, generation: u32, ok: bool, body: &str) -> bool {
+        self.app.finish_tree_request(generation, ok, body)
+    }
+
+    pub fn set_tree_summary(&mut self, enabled: bool) {
+        self.app.tree_nav.carry_summary = enabled;
+    }
+
+    pub fn tree_undo_available(&self) -> bool {
+        self.app.tree_undo_available()
+    }
+
     pub fn take_turn_detail_request(&mut self) -> Option<String> {
         let request = self.app.take_turn_detail_request()?;
         serde_json::to_string(&request).ok()
@@ -177,6 +193,7 @@ impl WasmClient {
 
     pub fn set_connection_error(&mut self, message: &str) {
         self.app.fail_turn_detail_request();
+        self.app.close_tree();
         self.app.state.connection = crate::state::ConnectionStatus::LoadError {
             message: message.to_owned(),
         };

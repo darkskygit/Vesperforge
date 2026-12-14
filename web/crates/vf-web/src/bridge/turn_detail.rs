@@ -55,6 +55,7 @@ impl OutputLines {
 
 #[derive(Default)]
 pub(crate) struct TurnInspector {
+    pub tree_tip: Option<i64>,
     pub scroll: f32,
     pub scroll_x: BTreeMap<String, f32>,
     pub expanded: BTreeSet<i64>,
@@ -243,7 +244,7 @@ impl VfWebApp {
         let (turn, live) = self.turn_detail_target()?;
         let session = &self.state.session.as_ref()?.uid;
         let branch = self.state.active_branch_id()?;
-        let tip = turn_nodes(&self.state, turn).last()?.id;
+        let tip = self.turn_detail.tree_tip.or_else(|| turn_nodes(&self.state, turn).last().map(|n| n.id))?;
         let ui = &mut self.turn_detail;
         if ui.pending.is_some() || ui.failed || live {
             return None;
@@ -265,7 +266,7 @@ impl VfWebApp {
                 && self.turn_detail_target() == Some((req.turn, false))
                 && self.state.session.as_ref().is_some_and(|s| s.uid == req.session_uid)
                 && self.state.active_branch_id() == Some(req.branch_id.as_str())
-                && turn_nodes(&self.state, req.turn).last().is_some_and(|n| n.id == req.tip)
+                && self.turn_detail.tree_tip.or_else(|| turn_nodes(&self.state, req.turn).last().map(|n| n.id)) == Some(req.tip)
         })
     }
 

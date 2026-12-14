@@ -1055,7 +1055,7 @@ fn draw_local_row(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_highlighted_title(
+pub(crate) fn draw_highlighted_title(
     scene: &mut SceneBuilder,
     measurer: &dyn TextMeasurer,
     mut x: f32,
@@ -1091,7 +1091,7 @@ fn draw_highlighted_title(
     x
 }
 
-fn draw_search_icon(scene: &mut SceneBuilder, rect: Rect, color: vf_gpui::theme::Color) {
+pub(crate) fn draw_search_icon(scene: &mut SceneBuilder, rect: Rect, color: vf_gpui::theme::Color) {
     let r = rect.w * 0.34;
     let cx = rect.x + rect.w * 0.42;
     let cy = rect.y + rect.h * 0.42;

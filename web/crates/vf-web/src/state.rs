@@ -323,14 +323,6 @@ pub enum ParallelCallBranchStatus {
     NotRun,
 }
 
-/// Undo record for `Mod+Z` head restoration.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HeadUndoEntry {
-    pub branch_id: String,
-    pub previous_head_node_id: Option<i64>,
-    pub expected_current_head: Option<i64>,
-}
-
 /// Snapshot payload pushed into `ClientState` on initial session load or reload.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionSnapshot {
@@ -387,8 +379,6 @@ pub struct PathSnapshot {
     pub plugins: Vec<PluginRegistration>,
     #[serde(default)]
     pub branches: Vec<Branch>,
-    #[serde(default)]
-    pub branch_map: Vec<BranchSummary>,
     #[serde(default)]
     pub stage_layout: StageLayoutRef,
     #[serde(default)]
@@ -588,23 +578,6 @@ pub struct PermissionsView {
     pub has_wider_project_guards: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_plan_mode: Option<PermissionMode>,
-}
-
-/// Where one branch stands against the loaded path (`GET` path snapshot `branch_map`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BranchSummary {
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub fork_node_id: Option<i64>,
-    #[serde(default)]
-    pub turns: u64,
-    #[serde(default)]
-    pub ahead: u64,
-    #[serde(default)]
-    pub latest_prompt: Option<String>,
-    #[serde(default)]
-    pub updated_ms: i64,
 }
 
 /// Context usage carried by a path snapshot so a reload shows the same figure.
@@ -859,6 +832,8 @@ pub enum SubmitKind {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ClientIntent {
+    SessionTree { request: crate::bridge::tree::Request },
+    SaveTreeSummary { enabled: bool },
     FocusComposer,
     /// Focuses the composer with the caret after the last character.
     FocusComposerAtEnd,
@@ -951,14 +926,6 @@ pub enum ClientIntent {
         branch_id: String,
         node_id: i64,
         new_branch_name: String,
-        op_id: String,
-    },
-    MoveHead {
-        session_uid: String,
-        branch_id: String,
-        expected_head: Option<i64>,
-        expected_rev: u64,
-        target_node_id: i64,
         op_id: String,
     },
     AdoptReceipt {
@@ -1677,7 +1644,8 @@ impl ClientIntent {
             | Self::UpdateSession { .. }
             | Self::FetchFsDirs { .. }
             | Self::ForkBranch { .. }
-            | Self::MoveHead { .. }
+            | Self::SessionTree { .. }
+            | Self::SaveTreeSummary { .. }
             | Self::ResolveApproval { .. }
             | Self::DispatchAction(..)
             | Self::OpenTarget { .. }
@@ -1742,6 +1710,7 @@ impl ClientIntent {
 pub struct ClientState {
     pub session: Option<SessionMeta>,
     pub branches: BTreeMap<String, Branch>,
+    pub(crate) tree_rev: u64,
     pub(crate) turn_summaries: BTreeMap<i64, TurnSummary>,
     pub nodes: BTreeMap<i64, Node>,
     pub execs: BTreeMap<i64, ExecOverlay>,
@@ -1798,7 +1767,6 @@ pub struct ClientState {
     pub workspace_files_query: String,
     pub toast_action: Option<ToastAction>,
     /// Branches placed against the loaded path, from the last snapshot.
-    pub branch_map: Vec<BranchSummary>,
     pub can_sign_out: bool,
     pub member_view: Option<MemberDetailMeta>,
     pub theme_preference: ThemePreference,
@@ -1808,7 +1776,6 @@ pub struct ClientState {
     pub stream_fenced: bool,
     pub connection: ConnectionStatus,
     pub head_state: HeadState,
-    pub undo_head_stack: Vec<HeadUndoEntry>,
     pub toast: Option<ToastMessage>,
     /// Optional UTF-8 byte cap for smooth typewriter reveal of the active streaming reply.
     pub streaming_reveal_bytes: Option<usize>,
@@ -1883,6 +1850,7 @@ impl ClientState {
         Self {
             session: None,
             branches: BTreeMap::new(),
+            tree_rev: 0,
             turn_summaries: BTreeMap::new(),
             nodes: BTreeMap::new(),
             execs: BTreeMap::new(),
@@ -1928,7 +1896,6 @@ impl ClientState {
             workspace_files: Vec::new(),
             workspace_files_query: String::new(),
             toast_action: None,
-            branch_map: Vec::new(),
             can_sign_out: false,
             member_view: None,
             theme_preference: ThemePreference::System,
@@ -1937,7 +1904,6 @@ impl ClientState {
             stream_fenced: false,
             connection: ConnectionStatus::LoadingHistory,
             head_state: HeadState::Idle,
-            undo_head_stack: Vec::new(),
             toast: None,
             streaming_reveal_bytes: None,
             streaming_caret_alpha: None,
@@ -2128,6 +2094,7 @@ impl ClientState {
             .map(|b| (b.id.clone(), b))
             .collect();
         self.nodes.clear();
+        self.tree_rev = 0;
         self.turn_summaries.clear();
         self.wait_for = None;
         self.plan = None;
@@ -2146,7 +2113,6 @@ impl ClientState {
         self.card_expand_overrides.clear();
         self.reasoning_expand_overrides.clear();
         self.show_original_overrides.clear();
-        self.undo_head_stack.clear();
         self.usage = None;
         self.usage_detail = None;
         self.context = None;
@@ -2154,7 +2120,6 @@ impl ClientState {
         self.models.clear();
         self.model_selection = None;
         self.permissions = None;
-        self.branch_map.clear();
         self.can_sign_out = false;
         self.member_view = None;
         self.stream_fenced = false;
@@ -2382,7 +2347,6 @@ impl ClientState {
         {
             perms.pre_plan_mode = prev_pre_plan;
         }
-        let branch_map = snap.branch_map;
         let can_sign_out = snap.can_sign_out;
         let workspace_root = snap.workspace.unwrap_or_default();
         let member = snap.member;
@@ -2424,7 +2388,6 @@ impl ClientState {
         self.wired_limit_bytes = wired_limit_bytes;
         self.model_selection = selection;
         self.permissions = permissions;
-        self.branch_map = branch_map;
         self.can_sign_out = can_sign_out;
         self.member_view = member;
         if !same_session {
@@ -2948,10 +2911,18 @@ impl ClientState {
                     self.review = Some(review);
                 }
             }
-            ServerEvent::TreeUpdated { session_uid, turn_summary: Some(summary), .. }
+            ServerEvent::TreeUpdated { session_uid, tree_rev, updated_siblings, turn_summary }
                 if self.matches_session(&session_uid) =>
             {
-                self.turn_summaries.insert(summary.turn_node_id, summary);
+                self.tree_rev = self.tree_rev.max(tree_rev);
+                if let Some(summary) = turn_summary {
+                    self.turn_summaries.insert(summary.turn_node_id, summary);
+                }
+                for update in updated_siblings {
+                    let summary = self.turn_summaries.entry(update.turn_node_id).or_default();
+                    summary.turn_node_id = update.turn_node_id;
+                    summary.siblings = update.siblings;
+                }
             }
             ServerEvent::TreeUpdated { .. } => {}
             ServerEvent::PlanUpdated {
@@ -3232,63 +3203,6 @@ impl ClientState {
         })
     }
 
-    /// Moves the active branch head to `target_node_id` with CAS `expected_head` (0 nodes, 0 runs).
-    pub fn move_active_head(&mut self, target_node_id: i64) -> Option<ClientIntent> {
-        let session_uid = self.session.as_ref()?.uid.clone();
-        let branch_id = self.session.as_ref()?.active_branch.clone();
-        let expected_head = self.branches.get(&branch_id)?.head_node_id;
-        let expected_rev = self.branches.get(&branch_id)?.rev;
-        self.undo_head_stack.push(HeadUndoEntry {
-            branch_id: branch_id.clone(),
-            previous_head_node_id: expected_head,
-            expected_current_head: Some(target_node_id),
-        });
-        if let Some(b) = self.branches.get_mut(&branch_id) {
-            b.head_node_id = Some(target_node_id);
-        }
-        self.head_state = HeadState::Switching {
-            target_branch: branch_id.clone(),
-        };
-        let undo_key = crate::ui::Keycaps::new(self.control_is_mod).chord("Mod+Z");
-        self.toast = Some(ToastMessage {
-            text: format!("Head moved. The previous tip is kept in the tree. {undo_key} to undo."),
-            tone: Tone::Default,
-        });
-        let op_id = self.next_op_id();
-        Some(ClientIntent::MoveHead {
-            session_uid,
-            branch_id,
-            expected_head,
-            expected_rev,
-            target_node_id,
-            op_id,
-        })
-    }
-
-    /// Restores the previous head pushed by `move_active_head` (`Mod+Z`).
-    pub fn undo_last_head_move(&mut self) -> Option<ClientIntent> {
-        let entry = self.undo_head_stack.pop()?;
-        let session_uid = self.session.as_ref()?.uid.clone();
-        let target = entry.previous_head_node_id?;
-        let expected_rev = self.branches.get(&entry.branch_id).map_or(0, |b| b.rev);
-        if let Some(b) = self.branches.get_mut(&entry.branch_id) {
-            b.head_node_id = Some(target);
-        }
-        self.toast = Some(ToastMessage {
-            text: "Head restored.".to_owned(),
-            tone: Tone::Default,
-        });
-        let op_id = self.next_op_id();
-        Some(ClientIntent::MoveHead {
-            session_uid,
-            branch_id: entry.branch_id,
-            expected_head: entry.expected_current_head,
-            expected_rev,
-            target_node_id: target,
-            op_id,
-        })
-    }
-
     /// Checks whether a `ToolCall` on the active path is settled or waiting across sibling branches.
     pub fn parallel_call_status(&self, call_node_id: i64) -> ParallelCallBranchStatus {
         let active_path = self.active_branch_path();
@@ -3401,23 +3315,6 @@ impl ClientState {
             }
         }
         None
-    }
-
-    /// Computes sibling user nodes sharing the same parent as `user_node_id` for `< i / N >`.
-    pub fn inline_fork_info(&self, user_node_id: i64) -> Option<(usize, usize, Vec<i64>)> {
-        let node = self.nodes.get(&user_node_id)?;
-        let parent_id = node.parent_id;
-        let siblings: Vec<i64> = self
-            .nodes
-            .values()
-            .filter(|n| n.kind == NodeKind::User && n.parent_id == parent_id)
-            .map(|n| n.id)
-            .collect();
-        if siblings.len() <= 1 {
-            return None;
-        }
-        let pos = siblings.iter().position(|&id| id == user_node_id)?;
-        Some((pos + 1, siblings.len(), siblings))
     }
 
     /// True when the client is inspecting a team member session in strictly read-only mode.
@@ -3693,19 +3590,6 @@ impl ClientState {
             cursor = node.parent_id;
         }
         bytes.div_ceil(4) >= hard
-    }
-
-    /// Finds a branch whose causal path contains `target_node_id` and checks it out.
-    pub fn checkout_branch_containing_node(&mut self, target_node_id: i64) -> Option<ClientIntent> {
-        let matching_id = self
-            .branches
-            .keys()
-            .find(|bid| self.branch_path(bid).iter().any(|n| n.id == target_node_id))
-            .cloned();
-        if let Some(bid) = matching_id {
-            return self.checkout_branch(&bid);
-        }
-        None
     }
 
     /// Updates a `$local` key for `instance_id` at zero network round-trip latency.
@@ -4998,71 +4882,10 @@ mod tests {
     }
 
     #[test]
-    fn tree_move_head_and_undo_preserve_nodes_and_emit_cas_expected_head() {
-        let mut st = ClientState::new(false);
-        st.load_snapshot(SessionSnapshot {
-            session: SessionMeta {
-                uid: "s1".to_owned(),
-                workspace_root: "/repo".to_owned(),
-                title: "Tree".to_owned(),
-                active_branch: "main".to_owned(),
-                created_ms: 1,
-                archived: false,
-            },
-            branches: vec![Branch {
-                session_uid: "s1".to_owned(),
-                id: "main".to_owned(),
-                name: "main".to_owned(),
-                head_node_id: Some(3),
-                rev: 1,
-                updated_ms: 1,
-            }],
-            nodes: vec![
-                sample_node(1, None, NodeKind::User, "Turn 1"),
-                sample_node(2, Some(1), NodeKind::Assistant, "Reply 1"),
-                sample_node(3, Some(2), NodeKind::User, "Turn 2"),
-            ],
-            execs: Vec::new(),
-            last_seq: 1,
-            view_revision: 1,
-            plugins: Vec::new(),
-            models: Vec::new(),
-        });
-
-        let move_intent = st.move_active_head(1);
-        assert!(matches!(
-            move_intent,
-            Some(ClientIntent::MoveHead {
-                expected_head: Some(3),
-                target_node_id: 1,
-                ..
-            })
-        ));
-        assert_eq!(st.active_branch().and_then(|b| b.head_node_id), Some(1));
-        assert_eq!(st.nodes.len(), 3);
-
-        let undo_intent = st.undo_last_head_move();
-        assert!(matches!(
-            undo_intent,
-            Some(ClientIntent::MoveHead {
-                expected_head: Some(1),
-                target_node_id: 3,
-                ..
-            })
-        ));
-        assert_eq!(st.active_branch().and_then(|b| b.head_node_id), Some(3));
-    }
-
-    #[test]
     fn load_snapshot_clears_transient_state_and_validates_plugin_views() {
         let mut st = ClientState::new(false);
         st.raw_toggles.insert(99);
         st.set_local_value("inst", "k", json!(1));
-        st.undo_head_stack.push(HeadUndoEntry {
-            branch_id: "main".to_owned(),
-            previous_head_node_id: Some(1),
-            expected_current_head: Some(2),
-        });
 
         let invalid_spec: ViewSpec = serde_json::from_value(json!({
             "version": 1,
@@ -5110,7 +4933,6 @@ mod tests {
 
         assert!(st.raw_toggles.is_empty());
         assert!(st.local_states.is_empty());
-        assert!(st.undo_head_stack.is_empty());
         assert!(st.plugin_views.is_empty());
         assert_eq!(st.boundary.summary().degraded, 1);
     }
@@ -5230,7 +5052,6 @@ mod tests {
             questions: Vec::new(),
             plugins: Vec::new(),
             branches: Vec::new(),
-            branch_map: Vec::new(),
             stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
             file_rollback_files: Vec::new(),
             usage: None,
@@ -5469,7 +5290,6 @@ mod tests {
             questions: Vec::new(),
             plugins: Vec::new(),
             branches: Vec::new(),
-            branch_map: Vec::new(),
             stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
             file_rollback_files: Vec::new(),
             usage: None,
@@ -5664,7 +5484,6 @@ mod tests {
             questions: Vec::new(),
             plugins: Vec::new(),
             branches: Vec::new(),
-            branch_map: Vec::new(),
             stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
             file_rollback_files: Vec::new(),
             usage: None,

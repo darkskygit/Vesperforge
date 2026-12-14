@@ -70,8 +70,8 @@ surfaces! {
     ArchiveWorktreeDialog,
     RetireTeamMember,
     ArchiveTeam,
-    BranchMap,
     Viewer,
+    TreeNavigator,
     WorkspaceEditor,
     CommandPalette,
     Shortcuts,
@@ -114,9 +114,8 @@ impl SurfaceId {
             | Self::ArchiveWorktreeDialog
             | Self::RetireTeamMember
             | Self::ArchiveTeam => spec(BlockingDialog, Answer, true, None),
-            // `Esc` closes the map, pinned or not, before any other key handler.
-            Self::BranchMap => spec(TransientMenu, OtherAction, false, None),
-            Self::Viewer => spec(ModalOverlay, OutsidePress, true, Some(20)),
+            Self::TreeNavigator => spec(ModalOverlay, OtherAction, true, Some(21)),
+            Self::Viewer => spec(ModalOverlay, OutsidePress, true, Some(22)),
             Self::WorkspaceEditor => spec(TransientMenu, OtherAction, false, Some(19)),
             Self::CommandPalette => spec(ModalOverlay, OtherAction, true, Some(18)),
             Self::Shortcuts => spec(ModalOverlay, OtherAction, true, Some(17)),
@@ -148,10 +147,7 @@ impl SurfaceId {
             Self::ArchiveWorktreeDialog => app.archive_worktree_dialog.is_some(),
             Self::RetireTeamMember => app.retire_member.is_some(),
             Self::ArchiveTeam => app.archive_team.is_some(),
-            // A pinned map is a docked stage, not a transient surface.
-            Self::BranchMap => {
-                matches!(app.right_stage, crate::inspector::RightStageMode::Map) && !app.map_pinned
-            }
+            Self::TreeNavigator => app.tree_nav.is_visible(),
             Self::Viewer => app.viewer.is_open(),
             Self::WorkspaceEditor => app.workspace_editor.is_some(),
             Self::CommandPalette => {
@@ -192,7 +188,7 @@ impl SurfaceId {
             Self::ArchiveWorktreeDialog => app.archive_worktree_dialog = None,
             Self::RetireTeamMember => app.retire_member = None,
             Self::ArchiveTeam => app.archive_team = None,
-            Self::BranchMap => app.close_map(),
+            Self::TreeNavigator => app.close_tree(),
             Self::Viewer => app.viewer.close(app.now_ms),
             Self::WorkspaceEditor => app.workspace_editor = None,
             Self::CommandPalette => {
@@ -242,7 +238,7 @@ impl SurfaceId {
             | Self::Viewer
             | Self::SlashMenu
             | Self::HostMenu => true,
-            Self::BranchMap => matches!(action, "topbar:branch" | "map:popover" | "map:pin" | "tree:fork"),
+            Self::TreeNavigator => action.starts_with("nav:"),
             Self::WorkspaceEditor => matches!(
                 action,
                 "launchpad:workspace_edit" | "launchpad:ws_input_bg" | "launchpad:ws_menu_bg" | "launchpad:ws_pick"

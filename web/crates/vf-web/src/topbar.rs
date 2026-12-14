@@ -72,7 +72,7 @@ pub(crate) fn render_topbar(
     sidebar_open: bool,
     changes_open: bool,
     details_open: bool,
-    map_open: bool,
+    tree_open: bool,
     rect: Rect,
     viewport_w: f32,
     keys: Keycaps,
@@ -470,12 +470,12 @@ pub(crate) fn render_topbar(
 
     if branch_count > 1 {
         let b_rect = Rect::new(lx, cy - 13.0, branch_chip_w, 26.0);
-        draw_chip_bg(scene, pal, b_rect, "topbar:branch", map_open);
+        draw_chip_bg(scene, pal, b_rect, "topbar:branch", tree_open);
         let mut bx = b_rect.x + 8.0;
         scene.icon(
             IconId::Fork,
             Rect::new(bx, cy - 8.0, 16.0, 16.0),
-            if map_open { pal.fg1 } else { pal.fg2 },
+            if tree_open { pal.fg1 } else { pal.fg2 },
             ICON_STROKE,
         );
         bx += 22.0;

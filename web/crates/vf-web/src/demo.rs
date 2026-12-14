@@ -51,8 +51,7 @@ pub struct DemoOverride {
     pub draft: Option<BranchDraft>,
     /// Opens the queue tray unfolded.
     pub queue_expanded: bool,
-    /// A rewind review: the plan, whether `Files only` is picked.
-    pub rewind: Option<(serde_json::Value, bool)>,
+    pub rollback_plan: Option<serde_json::Value>,
     /// Hit ids drawn as hovered beside the pointer's one, so one frame shows several hovers.
     pub hovered: Vec<String>,
     /// A plugin trust dialog is open with its key hint showing.
@@ -616,7 +615,6 @@ pub const DEMO_SCENES: &[&str] = &[
     "review-clean", "review-dismiss-undo", "review-findings", "review-focused", "review-no-changes",
     "review-partial", "review-running", "review-running-closed", "review-running-hover",
     "review-steered", "review-worktree-420",
-    "rewind-dialog-default", "rewind-dialog-files-only", "rewind-dialog-untracked",
     "rewind-no-files-toast", "slash-with-skills", "step-blocked-in-plan", "step-durations",
     "step-rule-marker", "sticky-plan-progress", "stream-thumbs", "team",
     "team-activity", "team-archive-confirm", "team-archived", "team-conflict", "team-drafting", "team-eight",
@@ -1256,19 +1254,16 @@ pub fn load_demo(name: &str, mode: ThemeMode) -> DemoOverride {
             undo_toast: Some(("Rewound".to_owned(), "Undo".to_owned())),
             ..base(mode)
         },
-        "rewind-dialog-default" => DemoOverride { pulse: None, rewind: Some((rewind_plan(false), false)), ..base(mode) },
         // One hover of each class: a segment, the outlined and the solid button, and the scrim.
         "hover-four-classes" => DemoOverride {
             pulse: None,
-            rewind: Some((rewind_plan(false), false)),
-            hovered: ["rollback:mode:files", "rollback:cancel", "rollback:apply", "rollback:noop"]
+            rollback_plan: Some(rewind_plan(false)),
+            hovered: ["rollback:cancel", "rollback:apply", "rollback:noop"]
                 .map(str::to_owned)
                 .to_vec(),
             ..base(mode)
         },
         "dialog-keycap" => DemoOverride { pulse: None, trust_dialog: true, ..base(mode) },
-        "rewind-dialog-files-only" => DemoOverride { pulse: None, rewind: Some((rewind_plan(false), true)), ..base(mode) },
-        "rewind-dialog-untracked" => DemoOverride { pulse: None, rewind: Some((rewind_plan(true), false)), ..base(mode) },
         "work-row-open" => DemoOverride { pulse: None, turns: work_turns(), open_work: vec![(1, 0)], ..base(mode) },
         "step-durations" => DemoOverride { pulse: None, turns: work_turns(), ..base(mode) },
         "rail-archive-undo" => DemoOverride {
@@ -1990,7 +1985,6 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
             }),
             right_stage: match name {
                 "changes" => RightStageMode::Changes,
-                "map" => RightStageMode::Map,
                 _ => RightStageMode::Closed,
             },
             permission_full_access: name == "danger",

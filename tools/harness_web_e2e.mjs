@@ -1702,7 +1702,7 @@ spec = { slot = { slot = "composer_dock" }, root = { kind = "text", value = "Lin
         await focusComposer();
         await cdp.send("Input.insertText", { text: "/tree" });
         await enter();
-        await until("visible Tree panel", () => hit("panel:toggle", "sidebar.right"));
+        await until("visible tree navigator", () => hit("nav:panel"));
       }
     }
     if (!["images", "glass", "stream-glass"].includes(replay.scene)) {

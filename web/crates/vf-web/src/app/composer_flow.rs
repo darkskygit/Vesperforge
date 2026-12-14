@@ -823,7 +823,7 @@ impl VfWebApp {
         }
         self.composer.clear_draft(session_uid, branch_id);
         match cmd {
-            "/tree" => self.focus_tree(),
+            "/tree" => self.open_tree(None, false, intents),
             "/fork" => {
                 if let Some(hid) = self
                     .state
@@ -1014,17 +1014,6 @@ impl VfWebApp {
             rev: 1,
             updated_ms: 0,
         });
-        if !self.state.branch_map.iter().any(|b| b.id == branch) {
-            self.state.branch_map.push(crate::state::BranchSummary {
-                id: branch.clone(),
-                name,
-                fork_node_id: kept.anchor_head,
-                turns: 1,
-                ahead: 1,
-                latest_prompt: Some(kept.question.clone()),
-                updated_ms: 0,
-            });
-        }
         self.undo_toast = Some(UndoToast {
             text: "Kept as branch".to_owned(),
             action_label: "Open".to_owned(),

@@ -19,12 +19,9 @@ pub enum RightStageMode {
     /// Session details: model, workspace, permissions, context, tools, files and branches.
     Details,
     TurnDetail { turn: i64 },
-    /// The session tree: turns, forks and branch heads.
-    Trail,
     Changes,
     /// Team members and their state.
     Team,
-    Map,
     MemberPeek {
         session_uid: String,
     },
@@ -35,16 +32,15 @@ pub enum RightStageMode {
 }
 
 impl RightStageMode {
-    /// True for the modes the right drawer shows (the branch map is a popover).
+    /// True for the modes the right drawer shows.
     pub fn is_drawer(&self) -> bool {
-        !matches!(self, Self::Closed | Self::Map)
+        !matches!(self, Self::Closed)
     }
 
     /// The drawer tab this mode belongs to.
     pub fn tab(&self) -> Option<&'static str> {
         match self {
             Self::Details | Self::TurnDetail { .. } => Some("details"),
-            Self::Trail => Some("trail"),
             Self::Changes => Some("changes"),
             Self::Team | Self::MemberPeek { .. } => Some("team"),
             _ => None,
@@ -54,27 +50,11 @@ impl RightStageMode {
     pub fn from_tab(tab: &str) -> Option<Self> {
         Some(match tab {
             "details" => Self::Details,
-            "trail" => Self::Trail,
             "changes" => Self::Changes,
             "team" => Self::Team,
             _ => return None,
         })
     }
-}
-
-/// One row of the Trail tab: a turn, a fork or a branch tip of the session tree.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TrailRow {
-    /// The user node that starts the turn, for scrolling to it.
-    pub turn_node_id: i64,
-    pub depth: usize,
-    pub on_path: bool,
-    pub fork: bool,
-    pub head: bool,
-    pub summary: String,
-    /// `(id, name, active)` of the branches whose head is in this row.
-    pub branches: Vec<(String, String, bool)>,
-    pub steps: usize,
 }
 
 /// One titled group of label and value rows in the session details drawer.
@@ -189,7 +169,6 @@ pub fn render_right_stage(
     rect: Rect,
     changes: &[ChangedFileSummary],
     peek: Option<&MemberPeekData>,
-    trail: &[TrailRow],
     team: &[crate::bridge::team::BentoAgentCard],
     details: &[DetailSection],
     now_ms: u64,
@@ -318,7 +297,7 @@ pub fn render_right_stage(
     let body = Rect::new(rect.x, head.bottom(), rect.w, (rect.bottom() - head.bottom()).max(0.0));
     scene.push_clip(body);
     match mode {
-        RightStageMode::Closed | RightStageMode::Map => {}
+        RightStageMode::Closed => {}
         RightStageMode::TurnDetail { turn } => {
             let metrics = diff_state.turn_app.map_or_else(RightStageMetrics::default, |app| {
                 let (mut metrics, draw) = crate::turn_detail::render(scene, pal, measurer, body, app, *turn, changes, diff_state.narrow);
@@ -329,7 +308,6 @@ pub fn render_right_stage(
             return metrics;
         }
         RightStageMode::Details => render_details_body(scene, pal, measurer, details, body),
-        RightStageMode::Trail => render_trail_body(scene, pal, measurer, trail, body),
         RightStageMode::Team => {
             let metrics = diff_state.team_state.map_or_else(RightStageMetrics::default, |state| {
                 crate::team_tab::render(scene, pal, measurer, state, team, body, diff_state.scroll_y,
@@ -478,196 +456,6 @@ pub fn render_right_stage(
     scene.pop_clip();
     let _ = INSPECTOR_MAX_W;
     RightStageMetrics::default()
-}
-
-/// One row of the branch map popover.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BranchMapRow {
-    /// The first prompt of the loaded path.
-    Root { text: String, time: String },
-    /// The turn where `branches` lines of work part.
-    Fork { text: String, branches: usize },
-    Branch {
-        id: String,
-        name: String,
-        head: bool,
-        running: bool,
-        /// First line of the branch's latest prompt.
-        prompt: String,
-        /// `3 turns`, `1 turn`.
-        turns: String,
-        time: String,
-    },
-}
-
-/// Renders the floating Branch Map popover anchored below the topbar branch chip.
-#[allow(clippy::too_many_arguments)]
-pub fn render_branch_map_popover(
-    scene: &mut SceneBuilder,
-    pal: &Palette2026,
-    measurer: &dyn TextMeasurer,
-    anchor_x: f32,
-    anchor_y: f32,
-    vw: f32,
-    rows: &[BranchMapRow],
-    pinned: bool,
-    now_ms: u64,
-) {
-    let pop_w = 380.0_f32.min((vw - 24.0).max(240.0));
-    let pop_x = anchor_x.clamp(12.0, (vw - pop_w - 12.0).max(12.0));
-    let row_h = 30.0;
-    let pop_h = 34.0 + (rows.len().max(1) as f32) * row_h + 8.0;
-    let pop = Rect::new(pop_x, anchor_y, pop_w, pop_h);
-
-    let sh_caster = Rect::new(pop.x + 12.0, pop.y + 18.0, (pop.w - 24.0).max(1.0), (pop.h - 18.0).max(1.0));
-    scene.shadow(sh_caster, R_CARD, 8.0, 16.0, vf_gpui::theme::Color::rgba(0, 0, 0, 38));
-    scene.glass(pop, R_CARD, vf_gpui::scene::GlassTier::Thick);
-    if pal.bg1.r > 128 {
-        scene.fill_rect(pop, vf_gpui::theme::Color::rgba(252, 252, 251, 224), R_CARD);
-    }
-    let border_r = Rect::new(pop.x + 0.5, pop.y + 0.5, pop.w - 1.0, pop.h - 1.0);
-    scene.stroke_rect(border_r, pal.line2, 1.0, R_CARD - 0.5, false);
-    block_hits(scene, pop, "map:popover");
-
-    let meta_tm = TypeRole::Meta.metrics();
-    let mono_meta = TypeRole::mono_meta();
-    let ui_tm = TypeRole::Ui.metrics();
-    let mono_tm = TypeRole::Mono.metrics();
-
-    // Header: `Branches` and the pin that keeps the popover open.
-    scene.text(pop.x + 12.0, pop.y + 9.0, "Branches", pal.fg3, meta_tm.size, meta_tm.line_height, false, FontWeight::Regular, false, None);
-    let pin_r = Rect::new(pop.right() - 30.0, pop.y + 5.0, 24.0, 24.0);
-    let pin_motion = scene.motion("map:pin");
-    if pinned {
-        scene.fill_rect(pin_r, pal.accent.faded(0.14), R_CHIP);
-    } else if pin_motion.hover > 0.0 {
-        scene.fill_rect(pin_r, pal.hover.faded(pin_motion.hover), R_CHIP);
-    }
-    scene.mark_hit_styled("map:pin");
-    let px = pin_r.x + 12.0;
-    let py = pin_r.y + 11.5;
-    let pin_col = if pinned { pal.accent } else { pal.fg3 };
-    let pin_d = vf_gpui::scene::PathData::new()
-        .move_to(px - 2.2, py - 5.0)
-        .line_to(px + 2.2, py - 5.0)
-        .line_to(px + 1.6, py - 0.8)
-        .line_to(px + 3.4, py + 0.9)
-        .line_to(px - 3.4, py + 0.9)
-        .line_to(px - 1.6, py - 0.8)
-        .close();
-    if pinned {
-        scene.path(&pin_d, pin_col, None);
-    } else {
-        scene.path(&pin_d, pin_col, Some(1.2));
-    }
-    scene.line(px, py + 0.9, px, py + 5.5, pin_col, 1.2);
-    hit(scene, pin_r, "map:pin", "");
-    // Fork starts a new branch at the head of this one.
-    let fork_r = Rect::new(pin_r.x - 28.0, pin_r.y, 24.0, 24.0);
-    let fork_motion = scene.motion("tree:fork_btn");
-    if fork_motion.hover > 0.0 {
-        scene.fill_rect(fork_r, pal.hover.faded(fork_motion.hover), R_CHIP);
-    }
-    scene.mark_hit_styled("tree:fork_btn");
-    scene.icon(IconId::Fork, Rect::new(fork_r.x + 5.0, fork_r.y + 5.0, 14.0, 14.0), pal.fg3, ICON_STROKE);
-    scene.push_hit(HitRegion {
-        id: "tree:fork_btn".to_owned(),
-        rect: fork_r,
-        cursor: CursorKind::Pointer,
-        action: "tree:fork".to_owned(),
-        payload: String::new(),
-    });
-
-    let top = pop.y + 34.0;
-    let trunk_x = pop.x + 20.0;
-    let branch_x = pop.x + 38.0;
-    if rows.is_empty() {
-        scene.text(pop.x + 14.0, top + 6.0, "No branches", pal.fg3, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-        return;
-    }
-    // The trunk runs from the first row to the last row that hangs off it.
-    let last_cy = top + (rows.len() as f32 - 0.5) * row_h;
-    scene.fill_rect(Rect::new(trunk_x - 0.75, top + row_h * 0.5, 1.5, (last_cy - top - row_h * 0.5).max(0.0)), pal.line2, 0.5);
-
-    let right_meta = |scene: &mut SceneBuilder, text: &str, rx: f32, cy: f32| -> f32 {
-        if text.is_empty() {
-            return rx;
-        }
-        let w = measurer.measure_width(text, mono_meta.size, true);
-        scene.text(rx - w, cy - mono_meta.line_height * 0.5, text, pal.fg3, mono_meta.size, mono_meta.line_height, true, FontWeight::Regular, false, None);
-        rx - w - 8.0
-    };
-
-    for (i, row) in rows.iter().enumerate() {
-        let y = top + i as f32 * row_h;
-        let cy = y + row_h * 0.5;
-        let rx = pop.right() - 14.0;
-        match row {
-            BranchMapRow::Root { text, time } => {
-                scene.fill_rect(Rect::new(trunk_x - 3.5, cy - 3.5, 7.0, 7.0), pal.fg1, 3.5);
-                let rx = right_meta(scene, time, rx, cy);
-                let shown = truncate_end(measurer, text, ui_tm.size, false, (rx - pop.x - 40.0).max(20.0));
-                scene.text(pop.x + 40.0, cy - ui_tm.line_height * 0.5, shown, pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-            }
-            BranchMapRow::Fork { text, branches } => {
-                let d = vf_gpui::scene::PathData::new()
-                    .move_to(trunk_x, cy - 5.5)
-                    .line_to(trunk_x + 5.5, cy)
-                    .line_to(trunk_x, cy + 5.5)
-                    .line_to(trunk_x - 5.5, cy)
-                    .close();
-                scene.path(&d, pal.fg1, None);
-                let rx = right_meta(scene, &format!("{branches} branches"), rx, cy);
-                let shown = truncate_end(measurer, text, ui_tm.size, false, (rx - pop.x - 40.0).max(20.0));
-                scene.text(pop.x + 40.0, cy - ui_tm.line_height * 0.5, shown, pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-            }
-            BranchMapRow::Branch { id, name, head, running, prompt, turns, time } => {
-                let row = Rect::new(pop.x + 6.0, y, pop.w - 12.0, row_h);
-                let hit_id = format!("tree:checkout:{id}");
-                let motion = scene.motion(&hit_id);
-                if *head {
-                    scene.fill_rect(row, pal.sel, R_CHIP);
-                } else if motion.hover > 0.0 {
-                    scene.fill_rect(row, pal.hover.faded(motion.hover), R_CHIP);
-                }
-                scene.mark_hit_styled(&hit_id);
-                let line_col = if *head { pal.accent } else { pal.line2 };
-                scene.line(trunk_x, cy, branch_x, cy, line_col, 1.5);
-                if *head {
-                    scene.fill_rect(Rect::new(branch_x - 3.5, cy - 3.5, 7.0, 7.0), pal.accent, 3.5);
-                } else {
-                    scene.fill_rect(Rect::new(branch_x - 3.5, cy - 3.5, 7.0, 7.0), pal.bg1, 3.5);
-                    scene.stroke_rect(Rect::new(branch_x - 3.5, cy - 3.5, 7.0, 7.0), pal.fg3, 1.3, 3.5, false);
-                }
-                let mut rx = right_meta(scene, time, rx, cy);
-                rx = right_meta(scene, turns, rx, cy);
-                if *running {
-                    let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
-                    scene.spinner(rx - 5.0, cy, 4.5, pal.accent, phase);
-                    rx -= 18.0;
-                }
-                if *head {
-                    let hw = measurer.measure_width("HEAD", mono_meta.size, true) + 10.0;
-                    let hr = Rect::new(rx - hw, cy - 9.0, hw, 18.0);
-                    scene.fill_rect(hr, pal.accent.faded(0.14), 4.0);
-                    scene.text(hr.x + 5.0, cy - mono_meta.line_height * 0.5, "HEAD", pal.accent, mono_meta.size, mono_meta.line_height, true, FontWeight::Medium, false, None);
-                    rx = hr.x - 8.0;
-                }
-                let nx = pop.x + 50.0;
-                let name_w = measurer
-                    .measure_weighted(name, mono_tm.size, true, if *head { FontWeight::Medium } else { FontWeight::Regular })
-                    .min((rx - nx) * 0.6);
-                let shown = truncate_end(measurer, name, mono_tm.size, true, name_w.max(20.0));
-                scene.text(nx, cy - mono_tm.line_height * 0.5, shown, if *head { pal.fg1 } else { pal.fg2 }, mono_tm.size, mono_tm.line_height, true, if *head { FontWeight::Medium } else { FontWeight::Regular }, false, None);
-                let px = nx + name_w + 10.0;
-                if rx - px > 30.0 && !prompt.is_empty() {
-                    let p = truncate_end(measurer, prompt, ui_tm.size, false, rx - px);
-                    scene.text(px, cy - ui_tm.line_height * 0.5, p, pal.fg3, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-                }
-                hit(scene, row, "tree:checkout", id.as_str());
-            }
-        }
-    }
 }
 
 fn draw_apply_header_actions(
@@ -1613,7 +1401,7 @@ pub(crate) fn render_diff_file_card_measured(
     (card.bottom(), max_scroll_x)
 }
 
-const TABS: [(&str, &str); 4] = [("details", "Details"), ("trail", "Trail"), ("changes", "Changes"), ("team", "Team")];
+const TABS: [(&str, &str); 3] = [("details", "Details"), ("changes", "Changes"), ("team", "Team")];
 
 #[allow(clippy::too_many_arguments)]
 fn render_tabs(
@@ -1698,85 +1486,6 @@ fn render_tabs(
         }
         hit(scene, tab, "inspector:tab", id);
         x = tab.right() + 2.0;
-    }
-}
-
-fn render_trail_body(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasurer, rows: &[TrailRow], body: Rect) {
-    let ui_tm = TypeRole::Ui.metrics();
-    let mono_meta = TypeRole::mono_meta();
-    let row_h = 30.0;
-    let mut y = body.y + 10.0;
-    if rows.is_empty() {
-        scene.text(body.x + 16.0, y + 6.0, "No turns yet", pal.fg3, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-        return;
-    }
-    let base_x = body.x + 22.0;
-    for (i, row) in rows.iter().enumerate() {
-        if y > body.bottom() {
-            break;
-        }
-        let r = Rect::new(body.x + 8.0, y, body.w - 16.0, row_h);
-        let cy = y + row_h * 0.5;
-        let nx = base_x + row.depth as f32 * 16.0;
-        let action = if row.on_path {
-            Some(("turn:scroll_to", row.turn_node_id.to_string()))
-        } else {
-            row.branches.first().map(|(id, _, _)| ("tree:checkout", id.clone()))
-        };
-        let hit_id = action.as_ref().map(|(a, p)| format!("{a}:{p}"));
-        if let Some(id) = &hit_id {
-            let motion = scene.motion(id);
-            if motion.hover > 0.0 {
-                scene.fill_rect(r, pal.hover.faded(motion.hover), R_CHIP);
-            }
-            scene.mark_hit_styled(id);
-        }
-        // Rail to the next row of the same depth or deeper.
-        if rows.get(i + 1).is_some_and(|next| next.depth >= row.depth) {
-            scene.fill_rect(Rect::new(nx - 0.75, cy + 5.0, 1.5, row_h - 10.0), if row.on_path { pal.line3 } else { pal.line2 }, 0.5);
-        }
-        let col = if row.head { pal.accent } else if row.on_path { pal.fg1 } else { pal.fg3 };
-        if row.fork {
-            let d = vf_gpui::scene::PathData::new()
-                .move_to(nx, cy - 4.5)
-                .line_to(nx + 4.5, cy)
-                .line_to(nx, cy + 4.5)
-                .line_to(nx - 4.5, cy)
-                .close();
-            scene.path(&d, col, None);
-        } else if row.on_path {
-            scene.fill_rect(Rect::new(nx - 3.5, cy - 3.5, 7.0, 7.0), col, 3.5);
-        } else {
-            scene.fill_rect(Rect::new(nx - 3.5, cy - 3.5, 7.0, 7.0), pal.bg1, 3.5);
-            scene.stroke_rect(Rect::new(nx - 3.5, cy - 3.5, 7.0, 7.0), col, 1.2, 3.5, false);
-        }
-        // Right: branch chips, then the step count.
-        let mut rx = r.right() - 6.0;
-        if row.steps > 1 {
-            let st = format!("{} steps", row.steps);
-            let sw = measurer.measure_width(&st, mono_meta.size, true);
-            scene.text(rx - sw, cy - mono_meta.line_height * 0.5, &st, pal.fg3, mono_meta.size, mono_meta.line_height, true, FontWeight::Regular, false, None);
-            rx -= sw + 8.0;
-        }
-        for (_, name, active) in row.branches.iter().rev() {
-            let label = if *active { format!("{name} HEAD") } else { name.clone() };
-            let w = measurer.measure_width(&label, mono_meta.size, true) + 10.0;
-            if rx - w < nx + 80.0 {
-                break;
-            }
-            let chip = Rect::new(rx - w, cy - 9.0, w, 18.0);
-            scene.fill_rect(chip, if *active { pal.accent.faded(0.14) } else { pal.sel }, 4.0);
-            scene.text(chip.x + 5.0, cy - mono_meta.line_height * 0.5, &label, if *active { pal.accent } else { pal.fg2 }, mono_meta.size, mono_meta.line_height, true, FontWeight::Regular, false, None);
-            rx = chip.x - 6.0;
-        }
-        let tx = nx + 12.0;
-        let tw = (rx - tx - 6.0).max(20.0);
-        let text = truncate_end(measurer, &row.summary, ui_tm.size, false, tw);
-        scene.text(tx, cy - ui_tm.line_height * 0.5, text, if row.on_path { pal.fg1 } else { pal.fg2 }, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-        if let Some((a, p)) = action {
-            hit(scene, r, a, p);
-        }
-        y += row_h;
     }
 }
 

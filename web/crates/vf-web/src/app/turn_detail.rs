@@ -23,12 +23,21 @@ impl VfWebApp {
         else {
             return;
         };
-        if self.right_stage != (RightStageMode::TurnDetail { turn }) {
+        self.present_turn_detail(turn, None, step, intents);
+    }
+
+    pub(super) fn open_tree_turn_detail(&mut self, turn: i64, tip: i64, intents: &mut Vec<ClientIntent>) {
+        self.present_turn_detail(turn, Some(tip), None, intents);
+    }
+
+    fn present_turn_detail(&mut self, turn: i64, tip: Option<i64>, step: Option<i64>, intents: &mut Vec<ClientIntent>) {
+        if self.right_stage != (RightStageMode::TurnDetail { turn }) || self.turn_detail.tree_tip != tip {
             if !self.right_stage.is_drawer() {
                 self.drawer_anim.trigger(true, self.now_ms, self.reduced_motion);
             }
             self.right_stage = RightStageMode::TurnDetail { turn };
             self.turn_detail.reset();
+            self.turn_detail.tree_tip = tip;
             self.clear_text_selection();
         }
         self.set_focused_node(Some(turn));

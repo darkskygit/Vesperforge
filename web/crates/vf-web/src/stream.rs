@@ -11,7 +11,7 @@ use crate::tokens::{
     PROSE_MAX_W, Palette2026, R_CARD, R_CHIP, RectExt, SPINE_OFFSET_X, SPINE_W,
     STICKY_HEADER_H, TypeRole, single_axis_bounds, truncate_end,
 };
-use crate::ui::{Keycaps, hit, hit_styled};
+use crate::ui::{Keycaps, hit, hit_styled, hit_with_tooltip};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct StreamAttachment {
@@ -1151,7 +1151,11 @@ fn render_prompt_block(
     let pad_v = 11.0;
 
     // Right aux cluster width
-    let sib_w: f32 = if !read_only && turn.sibling_total > 1 { 58.0 } else { 0.0 };
+    let label = format!("{}/{}", turn.sibling_idx, turn.sibling_total);
+    let label_w = measurer.measure_width(&label, TypeRole::mono_meta().size, true);
+    let sib_size: f32 = if narrow { 44.0 } else { 22.0 };
+    let count_w = (label_w + 10.0).max(sib_size);
+    let sib_w = if !read_only && turn.sibling_total > 1 { sib_size * 2.0 + count_w } else { 0.0 };
     let aux_w = sib_w + if narrow { if sib_w > 0.0 { 44.0 } else { 26.0 } } else { 0.0 };
 
     let text_max_w = (w - pad_l - pad_r - aux_w - 12.0).max(120.0);
@@ -1162,7 +1166,7 @@ fn render_prompt_block(
     let thumbs = thumb_layout(&turn.attachments, w - pad_l - pad_r, narrow);
     let att_h = thumbs.iter().map(|r| r.bottom()).fold(0.0_f32, f32::max);
     let att_h = if att_h > 0.0 { att_h + 8.0 } else { 0.0 };
-    let box_h = pad_v * 2.0 + text_h + att_h;
+    let box_h = pad_v * 2.0 + text_h + att_h + if narrow && menu_open { 44.0 } else { 0.0 };
     let card = Rect::new(x, y, w, box_h);
 
     let hit_id = format!("turn:prompt:{}", turn.node_id);
@@ -1232,14 +1236,18 @@ fn render_prompt_block(
     let mut rx = card.right() - if narrow { 44.0 } else { pad_r };
     if !read_only && turn.sibling_total > 1 {
         let meta_tm = TypeRole::mono_meta();
-        let next_r = Rect::new(rx - 18.0, ty + 3.0, 16.0, 16.0);
-        scene.icon(IconId::ChevRight, Rect::new(next_r.x + 2.0, next_r.y + 2.0, 12.0, 12.0), pal.fg3, ICON_STROKE);
+        let size = sib_size;
+        let next_r = Rect::new(rx - size, ty + 11.0 - size / 2.0, size, size);
+        let icon = (size - 12.0) / 2.0;
+        scene.icon(IconId::ChevRight, Rect::new(next_r.x + icon, next_r.y + icon, 12.0, 12.0), pal.fg3, ICON_STROKE);
         hit(scene, next_r, "branch:next_sibling", turn.node_id.to_string());
-        let label = format!("{}/{}", turn.sibling_idx, turn.sibling_total);
-        let lw = measurer.measure_width(&label, meta_tm.size, true);
-        scene.text(next_r.x - 6.0 - lw, ty + 3.0, &label, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
-        let prev_r = Rect::new(next_r.x - 10.0 - lw - 16.0, ty + 3.0, 16.0, 16.0);
-        scene.icon(IconId::ChevLeft, Rect::new(prev_r.x + 2.0, prev_r.y + 2.0, 12.0, 12.0), pal.fg3, ICON_STROKE);
+        let lw = label_w;
+        let count = Rect::new(next_r.x - count_w, next_r.y, count_w, size);
+        let fg = if scene.motion(&format!("nav:fork:{}", turn.node_id)).hover > 0.0 { pal.fg2 } else { pal.fg3 };
+        scene.text(count.x + (count.w - lw) / 2.0, ty + 3.0, &label, fg, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+        hit_with_tooltip(scene, count, "nav:fork", turn.node_id.to_string(), "Show fork in tree", None);
+        let prev_r = Rect::new(count.x - size, next_r.y, size, size);
+        scene.icon(IconId::ChevLeft, Rect::new(prev_r.x + icon, prev_r.y + icon, 12.0, 12.0), pal.fg3, ICON_STROKE);
         hit(scene, prev_r, "branch:prev_sibling", turn.node_id.to_string());
         rx = prev_r.x - 4.0;
     }
@@ -1255,12 +1263,11 @@ fn render_prompt_block(
             (IconId::Copy, "turn:copy", "Copy"),
             (IconId::Inspector, "turn:details", "Details"),
             (IconId::Undo, "turn:rewind", "Rewind"),
-            (IconId::Fork, "turn:fork", "Fork"),
-            (IconId::Pencil, "turn:edit", "Edit"),
+            (IconId::Branch, "nav:show", "Show in tree"),
         ];
-        for (i, (ic, act, name)) in acts.into_iter().take(if read_only { 2 } else { 5 }).enumerate() {
+        for (i, (ic, act, name)) in acts.into_iter().take(if read_only { 2 } else { 4 }).enumerate() {
             let ar = if narrow {
-                Rect::new(card.right() - 44.0 * (i + 2) as f32 + 11.0, card.y + 11.0, 22.0, 22.0)
+                Rect::new(card.right() - 44.0 * (i + 1) as f32 + 11.0, card.bottom() - 33.0, 22.0, 22.0)
             } else { Rect::new(rx - 22.0, ty, 22.0, 22.0) };
             let act_id = format!("{act}:{}", turn.node_id);
             let motion = scene.motion(&act_id);
@@ -1330,7 +1337,7 @@ fn render_wake_row(
     if actions {
         for (idx, (icon, action, label)) in [
             (IconId::Undo, "turn:rewind", "Rewind"),
-            (IconId::Fork, "turn:fork", "Fork"),
+            (IconId::Branch, "nav:show", "Show in tree"),
         ].into_iter().enumerate() {
             let rect = Rect::new(row.right() - 50.0 + 24.0 * idx as f32, y + 2.0, 24.0, 24.0);
             scene.icon(icon, Rect::new(rect.x + 5.0, rect.y + 5.0, 14.0, 14.0), pal.fg2, ICON_STROKE);

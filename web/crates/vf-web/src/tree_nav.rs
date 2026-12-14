@@ -1,0 +1,293 @@
+use vf_gpui::anchor::DomAnchor;
+use vf_gpui::layout::Rect;
+use vf_gpui::scene::{FontWeight, GlassTier, HitHoverStyle, ICON_STROKE, IconId, PathData, SceneBuilder};
+use vf_gpui::text::TextMeasurer;
+use vf_gpui::theme::{Color, ThemeMode};
+use vf_harness_proto::tree::NodeKind;
+
+use crate::app::VfWebApp;
+use crate::bridge::tree;
+use crate::menu::{draw_segmented, draw_switch, segmented_width, SWITCH_W};
+use crate::tokens::{NARROW_BREAKPOINT, PALETTE_TOP, Palette2026, R_DECK, RectExt, truncate_end};
+use crate::ui::{Keycaps, block_hits, format_clock, hit, hit_styled, hit_with_tooltip};
+
+pub(crate) fn render(app: &mut VfWebApp, scene: &mut SceneBuilder, pal: &Palette2026, stage: Rect, keys: Keycaps) {
+    if !app.tree_allowed() || app.has_blocking_dialog() { return; }
+    let rows = tree::rows(&app.tree_nav, &app.state);
+    let saving = app.tree_nav.writing.is_some();
+    let running = app.run_busy();
+    let Some(panel) = app.tree_nav.open.as_mut() else { return };
+    let (vw, vh, _) = app.last_viewport;
+    let narrow = vw < NARROW_BREAKPOINT;
+    let width = if narrow { vw } else { 720.0_f32.min((stage.w - 48.0).max(1.0)) };
+    let stacked = narrow || width < 535.0;
+    let row_h = if narrow { 44.0 } else { 30.0 };
+    let header_h = if stacked { 88.0 } else { 48.0 };
+    let selection = rows.iter().position(|r| Some(r.id) == panel.selected);
+    let preview = panel.preview.as_ref();
+    let stale = app.tree_nav.previewing.is_some() || preview.is_some_and(|p| Some(p.target_node_id) != panel.selected);
+    let footer = selection.is_some() && preview.is_some_and(|p| p.effective_head_node_id != app.state.active_branch().and_then(|b| b.head_node_id));
+    let files = preview.is_some_and(|p| p.restore_files > 0);
+    let summary = preview.is_some_and(|p| p.leaves_has_reply);
+    let other_files = preview.is_some_and(|p| p.other_line_modified_files);
+    let footer_h = if !footer { 0.0 } else if stacked {
+        82.0 + 44.0 * (usize::from(files) + usize::from(summary)) as f32 + if other_files { 22.0 } else { 0.0 }
+    } else { 40.0 + if other_files { 20.0 } else { 0.0 } };
+    let error_h = if panel.error.is_some() { row_h } else { 0.0 };
+    let menu_h = if panel.touch_menu { 44.0 } else { 0.0 };
+    let top = if narrow { stage.y } else { PALETTE_TOP.min((vh * 0.14).max(24.0)) };
+    let available = (vh - top - if narrow { 0.0 } else { 24.0 }).max(0.0);
+    let desired = header_h + (rows.len().max(1) as f32 * row_h) + footer_h + error_h + menu_h;
+    let x = if narrow { 0.0 } else { stage.x + (stage.w - width) * 0.5 };
+    let rect = Rect::new(x, top, width, if narrow { available } else { desired.max(240.0).min(available) });
+    let radius = if narrow { 0.0 } else { R_DECK };
+    let screen = Rect::new(0.0, 0.0, vw, vh);
+    scene.fill_rect(screen, pal.scrim, 0.0);
+    block_hits(scene, screen, "nav:scrim");
+    hit_styled(scene, screen, "nav:close", "", HitHoverStyle::None);
+    if narrow {
+        scene.fill_rect(rect, pal.bg1, 0.0);
+    } else {
+        scene.shadow(rect, radius, 16.0, 40.0, pal.shadow_float);
+        scene.glass(rect, radius, GlassTier::Thick);
+        if pal.bg1.r > 128 { scene.fill_rect(rect, Color::rgba(252, 252, 251, 224), radius); }
+        scene.stroke_rect(rect.inset(0.5, 0.5), pal.line2, 1.0, radius - 0.5, false);
+    }
+    block_hits(scene, rect, "nav:panel");
+    scene.push_clip(rect);
+    crate::palette::draw_search_icon(scene, Rect::new(x + 16.0, top + 18.0, 12.0, 12.0), pal.fg3);
+    let close = Rect::new(rect.right() - 52.0, top + 2.0, 44.0, 44.0);
+    let cap = Rect::new(close.x + 8.0, top + 15.0, 28.0, 18.0);
+    scene.stroke_rect(cap, pal.line, 1.0, 4.0, false);
+    text(scene, cap.x + 4.0, cap.y, "esc", pal.fg3, 20.0, true);
+    hit(scene, close, "nav:close", "button");
+    let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
+    let tabs = [("Prompts", "0"), ("All", "1"), ("Labeled", "2")];
+    let tabs_w = segmented_width(&measurer, &tabs.map(|(label, _)| label));
+    let tabs_right = if stacked { x + 12.0 + tabs_w } else { close.x - 10.0 };
+    let first_tab = scene.hit_count();
+    draw_segmented(scene, pal, app.mode, &measurer, tabs_right, top + if stacked { 66.0 } else { 24.0 },
+        &tabs, panel.filter, panel.filter as f32, "nav:filter");
+    if narrow {
+        scene.retain_hits_from(first_tab, |hit| { hit.rect.y = top + 44.0; hit.rect.h = 44.0; true });
+    }
+    if panel.label.is_none() {
+        let end = if stacked { close.x } else { tabs_right - tabs_w };
+        let input_h = if narrow { 44.0 } else { 32.0 };
+        scene.push_anchor(DomAnchor::ephemeral_input("vf-tree-search", "tree-search",
+            Rect::new(x + 40.0, top + (48.0 - input_h) * 0.5, (end - x - 46.0).max(1.0), input_h), "", &panel.query));
+    }
+    let body_y = top + header_h + error_h;
+    scene.line(x, top + header_h - 0.5, rect.right(), top + header_h - 0.5, pal.line, 1.0);
+    if let Some(error) = &panel.error {
+        text(scene, x + 14.0, top + header_h + (error_h - 18.0) / 2.0, error, pal.fg2, width - 86.0, false);
+        let retry = Rect::new(rect.right() - 66.0, top + header_h, 60.0, error_h);
+        if panel.label.is_none() {
+            text(scene, retry.x + 8.0, retry.y + (error_h - 18.0) / 2.0, "Retry", pal.accent, 48.0, false);
+            hit(scene, retry, "nav:retry", "");
+        }
+    }
+    let body = Rect::new(x, body_y, width, (rect.bottom() - body_y - footer_h - menu_h).max(0.0));
+    block_hits(scene, body, "nav:list");
+    panel.scroll_limit = (rows.len() as f32 * row_h - body.h).max(0.0);
+    if std::mem::take(&mut panel.keep_selected_visible) && let Some(index) = selection {
+        let y = index as f32 * row_h;
+        panel.scroll = panel.scroll.max(y + row_h - body.h).min(y);
+    }
+    panel.scroll = panel.scroll.clamp(0.0, panel.scroll_limit);
+    scene.push_clip(body);
+    if rows.is_empty() {
+        let status = if app.tree_nav.loading.is_some() { "Loading tree…" } else if panel.query.is_empty() && panel.filter == 0 { "No turns yet" } else { "No matches" };
+        text(scene, x + 16.0, body.y + 8.0, status, pal.fg3, width - 32.0, false);
+    }
+    let first = (panel.scroll / row_h).floor() as usize;
+    let count = (body.h / row_h).ceil() as usize + 1;
+    let flat = panel.filter == 2 || !panel.query.trim().is_empty();
+    let max_depth = (width * 0.25 / 16.0) as usize;
+    for (i, row) in rows.iter().enumerate().skip(first).take(count) {
+        let r = Rect::new(x + 8.0, body.y + i as f32 * row_h - panel.scroll, width - 16.0, row_h);
+        let cy = r.y + row_h / 2.0;
+        let selected = selection == Some(i);
+        if selected { scene.fill_rect(r, pal.sel, 6.0); }
+        let hittable = !narrow || (r.y >= body.y && r.bottom() <= body.bottom());
+        if hittable {
+            hit_styled(scene, r, "nav:row", row.id.to_string(), HitHoverStyle::Neutral { radius: 6.0 });
+        }
+        let spine = |depth: usize| r.x + if narrow { 20.0 } else { 12.0 } + depth.min(max_depth) as f32 * 16.0;
+        let nx = spine(if flat { 0 } else { row.depth });
+        let color = if row.current { pal.accent } else if row.active { pal.fg1 } else { pal.fg3 };
+        if !flat {
+            for depth in row.ancestor_depths().take(max_depth) {
+                scene.line(spine(depth), r.y, spine(depth), r.bottom(), if depth == 0 { pal.line3 } else { pal.line2 }, 1.5);
+            }
+            let start = row.depth > 0 && row.line == Some(row.id);
+            let continues = rows.get(i + 1).is_some_and(|next| next.depth > row.depth || next.line == row.line);
+            if start { scene.line(spine(row.depth - 1), cy, nx, cy, pal.line2, 1.5); }
+            scene.line(nx, if start { cy } else { r.y }, nx, if continues { r.bottom() } else { cy },
+                if row.active { pal.line3 } else { pal.line2 }, 1.5);
+        }
+        if row.kind == NodeKind::User {
+            if row.fork {
+                scene.path(&PathData::new().move_to(nx, cy - 4.5).line_to(nx + 4.5, cy)
+                    .line_to(nx, cy + 4.5).line_to(nx - 4.5, cy).close(), color, None);
+            } else {
+                let dot = Rect::new(nx - 3.5, cy - 3.5, 7.0, 7.0);
+                if row.active { scene.fill_rect(dot, color, 3.5); }
+                else { scene.stroke_rect(dot, color, 1.0, 3.5, false); }
+            }
+        } else {
+            scene.icon(if row.kind == NodeKind::ToolCall { IconId::Terminal } else { IconId::Chat },
+                Rect::new(nx - 6.0, cy - 6.0, 12.0, 12.0), color, ICON_STROKE);
+        }
+        if hittable && row.line == Some(row.id) && !flat {
+            let size = if narrow { 44.0 } else { 24.0 };
+            hit(scene, Rect::new(nx - size / 2.0, cy - size / 2.0, size, size), "nav:toggle", row.id.to_string());
+        }
+        let mut right = r.right() - 8.0;
+        if selected && !narrow && row.time > 0 && panel.label.is_none() {
+            let time = format_clock(row.time.saturating_add(app.state.clock_offset_ms).max(0) as u64);
+            right -= 45.0;
+            text(scene, right, cy - 9.0, &time, pal.fg3, 42.0, true);
+        }
+        let tx = nx + 13.0;
+        if let Some(label) = panel.label.as_ref().filter(|_| selected) {
+            let w = 160.0_f32.min((right - tx - 30.0).max(44.0));
+            let input = Rect::new(right - w, cy - 12.0, w, 24.0);
+            scene.stroke_rect(input, if panel.error.is_some() { pal.red } else { pal.line3 }, 1.0, 4.0, false);
+            let mut field = input.inset(3.0, 3.0);
+            if narrow {
+                field.y = r.y;
+                field.h = row_h;
+            }
+            if saving {
+                let angle = if app.reduced_motion { -90.0 } else { (app.now_ms % 900) as f32 * 0.4 - 90.0 };
+                scene.arc(input.right() - 10.0, cy, 5.0, angle, 250.0, pal.fg3, 1.5);
+                field.w -= 14.0;
+            }
+            scene.push_anchor(DomAnchor::ephemeral_input("vf-tree-label", "tree-label", field, "", label));
+            right = input.x - 5.0;
+        } else {
+            for (value, accent) in row.label.as_deref().map(|s| (s, false)).into_iter()
+                .chain(row.branch.as_ref().map(|(name, active)| (name.as_str(), *active)))
+            {
+                let max_w = 160.0_f32.min((right - tx) * 0.42);
+                if max_w < 20.0 { continue; }
+                let (value, w) = chip_text(&measurer, value, max_w);
+                right -= w;
+                scene.fill_rect(Rect::new(right, cy - 9.0, w, 18.0), if accent { pal.accent.faded(0.10) } else { pal.sel }, 4.0);
+                text(scene, right + 4.0, cy - 9.0, &value, if accent { pal.accent } else { pal.fg2 }, w - 8.0, true);
+                right -= 5.0;
+            }
+        }
+        if row.hidden > 0 {
+            right -= 28.0;
+            text(scene, right, cy - 9.0, &format!("+{}", row.hidden), pal.fg3, 28.0, true);
+        }
+        let width = (right - tx).max(0.0);
+        let title = truncate_end(&measurer, &row.text, 13.0, false, width);
+        let query = panel.query.trim().to_lowercase();
+        let mut indices = Vec::new();
+        if !query.is_empty() && let Some(start) = title.to_lowercase().find(&query) {
+            let mut offset = 0;
+            for (i, ch) in title.chars().enumerate() {
+                let next = offset + ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+                if offset < start + query.len() && next > start {
+                    indices.push(i);
+                }
+                offset = next;
+            }
+        }
+        scene.push_clip(Rect::new(tx, r.y, width, r.h));
+        crate::palette::draw_highlighted_title(scene, &measurer, tx, cy - 9.0, &title, &indices,
+            if row.active && row.kind == NodeKind::User { pal.fg1 } else { pal.fg2 }, 13.0, 18.0);
+        scene.pop_clip();
+    }
+    scene.pop_clip();
+    if panel.touch_menu {
+        for (i, (action, label)) in [("nav:label", "Label"), ("nav:details", "Details")].into_iter().enumerate() {
+            let r = Rect::new(x + 12.0 + i as f32 * 86.0, body.bottom(), 84.0, 44.0);
+            text(scene, r.x + 10.0, r.y + 13.0, label, pal.fg1, 72.0, false);
+            hit(scene, r, action, panel.selected.unwrap_or_default().to_string());
+        }
+    }
+    if let Some(p) = preview.filter(|_| footer) {
+        let top = rect.bottom() - footer_h;
+        let alpha = if stale { 0.45 } else { 1.0 };
+        scene.line(x, top + 0.5, rect.right(), top + 0.5, pal.line, 1.0);
+        let turns = format!("Leaves {} {}{}", p.leaves_turns, if p.leaves_turns == 1 { "turn" } else { "turns" },
+            if p.joins_other_line { ", joins another line" } else { "" });
+        let label = if p.joins_other_line { "Switch" } else { "Rewind" };
+        let action = if stacked { label.to_owned() } else { format!("{label} ↵") };
+        let button = if stacked { Rect::new(x + 12.0, rect.bottom() - 50.0, width - 24.0, 44.0) }
+            else { Rect::new(rect.right() - 94.0, top + 6.0, 82.0, 28.0) };
+        let mut control_y = top + if stacked { 28.0 } else { 0.0 };
+        let restore_w = if p.conflicted_files > 0 { 184.0 } else { 144.0 };
+        let need = if files { restore_w } else { 0.0 } + if summary { 144.0 } else { 0.0 };
+        let left_w = if stacked { width - 24.0 } else { (button.x - x - 20.0 - need).max(24.0) };
+        let turns = truncate_end(&measurer, &turns, 13.0, false, left_w);
+        text(scene, x + 12.0, top + 11.0, &turns, pal.fg2.faded(alpha), left_w, false);
+        let mut control_x = if stacked { x + 12.0 } else { button.x - need };
+        if files {
+            let text = if p.conflicted_files > 0 {
+                format!("{} {} changed since", p.conflicted_files, if p.conflicted_files == 1 { "file" } else { "files" })
+            }
+                else { format!("Restore {} {}", p.restore_files, if p.restore_files == 1 { "file" } else { "files" }) };
+            toggle(scene, pal, app.mode, Rect::new(control_x, control_y, if stacked { width - 24.0 } else { restore_w - 4.0 },
+                if stacked { 44.0 } else { 40.0 }), "nav:restore", &text, panel.restore_files, p.conflicted_files > 0, alpha);
+            if stacked { control_y += 44.0; } else { control_x += restore_w; }
+        }
+        if summary {
+            toggle(scene, pal, app.mode, Rect::new(control_x, control_y, 140.0, if stacked { 44.0 } else { 40.0 }),
+                "nav:summary", "Carry a summary", app.tree_nav.carry_summary, false, alpha);
+        }
+        if other_files {
+            text(scene, x + 12.0, if stacked { button.y - 21.0 } else { top + 38.0 },
+                "Files from the other line are not reapplied.", pal.fg3.faded(alpha), width - 24.0, false);
+        }
+        scene.fill_rect(button, pal.accent_bg.faded(if running || saving { 0.4 } else { alpha }), 6.0);
+        let label_w = measurer.measure_width(&action, 13.0, false);
+        text(scene, button.x + (button.w - label_w) * 0.5, button.y + (button.h - 18.0) * 0.5, &action,
+            Color::rgba(255, 255, 255, 255).faded(alpha), button.w, false);
+        let hint = format!("{} keeps this line as a new branch", keys.chord("Mod+Enter"));
+        hit_with_tooltip(scene, button, "nav:commit", "", if running { "Running" } else if saving { "Saving…" } else { &hint }, None);
+    }
+    scene.pop_clip();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn toggle(scene: &mut SceneBuilder, pal: &Palette2026, mode: ThemeMode, r: Rect, action: &str, label: &str, on: bool, conflict: bool, alpha: f32) {
+    let cy = r.y + r.h * 0.5;
+    draw_switch(scene, pal, mode, r.x + SWITCH_W, cy, if on { 1.0 } else { 0.0 });
+    if alpha < 1.0 {
+        scene.fill_rect(Rect::new(r.x, cy - 8.0, SWITCH_W, 16.0), pal.bg1.faded(1.0 - alpha), 8.0);
+    }
+    let mut offset = SWITCH_W + 5.0;
+    if conflict {
+        scene.icon(IconId::Warning, Rect::new(r.x + offset, cy - 6.0, 12.0, 12.0), pal.amber.faded(alpha), ICON_STROKE);
+        offset += 16.0;
+    }
+    text(scene, r.x + offset, cy - 9.0, label, pal.fg2.faded(alpha), r.w - offset, false);
+    hit(scene, r, action, "");
+}
+
+fn chip_text(measurer: &dyn TextMeasurer, value: &str, max_w: f32) -> (String, f32) {
+    let value = truncate_end(measurer, value, 11.0, true, max_w - 8.0);
+    let width = measurer.measure_width(&value, 11.0, true) + 8.0;
+    (value, width)
+}
+
+fn text(scene: &mut SceneBuilder, x: f32, y: f32, value: &str, color: Color, width: f32, mono: bool) {
+    scene.text(x, y, value, color, if mono { 11.0 } else { 13.0 }, 18.0, mono, FontWeight::Regular, false, Some(width.max(0.0)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chinese_bookmark_fits_with_four_pixels_of_padding_on_each_side() {
+        let mut measurer = vf_gpui::text::CachedTextMeasurer::new();
+        measurer.insert_width("发布确认", 11.0, true, FontWeight::Regular, 44.0);
+        assert_eq!(chip_text(&measurer, "发布确认", 52.0), ("发布确认".to_owned(), 52.0));
+    }
+}

@@ -493,7 +493,7 @@ pub fn render_host_islands(
                         ink2,
                     );
                     if controls {
-                        island_hit(scene, "ring0:branch", *rect, "ring0:branch_menu", id);
+                        island_hit(scene, "ring0:branch", *rect, "nav:open", id);
                     }
                 }
                 IslandItem::Running { branch_id, name } => {
