@@ -34,6 +34,13 @@ const STREAM_LIMIT: usize = 256 * 1024;
 /// because `edit` writes back what it read.
 const FILE_LIMIT: usize = 16 * 1024 * 1024;
 
+/// Lines `read` returns when the call sets no `limit`.
+const READ_LINES: usize = 500;
+/// Bytes `read` returns when the call sets no `limit`.
+const READ_BYTES: usize = 32 * 1024;
+/// Bytes `read` returns when the call sets a `limit`.
+const READ_LIMIT_BYTES: usize = 64 * 1024;
+
 /// Output of one child stream, bounded to `limit` bytes.
 pub(crate) struct Capture {
     head: Vec<u8>,
@@ -372,11 +379,17 @@ pub fn core_tools_with_sandbox_backend(
         Arc::new(Read(
             spec(
                 "read",
-                "Read a UTF-8 file in the workspace.",
+                "Read a UTF-8 file in the workspace. Without `offset` and `limit` it returns at most \
+                 500 lines and 32 KiB, and a last line names the `offset` that reads on. Pass \
+                 `offset` and `limit` to read a range of lines.",
                 ExecClass::Read,
                 json!({
                     "type": "object",
-                    "properties": { "path": { "type": "string" } },
+                    "properties": {
+                        "path": { "type": "string" },
+                        "offset": { "type": "integer", "minimum": 1, "description": "first line, 1 based" },
+                        "limit": { "type": "integer", "minimum": 1, "description": "most lines to read" }
+                    },
                     "required": ["path"]
                 }),
             ),
@@ -438,6 +451,81 @@ fn arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolOutput> {
     args.get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| ToolOutput::error(format!("missing string argument `{key}`")))
+}
+
+/// Lines a `read` call asks for: the first line, 1 based, and the most lines to return.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReadWindow {
+    offset: usize,
+    limit: Option<usize>,
+}
+
+impl ReadWindow {
+    fn parse(args: &Value) -> Result<Self, ToolOutput> {
+        let positive = |key: &str| match args.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => value
+                .as_u64()
+                .filter(|&n| n >= 1)
+                .map(|n| Some(usize::try_from(n).unwrap_or(usize::MAX)))
+                .ok_or_else(|| ToolOutput::error(format!("{key} must be >= 1"))),
+        };
+        Ok(Self {
+            offset: positive("offset")?.unwrap_or(1),
+            limit: positive("limit")?,
+        })
+    }
+
+    /// The lines of `text` in this window, cut to whole lines within the byte budget. A first
+    /// line over the budget is cut at a character boundary. A last line says how to read on
+    /// whenever the result leaves out part of the file after `offset`.
+    fn apply(self, text: &str) -> Result<String, ToolOutput> {
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let total = lines.len();
+        if self.offset > total.max(1) {
+            return Err(ToolOutput::error(format!(
+                "offset {} exceeds file length ({total} lines)",
+                self.offset
+            )));
+        }
+        let (max_lines, max_bytes) = match self.limit {
+            Some(limit) => (limit, READ_LIMIT_BYTES),
+            None => (READ_LINES, READ_BYTES),
+        };
+        let first = self.offset - 1;
+        let mut end = first;
+        let mut bytes = 0;
+        while end < total && end - first < max_lines && bytes + lines[end].len() <= max_bytes {
+            bytes += lines[end].len();
+            end += 1;
+        }
+        if end == total {
+            return Ok(lines[first..].concat());
+        }
+        if end == first {
+            let line = lines[first];
+            let cut = line.floor_char_boundary(max_bytes);
+            return Ok(format!(
+                "{}\n[Showing the first {cut} of {} bytes of line {}. Read the rest of this line with bash.]",
+                &line[..cut],
+                line.len(),
+                self.offset
+            ));
+        }
+        // Every line before the last one ends with a newline, so the hint starts its own line.
+        let mut out = lines[first..end].concat();
+        let bound = if end - first < max_lines {
+            format!(" within the {max_bytes} byte limit")
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "[Showing lines {}-{end} of {total}{bound}. Pass offset={} to read more.]",
+            self.offset,
+            end + 1
+        ));
+        Ok(out)
+    }
 }
 
 /// Resolves `raw` inside the workspace. `..` that leaves the workspace is refused. So is any
@@ -629,14 +717,15 @@ impl Tool for Read {
 
     fn call<'a>(&'a self, args: Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async move {
-            let path = match arg(&args, "path")
+            let (path, window) = match arg(&args, "path")
                 .and_then(|raw| resolve_for_tool(ctx, raw, self.1.as_ref(), false))
+                .and_then(|path| Ok((path, ReadWindow::parse(&args)?)))
             {
-                Ok(path) => path,
+                Ok(pair) => pair,
                 Err(out) => return out,
             };
             match tokio::fs::read_to_string(&path).await {
-                Ok(text) => ToolOutput::ok(text),
+                Ok(text) => window.apply(&text).map_or_else(|out| out, ToolOutput::ok),
                 Err(err) => ToolOutput::error(format!("read {}: {err}", path.display())),
             }
         })
@@ -733,7 +822,11 @@ pub(crate) async fn run_file_once(
 ) -> ToolOutput {
     let result = async {
         let payload = match name {
-            "read" => return confined_file(workspace, policy, target, None, exact_read).await,
+            "read" => {
+                let window = ReadWindow::parse(args)?;
+                let text = confined_file(workspace, policy, target, None, exact_read).await?;
+                return window.apply(&text);
+            }
             "write" => arg(args, "content")?.to_owned(),
             "edit" => {
                 let old = arg(args, "old")?;
@@ -1064,6 +1157,157 @@ mod tests {
             .call(json!({ "command": "exit 3" }), &ctx)
             .await;
         assert!(out.is_error);
+    }
+
+    #[test]
+    fn read_window_rejects_offset_and_limit_below_one() {
+        let cases = [
+            (json!({}), Ok((1, None))),
+            (json!({ "offset": null, "limit": null }), Ok((1, None))),
+            (json!({ "offset": 3, "limit": 2 }), Ok((3, Some(2)))),
+            (json!({ "offset": 0 }), Err("offset must be >= 1")),
+            (json!({ "offset": -4 }), Err("offset must be >= 1")),
+            (json!({ "offset": "2" }), Err("offset must be >= 1")),
+            (json!({ "limit": 0 }), Err("limit must be >= 1")),
+            (json!({ "limit": -1 }), Err("limit must be >= 1")),
+            (json!({ "limit": 1.5 }), Err("limit must be >= 1")),
+        ];
+        for (args, want) in cases {
+            let got = ReadWindow::parse(&args)
+                .map(|w| (w.offset, w.limit))
+                .map_err(|out| out.content);
+            assert_eq!(got, want.map_err(str::to_owned), "{args}");
+        }
+    }
+
+    #[test]
+    fn read_window_pages_lines_and_cuts_long_lines_on_char_boundaries() {
+        let numbered = |range: std::ops::RangeInclusive<usize>| -> String {
+            range.map(|n| format!("{n}\n")).collect()
+        };
+        let long = numbered(1..=2340);
+        let wide = "x".repeat(100) + "\n";
+        let wide_file = wide.repeat(400);
+        let short = numbered(1..=120);
+        let han = "\u{4e2d}".repeat(READ_BYTES);
+        let window = |offset, limit| ReadWindow { offset, limit };
+        let cases: Vec<(&str, ReadWindow, &str, Result<String, String>)> = vec![
+            (
+                "small file whole",
+                window(1, None),
+                "a\nb",
+                Ok("a\nb".into()),
+            ),
+            ("empty file", window(1, None), "", Ok(String::new())),
+            (
+                "default 500 lines",
+                window(1, None),
+                &long,
+                Ok(numbered(1..=500)
+                    + "[Showing lines 1-500 of 2340. Pass offset=501 to read more.]"),
+            ),
+            (
+                "explicit page",
+                window(501, Some(3)),
+                &long,
+                Ok(numbered(501..=503)
+                    + "[Showing lines 501-503 of 2340. Pass offset=504 to read more.]"),
+            ),
+            (
+                "last partial page",
+                window(2339, Some(10)),
+                &long,
+                Ok(numbered(2339..=2340)),
+            ),
+            (
+                "offset alone reads to the end",
+                window(2, None),
+                "a\nb\nc",
+                Ok("b\nc".into()),
+            ),
+            (
+                "one line page",
+                window(1, Some(1)),
+                "a\nb",
+                Ok("a\n[Showing lines 1-1 of 2. Pass offset=2 to read more.]".into()),
+            ),
+            (
+                "offset past the end",
+                window(500, None),
+                &short,
+                Err("offset 500 exceeds file length (120 lines)".into()),
+            ),
+            (
+                "default byte limit",
+                window(1, None),
+                &wide_file,
+                Ok(wide.repeat(324)
+                    + "[Showing lines 1-324 of 400 within the 32768 byte limit. Pass offset=325 to read more.]"),
+            ),
+            (
+                "explicit byte limit",
+                window(1, Some(1000)),
+                &wide_file,
+                Ok(wide.repeat(400)),
+            ),
+            (
+                "multibyte line over the default limit",
+                window(1, None),
+                &han,
+                Ok("\u{4e2d}".repeat(10922)
+                    + "\n[Showing the first 32766 of 98304 bytes of line 1. Read the rest of this line with bash.]"),
+            ),
+            (
+                "multibyte line over the explicit limit",
+                window(1, Some(1)),
+                &han,
+                Ok("\u{4e2d}".repeat(21845)
+                    + "\n[Showing the first 65535 of 98304 bytes of line 1. Read the rest of this line with bash.]"),
+            ),
+        ];
+        for (name, window, text, want) in cases {
+            let got = window.apply(text).map_err(|out| out.content);
+            assert_eq!(got, want, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_tool_takes_offset_and_limit_on_both_file_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().canonicalize().unwrap();
+        let file = workspace.join("lines.txt");
+        std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+        let ctx = ToolCtx {
+            workspace: workspace.clone(),
+            run: RunPolicy::HOST,
+        };
+        let policy =
+            with_default_denials(&SandboxPolicy::workspace_write(workspace.to_str().unwrap()))
+                .unwrap();
+        let want = "two\n[Showing lines 2-2 of 3. Pass offset=3 to read more.]";
+        let out = tool("read")
+            .call(
+                json!({ "path": "lines.txt", "offset": 2, "limit": 1 }),
+                &ctx,
+            )
+            .await;
+        assert_eq!((out.is_error, out.content.as_str()), (false, want));
+        let args = json!({ "offset": 2, "limit": 1 });
+        let out = run_file_once("read", &args, &workspace, &policy, &file, false).await;
+        assert_eq!((out.is_error, out.content.as_str()), (false, want));
+        let out = tool("read")
+            .call(json!({ "path": "lines.txt", "limit": 0 }), &ctx)
+            .await;
+        assert_eq!(
+            (out.is_error, out.content.as_str()),
+            (true, "limit must be >= 1")
+        );
+        let args = json!({ "offset": 9 });
+        let out = run_file_once("read", &args, &workspace, &policy, &file, false).await;
+        assert_eq!(
+            (out.is_error, out.content.as_str()),
+            (true, "offset 9 exceeds file length (3 lines)")
+        );
     }
 
     #[test]
