@@ -136,6 +136,7 @@ pub fn render_launchpad(
     workspace_path: &str,
     workspace_editor: Option<&WorkspaceEditorView<'_>>,
     starters: &[StarterAction],
+    team_mode: bool,
     models: &[LaunchpadModelItem],
     empty_catalog: Option<&EmptyCatalogNotice>,
     attachments_h: f32,
@@ -285,7 +286,7 @@ pub fn render_launchpad(
                 StarterAction::StartTeam => (
                     "Start a team".to_owned(),
                     false,
-                    "team:open_create",
+                    "launchpad:team",
                     String::new(),
                 ),
                 StarterAction::SlashCommand { cmd } => (
@@ -297,7 +298,8 @@ pub fn render_launchpad(
             };
             let tw = measurer.measure_width(&label_text, if is_cmd { 12.0 } else { ui_tm.size }, is_cmd);
             let icon_space = if is_cmd { 0.0 } else { 23.0 };
-            let chip_w = (10.0 + icon_space + tw + 10.0).min(axis_w);
+            let team_selected = team_mode && matches!(starter, StarterAction::StartTeam);
+            let chip_w = (10.0 + icon_space + tw + 10.0 + if team_selected { 18.0 } else { 0.0 }).min(axis_w);
             if sx + chip_w > axis_x + axis_w && sx > axis_x {
                 sx = axis_x;
                 sy += chip_h + 8.0;
@@ -310,6 +312,11 @@ pub fn render_launchpad(
             }
             scene.stroke_rect(chip_rect, pal.line, 1.0, R_CHIP, false);
             scene.mark_hit_styled(&hit_id);
+            if team_selected {
+                scene.fill_rect(chip_rect, pal.sel, R_CHIP);
+                scene.stroke_rect(chip_rect, pal.line2, 1.0, R_CHIP, false);
+                scene.icon(IconId::X, Rect::new(chip_rect.right() - 18.0, chip_rect.y + 9.0, 12.0, 12.0), pal.fg3, ICON_STROKE);
+            }
 
             let cy = chip_rect.y + chip_rect.h * 0.5;
             let mut tx = chip_rect.x + 9.0;
@@ -320,7 +327,7 @@ pub fn render_launchpad(
                     StarterAction::StartTeam => IconId::Team,
                     StarterAction::SlashCommand { .. } => IconId::Terminal,
                 };
-                scene.icon(ic, Rect::new(tx, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
+                scene.icon(ic, Rect::new(tx, cy - 8.0, 16.0, 16.0), if team_selected { pal.accent } else { pal.fg2 }, ICON_STROKE);
                 tx += 23.0;
             }
             scene.text(

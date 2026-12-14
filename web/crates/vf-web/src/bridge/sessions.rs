@@ -19,7 +19,8 @@ pub fn build_launchpad_starters(
     project_commands: &[ProjectSlashCommand],
     changes_count: usize,
 ) -> Vec<StarterAction> {
-    let mut out = Vec::new();
+    // Keep the mode switch in place when the diff and recent sessions arrive.
+    let mut out = vec![StarterAction::StartTeam];
     if changes_count > 0 {
         out.push(StarterAction::ReviewModified {
             count: changes_count,
@@ -36,7 +37,6 @@ pub fn build_launchpad_starters(
             title: short_session_title(&recent.title, &recent.uid),
         });
     }
-    out.push(StarterAction::StartTeam);
     for cmd in project_commands.iter().take(2) {
         out.push(StarterAction::SlashCommand {
             cmd: cmd.label.clone(),

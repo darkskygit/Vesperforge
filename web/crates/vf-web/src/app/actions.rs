@@ -21,6 +21,12 @@ impl VfWebApp {
             .unwrap_or_default();
         let branch_id = self.state.active_branch_id().unwrap_or("main").to_owned();
 
+        if (self.team.is_some() || self.state.is_read_only_member())
+            && (action.starts_with("tree:") || action.starts_with("branch:")
+                || matches!(action, "topbar:branch" | "map:pin" | "turn:rewind" | "turn:fork" | "turn:edit" | "rollback:open"))
+        {
+            return true;
+        }
         if action.starts_with("proc:") {
             match action {
                 "proc:toggle" => {
@@ -97,7 +103,7 @@ impl VfWebApp {
                 let current = self.rail_open_override.unwrap_or_else(|| {
                     !crate::rail::should_auto_collapse_rail(
                         &self.sessions,
-                        self.team.is_some() || self.is_demo_team(),
+                        self.team.is_some(),
                         self.state.session.as_ref().map(|s| s.uid.as_str()),
                         self.last_viewport.0,
                     )
@@ -234,6 +240,7 @@ impl VfWebApp {
             };
             let opening = !self.right_stage.is_drawer();
             self.right_stage = next.clone();
+            self.diff_scroll_y = 0.0;
             if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT {
                 self.panels.drawer_left_open = false;
             }
@@ -248,6 +255,9 @@ impl VfWebApp {
         }
         if action == "team:peek" {
             let opening = !self.right_stage.is_drawer();
+            if !self.team.as_ref().is_some_and(|team| team.snapshot.members.iter().any(|member| member.session == payload)) {
+                return true;
+            }
             let next = crate::inspector::RightStageMode::MemberPeek {
                 session_uid: payload.to_owned(),
             };
@@ -380,58 +390,9 @@ impl VfWebApp {
                 .ok()
                 .or_else(|| self.state.member_view.as_ref().and_then(|m| m.team_id))
                 .or_else(|| self.team.as_ref().map(|t| t.snapshot.team));
-            self.copy_member_dialog.open = false;
-            self.copy_member_dialog.error = None;
             self.state.close_member_view();
             if let Some(team_id) = team_id {
                 intents.push(ClientIntent::OpenTeam { team_id });
-            }
-            return true;
-        }
-        if action == "member:open_copy_dialog" {
-            if let Some(meta) = self.state.member_view.as_ref()
-                && let Some(node_id) = self
-                    .focused_node_id
-                    .or_else(|| self.state.active_branch().and_then(|b| b.head_node_id))
-            {
-                let cwd = self.current_workspace().unwrap_or_default();
-                self.copy_member_dialog = member::CopyMemberPathDialogState {
-                    open: true,
-                    session_uid: meta.session_uid.clone(),
-                    branch_id: self.state.active_branch_id().unwrap_or("main").to_owned(),
-                    member_name: meta.name.clone(),
-                    node_id,
-                    cwd,
-                    error: None,
-                };
-            }
-            return true;
-        }
-        if action == "member:copy_cwd_focus" {
-            return true;
-        }
-        if action == "member:copy_cancel" {
-            self.copy_member_dialog.open = false;
-            self.copy_member_dialog.error = None;
-            return true;
-        }
-        if action == "member:copy_confirm" {
-            if self.copy_member_dialog.open {
-                let cwd = self.copy_member_dialog.cwd.trim().to_owned();
-                if cwd.is_empty() {
-                    self.copy_member_dialog.error = Some("Workspace path is required.".to_owned());
-                    return true;
-                }
-                let op_id = self.state.next_op_id();
-                let dlg = &self.copy_member_dialog;
-                intents.push(ClientIntent::CopyPath {
-                    session_uid: dlg.session_uid.clone(),
-                    branch_id: dlg.branch_id.clone(),
-                    op_id,
-                    node: dlg.node_id,
-                    cwd,
-                });
-                self.copy_member_dialog.error = None;
             }
             return true;
         }
@@ -456,111 +417,131 @@ impl VfWebApp {
             }
             return true;
         }
-        if action == "team:tab" {
-            if let Some(team) = self.team.as_mut() {
-                team.active_tab = match payload {
-                    "activity" => team::TeamSidebarTab::Activity,
-                    "changes" => team::TeamSidebarTab::Changes,
-                    _ => team::TeamSidebarTab::Members,
-                };
+        if action == "launchpad:team" {
+            if self.is_empty_launchpad() && self.launchpad_team.is_some() {
+                self.launchpad_team = None;
+            } else {
+                self.open_team_launchpad(intents);
             }
             return true;
         }
-        if action == "team:open_member" {
-            if let Some(team) = self.team.as_ref()
-                && let Some(m) = team.snapshot.members.iter().find(|m| m.session == payload)
+        if action == "launchpad:team_preset" {
+            if let Some(preset) = team::TeamPresetOption::from_str_opt(payload)
+                && (preset != team::TeamPresetOption::Full || self.team_full_allowed())
             {
-                let status = m
-                    .run
-                    .as_ref()
-                    .map(|r| r.status.clone())
-                    .unwrap_or_else(|| m.status.clone());
-                self.state.open_member_view(crate::state::MemberDetailMeta {
-                    team_id: Some(team.snapshot.team),
-                    team_name: team.snapshot.name.clone(),
-                    session_uid: m.session.clone(),
-                    name: m.name.clone(),
-                    lead: m.lead,
-                    status,
-                });
-                intents.push(ClientIntent::OpenMember {
-                    team_id: team.snapshot.team,
-                    session_uid: m.session.clone(),
-                });
+                self.launchpad_team = Some(preset);
+                self.permission_menu_open = false;
             }
             return true;
         }
-        if action == "ring0:open_create_team" || action == "team:open_create" {
-            self.open_create_team_dialog();
-            return true;
-        }
-        if action == "team:create_brief_focus" {
-            return true;
-        }
-        if action == "team:create_preset" {
-            if let Some(preset) = team::TeamPresetOption::from_str_opt(payload) {
-                self.create_team_dialog.preset = preset;
-            }
-            return true;
-        }
-        if action == "team:create_cancel" {
-            self.create_team_dialog.open = false;
-            return true;
-        }
-        if action == "team:create_submit" {
-            let workspace = self.create_team_dialog.workspace.trim().to_owned();
-            let brief = self.create_team_dialog.brief.trim().to_owned();
-            if workspace.is_empty() || brief.is_empty() {
-                return true;
-            }
-            let op_id = self.state.next_op_id();
-            let preset = self.create_team_dialog.preset.to_proto();
-            self.create_team_dialog.open = false;
-            intents.push(ClientIntent::CreateTeam {
-                op_id,
-                workspace,
-                preset,
-                brief,
-                session_uid: (self.is_empty_launchpad())
-                    .then(|| {
-                        self.state
-                            .session
-                            .as_ref()
-                            .map(|session| session.uid.clone())
-                    })
-                    .flatten(),
-                selection: self.state.model_selection.as_ref().map(|selected| {
-                    vf_harness_proto::models::ModelSelection {
-                        model: selected.model.clone(),
-                        effort: vf_harness_proto::models::Effort::parse(&selected.effort)
-                            .unwrap_or_default(),
-                    }
-                }),
-            });
-            return true;
-        }
-        if action == "team:reply_to" {
-            if let Ok(msg_id) = payload.parse::<i64>()
-                && let Some(team) = self.team.as_mut()
+        if action == "team:reply_to" || action == "team:ask_other" {
+            let id = payload.split(':').next().and_then(|id| id.parse::<i64>().ok());
+            if let (Some(id), Some(team)) = (id, self.team.as_mut())
+                && let Some(post) = team.question(id).filter(|post| team.can_answer(post)
+                    && (post.options.is_empty() || post.allow_custom))
+                && let Some(sender) = post.from.as_deref()
             {
-                let sender = team
-                    .snapshot
-                    .main
-                    .iter()
-                    .find_map(|e| match e {
-                        team::TeamMainEntry::Post(p) if p.message == msg_id => Some(
-                            p.from
-                                .as_deref()
-                                .map(|sid| team.member_name(sid).to_owned())
-                                .unwrap_or_else(|| "You".to_owned()),
-                        ),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| format!("#{msg_id}"));
-                team.reply_to = Some((msg_id, sender));
+                team.reply_to = Some((id, team.recipient_label(sender)));
+                team.question_focus = None;
+                self.recipient_menu_open = false;
                 self.composer.focused = true;
                 intents.push(ClientIntent::FocusComposer);
             }
+            return true;
+        }
+        if action == "team:ask_focus" {
+            if let (Ok(id), Some(team)) = (payload.parse::<i64>(), self.team.as_mut())
+                && team.question(id).is_some_and(|post| team.can_answer(post))
+            {
+                team.question_focus = Some(id);
+                team.question_cursor = 0;
+                self.composer.focused = false;
+                intents.push(ClientIntent::BlurComposer);
+            }
+            return true;
+        }
+        if action == "team:ask_option" {
+            if let Some((id, index)) = payload.split_once(':')
+                && let (Ok(id), Ok(index)) = (id.parse(), index.parse())
+            {
+                self.choose_team_option(id, index, intents);
+            }
+            return true;
+        }
+        if action == "team:ask_submit" {
+            if let Ok(id) = payload.parse() { self.submit_team_choices(id, intents); }
+            return true;
+        }
+        if action == "team:post_copy" {
+            if let Ok(id) = payload.parse()
+                && let Some(post) = self.team.as_ref().and_then(|team| team.question(id))
+            {
+                intents.push(ClientIntent::CopyText { text: post.body.clone() });
+            }
+            return true;
+        }
+        if action == "team:post_locate" || (action == "pulse:jump_question" && self.team.is_some()) {
+            if let Ok(id) = payload.parse::<i64>()
+                && let Some((_, y)) = self.turn_tops.iter().find(|(post, _)| *post == id)
+            {
+                self.transcript_scroll.follow_tail = false;
+                let delta = *y - (self.last_viewport.1 - self.last_transcript_viewport_h) - 52.0;
+                if let Some(team) = self.team.as_mut() {
+                    team.located_post = Some((id, self.now_ms));
+                }
+                self.transcript_scroll.scroll_by(delta, &self.last_transcript_metrics, self.last_transcript_viewport_h);
+            }
+            return true;
+        }
+        if action == "team:group" {
+            if let Some(team) = self.team.as_mut() {
+                if payload == "retired" {
+                    team.retired_open = !team.retired_open;
+                } else if payload == "activity" {
+                    team.activity_open = !team.activity_open;
+                    team.activity_read = team.snapshot.activity.len();
+                    intents.push(ClientIntent::SaveTeamActivity { team_id: team.snapshot.team, open: team.activity_open });
+                }
+            }
+            return true;
+        }
+        if action == "team:activity" {
+            if let (Some(team), Ok(id)) = (self.team.as_mut(), payload.parse())
+                && !team.activity_expanded.remove(&id)
+            {
+                team.activity_expanded.insert(id);
+            }
+            return true;
+        }
+        if action == "team:message" {
+            if let Some(team) = self.team.as_mut().filter(|t| !t.snapshot.archived) {
+                team.reply_to = None;
+                team.selected_targets = vec![payload.to_owned()];
+                team.question_focus = None;
+                self.composer.focused = true;
+                if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT {
+                    self.right_stage = crate::inspector::RightStageMode::Closed;
+                    self.drawer_anim.trigger(false, self.now_ms, self.reduced_motion);
+                }
+                intents.push(ClientIntent::FocusComposer);
+            }
+            return true;
+        }
+        if action == "team:retire" {
+            self.request_retire_member(payload, intents);
+            return true;
+        }
+        if matches!(action, "team:retire_apply" | "team:retire_discard") {
+            self.confirm_retire_member(action == "team:retire_apply", intents);
+            return true;
+        }
+        if action == "team:confirm_cancel" {
+            self.retire_member = None;
+            self.archive_team = None;
+            return true;
+        }
+        if action == "team:archive_confirm" {
+            self.confirm_archive_team(intents);
             return true;
         }
         if action == "team:cancel_reply" {
@@ -570,7 +551,7 @@ impl VfWebApp {
             return true;
         }
         if action == "team:toggle_external_inbox" {
-            if let Some(team) = self.team.as_mut() {
+            if let Some(team) = self.team.as_mut().filter(|team| !team.snapshot.archived) {
                 let enabled = payload == "on";
                 team.snapshot.receive_external = enabled;
                 intents.push(ClientIntent::SetTeamExternalInbox {
@@ -1317,11 +1298,31 @@ impl VfWebApp {
                 self.sessions.toggle_group(None, self.now_ms);
                 intents.extend(self.sessions.request_archived());
             }
-            "sessions:unarchive" => self.unarchive_session(payload, None, intents),
+            "sessions:unarchive" => {
+                if let Some(row) = self.sessions.row(payload) && let Some(team) = row.team.as_ref() {
+                    intents.push(ClientIntent::ArchiveTeam {
+                        team_id: team.id, lead: row.uid.clone(), meta_rev: row.meta_rev,
+                        archived: false, force: false, stop: Vec::new(),
+                    });
+                } else if let (Some(team), Some((uid, rev))) = (&self.team, &self.archive_undo)
+                    && uid == payload && team.snapshot.lead == *uid
+                {
+                    intents.push(ClientIntent::ArchiveTeam {
+                        team_id: team.snapshot.team, lead: uid.clone(), meta_rev: *rev,
+                        archived: false, force: false, stop: Vec::new(),
+                    });
+                } else {
+                    self.unarchive_session(payload, None, intents);
+                }
+            }
             "sessions:archive" => {
                 self.sessions.menu = None;
                 if let Some(row) = self.sessions.row(payload).cloned() {
-                    if row.isolation == Some(vf_harness_proto::workspace::IsolationKind::Worktree) {
+                    if let Some(team) = row.team {
+                        intents.push(ClientIntent::CheckArchiveTeam {
+                            team_id: team.id, lead: row.uid, meta_rev: row.meta_rev,
+                        });
+                    } else if row.isolation == Some(vf_harness_proto::workspace::IsolationKind::Worktree) {
                         self.pending_archive_check = Some((payload.to_owned(), row.meta_rev));
                         intents.push(ClientIntent::CheckArchiveWorktree {
                             session_uid: payload.to_owned(),
@@ -1680,7 +1681,7 @@ impl VfWebApp {
             // Regions that only swallow a click so it does not reach what lies below.
             "deck:bg" | "topbar:bg" | "rail:bg" | "inspector:bg" | "palette:scrim" | "palette:panel"
             | "map:popover" | "composer:usage_popover" | "composer:menu_bg" | "host_menu:bg"
-            | "turn:hover" | "dialog:surface" | "member:copy_card" | "team:create_card" | "btw:card" => {}
+            | "turn:hover" | "dialog:surface" | "team:post_hover" | "team:sticky_surface" | "team:delivery" | "btw:card" => {}
             "composer:attach" => {
                 return self.handle_hit_action("composer:pick_attachments", payload, intents);
             }
@@ -1899,7 +1900,7 @@ impl VfWebApp {
                 self.map_pinned = !self.map_pinned;
             }
             "team:recipient_menu" => {
-                self.recipient_menu_open = !self.recipient_menu_open;
+                self.recipient_menu_open = self.team.as_ref().is_some_and(|team| team.reply_to.is_none()) && !self.recipient_menu_open;
             }
             "team:toggle_external" => {
                 let next = !self.team.as_ref().is_some_and(|t| t.snapshot.receive_external);
@@ -1916,13 +1917,14 @@ impl VfWebApp {
                 self.palette_anim.trigger(true, self.now_ms, self.reduced_motion);
             }
             "topbar:details" => {
-                // The inspector button opens the drawer on Details and closes it from any tab.
+                // The inspector opens on the default tab for this stage.
                 let opening = !self.right_stage.is_drawer();
                 self.right_stage = if opening {
                     if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT {
                         self.panels.drawer_left_open = false;
                     }
-                    crate::inspector::RightStageMode::Details
+                    if self.team.is_some() { crate::inspector::RightStageMode::Team }
+                    else { crate::inspector::RightStageMode::Details }
                 } else {
                     crate::inspector::RightStageMode::Closed
                 };
@@ -2209,9 +2211,6 @@ impl VfWebApp {
                     .and_then(|f| f.hit_regions.iter().find(|r| r.action == "inspector:resize"))
                     .map_or(0.0, |r| r.rect.x + r.rect.w * 0.5);
                 self.inspector_drag = Some((x, self.inspector_w));
-            }
-            "team:branch_member" => {
-                return self.handle_hit_action("team:open_member", payload, intents);
             }
             "team:copy_patch" => {
                 let loaded = self.team.as_ref().and_then(|team| {

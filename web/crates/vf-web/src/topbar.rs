@@ -59,6 +59,8 @@ pub(crate) fn render_topbar(
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
     state: &ClientState,
+    team_archived: Option<bool>,
+    team_full_access: Option<bool>,
     workspace_name: &str,
     session_title: &str,
     branch_id: &str,
@@ -138,10 +140,9 @@ pub(crate) fn render_topbar(
     rx = cmdk_rect.x - 4.0;
 
     // Conditional Ring 0 Danger Pill: ONLY when `Full access` or `Safe mode`!
-    let full_access = state
-        .permissions
-        .as_ref()
-        .is_some_and(|p| p.mode == PermissionMode::FullAccess);
+    let full_access = team_full_access.unwrap_or_else(|| {
+        team_archived.is_none() && state.permissions.as_ref().is_some_and(|p| p.mode == PermissionMode::FullAccess)
+    });
     if state.safe_mode || full_access {
         let danger_label = if state.safe_mode {
             "Safe mode"
@@ -324,7 +325,7 @@ pub(crate) fn render_topbar(
     } else {
         measurer.measure_width(ws_text, ui_tm.size, false) + 16.0
     };
-    let wt_label = if narrow {
+    let wt_label = if narrow || team_archived.is_some() {
         None
     } else {
         state
@@ -338,13 +339,14 @@ pub(crate) fn render_topbar(
         14.0 + measurer.measure_width(lbl, meta_tm.size, true) + 16.0
     });
     let chev_w = if is_empty { 0.0 } else { 16.0 };
-    let archived = state.session.as_ref().is_some_and(|s| s.archived);
+    let archived = team_archived.unwrap_or_else(|| state.session.as_ref().is_some_and(|s| s.archived));
+    let team_icon_w = if team_archived.is_some() { 20.0 } else { 0.0 };
     let archive_w = if archived { 16.0 } else { 0.0 };
     let title_floor = if narrow_processes { 0.0 } else { 40.0 };
-    let title_max_w = (max_crumb_w - ws_w - wt_w - archive_w - chev_w - 12.0).max(title_floor);
+    let title_max_w = (max_crumb_w - ws_w - wt_w - archive_w - chev_w - team_icon_w - 12.0).max(title_floor);
     let clipped_title = truncate_end(measurer, session_title, ui_tm.size, false, title_max_w);
     let title_w = measurer.measure_weighted(&clipped_title, ui_tm.size, false, FontWeight::Medium);
-    let crumb_w = (6.0 + ws_w + wt_w + archive_w + title_w + chev_w + 6.0).min(max_crumb_w);
+    let crumb_w = (6.0 + ws_w + wt_w + archive_w + team_icon_w + title_w + chev_w + 6.0).min(max_crumb_w);
     let crumb_rect = Rect::new(lx, cy - 14.0, crumb_w, 28.0);
     let crumb_motion = scene.motion("topbar:crumb");
     if crumb_motion.hover > 0.0 {
@@ -434,6 +436,10 @@ pub(crate) fn render_topbar(
     } else {
         None
     };
+    if team_archived.is_some() {
+        scene.icon(IconId::Team, Rect::new(cx, cy - 7.0, 14.0, 14.0), pal.fg2, ICON_STROKE);
+        cx += team_icon_w;
+    }
     scene.text(
         cx,
         cy - ui_tm.line_height * 0.5,

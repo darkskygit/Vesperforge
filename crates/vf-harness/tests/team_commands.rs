@@ -1223,8 +1223,11 @@ fn check_team_fixture(mut snapshot: Value, members: &[(&str, &str)], fixture: &s
     fn normalize(value: &mut Value, members: &[(&str, &str)]) {
         match value {
             Value::String(text) => {
-                if let Some((_, label)) = members.iter().find(|(uid, _)| text == uid) {
-                    *text = (*label).to_owned();
+                let mut parts = text.split(',').map(|part| {
+                    members.iter().find(|(uid, _)| part == *uid).map_or(part, |(_, label)| label)
+                });
+                if let Some(first) = parts.next() {
+                    *text = std::iter::once(first).chain(parts).collect::<Vec<_>>().join(",");
                 }
             }
             Value::Array(items) => items.iter_mut().for_each(|item| normalize(item, members)),
@@ -1241,20 +1244,24 @@ fn check_team_fixture(mut snapshot: Value, members: &[(&str, &str)], fixture: &s
         }
     }
 
-    let mut latest = 0;
+    const FIXTURE_EPOCH_MS: i64 = 1_781_532_000_000;
+    let mut latest = FIXTURE_EPOCH_MS;
     for feed in ["main", "activity"] {
         for entry in snapshot[feed].as_array_mut().unwrap() {
             if let Some(id) = entry["message"].as_i64() {
-                let at = 1000 * id;
+                let at = FIXTURE_EPOCH_MS + 1000 * id;
                 latest = latest.max(at);
                 entry["created_ms"] = json!(at);
             }
         }
     }
-    for entry in snapshot["main"].as_array_mut().unwrap() {
+    for (index, entry) in snapshot["main"].as_array_mut().unwrap().iter_mut().enumerate() {
         if entry.get("at_ms").is_some() {
             latest += 1000;
             entry["at_ms"] = json!(latest);
+        }
+        if entry["run"].as_i64().is_some_and(|run| run > 0) {
+            entry["run"] = json!(200 + index);
         }
     }
     for (index, member) in snapshot["members"].as_array_mut().unwrap().iter_mut().enumerate() {
@@ -1546,4 +1553,243 @@ async fn team_contract_uses_real_commands_and_delivers_a_system_reply() {
         .unwrap();
     assert_eq!(members_with_archive(false), 3);
     assert!(copies.join(writer).join("root").is_dir());
+}
+
+struct GalleryModel {
+    workers: usize,
+}
+
+impl Model for GalleryModel {
+    fn family(&self) -> &str {
+        "release-gallery"
+    }
+
+    fn complete<'a>(
+        &'a self,
+        request: ModelRequest,
+        _: &'a (dyn Fn(Delta) + Send + Sync),
+    ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
+        Box::pin(async move {
+            let turn = match request.messages.last() {
+                Some(Message::User { text: input, .. }) if input == "Prepare the rollout checklist" => {
+                    let members: Vec<_> = (1..=self.workers).map(|index| {
+                        let name = format!("worker-{index}");
+                        json!({
+                            "name": name,
+                            "role": "Review release readiness",
+                            "brief": format!("Review rollout item {index}"),
+                            "copy": index < 3
+                        })
+                    }).collect();
+                    call("gallery-start", "start_member", json!({"members": members}), "")
+                }
+                Some(Message::User { text: input, .. }) if input.ends_with("Review rollout item 1") => {
+                    call("gallery-write-one", "write", json!({"path": "checklist.txt", "content": "Review the package\nPublish the notes\n"}), "")
+                }
+                Some(Message::User { text: input, .. }) if input.ends_with("Review rollout item 2") => {
+                    call("gallery-write-two", "write", json!({"path": "checklist.txt", "content": "Verify the package\nReview the notes\n"}), "")
+                }
+                Some(Message::ToolResult { call_id, .. }) if call_id == "gallery-start" => {
+                    call("gallery-public", "send", json!({"to": "user", "body": concat!(
+                        "The rollout checklist is in review. Each member owns one part of the release.\n\n",
+                        "### Release checks\n\n",
+                        "- Verify the archive on a clean machine.\n",
+                        "- Compare the bundled model catalog with the signed manifest.\n",
+                        "- Keep the release notes and the migration guide together.\n\n",
+                        "The package should reach the preview channel first. The release lead can ",
+                        "review the results while the other members finish checking the installer."
+                    )}), "")
+                }
+                Some(Message::ToolResult { call_id, .. }) if call_id == "gallery-public" => {
+                    call("gallery-free", "send", json!({
+                        "to": "user", "body": "Where should we publish the preview notes?", "needs_reply": true
+                    }), "")
+                }
+                Some(Message::ToolResult { call_id, .. }) if call_id == "gallery-free" => {
+                    call("gallery-multiple", "send", json!({
+                        "to": "user", "body": "Which checks should gate the rollout?", "needs_reply": true,
+                        "multiple": true, "allow_custom": true,
+                        "options": [
+                            {"id": "archive", "label": "Archive checksum"},
+                            {"id": "installer", "label": "Installer smoke test"},
+                            {"id": "notes", "label": "Release notes review"}
+                        ]
+                    }), "")
+                }
+                Some(Message::ToolResult { call_id, .. }) if call_id == "gallery-multiple" => {
+                    text("Release checklist published")
+                }
+                _ => text("Rollout review complete"),
+            };
+            Ok(turn)
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn large_team_fixtures_capture_the_published_conversation_and_roster() {
+    for (workers, file, expected) in [
+        (4, "five-members.json", include_str!("../../../web/fixtures/team/five-members.json")),
+        (7, "eight-members.json", include_str!("../../../web/fixtures/team/eight-members.json")),
+        (11, "twelve-members.json", include_str!("../../../web/fixtures/team/twelve-members.json")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (kernel, workspace) = kernel(dir.path(), Arc::new(GalleryModel { workers }));
+        let ack = create(&kernel, "prepare-rollout", &workspace, "Prepare the rollout checklist").await;
+        let (team, lead) = team_of(&ack);
+        let mut events = kernel.subscribe(&main_branch(&lead), Cursor::After(0)).unwrap();
+        said_then_ended(&mut events, "Release checklist published").await;
+        let gallery = snapshot_when(&kernel, team, |view| {
+            let members = view["members"].as_array().unwrap();
+            members.len() == workers + 1 && members.iter().all(|member| member["run"].is_null())
+        }).await;
+        let members = gallery["members"].as_array().unwrap();
+        let labels: Vec<_> = (0..members.len()).map(|index| format!("s-gallery-{index}")).collect();
+        let normalized: Vec<_> = members.iter().zip(&labels)
+            .map(|(member, label)| (member["session"].as_str().unwrap(), label.as_str()))
+            .collect();
+        check_team_fixture(gallery.clone(), &normalized, file, expected);
+    }
+}
+
+struct ReleaseFixtureModel {
+    hold: Semaphore,
+}
+
+impl Model for ReleaseFixtureModel {
+    fn family(&self) -> &str {
+        "release-fixture"
+    }
+
+    fn complete<'a>(
+        &'a self,
+        request: ModelRequest,
+        _: &'a (dyn Fn(Delta) + Send + Sync),
+    ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
+        Box::pin(async move {
+            let turn = match request.messages.last() {
+                Some(Message::User { text: input, .. }) if input == "Verify the preview" => {
+                    call("start-preview", "start_member", json!({"members": [
+                        {"name": "verifier", "role": "Verify the preview", "brief": "Wait for the preview build"},
+                        {"name": "packager", "role": "Package the release", "brief": "Prepare the package"},
+                        {"name": "reviewer", "role": "Review the preview", "brief": "Check the release manifest"}
+                    ]}), "")
+                }
+                Some(Message::User { text: input, .. }) if input == "Publish the notes" => {
+                    call("start-notes", "start_member", json!({"members": [
+                        {"name": "writer", "role": "Write the notes", "brief": "Draft the release notes", "copy": true},
+                        {"name": "editor", "role": "Edit the notes", "brief": "Review the headline"},
+                        {"name": "publisher", "role": "Publish the notes", "brief": "Prepare the announcement"}
+                    ]}), "")
+                }
+                Some(Message::User { text: input, .. }) if input.ends_with("Wait for the preview build") => {
+                    call("wait-preview", "bash", json!({"command": "cat preview.gate"}), "")
+                }
+                Some(Message::User { text: input, .. }) if input.ends_with("Check the release manifest") => {
+                    return Err(ModelError {
+                        kind: "fixture_failure".to_owned(),
+                        message: "The manifest could not be verified".to_owned(),
+                    });
+                }
+                Some(Message::User { text: input, .. }) if input.ends_with("Draft the release notes") => {
+                    call("notes", "write", json!({"path": "release.md", "content": "# Release\nSigned and ready.\n"}), "")
+                }
+                Some(Message::ToolResult { call_id, is_error, .. }) if call_id == "notes" => {
+                    assert!(!is_error);
+                    text("Release notes are ready")
+                }
+                Some(Message::ToolResult { call_id, .. }) if call_id == "start-preview" => {
+                    text("The preview checks are running")
+                }
+                _ => {
+                    self.hold.acquire().await.unwrap().forget();
+                    text("Release work is complete")
+                }
+            };
+            Ok(turn)
+        })
+    }
+}
+
+fn check_release_fixture(view: Value, fixture: &str, expected: &str) {
+    let ids = view["members"].as_array().unwrap().iter().map(|member| {
+        let name = if member["lead"] == true { "lead" } else { member["name"].as_str().unwrap() };
+        (member["session"].as_str().unwrap(), format!("s-{name}"))
+    }).collect::<Vec<_>>();
+    let labels = ids.iter().map(|(uid, name)| (*uid, name.as_str())).collect::<Vec<_>>();
+    check_team_fixture(view.clone(), &labels, fixture, expected);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn team_fixture_records_live_tool_failed_and_stopped_members() {
+    let dir = tempfile::tempdir().unwrap();
+    let (kernel, workspace) = kernel(dir.path(), Arc::new(ReleaseFixtureModel { hold: Semaphore::new(0) }));
+    let fifo = Path::new(&workspace).join("preview.gate");
+    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    let (team, _) = team_of(&create(&kernel, "verify-preview", &workspace, "Verify the preview").await);
+    let before_stop = snapshot_when(&kernel, team, |view| {
+        view["main"].as_array().unwrap().iter().any(|entry| entry["status"] == "failed")
+            && view["members"].as_array().unwrap().iter().any(|member| {
+                member["name"] == "packager" && member["activity"]["kind"] == "thinking"
+            })
+    }).await;
+    let (packager, verifier) = {
+        let members = before_stop["members"].as_array().unwrap();
+        let uid = |name| members.iter().find(|m| m["name"] == name).unwrap()["session"].as_str().unwrap();
+        (uid("packager"), uid("verifier"))
+    };
+    kernel.dispatch(stop(team, packager, run_of(&before_stop, packager).unwrap())).await.unwrap();
+    let view = snapshot_when(&kernel, team, |view| {
+        member_view(view, verifier)["activity"]["kind"] == "tool"
+            && view["main"].as_array().unwrap().iter().any(|entry| entry["status"] == "aborted")
+    }).await;
+    let verification_run = run_of(&view, verifier).unwrap();
+    kernel.dispatch(stop(team, verifier, verification_run)).await.unwrap();
+    let mut events = kernel.subscribe(&main_branch(verifier), Cursor::After(0)).unwrap();
+    assert_eq!(ended(&mut events, verification_run.0).await, RunPhase::Aborted);
+    check_release_fixture(view, "tool-and-run-outcomes.json",
+        include_str!("../../../web/fixtures/team/tool-and-run-outcomes.json"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn team_fixture_records_recipients_delivery_and_applied_retirement() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(ReleaseFixtureModel { hold: Semaphore::new(0) });
+    let (kernel, workspace) = kernel(dir.path(), model.clone());
+    let (team, _) = team_of(&create(&kernel, "publish-notes", &workspace, "Publish the notes").await);
+    let before_retire = snapshot_when(&kernel, team, |view| {
+        view["members"].as_array().unwrap().len() == 4
+            && view["members"].as_array().unwrap().iter().all(|member| {
+                if member["name"] == "writer" {
+                    member["run"].is_null() && member["patch_state"] == "pending"
+                } else {
+                    member["activity"]["kind"] == "thinking"
+                }
+            })
+    }).await;
+    let members = before_retire["members"].as_array().unwrap();
+    let uid = |name| members.iter().find(|m| m["name"] == name).unwrap()["session"].as_str().unwrap();
+    assert_eq!(kernel.retire_team_member(team, uid("writer"), true).await.unwrap().result.unwrap()["applied"], true);
+    for (id, body, targets) in [
+        ("pair", "Please check the notes and the announcement.", vec![uid("editor"), uid("publisher")]),
+        ("everyone", "The signed notes are ready.", vec!["everyone"]),
+        ("retired", "Thanks for drafting the release notes.", vec![uid("writer")]),
+    ] {
+        kernel.dispatch(KernelCommand::Post {
+            op: op(id), team, targets: targets.into_iter().map(ToOwned::to_owned).collect(),
+            body: body.to_owned(), reply_to: None, needs_reply: false, selected_ids: Vec::new(),
+        }).await.unwrap();
+    }
+    let view = snapshot(&kernel, team);
+    let entries = view["main"].as_array().unwrap();
+    assert!(entries.iter().any(|entry| entry["applied"] == true && entry["diff_stats"]["files"] == 1));
+    assert!(entries.iter().any(|entry| entry["deliveries"].as_array().is_some_and(|items|
+        items.len() == 2 && items.iter().all(|item| item["status"] == "delivered"))));
+    assert!(entries.iter().any(|entry| entry["to"] == "everyone"));
+    assert!(entries.iter().any(|entry| entry["deliveries"].as_array().is_some_and(|items|
+        items.iter().any(|item| item["status"] == "refused"))));
+    model.hold.add_permits(12);
+    check_release_fixture(view, "recipients-and-applied-retirement.json",
+        include_str!("../../../web/fixtures/team/recipients-and-applied-retirement.json"));
 }

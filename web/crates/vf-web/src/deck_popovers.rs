@@ -247,7 +247,12 @@ pub(crate) fn render_deck_menu(
         .items
         .iter()
         .map(|item| {
-            measurer.measure_width(&item.label, ui_tm.size, false)
+            let toggle_space = if item.action.as_ref().is_some_and(|(action, _)| action == "team:toggle_external_inbox") {
+                8.0
+            } else {
+                0.0
+            };
+            measurer.measure_width(&item.label, ui_tm.size, false) + toggle_space
                 + item
                     .detail
                     .as_deref()
@@ -265,7 +270,8 @@ pub(crate) fn render_deck_menu(
     let h = 8.0
         + row_h * menu.items.len().max(1) as f32
         + crate::perm_rules::session_rules_extra_height(rules);
-    let r = Rect::new(anchor.x, anchor.y - h - 6.0, w, h);
+    let x = anchor.x.min(scene.viewport_width() - w - 8.0).max(8.0);
+    let r = Rect::new(x, anchor.y - h - 6.0, w, h);
     crate::menu::draw_menu_surface(scene, pal, r);
     block_hits(scene, r, "composer:menu_bg");
     for (i, item) in menu.items.iter().enumerate() {
@@ -282,11 +288,20 @@ pub(crate) fn render_deck_menu(
             // A read-only fact sits under a rule, apart from the choices above it.
             scene.fill_rect(Rect::new(row.x + 8.0, row.y, row.w - 16.0, 1.0), pal.line, 0.0);
         }
-        if item.checked {
+        let external_toggle = item.action.as_ref().is_some_and(|(action, _)| action == "team:toggle_external_inbox");
+        if external_toggle {
+            scene.fill_rect(Rect::new(row.x + 8.0, row.y, row.w - 16.0, 1.0), pal.line, 0.0);
+            let track = Rect::new(row.right() - 34.0, cy - 8.0, 26.0, 16.0);
+            scene.fill_rect(track, if item.checked { pal.fg1 } else { pal.line2 }, 8.0);
+            let knob_x = if item.checked { track.right() - 14.0 } else { track.x + 2.0 };
+            scene.fill_rect(Rect::new(knob_x, track.y + 2.0, 12.0, 12.0), pal.bg1, 6.0);
+        } else if item.checked {
             scene.icon(IconId::Check, Rect::new(row.x + 8.0, cy - 8.0, 16.0, 16.0), pal.fg1, ICON_STROKE);
         }
         let fg = if item.action.is_some() { pal.fg1 } else { pal.fg3 };
-        scene.text(row.x + 32.0, cy - ui_tm.line_height * 0.5, &item.label, fg, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
+        let label_x = row.x + if external_toggle { 10.0 } else { 32.0 };
+        let label_w = external_toggle.then_some((row.right() - 42.0 - label_x).max(0.0));
+        scene.text(label_x, cy - ui_tm.line_height * 0.5, &item.label, fg, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, label_w);
         if let Some(detail) = &item.detail {
             let dx = row.x + 32.0 + measurer.measure_width(&item.label, ui_tm.size, false) + 12.0;
             scene.text(dx, cy - meta_tm.line_height * 0.5, detail, pal.fg3, meta_tm.size, meta_tm.line_height, false, FontWeight::Regular, false, Some((row.right() - 8.0 - dx).max(20.0)));

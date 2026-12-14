@@ -1,0 +1,306 @@
+{
+  "activity": [
+    {
+      "allow_custom": false,
+      "answered": false,
+      "body": "Draft the release notes",
+      "created_ms": 1781532002000,
+      "deliveries": [
+        {
+          "reason": null,
+          "status": "picked_up",
+          "to": "s-writer"
+        }
+      ],
+      "from": "s-lead",
+      "from_team": null,
+      "kind": null,
+      "message": 2,
+      "multiple": false,
+      "needs_reply": false,
+      "reply_to": null,
+      "to": "s-writer"
+    },
+    {
+      "allow_custom": false,
+      "answered": false,
+      "body": "Review the headline",
+      "created_ms": 1781532003000,
+      "deliveries": [
+        {
+          "reason": null,
+          "status": "picked_up",
+          "to": "s-editor"
+        }
+      ],
+      "from": "s-lead",
+      "from_team": null,
+      "kind": null,
+      "message": 3,
+      "multiple": false,
+      "needs_reply": false,
+      "reply_to": null,
+      "to": "s-editor"
+    },
+    {
+      "allow_custom": false,
+      "answered": false,
+      "body": "Prepare the announcement",
+      "created_ms": 1781532004000,
+      "deliveries": [
+        {
+          "reason": null,
+          "status": "picked_up",
+          "to": "s-publisher"
+        }
+      ],
+      "from": "s-lead",
+      "from_team": null,
+      "kind": null,
+      "message": 4,
+      "multiple": false,
+      "needs_reply": false,
+      "reply_to": null,
+      "to": "s-publisher"
+    }
+  ],
+  "allow_full_preset": false,
+  "archived": false,
+  "changes": [],
+  "external_leads": [],
+  "last_seq": 0,
+  "lead": "s-lead",
+  "main": [
+    {
+      "allow_custom": false,
+      "answered": false,
+      "body": "Publish the notes",
+      "created_ms": 1781532001000,
+      "deliveries": [
+        {
+          "reason": null,
+          "status": "picked_up",
+          "to": "s-lead"
+        }
+      ],
+      "from": null,
+      "from_team": null,
+      "kind": null,
+      "message": 1,
+      "multiple": false,
+      "needs_reply": false,
+      "reply_to": null,
+      "to": "lead",
+      "type": "post"
+    },
+    {
+      "applied": true,
+      "at_ms": 1781532008000,
+      "diff_stats": {
+        "added": 2,
+        "files": 1,
+        "removed": 0
+      },
+      "member": "s-writer",
+      "run": 0,
+      "status": "retired",
+      "type": "run"
+    },
+    {
+      "allow_custom": false,
+      "answered": false,
+      "body": "Please check the notes and the announcement.",
+      "created_ms": 1781532005000,
+      "deliveries": [
+        {
+          "reason": null,
+          "status": "delivered",
+          "to": "s-editor"
+        },
+        {
+          "reason": null,
+          "status": "delivered",
+          "to": "s-publisher"
+        }
+      ],
+      "from": null,
+      "from_team": null,
+      "kind": null,
+      "message": 5,
+      "multiple": false,
+      "needs_reply": false,
+      "reply_to": null,
+      "to": "s-editor,s-publisher",
+      "type": "post"
+    },
+    {
+      "allow_custom": false,
+      "answered": false,
+      "body": "The signed notes are ready.",
+      "created_ms": 1781532006000,
+      "deliveries": [
+        {
+          "reason": null,
+          "status": "delivered",
+          "to": "s-lead"
+        },
+        {
+          "reason": null,
+          "status": "delivered",
+          "to": "s-editor"
+        },
+        {
+          "reason": null,
+          "status": "delivered",
+          "to": "s-publisher"
+        }
+      ],
+      "from": null,
+      "from_team": null,
+      "kind": null,
+      "message": 6,
+      "multiple": false,
+      "needs_reply": false,
+      "reply_to": null,
+      "to": "everyone",
+      "type": "post"
+    },
+    {
+      "allow_custom": false,
+      "answered": false,
+      "body": "Thanks for drafting the release notes.",
+      "created_ms": 1781532007000,
+      "deliveries": [
+        {
+          "reason": "the member left the team",
+          "status": "refused",
+          "to": "s-writer"
+        }
+      ],
+      "from": null,
+      "from_team": null,
+      "kind": null,
+      "message": 7,
+      "multiple": false,
+      "needs_reply": false,
+      "reply_to": null,
+      "to": "s-writer",
+      "type": "post"
+    }
+  ],
+  "members": [
+    {
+      "activity": {
+        "kind": "thinking",
+        "started_ms": 1781532009000,
+        "summary": "Thinking"
+      },
+      "brief_summary": "Publish the notes",
+      "context_effective": null,
+      "context_used": 0,
+      "context_window": null,
+      "diff_stats": {
+        "added": 0,
+        "files": 0,
+        "removed": 0
+      },
+      "has_copy": false,
+      "lead": true,
+      "model": null,
+      "name": "",
+      "patch_state": "clean",
+      "role": null,
+      "run": {
+        "epoch": 1,
+        "id": 100,
+        "status": "running"
+      },
+      "session": "s-lead",
+      "status": "active"
+    },
+    {
+      "activity": null,
+      "brief_summary": "Draft the release notes",
+      "context_effective": null,
+      "context_used": 0,
+      "context_window": null,
+      "diff_stats": {
+        "added": 0,
+        "files": 0,
+        "removed": 0
+      },
+      "has_copy": false,
+      "lead": false,
+      "model": null,
+      "name": "writer",
+      "patch_state": "applied",
+      "role": "Write the notes",
+      "run": null,
+      "session": "s-writer",
+      "status": "exited"
+    },
+    {
+      "activity": {
+        "kind": "thinking",
+        "started_ms": 1781532010000,
+        "summary": "Thinking"
+      },
+      "brief_summary": "Review the headline",
+      "context_effective": null,
+      "context_used": 0,
+      "context_window": null,
+      "diff_stats": {
+        "added": 0,
+        "files": 0,
+        "removed": 0
+      },
+      "has_copy": false,
+      "lead": false,
+      "model": null,
+      "name": "editor",
+      "patch_state": "clean",
+      "role": "Edit the notes",
+      "run": {
+        "epoch": 1,
+        "id": 102,
+        "status": "running"
+      },
+      "session": "s-editor",
+      "status": "active"
+    },
+    {
+      "activity": {
+        "kind": "thinking",
+        "started_ms": 1781532011000,
+        "summary": "Thinking"
+      },
+      "brief_summary": "Prepare the announcement",
+      "context_effective": null,
+      "context_used": 0,
+      "context_window": null,
+      "diff_stats": {
+        "added": 0,
+        "files": 0,
+        "removed": 0
+      },
+      "has_copy": false,
+      "lead": false,
+      "model": null,
+      "name": "publisher",
+      "patch_state": "clean",
+      "role": "Publish the notes",
+      "run": {
+        "epoch": 1,
+        "id": 103,
+        "status": "running"
+      },
+      "session": "s-publisher",
+      "status": "active"
+    }
+  ],
+  "name": null,
+  "preset": "workspace_write",
+  "receive_external": true,
+  "team": 1,
+  "wait_for": []
+}

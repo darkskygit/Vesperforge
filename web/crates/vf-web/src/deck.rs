@@ -10,7 +10,7 @@ use crate::launchpad::ModelResidency;
 use crate::pulse::{PulseState, render_pulse_bar};
 use crate::tokens::{
     DECK_BOTTOM_GAP, DECK_BOTTOM_GAP_NARROW, DECK_FADE_H, Palette2026, R_DECK, R_DECK_BTN,
-    RectExt, TypeRole, single_axis_bounds,
+    RectExt, TypeRole, single_axis_bounds, truncate_end,
 };
 use crate::ui::{Keycaps, block_hits, hit, hit_styled, hit_with_tooltip};
 
@@ -24,6 +24,9 @@ pub struct DeckViewModel {
     pub placeholder: String,
     pub running: bool,
     pub is_team: bool,
+    pub team_launchpad: bool,
+    pub reply_bound: bool,
+    pub wider_project_guards: bool,
     pub recipient_label: Option<String>,
     pub model_name: String,
     pub model_effort: Option<String>,
@@ -34,7 +37,6 @@ pub struct DeckViewModel {
     pub show_model_controls: bool,
     pub permission_label: String,
     pub has_session_rules: bool,
-    pub external_enabled: bool,
     pub context_fraction: f32,
     pub handoff_fraction: f32,
     pub context_popover_open: bool,
@@ -207,27 +209,38 @@ pub fn render_command_deck(
     // `[+]` attach button (`28x28`)
     let plus_r = Rect::new(lx, cy - 14.0, 28.0, 28.0);
     let mut menu_anchor: Option<(DeckMenuKind, Rect)> = None;
-    draw_pb_hover(scene, pal, plus_r, "composer:attach");
-    scene.icon(IconId::Plus, Rect::new(plus_r.x + 6.0, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-    hit(scene, plus_r, "composer:attach", "");
-    lx = plus_r.right() + 2.0;
+    if !vm.is_team && !vm.team_launchpad {
+        draw_pb_hover(scene, pal, plus_r, "composer:attach");
+        scene.icon(IconId::Plus, Rect::new(plus_r.x + 6.0, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
+        hit(scene, plus_r, "composer:attach", "");
+        lx = plus_r.right() + 2.0;
+    }
 
-    // Optional Team Recipient pill (`@Lead ▾`)
     if let Some(rcpt) = &vm.recipient_label {
-        let rw = 8.0 + measurer.measure_weighted(rcpt, ui_tm.size, false, FontWeight::Medium) + 26.0;
+        let icon_w = if vm.reply_bound { 17.0 } else { 0.0 };
+        let max_w = if narrow { 146.0 } else { 248.0 };
+        let label = truncate_end(measurer, rcpt, ui_tm.size, false, max_w - 34.0 - icon_w);
+        let rw = 34.0 + icon_w + measurer.measure_weighted(&label, ui_tm.size, false, FontWeight::Medium);
         let rr = Rect::new(lx, cy - 14.0, rw, 28.0);
-        draw_pb_hover(scene, pal, rr, "team:recipient_menu");
-        scene.text(rr.x + 8.0, cy - ui_tm.line_height * 0.5, rcpt, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
-        scene.icon(IconId::ChevDown, Rect::new(rr.right() - 18.0, cy - 6.0, 12.0, 12.0), pal.fg2, ICON_STROKE);
-        hit(scene, rr, "team:recipient_menu", "");
-        menu_anchor = menu_anchor.or(Some((DeckMenuKind::Recipient, rr)));
+        if vm.reply_bound {
+            scene.fill_rect(rr, pal.sel, R_DECK_BTN);
+            scene.icon(IconId::Reply, Rect::new(rr.x + 8.0, cy - 6.0, 12.0, 12.0), pal.accent, ICON_STROKE);
+            scene.icon(IconId::X, Rect::new(rr.right() - 18.0, cy - 6.0, 12.0, 12.0), pal.fg2, ICON_STROKE);
+            hit_with_tooltip(scene, rr, "team:cancel_reply", "", "Cancel reply", None);
+        } else {
+            draw_pb_hover(scene, pal, rr, "team:recipient_menu");
+            scene.icon(IconId::ChevDown, Rect::new(rr.right() - 18.0, cy - 6.0, 12.0, 12.0), pal.fg2, ICON_STROKE);
+            hit(scene, rr, "team:recipient_menu", "");
+            menu_anchor = Some((DeckMenuKind::Recipient, rr));
+        }
+        scene.text(rr.x + 8.0 + icon_w, cy - ui_tm.line_height * 0.5, &label, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
         lx = rr.right() + 4.0;
     }
 
     // Model + Effort selector (`● Qwen3.8-27B High ▾`) with 390px overflow fallback:
     // Priority: Primary button > Permission > Model (min 48px name) > Context Ruler.
     let mut show_context_ruler =
-        !vm.is_team && vm.show_model_controls && !(narrow && vm.is_launchpad && vm.workspace_git);
+        !vm.is_team && !vm.team_launchpad && vm.show_model_controls && !(narrow && vm.is_launchpad && vm.workspace_git);
     if !vm.is_team && vm.show_model_controls {
         let primary_w = if vm.running {
             let stop_lbl = "Stop";
@@ -237,7 +250,7 @@ pub fn render_command_deck(
             let send_lbl = if vm.queue_editing { "Save" } else { "Send" };
             12.0 + measurer.measure_weighted(send_lbl, ui_tm.size, false, FontWeight::Medium)
                 + if narrow { 12.0 } else { 8.0 + 18.0 + 8.0 }
-        };
+        } + if vm.team_launchpad { 20.0 } else { 0.0 };
         let perm_text_est = if narrow { "" } else { vm.permission_label.as_str() };
         let perm_w_est = 8.0
             + 16.0
@@ -247,7 +260,7 @@ pub fn render_command_deck(
                 6.0 + measurer.measure_width(perm_text_est, ui_tm.size, false)
             }
             + 24.0;
-        let ws_w_est = if vm.is_launchpad && vm.workspace_git {
+        let ws_w_est = if vm.is_launchpad && !vm.team_launchpad && vm.workspace_git {
             let ws_t = if narrow {
                 ""
             } else if vm.workspace_worktree {
@@ -317,13 +330,16 @@ pub fn render_command_deck(
     }
 
     // Permission selector (`👁 Plan ▾`, `🛡 Ask ▾`, `🛡 Full access ▾` or `🛡 Workspace write ▾`)
-    let perm_text = if narrow && !vm.is_team { "" } else { vm.permission_label.as_str() };
-    let pw = 8.0 + 16.0 + if perm_text.is_empty() { 0.0 } else { 6.0 + measurer.measure_width(perm_text, ui_tm.size, false) } + 24.0;
+    let perm_text = if narrow { "" } else { vm.permission_label.as_str() };
+    let perm_chevron = !vm.is_team && !(vm.team_launchpad && narrow);
+    let warning_w = if vm.wider_project_guards && !narrow { 16.0 } else { 0.0 };
+    let pw = 8.0 + 16.0 + if perm_text.is_empty() { 0.0 } else { 6.0 + measurer.measure_width(perm_text, ui_tm.size, false) }
+        + if perm_chevron { 24.0 } else { 8.0 } + warning_w;
     let pr = Rect::new(lx, cy - 14.0, pw, 28.0);
     draw_pb_hover(scene, pal, pr, "composer:perm_menu");
     let (shield_icon, shield_col) = if vm.permission_label == "Plan" {
         (IconId::Eye, pal.accent)
-    } else if vm.permission_label == "Full access" {
+    } else if matches!(vm.permission_label.as_str(), "Full access" | "Full") {
         (IconId::Shield, pal.amber)
     } else if vm.has_session_rules {
         (IconId::ShieldCheck, pal.fg2)
@@ -334,7 +350,12 @@ pub fn render_command_deck(
     if !perm_text.is_empty() {
         scene.text(pr.x + 30.0, cy - ui_tm.line_height * 0.5, perm_text, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
     }
-    scene.icon(IconId::ChevDown, Rect::new(pr.right() - 18.0, cy - 6.0, 12.0, 12.0), pal.fg2, ICON_STROKE);
+    if perm_chevron {
+        scene.icon(IconId::ChevDown, Rect::new(pr.right() - 18.0, cy - 6.0, 12.0, 12.0), pal.fg2, ICON_STROKE);
+    }
+    if warning_w > 0.0 {
+        scene.icon(IconId::Warning, Rect::new(pr.right() - 36.0, cy - 6.0, 12.0, 12.0), pal.amber, ICON_STROKE);
+    }
     hit(scene, pr, "composer:perm_menu", "");
     if vm.menu.as_ref().is_some_and(|m| m.kind == DeckMenuKind::Permission) {
         menu_anchor = Some((DeckMenuKind::Permission, pr));
@@ -342,7 +363,7 @@ pub fn render_command_deck(
     lx = pr.right() + 4.0;
 
     // Launchpad-only Workspace capsule (`In place` / `Worktree`, git workspaces only)
-    if vm.is_launchpad && vm.workspace_git {
+    if vm.is_launchpad && !vm.team_launchpad && vm.workspace_git {
         let ws_label = if vm.workspace_worktree { "Worktree" } else { "In place" };
         let ws_text = if narrow { "" } else { ws_label };
         let ww = 8.0
@@ -388,20 +409,7 @@ pub fn render_command_deck(
         lx = wr.right() + 4.0;
     }
 
-    if vm.is_team {
-        // `🌐 External [toggle]`
-        let ext_w = 8.0 + 16.0 + 6.0 + measurer.measure_width("External", ui_tm.size, false) + 6.0 + 26.0 + 8.0;
-        let er = Rect::new(lx, cy - 14.0, ext_w, 28.0);
-        draw_pb_hover(scene, pal, er, "team:toggle_external");
-        scene.icon(IconId::Globe, Rect::new(er.x + 8.0, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-        scene.text(er.x + 30.0, cy - ui_tm.line_height * 0.5, "External", pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-        let tog_x = er.right() - 34.0;
-        let tog_r = Rect::new(tog_x, cy - 8.0, 26.0, 16.0);
-        scene.fill_rect(tog_r, if vm.external_enabled { pal.fg1 } else { pal.line2 }, 8.0);
-        let knob_x = if vm.external_enabled { tog_r.right() - 14.0 } else { tog_r.x + 2.0 };
-        scene.fill_rect(Rect::new(knob_x, tog_r.y + 2.0, 12.0, 12.0), pal.bg1, 6.0);
-        hit(scene, er, "team:toggle_external", "");
-    } else if show_context_ruler {
+    if show_context_ruler {
         // `34×4` Context Ruler (hidden when narrow Launchpad shows workspace chip or long model name overflows)
         let ruler_btn = Rect::new(lx, cy - 14.0, 50.0, 28.0);
         if vm.context_popover_open {
@@ -425,21 +433,21 @@ pub fn render_command_deck(
         }
     }
 
-    // Right primary button: `Stop esc` / `Stop all esc` (inverted) OR `Send ↵` (accent)
+    // Right primary button: `Stop esc` / `Stop all` (inverted) OR `Send ↵` (accent)
     let rx = ctl.right() - 6.0;
     let white = vf_gpui::theme::Color::rgb(255, 255, 255);
-    if vm.running {
+    if vm.running && (!vm.is_team || vm.input_text.trim().is_empty()) {
         let stop_lbl = if vm.is_team { "Stop all" } else { "Stop" };
         let stop_lbl_w = measurer.measure_weighted(stop_lbl, ui_tm.size, false, FontWeight::Medium);
         let esc_w = 30.0;
-        let sw = 31.0 + stop_lbl_w + if narrow { 10.0 } else { 6.0 + esc_w + 8.0 };
+        let sw = 31.0 + stop_lbl_w + if narrow || vm.is_team { 10.0 } else { 6.0 + esc_w + 8.0 };
         let sr = Rect::new(rx - sw, cy - 14.0, sw, 28.0);
         scene.fill_rect(sr, pal.fg1, R_DECK_BTN);
         let sq_x = if narrow { sr.x + 14.0 } else { sr.x + 12.5 };
         scene.fill_rect(Rect::new(sq_x, cy - 3.5, 7.0, 7.0), pal.bg1, 1.5);
         let tx = sr.x + 31.0;
         scene.text(tx, cy - ui_tm.line_height * 0.5, stop_lbl, pal.bg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
-        if !narrow {
+        if !narrow && !vm.is_team {
             let kx = tx + stop_lbl_w + 6.0;
             let kr = Rect::new(kx, cy - 9.0, esc_w, 18.0);
             scene.stroke_rect(kr, pal.bg1.faded(0.35), 1.0, 4.0, false);
@@ -455,7 +463,7 @@ pub fn render_command_deck(
         } else {
             [(vm.keys.chord("Alt+Enter"), "queue"), ("↵".to_owned(), "steer")]
         };
-        if !narrow && (vm.queue_editing || !vm.input_text.trim().is_empty()) {
+        if !narrow && !vm.is_team && (vm.queue_editing || !vm.input_text.trim().is_empty()) {
             let mut hx = sr.x - 10.0;
             for (keys, word) in &hints {
                 let kbd_w = 8.0 + measurer.measure_width(keys, 10.5, true);
@@ -471,15 +479,25 @@ pub fn render_command_deck(
         }
     } else {
         let send_lbl = if vm.queue_editing { "Save" } else { "Send" };
-        let sw = 12.0 + measurer.measure_weighted(send_lbl, ui_tm.size, false, FontWeight::Medium)
+        let team_icon_w = if vm.team_launchpad { 20.0 } else { 0.0 };
+        let sw = 12.0 + team_icon_w + measurer.measure_weighted(send_lbl, ui_tm.size, false, FontWeight::Medium)
             + if narrow { 12.0 } else { 8.0 + 18.0 + 8.0 };
         let sr = Rect::new(rx - sw, cy - 14.0, sw, 28.0);
+        if vm.is_team && vm.running {
+            let stop = Rect::new(sr.x - 34.0, cy - 14.0, 28.0, 28.0);
+            draw_pb_hover(scene, pal, stop, "team:stop_all");
+            scene.icon(IconId::Stop, Rect::new(stop.x + 7.0, cy - 7.0, 14.0, 14.0), pal.fg2, ICON_STROKE);
+            hit_with_tooltip(scene, stop, "team:stop_all", "", "Stop all", None);
+        }
         let armed = vm.send == SendState::Ready;
         // A send that has to wait looks like the unarmed approval key.
         scene.fill_rect(sr, if armed { pal.accent_bg } else { pal.accent_bg.faded(0.55) }, R_DECK_BTN);
-        scene.text(sr.x + 12.0, cy - ui_tm.line_height * 0.5, send_lbl, white, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
+        if vm.team_launchpad {
+            scene.icon(IconId::Team, Rect::new(sr.x + 10.0, cy - 7.0, 14.0, 14.0), white, ICON_STROKE);
+        }
+        scene.text(sr.x + 12.0 + team_icon_w, cy - ui_tm.line_height * 0.5, send_lbl, white, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
         if !narrow {
-            let kx = sr.x + 12.0 + measurer.measure_weighted(send_lbl, ui_tm.size, false, FontWeight::Medium) + 8.0;
+            let kx = sr.x + 12.0 + team_icon_w + measurer.measure_weighted(send_lbl, ui_tm.size, false, FontWeight::Medium) + 8.0;
             let kr = Rect::new(kx, cy - 8.5, 18.0, 17.0);
             if vm.send == SendState::Uploading {
                 scene.spinner(kr.x + 9.0, cy, 5.5, white.faded(0.85), (now_ms % 900) as f32 * 0.4);
@@ -582,6 +600,9 @@ mod tests {
             placeholder: "Ask, or type / for commands".to_owned(),
             running: false,
             is_team: false,
+            team_launchpad: false,
+            reply_bound: false,
+            wider_project_guards: false,
             recipient_label: None,
             model_name: "Qwen3.8-27B".to_owned(),
             model_effort: Some("High".to_owned()),
@@ -591,7 +612,6 @@ mod tests {
             show_model_controls: true,
             permission_label: "Ask".to_owned(),
             has_session_rules: false,
-            external_enabled: false,
             context_fraction: 0.25,
             handoff_fraction: 0.6,
             context_popover_open: false,
@@ -654,13 +674,15 @@ mod tests {
             placeholder: "Steer or queue".to_owned(),
             running,
             is_team: false,
+            team_launchpad: false,
+            reply_bound: false,
+            wider_project_guards: false,
             recipient_label: None,
             model_name: "Qwen3.8-27B".to_owned(),
             model_effort: None,
             model_residency: Some(ModelResidency::Cold),
             show_model_controls: true,
             permission_label: "Ask".to_owned(),
-            external_enabled: false,
             context_fraction: 0.2,
             handoff_fraction: 0.6,
             context_popover_open: false,

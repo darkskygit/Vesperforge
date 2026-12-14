@@ -1,0 +1,210 @@
+{
+  "activity": [
+    {
+      "allow_custom": false,
+      "answered": false,
+      "body": "Wait for the preview build",
+      "created_ms": 1781532002000,
+      "deliveries": [
+        {
+          "reason": null,
+          "status": "picked_up",
+          "to": "s-verifier"
+        }
+      ],
+      "from": "s-lead",
+      "from_team": null,
+      "kind": null,
+      "message": 2,
+      "multiple": false,
+      "needs_reply": false,
+      "reply_to": null,
+      "to": "s-verifier"
+    },
+    {
+      "allow_custom": false,
+      "answered": false,
+      "body": "Prepare the package",
+      "created_ms": 1781532003000,
+      "deliveries": [
+        {
+          "reason": null,
+          "status": "picked_up",
+          "to": "s-packager"
+        }
+      ],
+      "from": "s-lead",
+      "from_team": null,
+      "kind": null,
+      "message": 3,
+      "multiple": false,
+      "needs_reply": false,
+      "reply_to": null,
+      "to": "s-packager"
+    },
+    {
+      "allow_custom": false,
+      "answered": false,
+      "body": "Check the release manifest",
+      "created_ms": 1781532004000,
+      "deliveries": [
+        {
+          "reason": null,
+          "status": "picked_up",
+          "to": "s-reviewer"
+        }
+      ],
+      "from": "s-lead",
+      "from_team": null,
+      "kind": null,
+      "message": 4,
+      "multiple": false,
+      "needs_reply": false,
+      "reply_to": null,
+      "to": "s-reviewer"
+    }
+  ],
+  "allow_full_preset": false,
+  "archived": false,
+  "changes": [],
+  "external_leads": [],
+  "last_seq": 0,
+  "lead": "s-lead",
+  "main": [
+    {
+      "allow_custom": false,
+      "answered": false,
+      "body": "Verify the preview",
+      "created_ms": 1781532001000,
+      "deliveries": [
+        {
+          "reason": null,
+          "status": "picked_up",
+          "to": "s-lead"
+        }
+      ],
+      "from": null,
+      "from_team": null,
+      "kind": null,
+      "message": 1,
+      "multiple": false,
+      "needs_reply": false,
+      "reply_to": null,
+      "to": "lead",
+      "type": "post"
+    },
+    {
+      "at_ms": 1781532005000,
+      "member": "s-reviewer",
+      "run": 201,
+      "status": "failed",
+      "type": "run"
+    },
+    {
+      "at_ms": 1781532006000,
+      "member": "s-packager",
+      "run": 202,
+      "status": "aborted",
+      "type": "run"
+    }
+  ],
+  "members": [
+    {
+      "activity": null,
+      "brief_summary": "Verify the preview",
+      "context_effective": null,
+      "context_used": 0,
+      "context_window": null,
+      "diff_stats": {
+        "added": 0,
+        "files": 0,
+        "removed": 0
+      },
+      "has_copy": false,
+      "lead": true,
+      "model": null,
+      "name": "",
+      "patch_state": "clean",
+      "role": null,
+      "run": null,
+      "session": "s-lead",
+      "status": "active"
+    },
+    {
+      "activity": {
+        "kind": "tool",
+        "started_ms": 1781532007000,
+        "summary": "cat preview.gate"
+      },
+      "brief_summary": "Wait for the preview build",
+      "context_effective": null,
+      "context_used": 0,
+      "context_window": null,
+      "diff_stats": {
+        "added": 0,
+        "files": 0,
+        "removed": 0
+      },
+      "has_copy": false,
+      "lead": false,
+      "model": null,
+      "name": "verifier",
+      "patch_state": "clean",
+      "role": "Verify the preview",
+      "run": {
+        "epoch": 1,
+        "id": 101,
+        "status": "running"
+      },
+      "session": "s-verifier",
+      "status": "active"
+    },
+    {
+      "activity": null,
+      "brief_summary": "Prepare the package",
+      "context_effective": null,
+      "context_used": 0,
+      "context_window": null,
+      "diff_stats": {
+        "added": 0,
+        "files": 0,
+        "removed": 0
+      },
+      "has_copy": false,
+      "lead": false,
+      "model": null,
+      "name": "packager",
+      "patch_state": "clean",
+      "role": "Package the release",
+      "run": null,
+      "session": "s-packager",
+      "status": "active"
+    },
+    {
+      "activity": null,
+      "brief_summary": "Check the release manifest",
+      "context_effective": null,
+      "context_used": 0,
+      "context_window": null,
+      "diff_stats": {
+        "added": 0,
+        "files": 0,
+        "removed": 0
+      },
+      "has_copy": false,
+      "lead": false,
+      "model": null,
+      "name": "reviewer",
+      "patch_state": "clean",
+      "role": "Review the preview",
+      "run": null,
+      "session": "s-reviewer",
+      "status": "active"
+    }
+  ],
+  "name": null,
+  "preset": "workspace_write",
+  "receive_external": true,
+  "team": 1,
+  "wait_for": []
+}

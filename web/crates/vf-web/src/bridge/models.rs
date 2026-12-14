@@ -20,12 +20,10 @@ pub fn build_pulse_state(
     wall_ms: u64,
 ) -> PulseState {
     if let Some(t) = team {
-        let running = t
-            .snapshot
-            .members
-            .iter()
-            .filter(|m| m.run.as_ref().is_some_and(|r| r.status == "running"))
-            .count();
+        if let Some((call_node_id, question)) = &t.question_out_of_view {
+            return PulseState::QuestionOutOfView { call_node_id: *call_node_id, question: question.clone() };
+        }
+        let running = t.running_count();
         if running > 0 {
             let total_tok: u64 = t
                 .snapshot
@@ -33,19 +31,19 @@ pub fn build_pulse_state(
                 .iter()
                 .filter_map(|m| m.context_used)
                 .sum();
-            let elapsed_s = telemetry
-                .run_started_ms
-                .map_or(0, |s| (now_ms.saturating_sub(s) / 1000) as u32);
+            let elapsed_s = t.snapshot.members.iter().filter(|member| t.member_is_running(member))
+                .filter_map(|member| member.activity.as_ref())
+                .map(|activity| wall_ms.saturating_sub(activity.started_ms.max(0) as u64) / 1000)
+                .max().unwrap_or(0) as u32;
             return PulseState::TeamRunning {
                 running_count: running,
-                tok_s: telemetry.tok_per_sec().unwrap_or(0.0),
-                sparkline: telemetry.sparkline.clone(),
                 lanes_active: running,
-                lanes_total: t.snapshot.members.len().max(1),
-                total_tok_k: (total_tok as f32) / 1000.0,
+                lanes_total: t.snapshot.members.iter().filter(|member| member.status != "exited").count().max(1),
+                total_tok,
                 elapsed_s,
             };
         }
+        return PulseState::Idle;
     }
 
     let Some(bid) = state.active_branch_id() else {

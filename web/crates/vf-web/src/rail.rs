@@ -2,9 +2,8 @@ use std::collections::BTreeMap;
 
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, PathData, SceneBuilder};
+use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
-use vf_gpui::theme::Color;
 
 use crate::app::sessions::{RowEnd, SessionListView};
 use crate::state::{ClientState, SessionStatus, SessionSummary, abbreviate_home};
@@ -561,8 +560,9 @@ fn draw_rail_row(
             } else {
                 team.members.to_string()
             };
-            tail_x -= 9.0;
-            draw_team_diamond(scene, Rect::new(tail_x, cy - 4.5, 9.0, 9.0), pal.accent);
+            tail_x -= 12.0;
+            scene.icon(IconId::Team, Rect::new(tail_x, cy - 6.0, 12.0, 12.0),
+                if team.running_members > 0 { pal.accent } else { pal.fg2 }, ICON_STROKE);
             tail_x -= 7.0 + measurer.measure_width(&slots, meta_tm.size, true);
             scene.text(
                 tail_x,
@@ -715,27 +715,6 @@ fn draw_rail_row(
             payload: row.uid.clone(),
         });
     }
-}
-
-fn draw_team_diamond(scene: &mut SceneBuilder, rect: Rect, color: Color) {
-    let cx = rect.x + rect.w * 0.5;
-    let cy = rect.y + rect.h * 0.5;
-    let r = rect.w * 0.45;
-    let outer = PathData::new()
-        .move_to(cx, cy - r)
-        .line_to(cx + r, cy)
-        .line_to(cx, cy + r)
-        .line_to(cx - r, cy)
-        .close();
-    scene.path(&outer, color, Some(1.3));
-    let ir = rect.w * 0.16;
-    let inner = PathData::new()
-        .move_to(cx, cy - ir)
-        .line_to(cx + ir, cy)
-        .line_to(cx, cy + ir)
-        .line_to(cx - ir, cy)
-        .close();
-    scene.path(&inner, color, None);
 }
 
 /// Returns a short single-line session title (never the full first prompt paragraph).

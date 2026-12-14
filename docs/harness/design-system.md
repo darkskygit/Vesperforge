@@ -613,15 +613,33 @@ The model menu lists the models of the endpoint with the efforts of the selected
 
 On an empty Launchpad session, clicking the workspace identity row replaces it in place with a 32 px mono path editor (`min(axis width, 480)`) and an overlay completion list (`GET /v1/fs/dirs`, up to 8 rows, recent workspaces before editing). Non-selectable ancestor entries render in `fg3` and drill down with `/` on click, `Tab` or `Enter` instead of sending `PATCH /v1/sessions/{uid}`. Validation errors render in `red` above the input so the Deck stays unobstructed. When `/v1/models` reports an empty catalog or an unreachable engine, Launchpad replaces the model bar with one concise status line (plus a `Copy` key for `models_dir` or `config_path`), the Deck hides the model capsule and context ruler while dimming `Send` (`No model` or `Engine unreachable`), and foreground polling every 5 s restores the controls automatically once models appear.
 
-### 9.7 Read-only member view (`MemberView`)
+### 9.7 Launchpad team mode
 
-Inspecting a team member session opens the read-only `MemberView`, reusing the work stream beneath a compact member header strip (back-to-team button, member name, optional Lead badge, status pill, a short linear context bar with the single effective-line tick, and a `Read-only` badge). In `MemberView`, the Command Deck and its DOM text input are omitted, prompt edit, fork and rewind actions, approval prompts, and stop actions are hidden, and keyboard shortcuts or hit actions that would mutate the member session or trigger writes emit no commands.
+`Start a team` switches the Launchpad composer to `Brief the team`. The draft stays when switching
+modes. The model and effort stay selectable. The permission menu offers `Read-only`, `Workspace
+write` and `Full` when the host allows it. The sandbox row describes the selected preset. Sending
+the brief uses the empty session as the Lead and opens the Team stage. A rejected brief returns to
+the Launchpad with the draft and preset.
 
 ### 9.8 Team stream and Right Stage
 
-Opening a team loads `TeamSnapshot` (`GET /v1/teams/{id}`) and subscribes to `GET /v1/teams/{id}/events?after=…` under the same session authentication and `401`/sign-out stream fencing as branch streams. The single-axis work stream renders the Bento member strip above published human posts, posts addressed to the person, and stopped or failed run notices, never member-to-member messages, tool calls, reasoning, or handoff checkpoints. The Right Stage `Team` tab lists members with their Lead badge, status, context bar, individual `Stop` control, and wait chain, opening the read-only `MemberPeek` drawer on click, while `Changes` summarizes workspace diffs.
+Opening a team reads the roster and published conversation from `TeamSnapshot` and follows its
+events. Member cards stay in join order with the Lead first. They show the current tool or brief,
+wait target, context bar and available patch counts. A member strip stays at the top once the cards
+scroll away. Human posts, published replies and stopped, failed and retired records share one
+selectable conversation. An unanswered question offers a reply or options. Answered questions
+become ordinary posts and the answer links back to its question.
 
-From the Run Rail or host menu, users can open the Create team dialog (`TeamView::render_create_dialog`) to choose a permission preset (`Read-only`, `Workspace write`, or `Full`), inspect read-only host budget limits, and review an explicit warning before requesting full host and network access. The Command Deck offers a recipient selector (`Lead`, `Everyone`, or external team leads in the same harness), an independent external inbox toggle, and a `Stop all` control. Inside `MemberPeek`, users can copy committed history up to the selected node into a new fine-grained session whose permission mode resets to `Ask`, leaving the source member running untouched on both success and failure.
+The right drawer opens on `Team`. Active members link to their preview and offer message and stop
+actions. `Retired` and `Activity` start folded. `Changes` groups changed files by member. A pending
+copy can be applied from the preview. Retiring a member with unapplied files asks whether to apply
+or discard the patch. Archiving the team stops live members before archiving the Lead and its
+team. The archive toast offers `Undo`.
+
+The team composer accepts text. Its recipient menu holds `Posts from other teams` and the
+permission capsule shows the team's preset. With members running, the primary button is
+`Stop all` for an empty draft. Typing makes `Send` the primary action and moves stop to a
+separate icon.
 
 Below 900 px the Right Stage opens as a full-height overlay drawer (`min(viewport width - 44, 420)`, square corners, 44 px header with a 44 by 44 close target, no maximize or resize handle) on the `Overlay` layer over a `scrim` that uses `CursorKind::Default` and swallows wheel events. The left rail drawer and narrow right drawer are mutually exclusive; exiting renders `with_hits_inert` from the first frame with the scrim removed, and crossing 900 px switches between docked and overlay forms without animation. Isolated worktree sessions place `+A −D`, `Copy patch` and `Apply` in a 40 px sub-bar below the narrow header. On touch/narrow viewports, revertable file headers collapse `@` and revert into `···` (non-revertable headers show `@` directly), and tapping a diff line focuses it to reveal `@` in the gutter and the hunk revert key on the right.
 
@@ -863,6 +881,17 @@ For a container, SSH or VM backend, `runner_crashed` means the provider could no
 | `r` | Toggle Raw on the focused tool card, or in `Changes` review the changes | Yes, host owned |
 | `n`, `p` | In `Changes`: focus the next or previous review finding | No |
 | `↵`, `⌫` | In `Changes` on a focused finding: steer it into the Deck, or dismiss it | No |
+
+| Team key | Action |
+|---|---|
+| `Enter` | Send a post, start the team from the Launchpad, or confirm the focused question option |
+| `Esc` | Close the open menu, clear a reply binding, or leave team mode on an empty Launchpad draft |
+| `Tab` | Move between the composer and the latest unanswered question |
+| `Up`, `Down`, `1` to `4`, `Space` | Move the question cursor and choose or toggle options |
+| `End` | Return to the latest post |
+| `Mod+Alt+B` | Open the Team drawer or close it |
+| `Mod+Enter` | Apply the patch and retire a member in the retirement confirmation |
+| `Esc Esc`, `z`, `Mod+Z`, `Mod+Shift+B`, `Mod+Shift+T`, `Mod+Up`, `Mod+Down` | Inactive on the Team canvas. In the composer, `Mod+Z` undoes text editing. On the canvas it can activate a visible `Undo` toast |
 
 The Deck menus and completion popovers take pointer input where they cover the composer. While completion is open, the composer keeps keyboard focus and accepts text and IME input.
 

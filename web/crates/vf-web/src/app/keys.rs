@@ -71,7 +71,15 @@ impl VfWebApp {
             return (true, Vec::new());
         }
         if key == "Escape" && self.workspace_editor.is_some() {
-            self.workspace_editor = None;
+            let surface = if self.launchpad_team.is_some() {
+                SurfaceId::ALL.iter().copied().find(|surface| {
+                    surface.spec().layer == crate::surfaces::LayerKind::ComposerPopover
+                        && surface.is_open(self)
+                })
+            } else {
+                None
+            };
+            surface.unwrap_or(SurfaceId::WorkspaceEditor).close(self);
             return (true, Vec::new());
         }
         if self.state.is_read_only_member() {
@@ -139,6 +147,31 @@ impl VfWebApp {
             return (true, intents);
         }
 
+        if self.team.is_some() && !self.has_drawer_blocking_overlay() {
+            if !mod_primary && !ctrl && !alt && key == "Tab" && self.composer.focused && !self.mention_open
+                && let Some(id) = self.team.as_ref().and_then(|team| team.latest_question())
+            {
+                self.handle_hit_action("team:ask_focus", &id.to_string(), &mut intents);
+                self.handle_hit_action("team:post_locate", &id.to_string(), &mut intents);
+                return (true, intents);
+            }
+            if !mod_primary && !ctrl && !alt && self.team_question_key(&key, &mut intents) {
+                return (true, intents);
+            }
+            let lower = key.to_ascii_lowercase();
+            if (mod_primary && ((!alt && lower == "z") || (shift && (lower == "b" || lower == "t"))
+                || matches!(key.as_str(), "ArrowUp" | "ArrowDown")))
+                && !(mod_primary && lower == "z" && self.undo_toast.is_some())
+            {
+                return (true, intents);
+            }
+            if !mod_primary && !ctrl && !alt && !self.composer.focused && matches!(lower.as_str(), "z" | "escape" | "esc") {
+                if let Some(team) = self.team.as_mut() {
+                    team.reply_to = None;
+                }
+                return (true, intents);
+            }
+        }
         if alt
             && !mod_primary
             && !ctrl
@@ -229,50 +262,6 @@ impl VfWebApp {
             }
             return (true, intents);
         }
-        if self.create_team_dialog.open {
-            match key.as_str() {
-                "Escape" => {
-                    self.create_team_dialog.open = false;
-                }
-                "Backspace" => {
-                    self.create_team_dialog.brief.pop();
-                }
-                "Enter" if !repeat => {
-                    if !self.create_team_dialog.brief.trim().is_empty()
-                        && !self.create_team_dialog.workspace.trim().is_empty()
-                    {
-                        self.handle_hit_action("team:create_submit", "", &mut intents);
-                    }
-                }
-                _ if !mod_primary && !ctrl && !alt && key.chars().count() == 1 => {
-                    self.create_team_dialog.brief.push_str(&key);
-                }
-                _ => {}
-            }
-            return (true, intents);
-        }
-        if self.copy_member_dialog.open {
-            match key.as_str() {
-                "Escape" => {
-                    self.copy_member_dialog.open = false;
-                    self.copy_member_dialog.error = None;
-                }
-                "Backspace" => {
-                    self.copy_member_dialog.cwd.pop();
-                }
-                "Enter" if !repeat => {
-                    if !self.copy_member_dialog.cwd.trim().is_empty() {
-                        self.handle_hit_action("member:copy_confirm", "", &mut intents);
-                    }
-                }
-                _ if !mod_primary && !ctrl && !alt && key.chars().count() == 1 => {
-                    self.copy_member_dialog.cwd.push_str(&key);
-                }
-                _ => {}
-            }
-            return (true, intents);
-        }
-
         if self.processes.open && !mod_primary && !ctrl && !alt {
             let rows = self.processes.rows(&self.state);
             let selected = self.processes.selected.filter(|&idx| idx < rows.len());
@@ -627,7 +616,7 @@ impl VfWebApp {
                 true
             }
             KeyRouteResult::Host(HostAction::NewTeam) => {
-                self.open_create_team_dialog();
+                self.open_team_launchpad(&mut intents);
                 true
             }
             KeyRouteResult::Host(HostAction::KeyboardShortcuts) => {
@@ -895,6 +884,15 @@ impl VfWebApp {
             }
             return Some(intents);
         }
+        if self.retire_member.is_some() || self.archive_team.is_some() {
+            if is_esc || (plain && key == "Enter" && !repeat) {
+                self.retire_member = None;
+                self.archive_team = None;
+            } else if mod_primary && key == "Enter" && !repeat {
+                self.confirm_retire_member(true, &mut intents);
+            }
+            return Some(intents);
+        }
         if self.archive_worktree_dialog.is_some() {
             if is_esc || (key == "Enter" && !repeat) {
                 self.archive_worktree_dialog = None;
@@ -905,7 +903,7 @@ impl VfWebApp {
             return None;
         }
         // A palette, menu or dialog above the drawer owns the keys.
-        if !self.composer.focused
+        if self.team.is_none() && !self.composer.focused
             && !self.has_drawer_blocking_overlay()
             && matches!(self.right_stage, crate::inspector::RightStageMode::Changes)
             && (plain || key == "@")

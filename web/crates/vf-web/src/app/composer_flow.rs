@@ -267,7 +267,17 @@ impl VfWebApp {
         session_uid: &str,
         branch_id: &str,
     ) -> Option<ClientIntent> {
+        if self.launchpad_team.is_some() {
+            return self.submit_launchpad_team(session_uid, branch_id);
+        }
         let draft = self.composer.draft_for(session_uid, branch_id);
+        if draft.text.trim().eq_ignore_ascii_case("/team") {
+            self.composer.clear_draft(session_uid, branch_id);
+            let mut intents = Vec::new();
+            self.open_team_launchpad(&mut intents);
+            self.frame_intents.extend(intents);
+            return None;
+        }
         if let Some((name, question)) = split_slash(&draft.text)
             && name.eq_ignore_ascii_case("/btw")
         {
@@ -472,27 +482,13 @@ impl VfWebApp {
         if body.is_empty() {
             return None;
         }
-        let (team_id, targets, reply_to) = {
-            let team = self.team.as_mut()?;
-            let r = team.reply_to.take().map(|(id, _)| id);
-            let t = if team.selected_targets.is_empty() {
-                vec!["lead".to_owned()]
-            } else {
-                team.selected_targets.clone()
-            };
-            (team.snapshot.team, t, r)
-        };
+        let reply_to = self.team.as_ref()?.reply_to.as_ref().map(|(id, _)| *id);
+        let intent = self.send_team_post(body, reply_to, Vec::new())?;
+        if let Some(team) = self.team.as_mut() {
+            team.reply_to = None;
+        }
         self.composer.clear_branch_draft(&tkey, "main");
-        let op_id = self.state.next_op_id();
-        Some(ClientIntent::TeamPost {
-            op_id,
-            team_id,
-            targets,
-            body,
-            reply_to,
-            needs_reply: false,
-            selected_ids: Vec::new(),
-        })
+        Some(intent)
     }
 
     pub(super) fn queue_composer_draft(&mut self, session_uid: &str, branch_id: &str) -> bool {
@@ -638,6 +634,9 @@ impl VfWebApp {
     }
 
     pub(super) fn submit_composer(&mut self, session_uid: &str, branch_id: &str) -> Option<ClientIntent> {
+        if self.launchpad_team.is_some() {
+            return self.submit_launchpad_team(session_uid, branch_id);
+        }
         let offline = self.is_offline();
         if self.composer.is_composing
             || self.state.model_catalog_unavailable()
@@ -801,6 +800,13 @@ impl VfWebApp {
         branch_id: &str,
         intents: &mut Vec<ClientIntent>,
     ) {
+        if self.team.is_some() && matches!(cmd, "/tree" | "/fork" | "/rewind" | "/handoff" | "/review" | "/btw" | "/plan") {
+            return;
+        }
+        if cmd == "/team" {
+            self.open_team_launchpad(intents);
+            return;
+        }
         if !cmd.starts_with('/') {
             if let Some(intent) = self.expand_project_slash(cmd, session_uid, branch_id) {
                 intents.push(intent);
@@ -892,7 +898,7 @@ impl VfWebApp {
             return;
         }
         if cmd == "/team" {
-            self.open_create_team_dialog();
+            self.open_team_launchpad(intents);
             return;
         }
         self.execute_slash_command(cmd, session_uid, branch_id, intents);

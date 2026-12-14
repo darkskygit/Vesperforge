@@ -105,18 +105,7 @@ pub struct DiffPreviewLine {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemberPeekData {
-    pub name: String,
-    pub badge: String,
-    pub session_uid: String,
-    pub read_summary: Option<String>,
-    pub read_elapsed: Option<String>,
-    pub diff_card: Option<ChangedFileSummary>,
-    pub bash_cmd: Option<String>,
-    pub bash_running: bool,
-    pub bash_elapsed: Option<String>,
-    pub bash_tail: Vec<String>,
-    pub patch_added: usize,
-    pub patch_removed: usize,
+    pub activity: Option<vf_harness_proto::team::TeamMemberActivity>,
     pub files: Vec<ChangedFileSummary>,
 }
 
@@ -132,6 +121,9 @@ pub struct InspectorDiffViewState<'a> {
     pub flash_line: Option<(&'a str, usize)>,
     pub worktree_active: bool,
     pub has_team: bool,
+    pub(crate) team_state: Option<&'a crate::app::team::TeamState>,
+    pub(crate) wall_ms: i64,
+    pub(crate) clock_offset_ms: i64,
     pub scroll_y: f32,
     pub narrow: bool,
     pub workspace_busy: bool,
@@ -193,7 +185,7 @@ pub fn render_right_stage(
     changes: &[ChangedFileSummary],
     peek: Option<&MemberPeekData>,
     trail: &[TrailRow],
-    team: &[crate::stream::BentoAgentCard],
+    team: &[crate::bridge::team::BentoAgentCard],
     details: &[DetailSection],
     now_ms: u64,
     maximized: bool,
@@ -229,7 +221,6 @@ pub fn render_right_stage(
     scene.line(head.x, head.bottom() - 0.5, head.right(), head.bottom() - 0.5, pal.line, 1.0);
 
     let ui_tm = TypeRole::Ui.metrics();
-    let meta_tm = TypeRole::mono_meta();
     let cy = head.y + head.h * 0.5 - 0.5;
     let lx = head.x + 17.0;
     let mut rx = head.right() - 6.0;
@@ -325,69 +316,32 @@ pub fn render_right_stage(
         RightStageMode::Closed | RightStageMode::Map => {}
         RightStageMode::Details => render_details_body(scene, pal, measurer, details, body),
         RightStageMode::Trail => render_trail_body(scene, pal, measurer, trail, body),
-        RightStageMode::Team => render_team_body(scene, pal, measurer, team, body),
-        RightStageMode::MemberPeek { session_uid } => {
-            // A sub-header leads back to the member list and holds Copy patch + Apply + Branch.
-            let sub = Rect::new(body.x, body.y, body.w, 40.0);
-            let sy = sub.y + 20.0;
-            let back = Rect::new(sub.x + 10.0, sy - 12.0, 24.0, 24.0);
-            let back_motion = scene.motion("inspector:back");
-            if back_motion.hover > 0.0 {
-                scene.fill_rect(back, pal.hover.faded(back_motion.hover), R_CHIP);
-            }
-            scene.mark_hit_styled("inspector:back");
-            scene.icon(IconId::ChevLeft, Rect::new(back.x + 5.0, back.y + 5.0, 14.0, 14.0), pal.fg2, ICON_STROKE);
-            scene.push_hit(HitRegion {
-                id: "inspector:back".to_owned(),
-                rect: back,
-                cursor: CursorKind::Pointer,
-                action: "inspector:tab".to_owned(),
-                payload: "team".to_owned(),
+        RightStageMode::Team => {
+            let metrics = diff_state.team_state.map_or_else(RightStageMetrics::default, |state| {
+                crate::team_tab::render(scene, pal, measurer, state, team, body, diff_state.scroll_y,
+                    diff_state.narrow, if diff_state.reduced_motion { 0 } else { now_ms }, diff_state.wall_ms, diff_state.clock_offset_ms)
             });
-            let br_rect = Rect::new(sub.right() - 10.0 - 24.0, sy - 12.0, 24.0, 24.0);
-            let br_motion = scene.motion("team:branch_member");
-            if br_motion.hover > 0.0 {
-                scene.fill_rect(br_rect, pal.hover.faded(br_motion.hover), R_CHIP);
-            }
-            scene.mark_hit_styled("team:branch_member");
-            scene.icon(IconId::External, Rect::new(br_rect.x + 4.0, sy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-            hit_with_tooltip(scene, br_rect, "team:branch_member", session_uid.as_str(), "Branch to session", None);
-
-            let sub_rx = draw_apply_header_actions(
-                scene,
-                pal,
-                measurer,
-                br_rect.x - 4.0,
-                sy,
-                "team:apply_patch",
-                "team:copy_patch",
-                session_uid.as_str(),
-            );
-
-            let mut sx = back.right() + 6.0;
-            let name = peek.map_or(session_uid.as_str(), |p| p.name.as_str());
-            scene.icon(IconId::Agent, Rect::new(sx, sy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-            sx += 22.0;
-            let name_max = (sub_rx - sx - 12.0).max(40.0);
-            let clipped_name = truncate_end(measurer, name, ui_tm.size, false, name_max);
-            scene.text(sx, sy - ui_tm.line_height * 0.5, &clipped_name, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Semibold, false, Some(name_max));
-            sx += measurer.measure_weighted(&clipped_name, ui_tm.size, false, FontWeight::Semibold) + 8.0;
-            if let Some(badge) = peek.map(|p| p.badge.as_str()).filter(|b| !b.is_empty())
-                && sx + 30.0 < sub_rx
-            {
-                scene.text(sx, sy - meta_tm.line_height * 0.5, badge, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, Some((sub_rx - sx - 4.0).max(20.0)));
-            }
-            scene.line(sub.x, sub.bottom() - 0.5, sub.right(), sub.bottom() - 0.5, pal.line, 1.0);
-            let mut metrics = RightStageMetrics::default();
-            if let Some(data) = peek {
-                let rest = Rect::new(body.x, sub.bottom(), body.w, (body.h - sub.h).max(0.0));
-                metrics = render_member_peek_body(scene, pal, measurer, data, rest, now_ms, diff_state);
-            }
             scene.pop_clip();
-            let _ = INSPECTOR_MAX_W;
+            return metrics;
+        }
+        RightStageMode::MemberPeek { session_uid } => {
+            let top = diff_state.team_state.map_or(body.y, |state| {
+                crate::team_tab::preview_header(scene, pal, measurer, state, session_uid, body,
+                    if diff_state.reduced_motion { 0 } else { now_ms })
+            });
+            let metrics = peek.map_or_else(RightStageMetrics::default, |data| {
+                let rest = Rect::new(body.x, top, body.w, (body.bottom() - top).max(0.0));
+                render_member_peek_body(scene, pal, measurer, data, rest, now_ms, diff_state)
+            });
+            scene.pop_clip();
             return metrics;
         }
         RightStageMode::Changes => {
+            if let Some(state) = diff_state.team_state {
+                let metrics = crate::team_tab::changes(scene, pal, measurer, state, body, diff_state.scroll_y);
+                scene.pop_clip();
+                return metrics;
+            }
             let changes_body = if changes_subbar {
                 let sub = Rect::new(body.x, body.y, body.w, 40.0);
                 let sy = sub.y + 20.0;
@@ -757,121 +711,28 @@ fn render_member_peek_body(
     let pw = (body.w - 33.0).max(180.0);
     let start_y = body.y + 10.0 - diff_state.scroll_y;
     let mut y = start_y;
-    let ui_tm = TypeRole::Ui.metrics();
-    let mono_tm = TypeRole::Mono.metrics();
-    let meta_tm = TypeRole::mono_meta();
-
-    if let Some(read_sum) = &data.read_summary {
-        let srow = Rect::new(px, y, pw, 28.0);
-        let rcy = srow.y + 14.0;
-        scene.icon(IconId::ChevRight, Rect::new(px, rcy - 7.0, 12.0, 12.0), pal.fg3, ICON_STROKE);
-        scene.icon(IconId::File, Rect::new(px + 18.0, rcy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-        scene.text(
-            px + 40.0,
-            rcy - ui_tm.line_height * 0.5,
-            read_sum,
-            pal.fg2,
-            ui_tm.size,
-            ui_tm.line_height,
-            false,
-            FontWeight::Regular,
-            false,
-            Some(pw - 90.0),
-        );
-        if let Some(el) = &data.read_elapsed {
-            let ew = measurer.measure_width(el, meta_tm.size, true);
-            scene.text(
-                srow.right() - ew,
-                rcy - meta_tm.line_height * 0.5,
-                el,
-                pal.fg3,
-                meta_tm.size,
-                meta_tm.line_height,
-                true,
-                FontWeight::Regular,
-                false,
-                None,
-            );
-        }
-        y += 38.0;
-    }
-
-    if let Some(cmd) = &data.bash_cmd {
-        let head_h = 34.0;
-        let visible_tail = data.bash_tail.len().min(5);
-        let tail_h = if visible_tail == 0 {
-            0.0
-        } else {
-            13.0 + (visible_tail as f32) * 20.0
-        };
-        let card = Rect::new(px, y, pw, head_h + tail_h + 2.0);
+    if let Some(activity) = &data.activity {
+        let card = Rect::new(px, y, pw, 34.0);
         scene.fill_rect(card, pal.bg1, R_CARD);
         scene.stroke_rect(card, pal.line, 1.0, R_CARD, false);
-        let ch_cy = card.y + head_h * 0.5 + 1.0;
-        scene.icon(
-            IconId::Terminal,
-            Rect::new(card.x + 12.0, ch_cy - 8.0, 16.0, 16.0),
-            pal.fg2,
-            ICON_STROKE,
-        );
-        scene.text(
-            card.x + 36.0,
-            ch_cy - mono_tm.line_height * 0.5,
-            cmd,
-            pal.fg1,
-            mono_tm.size,
-            mono_tm.line_height,
-            true,
-            FontWeight::Regular,
-            false,
-            Some((pw - 110.0).max(40.0)),
-        );
-        if let Some(el) = &data.bash_elapsed {
-            let ew = measurer.measure_width(el, meta_tm.size, true);
-            let el_x = card.right() - 10.0 - ew;
-            scene.text(
-                el_x,
-                ch_cy - meta_tm.line_height * 0.5,
-                el,
-                pal.fg3,
-                meta_tm.size,
-                meta_tm.line_height,
-                true,
-                FontWeight::Regular,
-                false,
-                None,
-            );
-            if data.bash_running {
-                let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
-                scene.spinner(el_x - 16.0, ch_cy, 5.0, pal.accent, phase);
-            }
-        } else if data.bash_running {
-            let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
-            scene.spinner(card.right() - 16.0, ch_cy, 5.0, pal.accent, phase);
-        }
-        if tail_h > 0.0 {
-            let tail_rect = Rect::new(card.x + 1.0, card.y + head_h + 1.0, card.w - 2.0, tail_h);
-            scene.fill_rect(tail_rect, pal.well, 0.0);
-            scene.line(card.x, card.y + head_h + 1.0, card.right(), card.y + head_h + 1.0, pal.line, 1.0);
-            let start = data.bash_tail.len().saturating_sub(5);
-            for (idx, line) in data.bash_tail[start..].iter().enumerate() {
-                let ly = card.y + head_h + 7.5 + (idx as f32) * 20.0;
-                let clipped = truncate_end(measurer, line, mono_tm.size, true, pw - 26.0);
-                scene.text(
-                    card.x + 13.0,
-                    ly,
-                    clipped,
-                    pal.fg2,
-                    mono_tm.size,
-                    mono_tm.line_height,
-                    true,
-                    FontWeight::Regular,
-                    false,
-                    Some(pw - 26.0),
-                );
-            }
-        }
+        let cy = card.y + 17.0;
+        scene.icon(IconId::Terminal, Rect::new(px + 12.0, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
+        let ms = diff_state.wall_ms.saturating_sub(activity.started_ms).max(0);
+        let elapsed = if ms >= 10_000 { crate::stream::format_duration_ms(ms as u64) } else { String::new() };
+        let right = card.right() - 14.0;
+        let ew = measurer.measure_width(&elapsed, 11.0, true);
+        let summary_w = (pw - 72.0 - ew).max(20.0);
+        let summary = truncate_end(measurer, &activity.summary, 12.0, true, summary_w);
+        crate::team_feed::label(scene, Rect::new(px + 36.0, cy - 9.0, summary_w, 18.0), &summary, pal.fg1, 12.0, true, false);
+        crate::team_feed::label(scene, Rect::new(right - ew, cy - 9.0, ew + 1.0, 18.0), &elapsed, pal.fg3, 11.0, true, false);
+        let phase = if diff_state.reduced_motion { 0.0 } else { (now_ms % 900) as f32 * 0.4 };
+        scene.spinner(right - ew - 12.0, cy, 5.0, pal.accent, phase);
         y += card.h + 10.0;
+    }
+
+    if data.activity.is_none() && data.files.is_empty() {
+        crate::team_feed::label(scene, Rect::new(px, y, pw, 20.0), "No changes yet", pal.fg3, 13.0, false, false);
+        y += 24.0;
     }
 
     let default_open = data.files.len() <= 3;
@@ -1735,7 +1596,7 @@ fn render_tabs(
     let tabs: Vec<(&str, &str)> = TABS
         .iter()
         .copied()
-        .filter(|(id, _)| *id != "team" || has_team)
+        .filter(|(id, _)| if has_team { matches!(*id, "team" | "changes") } else { *id != "team" })
         .collect();
     let avail = (right - (left - 8.0)).max(0.0);
 
@@ -1877,66 +1738,6 @@ fn render_trail_body(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn
             hit(scene, r, a, p);
         }
         y += row_h;
-    }
-}
-
-fn render_team_body(
-    scene: &mut SceneBuilder,
-    pal: &Palette2026,
-    measurer: &dyn TextMeasurer,
-    members: &[crate::stream::BentoAgentCard],
-    body: Rect,
-) {
-    let ui_tm = TypeRole::Ui.metrics();
-    let meta_tm = TypeRole::mono_meta();
-    let mut y = body.y + 10.0;
-    if members.is_empty() {
-        scene.text(body.x + 16.0, y + 6.0, "No team in this session", pal.fg3, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-        let label = "Start a team";
-        let w = 22.0 + 20.0 + measurer.measure_width(label, ui_tm.size, false);
-        let b = Rect::new(body.x + 16.0, y + 36.0, w, 28.0);
-        let motion = scene.motion("team:open_create");
-        scene.fill_rect(b, if motion.hover > 0.0 { pal.hover } else { pal.raised }, R_CHIP);
-        scene.stroke_rect(b, pal.line2, 1.0, R_CHIP, false);
-        scene.mark_hit_styled("team:open_create");
-        scene.icon(IconId::Team, Rect::new(b.x + 10.0, b.y + 6.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-        scene.text(b.x + 32.0, b.y + 5.0, label, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-        hit(scene, b, "team:open_create", "");
-        return;
-    }
-    for m in members {
-        let r = Rect::new(body.x + 8.0, y, body.w - 16.0, 48.0);
-        let hit_id = format!("team:peek:{}", m.session_uid);
-        let motion = scene.motion(&hit_id);
-        if m.selected {
-            scene.fill_rect(r, pal.sel, R_CHIP);
-        } else if motion.hover > 0.0 {
-            scene.fill_rect(r, pal.hover.faded(motion.hover), R_CHIP);
-        }
-        scene.mark_hit_styled(&hit_id);
-        let cy = r.y + 16.0;
-        let dot = if m.needs_approval { pal.amber_dot } else if m.running { pal.accent } else { pal.fg3 };
-        scene.fill_rect(Rect::new(r.x + 10.0, cy - 3.5, 7.0, 7.0), dot, 3.5);
-        let mut x = r.x + 26.0;
-        scene.text(x, cy - ui_tm.line_height * 0.5, &m.name, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
-        x += measurer.measure_weighted(&m.name, ui_tm.size, false, FontWeight::Medium) + 8.0;
-        if m.is_lead {
-            let w = measurer.measure_width("lead", meta_tm.size, true) + 10.0;
-            let chip = Rect::new(x, cy - 9.0, w, 18.0);
-            scene.fill_rect(chip, pal.sel, 4.0);
-            scene.text(chip.x + 5.0, cy - meta_tm.line_height * 0.5, "lead", pal.fg2, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
-        }
-        let tw = measurer.measure_width(&m.tokens_label, meta_tm.size, true);
-        scene.text(r.right() - 10.0 - tw, cy - meta_tm.line_height * 0.5, &m.tokens_label, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
-        // Second line: what the member does, and its context gauge.
-        let ly = r.y + 32.0;
-        let gauge = Rect::new(r.right() - 70.0, ly - 1.5, 60.0, 3.0);
-        scene.fill_rect(gauge, pal.line, 1.5);
-        scene.fill_rect(Rect::new(gauge.x, gauge.y, gauge.w * m.context_fraction, gauge.h), if m.context_fraction > m.handoff_fraction { pal.amber } else { pal.fg3 }, 1.5);
-        let act = truncate_end(measurer, &m.action_text, ui_tm.size, false, (gauge.x - 12.0 - (r.x + 26.0)).max(20.0));
-        scene.text(r.x + 26.0, ly - ui_tm.line_height * 0.5, act, pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-        hit(scene, r, "team:peek", m.session_uid.as_str());
-        y += 52.0;
     }
 }
 

@@ -1,0 +1,784 @@
+use vf_gpui::layout::Rect;
+use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, LayerId, SceneBuilder};
+use vf_gpui::text::TextMeasurer;
+use vf_gpui::theme::Color;
+use vf_harness_proto::team::TeamPatchState;
+
+use crate::app::team::TeamState;
+use crate::bridge::team::{BentoAgentCard, MemberShape, build_agent};
+use crate::inspector::RightStageMetrics;
+use crate::team_feed::label;
+use crate::team_strip::{CONFLICT, activity, gauge, shape, stats};
+use crate::tokens::{Palette2026, RectExt, truncate_end};
+use crate::ui::{block_hits, format_clock, hit, hit_with_tooltip, inert_with_tooltip};
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measure: &dyn TextMeasurer,
+    team: &TeamState,
+    cards: &[BentoAgentCard],
+    body: Rect,
+    scroll: f32,
+    narrow: bool,
+    now_ms: u64,
+    wall_ms: i64,
+    clock_offset_ms: i64,
+) -> RightStageMetrics {
+    let x = body.x + 8.0;
+    let width = body.w - 16.0;
+    let start = body.y + 8.0 - scroll;
+    let mut y = start;
+    let row_h = if narrow { 56.0 } else { 48.0 };
+    for card in cards {
+        let row = Rect::new(x, y, width, row_h);
+        let id = format!("team:peek:{}", card.session_uid);
+        let show_buttons = narrow
+            || scene.motion(&id).hover > 0.0
+            || scene
+                .motion(&format!("team:message:{}", card.session_uid))
+                .hover
+                > 0.0
+            || scene
+                .motion(&format!("team:stop_member:{}", card.session_uid))
+                .hover
+                > 0.0;
+        if show_buttons && !narrow {
+            scene.fill_rect(row, pal.hover, 6.0);
+        }
+        scene.mark_hit_styled(&id);
+        hit(scene, row, "team:peek", &card.session_uid);
+        shape(scene, pal, card.shape, x + 8.0, y + 10.0, now_ms);
+        let title_x = x + 26.0;
+        let title_width = (width - 26.0 - 108.0).max(35.0);
+        let name = truncate_end(measure, &card.name, 13.0, false, title_width);
+        label(
+            scene,
+            Rect::new(title_x, y + 7.0, title_width, 18.0),
+            &name,
+            pal.fg1,
+            13.0,
+            false,
+            true,
+        );
+        if card.is_lead {
+            let tag_x =
+                title_x + measure.measure_weighted(&name, 13.0, false, FontWeight::Medium) + 6.0;
+            scene.fill_rect(Rect::new(tag_x, y + 7.0, 33.0, 18.0), pal.sel, 4.0);
+            label(
+                scene,
+                Rect::new(tag_x + 4.0, y + 7.0, 29.0, 18.0),
+                "lead",
+                pal.fg2,
+                11.0,
+                true,
+                false,
+            );
+        }
+        if show_buttons && !team.snapshot.archived {
+            let right = row.right() - 5.0;
+            let size = if narrow { 44.0 } else { 22.0 };
+            let top = y + if narrow { 4.0 } else { 5.0 };
+            action_icon(
+                scene,
+                pal,
+                Rect::new(right - size, top, size, size),
+                IconId::Chat,
+                "team:message",
+                &card.session_uid,
+                "Message",
+                pal.fg2,
+            );
+            if card.running {
+                action_icon(
+                    scene,
+                    pal,
+                    Rect::new(right - 2.0 * size - 4.0, top, size, size),
+                    IconId::Stop,
+                    "team:stop_member",
+                    &card.session_uid,
+                    "Stop",
+                    pal.fg2,
+                );
+            }
+        } else {
+            stats(scene, pal, measure, card, row.right() - 11.0, y + 8.0);
+        }
+        gauge(
+            scene,
+            pal,
+            card,
+            Rect::new(row.right() - 71.0, y + if narrow { 47.0 } else { 34.0 }, 60.0, 3.0),
+        );
+        activity(
+            scene,
+            pal,
+            measure,
+            card,
+            Rect::new(title_x, y + 27.0, width - 108.0, 16.0),
+            wall_ms,
+            false,
+        );
+        y += row_h;
+    }
+    let retired: Vec<_> = team
+        .snapshot
+        .members
+        .iter()
+        .filter(|m| m.status == "exited")
+        .collect();
+    if !retired.is_empty() {
+        group(
+            scene,
+            pal,
+            measure,
+            Rect::new(x, y, width, 28.0),
+            "Retired",
+            "retired",
+            retired.len(),
+            team.retired_open,
+            false,
+        );
+        y += 28.0;
+        if team.retired_open {
+            for member in retired {
+                let Some(card) = build_agent(team, &member.session, None) else {
+                    continue;
+                };
+                let row = Rect::new(x, y, width, 32.0);
+                shape(scene, pal, MemberShape::Retired, x + 8.0, y + 10.0, now_ms);
+                label(
+                    scene,
+                    Rect::new(x + 26.0, y + 7.0, width - 105.0, 18.0),
+                    &card.name,
+                    pal.fg2,
+                    13.0,
+                    false,
+                    false,
+                );
+                if card.patch_state == TeamPatchState::Applied {
+                    stats(scene, pal, measure, &card, row.right() - 11.0, y + 8.0);
+                }
+                hit(scene, row, "team:peek", &card.session_uid);
+                y += 32.0;
+            }
+        }
+    }
+    if !team.snapshot.activity.is_empty() {
+        group(
+            scene,
+            pal,
+            measure,
+            Rect::new(x, y, width, 28.0),
+            "Activity",
+            "activity",
+            team.snapshot.activity.len(),
+            team.activity_open,
+            !team.activity_open && team.activity_read < team.snapshot.activity.len(),
+        );
+        y += 28.0;
+        if team.activity_open {
+            for post in &team.snapshot.activity {
+                let row = Rect::new(x, y, width, 30.0);
+                let from = post
+                    .from
+                    .as_deref()
+                    .map_or_else(|| "You".to_owned(), |uid| team.recipient_label(uid));
+                let to = post
+                    .to
+                    .split(',')
+                    .map(|uid| team.recipient_label(uid.trim()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let from = truncate_end(measure, &from, 13.0, false, width * 0.23);
+                let to = truncate_end(measure, &to, 13.0, false, width * 0.23);
+                let prefix_x = x + 10.0;
+                let title_y = y + 6.0;
+                label(
+                    scene,
+                    Rect::new(prefix_x, title_y, width * 0.25, 18.0),
+                    &from,
+                    pal.fg1,
+                    13.0,
+                    false,
+                    true,
+                );
+                let icon_x = prefix_x
+                    + measure.measure_weighted(&from, 13.0, false, FontWeight::Medium)
+                    + 4.0;
+                let icon = if post.kind.as_deref() == Some("handoff") {
+                    IconId::Handoff
+                } else {
+                    IconId::ChevRight
+                };
+                scene.icon(
+                    icon,
+                    Rect::new(icon_x, y + 9.0, 12.0, 12.0),
+                    pal.fg3,
+                    ICON_STROKE,
+                );
+                let to_x = icon_x + 15.0;
+                label(
+                    scene,
+                    Rect::new(to_x, title_y, width * 0.25, 18.0),
+                    &to,
+                    pal.fg2,
+                    13.0,
+                    false,
+                    false,
+                );
+                let text_x = to_x + measure.measure_width(&to, 13.0, false) + 8.0;
+                let time_x = row.right() - 44.0;
+                let text_w = (time_x - text_x - 6.0).max(0.0);
+                let preview = truncate_end(
+                    measure,
+                    post.body.lines().next().unwrap_or(""),
+                    13.0,
+                    false,
+                    text_w,
+                );
+                label(
+                    scene,
+                    Rect::new(text_x, title_y, text_w, 18.0),
+                    &preview,
+                    pal.fg2,
+                    13.0,
+                    false,
+                    false,
+                );
+                label(
+                    scene,
+                    Rect::new(time_x, title_y, 37.0, 18.0),
+                    &format_clock(post.created_ms.saturating_add(clock_offset_ms).max(0) as u64),
+                    pal.fg3,
+                    11.0,
+                    true,
+                    false,
+                );
+                hit(scene, row, "team:activity", post.message.to_string());
+                y += row.h;
+                if team.activity_expanded.contains(&post.message) {
+                    let lines = measure.wrap_lines(&post.body, width - 20.0, 13.0, false);
+                    for line in lines.iter().take(8) {
+                        label(
+                            scene,
+                            Rect::new(prefix_x, y, width - 20.0, 18.0),
+                            line,
+                            pal.fg2,
+                            13.0,
+                            false,
+                            false,
+                        );
+                        y += 18.0;
+                    }
+                    if lines.len() > 8 {
+                        label(
+                            scene,
+                            Rect::new(prefix_x, y, width - 20.0, 18.0),
+                            &format!("+{} lines", lines.len() - 8),
+                            pal.fg3,
+                            11.0,
+                            true,
+                            false,
+                        );
+                        y += 18.0;
+                    }
+                }
+            }
+        }
+    }
+    RightStageMetrics {
+        max_scroll_y: (y - start + 16.0 - body.h).max(0.0),
+        viewport_h: body.h,
+        ..Default::default()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn group(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measure: &dyn TextMeasurer,
+    row: Rect,
+    title: &str,
+    id: &str,
+    count: usize,
+    open: bool,
+    unread: bool,
+) {
+    let x = row.x + 21.0;
+    if scene.motion(&format!("team:group:{id}")).hover > 0.0 || open {
+        scene.icon(
+            if open {
+                IconId::ChevDown
+            } else {
+                IconId::ChevRight
+            },
+            Rect::new(row.x + 4.0, row.y + 8.0, 12.0, 12.0),
+            pal.fg3,
+            ICON_STROKE,
+        );
+    }
+    label(
+        scene,
+        Rect::new(x, row.y + 6.0, row.w - 21.0, 16.0),
+        title,
+        pal.fg3,
+        11.0,
+        false,
+        true,
+    );
+    let count_x = x + measure.measure_weighted(title, 11.0, false, FontWeight::Medium) + 8.0;
+    let count = count.to_string();
+    label(
+        scene,
+        Rect::new(count_x, row.y + 6.0, 32.0, 16.0),
+        &count,
+        pal.fg3,
+        11.0,
+        true,
+        false,
+    );
+    if unread {
+        let dot_x = count_x + measure.measure_width(&count, 11.0, true) + 7.0;
+        scene.fill_rect(Rect::new(dot_x, row.y + 11.0, 6.0, 6.0), pal.fg2, 3.0);
+    }
+    hit(scene, row, "team:group", id);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn action_icon(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    rect: Rect,
+    icon: IconId,
+    action: &str,
+    uid: &str,
+    text: &str,
+    color: Color,
+) {
+    let id = format!("{action}:{uid}");
+    let hovered = scene.motion(&id).hover;
+    if hovered > 0.0 {
+        scene.fill_rect(rect, pal.hover.faded(hovered), 6.0);
+    }
+    scene.mark_hit_styled(&id);
+    scene.icon(
+        icon,
+        Rect::new(
+            rect.x + (rect.w - 16.0) * 0.5,
+            rect.y + (rect.h - 16.0) * 0.5,
+            16.0,
+            16.0,
+        ),
+        color,
+        ICON_STROKE,
+    );
+    hit_with_tooltip(scene, rect, action, uid, text, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn preview_header(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measure: &dyn TextMeasurer,
+    team: &TeamState,
+    uid: &str,
+    body: Rect,
+    now_ms: u64,
+) -> f32 {
+    let Some(card) = build_agent(team, uid, None) else {
+        return body.y;
+    };
+    let retired = card.shape == MemberShape::Retired;
+    let narrow = body.w < 480.0;
+    let title = Rect::new(body.x, body.y, body.w, 34.0);
+    let center = title.y + 17.0;
+    action_icon(
+        scene,
+        pal,
+        Rect::new(title.x + 7.0, center - 14.0, 28.0, 28.0),
+        IconId::ChevLeft,
+        "inspector:tab",
+        "team",
+        "Team",
+        pal.fg2,
+    );
+    let mut rx = title.right() - 8.0;
+    let has_patch = card.has_copy && card.diff_stats.files > 0;
+    let subbar = narrow && has_patch;
+    let mut patch_right = if subbar { title.right() - 8.0 } else { rx };
+    let patch_y = if subbar {
+        title.bottom() + 20.0
+    } else {
+        center
+    };
+    if !retired && !team.snapshot.archived {
+        if card.patch_state == TeamPatchState::Conflict {
+            patch_right -= 31.0;
+            action_icon(
+                scene,
+                pal,
+                Rect::new(patch_right, patch_y - 14.0, 28.0, 28.0),
+                IconId::Warning,
+                "team:apply_patch",
+                uid,
+                CONFLICT,
+                pal.amber,
+            );
+        } else if card.patch_state == TeamPatchState::Pending {
+            patch_right -= 57.0;
+            button(
+                scene,
+                pal,
+                Rect::new(patch_right, patch_y - 12.0, 54.0, 24.0),
+                "Apply",
+                "team:apply_patch",
+                uid,
+                true,
+                true,
+            );
+        }
+    }
+    if has_patch {
+        patch_right -= 28.0;
+        action_icon(
+            scene,
+            pal,
+            Rect::new(patch_right, patch_y - 14.0, 28.0, 28.0),
+            IconId::Copy,
+            "team:copy_patch",
+            uid,
+            "Copy patch",
+            pal.fg2,
+        );
+    }
+    if !subbar {
+        rx = patch_right;
+    }
+    if !retired && !team.snapshot.archived {
+        if !card.is_lead {
+            rx -= 31.0;
+            let retire = Rect::new(rx, center - 14.0, 28.0, 28.0);
+            if team
+                .snapshot
+                .members
+                .iter()
+                .any(|m| m.session == uid && m.run.is_some())
+            {
+                scene.icon(
+                    IconId::Logout,
+                    Rect::new(rx + 6.0, center - 8.0, 16.0, 16.0),
+                    pal.fg2.faded(0.4),
+                    ICON_STROKE,
+                );
+                inert_with_tooltip(
+                    scene,
+                    retire,
+                    "team:retire_running",
+                    "team:delivery",
+                    "Running",
+                );
+            } else {
+                action_icon(
+                    scene,
+                    pal,
+                    retire,
+                    IconId::Logout,
+                    "team:retire",
+                    uid,
+                    "Retire",
+                    pal.fg2,
+                );
+            }
+        }
+        rx -= 28.0;
+        action_icon(
+            scene,
+            pal,
+            Rect::new(rx, center - 14.0, 28.0, 28.0),
+            IconId::Chat,
+            "team:message",
+            uid,
+            "Message",
+            pal.fg2,
+        );
+    }
+    let name_x = title.x + 42.0;
+    let name_w = (rx - name_x - 20.0).max(20.0);
+    let name = truncate_end(measure, &card.name, 13.0, false, name_w);
+    label(
+        scene,
+        Rect::new(name_x, center - 9.0, name_w, 18.0),
+        &name,
+        pal.fg1,
+        13.0,
+        false,
+        true,
+    );
+    shape(
+        scene,
+        pal,
+        card.shape,
+        name_x + measure.measure_weighted(&name, 13.0, false, FontWeight::Medium) + 6.0,
+        center - 6.0,
+        now_ms,
+    );
+    scene.fill_rect(
+        Rect::new(title.x, title.bottom() - 1.0, title.w, 1.0),
+        pal.line,
+        0.0,
+    );
+    if subbar {
+        scene.fill_rect(
+            Rect::new(title.x, title.bottom() + 39.0, title.w, 1.0),
+            pal.line,
+            0.0,
+        );
+    }
+    title.bottom() + if subbar { 40.0 } else { 0.0 }
+}
+
+pub(crate) fn changes(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measure: &dyn TextMeasurer,
+    team: &TeamState,
+    body: Rect,
+    scroll: f32,
+) -> RightStageMetrics {
+    let start = body.y + 8.0 - scroll;
+    let mut y = start;
+    for member in &team.snapshot.members {
+        let mut files = team
+            .snapshot
+            .changes
+            .iter()
+            .filter(|file| file.session.as_deref() == Some(&member.session))
+            .peekable();
+        if files.peek().is_none() {
+            continue;
+        }
+        let Some(card) = build_agent(team, &member.session, None) else {
+            continue;
+        };
+        label(
+            scene,
+            Rect::new(body.x + 16.0, y + 5.0, body.w - 116.0, 20.0),
+            &card.name,
+            pal.fg1,
+            13.0,
+            false,
+            true,
+        );
+        stats(scene, pal, measure, &card, body.right() - 14.0, y + 5.0);
+        y += 28.0;
+        for file in files {
+            let row = Rect::new(body.x + 12.0, y, body.w - 24.0, 30.0);
+            scene.icon(
+                IconId::File,
+                Rect::new(row.x + 6.0, y + 8.0, 14.0, 14.0),
+                pal.fg2,
+                ICON_STROKE,
+            );
+            let path = truncate_end(measure, &file.path, 12.0, true, row.w - 30.0);
+            label(
+                scene,
+                Rect::new(row.x + 26.0, y + 6.0, row.w - 30.0, 18.0),
+                &path,
+                pal.fg2,
+                12.0,
+                true,
+                false,
+            );
+            hit(scene, row, "team:peek", &member.session);
+            y += row.h;
+        }
+    }
+    RightStageMetrics {
+        max_scroll_y: (y - start + 16.0 - body.h).max(0.0),
+        viewport_h: body.h,
+        ..Default::default()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn button(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    rect: Rect,
+    text: &str,
+    action: &str,
+    payload: &str,
+    primary: bool,
+    enabled: bool,
+) {
+    let fg = if !enabled {
+        pal.fg3
+    } else if primary {
+        Color::rgb(255, 255, 255)
+    } else {
+        pal.fg1
+    };
+    let bg = if primary && enabled {
+        pal.accent_bg
+    } else {
+        pal.bg2
+    };
+    scene.fill_rect(rect, bg, 6.0);
+    scene.label(
+        rect,
+        text,
+        fg,
+        13.0,
+        false,
+        FontWeight::Medium,
+        vf_gpui::scene::TextAlign::Center,
+    );
+    if enabled {
+        hit(scene, rect, action, payload);
+    }
+}
+
+pub(crate) fn confirmation(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measure: &dyn TextMeasurer,
+    viewport: Rect,
+    retire: Option<&crate::app::RetireMember>,
+    archive: Option<&crate::app::ArchiveTeam>,
+    keys: crate::ui::Keycaps,
+) {
+    let previous = scene.layer();
+    scene.set_layer(LayerId::Overlay);
+    scene.fill_rect(viewport, pal.scrim, 0.0);
+    block_hits(scene, viewport, "dialog:surface");
+    let width = viewport.w.min(592.0) - 32.0;
+    let (title, message) = if let Some(retire) = retire {
+        let count = retire.files;
+        let noun = if count == 1 { "file" } else { "files" };
+        let verb = if count == 1 { "is" } else { "are" };
+        let explanation = if retire.conflict {
+            let verb = if count == 1 { "overlaps" } else { "overlap" };
+            format!("{count} {noun} {verb} another member's changes.")
+        } else {
+            format!("{count} {noun} {verb} not applied.")
+        };
+        (
+            format!("Retire {}?", retire.name),
+            retire.error.clone().unwrap_or(explanation),
+        )
+    } else if let Some(archive) = archive {
+        let mut clauses = Vec::new();
+        if !archive.targets.is_empty() {
+            let count = archive.targets.len();
+            let noun = if count == 1 { "member" } else { "members" };
+            clauses.push(format!("Stops {count} running {noun}."));
+        }
+        if archive.files > 0 {
+            let noun = if archive.files == 1 { "file" } else { "files" };
+            clauses.push(format!("Discards {} unapplied {noun}.", archive.files));
+        }
+        ("Archive team?".to_owned(), clauses.join(" "))
+    } else {
+        scene.set_layer(previous);
+        return;
+    };
+    let lines = measure.wrap_lines(&message, width - 40.0, 13.0, false);
+    let h = 97.0 + lines.len() as f32 * 18.0;
+    let card = Rect::new((viewport.w - width) * 0.5, (viewport.h - h) * 0.5, width, h);
+    scene.shadow(card, 12.0, 12.0, 32.0, pal.shadow_float);
+    scene.fill_rect(card, pal.raised, 12.0);
+    scene.stroke_rect(card, pal.line2, 1.0, 12.0, false);
+    label(
+        scene,
+        Rect::new(card.x + 20.0, card.y + 16.0, width - 40.0, 22.0),
+        &title,
+        pal.fg1,
+        15.0,
+        false,
+        true,
+    );
+    for (i, line) in lines.iter().enumerate() {
+        label(
+            scene,
+            Rect::new(
+                card.x + 20.0,
+                card.y + 44.0 + i as f32 * 18.0,
+                width - 40.0,
+                18.0,
+            ),
+            line,
+            pal.fg2,
+            13.0,
+            false,
+            false,
+        );
+    }
+    let y = card.bottom() - 42.0;
+    let mut right = card.right() - 14.0;
+    if let Some(retire) = retire {
+        let cap = keys.chord("Mod+Enter");
+        let text = if width < 380.0 {
+            "Apply and retire".to_owned()
+        } else {
+            format!("Apply and retire  {cap}")
+        };
+        let wide = measure.measure_width(&text, 13.0, false) + 16.0;
+        right -= wide;
+        button(
+            scene,
+            pal,
+            Rect::new(right, y, wide, 28.0),
+            &text,
+            "team:retire_apply",
+            "",
+            true,
+            !retire.conflict && !retire.pending,
+        );
+        right -= 134.0;
+        button(
+            scene,
+            pal,
+            Rect::new(right, y, 128.0, 28.0),
+            "Discard and retire",
+            "team:retire_discard",
+            "",
+            false,
+            !retire.pending,
+        );
+    } else if let Some(archive) = archive {
+        let text = if archive.files > 0 {
+            "Discard and archive"
+        } else {
+            "Archive"
+        };
+        let w = measure.measure_width(text, 13.0, false) + 22.0;
+        right -= w;
+        button(
+            scene,
+            pal,
+            Rect::new(right, y, w, 28.0),
+            text,
+            "team:archive_confirm",
+            "",
+            true,
+            true,
+        );
+    }
+    right -= 72.0;
+    let cancel = Rect::new(right, y, 66.0, 28.0);
+    button(
+        scene,
+        pal,
+        cancel,
+        "Cancel",
+        "team:confirm_cancel",
+        "",
+        false,
+        true,
+    );
+    scene.stroke_rect(cancel, pal.line3, 1.0, 6.0, false);
+    scene.set_layer(previous);
+}

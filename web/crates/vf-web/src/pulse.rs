@@ -51,11 +51,9 @@ pub enum PulseState {
     },
     TeamRunning {
         running_count: usize,
-        tok_s: f32,
-        sparkline: Vec<f32>,
         lanes_active: usize,
         lanes_total: usize,
-        total_tok_k: f32,
+        total_tok: u64,
         elapsed_s: u32,
     },
 }
@@ -502,25 +500,15 @@ pub fn render_pulse_bar(
         }
         PulseState::TeamRunning {
             running_count,
-            tok_s,
-            sparkline,
             lanes_active,
             lanes_total,
-            total_tok_k,
+            total_tok,
             elapsed_s,
         } => {
             let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
             row.left_spinner_box(scene, SPINNER_BOX, SPINNER_R, pal.accent, phase, None);
             let title = format!("{running_count} running");
             row.left_text(scene, measurer, &title, pal.fg1, 12.0, ui_tm.line_height, false, FontWeight::Medium, Some(PULSE_PH_GAP));
-            let tps_num = format!("{tok_s:.1}");
-            row.left_text(scene, measurer, &tps_num, pal.fg1, 13.0, mono_tm.line_height, true, FontWeight::Semibold, if narrow { Some(9.0) } else { None });
-            row.left_text(scene, measurer, "tok/s", pal.fg3, 12.0, mono_tm.line_height, false, FontWeight::Regular, Some(3.5));
-            if !sparkline.is_empty() {
-                let sx = row.alloc_left(64.0, if narrow { Some(9.0) } else { Some(14.0) });
-                draw_sparkline(scene, Rect::new(sx, cy - 5.0, 64.0, 14.0), sparkline, pal.accent);
-            }
-
             let mins = elapsed_s / 60;
             let secs = elapsed_s % 60;
             let el_s = if mins > 0 {
@@ -529,18 +517,19 @@ pub fn render_pulse_bar(
                 format!("{secs}s")
             };
             let lanes_val = format!("{lanes_active}/{lanes_total}");
-            let tok_val = format!("{total_tok_k:.0}k");
+            let tok_val = crate::bridge::format_ctx_short(*total_tok);
+            let mut metrics = vec![(Some("lanes"), lanes_val.as_str())];
+            if *total_tok > 0 {
+                metrics.push((Some("tok"), tok_val.as_str()));
+            }
+            metrics.push((None, el_s.as_str()));
             draw_right_metric_pairs(
                 scene,
                 pal,
                 measurer,
                 rx,
                 cy,
-                &[
-                    (Some("lanes"), &lanes_val),
-                    (Some("tok"), &tok_val),
-                    (None, &el_s),
-                ],
+                &metrics,
             );
         }
     }

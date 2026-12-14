@@ -80,7 +80,8 @@ function installFixtureClock(clockMs, spinnerPhase) {
   performance.now = () => now;
   const animationFrame = window.requestAnimationFrame.bind(window);
   window.requestAnimationFrame = callback => animationFrame(() => callback(now));
-  const wallTimeOrigin = Date.UTC(2025, 0, 1);
+  const defaultWallOrigin = Date.UTC(2025, 0, 1);
+  let wallTimeOrigin = defaultWallOrigin;
   const wallNow = () => wallTimeOrigin + now;
   globalThis.Date = new Proxy(Date, {
     apply: target => new target(wallNow()).toString(),
@@ -91,8 +92,9 @@ function installFixtureClock(clockMs, spinnerPhase) {
     now += ms;
     window.dispatchEvent(new Event("resize"));
   };
-  globalThis.resetFixtureClock = (ms = clockMs) => {
+  globalThis.resetFixtureClock = (ms = clockMs, origin = defaultWallOrigin) => {
     now = ms;
+    wallTimeOrigin = origin;
   };
   const parse = JSON.parse;
   JSON.parse = function (...args) {

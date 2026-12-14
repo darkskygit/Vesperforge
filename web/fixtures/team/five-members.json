@@ -1,0 +1,305 @@
+{
+  "activity": [
+    {
+      "allow_custom": false,
+      "answered": false,
+      "body": "Review rollout item 1",
+      "created_ms": 1781532002000,
+      "deliveries": [
+        {
+          "reason": null,
+          "status": "picked_up",
+          "to": "s-gallery-1"
+        }
+      ],
+      "from": "s-gallery-0",
+      "from_team": null,
+      "kind": null,
+      "message": 2,
+      "multiple": false,
+      "needs_reply": false,
+      "reply_to": null,
+      "to": "s-gallery-1"
+    },
+    {
+      "allow_custom": false,
+      "answered": false,
+      "body": "Review rollout item 2",
+      "created_ms": 1781532003000,
+      "deliveries": [
+        {
+          "reason": null,
+          "status": "picked_up",
+          "to": "s-gallery-2"
+        }
+      ],
+      "from": "s-gallery-0",
+      "from_team": null,
+      "kind": null,
+      "message": 3,
+      "multiple": false,
+      "needs_reply": false,
+      "reply_to": null,
+      "to": "s-gallery-2"
+    },
+    {
+      "allow_custom": false,
+      "answered": false,
+      "body": "Review rollout item 3",
+      "created_ms": 1781532004000,
+      "deliveries": [
+        {
+          "reason": null,
+          "status": "picked_up",
+          "to": "s-gallery-3"
+        }
+      ],
+      "from": "s-gallery-0",
+      "from_team": null,
+      "kind": null,
+      "message": 4,
+      "multiple": false,
+      "needs_reply": false,
+      "reply_to": null,
+      "to": "s-gallery-3"
+    },
+    {
+      "allow_custom": false,
+      "answered": false,
+      "body": "Review rollout item 4",
+      "created_ms": 1781532005000,
+      "deliveries": [
+        {
+          "reason": null,
+          "status": "picked_up",
+          "to": "s-gallery-4"
+        }
+      ],
+      "from": "s-gallery-0",
+      "from_team": null,
+      "kind": null,
+      "message": 5,
+      "multiple": false,
+      "needs_reply": false,
+      "reply_to": null,
+      "to": "s-gallery-4"
+    }
+  ],
+  "allow_full_preset": false,
+  "archived": false,
+  "changes": [
+    {
+      "kind": "added",
+      "member": "worker-1",
+      "path": "checklist.txt",
+      "session": "s-gallery-1"
+    },
+    {
+      "kind": "added",
+      "member": "worker-2",
+      "path": "checklist.txt",
+      "session": "s-gallery-2"
+    }
+  ],
+  "external_leads": [],
+  "last_seq": 0,
+  "lead": "s-gallery-0",
+  "main": [
+    {
+      "allow_custom": false,
+      "answered": false,
+      "body": "Prepare the rollout checklist",
+      "created_ms": 1781532001000,
+      "deliveries": [
+        {
+          "reason": null,
+          "status": "picked_up",
+          "to": "s-gallery-0"
+        }
+      ],
+      "from": null,
+      "from_team": null,
+      "kind": null,
+      "message": 1,
+      "multiple": false,
+      "needs_reply": false,
+      "reply_to": null,
+      "to": "lead",
+      "type": "post"
+    },
+    {
+      "allow_custom": false,
+      "answered": false,
+      "body": "The rollout checklist is in review. Each member owns one part of the release.\n\n### Release checks\n\n- Verify the archive on a clean machine.\n- Compare the bundled model catalog with the signed manifest.\n- Keep the release notes and the migration guide together.\n\nThe package should reach the preview channel first. The release lead can review the results while the other members finish checking the installer.",
+      "created_ms": 1781532006000,
+      "deliveries": [],
+      "from": "s-gallery-0",
+      "from_team": null,
+      "kind": null,
+      "message": 6,
+      "multiple": false,
+      "needs_reply": false,
+      "reply_to": null,
+      "to": "user",
+      "type": "post"
+    },
+    {
+      "allow_custom": false,
+      "answered": false,
+      "body": "Where should we publish the preview notes?",
+      "created_ms": 1781532007000,
+      "deliveries": [],
+      "from": "s-gallery-0",
+      "from_team": null,
+      "kind": null,
+      "message": 7,
+      "multiple": false,
+      "needs_reply": true,
+      "reply_to": null,
+      "to": "user",
+      "type": "post"
+    },
+    {
+      "allow_custom": true,
+      "answered": false,
+      "body": "Which checks should gate the rollout?",
+      "created_ms": 1781532008000,
+      "deliveries": [],
+      "from": "s-gallery-0",
+      "from_team": null,
+      "kind": null,
+      "message": 8,
+      "multiple": true,
+      "needs_reply": true,
+      "options": [
+        {
+          "id": "archive",
+          "label": "Archive checksum"
+        },
+        {
+          "id": "installer",
+          "label": "Installer smoke test"
+        },
+        {
+          "id": "notes",
+          "label": "Release notes review"
+        }
+      ],
+      "reply_to": null,
+      "to": "user",
+      "type": "post"
+    }
+  ],
+  "members": [
+    {
+      "activity": null,
+      "brief_summary": "Prepare the rollout checklist",
+      "context_effective": null,
+      "context_used": 0,
+      "context_window": null,
+      "diff_stats": {
+        "added": 0,
+        "files": 0,
+        "removed": 0
+      },
+      "has_copy": false,
+      "lead": true,
+      "model": null,
+      "name": "",
+      "patch_state": "clean",
+      "role": null,
+      "run": null,
+      "session": "s-gallery-0",
+      "status": "active"
+    },
+    {
+      "activity": null,
+      "brief_summary": "Review rollout item 1",
+      "context_effective": null,
+      "context_used": 0,
+      "context_window": null,
+      "diff_stats": {
+        "added": 2,
+        "files": 1,
+        "removed": 0
+      },
+      "has_copy": true,
+      "lead": false,
+      "model": null,
+      "name": "worker-1",
+      "patch_state": "conflict",
+      "role": "Review release readiness",
+      "run": null,
+      "session": "s-gallery-1",
+      "status": "active"
+    },
+    {
+      "activity": null,
+      "brief_summary": "Review rollout item 2",
+      "context_effective": null,
+      "context_used": 0,
+      "context_window": null,
+      "diff_stats": {
+        "added": 2,
+        "files": 1,
+        "removed": 0
+      },
+      "has_copy": true,
+      "lead": false,
+      "model": null,
+      "name": "worker-2",
+      "patch_state": "conflict",
+      "role": "Review release readiness",
+      "run": null,
+      "session": "s-gallery-2",
+      "status": "active"
+    },
+    {
+      "activity": null,
+      "brief_summary": "Review rollout item 3",
+      "context_effective": null,
+      "context_used": 0,
+      "context_window": null,
+      "diff_stats": {
+        "added": 0,
+        "files": 0,
+        "removed": 0
+      },
+      "has_copy": false,
+      "lead": false,
+      "model": null,
+      "name": "worker-3",
+      "patch_state": "clean",
+      "role": "Review release readiness",
+      "run": null,
+      "session": "s-gallery-3",
+      "status": "active"
+    },
+    {
+      "activity": null,
+      "brief_summary": "Review rollout item 4",
+      "context_effective": null,
+      "context_used": 0,
+      "context_window": null,
+      "diff_stats": {
+        "added": 0,
+        "files": 0,
+        "removed": 0
+      },
+      "has_copy": false,
+      "lead": false,
+      "model": null,
+      "name": "worker-4",
+      "patch_state": "clean",
+      "role": "Review release readiness",
+      "run": null,
+      "session": "s-gallery-4",
+      "status": "active"
+    }
+  ],
+  "name": null,
+  "preset": "workspace_write",
+  "receive_external": true,
+  "team": 1,
+  "wait_for": []
+}

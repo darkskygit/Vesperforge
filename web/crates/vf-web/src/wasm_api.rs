@@ -186,12 +186,45 @@ impl WasmClient {
         self.app.active_team_id().map(|id| id as f64)
     }
 
-    pub fn team_last_seq(&self) -> f64 {
-        self.app.team_last_seq() as f64
+    pub fn activate_team_launchpad(&mut self, session: &str) -> bool {
+        self.app.activate_team_launchpad(session)
     }
 
-    pub fn report_copy_path_error(&mut self, message: &str) {
-        self.app.report_copy_path_error(message);
+    pub fn team_text_only(&self) -> bool {
+        self.app.team_preset().is_some()
+    }
+
+    pub fn fail_team_create(&mut self, op: &str, message: &str) {
+        self.app.fail_team_create(op, message);
+    }
+
+    pub fn settle_team_post(&mut self, team_id: f64, op: &str, committed: Option<f64>, message: Option<String>) {
+        self.app.settle_team_post(team_id as i64, op, committed.map(|id| id as i64), message);
+    }
+
+    pub fn settle_team_retire(&mut self, team_id: f64, session: &str, message: Option<String>) {
+        self.app.settle_team_retire(team_id as i64, session, message);
+    }
+
+    pub fn set_team_activity_open(&mut self, team_id: f64, open: bool) {
+        if let Some(team) = self.app.team.as_mut().filter(|team| team.snapshot.team == team_id as i64) {
+            team.activity_open = open;
+        }
+    }
+
+    pub fn check_archive_team_json(&mut self, snapshot: &str, revision: f64) -> Result<String, JsValue> {
+        let snapshot = serde_json::from_str(snapshot)
+            .map_err(|err| JsValue::from_str(&format!("invalid team snapshot: {err}")))?;
+        let intents = self.app.request_archive_team(snapshot, revision as u64);
+        serde_json::to_string(&intents).map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    pub fn report_team_error(&mut self, message: &str) {
+        self.app.team_error(message);
+    }
+
+    pub fn team_last_seq(&self) -> f64 {
+        self.app.team_last_seq() as f64
     }
 
     pub fn set_team_member_patch(&mut self, team_id: f64, session_uid: &str, ok: bool, body: &str) {
@@ -324,25 +357,10 @@ impl WasmClient {
         self.app.handle_archive_check_error(session_uid, message);
     }
 
-    pub fn set_member_peek_json(
-        &mut self,
-        session_uid: &str,
-        branch_raw: Option<String>,
-        diff_raw: Option<String>,
-    ) -> Result<(), JsValue> {
-        let snap = match branch_raw {
-            Some(raw) if !raw.trim().is_empty() => {
-                serde_json::from_str::<PathSnapshot>(&raw).ok()
-            }
-            _ => None,
-        };
-        let diff = match diff_raw {
-            Some(raw) if !raw.trim().is_empty() => {
-                serde_json::from_str::<vf_harness_proto::workspace::GitDiffView>(&raw).ok()
-            }
-            _ => None,
-        };
-        self.app.set_member_peek_data(session_uid, snap, diff);
+    pub fn set_member_peek_json(&mut self, session_uid: &str, diff_raw: &str) -> Result<(), JsValue> {
+        let diff = serde_json::from_str(diff_raw)
+            .map_err(|err| JsValue::from_str(&format!("invalid member diff: {err}")))?;
+        self.app.set_member_peek_data(session_uid, diff);
         Ok(())
     }
 
@@ -431,6 +449,7 @@ impl WasmClient {
     }
 
     pub fn active_session_uid(&self) -> String {
+        if let Some(team) = &self.app.team { return team.snapshot.lead.clone(); }
         self.app
             .state
             .session
@@ -439,6 +458,7 @@ impl WasmClient {
     }
 
     pub fn active_branch_id(&self) -> String {
+        if self.app.team.is_some() { return "main".to_owned(); }
         self.app
             .state
             .active_branch_id()
@@ -451,6 +471,10 @@ impl WasmClient {
     }
 
     pub fn has_pending_pause_card(&self) -> bool {
+        if let Some(team) = &self.app.team {
+            return !self.app.has_drawer_blocking_overlay() && team.latest_question().is_some();
+        }
+
         self.app.has_pending_pause_card()
     }
 

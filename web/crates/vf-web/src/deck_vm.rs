@@ -13,12 +13,16 @@ pub(crate) fn build_deck_vm(
     is_team: bool,
     is_launchpad: bool,
 ) -> DeckViewModel {
-    let running = !matches!(pulse, PulseState::Idle)
+    let team_launchpad = is_launchpad && app.launchpad_team.is_some();
+    let preset = app.team_preset();
+    let running = if let Some(team) = &app.team {
+        !team.active_local_stop_targets().is_empty()
+    } else { !matches!(pulse, PulseState::Idle)
         || app
             .state
             .active_branch_id()
             .and_then(|b| app.state.active_runs.get(b))
-            .is_some_and(|r| r.phase == RunPhase::Running);
+            .is_some_and(|r| r.phase == RunPhase::Running) };
     let model_name = app
         .state
         .model_selection
@@ -73,8 +77,8 @@ pub(crate) fn build_deck_vm(
             0.60
         }
     });
-    let perm_label = if is_team {
-        "Workspace write".to_owned()
+    let perm_label = if let Some(preset) = preset {
+        preset.label().to_owned()
     } else {
         app.state.permissions.as_ref().map_or_else(
             || "Ask".to_owned(),
@@ -95,8 +99,15 @@ pub(crate) fn build_deck_vm(
         .state
         .active_question()
         .is_some_and(|q| q.question.allow_custom);
-    let placeholder = if is_team {
+    let reply = app.team.as_ref().and_then(|team| team.reply_to.as_ref());
+    let placeholder = if app.team.as_ref().is_some_and(|team| team.snapshot.archived) {
+        String::new()
+    } else if reply.is_some() {
+        "Reply".to_owned()
+    } else if is_team {
         "Direct the team".to_owned()
+    } else if team_launchpad {
+        "Brief the team".to_owned()
     } else if app.ask_other_active || ask_allows_custom {
         "Answer".to_owned()
     } else if app.plan_revising {
@@ -111,6 +122,18 @@ pub(crate) fn build_deck_vm(
 
     let show_model_controls = !app.state.model_catalog_unavailable();
 
+    use crate::deck::SendState;
+    let send = if is_team || team_launchpad {
+        if app.team.as_ref().is_some_and(|team| team.snapshot.archived || team.snapshot.team == 0) {
+            SendState::Empty
+        } else if team_launchpad && app.state.model_selection.is_none() {
+            SendState::Blocked { reason: "No model".to_owned() }
+        } else if input_text.trim().is_empty() || disabled {
+            SendState::Empty
+        } else {
+            SendState::Ready
+        }
+    } else { send_state(app) };
     DeckViewModel {
         pulse,
         keys: crate::ui::Keycaps::new(app.key_router.control_is_mod()),
@@ -118,7 +141,12 @@ pub(crate) fn build_deck_vm(
         placeholder,
         running,
         is_team,
+        team_launchpad,
+        reply_bound: reply.is_some(),
+        wider_project_guards: team_launchpad && app.state.permissions.is_some_and(|p| p.has_wider_project_guards)
+            && preset != Some(crate::app::team::TeamPresetOption::Full),
         recipient_label: is_team.then(|| {
+            if let Some((_, sender)) = reply { return sender.clone(); }
             let picked: Vec<String> = app
                 .team
                 .as_ref()
@@ -130,7 +158,12 @@ pub(crate) fn build_deck_vm(
                         .collect()
                 })
                 .unwrap_or_default();
-            if picked.is_empty() { "@Lead".to_owned() } else { picked.join(" ") }
+            match picked.as_slice() {
+                [] => "@Lead".to_owned(),
+                [one] => one.clone(),
+                [one, two] => format!("{one} {two}"),
+                [one, rest @ ..] => format!("{one} +{}", rest.len()),
+            }
         }),
         model_name,
         model_effort,
@@ -138,17 +171,6 @@ pub(crate) fn build_deck_vm(
         show_model_controls,
         permission_label: perm_label,
         has_session_rules: !app.state.session_rules.is_empty(),
-        external_enabled: {
-            #[cfg(feature = "visual-fixture")]
-            let demo_ext = app.demo.active;
-            #[cfg(not(feature = "visual-fixture"))]
-            let demo_ext = false;
-            demo_ext
-                || app
-                    .team
-                    .as_ref()
-                    .is_some_and(|t| t.snapshot.receive_external)
-        },
         context_fraction: ctx_frac,
         handoff_fraction: handoff_frac,
         context_popover_open: app.composer.usage_popover_open,
@@ -181,7 +203,7 @@ pub(crate) fn build_deck_vm(
             let draft_has_image = draft_attachments(app).iter().any(|a| a.mime.starts_with("image/"));
             crate::bridge::build_model_menu(&app.state, draft_has_image)
         }),
-        send: send_state(app),
+        send,
         drop_target: app.composer.drop_target_active,
     }
 }
@@ -339,16 +361,15 @@ pub(crate) fn build_deck_menu(app: &VfWebApp, is_team: bool, is_launchpad: bool)
     };
     if is_team && app.recipient_menu_open {
         let chips = app.team.as_ref().map(|t| t.recipient_chips()).unwrap_or_default();
-        return Some(DeckMenu {
-            kind: DeckMenuKind::Recipient,
-            items: chips
-                .iter()
-                .map(|c| item(&format!("@{}", c.label), None, c.selected, Some(("team:toggle_recipient", &c.target))))
-                .collect(),
-            session_rules: Vec::new(),
-        });
+        let enabled = app.team.as_ref().is_some_and(|t| t.snapshot.receive_external);
+        let mut items: Vec<_> = chips.iter().map(|c| {
+            item(&format!("@{}", c.label), None, c.selected, Some(("team:toggle_recipient", &c.target)))
+        }).collect();
+        items.push(item("Posts from other teams", None, enabled,
+            Some(("team:toggle_external_inbox", if enabled { "off" } else { "on" }))));
+        return Some(DeckMenu { kind: DeckMenuKind::Recipient, items, session_rules: Vec::new() });
     }
-    if is_launchpad && app.workspace_menu_open && !is_team {
+    if is_launchpad && app.workspace_menu_open && !is_team && app.launchpad_team.is_none() {
         let wt = app.launchpad_worktree;
         return Some(DeckMenu {
             kind: DeckMenuKind::Workspace,
@@ -360,6 +381,22 @@ pub(crate) fn build_deck_menu(app: &VfWebApp, is_team: bool, is_launchpad: bool)
         });
     }
     if app.permission_menu_open {
+        if let Some(preset) = app.team_preset() {
+            use crate::app::team::TeamPresetOption;
+            let mut items = Vec::new();
+            if !is_team {
+                for choice in TeamPresetOption::ALL {
+                    if choice != TeamPresetOption::Full || app.team_full_allowed() {
+                        items.push(item(choice.label(), None, choice == preset, Some(("launchpad:team_preset", choice.as_str()))));
+                    }
+                }
+            }
+            items.push(item("Sandbox", Some(preset.sandbox().to_owned()), false, None));
+            if !is_team && preset != TeamPresetOption::Full && app.state.permissions.is_some_and(|p| p.has_wider_project_guards) {
+                items.push(item("Project guards allow wider access than this preset.", None, false, None));
+            }
+            return Some(DeckMenu { kind: DeckMenuKind::Permission, items, session_rules: Vec::new() });
+        }
         let perms = app.state.permissions.as_ref();
         let mode = perms.map_or(crate::state::PermissionMode::Ask, |p| p.mode);
         let is_plan = !is_team && mode == crate::state::PermissionMode::Plan;

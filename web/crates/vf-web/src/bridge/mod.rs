@@ -2,7 +2,7 @@ mod changes;
 mod models;
 mod sessions;
 mod stream;
-mod team;
+pub(crate) mod team;
 
 pub use changes::{build_changes, format_unified_patch, from_git_diff_view, hunk_revertable_map};
 pub use models::{
@@ -14,7 +14,8 @@ pub use sessions::{
     build_trail,
 };
 pub use stream::build_stream_turns;
-pub use team::{build_bento_agents, build_member_peek};
+pub(crate) use team::build_bento_agents;
+pub use team::build_member_peek;
 
 use crate::state::ExecOverlay;
 

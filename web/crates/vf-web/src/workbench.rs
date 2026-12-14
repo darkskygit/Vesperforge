@@ -6,7 +6,7 @@ use vf_harness_proto::events::RunPhase;
 
 use crate::app::{ComposerDomTheme, RenderedAppFrame, VfWebApp};
 use crate::bridge::{
-    build_bento_agents, build_changes, build_launchpad_models, build_launchpad_starters,
+    build_changes, build_launchpad_models, build_launchpad_starters,
     build_member_peek, build_pulse_state, build_stream_turns,
 };
 use crate::composer::{ProjectSlashCommand, composer_placeholder};
@@ -61,8 +61,9 @@ pub fn render_workbench_frame(
     #[cfg(not(feature = "visual-fixture"))]
     let demo_deck_showcase = false;
 
-    let has_team = app.team.is_some() || app.is_demo_team();
-    let current_uid = app.state.session.as_ref().map(|s| s.uid.as_str());
+    let has_team = app.team.is_some();
+    let current_uid_owned = app.active_rail_uid().map(ToOwned::to_owned);
+    let current_uid = current_uid_owned.as_deref();
     let rail_open = if narrow || demo_deck_showcase {
         false
     } else {
@@ -74,7 +75,7 @@ pub fn render_workbench_frame(
 
     let active_right = {
         #[cfg(feature = "visual-fixture")]
-        if app.demo.active {
+        if app.demo.active && !has_team {
             app.demo.right_stage.clone()
         } else {
             app.right_stage.clone()
@@ -84,7 +85,8 @@ pub fn render_workbench_frame(
             app.right_stage.clone()
         }
     };
-    let map_popover_open = matches!(active_right, RightStageMode::Map);
+    let member_session = app.state.is_read_only_member();
+    let map_popover_open = !has_team && !member_session && matches!(active_right, RightStageMode::Map);
     let right_drawer_open = active_right.is_drawer();
     let right_open = !narrow && right_drawer_open;
     let right_w = if right_open {
@@ -116,7 +118,8 @@ pub fn render_workbench_frame(
     let overlay_obscuring = app.reconcile_overlays_for_frame(narrow, right_drawer_open, process_count);
     // Until the branch snapshot arrives there is no session to send to, so the composer takes no
     // input instead of dropping it.
-    let composer_blocked = overlay_obscuring || app.address_loading;
+    let composer_blocked = overlay_obscuring || app.address_loading || app.team_create.is_some()
+        || app.team.as_ref().is_some_and(|team| team.snapshot.archived);
 
     let mut scene = SceneBuilder::new(vw, vh, dpr);
     scene.set_cursor(app.current_cursor);
@@ -137,7 +140,7 @@ pub fn render_workbench_frame(
     scene.set_host_geometry(HostGeometry::default());
 
     // Update smooth typewriter reveal (`CATCHUP_RATE = 42.0`)
-    app.sync_streaming_reveal();
+    if !has_team { app.sync_streaming_reveal(); }
 
     // Full-screen stage background (honors project theme `paper` override outside safe/demo mode)
     let stage_bg = if demo_active || app.state.safe_mode {
@@ -149,7 +152,7 @@ pub fn render_workbench_frame(
 
     let is_empty = {
         #[cfg(feature = "visual-fixture")]
-        if app.demo.active {
+        if app.demo.active && !has_team {
             app.demo.empty_state
         } else {
             app.is_empty_launchpad()
@@ -168,7 +171,6 @@ pub fn render_workbench_frame(
             match app.demo.state_name.as_str() {
                 "active" | "narrow" | "changes" | "map" | "danger" | "context" => Some("demo-fetch"),
                 "cmdk-error" => Some("demo-glass"),
-                "team" => Some("demo-team"),
                 _ => None,
             }
         } else {
@@ -180,6 +182,7 @@ pub fn render_workbench_frame(
         }
     };
 
+    let demo_selected_uid = if has_team { current_uid } else { demo_selected_uid };
     // Anchor 1: Left Run Rail (`232px`)
     if left_w > 0.0 {
         render_run_rail(
@@ -197,7 +200,15 @@ pub fn render_workbench_frame(
         );
     }
 
-    let (session_title, branch_name, branch_count, changes_summary, changed_files) = {
+    let (session_title, branch_name, branch_count, changes_summary, changed_files) = if let Some(team) = &app.team {
+        let summary = team.snapshot.members.iter().fold(crate::topbar::TopbarChanges::default(), |mut total, m| {
+            total.files = total.files.saturating_add(m.diff_stats.files as usize);
+            total.added = total.added.saturating_add(m.diff_stats.added as usize);
+            total.removed = total.removed.saturating_add(m.diff_stats.removed as usize);
+            total
+        });
+        (app.current_title_string(), String::new(), 0, summary, Vec::new())
+    } else {
         #[cfg(feature = "visual-fixture")]
         if app.demo.active {
             (
@@ -245,7 +256,7 @@ pub fn render_workbench_frame(
     };
 
     let mut changes_summary = changes_summary;
-    if app.review_running() && !matches!(active_right, RightStageMode::Changes) {
+    if !has_team && app.review_running() && !matches!(active_right, RightStageMode::Changes) {
         changes_summary.reviewing = Some(if app.reduced_motion {
             0
         } else {
@@ -267,11 +278,13 @@ pub fn render_workbench_frame(
         &pal,
         &crate::browser_measure::LiveMeasurer::new(&app.measurer),
         &app.state,
+        app.team.as_ref().map(|team| team.snapshot.archived).or_else(|| member_session.then_some(false)),
+        app.team_preset().map(|preset| preset == crate::app::team::TeamPresetOption::Full),
         &ws_name,
         &session_title,
         active_branch_id_str,
         &branch_name,
-        branch_count,
+        if member_session { 0 } else { branch_count },
         is_empty,
         &changes_summary,
         (app.processes.count, process_opacity, app.processes.open, process_count > 0),
@@ -285,15 +298,18 @@ pub fn render_workbench_frame(
     );
 
     // Reload strip below topbar when plugins are reloading or failed
-    crate::ring0::render_reload_strip(
-        &app.state,
-        Rect::new(left_w, topbar_rect.bottom() + 8.0, (vw - left_w).max(200.0), 32.0),
-        app.now_ms,
-        &app.theme,
-        app.mode,
-        &crate::browser_measure::LiveMeasurer::new(&app.measurer),
-        &mut scene,
-    );
+    if !has_team {
+        crate::ring0::render_reload_strip(
+            &app.state,
+            Rect::new(left_w, topbar_rect.bottom() + 8.0, (vw - left_w).max(200.0), 32.0),
+            app.now_ms,
+            &app.theme,
+            app.mode,
+            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            &mut scene,
+        );
+    }
+
 
     // Shared diff revert metadata for both docked desktop and narrow overlay Right Stage.
     let hunk_revertable_map = {
@@ -385,25 +401,9 @@ pub fn render_workbench_frame(
     };
     let _ = right_w;
     if !narrow && (right_open || drawer_t > 0.001) {
-        let peek_data = {
-            #[cfg(feature = "visual-fixture")]
-            if app.demo.active {
-                app.demo.peek.clone()
-            } else if let RightStageMode::MemberPeek { session_uid } = &active_right {
-                app.team
-                    .as_ref()
-                    .and_then(|t| build_member_peek(t, session_uid))
-            } else {
-                None
-            }
-            #[cfg(not(feature = "visual-fixture"))]
-            if let RightStageMode::MemberPeek { session_uid } = &active_right {
-                app.team
-                    .as_ref()
-                    .and_then(|t| build_member_peek(t, session_uid))
-            } else {
-                None
-            }
+        let peek_data = match &active_right {
+            RightStageMode::MemberPeek { session_uid } => app.team.as_ref().and_then(|team| build_member_peek(team, session_uid)),
+            _ => None,
         };
         if right_open {
             app.last_drawer_mode = active_right.clone();
@@ -427,24 +427,7 @@ pub fn render_workbench_frame(
             RightStageMode::MemberPeek { session_uid } => Some(session_uid.as_str()),
             _ => None,
         };
-        let members = {
-            #[cfg(feature = "visual-fixture")]
-            if app.demo.active && !app.demo.bento.is_empty() {
-                app.demo.bento.clone()
-            } else {
-                app.team
-                    .as_ref()
-                    .map(|t| crate::bridge::build_bento_agents(t, peeked))
-                    .unwrap_or_default()
-            }
-            #[cfg(not(feature = "visual-fixture"))]
-            {
-                app.team
-                    .as_ref()
-                    .map(|t| crate::bridge::build_bento_agents(t, peeked))
-                    .unwrap_or_default()
-            }
-        };
+        let members = app.team.as_ref().map(|team| crate::bridge::build_bento_agents(team, peeked)).unwrap_or_default();
         let slide_dx = (1.0 - drawer_t) * drawer_target_w;
         let flash_line = app.mention_flash.as_ref().and_then(|(p, line, started)| {
             (app.now_ms.saturating_sub(*started) < 120).then_some((p.as_str(), *line))
@@ -474,8 +457,11 @@ pub fn render_workbench_frame(
             hovered_hit_id: app.hovered_hit_id.as_deref(),
             focused_line,
             flash_line,
-            worktree_active,
+            worktree_active: worktree_active && !has_team,
             has_team,
+            team_state: app.team.as_ref(),
+            wall_ms: app.job_wall_ms() as i64,
+            clock_offset_ms: app.state.clock_offset_ms,
             scroll_y: app.diff_scroll_y,
             narrow: false,
             workspace_busy: diff_workspace_busy,
@@ -484,8 +470,8 @@ pub fn render_workbench_frame(
                 .as_ref()
                 .map(|(p, h, s)| (p.as_str(), *h, *s)),
             file_action_menu: None,
-            review: Some(&review_overlay),
-            review_key: Some(review_key),
+            review: (!has_team).then_some(&review_overlay),
+            review_key: (!has_team).then_some(review_key),
             review_can_cancel,
             reduced_motion: app.reduced_motion,
         };
@@ -526,7 +512,12 @@ pub fn render_workbench_frame(
     let session_uid_owned = app.state.session.as_ref().map_or_else(String::new, |s| s.uid.clone());
     let session_uid = session_uid_owned.as_str();
     let branch_id = app.state.active_branch_id().unwrap_or("main").to_owned();
-    let draft_text = app.composer.draft_for(session_uid, &branch_id).text;
+    let team_key = app.active_team_draft_key();
+    let draft_text = if let Some(key) = &team_key {
+        app.composer.draft_for(key, "main").text
+    } else {
+        app.composer.draft_for(session_uid, &branch_id).text
+    };
     let project_cmds: Vec<ProjectSlashCommand> = app.composer.project_commands.clone();
     let mut active_deck_rect: Option<Rect> = None;
     let mut composer_pointer_inert = overlay_obscuring
@@ -575,7 +566,7 @@ pub fn render_workbench_frame(
             }
         };
         let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
-        let attachments_target_h = crate::tray_attachments::measure_height(app);
+        let attachments_target_h = if app.team_preset().is_some() { 0.0 } else { crate::tray_attachments::measure_height(app) };
         let (_, attachments_h) = app.deck_tray.sync(0.0, attachments_target_h, app.now_ms);
         let ws_editor_rows = app.workspace_editor_rows();
         let ws_editor_view = app.workspace_editor.as_ref().map(|editor| {
@@ -602,6 +593,7 @@ pub fn render_workbench_frame(
             &ws_path,
             ws_editor_view.as_ref(),
             &starters,
+            app.launchpad_team.is_some(),
             &models,
             empty_catalog.as_ref(),
             attachments_h,
@@ -666,7 +658,7 @@ pub fn render_workbench_frame(
         // Active / Team / Completed Single-Axis Work Stream
         let pulse = {
             #[cfg(feature = "visual-fixture")]
-            if app.demo.active {
+            if app.demo.active && !has_team {
                 app.demo.pulse.clone().unwrap_or(PulseState::Idle)
             } else {
                 build_pulse_state(&app.state, app.team.as_ref(), &app.telemetry, app.now_ms, app.job_wall_ms())
@@ -702,8 +694,8 @@ pub fn render_workbench_frame(
                 .and_then(|b| app.state.active_runs.get(b))
                 .is_some_and(|r| r.phase == RunPhase::Running);
         crate::tray_queue::sync(app, deck_running, narrow);
-        let queue_target_h = crate::tray_queue::measure_height(app);
-        let attachments_target_h = crate::tray_attachments::measure_height(app);
+        let queue_target_h = if has_team { 0.0 } else { crate::tray_queue::measure_height(app) };
+        let attachments_target_h = if app.team_preset().is_some() { 0.0 } else { crate::tray_attachments::measure_height(app) };
         let (queue_h, attachments_h) =
             app.deck_tray
                 .sync(queue_target_h, attachments_target_h, app.now_ms);
@@ -733,23 +725,7 @@ pub fn render_workbench_frame(
             RightStageMode::MemberPeek { session_uid } => Some(session_uid.as_str()),
             _ => None,
         };
-        let bento = {
-            #[cfg(feature = "visual-fixture")]
-            if app.demo.active {
-                app.demo.bento.clone()
-            } else if let Some(t) = &app.team {
-                build_bento_agents(t, peeked_uid)
-            } else {
-                Vec::new()
-            }
-            #[cfg(not(feature = "visual-fixture"))]
-            if let Some(t) = &app.team {
-                build_bento_agents(t, peeked_uid)
-            } else {
-                Vec::new()
-            }
-        };
-        let turns = {
+        let turns = if has_team { Vec::new() } else {
             #[cfg(feature = "visual-fixture")]
             if app.demo.active {
                 app.demo.turns.clone()
@@ -763,7 +739,7 @@ pub fn render_workbench_frame(
         };
 
         // The `/btw` card sits 8 px above the Deck. The stream keeps room for it below its end.
-        let btw_layout = app.btw.visible(session_uid, &branch_id).map(|card| {
+        let btw_layout = (!has_team).then(|| app.btw.visible(session_uid, &branch_id)).flatten().map(|card| {
             crate::btw_card::layout(&crate::browser_measure::LiveMeasurer::new(&app.measurer), card, stage, deck_rect)
         });
         let btw_room = app.btw.stream_room(session_uid, &branch_id, btw_layout.map(|l| l.rect.h), app.now_ms);
@@ -780,7 +756,7 @@ pub fn render_workbench_frame(
         };
         let effective_scroll_y = if demo_active
             && narrow
-            && bento.is_empty()
+            && !has_team
             && app.transcript_scroll.scroll_y == 0.0
             && is_demo_active_scene
         {
@@ -794,32 +770,46 @@ pub fn render_workbench_frame(
         app.fold.split_menu_deck_top = btw_layout.map_or(deck_rect.y, |l| l.rect.y);
         app.locate_before_stream();
         let anchoring = !demo_active && !app.transcript_scroll.follow_tail;
-        let layout = render_work_stream(
-            &mut scene,
-            &pal,
-            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
-            stage,
-            effective_scroll_y,
-            app.bento_scroll_x,
-            &bento,
-            &turns,
-            // The viewer covers the stream, so no prompt below it shows its hover actions.
-            app.hovered_turn.filter(|_| !app.viewer.is_open()),
-            app.turn_menu,
-            &mut app.fold,
-            &mut app.turn_tops,
-            app.now_ms,
-            narrow,
-            bottom_pad,
-            anchoring,
-            app.state.is_read_only_member(),
-            keys,
-            selection_enabled,
-        );
+        let wall_ms = app.job_wall_ms() as i64;
+        let question_outside = app.team.as_ref().and_then(|team| team.question_out_of_view.as_ref().map(|(id, _)| *id));
+        let layout = if let Some(team) = &mut app.team {
+            let measure = crate::browser_measure::LiveMeasurer::new(&app.measurer);
+            crate::team_feed::render(
+                &mut scene, &pal, &measure, team, stage, effective_scroll_y,
+                app.bento_scroll_x, app.now_ms, wall_ms, app.state.clock_offset_ms, narrow, bottom_pad,
+                peeked_uid, selection_enabled, &mut app.turn_tops,
+                app.team_create.as_ref().map(|pending| pending.brief.as_str()), app.reduced_motion, anchoring,
+            )
+        } else {
+            render_work_stream(
+                &mut scene,
+                &pal,
+                &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+                stage,
+                effective_scroll_y,
+                &turns,
+                // The viewer covers the stream, so no prompt below it shows its hover actions.
+                app.hovered_turn.filter(|_| !app.viewer.is_open()),
+                app.turn_menu,
+                &mut app.fold,
+                &mut app.turn_tops,
+                app.now_ms,
+                narrow,
+                bottom_pad,
+                anchoring,
+                app.state.is_read_only_member(),
+                keys,
+                selection_enabled,
+            )
+        };
+        if question_outside != app.team.as_ref().and_then(|team| team.question_out_of_view.as_ref().map(|(id, _)| *id)) {
+            app.needs_rerender = true;
+        }
         let total_h = layout.total_h;
         app.locate_after_stream(stage, total_h, total_h - bottom_pad);
         // Content above the viewport changed height: keep what the reader sees in place.
         if layout.scroll_delta != 0.0 {
+            app.needs_rerender |= has_team;
             let scroll = &mut app.transcript_scroll;
             scroll.scroll_y = (scroll.scroll_y + layout.scroll_delta).max(0.0);
             if scroll.anchor_id.is_some() {
@@ -834,7 +824,7 @@ pub fn render_workbench_frame(
         // Keep the newest step in view while the reader follows the tail. A changed offset
         // paints once more at the new position.
         // A fixture with a tray still settles at the end, so the deck never covers the last turn.
-        if !demo_active || tray_h > 0.0 {
+        if !demo_active || tray_h > 0.0 || has_team {
             let before = app.transcript_scroll.scroll_y;
             app.transcript_scroll.reconcile(&app.last_transcript_metrics, stage.h);
             if (app.transcript_scroll.scroll_y - before).abs() > 0.5 {
@@ -961,25 +951,9 @@ pub fn render_workbench_frame(
                 payload: String::new(),
             });
         }
-        let peek_data = {
-            #[cfg(feature = "visual-fixture")]
-            if app.demo.active {
-                app.demo.peek.clone()
-            } else if let RightStageMode::MemberPeek { session_uid } = &active_right {
-                app.team
-                    .as_ref()
-                    .and_then(|t| build_member_peek(t, session_uid))
-            } else {
-                None
-            }
-            #[cfg(not(feature = "visual-fixture"))]
-            if let RightStageMode::MemberPeek { session_uid } = &active_right {
-                app.team
-                    .as_ref()
-                    .and_then(|t| build_member_peek(t, session_uid))
-            } else {
-                None
-            }
+        let peek_data = match &active_right {
+            RightStageMode::MemberPeek { session_uid } => app.team.as_ref().and_then(|team| build_member_peek(team, session_uid)),
+            _ => None,
         };
         if right_drawer_open {
             app.last_drawer_mode = active_right.clone();
@@ -1003,24 +977,7 @@ pub fn render_workbench_frame(
             RightStageMode::MemberPeek { session_uid } => Some(session_uid.as_str()),
             _ => None,
         };
-        let members = {
-            #[cfg(feature = "visual-fixture")]
-            if app.demo.active && !app.demo.bento.is_empty() {
-                app.demo.bento.clone()
-            } else {
-                app.team
-                    .as_ref()
-                    .map(|t| crate::bridge::build_bento_agents(t, peeked))
-                    .unwrap_or_default()
-            }
-            #[cfg(not(feature = "visual-fixture"))]
-            {
-                app.team
-                    .as_ref()
-                    .map(|t| crate::bridge::build_bento_agents(t, peeked))
-                    .unwrap_or_default()
-            }
-        };
+        let members = app.team.as_ref().map(|team| crate::bridge::build_bento_agents(team, peeked)).unwrap_or_default();
         let drawer_w = (vw - 44.0).min(INSPECTOR_DEFAULT_W).max(240.0);
         let slide_dx = (1.0 - narrow_drawer_t) * drawer_w;
         let drawer_rect = Rect::new(vw - drawer_w + slide_dx, 0.0, drawer_w, vh);
@@ -1052,8 +1009,11 @@ pub fn render_workbench_frame(
             hovered_hit_id: app.hovered_hit_id.as_deref(),
             focused_line,
             flash_line,
-            worktree_active,
+            worktree_active: worktree_active && !has_team,
             has_team,
+            team_state: app.team.as_ref(),
+            wall_ms: app.job_wall_ms() as i64,
+            clock_offset_ms: app.state.clock_offset_ms,
             scroll_y: app.diff_scroll_y,
             narrow: true,
             workspace_busy: diff_workspace_busy,
@@ -1062,8 +1022,8 @@ pub fn render_workbench_frame(
                 .as_ref()
                 .map(|(p, h, s)| (p.as_str(), *h, *s)),
             file_action_menu: app.file_action_menu.as_deref(),
-            review: Some(&review_overlay),
-            review_key: Some(review_key),
+            review: (!has_team).then_some(&review_overlay),
+            review_key: (!has_team).then_some(review_key),
             review_can_cancel,
             reduced_motion: app.reduced_motion,
         };
@@ -1111,7 +1071,7 @@ pub fn render_workbench_frame(
 
     // Floating Branch Map popover below topbar branch chip (`2026-x-map-light.png`)
     let map_t = app.map_anim.progress(map_popover_open, app.now_ms, app.reduced_motion);
-    if (map_popover_open || map_t > 0.001) && !security_dialog_open {
+    if !has_team && !member_session && (map_popover_open || map_t > 0.001) && !security_dialog_open {
         let map_rows = crate::bridge::build_branch_map(&app.state, app.now_ms);
         let anchor_x = left_w + 277.5;
         let pop_dy = (1.0 - map_t) * -10.0;
@@ -1175,28 +1135,6 @@ pub fn render_workbench_frame(
         }
     }
 
-    // Create Team / Copy Member dialogs
-    if app.create_team_dialog.open && !security_dialog_open {
-        crate::app::team::TeamView::render_create_dialog(
-            &app.create_team_dialog,
-            Rect::new(0.0, 0.0, vw, vh),
-            &app.theme,
-            app.mode,
-            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
-            &mut scene,
-        );
-    }
-    if app.copy_member_dialog.open && !security_dialog_open {
-        crate::app::member::MemberView::render_copy_dialog(
-            &app.copy_member_dialog,
-            Rect::new(0.0, 0.0, vw, vh),
-            &app.theme,
-            app.mode,
-            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
-            &mut scene,
-        );
-    }
-
     if app.processes.open && let Some(anchor) = process_anchor {
         crate::proc_popover::render(
             &mut scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer),
@@ -1230,6 +1168,10 @@ pub fn render_workbench_frame(
             vh,
             keys,
         );
+    } else if app.retire_member.is_some() || app.archive_team.is_some() {
+        crate::team_tab::confirmation(&mut scene, &pal,
+            &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            Rect::new(0.0, 0.0, vw, vh), app.retire_member.as_ref(), app.archive_team.as_ref(), keys);
     } else if let Some(dlg) = app.archive_worktree_dialog.as_ref() {
         crate::inspector::render_archive_worktree_dialog(
             &mut scene,
@@ -1439,8 +1381,14 @@ pub fn render_workbench_frame(
             false
         }
     };
-    let placeholder = if has_team {
+    let placeholder = if app.team.as_ref().is_some_and(|team| team.snapshot.archived) {
+        String::new()
+    } else if app.team.as_ref().is_some_and(|team| team.reply_to.is_some()) {
+        "Reply".to_owned()
+    } else if has_team {
         "Direct the team".to_owned()
+    } else if app.launchpad_team.is_some() {
+        "Brief the team".to_owned()
     } else if demo_has_pulse
         || app
             .state
@@ -1588,6 +1536,9 @@ fn render_deck_states_showcase(
             },
             running,
             is_team: false,
+            team_launchpad: false,
+            reply_bound: false,
+            wider_project_guards: false,
             recipient_label: None,
             model_name: "Qwen3.8-27B".to_owned(),
             model_effort: Some("High".to_owned()),
@@ -1601,7 +1552,6 @@ fn render_deck_states_showcase(
             show_model_controls: true,
             permission_label: "Ask".to_owned(),
             has_session_rules: false,
-            external_enabled: false,
             context_fraction: if is_loading { 0.0 } else { 0.31 },
             handoff_fraction: 0.60,
             context_popover_open: false,
@@ -1751,7 +1701,7 @@ mod tests {
                 "empty" => assert!(texts.contains(&"vesperforge")),
                 "active" => assert!(texts.contains(&"Decoding")),
                 "cmdk-error" => assert!(texts.contains(&"Remove image and retry")),
-                "team" => assert!(texts.contains(&"worker-1")),
+                "team" => assert!(texts.contains(&"tester") && texts.contains(&"Coordinate the release")),
                 "narrow" => assert!(!texts.contains(&"New session")),
                 "deck-states" => assert!(texts.contains(&"Loading weights")),
                 _ => {}

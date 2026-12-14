@@ -1,70 +1,170 @@
 use crate::app::team::TeamState;
 use crate::inspector::{ChangedFileSummary, MemberPeekData};
-use crate::stream::BentoAgentCard;
+use vf_harness_proto::team::{TeamActivityKind, TeamDiffStats, TeamFeedEntry, TeamPatchState};
 
 use super::format_ctx_short;
 
-/// Builds Bento agent cards from `TeamState` in fixed order (Lead first, then join order).
-pub fn build_bento_agents(team: &TeamState, peeked_uid: Option<&str>) -> Vec<BentoAgentCard> {
-    let mut cards: Vec<(bool, usize, BentoAgentCard)> = team
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemberShape {
+    Idle,
+    Asking,
+    Failed,
+    Running,
+    Waiting,
+    Retired,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BentoAgentCard {
+    pub session_uid: String,
+    pub name: String,
+    pub is_lead: bool,
+    pub running: bool,
+    pub shape: MemberShape,
+    pub action_text: String,
+    pub tool_started_ms: Option<i64>,
+    pub has_context_window: bool,
+    pub context_fraction: f32,
+    pub handoff_fraction: f32,
+    pub context_label: String,
+    pub diff_stats: TeamDiffStats,
+    pub has_copy: bool,
+    pub patch_state: TeamPatchState,
+    pub selected: bool,
+}
+
+pub(crate) fn build_bento_agents(
+    team: &TeamState,
+    peeked_uid: Option<&str>,
+) -> Vec<BentoAgentCard> {
+    let mut cards: Vec<_> = team
         .snapshot
         .members
         .iter()
-        .enumerate()
-        .map(|(idx, m)| {
-            let running = m.run.as_ref().is_some_and(|r| r.status == "running");
-            let needs_approval = team
-                .snapshot
-                .wait_for
-                .iter()
-                .any(|w| w.member == m.session && w.kind == "approval");
-            let used = m.context_used.unwrap_or(0);
-            let win = m.context_window.unwrap_or(1).max(1);
-            let eff = m.context_effective.unwrap_or((win * 60) / 100);
-            let action_text = if needs_approval {
-                "Needs approval".to_owned()
-            } else if running {
-                "Running".to_owned()
-            } else {
-                m.status.clone()
-            };
-            (
-                !m.lead,
-                idx,
-                BentoAgentCard {
-                    session_uid: m.session.clone(),
-                    name: m.name.clone(),
-                    is_lead: m.lead,
-                    running,
-                    needs_approval,
-                    action_text,
-                    action_mono: false,
-                    context_fraction: (used as f32 / win as f32).clamp(0.0, 1.0),
-                    handoff_fraction: (eff as f32 / win as f32).clamp(0.1, 0.95),
-                    tokens_label: format_ctx_short(used),
-                    added: usize::try_from(m.diff_stats.added).unwrap_or(usize::MAX),
-                    removed: usize::try_from(m.diff_stats.removed).unwrap_or(usize::MAX),
-                    selected: peeked_uid == Some(m.session.as_str()),
-                },
-            )
-        })
+        .filter(|m| m.status != "exited")
+        .filter_map(|m| build_agent(team, &m.session, peeked_uid))
         .collect();
-    cards.sort_by_key(|(not_lead, idx, _)| (*not_lead, *idx));
-    cards.into_iter().map(|(_, _, card)| card).collect()
+    cards.sort_by_key(|card| !card.is_lead);
+    cards
 }
 
-/// Builds `MemberPeekData` for a team member, preferring on-demand fetched `branches/main` + `diff`.
+pub(crate) fn build_agent(
+    team: &TeamState,
+    uid: &str,
+    peeked_uid: Option<&str>,
+) -> Option<BentoAgentCard> {
+    let m = team
+        .snapshot
+        .members
+        .iter()
+        .find(|member| member.session == uid)?;
+    let ask = team
+        .snapshot
+        .main
+        .iter()
+        .rev()
+        .find_map(|entry| match entry {
+            TeamFeedEntry::Post(post)
+                if team.can_answer(post) && post.from.as_deref() == Some(uid) =>
+            {
+                Some(post.body.as_str())
+            }
+            _ => None,
+        });
+    let wait = team
+        .snapshot
+        .wait_for
+        .iter()
+        .find(|wait| wait.member == uid);
+    let run = m.run.as_ref();
+    let running = run.is_some_and(TeamState::is_active_local_run);
+    let failed = run.is_none()
+        && team
+            .snapshot
+            .main
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                TeamFeedEntry::Run { member, status, at_ms, .. } if member == uid => {
+                    Some(status == "failed" && !team.snapshot.activity.iter().any(|post| {
+                        post.from.as_deref() == Some(uid) && post.created_ms > *at_ms
+                    }))
+                }
+                TeamFeedEntry::Post(post) if post.from.as_deref() == Some(uid) => Some(false),
+                _ => None,
+            })
+            .unwrap_or(false);
+    let shape = if ask.is_some() {
+        MemberShape::Asking
+    } else if failed && m.status != "exited" {
+        MemberShape::Failed
+    } else if team.member_is_running(m) {
+        MemberShape::Running
+    } else if wait.is_some() || run.is_some_and(|r| r.status == "parked") {
+        MemberShape::Waiting
+    } else if m.status == "exited" {
+        MemberShape::Retired
+    } else {
+        MemberShape::Idle
+    };
+    let tool = m
+        .activity
+        .as_ref()
+        .filter(|a| a.kind == TeamActivityKind::Tool && shape == MemberShape::Running);
+    let brief = m.brief_summary.as_deref().unwrap_or("");
+    let action_text = if let Some(ask) = ask {
+        ask.lines().next().unwrap_or("").to_owned()
+    } else if let Some(tool) = tool {
+        tool.summary.clone()
+    } else if shape == MemberShape::Waiting {
+        wait.and_then(|wait| wait.target.as_deref())
+            .map_or_else(|| brief.to_owned(), |target| team.recipient_label(target))
+    } else {
+        brief.to_owned()
+    };
+    let used = m.context_used.unwrap_or(0);
+    let window = m.context_window.unwrap_or(0);
+    let effective = m
+        .context_effective
+        .unwrap_or(window.saturating_mul(60) / 100);
+    let context = if window > 0 {
+        format!("{} of {}", format_ctx_short(used), format_ctx_short(window))
+    } else {
+        format_ctx_short(used)
+    };
+    let context_label = m
+        .model
+        .as_ref()
+        .map_or_else(|| context.clone(), |model| format!("{model} · {context}"));
+    Some(BentoAgentCard {
+        session_uid: m.session.clone(),
+        name: team.member_name(uid).to_owned(),
+        is_lead: m.lead,
+        running,
+        shape,
+        action_text,
+        tool_started_ms: tool.map(|a| a.started_ms),
+        has_context_window: window > 0,
+        context_fraction: (used as f32 / window.max(1) as f32).clamp(0.0, 1.0),
+        handoff_fraction: (effective as f32 / window.max(1) as f32).clamp(0.1, 0.95),
+        context_label,
+        diff_stats: m.diff_stats,
+        has_copy: m.has_copy,
+        patch_state: m.patch_state,
+        selected: peeked_uid == Some(uid),
+    })
+}
+
+/// Builds `MemberPeekData` for a team member, with the current activity and the on-demand workspace diff.
 pub fn build_member_peek(team: &TeamState, session_uid: &str) -> Option<MemberPeekData> {
     let member = team
         .snapshot
         .members
         .iter()
         .find(|m| m.session == session_uid)?;
-    let running = member.run.as_ref().is_some_and(|r| r.status == "running");
     let cached = team.peek_cache.get(session_uid);
-
     let files: Vec<ChangedFileSummary> = if let Some(cache) = cached {
-        cache.files.clone()
+        cache.clone()
     } else {
         team.snapshot
             .changes
@@ -86,31 +186,70 @@ pub fn build_member_peek(team: &TeamState, session_uid: &str) -> Option<MemberPe
             })
             .collect()
     };
-    let (patch_added, patch_removed) = if cached.is_some() {
-        (
-            files.iter().map(|f| f.added).sum(),
-            files.iter().map(|f| f.removed).sum(),
-        )
-    } else {
-        (
-            usize::try_from(member.diff_stats.added).unwrap_or(usize::MAX),
-            usize::try_from(member.diff_stats.removed).unwrap_or(usize::MAX),
-        )
-    };
-
     Some(MemberPeekData {
-        name: member.name.clone(),
-        badge: member.status.clone(),
-        session_uid: member.session.clone(),
-        read_summary: None,
-        read_elapsed: None,
-        diff_card: None,
-        bash_cmd: cached.and_then(|c| c.bash_cmd.clone()),
-        bash_running: cached.map_or(running, |c| c.bash_running),
-        bash_elapsed: cached.and_then(|c| c.bash_elapsed.clone()),
-        bash_tail: cached.map_or_else(Vec::new, |c| c.bash_tail.clone()),
-        patch_added,
-        patch_removed,
+        activity: member
+            .activity
+            .clone()
+            .filter(|activity| activity.kind == TeamActivityKind::Tool),
         files,
     })
+}
+
+#[cfg(feature = "visual-fixture")]
+pub(crate) fn fixture_team_listing(team: &TeamState) -> crate::state::SessionSummary {
+    use crate::state::{SessionStatus, SessionSummary, TeamListing};
+    let running = team.active_local_stop_targets().len() as u32;
+    let status = if team.latest_question().is_some() {
+        SessionStatus::AsksYou
+    } else if running > 0 {
+        SessionStatus::Running
+    } else if team
+        .snapshot
+        .main
+        .iter()
+        .any(|entry| matches!(entry, TeamFeedEntry::Run { status, .. } if status == "failed"))
+    {
+        SessionStatus::Failed
+    } else {
+        SessionStatus::Idle
+    };
+    let title = team
+        .snapshot
+        .name
+        .clone()
+        .or_else(|| {
+            team.snapshot.main.iter().find_map(|entry| match entry {
+                TeamFeedEntry::Post(post) if post.from.is_none() => {
+                    Some(post.body.chars().take(40).collect())
+                }
+                _ => None,
+            })
+        })
+        .unwrap_or_else(|| "Team".to_owned());
+    SessionSummary {
+        uid: team.snapshot.lead.clone(),
+        workspace: "Release".to_owned(),
+        source_workspace: None,
+        title,
+        archived: team.snapshot.archived,
+        meta_rev: 0,
+        branch_count: 0,
+        preview: String::new(),
+        status,
+        running_jobs: 0,
+        run_started_ms: None,
+        updated_ms: 0,
+        team: Some(TeamListing {
+            id: team.snapshot.team,
+            members: team
+                .snapshot
+                .members
+                .iter()
+                .filter(|m| m.status != "exited")
+                .count() as u64,
+            running_members: running,
+            last_from: None,
+        }),
+        isolation: None,
+    }
 }

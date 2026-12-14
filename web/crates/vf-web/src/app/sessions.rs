@@ -170,7 +170,7 @@ impl SessionListView {
     }
 
     /// Adopts a fresh first page. The open session counts as seen.
-    pub fn apply_page(&mut self, page: SessionPage, now_ms: u64, current: Option<&str>) {
+    pub fn apply_page(&mut self, mut page: SessionPage, now_ms: u64, current: Option<&str>) {
         self.loading = false;
         self.loaded = true;
         self.failed = false;
@@ -183,6 +183,16 @@ impl SessionListView {
             self.group_motion.remove(&None);
         } else {
             self.archived_rows.retain(|row| !page.sessions.iter().any(|live| live.uid == row.uid));
+        }
+        // A page fetched before a metadata event may arrive after the event.
+        for row in &mut page.sessions {
+            if let Some(previous) = self.rows.iter().find(|item| item.uid == row.uid)
+                && previous.meta_rev > row.meta_rev
+            {
+                row.meta_rev = previous.meta_rev;
+                row.title.clone_from(&previous.title);
+                row.workspace.clone_from(&previous.workspace);
+            }
         }
         self.rows = page.sessions;
         for row in &self.rows {
@@ -415,6 +425,12 @@ impl super::VfWebApp {
                 crate::bridge::build_palette_items(&self.state, &self.sessions, &project_cmds, self.now_ms)
             }
         };
+        let mut items = items;
+        if self.team.is_some() {
+            items.retain(|item| !item.action.starts_with("branch:") && item.action != "composer:select_model"
+                && !(item.action == "palette:slash" && matches!(item.payload.as_str(),
+                    "/tree" | "/fork" | "/rewind" | "/handoff" | "/review" | "/btw" | "/plan")));
+        }
         let local = crate::palette::filter_palette_items(&items, &self.palette_query);
         crate::palette::compose_palette(local, &self.message_search, &self.palette_query)
     }

@@ -68,13 +68,13 @@ surfaces! {
     IrreversibleRevertDialog,
     ApplyDialog,
     ArchiveWorktreeDialog,
+    RetireTeamMember,
+    ArchiveTeam,
     BranchMap,
     Viewer,
     WorkspaceEditor,
     CommandPalette,
     Shortcuts,
-    CreateTeamDialog,
-    CopyMemberDialog,
     Processes,
     CardMenu,
     SplitMenu,
@@ -111,15 +111,15 @@ impl SurfaceId {
             | Self::Rollback
             | Self::IrreversibleRevertDialog
             | Self::ApplyDialog
-            | Self::ArchiveWorktreeDialog => spec(BlockingDialog, Answer, true, None),
+            | Self::ArchiveWorktreeDialog
+            | Self::RetireTeamMember
+            | Self::ArchiveTeam => spec(BlockingDialog, Answer, true, None),
             // `Esc` closes the map, pinned or not, before any other key handler.
             Self::BranchMap => spec(TransientMenu, OtherAction, false, None),
             Self::Viewer => spec(ModalOverlay, OutsidePress, true, Some(20)),
             Self::WorkspaceEditor => spec(TransientMenu, OtherAction, false, Some(19)),
             Self::CommandPalette => spec(ModalOverlay, OtherAction, true, Some(18)),
             Self::Shortcuts => spec(ModalOverlay, OtherAction, true, Some(17)),
-            Self::CreateTeamDialog => spec(ModalOverlay, Own, true, Some(16)),
-            Self::CopyMemberDialog => spec(ModalOverlay, Own, true, Some(15)),
             Self::Processes => spec(TransientMenu, OtherAction, true, Some(14)),
             Self::CardMenu => spec(TransientMenu, OtherAction, false, Some(13)),
             Self::SplitMenu => spec(TransientMenu, OtherAction, false, Some(12)),
@@ -146,6 +146,8 @@ impl SurfaceId {
             Self::IrreversibleRevertDialog => app.irreversible_revert_dialog.is_some(),
             Self::ApplyDialog => app.apply_dialog.is_some(),
             Self::ArchiveWorktreeDialog => app.archive_worktree_dialog.is_some(),
+            Self::RetireTeamMember => app.retire_member.is_some(),
+            Self::ArchiveTeam => app.archive_team.is_some(),
             // A pinned map is a docked stage, not a transient surface.
             Self::BranchMap => {
                 matches!(app.right_stage, crate::inspector::RightStageMode::Map) && !app.map_pinned
@@ -160,8 +162,6 @@ impl SurfaceId {
                 app.command_palette_open
             }
             Self::Shortcuts => app.shortcuts_open,
-            Self::CreateTeamDialog => app.create_team_dialog.open,
-            Self::CopyMemberDialog => app.copy_member_dialog.open,
             Self::Processes => app.processes.open,
             Self::SplitMenu => app.fold.split_menu_for.is_some(),
             Self::TurnMenu => app.turn_menu.is_some(),
@@ -190,6 +190,8 @@ impl SurfaceId {
             Self::IrreversibleRevertDialog => app.irreversible_revert_dialog = None,
             Self::ApplyDialog => app.apply_dialog = None,
             Self::ArchiveWorktreeDialog => app.archive_worktree_dialog = None,
+            Self::RetireTeamMember => app.retire_member = None,
+            Self::ArchiveTeam => app.archive_team = None,
             Self::BranchMap => app.close_map(),
             Self::Viewer => app.viewer.close(app.now_ms),
             Self::WorkspaceEditor => app.workspace_editor = None,
@@ -201,11 +203,6 @@ impl SurfaceId {
                 }
             }
             Self::Shortcuts => app.shortcuts_open = false,
-            Self::CreateTeamDialog => app.create_team_dialog.open = false,
-            Self::CopyMemberDialog => {
-                app.copy_member_dialog.open = false;
-                app.copy_member_dialog.error = None;
-            }
             Self::Processes => app.processes.open = false,
             Self::SplitMenu => app.fold.split_menu_for = None,
             Self::TurnMenu => app.turn_menu = None,
@@ -240,9 +237,9 @@ impl SurfaceId {
             | Self::IrreversibleRevertDialog
             | Self::ApplyDialog
             | Self::ArchiveWorktreeDialog
+            | Self::RetireTeamMember
+            | Self::ArchiveTeam
             | Self::Viewer
-            | Self::CreateTeamDialog
-            | Self::CopyMemberDialog
             | Self::SlashMenu
             | Self::HostMenu => true,
             Self::BranchMap => matches!(action, "topbar:branch" | "map:popover" | "map:pin" | "tree:fork"),
@@ -263,7 +260,7 @@ impl SurfaceId {
             Self::SessionsMenu => matches!(action, "sessions:menu" | "sessions:noop"),
             Self::SessionsNewMenu => matches!(action, "sessions:new_menu" | "sessions:noop"),
             Self::RecipientMenu => {
-                matches!(action, "team:recipient_menu" | "team:toggle_recipient" | "composer:menu_bg")
+                matches!(action, "team:recipient_menu" | "team:toggle_recipient" | "team:toggle_external_inbox" | "composer:menu_bg")
             }
             Self::WorkspaceMenu => {
                 matches!(action, "launchpad:workspace_menu" | "launchpad:set_workspace" | "composer:menu_bg")
@@ -274,6 +271,7 @@ impl SurfaceId {
                     | "topbar:danger_badge"
                     | "composer:permission_current"
                     | "composer:set_permission"
+                    | "launchpad:team_preset"
                     | "composer:menu_bg"
                     | "perm:revoke"
                     | "composer:perm_menu_noop"

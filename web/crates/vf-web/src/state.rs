@@ -913,9 +913,19 @@ pub enum ClientIntent {
         groups: Vec<String>,
     },
     /// Opens a new session in `cwd` and switches to it.
-    NewSession {
-        cwd: String,
+    NewSession { cwd: String },
+    NewTeamLaunchpad { cwd: String },
+    CheckArchiveTeam { team_id: i64, lead: String, meta_rev: u64 },
+    ArchiveTeam {
+        team_id: i64,
+        lead: String,
+        meta_rev: u64,
+        archived: bool,
+        force: bool,
+        stop: Vec<vf_harness_proto::events::StopTarget>,
     },
+    RetireTeamMember { team_id: i64, session_uid: String, apply_first: bool },
+    SaveTeamActivity { team_id: i64, open: bool },
     /// Shows a title field over `rect`, filled with `title`.
     EditSessionTitle {
         session_uid: String,
@@ -1147,10 +1157,6 @@ pub enum ClientIntent {
     OpenTeam {
         team_id: i64,
     },
-    OpenMember {
-        team_id: i64,
-        session_uid: String,
-    },
     CreateTeam {
         op_id: String,
         workspace: String,
@@ -1175,13 +1181,6 @@ pub enum ClientIntent {
     SetTeamExternalInbox {
         team_id: i64,
         enabled: bool,
-    },
-    CopyPath {
-        session_uid: String,
-        branch_id: String,
-        op_id: String,
-        node: i64,
-        cwd: String,
     },
     LoadMemberPatch {
         team_id: i64,
@@ -1491,16 +1490,6 @@ impl ClientIntent {
                     "team_id": team_id,
                 }));
             }
-            Self::OpenMember {
-                team_id,
-                session_uid,
-            } => {
-                return Ok(json!({
-                    "kind": "open_member",
-                    "team_id": team_id,
-                    "session_uid": session_uid,
-                }));
-            }
             Self::CreateTeam {
                 op_id,
                 workspace,
@@ -1565,27 +1554,6 @@ impl ClientIntent {
                 return Ok(json!({
                     "kind": "team_command",
                     "team_id": team_id,
-                    "command": command,
-                }));
-            }
-            Self::CopyPath {
-                session_uid,
-                branch_id,
-                op_id,
-                node,
-                cwd,
-            } => {
-                let command = KernelCommand::CopyPath {
-                    addr: SessionAddr {
-                        session: session_uid.clone(),
-                        branch: branch_id.clone(),
-                    },
-                    op: OpId(op_id.clone()),
-                    node: *node,
-                    cwd: cwd.clone(),
-                };
-                return Ok(json!({
-                    "kind": "copy_path",
                     "command": command,
                 }));
             }
@@ -1692,6 +1660,11 @@ impl ClientIntent {
             | Self::LoadArchivedSessions
             | Self::SaveCollapsedGroups { .. }
             | Self::NewSession { .. }
+            | Self::NewTeamLaunchpad { .. }
+            | Self::CheckArchiveTeam { .. }
+            | Self::ArchiveTeam { .. }
+            | Self::RetireTeamMember { .. }
+            | Self::SaveTeamActivity { .. }
             | Self::NewWorktreeSession { .. }
             | Self::FetchSessionDiff { .. }
             | Self::FetchWorktreeInfo { .. }
@@ -3440,11 +3413,6 @@ impl ClientState {
     /// True when the client is inspecting a team member session in strictly read-only mode.
     pub fn is_read_only_member(&self) -> bool {
         self.member_view.is_some()
-    }
-
-    /// Opens the read-only member detail view for a team member session.
-    pub fn open_member_view(&mut self, meta: MemberDetailMeta) {
-        self.member_view = Some(meta);
     }
 
     /// Exits the read-only member detail view back to the team or normal view.

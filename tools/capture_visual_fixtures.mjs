@@ -94,7 +94,10 @@ function serveStatic(root, missing) {
 // Renders one scene on an already booted fixture tab, lazily creating each needed demo bitmap
 // once per tab and stepping the fixture clock past entry motion.
 async function renderSceneInTab(scene, dark, width, height, images) {
-  resetFixtureClock(1000);
+  const teamScene = scene === "team" || scene.startsWith("team-") ||
+    ["at-team-members", "drawer-narrow-team", "drawer-narrow-peek", "peek-running"].includes(scene);
+  // The Team snapshots use June 15, 2026. Keep elapsed time based on the fixture, too.
+  resetFixtureClock(1000, teamScene ? Date.UTC(2026, 5, 15, 14, 0, 30) : undefined);
   window.__vfRenderFixture(scene, dark, width, height);
   let frame = window.__vfLastFrame;
   for (let i = 0; i < 3; i += 1) {

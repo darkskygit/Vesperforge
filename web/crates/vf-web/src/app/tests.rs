@@ -720,6 +720,12 @@ fn every_rendered_hit_action_has_a_handler() {
         ("host menu", false, |a| a.host_menu_open = true),
         ("trail tab", false, |a| a.right_stage = crate::inspector::RightStageMode::Trail),
         ("team tab", false, |a| a.right_stage = crate::inspector::RightStageMode::Team),
+        ("launchpad", false, |a| {
+            a.load_path_snapshot(serde_json::from_value(json!({
+                "addr": {"session": "launchpad", "branch": "main"}, "rev": 1,
+                "workspace": "/work/demo", "models": [{"id": "model-a"}]
+            })).unwrap());
+        }),
         ("pinned branch map", false, |a| {
             a.right_stage = crate::inspector::RightStageMode::Map;
             a.map_pinned = true;
@@ -778,7 +784,7 @@ fn every_rendered_hit_action_has_a_handler() {
         "composer:attach", "topbar:details", "topbar:cmdk", "topbar:sidebar", "error:switch_model",
         "error:edit_prompt", "error:remove_image_retry", "turn:copy", "sessions:menu", "composer:select_model",
         "composer:set_permission", "inspector:tab", "map:pin", "tree:checkout", "prose:link", "prose:copy_code",
-        "team:open_create", "turn:scroll_to", "turn:toggle_work", "turn:toggle_step",
+        "launchpad:team", "turn:scroll_to", "turn:toggle_work", "turn:toggle_step",
         "composer:queue_send_now", "composer:queue_edit", "composer:queue_delete", "composer:queue_expand",
         "turn:rewind", "sessions:copy_md", "sessions:export_md", "toast:action", "turn:receipt",
         "viewer:open", "viewer:close", "viewer:scrim", "viewer:image", "viewer:open_draft",
@@ -2580,6 +2586,9 @@ fn session_list_freezes_hover_order() {
         },
     });
     assert_eq!(app.render_frame(vw, vh, 1.0).title, "Alpha renamed");
+    let stale_page = page(vec![summary("s-a", "Alpha", 30)]);
+    app.sessions.apply_page(stale_page, 100_000, Some("s-a"));
+    assert_eq!(app.render_frame(vw, vh, 1.0).title, "Alpha renamed");
     assert_eq!(app.sessions.row("s-a").map(|r| r.meta_rev), Some(4));
 }
 
@@ -3459,7 +3468,7 @@ fn at_mention_ignores_emails_and_drills_into_directories() {
 
 #[cfg(feature = "visual-fixture")]
 #[test]
-fn bento_and_changes_scenes_keep_chrome_copy_to_the_whitelist() {
+fn changes_and_launchpad_scenes_keep_chrome_copy_to_the_whitelist() {
     let allowed_chrome: &[&str] = &[
         "New session", "Active", "vesperforge", "northstar",
         "Details", "Trail", "Changes", "Team", "Apply",
@@ -3505,33 +3514,21 @@ fn bento_and_changes_scenes_keep_chrome_copy_to_the_whitelist() {
         "timeouts, so other errors still surface immediately.",
     ];
     for (name, vw, vh) in [
-        ("bento-4", 1440.0, 900.0),
-        ("bento-6", 1440.0, 900.0),
-        ("bento-12", 1440.0, 900.0),
         ("changes-3-open", 1440.0, 900.0),
         ("changes-8-collapsed", 1440.0, 900.0),
         ("changes-apply-header", 1440.0, 900.0),
         ("launchpad-worktree-chip", 1440.0, 900.0),
-        ("peek-running", 1440.0, 900.0),
     ] {
         let mut app = VfWebApp::new(ThemeMode::Light, false);
         app.load_demo_state(name);
         let frame = app.render_frame(vw, vh, 1.0);
         assert!(!frame.scene.commands.is_empty(), "{name} rendered empty");
         crate::ui::assert_chrome_copy_whitelist(&frame.scene, None, fixture_prose, allowed_chrome);
-        if name == "bento-12" {
-            assert!(frame.scene.hit_regions.iter().any(|h| h.action == "inspector:tab" && h.payload == "team"));
-        }
         if name == "changes-apply-header" {
             for tab in ["details", "trail", "changes"] {
                 assert!(frame.scene.hit_regions.iter().any(|h| h.action == "inspector:tab" && h.payload == tab), "missing tab {tab}");
             }
             assert!(!frame.scene.hit_regions.iter().any(|h| h.action == "inspector:tab" && h.payload == "team"));
-        }
-        if name == "peek-running" {
-            for tab in ["details", "trail", "changes", "team"] {
-                assert!(frame.scene.hit_regions.iter().any(|h| h.action == "inspector:tab" && h.payload == tab), "peek missing tab {tab}");
-            }
         }
     }
 }
@@ -3708,8 +3705,7 @@ fn member_peek_scrolls_without_lead_changes_and_arms_the_apply_timer() {
     });
     app.set_member_peek_data(
         "w1",
-        None,
-        Some(GitDiffView {
+        GitDiffView {
             git: true,
             has_baseline: true,
             workspace_busy: false, file_hashes: Default::default(),
@@ -3720,7 +3716,7 @@ fn member_peek_scrolls_without_lead_changes_and_arms_the_apply_timer() {
                 make_file("src/m2.rs"),
                 make_file("src/m3.rs"),
             ],
-        }),
+        },
     );
     app.set_reduced_motion(true);
     app.handle_hit_action("team:peek", "w1", &mut Vec::new());
@@ -3991,7 +3987,6 @@ fn approval_and_mention_scenes_keep_chrome_copy_to_the_whitelist() {
         "approval-split-menu-bottom",
         "perm-menu-rules",
         "at-empty-query",
-        "at-team-members",
         "slash-with-skills",
         "cmdk-prefix-slash",
         "cmdk-prefix-at",
@@ -4001,6 +3996,18 @@ fn approval_and_mention_scenes_keep_chrome_copy_to_the_whitelist() {
         let frame = app.render_frame(1440.0, 900.0, 1.0);
         crate::ui::assert_chrome_copy_whitelist(&frame.scene, None, &fixture_data, &allowed);
     }
+
+    let mut app = VfWebApp::new(ThemeMode::Dark, false);
+    app.load_demo_state("at-team-members");
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    let mut team_data = fixture_data.to_vec();
+    team_data.extend([
+        "Release", "Coordinate the release", "Check the result", "Write the notes", "tester", "writer",
+        "Coordinate the relea…",
+    ]);
+    let mut team_allowed = allowed.to_vec();
+    team_allowed.extend(["1 running", "lanes"]);
+    crate::ui::assert_chrome_copy_whitelist(&frame.scene, None, &team_data, &team_allowed);
 }
 
 #[test]
@@ -4504,6 +4511,9 @@ fn narrow_drawer_and_revert_fixtures_pass_copy_whitelist_and_layout() {
         "worker-1",
         "worker-2",
         "Read 4 files",
+        "Coordinate the release",
+        "Write the notes",
+        "writer",
         "Revert src/net.rs?",
     ];
 
@@ -4515,8 +4525,8 @@ fn narrow_drawer_and_revert_fixtures_pass_copy_whitelist_and_layout() {
         ("drawer-narrow-line-focused", drawer_tabs),
         ("drawer-narrow-apply-row", &["Details", "Trail", "Changes", "Team", "Apply"]),
         ("drawer-narrow-details", &["Details", "Trail", "Changes", "Team", "Model", "Workspace"]),
-        ("drawer-narrow-team", &["Details", "Trail", "Changes", "Team", "lead"]),
-        ("drawer-narrow-peek", &["Details", "Trail", "Changes", "Team", "Apply"]),
+        ("drawer-narrow-team", &["Changes", "Team", "lead", "Retired", "Activity"]),
+        ("drawer-narrow-peek", &["Changes", "Team", "Apply", "No changes yet"]),
     ];
     for (name, allowed) in narrow_drawer_cases {
         let mut app = VfWebApp::new(ThemeMode::Light, false);
@@ -6920,8 +6930,6 @@ fn every_overlay_blocks_changes_drawer_single_keys() {
         ("usage popover", |a| a.composer.usage_popover_open = true),
         ("mention menu", |a| a.mention_open = true),
         ("slash menu", |a| a.composer.slash_menu_open = true),
-        ("create team dialog", |a| a.create_team_dialog.open = true),
-        ("copy member dialog", |a| a.copy_member_dialog.open = true),
         ("image viewer", open_test_viewer),
         ("turn menu", |a| a.turn_menu = Some(1)),
         ("file action menu", |a| a.file_action_menu = Some("src/lib.rs".to_owned())),
@@ -6960,8 +6968,6 @@ fn modal_overlay_closes_lower_overlays_and_disables_composer() {
         ("command palette", |a| a.command_palette_open = true),
         ("shortcuts", |a| a.shortcuts_open = true),
         ("host menu", |a| a.host_menu_open = true),
-        ("create team dialog", |a| a.create_team_dialog.open = true),
-        ("copy member dialog", |a| a.copy_member_dialog.open = true),
         ("image viewer", open_test_viewer),
     ];
     for (name, open) in modals {
@@ -7002,8 +7008,13 @@ fn global_hotkeys_close_transient_overlays() {
         app.file_action_menu = Some("src/lib.rs".to_owned());
         open_test_viewer(&mut app);
         open_test_workspace_editor(&mut app);
-        let (handled, _) = app.route_key_down(true, false, false, shift, key.to_owned(), "s1", "main");
-        assert!(handled && app.has_modal_overlay(), "Mod+{key} must open its modal");
+        let (handled, intents) = app.route_key_down(true, false, false, shift, key.to_owned(), "s1", "main");
+        assert!(handled);
+        if key == "n" {
+            assert!(matches!(intents.as_slice(), [ClientIntent::NewTeamLaunchpad { .. }]));
+        } else {
+            assert!(app.has_modal_overlay(), "Mod+{key} must open its modal");
+        }
         assert!(!app.processes.open && !app.permission_menu_open && !app.workspace_menu_open);
         assert!(!app.composer.model_menu_open && !app.host_menu_open);
         assert!(app.turn_menu.is_none() && app.file_action_menu.is_none() && !app.viewer.is_open());
@@ -7086,6 +7097,13 @@ fn open_test_surface(app: &mut VfWebApp, surface: SurfaceId) {
                 opened_at_ms: 0,
             });
         }
+        SurfaceId::RetireTeamMember => app.retire_member = Some(crate::app::RetireMember {
+            uid: "worker".to_owned(), name: "worker".to_owned(), files: 2, conflict: false,
+            error: None, pending: false,
+        }),
+        SurfaceId::ArchiveTeam => app.archive_team = Some(crate::app::ArchiveTeam {
+            team_id: 1, lead: "lead".to_owned(), meta_rev: 0, files: 2, targets: Vec::new(),
+        }),
         SurfaceId::ArchiveWorktreeDialog => {
             app.archive_worktree_dialog = Some(crate::inspector::ArchiveWorktreeDialog {
                 remove_worktree: false,
@@ -7100,8 +7118,6 @@ fn open_test_surface(app: &mut VfWebApp, surface: SurfaceId) {
         SurfaceId::WorkspaceEditor => open_test_workspace_editor(app),
         SurfaceId::CommandPalette => app.command_palette_open = true,
         SurfaceId::Shortcuts => app.shortcuts_open = true,
-        SurfaceId::CreateTeamDialog => app.create_team_dialog.open = true,
-        SurfaceId::CopyMemberDialog => app.copy_member_dialog.open = true,
         SurfaceId::Processes => app.processes.open = true,
         SurfaceId::SplitMenu => app.fold.split_menu_for = Some("c1".to_owned()),
         SurfaceId::TurnMenu => app.turn_menu = Some(1),
@@ -7229,4 +7245,181 @@ fn space_on_a_hovered_thumbnail_stays_under_a_modal_overlay() {
         assert!(!app.viewer_key(" "), "Space opened a thumbnail under {surface:?}");
         assert!(!app.viewer.is_open());
     }
+}
+
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn team_fixtures_render_the_same_frame_through_the_live_snapshot_path() {
+    use crate::demo::load_demo;
+    for name in [
+        "team", "team-question", "team-retired", "team-archived",
+        "drawer-narrow-team", "drawer-narrow-peek", "peek-running", "at-team-members",
+        "team-reply", "team-drafting", "team-recipients", "team-permissions",
+        "team-member-pending", "team-member-retired", "team-retire-confirm", "team-archive-confirm",
+        "team-five", "team-eight", "team-twelve", "team-sticky", "team-multiple", "team-conflict",
+        "team-activity", "team-recipients-delivery", "team-run-outcomes",
+    ] {
+        for (width, height) in [(1440.0, 900.0), (390.0, 844.0)] {
+            let demo = load_demo(name, ThemeMode::Light);
+            let snap = demo.team_snapshot.expect("kernel team fixture");
+            let mut fixture = VfWebApp::new(ThemeMode::Light, false);
+            fixture.load_demo_state(name);
+            let mut live = VfWebApp::new(ThemeMode::Light, false);
+            live.load_team_snapshot(snap);
+            live.sessions = fixture.sessions.clone();
+            live.right_stage = demo.right_stage;
+            live.mention_open = name == "at-team-members";
+            live.recipient_menu_open = name == "team-recipients";
+            live.permission_menu_open = name == "team-permissions";
+            live.retire_member = fixture.retire_member.clone();
+            live.archive_team = fixture.archive_team.clone();
+            if matches!(name, "team-five" | "team-eight" | "team-twelve") {
+                live.transcript_scroll.follow_tail = false;
+                live.transcript_scroll.scroll_y = 0.0;
+            }
+            if let Some(team) = live.team.as_mut() {
+                team.retired_open = name == "team-retired";
+                if name == "team-activity" {
+                    team.activity_open = true;
+                    if let Some(post) = team.snapshot.activity.first() {
+                        team.activity_expanded.insert(post.message);
+                    }
+                }
+                if name == "team-reply" && let Some(id) = team.latest_question() {
+                    team.reply_to = Some((id, "Lead".to_owned()));
+                }
+                if name == "team-drafting" {
+                    live.composer.set_draft_text(&format!("team:{}", team.snapshot.team), "main", "Read the checklist before publishing.".to_owned());
+                }
+                if name == "team-sticky" {
+                    live.composer.set_draft_text(&format!("team:{}", team.snapshot.team), "main", crate::demo::TEAM_STICKY_DRAFT.to_owned());
+                }
+                if name == "at-team-members" {
+                    live.composer.set_draft_text(&format!("team:{}", team.snapshot.team), "main", "@".to_owned());
+                }
+            }
+            for app in [&mut fixture, &mut live] {
+                app.set_reduced_motion(true);
+                app.set_now_ms(1_000);
+                app.render_frame(width, height, 1.0);
+            }
+            let first = fixture.render_frame(width, height, 1.0);
+            let second = live.render_frame(width, height, 1.0);
+            assert_eq!(first.scene.commands, second.scene.commands, "{name} {width}");
+            assert_eq!(first.scene.overlay, second.scene.overlay, "{name} {width}");
+            if name == "team-archived" {
+                assert!(first.composer_placeholder.is_empty());
+            }
+            if name == "team-sticky" {
+                assert!(first.scene.hit_regions.iter().any(|hit| hit.action == "team:sticky_surface"),
+                    "the sticky member strip is visible at {width}");
+            }
+            assert!(first.scene.hit_regions.iter().all(|hit| {
+                !["tree:", "branch:", "map:"].iter().any(|prefix| hit.action.starts_with(prefix))
+                    && !matches!(hit.action.as_str(), "topbar:branch" | "turn:rewind" | "turn:fork" | "turn:edit")
+            }), "{name} {width}");
+        }
+    }
+}
+
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn team_composers_keep_chrome_copy_to_the_whitelist() {
+    for (scene, allowed) in [
+        ("team", &["@Lead", "Workspace write", "Stop all"][..]),
+        ("team-launchpad", &["Workspace write", "Send", "Qwen3.8-27B", "High"][..]),
+    ] {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.set_reduced_motion(true);
+        app.load_demo_state(scene);
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        let deck = frame.scene.hit_regions.iter().find(|hit| hit.action == "deck:bg")
+            .expect("command deck").rect;
+        let controls = Rect::new(deck.x, deck.y + deck.h - 40.0, deck.w, 40.0);
+        crate::ui::assert_chrome_copy_whitelist(&frame.scene, Some(controls), &[], allowed);
+        let serialized = serde_json::to_string(&frame.scene).unwrap();
+        for removed in ["External", "Picked up", "Create team", "Permission preset"] {
+            assert!(!serialized.contains(removed), "{scene} still renders {removed}");
+        }
+    }
+}
+
+#[test]
+fn team_launchpad_keeps_its_draft_and_mode_after_model_selection() {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    let launchpad = |head, nodes| serde_json::from_value(json!({
+        "addr": {"session": "launchpad", "branch": "main"},
+        "workspace": "/work/release",
+        "head": head, "rev": 1, "nodes": nodes,
+        "branches": [
+            {"session_uid": "launchpad", "id": "main", "name": "main", "head_node_id": head, "rev": 1, "updated_ms": 0}
+        ],
+        "models": [{"id": "model-a", "efforts": ["high"]}],
+        "selection": {"model": "model-a", "effort": "high"}
+    })).unwrap();
+    app.load_path_snapshot(launchpad(None, json!([])));
+    assert!(app.activate_team_launchpad("launchpad"));
+    app.composer.set_draft_text("launchpad", "main", "Prepare the release".to_owned());
+    app.load_path_snapshot(launchpad(Some(1), json!([
+        {"id": 1, "session_uid": "launchpad", "kind": "config", "body": "", "created_ms": 1}
+    ])));
+    assert!(app.is_empty_launchpad());
+    assert_eq!(app.launchpad_team, Some(team::TeamPresetOption::WorkspaceWrite));
+    assert_eq!(app.composer.draft_for("launchpad", "main").text, "Prepare the release");
+    assert!(matches!(
+        app.submit_composer("launchpad", "main"),
+        Some(ClientIntent::CreateTeam { session_uid: Some(uid), selection: Some(selection), .. })
+            if uid == "launchpad" && selection.model == "model-a"
+                && selection.effort == vf_harness_proto::models::Effort::High
+    ));
+}
+
+#[test]
+fn a_closed_team_run_ignores_the_stale_running_rail_row() {
+    let snap: team::TeamSnapshot = serde_json::from_str(include_str!(
+        "../../../../fixtures/team/tool-and-run-outcomes.json"
+    )).unwrap();
+    let member = snap.members.iter().find(|member| member.run.is_some()).unwrap();
+    let event = team::TeamEvent::Journal(vf_harness_proto::team::TeamJournalEvent {
+        seq: snap.last_seq + 1,
+        kind: "run_closed".to_owned(),
+        subject: json!({"member": member.session, "run": member.run.as_ref().unwrap().id}),
+    });
+    let lead = snap.lead.clone();
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.rail_open_override = Some(true);
+    app.load_team_snapshot(snap);
+    app.sessions.rows.push(serde_json::from_value(json!({
+        "uid": lead, "title": "Preview", "workspace": "/work", "updated_ms": 0, "meta_rev": 1,
+        "archived": false, "branch_count": 1, "preview": "", "status": "running"
+    })).unwrap());
+    assert_eq!(app.compute_next_timer_ms(), Some(16));
+    app.set_reduced_motion(true);
+    assert_eq!(app.compute_next_timer_ms(), Some(1000));
+    app.set_reduced_motion(false);
+    app.sessions.stale = false;
+    app.ingest_team_event(event);
+    assert!(app.sessions.stale);
+    assert_eq!(app.compute_next_timer_ms(), None);
+}
+
+#[test]
+fn a_new_public_post_clears_the_members_previous_failure() {
+    let snap: team::TeamSnapshot = serde_json::from_str(include_str!(
+        "../../../../fixtures/team/tool-and-run-outcomes.json"
+    )).unwrap();
+    let reviewer = snap.members.iter().find(|member| member.name == "reviewer").unwrap().session.clone();
+    let mut team = team::TeamState::new(snap);
+    let shape = |team: &team::TeamState| crate::bridge::team::build_agent(team, &reviewer, None).unwrap().shape;
+    assert_eq!(shape(&team), crate::bridge::team::MemberShape::Failed);
+    let original = match &team.snapshot.main[0] {
+        team::TeamMainEntry::Post(original) => original,
+        _ => panic!("first post is the brief"),
+    };
+    let mut next = original.clone();
+    next.from = Some(reviewer.clone());
+    next.to = "user".to_owned();
+    next.body = "The manifest has been verified".to_owned();
+    team.snapshot.main.push(team::TeamMainEntry::Post(next));
+    assert_eq!(shape(&team), crate::bridge::team::MemberShape::Idle);
 }

@@ -53,6 +53,8 @@ use crate::view_renderer::ViewButtonAction;
 mod actions;
 mod composer_flow;
 mod keys;
+mod team_flow;
+pub(crate) use team_flow::{ArchiveTeam, RetireMember};
 mod review;
 mod rewind;
 pub(crate) mod sessions;
@@ -528,8 +530,10 @@ pub struct VfWebApp {
     pub mode: ThemeMode,
     pub state: ClientState,
     pub team: Option<team::TeamState>,
-    pub create_team_dialog: team::CreateTeamDialogState,
-    pub copy_member_dialog: member::CopyMemberPathDialogState,
+    pub(crate) launchpad_team: Option<team::TeamPresetOption>,
+    pub(crate) team_create: Option<team_flow::TeamCreate>,
+    pub(crate) retire_member: Option<RetireMember>,
+    pub(crate) archive_team: Option<ArchiveTeam>,
     pub sessions: SessionListView,
     pub sessions_new_menu_open: bool,
     pub(crate) address_loading: bool,
@@ -804,8 +808,10 @@ impl VfWebApp {
             mode,
             state: ClientState::new(safe_mode),
             team: None,
-            create_team_dialog: team::CreateTeamDialogState::default(),
-            copy_member_dialog: member::CopyMemberPathDialogState::default(),
+            launchpad_team: None,
+            team_create: None,
+            retire_member: None,
+            archive_team: None,
             sessions: SessionListView::default(),
             sessions_new_menu_open: false,
             address_loading: false,
@@ -974,10 +980,72 @@ impl VfWebApp {
 
     #[cfg(feature = "visual-fixture")]
     pub fn load_demo_state(&mut self, name: &str) {
+        self.team = None;
+        self.launchpad_team = None;
         if name.is_empty() || name == "none" {
             self.demo = crate::demo::DemoOverride::default();
             self.command_palette_open = false;
             self.palette_query.clear();
+            return;
+        }
+        let demo = crate::demo::load_demo(name, self.mode);
+        if let Some(snap) = demo.team_snapshot.clone() {
+            self.demo = crate::demo::DemoOverride::default();
+            self.load_team_snapshot(snap);
+            self.right_stage = demo.right_stage;
+            self.sessions = Default::default();
+            if let Some(team) = self.team.as_mut() {
+                let row = crate::bridge::team::fixture_team_listing(team);
+                if row.archived {
+                    self.sessions.archived_rows.push(row);
+                    self.sessions.archived_open = true;
+                } else {
+                    self.sessions.rows.push(row);
+                }
+                self.sessions.sync_order();
+                team.retired_open = name == "team-retired";
+                if name == "team-activity" {
+                    team.activity_open = true;
+                    if let Some(post) = team.snapshot.activity.first() {
+                        team.activity_expanded.insert(post.message);
+                    }
+                }
+                if name == "team-reply" && let Some(id) = team.latest_question() {
+                    team.reply_to = Some((id, "Lead".to_owned()));
+                }
+                if name == "team-drafting" {
+                    self.composer.set_draft_text(&format!("team:{}", team.snapshot.team), "main", "Read the checklist before publishing.".to_owned());
+                }
+                if name == "team-sticky" {
+                    self.composer.set_draft_text(&format!("team:{}", team.snapshot.team), "main", crate::demo::TEAM_STICKY_DRAFT.to_owned());
+                }
+                if name == "team-archive-confirm" {
+                    self.archive_team = Some(ArchiveTeam {
+                        team_id: team.snapshot.team, lead: team.snapshot.lead.clone(), meta_rev: 0,
+                        files: team.snapshot.members.iter().filter(|m| m.patch_state == vf_harness_proto::team::TeamPatchState::Pending)
+                            .map(|m| m.diff_stats.files).sum(),
+                        targets: team.active_local_stop_targets(),
+                    });
+                }
+                if name == "team-retire-confirm"
+                    && let Some(member) = team.snapshot.members.iter().find(|m| m.patch_state == vf_harness_proto::team::TeamPatchState::Pending)
+                {
+                    self.retire_member = Some(RetireMember {
+                        uid: member.session.clone(), name: member.name.clone(), files: member.diff_stats.files,
+                        conflict: false, error: None, pending: false,
+                    });
+                }
+                if name == "at-team-members" {
+                    self.composer.set_draft_text(&format!("team:{}", team.snapshot.team), "main", "@".to_owned());
+                    self.mention_open = true;
+                }
+            }
+            if matches!(name, "team-five" | "team-eight" | "team-twelve") {
+                self.transcript_scroll.follow_tail = false;
+                self.transcript_scroll.scroll_y = 0.0;
+            }
+            self.recipient_menu_open = name == "team-recipients";
+            self.permission_menu_open = name == "team-permissions";
             return;
         }
         self.sessions = crate::demo::build_demo_sessions();
@@ -986,7 +1054,12 @@ impl VfWebApp {
         if let Some(session) = rail_fixture.as_ref().and_then(|fixture| fixture.session.clone()) {
             self.state.session = Some(session);
         }
-        self.demo = crate::demo::load_demo(name, self.mode);
+        self.demo = demo;
+        if matches!(name, "team-launchpad" | "team-launchpad-permissions" | "team-launchpad-full" | "team-launchpad-no-model") {
+            let preset = if name == "team-launchpad-full" { team::TeamPresetOption::Full }
+                else { team::TeamPresetOption::WorkspaceWrite };
+            self.launchpad_team = Some(preset);
+        }
         self.command_palette_open = self.demo.palette_open;
         self.palette_query = self.demo.palette_query.clone();
         self.right_stage = self.demo.right_stage.clone();
@@ -1211,7 +1284,7 @@ impl VfWebApp {
         self.fold.split_menu_for =
             matches!(name, "approval-split-menu" | "approval-split-menu-bottom")
                 .then(|| "appr-1".to_owned());
-        self.permission_menu_open = matches!(name, "perm-menu-rules" | "perm-menu-plan");
+        self.permission_menu_open = matches!(name, "perm-menu-rules" | "perm-menu-plan" | "team-launchpad-permissions");
         if matches!(
             name,
             "perm-menu-plan"
@@ -1296,68 +1369,14 @@ impl VfWebApp {
                 description: "Run security audit".to_owned(),
                 path: ".agent/skills/audit/SKILL.md".to_owned(),
             }];
-            if name == "at-team-members" {
-                self.team = Some(team::TeamState::new(team::TeamSnapshot {
-                    team: 1,
-                    preset: vf_harness_proto::events::TeamPreset::WorkspaceWrite,
-                    allow_full_preset: false,
-                    archived: false,
-                    name: Some("Release checklist".to_owned()),
-                    lead: "s-lead".to_owned(),
-                    last_seq: 1,
-                    receive_external: false,
-                    members: vec![
-                        team::TeamMemberView {
-                            session: "s-lead".to_owned(),
-                            name: "Lead".to_owned(),
-                            lead: true,
-                            status: "running".to_owned(),
-                            run: None,
-                            context_used: None,
-                            context_window: None,
-                            context_effective: None,
-                            ..team::TeamMemberView::default()
-                        },
-                        team::TeamMemberView {
-                            session: "s-w1".to_owned(),
-                            name: "worker-1".to_owned(),
-                            lead: false,
-                            status: "parked".to_owned(),
-                            run: None,
-                            context_used: None,
-                            context_window: None,
-                            context_effective: None,
-                            ..team::TeamMemberView::default()
-                        },
-                        team::TeamMemberView {
-                            session: "s-w2".to_owned(),
-                            name: "worker-2".to_owned(),
-                            lead: false,
-                            status: "active".to_owned(),
-                            run: None,
-                            context_used: None,
-                            context_window: None,
-                            context_effective: None,
-                            ..team::TeamMemberView::default()
-                        },
-                    ],
-                    wait_for: Vec::new(),
-                    main: Vec::new(),
-                    activity: Vec::new(),
-                    changes: Vec::new(),
-                    external_leads: Vec::new(),
-                }));
-                self.composer.set_draft_text("team:1", "main", "@".to_owned());
-            } else {
-                let draft = match name {
-                    "at-empty-query" => "@",
-                    "at-files" => "@web",
-                    "at-folder-drill" => "@crates/",
-                    "slash-with-skills" => "/",
-                    _ => "",
-                };
-                self.composer.set_draft_text("s-demo", "main", draft.to_owned());
-            }
+            let draft = match name {
+                "at-empty-query" => "@",
+                "at-files" => "@web",
+                "at-folder-drill" => "@crates/",
+                "slash-with-skills" => "/",
+                _ => "",
+            };
+            self.composer.set_draft_text("s-demo", "main", draft.to_owned());
             self.mention_open = matches!(
                 name,
                 "at-empty-query" | "at-files" | "at-folder-drill" | "at-team-members"
@@ -1367,16 +1386,6 @@ impl VfWebApp {
         self.load_btw_search_demo(name);
     }
 
-    pub(crate) fn is_demo_team(&self) -> bool {
-        #[cfg(feature = "visual-fixture")]
-        {
-            self.demo.is_team
-        }
-        #[cfg(not(feature = "visual-fixture"))]
-        {
-            false
-        }
-    }
 
     pub(crate) fn tick_timers(&mut self) {
         self.activate_queued_rollback();
@@ -1407,7 +1416,7 @@ impl VfWebApp {
         {
             self.pending_rollback_toast = None;
         }
-        let wants_list = self.state.session.is_some()
+        let wants_list = (self.state.session.is_some() || self.active_team_id().is_some_and(|id| id > 0))
             && (self.sessions.stale
                 || self.sessions.refresh_at.is_some_and(|at| self.now_ms >= at));
         if wants_list && !self.sessions.loading {
@@ -1473,7 +1482,7 @@ impl VfWebApp {
 
     pub(crate) fn is_empty_launchpad(&self) -> bool {
         self.team.is_none()
-            && self.state.active_branch_path().is_empty()
+            && self.state.active_branch_path().iter().all(|node| node.kind == NodeKind::Config)
             && self.state.active_runs.is_empty()
     }
 
@@ -1527,8 +1536,8 @@ impl VfWebApp {
     pub fn load_snapshot(&mut self, snap: SessionSnapshot) {
         self.address_loading = false;
         self.team = None;
-        self.copy_member_dialog.open = false;
-        self.copy_member_dialog.error = None;
+        self.team_create = None;
+        self.launchpad_team = None;
         let before = self.snapshot_marks();
         let previous_approval = self.state.external_approval().map(|(call_id, _)| call_id);
         if !snap.models.is_empty() {
@@ -1551,24 +1560,65 @@ impl VfWebApp {
     }
 
     pub fn load_team_snapshot(&mut self, snap: team::TeamSnapshot) {
-        let same_team = self.team.as_ref().filter(|t| t.snapshot.team == snap.team);
-        let active_tab = same_team.map(|t| t.active_tab).unwrap_or_default();
-        let selected_patch_member = same_team.and_then(|t| t.selected_patch_member.clone());
-        let selected_patch_text = same_team.and_then(|t| t.selected_patch_text.clone());
-        let selected_patch_error = same_team.and_then(|t| t.selected_patch_error.clone());
-        let mut next = team::TeamState::new(snap);
-        next.active_tab = active_tab;
-        next.selected_patch_member = selected_patch_member;
-        next.selected_patch_text = selected_patch_text;
-        next.selected_patch_error = selected_patch_error;
-        self.team = Some(next);
-        self.processes.open = false;
-        self.processes.syncing = false;
-        self.state.member_view = None;
-        self.copy_member_dialog.open = false;
-        self.copy_member_dialog.error = None;
+        self.address_loading = false;
+        self.sessions.stale = true;
+        if let Some(team) = self.team.as_mut().filter(|team| team.snapshot.team == snap.team) {
+            if snap.last_seq >= team.snapshot.last_seq {
+                team.snapshot = snap;
+            }
+        } else {
+            self.close_transient_overlays();
+            self.clear_text_selection();
+            self.stream_reset_for_team();
+            self.team = Some(team::TeamState::new(snap));
+        }
+        if self.team.as_ref().is_some_and(|team| team.snapshot.team > 0) {
+            if let Some(created) = self.team_create.take() {
+                self.composer.clear_branch_draft(&created.session, "main");
+            }
+            self.launchpad_team = None;
+        }
+        if let Some(team) = self.team.as_mut() {
+            team.sync_questions(self.now_ms);
+        }
         self.state.stream_fenced = false;
         self.state.connection = crate::state::ConnectionStatus::Connected;
+    }
+
+    fn stream_reset_for_team(&mut self) {
+        self.fold = crate::stream::StreamFold::default();
+        self.fold.reduced_motion = self.reduced_motion;
+        self.transcript_scroll = VirtualListState::default();
+        self.transcript_scroll.follow_tail = true;
+        self.turn_menu = None;
+        self.hovered_turn = None;
+        self.bento_scroll_x = 0.0;
+        self.turn_tops.clear();
+        self.btw = crate::btw_card::BtwState::default();
+        self.queue_tray = Default::default();
+        self.last_active_pulse = None;
+        self.pulse_anim = crate::layout_row::SurfaceAnim::new(crate::tokens::M_ENTER);
+        self.map_anim = crate::layout_row::SurfaceAnim::new(crate::tokens::M_ENTER);
+        self.focused_node_id = None;
+        self.mention_open = false;
+        self.last_files_query_sent = None;
+        self.composer.slash_completed();
+        self.deck_tray = Default::default();
+        self.rollback = None;
+        self.locate = None;
+        self.undo_toast = None;
+        self.state.toast = None;
+        self.state.toast_action = None;
+        self.state.question_out_of_view = None;
+        self.state.member_view = None;
+        self.processes.open = false;
+        self.processes.syncing = false;
+        self.retire_member = None;
+        if self.right_stage.is_drawer() {
+            self.right_stage = crate::inspector::RightStageMode::Team;
+        } else {
+            self.right_stage = crate::inspector::RightStageMode::Closed;
+        }
     }
 
     pub fn set_team_member_patch(&mut self, team_id: i64, session_uid: &str, ok: bool, body: &str) {
@@ -1774,63 +1824,13 @@ impl VfWebApp {
         });
     }
 
-    pub fn set_member_peek_data(
-        &mut self,
-        session_uid: &str,
-        snap: Option<PathSnapshot>,
-        diff: Option<vf_harness_proto::workspace::GitDiffView>,
-    ) {
-        let Some(team) = self.team.as_mut() else {
-            return;
-        };
-        let mut cache = crate::app::team::MemberPeekCache::default();
-        if let Some(snap) = snap {
-            if let Some(call) = snap.nodes.iter().rev().find(|n| {
-                n.kind == vf_harness_proto::tree::NodeKind::ToolCall
-                    && n.meta
-                        .as_ref()
-                        .and_then(|m| m.get("tool").or_else(|| m.get("tool_name")))
-                        .and_then(Value::as_str)
-                        .is_some_and(|t| matches!(t, "bash" | "shell" | "run_command"))
-            }) {
-                let cmd = call
-                    .meta
-                    .as_ref()
-                    .and_then(|m| {
-                        m.get("arguments")
-                            .and_then(|a| a.get("command").or_else(|| a.get("cmd")))
-                            .or_else(|| m.get("command"))
-                            .or_else(|| m.get("summary"))
-                    })
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(call.body.as_str())
-                    .to_owned();
-                cache.bash_cmd = Some(cmd);
-                let result = snap.nodes.iter().rev().find(|n| {
-                    n.kind == vf_harness_proto::tree::NodeKind::ToolResult
-                        && n.call_node_id == Some(call.id)
-                });
-                if let Some(res) = result {
-                    cache.bash_running = false;
-                    let lines: Vec<&str> = res.body.lines().collect();
-                    cache.bash_tail = lines[lines.len().saturating_sub(5)..]
-                        .iter()
-                        .map(|l| (*l).to_owned())
-                        .collect();
-                } else {
-                    cache.bash_running = snap
-                        .run
-                        .as_ref()
-                        .is_some_and(|r| r.status == "running");
-                }
-            }
-        }
-        if let Some(diff) = diff {
+    pub fn set_member_peek_data(&mut self, session_uid: &str, diff: vf_harness_proto::workspace::GitDiffView) {
+        if let Some(team) = self.team.as_mut()
+            && team.snapshot.members.iter().any(|member| member.session == session_uid)
+        {
             let (_, files) = crate::bridge::from_git_diff_view(&diff);
-            cache.files = files;
+            team.peek_cache.insert(session_uid.to_owned(), files);
         }
-        team.peek_cache.insert(session_uid.to_owned(), cache);
     }
 
     pub fn handle_archive_diff_check(
@@ -1864,6 +1864,10 @@ impl VfWebApp {
     }
 
     pub(crate) fn current_workspace(&self) -> Option<String> {
+        if let Some(team) = &self.team {
+            return self.sessions.row(&team.snapshot.lead)
+                .map(|row| row.workspace.trim()).filter(|path| !path.is_empty()).map(ToOwned::to_owned);
+        }
         if let Some(ws) = self
             .state
             .session
@@ -1879,32 +1883,12 @@ impl VfWebApp {
         {
             return Some(row.workspace.clone());
         }
-        if let Some(team) = &self.team
-            && let Some(row) = self.sessions.rows.iter().find(|r| {
-                r.team.as_ref().is_some_and(|t| t.id == team.snapshot.team)
-                    || r.uid == team.snapshot.lead
-            })
-            && !row.workspace.trim().is_empty()
-        {
-            return Some(row.workspace.clone());
-        }
         self.sessions
             .rows
             .first()
             .map(|r| r.workspace.trim())
             .filter(|w| !w.is_empty())
             .map(ToOwned::to_owned)
-    }
-
-    fn open_create_team_dialog(&mut self) {
-        self.close_transient_overlays();
-        self.create_team_dialog.workspace = self.current_workspace().unwrap_or_default();
-        self.create_team_dialog.brief.clear();
-        self.create_team_dialog.has_wider_project_guards = self
-            .state
-            .permissions
-            .is_some_and(|p| p.has_wider_project_guards);
-        self.create_team_dialog.open = true;
     }
 
     pub fn ingest_team_event(&mut self, ev: team::TeamEvent) -> bool {
@@ -1915,7 +1899,12 @@ impl VfWebApp {
             return false;
         };
         self.state.connection = crate::state::ConnectionStatus::Connected;
-        team.apply_event(ev)
+        if matches!(&ev, team::TeamEvent::Journal(event) if event.seq > team.snapshot.last_seq) {
+            self.sessions.stale = true;
+        }
+        let refresh = team.apply_event(ev);
+        team.sync_questions(self.now_ms);
+        refresh
     }
 
     pub fn active_team_id(&self) -> Option<i64> {
@@ -1930,14 +1919,28 @@ impl VfWebApp {
         self.address_loading = false;
         let is_member = snap.member.is_some();
         if !is_member {
-            self.team = None;
+            if self.team.take().is_some() {
+                self.right_stage = crate::inspector::RightStageMode::Closed;
+                self.clear_text_selection();
+            }
+            self.team_create = None;
+            let same_launchpad = self.state.session.as_ref().is_some_and(|session| session.uid == snap.addr.session)
+                && self.state.active_branch_id() == Some(snap.addr.branch.as_str());
+            if !same_launchpad {
+                self.launchpad_team = None;
+            }
+            self.retire_member = None;
+            self.archive_team = None;
         }
-        self.copy_member_dialog.open = false;
-        self.copy_member_dialog.error = None;
         let before = self.snapshot_marks();
         let previous_approval = self.state.external_approval().map(|(call_id, _)| call_id);
         let previous_review = self.state.review.as_ref().map(|r| r.review_id.clone());
         self.state.load_path_snapshot(snap);
+        if !self.is_empty_launchpad() {
+            self.launchpad_team = None;
+        } else if self.launchpad_team == Some(team::TeamPresetOption::Full) && !self.team_full_allowed() {
+            self.launchpad_team = Some(team::TeamPresetOption::WorkspaceWrite);
+        }
         self.clear_stale_sent_steers();
         self.composer.slash_completed();
         self.sync_project_declarations();
@@ -2087,9 +2090,15 @@ impl VfWebApp {
                 }
                 if let Some(title) = value.get("title").and_then(Value::as_str) {
                     self.sessions.apply_title(session_uid, title, meta_rev.unwrap_or(0));
+                    if self.state.session_meta_rev.unwrap_or(0) <= meta_rev.unwrap_or(0)
+                        && let Some(session) = self.state.session.as_mut().filter(|s| &s.uid == session_uid)
+                    {
+                        session.title = title.to_owned();
+                    }
                 }
                 if let Some(rev) = meta_rev
                     && self.state.session.as_ref().is_some_and(|s| &s.uid == session_uid)
+                    && self.state.session_meta_rev.unwrap_or(0) <= rev
                 {
                     self.state.session_meta_rev = Some(rev);
                 }
@@ -2854,9 +2863,9 @@ impl VfWebApp {
 
     /// Renders a full frame at `(viewport_w, viewport_h, dpr)` and retains hit regions.
     pub fn render_frame(&mut self, viewport_w: f32, viewport_h: f32, dpr: f32) -> RenderedAppFrame {
-        self.sync_pause_cards_before_render();
+        if self.team.is_none() { self.sync_pause_cards_before_render(); }
         let frame = crate::workbench::render_workbench_frame(self, viewport_w, viewport_h, dpr);
-        self.sync_pause_cards_after_render(viewport_h);
+        if self.team.is_none() { self.sync_pause_cards_after_render(viewport_h); }
         frame
     }
 
@@ -2983,7 +2992,12 @@ impl VfWebApp {
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
-                .unwrap_or_else(|| format!("Team #{}", team.snapshot.team));
+                .or_else(|| team.snapshot.main.iter().find_map(|entry| match entry {
+                    team::TeamMainEntry::Post(post) if post.from.is_none() => Some(post.body.chars().take(40).collect()),
+                    _ => None,
+                }))
+                .or_else(|| self.team_create.as_ref().map(|pending| pending.brief.chars().take(40).collect()))
+                .unwrap_or_else(|| "Team".to_owned());
             return (title, false);
         }
         let listed = self
@@ -2991,6 +3005,7 @@ impl VfWebApp {
             .session
             .as_ref()
             .and_then(|s| self.sessions.row(&s.uid))
+            .filter(|row| row.meta_rev >= self.state.session_meta_rev.unwrap_or(0))
             .map(|row| row.title.as_str());
         session_display_title(&self.state, listed)
     }
@@ -3030,6 +3045,11 @@ impl VfWebApp {
         }
     }
 
+    pub(crate) fn active_rail_uid(&self) -> Option<&str> {
+        self.team.as_ref().map(|team| team.snapshot.lead.as_str())
+            .or_else(|| self.state.session.as_ref().map(|session| session.uid.as_str()))
+    }
+
     fn rail_is_visible(&self) -> bool {
         let width = self.last_viewport.0;
         if width < crate::tokens::NARROW_BREAKPOINT {
@@ -3039,7 +3059,7 @@ impl VfWebApp {
             !crate::rail::should_auto_collapse_rail(
                 &self.sessions,
                 self.team.is_some(),
-                self.state.session.as_ref().map(|s| s.uid.as_str()),
+                self.active_rail_uid(),
                 width,
             )
         })
@@ -3053,7 +3073,7 @@ impl VfWebApp {
         #[cfg(not(feature = "visual-fixture"))]
         let demo = false;
         if !demo && self.rail_is_visible() {
-            let current = self.state.session.as_ref().map(|s| s.uid.as_str());
+            let current = self.active_rail_uid();
             if (self.sessions.archived_open && self.sessions.archived_loading)
                 || self.sessions.rows.iter().any(|row| {
                     Some(row.uid.as_str()) != current && row.status == crate::state::SessionStatus::Running
@@ -3062,12 +3082,8 @@ impl VfWebApp {
                 return true;
             }
         }
-        if self.team.as_ref().is_some_and(|team| {
-            team.snapshot.members.iter().any(|m| {
-                m.run.as_ref().is_some_and(|r| r.status == "running")
-            })
-        }) {
-            return true;
+        if let Some(team) = &self.team {
+            return team.running_count() > 0;
         }
         let Some(branch) = self.state.active_branch_id() else {
             return false;
@@ -3105,6 +3121,14 @@ impl VfWebApp {
             && (self.state.running_jobs() > 0 || self.state.waiting_job().is_some())
         {
             at(1000 - self.job_wall_ms() % 1000);
+        }
+        if let Some(team) = &self.team {
+            if let Some(timer) = team.next_timer(self.now_ms, self.reduced_motion) {
+                at(timer);
+            }
+            if self.reduced_motion && team.running_count() > 0 {
+                at(1000 - self.job_wall_ms() % 1000);
+            }
         }
         if let Some(refresh) = self.sessions.refresh_at {
             at(refresh.saturating_sub(self.now_ms).max(1));
@@ -3166,7 +3190,7 @@ impl VfWebApp {
             || self.viewer.is_animating(self.now_ms)
             || self.handoff_tick.is_animating(self.now_ms)
             || (self.host_menu_open && self.host_menu_motion.is_animating(self.now_ms))
-            || self.send_waits_for_upload()
+            || (self.team_preset().is_none() && self.send_waits_for_upload())
             || self.streaming_reveal.is_animating()
             || (self.launchpad_transition.is_animating(self.now_ms) && !self.reduced_motion)
             || self.any_surface_anim_active()
@@ -3249,7 +3273,7 @@ impl VfWebApp {
     }
 
     fn can_start_selection_at(&self, x: f32, y: f32, hit: Option<&vf_gpui::input::HitRegion>) -> bool {
-        hit.is_none_or(|region| matches!(region.action.as_str(), "turn:hover" | "proc:output"))
+        hit.is_none_or(|region| matches!(region.action.as_str(), "turn:hover" | "team:post_hover" | "proc:output"))
             && self.selection_bounds.w > 0.0
             && self.selection_bounds.h > 0.0
             && self.selection_bounds.contains(x, y)
@@ -3461,8 +3485,8 @@ impl VfWebApp {
                         let left_w = if self.rail_open_override.unwrap_or_else(|| {
                             !crate::rail::should_auto_collapse_rail(
                                 &self.sessions,
-                                self.team.is_some() || self.is_demo_team(),
-                                self.state.session.as_ref().map(|s| s.uid.as_str()),
+                                self.team.is_some(),
+                                self.active_rail_uid(),
                                 self.last_viewport.0,
                             )
                         }) {
@@ -3522,8 +3546,7 @@ impl VfWebApp {
                     || (over == "team:peek" && narrow)
                 {
                     let dx = if delta_x.abs() > 0.1 { delta_x } else { delta_y };
-                    let count = self.team.as_ref().map_or(0, |t| t.snapshot.members.len());
-                    let slots = count.min(7) + usize::from(count > 8);
+                    let slots = self.team.as_ref().map_or(0, |t| t.snapshot.members.iter().filter(|m| m.status != "exited").count());
                     let content_w = (slots as f32) * 160.0 + (slots.saturating_sub(1) as f32) * 8.0;
                     let max_bento = (content_w - (self.last_viewport.0 - 20.0)).max(0.0);
                     self.bento_scroll_x = (self.bento_scroll_x + dx).clamp(0.0, max_bento);
@@ -3616,7 +3639,7 @@ impl VfWebApp {
                 }
             }
             UiEvent::ComposerInput { text } => {
-                if self.state.is_read_only_member() || self.create_team_dialog.open {
+                if self.state.is_read_only_member() {
                     return intents;
                 }
                 let is_at = !self.composer.is_composing
@@ -3627,22 +3650,8 @@ impl VfWebApp {
                 if let Some(tkey) = self.active_team_draft_key() {
                     self.composer.set_draft_text(&tkey, "main", text);
                     self.composer.slash_completed();
-                    if is_at {
-                        self.mention_open = true;
-                        self.mention_selected = 0;
-                        if !session_uid.is_empty()
-                            && self.last_files_query_sent.as_deref() != Some(at_query.as_str())
-                        {
-                            self.last_files_query_sent = Some(at_query.clone());
-                            intents.push(ClientIntent::FetchWorkspaceFiles {
-                                session_uid: session_uid.clone(),
-                                query: at_query,
-                            });
-                        }
-                    } else {
-                        self.mention_open = false;
-                        self.mention_selected = 0;
-                    }
+                    self.mention_open = is_at;
+                    self.mention_selected = 0;
                     return intents;
                 }
                 if !session_uid.is_empty() {
@@ -3701,7 +3710,6 @@ impl VfWebApp {
                     return intents;
                 }
                 if self.state.is_read_only_member()
-                    || self.create_team_dialog.open
                     || self.dialogs.is_open()
                     || self.rollback.is_some()
                     || self.approval_dialog_open
@@ -3741,25 +3749,7 @@ impl VfWebApp {
                                             self.composer
                                                 .set_draft_text(&tkey, "main", next_text);
                                             self.mention_selected = 0;
-                                            if item.is_dir {
-                                                self.mention_open = true;
-                                                let dir_q = item
-                                                    .insert_text
-                                                    .trim_start_matches('@')
-                                                    .to_owned();
-                                                if !session_uid.is_empty() {
-                                                    self.last_files_query_sent =
-                                                        Some(dir_q.clone());
-                                                    intents.push(
-                                                        ClientIntent::FetchWorkspaceFiles {
-                                                            session_uid: session_uid.clone(),
-                                                            query: dir_q,
-                                                        },
-                                                    );
-                                                }
-                                            } else {
-                                                self.mention_open = false;
-                                            }
+                                            self.mention_open = false;
                                             return intents;
                                         }
                                     }
@@ -3778,6 +3768,14 @@ impl VfWebApp {
                             if let Some(intent) = self.submit_team_post() {
                                 intents.push(intent);
                             }
+                        } else if key == "Tab" && let Some(team) = self.team.as_mut()
+                            && let Some(id) = team.latest_question()
+                        {
+                            team.question_focus = Some(id);
+                            team.question_cursor = 0;
+                            self.composer.focused = false;
+                            self.handle_hit_action("team:post_locate", &id.to_string(), &mut intents);
+                            intents.push(ClientIntent::BlurComposer);
                         } else if key == "Escape"
                             && let Some(team) = self.team.as_mut()
                         {
@@ -3820,7 +3818,14 @@ impl VfWebApp {
                     && !is_composing
                     && key_code != 229
                     && !self.composer.slash_menu_open
+                    && !self.mention_open
                 {
+                    if self.launchpad_team.is_some() {
+                        if self.composer.draft_for(&session_uid, &branch_id).text.trim().is_empty() {
+                            self.launchpad_team = None;
+                        }
+                        return intents;
+                    }
                     if self.composer.cancel_queue_edit(&session_uid, &branch_id) {
                         return intents;
                     }
@@ -4009,6 +4014,10 @@ impl VfWebApp {
             }
             UiEvent::ComposerPasteFiles { files } | UiEvent::StageDropFiles { files } => {
                 self.composer.drop_target_active = false;
+                if self.team_preset().is_some() {
+                    self.team_error("Team posts take text only");
+                    return intents;
+                }
                 for f in files {
                     if !session_uid.is_empty() {
                         self.composer.add_attachment(
@@ -4028,7 +4037,7 @@ impl VfWebApp {
                 }
             }
             UiEvent::StageDragOver { active } => {
-                self.composer.drop_target_active = active;
+                self.composer.drop_target_active = active && self.team_preset().is_none();
             }
             UiEvent::ComposerAttachmentUpdated { id, state } => {
                 if !session_uid.is_empty() {
@@ -4256,7 +4265,8 @@ impl VfWebApp {
             }
             UiEvent::EphemeralBlur { id: _, purpose: _ } => {}
             UiEvent::SessionsLoaded { page, now_ms } => {
-                let current = (!session_uid.is_empty()).then_some(session_uid.as_str());
+                let current_uid = self.active_rail_uid().map(ToOwned::to_owned);
+                let current = current_uid.as_deref();
                 if std::mem::take(&mut self.sessions.list_archive_changed) {
                     self.sessions.loading = false;
                 } else {
@@ -4619,13 +4629,6 @@ impl VfWebApp {
             .apply_context_probe(session_uid, branch_id, probe)
     }
 
-    /// Records a copy-path failure on the confirmation dialog without mutating the source member.
-    pub fn report_copy_path_error(&mut self, message: impl Into<String>) {
-        self.copy_member_dialog.open = true;
-        self.copy_member_dialog.error = Some(message.into());
-    }
-
-
     fn toggle_safe_mode_url(&mut self) -> String {
         self.state.safe_mode = !self.state.safe_mode;
         self.composer.slash_completed();
@@ -4656,8 +4659,8 @@ impl VfWebApp {
             let current = self.rail_open_override.unwrap_or_else(|| {
                 !crate::rail::should_auto_collapse_rail(
                     &self.sessions,
-                    self.team.is_some() || self.is_demo_team(),
-                    self.state.session.as_ref().map(|s| s.uid.as_str()),
+                    self.team.is_some(),
+                    self.active_rail_uid(),
                     self.last_viewport.0,
                 )
             });
@@ -4676,7 +4679,8 @@ impl VfWebApp {
     fn toggle_sidebar_right(&mut self) {
         let opening = !self.right_stage.is_drawer();
         if opening {
-            self.right_stage = crate::inspector::RightStageMode::Changes;
+            self.right_stage = if self.team.is_some() { crate::inspector::RightStageMode::Team }
+                else { crate::inspector::RightStageMode::Changes };
             if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT {
                 self.panels.drawer_left_open = false;
             }
@@ -4843,6 +4847,7 @@ impl VfWebApp {
     }
 
     fn focus_tree(&mut self) {
+        if self.team.is_some() || self.state.is_read_only_member() { return; }
         self.right_stage = crate::inspector::RightStageMode::Map;
         self.composer.slash_completed();
     }

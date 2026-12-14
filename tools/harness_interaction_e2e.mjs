@@ -215,8 +215,32 @@ function modelServer(state) {
         { call: ["job_start", { command: "printf 'approved job\\n' > approved-process.txt; read stop < worker-hold.fifo" }] },
         { text: "APPROVAL_DONE" },
       ]);
+      if (lastUser.includes("TEAM_WORKER_FAIL")) {
+        if (await Promise.race([state.teamFailGate.then(() => false), once(res, "close").then(() => true)])) return;
+        res.writeHead(501, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "The release check failed" } }));
+        return;
+      }
+      if (lastUser.includes("TEAM_WORKER_STOP")) {
+        await once(res, "close");
+        return;
+      }
+      const teamScript = lastUser.includes("TEAM_RELEASE_BRIEF") ? [
+        { call: ["start_member", { members: [
+          { name: "Verifier", role: "Verify the release", brief: "TEAM_WORKER_FAIL" },
+          { name: "Publisher", role: "Prepare the release", brief: "TEAM_WORKER_STOP" },
+        ] }] },
+        { call: ["send", { to: "user", body: "Both members are checking the release." }] },
+        { call: ["send", { to: "user", body: "Which release should we publish?", needs_reply: true,
+          options: [{ id: "ship", label: "Ship the build" }, { id: "hold", label: "Hold the build" }],
+          allow_custom: true }] },
+        { text: "Release options sent." },
+      ] : lastUser.includes("(selected ship)") ? [
+        { call: ["send", { to: "user", body: "The release answer reached the Lead." }] },
+        { text: "Decision received." },
+      ] : null;
       // Scripted turns: each step streams optional reasoning and text, then one call or the end.
-      const script = reviewing ? state.reviewScript : fixtures || (lastUser.includes("EDITS") ? [
+      const script = reviewing ? state.reviewScript : teamScript || fixtures || (lastUser.includes("EDITS") ? [
         { think: "Write the notes, then run the check.", call: ["write", { path: "notes.txt", content: "one\ntwo\n" }] },
         { call: ["bash", { command: "echo checking; exit 3" }] },
         { text: "EDITS_DONE 写好了 `notes.txt`，检查命令失败了一次。" },
@@ -326,6 +350,8 @@ async function main() {
   const slowGate = join(tmp, "slow.gate");
   await execFile("mkfifo", [slowGate]);
   const state = { requests: [], mockErrors: [], consoleErrors: [], pageErrors: [], slowGate, reviewScript: [] };
+  let failTeamWorker;
+  state.teamFailGate = new Promise(resolve => { failTeamWorker = resolve; });
   const report = [];
   const failures = [];
   const log = line => { report.push(line); console.log(line); };
@@ -1165,7 +1191,7 @@ async function main() {
       const ok = tab === "details" ? t.includes("Workspace")
         : tab === "trail" ? t.includes("在当前文件夹试用一下工具")
         : tab === "changes" ? t.includes("No modified files") || (await hits()).some(h => h.action === "diff:revert_file")
-        : t.includes("No team in this session");
+        : false;
       check(ok, `drawer tab ${tab} shows its content`);
       await shot(`drawer-${tab}`);
     }
@@ -1924,6 +1950,98 @@ async function main() {
       document.dispatchEvent(new Event("visibilitychange"));
     })()`);
     await until("model catalog auto-recovered", () => hit("composer:model_menu"));
+
+    const solo = await api("/v1/sessions", { cwd: workspace });
+    // Give the Rail its own title so the marker below identifies transcript content.
+    await rename(solo, "Solo control session");
+    await open(solo);
+    await sendPrompt("SOLO_ONLY_REFERENCE");
+    await until("solo reference visible", () => hasText("SOLO_ONLY_REFERENCE"));
+    const teamLaunchpad = await api("/v1/sessions", { cwd: workspace });
+    await open(teamLaunchpad);
+    await click("launchpad:team");
+    await until("team composer focused", () => evaluate(
+      'document.activeElement?.id === "vf-composer" && vfObserved.frame?.composer_placeholder === "Brief the team"'));
+    await installTrace();
+    await click("composer:model_menu");
+    await click("composer:select_effort", "high");
+    await until("the selected effort keeps team mode", async () =>
+      (await texts()).includes("high") && await evaluate(
+        'vfObserved.frame?.composer_placeholder === "Brief the team" && !vfObserved.frame?.composer_disabled'));
+    await evaluate('document.getElementById("vf-composer").focus()');
+    const brief = "TEAM_RELEASE_BRIEF 团队发布检查";
+    const beforeIme = state.requests.length;
+    await cdp.send("Input.imeSetComposition", { text: brief, selectionStart: brief.length, selectionEnd: brief.length });
+    await until("team brief composing", () => evaluate(
+      'vfTrace.some(([type]) => type === "composer_composition")'));
+    await key("Enter", "Enter", 13);
+    check(state.requests.length === beforeIme, "composing the team brief sends no request");
+    await cdp.send("Input.insertText", { text: brief });
+    await until("team brief committed", () => evaluate(
+      `vfObserved.frame?.composer_text === ${JSON.stringify(brief)}`));
+    await key("Enter", "Enter", 13);
+    const teamId = await until("created team URL", () => evaluate(
+      'Number(new URLSearchParams(location.search).get("team")) || null'));
+    const teamPath = `/v1/teams/${teamId}`;
+    const createdTeam = await api(teamPath);
+    check(createdTeam.lead === teamLaunchpad.session, "the existing Launchpad session becomes the Lead");
+    const createIntent = await evaluate('vfTrace.find(([, intents]) => intents.includes("create_team"))?.[1] ?? ""');
+    check(createIntent.includes('"model":"mock-1"') && createIntent.includes('"effort":"high"'),
+      "team creation sends the Launchpad model and effort");
+    await until("team brief, members and public messages are visible", async () => {
+      const scene = (await texts()).join(" ");
+      return ["团队发布检查", "verifier", "publisher", "Both members are checking the release.",
+        "Which release should we publish?", "Ship the build"].every(value => scene.includes(value));
+    });
+    const pickOption = await until("team option ready", async () => (await hits()).find(h =>
+      h.action === "team:ask_option" && h.payload.endsWith(":0")));
+    await click(pickOption.action, pickOption.payload);
+    await until("selected option reaches the next Lead request", () =>
+      state.requests.some(request => JSON.stringify(request.messages).includes("(selected ship)")));
+    await until("answered team question renders as a post", async () =>
+      await hasText("The release answer reached the Lead.") && await hasText("Ship the build") &&
+      !(await hit("team:ask_option")));
+    check((await hits()).some(h => h.action === "team:post_locate"), "the answer links to the question");
+    failTeamWorker();
+    await until("failed member run appears", async () => (await texts()).includes("failed"));
+    await click("team:stop_all");
+    await until("stopped member run appears", async () => (await texts()).includes("stopped"));
+
+    await navigate(`/?team=${teamId}`);
+    await until("team history survives reload", async () => {
+      const scene = (await texts()).join(" ");
+      return ["团队发布检查", "Ship the build", "failed", "stopped"].every(value => scene.includes(value));
+    });
+    await click("topbar:details");
+    const teamTabs = (await hits()).filter(h => h.action === "inspector:tab").map(h => h.payload).sort();
+    check(JSON.stringify(teamTabs) === JSON.stringify(["changes", "team"]), "the team drawer has Team and Changes tabs");
+    await click("inspector:close");
+    await open(solo);
+    await until("solo returns independently", async () =>
+      await hasText("SOLO_ONLY_REFERENCE") && !(await hasText("Which release should we publish?")));
+    await evaluate(`(() => {
+      window.vfTeamRequests = [];
+      const nativeFetch = window.fetch;
+      window.fetch = function(input, init) {
+        window.vfTeamRequests.push(new URL(typeof input === "string" ? input : input.url, location.href).pathname);
+        return nativeFetch.call(this, input, init);
+      };
+    })()`);
+    await click("sessions:open", createdTeam.lead);
+    await until("team stage reopens", () => hasText("Which release should we publish?"));
+    check(!(await hasText("SOLO_ONLY_REFERENCE")), "switching from Solo leaves its text behind");
+    check(await evaluate("vfObserved.frame?.title !== 'Solo control session'"),
+      "the team topbar does not use the Solo title");
+    await click("topbar:details");
+    const teamHitRegions = await hits();
+    check(!teamHitRegions.some(({ action }) => /^(?:tree:|branch:|map:|turn:(?:rewind|fork|edit)$|topbar:branch$)/.test(action)),
+      "team stage has no Tree, Branch, Fork or Rewind hits");
+    await click("team:peek", createdTeam.members.find(member => !member.lead).session);
+    check(!(await hits()).some(({ action }) => action === "team:branch_member" || action.startsWith("tree:")),
+      "member preview has no Tree or Branch hits");
+    const teamRequests = await evaluate("window.vfTeamRequests");
+    check(!teamRequests.some(path => /\/branches(?:\/|$)|\/tree(?:\/|$)/.test(path)),
+      "opening a team and its member preview issues no Tree or Branch requests");
 
     check(state.consoleErrors.length === 0, `console.error ${state.consoleErrors.length}: ${JSON.stringify(state.consoleErrors.slice(0, 5))}`);
     check(state.pageErrors.length === 0, `pageerror ${state.pageErrors.length}: ${JSON.stringify(state.pageErrors.slice(0, 5))}`);

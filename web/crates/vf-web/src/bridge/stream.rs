@@ -97,8 +97,6 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
                     is_error: false,
                     is_approval: false,
                     hide_prompt,
-                    recipient: None,
-                    picked_up: false,
                     wake: node.meta.as_ref().and_then(|m| m.get("job_wake")).and_then(|wake| {
                         serde_json::from_value(wake.clone()).ok()
                     }),

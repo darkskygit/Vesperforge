@@ -2,17 +2,23 @@ use vf_gpui::theme::ThemeMode;
 
 use crate::app::sessions::SessionListView;
 use crate::state::{PathContext, PathModelOption, PathUsage};
-use crate::inspector::{ChangedFileSummary, DiffPreviewLine, MemberPeekData, RightStageMode};
+use crate::inspector::{ChangedFileSummary, DiffPreviewLine, RightStageMode};
 use crate::launchpad::{LaunchpadModelItem, ModelResidency, StarterAction};
 use crate::palette::{PaletteGroup, PaletteItem};
 use crate::pulse::PulseState;
-use crate::state::{SessionStatus, SessionSummary, TeamListing};
+use crate::state::{SessionStatus, SessionSummary};
 use crate::composer::{BranchDraft, DraftAttachment, QueuedMessage, SentSteerItem, AttachmentUploadState};
 use crate::stream::{
-    BentoAgentCard, ChangedFile, StreamAttachment, StreamCard, StreamMilestone, StreamTurn,
+    ChangedFile, StreamAttachment, StreamCard, StreamTurn,
     ToolStatus, ToolStep, TurnBlock, TurnReceipt,
 };
 use crate::topbar::TopbarChanges;
+
+pub(crate) const TEAM_STICKY_DRAFT: &str = "Keep the preview in the staging channel.\n\
+    Verify the archive checksum.\n\
+    Publish the notes after review.\n\
+    Smoke-test the installer.\n\
+    Record the final results.";
 
 /// Deterministic demo state for 2x screenshot verification of all 7 golden benchmarks.
 #[derive(Clone, Debug, Default)]
@@ -28,16 +34,14 @@ pub struct DemoOverride {
     pub empty_state: bool,
     pub pulse: Option<PulseState>,
     pub deck_states_showcase: bool,
-    pub bento: Vec<BentoAgentCard>,
+    pub team_snapshot: Option<crate::app::team::TeamSnapshot>,
     pub turns: Vec<StreamTurn>,
-    pub peek: Option<MemberPeekData>,
     pub right_stage: RightStageMode,
     pub starters: Vec<StarterAction>,
     pub models: Vec<LaunchpadModelItem>,
     pub palette_open: bool,
     pub palette_query: String,
     pub palette_items: Vec<PaletteItem>,
-    pub is_team: bool,
     pub changed_files: Vec<ChangedFileSummary>,
     pub permission_full_access: bool,
     pub context_popover_open: bool,
@@ -360,8 +364,6 @@ fn work_turns() -> Vec<StreamTurn> {
         is_error: false,
         is_approval: false,
         hide_prompt: false,
-        recipient: None,
-        picked_up: false,
         wake: None,
         prompt: prompt.to_owned(),
         attachments: Vec::new(),
@@ -585,7 +587,7 @@ pub const DEMO_SCENES: &[&str] = &[
     "approval-split-menu", "approval-split-menu-bottom", "archive-dirty-worktree",
     "ask-card-focused", "ask-card-multi", "ask-card-other", "ask-card-single", "ask-row-answered",
     "ask-row-skipped", "at-empty-query", "at-files", "at-folder-drill", "at-team-members",
-    "bento-12", "bento-4", "bento-6", "btw-asking", "btw-done", "btw-error", "btw-kept-toast",
+    "btw-asking", "btw-done", "btw-error", "btw-kept-toast",
     "btw-long-scroll", "btw-over-mention", "btw-streaming", "btw-with-approval",
     "btw-with-queue-attach", "changes", "changes-3-open", "changes-8-collapsed",
     "changes-apply-header", "changes-bash-file", "changes-binary", "changes-file-key-hover",
@@ -617,6 +619,12 @@ pub const DEMO_SCENES: &[&str] = &[
     "rewind-dialog-default", "rewind-dialog-files-only", "rewind-dialog-untracked",
     "rewind-no-files-toast", "slash-with-skills", "step-blocked-in-plan", "step-durations",
     "step-rule-marker", "sticky-plan-progress", "stream-thumbs", "team",
+    "team-activity", "team-archive-confirm", "team-archived", "team-conflict", "team-drafting", "team-eight",
+    "team-five", "team-launchpad", "team-launchpad-full", "team-launchpad-no-model",
+    "team-launchpad-permissions",
+    "team-member-pending", "team-member-retired", "team-multiple", "team-permissions",
+    "team-question", "team-recipients", "team-recipients-delivery", "team-reply",
+    "team-retire-confirm", "team-retired", "team-run-outcomes", "team-sticky", "team-twelve",
     "topbar-narrow-full-access", "topbar-worktree-crumb", "tray-attach-1", "tray-attach-5-scroll",
     "tray-attach-failed", "tray-attach-unsupported", "tray-attach-uploading", "tray-queue-1",
     "tray-queue-3", "tray-queue-6-fold", "tray-queue-6-open", "tray-queue-and-attach",
@@ -1003,27 +1011,6 @@ pub fn build_demo_sessions() -> SessionListView {
             isolation: Some(vf_harness_proto::workspace::IsolationKind::Worktree),
         },
         SessionSummary {
-            uid: "demo-team".to_owned(),
-            workspace: "vesperforge".to_owned(),
-            source_workspace: None,
-            title: "Release 0.9 checklist".to_owned(),
-            archived: false,
-            meta_rev: 1,
-            branch_count: 1,
-            preview: String::new(),
-            status: SessionStatus::AsksYou,
-            running_jobs: 0,
-            run_started_ms: None,
-            updated_ms: anchor - 120_000,
-            team: Some(TeamListing {
-                id: 1,
-                members: 4,
-                running_members: 0,
-                last_from: None,
-            }),
-            isolation: None,
-        },
-        SessionSummary {
             uid: "demo-sched".to_owned(),
             workspace: "vesperforge".to_owned(),
             source_workspace: None,
@@ -1151,10 +1138,6 @@ pub fn configure_rail_fixture(name: &str, view: &mut SessionListView) -> Option<
                     ..row("demo-fetch", source, "Retry failed fetches", SessionStatus::Running)
                 },
                 row("demo-unknown-run", source, "Build the plugin", SessionStatus::Running),
-                SessionSummary {
-                    team: Some(TeamListing { id: 1, members: 4, running_members: 1, last_from: None }),
-                    ..row("demo-team", source, "Release checklist", SessionStatus::Idle)
-                },
                 row("demo-sched", source, "Explain scheduler admission", SessionStatus::Idle),
                 worktree("demo-worktree", "/tmp/admission-check", "Check admission thresholds"),
                 worktree("demo-worktree-two", "/tmp/admission-retries", "Tune admission retries"),
@@ -1352,12 +1335,12 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
             branch_count: 1,
             empty_state: true,
             starters: vec![
+                StarterAction::StartTeam,
                 StarterAction::ReviewModified { count: 3 },
                 StarterAction::ResumeSession {
                     uid: "demo-fetch".to_owned(),
                     title: "fetch retry backoff".to_owned(),
                 },
-                StarterAction::StartTeam,
                 StarterAction::SlashCommand {
                     cmd: "/bench".to_owned(),
                 },
@@ -1380,16 +1363,13 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                         is_live: false,
                         is_error: false,
                         is_approval: false,
-                        recipient: None,
-                        picked_up: false,
                         prompt: "Audit the stream layout and scroll metrics.".to_owned(),
                         attachments: Vec::new(),
                         sibling_idx: 1,
                         sibling_total: 1,
                         steps: vec![
-                            StreamStepRow::ThoughtAndReads {
+                            StreamStepRow {
                                 thought_s: Some(3),
-                                read_count: 4,
                                 node_id: base + 1,
                                 detail: "Checked stream cards and deck clearance.".to_owned(),
                             },
@@ -1409,8 +1389,6 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                 is_live: false,
                 is_error: false,
                 is_approval: true,
-                recipient: None,
-                picked_up: false,
                 prompt: "Run the web crate unit tests.".to_owned(),
                 attachments: Vec::new(),
                 sibling_idx: 1,
@@ -1448,7 +1426,7 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
             }
         }
         "perm-menu-rules" | "step-rule-marker" | "at-empty-query" | "at-files" | "at-folder-drill"
-        | "at-team-members" | "slash-with-skills" | "prompt-with-mentions" => {
+        | "slash-with-skills" | "prompt-with-mentions" => {
             let prompt_text = if name == "prompt-with-mentions" {
                 "Inspect @crates/vf-web/src/app.rs:L42-47 and run /audit".to_owned()
             } else {
@@ -1460,8 +1438,6 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                 is_live: false,
                 is_error: false,
                 is_approval: false,
-                recipient: None,
-                picked_up: false,
                 prompt: prompt_text,
                 attachments: Vec::new(),
                 sibling_idx: 1,
@@ -1584,15 +1560,12 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                     is_live: false,
                     is_error: false,
                     is_approval: false,
-                    recipient: None,
-                    picked_up: false,
                     prompt: "Check the frontend optical alignment and glass depth.".to_owned(),
                     attachments: Vec::new(),
                     sibling_idx: 1,
                     sibling_total: 1,
-                    steps: vec![StreamStepRow::ThoughtAndReads {
+                    steps: vec![StreamStepRow {
                         thought_s: Some(4),
-                        read_count: 6,
                         node_id: 1,
                         detail: String::new(),
                     }],
@@ -1669,8 +1642,6 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                     is_live: false,
                     is_error: true,
                     is_approval: false,
-                    recipient: None,
-                    picked_up: false,
                     prompt: "Compare against this screenshot and list what is still off.".to_owned(),
                     attachments: vec![stream_attachment(0)],
                     sibling_idx: 1,
@@ -1732,222 +1703,55 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
             ],
             ..Default::default()
         },
-        "team" => DemoOverride {
-            active: true,
-            state_name: "team".to_owned(),
-            workspace_name: "vesperforge".to_owned(),
-            workspace_path: "~/Source/Vesperforge".to_owned(),
-            session_title: "Release 0.9 checklist".to_owned(),
-            branch_name: "main".to_owned(),
-            branch_count: 1,
-            changes: TopbarChanges {
-                files: 5,
-                added: 120,
-                removed: 31,
+        "team-launchpad" | "team-launchpad-permissions" | "team-launchpad-full" | "team-launchpad-no-model" => {
+            let base = if name == "team-launchpad-no-model" { "launchpad-empty-config" } else { "empty" };
+            let mut demo = load_demo(base, mode);
+            demo.state_name = name.to_owned();
+            demo.permission_full_access = name != "team-launchpad";
+            demo
+        },
+        "team" | "team-question" | "team-retired" | "team-archived" | "at-team-members" | "team-reply" | "team-drafting" | "team-recipients" | "team-permissions"
+        | "team-member-pending" | "team-member-retired" | "team-retire-confirm" | "team-archive-confirm"
+        | "team-five" | "team-eight" | "team-twelve" | "team-sticky" | "team-multiple" | "team-conflict"
+        | "team-activity" | "team-recipients-delivery" | "team-run-outcomes"
+        | "drawer-narrow-team" | "drawer-narrow-peek" | "peek-running" => {
+            let raw = match name {
+                "team-question" => include_str!("../../../fixtures/team/member-question.json"),
+                "team-run-outcomes" => include_str!("../../../fixtures/team/tool-and-run-outcomes.json"),
+                "team-recipients-delivery" => include_str!("../../../fixtures/team/recipients-and-applied-retirement.json"),
+                "team-five" => include_str!("../../../fixtures/team/five-members.json"),
+                "team-eight" | "team-reply" | "team-conflict" => include_str!("../../../fixtures/team/eight-members.json"),
+                "team-twelve" | "team-sticky" | "team-multiple" => include_str!("../../../fixtures/team/twelve-members.json"),
+                "team-retired" | "team-activity" | "drawer-narrow-team" | "drawer-narrow-peek" | "team-member-pending" | "team-member-retired" | "team-retire-confirm" =>
+                    include_str!("../../../fixtures/team/retired-and-answered.json"),
+                "team-archived" => include_str!("../../../fixtures/team/archived.json"),
+                _ => include_str!("../../../fixtures/team/running-pulse.json"),
+            };
+            let snapshot: crate::app::team::TeamSnapshot =
+                serde_json::from_str(raw).expect("kernel team fixture");
+            let right_stage = match name {
+                "team-retired" | "team-activity" | "drawer-narrow-team" => RightStageMode::Team,
+                "drawer-narrow-peek" | "peek-running" | "team-member-pending" | "team-member-retired" | "team-conflict" => snapshot.members.iter().find(|m| {
+                    match name {
+                        "drawer-narrow-peek" | "team-member-pending" =>
+                            m.patch_state == vf_harness_proto::team::TeamPatchState::Pending,
+                        "team-conflict" => m.patch_state == vf_harness_proto::team::TeamPatchState::Conflict,
+                        "team-member-retired" => m.status == "exited",
+                        _ => !m.lead,
+                    }
+                })
+                    .map_or(RightStageMode::Team, |m| RightStageMode::MemberPeek {
+                        session_uid: m.session.clone(),
+                    }),
+                _ => RightStageMode::Closed,
+            };
+            DemoOverride {
+                active: true,
+                state_name: name.to_owned(),
+                team_snapshot: Some(snapshot),
+                right_stage,
                 ..Default::default()
-            },
-            is_team: true,
-            pulse: Some(PulseState::TeamRunning {
-                running_count: 2,
-                tok_s: 61.8,
-                sparkline: vec![52.0, 56.0, 58.0, 55.0, 61.0, 64.0, 60.0, 65.0, 62.0, 59.0, 61.0, 64.0, 60.0, 63.0, 61.8],
-                lanes_active: 2,
-                lanes_total: 4,
-                total_tok_k: 184.0,
-                elapsed_s: 108,
-            }),
-            bento: vec![
-                BentoAgentCard {
-                    session_uid: "lead".to_owned(),
-                    name: "Lead".to_owned(),
-                    is_lead: true,
-                    running: true,
-                    needs_approval: false,
-                    action_text: "Coordinating 2 tasks".to_owned(),
-                    action_mono: false,
-                    context_fraction: 0.14,
-                    handoff_fraction: 0.60,
-                    tokens_label: "42k".to_owned(),
-                    added: 0,
-                    removed: 0,
-                    selected: false,
-                },
-                BentoAgentCard {
-                    session_uid: "w1".to_owned(),
-                    name: "worker-1".to_owned(),
-                    is_lead: false,
-                    running: true,
-                    needs_approval: false,
-                    action_text: "cargo test -p kernel".to_owned(),
-                    action_mono: true,
-                    context_fraction: 0.32,
-                    handoff_fraction: 0.60,
-                    tokens_label: "96k".to_owned(),
-                    added: 41,
-                    removed: 9,
-                    selected: true,
-                },
-                BentoAgentCard {
-                    session_uid: "w2".to_owned(),
-                    name: "worker-2".to_owned(),
-                    is_lead: false,
-                    running: false,
-                    needs_approval: true,
-                    action_text: "Needs approval".to_owned(),
-                    action_mono: false,
-                    context_fraction: 0.15,
-                    handoff_fraction: 0.60,
-                    tokens_label: "46k".to_owned(),
-                    added: 0,
-                    removed: 0,
-                    selected: false,
-                },
-            ],
-            turns: demo_turns(vec![
-                DemoTurn {
-                    node_id: 1,
-                    is_fork: false,
-                    is_live: false,
-                    is_error: false,
-                    is_approval: false,
-                    recipient: Some("@Everyone".to_owned()),
-                    picked_up: false,
-                    prompt: "Freeze main and list what blocks 0.9.".to_owned(),
-                    attachments: Vec::new(),
-                    sibling_idx: 1,
-                    sibling_total: 1,
-                    steps: vec![StreamStepRow::Milestone {
-                        who: "worker-2".to_owned(),
-                        what: "report ready, 3 findings".to_owned(),
-                        spawned: Vec::new(),
-                        added: 0,
-                        removed: 0,
-                        time: "13:51".to_owned(),
-                        is_fork: false,
-                    }],
-                    prose: "Two blockers. Hover and press feedback is missing on some controls, and the glass tiers drift between light and dark.".to_owned(),
-                    trailing_prose: String::new(),
-                    show_caret: false,
-                    caret_alpha: 0.0,
-                    receipt: None,
-                    cards: Vec::new(),
-                },
-                DemoTurn {
-                    node_id: 2,
-                    is_fork: false,
-                    is_live: false,
-                    is_error: false,
-                    is_approval: true,
-                    recipient: Some("@Lead".to_owned()),
-                    picked_up: true,
-                    prompt: "Verify liquid glass and hover feedback on every clickable control.".to_owned(),
-                    attachments: Vec::new(),
-                    sibling_idx: 1,
-                    sibling_total: 1,
-                    steps: vec![
-                        StreamStepRow::Milestone {
-                            who: "Lead".to_owned(),
-                            what: "spawned".to_owned(),
-                            spawned: vec!["worker-1".to_owned(), "worker-2".to_owned()],
-                            added: 0,
-                            removed: 0,
-                            time: "14:02".to_owned(),
-                            is_fork: true,
-                        },
-                        StreamStepRow::Milestone {
-                            who: "worker-1".to_owned(),
-                            what: "patch ready, 2 files".to_owned(),
-                            spawned: Vec::new(),
-                            added: 41,
-                            removed: 9,
-                            time: "14:06".to_owned(),
-                            is_fork: false,
-                        },
-                    ],
-                    prose: "Splitting this in two. worker-1 audits hover and press states in `vf-gpui`. worker-2 refreshes the glass snapshots.".to_owned(),
-                    trailing_prose: String::new(),
-                    show_caret: false,
-                    caret_alpha: 0.0,
-                    receipt: None,
-                    cards: vec![StreamCard::Approval {
-                        approval_id: "appr-1".to_owned(),
-                        who: "worker-2".to_owned(),
-                        scope_tags: vec!["workspace write".to_owned(), "14 files".to_owned()],
-                        command: "node scripts/glass_shots.mjs --update".to_owned(),
-                        armed: true,
-                        session_rule: None,
-                    }],
-                },
-            ]),
-            right_stage: RightStageMode::MemberPeek {
-                session_uid: "w1".to_owned(),
-            },
-            peek: Some(MemberPeekData {
-                name: "worker-1".to_owned(),
-                badge: "copy".to_owned(),
-                session_uid: "w1".to_owned(),
-                read_summary: Some("Read 4 files".to_owned()),
-                read_elapsed: Some("1.1s".to_owned()),
-                diff_card: None,
-                bash_cmd: Some("cargo test -p kernel".to_owned()),
-                bash_running: true,
-                bash_elapsed: Some("38s".to_owned()),
-                bash_tail: vec![
-                    "running 18 tests".to_owned(),
-                    "test rollback::preflight_conflict ... ok".to_owned(),
-                    "test rollback::restores_three_files ... ok".to_owned(),
-                ],
-                patch_added: 41,
-                patch_removed: 9,
-                files: vec![
-                    ChangedFileSummary {
-                        path: "src/rollback.rs".to_owned(),
-                        status_char: 'M',
-                        added: 24,
-                        removed: 6,
-                        binary: false,
-                        truncated: false,
-                        has_revert: false,
-                        preview_lines: vec![
-                            DiffPreviewLine {
-                                line_no: Some(88),
-                                sign: '-',
-                                text: "let tip = self.head;".to_owned(),
-                                is_hunk_sep: false,
-                            },
-                            DiffPreviewLine {
-                                line_no: Some(88),
-                                sign: '+',
-                                text: "let tip = self.resolve(anchor)?;".to_owned(),
-                                is_hunk_sep: false,
-                            },
-                            DiffPreviewLine {
-                                line_no: Some(89),
-                                sign: '+',
-                                text: "self.preflight(tip, &paths)?;".to_owned(),
-                                is_hunk_sep: false,
-                            },
-                            DiffPreviewLine {
-                                line_no: Some(90),
-                                sign: ' ',
-                                text: "for p in paths {".to_owned(),
-                                is_hunk_sep: false,
-                            },
-                        ],
-                    },
-                    ChangedFileSummary {
-                        path: "tests/rb.rs".to_owned(),
-                        status_char: 'M',
-                        added: 17,
-                        removed: 3,
-                        binary: false,
-                        truncated: false,
-                        has_revert: false,
-                        preview_lines: Vec::new(),
-                    },
-                ],
-            }),
-            ..Default::default()
+            }
         },
         "deck-states" => DemoOverride {
             active: true,
@@ -2046,20 +1850,6 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
             let mut d = load_demo("active", mode);
             d.state_name = name.to_owned();
             d.right_stage = RightStageMode::Details;
-            d
-        }
-        "drawer-narrow-team" => {
-            let mut d = load_demo("team", mode);
-            d.state_name = name.to_owned();
-            d.right_stage = RightStageMode::Team;
-            d
-        }
-        "drawer-narrow-peek" => {
-            let mut d = load_demo("team", mode);
-            d.state_name = name.to_owned();
-            d.right_stage = RightStageMode::MemberPeek {
-                session_uid: "m-2".to_owned(),
-            };
             d
         }
         "deck-narrow-long-model" => {
@@ -2176,45 +1966,6 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
             d.changes.files = d.changed_files.len();
             d
         }
-        "bento-4" | "bento-6" | "bento-12" => {
-            let n = match name {
-                "bento-4" => 4,
-                "bento-6" => 6,
-                _ => 12,
-            };
-            let mut d = load_demo("team", mode);
-            d.state_name = name.to_owned();
-            d.right_stage = RightStageMode::Closed;
-            d.bento = (0..n)
-                .map(|i| BentoAgentCard {
-                    session_uid: format!("w{i}"),
-                    name: if i == 0 { "Lead".to_owned() } else { format!("worker-{i}") },
-                    is_lead: i == 0,
-                    running: i % 2 == 1,
-                    needs_approval: i == 1,
-                    action_text: if i == 1 {
-                        "Needs approval".to_owned()
-                    } else if i % 2 == 1 {
-                        "Running".to_owned()
-                    } else {
-                        "Idle".to_owned()
-                    },
-                    action_mono: false,
-                    context_fraction: ((i as f32 + 1.0) * 0.07).clamp(0.1, 0.9),
-                    handoff_fraction: 0.6,
-                    tokens_label: format!("{}k", 20 + i * 10),
-                    added: if i < 2 { 12 } else { 0 },
-                    removed: if i < 2 { 3 } else { 0 },
-                    selected: false,
-                })
-                .collect();
-            d
-        }
-        "peek-running" => {
-            let mut d = load_demo("team", mode);
-            d.state_name = name.to_owned();
-            d
-        }
         // "active" and "narrow" share the same active session content
         _ => DemoOverride {
             active: true,
@@ -2282,15 +2033,12 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                     is_live: false,
                     is_error: false,
                     is_approval: false,
-                    recipient: None,
-                    picked_up: false,
                     prompt: "Why does fetch give up on the first timeout?".to_owned(),
                     attachments: Vec::new(),
                     sibling_idx: 1,
                     sibling_total: 1,
-                    steps: vec![StreamStepRow::ThoughtAndReads {
+                    steps: vec![StreamStepRow {
                         thought_s: Some(6),
-                        read_count: 2,
                         node_id: 1,
                         detail: String::new(),
                     }],
@@ -2307,15 +2055,12 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                     is_live: true,
                     is_error: false,
                     is_approval: false,
-                    recipient: None,
-                    picked_up: false,
                     prompt: "Add a retry with backoff to fetch() and keep the tests green.".to_owned(),
                     attachments: Vec::new(),
                     sibling_idx: 2,
                     sibling_total: 2,
-                    steps: vec![StreamStepRow::ThoughtAndReads {
+                    steps: vec![StreamStepRow {
                         thought_s: Some(8),
-                        read_count: 2,
                         node_id: 2,
                         detail: String::new(),
                     }],
@@ -2458,8 +2203,6 @@ fn load_plan_and_ask_demo(name: &str) -> Option<DemoOverride> {
         is_error: false,
         is_approval,
         hide_prompt,
-        recipient: None,
-        picked_up: false,
         wake: None,
         prompt: prompt.to_owned(),
         attachments: Vec::new(),
@@ -3054,8 +2797,6 @@ struct DemoTurn {
     is_live: bool,
     is_error: bool,
     is_approval: bool,
-    recipient: Option<String>,
-    picked_up: bool,
     prompt: String,
     attachments: Vec<StreamAttachment>,
     sibling_idx: usize,
@@ -3069,23 +2810,10 @@ struct DemoTurn {
     cards: Vec<StreamCard>,
 }
 
-enum StreamStepRow {
-    ThoughtAndReads {
-        thought_s: Option<u32>,
-        #[allow(dead_code)]
-        read_count: usize,
-        node_id: i64,
-        detail: String,
-    },
-    Milestone {
-        who: String,
-        what: String,
-        spawned: Vec<String>,
-        added: usize,
-        removed: usize,
-        time: String,
-        is_fork: bool,
-    },
+struct StreamStepRow {
+    thought_s: Option<u32>,
+    node_id: i64,
+    detail: String,
 }
 
 /// A finished turn's receipt with fixed figures.
@@ -3104,24 +2832,17 @@ fn demo_turns(turns: Vec<DemoTurn>) -> Vec<StreamTurn> {
         .into_iter()
         .map(|t| {
             let mut blocks = Vec::new();
-            let mut milestones = Vec::new();
             for step in t.steps {
-                match step {
-                    StreamStepRow::ThoughtAndReads { thought_s, node_id, detail, .. } => blocks.push(TurnBlock::Thought {
-                        node_id,
-                        duration_ms: thought_s.map(|s| u64::from(s) * 1000),
-                        detail,
-                        live: false,
-                    }),
-                    StreamStepRow::Milestone { who, what, spawned, added, removed, time, is_fork } => {
-                        milestones.push(TurnBlock::Milestone(StreamMilestone { who, what, spawned, added, removed, time, is_fork }));
-                    }
-                }
+                blocks.push(TurnBlock::Thought {
+                    node_id: step.node_id,
+                    duration_ms: step.thought_s.map(|s| u64::from(s) * 1000),
+                    detail: step.detail,
+                    live: false,
+                });
             }
             if !t.prose.is_empty() {
                 blocks.push(TurnBlock::Prose(t.prose));
             }
-            blocks.extend(milestones);
             blocks.extend(t.cards.into_iter().map(TurnBlock::Card));
             if !t.trailing_prose.is_empty() {
                 blocks.push(TurnBlock::Prose(t.trailing_prose));
@@ -3133,8 +2854,6 @@ fn demo_turns(turns: Vec<DemoTurn>) -> Vec<StreamTurn> {
                 is_error: t.is_error,
                 is_approval: t.is_approval,
                 hide_prompt: false,
-                recipient: t.recipient,
-                picked_up: t.picked_up,
                 wake: None,
                 prompt: t.prompt,
                 attachments: t.attachments,

@@ -149,6 +149,39 @@ pub fn build_at_items(
     team: Option<&TeamState>,
     query: &str,
 ) -> Vec<MentionItem> {
+    if let Some(t) = team {
+        let mut member_candidates: Vec<(i32, MentionItem)> = Vec::new();
+        for m in t.snapshot.members.iter().filter(|m| m.status != "exited") {
+            let name = t.member_name(&m.session);
+            let Some((score, indices)) = fuzzy_indices(name, query) else {
+                continue;
+            };
+            let insert_text = format!("@{name} ");
+            member_candidates.push((
+                score,
+                MentionItem {
+                    kind: MentionKind::Member,
+                    category: MentionCategory::Members,
+                    label: name.to_owned(),
+                    dir: None,
+                    description: String::new(),
+                    insert_text: insert_text.clone(),
+                    action: "mention:select",
+                    payload: insert_text,
+                    diff_added: 0,
+                    diff_removed: 0,
+                    member_status: Some(m.status.clone()),
+                    match_indices: indices,
+                    is_dir: false,
+                },
+            ));
+        }
+        if !query.is_empty() {
+            member_candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        }
+
+        return member_candidates.into_iter().take(8).map(|(_, item)| item).collect();
+    }
     let (topbar_changes, changed_rows) = build_changes(state);
     let (total_added, total_removed) = (topbar_changes.added, topbar_changes.removed);
     let mut changed_map: BTreeMap<String, (usize, usize)> = BTreeMap::new();
@@ -257,48 +290,9 @@ pub fn build_at_items(
         file_candidates.sort_by(|a, b| b.0.cmp(&a.0));
     }
 
-    let mut member_candidates: Vec<(i32, MentionItem)> = Vec::new();
-    if let Some(t) = team {
-        for m in &t.snapshot.members {
-            let Some((score, indices)) = fuzzy_indices(&m.name, query) else {
-                continue;
-            };
-            let insert_text = format!("@{} ", m.name);
-            member_candidates.push((
-                score,
-                MentionItem {
-                    kind: MentionKind::Member,
-                    category: MentionCategory::Members,
-                    label: m.name.clone(),
-                    dir: None,
-                    description: String::new(),
-                    insert_text: insert_text.clone(),
-                    action: "mention:select",
-                    payload: insert_text,
-                    diff_added: 0,
-                    diff_removed: 0,
-                    member_status: Some(m.status.clone()),
-                    match_indices: indices,
-                    is_dir: false,
-                },
-            ));
-        }
-    }
-    if !query.is_empty() {
-        member_candidates.sort_by(|a, b| b.0.cmp(&a.0));
-    }
-
-    let mut out = Vec::new();
-    out.extend(diff_items);
-    if team.is_some() {
-        out.extend(member_candidates.into_iter().map(|(_, it)| it));
-        out.extend(file_candidates.into_iter().map(|(_, it)| it));
-    } else {
-        out.extend(file_candidates.into_iter().map(|(_, it)| it));
-        out.extend(member_candidates.into_iter().map(|(_, it)| it));
-    }
-    out.truncate(8);
-    out
+    diff_items.extend(file_candidates.into_iter().map(|(_, item)| item));
+    diff_items.truncate(8);
+    diff_items
 }
 
 pub fn build_slash_items(

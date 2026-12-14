@@ -186,11 +186,12 @@ const ICON_PATHS = {
   pause: ["M5.75 4v8M10.25 4v8", ""],
   diff: ["M8 2.5v5M5.5 5h5M5.5 12h5", ""],
   retry: ["M13 8a5 5 0 1 1-1.5-3.5M13 3v2.5h-2.5", ""],
-  team: ["M8 2l6 6-6 6-6-6z", "M8 6l2 2-2 2-2-2z"],
+  team: ["M3.75 5.25a2.25 2.25 0 1 0 4.5 0a2.25 2.25 0 1 0-4.5 0zM1.75 12.75c.5-2.15 2-3.5 4.25-3.5s3.75 1.35 4.25 3.5M10.5 3.25a2 2 0 0 1 0 4M11.25 9.5c1.55.35 2.6 1.5 3 3.25", ""],
   chat: ["M3 4.5A1.5 1.5 0 0 1 4.5 3h7A1.5 1.5 0 0 1 13 4.5v5a1.5 1.5 0 0 1-1.5 1.5H7l-3 2.5V11h-.5A1.5 1.5 0 0 1 3 9.5z", ""],
   star: ["M8 2.5l1.7 3.4 3.8.6-2.7 2.7.6 3.8L8 11.2 4.6 13l.6-3.8L2.5 6.5l3.8-.6z", ""],
   agent: ["M3.5 6A1.5 1.5 0 0 1 5 4.5h6A1.5 1.5 0 0 1 12.5 6v5.5A1.5 1.5 0 0 1 11 13H5a1.5 1.5 0 0 1-1.5-1.5zM8 4.5V2.5M6.25 8.5v1M9.75 8.5v1", ""],
   external: ["M5.5 10.5l5-5M6.5 5.5h4v4", ""],
+  reply: ["M7 4.5L3.5 8 7 11.5M4 8h5a3.5 3.5 0 0 1 3.5 3.5v1", ""],
   maximize: ["M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 2.5L9 7M2.5 13.5L7 9", ""],
   steps: ["M4 3.2V12.8M8 3.6h5.5M8 8h5.5M8 12.4h5.5", "M2.7 3.6a1.3 1.3 0 1 0 2.6 0a1.3 1.3 0 1 0-2.6 0zM2.7 8a1.3 1.3 0 1 0 2.6 0a1.3 1.3 0 1 0-2.6 0zM2.7 12.4a1.3 1.3 0 1 0 2.6 0a1.3 1.3 0 1 0-2.6 0z"],
   unload: ["M8 3.5l4.25 5H3.75zM3.5 11.75h9", ""],
@@ -240,13 +241,14 @@ function recoveryUrl(session, branch) {
 const bootRecovery = bootRing0?.querySelector('a[href="/recovery"]');
 if (bootRecovery) bootRecovery.href = recoveryUrl(params.get("session"), params.get("branch") || "main");
 
-function syncUrlLocation(sessionUid, branchId) {
+function syncUrlLocation(sessionUid, branchId, teamId = null) {
   if (bootRecovery) bootRecovery.href = recoveryUrl(sessionUid, branchId);
   if (!window.history || typeof window.history.replaceState !== "function") return;
   const url = new URL(window.location.href);
-  if (sessionUid) {
-    url.searchParams.set("session", sessionUid);
-  }
+  if (teamId != null) url.searchParams.set("team", String(teamId));
+  else url.searchParams.delete("team");
+  if (sessionUid && teamId == null) url.searchParams.set("session", sessionUid);
+  else url.searchParams.delete("session");
   if (branchId && branchId !== "main") {
     url.searchParams.set("branch", branchId);
   } else {
@@ -2022,7 +2024,9 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       break;
     case "select_model": {
       const resp = await sendCommand(intent.command);
-      if (resp && !resp.code && resp.status !== "rejected" && intent.session_uid && intent.branch_id) {
+      if (intentGeneration === addressGeneration && client?.active_team_id() == null &&
+          intent.session_uid === client?.active_session_uid() && intent.branch_id === client?.active_branch_id() &&
+          resp && !resp.code && resp.status !== "rejected") {
         await loadBranchSnapshot(intent.session_uid, intent.branch_id);
       }
       break;
@@ -2091,56 +2095,101 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       }
       break;
     }
-    case "open_member": {
-      if (intent.session_uid) {
-        await loadBranchSnapshot(intent.session_uid, "main");
-      }
-      break;
-    }
     case "create_team": {
-      const resp = await sendCommand(intent.command);
-      if (resp && !resp.code && resp.status !== "rejected" && typeof resp.team === "number") {
-        await loadTeamSnapshot(resp.team);
+      const command = intent.command;
+      if (intentGeneration !== addressGeneration || command?.session_uid !== activeSid ||
+          Number(client?.active_team_id()) !== 0) break;
+      const { status, data } = await postJsonWithStatus("/v1/commands", command);
+      if (intentGeneration !== addressGeneration || client?.active_session_uid() !== command.session_uid) break;
+      if (status >= 200 && status < 300 && typeof data?.team === "number") {
+        syncUrlLocation(command.session_uid, "main", data.team);
+        await loadTeamSnapshot(data.team);
+      } else {
+        client?.fail_team_create(command.op, data?.message || "Unable to create the team");
+        if (status === 401) requireSignIn(intentGeneration);
+        scheduleRender();
       }
       break;
     }
     case "team_post":
     case "team_command": {
-      const resp = await sendCommand(intent.command);
-      if (resp && !resp.code && resp.status !== "rejected" && typeof intent.team_id === "number") {
-        await loadTeamSnapshot(intent.team_id, true);
+      const team = intent.team_id;
+      if (!isCurrentTeam(team, intentGeneration, activeSid)) break;
+      const { status, data } = await postJsonWithStatus("/v1/commands", intent.command);
+      if (!isCurrentTeam(team, intentGeneration, activeSid)) break;
+      const ok = status >= 200 && status < 300 && !data?.code && data?.status !== "rejected";
+      if (intent.kind === "team_post") {
+        if (ok) await loadTeamSnapshot(team, true);
+        if (!isCurrentTeam(team, intentGeneration, activeSid)) break;
+        client.settle_team_post(team, intent.command.op, ok ? data?.message : undefined,
+          ok ? undefined : data?.message || "Unable to send the post");
+      } else if (ok) {
+        await loadTeamSnapshot(team, true);
+      } else {
+        client.report_team_error(data?.message || "Unable to change the team");
       }
+      if (status === 401) requireSignIn(intentGeneration);
+      scheduleRender();
+      break;
+    }
+    case "save_team_activity":
+      try { window.localStorage.setItem(`vf-team-activity:${intent.team_id}`, String(intent.open)); } catch (_) {}
+      break;
+    case "check_archive_team": {
+      if (intentGeneration !== addressGeneration || !client) break;
+      const res = await getText(teamPath(intent.team_id));
+      if (intentGeneration !== addressGeneration || !client) break;
+      if (res.status === 401) requireSignIn(intentGeneration);
+      else if (!res.ok) client.report_team_error(errorMessage(res.text, res.status));
+      else {
+        const snap = JSON.parse(res.text);
+        if (snap.team === intent.team_id && snap.lead === intent.lead) {
+          const next = JSON.parse(client.check_archive_team_json(res.text, intent.meta_rev));
+          for (const action of next) await executeIntent(action, intentGeneration);
+        }
+      }
+      scheduleRender();
+      break;
+    }
+    case "archive_team": {
+      if (intentGeneration !== addressGeneration) break;
+      try {
+        await archiveTeam(intent, intentGeneration);
+      } catch (err) {
+        if (intentGeneration === addressGeneration && client) client.report_team_error(String(err.message || err));
+      }
+      scheduleRender();
+      break;
+    }
+    case "retire_team_member": {
+      if (!isCurrentTeam(intent.team_id, intentGeneration, activeSid)) break;
+      const res = await postTextJson(
+        `${teamPath(intent.team_id)}/members/${encodeURIComponent(intent.session_uid)}/retire`,
+        { apply_first: intent.apply_first },
+      );
+      if (!isCurrentTeam(intent.team_id, intentGeneration, activeSid)) break;
+      client.settle_team_retire(intent.team_id, intent.session_uid, res.ok ? undefined : errorMessage(res.text, res.status));
+      if (res.status === 401) requireSignIn(intentGeneration);
+      else if (res.ok) await loadTeamSnapshot(intent.team_id, true);
+      scheduleRender();
       break;
     }
     case "load_member_patch": {
-      if (typeof intent.team_id !== "number" || !intent.session_uid) break;
+      if (!intent.session_uid || !isCurrentTeam(intent.team_id, intentGeneration, activeSid)) break;
       const url = `/v1/teams/${encodeURIComponent(String(intent.team_id))}/members/${encodeURIComponent(intent.session_uid)}/patch`;
       try {
         const resp = await fetch(url);
         const text = await resp.text();
-        if (client) {
+        if (isCurrentTeam(intent.team_id, intentGeneration, activeSid)) {
+          if (resp.status === 401) requireSignIn(intentGeneration);
           client.set_team_member_patch(intent.team_id, intent.session_uid, resp.ok, text);
           scheduleRender();
         }
       } catch (err) {
-        if (client) {
+        if (isCurrentTeam(intent.team_id, intentGeneration, activeSid)) {
           client.set_team_member_patch(intent.team_id, intent.session_uid, false, String(err));
           scheduleRender();
         }
-      }
-      break;
-    }
-    case "copy_path": {
-      const resp = await sendCommand(intent.command);
-      if (resp && !resp.code && resp.status !== "rejected" && typeof resp.session === "string") {
-        const nextBranch = typeof resp.branch === "string" && resp.branch ? resp.branch : "main";
-        await loadBranchSnapshot(resp.session, nextBranch);
-      } else if (client) {
-        const msg = (resp && typeof resp.message === "string" && resp.message)
-          ? resp.message
-          : "Copy path failed.";
-        client.report_copy_path_error(msg);
-        scheduleRender();
       }
       break;
     }
@@ -2264,6 +2313,7 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
         // The rail preserves the current choice while the page is open.
       }
       break;
+    case "new_team_launchpad":
     case "new_session": {
       const generation = addressGeneration;
       const { status, data: opened } = await postJsonWithStatus("/v1/sessions", { cwd: intent.cwd });
@@ -2271,7 +2321,11 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       if (status === 401) {
         requireSignIn(generation);
       } else if (opened?.session) {
-        await loadBranchSnapshot(opened.session, opened.branch || "main");
+        const loaded = await loadBranchSnapshot(opened.session, opened.branch || "main");
+        if (loaded && intent.kind === "new_team_launchpad" && client?.activate_team_launchpad(opened.session)) {
+          scheduleRender();
+          await executeIntent({ kind: "focus_composer" }, addressGeneration);
+        }
       } else {
         await dispatchAndExecute({
           type: "session_create_failed",
@@ -2410,18 +2464,15 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       await fetchWorktreeInfo(intent.session_uid, intentGeneration);
       break;
     case "load_member_peek": {
-      if (!intent.session_uid) break;
+      if (!intent.session_uid || !client) break;
+      const team = Number(client.active_team_id());
       const sid = encodeURIComponent(intent.session_uid);
-      const [branchRes, diffRes] = await Promise.all([
-        getText(`/v1/sessions/${sid}/branches/main`),
-        getText(`/v1/sessions/${sid}/diff`),
-      ]);
-      if (client) {
-        client.set_member_peek_json(
-          intent.session_uid,
-          branchRes.ok ? branchRes.text : null,
-          diffRes.ok ? diffRes.text : null,
-        );
+      if (!isCurrentTeam(team, intentGeneration, activeSid)) break;
+      const diffRes = await getText(`/v1/sessions/${sid}/diff`);
+      if (!isCurrentTeam(team, intentGeneration, activeSid) || client.active_peek_session_uid() !== intent.session_uid) break;
+      if (diffRes.status === 401) requireSignIn(intentGeneration);
+      else if (diffRes.ok) {
+        client.set_member_peek_json(intent.session_uid, diffRes.text);
         scheduleRender();
       }
       break;
@@ -2452,11 +2503,12 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       break;
     }
     case "apply_team_member_patch": {
-      if (typeof intent.team_id !== "number" || !intent.session_uid) break;
+      if (!intent.session_uid || !isCurrentTeam(intent.team_id, intentGeneration, activeSid)) break;
       const res = await postTextJson(
         `/v1/teams/${encodeURIComponent(String(intent.team_id))}/members/${encodeURIComponent(intent.session_uid)}/apply-patch`,
         { dry_run: Boolean(intent.dry_run) },
       );
+      if (!isCurrentTeam(intent.team_id, intentGeneration, activeSid)) break;
       if (res.status === 401) {
         requireSignIn(intentGeneration);
         break;
@@ -2719,13 +2771,14 @@ async function loadSessionList(generation, archived = false) {
 }
 
 async function updateSession(
-  { session_uid: sessionUid, expected_meta_rev: expectedMetaRev, title, archived, cwd },
+  { session_uid: sessionUid, expected_meta_rev: expectedMetaRev, title, archived, cwd, force },
   generation,
 ) {
   const body = { expected_meta_rev: expectedMetaRev };
   if (title != null) body.title = title;
   if (archived != null) body.archived = archived;
   if (cwd != null) body.cwd = cwd;
+  if (force === true) body.force = true;
   let res = null;
   let data = null;
   try {
@@ -3032,15 +3085,84 @@ function connectTeamEventStream(teamId, minAfter = 0) {
   };
 }
 
+function teamPath(teamId) {
+  return `/v1/teams/${encodeURIComponent(String(teamId))}`;
+}
+
+function isCurrentTeam(teamId, generation, lead) {
+  return Boolean(client && generation === addressGeneration && !addressLoad &&
+    Number(client.active_team_id()) === teamId && client.active_session_uid() === lead);
+}
+
+async function archiveTeam(intent, generation) {
+  const { team_id: team, lead, meta_rev: revision, archived, force, stop = [] } = intent;
+  if (stop.length) {
+    const path = teamPath(team);
+    const before = await getText(path);
+    if (generation !== addressGeneration) return;
+    if (before.status === 401) { requireSignIn(generation); return; }
+    if (!before.ok) throw new Error(errorMessage(before.text, before.status));
+    const snap = JSON.parse(before.text);
+    if (snap.lead !== lead) return;
+    const source = new EventSource(`${path}/events?after=${snap.last_seq || 0}`);
+    const running = new Set(stop.map((target) => target.run));
+    try {
+      await new Promise((resolve, reject) => {
+        const deadline = window.setTimeout(() => reject(new Error("The members are still stopping")), 15000);
+        const settle = (error) => {
+          window.clearTimeout(deadline);
+          if (error) reject(error);
+          else resolve();
+        };
+        source.onerror = () => settle(new Error("Unable to follow the stopping members"));
+        let acknowledged = false;
+        source.onmessage = ({ data }) => {
+          const event = JSON.parse(data);
+          if (event.kind === "run_closed") {
+            running.delete(event.subject?.run);
+            if (acknowledged && running.size === 0) settle();
+          }
+        };
+        for (const run of running) {
+          if (!snap.members.some((member) => member.run?.id === run)) running.delete(run);
+        }
+        postJsonWithStatus("/v1/commands", { type: "stop_members", team, targets: stop }).then(({ status, data }) => {
+          if (generation !== addressGeneration) { settle(); return; }
+          if (status === 401) { requireSignIn(generation); settle(); return; }
+          if (!(status >= 200 && status < 300) || data?.code || data?.status === "rejected") {
+            settle(new Error(data?.message || "Unable to stop the team"));
+            return;
+          }
+          for (const target of data?.targets || []) {
+            if (target.status === "skipped") running.delete(target.run);
+          }
+          acknowledged = true;
+          if (running.size === 0) settle();
+        }, settle);
+      });
+    } finally {
+      source.close();
+    }
+  }
+  if (generation !== addressGeneration) return;
+  await updateSession({ session_uid: lead, expected_meta_rev: revision, archived, force }, generation);
+  if (isCurrentTeam(team, generation, lead)) await loadTeamSnapshot(team, true);
+}
+
 async function loadTeamSnapshot(teamId, keepStream = false) {
-  if (!client || teamId == null) return false;
+  if (!client || teamId == null || teamId <= 0) return false;
   if (!keepStream) {
+    addressLoad?.abort();
+    addressLoad = null;
+    client.begin_address_load();
+    scheduleRender();
     addressGeneration += 1;
     closeEventStream();
   }
   const generation = addressGeneration;
-  const { ok, status, text } = await getText(`/v1/teams/${encodeURIComponent(String(teamId))}`);
-  if (generation !== addressGeneration) return false;
+  const lead = keepStream ? client.active_session_uid() : null;
+  const { ok, status, text } = await getText(teamPath(teamId));
+  if (generation !== addressGeneration || (keepStream && !isCurrentTeam(teamId, generation, lead))) return false;
   if (status === 401) {
     requireSignIn(generation);
     return false;
@@ -3051,10 +3173,19 @@ async function loadTeamSnapshot(teamId, keepStream = false) {
     return false;
   }
   try {
+    const snapshot = JSON.parse(text);
+    if (snapshot.team !== teamId || typeof snapshot.lead !== "string" || (lead && snapshot.lead !== lead)) {
+      throw new Error("Snapshot address did not match the selected team");
+    }
     client.load_team_snapshot_json(text);
     const seq = Number(client.team_last_seq()) || 0;
     if (!keepStream) {
+      syncUrlLocation(snapshot.lead, "main", teamId);
+      try {
+        client.set_team_activity_open(teamId, window.localStorage.getItem(`vf-team-activity:${teamId}`) === "true");
+      } catch (_) {}
       connectTeamEventStream(teamId, seq);
+      dispatchAndExecute({ type: "sessions_stale" });
     }
     scheduleRender();
     return true;
@@ -3479,6 +3610,11 @@ function keepLocalPreview(handle, bitmap) {
 }
 
 async function uploadAndAttachFiles(files, eventType) {
+  if (files.length === 0) return;
+  if (client?.team_text_only()) {
+    await dispatchAndExecute({ type: eventType, files: [] });
+    return;
+  }
   const metas = await Promise.all(files.map(async (file, idx) => {
     const meta = {
       id: `att-${Date.now()}-${idx}`,
