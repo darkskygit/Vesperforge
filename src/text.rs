@@ -3735,9 +3735,10 @@ impl TextModel {
         }
         let plans: Vec<_> = lanes.iter().map(|(session, _, _)| session.plan).collect();
         let plan = resolve_decode_batch_plan(&plans, |i| lanes[i].0.guard_nax_width)?;
-        if self.kind == ModelKind::Inkling2 && !plan.is_exact() {
+        let plan = if self.kind == ModelKind::Inkling2 { plan.for_decode() } else { plan };
+        if self.kind == ModelKind::Inkling2 && !plan.without(Plan::C_VERIFY_NAX_SDPA).is_exact() {
             return Err(TextError::other(
-                "Inkling 2 DSpark batch requires an exact precision plan".into(),
+                "Inkling 2 DSpark batch accepts only the exact plan or C_VERIFY_NAX_SDPA".into(),
             ));
         }
         self.maybe_evict_resident_tables(false, max_projected, growth)?;
@@ -6310,6 +6311,7 @@ impl TextSession<'_> {
         }
         self.check_ids(&[token], self.consumed)?;
         let native_cap = if matches!(self.model.kind, ModelKind::Inkling2 | ModelKind::Ernie55) { 8 } else { 6 };
+        let plan = if self.model.kind == ModelKind::Inkling2 { self.plan.for_decode() } else { self.plan };
         let cap = max_emit.min(self.context_left()).min(native_cap);
         self.probe_kv_growth(self.consumed, self.consumed + cap)?;
         let mut tokens = [0u32; 8];
@@ -6320,7 +6322,7 @@ impl TextSession<'_> {
                 self.native.as_ptr(),
                 token,
                 cap as i32,
-                self.plan.0,
+                plan.0,
                 tokens.as_mut_ptr(),
                 &mut count,
                 err,

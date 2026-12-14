@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace vf::inkling2 {
@@ -156,7 +158,8 @@ inline void run_logical_visit(const Inkling2Model& model,
                               bool exact_lanes,
                               std::vector<Array>& pending_roots,
                               std::span<std::optional<VerifySconvInputs>> verify_sconv_inputs,
-                              bool single_stream_decode) {
+                              bool single_stream_decode,
+                              bool nax_sdpa) {
     const auto& cfg = model.config;
     const auto& lw = model.layers[static_cast<size_t>(phys_layer)];
     const int cid = cfg.cache_id(phys_layer, pass_idx);
@@ -336,7 +339,7 @@ inline void run_logical_visit(const Inkling2Model& model,
         }
         Array attn_batch = inkling2_global_attention_batch(
             prepared[0], prepared[3], prepared[4], aw.rel_logits_proj_t,
-            pools, start_positions, total_lens, cfg.rel_extent, hd, cfg.d_rel);
+            pools, start_positions, total_lens, cfg.rel_extent, hd, cfg.d_rel, nax_sdpa);
         attention_all = mx::reshape(attn_batch, {ends.back(), num_q * hd});
     } else {
         std::vector<Array> attention;
@@ -382,12 +385,12 @@ inline void run_logical_visit(const Inkling2Model& model,
                 if (is_global && single_stream_decode) {
                     attn_h = inkling2_global_attention_decode<true>(
                         q_h, r_h, sink_l, aw.rel_logits_proj_t, kv_slot.global_pool,
-                        start_pos, total_len, cfg.rel_extent, hd, cfg.d_rel);
+                        start_pos, total_len, cfg.rel_extent, hd, cfg.d_rel, nax_sdpa);
                 } else {
                     attn_h = is_global
                         ? inkling2_global_attention_paged(q_h, r_h, sink_l, aw.rel_logits_proj_t,
                                                           kv_slot.global_pool, start_pos, total_len,
-                                                          cfg.rel_extent, hd, cfg.d_rel, exact_lanes)
+                                                          cfg.rel_extent, hd, cfg.d_rel, exact_lanes, nax_sdpa)
                         : inkling2_swa_attention_metal(q_h, r_h, sink_l, aw.rel_logits_proj_t,
                                                        kv_slot.swa_ring, start_pos, cfg.sliding_window_size,
                                                        cfg.rel_extent, hd, cfg.d_rel, exact_lanes);
@@ -713,7 +716,8 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
                                     bool update_positions_and_mtp,
                                     bool capture_sconv_inputs = false,
                                     bool single_stream_decode = false,
-                                    const std::optional<Array>& pre_embedded = std::nullopt) {
+                                    const std::optional<Array>& pre_embedded = std::nullopt,
+                                    bool nax_sdpa = false) {
     const auto& cfg = model.config;
     std::vector<int32_t> flat_tokens;
     std::vector<int> ends;
@@ -763,7 +767,7 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
     for (int l = 0; l < cfg.core_start; ++l) {
         run_logical_visit(model, lanes, ends, lane_ends, global_tau, visit_idx++, l, 0, std::nullopt,
                           blocks, partial, captured_targets, exact_lanes, pending_roots, verify_sconv_inputs,
-                          single_stream_decode);
+                          single_stream_decode, nax_sdpa);
     }
 
     // Save prelude snapshot for loop passes 1..num_passes-1.
@@ -774,7 +778,7 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
     for (int l = cfg.core_start; l < cfg.core_end; ++l) {
         run_logical_visit(model, lanes, ends, lane_ends, global_tau, visit_idx++, l, 0, std::nullopt,
                           blocks, partial, captured_targets, exact_lanes, pending_roots, verify_sconv_inputs,
-                          single_stream_decode);
+                          single_stream_decode, nax_sdpa);
     }
 
     // 3. Core Passes 1 .. num_passes - 1.
@@ -812,7 +816,7 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
             };
             run_logical_visit(model, lanes, ends, lane_ends, global_tau, visit_idx++, l, p, cpm,
                               blocks, partial, captured_targets, exact_lanes, pending_roots, verify_sconv_inputs,
-                              single_stream_decode);
+                              single_stream_decode, nax_sdpa);
         }
     }
 
@@ -824,7 +828,7 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
         for (int l = cfg.core_end; l < last_layer; ++l) {
             run_logical_visit(model, lanes, ends, lane_ends, global_tau, visit_idx++, l, 0, std::nullopt,
                               blocks, partial, captured_targets, exact_lanes, pending_roots, verify_sconv_inputs,
-                              single_stream_decode);
+                              single_stream_decode, nax_sdpa);
         }
 
         // Check Visit 47 (final global visit) double-FIR-4 light-cone pruning.
@@ -878,7 +882,7 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
         } else {
             run_logical_visit(model, lanes, ends, lane_ends, global_tau, visit_idx++, last_layer, 0, std::nullopt,
                               blocks, partial, captured_targets, exact_lanes, pending_roots, verify_sconv_inputs,
-                              single_stream_decode);
+                              single_stream_decode, nax_sdpa);
             // 5. Final BlockAttnRes + norm + target slot 3 capture (visit == num_visits).
             Array h_final = block_attn_res(blocks, partial, model.attn_res_output_query, cfg.rms_norm_eps);
             h_out = rms_norm_v2(h_final, model.norm, cfg.rms_norm_eps);
@@ -983,18 +987,33 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
     return {h_out, logits, std::move(captured_targets), std::move(verify_sconv_inputs)};
 }
 
+// Decode and verify take the NAX remote attention only under the candidate bit on a GPU
+// that passed its self check. Every other operator stays on its exact kernel.
+bool nax_decode_plan(vf::precision::Plan plan) {
+    return (plan & vf::precision::c_verify_nax_sdpa) != 0 && nax_sdpa_available();
+}
+
+// Count one NAX step by its total query rows when any global visit launched the NAX pass.
+void record_nax_step(uint64_t launches_before, int rows) {
+    if (attn_decode_detail::nax_remote_launches != launches_before) {
+        ++nax_sdpa_calls[static_cast<size_t>(std::clamp(rows, 0, 32))];
+    }
+}
+
 Array run_trunk_lanes(const Inkling2Model& model, std::span<const PrefillLane> lanes,
-                         bool exact_lanes, bool full_logits) {
+                         bool exact_lanes, bool full_logits, bool nax_sdpa = false) {
     constexpr size_t width = 4;
     if (lanes.size() <= width) {
-        return run_trunk_cohort(model, lanes, exact_lanes, full_logits, true).logits;
+        return run_trunk_cohort(model, lanes, exact_lanes, full_logits, true, false, false, std::nullopt,
+                                nax_sdpa).logits;
     }
     std::vector<Array> outputs;
     std::vector<size_t> group_sizes;
     bool any_non_empty = false;
     for (size_t first = 0; first < lanes.size(); first += width) {
         const auto group = lanes.subspan(first, std::min(width, lanes.size() - first));
-        Array out = run_trunk_cohort(model, group, exact_lanes, full_logits, true).logits;
+        Array out = run_trunk_cohort(model, group, exact_lanes, full_logits, true, false, false, std::nullopt,
+                                     nax_sdpa).logits;
         if (out.shape(0) > 0) any_non_empty = true;
         outputs.push_back(std::move(out));
         group_sizes.push_back(group.size());
@@ -1111,12 +1130,16 @@ Array forward_decode_batch(const Inkling2Model& model,
     for (size_t i = 0; i < sessions.size(); ++i) {
         lanes.push_back({sessions[i], tokens.subspan(i, 1)});
     }
-    // Decode always uses row-exact kernels for 0-ULP W=1 vs W=4 parity.
-    if (lanes.size() == 1) {
-        return run_trunk_cohort(model, lanes, true, false, true,
-                                /*capture_sconv_inputs=*/false, /*single_stream_decode=*/true).logits;
-    }
-    return run_trunk_lanes(model, lanes, true, false);
+    // Decode uses row-exact kernels for 0-ULP W=1 vs W=4 parity. The NAX candidate swaps only
+    // the remote global attention.
+    const bool nax = nax_decode_plan(plan);
+    const uint64_t launches = attn_decode_detail::nax_remote_launches;
+    Array logits = lanes.size() == 1
+        ? run_trunk_cohort(model, lanes, true, false, true,
+                           /*capture_sconv_inputs=*/false, /*single_stream_decode=*/true, std::nullopt, nax).logits
+        : run_trunk_lanes(model, lanes, true, false, nax);
+    if (nax) record_nax_step(launches, static_cast<int>(lanes.size()));
+    return logits;
 }
 
 MtpVerifyResult forward_mtp_verify(const Inkling2Model& model,
@@ -1137,13 +1160,29 @@ MtpVerifyResult forward_mtp_verify(const Inkling2Model& model,
     const int saved_pos = saved.position;
 
     PrefillLane lane{&session, tokens};
-    TrunkResult tr = run_trunk_cohort(
-        model, std::span<const PrefillLane>(&lane, 1), true, true, false, true);
-
-    Array argmax_arr = mx::argmax(tr.logits, -1);
-    Array finite = mx::all(mx::isfinite(tr.logits));
-    mx::eval({argmax_arr, finite});
-    if (!finite.item<bool>()) {
+    const auto run = [&](bool nax) {
+        const uint64_t launches = attn_decode_detail::nax_remote_launches;
+        TrunkResult out = run_trunk_cohort(
+            model, std::span<const PrefillLane>(&lane, 1), true, true, false, true, false, std::nullopt, nax);
+        if (nax) record_nax_step(launches, seq_len);
+        return out;
+    };
+    const auto check = [](const TrunkResult& result) {
+        Array argmax = mx::argmax(result.logits, -1);
+        Array finite = mx::all(mx::isfinite(result.logits));
+        mx::eval({argmax, finite});
+        return std::pair{argmax, finite.item<bool>()};
+    };
+    const bool nax = nax_decode_plan(plan);
+    TrunkResult tr = run(nax);
+    auto [argmax_arr, finite] = check(tr);
+    if (!finite && nax) {
+        // Replay this step in place on the exact path.
+        session.restore_step_mark(saved);
+        tr = run(false);
+        std::tie(argmax_arr, finite) = check(tr);
+    }
+    if (!finite) {
         session.restore_step_mark(saved);
         throw std::runtime_error("non-finite Inkling2 verification logits");
     }
@@ -1271,15 +1310,33 @@ std::vector<MtpVerifyResult> forward_mtp_verify_batch(
         }
     } guard{lanes, saved, false};
 
-    TrunkResult tr = run_trunk_cohort(
-        model, lanes, /*exact_lanes=*/true, /*full_logits=*/true,
-        /*update_positions_and_mtp=*/false, /*capture_sconv_inputs=*/true,
-        /*single_stream_decode=*/false);
-
-    Array argmax_arr = mx::argmax(tr.logits, -1);
-    Array finite = mx::all(mx::isfinite(tr.logits));
-    mx::eval({argmax_arr, finite});
-    if (!finite.item<bool>()) {
+    const auto run = [&](bool nax) {
+        const uint64_t launches = attn_decode_detail::nax_remote_launches;
+        TrunkResult out = run_trunk_cohort(
+            model, lanes, /*exact_lanes=*/true, /*full_logits=*/true,
+            /*update_positions_and_mtp=*/false, /*capture_sconv_inputs=*/true,
+            /*single_stream_decode=*/false, std::nullopt, nax);
+        if (nax) record_nax_step(launches, ends.back());
+        return out;
+    };
+    const auto check = [](const TrunkResult& result) {
+        Array argmax = mx::argmax(result.logits, -1);
+        Array finite = mx::all(mx::isfinite(result.logits));
+        mx::eval({argmax, finite});
+        return std::pair{argmax, finite.item<bool>()};
+    };
+    const bool nax = nax_decode_plan(plan);
+    TrunkResult tr = run(nax);
+    auto [argmax_arr, finite] = check(tr);
+    if (!finite && nax) {
+        // Replay this step in place on the exact path.
+        for (size_t i = 0; i < saved.size(); ++i) {
+            lanes[i].session->restore_step_mark(saved[i]);
+        }
+        tr = run(false);
+        std::tie(argmax_arr, finite) = check(tr);
+    }
+    if (!finite) {
         throw std::runtime_error("non-finite Inkling2 verification logits");
     }
 

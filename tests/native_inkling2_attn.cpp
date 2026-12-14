@@ -19,6 +19,7 @@
 #include <mlx/fast_primitives.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -30,6 +31,7 @@
 #include <random>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -1708,6 +1710,108 @@ void run_mtp_window_probe() {
 
 }  // namespace
 
+// The NAX remote-page candidate: full remote 256-row splits in groups of up to eight pages,
+// the crossing page split between NAX and the SIMT pass 1, and the shared pass 2. On a GPU
+// without NAX the tensor ops still run, so this checks indexing, grouping and tolerance.
+void test_nax_remote_decode() {
+    constexpr int hd = 128, heads = 24, kv_heads = 8, d_rel = 16, extent = 1024;
+    std::mt19937 rng(2026);
+    const auto rel = rand_bf16({extent, d_rel}, rng);
+    const auto rel_wide = rand_bf16({extent + kDecodeSplitBlockK, d_rel}, rng);
+    const auto max_abs = [](const Array& a, const Array& b) {
+        return mx::max(mx::abs(mx::astype(a, mx::float32) - mx::astype(b, mx::float32))).item<float>();
+    };
+    // page_rows 512 crosses 8 + 1 + crossing-page groups cheaply. 4096 is the real page and
+    // puts the queries past 8192 so log scaling applies upstream.
+    for (const auto& [page_rows, live_rows] : {std::pair{512, 10 * 512 + 1024 + 300},
+                                               std::pair{kDefaultKvPageRows, 9 * kDefaultKvPageRows + 257}}) {
+        constexpr int poison_rows = 64;
+        PagedKvPool pool(kv_heads, hd, page_rows, live_rows + poison_rows);
+        for (int first = 0; first < live_rows; first += page_rows) {
+            const int n = std::min(page_rows, live_rows - first);
+            pool.append(rand_bf16({n, kv_heads, hd}, rng), rand_bf16({n, kv_heads, hd}, rng));
+            const auto& page = pool.raw_page(first / page_rows);
+            mx::eval({page.k, page.v});
+        }
+        for (int t_len : {1, 2, 3, 4, 5, 6, 8}) {
+            const auto q = rand_bf16({t_len, heads, hd}, rng, 1.0f);
+            const auto r = rand_bf16({t_len, heads, d_rel}, rng);
+            const auto sink = rand_bf16({t_len, heads}, rng);
+            const int start = live_rows - t_len;
+            const auto stock = inkling2_global_attention_decode(q, r, sink, rel, pool, start, live_rows, extent, hd,
+                                                                d_rel, false);
+            const uint64_t before = attn_decode_detail::nax_remote_launches;
+            const auto nax = inkling2_global_attention_decode(q, r, sink, rel, pool, start, live_rows, extent, hd,
+                                                              d_rel, true);
+            mx::eval({stock, nax});
+            // Full remote pages, then the crossing page: one launch per 8 full pages plus one.
+            const int remote_end = start - extent;
+            const int full_pages = (remote_end + 1) / page_rows;
+            const uint64_t expected = static_cast<uint64_t>((full_pages + 7) / 8) +
+                ((remote_end + 1 - full_pages * page_rows) / kDecodeSplitBlockK > 0 ? 1 : 0);
+            check(attn_decode_detail::nax_remote_launches - before == expected,
+                  "NAX remote decode must batch eight full pages per launch (T=" + std::to_string(t_len) + ")");
+            check(mx::all(mx::isfinite(nax)).item<bool>(), "NAX remote decode returned non-finite attention");
+            const float error = max_abs(nax, stock);
+            check(error < 5e-3f, "NAX remote decode drifted " + std::to_string(error) + " at T=" +
+                  std::to_string(t_len) + " page_rows=" + std::to_string(page_rows));
+            // The crossing page keeps relative bias and causal clip on the SIMT pass: moving
+            // rel_extent by one split changes only which splits NAX takes.
+            const auto shifted = inkling2_global_attention_decode(q, r, sink, rel_wide, pool, start, live_rows,
+                                                                  extent + kDecodeSplitBlockK, hd, d_rel, true);
+            const auto shifted_stock = inkling2_global_attention_decode(
+                q, r, sink, rel_wide, pool, start, live_rows, extent + kDecodeSplitBlockK, hd, d_rel, false);
+            check(max_abs(shifted, shifted_stock) < 5e-3f, "NAX crossing page split drifted");
+        }
+
+        // Poisoned rows past the live length stay unread.
+        const auto q = rand_bf16({5, heads, hd}, rng, 1.0f);
+        const auto r = rand_bf16({5, heads, d_rel}, rng);
+        const auto sink = rand_bf16({5, heads}, rng);
+        const int start = live_rows - 5;
+        const auto clean = inkling2_global_attention_decode(q, r, sink, rel, pool, start, live_rows, extent, hd, d_rel,
+                                                            true);
+        const auto poison = mx::full({poison_rows, kv_heads, hd}, std::numeric_limits<float>::quiet_NaN(),
+                                     mx::bfloat16);
+        pool.append(poison, poison);
+        const auto poisoned = inkling2_global_attention_decode(q, r, sink, rel, pool, start, live_rows, extent, hd,
+                                                               d_rel, true);
+        check(bits_equal(poisoned, clean), "NAX remote decode read the poisoned tail");
+    }
+
+    // Short contexts without a full remote split keep the SIMT path bit for bit.
+    {
+        constexpr int page_rows = 512, live_rows = extent + 200;
+        PagedKvPool pool(kv_heads, hd, page_rows, live_rows);
+        for (int first = 0; first < live_rows; first += page_rows) {
+            const int n = std::min(page_rows, live_rows - first);
+            pool.append(rand_bf16({n, kv_heads, hd}, rng), rand_bf16({n, kv_heads, hd}, rng));
+        }
+        const auto q = rand_bf16({3, heads, hd}, rng, 1.0f);
+        const auto r = rand_bf16({3, heads, d_rel}, rng);
+        const auto sink = rand_bf16({3, heads}, rng);
+        const uint64_t before = attn_decode_detail::nax_remote_launches;
+        const auto nax = inkling2_global_attention_decode(q, r, sink, rel, pool, live_rows - 3, live_rows, extent, hd,
+                                                          d_rel, true);
+        const auto stock = inkling2_global_attention_decode(q, r, sink, rel, pool, live_rows - 3, live_rows, extent,
+                                                            hd, d_rel, false);
+        check(attn_decode_detail::nax_remote_launches == before, "short context must not launch NAX");
+        check(bits_equal(nax, stock), "short context must keep the SIMT path");
+    }
+
+    // The process self check runs the same kernels against the SIMT pass on any Metal 4 GPU.
+    check(nax_sdpa_self_test(), "NAX remote self check must pass");
+
+    // `VESPERFORGE_INKLING2_NAX_SDPA=0` and GPUs without NAX keep the candidate off.
+    setenv("VESPERFORGE_INKLING2_NAX_SDPA", "0", 1);
+    check(!nax_sdpa_available(), "VESPERFORGE_INKLING2_NAX_SDPA=0 must disable the NAX candidate");
+    unsetenv("VESPERFORGE_INKLING2_NAX_SDPA");
+    if (!mx::metal::is_nax_available()) {
+        check(!nax_sdpa_available(), "a GPU without NAX must keep the NAX candidate off");
+    }
+    std::cout << "PASS: nax_remote_decode (nax_available=" << nax_sdpa_available() << ")\n";
+}
+
 int main(int argc, char** argv) {
     const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
     bool global_probe = false;
@@ -1741,6 +1845,7 @@ int main(int argc, char** argv) {
     test_w1_global_page_binding();
     test_global_decode_merge_routes();
     test_global_merge_carry();
+    test_nax_remote_decode();
     test_mtp_ring_wrap_and_rope();
     test_mtp_noncausal_and_fused_markov_argmax();
     std::cout << "ALL INKLING2 ATTENTION & MTP TESTS PASSED\n";

@@ -13,6 +13,7 @@
 #include <mlx/config.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -1347,6 +1348,20 @@ void test_dspark_long_context_cap_and_explicit_disable() {
               "256K threshold must bound draft length by active lanes");
         check(inkling2_dspark_pos_cap(1000000, width) == expected_long,
               "1M position must keep bounded draft length");
+        // The NAX remote attention keeps T = R + 1 in one 16-row tile and the cohort in 16 rows.
+        const int expected_nax = width == 4 ? 3 : 4;
+        for (int position : {0, kInkling2DsparkLongContextPos - 1}) {
+            check(inkling2_dspark_pos_cap(position, width, true) == 7, "NAX must keep full R=7 below 256K");
+            check(inkling2_dspark_pos_cap(position, width, false) == 7, "SIMT must keep full R=7 below 256K");
+        }
+        for (int position : {kInkling2DsparkLongContextPos, 1000000}) {
+            check(inkling2_dspark_pos_cap(position, width, true) == expected_nax,
+                  "NAX long-context draft cap must be 4 rows, or 3 at four lanes");
+            check(inkling2_dspark_pos_cap(position, width, false) == expected_long,
+                  "SIMT long-context draft cap must not change");
+            check(width * (inkling2_dspark_pos_cap(position, width, true) + 1) <= 16,
+                  "NAX verify cohort must stay within 16 rows");
+        }
     }
 
     auto cfg = Inkling2Config::mini_synthetic();
@@ -2089,6 +2104,50 @@ void test_snapshot_zerocopy_and_want_readout() {
     std::cout << "PASS: snapshot_zerocopy_and_want_readout\n";
 }
 
+// The NAX candidate bit keeps every Inkling-2 decode and verify call bit exact when the NAX
+// route is off (`VESPERFORGE_INKLING2_NAX_SDPA=0` or a GPU without NAX).
+void test_nax_candidate_plan_without_nax_is_exact() {
+    setenv("VESPERFORGE_INKLING2_NAX_SDPA", "0", 1);
+    check(!nax_sdpa_available(), "VESPERFORGE_INKLING2_NAX_SDPA=0 must disable the NAX candidate");
+    Inkling2Config cfg = Inkling2Config::mini_synthetic();
+    cfg.has_mtp = true;
+    const Inkling2Model model = build_synthetic_model(cfg, 2101);
+    const auto plan = vf::precision::c_verify_nax_sdpa;
+    const std::vector<int32_t> prompt{3, 14, 15, 92, 65, 35, 89, 79, 32, 38};
+    const std::vector<int32_t> block{46, 26, 43, 38, 32};
+
+    Inkling2Session exact_a(cfg), nax_a(cfg), exact_b(cfg), nax_b(cfg);
+    for (auto* session : {&exact_a, &nax_a, &exact_b, &nax_b}) {
+        (void)forward_prefill(model, *session, prompt);
+    }
+    std::vector<Inkling2Session*> exact_lanes{&exact_a, &exact_b};
+    std::vector<Inkling2Session*> nax_lanes{&nax_a, &nax_b};
+    const int32_t next[] = {7, 11};
+    check(bits_equal(forward_decode_batch(model, exact_lanes, next, vf::precision::exact),
+                     forward_decode_batch(model, nax_lanes, next, plan)),
+          "W=2 decode under the NAX candidate bit must match exact at 0 ULP");
+
+    const auto exact_verify = forward_mtp_verify(model, exact_a, block, vf::precision::exact);
+    const auto nax_verify = forward_mtp_verify(model, nax_a, block, plan);
+    check(exact_verify.argmax == nax_verify.argmax && exact_verify.emitted == nax_verify.emitted &&
+              exact_verify.kept_inputs == nax_verify.kept_inputs && exact_a.position() == nax_a.position(),
+          "W=1 verify under the NAX candidate bit must match exact");
+
+    const std::array exact_batch{PrefillLane{&exact_a, block}, PrefillLane{&exact_b, block}};
+    const std::array nax_batch{PrefillLane{&nax_a, block}, PrefillLane{&nax_b, block}};
+    const auto exact_results = forward_mtp_verify_batch(model, exact_batch, vf::precision::exact);
+    const auto nax_results = forward_mtp_verify_batch(model, nax_batch, plan);
+    for (size_t i = 0; i < exact_results.size(); ++i) {
+        check(exact_results[i].argmax == nax_results[i].argmax &&
+                  exact_results[i].emitted == nax_results[i].emitted,
+              "W=2 verify under the NAX candidate bit must match exact");
+    }
+    check(exact_a.position() == nax_a.position() && exact_b.position() == nax_b.position(),
+          "verify under the NAX candidate bit must commit the same rows");
+    unsetenv("VESPERFORGE_INKLING2_NAX_SDPA");
+    std::cout << "PASS: nax_candidate_plan_without_nax_is_exact\n";
+}
+
 }  // namespace
 
 int main() {
@@ -2102,6 +2161,7 @@ int main() {
     test_batch_w4_mtp_and_c_abi();
     test_sorted_indices_prefill_parity();
     test_w1_page_binding_in_trunk();
+    test_nax_candidate_plan_without_nax_is_exact();
     test_verify_retains_exact_prefix_across_ring_and_page_boundaries();
     test_rejects_tokens_outside_unpadded_vocab();
     test_turn_savepoint_restores_swa_after_wrap();

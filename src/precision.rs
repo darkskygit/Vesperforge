@@ -146,6 +146,8 @@ impl Plan {
             ModelKind::Qwen4Moe35B | ModelKind::FlashNext => {
                 decode.without(Self::C_VERIFY_NAX_QMV).is_exact()
             }
+            // The explicit NAX remote attention candidate keeps DSpark verification.
+            ModelKind::Inkling2 => decode.without(Self::C_VERIFY_NAX_SDPA).is_exact(),
             _ => decode.is_exact(),
         }
     }
@@ -725,6 +727,31 @@ mod tests {
     }
 
     #[test]
+    fn inkling2_nax_sdpa_is_an_explicit_candidate_only() {
+        let sdpa = Plan::C_VERIFY_NAX_SDPA;
+        for context in [1, 8192, 262_143, 262_144, 1_048_576] {
+            for width in 1..=4 {
+                for draft in [false, true] {
+                    // `auto` keeps Inkling-2 exact. Only VESPERFORGE_CANDIDATE_PLAN selects NAX.
+                    let resolve = |mode, candidate| {
+                        resolve_with_candidate(mode, ModelKind::Inkling2, context, width, draft, candidate)
+                    };
+                    assert_eq!(resolve(PrecisionMode::Auto, None), Plan::EXACT);
+                    assert_eq!(resolve(PrecisionMode::Fast, None), Plan::EXACT);
+                    assert_eq!(resolve(PrecisionMode::Auto, Some(sdpa)), sdpa);
+                    assert_eq!(resolve(PrecisionMode::Exact, Some(sdpa)), Plan::EXACT);
+                }
+            }
+        }
+        assert!(sdpa.allows_mtp(ModelKind::Inkling2));
+        assert!(!Plan::C_VERIFY_NAX_QMV.allows_mtp(ModelKind::Inkling2));
+        assert!(!(sdpa | Plan::K_QWEN_KV_Q8).allows_mtp(ModelKind::Inkling2));
+        assert_eq!(sdpa.for_prefill(), Plan::EXACT);
+        assert_eq!(sdpa.for_sampled_decode(), Plan::EXACT);
+        assert!(!AUTO_CERTIFIED.iter().any(|entry| entry.model == ModelKind::Inkling2));
+    }
+
+    #[test]
     fn dflash2_qmm_is_decode_only_and_limited_to_qwen27() {
         let plan = Plan::C_QWEN_DFLASH_QMM;
         assert_eq!(plan.bits(), 0x80);
@@ -885,7 +912,7 @@ mod tests {
             }
         }
         for kind in [Qwen27, Qwen4Moe35B, FlashNext, Glm53, DeepSeek41, Bailing, Inkling2, Ernie55, Moss] {
-            assert_eq!(sdpa.allows_mtp(kind), kind == Qwen27);
+            assert_eq!(sdpa.allows_mtp(kind), matches!(kind, Qwen27 | Inkling2));
             assert_eq!(combined.allows_mtp(kind), kind == Qwen27);
             assert_eq!(sdpa.allows_dflash2(kind), kind == Qwen27);
             assert!(!combined.allows_dflash2(kind));

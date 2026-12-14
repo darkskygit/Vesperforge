@@ -575,3 +575,73 @@ fn inkling2_cli_prompt_context_cache_round_trip_when_provided() {
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn inkling2_nax_sdpa_candidate_runs_w1_to_w4_dspark_when_provided() {
+    use std::path::Path;
+    use vesperforge::{
+        protocol::SamplingSpec,
+        text::{TextModel, nax_verify_sdpa_calls_by_width},
+        text_engine::{Event, LaneSpec, ModelDevice, Readout, SessionOpen, TextEngine},
+    };
+
+    let Some(path) = std::env::var_os("INKLING2_REFERENCE_DIR") else {
+        return;
+    };
+    let model: &'static TextModel = Box::leak(Box::new(TextModel::load_mtp(Path::new(&path)).unwrap()));
+    let nax = model.has_nax_sdpa();
+    let mut engine = TextEngine::new(Box::new(ModelDevice::new(model)));
+    let prompts: [&[u32]; 4] = [
+        &[200028, 200000, 200004, 65, 66, 67, 200010, 200001, 200004],
+        &[200028, 200000, 200004, 68, 69, 200010, 200001, 200004],
+        &[200028, 200000, 200004, 70, 71, 72, 73, 200010, 200001, 200004],
+        &[200028, 200000, 200004, 74, 200010, 200001, 200004],
+    ];
+    for width in 1..=4 {
+        let before: u64 = nax_verify_sdpa_calls_by_width().iter().sum();
+        let mut lanes = Vec::new();
+        for prompt in &prompts[..width] {
+            let spec = LaneSpec {
+                open: SessionOpen {
+                    prompt: prompt.to_vec(),
+                    context: Some(256),
+                    stop_ids: Vec::new(),
+                    mode: PrecisionMode::Auto,
+                    plan: Plan::C_VERIFY_NAX_SDPA,
+                    mtp: true,
+                    snapshots: None,
+                    media: Vec::new(),
+                },
+                readout: Readout { spec: SamplingSpec { temperature: 0.0, ..SamplingSpec::default() }, mask: None },
+                limit: 12,
+            };
+            lanes.push(engine.admit(spec).unwrap().0);
+        }
+        let mut produced = vec![0usize; width];
+        loop {
+            let events = engine.tick();
+            if events.is_empty() {
+                break;
+            }
+            for event in events {
+                let (lane, count) = match event {
+                    Event::Started { lane, .. } => (lane, 1),
+                    Event::Tokens { lane, tokens } => (lane, tokens.len()),
+                    Event::Failed { lane, error } => panic!("W={width} lane {lane:?} failed: {error}"),
+                    _ => continue,
+                };
+                if let Some(index) = lanes.iter().position(|&id| id == lane) {
+                    produced[index] += count;
+                }
+            }
+        }
+        assert!(produced.iter().all(|&count| count > 0), "W={width} NAX candidate lanes must emit tokens");
+        for lane in lanes {
+            engine.release(lane);
+        }
+        // The fixture prompts stay below one remote split, so the NAX pass launches only on
+        // long contexts. The counters must never move without NAX.
+        let after: u64 = nax_verify_sdpa_calls_by_width().iter().sum();
+        assert!(nax || after == before, "NAX counters moved on a GPU without the NAX candidate");
+    }
+}

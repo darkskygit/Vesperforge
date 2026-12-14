@@ -325,7 +325,8 @@ inline Array inkling2_swa_attention_linear(const Array& q, const Array& r, const
 inline Array inkling2_global_attention_paged(const Array& q, const Array& r, const Array& sink,
                                              const Array& rel_proj_t, const PagedKvPool& pool,
                                              int start_pos, int total_len, int rel_extent,
-                                             int head_dim, int d_rel, bool exact_lanes = false) {
+                                             int head_dim, int d_rel, bool exact_lanes = false,
+                                             bool nax_sdpa = false) {
     const int t_len = q.shape(0);
     const int flash_threshold = exact_lanes ? 16 : 8;
     if (t_len > flash_threshold && inkling2_prefill_flash_supported(head_dim, d_rel)) {
@@ -333,7 +334,7 @@ inline Array inkling2_global_attention_paged(const Array& q, const Array& r, con
             q, r, sink, rel_proj_t, pool, start_pos, total_len, rel_extent, d_rel);
     }
     return inkling2_global_attention_decode(
-        q, r, sink, rel_proj_t, pool, start_pos, total_len, rel_extent, head_dim, d_rel);
+        q, r, sink, rel_proj_t, pool, start_pos, total_len, rel_extent, head_dim, d_rel, nax_sdpa && t_len <= 8);
 }
 
 // Complete Inkling-2 attention layer forward (shared across single-lane prefill and verify).

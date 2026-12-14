@@ -1408,7 +1408,7 @@ void inkling2_forward(Session& state, std::span<const uint32_t> ids, const int32
                      bool decoding) {
     inkling2_validate(state, ids, positions, 3);
     const auto plan = precision::current().effective();
-    if (plan != precision::exact || (decoding && ids.size() != 1)) {
+    if ((plan & ~precision::c_verify_nax_sdpa) != precision::exact || (decoding && ids.size() != 1)) {
         throw std::invalid_argument("invalid Inkling 2 decode length or precision plan");
     }
     if (decoding && !vision.empty()) {
@@ -1421,14 +1421,14 @@ void inkling2_forward(Session& state, std::span<const uint32_t> ids, const int32
     if (!decoding && (!vision.empty() || session.is_multimodal())) {
         Array emb = embed_vision(inkling2::embed_tokens_norm(model, tokens), vision);
         const auto scores = inkling2::forward_prefill_multimodal(
-            model, session, tokens, emb, plan, false, 0, want_readout);
+            model, session, tokens, emb, precision::exact, false, 0, want_readout);
         if (seed) *seed = read_scores(scores, logits);
         return;
     }
     std::vector<inkling2::Inkling2Session*> sessions{&session};
     const auto scores = decoding
         ? inkling2::forward_decode_batch(model, sessions, tokens, plan)
-        : inkling2::forward_prefill(model, session, tokens, plan, false, 0, want_readout);
+        : inkling2::forward_prefill(model, session, tokens, precision::exact, false, 0, want_readout);
     if (seed) *seed = read_scores(scores, logits);
 }
 
@@ -2785,7 +2785,8 @@ void decode_inkling2_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t
                           std::span<float> margins, const Model& model,
                           const BatchSampling* sample = nullptr) {
     const auto plan = precision::current().effective();
-    if (plan != precision::exact || lanes.empty() || lanes.size() > 4 || !next.data()) {
+    if ((plan & ~precision::c_verify_nax_sdpa) != precision::exact || lanes.empty() || lanes.size() > 4 ||
+        !next.data()) {
         throw std::invalid_argument("invalid Inkling 2 decode plan or width");
     }
     std::vector<inkling2::Inkling2Session*> sessions;
@@ -7379,22 +7380,25 @@ extern "C" int vf_inkling2_dspark_step(void* handle, uint32_t token, int32_t max
                                        uint32_t plan, uint32_t* out, size_t* count,
                                        char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
-        if (!vf_inkling2_dspark_ready(handle) || max_emit < 1 || !out || !count || plan != vf::precision::exact) {
+        if (!vf_inkling2_dspark_ready(handle) || max_emit < 1 || !out || !count ||
+            (plan & ~vf::precision::c_verify_nax_sdpa) != vf::precision::exact) {
             throw std::invalid_argument("invalid Inkling 2 DSpark step");
         }
+        const bool nax_sdpa =
+            (plan & vf::precision::c_verify_nax_sdpa) != 0 && vf::inkling2::nax_sdpa_available();
         auto& state = *static_cast<vf::Session*>(handle);
         auto& session = *state.inkling2;
         const auto& model = *state.model.inkling2;
         vf::inkling2_validate(state, {&token, 1}, nullptr, 1);
         const int capacity_rows = state.context_len > 0 ? state.context_len : model.config.max_position_embeddings;
-        const int pos_cap = vf::inkling2::inkling2_dspark_pos_cap(session.position(), 1);
+        const int pos_cap = vf::inkling2::inkling2_dspark_pos_cap(session.position(), 1, nax_sdpa);
         const int draft_limit = std::min({model.config.mtp_block_size - 1, max_emit - 1,
             capacity_rows - session.position() - 1, model.config.swa_ring_slack - 1, pos_cap});
         std::array<int32_t, 8> tokens{static_cast<int32_t>(token)};
         size_t rows = 1;
         if (draft_limit > 0) {
             const auto draft =
-                vf::inkling2::forward_mtp_propose(model, session, tokens[0], plan, draft_limit);
+                vf::inkling2::forward_mtp_propose(model, session, tokens[0], vf::precision::exact, draft_limit);
             for (const int32_t next : draft.draft_tokens) {
                 if (rows > static_cast<size_t>(draft_limit) || state.stops(static_cast<uint32_t>(next))) break;
                 tokens[rows++] = next;
@@ -7424,9 +7428,11 @@ extern "C" int vf_inkling2_dspark_batch_step(const vf::CopyBatchLane* lanes, siz
         using vf::dsv41::MAX_COHORT_VERIFY_LANES;
         using vf::dsv41::MAX_COPY_BATCH_EMIT;
         if (!lanes || !out || count < 2 || count > MAX_COHORT_VERIFY_LANES || !lanes[0].session ||
-            plan != vf::precision::exact) {
+            (plan & ~vf::precision::c_verify_nax_sdpa) != vf::precision::exact) {
             throw std::invalid_argument("invalid Inkling 2 DSpark batch arguments");
         }
+        const bool nax_sdpa =
+            (plan & vf::precision::c_verify_nax_sdpa) != 0 && vf::inkling2::nax_sdpa_available();
         const auto& model = lanes[0].session->model;
         if (!model.inkling2) {
             throw std::invalid_argument("Inkling 2 DSpark batch requires an Inkling 2 model");
@@ -7459,7 +7465,8 @@ extern "C" int vf_inkling2_dspark_batch_step(const vf::CopyBatchLane* lanes, siz
             vf::inkling2_validate(state, {&lane.token, 1}, nullptr, 1);
             batch_max_pos = std::max(batch_max_pos, state.inkling2->position());
         }
-        const int batch_pos_cap = vf::inkling2::inkling2_dspark_pos_cap(batch_max_pos, static_cast<int>(count));
+        const int batch_pos_cap =
+            vf::inkling2::inkling2_dspark_pos_cap(batch_max_pos, static_cast<int>(count), nax_sdpa);
 
         for (size_t i = 0; i < count; ++i) {
             const auto& lane = lanes[i];
@@ -7493,7 +7500,7 @@ extern "C" int vf_inkling2_dspark_batch_step(const vf::CopyBatchLane* lanes, siz
         const char* batch_propose_env = std::getenv("VESPERFORGE_INKLING2_BATCH_PROPOSE");
         const bool batch_propose = !batch_propose_env || std::string_view(batch_propose_env) != "0";
         if (batch_propose && propose_lanes.size() >= 2) {
-            const auto drafts = vf::inkling2::forward_mtp_propose_batch(inkling, propose_lanes, plan);
+            const auto drafts = vf::inkling2::forward_mtp_propose_batch(inkling, propose_lanes, vf::precision::exact);
             for (size_t p = 0; p < propose_indices.size(); ++p) {
                 const size_t i = propose_indices[p];
                 const auto& state = *lanes[i].session;
@@ -7510,7 +7517,7 @@ extern "C" int vf_inkling2_dspark_batch_step(const vf::CopyBatchLane* lanes, siz
                 const size_t i = propose_indices[p];
                 const auto& state = *lanes[i].session;
                 const auto draft = vf::inkling2::forward_mtp_propose(
-                    inkling, *state.inkling2, tokens[i][0], plan, lane_draft_limit[i]);
+                    inkling, *state.inkling2, tokens[i][0], vf::precision::exact, lane_draft_limit[i]);
                 for (const int32_t next : draft.draft_tokens) {
                     if (rows[i] > static_cast<size_t>(lane_draft_limit[i]) ||
                         state.stops(static_cast<uint32_t>(next))) {
@@ -8677,7 +8684,8 @@ extern "C" bool vf_text_model_has_nax_verify(const void* handle) noexcept {
 extern "C" bool vf_text_model_has_nax_sdpa(const void* handle) noexcept {
     const auto* model = static_cast<const vf::Model*>(handle);
     try {
-        return model && model->dense_27b && vf::qwen27_pair_sdpa::nax_available();
+        return model && ((model->dense_27b && vf::qwen27_pair_sdpa::nax_available()) ||
+                         (model->inkling2 && vf::inkling2::nax_sdpa_available()));
     } catch (...) {
         return false;
     }
@@ -8701,7 +8709,9 @@ extern "C" void vf_nax_verify_sdpa_counts(uint64_t* out, size_t len) noexcept {
         return;
     }
     const size_t n = std::min(len, vf::qwen27_pair_sdpa::nax_calls.size());
-    std::copy_n(vf::qwen27_pair_sdpa::nax_calls.begin(), n, out);
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = vf::qwen27_pair_sdpa::nax_calls[i] + vf::inkling2::nax_sdpa_calls[i];
+    }
 }
 
 extern "C" void vf_flash_mtp_batch_counts(uint64_t* out) noexcept {

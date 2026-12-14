@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -1146,13 +1147,378 @@ inline Array merge_bound_partials(const std::vector<Array>& parts, const Array& 
     return carry;
 }
 
+// Remote-page decode attention on Metal 4 NAX (`C_VERIFY_NAX_SDPA` candidate).
+// A remote split sits at least `rel_extent` rows behind every query, so it has no relative
+// bias and no causal clip. Four simdgroups split head_dim into 32-wide slices. Each 16-row tile
+// of `t_len * GQA_RATIO` query rows runs QK and PV through matmul2d with BF16 probabilities and
+// FP32 partials in the same (m, l, acc) layout as the SIMT pass 1, so pass 2 is unchanged.
+inline constexpr char kNaxRemoteHeader[] = R"metal(
+#if __METAL_VERSION__ >= 400
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
+using namespace metal;
+)metal";
+
+inline constexpr char kNaxRemoteBody[] = R"metal(
+#if __METAL_VERSION__ >= 400
+    using namespace mpp::tensor_ops;
+    using Extents = metal::dextents<int32_t, 2>;
+    using Strides = metal::array<int32_t, 2>;
+    using DevBf = metal::tensor<device bfloat, Extents, metal::tensor_inline>;
+    using ShBf = metal::tensor<threadgroup bfloat, Extents, metal::tensor_inline>;
+
+    constexpr int H = 16;
+    constexpr int BK = 32;
+    constexpr int BD = HEAD_DIM / 4;
+    constexpr int SPLIT = 256;
+    constexpr auto accumulate = matmul2d_descriptor::mode::multiply_accumulate;
+    constexpr auto qk_desc = matmul2d_descriptor(H, BK, BD, false, true, false, accumulate);
+    constexpr auto pv_desc = matmul2d_descriptor(H, BD, BK, false, false, false, accumulate);
+    matmul2d<qk_desc, metal::execution_simdgroup> qk_op;
+    matmul2d<pv_desc, metal::execution_simdgroup> pv_op;
+
+    const int t_len = params[0];
+    const int num_q_heads = params[1];
+    const int num_kv_heads = params[2];
+    const int page_rows = params[3];
+    const int num_splits = params[4];
+    const int active_rows = t_len * GQA_RATIO;
+
+    const int split_id = int(threadgroup_position_in_grid.x);
+    const int z = int(threadgroup_position_in_grid.z);
+    const int kv_head = z / M_TILES;
+    const int first_m = z % M_TILES;
+    if (kv_head >= num_kv_heads || split_id >= num_splits || first_m * H >= active_rows) return;
+    const int sg = int(simdgroup_index_in_threadgroup);
+    const uint lane = thread_index_in_simdgroup;
+    const int d_base = sg * BD;
+    const int lr = int(((lane >> 2) & 4u) | ((lane >> 1) & 3u));
+    const int splits_per_page = page_rows / SPLIT;
+    const int page = split_id / splits_per_page;
+    const int page_row = (split_id % splits_per_page) * SPLIT;
+)metal";
+
+inline constexpr char kNaxRemoteTail[] = R"metal(
+    const auto part_index = [&](int row) {
+        return (size_t(split_id) * t_len + row / GQA_RATIO) * num_q_heads + kv_head * GQA_RATIO + row % GQA_RATIO;
+    };
+
+    threadgroup float partial_scores[3][H][BK];
+    threadgroup bfloat prob[H][BK];
+    threadgroup float alpha_sh[H];
+
+    auto q_ct = qk_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t e = 0; e < q_ct.get_capacity(); ++e) {
+        if (q_ct.is_valid_element(e)) {
+            const auto xy = q_ct.get_multidimensional_index(e);
+            const int row = first_m * H + int(xy[1]);
+            if (row < active_rows) {
+                const size_t head = size_t(row / GQA_RATIO) * num_q_heads + kv_head * GQA_RATIO + row % GQA_RATIO;
+                q_ct[e] = q[head * HEAD_DIM + d_base + int(xy[0])];
+            } else {
+                q_ct[e] = bfloat(0.0f);
+            }
+        }
+    }
+
+    const int32_t row_stride = int32_t(num_kv_heads * HEAD_DIM);
+    const size_t head_off = size_t(kv_head) * HEAD_DIM + d_base;
+    const device bfloat* k_base = (const device bfloat*)k_buf + size_t(page_row) * row_stride + head_off;
+    const device bfloat* v_base = (const device bfloat*)v_buf + size_t(page_row) * row_stride + head_off;
+
+    auto s_acc = qk_op.template get_destination_cooperative_tensor<DevBf, DevBf, float>();
+    auto o_acc = pv_op.template get_destination_cooperative_tensor<ShBf, DevBf, float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t e = 0; e < o_acc.get_capacity(); ++e) {
+        o_acc[e] = 0.0f;
+    }
+
+    const float inv_sqrt_d = rsqrt(float(HEAD_DIM));
+    float2 m(-INFINITY);
+    float2 l(0.0f);
+    ShBf p_view(&prob[0][0], Extents(BK, H), Strides{1, BK});
+
+    for (int tile = 0; tile < SPLIT; tile += BK) {
+        #pragma clang loop unroll(full)
+        for (uint16_t e = 0; e < s_acc.get_capacity(); ++e) {
+            s_acc[e] = 0.0f;
+        }
+        DevBf k_view((device bfloat*)(k_base + size_t(tile) * row_stride), Extents(BD, BK), Strides{1, row_stride});
+        qk_op.run(q_ct, k_view, s_acc);
+
+        if (sg != 0) {
+            #pragma clang loop unroll(full)
+            for (uint16_t e = 0; e < s_acc.get_capacity(); ++e) {
+                if (s_acc.is_valid_element(e)) {
+                    const auto xy = s_acc.get_multidimensional_index(e);
+                    partial_scores[sg - 1][xy[1]][xy[0]] = s_acc[e];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg == 0) {
+            float2 next = m;
+            #pragma clang loop unroll(full)
+            for (uint16_t e = 0; e < s_acc.get_capacity(); ++e) {
+                if (s_acc.is_valid_element(e)) {
+                    const auto xy = s_acc.get_multidimensional_index(e);
+                    const int local_row = int(xy[1]);
+                    const int t = int(xy[0]);
+                    const float s = (s_acc[e] + partial_scores[0][local_row][t]) +
+                                    (partial_scores[1][local_row][t] + partial_scores[2][local_row][t]);
+                    s_acc[e] = first_m * H + local_row < active_rows ? s * inv_sqrt_d : -INFINITY;
+                    next[local_row >> 3] = max(next[local_row >> 3], s_acc[e]);
+                }
+            }
+            next = max(next, simd_shuffle_xor(next, ushort(1)));
+            next = max(next, simd_shuffle_xor(next, ushort(8)));
+            float2 keep;
+            float2 weights(0.0f);
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                keep[i] = isfinite(next[i]) ? exp(m[i] - next[i]) : 1.0f;
+                if ((lane & 9u) == 0u) {
+                    alpha_sh[lr + i * 8] = keep[i];
+                }
+            }
+            m = next;
+            #pragma clang loop unroll(full)
+            for (uint16_t e = 0; e < s_acc.get_capacity(); ++e) {
+                if (s_acc.is_valid_element(e)) {
+                    const auto xy = s_acc.get_multidimensional_index(e);
+                    const int row = int(xy[1]);
+                    const int i = row >> 3;
+                    const float w = isfinite(m[i]) ? exp(s_acc[e] - m[i]) : 0.0f;
+                    weights[i] += w;
+                    prob[row][xy[0]] = bfloat(w);
+                }
+            }
+            weights += simd_shuffle_xor(weights, ushort(1));
+            l = l * keep + weights + simd_shuffle_xor(weights, ushort(8));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint16_t e = 0; e < o_acc.get_capacity(); ++e) {
+            if (o_acc.is_valid_element(e)) {
+                o_acc[e] *= alpha_sh[o_acc.get_multidimensional_index(e)[1]];
+            }
+        }
+        DevBf v_view((device bfloat*)(v_base + size_t(tile) * row_stride), Extents(BD, BK), Strides{1, row_stride});
+        pv_op.run(p_view, v_view, o_acc);
+    }
+
+    if (sg == 0 && (lane & 9u) == 0u) {
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int row = first_m * H + lr + i * 8;
+            if (row < active_rows) {
+                m_part[part_index(row)] = m[i];
+                l_part[part_index(row)] = l[i];
+            }
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint16_t e = 0; e < o_acc.get_capacity(); ++e) {
+        if (o_acc.is_valid_element(e)) {
+            const auto xy = o_acc.get_multidimensional_index(e);
+            const int row = first_m * H + int(xy[1]);
+            if (row < active_rows) {
+                acc_part[part_index(row) * HEAD_DIM + d_base + int(xy[0])] = o_acc[e];
+            }
+        }
+    }
+#endif
+)metal";
+
+inline mx::fast::CustomKernelFunction make_nax_remote_pass1(int pages) {
+    std::vector<std::string> inputs{"q"};
+    const auto select = select_page_buffers(inputs, pages, "k_buf", "v_buf");
+    inputs.push_back("params");
+    return vf::metal_kernel(
+        "vf_inkling2_nax_remote_p1_" + std::to_string(pages), inputs, {"m_part", "l_part", "acc_part"},
+        std::string(kNaxRemoteBody) + select + kNaxRemoteTail, kNaxRemoteHeader, true);
+}
+
+// NAX remote launches on this thread, for the per-step width counters.
+inline thread_local uint64_t nax_remote_launches = 0;
+
+// Pass 1 over `splits` full 256-row remote splits of up to eight consecutive pages, each
+// starting at its page's first row. One template per page count and 16-row tile count.
+inline std::vector<Array> nax_remote_pass1(const Array& q, std::span<const Array> keys,
+                                           std::span<const Array> values, int page_rows, int splits,
+                                           int head_dim, int gqa_ratio) {
+    static const auto kernels = [] {
+        std::vector<mx::fast::CustomKernelFunction> out;
+        for (int n = 1; n <= kGlobalBatchPages; ++n) out.push_back(make_nax_remote_pass1(n));
+        return out;
+    }();
+    const int pages = static_cast<int>(keys.size());
+    const int t_len = q.shape(0);
+    const int num_q_heads = q.shape(1);
+    const int num_kv_heads = keys[0].shape(1);
+    if (head_dim != 128 || pages < 1 || pages > kGlobalBatchPages || t_len < 1 || t_len > 8 ||
+        page_rows % kDecodeSplitBlockK != 0 || splits < 1 || splits > pages * (page_rows / kDecodeSplitBlockK)) {
+        throw std::invalid_argument("invalid Inkling2 NAX remote decode launch");
+    }
+    const int m_tiles = (t_len * gqa_ratio + 15) / 16;
+    const int32_t params[] = {t_len, num_q_heads, num_kv_heads, page_rows, splits};
+    std::vector<Array> args{q};
+    for (int i = 0; i < pages; ++i) {
+        args.push_back(keys[static_cast<size_t>(i)]);
+        args.push_back(values[static_cast<size_t>(i)]);
+    }
+    args.emplace_back(params, mx::Shape{5}, mx::int32);
+    const mx::Shape ml_sh{splits, t_len, num_q_heads};
+    ++nax_remote_launches;
+    return kernels[static_cast<size_t>(pages - 1)](
+        args, {ml_sh, ml_sh, {splits, t_len, num_q_heads, head_dim}},
+        {mx::float32, mx::float32, mx::float32},
+        {128 * splits, 1, num_kv_heads * m_tiles}, {128, 1, 1},
+        {{"HEAD_DIM", head_dim}, {"GQA_RATIO", gqa_ratio}, {"M_TILES", m_tiles}},
+        std::nullopt, false, {});
+}
+
+// Remote full splits go through NAX in groups of up to eight pages. The page that crosses
+// `start_pos - rel_extent` sends its leading full remote splits through NAX and keeps the rest,
+// with relative bias, causal clip and a partial tail, on the SIMT pass 1. Every split keeps its
+// absolute 256-row boundary and its position in the pass 2 merge order. Returns nothing when
+// no full remote split exists, so short contexts keep the SIMT path unchanged.
+inline std::optional<Array> nax_remote_global_decode(
+    const Array& q, const Array& r, const Array& sink, const Array& rel_proj_t, const PagedKvPool& pool,
+    int start_pos, int end_pos, int active_pages, int rel_extent, int head_dim, int d_rel, int gqa_ratio) {
+    const int t_len = q.shape(0);
+    const int page_rows = pool.page_rows();
+    const int remote_end = start_pos - rel_extent;
+    if (head_dim != 128 || t_len < 1 || t_len > 8 || page_rows % kDecodeSplitBlockK != 0 ||
+        remote_end < kDecodeSplitBlockK - 1 || active_pages <= 0 ||
+        pool.page_valid_rows(0, end_pos) < kDecodeSplitBlockK) {
+        return std::nullopt;
+    }
+    const int splits_per_page = page_rows / kDecodeSplitBlockK;
+    std::vector<Array> m_parts;
+    std::vector<Array> l_parts;
+    std::vector<Array> acc_parts;
+    int total_splits = 0;
+    const auto push = [&](std::vector<Array> p1, int splits) {
+        m_parts.push_back(std::move(p1[0]));
+        l_parts.push_back(std::move(p1[1]));
+        acc_parts.push_back(std::move(p1[2]));
+        total_splits += splits;
+    };
+    std::vector<Array> keys;
+    std::vector<Array> values;
+    const auto flush = [&] {
+        if (keys.empty()) return;
+        const int splits = static_cast<int>(keys.size()) * splits_per_page;
+        push(nax_remote_pass1(q, keys, values, page_rows, splits, head_dim, gqa_ratio), splits);
+        keys.clear();
+        values.clear();
+    };
+    for (int p = 0; p < active_pages; ++p) {
+        const int page_start = p * page_rows;
+        const int rows = pool.page_valid_rows(static_cast<size_t>(p), end_pos);
+        if (rows <= 0) break;
+        const auto& raw = pool.raw_page(static_cast<size_t>(p));
+        const bool is_remote = page_start + rows - 1 <= remote_end;
+        if (is_remote && rows == page_rows && raw.k.shape(0) == page_rows) {
+            keys.push_back(raw.k);
+            values.push_back(raw.v);
+            if (static_cast<int>(keys.size()) == kGlobalBatchPages) flush();
+            continue;
+        }
+        flush();
+        const int remote_splits =
+            std::clamp((remote_end + 1 - page_start) / kDecodeSplitBlockK, 0, rows / kDecodeSplitBlockK);
+        if (remote_splits > 0) {
+            const Array page_k[] = {raw.k};
+            const Array page_v[] = {raw.v};
+            push(nax_remote_pass1(q, page_k, page_v, page_rows, remote_splits, head_dim, gqa_ratio), remote_splits);
+        }
+        const int tail_rows = rows - remote_splits * kDecodeSplitBlockK;
+        if (tail_rows > 0) {
+            const int splits = (tail_rows + kDecodeSplitBlockK - 1) / kDecodeSplitBlockK;
+            push(decode_split_pass1_metal(
+                     q, r, sink, rel_proj_t, raw.k, raw.v,
+                     start_pos, page_start, page_start + remote_splits * kDecodeSplitBlockK, rows, 0, 0,
+                     rel_extent, splits, head_dim, d_rel, gqa_ratio,
+                     false, true, !is_remote, true, false),
+                 splits);
+        }
+    }
+    flush();
+    const auto join = [](std::vector<Array>& parts) {
+        return parts.size() == 1 ? parts[0] : mx::concatenate(parts, 0);
+    };
+    return decode_split_pass2_metal<true>(join(m_parts), join(l_parts), join(acc_parts), sink, total_splits,
+                                          t_len, q.shape(1), head_dim, true);
+}
+
 }  // namespace attn_decode_detail
+
+// Thread-local NAX remote decode steps by total verify rows across lanes (1..32).
+inline thread_local std::array<uint64_t, 33> nax_sdpa_calls{};
+
+// One check per process that the NAX remote pass 1 stays finite and within 5e-3 of the
+// SIMT pass 1 on 512 synthetic rows for T = 1, 3 and 5. A failure or exception keeps the
+// candidate off for the rest of the process.
+inline bool nax_sdpa_self_test() {
+    static const bool passed = [] {
+        try {
+            constexpr int rows = 512;
+            constexpr int kv_heads = 8;
+            constexpr int gqa = 3;
+            constexpr int heads = kv_heads * gqa;
+            constexpr int dim = 128;
+            constexpr int d_rel = 16;
+            constexpr int splits = rows / kDecodeSplitBlockK;
+            const Array k = mx::random::normal({rows, kv_heads, dim}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(1));
+            const Array v = mx::random::normal({rows, kv_heads, dim}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(2));
+            const Array rel = mx::zeros({1, d_rel}, mx::bfloat16);
+            for (int t : {1, 3, 5}) {
+                const Array q = mx::random::normal({t, heads, dim}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(10 + t));
+                const Array r = mx::zeros({t, heads, d_rel}, mx::bfloat16);
+                const Array sink = mx::random::normal({t, heads}, mx::bfloat16, 0.0f, 1.0f, mx::random::key(20 + t));
+                const Array keys[] = {k};
+                const Array values[] = {v};
+                const auto nax = attn_decode_detail::nax_remote_pass1(q, keys, values, rows, splits, dim, gqa);
+                const auto simt = attn_decode_detail::decode_split_pass1_metal(
+                    q, r, sink, rel, k, v, rows + 1024, 0, 0, rows, 0, 0, 1024, splits, dim, d_rel, gqa,
+                    false, true, false, true, false);
+                const Array got = attn_decode_detail::decode_split_pass2_metal<true>(
+                    nax[0], nax[1], nax[2], sink, splits, t, heads, dim, true);
+                const Array want = attn_decode_detail::decode_split_pass2_metal<true>(
+                    simt[0], simt[1], simt[2], sink, splits, t, heads, dim, true);
+                const Array finite = mx::all(mx::isfinite(got));
+                const Array error = mx::max(mx::abs(mx::astype(got, mx::float32) - mx::astype(want, mx::float32)));
+                mx::eval({finite, error});
+                if (!finite.item<bool>() || !(error.item<float>() < 5e-3f)) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return passed;
+}
+
+// `VESPERFORGE_INKLING2_NAX_SDPA=0` keeps the SIMT remote decode under `C_VERIFY_NAX_SDPA`.
+inline bool nax_sdpa_available() {
+    const char* setting = std::getenv("VESPERFORGE_INKLING2_NAX_SDPA");
+    return mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available() &&
+           !(setting && std::string_view(setting) == "0") && nax_sdpa_self_test();
+}
 
 template <bool BindPages = false>
 inline Array inkling2_global_attention_decode(const Array& q, const Array& r, const Array& sink,
                                               const Array& rel_proj_t, const PagedKvPool& pool,
                                               int start_pos, int total_len, int rel_extent,
-                                              int head_dim, int d_rel) {
+                                              int head_dim, int d_rel, bool nax_sdpa = false) {
     const int t_len = q.shape(0);
     const int num_q_heads = q.shape(1);
     const int num_kv_heads = pool.num_kv_heads();
@@ -1170,13 +1536,20 @@ inline Array inkling2_global_attention_decode(const Array& q, const Array& r, co
                 mx::slice(q, {off, 0, 0}, {off + take, num_q_heads, head_dim}),
                 mx::slice(r, {off, 0, 0}, {off + take, num_q_heads, d_rel}),
                 mx::slice(sink, {off, 0}, {off + take, num_q_heads}),
-                rel_proj_t, pool, start_pos + off, total_len, rel_extent, head_dim, d_rel));
+                rel_proj_t, pool, start_pos + off, total_len, rel_extent, head_dim, d_rel, nax_sdpa));
         }
         return mx::concatenate(chunks, 0);
     }
 
     if (active_pages <= 0) {
         return mx::zeros({t_len, num_q_heads, head_dim}, mx::bfloat16);
+    }
+    if (nax_sdpa) {
+        if (auto out = attn_decode_detail::nax_remote_global_decode(
+                q, r, sink, rel_proj_t, pool, start_pos, end_pos, active_pages, rel_extent, head_dim, d_rel,
+                gqa_ratio)) {
+            return *std::move(out);
+        }
     }
 
     // Fast single-split path when total active rows fit in one 256-row block.
@@ -1332,7 +1705,8 @@ inline Array inkling2_global_attention_batch(const Array& q_all, const Array& r_
                                              std::span<const PagedKvPool* const> pools,
                                              std::span<const int> start_positions,
                                              std::span<const int> total_lens,
-                                             int rel_extent, int head_dim, int d_rel) {
+                                             int rel_extent, int head_dim, int d_rel,
+                                             bool nax_sdpa = false) {
     const int b = static_cast<int>(pools.size());
     if (b <= 0 || static_cast<int>(start_positions.size()) != b ||
         static_cast<int>(total_lens.size()) != b) {
@@ -1341,7 +1715,7 @@ inline Array inkling2_global_attention_batch(const Array& q_all, const Array& r_
     if (b == 1) {
         return inkling2_global_attention_decode(
             q_all, r_all, sink_all, rel_proj_t, *pools[0],
-            start_positions[0], total_lens[0], rel_extent, head_dim, d_rel);
+            start_positions[0], total_lens[0], rel_extent, head_dim, d_rel, nax_sdpa);
     }
     const int t_len = q_all.shape(0) / b;
     if (t_len < 1 || t_len * b != q_all.shape(0)) {
@@ -1352,7 +1726,8 @@ inline Array inkling2_global_attention_batch(const Array& q_all, const Array& r_
     const bool matching_pages = std::all_of(pools.begin(), pools.end(), [&](const auto* pool) {
         return pool->page_rows() == page_rows && pool->num_kv_heads() == kv_heads;
     });
-    if (b <= 4 && t_len == 1 && matching_pages && page_rows % kDecodeSplitBlockK == 0 &&
+    // The NAX candidate decodes each lane on its own remote pages.
+    if (!nax_sdpa && b <= 4 && t_len == 1 && matching_pages && page_rows % kDecodeSplitBlockK == 0 &&
         (head_dim == 32 || head_dim == 128)) {
         std::vector<int> end;
         for (int lane = 0; lane < b; ++lane) {
@@ -1377,7 +1752,7 @@ inline Array inkling2_global_attention_batch(const Array& q_all, const Array& r_
             mx::slice(r_all, {i * t_len, 0, 0}, {(i + 1) * t_len, num_q, d_rel}),
             mx::slice(sink_all, {i * t_len, 0}, {(i + 1) * t_len, num_q}),
             rel_proj_t, *pools[idx], start_positions[idx], total_lens[idx],
-            rel_extent, head_dim, d_rel));
+            rel_extent, head_dim, d_rel, nax_sdpa));
     }
     return mx::concatenate(out_lanes, 0);
 }

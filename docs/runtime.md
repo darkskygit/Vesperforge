@@ -99,6 +99,16 @@ separately. Set `VESPERFORGE_BAILING_AIR_PAIRS=0` to restore the standard
   `C_VERIFY_NAX_QMV` and keeps `C_VERIFY_NAX_SDPA` active. An explicit
   candidate override or direct session plan keeps `C_VERIFY_NAX_QMV` at width
   one. Flash-Next uses `C_VERIFY_NAX_QMV` only as an explicit candidate.
+  Inkling-2-Mini uses `C_VERIFY_NAX_SDPA` only as an explicit candidate
+  (`VESPERFORGE_CANDIDATE_PLAN=C_VERIFY_NAX_SDPA`). On NAX GPUs it moves global
+  decode and DSpark verification attention over full remote 256-row splits,
+  at least `rel_extent` rows behind every query, to Metal 4 NAX for one to eight
+  rows per lane. It binds up to eight pages per launch. The page that crosses the
+  relative window and every other split keep the exact SIMT kernel. Above
+  262,144 tokens the candidate raises the DSpark draft cap to four tokens (three
+  at width four). A non-finite verification replays that step on the exact path.
+  `VESPERFORGE_INKLING2_NAX_SDPA=0` keeps the SIMT attention under the candidate.
+  `auto` and `exact` keep Inkling-2-Mini on the exact plan.
   Remaining greedy, sampled and constrained lanes can share a batched step that reads each
   weight once. The GPU samples each row with its own parameters and mask.
 - Prefill runs up to four greedy `auto` lanes of one prefill plan as one ragged

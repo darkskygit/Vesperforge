@@ -2391,6 +2391,7 @@ fn decode_copy<'model>(
     let elapsed = (finished - start).as_secs_f64();
     match result {
         Ok(step) => {
+            lane.guard.decoded_lossy |= !lane.plan.for_decode().is_exact();
             lane.record_decode(1, elapsed);
             let warmup = lane.warmup;
             run.stats.record_decode(1, elapsed, !warmup);
@@ -2438,6 +2439,7 @@ fn decode_copy_batch<'model>(
             run.stats.record_decode(width, elapsed, timed);
             for (&slot, step) in batch_slots.iter().zip(steps) {
                 let lane = slots[slot].as_mut().expect("active slot");
+                lane.guard.decoded_lossy |= !lane.plan.for_decode().is_exact();
                 lane.record_decode(width, elapsed);
                 let warmup = lane.warmup;
                 run.accept_committed(slots, slot, step.committed(), warmup, ready_at, None)?;
