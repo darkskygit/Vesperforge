@@ -6,7 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
@@ -3318,4 +3318,118 @@ async fn models_api_exposes_load_progress_pct_while_loading_and_omits_when_loade
     app.begin_shutdown();
     server.abort();
     let _ = server.await;
+}
+
+/// `vf_timings.queue_ms` covers the wait for a lane grant: with one lane, a request that
+/// is prepared while the lane is held reports the rest of the hold as queue time.
+#[tokio::test]
+async fn queue_time_counts_the_wait_for_a_lane_grant() {
+    /// Marks when the second request is prepared. Its admission wait starts right after.
+    struct Marked {
+        inner: MultiTextBackend,
+        prepared: Arc<AtomicBool>,
+    }
+
+    impl TextEngineBackend for Marked {
+        fn models(&self) -> Vec<Model> {
+            self.inner.models()
+        }
+
+        fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
+            let quick = request.input.as_str() == Some("quick");
+            let prepared = self.inner.prepare(request);
+            if quick {
+                self.prepared.store(true, Ordering::Release);
+            }
+            prepared
+        }
+    }
+
+    struct HeldLoader(std::sync::mpsc::Sender<support::Probe>);
+    struct HeldFlight(std::sync::mpsc::Sender<support::Probe>);
+
+    impl ModelLoader for HeldLoader {
+        fn start_load(&self, _: &ModelSpec) -> Result<Box<dyn ShardLoader>> {
+            Ok(Box::new(HeldFlight(self.0.clone())))
+        }
+    }
+
+    impl ShardLoader for HeldFlight {
+        fn advance(&mut self) -> Result<LoadStep> {
+            let (mock, probe) = Mock::with(Some(Hold::Tokens { tag: 1, tokens: 1 }), None);
+            self.0.send(probe).unwrap();
+            Ok(LoadStep::Ready { device: Box::new(mock), resident_wired: GIB, resident_peak: GIB })
+        }
+    }
+
+    const HELD: Duration = Duration::from_millis(200);
+    let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+    let registry = ModelRegistry::new(vec![spec("model-a", 1)]).unwrap();
+    let device = Coordinator::with_multi_model(
+        admission_cfg(budget_64g(1)),
+        Duration::ZERO,
+        || 128 * GIB,
+        TextOptions { stall_limit: Duration::from_secs(5) },
+        registry,
+        Arc::new(HeldLoader(probe_tx)),
+    )
+    .unwrap();
+    device.control_load("model-a".into()).await.unwrap();
+    let probe = probe_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let config = Config { database: temp.path().join("serve.sqlite"), ..Default::default() };
+    let prepared = Arc::new(AtomicBool::new(false));
+    let text = Arc::new(Marked {
+        inner: MultiTextBackend { models: vec![Model { id: "model-a".into(), max_position_embeddings: 1_048_576 }] },
+        prepared: prepared.clone(),
+    });
+    let app = App::new(config, None, text, Arc::new(NoImages), device).await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = app.router();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let send = move |input: &'static str| {
+        tokio::spawn(async move {
+            Client::new()
+                .post(format!("http://{address}/v1/responses"))
+                .json(&json!({"model": "model-a", "input": input}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        })
+    };
+
+    let held = send("hold");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !probe.gate.reached() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // The held lane blocks the device thread, so the second request waits for its grant
+    // from its preparation until the lane goes on.
+    let queued = send("quick");
+    while !prepared.load(Ordering::Acquire) {
+        tokio::task::yield_now().await;
+    }
+    let started = std::time::Instant::now();
+    // The held time is the quantity under test, not a wait for an event.
+    tokio::time::sleep(HELD).await;
+    let held_ms = started.elapsed().as_secs_f64() * 1000.0;
+    // Both lanes stop at their first token: one opening for each.
+    probe.gate.open();
+    probe.gate.open();
+    assert_eq!(held.await.unwrap()["status"], "completed");
+    let response = queued.await.unwrap();
+    let queue_ms = response["usage"]["vf_timings"]["queue_ms"].as_f64().unwrap_or_else(|| panic!("{response}"));
+    // The admission wait starts a few steps after the preparation, well inside the hold.
+    assert!(queue_ms >= held_ms * 0.9, "queue_ms {queue_ms} misses the {held_ms} ms wait for the lane grant");
+    app.begin_shutdown();
+    server.abort();
 }

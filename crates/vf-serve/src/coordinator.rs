@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use vesperforge::text_engine::Device;
 
 use crate::admission::{
-    Action, AdmissionConfig, AdmissionEngine, AdmittedGrant, QueueRequest, SlotState,
+    Action, AdmissionConfig, AdmissionEngine, AdmittedGrant, HostMemory, QueueRequest, Shortfall, SlotState,
 };
 use crate::backend::{Fault, ImageDevice, Memory, Result};
 use crate::governor::{DualGateBudget, WorkClass};
@@ -145,6 +145,10 @@ struct Reserved {
     multi_wired: u64,
     multi_peak: u64,
     multi_lanes: usize,
+    /// The engine's latest OS available sample and what memory blocks in its latest
+    /// scheduling round.
+    os_available: u64,
+    shortfall: Option<Shortfall>,
 }
 
 struct Shared {
@@ -241,6 +245,8 @@ impl Shared {
         reserved.multi_wired = stats.reserved_lane_wired;
         reserved.multi_peak = stats.reserved_lane_peak;
         reserved.multi_lanes = stats.active_lanes;
+        reserved.os_available = stats.os_available_bytes;
+        reserved.shortfall = stats.last_shortfall;
     }
 
     fn external_usage(&self) -> (usize, u64, u64) {
@@ -579,14 +585,16 @@ impl Coordinator {
         loader: Arc<dyn ModelLoader>,
     ) -> std::io::Result<Self> {
         let budget = admission_config.budget;
-        let engine = AdmissionEngine::new(admission_config, registry)
+        let mut engine = AdmissionEngine::new(admission_config, registry)
             .map_err(|fault| std::io::Error::other(format!("{}: {}", fault.code, fault.message)))?;
+        let available: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(available);
+        engine.set_host_memory(Box::new(DeviceHostMemory { available: available.clone() }));
         let initial_snapshots = engine.snapshots();
         let preload_models = engine.registry().specs().filter(|spec| spec.preload)
             .map(|spec| spec.id.clone()).collect();
         let shared = Arc::new(Shared {
             budget,
-            available: Box::new(available),
+            available: Box::new(move || available()),
             process_memory: vesperforge::bench_memory::live_process_memory,
             reserved: Mutex::new(Reserved::default()),
             retired_leases: AtomicUsize::new(0),
@@ -784,6 +792,13 @@ impl Coordinator {
 
     pub fn ready(&self) -> bool {
         !self.shared.device_failed.load(Ordering::Acquire)
+    }
+
+    /// The latest OS available sample of the admission engine and what memory blocks in
+    /// its latest scheduling round.
+    pub fn host_memory(&self) -> (u64, Option<Shortfall>) {
+        let reserved = self.shared.reserved.lock().unwrap();
+        (reserved.os_available, reserved.shortfall)
     }
 
     pub fn ticks(&self) -> [usize; 4] {
@@ -1036,6 +1051,33 @@ impl Coordinator {
 
 fn request_cancelled() -> Fault {
     Fault::new("request_cancelled", "The request was cancelled")
+}
+
+/// Host memory of the serving process: the MLX allocator cache of the device thread, then
+/// the in-memory snapshot stores.
+struct DeviceHostMemory {
+    available: Arc<dyn Fn() -> u64 + Send + Sync>,
+}
+
+impl HostMemory for DeviceHostMemory {
+    fn release_device_cache(&mut self) -> Option<u64> {
+        // Buffers the last lane freed stay in the MLX cache and out of the OS count until
+        // the cache is cleared.
+        vesperforge::governor::WiredLimitArbiter::global().purge_and_sync().ok()?;
+        Some((self.available)())
+    }
+
+    fn reclaim_snapshots(&mut self, need: u64) -> u64 {
+        crate::admission::Snapshots.reclaim_snapshots(need)
+    }
+
+    fn clear_snapshots(&mut self) -> u64 {
+        crate::admission::Snapshots.clear_snapshots()
+    }
+
+    fn pause_snapshots(&mut self, paused: bool) {
+        crate::admission::Snapshots.pause_snapshots(paused);
+    }
 }
 
 fn device_unavailable() -> Fault {

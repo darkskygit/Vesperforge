@@ -72,13 +72,22 @@ prompt longer than the limit never copies its chain again and again. A record la
 allocation, skips the capture and inference continues. The limit is never part
 of the startup memory budget.
 
-Snapshot records are the cheapest memory in the process. Before admission
-answers `memory_pressure`, it frees records by the host shortfall and checks
-again. Every later check of the same memory sample counts the freed bytes as
-available, so one large record can admit several queued lanes in one tick. Host pressure, the low watermark and a device table eviction clear
-them before streamed weight tables. Host pressure also stops new captures
-until the pressure ends, so a capture never refills memory that the next tick
-clears again. A model load clears the store, and a model unload drops the
+Snapshot records are the cheapest memory in the process after the MLX
+allocator cache. When only host memory blocks admission, the engine first
+clears that cache while no lane holds a grant, because the buffers of the last
+lane stay in it and out of the OS count, and samples the host again. It clears
+the cache once per idle period, after device memory changed. Records then go
+by what the new sample still lacks against the target, and admission checks
+again. Every later
+check of the same memory sample counts the freed bytes as available, so one
+large record can admit several queued lanes in one tick. Host memory below
+the reserve frees records by the deficit the same way, before streamed weight
+tables. A pressure warning with the reserve still free keeps the records and
+only stops new captures. Critical pressure clears them all, then the idle
+device cache, before it evicts a model. The low
+watermark and a device table eviction also clear them. Host pressure stops new
+captures until the pressure ends, so a capture never refills memory that the
+next tick clears again. A model load clears the store, and a model unload drops the
 records that model wrote. `/metrics` reports `vf_context_memory_bytes`,
 `vf_context_memory_limit_bytes`, `vf_context_memory_records`,
 `vf_context_memory_hits_total` and `vf_context_memory_evictions_total`.

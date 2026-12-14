@@ -309,7 +309,7 @@ struct Link {
     stop: Option<StopSequences>,
     /// Forward prefill progress to the client.
     progress: bool,
-    /// When the lane entered the device queue.
+    /// When the request entered the admission queue for its lane grant.
     queued_at: Instant,
     _scope: Option<Arc<crate::EphemeralScope>>,
 }
@@ -1115,6 +1115,8 @@ pub(crate) async fn start(
     prepared.lane.open.context = Some(reserved as usize);
     let payload_bytes = history_bytes.saturating_add(input_bytes);
     // Phase B: atomic residency + lane memory grant before reading any snapshot payload.
+    // The queue time starts here, so it counts the wait for the grant.
+    let queued_at = Instant::now();
     let mut lease = app
         .device
         .admit_text(model_id.clone(), memory, payload_bytes, token.clone())
@@ -1226,7 +1228,7 @@ pub(crate) async fn start(
                 stop: stops,
                 output_cap: app.config.max_history_bytes,
                 progress: request.progress,
-                queued_at: Instant::now(),
+                queued_at,
                 _scope: scope.clone(),
             },
         },

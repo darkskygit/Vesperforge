@@ -115,6 +115,9 @@ pub struct ModelSlot {
     pub manual_load_pending: bool,
     pub pending_l1_op: Option<u64>,
     pub live_l1_bytes: u64,
+    /// What blocked this model's queue for memory in the latest scheduling round, if
+    /// memory blocked it.
+    pub blocked_shortfall: Option<Shortfall>,
 }
 
 impl ModelSlot {
@@ -136,6 +139,7 @@ impl ModelSlot {
             manual_load_pending: false,
             pending_l1_op: None,
             live_l1_bytes: 0,
+            blocked_shortfall: None,
         }
     }
 
@@ -274,6 +278,68 @@ pub struct AdmissionStats {
     pub reserved_lane_peak: u64,
     pub stale_acks_dropped: u64,
     pub passive_evictions: u64,
+    /// OS available bytes of the latest sample the engine saw.
+    pub os_available_bytes: u64,
+    /// What memory blocks in the latest scheduling round, if anything.
+    pub last_shortfall: Option<Shortfall>,
+}
+
+/// Bytes an admission lacked against each gate, with the OS available bytes it saw.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shortfall {
+    pub wired: u64,
+    pub peak: u64,
+    pub os: u64,
+    pub os_available: u64,
+}
+
+impl std::fmt::Display for Shortfall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const MIB: u64 = 1 << 20;
+        write!(
+            f,
+            "short wired {} MiB, peak {} MiB, os {} MiB with {} MiB available",
+            self.wired.div_ceil(MIB),
+            self.peak.div_ceil(MIB),
+            self.os.div_ceil(MIB),
+            self.os_available / MIB
+        )
+    }
+}
+
+/// Host memory the engine frees when only the OS reserve blocks it, cheapest first: the
+/// device allocator's idle buffers, then in-memory snapshots.
+pub trait HostMemory: Send {
+    /// Release the device allocator's idle buffers and return a new sample of the OS
+    /// available bytes, or `None` when there is no device cache to release.
+    fn release_device_cache(&mut self) -> Option<u64>;
+    /// Free in-memory snapshots toward `need` bytes and return the bytes freed.
+    fn reclaim_snapshots(&mut self, need: u64) -> u64;
+    /// Free every in-memory snapshot and return the bytes freed.
+    fn clear_snapshots(&mut self) -> u64;
+    /// Stop or resume capturing new in-memory snapshots.
+    fn pause_snapshots(&mut self, paused: bool);
+}
+
+/// The process-wide in-memory snapshot stores, without a device cache.
+pub struct Snapshots;
+
+impl HostMemory for Snapshots {
+    fn release_device_cache(&mut self) -> Option<u64> {
+        None
+    }
+
+    fn reclaim_snapshots(&mut self, need: u64) -> u64 {
+        vesperforge::context_store::memory::reclaim_all(need)
+    }
+
+    fn clear_snapshots(&mut self) -> u64 {
+        vesperforge::context_store::memory::clear_all()
+    }
+
+    fn pause_snapshots(&mut self, paused: bool) {
+        vesperforge::context_store::memory::set_paused_all(paused);
+    }
 }
 
 struct ActiveGrant {
@@ -357,6 +423,9 @@ impl HandoffPool {
 }
 
 /// Single-writer synchronous admission and lifecycle engine.
+/// XNU memory pressure level of a critical shortage (`kVMPressureCritical`).
+const CRITICAL_PRESSURE: u64 = 4;
+
 pub struct AdmissionEngine {
     config: AdmissionConfig,
     registry: ModelRegistry,
@@ -376,6 +445,12 @@ pub struct AdmissionEngine {
     directed_target: Option<String>,
     stale_acks_dropped: u64,
     passive_evictions: u64,
+    host: Box<dyn HostMemory>,
+    os_available_bytes: u64,
+    last_shortfall: Option<Shortfall>,
+    /// Device memory changed since the device cache was last released, so a release can
+    /// free something. Each idle period releases it at most once.
+    device_cache_dirty: bool,
 }
 
 impl AdmissionEngine {
@@ -404,7 +479,17 @@ impl AdmissionEngine {
             directed_target: None,
             stale_acks_dropped: 0,
             passive_evictions: 0,
+            host: Box::new(Snapshots),
+            os_available_bytes: 0,
+            last_shortfall: None,
+            device_cache_dirty: true,
         })
+    }
+
+    /// Free host memory through `host` instead of the snapshot stores alone.
+    pub fn set_host_memory(&mut self, host: Box<dyn HostMemory>) {
+        self.host = host;
+        self.device_cache_dirty = true;
     }
 
     pub fn registry(&self) -> &ModelRegistry {
@@ -422,6 +507,9 @@ impl AdmissionEngine {
     /// Synchronize concurrent non-multi-model work leases (image / upscale) so
     /// admission enforces `max_active_lanes` and memory caps bidirectionally.
     pub fn set_external_usage(&mut self, lanes: usize, wired: u64, peak: u64) {
+        if lanes > 0 || lanes != self.external_lanes {
+            self.device_cache_dirty = true;
+        }
         self.external_lanes = lanes;
         self.external_wired = wired;
         self.external_peak = peak;
@@ -506,6 +594,8 @@ impl AdmissionEngine {
             reserved_lane_peak: self.reserved_lane_peak,
             stale_acks_dropped: self.stale_acks_dropped,
             passive_evictions: self.passive_evictions,
+            os_available_bytes: self.os_available_bytes,
+            last_shortfall: self.last_shortfall,
         }
     }
 
@@ -608,6 +698,7 @@ impl AdmissionEngine {
         now_ms: u64,
         unix_ms: u64,
     ) -> Result<u64> {
+        self.device_cache_dirty = true;
         let Some(slot) = self.slots.get_mut(model_id) else {
             return Err(Fault::new(
                 "model_not_found",
@@ -941,6 +1032,7 @@ impl AdmissionEngine {
     }
 
     fn commit_lane_growth(&mut self, grant_id: u64, more: Memory) {
+        self.device_cache_dirty = true;
         if let Some(grant) = self.grants.get_mut(&grant_id) {
             grant.memory.wired = grant.memory.wired.saturating_add(more.wired);
             grant.memory.peak = grant.memory.peak.saturating_add(more.peak);
@@ -961,6 +1053,7 @@ impl AdmissionEngine {
         let Some(grant) = self.grants.remove(&grant_id) else {
             return actions;
         };
+        self.device_cache_dirty = true;
         self.reserved_lane_wired = self.reserved_lane_wired.saturating_sub(grant.memory.wired);
         self.reserved_lane_peak = self.reserved_lane_peak.saturating_sub(grant.memory.peak);
         if let Some(slot) = self.slots.get_mut(&grant.model_id)
@@ -1117,6 +1210,7 @@ impl AdmissionEngine {
         mut os_available_bytes: u64,
     ) -> (bool, Vec<Action>) {
         let mut actions = self.poll_load_deadlines(now_ms, || os_available_bytes);
+        self.device_cache_dirty = true;
         let Some(slot) = self.slots.get_mut(model_id) else {
             self.stale_acks_dropped += 1;
             return (false, actions);
@@ -1284,6 +1378,7 @@ impl AdmissionEngine {
         mut os_available_bytes: u64,
     ) -> (bool, Vec<Action>) {
         let mut actions = Vec::new();
+        self.device_cache_dirty = true;
         let Some(slot) = self.slots.get_mut(model_id) else {
             self.stale_acks_dropped += 1;
             return (false, actions);
@@ -1505,6 +1600,7 @@ impl AdmissionEngine {
                 }
             }
             let mut expired_waiter = false;
+            let blocked = self.slots.get(&model_id).and_then(|slot| slot.blocked_shortfall);
             if let Some(queue) = self.queues.get_mut(&model_id) {
                 let mut i = 0;
                 while i < queue.len() {
@@ -1513,10 +1609,14 @@ impl AdmissionEngine {
                         let entry = queue.remove(i).unwrap();
                         self.queued_count -= 1;
                         self.queued_bytes = self.queued_bytes.saturating_sub(entry.payload_bytes);
+                        let message = match blocked {
+                            Some(shortfall) => format!("Request timed out waiting in queue ({shortfall})"),
+                            None => "Request timed out waiting in queue".into(),
+                        };
                         actions.push(Action::Reject {
                             ticket_id: entry.ticket_id,
                             code: "queue_timeout",
-                            message: "Request timed out waiting in queue".into(),
+                            message,
                         });
                     } else {
                         i += 1;
@@ -1574,6 +1674,38 @@ impl AdmissionEngine {
         }
     }
 
+    /// Release the device allocator's idle buffers once per idle period: only while no lane
+    /// holds a grant and device memory changed since the last release. The new sample lands
+    /// in `os_available_bytes`. Returns whether it released.
+    fn release_idle_device_cache(&mut self, os_available_bytes: &mut u64) -> bool {
+        if !self.device_cache_dirty || !self.grants.is_empty() || self.external_lanes > 0 {
+            return false;
+        }
+        self.device_cache_dirty = false;
+        match self.host.release_device_cache() {
+            Some(sample) => {
+                *os_available_bytes = sample;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Free host memory until `target_os` bytes are available: the device allocator's idle
+    /// buffers first, then in-memory snapshots by what the new sample still lacks. The new
+    /// sample and the freed bytes land in `os_available_bytes`. Returns the bytes still
+    /// short of `target_os`.
+    fn free_host(&mut self, target_os: u64, os_available_bytes: &mut u64) -> u64 {
+        self.release_idle_device_cache(os_available_bytes);
+        let mut short = target_os.saturating_sub(*os_available_bytes);
+        if short > 0 {
+            let freed = self.host.reclaim_snapshots(short);
+            *os_available_bytes = os_available_bytes.saturating_add(freed);
+            short = short.saturating_sub(freed);
+        }
+        short
+    }
+
     fn handle_passive_os_pressure(
         &mut self,
         now_ms: u64,
@@ -1588,25 +1720,33 @@ impl AdmissionEngine {
             .saturating_sub(*os_available_bytes);
         if deficit == 0 && memory_pressure_level <= 1 {
             // Pressure is over, so in-memory snapshots may capture again.
-            vesperforge::context_store::memory::set_paused_all(false);
+            self.host.pause_snapshots(false);
             return;
         }
-        let target_reclaim = if deficit > 0 { deficit } else { 1 };
-        // In-memory snapshots go first and stop capturing until the pressure ends, so a
-        // capture never refills memory that the next tick has to clear again.
-        vesperforge::context_store::memory::set_paused_all(true);
-        let freed = if deficit > 0 {
-            vesperforge::context_store::memory::reclaim_all(deficit)
+        // In-memory snapshots stop capturing until the pressure ends, so a capture never
+        // refills memory that the next tick has to clear again.
+        self.host.pause_snapshots(true);
+        let short = if deficit > 0 {
+            self.free_host(self.config.budget.os_reserve_bytes, os_available_bytes)
+        } else if memory_pressure_level >= CRITICAL_PRESSURE {
+            // Critical pressure with the reserve still free: every snapshot goes, then the
+            // idle device cache, before any model.
+            let freed = self.host.clear_snapshots();
+            *os_available_bytes = os_available_bytes.saturating_add(freed);
+            let before = *os_available_bytes;
+            if freed > 0 || (self.release_idle_device_cache(os_available_bytes) && *os_available_bytes > before) {
+                0
+            } else {
+                1
+            }
         } else {
-            vesperforge::context_store::memory::clear_all()
+            // A warning with the reserve free keeps the snapshots and only stops new ones.
+            return;
         };
-        // Later admission in this tick sees the freed bytes.
-        *os_available_bytes = os_available_bytes.saturating_add(freed);
-        if freed >= target_reclaim {
+        if short == 0 {
             return;
         }
-        let (l1_ids, l2_ids) =
-            self.plan_passive_pressure_reclaim(target_reclaim - freed, now_ms);
+        let (l1_ids, l2_ids) = self.plan_passive_pressure_reclaim(short, now_ms);
         if !l1_ids.is_empty() || !l2_ids.is_empty() {
             self.passive_evictions += (l1_ids.len() + l2_ids.len()) as u64;
             self.dispatch_evictions(l1_ids, l2_ids, None, actions);
@@ -1760,6 +1900,12 @@ impl AdmissionEngine {
     }
 
     fn schedule_ready(&mut self, now_ms: u64, os_available_bytes: &mut u64, actions: &mut Vec<Action>) {
+        self.os_available_bytes = *os_available_bytes;
+        // Every round records again what memory blocks now.
+        self.last_shortfall = None;
+        for slot in self.slots.values_mut() {
+            slot.blocked_shortfall = None;
+        }
         // 0. If the starved model that triggered draining cancelled, unlatch warm drains.
         self.unlatch_obsolete_drains(now_ms, *os_available_bytes, actions);
 
@@ -1905,6 +2051,7 @@ impl AdmissionEngine {
                 let lane_mem = front.lane_memory;
                 let aging_at_ms = front.aging_at_ms;
                 if !self.can_allocate_reclaiming(lane_mem.wired, lane_mem.peak, lane_mem.peak, os_available_bytes) {
+                    self.record_shortfall(&model_id, lane_mem, *os_available_bytes);
                     if !self.any_evicting() {
                         // Try freeing idle models first, and if blocked by active warm lanes past
                         // aging threshold, enter directed draining for starved ready models such as
@@ -1947,6 +2094,7 @@ impl AdmissionEngine {
                 let grant_id = self.next_grant_id;
                 self.reserved_lane_wired = self.reserved_lane_wired.saturating_add(entry.lane_memory.wired);
                 self.reserved_lane_peak = self.reserved_lane_peak.saturating_add(entry.lane_memory.peak);
+                self.device_cache_dirty = true;
                 self.grants.insert(
                     grant_id,
                     ActiveGrant {
@@ -1983,6 +2131,17 @@ impl AdmissionEngine {
         }
     }
 
+    /// Record what blocks `model_id` from taking `memory`, for its queue timeouts and the
+    /// metrics.
+    fn record_shortfall(&mut self, model_id: &str, memory: Memory, os_available: u64) {
+        let (wired, peak, os) = self.shortfall(memory.wired, memory.peak, memory.peak, os_available);
+        let shortfall = Shortfall { wired, peak, os, os_available };
+        if let Some(slot) = self.slots.get_mut(model_id) {
+            slot.blocked_shortfall = Some(shortfall);
+        }
+        self.last_shortfall = Some(shortfall);
+    }
+
     fn try_start_load(
         &mut self,
         model_id: &str,
@@ -1996,6 +2155,9 @@ impl AdmissionEngine {
         if self.can_allocate_reclaiming(env.wired, env.peak, env.peak, os_available_bytes) {
             self.start_load_flight(model_id, env, from_manual_load, now_ms, actions);
             return Ok(());
+        }
+        if !from_manual_load && self.queues.get(model_id).is_some_and(|queue| !queue.is_empty()) {
+            self.record_shortfall(model_id, env, *os_available_bytes);
         }
         // Only one set of evictions at a time to avoid over-eviction.
         if self.any_evicting() {
@@ -2442,10 +2604,11 @@ impl AdmissionEngine {
             .is_ok()
     }
 
-    /// [`Self::can_allocate`], after freeing in-memory snapshots by the host shortfall when
-    /// only host memory is short. Snapshots are the cheapest memory, so this runs before any
-    /// model eviction or `memory_pressure` reply. The freed bytes count as available.
-    fn can_allocate_reclaiming(&self, add_wired: u64, add_peak: u64, add_os: u64, os_available_bytes: &mut u64) -> bool {
+    /// [`Self::can_allocate`], after freeing host memory by the shortfall when only host
+    /// memory is short: the device allocator's idle buffers while no lane runs, then
+    /// in-memory snapshots. Both are cheaper than any model eviction or `memory_pressure`
+    /// reply. The new sample and the freed bytes count as available.
+    fn can_allocate_reclaiming(&mut self, add_wired: u64, add_peak: u64, add_os: u64, os_available_bytes: &mut u64) -> bool {
         if self.can_allocate(add_wired, add_peak, add_os, *os_available_bytes) {
             return true;
         }
@@ -2454,11 +2617,10 @@ impl AdmissionEngine {
             return false;
         }
         // The freed bytes stay available to every later check of this sample.
-        let freed = vesperforge::context_store::memory::reclaim_all(need_os);
-        *os_available_bytes = os_available_bytes.saturating_add(freed);
-        freed > 0 && self.can_allocate(add_wired, add_peak, add_os, *os_available_bytes)
+        let target_os = self.config.budget.os_reserve_bytes.saturating_add(add_os);
+        self.free_host(target_os, os_available_bytes) == 0
+            && self.can_allocate(add_wired, add_peak, add_os, *os_available_bytes)
     }
-
 
     fn shortfall(
         &self,

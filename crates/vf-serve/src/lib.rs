@@ -620,6 +620,22 @@ async fn metrics(State(app): State<Arc<App>>) -> impl IntoResponse {
         handoff_used,
         handoff_max,
     );
+    let (os_available, shortfall) = app.device.host_memory();
+    let shortfall = shortfall.unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "# TYPE vf_os_available_bytes gauge\nvf_os_available_bytes {os_available}\n\
+         # TYPE vf_admission_shortfall_bytes gauge\n\
+         vf_admission_shortfall_bytes{{gate=\"wired\"}} {}\n\
+         vf_admission_shortfall_bytes{{gate=\"peak\"}} {}\n\
+         vf_admission_shortfall_bytes{{gate=\"os\"}} {}\n\
+         # TYPE vf_admission_shortfall_os_available_bytes gauge\n\
+         vf_admission_shortfall_os_available_bytes {}",
+        shortfall.wired,
+        shortfall.peak,
+        shortfall.os,
+        shortfall.os_available,
+    );
     let memory = vesperforge::context_store::memory::stats_all();
     let _ = writeln!(
         out,

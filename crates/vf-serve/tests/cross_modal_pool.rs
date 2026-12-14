@@ -1077,6 +1077,11 @@ async fn scenario_1_cross_modal_llm_moss_l1_l2_mutual_eviction() {
     assert!(metrics_text.contains("vf_model_resident_wired_bytes{model=\"upscaler-x4\",state=\"loaded\"}"));
     assert!(metrics_text.contains("vf_model_evictions_total{model=\"moss-image\"} 1"));
     assert!(metrics_text.contains("vf_handoff_used_bytes 0"));
+    assert!(metrics_text.contains(&format!("vf_os_available_bytes {}\n", 128 * GIB)), "{metrics_text}");
+    for gate in ["wired", "peak", "os"] {
+        assert!(metrics_text.contains(&format!("vf_admission_shortfall_bytes{{gate=\"{gate}\"}} ")), "{metrics_text}");
+    }
+    assert!(metrics_text.contains("vf_admission_shortfall_os_available_bytes "), "{metrics_text}");
 
     let up_unload: Value = client
         .post(format!("{base}/vf/v1/models/upscaler-x4/unload"))

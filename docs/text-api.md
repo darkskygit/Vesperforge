@@ -70,12 +70,11 @@ The server emits argument completion only for validated calls.
 
 The usage of a completed or incomplete response carries `usage.vf_timings`
 beside the standard fields. Chat Completions passes it through in its usage
-object. All spans are wall clock on the device thread, not exclusive device
-time:
+object. All spans are wall-clock elapsed time, not exclusive device time:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `queue_ms` | float | From the lane's entry into the device queue, after admission grants its memory, to its first prefill tick. |
+| `queue_ms` | float | From the request's entry into the admission queue, before its lane memory is granted, to its first prefill tick. |
 | `prefill_ms` | float | From the first prefill tick to the first token. |
 | `decode_ms` | float | From the first token to the end of the response. |
 | `prefill_tokens` | integer | `input_tokens` minus `cached_tokens`, never below zero. |

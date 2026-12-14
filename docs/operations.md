@@ -299,7 +299,12 @@ the [official model card](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image)).
   model finishes loading, no bearer auth required).
 - `GET /metrics` reports Prometheus execution-lane, fence, arbiter
   (`vf_arbiter_*`), handoff (`vf_handoff_*`) and model lifecycle (`vf_model_*`)
-  counters behind bearer auth when configured.
+  counters behind bearer auth when configured. `vf_os_available_bytes` is the
+  latest host sample of the admission engine, and
+  `vf_admission_shortfall_bytes{gate="wired|peak|os"}` with
+  `vf_admission_shortfall_os_available_bytes` describe what memory blocks in
+  the latest scheduling round (zero when nothing does). A `queue_timeout` error
+  names the shortfall of its own model when memory blocked it in that round.
 - `POST /vf/v1/models/{id}/load` and `POST /vf/v1/models/{id}/unload` (with
   optional `?drain=true|false`) load or unload a configured model behind bearer
   auth.
