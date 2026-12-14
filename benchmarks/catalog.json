@@ -318,7 +318,7 @@
           "checkpoint": "4-bit MLX SafeTensors",
           "publicCheckpoints": {
             "vf": [
-              "TensorFold/GLM-5.3-Flash-MLX-4bit-MTP"
+              "Jundot/GLM-5.3-Flash-oQ4e-mtp"
             ]
           },
           "seriesCheckpoint": {},
@@ -447,17 +447,12 @@
             "200K",
             "1M"
           ],
-          "fixedInputTokens": {
-            "8K": 7936,
-            "1M": 999744
-          },
           "streamTargets": {
             "1": "1M",
             "4": "200K"
           },
           "methodologyNotes": [
-            "The refreshed mid-length prompts end at natural conversation boundaries, for both one and four sessions.",
-            "The short-context refresh and original runs concatenate shorter transcripts before truncation.",
+            "Prompts end at natural conversation boundaries.",
             "Single-stream and concurrent runs use native DSpark speculative decoding when eligible and skip it on ultra-long prompts."
           ],
           "readme": {

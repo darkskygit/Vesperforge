@@ -232,16 +232,16 @@ stream at `1M`.
 | Qwen3.8-Flash-Next | SafeTensors | 1M | 4 | Vesperforge | 3,833.9 | 169.6 (178.4) | 1,044.2 | 1,041.2 / 1,041.2 | 210.2 |
 | Qwen3.8-Flash-Next | SafeTensors | 1M | 4 | oMLX | n/a | n/a | n/a | n/a | >218 (aborted) |
 | Qwen3.8-Flash-Next | SafeTensors | 1M | 4 | oMLX Lightning | n/a | n/a | n/a | n/a | >218 (aborted) |
-| GLM-5.3-Flash | SafeTensors | 200K | 1 | Vesperforge | 1,906.3 | 64.8 | 105.7 | 103.7 | 178.9 |
+| GLM-5.3-Flash | SafeTensors | 200K | 1 | Vesperforge | 1,919.2 | 68.7 (68.7) | 106.1 | 104.2 | 179.5 |
 | GLM-5.3-Flash | SafeTensors | 200K | 1 | oMLX | 1,936.5 | 55.2 | 104.4 | 102.1 | 180.1 |
-| GLM-5.3-Flash | SafeTensors | 200K | 4 | Vesperforge | 1,936.1 | 96.5 (96.9) | 398.0 | 392.7 / 392.7 | 185.7 |
+| GLM-5.3-Flash | SafeTensors | 200K | 4 | Vesperforge | 1,930.2 | 108.5 (108.8) | 419.4 | 414.7 / 414.7 | 187.2 |
 | GLM-5.3-Flash | SafeTensors | 200K | 4 | oMLX | 1,949.7 | 23.7 (65.6) | 395.3 | 373.9 / 390.0 | 193.1 |
 | DeepSeek-V4.1-Flash | SafeTensors | 200K | 1 | Vesperforge | 1,374.7 | 58.3 (58.4) | 147.4 | 145.2 | 213.1 |
 | DeepSeek-V4.1-Flash | SafeTensors | 200K | 4 | Vesperforge | 1,469.9 | 62.4 (62.4) | 550.1 | 542.0 / 542.0 | 208.5 |
 | Ling-3.2-air | SafeTensors (`FP8`) | 1M | 1 | Vesperforge | 772.4 | 41.5 (41.5) | 1,296.6 | 1,293.5 | 134.8 |
 | Ling-3.2-air | SafeTensors (`FP8`) | 1M | 4 | Vesperforge | 771.6 | 48.3 (48.8) | 5,187.1 | 5,176.6 / 5,176.6 | 161.1 |
-| Inkling-2-Mini | SafeTensors (`NVFP4`/`MXFP8`) | 1M | 1 | Vesperforge | 1,103.8 | 14.1 (14.1) | 914.8 | 905.8 | 54.0 |
-| Inkling-2-Mini | SafeTensors (`NVFP4`/`MXFP8`) | 200K | 4 | Vesperforge | 2,983.5 | 74.0 (74.4) | 274.7 | 267.8 / 267.8 | 48.5 |
+| Inkling-2-Mini | SafeTensors (`NVFP4`/`MXFP8`) | 1M | 1 | Vesperforge | 1,191.0 | 24.8 (24.8) | 844.9 | 839.8 | 54.5 |
+| Inkling-2-Mini | SafeTensors (`NVFP4`/`MXFP8`) | 200K | 4 | Vesperforge | 3,195.4 | 63.5 (63.9) | 259.5 | 251.5 / 251.5 | 49.8 |
 | Qwen3.8-27B | SafeTensors | 200K | 1 | Vesperforge | 864.6 | 45.9 (45.9) | 234.0 | 231.3 | 33.6 |
 | Qwen3.8-27B | SafeTensors | 200K | 1 | oMLX | 862.0 | 26.6 | 237.3 | 232.5 | 34.0 |
 | Qwen3.8-27B | SafeTensors | 200K | 1 | `vllm-metal 0.34.0` | 646.5 | 27.4 | 314.6 | 310.0 | 71.7 |

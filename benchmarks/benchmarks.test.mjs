@@ -368,7 +368,7 @@ test("M5 Ultra checkpoint candidates are scoped to their series and preserve rec
   const candidates = {
     q27: "Jundot/Qwen3.8-27B-oQ4e-mtp",
     qwen4: "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
-    glm: "TensorFold/GLM-5.3-Flash-MLX-4bit-MTP",
+    glm: "Jundot/GLM-5.3-Flash-oQ4e-mtp",
     deepseek41: "ddalcu/DeepSeek-V4.1-Flash-1017-MLX-Serve-iQ-MLX-3.0bpw",
   };
   for (const [id, checkpoint] of Object.entries(candidates)) {

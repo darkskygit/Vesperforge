@@ -8,165 +8,345 @@
       "streams": {
         "1": {
           "8K": {
-            "status": "ok",
-            "engineVersion": "0.0.12",
             "metrics": {
-              "prefill": 1815,
-              "decode": 72.5,
-              "memory": 176.5,
-              "tg_active": 72.5,
-              "e2e": 5.6,
-              "ttft_min": 3.8,
-              "ttft_max": 3.8
+              "prefill": 1928.4906076801708,
+              "decode": 70.05641013303571,
+              "memory": 176.9399443268776,
+              "tg_active": 70.07188905176386,
+              "e2e": 6.049817208,
+              "ttft_min": 4.236992375,
+              "ttft_max": 4.236992375
             },
+            "status": "ok",
+            "engineVersion": "0.0.50",
+            "checkpoint": "Jundot/GLM-5.3-Flash-oQ4e-mtp",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.50",
+              "tarballSha256": "dcd45c99f8788ed55d21b8ccd2a89673a643bbd2f2833b5b54cbe8ea1cb56175",
+              "binarySha256": "6881024853ddbb477ee86f2fdbc13d9461eaa37cc291fc4d70463dccd6ff70c7",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 29.672146833036095,
+              "measuredAt": "2026-12-14T14:53:13.802937Z",
+              "cellDigest": "62e78d175ed46223566b928847fd50f40cd7222b2b43b78e7f7aa839399380f0",
+              "inputTokens": [
+                8171
+              ],
+              "outputTokens": [
+                128
+              ]
             }
           },
           "32K": {
-            "status": "ok",
-            "engineVersion": "0.0.12",
             "metrics": {
-              "prefill": 1951.3,
-              "decode": 70,
-              "memory": 176.6,
-              "tg_active": 70,
-              "e2e": 18.5,
-              "ttft_min": 16.7,
-              "ttft_max": 16.7
+              "prefill": 1977.8322175446308,
+              "decode": 72.03315738642863,
+              "memory": 177.16412656754255,
+              "tg_active": 72.0470818080902,
+              "e2e": 18.318070708,
+              "ttft_min": 16.554993749999998,
+              "ttft_max": 16.554993749999998
             },
+            "status": "ok",
+            "engineVersion": "0.0.50",
+            "checkpoint": "Jundot/GLM-5.3-Flash-oQ4e-mtp",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.50",
+              "tarballSha256": "dcd45c99f8788ed55d21b8ccd2a89673a643bbd2f2833b5b54cbe8ea1cb56175",
+              "binarySha256": "6881024853ddbb477ee86f2fdbc13d9461eaa37cc291fc4d70463dccd6ff70c7",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 40.055414374917746,
+              "measuredAt": "2026-12-14T14:55:53.395109Z",
+              "cellDigest": "122683baa5510144dca2a5e0b9b0eff03550c44a3b326e2f8e2c4e2a2d2024ff",
+              "inputTokens": [
+                32743
+              ],
+              "outputTokens": [
+                128
+              ]
             }
           },
           "64K": {
-            "status": "ok",
-            "engineVersion": "0.0.12",
             "metrics": {
-              "prefill": 1969.5,
-              "decode": 67.5,
-              "memory": 177.1,
-              "tg_active": 67.5,
-              "e2e": 35.2,
-              "ttft_min": 33.3,
-              "ttft_max": 33.3
+              "prefill": 1981.9328181462586,
+              "decode": 67.43059842907148,
+              "memory": 177.19870302826166,
+              "tg_active": 67.43853546869741,
+              "e2e": 35.030858375,
+              "ttft_min": 33.147440417,
+              "ttft_max": 33.147440417
             },
+            "status": "ok",
+            "engineVersion": "0.0.50",
+            "checkpoint": "Jundot/GLM-5.3-Flash-oQ4e-mtp",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.50",
+              "tarballSha256": "dcd45c99f8788ed55d21b8ccd2a89673a643bbd2f2833b5b54cbe8ea1cb56175",
+              "binarySha256": "6881024853ddbb477ee86f2fdbc13d9461eaa37cc291fc4d70463dccd6ff70c7",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 56.86268654209562,
+              "measuredAt": "2026-12-14T14:56:50.298054Z",
+              "cellDigest": "8261bea8a6808aa7d67bd725e0ea5d52bc4fbcb00aaccc9ec00e6188e895a0e9",
+              "inputTokens": [
+                65696
+              ],
+              "outputTokens": [
+                128
+              ]
             }
           },
           "128K": {
-            "status": "ok",
-            "engineVersion": "0.0.12",
             "metrics": {
-              "prefill": 1940.4,
-              "decode": 68.1,
-              "memory": 177.9,
-              "tg_active": 68.1,
-              "e2e": 69.3,
-              "ttft_min": 67.5,
-              "ttft_max": 67.5
+              "prefill": 1950.2191344441962,
+              "decode": 66.18867353860215,
+              "memory": 178.49873655289412,
+              "tg_active": 66.19748840578355,
+              "e2e": 69.10402775,
+              "ttft_min": 67.185270458,
+              "ttft_max": 67.185270458
             },
+            "status": "ok",
+            "engineVersion": "0.0.50",
+            "checkpoint": "Jundot/GLM-5.3-Flash-oQ4e-mtp",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.50",
+              "tarballSha256": "dcd45c99f8788ed55d21b8ccd2a89673a643bbd2f2833b5b54cbe8ea1cb56175",
+              "binarySha256": "6881024853ddbb477ee86f2fdbc13d9461eaa37cc291fc4d70463dccd6ff70c7",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 90.87835233286023,
+              "measuredAt": "2026-12-14T14:58:21.229109Z",
+              "cellDigest": "2bbc9e6921eb3059e036c98d57f5e63b7e1091c47d92b02cb6ee76c219f754d1",
+              "inputTokens": [
+                131026
+              ],
+              "outputTokens": [
+                128
+              ]
             }
           },
           "200K": {
-            "status": "ok",
-            "engineVersion": "0.0.12",
             "metrics": {
-              "prefill": 1906.3,
-              "decode": 64.8,
-              "memory": 178.9,
-              "tg_active": 64.8,
-              "e2e": 105.7,
-              "ttft_min": 103.7,
-              "ttft_max": 103.7
+              "prefill": 1919.229998714215,
+              "decode": 68.6604755454597,
+              "memory": 179.486254863441,
+              "tg_active": 68.66927404044387,
+              "e2e": 106.089402542,
+              "ttft_min": 104.239721208,
+              "ttft_max": 104.239721208
             },
+            "status": "ok",
+            "engineVersion": "0.0.50",
+            "checkpoint": "Jundot/GLM-5.3-Flash-oQ4e-mtp",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.50",
+              "tarballSha256": "dcd45c99f8788ed55d21b8ccd2a89673a643bbd2f2833b5b54cbe8ea1cb56175",
+              "binarySha256": "6881024853ddbb477ee86f2fdbc13d9461eaa37cc291fc4d70463dccd6ff70c7",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 127.97186412499286,
+              "measuredAt": "2026-12-14T15:00:29.243380Z",
+              "cellDigest": "00695cb74165743642816c4a7d9b907168b87ffde0bf2aa884eb34635a8a8e0e",
+              "inputTokens": [
+                200060
+              ],
+              "outputTokens": [
+                128
+              ]
             }
           }
         },
         "4": {
           "8K": {
-            "status": "ok",
-            "engineVersion": "0.0.8",
             "metrics": {
-              "prefill": 1652.6,
-              "decode": 101.9,
-              "memory": 176.6,
-              "tg_active": null,
-              "e2e": 23.1,
-              "ttft_min": 18.1,
-              "ttft_max": 18.1
+              "prefill": 1949.9040121524333,
+              "decode": 105.21086131660074,
+              "memory": 177.32817362993956,
+              "tg_active": 105.28093839669197,
+              "e2e": 21.322544083,
+              "ttft_min": 16.49414525,
+              "ttft_max": 16.49414525
             },
+            "status": "ok",
+            "engineVersion": "0.0.50",
+            "checkpoint": "Jundot/GLM-5.3-Flash-oQ4e-mtp",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.50",
+              "tarballSha256": "dcd45c99f8788ed55d21b8ccd2a89673a643bbd2f2833b5b54cbe8ea1cb56175",
+              "binarySha256": "6881024853ddbb477ee86f2fdbc13d9461eaa37cc291fc4d70463dccd6ff70c7",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 44.465015541994944,
+              "measuredAt": "2026-12-14T15:01:13.750997Z",
+              "cellDigest": "b15bdac185b715ef4534f6ba25177b1a58173d06b1f51ab7c70f1475baa7de13",
+              "inputTokens": [
+                8171,
+                8151,
+                7532,
+                8308
+              ],
+              "outputTokens": [
+                128,
+                128,
+                128,
+                128
+              ]
             }
           },
           "32K": {
-            "status": "ok",
-            "engineVersion": "0.0.8",
             "metrics": {
-              "prefill": 1937.7,
-              "decode": 104.4,
-              "memory": 177.9,
-              "tg_active": null,
-              "e2e": 74.1,
-              "ttft_min": 69.2,
-              "ttft_max": 69.2
+              "prefill": 2000.4410866707149,
+              "decode": 105.42397078091815,
+              "memory": 179.13470751047134,
+              "tg_active": 105.52340151803259,
+              "e2e": 68.753538042,
+              "ttft_min": 63.934899584,
+              "ttft_max": 63.934899584
             },
+            "status": "ok",
+            "engineVersion": "0.0.50",
+            "checkpoint": "Jundot/GLM-5.3-Flash-oQ4e-mtp",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.50",
+              "tarballSha256": "dcd45c99f8788ed55d21b8ccd2a89673a643bbd2f2833b5b54cbe8ea1cb56175",
+              "binarySha256": "6881024853ddbb477ee86f2fdbc13d9461eaa37cc291fc4d70463dccd6ff70c7",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 91.75834391708486,
+              "measuredAt": "2026-12-14T15:02:45.574479Z",
+              "cellDigest": "108a7de7aedaa2ef696f2a2d1eb5287f56829073844e245823a7fbd0f606ce06",
+              "inputTokens": [
+                32743,
+                33229,
+                31080,
+                30846
+              ],
+              "outputTokens": [
+                128,
+                128,
+                128,
+                128
+              ]
             }
           },
           "64K": {
-            "status": "ok",
-            "engineVersion": "0.0.8",
             "metrics": {
-              "prefill": 1951,
-              "decode": 103.3,
-              "memory": 179.4,
-              "tg_active": null,
-              "e2e": 139.3,
-              "ttft_min": 134.3,
-              "ttft_max": 134.3
+              "prefill": 2007.5077200721653,
+              "decode": 106.85275873893316,
+              "memory": 180.31401371955872,
+              "tg_active": 107.28472628181369,
+              "e2e": 135.623440958,
+              "ttft_min": 130.869235208,
+              "ttft_max": 130.869235208
             },
+            "status": "ok",
+            "engineVersion": "0.0.50",
+            "checkpoint": "Jundot/GLM-5.3-Flash-oQ4e-mtp",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.50",
+              "tarballSha256": "dcd45c99f8788ed55d21b8ccd2a89673a643bbd2f2833b5b54cbe8ea1cb56175",
+              "binarySha256": "6881024853ddbb477ee86f2fdbc13d9461eaa37cc291fc4d70463dccd6ff70c7",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 158.60246441699564,
+              "measuredAt": "2026-12-14T15:05:24.256468Z",
+              "cellDigest": "497c1de4e330e7025ac695ea265f1837896309a0f58c566b05ecfb431561b528",
+              "inputTokens": [
+                65696,
+                66014,
+                64489,
+                66522
+              ],
+              "outputTokens": [
+                128,
+                128,
+                128,
+                128
+              ]
             }
           },
           "128K": {
-            "status": "ok",
-            "engineVersion": "0.0.8",
             "metrics": {
-              "prefill": 1933.6,
-              "decode": 103.4,
-              "memory": 182.6,
-              "tg_active": null,
-              "e2e": 275.6,
-              "ttft_min": 270.7,
-              "ttft_max": 270.7
+              "prefill": 1977.1803661653294,
+              "decode": 107.65754273407023,
+              "memory": 183.57789923995733,
+              "tg_active": 108.20667974177822,
+              "e2e": 270.287760875,
+              "ttft_min": 265.56909475,
+              "ttft_max": 265.56909475
             },
+            "status": "ok",
+            "engineVersion": "0.0.50",
+            "checkpoint": "Jundot/GLM-5.3-Flash-oQ4e-mtp",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.50",
+              "tarballSha256": "dcd45c99f8788ed55d21b8ccd2a89673a643bbd2f2833b5b54cbe8ea1cb56175",
+              "binarySha256": "6881024853ddbb477ee86f2fdbc13d9461eaa37cc291fc4d70463dccd6ff70c7",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 293.063459666213,
+              "measuredAt": "2026-12-14T15:10:17.399611Z",
+              "cellDigest": "476b2f9f1325934d7b9b3f233f8ceb7cf8912bf36f8771ac1089b424df750e65",
+              "inputTokens": [
+                131026,
+                132485,
+                130596,
+                130971
+              ],
+              "outputTokens": [
+                128,
+                128,
+                128,
+                128
+              ]
             }
           },
           "200K": {
-            "status": "ok",
-            "engineVersion": "0.0.12",
             "metrics": {
-              "prefill": 1936.1,
-              "decode": 96.5,
-              "memory": 185.7,
-              "tg_active": 96.9,
-              "e2e": 398,
-              "ttft_min": 392.7,
-              "ttft_max": 392.7
+              "prefill": 1930.1630254665706,
+              "decode": 108.50169710227692,
+              "memory": 187.15245381742716,
+              "tg_active": 108.83701577552286,
+              "e2e": 419.40806275,
+              "ttft_min": 414.726108333,
+              "ttft_max": 414.726108333
             },
+            "status": "ok",
+            "engineVersion": "0.0.50",
+            "checkpoint": "Jundot/GLM-5.3-Flash-oQ4e-mtp",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.50",
+              "tarballSha256": "dcd45c99f8788ed55d21b8ccd2a89673a643bbd2f2833b5b54cbe8ea1cb56175",
+              "binarySha256": "6881024853ddbb477ee86f2fdbc13d9461eaa37cc291fc4d70463dccd6ff70c7",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 442.1816961669829,
+              "measuredAt": "2026-12-14T15:17:39.640245Z",
+              "cellDigest": "893fe54379fbf8752daa2bb8879ad1140d3780b69f63bccd59cacc5171f81855",
+              "inputTokens": [
+                200060,
+                200820,
+                199841,
+                199768
+              ],
+              "outputTokens": [
+                128,
+                128,
+                128,
+                128
+              ]
             }
           }
         }
