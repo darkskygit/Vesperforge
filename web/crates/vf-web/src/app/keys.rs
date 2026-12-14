@@ -76,8 +76,8 @@ impl VfWebApp {
         }
         if self.state.is_read_only_member() {
             if key == "Escape" && (self.host_menu_open || self.shortcuts_open) {
-                self.host_menu_open = false;
-                self.shortcuts_open = false;
+                SurfaceId::HostMenu.close(self);
+                SurfaceId::Shortcuts.close(self);
                 return (true, Vec::new());
             }
             return (false, Vec::new());
@@ -502,24 +502,8 @@ impl VfWebApp {
 
         let handled = match self.key_router.route(&chord, ctx, self.state.safe_mode) {
             KeyRouteResult::Reserved(ReservedAction::InterruptOrClose) => {
-                if self.fold.split_menu_for.is_some() {
-                    self.fold.split_menu_for = None;
-                } else if self.turn_menu.is_some() || self.file_action_menu.is_some() {
-                    self.turn_menu = None;
-                    self.file_action_menu = None;
-                } else if self.mention_open {
-                    self.mention_open = false;
-                    self.mention_selected = 0;
-                } else if self.command_palette_open {
-                    self.command_palette_open = false;
-                } else if self.shortcuts_open {
-                    self.shortcuts_open = false;
-                } else if self.composer.model_menu_open || self.composer.usage_popover_open {
-                    self.composer.model_menu_open = false;
-                    self.composer.usage_popover_open = false;
-                } else if self.host_menu_open {
-                    self.host_menu_open = false;
-                    self.state.popover_overflow_plugin = None;
+                if let Some(surface) = self.top_escape_surface() {
+                    surface.close(self);
                 } else if self.panels.drawer_left_open {
                     self.panels.drawer_left_open = false;
                 } else if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT
@@ -788,6 +772,7 @@ impl VfWebApp {
             // Space on a hovered thumbnail opens it.
             if key == " "
                 && !self.composer.focused
+                && !self.has_modal_overlay()
                 && let Some(id) = self.hovered_hit_id.clone()
             {
                 for action in ["viewer:open_draft", "viewer:open"] {
@@ -1052,10 +1037,6 @@ impl VfWebApp {
             }
         }
         if is_esc {
-            if self.state.card_menu_open.is_some() {
-                self.state.card_menu_open = None;
-                return Some(intents);
-            }
             return None;
         }
         if self.composer.focused {

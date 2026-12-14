@@ -395,7 +395,7 @@ impl VfWebApp {
         });
     }
 
-    pub(super) fn close_rollback(&mut self) {
+    pub(crate) fn close_rollback(&mut self) {
         if let Some(d) = self.rollback.take() {
             if let Some(ret) = d.return_focus {
                 self.set_focused_node(Some(ret));

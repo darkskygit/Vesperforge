@@ -47,6 +47,7 @@ use crate::state::{
     SandboxUiDetails, SessionPage, SessionSnapshot, SessionSummary, SubmitKind, ToastMessage,
     abbreviate_home, grant_allows_elevation,
 };
+use crate::surfaces::{Dismiss, LayerKind, SurfaceId};
 use crate::view_renderer::ViewButtonAction;
 
 mod actions;
@@ -727,54 +728,26 @@ impl VfWebApp {
         !self.has_composer_popover() && (self.state.plan_is_pending() || self.state.has_pending_question())
     }
 
-    // Overlay layers, lowest to highest: composer popovers, then anchored menus, the process list
-    // and the workspace editor, then modal surfaces (viewer, palette, menus, team dialogs), then
-    // blocking dialogs. A new overlay joins exactly one of the lists below and
-    // `close_transient_menus`.
+    // `crate::surfaces` lists every overlay surface with its layer, dismissal and `Esc` priority.
 
     /// A dialog that blocks the whole workbench until the user answers it.
     pub(crate) fn has_blocking_dialog(&self) -> bool {
-        self.dialogs.is_open()
-            || self.approval_dialog_open
-            || self.rollback.is_some()
-            || self.apply_dialog.is_some()
-            || self.archive_worktree_dialog.is_some()
-            || self.irreversible_revert_dialog.is_some()
+        self.any_surface_open(|s| s.layer == LayerKind::BlockingDialog)
     }
 
     /// A blocking dialog or a modal surface that covers the composer.
     pub(crate) fn has_modal_overlay(&self) -> bool {
-        #[cfg(feature = "visual-fixture")]
-        let palette_open = self.command_palette_open || (self.demo.active && self.demo.palette_open);
-        #[cfg(not(feature = "visual-fixture"))]
-        let palette_open = self.command_palette_open;
-        self.has_blocking_dialog()
-            || palette_open
-            || self.viewer.is_open()
-            || self.host_menu_open
-            || self.shortcuts_open
-            || self.create_team_dialog.open
-            || self.copy_member_dialog.open
+        self.any_surface_open(|s| matches!(s.layer, LayerKind::BlockingDialog | LayerKind::ModalOverlay))
     }
 
     /// A popover anchored to the composer that owns `Tab` and `Mod+Enter`.
     pub(crate) fn has_composer_popover(&self) -> bool {
-        self.composer.slash_menu_open
-            || self.mention_open
-            || self.permission_menu_open
-            || self.composer.model_menu_open
-            || self.composer.usage_popover_open
+        self.any_surface_open(|s| s.layer == LayerKind::ComposerPopover)
     }
 
     /// Any overlay that owns the single keys of the Changes drawer.
     pub(crate) fn has_drawer_blocking_overlay(&self) -> bool {
-        self.has_modal_overlay()
-            || self.has_composer_popover()
-            || self.processes.open
-            || self.workspace_editor.is_some()
-            || self.workspace_menu_open
-            || self.turn_menu.is_some()
-            || self.file_action_menu.is_some()
+        self.any_surface_open(|s| s.blocks_drawer_keys)
     }
 
     /// Closes the overlays a modal surface covers. Returns whether the composer is obscured.
@@ -787,21 +760,23 @@ impl VfWebApp {
         let obscuring =
             self.has_modal_overlay() || (narrow && (self.panels.drawer_left_open || right_drawer_open));
         if process_count == 0 || obscuring {
-            self.processes.open = false;
+            SurfaceId::Processes.close(self);
         }
-        let obscuring = obscuring || self.processes.open;
+        let obscuring = obscuring || self.any_surface_open(|s| s.blocks_composer_input);
         if obscuring {
-            self.workspace_editor = None;
+            SurfaceId::WorkspaceEditor.close(self);
         }
         obscuring
     }
 
+    /// Closes every surface a hit action does not keep open.
+    pub(crate) fn close_transient_menus(&mut self, action: &str) {
+        self.close_surfaces(|s| s.spec().dismiss == Dismiss::OtherAction && !s.keep_open_for_action(action));
+    }
+
     /// Closes every menu and popover below a modal surface.
     pub(crate) fn close_transient_overlays(&mut self) {
-        self.close_transient_menus("");
-        self.host_menu_open = false;
-        self.state.popover_overflow_plugin = None;
-        self.viewer.close(self.now_ms);
+        self.close_surfaces(|s| matches!(s.spec().dismiss, Dismiss::OtherAction | Dismiss::OutsidePress));
     }
 
     /// Live arming check for the pending Plan card (500 ms delay from first sight).

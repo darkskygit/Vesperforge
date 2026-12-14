@@ -7010,5 +7010,206 @@ fn outside_press_and_escape_close_turn_and_file_menus() {
     app.turn_menu = Some(1);
     let (handled, _) = app.route_key_down(false, false, false, false, "Escape".to_owned(), "s1", "main");
     assert!(handled);
-    assert!(app.turn_menu.is_none() && app.file_action_menu.is_none());
+    assert!(app.turn_menu.is_none() && app.file_action_menu.is_some(), "Esc closes one menu at a time");
+    let (handled, _) = app.route_key_down(false, false, false, false, "Escape".to_owned(), "s1", "main");
+    assert!(handled && app.file_action_menu.is_none());
+}
+
+fn open_test_surface(app: &mut VfWebApp, surface: SurfaceId) {
+    match surface {
+        SurfaceId::SecurityDialog => app.dialogs.enqueue_trust(
+            crate::state::TrustRequest {
+                plugin_id: "lint-bot".to_owned(),
+                content_hash: "3f9a".repeat(16),
+                manifest_path: ".vesperforge/plugins/lint-bot/plugin.toml".to_owned(),
+                tier: crate::state::PluginTier::B,
+                capabilities: Vec::new(),
+                permissions: Vec::new(),
+                sandbox_summary: String::new(),
+                previous_trust: None,
+            },
+            0,
+            None,
+        ),
+        SurfaceId::ApprovalDialog => app.approval_dialog_open = true,
+        SurfaceId::Rollback => {
+            let plan = serde_json::from_value(json!({
+                "kind": "file_rollback_plan", "plan_id": "rbp_1", "plan_fp": "fp1",
+                "range": {"anchor_node_id": 1, "tip_node_id": 2, "steps": 1, "first_step": 1},
+                "files": [], "untracked": [], "blocked": null
+            }))
+            .unwrap_or_else(|e| panic!("plan: {e}"));
+            let request = crate::rollback::RollbackRequest::Range { anchor: Some(1), tip: 2 };
+            app.rollback = Some(RollbackDialog::open(plan, request, &app.state, app.now_ms, None));
+        }
+        SurfaceId::IrreversibleRevertDialog => {
+            app.irreversible_revert_dialog = Some(crate::inspector::IrreversibleRevertDialog {
+                session_uid: "s1".to_owned(),
+                hunk_idx: None,
+                request: vf_harness_proto::workspace::RevertDiffRequest::File {
+                    path: "src/lib.rs".to_owned(),
+                    confirm_irreversible: true,
+                },
+                opened_at_ms: 0,
+                hint_until_ms: None,
+            });
+        }
+        SurfaceId::ApplyDialog => {
+            app.apply_dialog = Some(crate::inspector::ApplyPreflightDialog {
+                target: crate::inspector::ApplyTargetKind::Worktree { session_uid: "s1".to_owned() },
+                target_label: "main".to_owned(),
+                result: vf_harness_proto::workspace::ApplyPatchResult {
+                    applied: false,
+                    dry_run: true,
+                    files: vec!["src/a.rs".to_owned()],
+                    conflicts: Vec::new(),
+                    message: String::new(),
+                },
+                applying: false,
+                opened_at_ms: 0,
+            });
+        }
+        SurfaceId::ArchiveWorktreeDialog => {
+            app.archive_worktree_dialog = Some(crate::inspector::ArchiveWorktreeDialog {
+                remove_worktree: false,
+                running_jobs: 0,
+                session_uid: "s1".to_owned(),
+                expected_meta_rev: 1,
+                files: Vec::new(),
+            });
+        }
+        SurfaceId::BranchMap => app.right_stage = crate::inspector::RightStageMode::Map,
+        SurfaceId::Viewer => open_test_viewer(app),
+        SurfaceId::WorkspaceEditor => open_test_workspace_editor(app),
+        SurfaceId::CommandPalette => app.command_palette_open = true,
+        SurfaceId::Shortcuts => app.shortcuts_open = true,
+        SurfaceId::CreateTeamDialog => app.create_team_dialog.open = true,
+        SurfaceId::CopyMemberDialog => app.copy_member_dialog.open = true,
+        SurfaceId::Processes => app.processes.open = true,
+        SurfaceId::SplitMenu => app.fold.split_menu_for = Some("c1".to_owned()),
+        SurfaceId::TurnMenu => app.turn_menu = Some(1),
+        SurfaceId::FileActionMenu => app.file_action_menu = Some("src/lib.rs".to_owned()),
+        SurfaceId::CardMenu => app.state.card_menu_open = Some(3),
+        SurfaceId::SessionsMenu => app.sessions.menu = Some("s2".to_owned()),
+        SurfaceId::SessionsNewMenu => app.sessions_new_menu_open = true,
+        SurfaceId::RecipientMenu => app.recipient_menu_open = true,
+        SurfaceId::WorkspaceMenu => app.workspace_menu_open = true,
+        SurfaceId::PermissionMenu => app.permission_menu_open = true,
+        SurfaceId::MentionMenu => app.mention_open = true,
+        SurfaceId::SlashMenu => app.composer.slash_menu_open = true,
+        SurfaceId::ModelMenu => app.composer.model_menu_open = true,
+        SurfaceId::UsagePopover => app.composer.usage_popover_open = true,
+        SurfaceId::HostMenu => app.host_menu_open = true,
+    }
+}
+
+#[test]
+fn surface_table_lists_each_surface_once_in_escape_order() {
+    use crate::surfaces::{Dismiss, LayerKind};
+    let mut last_priority = None;
+    for (idx, &surface) in SurfaceId::ALL.iter().enumerate() {
+        assert_eq!(surface as usize, idx, "{surface:?} is listed out of declaration order");
+        let spec = surface.spec();
+        assert!(spec.blocks_drawer_keys, "{surface:?} must own the Changes drawer keys");
+        let blocking = spec.layer == LayerKind::BlockingDialog;
+        assert_eq!(blocking, spec.dismiss == Dismiss::Answer, "{surface:?}");
+        if blocking {
+            assert!(spec.blocks_composer_input && spec.esc_priority.is_none(), "{surface:?}");
+        }
+        if spec.layer == LayerKind::ModalOverlay {
+            assert!(spec.blocks_composer_input, "{surface:?}");
+        }
+        if let Some(p) = spec.esc_priority {
+            assert!(last_priority.is_none_or(|last| p < last), "{surface:?} breaks the Esc order");
+            last_priority = Some(p);
+        }
+    }
+}
+
+#[test]
+fn every_surface_opens_closes_and_blocks_the_drawer() {
+    use crate::surfaces::{Dismiss, LayerKind};
+    for &surface in SurfaceId::ALL {
+        let spec = surface.spec();
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.right_stage = crate::inspector::RightStageMode::Changes;
+        app.review_ui.focus = Some("finding-1".to_owned());
+        assert!(!app.has_drawer_blocking_overlay());
+        open_test_surface(&mut app, surface);
+        assert!(surface.is_open(&app), "{surface:?} must open");
+        assert!(app.has_drawer_blocking_overlay(), "{surface:?} must block the drawer");
+        if spec.layer == LayerKind::ComposerPopover || surface == SurfaceId::Processes {
+            app.right_stage = crate::inspector::RightStageMode::Changes;
+            assert!(
+                app.route_phase_two_key(false, false, false, false, "r", false).is_none(),
+                "r leaked through {surface:?} into the Changes drawer"
+            );
+        }
+        assert_eq!(
+            app.has_modal_overlay(),
+            matches!(spec.layer, LayerKind::BlockingDialog | LayerKind::ModalOverlay),
+            "{surface:?}"
+        );
+        assert_eq!(app.has_composer_popover(), spec.layer == LayerKind::ComposerPopover, "{surface:?}");
+        assert_eq!(app.has_blocking_dialog(), spec.layer == LayerKind::BlockingDialog, "{surface:?}");
+
+        app.close_transient_menus("unrelated:action");
+        assert_eq!(surface.is_open(&app), spec.dismiss != Dismiss::OtherAction, "{surface:?} hit action");
+        open_test_surface(&mut app, surface);
+        app.close_transient_overlays();
+        assert_eq!(
+            surface.is_open(&app),
+            matches!(spec.dismiss, Dismiss::Answer | Dismiss::Own),
+            "{surface:?} outside press"
+        );
+        if spec.dismiss != Dismiss::Answer {
+            let mut app = VfWebApp::new(ThemeMode::Light, false);
+            open_test_surface(&mut app, surface);
+            surface.close(&mut app);
+            assert!(!surface.is_open(&app), "{surface:?} must close");
+        }
+    }
+}
+
+#[test]
+fn escape_closes_open_surfaces_from_the_highest_priority_down() {
+    let order: Vec<SurfaceId> =
+        SurfaceId::ALL.iter().copied().filter(|s| s.spec().esc_priority.is_some()).collect();
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    for &surface in &order {
+        open_test_surface(&mut app, surface);
+    }
+    for (step, &surface) in order.iter().enumerate() {
+        assert_eq!(app.top_escape_surface(), Some(surface));
+        let (handled, intents) = app.route_key_down(false, false, false, false, "Escape".to_owned(), "s1", "main");
+        assert!(handled && intents.is_empty(), "Esc on {surface:?}");
+        assert!(!surface.is_open(&app), "Esc must close {surface:?}");
+        for later in order.iter().skip(step + 1) {
+            assert!(later.is_open(&app), "Esc on {surface:?} closed {later:?} too");
+        }
+    }
+    assert_eq!(app.top_escape_surface(), None);
+}
+
+#[test]
+fn space_on_a_hovered_thumbnail_stays_under_a_modal_overlay() {
+    use crate::surfaces::LayerKind;
+    let hovered_app = || {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.hovered_hit_id = Some("viewer:open:7:0".to_owned());
+        app
+    };
+    assert!(hovered_app().viewer_key(" "), "Space opens a hovered thumbnail");
+    for &surface in SurfaceId::ALL {
+        let layer = surface.spec().layer;
+        if surface == SurfaceId::Viewer
+            || !matches!(layer, LayerKind::BlockingDialog | LayerKind::ModalOverlay)
+        {
+            continue;
+        }
+        let mut app = hovered_app();
+        open_test_surface(&mut app, surface);
+        assert!(!app.viewer_key(" "), "Space opened a thumbnail under {surface:?}");
+        assert!(!app.viewer.is_open());
+    }
 }

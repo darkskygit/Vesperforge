@@ -2293,7 +2293,7 @@ impl VfWebApp {
 
 
     /// Closes the branch map popover.
-    pub(super) fn close_map(&mut self) {
+    pub(crate) fn close_map(&mut self) {
         if !matches!(self.right_stage, crate::inspector::RightStageMode::Map) {
             return;
         }
@@ -2304,99 +2304,6 @@ impl VfWebApp {
             self.demo.right_stage = crate::inspector::RightStageMode::Closed;
         }
         self.map_anim.trigger(false, self.now_ms, self.reduced_motion);
-    }
-
-    pub(super) fn close_transient_menus(&mut self, action: &str) {
-        if !action.starts_with("proc:") {
-            self.processes.open = false;
-        }
-        // A click outside an unpinned branch map closes it. Picking a branch in it does too.
-        if !self.map_pinned && !matches!(action, "topbar:branch" | "map:popover" | "map:pin" | "tree:fork") {
-            self.close_map();
-        }
-        if !matches!(action, "sessions:menu" | "sessions:noop") {
-            self.sessions.menu = None;
-        }
-        if !matches!(action, "sessions:new_menu" | "sessions:noop") {
-            self.sessions_new_menu_open = false;
-        }
-        if !matches!(action, "card:menu" | "rollback:open") {
-            self.state.card_menu_open = None;
-        }
-        if !matches!(
-            action,
-            "composer:toggle_model_menu"
-                | "composer:model_menu"
-                | "error:switch_model"
-                | "composer:select_model"
-                | "composer:select_effort"
-                | "composer:evict_model"
-                | "composer:warm_model"
-                | "composer:noop"
-                | "composer:menu_bg"
-        ) {
-            self.composer.model_menu_open = false;
-        }
-        if !matches!(
-            action,
-            "composer:toggle_usage_popover"
-                | "composer:usage_menu"
-                | "composer:usage_popover"
-                | "composer:set_handoff"
-                | "composer:set_context_ratio"
-                | "composer:handoff"
-                | "composer:noop"
-        ) {
-            self.composer.usage_popover_open = false;
-        }
-        if !matches!(action, "palette:run" | "composer:noop") {
-            self.command_palette_open = false;
-        }
-        if !matches!(
-            action,
-            "composer:perm_menu"
-                | "topbar:danger_badge"
-                | "composer:permission_current"
-                | "composer:set_permission"
-                | "composer:menu_bg"
-                | "perm:revoke"
-                | "composer:perm_menu_noop"
-        ) {
-            self.permission_menu_open = false;
-        }
-        if !matches!(
-            action,
-            "approval:split_menu" | "approval:split_menu_bg" | "approval:allow_session"
-        ) {
-            self.fold.split_menu_for = None;
-        }
-        if !matches!(
-            action,
-            "mention:select" | "composer:slash_menu" | "composer:input" | "composer:focus"
-        ) {
-            self.mention_open = false;
-        }
-        if !matches!(action, "team:recipient_menu" | "team:toggle_recipient" | "composer:menu_bg") {
-            self.recipient_menu_open = false;
-        }
-        if !matches!(action, "launchpad:workspace_menu" | "launchpad:set_workspace" | "composer:menu_bg") {
-            self.workspace_menu_open = false;
-        }
-        if !matches!(
-            action,
-            "launchpad:workspace_edit" | "launchpad:ws_input_bg" | "launchpad:ws_menu_bg" | "launchpad:ws_pick"
-        ) {
-            self.workspace_editor = None;
-        }
-        if action != "shortcuts:close" {
-            self.shortcuts_open = false;
-        }
-        if action != "turn:more_menu" {
-            self.turn_menu = None;
-        }
-        if action != "diff:file_menu" {
-            self.file_action_menu = None;
-        }
     }
 
     /// Handles toast, card menu and rollback hit actions. Returns whether it did.
