@@ -593,7 +593,7 @@ pub(super) fn clean_title(raw: &str) -> Option<String> {
 }
 
 /// What a claimed title is made from, and the metadata version the claim saw.
-struct TitleClaim {
+pub(in crate::kernel) struct TitleClaim {
     input: TitleInput,
     meta_rev: i64,
 }
@@ -676,27 +676,28 @@ fn commit_generated(
 }
 
 impl SessionKernel {
-    /// Called when a run of `addr` in `session` ended done. Once the session completed three user
-    /// turns and nobody named it, it claims the session's one generated title and makes it in the
-    /// background, outside every lease and transaction. A failed request leaves the session
-    /// untitled, so the list keeps showing its first message.
-    pub(in crate::kernel) fn offer_title(
+    /// Claims the one generated title of `session` inside an active write transaction.
+    pub(in crate::kernel) fn claim_title_in_tx(
+        &self,
+        tx: &Transaction<'_>,
+        addr: &SessionAddr,
+        session: i64,
+    ) -> Result<Option<TitleClaim>, KernelError> {
+        if self.inner.model.titles().is_none() {
+            return Ok(None);
+        }
+        claim_title(tx, session, addr)
+    }
+
+    /// Generates and commits a claimed title in the background, outside every lease and
+    /// transaction.
+    pub(in crate::kernel) fn spawn_title(
         &self,
         addr: &SessionAddr,
         session: i64,
         selection: Option<&ModelSelection>,
+        claim: TitleClaim,
     ) {
-        if self.inner.model.titles().is_none() {
-            return;
-        }
-        let claim = match self.write(|tx| claim_title(tx, session, addr)) {
-            Ok(Some(claim)) => claim,
-            Ok(None) => return,
-            Err(err) => {
-                eprintln!("vf-harness: could not claim a title: {err}");
-                return;
-            }
-        };
         // The title uses the session's model at its default effort.
         let selection = selection.map(|selection| ModelSelection {
             model: selection.model.clone(),
@@ -744,6 +745,28 @@ impl SessionKernel {
                 Err(err) => eprintln!("vf-harness: could not commit a title: {err}"),
             }
         });
+    }
+
+    /// Called when a run of `addr` in `session` ended done. Once the session completed three user
+    /// turns and nobody named it, it claims the session's one generated title and makes it in the
+    /// background, outside every lease and transaction. A failed request leaves the session
+    /// untitled, so the list keeps showing its first message.
+    #[cfg(test)]
+    pub(in crate::kernel) fn offer_title(
+        &self,
+        addr: &SessionAddr,
+        session: i64,
+        selection: Option<&ModelSelection>,
+    ) {
+        let claim = match self.write(|tx| self.claim_title_in_tx(tx, addr, session)) {
+            Ok(Some(claim)) => claim,
+            Ok(None) => return,
+            Err(err) => {
+                eprintln!("vf-harness: could not claim a title: {err}");
+                return;
+            }
+        };
+        self.spawn_title(addr, session, selection, claim);
     }
 
     /// One page of the sessions a person can pick, newest first and in a stable order.

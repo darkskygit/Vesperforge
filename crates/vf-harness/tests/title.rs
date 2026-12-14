@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rusqlite::params;
@@ -13,8 +13,8 @@ use vf_harness::builtin::{self, guard::PermissionMode};
 use vf_harness::ext::loop_driver::{Directive, DriverInput, DriverPhase, LoopDriver};
 use vf_harness::ext::{BoxFuture, Contribution, Item, Origin, Registry};
 use vf_harness::kernel::model::{
-    Delta, Message, Model, ModelError, ModelRequest, ModelSelection, ModelTurn, TitleGenerator,
-    TitleInput, ToolCallReq, Usage,
+    Delta, Message, Model, ModelCatalog, ModelError, ModelRequest, ModelSelection, ModelTurn,
+    TitleGenerator, TitleInput, ToolCallReq, Usage,
 };
 use vf_harness::kernel::sessions::{SessionQuery, SessionSummary, SessionUpdate};
 use vf_harness::kernel::{Cursor, EventStream, HostInjection, KernelConfig, SessionKernel, db};
@@ -378,11 +378,17 @@ struct Talk {
     started: watch::Sender<usize>,
     answers: std::sync::Mutex<VecDeque<Result<String, ModelError>>>,
     inputs: std::sync::Mutex<Vec<TitleInput>>,
+    catalog: Option<ModelCatalog>,
+    selections: std::sync::Mutex<Vec<Option<ModelSelection>>>,
 }
 
 impl Model for Talk {
     fn family(&self) -> &str {
         "talk"
+    }
+
+    fn catalog(&self) -> Option<&ModelCatalog> {
+        self.catalog.as_ref()
     }
 
     fn complete<'a>(
@@ -432,10 +438,11 @@ impl Model for Talk {
 impl TitleGenerator for Talk {
     fn generate<'a>(
         &'a self,
-        _: Option<&'a ModelSelection>,
+        selection: Option<&'a ModelSelection>,
         input: &'a TitleInput,
     ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
         Box::pin(async move {
+            self.selections.lock().unwrap().push(selection.cloned());
             self.inputs.lock().unwrap().push(input.clone());
             self.started.send_modify(|started| *started += 1);
             let mut open = self.open.clone();
@@ -493,6 +500,8 @@ async fn third_turn_claim_is_once_and_user_wins() {
             }),
         ])),
         inputs: std::sync::Mutex::new(Vec::new()),
+        catalog: None,
+        selections: std::sync::Mutex::new(Vec::new()),
     });
     let kernel = builtin::start_kernel(
         dir.path().join("data"),
@@ -612,4 +621,256 @@ async fn third_turn_claim_is_once_and_user_wins() {
     assert_eq!(source(&failed), ("empty".to_owned(), true));
     assert_eq!(*seen.borrow(), 3);
     assert_eq!(talk.inputs.lock().unwrap().len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn turn_two_close_never_claims_third_turn_title_on_model_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (open, gate) = watch::channel(false);
+    let (started, mut seen) = watch::channel(0);
+    let catalog = ModelCatalog::new(
+        vec!["org/model-a".to_owned(), "org/model-b".to_owned()],
+        |_| Vec::new(),
+    )
+    .unwrap();
+    let talk = Arc::new(Talk {
+        open: gate,
+        started,
+        answers: std::sync::Mutex::new(VecDeque::from([Ok("Third turn title".to_owned())])),
+        inputs: std::sync::Mutex::new(Vec::new()),
+        catalog: Some(catalog),
+        selections: std::sync::Mutex::new(Vec::new()),
+    });
+    let kernel = builtin::start_kernel(
+        dir.path().join("data"),
+        talk.clone(),
+        PermissionMode::Ask,
+        None,
+    )
+    .unwrap();
+    let conn = db::open(&dir.path().join("data/harness.sqlite")).unwrap();
+    let attempted = |addr: &SessionAddr| -> bool {
+        conn.query_row(
+            "SELECT title_attempted FROM session WHERE uid = ?1",
+            [&addr.session],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    let addr = kernel
+        .open(workspace, HostInjection::default())
+        .await
+        .unwrap();
+
+    for (idx, text) in ["One", "Two"].into_iter().enumerate() {
+        let mut events = prompt(&kernel, &addr, text).await;
+        finish(&mut events, &addr).await;
+        if idx == 1 {
+            // Switch model and start turn three immediately after turn two emits Done.
+            let expected_head = kernel.snapshot(&addr).unwrap().head;
+            kernel
+                .dispatch(KernelCommand::SelectModel {
+                    addr: addr.clone(),
+                    op: OpId(format!("{}-select", addr.session)),
+                    expected_head,
+                    model: "org/model-b".to_owned(),
+                    effort: None,
+                })
+                .await
+                .unwrap();
+            let mut turn_three = prompt(&kernel, &addr, "Three").await;
+            finish(&mut turn_three, &addr).await;
+        }
+    }
+
+    // Closing the third root run claims the title in the same transaction before the async task
+    // finishes.
+    assert!(attempted(&addr));
+    seen.wait_for(|count| *count == 1).await.unwrap();
+    let mut live = kernel.subscribe(&addr, Cursor::Live).unwrap();
+    open.send_replace(true);
+    let meta = next_meta(&mut live).await;
+    assert_eq!(meta["title"], "Third turn title");
+    assert_eq!(summary(&kernel, &addr).title, "Third turn title");
+
+    let selections = talk.selections.lock().unwrap();
+    assert_eq!(selections.len(), 1);
+    assert_eq!(
+        selections[0].as_ref().map(|selection| selection.model.as_str()),
+        Some("org/model-b")
+    );
+    let inputs = talk.inputs.lock().unwrap();
+    assert_eq!(inputs.len(), 1);
+    let turns: Vec<(String, String)> = inputs[0]
+        .turns
+        .iter()
+        .map(|turn| (turn.question.clone(), turn.answer.clone()))
+        .collect();
+    assert_eq!(
+        turns,
+        [
+            ("One", "Answer to One"),
+            ("Two", "Answer to Two"),
+            ("Three", "Answer to Three"),
+        ]
+        .map(|(q, a)| (q.to_owned(), a.to_owned()))
+    );
+}
+
+/// Spawns one subtask at the start of the third root turn.
+struct SpawnOnThirdTurn(AtomicUsize);
+
+impl LoopDriver for SpawnOnThirdTurn {
+    fn decide<'a>(&'a self, input: &'a DriverInput) -> BoxFuture<'a, Result<Directive, String>> {
+        Box::pin(async move {
+            Ok(match input.phase {
+                DriverPhase::Ready if input.depth == 0 => {
+                    if self.0.fetch_add(1, Ordering::SeqCst) == 2 {
+                        Directive::SpawnSubtask {
+                            prompt: "Child work".to_owned(),
+                        }
+                    } else {
+                        Directive::CallModel {}
+                    }
+                }
+                DriverPhase::Ready => Directive::CallModel {},
+                DriverPhase::ToolsPending => Directive::RunTools {},
+                DriverPhase::ModelComplete => Directive::Finish {},
+            })
+        })
+    }
+}
+
+/// Holds the third root model call until `parent_open` turns true, so the test can inspect DB
+/// state right after the synchronous subtask finishes done.
+struct SubtaskTitleProbe {
+    parent_entered: watch::Sender<bool>,
+    parent_open: watch::Receiver<bool>,
+    title_started: watch::Sender<usize>,
+    title_open: watch::Receiver<bool>,
+}
+
+impl Model for SubtaskTitleProbe {
+    fn family(&self) -> &str {
+        "probe"
+    }
+
+    fn complete<'a>(
+        &'a self,
+        request: ModelRequest,
+        _: &'a (dyn Fn(Delta) + Send + Sync),
+    ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
+        Box::pin(async move {
+            let has_three = request
+                .messages
+                .iter()
+                .any(|msg| matches!(msg, Message::User { text, .. } if text == "Three"));
+            let text = match request.messages.last() {
+                Some(Message::User { text, .. }) => text.clone(),
+                _ => "settled".to_owned(),
+            };
+            if has_three && text != "Child work" {
+                self.parent_entered.send_replace(true);
+                let mut open = self.parent_open.clone();
+                let _ = open.wait_for(|open| *open).await;
+            }
+            Ok(ModelTurn {
+                text: format!("Answer to {text}"),
+                ..ModelTurn::default()
+            })
+        })
+    }
+
+    fn titles(&self) -> Option<&dyn TitleGenerator> {
+        Some(self)
+    }
+}
+
+impl TitleGenerator for SubtaskTitleProbe {
+    fn generate<'a>(
+        &'a self,
+        _: Option<&'a ModelSelection>,
+        _: &'a TitleInput,
+    ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
+        Box::pin(async move {
+            self.title_started.send_modify(|count| *count += 1);
+            let mut open = self.title_open.clone();
+            let _ = open.wait_for(|open| *open).await;
+            Ok(ModelTurn {
+                text: "Parent generated title".to_owned(),
+                ..ModelTurn::default()
+            })
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_subtask_during_third_turn_never_claims_title() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (parent_entered, mut parent_seen) = watch::channel(false);
+    let (parent_open, parent_gate) = watch::channel(false);
+    let (title_started, mut title_seen) = watch::channel(0);
+    let (title_open, title_gate) = watch::channel(true);
+    let probe = Arc::new(SubtaskTitleProbe {
+        parent_entered,
+        parent_open: parent_gate,
+        title_started,
+        title_open: title_gate,
+    });
+    let mut contributions = builtin::core_contributions(PermissionMode::Ask);
+    contributions.push(Contribution {
+        origin: Origin::UserGlobal,
+        plugin_id: "spawn-on-third".to_owned(),
+        order: 0,
+        item: Item::Driver(Arc::new(SpawnOnThirdTurn(AtomicUsize::new(0)))),
+    });
+    let kernel = SessionKernel::start(KernelConfig {
+        data_dir: dir.path().join("data"),
+        model: probe,
+        registry: Arc::new(Registry::new(contributions)),
+        streams: None,
+        log_poll: None,
+    })
+    .unwrap();
+    let conn = db::open(&dir.path().join("data/harness.sqlite")).unwrap();
+    let attempted = |addr: &SessionAddr| -> bool {
+        conn.query_row(
+            "SELECT title_attempted FROM session WHERE uid = ?1",
+            [&addr.session],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    let addr = kernel
+        .open(workspace, HostInjection::default())
+        .await
+        .unwrap();
+
+    for text in ["One", "Two"] {
+        let mut events = prompt(&kernel, &addr, text).await;
+        finish(&mut events, &addr).await;
+    }
+    assert!(!attempted(&addr));
+
+    // Turn three spawns a synchronous subtask first, which finishes done while the branch already
+    // has three user turns. Wait until the parent resumes and calls the model.
+    let mut turn_three = prompt(&kernel, &addr, "Three").await;
+    parent_seen.wait_for(|entered| *entered).await.unwrap();
+    assert!(!attempted(&addr));
+    assert_eq!(*title_seen.borrow(), 0);
+
+    // Let the root run finish. Now the title is claimed and generated once.
+    let mut live = kernel.subscribe(&addr, Cursor::Live).unwrap();
+    parent_open.send_replace(true);
+    finish(&mut turn_three, &addr).await;
+    assert!(attempted(&addr));
+    title_seen.wait_for(|count| *count == 1).await.unwrap();
+    let meta = next_meta(&mut live).await;
+    assert_eq!(meta["title"], "Parent generated title");
+    assert_eq!(*title_seen.borrow(), 1);
+    let _ = title_open;
 }

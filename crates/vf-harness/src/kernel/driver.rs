@@ -29,6 +29,7 @@ use super::model::{
 use super::sandbox_action::{self, Grant, Offer};
 use super::team;
 use super::team::budget::{self, RunLane, StreamPermit};
+use super::sessions::TitleClaim;
 use super::tree::{self, NewNode};
 use super::{KernelError, SessionKernel, branch_moved, db, fingerprint, lock, run_state};
 use crate::builtin::KernelCall;
@@ -98,9 +99,14 @@ enum Launch {
 }
 
 enum End {
-    Done,
+    Done(Option<TitleClaim>),
     Fenced,
     Cancelled,
+}
+
+enum IdleFinish {
+    Busy,
+    Done(Option<TitleClaim>),
 }
 
 /// The shortest decode window a step's output rate is measured over, in seconds.
@@ -224,12 +230,11 @@ async fn finish_drive(
     start: &RunStart,
     outcome: Result<End, KernelError>,
 ) {
-    let done = matches!(outcome, Ok(End::Done));
-    let (status, reason, error) = match outcome {
-        Ok(End::Done) => (None, None, None),
-        Ok(End::Fenced) => (Some("interrupted"), Some("forked"), None),
-        Ok(End::Cancelled) => (Some("aborted"), Some("cancelled"), None),
-        Err(err) => (Some("failed"), Some("failed"), Some(err)),
+    let (title_claim, status, reason, error) = match outcome {
+        Ok(End::Done(claim)) => (claim, None, None, None),
+        Ok(End::Fenced) => (None, Some("interrupted"), Some("forked"), None),
+        Ok(End::Cancelled) => (None, Some("aborted"), Some("cancelled"), None),
+        Err(err) => (None, Some("failed"), Some("failed"), Some(err)),
     };
     if let Some(status) = status {
         let closed = kernel.write(|tx| {
@@ -258,8 +263,8 @@ async fn finish_drive(
     }
     lock(&kernel.inner.live).remove(&start.run_id);
     // A finished turn may be the one that earns the session its generated title.
-    if done {
-        kernel.offer_title(addr, start.session_id, start.selection.as_ref());
+    if let Some(claim) = title_claim {
+        kernel.spawn_title(addr, start.session_id, start.selection.as_ref(), claim);
     }
     if let Ok(snap) = kernel
         .pin_workspace(addr)
@@ -322,10 +327,14 @@ impl SessionKernel {
                 drop(batch);
                 if *rx.borrow() {
                     Ok(End::Cancelled)
-                } else if fenced || !kernel.finish_if_idle(&addr, &start, None)? {
+                } else if fenced {
                     Ok(End::Fenced)
+                } else if let IdleFinish::Done(claim) =
+                    kernel.finish_if_idle(&addr, &start, None, true)?
+                {
+                    Ok(End::Done(claim))
                 } else {
-                    Ok(End::Done)
+                    Ok(End::Fenced)
                 }
             }
             .await;
@@ -832,8 +841,11 @@ async fn step_loop(
                     }
                 }
                 // A member that asked to wait ends its turn here, unless a post already came.
-                if kernel.waited(&waits)? && kernel.finish_if_idle(addr, start, None)? {
-                    return Ok(End::Done);
+                if kernel.waited(&waits)?
+                    && let IdleFinish::Done(claim) =
+                        kernel.finish_if_idle(addr, start, None, principal.is_root())?
+                {
+                    return Ok(End::Done(claim));
                 }
             }
             CheckedDirective::Park => {
@@ -853,8 +865,10 @@ async fn step_loop(
                     CheckedDirective::AwaitUser { question } => Some(question),
                     _ => None,
                 };
-                if kernel.finish_if_idle(addr, start, question)? {
-                    return Ok(End::Done);
+                if let IdleFinish::Done(claim) =
+                    kernel.finish_if_idle(addr, start, question, principal.is_root())?
+                {
+                    return Ok(End::Done(claim));
                 }
             }
         }
@@ -2442,10 +2456,11 @@ impl SessionKernel {
         addr: &SessionAddr,
         start: &RunStart,
         question: Option<String>,
-    ) -> Result<bool, KernelError> {
-        let (done, envs) = self.write(|tx| {
+        is_root: bool,
+    ) -> Result<IdleFinish, KernelError> {
+        let (finish, envs) = self.write(|tx| {
             if !owns_head(tx, self.owner(), addr, start)? {
-                return Ok((false, Vec::new()));
+                return Ok((IdleFinish::Busy, Vec::new()));
             }
             let queued: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM steer_queue WHERE run_id = ?1 AND status = 'queued'",
@@ -2453,7 +2468,7 @@ impl SessionKernel {
                 |row| row.get(0),
             )?;
             if queued > 0 || team::mail::waiting(tx, start.session_id)? {
-                return Ok((false, Vec::new()));
+                return Ok((IdleFinish::Busy, Vec::new()));
             }
             let mut envs = Vec::new();
             if let Some(question) = question {
@@ -2474,10 +2489,21 @@ impl SessionKernel {
                 )?;
             }
             envs.extend(self.close_run(tx, addr, start.run_id, start.epoch, "done", None)?);
-            Ok((true, envs))
+            let title_claim = if is_root {
+                match self.claim_title_in_tx(tx, addr, start.session_id) {
+                    Ok(claim) => claim,
+                    Err(err) => {
+                        eprintln!("vf-harness: could not claim a title: {err}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            Ok((IdleFinish::Done(title_claim), envs))
         })?;
         self.emit(envs);
-        Ok(done)
+        Ok(finish)
     }
 
     fn commit_turn(
