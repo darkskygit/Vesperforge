@@ -396,8 +396,8 @@ fn spawn(
             params![parent.session_id, child.branch, join, db::now_ms()],
         )?;
         tx.execute(
-            "INSERT INTO run (session_id, branch_id, owner, epoch, tail_node_id, status, updated_ms, lock_protocol)
-             VALUES (?1, ?2, ?3, 1, ?4, 'running', ?5, ?6)",
+            "INSERT INTO run (session_id, branch_id, owner, epoch, tail_node_id, status, started_ms, updated_ms, lock_protocol)
+             VALUES (?1, ?2, ?3, 1, ?4, 'running', ?5, ?5, ?6)",
             params![parent.session_id, child.branch, kernel.owner(), join, db::now_ms(), db::WRITE_LOCK_PROTOCOL],
         )?;
         // Inherit guards under the attachment lock. Publishing them on the

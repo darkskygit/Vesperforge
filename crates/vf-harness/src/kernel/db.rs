@@ -79,6 +79,7 @@ CREATE TABLE IF NOT EXISTS session (
     id              INTEGER PRIMARY KEY,
     uid             TEXT NOT NULL UNIQUE,
     workspace_root  TEXT NOT NULL,
+    source_workspace TEXT,
     title           TEXT NOT NULL DEFAULT '',
     active_branch   TEXT NOT NULL DEFAULT 'main',
     created_ms      INTEGER NOT NULL,
@@ -164,12 +165,14 @@ CREATE TABLE IF NOT EXISTS run (
     tail_node_id    INTEGER REFERENCES node(id),
     status          TEXT NOT NULL CHECK (status IN ('running', 'parked', 'fenced', 'done', 'aborted', 'interrupted', 'failed')),
     draft_json      TEXT NOT NULL DEFAULT '',
+    started_ms      INTEGER,
     updated_ms      INTEGER NOT NULL,
     lock_protocol   INTEGER NOT NULL DEFAULT 1
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_run_active_branch
     ON run(session_id, branch_id) WHERE status IN ('running', 'parked');
 CREATE INDEX IF NOT EXISTS idx_run_owner_active ON run(owner) WHERE status IN ('running', 'parked');
+CREATE INDEX IF NOT EXISTS idx_run_session_running ON run(session_id, id) WHERE status = 'running';
 
 CREATE TABLE IF NOT EXISTS steer_queue (
     seq             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -559,6 +562,12 @@ pub fn ensure_schema(conn: &mut Connection, lock: &ProcLock) -> Result<(), Kerne
                      FROM old_session;
                      DROP TABLE old_session;",
                 )?;
+            }
+            if !has_column(tx, "session", "source_workspace")? {
+                tx.execute_batch("ALTER TABLE session ADD COLUMN source_workspace TEXT")?;
+            }
+            if !has_column(tx, "run", "started_ms")? {
+                tx.execute_batch("ALTER TABLE run ADD COLUMN started_ms INTEGER")?;
             }
             for (name, sql) in protocol_triggers() {
                 let stored: Option<String> = tx

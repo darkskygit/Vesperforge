@@ -2118,18 +2118,22 @@ fn session_list_freezes_hover_order() {
     let summary = |uid: &str, title: &str, updated_ms: i64| SessionSummary {
         uid: uid.to_owned(),
         workspace: "/work/demo".to_owned(),
+        source_workspace: None,
         title: title.to_owned(),
         archived: false,
         meta_rev: 3,
         branch_count: 1,
         preview: format!("Preview {uid}"),
         status: crate::state::SessionStatus::Idle,
+        running_jobs: 0,
+        run_started_ms: None,
         updated_ms,
         team: None,
         isolation: None,
     };
     let page = |rows: Vec<SessionSummary>| SessionPage {
         sessions: rows,
+        archived_count: 0,
         next: None,
     };
     let mut app = VfWebApp::new(ThemeMode::Light, false);
@@ -2301,12 +2305,15 @@ fn session_list_scrolls_to_last_row() {
         .map(|i| SessionSummary {
             uid: format!("s-{i}"),
             workspace: "/work/demo".to_owned(),
+            source_workspace: None,
             title: format!("Task {i}"),
             archived: false,
             meta_rev: 1,
             branch_count: 1,
             preview: String::new(),
             status: crate::state::SessionStatus::Idle,
+            running_jobs: 0,
+            run_started_ms: None,
             updated_ms: 1000 - i,
             team: None,
             isolation: None,
@@ -2315,6 +2322,7 @@ fn session_list_scrolls_to_last_row() {
     app.dispatch_ui_event(UiEvent::SessionsLoaded {
         page: SessionPage {
             sessions: rows,
+            archived_count: 0,
             next: None,
         },
         now_ms: 100_000,
@@ -2389,6 +2397,7 @@ fn session_list_reads_once_at_a_time() {
     app.dispatch_ui_event(UiEvent::SessionsLoaded {
         page: SessionPage {
             sessions: Vec::new(),
+            archived_count: 0,
             next: None,
         },
         now_ms: 1,
@@ -2990,12 +2999,15 @@ fn worktree_launchpad_applies_the_patch_and_archives() {
     app.sessions.rows.push(SessionSummary {
         uid: "wt-1".to_owned(),
         workspace: "vesperforge".to_owned(),
+        source_workspace: None,
         title: "wt".to_owned(),
         archived: false,
         meta_rev: 2,
         branch_count: 1,
         preview: String::new(),
         status: crate::state::SessionStatus::Idle,
+        running_jobs: 0,
+        run_started_ms: None,
         updated_ms: 1,
         team: None,
         isolation: Some(IsolationKind::Worktree),

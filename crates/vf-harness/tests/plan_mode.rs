@@ -16,6 +16,7 @@ use vf_harness::ext::{
 use vf_harness::kernel::model::{
     Delta, Message, Model, ModelError, ModelRequest, ModelTurn, ToolCallReq,
 };
+use vf_harness::kernel::sessions::{SessionQuery, SessionStatus, SessionUpdate};
 use vf_harness::kernel::{
     Cursor, EventStream, HostInjection, KernelConfig, KernelError, PathSnapshot, SessionKernel, db,
 };
@@ -910,6 +911,69 @@ async fn ask_user_parks_for_an_answer_and_survives_reload_cancel_and_crash() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plan_ready_to_implement_marks_idle_session_asks_you() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let kernel =
+        builtin::start_kernel(data.clone(), Arc::new(Script), PermissionMode::Plan, None).unwrap();
+    let mut session = Session::open(&kernel, &workspace(dir.path()), Vec::new()).await;
+    let session_status = || {
+        kernel
+            .list_sessions(&SessionQuery::default())
+            .unwrap()
+            .sessions[0]
+            .status
+    };
+    let ready = json!({
+        "items": [{"title": "Read the code", "status": "completed"}],
+        "ready_to_implement": true,
+    });
+    assert!(matches!(
+        session.call(&kernel, "update_plan", ready).await,
+        Step::Ended(RunPhase::Done)
+    ));
+    let snapshot = session.snapshot(&kernel);
+    let plan = snapshot.plan.unwrap();
+    assert_eq!(session_status(), SessionStatus::AsksYou);
+
+    let forked = kernel
+        .dispatch(KernelCommand::Fork {
+            addr: session.addr.clone(),
+            op: OpId("fork-ready-plan".into()),
+            at: snapshot.head.unwrap(),
+            name: "Another direction".into(),
+        })
+        .await
+        .unwrap()
+        .branch
+        .unwrap();
+    let checkout = |branch: &str| {
+        let mut conn = db::open(&data.join("harness.sqlite")).unwrap();
+        db::write_tx(&mut conn, |tx| {
+            tx.execute(
+                "UPDATE session SET active_branch = ?1 WHERE uid = ?2",
+                params![branch, session.addr.session],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    };
+    checkout(&forked);
+    assert_eq!(session_status(), SessionStatus::Idle);
+    checkout(&session.addr.branch);
+    assert_eq!(session_status(), SessionStatus::AsksYou);
+
+    assert!(matches!(
+        session
+            .send(&kernel, "Can you explain the approach?", false)
+            .await,
+        Step::Ended(RunPhase::Done)
+    ));
+    assert_eq!(session.snapshot(&kernel).plan, Some(plan));
+    assert_eq!(session_status(), SessionStatus::Idle);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn update_plan_keeps_the_plan_of_each_path() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = workspace(dir.path());
@@ -922,6 +986,13 @@ async fn update_plan_keeps_the_plan_of_each_path() {
     .unwrap();
     let mut session = Session::open(&kernel, &workspace, Vec::new()).await;
     let mut plans = session.kernel_plans(&kernel);
+    let session_status = || {
+        kernel
+            .list_sessions(&SessionQuery::default())
+            .unwrap()
+            .sessions[0]
+            .status
+    };
 
     let first = json!({"title": "Ship", "items": [
         {"title": "Read the code", "status": "in_progress"},
@@ -940,6 +1011,7 @@ async fn update_plan_keeps_the_plan_of_each_path() {
     assert_eq!(plan.items[0].id, "1");
     assert_eq!(plan.items[0].status, PlanStatus::InProgress);
     assert!(!plan.ready_to_implement);
+    assert_eq!(session_status(), SessionStatus::Idle);
     let receipt = snap
         .nodes
         .iter()
@@ -960,6 +1032,38 @@ async fn update_plan_keeps_the_plan_of_each_path() {
     let latest = session.snapshot(&kernel).plan.unwrap();
     assert!(latest.ready_to_implement);
     assert_eq!(latest.items[1].status, PlanStatus::Completed);
+    assert_eq!(session_status(), SessionStatus::AsksYou);
+    for mode in [PermissionMode::Ask, PermissionMode::FullAccess] {
+        kernel
+            .set_permission_mode(&session.addr.session, mode)
+            .unwrap();
+        assert_eq!(session_status(), SessionStatus::Idle);
+    }
+    kernel
+        .set_permission_mode(&session.addr.session, PermissionMode::Plan)
+        .unwrap();
+    let archived = kernel
+        .update_session(
+            &session.addr.session,
+            SessionUpdate {
+                expected_meta_rev: 0,
+                title: None,
+                archived: Some(true),
+            },
+        )
+        .unwrap();
+    assert_eq!(archived.status, SessionStatus::Idle);
+    let restored = kernel
+        .update_session(
+            &session.addr.session,
+            SessionUpdate {
+                expected_meta_rev: 1,
+                title: None,
+                archived: Some(false),
+            },
+        )
+        .unwrap();
+    assert_eq!(restored.status, SessionStatus::AsksYou);
 
     // A refused plan keeps the one before it.
     let refused = json!({"items": [
@@ -1025,6 +1129,7 @@ async fn update_plan_keeps_the_plan_of_each_path() {
     ));
     assert_eq!(session.last_result(&kernel).0, "Plan cleared.");
     assert_eq!(session.snapshot(&kernel).plan, None, "a clear never brings an older plan back");
+    assert_eq!(session_status(), SessionStatus::Idle);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

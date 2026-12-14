@@ -320,8 +320,8 @@ impl SessionKernel {
             let epoch: i64 = tx.query_row("SELECT COALESCE(MAX(epoch), 0) + 1 FROM run WHERE session_id = ?1 AND branch_id = ?2",
                 params![session, addr.branch], |row| row.get(0))?;
             tx.execute(
-                "INSERT INTO run (session_id, branch_id, owner, epoch, tail_node_id, status, updated_ms, lock_protocol)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, ?7)",
+                "INSERT INTO run (session_id, branch_id, owner, epoch, tail_node_id, status, started_ms, updated_ms, lock_protocol)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, ?6, ?7)",
                  params![session, addr.branch, self.inner.owner, epoch, id, db::now_ms(), db::WRITE_LOCK_PROTOCOL],
             )?;
             let run_id = tx.last_insert_rowid();
@@ -691,6 +691,16 @@ mod tests {
                             assert_eq!(tool, "counter");
                             assert_eq!(args, json!({"name": "fixture"}));
                             assert_eq!(counter.hits.load(Ordering::SeqCst), index);
+                            let started_ms = kernel
+                                .with_db(|conn| {
+                                    Ok(conn.query_row(
+                                        "SELECT started_ms FROM run WHERE id = ?1",
+                                        [first.run.unwrap()],
+                                        |row| row.get::<_, i64>(0),
+                                    )?)
+                                })
+                                .unwrap();
+                            assert!(started_ms > 0);
                             kernel
                                 .dispatch(KernelCommand::Resolve {
                                     approval,

@@ -543,12 +543,15 @@ mod tests {
         SessionSummary {
             uid: uid.to_owned(),
             workspace: "/work/demo".to_owned(),
+            source_workspace: None,
             title: format!("Task {uid}"),
             archived: false,
             meta_rev: 1,
             branch_count: 1,
             preview: String::new(),
             status,
+            running_jobs: 0,
+            run_started_ms: None,
             updated_ms,
             team: None,
             isolation: None,
@@ -560,6 +563,7 @@ mod tests {
         let mut view = SessionListView::default();
         let page = |rows| SessionPage {
             sessions: rows,
+            archived_count: 0,
             next: None,
         };
         view.apply_page(

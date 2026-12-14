@@ -848,8 +848,11 @@ impl SessionKernel {
         let locks_dir = cfg.data_dir.join("locks");
         let owner = uuid::Uuid::new_v4().simple().to_string();
         let lock = ProcLock::acquire(&locks_dir, &owner)?;
-        let opened = db::open(&cfg.data_dir.join("harness.sqlite"))
-            .and_then(|mut conn| db::ensure_schema(&mut conn, &lock).map(|()| conn));
+        let opened = db::open(&cfg.data_dir.join("harness.sqlite")).and_then(|mut conn| {
+            db::ensure_schema(&mut conn, &lock)?;
+            sessions::backfill_source_workspaces(&mut conn, &cfg.data_dir)?;
+            Ok(conn)
+        });
         let conn = match opened {
             Ok(conn) => conn,
             Err(err) => {
@@ -1022,7 +1025,7 @@ impl SessionKernel {
         host: HostInjection,
         owner: Option<watch::Sender<()>>,
     ) -> Result<(SessionAddr, Option<HostOverlay>), KernelError> {
-        self.open_as(uuid::Uuid::now_v7().to_string(), cwd, host, owner)
+        self.open_as(uuid::Uuid::now_v7().to_string(), cwd, None, host, owner)
             .await
     }
 
@@ -1031,6 +1034,7 @@ impl SessionKernel {
         &self,
         uid: String,
         cwd: PathBuf,
+        source_workspace: Option<&Path>,
         host: HostInjection,
         owner: Option<watch::Sender<()>>,
     ) -> Result<(SessionAddr, Option<HostOverlay>), KernelError> {
@@ -1044,8 +1048,9 @@ impl SessionKernel {
         let envs = self.write(|tx| {
             let now = db::now_ms();
             tx.execute(
-                "INSERT INTO session (uid, workspace_root, created_ms) VALUES (?1, ?2, ?3)",
-                params![addr.session, cwd.to_string_lossy(), now],
+                "INSERT INTO session (uid, workspace_root, source_workspace, created_ms)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![addr.session, cwd.to_string_lossy(), source_workspace.map(Path::to_string_lossy), now],
             )?;
             let session_id = tx.last_insert_rowid();
             tx.execute(
@@ -1649,6 +1654,12 @@ impl SessionKernel {
         envs: &mut Vec<Envelope>,
     ) -> Result<(driver::RunStart, Vec<i64>, usize), KernelError> {
         let workspace = PathBuf::from(&s.workspace_root);
+        if s.source_workspace.as_deref() == Some(s.workspace_root.as_str()) && !workspace.is_dir() {
+            return Err(KernelError::NotFound(format!(
+                "source workspace {} is unavailable",
+                workspace.display()
+            )));
+        }
         let workspace_key = layout::normalized_workspace(&workspace)?;
         if rollback::workspace_has_intent(tx, &workspace_key)? {
             return Err(KernelError::Rejected {
@@ -1658,6 +1669,19 @@ impl SessionKernel {
         }
         let path = tree::path(tx, &addr.session, b.head)?;
         let selection = self.model_selection(&path)?;
+        if s.archived && op.is_some() {
+            tx.execute(
+                "UPDATE session SET archived = 0, meta_rev = meta_rev + 1 WHERE id = ?1",
+                [s.id],
+            )?;
+            envs.push(sessions::session_patch(
+                tx,
+                s.id,
+                addr,
+                "archived",
+                json!(false),
+            )?);
+        }
         let mut parent = b.head;
         for (call_node, call_id, state) in tree::dangling_calls(tx, &path)? {
             let (body, meta) = tool_action::settle_skipped_exec(tx, call_node, state.as_deref())?;
@@ -1714,8 +1738,8 @@ impl SessionKernel {
             |row| row.get(0),
         )?;
         tx.execute(
-            "INSERT INTO run (session_id, branch_id, owner, turn_key, epoch, tail_node_id, status, updated_ms, lock_protocol)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7, ?8)",
+            "INSERT INTO run (session_id, branch_id, owner, turn_key, epoch, tail_node_id, status, started_ms, updated_ms, lock_protocol)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7, ?7, ?8)",
             params![s.id, addr.branch, self.inner.owner, turn_key, epoch, tail, db::now_ms(), db::WRITE_LOCK_PROTOCOL],
         )?;
         let run_id = tx.last_insert_rowid();
@@ -2574,7 +2598,7 @@ impl SessionKernel {
             }
             let approvals = driver::subtask::approvals(conn, s.id, addr)?;
             let questions = pending_questions(conn, s.id, &addr.branch)?;
-            let plan = branch_plan(&nodes);
+            let plan = tree::branch_plan(conn, b.head)?;
             let failure = conn
                 .query_row(
                     "SELECT r.id, (SELECT json_extract(payload_json, '$.ev.message') FROM change_log
@@ -3025,21 +3049,6 @@ impl SessionKernel {
         }
         Ok(envs)
     }
-}
-
-/// The plan of the latest successful `update_plan` receipt on `path`. A fork or a rewind reads
-/// the plan of its own path, and a receipt that cleared the plan leaves none.
-fn branch_plan(path: &[Node]) -> Option<vf_harness_proto::plan::PlanSnapshot> {
-    let plan = path.iter().rev().find_map(|node| {
-        let meta = node.meta.as_ref()?;
-        (node.kind == NodeKind::ToolResult
-            && meta["tool"] == crate::builtin::plan_tools::UPDATE_PLAN
-            && meta["is_error"] != true)
-            .then(|| meta.get("plan"))
-            .flatten()
-    })?;
-    let plan: vf_harness_proto::plan::PlanSnapshot = serde_json::from_value(plan.clone()).ok()?;
-    (!plan.items.is_empty() || plan.title.is_some() || plan.summary.is_some()).then_some(plan)
 }
 
 /// The `ask_user` calls the active run of a branch waits on, with their frozen question.

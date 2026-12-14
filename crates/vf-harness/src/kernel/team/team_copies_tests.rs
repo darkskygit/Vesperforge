@@ -13,6 +13,7 @@ use crate::ext::BoxFuture;
 use crate::kernel::model::{
     Delta, Message, Model, ModelError, ModelRequest, ModelTurn, ToolCallReq,
 };
+use crate::kernel::sessions::{SessionQuery, SessionUpdate};
 use crate::kernel::{Cursor, EventStream, HostInjection, db};
 
 /// Answers a prompt `<name>` with a write of `<name>.txt` and a shell write of `<name>-shell.txt`
@@ -307,6 +308,15 @@ async fn git_copies_and_session_worktrees_apply_fail_closed_and_clean_up() {
     assert_eq!(info.kind, vf_harness_proto::workspace::IsolationKind::Worktree);
     let clean_root = std::path::PathBuf::from(&info.root);
     assert!(clean_root.join("notes.txt").is_file());
+    let source = shared.canonicalize().unwrap();
+    let page = kernel.list_sessions(&SessionQuery::default()).unwrap();
+    let listed = page
+        .sessions
+        .iter()
+        .find(|row| row.uid == clean.session)
+        .unwrap();
+    assert_eq!(listed.source_workspace.as_deref(), source.to_str());
+    assert_eq!(listed.workspace, info.root);
     let dirty = kernel.open_isolated(shared.clone(), HostInjection::default()).await.unwrap();
     let dirty_root = std::path::PathBuf::from(kernel.session_worktree(&dirty.session).unwrap().root);
     std::fs::write(dirty_root.join("new.txt"), "x\n").unwrap();
@@ -314,15 +324,83 @@ async fn git_copies_and_session_worktrees_apply_fail_closed_and_clean_up() {
     assert_eq!(view.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["new.txt"]);
     for addr in [&clean, &dirty] {
         let update = serde_json::from_value(json!({ "expected_meta_rev": 0, "archived": true })).unwrap();
-        kernel.update_session(&addr.session, update).unwrap();
+        let row = kernel.update_session(&addr.session, update).unwrap();
+        if addr == &clean {
+            assert_eq!(row.workspace, source.to_str().unwrap());
+            assert_eq!(row.isolation, None);
+        }
     }
     assert!(!clean_root.exists());
     assert_eq!(kernel.session_worktree(&clean.session).unwrap_err().code(), "not_found");
     assert!(dirty_root.join("new.txt").is_file());
     kernel.remove_session_worktree(&dirty.session).unwrap();
     assert!(!dirty_root.exists());
+    let page = kernel
+        .list_sessions(&SessionQuery {
+            archived: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(page.sessions.len(), 2);
+    for row in page.sessions {
+        assert_eq!(row.workspace, source.to_str().unwrap());
+        assert_eq!(row.source_workspace.as_deref(), source.to_str());
+        assert_eq!(row.isolation, None);
+    }
     assert_eq!(git(&shared, &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 1);
     assert_eq!(git(&shared, &["status", "--porcelain"]), "");
+
+    kernel
+        .update_session(
+            &clean.session,
+            SessionUpdate {
+                expected_meta_rev: 1,
+                title: None,
+                archived: Some(false),
+            },
+        )
+        .unwrap();
+    let prompt = |addr| KernelCommand::Prompt {
+        addr,
+        op: OpId("continue".into()),
+        content: vec![ContentPart::Text {
+            text: "continue".into(),
+        }],
+        expected_head: None,
+        turn_key: None,
+        plan_implement: false,
+    };
+    let mut events = kernel.subscribe(&clean, Cursor::Live).unwrap();
+    assert!(
+        kernel
+            .dispatch(prompt(clean.clone()))
+            .await
+            .unwrap()
+            .run
+            .is_some()
+    );
+    assert_eq!(kernel.workspace(&clean).unwrap(), source);
+    kernel
+        .dispatch(KernelCommand::Cancel { addr: clean })
+        .await
+        .unwrap();
+    settle(&mut events).await;
+
+    std::fs::rename(&source, dir.path().join("moved")).unwrap();
+    let err = kernel.dispatch(prompt(dirty.clone())).await.unwrap_err();
+    assert_eq!(err.code(), "not_found");
+    assert_eq!(
+        err.to_string(),
+        format!("source workspace {} is unavailable", source.display())
+    );
+    let page = kernel
+        .list_sessions(&SessionQuery {
+            archived: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(page.sessions[0].uid, dirty.session);
+    assert_eq!(page.sessions[0].meta_rev, 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -745,6 +745,8 @@ pub struct TeamListing {
     pub id: i64,
     pub members: u64,
     #[serde(default)]
+    pub running_members: u32,
+    #[serde(default)]
     pub last_from: Option<String>,
 }
 
@@ -753,6 +755,8 @@ pub struct TeamListing {
 pub struct SessionSummary {
     pub uid: String,
     pub workspace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_workspace: Option<String>,
     /// The title the session has, else the start of its first user message, else empty.
     pub title: String,
     pub archived: bool,
@@ -760,6 +764,10 @@ pub struct SessionSummary {
     pub branch_count: u64,
     pub preview: String,
     pub status: SessionStatus,
+    #[serde(default)]
+    pub running_jobs: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_started_ms: Option<i64>,
     pub updated_ms: i64,
     #[serde(default)]
     pub team: Option<TeamListing>,
@@ -771,6 +779,8 @@ pub struct SessionSummary {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionPage {
     pub sessions: Vec<SessionSummary>,
+    #[serde(default)]
+    pub archived_count: u64,
     #[serde(default)]
     pub next: Option<String>,
 }
@@ -4490,6 +4500,24 @@ pub fn format_fingerprint_16(hex: &str) -> String {
 mod tests {
     use super::*;
     use vf_harness_proto::view::ViewSpec;
+
+    #[test]
+    fn session_list_accepts_pages_from_older_hosts() {
+        let page: SessionPage = serde_json::from_value(json!({
+            "sessions": [{
+                "uid": "lead", "workspace": "/repo", "title": "Release", "archived": false,
+                "meta_rev": 0, "branch_count": 1, "preview": "", "status": "idle", "updated_ms": 1,
+                "team": {"id": 1, "members": 2}
+            }]
+        }))
+        .unwrap();
+        let row = &page.sessions[0];
+        assert_eq!(page.archived_count, 0);
+        assert_eq!(row.source_workspace, None);
+        assert_eq!(row.running_jobs, 0);
+        assert_eq!(row.run_started_ms, None);
+        assert_eq!(row.team.as_ref().unwrap().running_members, 0);
+    }
 
     #[test]
     fn host_intents_keep_the_exact_command_and_original_input() {

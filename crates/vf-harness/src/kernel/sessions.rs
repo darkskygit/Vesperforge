@@ -6,6 +6,7 @@
 //! view fails and the view refreshes instead of overwriting it.
 
 use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -44,7 +45,7 @@ const GENERATED_TITLE_CHARS: usize = 80;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionStatus {
-    /// A tool call waits for an approval.
+    /// A tool call, team post or plan waits for the person.
     AsksYou,
     Running,
     /// The last run failed.
@@ -57,6 +58,9 @@ pub enum SessionStatus {
 pub struct SessionSummary {
     pub uid: String,
     pub workspace: String,
+    /// Where the session's own isolated workspace came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_workspace: Option<String>,
     /// The title a person set, else the start of the first user message, else empty.
     pub title: String,
     pub archived: bool,
@@ -65,6 +69,11 @@ pub struct SessionSummary {
     /// The latest user or assistant text on the active branch.
     pub preview: String,
     pub status: SessionStatus,
+    #[serde(default)]
+    pub running_jobs: u32,
+    /// Start time of the newest run that is still running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_started_ms: Option<i64>,
     /// The last time a branch of the session moved. Titles and archiving never change it.
     pub updated_ms: i64,
     /// The team the row stands for, when the session leads one.
@@ -81,6 +90,8 @@ pub struct SessionSummary {
 pub struct TeamListing {
     pub id: i64,
     pub members: u64,
+    #[serde(default)]
+    pub running_members: u32,
     /// The member session that wrote the post in the preview, or `None` for a person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_from: Option<String>,
@@ -90,6 +101,9 @@ pub struct TeamListing {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionPage {
     pub sessions: Vec<SessionSummary>,
+    /// Total archived rows across all pages of the session list.
+    #[serde(default)]
+    pub archived_count: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
 }
@@ -153,7 +167,14 @@ fn summary_sql(filter: &str) -> String {
                  END,
                  (SELECT b.head_node_id FROM branch b WHERE b.session_id = s.id AND b.id = s.active_branch),
                  t.id AS team_id,
-                 (SELECT COUNT(*) FROM member m WHERE m.team_id = t.id)
+                 (SELECT COUNT(*) FROM member m WHERE m.team_id = t.id),
+                 s.source_workspace,
+                 (SELECT r.started_ms FROM run r WHERE r.session_id IN ({COVERED})
+                     AND r.status = 'running' ORDER BY r.id DESC LIMIT 1),
+                 (SELECT COUNT(*) FROM member m WHERE m.team_id = t.id AND m.status = 'active'
+                     AND EXISTS (SELECT 1 FROM run r WHERE r.session_id = m.session_id
+                         AND r.status = 'running')),
+                 s.active_branch
              FROM session s LEFT JOIN team t ON t.lead_session_id = s.id WHERE {LISTED}
          ) {filter}",
         active = super::ACTIVE,
@@ -248,6 +269,7 @@ fn first_user_text(conn: &Connection, session: i64) -> Result<String, KernelErro
 
 /// Reads the rows `sql` selects, with its parameters, as summaries and their session IDs.
 fn summaries(
+    kernel: &SessionKernel,
     conn: &Connection,
     sql: &str,
     params: impl rusqlite::Params,
@@ -268,6 +290,10 @@ fn summaries(
                 row.get::<_, Option<i64>>(9)?,
                 row.get::<_, Option<i64>>(10)?,
                 row.get::<_, i64>(11)?,
+                row.get::<_, Option<String>>(12)?,
+                row.get::<_, Option<i64>>(13)?,
+                row.get::<_, u32>(14)?,
+                row.get::<_, String>(15)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -286,6 +312,10 @@ fn summaries(
                 head,
                 team,
                 members,
+                source_workspace,
+                run_started_ms,
+                running_members,
+                active_branch,
             )| {
                 let title = match team {
                     _ if !title.is_empty() => title,
@@ -298,6 +328,7 @@ fn summaries(
                         let listing = TeamListing {
                             id: team,
                             members: members.max(0) as u64,
+                            running_members,
                             last_from,
                         };
                         (preview, Some(listing))
@@ -308,6 +339,13 @@ fn summaries(
                     "asks_you" => SessionStatus::AsksYou,
                     "running" => SessionStatus::Running,
                     "failed" => SessionStatus::Failed,
+                    _ if !archived
+                        && team.is_none()
+                        && kernel.plan_mode(conn, id)?
+                        && tree::branch_has_pending_plan(conn, &active_branch, head)? =>
+                    {
+                        SessionStatus::AsksYou
+                    }
                     _ => SessionStatus::Idle,
                 };
                 Ok((
@@ -315,12 +353,15 @@ fn summaries(
                     SessionSummary {
                         uid,
                         workspace,
+                        source_workspace,
                         title,
                         archived,
                         meta_rev: meta_rev.max(0) as u64,
                         branch_count: branches.max(0) as u64,
                         preview,
                         status,
+                        running_jobs: 0,
+                        run_started_ms,
                         updated_ms,
                         team,
                         isolation: None,
@@ -371,7 +412,7 @@ pub(super) fn names_itself(conn: &Connection, session: i64) -> Result<bool, Kern
     )?)
 }
 
-fn session_patch(
+pub(super) fn session_patch(
     tx: &Transaction<'_>,
     session: i64,
     addr: &SessionAddr,
@@ -715,10 +756,20 @@ impl SessionKernel {
              ORDER BY updated_ms DESC, id DESC LIMIT ?4",
         );
         let mut page = self.with_db(|conn| {
+            let tx = conn.transaction()?;
             let mut rows = summaries(
-                conn,
+                self,
+                &tx,
                 &sql,
                 params![query.archived, time, id, limit as i64 + 1],
+            )?;
+            let archived_count = tx.query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM session s LEFT JOIN team t ON t.lead_session_id = s.id
+                    WHERE {LISTED} AND s.archived = 1"
+                ),
+                [],
+                |row| row.get::<_, i64>(0),
             )?;
             let next = (rows.len() > limit).then(|| {
                 rows.truncate(limit);
@@ -727,6 +778,7 @@ impl SessionKernel {
             });
             Ok(SessionPage {
                 sessions: rows.into_iter().map(|(_, summary)| summary).collect(),
+                archived_count: archived_count as u64,
                 next,
             })
         })?;
@@ -750,7 +802,7 @@ impl SessionKernel {
             ));
         }
         let title = update.title.as_deref().map(checked_title).transpose()?;
-        let (summary, envs) = self.write(|tx| {
+        let (mut summary, envs) = self.write(|tx| {
             let session = super::tree::session(tx, uid)?;
             // A person renames a team through the row of its lead. No team session is archived.
             if update.archived.is_some() || !team::leads(tx, session.id)? {
@@ -791,7 +843,7 @@ impl SessionKernel {
                 params![session.id, title, update.archived],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            let mut rows = summaries(tx, &summary_sql("WHERE id = ?1"), [session.id])?;
+            let mut rows = summaries(self, tx, &summary_sql("WHERE id = ?1"), [session.id])?;
             let summary = rows
                 .pop()
                 .map(|(_, summary)| summary)
@@ -819,13 +871,14 @@ impl SessionKernel {
             )?;
             Ok((summary, vec![env]))
         })?;
-        self.emit(envs);
-        if update.archived == Some(true) {
+        if update.archived == Some(true)
             // The archive has committed. A worktree that stays only costs disk and the person
             // can still remove it.
-            let _ = self.reclaim_clean_worktree(uid);
+            && let Ok(Some(workspace)) = self.reclaim_clean_worktree(uid)
+        {
+            summary.workspace = workspace;
         }
-        let mut summary = summary;
+        self.emit(envs);
         summary.isolation = self.isolation_of(uid)?.map(|record| record.kind);
         Ok(summary)
     }
@@ -913,6 +966,77 @@ impl SessionKernel {
 /// uid.
 const WORKTREES: &str = "worktrees";
 
+/// Saves the source from surviving worktrees made before sessions stored it.
+pub(super) fn backfill_source_workspaces(
+    conn: &mut Connection,
+    data_dir: &Path,
+) -> Result<(), KernelError> {
+    let entries = match fs::read_dir(data_dir.join(WORKTREES)) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    let mut records = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let uid = entry.file_name().to_string_lossy().into_owned();
+        if !entry.file_type()?.is_dir() || uuid::Uuid::parse_str(&uid).is_err() {
+            continue;
+        }
+        match workspace_git::record(&entry.path()) {
+            Ok(Some(record)) => records.push((uid, record)),
+            Ok(None) => {}
+            Err(err) => eprintln!("vf-harness: could not read isolation for session {uid}: {err}"),
+        }
+    }
+    if records.is_empty() {
+        return Ok(());
+    }
+    super::db::write_tx(conn, |tx| {
+        let mut update = tx.prepare_cached(
+            "UPDATE session SET source_workspace = ?2
+             WHERE uid = ?1 AND source_workspace IS NULL AND workspace_root = ?3",
+        )?;
+        for (uid, record) in records {
+            update.execute(params![
+                uid,
+                record.source.to_string_lossy(),
+                record.root.to_string_lossy(),
+            ])?;
+        }
+        Ok(())
+    })
+}
+
+/// Check for a live run while holding the same write lock as Prompt.
+fn worktree_removal_state(conn: &Connection, uid: &str) -> Result<(bool, bool), KernelError> {
+    conn.query_row(
+        &format!(
+            "SELECT s.archived, EXISTS (SELECT 1 FROM run r WHERE r.session_id = s.id AND r.{LIVE})
+             FROM session s WHERE s.uid = ?1"
+        ),
+        [uid],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()?
+    .ok_or_else(|| KernelError::NotFound(format!("session {uid}")))
+}
+
+fn remove_worktree_in_tx(
+    tx: &Transaction<'_>,
+    uid: &str,
+    dir: &Path,
+) -> Result<String, KernelError> {
+    let workspace = tx.query_row(
+        "UPDATE session SET workspace_root = COALESCE(source_workspace, workspace_root)
+         WHERE uid = ?1 RETURNING workspace_root",
+        [uid],
+        |row| row.get(0),
+    )?;
+    workspace_git::remove(dir)?;
+    Ok(workspace)
+}
+
 impl SessionKernel {
     fn worktree_dir(&self, uid: &str) -> Result<PathBuf, KernelError> {
         uuid::Uuid::parse_str(uid)
@@ -966,7 +1090,10 @@ impl SessionKernel {
         .flatten();
         drop(lease);
         let record = made?;
-        match self.open_as(uid, record.root, host, None).await {
+        match self
+            .open_as(uid, record.root, Some(&record.source), host, None)
+            .await
+        {
             Ok((addr, _)) => Ok(addr),
             Err(err) => {
                 let _ = workspace_git::remove(&dir);
@@ -987,33 +1114,23 @@ impl SessionKernel {
     /// the repository. It fails while a run is active in the session. A team copy leaves with
     /// its member instead.
     pub fn remove_session_worktree(&self, uid: &str) -> Result<(), KernelError> {
-        let busy: Option<bool> = self.with_db(|conn| {
-            Ok(conn
-                .query_row(
-                    &format!(
-                        "SELECT EXISTS (SELECT 1 FROM run r WHERE r.session_id = s.id AND r.{LIVE})
-                         FROM session s WHERE s.uid = ?1"
-                    ),
-                    [uid],
-                    |row| row.get(0),
-                )
-                .optional()?)
-        })?;
-        match busy {
-            None => return Err(KernelError::NotFound(format!("session {uid}"))),
-            Some(true) => {
+        self.write(|tx| {
+            let (_, busy) = worktree_removal_state(tx, uid)?;
+            if busy {
                 return Err(KernelError::Rejected {
                     code: "run_active",
                     message: "a run is active in this session",
                 });
             }
-            Some(false) => {}
-        }
-        let dir = self.worktree_dir(uid)?;
-        if workspace_git::record(&dir)?.is_none() {
-            return Err(KernelError::NotFound(format!("session {uid} has no worktree")));
-        }
-        workspace_git::remove(&dir)
+            let dir = self.worktree_dir(uid)?;
+            if workspace_git::record(&dir)?.is_none() {
+                return Err(KernelError::NotFound(format!(
+                    "session {uid} has no worktree"
+                )));
+            }
+            remove_worktree_in_tx(tx, uid, &dir)?;
+            Ok(())
+        })
     }
 
     /// Applies the patch of the own isolated workspace of session `uid` to the workspace it was
@@ -1460,22 +1577,28 @@ impl SessionKernel {
     }
 
     /// Removes the own Git worktree of `uid` when nothing in it differs from its base.
-    fn reclaim_clean_worktree(&self, uid: &str) -> Result<(), KernelError> {
+    fn reclaim_clean_worktree(&self, uid: &str) -> Result<Option<String>, KernelError> {
         let Ok(dir) = self.worktree_dir(uid) else {
-            return Ok(());
+            return Ok(None);
         };
-        let Some(record) = workspace_git::record(&dir)? else {
-            return Ok(());
-        };
-        if record.kind != IsolationKind::Worktree {
-            return Ok(());
-        }
-        let clean = workspace_git::changed_files(&record.root, record.base.as_deref())?
-            .is_some_and(|files| files.is_empty());
-        if clean {
-            workspace_git::remove(&dir)?;
-        }
-        Ok(())
+        self.write(|tx| {
+            let (archived, busy) = worktree_removal_state(tx, uid)?;
+            if !archived || busy {
+                return Ok(None);
+            }
+            let Some(record) = workspace_git::record(&dir)? else {
+                return Ok(None);
+            };
+            if record.kind != IsolationKind::Worktree {
+                return Ok(None);
+            }
+            let clean = workspace_git::changed_files(&record.root, record.base.as_deref())?
+                .is_some_and(|files| files.is_empty());
+            if !clean {
+                return Ok(None);
+            }
+            remove_worktree_in_tx(tx, uid, &dir).map(Some)
+        })
     }
 }
 

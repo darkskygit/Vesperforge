@@ -10,16 +10,20 @@ use super::{KernelError, UsageView, WindowSource, db};
 pub(crate) struct SessionRow {
     pub id: i64,
     pub workspace_root: String,
+    pub source_workspace: Option<String>,
+    pub archived: bool,
 }
 
 pub(crate) fn session(conn: &Connection, uid: &str) -> Result<SessionRow, KernelError> {
     conn.query_row(
-        "SELECT id, workspace_root FROM session WHERE uid = ?1",
+        "SELECT id, workspace_root, source_workspace, archived FROM session WHERE uid = ?1",
         [uid],
         |row| {
             Ok(SessionRow {
                 id: row.get(0)?,
                 workspace_root: row.get(1)?,
+                source_workspace: row.get(2)?,
+                archived: row.get(3)?,
             })
         },
     )
@@ -289,6 +293,62 @@ pub(crate) fn path(
         attach_blobs(conn, node)?;
     }
     Ok(nodes)
+}
+
+/// The latest successful plan receipt on the path to `head`. A clear masks older plans.
+pub(super) fn branch_plan(
+    conn: &Connection,
+    head: Option<i64>,
+) -> Result<Option<vf_harness_proto::plan::PlanSnapshot>, KernelError> {
+    let Some(head) = head else {
+        return Ok(None);
+    };
+    let plan: Option<String> = conn
+        .prepare_cached(
+            "WITH RECURSIVE up(id, parent_id) AS (
+                 SELECT id, parent_id FROM node WHERE id = ?1
+                 UNION ALL
+                 SELECT n.id, n.parent_id FROM node n JOIN up ON n.id = up.parent_id
+             )
+             SELECT n.meta_json -> '$.plan' FROM up JOIN node n ON n.id = up.id
+             WHERE n.kind = 'tool_result' AND json_valid(n.meta_json)
+                 AND json_extract(n.meta_json, '$.tool') = ?2
+                 AND json_type(n.meta_json, '$.is_error') IS NOT 'true'
+                 AND json_type(n.meta_json, '$.plan') IS NOT NULL
+             ORDER BY n.id DESC LIMIT 1",
+        )?
+        .query_row(
+            params![head, crate::builtin::plan_tools::UPDATE_PLAN],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(plan
+        .and_then(|plan| serde_json::from_str::<vf_harness_proto::plan::PlanSnapshot>(&plan).ok())
+        .filter(|plan| !plan.items.is_empty() || plan.title.is_some() || plan.summary.is_some()))
+}
+
+/// A ready plan stays pending on the branch that made it until the next user message.
+pub(super) fn branch_has_pending_plan(
+    conn: &Connection,
+    branch_id: &str,
+    head: Option<i64>,
+) -> Result<bool, KernelError> {
+    let Some(head) = head else {
+        return Ok(false);
+    };
+    let Some(plan) = branch_plan(conn, Some(head))?
+        .filter(|plan| plan.ready_to_implement && plan.branch_id == branch_id)
+    else {
+        return Ok(false);
+    };
+    let path = path_kinds(conn, head)?;
+    Ok(path
+        .binary_search_by_key(&plan.updated_node_id, |(id, _)| *id)
+        .is_ok_and(|receipt| {
+            path[receipt + 1..]
+                .iter()
+                .all(|(_, kind)| *kind != NodeKind::User)
+        }))
 }
 
 /// Ids and kinds of every node from the root to `head`, oldest first. It reads no node body.

@@ -9,8 +9,9 @@ use vf_harness::ext::{BoxFuture, Registry};
 use vf_harness::front::web::router;
 use vf_harness::kernel::model::{Delta, Model, ModelError, ModelRequest, ModelTurn};
 use vf_harness::kernel::sessions::{SessionQuery, SessionStatus, SessionSummary, TeamListing};
-use vf_harness::kernel::{HostInjection, KernelConfig, SessionKernel, db};
-use vf_harness_proto::tree::SessionAddr;
+use vf_harness::kernel::{Cursor, HostInjection, KernelConfig, SessionKernel, db};
+use vf_harness_proto::events::{ContentPart, KernelCommand, RunPhase, ServerEvent};
+use vf_harness_proto::tree::{OpId, SessionAddr};
 use vf_harness_proto::workspace::IsolationKind;
 
 struct Idle;
@@ -344,6 +345,139 @@ async fn archive_refuses_an_active_run_and_moves_the_row() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prompt_restores_archived_session_and_reports_its_run_start() {
+    let f = Fixture::new().await;
+    let addr = f.open("archived", 2_000).await;
+    let other = f.open("also archived", 1_000).await;
+    for session in [&addr, &other] {
+        assert_eq!(
+            f.patch(session, json!({"expected_meta_rev": 0, "archived": true}))
+                .await
+                .0,
+            200,
+        );
+    }
+    let (_, active) = f.get("").await;
+    assert_eq!(active["archived_count"], 2);
+    assert_eq!(active["sessions"], json!([]));
+    let (_, archived) = f.get("?archived=true&limit=1").await;
+    assert_eq!(archived["archived_count"], 2);
+    assert_eq!(archived["sessions"].as_array().unwrap().len(), 1);
+    let after = archived["next"].as_str().unwrap();
+    let (_, next) = f
+        .get(&format!("?archived=true&limit=1&after={after}"))
+        .await;
+    assert_eq!(next["archived_count"], 2);
+    assert_eq!(next["sessions"][0]["uid"], other.session);
+
+    let mut events = f.kernel.subscribe(&addr, Cursor::Live).unwrap();
+    let prompt = KernelCommand::Prompt {
+        addr: addr.clone(),
+        op: OpId("resume".into()),
+        content: vec![ContentPart::Text {
+            text: "Continue".into(),
+        }],
+        expected_head: None,
+        turn_key: None,
+        plan_implement: false,
+    };
+    let ack = f.kernel.dispatch(prompt.clone()).await.unwrap();
+    let run = ack.run.unwrap();
+    let event = events.next().await.unwrap();
+    assert!(
+        matches!(
+            event.ev,
+            ServerEvent::DocPatch { ref scope, ref key, ref value, ref session_uid, .. }
+                if scope == "session_meta" && key.as_deref() == Some("archived")
+                    && *value == json!(false) && *session_uid == addr.session
+        ),
+        "{event:?}"
+    );
+
+    let started_ms = f.write(|tx| {
+        Ok(tx.query_row(
+            "UPDATE run SET updated_ms = started_ms + 1 WHERE id = ?1 RETURNING started_ms",
+            [run],
+            |row| row.get::<_, i64>(0),
+        )?)
+    });
+    assert!(f.kernel.dispatch(prompt).await.unwrap().duplicate);
+    let (_, active) = f.get("").await;
+    assert_eq!(active["archived_count"], 1);
+    let row = &active["sessions"][0];
+    assert_eq!(row["uid"], addr.session);
+    assert_eq!(row["archived"], false);
+    assert_eq!(row["meta_rev"], 2);
+    assert_eq!(row["status"], "running");
+    assert_eq!(row["running_jobs"], 0);
+    assert_eq!(row["run_started_ms"], started_ms);
+
+    f.kernel
+        .dispatch(KernelCommand::Cancel { addr })
+        .await
+        .unwrap();
+    loop {
+        let event = events.next().await.unwrap();
+        if matches!(
+            event.ev,
+            ServerEvent::RunState {
+                phase: RunPhase::Aborted,
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+    assert_eq!(f.list(false)[0].run_started_ms, None);
+}
+
+#[tokio::test]
+async fn team_counts_running_members_once_each() {
+    let f = Fixture::new().await;
+    let lead = f.open("lead", 3_000).await;
+    let member = f.open("member", 2_000).await;
+    let parked = f.open("parked", 1_000).await;
+    let (lead_id, member_id, parked_id) = (f.id(&lead), f.id(&member), f.id(&parked));
+    f.write(|tx| {
+        tx.execute(
+            "INSERT INTO team (id, lead_session_id, preset, budget)
+             VALUES (1, ?1, 'workspace_write', '{}')",
+            [lead_id],
+        )?;
+        tx.execute(
+            "INSERT INTO member (session_id, team_id) VALUES (?1, 1), (?2, 1), (?3, 1)",
+            params![lead_id, member_id, parked_id],
+        )?;
+        tx.execute(
+            "INSERT INTO run (session_id, branch_id, owner, epoch, status, started_ms, updated_ms, lock_protocol)
+             VALUES (?1, 'main', 'fixture', 1, 'running', 10, 100, ?4),
+                    (?2, 'main', 'fixture', 1, 'running', 20, 200, ?4),
+                    (?2, 'side', 'fixture', 1, 'running', 30, 300, ?4),
+                    (?3, 'main', 'fixture', 1, 'parked', 40, 400, ?4)",
+            params![lead_id, member_id, parked_id, db::WRITE_LOCK_PROTOCOL],
+        )?;
+        Ok(())
+    });
+    let rows = f.list(false);
+    assert_eq!(uids(&rows), [lead.session.as_str()]);
+    let team = rows[0].team.as_ref().unwrap();
+    assert_eq!(team.members, 3);
+    assert_eq!(team.running_members, 2);
+    assert_eq!(rows[0].run_started_ms, Some(30));
+
+    f.write(|tx| {
+        tx.execute(
+            "UPDATE run SET status = 'done' WHERE session_id = ?1",
+            [member_id],
+        )?;
+        Ok(())
+    });
+    let rows = f.list(false);
+    assert_eq!(rows[0].team.as_ref().unwrap().running_members, 1);
+    assert_eq!(rows[0].run_started_ms, Some(10));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn patch_takes_only_metadata_and_folds_team_members() {
     let f = Fixture::new().await;
     let fine = f.open("fine", 3_000).await;
@@ -471,21 +605,66 @@ async fn titles_from_an_older_build_count_as_set_by_a_person() {
     assert_eq!(again.title_source(&addr("titled")), "user");
 }
 
+#[tokio::test]
+async fn startup_backfills_legacy_worktree_sources() {
+    let data = tempfile::tempdir().unwrap();
+    let conn = db::open(&data.path().join("harness.sqlite")).unwrap();
+    conn.execute_batch(LEGACY_SESSION).unwrap();
+    let uid = uuid::Uuid::now_v7().to_string();
+    let record_dir = data.path().join("worktrees").join(&uid);
+    let worktree = record_dir.join("root");
+    let source = data.path().join("repo");
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        record_dir.join("isolation.json"),
+        json!({"kind": "worktree", "source": source, "root": worktree}).to_string(),
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session (uid, workspace_root, created_ms) VALUES (?1, ?2, 1)",
+        params![uid, worktree.to_string_lossy()],
+    )
+    .unwrap();
+    drop(conn);
+
+    let f = Fixture::on(data).await;
+    let rows = f.list(false);
+    assert_eq!(rows[0].uid, uid);
+    assert_eq!(rows[0].source_workspace.as_deref(), source.to_str());
+    f.write(|tx| {
+        tx.execute(
+            "UPDATE session SET source_workspace = '/saved' WHERE uid = ?1",
+            [&uid],
+        )?;
+        Ok(())
+    });
+    let again = Fixture::on(f.data).await;
+    assert_eq!(
+        again.list(false)[0].source_workspace.as_deref(),
+        Some("/saved")
+    );
+}
+
 #[test]
 fn every_listed_field_reaches_the_wire() {
     let row = SessionSummary {
         uid: "s".into(),
         workspace: "/w".into(),
+        source_workspace: Some("/source".into()),
         title: "t".into(),
         archived: false,
         meta_rev: 2,
         branch_count: 1,
         preview: "p".into(),
         status: SessionStatus::AsksYou,
+        running_jobs: 0,
+        run_started_ms: Some(7),
         updated_ms: 9,
         team: Some(TeamListing {
             id: 4,
             members: 2,
+            running_members: 1,
             last_from: Some("m".into()),
         }),
         isolation: Some(IsolationKind::Worktree),
@@ -493,9 +672,11 @@ fn every_listed_field_reaches_the_wire() {
     let wire = serde_json::to_value(&row).unwrap();
     assert_eq!(
         wire,
-        json!({"uid": "s", "workspace": "/w", "title": "t", "archived": false, "meta_rev": 2,
-            "branch_count": 1, "preview": "p", "status": "asks_you", "updated_ms": 9,
-            "team": {"id": 4, "members": 2, "last_from": "m"}, "isolation": "worktree"})
+        json!({"uid": "s", "workspace": "/w", "source_workspace": "/source", "title": "t",
+            "archived": false, "meta_rev": 2, "branch_count": 1, "preview": "p", "status": "asks_you",
+            "running_jobs": 0, "run_started_ms": 7, "updated_ms": 9,
+            "team": {"id": 4, "members": 2, "running_members": 1, "last_from": "m"},
+            "isolation": "worktree"})
     );
 }
 
