@@ -419,6 +419,7 @@ fn spawn(
             selection: parent.selection.clone(),
             interactive: false,
             inherited_guards,
+            max_model_calls: None,
         };
         let input = (NodeKind::Inject, None, None, None, prompt, None);
         append_chain(tx, &child, &start, vec![input], &[], &mut envs)?;

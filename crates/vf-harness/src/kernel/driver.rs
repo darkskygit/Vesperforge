@@ -73,6 +73,8 @@ pub(crate) struct RunStart {
     pub selection: Option<ModelSelection>,
     pub interactive: bool,
     pub inherited_guards: Vec<crate::ext::Contribution>,
+    /// The model call limit of a root run whose host asked for one.
+    pub max_model_calls: Option<std::num::NonZeroUsize>,
 }
 
 const ROLLBACK_BUSY: &str = "a file rollback is active for this target";
@@ -486,6 +488,7 @@ async fn pin_driver(
                 provider,
             }) as Arc<dyn LoopDriver>)
         });
+    let budget = budget.or_else(|| start.max_model_calls.map(RunBudget::with_model_calls));
     Ok(match budget {
         Some(budget) => Driver::with_budget(snap.core_driver(), alternate, budget),
         None => Driver::new(snap.core_driver(), alternate),
@@ -3669,6 +3672,7 @@ mod tests {
             selection: None,
             interactive: true,
             inherited_guards: Vec::new(),
+            max_model_calls: None,
         };
         // Another process holds the write lock. A step with no setting to land only reads, so
         // it neither waits for the lock nor fails with a busy database.

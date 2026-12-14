@@ -1,6 +1,7 @@
-//! `vesperforge-harness`: one binary, three modes.
+//! `vesperforge-harness`: one binary, four modes.
 //!
-//! `serve` runs the HTTP front end, `acp` the stdio front end and `js-worker` the plugin worker.
+//! `serve` runs the HTTP front end, `acp` the stdio front end, `run` one headless prompt and
+//! `js-worker` the plugin worker.
 //! Stdout belongs to the protocol of the mode. Logs go to stderr.
 
 use std::ffi::OsString;
@@ -9,6 +10,7 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use vf_harness::builtin::{
@@ -17,17 +19,20 @@ use vf_harness::builtin::{
     llm::AdapterModel,
     mcp::{McpConfig, McpHandle},
 };
+use vf_harness::front::cli::{self, Target};
 use vf_harness::front::web::AccessToken;
+use vf_harness::kernel::model::Effort;
 use vf_harness::kernel::{KernelConfig, Secret, SessionKernel};
 
 const USAGE: &str = "usage: vesperforge-harness <serve | acp | js-worker> [options]
+       vesperforge-harness run [options] [--] [PROMPT]
        vesperforge-harness --version
 
-serve and acp options:
+serve, acp and run options:
   --data-dir DIR            database and lock directory (default ~/.vesperforge/state/harness)
   --mcp-config FILE         trusted MCP configuration (default ~/.vesperforge/mcp.json)
   --base-url URL            model endpoint (default http://127.0.0.1:8080/v1)
-  --model NAME              model ID (optional, repeat for pinned selectable IDs)
+  --model NAME              model ID (optional, repeat for pinned selectable IDs, once for run)
   --protocol NAME           responses, chat, anthropic or gemini (default responses)
   --permission-mode MODE    plan, ask, sandbox-auto or full-access (default sandbox-auto)
   --streams N               model steps of team runs that run at once, shared fairly between
@@ -40,6 +45,18 @@ serve options:
   --default-workspace DIR   fallback workspace directory (default ~/.vesperforge/workspace)
   --service                 always use --default-workspace for default session cwd
 
+run options:
+  -C, --workspace DIR       workspace directory (default the current directory)
+  --effort LEVEL            reasoning effort of the model
+  --resume SESSION          continue the session <uid> or the branch <uid>_<branch>
+  --continue                continue the latest session of the workspace
+  --format FORMAT           text or json (default text)
+  --max-turns N             model calls of the run, 1 to 256
+  --timeout SECS            cancel the run after SECS seconds
+
+run reads PROMPT from stdin when PROMPT is - or absent and stdin is not a terminal. It exits
+with 0 when done, 1 on failure, 2 on bad input, 3 when a call needs approval, 4 at --max-turns,
+124 at --timeout and 130 or 143 on SIGINT or SIGTERM.
 js-worker --timeout-ms MS [--max-interrupt-polls N] -- ENTRY runs a classic plugin script over stdio JSON-RPC.
 acp speaks the Agent Client Protocol on stdin and stdout.
 The model API key is read from VF_HARNESS_API_KEY.
@@ -57,8 +74,9 @@ fn main() -> ExitCode {
     };
     let rest: Vec<OsString> = args.collect();
     match mode.to_str() {
-        Some(name @ ("serve" | "acp")) => match Args::parse(rest, name == "serve") {
+        Some(name @ ("serve" | "acp" | "run")) => match Args::parse(rest, name) {
             Ok(args) if name == "serve" => serve(args),
+            Ok(args) if name == "run" => run(args),
             Ok(args) => acp(args),
             Err(msg) => {
                 eprintln!("vesperforge-harness {name}: {msg}\n\n{USAGE}");
@@ -163,10 +181,13 @@ struct Args {
     permission: PermissionMode,
     streams: Option<NonZeroUsize>,
     mcp: McpConfig,
+    run: cli::RunArgs,
+    prompt: Option<String>,
 }
 
 impl Args {
-    fn parse(args: Vec<OsString>, serve: bool) -> Result<Self, String> {
+    fn parse(args: Vec<OsString>, mode: &str) -> Result<Self, String> {
+        let (serve, run) = (mode == "serve", mode == "run");
         let mut listen = "127.0.0.1:7878".to_owned();
         let mut web_dir = None;
         let mut data_dir = None;
@@ -178,6 +199,7 @@ impl Args {
         let mut permission = PermissionMode::SandboxAuto;
         let mut streams = None;
         let mut mcp_config = None;
+        let (mut cli, mut prompt) = (cli::RunArgs::default(), None);
         let mut iter = args.into_iter();
         while let Some(flag) = iter.next() {
             let flag = flag
@@ -203,6 +225,9 @@ impl Args {
                 }
                 "--mcp-config" => mcp_config = Some(PathBuf::from(value()?)),
                 "--base-url" => base_url = Some(value()?),
+                "--model" if run && !models.is_empty() => {
+                    return Err("--model may appear once with run".to_owned());
+                }
                 "--model" => {
                     let model = iter
                         .next()
@@ -216,6 +241,48 @@ impl Args {
                     let name = value()?;
                     permission = PermissionMode::parse(&name)
                         .ok_or_else(|| format!("unknown permission mode {name}"))?;
+                    cli.permission = Some(permission);
+                }
+                "-C" | "--workspace" if run => {
+                    let dir = vf_harness::kernel::home::expand_tilde(&PathBuf::from(value()?))?;
+                    cli.workspace = Some(dir);
+                }
+                "--effort" if run => {
+                    let name = value()?;
+                    cli.effort = Some(Effort::parse(&name).ok_or(format!("unknown effort {name}"))?);
+                }
+                "--resume" | "--continue" if run && !matches!(cli.target, Target::New) => {
+                    return Err("--resume and --continue exclude each other".to_owned());
+                }
+                "--resume" if run => cli.target = Target::Resume(value()?),
+                "--continue" if run => cli.target = Target::Continue,
+                "--format" if run => {
+                    cli.json = match value()?.as_str() {
+                        "text" => false,
+                        "json" => true,
+                        other => return Err(format!("unknown format {other}")),
+                    };
+                }
+                "--max-turns" if run => {
+                    let n = value()?.parse::<NonZeroUsize>().ok().filter(|n| n.get() <= 256);
+                    cli.max_turns = Some(n.ok_or("--max-turns needs a count from 1 to 256")?);
+                }
+                "--timeout" if run => {
+                    let secs = value()?.parse::<u64>().ok().filter(|&s| s >= 1);
+                    let secs = secs.ok_or("--timeout needs whole seconds of at least 1")?;
+                    cli.timeout = Some(Duration::from_secs(secs));
+                }
+                "--" if run => {
+                    let text = iter.next().ok_or("-- needs a PROMPT")?;
+                    let text = text.into_string().map_err(|_| "PROMPT must be valid UTF-8")?;
+                    if prompt.replace(text).is_some() || iter.next().is_some() {
+                        return Err("run takes one PROMPT".to_owned());
+                    }
+                }
+                text if run && (text == "-" || !text.starts_with('-')) => {
+                    if prompt.replace(text.to_owned()).is_some() {
+                        return Err("run takes one PROMPT".to_owned());
+                    }
                 }
                 "--streams" => {
                     streams = Some(
@@ -238,6 +305,7 @@ impl Args {
         if models.is_empty() && matches!(protocol.as_str(), "anthropic" | "gemini") {
             return Err("--model is required for anthropic and gemini protocols".to_owned());
         }
+        let model = models.first().cloned();
         Ok(Self {
             listen,
             web_dir,
@@ -251,6 +319,11 @@ impl Args {
             permission,
             streams,
             mcp: McpConfig::load(mcp_config.as_deref())?,
+            run: cli::RunArgs {
+                model: model.filter(|_| run),
+                ..cli
+            },
+            prompt,
         })
     }
 
@@ -390,6 +463,61 @@ fn acp(args: Args) -> ExitCode {
     code
 }
 
+/// Runs one prompt without a person.
+fn run(mut args: Args) -> ExitCode {
+    let prompt = match cli::read_prompt(args.prompt.take()) {
+        Ok(prompt) => prompt,
+        Err(msg) => {
+            eprintln!("vesperforge-harness run: {msg}");
+            return ExitCode::from(2);
+        }
+    };
+    let Some(runtime) = runtime("run") else {
+        return ExitCode::FAILURE;
+    };
+    let run = cli::RunArgs { prompt, ..std::mem::take(&mut args.run) };
+    runtime.block_on(async move {
+        let started = match shutdown() {
+            Ok(shutdown) => args.kernel().await.map(|(kernel, mcp, ..)| (shutdown, kernel, mcp)),
+            Err(err) => Err(format!("signals: {err}")),
+        };
+        match started {
+            Ok((shutdown, kernel, mcp)) => {
+                let (out, err) = (tokio::io::stdout(), tokio::io::stderr());
+                let code = cli::run(kernel, run, out, err, shutdown).await;
+                mcp.shutdown().await;
+                ExitCode::from(code)
+            }
+            Err(msg) => {
+                eprintln!("vesperforge-harness run: {msg}");
+                ExitCode::FAILURE
+            }
+        }
+    })
+}
+
+/// Resolves with 130 on SIGINT and 143 on SIGTERM. A second signal ends the process at once.
+#[cfg(unix)]
+fn shutdown() -> std::io::Result<impl Future<Output = u8>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (mut int, mut term) = (signal(SignalKind::interrupt())?, signal(SignalKind::terminate())?);
+    Ok(async move {
+        let code = tokio::select! { _ = int.recv() => 130, _ = term.recv() => 143 };
+        tokio::spawn(async move {
+            std::process::exit(tokio::select! { _ = int.recv() => 130, _ = term.recv() => 143 })
+        });
+        code
+    })
+}
+
+#[cfg(not(unix))]
+fn shutdown() -> std::io::Result<impl Future<Output = u8>> {
+    Ok(async {
+        let _ = tokio::signal::ctrl_c().await;
+        130
+    })
+}
+
 /// The inbound bearer token from `VF_HARNESS_TOKEN`, if set. Errors name the variable only.
 fn access_token() -> Result<Option<AccessToken>, String> {
     match std::env::var("VF_HARNESS_TOKEN") {
@@ -479,7 +607,7 @@ mod tests {
 
     #[test]
     fn zero_arg_serve_uses_home_defaults_and_dynamic_catalog() {
-        let args = Args::parse(Vec::new(), true).expect("zero-arg serve parses");
+        let args = Args::parse(Vec::new(), "serve").expect("zero-arg serve parses");
         assert_eq!(args.base_url, vf_harness::kernel::home::DEFAULT_BASE_URL);
         assert!(args.models.is_empty());
         assert!(!args.service);
@@ -506,7 +634,7 @@ mod tests {
             OsString::from("--data-dir"),
             OsString::from("/tmp/custom-data"),
         ];
-        let args = Args::parse(raw, true).expect("serve flags parse");
+        let args = Args::parse(raw, "serve").expect("serve flags parse");
         assert!(args.service);
         assert_eq!(args.default_workspace, Some(PathBuf::from("/tmp/custom-ws")));
         assert_eq!(args.data_dir, PathBuf::from("/tmp/custom-data"));
@@ -514,14 +642,14 @@ mod tests {
 
     #[test]
     fn acp_rejects_serve_only_flags() {
-        assert!(Args::parse(vec![OsString::from("--service")], false).is_err());
+        assert!(Args::parse(vec![OsString::from("--service")], "acp").is_err());
         assert!(
             Args::parse(
                 vec![
                     OsString::from("--default-workspace"),
                     OsString::from("/tmp/ws"),
                 ],
-                false
+                "acp"
             )
             .is_err()
         );
@@ -532,7 +660,7 @@ mod tests {
         for protocol in ["anthropic", "gemini"] {
             let err = Args::parse(
                 vec![OsString::from("--protocol"), OsString::from(protocol)],
-                true,
+                "serve",
             )
             .err()
             .expect("expected missing --model error");

@@ -1401,7 +1401,7 @@ mod tests {
         let start = RunStart {
             run_id, epoch: 1, session_id,
             workspace: dir.path().join("workspace"),
-            selection: None, interactive: false, inherited_guards: Vec::new(),
+            selection: None, interactive: false, inherited_guards: Vec::new(), max_model_calls: None,
         };
         assert!(matches!(
             kernel.finish_if_idle(&member, &start, None, true).unwrap(),
@@ -1446,7 +1446,7 @@ mod tests {
         let start = RunStart {
             run_id, epoch: 1, session_id,
             workspace: workspace.clone(),
-            selection: None, interactive: false, inherited_guards: Vec::new(),
+            selection: None, interactive: false, inherited_guards: Vec::new(), max_model_calls: None,
         };
         let ctx = ToolCtx { workspace: workspace.clone(), run: crate::sandbox::RunPolicy::HOST };
         let command = format!("cat '{}' > /dev/null; printf ready", gate.display());

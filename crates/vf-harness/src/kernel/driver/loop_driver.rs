@@ -1,5 +1,6 @@
 //! Run-local driver selection and the shared budget for its run tree.
 
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
 use crate::ext::loop_driver::{CoreReactDriver, Directive, DriverInput, DriverPhase, LoopDriver};
@@ -41,6 +42,13 @@ impl RunBudget {
             })),
             depth: 0,
         }
+    }
+
+    /// A root budget whose run tree makes at most `model_calls` model calls.
+    pub(super) fn with_model_calls(model_calls: NonZeroUsize) -> Self {
+        let budget = Self::root();
+        lock(&budget.remaining).model_calls = model_calls.get();
+        budget
     }
 
     fn input(&self, phase: DriverPhase, pending_tools: usize) -> DriverInput {

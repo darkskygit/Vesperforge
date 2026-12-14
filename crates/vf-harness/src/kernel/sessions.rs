@@ -27,6 +27,13 @@ use crate::builtin::guard::PermissionMode;
 use crate::builtin::session::SESSION_TOOLS;
 use crate::ext::ToolOutput;
 
+/// A branch a headless host resumes and the workspaces of its session.
+pub(crate) struct ResumeTarget {
+    pub addr: SessionAddr,
+    pub workspace: PathBuf,
+    pub source: Option<PathBuf>,
+}
+
 /// Largest page a list request returns.
 pub const MAX_PAGE: usize = 100;
 const DEFAULT_PAGE: usize = 50;
@@ -1216,6 +1223,36 @@ impl SessionKernel {
             }
             mode => mode,
         }
+    }
+
+    /// Resolves `<uid>` to the active branch of the session and `<uid>_<branch>` to that
+    /// branch. A team session answers to its team, so no host resumes it alone.
+    pub(crate) fn resolve_resume_target(&self, spec: &str) -> Result<ResumeTarget, KernelError> {
+        let (uid, branch) = spec.split_once('_').map_or((spec, None), |(u, b)| (u, Some(b)));
+        self.with_db(|conn| {
+            let s = tree::session(conn, uid)?;
+            let (active, team): (String, bool) = conn.query_row(
+                "SELECT active_branch, EXISTS (SELECT 1 FROM member WHERE session_id = ?1)
+                 FROM session WHERE id = ?1", [s.id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            if team {
+                return Err(KernelError::Invalid(format!("session {uid} belongs to a team")));
+            }
+            let addr = SessionAddr { session: uid.to_owned(), branch: branch.map_or(active, str::to_owned) };
+            tree::branch(conn, s.id, &addr)?;
+            let source = s.source_workspace.map(PathBuf::from);
+            Ok(ResumeTarget { addr, workspace: PathBuf::from(s.workspace_root), source })
+        })
+    }
+
+    /// The uid of the latest updated session outside a team that is not archived and works in
+    /// `workspace` or in a worktree of it.
+    pub(crate) fn latest_solo_session_in_workspace(&self, workspace: &Path) -> Result<Option<String>, KernelError> {
+        self.with_db(|conn| Ok(conn.query_row(
+            "SELECT uid FROM session s WHERE archived = 0 AND ?1 IN (workspace_root, source_workspace)
+                 AND NOT EXISTS (SELECT 1 FROM member m WHERE m.session_id = s.id)
+             ORDER BY COALESCE((SELECT MAX(updated_ms) FROM branch b WHERE b.session_id = s.id),
+                 created_ms) DESC, id DESC LIMIT 1",
+            [workspace.to_string_lossy()], |r| r.get(0)).optional()?))
     }
 
     /// The approval mode that decides the calls of a session, as `approval_mode`, and the mode

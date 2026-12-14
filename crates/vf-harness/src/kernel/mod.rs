@@ -1442,7 +1442,7 @@ impl SessionKernel {
                 expected_head,
                 turn_key,
                 plan_implement,
-            } => self.prompt(addr, op, content, expected_head, turn_key, plan_implement, None),
+            } => self.prompt(addr, op, content, expected_head, turn_key, plan_implement, None, None),
             KernelCommand::Steer {
                 addr,
                 op,
@@ -1682,7 +1682,19 @@ impl SessionKernel {
         op: OpId,
         content: Vec<ContentPart>,
     ) -> Result<Ack, KernelError> {
-        self.prompt(overlay.addr.clone(), op, content, None, None, false, Some(overlay))
+        self.prompt_host_with_limit(overlay, op, content, None)
+    }
+
+    /// `prompt_host` for a run whose tree makes at most `max_model_calls` model calls.
+    pub(crate) fn prompt_host_with_limit(
+        &self,
+        overlay: &HostOverlay,
+        op: OpId,
+        content: Vec<ContentPart>,
+        max_model_calls: Option<std::num::NonZeroUsize>,
+    ) -> Result<Ack, KernelError> {
+        let addr = overlay.addr.clone();
+        self.prompt(addr, op, content, None, None, false, Some(overlay), max_model_calls)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1695,6 +1707,7 @@ impl SessionKernel {
         turn_key: Option<String>,
         plan_implement: bool,
         overlay: Option<&HostOverlay>,
+        max_model_calls: Option<std::num::NonZeroUsize>,
     ) -> Result<Ack, KernelError> {
         if content.is_empty() {
             return Err(KernelError::Invalid("prompt content is empty".to_owned()));
@@ -1793,7 +1806,8 @@ impl SessionKernel {
         {
             let _ = cancel.send(true);
         }
-        if let Some(start) = start {
+        if let Some(mut start) = start {
+            start.max_model_calls = max_model_calls;
             self.start_driver(addr, start);
         }
         Ok(ack)
@@ -1969,6 +1983,7 @@ impl SessionKernel {
             selection,
             interactive,
             inherited_guards: Vec::new(),
+            max_model_calls: None,
         };
         Ok((start, ids, op_event))
     }
@@ -2108,6 +2123,16 @@ impl SessionKernel {
         choice: ModelChoice,
     ) -> Result<ModelSelection, KernelError> {
         self.select_model(overlay.addr(), Some(overlay), None, None, choice)
+            .map(|(_, selection)| selection)
+    }
+
+    /// The model change a host applies to an idle branch before it attaches.
+    pub(crate) fn select_branch_model(
+        &self,
+        addr: &SessionAddr,
+        choice: ModelChoice,
+    ) -> Result<ModelSelection, KernelError> {
+        self.select_model(addr, None, None, None, choice)
             .map(|(_, selection)| selection)
     }
 

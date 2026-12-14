@@ -17,9 +17,9 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
 - `crates/vf-harness-proto/`: zero IO data types shared by the harness and its web client: commands, events,
   JSON-RPC frames, view specs and the bounded expression evaluator. It also provides shared declarative theme
   evaluation and embeds `web/assets/theme-tokens.json` at compile time.
-- `crates/vf-harness/`: the `vf-harness` crate. It builds `vesperforge-harness` with the `serve`, `acp` and
-  `js-worker` modes. It never depends on the root `vesperforge` crate. `src/kernel/` and `src/ext/` must not reference
-  `src/front/` or an HTTP crate, which `tests/architecture.rs` checks. Its contract is
+- `crates/vf-harness/`: the `vf-harness` crate. It builds `vesperforge-harness` with the `serve`, `acp`, `run`
+  and `js-worker` modes. It never depends on the root `vesperforge` crate. `src/kernel/` and `src/ext/` must not
+  reference `src/front/` or an HTTP crate, which `tests/architecture.rs` checks. Its contract is
   `docs/harness/architecture.md`. The MCP client lives in `builtin/mcp.rs`. Only the private
   harness home or an explicit `--mcp-config` can supply stdio servers.
   ACP session attachments accept Streamable HTTP servers.

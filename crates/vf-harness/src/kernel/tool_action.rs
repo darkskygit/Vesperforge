@@ -334,6 +334,7 @@ impl SessionKernel {
                     selection,
                     interactive: false,
                     inherited_guards: Vec::new(),
+                    max_model_calls: None,
                 },
                 call_node: id,
                 call: req,
