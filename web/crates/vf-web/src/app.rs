@@ -558,6 +558,7 @@ pub struct VfWebApp {
     /// outlives the toast that announced it and clears when the view moves elsewhere.
     pending_rollback_toast: Option<(String, String, i64)>,
     pub local_clock_ms: u64,
+    pub(crate) processes: crate::proc_popover::Processes,
     pub(crate) frame_intents: Vec<ClientIntent>,
     pub(crate) needs_rerender: bool,
     pub(crate) last_frame: Option<SceneFrame>,
@@ -775,6 +776,7 @@ impl VfWebApp {
             archive_undo: None,
             pending_rollback_toast: None,
             local_clock_ms: 0,
+            processes: crate::proc_popover::Processes::default(),
             frame_intents: Vec::new(),
             needs_rerender: false,
             last_frame: None,
@@ -1110,6 +1112,8 @@ impl VfWebApp {
         };
         self.archive_worktree_dialog = if name == "archive-dirty-worktree" {
             Some(crate::inspector::ArchiveWorktreeDialog {
+                remove_worktree: true,
+                running_jobs: 0,
                 session_uid: "demo-cli".to_owned(),
                 expected_meta_rev: 1,
                 files: vec!["src/net.rs".to_owned(), "tests/net_retry.rs".to_owned()],
@@ -1455,6 +1459,8 @@ impl VfWebApp {
         next.selected_patch_text = selected_patch_text;
         next.selected_patch_error = selected_patch_error;
         self.team = Some(next);
+        self.processes.open = false;
+        self.processes.syncing = false;
         self.state.member_view = None;
         self.copy_member_dialog.open = false;
         self.copy_member_dialog.error = None;
@@ -1737,13 +1743,16 @@ impl VfWebApp {
             .map(|(_, r)| r)
             .or_else(|| self.sessions.row(session_uid).map(|r| r.meta_rev))
             .unwrap_or(0);
-        if diff.files.is_empty() {
+        let running_jobs = self.session_job_count(session_uid);
+        if diff.files.is_empty() && running_jobs == 0 {
             intents.push(ClientIntent::RemoveWorktreeAndArchive {
                 session_uid: session_uid.to_owned(),
                 expected_meta_rev: rev,
             });
         } else {
             self.archive_worktree_dialog = Some(crate::inspector::ArchiveWorktreeDialog {
+                remove_worktree: true,
+                running_jobs,
                 session_uid: session_uid.to_owned(),
                 expected_meta_rev: rev,
                 files: diff.files.into_iter().map(|f| f.path).collect(),
@@ -1862,6 +1871,15 @@ impl VfWebApp {
         self.rollback_queued = None;
         self.state.rollback_checking = None;
         let session_changed = prev_session != session;
+        self.processes.open = false;
+        self.processes.syncing = false;
+        if session_changed {
+            self.processes = crate::proc_popover::Processes::default();
+        }
+        if session_changed || prev_branch != branch {
+            self.fold.commands.clear();
+        }
+        self.sync_job_count();
         if let Some(row) = session.as_deref().and_then(|uid| self.sessions.row(uid)) {
             self.sessions.seen.insert(row.uid.clone(), row.updated_ms);
         }
@@ -2104,8 +2122,13 @@ impl VfWebApp {
             }
             _ => None,
         };
+        let job_update = matches!(&env.event, vf_harness_proto::events::ServerEvent::JobUpdated { .. });
         let was_offline = self.is_offline();
         self.state.apply_server_event(env);
+        if job_update {
+            self.sync_job_count();
+            self.sessions.stale = true;
+        }
         if let Some((sid, bid, body, node_id)) = injected_user_node
             && self.state.session.as_ref().is_some_and(|s| s.uid == sid)
         {
@@ -2913,6 +2936,9 @@ impl VfWebApp {
         if !matches!(run.phase, RunPhase::Running | RunPhase::Parked) {
             return false;
         }
+        if self.state.waiting_job().is_some() {
+            return false;
+        }
         let blocked = self.state.active_approval().is_some()
             || self.state.active_question().is_some()
             || self.state.plan_is_pending()
@@ -2932,6 +2958,12 @@ impl VfWebApp {
         let mut at = |d: u64| {
             next = Some(next.map_or(d, |c: u64| c.min(d)));
         };
+        if self.team.is_none()
+            && !self.state.is_read_only_member()
+            && (self.state.running_jobs() > 0 || self.state.waiting_job().is_some())
+        {
+            at(1000 - self.job_wall_ms() % 1000);
+        }
         if let Some(refresh) = self.sessions.refresh_at {
             at(refresh.saturating_sub(self.now_ms).max(1));
         }
@@ -2967,6 +2999,8 @@ impl VfWebApp {
             || self.fold.pause_collapse.is_animating(self.now_ms)
             || self.queue_tray.is_animating(self.now_ms)
             || self.fold.is_animating(self.now_ms)
+            || self.processes.motion.is_animating(self.now_ms)
+            || (!self.reduced_motion && self.fold.commands.values().any(|tail| tail.animating(self.now_ms)))
             || self.tray_attachments.borrow().is_animating(self.now_ms)
             || self.viewer.is_animating(self.now_ms)
             || self.handoff_tick.is_animating(self.now_ms)
@@ -3188,6 +3222,17 @@ impl VfWebApp {
                     .and_then(|f| hit_test(&f.hit_regions, x, y))
                     .map(|r| (r.action.clone(), r.id.clone(), r.payload.clone()));
                 let over = hit_info.as_ref().map_or("", |(a, _, _)| a.as_str()).to_owned();
+                if self.processes.open {
+                    return intents;
+                }
+                if let Some((action, _, payload)) = hit_info.as_ref()
+                    && action == "proc:output"
+                    && let Ok(node_id) = payload.parse::<i64>()
+                    && let Some(tail) = self.fold.commands.get_mut(&node_id)
+                {
+                    tail.scroll(delta_y);
+                    return intents;
+                }
                 let narrow = self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT;
                 if self.right_stage.is_drawer() {
                     let drawer_w = if narrow {
@@ -3888,6 +3933,16 @@ impl VfWebApp {
                 } else {
                     self.sessions.clock_sample_ms = self.now_ms;
                     self.sessions.apply_page(page, now_ms, current);
+                    if self.sessions.row(&session_uid).is_some_and(|row| {
+                        row.running_jobs as usize != self.state.running_jobs()
+                    }) && self.team.is_none() && !self.processes.syncing && !self.address_loading {
+                        self.processes.syncing = true;
+                        intents.push(ClientIntent::RefreshJobs {
+                            session_uid: session_uid.clone(),
+                            branch_id: branch_id.clone(),
+                            revision: self.state.job_revision,
+                        });
+                    }
                     self.sessions.refresh_at = self
                         .sessions
                         .has_live_rows(current)

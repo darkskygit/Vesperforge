@@ -113,6 +113,11 @@ pub fn render_workbench_frame(
             app.command_palette_open
         }
     };
+    let process_count = if app.team.is_none() && !app.state.is_read_only_member() && !app.address_loading {
+        app.processes.rows(&app.state).len()
+    } else {
+        0
+    };
     let overlay_obscuring = security_dialog_open
         || palette_open
         || app.host_menu_open
@@ -121,6 +126,10 @@ pub fn render_workbench_frame(
         || app.copy_member_dialog.open
         || (narrow && app.panels.drawer_left_open)
         || (narrow && right_drawer_open);
+    if process_count == 0 || overlay_obscuring {
+        app.processes.open = false;
+    }
+    let overlay_obscuring = overlay_obscuring || app.processes.open;
     // Until the branch snapshot arrives there is no session to send to, so the composer takes no
     // input instead of dropping it.
     let composer_blocked = overlay_obscuring || app.address_loading;
@@ -253,7 +262,8 @@ pub fn render_workbench_frame(
 
     // Anchor 2: Solid Ring 0 Topbar (`40px` / `44px` narrow)
     let active_branch_id_str = app.state.active_branch_id().unwrap_or("main");
-    let topbar_rect = render_topbar(
+    let process_opacity = app.processes.update_chip(process_count, app.now_ms, app.reduced_motion);
+    let (topbar_rect, process_anchor) = render_topbar(
         &mut scene,
         &pal,
         &crate::browser_measure::LiveMeasurer::new(&app.measurer),
@@ -265,6 +275,7 @@ pub fn render_workbench_frame(
         branch_count,
         is_empty,
         &changes_summary,
+        (app.processes.count, process_opacity, app.processes.open, process_count > 0),
         rail_open || (narrow && app.panels.drawer_left_open),
         matches!(active_right, RightStageMode::Changes),
         active_right.is_drawer(),
@@ -587,11 +598,11 @@ pub fn render_workbench_frame(
             if app.demo.active {
                 app.demo.pulse.clone().unwrap_or(PulseState::Idle)
             } else {
-                build_pulse_state(&app.state, app.team.as_ref(), &app.telemetry, app.now_ms)
+                build_pulse_state(&app.state, app.team.as_ref(), &app.telemetry, app.now_ms, app.job_wall_ms())
             }
             #[cfg(not(feature = "visual-fixture"))]
             {
-                build_pulse_state(&app.state, app.team.as_ref(), &app.telemetry, app.now_ms)
+                build_pulse_state(&app.state, app.team.as_ref(), &app.telemetry, app.now_ms, app.job_wall_ms())
             }
         };
         let pulse_open = !matches!(pulse, PulseState::Idle);
@@ -672,11 +683,11 @@ pub fn render_workbench_frame(
             if app.demo.active {
                 app.demo.turns.clone()
             } else {
-                build_stream_turns(&app.state, app.now_ms)
+                build_stream_turns(&app.state, app.job_wall_ms())
             }
             #[cfg(not(feature = "visual-fixture"))]
             {
-                build_stream_turns(&app.state, app.now_ms)
+                build_stream_turns(&app.state, app.job_wall_ms())
             }
         };
 
@@ -706,6 +717,7 @@ pub fn render_workbench_frame(
         } else {
             app.transcript_scroll.scroll_y
         };
+        app.fold.waiting_job = matches!(draw_pulse, PulseState::WaitingJob { .. });
         app.fold.has_draft = !draft_text.trim().is_empty();
         // The approval split menu flips up from the card top while a card shows.
         app.fold.split_menu_deck_top = btw_layout.map_or(deck_rect.y, |l| l.rect.y);
@@ -1085,6 +1097,14 @@ pub fn render_workbench_frame(
             app.mode,
             &crate::browser_measure::LiveMeasurer::new(&app.measurer),
             &mut scene,
+        );
+    }
+
+    if app.processes.open && let Some(anchor) = process_anchor {
+        crate::proc_popover::render(
+            &mut scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            anchor, topbar_rect.bottom(), &app.processes.rows(&app.state), app.processes.selected,
+            app.interaction.hovered_id(), app.job_wall_ms(), narrow,
         );
     }
 

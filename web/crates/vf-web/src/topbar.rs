@@ -51,7 +51,7 @@ pub fn draw_host_menu_button(scene: &mut SceneBuilder, pal: &Palette2026, menu_r
 
 /// Renders the solid `40px` (`44px` narrow) Ring 0 Topbar matching `r2-fable-unified.md` §1.3 & §4.1.
 #[allow(clippy::too_many_arguments)]
-pub fn render_topbar(
+pub(crate) fn render_topbar(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
@@ -63,6 +63,7 @@ pub fn render_topbar(
     branch_count: usize,
     is_empty: bool,
     changes: &TopbarChanges,
+    processes: (usize, f32, bool, bool),
     sidebar_open: bool,
     changes_open: bool,
     details_open: bool,
@@ -70,7 +71,7 @@ pub fn render_topbar(
     rect: Rect,
     viewport_w: f32,
     keys: Keycaps,
-) -> Rect {
+) -> (Rect, Option<Rect>) {
     let narrow = viewport_w < NARROW_BREAKPOINT;
     let h = if narrow { TOPBAR_H_NARROW } else { TOPBAR_H };
     let bar = Rect::new(rect.x, rect.y, rect.w, h);
@@ -184,13 +185,25 @@ pub fn render_topbar(
         rx = d_rect.x - 4.0;
     }
 
+    let (process_count, process_opacity, process_open, has_processes) = processes;
+    let process_label = process_count.to_string();
+    let process_width = 18.0 + ICON_BOX_16 + CHIP_GAP
+        + measurer.measure_width(&process_label, mono_tm.size, true);
+    let process_reserved = if process_opacity > 0.0 { process_width + 4.0 } else { 0.0 };
+    let narrow_title_space = 60.0 + 28.0 + if branch_count > 1 { 54.0 } else { 0.0 };
+
     // Changes chip `[± N  +A −D]` (only when `changes.files > 0`)
     if changes.files > 0 {
         let count_str = format!("{}", changes.files);
         let add_str = format!("+{}", changes.added);
         let del_str = format!("−{}", changes.removed);
-        let cw = if narrow {
-            9.0 + ICON_BOX_16 + CHIP_GAP + measurer.measure_width(&count_str, mono_tm.size, true) + 9.0
+        let narrow_width = 18.0 + ICON_BOX_16 + CHIP_GAP + measurer.measure_width(&count_str, mono_tm.size, true);
+        let icon_only = narrow && process_reserved > 0.0
+            && rx - lx - narrow_width - 4.0 - process_reserved < narrow_title_space;
+        let cw = if icon_only {
+            34.0
+        } else if narrow {
+            narrow_width
         } else {
             9.0 + ICON_BOX_16
                 + CHIP_GAP
@@ -206,19 +219,21 @@ pub fn render_topbar(
         let mut cx = c_rect.x + 9.0;
         draw_plus_minus_icon(scene, Rect::new(cx + 1.0, cy - 7.0, 14.0, 14.0), if changes_open { pal.fg1 } else { pal.fg2 });
         cx += ICON_BOX_16 + CHIP_GAP;
-        scene.text(
-            cx,
-            cy - mono_tm.line_height * 0.5,
-            &count_str,
-            pal.fg1,
-            mono_tm.size,
-            mono_tm.line_height,
-            true,
-            FontWeight::Regular,
-            false,
-            None,
-        );
-        cx += measurer.measure_width(&count_str, mono_tm.size, true) + 6.0;
+        if !icon_only {
+            scene.text(
+                cx,
+                cy - mono_tm.line_height * 0.5,
+                &count_str,
+                pal.fg1,
+                mono_tm.size,
+                mono_tm.line_height,
+                true,
+                FontWeight::Regular,
+                false,
+                None,
+            );
+            cx += measurer.measure_width(&count_str, mono_tm.size, true) + 6.0;
+        }
         if !narrow {
             if changes.added > 0 {
                 scene.text(
@@ -254,11 +269,29 @@ pub fn render_topbar(
         rx = c_rect.x - 4.0;
     }
 
+    let process_anchor = (process_opacity > 0.0).then(|| {
+        let chip = Rect::new(rx - process_width, cy - CHIP_H * 0.5, process_width, CHIP_H);
+        scene.push_layer(process_opacity, 1.0, (chip.x, chip.y), (0.0, 0.0));
+        draw_chip_bg(scene, pal, chip, "proc:toggle", process_open);
+        scene.icon(IconId::Terminal, Rect::new(chip.x + 9.0, cy - 8.0, 16.0, 16.0),
+            pal.fg2, ICON_STROKE);
+        scene.text(chip.x + 9.0 + ICON_BOX_16 + CHIP_GAP, cy - mono_tm.line_height * 0.5,
+            &process_label, pal.fg1, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+        scene.pop_layer();
+        if has_processes {
+            hit_with_tooltip(scene, chip, "proc:toggle", "", crate::proc_popover::process_count(process_count), None);
+        }
+        rx = chip.x - 4.0;
+        chip
+    });
+
     // 3. Branch chip (only if `branch_count > 1`), placed after breadcrumb
+    let branch_compact = narrow && process_reserved > 0.0
+        && rx - lx - 47.0 - 7.0 < 88.0;
     let branch_chip_w = if branch_count > 1 {
         let count_s = format!("{branch_count}");
         if narrow {
-            47.0
+            if branch_compact { 32.0 } else { 47.0 }
         } else {
             10.0 + 16.0
                 + 6.0
@@ -272,7 +305,12 @@ pub fn render_topbar(
     };
 
     // 4. Breadcrumb `workspace / [branch] / title ▾`
-    let max_crumb_w = (rx - lx - branch_chip_w - 12.0).max(80.0);
+    let narrow_processes = narrow && process_reserved > 0.0;
+    let max_crumb_w = if narrow_processes {
+        (rx - lx - branch_chip_w - if branch_count > 1 { 7.0 } else { 0.0 }).max(0.0)
+    } else {
+        (rx - lx - branch_chip_w - 12.0).max(80.0)
+    };
     let ws_text = if narrow { "" } else { workspace_name };
     let ws_w = if ws_text.is_empty() {
         0.0
@@ -295,7 +333,8 @@ pub fn render_topbar(
     let chev_w = if is_empty { 0.0 } else { 16.0 };
     let archived = state.session.as_ref().is_some_and(|s| s.archived);
     let archive_w = if archived { 16.0 } else { 0.0 };
-    let title_max_w = (max_crumb_w - ws_w - wt_w - archive_w - chev_w - 12.0).max(40.0);
+    let title_floor = if narrow_processes { 0.0 } else { 40.0 };
+    let title_max_w = (max_crumb_w - ws_w - wt_w - archive_w - chev_w - 12.0).max(title_floor);
     let clipped_title = truncate_end(measurer, session_title, ui_tm.size, false, title_max_w);
     let title_w = measurer.measure_weighted(&clipped_title, ui_tm.size, false, FontWeight::Medium);
     let crumb_w = (6.0 + ws_w + wt_w + archive_w + title_w + chev_w + 6.0).min(max_crumb_w);
@@ -442,18 +481,20 @@ pub fn render_topbar(
             );
             bx += measurer.measure_width(branch_name, mono_tm.size, true) + 6.0;
         }
-        scene.text(
-            bx,
-            cy - mono_tm.line_height * 0.5,
-            format!("{branch_count}"),
-            pal.fg3,
-            mono_tm.size,
-            mono_tm.line_height,
-            true,
-            FontWeight::Regular,
-            false,
-            None,
-        );
+        if !branch_compact {
+            scene.text(
+                bx,
+                cy - mono_tm.line_height * 0.5,
+                format!("{branch_count}"),
+                pal.fg3,
+                mono_tm.size,
+                mono_tm.line_height,
+                true,
+                FontWeight::Regular,
+                false,
+                None,
+            );
+        }
         scene.push_hit(vf_gpui::input::HitRegion {
             id: "topbar:branch".to_owned(),
             rect: b_rect,
@@ -463,7 +504,7 @@ pub fn render_topbar(
         });
     }
 
-    bar
+    (bar, process_anchor)
 }
 
 fn draw_icon_btn(

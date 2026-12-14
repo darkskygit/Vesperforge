@@ -24,6 +24,7 @@ pub mod pause_card;
 pub mod perm_rules;
 pub mod plan_row;
 pub mod prose;
+mod proc_popover;
 pub mod pulse;
 pub mod rail;
 pub mod recovery;

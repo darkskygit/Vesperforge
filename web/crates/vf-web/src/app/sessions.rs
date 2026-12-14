@@ -300,8 +300,8 @@ impl SessionListView {
     /// Whether another session runs or waits, so the list should refresh by itself.
     pub fn has_live_rows(&self, current: Option<&str>) -> bool {
         self.rows.iter().any(|row| {
-            Some(row.uid.as_str()) != current
-                && matches!(row.status, SessionStatus::AsksYou | SessionStatus::Running)
+            row.running_jobs > 0 || (Some(row.uid.as_str()) != current
+                && matches!(row.status, SessionStatus::AsksYou | SessionStatus::Running))
         })
     }
 }
@@ -659,7 +659,20 @@ impl super::VfWebApp {
     /// that folds into a work row or a step's narration opens that row first. `None` when the
     /// node is not on the branch.
     fn locate_piece(&mut self, node_id: i64) -> Option<(i64, i64)> {
-        use crate::stream::{TurnBlock, TurnPiece};
+        use crate::stream::{StreamCard, TurnBlock, TurnPiece};
+        if self.state.jobs.values().any(|job| job.call_node_id == node_id) {
+            let turns = crate::bridge::build_stream_turns(&self.state, self.job_wall_ms());
+            for turn in &turns {
+                let Some(block) = turn.blocks.iter().position(|block| matches!(
+                    block, TurnBlock::Card(StreamCard::Command { call_node_id, .. }) if *call_node_id == node_id
+                )) else { continue };
+                if let Some(piece) = crate::stream::layout_turn(turn).iter().position(|piece| {
+                    matches!(piece, TurnPiece::Block(index) if *index == block)
+                }) {
+                    return Some((turn.node_id, piece as i64));
+                }
+            }
+        }
         #[derive(PartialEq)]
         enum Kind {
             Thought,
@@ -706,7 +719,7 @@ impl super::VfWebApp {
         }
         let (turn_id, block) = found?;
         let Some(bi) = block else { return Some((turn_id, -1)) };
-        let turns = crate::bridge::build_stream_turns(&self.state, self.now_ms);
+        let turns = crate::bridge::build_stream_turns(&self.state, self.job_wall_ms());
         let st = turns.iter().find(|t| t.node_id == turn_id)?;
         for (p, piece) in crate::stream::layout_turn(st).into_iter().enumerate() {
             let key = (turn_id, p as i64);

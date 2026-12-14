@@ -269,6 +269,33 @@ impl VfWebApp {
             return (true, intents);
         }
 
+        if self.processes.open && !mod_primary && !ctrl && !alt {
+            let rows = self.processes.rows(&self.state);
+            let selected = self.processes.selected.filter(|&idx| idx < rows.len());
+            match key.as_str() {
+                "ArrowDown" if !rows.is_empty() => {
+                    self.processes.selected = Some(selected.map_or(0, |idx| (idx + 1) % rows.len()));
+                }
+                "ArrowUp" if !rows.is_empty() => {
+                    let last = rows.len() - 1;
+                    self.processes.selected = Some(selected.map_or(last, |idx| if idx == 0 { last } else { idx - 1 }));
+                }
+                "Enter" | "Backspace" => {
+                    if !repeat
+                        && let Some(idx) = selected
+                        && let Some(job) = rows.get(idx)
+                    {
+                        let id = job.job_id.clone();
+                        let action = if key == "Enter" { "proc:locate" } else { "proc:stop" };
+                        self.handle_hit_action(action, &id, &mut intents);
+                    }
+                }
+                "Escape" => self.processes.open = false,
+                _ => return (false, intents),
+            }
+            return (true, intents);
+        }
+
         // Inline pause cards (Plan card & `ask_user` question card) keyboard navigation.
         let overlay_open = self.composer.slash_menu_open
             || self.mention_open
@@ -585,6 +612,7 @@ impl VfWebApp {
                 self.command_palette_open = !self.command_palette_open;
                 self.command_palette_selected = 0;
                 if self.command_palette_open {
+                    self.processes.open = false;
                     self.shortcuts_open = false;
                     self.host_menu_open = false;
                     self.composer.model_menu_open = false;
@@ -614,12 +642,14 @@ impl VfWebApp {
                 true
             }
             KeyRouteResult::Host(HostAction::NewTeam) => {
+                self.processes.open = false;
                 self.open_create_team_dialog();
                 true
             }
             KeyRouteResult::Host(HostAction::KeyboardShortcuts) => {
                 self.shortcuts_open = !self.shortcuts_open;
                 if self.shortcuts_open {
+                    self.processes.open = false;
                     self.command_palette_open = false;
                     self.host_menu_open = false;
                     self.composer.model_menu_open = false;
@@ -890,6 +920,9 @@ impl VfWebApp {
                 self.archive_worktree_dialog = None;
             }
             return Some(intents);
+        }
+        if self.processes.open {
+            return None;
         }
         if !self.composer.focused
             && matches!(self.right_stage, crate::inspector::RightStageMode::Changes)

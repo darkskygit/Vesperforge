@@ -445,6 +445,20 @@ impl WasmClient {
         Ok(())
     }
 
+    pub fn settle_jobs_json(&mut self, job_id: Option<String>, ok: bool, raw: &str) {
+        let result = if ok {
+            serde_json::from_str::<Vec<vf_harness_proto::jobs::JobView>>(raw).map_err(|err| err.to_string())
+        } else {
+            Err(raw.to_owned())
+        };
+        self.app.finish_stopping_jobs(job_id.as_deref(), result);
+    }
+
+    pub fn refresh_jobs_json(&mut self, revision: f64, raw: Option<String>) {
+        let jobs = raw.and_then(|text| serde_json::from_str(&text).ok());
+        self.app.refresh_jobs(revision as u64, jobs);
+    }
+
     pub fn handle_rollback_preflight_error(&mut self, message: &str) {
         self.app.handle_rollback_preflight_error(message);
     }

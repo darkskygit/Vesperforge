@@ -18,6 +18,7 @@ use vf_harness_proto::rollback::{
 use vf_harness_proto::tree::NodeKind;
 
 use crate::state::ClientState;
+use crate::tokens::RectExt;
 use crate::ui::{
     ButtonKind, Keycaps, block_hits, button, button_hover, button_width, focus_ring, format_bytes,
     hit, hit_styled, label, mono_label, short_hash,
@@ -148,6 +149,7 @@ pub struct RollbackDialog {
     pub rewind_node: Option<i64>,
     /// A rewind that restores the files and keeps the conversation.
     pub files_only: bool,
+    pub stopping_jobs: bool,
 }
 
 /// Height of the `Conversation and files` / `Files only` switch of a rewind.
@@ -279,6 +281,7 @@ impl RollbackDialog {
             view_h: 0.0,
             rewind_node: None,
             files_only: false,
+            stopping_jobs: false,
             plan,
             request,
         };
@@ -351,7 +354,8 @@ impl RollbackDialog {
     }
 
     pub fn can_apply(&self, now_ms: u64) -> bool {
-        self.plan.blocked.is_none()
+        self.plan.running_jobs == 0 && self.plan.other_session_running_jobs == 0
+            && self.plan.blocked.is_none()
             && self.phase == RollbackPhase::Review
             && self.armed(now_ms)
             && self.restore_count() > 0
@@ -971,7 +975,9 @@ pub fn render_rollback(
     let scrim = Rect::new(0.0, 0.0, viewport_w, viewport_h);
     scene.fill_rect(scrim, ctx.theme.scrim(ctx.mode), 0.0);
     block_hits(scene, scrim, "rollback:noop");
-    if dialog.run_blocked() {
+    if dialog.plan.running_jobs > 0 || dialog.plan.other_session_running_jobs > 0 {
+        render_process_blocked(dialog, viewport_w, viewport_h, now_ms, reduced_motion, &ctx, scene);
+    } else if dialog.run_blocked() {
         render_blocked(
             dialog,
             viewport_w,
@@ -1018,6 +1024,50 @@ fn surface(rect: Rect, ctx: &Ctx<'_>, scene: &mut SceneBuilder) {
     scene.fill_rect(rect, ctx.c("card-raised"), geom.radius_overlay);
     scene.stroke_rect(rect, ctx.c("sep"), 1.0, geom.radius_overlay, false);
     block_hits(scene, rect, "rollback:noop");
+}
+
+fn render_process_blocked(
+    dialog: &RollbackDialog,
+    viewport_w: f32,
+    viewport_h: f32,
+    now_ms: u64,
+    reduced_motion: bool,
+    ctx: &Ctx<'_>,
+    scene: &mut SceneBuilder,
+) {
+    let w = 520.0_f32.min(viewport_w - 32.0);
+    let inner = w - 40.0;
+    let mut warnings = Vec::new();
+    for (count, where_running) in [
+        (dialog.plan.running_jobs, "here"),
+        (dialog.plan.other_session_running_jobs, "in other sessions using this workspace"),
+    ] {
+        if count > 0 {
+            let noun = plural(count as usize, "process", "processes");
+            let verb = if count == 1 { "is" } else { "are" };
+            let message = format!("{count} background {noun} {verb} running {where_running}.");
+            warnings.extend(ctx.measurer.wrap_lines(&message, inner, ctx.base.size, false));
+        }
+    }
+    let warning_h = warnings.len() as f32 * ctx.base.line_height;
+    let h = 116.0 + warning_h + if dialog.plan.running_jobs > 0 { 36.0 } else { 0.0 };
+    let rect = Rect::new((viewport_w - w) * 0.5, (viewport_h - h) * 0.5, w, h);
+    surface(rect, ctx, scene);
+    title_row(dialog, 1, rect.x + 20.0, rect.y + 18.0, inner, ctx, scene);
+    let mut y = rect.y + 48.0;
+    for line in warnings {
+        label(scene, rect.x + 20.0, y, line, ctx.c("ink"), ctx.base, FontWeight::Regular, inner);
+        y += ctx.base.line_height;
+    }
+    if dialog.plan.running_jobs > 0 {
+        let text = if dialog.stopping_jobs { "Stopping…" } else { "Stop them" };
+        let stop = Rect::new(rect.x + 20.0, y + 8.0, button_width(ctx.measurer, text, ctx.base, ctx.u), 30.0);
+        button(scene, ctx.theme, ctx.mode, stop, text, ctx.base, ButtonKind::Secondary, false, dialog.stopping_jobs);
+        if !dialog.stopping_jobs {
+            hit_styled(scene, stop, "proc:stop_for_rollback", "", button_hover(ctx.theme, stop, ButtonKind::Secondary));
+        }
+    }
+    footer_buttons(dialog, rect.right() - 20.0, rect.bottom() - 48.0, now_ms, reduced_motion, ctx, scene);
 }
 
 fn render_blocked(
@@ -1268,9 +1318,12 @@ fn footer_buttons(
     let geom = ctx.theme.geometry();
     let u = ctx.u;
     let applying = dialog.is_applying();
-    let refused = dialog.needs_recheck();
+    let process_blocked = dialog.plan.running_jobs > 0 || dialog.plan.other_session_running_jobs > 0;
+    let refused = !process_blocked && dialog.needs_recheck();
     let armed = dialog.armed(now_ms);
-    let text = if !armed && reduced_motion && !applying && !refused {
+    let text = if process_blocked {
+        if dialog.rewinds_conversation().is_some() { "Rewind" } else { "Roll back files" }.to_owned()
+    } else if !armed && reduced_motion && !applying && !refused {
         let rem = dialog
             .opened_at_ms
             .saturating_add(ARM_DELAY_MS)
@@ -1279,7 +1332,7 @@ fn footer_buttons(
     } else {
         dialog.approve_label()
     };
-    let show_hint = !applying && !refused && dialog.restore_count() > 0;
+    let show_hint = !process_blocked && !applying && !refused && dialog.restore_count() > 0;
     let hint = ctx.keys.chord("Mod+Enter");
     let hint_w = if show_hint {
         ctx.measurer.measure_width(&hint, ctx.xs.size, false) + 2.0 * u
@@ -1320,8 +1373,10 @@ fn footer_buttons(
     } else {
         ButtonKind::Primary
     };
-    let fill = if refused { "well" } else { "accent-fill" };
-    let fg = if refused {
+    let fill = if refused || process_blocked { "well" } else { "accent-fill" };
+    let fg = if process_blocked {
+        ctx.c("ink-3")
+    } else if refused {
         ctx.c("ink")
     } else {
         ctx.c("on-accent")
@@ -1329,13 +1384,13 @@ fn footer_buttons(
     let gate = enabled && !applying;
     scene.fill_rect(
         approve,
-        ctx.c(fill).faded(if gate || refused { 1.0 } else { 0.45 }),
+        ctx.c(fill).faded(if gate || refused || process_blocked { 1.0 } else { 0.45 }),
         geom.capsule(approve.h),
     );
     if kind == ButtonKind::Secondary {
         scene.stroke_rect(approve, ctx.c("sep"), 1.0, geom.capsule(approve.h), false);
     }
-    if !armed && !reduced_motion && !applying && !refused {
+    if !process_blocked && !armed && !reduced_motion && !applying && !refused {
         let p = (now_ms.saturating_sub(dialog.opened_at_ms) as f32 / ARM_DELAY_MS as f32)
             .clamp(0.0, 1.0);
         scene.fill_rect(

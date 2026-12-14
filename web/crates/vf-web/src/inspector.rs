@@ -1819,6 +1819,8 @@ pub struct ApplyPreflightDialog {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArchiveWorktreeDialog {
+    pub remove_worktree: bool,
+    pub running_jobs: usize,
     pub session_uid: String,
     pub expected_meta_rev: u64,
     pub files: Vec<String>,
@@ -1931,19 +1933,28 @@ pub fn render_archive_worktree_dialog(
     let mono_tm = TypeRole::Mono.metrics();
     let w = 480.0_f32.min((vw - 32.0).max(280.0));
     let shown = dlg.files.len().min(6);
-    let h = 108.0 + (shown as f32) * 22.0;
+    let h = 108.0 + (shown as f32) * 22.0 + if dlg.running_jobs > 0 { 24.0 } else { 0.0 };
     let r = Rect::new((vw - w) * 0.5, (vh - h) * 0.5, w, h);
     scene.shadow(r, 12.0, 12.0, 32.0, pal.shadow_float);
     scene.fill_rect(r, pal.raised, 12.0);
     scene.stroke_rect(r, pal.line2, 1.0, 12.0, false);
 
     let mut y = r.y + 18.0;
-    scene.text(r.x + 20.0, y, "Unapplied worktree changes", pal.fg1, 15.0, 22.0, false, FontWeight::Semibold, false, None);
+    let title = if shown > 0 { "Unapplied worktree changes" }
+        else if dlg.remove_worktree { "Remove worktree and archive?" } else { "Archive session?" };
+    scene.text(r.x + 20.0, y, title, pal.fg1, 15.0, 22.0, false, FontWeight::Semibold, false, None);
     y += 30.0;
     for f in dlg.files.iter().take(6) {
         let clipped = truncate_end(measurer, f, mono_tm.size, true, w - 40.0);
         scene.text(r.x + 20.0, y, clipped, pal.fg3, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
         y += 22.0;
+    }
+
+    if dlg.running_jobs > 0 {
+        let action = if dlg.remove_worktree { "Removing the worktree" } else { "Archiving" };
+        let message = format!("{action} stops {}.", crate::proc_popover::process_count(dlg.running_jobs));
+        scene.text(r.x + 20.0, y, message, pal.fg2, ui_tm.size, ui_tm.line_height,
+            false, FontWeight::Regular, false, Some(w - 40.0));
     }
 
     let by = r.bottom() - 44.0;
@@ -1954,7 +1965,7 @@ pub fn render_archive_worktree_dialog(
     scene.text(cancel_r.x + 16.0, by + 5.0, "Cancel", white, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
     hit_styled(scene, cancel_r, "worktree:archive_cancel", "", HitHoverStyle::Solid { radius: R_CHIP });
 
-    let disc_lbl = "Discard and archive";
+    let disc_lbl = if shown > 0 { "Discard and archive" } else { "Archive" };
     let disc_w = 14.0 + measurer.measure_width(disc_lbl, ui_tm.size, false) + 14.0;
     let disc_r = Rect::new(cancel_r.x - 8.0 - disc_w, by, disc_w, 28.0);
     scene.stroke_rect(disc_r, pal.red, 1.0, R_CHIP, false);

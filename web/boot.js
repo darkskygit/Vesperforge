@@ -2487,6 +2487,35 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
         (ok, body) => client.handle_rollback_apply_response_json(intent.op_id, ok, body),
       );
       break;
+    case "stop_jobs": {
+      const session = encodeURIComponent(intent.session_uid);
+      const jobPath = intent.job_id ? `/${encodeURIComponent(intent.job_id)}` : "";
+      const { status, data } = await postJsonWithStatus(`/v1/sessions/${session}/jobs${jobPath}/stop`, {});
+      if (status === 401) requireSignIn(intentGeneration);
+      const ok = status >= 200 && status < 300;
+      if (client?.active_session_uid() !== intent.session_uid) {
+        if (ok) await dispatchAndExecute({ type: "sessions_stale" });
+        break;
+      }
+      const payload = ok
+        ? jsonBody(intent.job_id ? [data] : data?.jobs)
+        : data?.message || "Could not stop the processes.";
+      client.settle_jobs_json(intent.job_id ?? undefined, ok, payload || "");
+      scheduleRender();
+      break;
+    }
+    case "refresh_jobs": {
+      const res = await getText(branchPath(intent.session_uid, intent.branch_id));
+      if (res.status === 401) requireSignIn(intentGeneration);
+      if (intentGeneration !== addressGeneration || client?.active_session_uid() !== intent.session_uid) break;
+      let jobs;
+      if (res.ok) {
+        try { jobs = jsonBody(JSON.parse(res.text).jobs ?? []); } catch (_) {}
+      }
+      client.refresh_jobs_json(intent.revision, jobs);
+      scheduleRender();
+      break;
+    }
     case "rollback_preflight":
     case "rollback_undo_preflight": {
       const query = new URLSearchParams();

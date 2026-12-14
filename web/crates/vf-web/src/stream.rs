@@ -96,6 +96,7 @@ pub struct StreamTurn {
     pub recipient: Option<String>,
     pub picked_up: bool,
     pub prompt: String,
+    pub wake: Option<vf_harness_proto::jobs::JobWakeMeta>,
     pub attachments: Vec<StreamAttachment>,
     pub sibling_idx: usize,
     pub sibling_total: usize,
@@ -246,6 +247,8 @@ pub enum StreamCard {
         expanded: bool,
     },
     Command {
+        call_node_id: i64,
+        job: Option<CommandJob>,
         cmd: String,
         passed_label: Option<String>,
         elapsed: String,
@@ -269,6 +272,13 @@ pub enum StreamCard {
     PlanRow(crate::plan_row::PlanRowData),
     AskCard(crate::pause_card::AskCardData),
     AskRow(crate::pause_card::AskRowData),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommandJob {
+    pub id: String,
+    pub status: vf_harness_proto::jobs::JobStatus,
+    pub tail_base: usize,
 }
 
 /// Which inline pause card currently holds keyboard focus.
@@ -314,6 +324,8 @@ pub struct StreamFold {
     pub frame_hovered_turn: Option<i64>,
     pub frame_turn_menu: Option<i64>,
     pub frame_read_only: bool,
+    pub(crate) commands: BTreeMap<i64, CommandTail>,
+    pub(crate) waiting_job: bool,
     /// Last rendered content-space Y of plan rows and ask cards for jump-to scrolling.
     pub plan_row_tops: BTreeMap<i64, f32>,
     pub ask_card_bounds: BTreeMap<i64, (f32, f32)>,
@@ -365,6 +377,8 @@ impl Default for StreamFold {
             frame_hovered_turn: None,
             frame_turn_menu: None,
             frame_read_only: false,
+            commands: BTreeMap::new(),
+            waiting_job: false,
             plan_row_tops: BTreeMap::new(),
             ask_card_bounds: BTreeMap::new(),
             current: BTreeMap::new(),
@@ -383,6 +397,37 @@ impl Default for StreamFold {
             anchor: None,
             piece_tops: Vec::new(),
         }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CommandTail {
+    pub expanded: bool,
+    status: Option<vf_harness_proto::jobs::JobStatus>,
+    height: f32,
+    previous_height: f32,
+    changed_at: u64,
+    offset_from_bottom: f32,
+    scroll_max: f32,
+    end_line: usize,
+}
+
+impl CommandTail {
+    pub(crate) fn scroll(&mut self, delta: f32) {
+        self.offset_from_bottom = (self.offset_from_bottom - delta).clamp(0.0, self.scroll_max);
+    }
+
+    fn height_at(&self, now_ms: u64, reduced: bool) -> f32 {
+        let duration = if self.height > self.previous_height { crate::tokens::M_ENTER } else { crate::tokens::M_EXIT };
+        if reduced || self.height == self.previous_height {
+            return self.height;
+        }
+        let t = (now_ms.saturating_sub(self.changed_at) as f32 / duration as f32).min(1.0);
+        self.previous_height + (self.height - self.previous_height) * (1.0 - (1.0 - t).powi(3))
+    }
+
+    pub(crate) fn animating(&self, now_ms: u64) -> bool {
+        (self.height_at(now_ms, false) - self.height).abs() > 0.01
     }
 }
 
@@ -543,6 +588,9 @@ pub fn layout_turn(turn: &StreamTurn) -> Vec<TurnPiece> {
         if Some(i) == exposed {
             close(&mut pieces, &mut items, &mut pinned, &mut open, false);
             pieces.push(TurnPiece::Exposed(i));
+        } else if matches!(block, TurnBlock::Tool(step) if step.tool == "job_wait") {
+            close(&mut pieces, &mut items, &mut pinned, &mut open, false);
+            pieces.push(TurnPiece::Block(i));
         } else if is_step(block) || narration(i) {
             open = true;
             items.push(i);
@@ -1056,7 +1104,10 @@ pub fn render_work_stream(
             if relay < 0.999 {
                 scene.push_layer(relay, 1.0, (axis_x, turn_top), (0.0, 0.0));
             }
-            let pb = render_prompt_block(
+            let pb = if let Some(wake) = &turn.wake {
+                render_wake_row(scene, pal, measurer, turn.node_id, wake, axis_x, turn_top,
+                    axis_w, hovered_turn == Some(turn.node_id), narrow, read_only)
+            } else { render_prompt_block(
                 scene,
                 pal,
                 measurer,
@@ -1069,7 +1120,7 @@ pub fn render_work_stream(
                 narrow,
                 fold.copy_check(turn.node_id, now_ms),
                 read_only,
-            );
+            ) };
             if relay < 0.999 {
                 scene.pop_layer();
             }
@@ -1198,7 +1249,7 @@ pub fn render_work_stream(
             t_idx,
             top: turn_top,
             bottom: turn_bottom,
-            node_cy: turn_top + if turn.hide_prompt { 16.0 } else { 22.0 },
+            node_cy: turn_top + if turn.wake.is_some() { 14.0 } else if turn.hide_prompt { 16.0 } else { 22.0 },
             first_card_top,
             is_fork: turn.is_fork,
             is_live: turn.is_live,
@@ -1268,7 +1319,7 @@ pub fn render_work_stream(
             let ey = info.first_card_top.unwrap_or(info.top + 52.0) + 22.0;
             scene.fill_rect(Rect::new(node_cx - 6.0, ey - 6.0, 12.0, 12.0), pal.bg1, 6.0);
             scene.fill_rect(Rect::new(node_cx - 3.5, ey - 3.5, 7.0, 7.0), pal.amber_dot, 3.5);
-        } else if info.is_live {
+        } else if info.is_live && !fold.waiting_job {
             let ey = info.bottom - 10.5;
             scene.fill_rect(Rect::new(node_cx - 8.0, ey - 8.0, 16.0, 16.0), pal.bg1, 8.0);
             let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
@@ -1291,6 +1342,7 @@ pub fn render_work_stream(
 
     if let Some((t_idx, _, push_up)) = sticky_candidate
         && let Some(turn) = turns.get(t_idx)
+        && turn.wake.is_none()
     {
         render_sticky_prompt_bar(scene, pal, measurer, turn, stage, axis_x, axis_w, push_up, narrow);
     }
@@ -1618,6 +1670,57 @@ fn render_prompt_block(
     }
 
     card.bottom()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_wake_row(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    node_id: i64,
+    wake: &vf_harness_proto::jobs::JobWakeMeta,
+    x: f32,
+    y: f32,
+    w: f32,
+    hovered: bool,
+    narrow: bool,
+    read_only: bool,
+) -> f32 {
+    use crate::perm_rules::truncate_middle;
+    let row = Rect::new(x, y, w, 28.0);
+    let cy = y + 14.0;
+    scene.push_hit(HitRegion {
+        id: format!("turn:hover:{node_id}"),
+        rect: row,
+        cursor: CursorKind::Default,
+        action: "turn:hover".to_owned(),
+        payload: node_id.to_string(),
+    });
+    hit_styled(scene, row, "proc:wake", wake.call_node_id.to_string(), HitHoverStyle::Solid { radius: 6.0 });
+    scene.icon(IconId::Terminal, Rect::new(x + 8.0, cy - 7.0, 14.0, 14.0), pal.fg3, ICON_STROKE);
+    let actions = (hovered || narrow) && !read_only;
+    let content_w = (w - 36.0 - if actions { 54.0 } else { 0.0 }).max(0.0);
+    let reason = truncate_end(measurer, &wake.reason, 11.0, false, content_w * 0.52);
+    let reason_w = measurer.measure_width(&reason, 11.0, false);
+    let cmd_w = (content_w - reason_w - 8.0).max(0.0);
+    let cmd = truncate_middle(measurer, &wake.command, 12.0, true, cmd_w);
+    let cmd_x = x + 28.0;
+    scene.text(cmd_x, cy - 9.0, &cmd, pal.fg2, 12.0, 18.0, true, FontWeight::Regular, false, Some(cmd_w));
+    let cmd_width = measurer.measure_width(&cmd, 12.0, true).min(cmd_w);
+    scene.text(cmd_x + cmd_width + 8.0, cy - 8.0, reason, pal.fg3, 11.0, 16.0,
+        false, FontWeight::Regular, false, Some(reason_w));
+    if actions {
+        for (idx, (icon, action, label)) in [
+            (IconId::Undo, "turn:rewind", "Rewind"),
+            (IconId::Fork, "turn:fork", "Fork"),
+        ].into_iter().enumerate() {
+            let rect = Rect::new(row.right() - 50.0 + 24.0 * idx as f32, y + 2.0, 24.0, 24.0);
+            scene.icon(icon, Rect::new(rect.x + 5.0, rect.y + 5.0, 14.0, 14.0), pal.fg2, ICON_STROKE);
+            crate::ui::hit_with_tooltip(scene, rect, action, node_id.to_string(), label, None);
+            scene.set_hit_hover(&format!("{action}:{node_id}"), HitHoverStyle::Solid { radius: 6.0 });
+        }
+    }
+    row.bottom()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2022,6 +2125,8 @@ fn exposed_card(block: &TurnBlock) -> Option<StreamCard> {
     (step.tool == "bash" && step.status != ToolStatus::Failed).then(|| {
         let lines: Vec<&str> = step.output.lines().collect();
         StreamCard::Command {
+            call_node_id: step.node_id,
+            job: None,
             cmd: step.summary.clone(),
             passed_label: None,
             elapsed: step.duration_ms.map(format_duration_ms).unwrap_or_default(),
@@ -2328,7 +2433,8 @@ fn render_receipt(
 fn tool_icon(tool: &str) -> IconId {
     match tool {
         "read" => IconId::Eye,
-        "bash" => IconId::Terminal,
+        "bash" | "job_start" => IconId::Terminal,
+        "job_wait" => IconId::Clock,
         "edit" => IconId::Pencil,
         "write" => IconId::FilePlus,
         "history" => IconId::Clock,
@@ -2370,13 +2476,19 @@ fn render_tool_row(
     let icon_col = if step.status == ToolStatus::Failed { pal.red } else { pal.fg2 };
     scene.icon(tool_icon(&step.tool), Rect::new(lx, cy - 8.0, 16.0, 16.0), icon_col, ICON_STROKE);
     lx += 22.0;
-    scene.text(lx, cy - ui_tm.line_height * 0.5, &step.tool, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
-    lx += measurer.measure_weighted(&step.tool, ui_tm.size, false, FontWeight::Medium) + 8.0;
+    if step.tool != "job_wait" {
+        scene.text(lx, cy - ui_tm.line_height * 0.5, &step.tool, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
+        lx += measurer.measure_weighted(&step.tool, ui_tm.size, false, FontWeight::Medium) + 8.0;
+    }
 
     // Right status: spinner while running, the failure mark, the changed lines, then the time.
     let mut rx = axis_x + axis_w;
     if let Some(ms) = step.duration_ms {
-        let elapsed = format_duration_ms(ms);
+        let elapsed = if step.tool == "job_wait" && step.status == ToolStatus::Running {
+            crate::proc_popover::elapsed_text(ms)
+        } else {
+            format_duration_ms(ms)
+        };
         let ew = measurer.measure_width(&elapsed, meta_tm.size, true);
         scene.text(rx - ew, cy - meta_tm.line_height * 0.5, &elapsed, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
         rx -= ew + 8.0;
@@ -2399,6 +2511,7 @@ fn render_tool_row(
         rx = draw_change_counts(scene, pal, measurer, change.added, change.removed, rx, cy) - 10.0;
     }
     match step.status {
+        ToolStatus::Running if step.tool == "job_wait" => {}
         ToolStatus::Running => {
             let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
             scene.spinner(rx - 6.0, cy, 4.5, pal.accent, phase);
@@ -2537,6 +2650,157 @@ fn render_step_detail(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn render_job_card(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    call_node_id: i64,
+    job: &CommandJob,
+    cmd: &str,
+    elapsed: &str,
+    tail: &[String],
+    x: f32,
+    y: f32,
+    w: f32,
+    fold: &mut StreamFold,
+    now_ms: u64,
+    narrow: bool,
+) -> f32 {
+    use vf_harness_proto::jobs::JobStatus;
+
+    let reduced = fold.reduced_motion;
+    let read_only = fold.frame_read_only;
+    let state = fold.commands.entry(call_node_id).or_default();
+    let running = job.status == JobStatus::Running;
+    let failed = matches!(job.status, JobStatus::Exited { exit_code } if exit_code != Some(0));
+    let compact_lines = if running || failed { tail.len().min(5) } else { 0 };
+    let status_changed = state.status != Some(job.status);
+    if status_changed {
+        state.expanded = false;
+        state.offset_from_bottom = 0.0;
+    }
+
+    let max_lines = if narrow { 12 } else { 20 };
+    let visible_lines = if state.expanded { tail.len().min(max_lines) } else { compact_lines };
+    let target = if visible_lines == 0 { 0.0 } else { 12.0 + visible_lines as f32 * 20.0 };
+    if state.status.is_none() || reduced || target > state.height && !state.expanded && !status_changed {
+        state.previous_height = target;
+        state.height = target;
+    } else if state.height != target {
+        state.previous_height = state.height_at(now_ms, reduced);
+        state.height = target;
+        state.changed_at = now_ms;
+    }
+    state.status = Some(job.status);
+
+    let end_line = job.tail_base + tail.len();
+    let gained = end_line.saturating_sub(state.end_line);
+    if state.offset_from_bottom > 0.0 {
+        state.offset_from_bottom += gained as f32 * 20.0;
+    }
+    state.end_line = end_line;
+    state.scroll_max = tail.len().saturating_sub(max_lines) as f32 * 20.0;
+    state.offset_from_bottom = state.offset_from_bottom.min(state.scroll_max);
+
+    let head = Rect::new(x, y, w, 36.0);
+    let tail_h = state.height_at(now_ms, reduced);
+    let card = Rect::new(x, y, w, head.h + tail_h);
+    scene.fill_rect(card, pal.bg1, R_CARD);
+    if tail_h > 0.01 {
+        let inset = Rect::new(x + 1.0, head.bottom(), w - 2.0, (tail_h - 1.0).max(0.0));
+        if inset.h > 0.0 {
+            scene.push_clip(inset);
+            scene.fill_rect(inset, pal.well, 0.0);
+            let line_bottom = if state.expanded { state.offset_from_bottom } else { 0.0 };
+            let text_top = inset.bottom() - 5.0 - (tail.len() as f32) * 20.0 + line_bottom;
+            let lines_to_draw = if state.expanded {
+                max_lines + (line_bottom / 20.0).ceil() as usize
+            } else {
+                ((tail_h - 12.0).max(0.0) / 20.0).ceil() as usize
+            };
+            let first = tail.len().saturating_sub(lines_to_draw);
+            for (idx, line) in tail.iter().enumerate().skip(first) {
+                let ly = text_top + idx as f32 * 20.0;
+                if ly + 20.0 > inset.y && ly < inset.bottom() {
+                    let clipped = truncate_end(measurer, line, 12.0, true, w - 24.0);
+                    scene.text(x + 12.0, ly, clipped, pal.fg2, 12.0, 20.0, true, FontWeight::Regular, false, Some(w - 24.0));
+                }
+            }
+            if state.expanded {
+                let fade = 16.0_f32.min(inset.h * 0.5);
+                if state.scroll_max - state.offset_from_bottom > 0.5 {
+                    scene.gradient_fill(Rect::new(inset.x, inset.y, inset.w, fade), pal.well, pal.well.faded(0.0));
+                }
+                if state.offset_from_bottom > 0.5 {
+                    scene.gradient_fill(Rect::new(inset.x, inset.bottom() - fade, inset.w, fade), pal.well.faded(0.0), pal.well);
+                }
+                if state.scroll_max > 0.0 {
+                    scene.push_hit(HitRegion {
+                        id: format!("proc:output:{call_node_id}"),
+                        rect: inset,
+                        cursor: CursorKind::Default,
+                        action: "proc:output".to_owned(),
+                        payload: call_node_id.to_string(),
+                    });
+                }
+            }
+            scene.pop_clip();
+        }
+        scene.line(x, head.bottom(), head.right(), head.bottom(), pal.line, 1.0);
+    }
+    scene.stroke_rect(card, pal.line, 1.0, R_CARD, false);
+
+    let cy = y + 18.0;
+    let mut right = head.right() - 11.0;
+    if !tail.is_empty() {
+        hit(scene, head, "proc:toggle_output", call_node_id.to_string());
+        let arrow = if state.expanded { IconId::ChevDown } else { IconId::ChevRight };
+        scene.icon(arrow, Rect::new(right - 12.0, cy - 6.0, 12.0, 12.0), pal.fg3, ICON_STROKE);
+        right -= 24.0;
+    }
+    if running && !read_only {
+        let (sw, sh) = if narrow { (44.0, 36.0) } else { (24.0, 24.0) };
+        let stop = Rect::new(right - sw, cy - sh * 0.5, sw, sh);
+        crate::proc_popover::stop_button(scene, pal, stop, "proc:stop", &job.id);
+        right = stop.x - 8.0;
+    }
+
+    let elapsed_w = measurer.measure_width(elapsed, 11.0, true);
+    scene.text(right - elapsed_w, cy - 8.0, elapsed, pal.fg3, 11.0, 16.0, true, FontWeight::Regular, false, None);
+    right -= elapsed_w + 8.0;
+    let (status_icon, status_text, status_color) = match job.status {
+        JobStatus::Running => {
+            scene.fill_rect(Rect::new(right - 6.0, cy - 3.0, 6.0, 6.0), pal.accent, 3.0);
+            right -= 6.0;
+            (None, String::new(), pal.accent)
+        }
+        JobStatus::Exited { exit_code: Some(0) } => (Some(IconId::Check), String::new(), pal.green),
+        JobStatus::Exited { exit_code: Some(code) } => (Some(IconId::X), format!("exited {code}"), pal.red),
+        JobStatus::Exited { exit_code: None } => (Some(IconId::X), "terminated".to_owned(), pal.red),
+        JobStatus::Stopped => (None, "stopped".to_owned(), pal.fg3),
+        JobStatus::Lost => (None, "ended".to_owned(), pal.fg3),
+    };
+    if !status_text.is_empty() {
+        let status_w = measurer.measure_width(&status_text, 11.0, false);
+        right -= status_w;
+        scene.text(right, cy - 8.0, status_text, status_color, 11.0, 16.0, false, FontWeight::Regular, false, None);
+        if job.status == JobStatus::Lost {
+            let rect = Rect::new(right - 3.0, y + 6.0, status_w + 6.0, 24.0);
+            crate::ui::inert_with_tooltip(scene, rect, &format!("proc:lost:{call_node_id}"), "proc:lost", "The harness restarted");
+        }
+    }
+    if let Some(icon) = status_icon {
+        right -= 16.0;
+        scene.icon(icon, Rect::new(right, cy - 6.0, 12.0, 12.0), status_color, ICON_STROKE);
+    }
+    scene.icon(IconId::Terminal, Rect::new(x + 11.0, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
+    let cmd_w = (right - x - 44.0).max(0.0);
+    let cmd = crate::perm_rules::truncate_middle(measurer, cmd, 12.0, true, cmd_w);
+    scene.text(x + 36.0, cy - 9.0, cmd, pal.fg1, 12.0, 18.0, true, FontWeight::Regular, false, Some(cmd_w));
+    card.bottom()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_stream_card(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
@@ -2571,12 +2835,18 @@ fn render_stream_card(
             render_diff_file_card(scene, pal, measurer, file, x, y, w, &opts)
         }
         StreamCard::Command {
+            call_node_id,
+            job,
             cmd,
             passed_label,
             elapsed,
             running,
             tail,
         } => {
+            if let Some(job) = job {
+                return render_job_card(scene, pal, measurer, *call_node_id, job, cmd, elapsed,
+                    tail, x, y, w, fold, now_ms, narrow);
+            }
             let head_h = 36.0;
             let tail_h = if tail.is_empty() { 0.0 } else { 12.0 + (tail.len() as f32) * 20.0 };
             let card = Rect::new(x, y, w, head_h + tail_h);
@@ -3062,6 +3332,7 @@ mod tests {
             hide_prompt: false,
             recipient: None,
             picked_up: false,
+            wake: None,
             prompt: "p".to_owned(),
             attachments: Vec::new(),
             sibling_idx: 1,

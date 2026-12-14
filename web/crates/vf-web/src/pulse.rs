@@ -39,6 +39,7 @@ pub enum PulseState {
         command: String,
         elapsed_s: f32,
     },
+    WaitingJob { target: String, elapsed_ms: u64 },
     ApprovalOutOfView {
         command: String,
         approval_id: String,
@@ -359,6 +360,20 @@ pub fn render_pulse_bar(
                 false,
                 Some(cmd_max),
             );
+        }
+        PulseState::WaitingJob { target, elapsed_ms } => {
+            let ix = row.alloc_left(16.0, None);
+            scene.icon(vf_gpui::scene::IconId::Clock, Rect::new(ix, cy - 8.0, 16.0, 16.0),
+                pal.fg2, vf_gpui::scene::ICON_STROKE);
+            row.left_text(scene, measurer, "Waiting", pal.fg1, 12.0, ui_tm.line_height, false,
+                FontWeight::Medium, Some(PULSE_PH_GAP));
+            let elapsed = crate::proc_popover::elapsed_text(*elapsed_ms);
+            row.right_text(scene, measurer, &elapsed, pal.fg2, mono_tm.size, mono_tm.line_height,
+                true, FontWeight::Regular, None);
+            let target_w = row.remaining_w().max(0.0);
+            let target = truncate_end(measurer, target, mono_tm.size, true, target_w);
+            scene.text(row.alloc_left(target_w, None), cy - mono_tm.line_height * 0.5, target,
+                pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, Some(target_w));
         }
         PulseState::ApprovalOutOfView {
             command,

@@ -2043,6 +2043,94 @@ fn visible_rail_animates_only_for_another_running_session() {
 }
 
 #[test]
+fn process_events_update_the_rail_and_schedule_only_the_next_second() {
+    use vf_harness_proto::events::ServerEvent;
+    use vf_harness_proto::jobs::{JobStatus, JobView};
+
+    let mut app = rich_app(false);
+    let uid = app.state.session.as_ref().unwrap().uid.clone();
+    app.set_local_clock_ms(100_125);
+    app.needs_rerender = false;
+    let job = JobView {
+        job_id: "job_1".to_owned(),
+        branch_id: "main".to_owned(),
+        call_node_id: 8,
+        command: "cargo watch".to_owned(),
+        started_ms: 99_375,
+        ended_ms: None,
+        status: JobStatus::Running,
+        tail_lines: vec!["watching".to_owned()],
+    };
+    let event = |seq, job| ServerEventEnvelope {
+        seq,
+        event: ServerEvent::JobUpdated {
+            session_uid: uid.clone(),
+            branch_id: "main".to_owned(),
+            job,
+        },
+    };
+
+    app.ingest_server_event(event(101, job.clone()));
+    assert_eq!(app.sessions.row(&uid).unwrap().running_jobs, 1);
+    assert_eq!(app.compute_next_timer_ms(), Some(875));
+    app.ingest_server_event(event(
+        102,
+        JobView { status: JobStatus::Stopped, ended_ms: Some(100_125), ..job },
+    ));
+    assert_eq!(app.sessions.row(&uid).unwrap().running_jobs, 0);
+    assert_eq!(app.compute_next_timer_ms(), None);
+}
+
+#[test]
+fn process_menu_requires_a_selection_and_defers_to_the_command_palette() {
+    use vf_harness_proto::jobs::{JobStatus, JobView};
+
+    let mut app = rich_app(false);
+    app.set_reduced_motion(true);
+    app.state.apply_job_update(JobView {
+        job_id: "job_1".to_owned(),
+        branch_id: "main".to_owned(),
+        call_node_id: 3,
+        command: "cargo watch".to_owned(),
+        started_ms: 1,
+        ended_ms: None,
+        status: JobStatus::Running,
+        tail_lines: Vec::new(),
+    });
+    assert!(!app.render_frame(1440.0, 900.0, 1.0).composer_disabled);
+
+    app.processes.open = true;
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(frame.composer_disabled);
+    assert!(frame.scene.hit_regions.iter().any(|hit| hit.action == "proc:locate"));
+    assert_eq!(app.processes.selected, None);
+    let press = |app: &mut VfWebApp, key: &str| {
+        app.route_key_down(false, false, false, false, key.to_owned(), "rich", "main")
+    };
+    for key in ["Backspace", "Enter"] {
+        let (handled, intents) = press(&mut app, key);
+        assert!(handled && intents.is_empty());
+        assert!(app.processes.open && app.processes.stopping.is_empty());
+    }
+
+    // Exercise precedence even before a frame closes the menu under the new palette.
+    app.processes.selected = Some(0);
+    app.command_palette_open = true;
+    app.palette_query = "ab".to_owned();
+    let (handled, intents) = press(&mut app, "Backspace");
+    assert!(handled && intents.is_empty());
+    assert_eq!(app.palette_query, "a");
+    assert!(app.processes.stopping.is_empty());
+    app.palette_query.clear();
+    let (handled, intents) = press(&mut app, "ArrowDown");
+    assert!(handled && intents.is_empty());
+    assert_eq!(app.command_palette_selected, 1);
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(frame.composer_disabled);
+    assert!(!app.processes.open);
+}
+
+#[test]
 fn workspace_groups_keep_their_order_when_the_selected_workspace_changes() {
     let mut app = rich_app(false);
     app.sessions.rows[0].workspace = "/repos/z/web".to_owned();

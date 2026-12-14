@@ -21,6 +21,53 @@ impl VfWebApp {
             .unwrap_or_default();
         let branch_id = self.state.active_branch_id().unwrap_or("main").to_owned();
 
+        if action.starts_with("proc:") {
+            match action {
+                "proc:toggle" => {
+                    self.processes.open = !self.processes.open && self.state.running_jobs() > 0;
+                    self.processes.selected = None;
+                }
+                "proc:close" => self.processes.open = false,
+                "proc:locate" => {
+                    if let Some(job) = self.state.jobs.get(payload) {
+                        let locate = format!("{session_uid}\n{}\n{}", job.branch_id, job.call_node_id);
+                        self.processes.open = false;
+                        self.open_message_hit(&locate, intents);
+                    }
+                }
+                "proc:wake" => {
+                    self.open_message_hit(&format!("{session_uid}\n{branch_id}\n{payload}"), intents);
+                }
+                "proc:toggle_output" => {
+                    if let Ok(node_id) = payload.parse::<i64>()
+                        && let Some(tail) = self.fold.commands.get_mut(&node_id)
+                    {
+                        tail.expanded = !tail.expanded;
+                        if !tail.expanded {
+                            tail.scroll(f32::MAX);
+                        }
+                        self.pin_stream_for_toggle();
+                    }
+                }
+                "proc:stop" => self.stop_jobs(Some(payload), intents),
+                "proc:stop_all" => self.stop_jobs(None, intents),
+                "proc:stop_for_rollback" => {
+                    if !self.processes.stopping_all
+                        && !self.is_offline()
+                        && !self.state.is_read_only_member()
+                        && let Some(dialog) = self.rollback.as_mut()
+                        && dialog.plan.running_jobs > 0
+                    {
+                        self.processes.rewind_after_stop = Some(dialog.plan.plan_id.clone());
+                        dialog.stopping_jobs = true;
+                        self.stop_jobs(None, intents);
+                    }
+                }
+                _ => {}
+            }
+            return true;
+        }
+
         if action == "toast:dismiss" {
             if self.undo_toast.as_ref().is_some_and(|toast| toast.action == "sessions:unarchive") {
                 self.undo_toast = None;
@@ -1260,6 +1307,14 @@ impl VfWebApp {
                             session_uid: payload.to_owned(),
                             expected_meta_rev: row.meta_rev,
                         });
+                    } else if self.session_job_count(payload) > 0 {
+                        self.archive_worktree_dialog = Some(crate::inspector::ArchiveWorktreeDialog {
+                            remove_worktree: false,
+                            running_jobs: self.session_job_count(payload),
+                            session_uid: row.uid,
+                            expected_meta_rev: row.meta_rev,
+                            files: Vec::new(),
+                        });
                     } else {
                         intents.push(ClientIntent::UpdateSession {
                             session_uid: payload.to_owned(),
@@ -1343,9 +1398,18 @@ impl VfWebApp {
             }
             "worktree:archive_discard" => {
                 if let Some(dlg) = self.archive_worktree_dialog.take() {
-                    intents.push(ClientIntent::RemoveWorktreeAndArchive {
-                        session_uid: dlg.session_uid,
-                        expected_meta_rev: dlg.expected_meta_rev,
+                    intents.push(if dlg.remove_worktree {
+                        ClientIntent::RemoveWorktreeAndArchive {
+                            session_uid: dlg.session_uid,
+                            expected_meta_rev: dlg.expected_meta_rev,
+                        }
+                    } else {
+                        ClientIntent::UpdateSession {
+                            session_uid: dlg.session_uid,
+                            expected_meta_rev: dlg.expected_meta_rev,
+                            title: None,
+                            archived: Some(true),
+                        }
                     });
                 }
             }
@@ -2205,6 +2269,9 @@ impl VfWebApp {
     }
 
     pub(super) fn close_transient_menus(&mut self, action: &str) {
+        if !action.starts_with("proc:") {
+            self.processes.open = false;
+        }
         // A click outside an unpinned branch map closes it. Picking a branch in it does too.
         if !self.map_pinned && !matches!(action, "topbar:branch" | "map:popover" | "map:pin" | "tree:fork") {
             self.close_map();

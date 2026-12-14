@@ -8,7 +8,7 @@ use crate::pause_card::{AskCardData, AskRowData, PlanCardData};
 use crate::plan_row::PlanRowData;
 use crate::state::ClientState;
 use crate::stream::{
-    ChangedFile, StreamAttachment, StreamCard, StreamTurn, ToolStatus, ToolStep, TurnBlock,
+    ChangedFile, CommandJob, StreamAttachment, StreamCard, StreamTurn, ToolStatus, ToolStep, TurnBlock,
 };
 
 use super::changes::edit_counts;
@@ -16,7 +16,7 @@ use super::{exec_changed_path, exec_command_str};
 
 /// Projects `ClientState` active branch nodes into 2026 `StreamTurn`s. Each turn keeps its
 /// reasoning, text and tool calls in path order, so a reply reads the way the run went.
-pub fn build_stream_turns(state: &ClientState, now_ms: u64) -> Vec<StreamTurn> {
+pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> {
     let nodes = state.active_branch_path();
     let active_bid = state.active_branch_id().unwrap_or("main");
     let active_run = state.active_runs.get(active_bid);
@@ -99,6 +99,9 @@ pub fn build_stream_turns(state: &ClientState, now_ms: u64) -> Vec<StreamTurn> {
                     hide_prompt,
                     recipient: None,
                     picked_up: false,
+                    wake: node.meta.as_ref().and_then(|m| m.get("job_wake")).and_then(|wake| {
+                        serde_json::from_value(wake.clone()).ok()
+                    }),
                     prompt: node.body.clone(),
                     attachments,
                     sibling_idx: sib_idx,
@@ -154,7 +157,7 @@ pub fn build_stream_turns(state: &ClientState, now_ms: u64) -> Vec<StreamTurn> {
                         }
                         note_end(turn, node.created_ms);
                     } else {
-                        let block = tool_block(state, node);
+                        let block = tool_block(state, node, wall_ms, is_running);
                         if matches!(block, TurnBlock::Card(StreamCard::Approval { .. })) {
                             turn.is_approval = true;
                         }
@@ -263,7 +266,6 @@ pub fn build_stream_turns(state: &ClientState, now_ms: u64) -> Vec<StreamTurn> {
                 last.caret_alpha = state.streaming_caret_alpha.unwrap_or(0.9);
             }
         }
-        let _ = now_ms;
         note_end(&mut last, 0);
         turns.push(last);
     }
@@ -515,7 +517,30 @@ fn tool_summary(details: &serde_json::Value, args: Option<&serde_json::Value>) -
         .unwrap_or_default()
 }
 
-fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node) -> TurnBlock {
+fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, wall_ms: u64, run_active: bool) -> TurnBlock {
+    use crate::proc_popover::{elapsed_ms, elapsed_text};
+    use vf_harness_proto::jobs::JobStatus;
+
+    if let Some(job) = state.jobs.values().find(|job| job.call_node_id == node.id) {
+        let output = state.live_output.get(&node.id);
+        let tail = output.map_or_else(
+            || job.tail_lines.clone(),
+            |tail| tail.lines().map(str::to_owned).collect(),
+        );
+        return TurnBlock::Card(StreamCard::Command {
+            call_node_id: node.id,
+            job: Some(CommandJob {
+                id: job.job_id.clone(),
+                status: job.status,
+                tail_base: output.map_or(0, |tail| tail.dropped),
+            }),
+            cmd: job.command.clone(),
+            passed_label: None,
+            elapsed: elapsed_text(elapsed_ms(job, wall_ms)),
+            running: job.status == JobStatus::Running,
+            tail,
+        });
+    }
     use vf_harness_proto::tree::ExecStatus;
     let meta_tool = node
         .meta
@@ -557,7 +582,9 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node) -> TurnB
         return TurnBlock::Card(StreamCard::Approval {
             approval_id: format!("{}:{}", approval.call_node_id, approval.fingerprint),
             who,
-            scope_tags: vec![exec.tool_name.clone()],
+            scope_tags: std::iter::once(exec.tool_name.clone())
+                .chain(state.approval_scope_tags.get(&node.id).into_iter().flatten().cloned())
+                .collect(),
             command: cmd,
             armed: true,
             session_rule: exec.session_rule.clone(),
@@ -589,10 +616,31 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node) -> TurnB
         .clone()
         .or_else(|| exec.sandbox_failure.clone())
         .unwrap_or_else(|| exec.raw_output.clone());
+    let args = exec.record.final_args.as_ref().or(meta_args);
     let summary = if exec.tool_name == "bash" && let Some(cmd) = exec_command_str(exec) {
         cmd
+    } else if exec.tool_name == "job_wait" {
+        crate::proc_popover::wait_target(state, args)
     } else {
         tool_summary(&exec.ui_details, exec.record.final_args.as_ref().or(meta_args))
+    };
+    if exec.tool_name == "bash" && !done && run_active
+        && let Some(tail) = state.live_output.get(&node.id)
+    {
+        return TurnBlock::Card(StreamCard::Command {
+            call_node_id: node.id,
+            job: None,
+            cmd: summary,
+            passed_label: None,
+            elapsed: elapsed_text(wall_ms.saturating_sub(node.created_ms.max(0) as u64)),
+            running: true,
+            tail: tail.lines().map(str::to_owned).collect(),
+        });
+    }
+    let duration_ms = if exec.tool_name == "job_wait" && !done && run_active {
+        Some(wall_ms.saturating_sub(node.created_ms.max(0) as u64))
+    } else {
+        exec.duration_ms
     };
     TurnBlock::Tool(ToolStep {
         node_id: node.id,
@@ -605,7 +653,7 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node) -> TurnB
         } else {
             ToolStatus::Running
         },
-        duration_ms: exec.duration_ms,
+        duration_ms,
         output,
         changed,
         approved_by_rule: exec.approved_by_rule.clone(),

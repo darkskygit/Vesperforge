@@ -17,6 +17,7 @@ pub fn build_pulse_state(
     team: Option<&TeamState>,
     telemetry: &TelemetryTracker,
     now_ms: u64,
+    wall_ms: u64,
 ) -> PulseState {
     if let Some(t) = team {
         let running = t
@@ -70,6 +71,15 @@ pub fn build_pulse_state(
         return PulseState::Idle;
     }
 
+    if let Some((node, exec)) = state.waiting_job() {
+        let args = exec.record.final_args.as_ref()
+            .or_else(|| node.meta.as_ref().and_then(|meta| meta.get("args")));
+        return PulseState::WaitingJob {
+            target: crate::proc_popover::wait_target(state, args),
+            elapsed_ms: wall_ms.saturating_sub(node.created_ms.max(0) as u64),
+        };
+    }
+
     let elapsed_s = ((now_ms.saturating_sub(run.started_ms.max(0) as u64)) as f32 / 1000.0).max(0.1);
     if let Some(prog) = run.progress.as_ref() {
         match prog.stage {
@@ -120,11 +130,10 @@ pub fn build_pulse_state(
                     elapsed_s,
                 };
             }
-            vf_harness_proto::events::RunProgressStage::WaitingJob { .. } => {
-                return PulseState::RunningTool {
-                    command: "waiting for background job".to_owned(),
-                    elapsed_s,
-                };
+            vf_harness_proto::events::RunProgressStage::WaitingJob { ref job_id, ref pattern } => {
+                let target = pattern.as_ref().map(|pattern| format!("match {pattern:?}"))
+                    .unwrap_or_else(|| state.jobs.get(job_id).map_or(job_id.clone(), |job| job.command.clone()));
+                return PulseState::WaitingJob { target, elapsed_ms: 0 };
             }
         }
     }

@@ -190,6 +190,66 @@ impl VfWebApp {
         });
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn finish_stopping_jobs(
+        &mut self, job_id: Option<&str>, result: Result<Vec<vf_harness_proto::jobs::JobView>, String>,
+    ) {
+        if let Some(id) = job_id {
+            self.processes.stopping.remove(id);
+        } else {
+            self.processes.stopping_all = false;
+            self.processes.stopping.clear();
+        }
+        let rewind = job_id.is_none().then(|| self.processes.rewind_after_stop.take()).flatten();
+        match result {
+            Ok(jobs) => {
+                for job in jobs {
+                    self.state.apply_job_update(job);
+                }
+                self.sessions.stale = true;
+                self.sync_job_count();
+                if let Some(plan_id) = rewind
+                    && self.rollback.as_ref().is_some_and(|d| d.plan.plan_id == plan_id)
+                    && let Some(dialog) = self.rollback.take()
+                {
+                    let mut intents = Vec::new();
+                    self.request_rollback_preflight(dialog.request, dialog.rewind_node, &mut intents);
+                    if let Some(pending) = self.rollback_pending.as_mut() {
+                        pending.rewind = dialog.rewind_node.is_some();
+                        pending.return_focus = dialog.return_focus;
+                    }
+                    self.frame_intents.extend(intents);
+                }
+            }
+            Err(message) => {
+                if let Some(dialog) = self.rollback.as_mut() {
+                    dialog.stopping_jobs = false;
+                }
+                self.state.toast = Some(ToastMessage { text: message, tone: Tone::Danger });
+            }
+        }
+    }
+
+    pub(super) fn stop_jobs(&mut self, job_id: Option<&str>, intents: &mut Vec<ClientIntent>) {
+        let Some(session) = &self.state.session else { return };
+        if self.processes.stopping_all || self.state.is_read_only_member() || self.is_offline() {
+            return;
+        }
+        if let Some(id) = job_id {
+            if self.state.jobs.get(id).is_none_or(|job| job.status != vf_harness_proto::jobs::JobStatus::Running)
+                || !self.processes.stopping.insert(id.to_owned())
+            {
+                return;
+            }
+        } else {
+            self.processes.stopping_all = true;
+            self.processes.stopping.extend(self.state.jobs.values()
+                .filter(|job| job.status == vf_harness_proto::jobs::JobStatus::Running)
+                .map(|job| job.job_id.clone()));
+        }
+        intents.push(ClientIntent::StopJobs { session_uid: session.uid.clone(), job_id: job_id.map(str::to_owned) });
+    }
+
     /// Settles a preflight. `NoTrackedFiles` shows a toast; `RunActive` opens the read-only blocker
     /// review in `RollbackDialog` so the user can inspect blocking runs without applying.
     pub fn handle_rollback_plan(&mut self, plan: FileRollbackPlan) {

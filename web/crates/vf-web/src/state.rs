@@ -629,6 +629,8 @@ pub struct PathRunFailure {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PathApprovalView {
+    #[serde(default)]
+    pub scope_tags: Vec<String>,
     pub approval: ApprovalId,
     pub tool: String,
     #[serde(default)]
@@ -853,6 +855,15 @@ pub enum ClientIntent {
         session_uid: String,
         branch_id: String,
         run_id: i64,
+    },
+    StopJobs {
+        session_uid: String,
+        job_id: Option<String>,
+    },
+    RefreshJobs {
+        session_uid: String,
+        branch_id: String,
+        revision: u64,
     },
     /// Answers a pending `ask_user` question (or skips it).
     AnswerUser {
@@ -1604,6 +1615,8 @@ impl ClientIntent {
             | Self::BlurComposer
             | Self::PickAttachments
             | Self::StopRun { .. }
+            | Self::StopJobs { .. }
+            | Self::RefreshJobs { .. }
             | Self::CheckoutBranch { .. }
             | Self::LoadSessions
             | Self::LoadArchivedSessions
@@ -1684,6 +1697,10 @@ pub struct ClientState {
     pub nodes: BTreeMap<i64, Node>,
     pub execs: BTreeMap<i64, ExecOverlay>,
     external_approval_call: Option<i64>,
+    pub(crate) approval_scope_tags: BTreeMap<i64, Vec<String>>,
+    pub(crate) jobs: BTreeMap<String, vf_harness_proto::jobs::JobView>,
+    pub(crate) job_revision: u64,
+    pub(crate) live_output: BTreeMap<i64, crate::proc_popover::OutputTail>,
     pub active_runs: BTreeMap<String, ActiveRunState>,
     /// Wait edges of the run the last snapshot showed, by run id.
     pub wait_for: Option<(i64, Vec<WaitFor>)>,
@@ -1803,6 +1820,10 @@ impl ClientState {
             branches: BTreeMap::new(),
             nodes: BTreeMap::new(),
             execs: BTreeMap::new(),
+            approval_scope_tags: BTreeMap::new(),
+            jobs: BTreeMap::new(),
+            job_revision: 0,
+            live_output: BTreeMap::new(),
             external_approval_call: None,
             active_runs: BTreeMap::new(),
             wait_for: None,
@@ -2011,6 +2032,10 @@ impl ClientState {
         self.pending_questions.clear();
         self.question_out_of_view = None;
         self.execs.clear();
+        self.approval_scope_tags.clear();
+        self.jobs.clear();
+        self.job_revision = self.job_revision.wrapping_add(1);
+        self.live_output.clear();
         self.external_approval_call = None;
         self.active_runs.clear();
         self.plugin_docs.clear();
@@ -2282,6 +2307,7 @@ impl ClientState {
             plugins: snap.plugins,
             models: Vec::new(),
         });
+        self.jobs = snap.jobs.into_iter().map(|job| (job.job_id.clone(), job)).collect();
         self.stage_layout_saved = stage_layout;
         self.usage = context
             .as_ref()
@@ -2346,8 +2372,45 @@ impl ClientState {
             .map(|q| (q.call_node_id, q))
             .collect();
         for av in snap.approvals {
+            self.approval_scope_tags.insert(av.approval.call_node_id, av.scope_tags);
             self.register_approval(av.source, av.approval, av.tool, av.args, av.session_rule);
         }
+    }
+
+    pub(crate) fn apply_job_update(&mut self, job: vf_harness_proto::jobs::JobView) {
+        use vf_harness_proto::jobs::JobStatus;
+        if job.status == JobStatus::Running {
+            // A stop response can settle before a replayed start reaches this browser.
+            if self.jobs.contains_key(&job.job_id) {
+                return;
+            }
+        } else {
+            self.live_output.remove(&job.call_node_id);
+        }
+        self.jobs.insert(job.job_id.clone(), job);
+        self.job_revision = self.job_revision.wrapping_add(1);
+    }
+
+    pub(crate) fn running_jobs(&self) -> usize {
+        self.jobs.values().filter(|job| job.status == vf_harness_proto::jobs::JobStatus::Running).count()
+    }
+
+    pub(crate) fn waiting_job(&self) -> Option<(&Node, &ExecOverlay)> {
+        let run = self.active_runs.get(self.active_branch_id()?)?;
+        if run.phase != RunPhase::Running
+            || run.progress.as_ref().is_some_and(|p| !matches!(
+                p.stage, RunProgressStage::RunningTool | RunProgressStage::WaitingJob { .. }
+            ))
+        {
+            return None;
+        }
+        self.execs.iter().rev().find_map(|(&id, exec)| {
+            (exec.tool_name == "job_wait"
+                && (exec.record.run_id == 0 || exec.record.run_id == run.run_id)
+                && matches!(exec.record.status, ExecStatus::Intent | ExecStatus::Approved))
+                .then(|| self.nodes.get(&id).map(|node| (node, exec)))
+                .flatten()
+        })
     }
 
     /// Applies an ordered `ServerEventEnvelope` with epoch fencing and zero panics.
@@ -2415,6 +2478,10 @@ impl ClientState {
                     && let Some(cid) = call_node_id
                 {
                     self.pending_questions.remove(&cid);
+                    self.approval_scope_tags.remove(&cid);
+                    if !self.jobs.values().any(|job| job.call_node_id == cid) {
+                        self.live_output.remove(&cid);
+                    }
                 }
                 if let Some(branch) = self.branches.get_mut(&branch_id) {
                     let should_advance =
@@ -2710,7 +2777,7 @@ impl ClientState {
                 args,
                 principal,
                 session_rule,
-                scope_tags: _,
+                scope_tags,
             } => {
                 if !self.matches_session(&session_uid) {
                     return;
@@ -2723,6 +2790,7 @@ impl ClientState {
                     run_id,
                     principal,
                 };
+                self.approval_scope_tags.insert(approval.call_node_id, scope_tags);
                 self.register_approval(source, approval, tool, args, session_rule);
             }
             ServerEvent::RunProgress {
@@ -2789,7 +2857,34 @@ impl ClientState {
                 }
                 self.pending_questions.insert(request.call_node_id, request);
             }
-            ServerEvent::JobUpdated { .. } | ServerEvent::ExecOutputDelta { .. } => {}
+            ServerEvent::JobUpdated { session_uid, job, .. } => {
+                if self.matches_session(&session_uid) {
+                    self.apply_job_update(job);
+                }
+            }
+            ServerEvent::ExecOutputDelta { session_uid, branch_id, call_node_id, job_id, chunk } => {
+                if !self.matches_session(&session_uid)
+                    || self.active_branch_id() != Some(branch_id.as_str())
+                {
+                    return;
+                }
+                if let Some(id) = job_id {
+                    let Some(job) = self.jobs.get(&id).filter(|job| {
+                        job.call_node_id == call_node_id
+                            && job.status == vf_harness_proto::jobs::JobStatus::Running
+                    }) else { return };
+                    self.live_output.entry(call_node_id)
+                        .or_insert_with(|| crate::proc_popover::OutputTail::from_lines(&job.tail_lines, 200))
+                        .push(&chunk);
+                } else if self.execs.get(&call_node_id).is_some_and(|exec| {
+                    exec.tool_name == "bash"
+                        && matches!(exec.record.status, ExecStatus::Intent | ExecStatus::Approved)
+                }) {
+                    self.live_output.entry(call_node_id)
+                        .or_insert_with(|| crate::proc_popover::OutputTail::from_lines(&[], 5))
+                        .push(&chunk);
+                }
+            }
             ServerEvent::Error {
                 code,
                 message,

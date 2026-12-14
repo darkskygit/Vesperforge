@@ -122,11 +122,12 @@ async function connectCdp(url, onEvent) {
 
 // Runs in the page before boot.js. Records each frame, counts renders and hashes canvas pixels.
 function observeFrames() {
-  const observed = { frame: null, renders: 0, renderMs: [] };
+  const observed = { frame: null, renders: 0, renderMs: [], lastOutput: "" };
   globalThis.vfObserved = observed;
   const parse = JSON.parse;
   JSON.parse = function (...args) {
     const value = parse.apply(this, args);
+    if (value?.ev?.type === "exec_output_delta") observed.lastOutput = value.ev.chunk;
     if (value?.scene?.hit_regions) {
       observed.frame = value;
       observed.renders += 1;
@@ -169,8 +170,38 @@ function modelServer(state) {
       state.requests.push(input);
       const last = JSON.stringify(input.messages?.at(-1)?.content ?? "");
       const lastUser = JSON.stringify(input.messages?.filter(m => m.role === "user").at(-1)?.content ?? "");
+      const processTurn = lastUser.includes("START_PROCESSES") || lastUser.includes("MORE_PROCESSES")
+        || lastUser.includes("APPROVE_PROCESS") || lastUser.includes("SUCCESS_PROCESS");
+      const userAt = input.messages.findLastIndex(m => m.role === "user");
+      const toolReplies = input.messages.slice(userAt).filter(m => m.role === "tool");
+      const fixtures = processTurn && (lastUser.includes("START_PROCESSES") ? [
+        { call: ["write", { path: "process-notes.txt", content: "tracked process fixture\n" }] },
+        { call: ["job_start", { command: "i=1; while [ \"$i\" -le 27 ]; do printf 'build line %02d\\n' \"$i\"; i=$((i + 1)); done; read first < fail-output.fifo; printf '实时输出 %0300d\\n' 0; read follow < fail-follow.fifo; printf 'FOLLOW_RESUMED\\n'; read exit_now < fail-exit.fifo; printf 'build failed\\n'; exit 1" }] },
+        { call: ["job_start", { command: "printf 'worker booting\\n'; read ready < worker-ready.fifo; printf 'WAIT_READY\\n'; read stop < worker-hold.fifo" }] },
+        { call: ["bash", { command: "printf 'FOREGROUND_LIVE\\n'; read finish < frontend.fifo; printf 'FOREGROUND_DONE\\n'" }] },
+        { call: ["job_wait", {
+          job_id: (() => {
+            try { return JSON.parse(toolReplies[2]?.content ?? "{}").job_id; }
+            catch { return ""; }
+          })() || "",
+          until_output: "WAIT_READY",
+          timeout_ms: 120_000,
+        }] },
+        { text: "PROCESSES_READY" },
+      ] : lastUser.includes("MORE_PROCESSES") ? [
+        ...(lastUser.includes("rewind") ? [{ call: ["write", { path: "rewind-process.txt", content: "restore this entry\n" }] }] : []),
+        { call: ["job_start", { command: "printf 'another watcher\\n'; read stop < worker-hold.fifo" }] },
+        { call: ["job_start", { command: "printf 'watcher ready\\n'; read stop < worker-hold.fifo" }] },
+        { text: "MORE_READY" },
+      ] : lastUser.includes("SUCCESS_PROCESS") ? [
+        { call: ["job_start", { command: "printf 'build complete\\n'; exit 0" }] },
+        { text: "SUCCESS_READY" },
+      ] : [
+        { call: ["job_start", { command: "printf 'approved job\\n' > approved-process.txt; read stop < worker-hold.fifo" }] },
+        { text: "APPROVAL_DONE" },
+      ]);
       // Scripted turns: each step streams optional reasoning and text, then one call or the end.
-      const script = lastUser.includes("EDITS") ? [
+      const script = fixtures || (lastUser.includes("EDITS") ? [
         { think: "Write the notes, then run the check.", call: ["write", { path: "notes.txt", content: "one\ntwo\n" }] },
         { call: ["bash", { command: "echo checking; exit 3" }] },
         { text: "EDITS_DONE 写好了 `notes.txt`，检查命令失败了一次。" },
@@ -180,10 +211,9 @@ function modelServer(state) {
       ] : lastUser.includes("SLOW") ? [
         { think: "Run the slow check.", text: "SLOW_NOTE 我先跑一下慢命令。", call: ["bash", { command: `cat ${JSON.stringify(state.slowGate)} > /dev/null; echo slow-done` }] },
         { text: "SLOW_DONE 跑完了。" },
-      ] : null;
+      ] : null);
       if (script) {
-        const userAt = input.messages.findLastIndex(m => m.role === "user");
-        const step = script[input.messages.slice(userAt).filter(m => m.role === "tool").length] ?? script.at(-1);
+        const step = script[toolReplies.length] ?? script.at(-1);
         res.writeHead(200, { "content-type": "text/event-stream" });
         let first = true;
         const chunk = (delta, finish_reason) => {
@@ -1351,6 +1381,229 @@ async function main() {
     await move(700, 400);
     await waitFrames(2);
     await shot("rail-archive-restored");
+
+    // The real job tools wait at named pipes so the browser sees each transition before it continues.
+    const processWorkspace = join(tmp, "process-workspace");
+    await mkdir(processWorkspace);
+    const gates = ["fail-output", "fail-follow", "fail-exit", "worker-ready", "worker-hold", "frontend"];
+    await execFile("mkfifo", gates.map(name => join(processWorkspace, `${name}.fifo`)));
+    const release = name => until(`${name} reader`, async () => {
+      let file;
+      try {
+        file = await openFile(join(processWorkspace, `${name}.fifo`), fsConstants.O_WRONLY | fsConstants.O_NONBLOCK);
+        await file.writeFile("continue\n");
+        return true;
+      } catch (err) {
+        if (err?.code === "ENXIO") return false;
+        throw err;
+      } finally {
+        await file?.close();
+      }
+    });
+    const processSession = await api("/v1/sessions", { cwd: processWorkspace });
+    const processPath = `/v1/sessions/${processSession.session}/branches/${processSession.branch}`;
+    const running = async () => (await api(processPath)).jobs.filter(job => job.status.state === "running");
+    await open(processSession);
+    await sendPrompt("Prepare the process workspace");
+    await waitIdle(processSession, "process workspace ready");
+    await sendPrompt("START_PROCESSES");
+    await until("foreground bash shows its live output", () => hasText("FOREGROUND_LIVE"));
+    await shot("process-foreground-output");
+    await release("frontend");
+    await until("job wait is on the Pulse Bar", () => hasText("Waiting"));
+    await shot("process-waiting");
+    await release("worker-ready");
+    const procStart = await waitIdle(processSession, "start processes complete");
+    const [failingJob, worker] = procStart.jobs;
+    assert(failingJob && worker, "the model started two background jobs");
+    await until("process chip", () => hit("proc:toggle"));
+    await click("proc:toggle");
+    await until("process popover lists both jobs", () => hit("proc:stop_all"));
+    assert(await evaluate("vfObserved.frame.composer_disabled"));
+    await key("Backspace", "Backspace", 8);
+    assert.equal((await running()).length, 2, "opening the popover does not select or stop a process");
+    await move(...center(await hit("proc:locate", failingJob.job_id)));
+    await until("hover swaps the elapsed time for a stop button", async () =>
+      (await hit("proc:stop", failingJob.job_id))?.rect.y < 150);
+    await shot("process-popover-hover");
+    await key("ArrowDown", "ArrowDown", 40);
+    await key("Enter", "Enter", 13);
+    await until("keyboard jumps to the command", async () => !(await hit("proc:stop_all"))
+      && (await hit("proc:toggle_output", String(failingJob.call_node_id))));
+    await release("fail-output");
+    await until("the running background card receives a fresh line", async () => (await texts()).some(text => text.startsWith("实时输出 ")));
+    await shot("process-running");
+    await click("proc:toggle_output", String(failingJob.call_node_id));
+    const output = await until("expanded output settles", async () => {
+      const region = await hit("proc:output", String(failingJob.call_node_id));
+      return region?.rect.h >= 410 ? region : null;
+    });
+    await shot("process-expanded");
+    const [ox, oy] = center(output);
+    await move(ox, oy);
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: ox, y: oy, deltaX: 0, deltaY: -1000 });
+    await until("scrolling up shows older output", () => hasText("build line 01")).catch(async error => {
+      await shot("process-scroll-failure");
+      throw new Error(`${error.message}, rendered lines: ${(await texts()).filter(text => /^build line/.test(text)).join(", ")}`);
+    });
+    await shot("process-output-scrolled");
+    await release("fail-follow");
+    await until("another output chunk arrived while scrolled up", () =>
+      evaluate('vfObserved.lastOutput.includes("FOLLOW_RESUMED")'));
+    await waitFrames();
+    assert(await hasText("build line 01"));
+    assert(!(await texts()).includes("FOLLOW_RESUMED"));
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: ox, y: oy, deltaX: 0, deltaY: 1000 });
+    await until("returning to the bottom resumes the live tail", async () => (await texts()).includes("FOLLOW_RESUMED"));
+    await release("fail-exit");
+    await waitIdle(processSession, "exit wake completed");
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: 400, y: 500, deltaX: 0, deltaY: 10000 });
+    const wake = await until("exit wake is clickable", () => hit("proc:wake", String(failingJob.call_node_id)));
+    await shot("process-wake");
+    assert(wake.rect.h <= 28, "wake row fits within one line");
+    await click("proc:wake", String(failingJob.call_node_id));
+    await until("exit failure card and final output", async () => (await hasText("exited 1")) && (await hasText("build failed")));
+    await shot("process-wake-located");
+
+    await click("proc:toggle");
+    await until("popover lists the one remaining worker", () => hit("proc:locate", worker.job_id));
+    assert.equal(await hit("proc:stop_all"), null);
+    await shot("process-popover-single");
+    await move(...center(await hit("proc:locate", worker.job_id)));
+    await until("worker Stop button is on the popover", async () =>
+      (await hit("proc:stop", worker.job_id))?.rect.y < 150);
+    await click("proc:stop", worker.job_id);
+    await until("stopped worker disappears from the process list", async () =>
+      !(await hit("proc:toggle")) && (await running()).length === 0);
+    await shot("process-stopped");
+
+    await sendPrompt("MORE_PROCESSES");
+    await waitIdle(processSession, "two more processes are ready");
+    if (values.shots) {
+      await open(processSession);
+      await until("short process tails on the desktop", async () => {
+        const visible = await texts();
+        return visible.includes("another watcher") && visible.includes("watcher ready")
+          && (await hits()).filter(h => h.action === "proc:stop").length === 2;
+      });
+      await shot("process-compact-output");
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: false });
+      for (const theme of ["light", "dark"]) {
+        await navigate(`/?${new URLSearchParams({ session: processSession.session, branch: processSession.branch, theme })}`);
+        await until(`390px ${theme} process chip`, () => hit("proc:toggle"));
+        await shot(`process-390-${theme}`);
+        await click("proc:toggle");
+        const row = await until(`390px ${theme} list`, () => hit("proc:locate"));
+        assert.equal(row.rect.x, 12);
+        assert.equal(row.rect.w, 366);
+        assert.equal(row.rect.h, 44);
+        assert.equal((await hit("proc:stop", row.payload))?.rect.h, 44);
+        assert(await hit("proc:stop_all"));
+        await shot(`process-390-list-${theme}`);
+      }
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
+      await navigate(`/?${new URLSearchParams({ session: processSession.session, branch: processSession.branch, theme: "light" })}`);
+    }
+    await click("proc:toggle");
+    await shot("process-popover-all");
+    await click("proc:stop_all");
+    await until("Stop all stops the remaining jobs", async () =>
+      !(await hit("proc:toggle")) && (await running()).length === 0);
+
+    await sendPrompt("MORE_PROCESSES for rewind");
+    await waitIdle(processSession, "jobs that block rewind are running");
+    await evaluate(`document.getElementById("vf-composer").focus()`);
+    await cdp.send("Input.insertText", { text: "/rewind" });
+    await until("rewind suggestion", () => hit("composer:run_slash", "/rewind"));
+    await click("composer:run_slash", "/rewind");
+    // The latest turn can be rewound even before the job tools write any files.
+    await until("rewind shows the current session process block", () => hit("proc:stop_for_rollback"));
+    assert(await hasText("2 background processes are running here."));
+    assert.equal(await hit("rollback:apply"), null);
+    await shot("process-rewind-blocked");
+    await click("proc:stop_for_rollback");
+    await until("rewind stop and recheck finishes", async () =>
+      !(await hit("proc:stop_for_rollback")) && (await running()).length === 0 && (await hit("rollback:apply")));
+    await shot("process-rewind-rechecked");
+    if (await hit("rollback:cancel")) await click("rollback:cancel");
+    await sendPrompt("SUCCESS_PROCESS");
+    const successful = await until("exit zero was recorded", async () => {
+      const jobs = (await api(processPath)).jobs;
+      return jobs.find(job => job.status.state === "exited" && job.status.exit_code === 0);
+    });
+    await waitIdle(processSession, "successful wake completed");
+    await until("successful wake to locate", () => hit("proc:wake", String(successful.call_node_id)));
+    await click("proc:wake", String(successful.call_node_id));
+    await until("successful command card", () => hit("proc:toggle_output", String(successful.call_node_id)));
+    await shot("process-exited-zero");
+
+    await click("composer:perm_menu");
+    await click("composer:set_permission", "ask");
+    await until("process permission is ask", async () => (await api(processPath)).permissions?.mode === "ask");
+    await sendPrompt("APPROVE_PROCESS");
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: 400, y: 500, deltaX: 0, deltaY: 10000 });
+    await until("background approval card is visible", async () =>
+      (await hit("approval:allow_once")) && (await texts()).includes("background"));
+    await shot("process-approval");
+    await click("approval:allow_once");
+    await waitIdle(processSession, "approved process is running");
+    await until("rail has current process session", () => row(processSession));
+    await openRailMenu(processSession);
+    await click("sessions:archive", processSession.session);
+    await until("archive warns of the process", () => hasText("Archiving stops 1 process."));
+    await shot("process-archive");
+    await click("worktree:archive_cancel");
+
+    if (values.shots) {
+      // The core caps real sessions at four jobs and only generates an exit wake. Use
+      // snapshot data to inspect the 12-process layout, a lost job and a match wake.
+      const { identifier } = await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+        source: `(() => {
+          const original = window.fetch;
+          window.fetch = async (input, options) => {
+            const response = await original(input, options);
+            if (!location.search.includes("process-fixture") ||
+                new URL(input, location.href).pathname !== ${JSON.stringify(processPath)} || !response.ok) return response;
+            const snapshot = await response.json();
+            const first = snapshot.jobs.find(job => job.job_id === ${JSON.stringify(successful.job_id)});
+            const live = snapshot.jobs.find(job => job.status.state === "running");
+            const fixture = new URLSearchParams(location.search).get("process-fixture");
+            if (fixture === "lost") {
+              first.status = { state: "lost" };
+              const wake = snapshot.nodes.find(node => node.meta?.job_wake?.job_id === first.job_id);
+              wake.meta.job_wake.reason = 'matched "ready"';
+            } else {
+              for (let index = 0; index < 11; index++) snapshot.jobs.push({
+                ...live, job_id: "fixture-job-" + index, call_node_id: 50000 + index,
+                command: "cargo watch -x 'test -p service-" + (index + 1) + "'",
+              });
+            }
+            return new Response(JSON.stringify(snapshot), { headers: { "content-type": "application/json" } });
+          };
+        })()`,
+      });
+      await navigate(`/?${new URLSearchParams({ session: processSession.session, branch: processSession.branch, "process-fixture": "lost" })}`);
+      await until("fixture match wake", () => hasText('matched "ready"'));
+      await shot("process-fixture-match-wake");
+      await click("proc:wake", String(successful.call_node_id));
+      await until("fixture lost card", () => hasText("ended"));
+      await shot("process-fixture-lost");
+
+      await navigate(`/?${new URLSearchParams({ session: processSession.session, branch: processSession.branch, "process-fixture": "12" })}`);
+      await click("proc:toggle");
+      await until("fixture process list has twelve rows", async () =>
+        (await hits()).filter(h => h.action === "proc:locate").length === 12);
+      await shot("process-fixture-twelve");
+      await cdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+      await open(processSession);
+    }
+    await click("proc:toggle");
+    const remaining = (await running()).at(0);
+    assert(remaining, "the approval started a process");
+    await key("ArrowDown", "ArrowDown", 40);
+    await key("Backspace", "Backspace", 8);
+    await until("archive fixture process stopped", async () => (await running()).length === 0);
+    log("PASS live foreground and background tails, wait, wake, single stop, stop all and rewind recheck");
 
     check(state.consoleErrors.length === 0, `console.error ${state.consoleErrors.length}: ${JSON.stringify(state.consoleErrors.slice(0, 5))}`);
     check(state.pageErrors.length === 0, `pageerror ${state.pageErrors.length}: ${JSON.stringify(state.pageErrors.slice(0, 5))}`);
