@@ -90,6 +90,11 @@ advance that request.
   `C_VERIFY_NAX_QMV` and keeps `C_VERIFY_NAX_SDPA` active. An explicit
   candidate override or direct session plan keeps `C_VERIFY_NAX_QMV` at width
   one. Flash-Next uses `C_VERIFY_NAX_QMV` only as an explicit candidate.
+  `C_VERIFY_NAX_QMV` projects affine weights with groups of 64 and 128. Weights
+  with groups of 32, such as repacked GGUF tensors, take the separate explicit
+  candidate `C_VERIFY_NAX_QMV_G32` (`VESPERFORGE_CANDIDATE_PLAN=C_VERIFY_NAX_QMV_G32`,
+  or `0x900000` for both bits). No certified plan sets it, so `auto` and `fast`
+  keep these weights on the exact path.
   Inkling-2-Mini uses `C_VERIFY_NAX_SDPA` only as an explicit candidate
   (`VESPERFORGE_CANDIDATE_PLAN=C_VERIFY_NAX_SDPA`). On NAX GPUs it moves global
   decode and DSpark verification attention over full remote 256-row splits,

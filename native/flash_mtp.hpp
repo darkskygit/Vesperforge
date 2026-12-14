@@ -351,11 +351,11 @@ inline Array shortlist_logits(const Array& x, const AffineProjection& head, int 
     if (weights) {
         const auto& context = precision::current();
         if (context.phase == precision::Phase::decode &&
-            context.has(precision::c_verify_nax_qmv) &&
-            weights->ensure_nax_verify_qmv_ready() &&
+            context.has(precision::nax_verify_qmv_bit(head.params.group_size)) &&
+            weights->ensure_nax_verify_qmv_ready(head.params.group_size == 32) &&
             weights->nax_finite_affine_scales.contains(head.scales.id())) {
             if (auto output = nax_verify_qmv::project(x, w, s, b, head.params.group_size,
-                                                      head.params.bits, true)) {
+                                                      head.params.bits, head.params.group_size == 32, true)) {
                 return *output;
             }
         }

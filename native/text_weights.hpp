@@ -286,9 +286,13 @@ struct Weights {
     // Prefixes whose .comfy_quant metadata and .weight_scale were validated by
     // prepare_convrot_weights, keyed to the validated .comfy_quant array id.
     std::unordered_map<std::string, uintptr_t> validated_convrot_prefixes;
-    // Keep the once flag with the weight set when loading moves it into the model.
+    // Keep the once flags with the weight set when loading moves it into the model. One validates
+    // groups of 64 and 128, the other groups of 32, so a plan never validates the other's tensors.
     std::unique_ptr<std::once_flag> nax_verify_once = std::make_unique<std::once_flag>();
+    std::unique_ptr<std::once_flag> nax_verify_g32_once = std::make_unique<std::once_flag>();
     mutable std::unordered_set<std::uintptr_t> nax_finite_affine_scales;
+    mutable bool nax_verify_ready = false;
+    mutable bool nax_verify_g32_ready = false;
     QuantMode default_mode = QuantMode::affine;
     bool pair_exact_four = false;
     bool has_fast_hot_weights = false;
@@ -377,21 +381,24 @@ struct Weights {
         return {weight, scales, biases, {group_size, bits}};
     }
 
-    bool ensure_nax_verify_qmv_ready() const {
+    // Validate and prewarm the tensors of groups 64 and 128, or of group 32 with `group32`, once.
+    // Return whether any of them qualifies.
+    bool ensure_nax_verify_qmv_ready(bool group32) const {
         if (!nax_verify_qmv::available()) {
             return false;
         }
-        std::call_once(*nax_verify_once, [this] {
-            for (const auto& [bits, group_size] : prevalidate_nax_verify_qmv()) {
+        std::call_once(group32 ? *nax_verify_g32_once : *nax_verify_once, [this, group32] {
+            const auto formats = prevalidate_nax_verify_qmv(group32);
+            for (const auto& [bits, group_size] : formats) {
                 nax_verify_qmv::prewarm(bits, group_size);
             }
+            (group32 ? nax_verify_g32_ready : nax_verify_ready) = !formats.empty();
         });
-        return !nax_finite_affine_scales.empty();
+        return group32 ? nax_verify_g32_ready : nax_verify_ready;
     }
 
 private:
-    std::set<std::pair<int, int>> prevalidate_nax_verify_qmv() const {
-        nax_finite_affine_scales.clear();
+    std::set<std::pair<int, int>> prevalidate_nax_verify_qmv(bool group32) const {
         std::vector<std::pair<std::uintptr_t, Quant>> candidates;
         std::vector<Array> flags;
         constexpr std::string_view suffix = ".scales";
@@ -404,8 +411,9 @@ private:
             const auto bias = tensors.find(prefix + ".biases");
             const auto params = quant(prefix);
             if (weight == tensors.end() || bias == tensors.end() || !affine(prefix) ||
+                (params.group_size == 32) != group32 ||
                 !nax_verify_qmv::supported_weights(weight->second, scales, bias->second,
-                                                  params.group_size, params.bits)) {
+                                                  params.group_size, params.bits, group32)) {
                 continue;
             }
             candidates.emplace_back(scales.id(), params);
@@ -458,10 +466,12 @@ public:
         const auto& context = precision::current();
         // Singleton decode projects with exact_lanes off. It must use the same
         // candidate arithmetic as the speculative and batched rows.
-        if (context.phase == precision::Phase::decode && context.has(precision::c_verify_nax_qmv) &&
-            ensure_nax_verify_qmv_ready() && nax_finite_affine_scales.contains(scales.id())) {
+        const bool group32 = params.group_size == 32;
+        if (context.phase == precision::Phase::decode &&
+            context.has(precision::nax_verify_qmv_bit(params.group_size)) &&
+            ensure_nax_verify_qmv_ready(group32) && nax_finite_affine_scales.contains(scales.id())) {
             if (auto output = nax_verify_qmv::project(x, weight, scales, biases,
-                                                      params.group_size, params.bits, true)) {
+                                                      params.group_size, params.bits, group32, true)) {
                 return *output;
             }
         }

@@ -809,7 +809,7 @@ void run_row(Out& out, const Spec& group, const std::vector<Spec>& specs, int ho
                                         throw Skip{"requires_nax", "the GPU has no neural accelerators"};
                                     }
                                     // The engine checks the affine scales once per weight.
-                                    auto y = vf::nax_verify_qmv::project(x, w[0], w[1], w[2], g, b, finite);
+                                    auto y = vf::nax_verify_qmv::project(x, w[0], w[1], w[2], g, b, true, finite);
                                     if (!y) {
                                         throw Skip{"shape_unsupported", "NAX verify QMV does not take this shape"};
                                     }

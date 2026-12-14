@@ -41,8 +41,9 @@ No artificial context ceilings (such as 200K or 256K cliffs) are hardcoded in ei
   so cancellation can amplify the error relative to the FP64 reference. If a split accumulates a non-finite
   result, it recomputes that split with per-element dequantization. If the final sum of the split results is
   non-finite, it rescales the partials to avoid overflow before cancellation. First use checks that affine scales
-  and biases are finite for 4-, 5-, 6-, and 8-bit weights with groups of 64 or 128. It prewarms the eligible
-  formats. Decode uses the same projection for plain and speculative rows and keeps the existing projection
+  and biases are finite for 4-, 5-, 6-, and 8-bit weights with groups of 64 or 128. Groups of 32 run the same
+  kernel only under the explicit `C_VERIFY_NAX_QMV_G32` candidate, which validates and prewarms them separately.
+  It prewarms the eligible formats. Decode uses the same projection for plain and speculative rows and keeps the existing projection
   when a tensor is ineligible. In the batch CLI, `--sentinel active` can rewind a lossy request to its prefill
   frontier and replay it with the exact plan, including after a cohort shrinks to one lane. The server and the
   single-prompt CLI replay a non-finite lossy step with the exact plan. For plain decode they roll the lane back to

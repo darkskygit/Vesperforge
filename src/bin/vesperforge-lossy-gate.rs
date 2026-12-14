@@ -641,7 +641,7 @@ impl Gate {
     fn width_trajectories(&self, specs: &[(&[u32], usize)]) -> Result<Vec<ProbeTrace>> {
         let mut lanes = Vec::with_capacity(specs.len());
         let observed = self.draft.is_none()
-            && self.plan.intersects(Plan::C_VERIFY_NAX_QMV | Plan::C_VERIFY_NAX_SDPA);
+            && self.plan.intersects(Plan::NAX_VERIFY_PROJECTIONS | Plan::C_VERIFY_NAX_SDPA);
         for (slot, &(prompt, steps)) in specs.iter().enumerate() {
             let mut session = self.session(probe_context(prompt, steps)?, self.plan)?;
             let seed = session.prefill(prompt)?.token_id;
@@ -688,7 +688,7 @@ impl Gate {
         let mut distinct_by_width = serde_json::Map::new();
         let mut calls_by_width = serde_json::Map::new();
         let mut sdpa_calls_by_width = serde_json::Map::new();
-        let observed = self.plan.intersects(Plan::C_VERIFY_NAX_QMV | Plan::C_VERIFY_NAX_SDPA);
+        let observed = self.plan.intersects(Plan::NAX_VERIFY_PROJECTIONS | Plan::C_VERIFY_NAX_SDPA);
         let mut bit_exact = true;
         if self.draft.is_some() {
             let mut single = self.session(probe_context(prompt, steps)?, self.plan)?;
@@ -792,7 +792,7 @@ impl Gate {
 
     fn mtp_trajectories(&self, specs: &[(&[u32], usize)], require_shrink: bool) -> Result<(Vec<ProbeTrace>, usize, u64, u64)> {
         let width = specs.len();
-        let observed = self.plan.intersects(Plan::C_VERIFY_NAX_QMV | Plan::C_VERIFY_NAX_SDPA);
+        let observed = self.plan.intersects(Plan::NAX_VERIFY_PROJECTIONS | Plan::C_VERIFY_NAX_SDPA);
         let model = self.model()?;
         let mut lanes = Vec::with_capacity(width);
         for (slot, &(prompt, steps)) in specs.iter().enumerate() {
@@ -912,7 +912,7 @@ impl Gate {
         }
 
         let (seed, plain) = self.greedy_trajectory(prompt, steps)?;
-        let observed = self.plan.intersects(Plan::C_VERIFY_NAX_QMV | Plan::C_VERIFY_NAX_SDPA);
+        let observed = self.plan.intersects(Plan::NAX_VERIFY_PROJECTIONS | Plan::C_VERIFY_NAX_SDPA);
         let reference = observed.then(|| self.mtp_trajectories(&[(prompt, steps)], false)).transpose()?
             .map(|(mut traces, _, _, _)| traces.remove(0));
         let mut first_by_width = serde_json::Map::new();

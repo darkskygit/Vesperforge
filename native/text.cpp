@@ -8630,7 +8630,8 @@ extern "C" int vf_text_verify_mtp2(void* session, uint32_t tok0, uint32_t draft1
         auto& state = *static_cast<vf::Session*>(session);
         vf::precision::Scope scope(vf::call_context(&state.model, plan,
                                                     vf::precision::Phase::decode, nullptr, 1));
-        const bool candidate = (plan & (vf::precision::c_verify_nax_qmv | vf::precision::c_verify_nax_sdpa)) != 0;
+        const bool candidate = (plan & (vf::precision::c_verify_nax_qmv | vf::precision::c_verify_nax_sdpa |
+                                        vf::precision::c_verify_nax_qmv_g32)) != 0;
         if (candidate && !logits) {
             const vf::MtpLane lane{&state, tok0, draft1, position, max_rows};
             if (state.flash_mtp) {
@@ -8675,7 +8676,7 @@ extern "C" int vf_qwen27_verify_mtp2_batch(const vf::MtpLane* lanes, size_t coun
 extern "C" bool vf_text_model_has_nax_verify(const void* handle) noexcept {
     const auto* model = static_cast<const vf::Model*>(handle);
     try {
-        return model && !model->glm && model->weights.ensure_nax_verify_qmv_ready();
+        return model && !model->glm && model->weights.ensure_nax_verify_qmv_ready(false);
     } catch (...) {
         return false;
     }

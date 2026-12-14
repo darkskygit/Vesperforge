@@ -80,6 +80,9 @@ impl Plan {
     pub const C_VERIFY_NAX_QMV: Self = Self(1 << 20);
     pub const C_VERIFY_NAX_SDPA: Self = Self(1 << 21);
     pub const C_DS41_PREFILL: Self = Self(1 << 22);
+    /// Affine NAX verify projections for weights with groups of 32, such as repacked GGUF
+    /// tensors. `C_VERIFY_NAX_QMV` covers groups of 64 and 128. Only an explicit candidate sets it.
+    pub const C_VERIFY_NAX_QMV_G32: Self = Self(1 << 23);
     // K class.
     pub const K_QWEN_KV_Q8: Self = Self(1 << 8);
     // W class.
@@ -101,16 +104,17 @@ impl Plan {
             | Self::C_FLASH_WIDE_QMV.0
             | Self::C_QWEN_DFLASH_QMM.0
             | Self::C_VERIFY_NAX_QMV.0
-            | Self::C_VERIFY_NAX_SDPA.0,
+            | Self::C_VERIFY_NAX_SDPA.0
+            | Self::C_VERIFY_NAX_QMV_G32.0,
     );
 
     /// Decode knobs restricted to greedy lanes.
     pub const GREEDY_DECODE_ONLY: Self = Self(
-        Self::C_QWEN_WIDE_M4.0 | Self::C_VERIFY_NAX_QMV.0 | Self::C_VERIFY_NAX_SDPA.0,
+        Self::C_QWEN_WIDE_M4.0 | Self::C_VERIFY_NAX_QMV.0 | Self::C_VERIFY_NAX_SDPA.0 | Self::C_VERIFY_NAX_QMV_G32.0,
     );
 
     /// Every knob this build defines, with its stable receipt name.
-    pub const KNOWN: [(Self, &'static str); 16] = [
+    pub const KNOWN: [(Self, &'static str); 17] = [
         (Self::C_TF32_PREFILL, "C_TF32_PREFILL"),
         (Self::C_QWEN_WIDE_M4, "C_QWEN_WIDE_M4"),
         (Self::C_FLASH_WIDE_QMV, "C_FLASH_WIDE_QMV"),
@@ -122,6 +126,7 @@ impl Plan {
         (Self::C_VERIFY_NAX_QMV, "C_VERIFY_NAX_QMV"),
         (Self::C_VERIFY_NAX_SDPA, "C_VERIFY_NAX_SDPA"),
         (Self::C_DS41_PREFILL, "C_DS41_PREFILL"),
+        (Self::C_VERIFY_NAX_QMV_G32, "C_VERIFY_NAX_QMV_G32"),
         (Self::K_QWEN_KV_Q8, "K_QWEN_KV_Q8"),
         (Self::W_HOT_HI6, "W_HOT_HI6"),
         (Self::W_HOT_HI5, "W_HOT_HI5"),
@@ -140,11 +145,11 @@ impl Plan {
     pub const fn allows_mtp(self, kind: ModelKind) -> bool {
         let decode = self.for_decode();
         match kind {
-            ModelKind::Qwen27 => {
-                decode.without(Self::C_VERIFY_NAX_QMV.union(Self::C_VERIFY_NAX_SDPA)).is_exact()
-            }
+            ModelKind::Qwen27 => decode
+                .without(Self::NAX_VERIFY_PROJECTIONS.union(Self::C_VERIFY_NAX_SDPA))
+                .is_exact(),
             ModelKind::Qwen4Moe35B | ModelKind::FlashNext => {
-                decode.without(Self::C_VERIFY_NAX_QMV).is_exact()
+                decode.without(Self::NAX_VERIFY_PROJECTIONS).is_exact()
             }
             // The explicit NAX remote attention candidate keeps DSpark verification.
             ModelKind::Inkling2 => decode.without(Self::C_VERIFY_NAX_SDPA).is_exact(),
@@ -160,6 +165,9 @@ impl Plan {
     }
 
     pub const DFLASH2_NAX_VERIFY: Self = Self::C_VERIFY_NAX_QMV.union(Self::C_VERIFY_NAX_SDPA);
+
+    /// Both affine NAX verify projection bits, for groups of 64 and 128 and for groups of 32.
+    pub const NAX_VERIFY_PROJECTIONS: Self = Self::C_VERIFY_NAX_QMV.union(Self::C_VERIFY_NAX_QMV_G32);
 
     /// The projection candidate accepts a single greedy Qwen27 lane.
     pub fn allows_single_dflash2(self, kind: ModelKind) -> bool {
@@ -202,10 +210,10 @@ impl Plan {
         if (self.0 & (Self::W_HOT_HI6.0 | Self::W_HOT_HI5.0 | Self::W_HOT_HI4.0)).count_ones() > 1 {
             return Err("plan selects multiple W_HOT_HI* overlays".into());
         }
-        if self.contains(Self::C_VERIFY_NAX_QMV)
+        if self.intersects(Self::NAX_VERIFY_PROJECTIONS)
             && self.intersects(Self::C_QWEN_WIDE_M4 | Self::C_FLASH_WIDE_QMV | Self::W_MASK)
         {
-            return Err("C_VERIFY_NAX_QMV conflicts with wide QMV and hot weight overlays".into());
+            return Err("C_VERIFY_NAX_QMV and C_VERIFY_NAX_QMV_G32 conflict with wide QMV and hot weight overlays".into());
         }
         Ok(self)
     }
@@ -780,7 +788,7 @@ mod tests {
     fn exact_is_zero_and_every_knob_is_orthogonal() {
         assert_eq!(Plan::EXACT.bits(), 0);
         assert!(Plan::EXACT.is_exact());
-        assert_eq!(Plan::KNOWN.len(), 16);
+        assert_eq!(Plan::KNOWN.len(), 17);
         let mut seen = 0u32;
         for (bit, name) in Plan::KNOWN {
             assert_eq!(bit.bits().count_ones(), 1, "{name}");
@@ -874,6 +882,53 @@ mod tests {
     }
 
     #[test]
+    fn group32_nax_verify_plan_is_an_explicit_candidate_only() {
+        use ModelKind::*;
+        let g32 = Plan::C_VERIFY_NAX_QMV_G32;
+        let qmv = Plan::C_VERIFY_NAX_QMV;
+        let both = qmv | g32;
+        assert_eq!(g32.bits(), 1 << 23);
+        assert!(Plan::C_MASK.contains(g32));
+        assert!(Plan::DECODE_ONLY.contains(g32) && Plan::GREEDY_DECODE_ONLY.contains(g32));
+        assert_eq!(g32.validate(), Ok(g32));
+        assert_eq!(both.validate(), Ok(both));
+        assert_eq!(g32.names(), ["C_VERIFY_NAX_QMV_G32"]);
+        assert_eq!(parse_candidate_plan_override(Some("C_VERIFY_NAX_QMV_G32")), Ok(Some(g32)));
+        assert_eq!(parse_candidate_plan_override(Some("0x800000")), Ok(Some(g32)));
+        assert_eq!(parse_candidate_plan_override(Some("0x900000")), Ok(Some(both)));
+        assert_eq!(g32.for_prefill(), Plan::EXACT);
+        assert_eq!(both.for_sampled_decode(), Plan::EXACT);
+        for conflict in [Plan::C_QWEN_WIDE_M4, Plan::C_FLASH_WIDE_QMV, Plan::W_HOT_HI4,
+                         Plan::W_HOT_HI5, Plan::W_HOT_HI6] {
+            assert!((g32 | conflict).validate().is_err());
+        }
+        for kind in [Qwen27, Qwen4Moe35B, FlashNext, Glm53, DeepSeek41, Bailing, Inkling2, Ernie55, Moss] {
+            assert_eq!(g32.allows_mtp(kind), matches!(kind, Qwen27 | Qwen4Moe35B | FlashNext));
+            assert_eq!(both.allows_mtp(kind), matches!(kind, Qwen27 | Qwen4Moe35B | FlashNext));
+            assert!(!g32.allows_single_dflash2(kind));
+        }
+        assert!(!AUTO_CERTIFIED.iter().chain(FAST_CERTIFIED).any(|entry| entry.plan.intersects(g32)));
+        for model in [Qwen27, Qwen4Moe35B, FlashNext, Glm53, DeepSeek41, Bailing, Inkling2, Ernie55, Moss] {
+            for context in [1, 8192, 65_536, 262_145, 1_048_576] {
+                for width in 1..=8 {
+                    for draft in [false, true] {
+                        for mode in [PrecisionMode::Auto, PrecisionMode::Fast] {
+                            let plan = resolve_with_candidate(mode, model, context, width, draft, None);
+                            assert!(!plan.intersects(g32), "{model:?} {context} W{width} draft={draft} {plan:?}");
+                            for candidate in [g32, both] {
+                                assert_eq!(resolve_with_candidate(mode, model, context, width, draft, Some(candidate)),
+                                           candidate);
+                            }
+                        }
+                        assert_eq!(resolve_with_candidate(PrecisionMode::Exact, model, context, width, draft, Some(g32)),
+                                   Plan::EXACT);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn nax_sdpa_plan_is_decode_only_qwen27_mtp_and_sampled_stripped() {
         use ModelKind::*;
         let sdpa = Plan::C_VERIFY_NAX_SDPA;
@@ -963,6 +1018,7 @@ mod tests {
             | Plan::C_QWEN_DFLASH_QMM
             | Plan::C_VERIFY_NAX_QMV
             | Plan::C_VERIFY_NAX_SDPA
+            | Plan::C_VERIFY_NAX_QMV_G32
             | Plan::K_QWEN_KV_Q8
             | Plan::W_HOT_HI6
             | Plan::FAST_MOSS_NEWTON_SKIP;
@@ -975,6 +1031,7 @@ mod tests {
                 | Plan::C_QWEN_DFLASH_QMM
                 | Plan::C_VERIFY_NAX_QMV
                 | Plan::C_VERIFY_NAX_SDPA
+                | Plan::C_VERIFY_NAX_QMV_G32
         );
         assert_eq!(plan.for_prefill(), Plan::C_TF32_PREFILL | Plan::FAST_MOSS_NEWTON_SKIP);
         assert_eq!(Plan::C_QWEN_WIDE_M4.for_prefill(), Plan::EXACT);

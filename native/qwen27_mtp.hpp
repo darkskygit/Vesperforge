@@ -187,11 +187,11 @@ inline Array shortlist_slice_project(const Weights& weights, const std::string& 
     if (allow_nax) {
         const auto& context = precision::current();
         if (context.phase == precision::Phase::decode &&
-            context.has(precision::c_verify_nax_qmv) &&
-            weights.ensure_nax_verify_qmv_ready() &&
+            context.has(precision::nax_verify_qmv_bit(params.group_size)) &&
+            weights.ensure_nax_verify_qmv_ready(params.group_size == 32) &&
             weights.nax_finite_affine_scales.contains(full_scales.id())) {
             if (auto output = nax_verify_qmv::project(x, w, s, b, params.group_size,
-                                                      params.bits, true)) {
+                                                      params.bits, params.group_size == 32, true)) {
                 return *output;
             }
         }

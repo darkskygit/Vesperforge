@@ -37,6 +37,8 @@ W_MASK = 0x000F_F000
 DFLASH_QMM = 0x80
 C_VERIFY_NAX_QMV = 1 << 20
 C_VERIFY_NAX_SDPA = 1 << 21
+C_VERIFY_NAX_QMV_G32 = 1 << 23
+NAX_VERIFY_PROJECTIONS = C_VERIFY_NAX_QMV | C_VERIFY_NAX_QMV_G32
 FAST_MASK = 0x7F00_0000
 
 THRESHOLDS = {
@@ -549,7 +551,7 @@ def summarize(records, plan=0, external_draft=False):
     if by_op["width"]:
         summary["width"] = summarize_width(
             by_op["width"],
-            require_nax=bool(plan & C_VERIFY_NAX_QMV),
+            require_nax=bool(plan & NAX_VERIFY_PROJECTIONS),
             require_nax_sdpa=bool(plan & C_VERIFY_NAX_SDPA),
             dflash_sdpa=dflash_sdpa,
         )
@@ -557,7 +559,7 @@ def summarize(records, plan=0, external_draft=False):
         summary["mtp"] = summarize_width(
             by_op["mtp"],
             mtp=True,
-            require_nax=bool(plan & C_VERIFY_NAX_QMV),
+            require_nax=bool(plan & NAX_VERIFY_PROJECTIONS),
             require_nax_sdpa=bool(plan & C_VERIFY_NAX_SDPA),
         )
     if by_op["needles"]:
@@ -644,12 +646,12 @@ def verdict(lossy_class, summary, required=STAGES, plan=0):
                             present and not mtp["divergent"]))
         checks.append(check("mtp_verify_exercised", mtp and mtp["unexercised"], [],
                             present and not mtp["invalid"] and not mtp["unexercised"]))
-    if plan & (C_VERIFY_NAX_QMV | C_VERIFY_NAX_SDPA):
+    if plan & (NAX_VERIFY_PROJECTIONS | C_VERIFY_NAX_SDPA):
         for stage in ("width", "mtp"):
             if stage in required or stage in summary:
                 evidence = summary.get(stage)
                 present = evidence is not None and evidence["probes"] > 0 and not evidence["invalid"]
-                if plan & C_VERIFY_NAX_QMV:
+                if plan & NAX_VERIFY_PROJECTIONS:
                     checks.append(check(f"{stage}_nax_verify_exercised", evidence and evidence["nax_unexercised"], [],
                                         present and not evidence["nax_unexercised"]))
                 if plan & C_VERIFY_NAX_SDPA:

@@ -130,7 +130,7 @@ array row(const array& x, int index) {
 }
 
 array project(const array& x, const Fixture& f) {
-    auto output = nax::project(x, f.packed, f.scales, f.biases, f.format.group_size, f.format.bits, true);
+    auto output = nax::project(x, f.packed, f.scales, f.biases, f.format.group_size, f.format.bits, true, true);
     require(output.has_value(), "valid projection rejected");
     return *output;
 }
@@ -211,11 +211,25 @@ void precision_and_poisoned_pool() {
     check_fp32(tail, 5, 8, "padded accumulation tail");
 }
 
+// GGUF repacks Q4_0, Q4_K, Q5_0, Q5_1, Q5_K, Q8_0 and the Q6_K output head to groups of 32.
+void group32_poisoned_pool() {
+    for (const int bits : {4, 5, 6, 8}) {
+        const auto f = fixture(8, 640, 2560, {32, bits});
+        for (int m = 1; m <= 8; ++m) {
+            for (int splits : {1, 2, 8, 10}) {
+                poison_pool(m, 640, splits);
+                check_fp32(f, m, splits, "group 32 Q" + std::to_string(bits) + " poisoned pool m=" +
+                                             std::to_string(m) + " splits=" + std::to_string(splits));
+            }
+        }
+    }
+}
+
 void check_subnormal_ftz(vf::Quant format) {
     const auto [group, bits] = format;
     const auto f = fixture(8, 256, 512, format, Affine::subnormal);
     const auto exact = vf::row_exact_qmv::project(f.x, f.packed, f.scales, f.biases, group, bits);
-    const auto split = nax::project(f.x, f.packed, f.scales, f.biases, group, bits);
+    const auto split = nax::project(f.x, f.packed, f.scales, f.biases, group, bits, true);
     require(exact.has_value() && split.has_value(), "valid subnormal affine parameters rejected");
     const auto direct = nax::detail::launch(f.x, f.packed, f.scales, f.biases, group, bits, 1, mx::bfloat16);
     // Metal flushes true FP32 subnormals. Both projection routes must keep finite zero outputs.
@@ -262,10 +276,17 @@ constexpr auto exact = vf::precision::exact;
 
 void affine_boundaries_and_routing(vf::Quant format) {
     const auto [group, bits] = format;
+    const bool group32 = group == 32;
+    // Groups of 32 take their own plan bit. The bit of the other groups must not route them.
+    const auto candidate = vf::precision::nax_verify_qmv_bit(group);
+    const auto other = group32 ? vf::precision::c_verify_nax_qmv : vf::precision::c_verify_nax_qmv_g32;
     const auto f = fixture(1, 128, group, format);
+    require(nax::supported_weights(f.packed, f.scales, f.biases, group, bits, true) &&
+                nax::supported_weights(f.packed, f.scales, f.biases, group, bits, false) == !group32,
+            "only groups of 32 need the group 32 flag");
     const auto truncated = mx::slice(f.packed, {0, 0}, {128, f.packed.shape(1) - 1});
-    require(!nax::supported_weights(truncated, f.scales, f.biases, group, bits), "partial packed row accepted");
-    require(!nax::supported(mx::zeros({1, 2 * group}, mx::bfloat16), f.packed, f.scales, f.biases, group, bits),
+    require(!nax::supported_weights(truncated, f.scales, f.biases, group, bits, true), "partial packed row accepted");
+    require(!nax::supported(mx::zeros({1, 2 * group}, mx::bfloat16), f.packed, f.scales, f.biases, group, bits, true),
             "incompatible input width accepted");
     vf::Weights weights;
     add(weights, "valid", f.packed, f.scales, f.biases, group, bits);
@@ -294,7 +315,7 @@ void affine_boundaries_and_routing(vf::Quant format) {
         const auto name = "boundary" + std::to_string(i);
         add(weights, name, boundary.packed, scales, biases, group, bits);
         require(nax::finite_affine(scales, biases, bits) == safe, name + " affine finiteness");
-        const auto output = nax::project(boundary.x, boundary.packed, scales, biases, group, bits);
+        const auto output = nax::project(boundary.x, boundary.packed, scales, biases, group, bits, true);
         require(output.has_value() == safe, name + " standalone affine guard");
         if (safe && (s & 0x7fffu) == 0 && (b & 0x7fffu) == 0) {
             require(mx::all(*output == mx::zeros({2, 128}, mx::bfloat16)).item<bool>(),
@@ -302,7 +323,8 @@ void affine_boundaries_and_routing(vf::Quant format) {
         }
     }
     require(weights.nax_finite_affine_scales.empty(), "affine validation ran before first candidate use");
-    require(weights.ensure_nax_verify_qmv_ready(), "valid affine weights did not enable the candidate");
+    require(weights.ensure_nax_verify_qmv_ready(group32), "valid affine weights did not enable the candidate");
+    require(!weights.ensure_nax_verify_qmv_ready(!group32), "the other group bit found eligible weights");
     for (size_t i = 0; i < std::size(cases); ++i) {
         const auto name = "boundary" + std::to_string(i);
         const auto& scales = weights.get(name + ".scales");
@@ -319,7 +341,7 @@ void affine_boundaries_and_routing(vf::Quant format) {
     auto aliased = vf::Weights{};
     add(aliased, "safe", f.packed, f.scales, f.biases, group, bits);
     add(aliased, "unsafe", f.packed, f.scales, affine(0x7f80, 1), group, bits);
-    require(!aliased.ensure_nax_verify_qmv_ready(), "unsafe weight format scheduled for prewarm");
+    require(!aliased.ensure_nax_verify_qmv_ready(group32), "unsafe weight format scheduled for prewarm");
     require(!aliased.nax_finite_affine_scales.contains(f.scales.id()), "unsafe bias shared a valid scale ID");
     const auto before = nax::calls;
     const auto row_exact_before = vf::row_exact_qmv::calls[2];
@@ -333,6 +355,11 @@ void affine_boundaries_and_routing(vf::Quant format) {
     require(nax::calls[1] == before[1] + 1, "decode missed the candidate");
     same_bits(got, linear(weights, f.x, "valid", candidate, vf::precision::Phase::decode, false),
               "plain and verify use different projections");
+    const auto other_before = nax::calls;
+    same_bits(linear(weights, f.x, "valid", other), expected, "the other group bit changed the projection");
+    require(nax::calls == other_before, "the other group bit used the candidate");
+    same_bits(linear(weights, f.x, "valid", candidate | other), got, "both bits changed the projection");
+    require(nax::calls[1] == other_before[1] + 1, "both bits missed the candidate");
     require(vf::precision::cache_key(candidate) == vf::precision::cache_key(exact), "candidate changed cache key");
     for (auto conflict : {vf::precision::c_qwen_wide_m4, vf::precision::c_flash_wide_qmv,
                           vf::precision::w_hot_hi4, vf::precision::w_hot_hi5, vf::precision::w_hot_hi6}) {
@@ -373,7 +400,7 @@ void recover_affine_cancellation(vf::Quant format) {
         const auto biases = mx::full({n, 2}, bias, mx::bfloat16);
         require(nax::finite_affine(scales, biases, bits), "finite cancelling affine parameters rejected");
         const auto before = nax::calls[2];
-        const auto output = nax::project(x, w, scales, biases, group, bits);
+        const auto output = nax::project(x, w, scales, biases, group, bits, true);
         require(output.has_value() && nax::calls[2] == before + 1, "cancelling affine projection missed NAX");
 
         const double reference = double(k) * double(input) * std::fma(double(scale), 1.0, double(bias));
@@ -421,7 +448,7 @@ void recover_cross_split_cancellation() {
     const auto w = mx::full({n, k * bits / 32}, 0x11111111u, mx::uint32);
     const auto scales = mx::full({n, splits}, scale, mx::bfloat16);
     const auto biases = mx::zeros({n, splits}, mx::bfloat16);
-    const auto result = nax::project(x, w, scales, biases, group, bits);
+    const auto result = nax::project(x, w, scales, biases, group, bits, true);
     require(result.has_value(), "cross split overflow case missed NAX");
     same_bits(row(*result, 0), mx::full({1, n}, reference, mx::bfloat16),
               "cross split cancellation versus FP64");
@@ -439,9 +466,8 @@ void fail_closed_geometry() {
         {0, 128, 64, 64, 4, mx::bfloat16}, {9, 128, 64, 64, 4, mx::bfloat16},
         {1, 32, 64, 64, 4, mx::bfloat16}, {1, 48, 64, 64, 4, mx::bfloat16},
         {1, 320, 64, 64, 4, mx::bfloat16}, {1, 576, 64, 64, 4, mx::bfloat16},
-        {1, 128, 96, 32, 4, mx::bfloat16}, {1, 128, 64, 64, 2, mx::bfloat16},
-        {1, 128, 64, 64, 3, mx::bfloat16}, {1, 128, 64, 32, 4, mx::bfloat16},
-        {1, 128, 64, 64, 4, mx::float16},
+        {1, 128, 64, 64, 2, mx::bfloat16}, {1, 128, 64, 64, 3, mx::bfloat16},
+        {1, 128, 64, 32, 3, mx::bfloat16}, {1, 128, 64, 64, 4, mx::float16},
     };
     for (const auto [m, n, k, group, bits, dtype] : cases) {
         const auto x = mx::full({m, k}, 0.25f, dtype);
@@ -449,7 +475,7 @@ void fail_closed_geometry() {
         const auto s = mx::full({n, k / group}, 0.03125f, dtype);
         const auto b = mx::full({n, k / group}, -0.125f, dtype);
         const auto before = nax::calls;
-        require(!nax::project(x, w, s, b, group, bits), "unsupported shape or type accepted");
+        require(!nax::project(x, w, s, b, group, bits, true), "unsupported shape or type accepted");
         vf::Weights weights;
         add(weights, "scaled", w, s, b, group, bits);
         same_bits(linear(weights, x, "scaled", candidate), linear(weights, x, "scaled", exact),
@@ -457,8 +483,19 @@ void fail_closed_geometry() {
         require(nax::calls == before, "unsupported shape or type used the candidate");
     }
     const auto valid = fixture(1, 128, 64);
-    require(!nax::project(mx::zeros({1, 96}, mx::bfloat16), valid.packed, valid.scales, valid.biases, 64, 4),
+    require(!nax::project(mx::zeros({1, 96}, mx::bfloat16), valid.packed, valid.scales, valid.biases, 64, 4, true),
             "K=96 accepted at group 64");
+    // Group 32 takes K=64 and K=96, which groups of 64 reject, and only with the group 32 flag.
+    for (const int k : {64, 96}) {
+        const auto g32 = fixture(1, 128, k, {32, 4});
+        require(!nax::project(g32.x, g32.packed, g32.scales, g32.biases, 32, 4, false),
+                "group 32 accepted without its flag at K=" + std::to_string(k));
+        const auto before = nax::calls[1];
+        require(nax::project(g32.x, g32.packed, g32.scales, g32.biases, 32, 4, true).has_value() &&
+                    nax::calls[1] == before + 1,
+                "group 32 rejected K=" + std::to_string(k));
+        check_fp32(g32, 1, 1, "group 32 K=" + std::to_string(k));
+    }
     require(!nax::finite_affine(mx::zeros({0, 1}, mx::bfloat16), mx::zeros({0, 1}, mx::bfloat16), 4),
             "empty affine weights accepted");
 }
@@ -476,7 +513,8 @@ int main() {
         row_invariance(128, 64, {64, 4});
         precision_and_poisoned_pool();
         constexpr vf::Quant formats[]{
-            {64, 4}, {128, 4}, {64, 5}, {128, 5}, {64, 6}, {128, 6}, {64, 8}, {128, 8},
+            {32, 4}, {64, 4}, {128, 4}, {32, 5}, {64, 5}, {128, 5},
+            {32, 6}, {64, 6}, {128, 6}, {32, 8}, {64, 8}, {128, 8},
         };
         for (const auto format : formats) {
             const auto [group, bits] = format;
@@ -492,6 +530,7 @@ int main() {
             affine_boundaries_and_routing(format);
             recover_affine_cancellation(format);
         }
+        group32_poisoned_pool();
         recover_cross_split_cancellation();
         fail_closed_geometry();
         std::puts("NAX verify QMV parity and routing passed");

@@ -354,6 +354,7 @@ KNOWN_PLAN_BITS: dict[str, int] = {
     "W_HOT_HI5": 1 << 14,
     "C_VERIFY_NAX_QMV": 1 << 20,
     "C_VERIFY_NAX_SDPA": 1 << 21,
+    "C_VERIFY_NAX_QMV_G32": 1 << 23,
     "FAST_MOSS_NEWTON_SKIP": 1 << 24,
 }
 KNOWN_PLAN_MASK: int = sum(KNOWN_PLAN_BITS.values())
@@ -1349,7 +1350,7 @@ def _parse_verify_plan(value: Any) -> tuple[bool, int | None, str | None]:
         return (False, None, f"verify_plan {value!r} has unknown bits {unknown:#x}")
     if bin(bits & W_HOT_PLAN_MASK).count("1") > 1:
         return (False, None, f"verify_plan {value!r} selects multiple W_HOT_HI* overlays")
-    nax_qmv = KNOWN_PLAN_BITS["C_VERIFY_NAX_QMV"]
+    nax_qmv = KNOWN_PLAN_BITS["C_VERIFY_NAX_QMV"] | KNOWN_PLAN_BITS["C_VERIFY_NAX_QMV_G32"]
     incompatible = KNOWN_PLAN_BITS["C_QWEN_WIDE_M4"] | KNOWN_PLAN_BITS["C_FLASH_WIDE_QMV"] | W_HOT_PLAN_MASK
     if bits & nax_qmv and bits & incompatible:
         return (False, None, f"verify_plan {value!r} combines NAX QMV with wide QMV or hot weight overlays")

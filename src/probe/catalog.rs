@@ -608,15 +608,11 @@ const ROW_K: u64 = 2560;
 
 fn row(groups: &mut Vec<Group>, g: u64, b: u64, gguf: bool) {
     let weights = affine_bytes(ROW_N * ROW_K, g, b);
-    let rows: &[u64] = if gguf { &[2, 4] } else { &[1, 2, 3, 4, 8] };
     let op = if gguf { "row_gguf" } else { "row" };
     let mut cases = Vec::new();
+    // The NAX route runs groups of 32 as the explicit C_VERIFY_NAX_QMV_G32 candidate.
     for (code, route) in [(0_i64, "vf"), (1_i64, "mlx"), (2, "nax")] {
-        // NAX verify projections take groups of 64 and 128 only.
-        if route == "nax" && (gguf || g != 64) {
-            continue;
-        }
-        for &m in rows {
+        for m in [1, 2, 3, 4, 8] {
             if route == "vf" && m < 2 {
                 continue;
             }
@@ -786,7 +782,7 @@ mod tests {
             }
         }
         // A new case is a deliberate change: update the count with it.
-        assert_eq!(seen.len(), 717);
+        assert_eq!(seen.len(), 757);
     }
 
     #[test]

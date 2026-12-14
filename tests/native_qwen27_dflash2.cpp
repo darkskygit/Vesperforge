@@ -1217,6 +1217,17 @@ void nax_projection_admission_case() {
                 "fixture must distinguish unsupported projections from a target with no NAX geometry");
         require(vf_text_model_has_qwen27_dflash2_nax_qmv(&model) == expected,
                 "DFlash2 must check effective projection quantization before prefill");
+        // Group 32 projections qualify only for the explicit group 32 bit, never for DFlash2.
+        require(model.weights.ensure_nax_verify_qmv_ready(true) == (defaults.group_size == 32),
+                "the group 32 candidate must see exactly the group 32 projections");
+        if (!mxfp4) {
+            const auto& w = model.weights;
+            const auto params = w.quant(key);
+            require(nax_verify_qmv::supported_weights(w.get(key + ".weight"), w.get(key + ".scales"),
+                                                      w.get(key + ".biases"), params.group_size, params.bits,
+                                                      true) == (override_bits != 2 && override_bits != 3),
+                    "the group 32 flag must keep rejecting unsupported bit widths");
+        }
     }
 }
 
