@@ -47,6 +47,9 @@ mod bailing_fixture;
 const GIB: u64 = 1_u64 << 30;
 const MIB: usize = 1 << 20;
 
+/// Tests that change or compare the process-wide `WiredLimitArbiter` limits run one at a time.
+static WIRED_ARBITER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn spec(id: &str, wired_gib: u64) -> ModelSpec {
     let bytes = wired_gib * GIB;
     ModelSpec {
@@ -1157,6 +1160,8 @@ impl ModelLoader for MockMultiLoader {
 
 #[tokio::test]
 async fn scenario_6_disk_region_refresh_control_plane_ws_switch_and_handoff() {
+    // `/metrics` and `/v1/models` must read the same arbiter limits.
+    let _arbiter = WIRED_ARBITER.lock().await;
     // 1. Verify removed top-level TOML keys are rejected as unknown fields.
     let err = Config::parse_toml("[text_model]\nid = \"old\"\n").unwrap_err();
     assert_eq!(err.code, "invalid_config");
@@ -1756,6 +1761,8 @@ impl TextEngineBackend for SwappingTokenizer {
 /// checkpoint metadata refresh, and reloads on the next POST /v1/responses.
 #[tokio::test]
 async fn real_native_multi_text_cold_start_unload_disk_refresh_and_reload() {
+    // Native loads and unloads change the arbiter limits.
+    let _arbiter = WIRED_ARBITER.lock().await;
     use vf_serve::config::TextModelConfig;
     use vf_serve::native::{NativeMultiText, NativeText};
 
