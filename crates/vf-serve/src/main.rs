@@ -38,6 +38,8 @@ const USAGE: &str = "Usage: vesperforge-serve [--config PATH | --model PATH] [OP
       --database PATH                  Set the SQLite path in model mode
       --context-cache DIR              Set the cache directory
       --context-cache-max-gib N        Enable cache collection above N GiB
+      --context-cache-memory-gib N     Keep up to N GiB of snapshots in memory without
+                                       --context-cache (0 turns it off)
   -h, --help                           Print help
   -V, --version                        Print the version";
 
@@ -57,6 +59,7 @@ struct Options {
     database: Option<PathBuf>,
     context_dir: Option<PathBuf>,
     context_max_bytes: Option<u64>,
+    context_memory_bytes: Option<u64>,
     model_only_option: Option<String>,
 }
 
@@ -111,6 +114,11 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
                 opts.context_max_bytes = Some(text()?.parse::<u64>().ok()
                     .and_then(|gib| gib.checked_mul(1 << 30))
                     .ok_or("--context-cache-max-gib requires a whole number of GiB that fits in u64 bytes")?);
+            }
+            "--context-cache-memory-gib" => {
+                opts.context_memory_bytes = Some(text()?.parse::<u64>().ok()
+                    .and_then(|gib| gib.checked_mul(1 << 30))
+                    .ok_or("--context-cache-memory-gib requires a whole number of GiB that fits in u64 bytes")?);
             }
             "--model-id" => {
                 opts.model_only_option = Some(flag.into());
@@ -207,6 +215,9 @@ impl Options {
         if self.context_max_bytes.is_some() {
             config.context_store_max_bytes = self.context_max_bytes;
         }
+        if self.context_memory_bytes.is_some() {
+            config.context_memory_max_bytes = self.context_memory_bytes;
+        }
         Ok((config, create_state_dir, implicit_preload))
     }
 }
@@ -299,6 +310,9 @@ async fn serve(opts: Options) -> StartupResult<()> {
     let context_store = open_context_store(
         config.context_store_dir.as_deref(),
         config.ephemeral_cold_encrypted,
+        config.context_memory_max_bytes.unwrap_or_else(|| {
+            vesperforge::context_store::memory::default_limit_bytes(host_total_bytes().unwrap_or(0))
+        }),
     )
     .map_err(fault)?;
 

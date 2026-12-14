@@ -186,6 +186,9 @@ optional durable or connection-scoped cache tips and hands the checkpoint
 adapter the session snapshots of a request's scope. When `context_store_dir` is
 configured, the checkpoint adapter runs every lane through the text scheduler
 and restores prompt prefixes from snapshots on disk (`docs/context-store.md`).
+Without it, the adapter restores them from a bounded memory store that is on by
+default on hosts with at least 24 GiB (`context_memory_max_bytes`), so
+`usage.cached_tokens` counts the restored prefix of a repeated prompt.
 
 Flash-Next and Qwen4 load only the hot region of paged snapshots at restore.
 Three shared reader threads fetch requested 64 KiB cells during inference.

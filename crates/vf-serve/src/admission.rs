@@ -770,7 +770,7 @@ impl AdmissionEngine {
         request: QueueRequest,
         aging_at_ms: u64,
         now_ms: u64,
-        os_available_bytes: u64,
+        mut os_available_bytes: u64,
     ) -> Result<(u64, Vec<Action>)> {
         self.validate_request_envelope(&request.model_id, request.lane_memory)?;
         if self.queued_count >= self.config.max_queued
@@ -812,7 +812,7 @@ impl AdmissionEngine {
         }
 
         let mut actions = Vec::new();
-        self.schedule(now_ms, os_available_bytes, &mut actions);
+        self.schedule(now_ms, &mut os_available_bytes, &mut actions);
         Ok((ticket_id, actions))
     }
 
@@ -822,7 +822,7 @@ impl AdmissionEngine {
         &mut self,
         ticket_id: u64,
         now_ms: u64,
-        os_available_bytes: u64,
+        mut os_available_bytes: u64,
     ) -> Vec<Action> {
         let mut removed_model = None;
         for (model_id, queue) in &mut self.queues {
@@ -837,7 +837,7 @@ impl AdmissionEngine {
         let mut actions = Vec::new();
         if let Some(model_id) = removed_model {
             self.check_orphan_load(&model_id, now_ms, &mut actions);
-            self.schedule(now_ms, os_available_bytes, &mut actions);
+            self.schedule(now_ms, &mut os_available_bytes, &mut actions);
         }
         actions
     }
@@ -908,7 +908,7 @@ impl AdmissionEngine {
         grant_id: u64,
         more: Memory,
         now_ms: u64,
-        os_available_bytes: u64,
+        mut os_available_bytes: u64,
     ) -> (Result<()>, Vec<Action>) {
         let mut actions = Vec::new();
         if !self.grants.contains_key(&grant_id) {
@@ -917,7 +917,7 @@ impl AdmissionEngine {
                 actions,
             );
         }
-        if self.can_allocate(more.wired, more.peak, more.peak, os_available_bytes) {
+        if self.can_allocate_reclaiming(more.wired, more.peak, more.peak, &mut os_available_bytes) {
             self.commit_lane_growth(grant_id, more);
             return (Ok(()), actions);
         }
@@ -955,7 +955,7 @@ impl AdmissionEngine {
         grant_id: u64,
         now_ms: u64,
         unix_ms: u64,
-        os_available_bytes: u64,
+        mut os_available_bytes: u64,
     ) -> Vec<Action> {
         let mut actions = Vec::new();
         let Some(grant) = self.grants.remove(&grant_id) else {
@@ -1005,7 +1005,7 @@ impl AdmissionEngine {
                 });
             }
         }
-        self.schedule(now_ms, os_available_bytes, &mut actions);
+        self.schedule(now_ms, &mut os_available_bytes, &mut actions);
         actions
     }
 
@@ -1021,7 +1021,7 @@ impl AdmissionEngine {
         let mut actions = Vec::new();
         self.expire_deadlines(now_ms, &mut actions);
         if !actions.is_empty() {
-            self.schedule_ready(now_ms, os_available_bytes(), &mut actions);
+            self.schedule_ready(now_ms, &mut os_available_bytes(), &mut actions);
         }
         actions
     }
@@ -1032,7 +1032,7 @@ impl AdmissionEngine {
     }
 
     /// Preserve the reservation when a checkpoint changes after scheduling.
-    pub(crate) fn refresh_load_reservation(&mut self, model_id: &str, os_available: u64) -> Result<()> {
+    pub(crate) fn refresh_load_reservation(&mut self, model_id: &str, mut os_available: u64) -> Result<()> {
         let env = self.load_envelope(&self.slots[model_id].spec);
         if env.wired > self.config.budget.metal_cap_bytes
             || env.peak > self.config.budget.policy_cap_bytes
@@ -1056,7 +1056,7 @@ impl AdmissionEngine {
         let more_wired = env.wired.saturating_sub(reserved_wired);
         let more_peak = env.peak.saturating_sub(reserved_peak);
         if (more_wired > 0 || more_peak > 0)
-            && !self.can_allocate(more_wired, more_peak, more_peak, os_available)
+            && !self.can_allocate_reclaiming(more_wired, more_peak, more_peak, &mut os_available)
         {
             return Err(Fault::new(
                 "memory_pressure",
@@ -1114,7 +1114,7 @@ impl AdmissionEngine {
         measured_resident_peak: u64,
         now_ms: u64,
         unix_ms: u64,
-        os_available_bytes: u64,
+        mut os_available_bytes: u64,
     ) -> (bool, Vec<Action>) {
         let mut actions = self.poll_load_deadlines(now_ms, || os_available_bytes);
         let Some(slot) = self.slots.get_mut(model_id) else {
@@ -1174,7 +1174,7 @@ impl AdmissionEngine {
                 },
             );
         }
-        self.schedule(now_ms, os_available_bytes, &mut actions);
+        self.schedule(now_ms, &mut os_available_bytes, &mut actions);
         (true, actions)
     }
 
@@ -1187,7 +1187,7 @@ impl AdmissionEngine {
         permanent: bool,
         reason: String,
         now_ms: u64,
-        os_available_bytes: u64,
+        mut os_available_bytes: u64,
     ) -> (bool, Vec<Action>) {
         let mut actions = Vec::new();
         let Some(slot) = self.slots.get_mut(model_id) else {
@@ -1228,7 +1228,7 @@ impl AdmissionEngine {
             "device_unavailable"
         };
         self.reject_model_queue(model_id, code, &reason, &mut actions);
-        self.schedule(now_ms, os_available_bytes, &mut actions);
+        self.schedule(now_ms, &mut os_available_bytes, &mut actions);
         (true, actions)
     }
 
@@ -1240,7 +1240,7 @@ impl AdmissionEngine {
         op_id: u64,
         reclaimed_bytes: u64,
         now_ms: u64,
-        os_available_bytes: u64,
+        mut os_available_bytes: u64,
     ) -> (bool, Vec<Action>) {
         let mut actions = Vec::new();
         let Some(slot) = self.slots.get_mut(model_id) else {
@@ -1270,7 +1270,7 @@ impl AdmissionEngine {
                 return (false, actions);
             }
         }
-        self.schedule(now_ms, os_available_bytes, &mut actions);
+        self.schedule(now_ms, &mut os_available_bytes, &mut actions);
         (true, actions)
     }
 
@@ -1281,7 +1281,7 @@ impl AdmissionEngine {
         generation: u64,
         op_id: u64,
         now_ms: u64,
-        os_available_bytes: u64,
+        mut os_available_bytes: u64,
     ) -> (bool, Vec<Action>) {
         let mut actions = Vec::new();
         let Some(slot) = self.slots.get_mut(model_id) else {
@@ -1309,7 +1309,7 @@ impl AdmissionEngine {
         if let Some(target) = target_model {
             self.directed_target = Some(target);
         }
-        self.schedule(now_ms, os_available_bytes, &mut actions);
+        self.schedule(now_ms, &mut os_available_bytes, &mut actions);
         (true, actions)
     }
 
@@ -1318,7 +1318,7 @@ impl AdmissionEngine {
         &mut self,
         model_id: &str,
         now_ms: u64,
-        os_available_bytes: u64,
+        mut os_available_bytes: u64,
     ) -> Result<Vec<Action>> {
         self.validate_request_envelope(model_id, Memory::default())?;
         let mut actions = Vec::new();
@@ -1345,7 +1345,7 @@ impl AdmissionEngine {
                 return Err(Fault::new("model_too_large", reason.clone()));
             }
         }
-        self.try_start_load(model_id, true, now_ms, os_available_bytes, &mut actions)?;
+        self.try_start_load(model_id, true, now_ms, &mut os_available_bytes, &mut actions)?;
         Ok(actions)
     }
 
@@ -1355,7 +1355,7 @@ impl AdmissionEngine {
         model_id: &str,
         drain: bool,
         now_ms: u64,
-        os_available_bytes: u64,
+        mut os_available_bytes: u64,
     ) -> Result<Vec<Action>> {
         let Some(slot) = self.slots.get_mut(model_id) else {
             return Err(Fault::new(
@@ -1439,7 +1439,7 @@ impl AdmissionEngine {
                 }
             }
         }
-        self.schedule(now_ms, os_available_bytes, &mut actions);
+        self.schedule(now_ms, &mut os_available_bytes, &mut actions);
         Ok(actions)
     }
 
@@ -1448,19 +1448,19 @@ impl AdmissionEngine {
     pub fn tick(
         &mut self,
         now_ms: u64,
-        os_available_bytes: u64,
+        mut os_available_bytes: u64,
         memory_pressure_level: u64,
     ) -> Vec<Action> {
         let mut actions = Vec::new();
         self.expire_deadlines(now_ms, &mut actions);
         self.handle_passive_os_pressure(
             now_ms,
-            os_available_bytes,
+            &mut os_available_bytes,
             memory_pressure_level,
             &mut actions,
         );
         self.expire_idle_ttls(now_ms, &mut actions);
-        self.schedule_ready(now_ms, os_available_bytes, &mut actions);
+        self.schedule_ready(now_ms, &mut os_available_bytes, &mut actions);
         actions
     }
 
@@ -1577,7 +1577,7 @@ impl AdmissionEngine {
     fn handle_passive_os_pressure(
         &mut self,
         now_ms: u64,
-        os_available_bytes: u64,
+        os_available_bytes: &mut u64,
         memory_pressure_level: u64,
         actions: &mut Vec<Action>,
     ) {
@@ -1585,13 +1585,28 @@ impl AdmissionEngine {
             .config
             .budget
             .os_reserve_bytes
-            .saturating_sub(os_available_bytes);
+            .saturating_sub(*os_available_bytes);
         if deficit == 0 && memory_pressure_level <= 1 {
+            // Pressure is over, so in-memory snapshots may capture again.
+            vesperforge::context_store::memory::set_paused_all(false);
             return;
         }
         let target_reclaim = if deficit > 0 { deficit } else { 1 };
+        // In-memory snapshots go first and stop capturing until the pressure ends, so a
+        // capture never refills memory that the next tick has to clear again.
+        vesperforge::context_store::memory::set_paused_all(true);
+        let freed = if deficit > 0 {
+            vesperforge::context_store::memory::reclaim_all(deficit)
+        } else {
+            vesperforge::context_store::memory::clear_all()
+        };
+        // Later admission in this tick sees the freed bytes.
+        *os_available_bytes = os_available_bytes.saturating_add(freed);
+        if freed >= target_reclaim {
+            return;
+        }
         let (l1_ids, l2_ids) =
-            self.plan_passive_pressure_reclaim(target_reclaim, now_ms);
+            self.plan_passive_pressure_reclaim(target_reclaim - freed, now_ms);
         if !l1_ids.is_empty() || !l2_ids.is_empty() {
             self.passive_evictions += (l1_ids.len() + l2_ids.len()) as u64;
             self.dispatch_evictions(l1_ids, l2_ids, None, actions);
@@ -1736,14 +1751,14 @@ impl AdmissionEngine {
         }
     }
 
-    fn schedule(&mut self, now_ms: u64, os_available_bytes: u64, actions: &mut Vec<Action>) {
+    fn schedule(&mut self, now_ms: u64, os_available_bytes: &mut u64, actions: &mut Vec<Action>) {
         self.expire_deadlines(now_ms, actions);
         self.schedule_ready(now_ms, os_available_bytes, actions);
     }
 
-    fn schedule_ready(&mut self, now_ms: u64, os_available_bytes: u64, actions: &mut Vec<Action>) {
+    fn schedule_ready(&mut self, now_ms: u64, os_available_bytes: &mut u64, actions: &mut Vec<Action>) {
         // 0. If the starved model that triggered draining cancelled, unlatch warm drains.
-        self.unlatch_obsolete_drains(now_ms, os_available_bytes, actions);
+        self.unlatch_obsolete_drains(now_ms, *os_available_bytes, actions);
 
         // 1. Prioritize a directed reservation target BEFORE admitting unrelated warm queues
         //    so bystander warm models cannot hijack headroom freed by L2 eviction.
@@ -1755,7 +1770,7 @@ impl AdmissionEngine {
                 .is_some_and(|slot| slot.manual_load_pending);
             if !waiting && !manual {
                 self.directed_target = None;
-                self.unlatch_obsolete_drains(now_ms, os_available_bytes, actions);
+                self.unlatch_obsolete_drains(now_ms, *os_available_bytes, actions);
             } else if matches!(
                 self.slots.get(&target).map(|s| &s.state),
                 Some(SlotState::Cold | SlotState::FailedTransient { .. })
@@ -1821,7 +1836,7 @@ impl AdmissionEngine {
                     &model_id,
                     need_mem,
                     now_ms,
-                    os_available_bytes,
+                    *os_available_bytes,
                     actions,
                 );
             }
@@ -1831,7 +1846,7 @@ impl AdmissionEngine {
     fn admit_ready_queues(
         &mut self,
         now_ms: u64,
-        os_available_bytes: u64,
+        os_available_bytes: &mut u64,
         actions: &mut Vec<Action>,
     ) {
         let ready_models: Vec<String> = self
@@ -1886,13 +1901,13 @@ impl AdmissionEngine {
                 };
                 let lane_mem = front.lane_memory;
                 let aging_at_ms = front.aging_at_ms;
-                if !self.can_allocate(lane_mem.wired, lane_mem.peak, lane_mem.peak, os_available_bytes) {
+                if !self.can_allocate_reclaiming(lane_mem.wired, lane_mem.peak, lane_mem.peak, os_available_bytes) {
                     if !self.any_evicting() {
                         // Try freeing idle models first, and if blocked by active warm lanes past
                         // aging threshold, enter directed draining for starved ready models such as
                         // `StagedStreaming` MOSS.
                         let (nw, np, nos) =
-                            self.shortfall(lane_mem.wired, lane_mem.peak, lane_mem.peak, os_available_bytes);
+                            self.shortfall(lane_mem.wired, lane_mem.peak, lane_mem.peak, *os_available_bytes);
                         if let Some((l1, l2)) =
                             self.plan_evictions(Some(&model_id), nw, np, nos, now_ms, false)
                         {
@@ -1905,7 +1920,7 @@ impl AdmissionEngine {
                                     &model_id,
                                     lane_mem,
                                     now_ms,
-                                    os_available_bytes,
+                                    *os_available_bytes,
                                     actions,
                                 );
                             }
@@ -1970,12 +1985,12 @@ impl AdmissionEngine {
         model_id: &str,
         from_manual_load: bool,
         now_ms: u64,
-        os_available_bytes: u64,
+        os_available_bytes: &mut u64,
         actions: &mut Vec<Action>,
     ) -> Result<()> {
         let spec = self.slots[model_id].spec.clone();
         let env = self.load_envelope(&spec);
-        if self.can_allocate(env.wired, env.peak, env.peak, os_available_bytes) {
+        if self.can_allocate_reclaiming(env.wired, env.peak, env.peak, os_available_bytes) {
             self.start_load_flight(model_id, env, from_manual_load, now_ms, actions);
             return Ok(());
         }
@@ -1983,7 +1998,7 @@ impl AdmissionEngine {
         if self.any_evicting() {
             return Err(Fault::new("memory_pressure", "Eviction already in progress"));
         }
-        let (nw, np, nos) = self.shortfall(env.wired, env.peak, env.peak, os_available_bytes);
+        let (nw, np, nos) = self.shortfall(env.wired, env.peak, env.peak, *os_available_bytes);
         if let Some((l1_ids, l2_ids)) =
             self.plan_evictions(Some(model_id), nw, np, nos, now_ms, false)
         {
@@ -2423,6 +2438,24 @@ impl AdmissionEngine {
             .check_admission(proj_wired, proj_peak, add_os, os_available_bytes)
             .is_ok()
     }
+
+    /// [`Self::can_allocate`], after freeing in-memory snapshots by the host shortfall when
+    /// only host memory is short. Snapshots are the cheapest memory, so this runs before any
+    /// model eviction or `memory_pressure` reply. The freed bytes count as available.
+    fn can_allocate_reclaiming(&self, add_wired: u64, add_peak: u64, add_os: u64, os_available_bytes: &mut u64) -> bool {
+        if self.can_allocate(add_wired, add_peak, add_os, *os_available_bytes) {
+            return true;
+        }
+        let (need_wired, need_peak, need_os) = self.shortfall(add_wired, add_peak, add_os, *os_available_bytes);
+        if need_wired > 0 || need_peak > 0 || need_os == 0 {
+            return false;
+        }
+        // The freed bytes stay available to every later check of this sample.
+        let freed = vesperforge::context_store::memory::reclaim_all(need_os);
+        *os_available_bytes = os_available_bytes.saturating_add(freed);
+        freed > 0 && self.can_allocate(add_wired, add_peak, add_os, *os_available_bytes)
+    }
+
 
     fn shortfall(
         &self,

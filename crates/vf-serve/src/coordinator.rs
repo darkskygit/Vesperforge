@@ -203,17 +203,17 @@ impl Shared {
             .checked_add(reserved.multi_peak)
             .and_then(|n| n.checked_add(peak))
             .ok_or_else(memory_fault)?;
-        self.budget
-            .check_admission(
-                total_wired,
-                total_peak,
-                // Retired leases count in `materialized` and no longer in `peak`.
-                peak.saturating_sub(materialized)
-                    .checked_add(pending_cache)
-                    .ok_or_else(memory_fault)?,
-                (self.available)(),
-            )
-            .map_err(|_| memory_fault())?;
+        check_admission_reclaiming(
+            &self.budget,
+            total_wired,
+            total_peak,
+            // Retired leases count in `materialized` and no longer in `peak`.
+            peak.saturating_sub(materialized)
+                .checked_add(pending_cache)
+                .ok_or_else(memory_fault)?,
+            (self.available)(),
+        )
+        .map_err(|_| memory_fault())?;
         reserved.wired = wired;
         reserved.peak = peak;
         if active {
@@ -319,8 +319,7 @@ impl Shared {
                 .checked_add(reserved.multi_peak)
                 .and_then(|n| n.checked_add(reserved.peak))
                 .ok_or_else(memory_fault)?;
-            self.budget
-                .check_admission(total_wired, total_peak, add_os, (self.available)())
+            check_admission_reclaiming(&self.budget, total_wired, total_peak, add_os, (self.available)())
                 .map_err(|_| memory_fault())?;
         }
         reserved.resident.wired = next_res_wired;
@@ -695,15 +694,15 @@ impl Coordinator {
                                     || state.resident.peak > 0
                                     || pending_cache > 0
                                 {
-                                    budget
-                                        .check_admission(
-                                            state.resident.wired,
-                                            state.resident.peak,
-                                            pending_cache,
-                                            (health.available)(),
-                                        )
-                                        .map(|_| ())
-                                        .map_err(|_| memory_fault())
+                                    check_admission_reclaiming(
+                                        &budget,
+                                        state.resident.wired,
+                                        state.resident.peak,
+                                        pending_cache,
+                                        (health.available)(),
+                                    )
+                                    .map(|_| ())
+                                    .map_err(|_| memory_fault())
                                 } else {
                                     Ok(())
                                 }
@@ -1044,6 +1043,39 @@ fn device_unavailable() -> Fault {
         "device_unavailable",
         "The device coordinator is unavailable",
     )
+}
+
+/// Check admission and, when only the host reserve blocks it, free in-memory snapshots by the
+/// shortfall first. Snapshots are the cheapest memory, so they go before a `memory_pressure`
+/// reply. The freed bytes count as available.
+fn check_admission_reclaiming(
+    budget: &DualGateBudget,
+    wired: u64,
+    peak: u64,
+    pending: u64,
+    available: u64,
+) -> std::result::Result<vesperforge::governor::DualGateHeadroom, vesperforge::governor::AdmissionDeny> {
+    check_admission_freeing(budget, wired, peak, pending, available, vesperforge::context_store::memory::reclaim_all)
+}
+
+fn check_admission_freeing(
+    budget: &DualGateBudget,
+    wired: u64,
+    peak: u64,
+    pending: u64,
+    available: u64,
+    reclaim: impl FnOnce(u64) -> u64,
+) -> std::result::Result<vesperforge::governor::DualGateHeadroom, vesperforge::governor::AdmissionDeny> {
+    let denied = match budget.check_admission(wired, peak, pending, available) {
+        Err(denied @ vesperforge::governor::AdmissionDeny::OsReserveExceeded { .. }) => denied,
+        other => return other,
+    };
+    let need = budget.os_reserve_bytes.saturating_add(pending).saturating_sub(available);
+    let freed = reclaim(need);
+    if freed == 0 {
+        return Err(denied);
+    }
+    budget.check_admission(wired, peak, pending, available.saturating_add(freed))
 }
 
 fn memory_fault() -> Fault {
@@ -2047,6 +2079,23 @@ impl Drop for CancelOnDrop {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn admission_frees_memory_snapshots_before_a_host_reserve_denial() {
+        let budget = DualGateBudget {
+            metal_cap_bytes: 100,
+            policy_cap_bytes: 100,
+            os_reserve_bytes: 50,
+            max_active_lanes: 4,
+        };
+        let mut asked = Vec::new();
+        // Only the host reserve blocks it, so snapshots go first and the freed bytes count.
+        assert!(check_admission_freeing(&budget, 10, 10, 30, 60, |need| { asked.push(need); 20 }).is_ok());
+        assert!(check_admission_freeing(&budget, 10, 10, 30, 60, |need| { asked.push(need); 0 }).is_err());
+        // A wired or peak denial never frees snapshots.
+        assert!(check_admission_freeing(&budget, 200, 10, 0, 1000, |need| { asked.push(need); 1 << 40 }).is_err());
+        assert_eq!(asked, [20, 20]);
+    }
+
     use super::*;
 
     #[tokio::test]

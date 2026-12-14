@@ -41,6 +41,9 @@ pub struct Config {
     pub os_reserve_bytes: Option<u64>,
     pub context_store_dir: Option<PathBuf>,
     pub context_store_max_bytes: Option<u64>,
+    /// Without `context_store_dir`, the limit of the in-memory snapshot store. `None` sizes it
+    /// from host memory and zero turns it off.
+    pub context_memory_max_bytes: Option<u64>,
     pub ephemeral_cold_encrypted: bool,
     pub defaults: ModelDefaults,
     pub models: BTreeMap<String, ModelEntryConfig>,
@@ -316,6 +319,7 @@ impl Default for Config {
             os_reserve_bytes: None,
             context_store_dir: None,
             context_store_max_bytes: None,
+            context_memory_max_bytes: None,
             ephemeral_cold_encrypted: true,
             defaults: ModelDefaults::default(),
             models: BTreeMap::new(),

@@ -5,6 +5,7 @@
 
 use super::crypto::{self, EphemeralColdPolicy, SegmentCrypto};
 use super::key::{BlockKey, PayloadKind, RecordId};
+use super::memory::MemoryRecord;
 use super::residency::Singleflight;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -75,6 +76,20 @@ impl Payload {
     pub(super) fn padded_bytes(&self) -> &[u8] {
         self.pages.bytes()
     }
+
+    /// A page-aligned copy of `bytes`.
+    pub(super) fn copied(bytes: &[u8]) -> Self {
+        let mut pages = AlignedPages::new(padded(bytes.len()).max(PAGE_BYTES));
+        pages.bytes_mut()[..bytes.len()].copy_from_slice(bytes);
+        Self { pages, length: bytes.len() }
+    }
+
+    /// A page-aligned copy of `bytes`, or `None` when the allocation fails.
+    pub(super) fn try_copied(bytes: &[u8]) -> Option<Self> {
+        let mut pages = AlignedPages::try_new(padded(bytes.len()).max(PAGE_BYTES))?;
+        pages.bytes_mut()[..bytes.len()].copy_from_slice(bytes);
+        Some(Self { pages, length: bytes.len() })
+    }
 }
 
 impl AsRef<[u8]> for Payload {
@@ -98,6 +113,20 @@ impl AlignedPages {
         assert!(bytes.is_multiple_of(PAGE_BYTES));
         // SAFETY: Page contains only bytes and is valid when zeroed.
         Self(unsafe { Box::<[Page]>::new_zeroed_slice(bytes / PAGE_BYTES).assume_init() })
+    }
+
+    /// Like [`Self::new`], but `None` when the allocation fails.
+    pub fn try_new(bytes: usize) -> Option<Self> {
+        assert!(bytes.is_multiple_of(PAGE_BYTES) && bytes > 0);
+        let count = bytes / PAGE_BYTES;
+        let layout = std::alloc::Layout::array::<Page>(count).ok()?;
+        // SAFETY: the layout is nonzero, and a zeroed Page is valid.
+        let pages = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<Page>();
+        if pages.is_null() {
+            return None;
+        }
+        // SAFETY: the global allocator returned `count` zeroed Pages with this layout.
+        Some(Self(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(pages, count)) }))
     }
 
     pub fn bytes(&self) -> &[u8] {
@@ -676,6 +705,8 @@ enum LeaseSource {
         target: EphemeralTarget,
         entry: Weak<IndexedBlock>,
     },
+    /// A record of a memory store. The lease keeps its bytes alive after eviction.
+    Memory { scope: u64, record: Arc<MemoryRecord> },
 }
 
 struct SegmentPin(Arc<IndexedBlock>);
@@ -705,10 +736,43 @@ pub struct CellReadRequest<'a> {
 }
 
 impl BlockLease {
+    pub(super) fn memory(scope: u64, record: Arc<MemoryRecord>) -> Self {
+        Self(LeaseSource::Memory { scope, record })
+    }
+
+    pub(super) fn memory_record(&self) -> Option<(u64, &Arc<MemoryRecord>)> {
+        match &self.0 {
+            LeaseSource::Memory { scope, record } => Some((*scope, record)),
+            _ => None,
+        }
+    }
+
+    /// The bytes of a live memory record, or an error once it was invalidated.
+    fn memory_bytes(&self) -> Option<io::Result<(&[u8], &MemoryRecord)>> {
+        let (_, record) = self.memory_record()?;
+        Some(if record.invalidated.load(Acquire) {
+            Err(corrupt("context record invalidated"))
+        } else {
+            Ok(((*record.payload).as_ref(), record.as_ref()))
+        })
+    }
+
+    fn memory_cell(&self, index: usize) -> Option<io::Result<&[u8]>> {
+        let result = self.memory_bytes()?.and_then(|(bytes, record)| {
+            if index >= record.cell_count {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid context cell index"));
+            }
+            let start = record.hot_length + index * CELL_BYTES;
+            Ok(&bytes[start..start + CELL_BYTES])
+        });
+        Some(result)
+    }
+
     pub fn id(&self) -> RecordId {
         match &self.0 {
             LeaseSource::Durable(pin) => pin.0.id(),
             LeaseSource::Ephemeral { id, .. } => *id,
+            LeaseSource::Memory { record, .. } => record.id,
         }
     }
 
@@ -725,6 +789,7 @@ impl BlockLease {
         };
         match &self.0 {
             LeaseSource::Durable(pin) => read_live(&pin.0),
+            LeaseSource::Memory { .. } => Err(io::Error::other("a memory record has no segment entry")),
             LeaseSource::Ephemeral { target, entry, .. } => {
                 // Disconnect takes the write lock before dropping the keys.
                 let _live = target.set.read().unwrap();
@@ -746,16 +811,25 @@ impl BlockLease {
     }
 
     pub fn cell_count(&self) -> io::Result<usize> {
+        if let Some(memory) = self.memory_bytes() {
+            return memory.map(|(_, record)| record.cell_count);
+        }
         self.with_entry(|entry| Ok(entry.cell_count()))
     }
 
     /// Read and verify the hot region. An unpaged record is entirely hot.
     pub fn read_hot(&self) -> io::Result<Payload> {
+        if let Some(memory) = self.memory_bytes() {
+            return memory.map(|(bytes, record)| Payload::copied(&bytes[..record.hot_length]));
+        }
         self.with_entry(|entry| entry.segment.read_hot(&entry.entry))
     }
 
     /// Read and verify the complete serialized record.
     pub fn read(&self) -> io::Result<Payload> {
+        if let Some(memory) = self.memory_bytes() {
+            return memory.map(|(bytes, _)| Payload::copied(bytes));
+        }
         self.with_entry(IndexedBlock::read)
     }
 
@@ -777,6 +851,26 @@ impl BlockLease {
         use rayon::prelude::*;
 
         assert_eq!(requests.len(), outputs.len());
+        if requests.iter().any(|request| request.lease.memory_record().is_some()) {
+            return requests
+                .iter()
+                .zip(outputs)
+                .map(|(request, output)| match request.lease.memory_cell(request.index) {
+                    Some(Ok(cell)) if output.len() == cell.len() => {
+                        // SAFETY: MaybeUninit<u8> has the layout of u8 and the lengths match.
+                        output.copy_from_slice(unsafe {
+                            std::slice::from_raw_parts(cell.as_ptr().cast::<MaybeUninit<u8>>(), cell.len())
+                        });
+                        Ok(())
+                    }
+                    Some(Ok(_)) => Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid context cell destination size")),
+                    Some(Err(error)) => Err(error),
+                    None => request.lease.with_entry(|entry| {
+                        entry.segment.read_cell_into(&entry.entry, request.index, output)
+                    }),
+                })
+                .collect();
+        }
         let mut jobs: Vec<_> = requests
             .iter()
             .zip(outputs)
@@ -808,6 +902,9 @@ impl BlockLease {
 }
 
 fn read_cell(request: &CellReadRequest<'_>) -> io::Result<Payload> {
+    if let Some(cell) = request.lease.memory_cell(request.index) {
+        return cell.map(Payload::copied);
+    }
     request.lease.with_entry(|entry| entry.segment.read_cell(&entry.entry, request.index))
 }
 

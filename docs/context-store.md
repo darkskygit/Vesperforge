@@ -50,11 +50,51 @@ server skips the capture and continues inference. An offline run with
 `--context-cache` waits for the writer to free ring space instead of skipping
 a record. A failed disk write still fails its records in both cases.
 
+## Memory store
+
+Without `context_store_dir`, `vesperforge-serve` keeps snapshot records in a
+bounded memory store. `context_memory_max_bytes` sets its limit
+(`--context-cache-memory-gib N` in the CLI). Unset, the limit is one eighth of
+host memory, at most 16 GiB, and zero on hosts below 24 GiB. Zero turns the
+store off, which behaves exactly like a server without any snapshots. With
+`context_store_dir`, the server keeps only the disk segments.
+
+The memory store uses the same keys, block chains, anchor parts, ragged prefix
+records and restore paths as the disk store, so a restore matches a prefill
+from zero bit for bit. Each record is its own allocation. A capture writes the
+record directly, without a ring or a writer thread, and nothing is allocated
+before the first capture. When a record does not fit, the store evicts whole
+records in least recently used order by bytes. A lease keeps an evicted record
+readable until the lease ends, and its bytes count as freed only then. A prefill
+exports each record at most once. When the store evicts one of its records or a
+record does not fit, the lane stops capturing until its prefill restarts, so a
+prompt longer than the limit never copies its chain again and again. A record larger than the limit, or any failed
+allocation, skips the capture and inference continues. The limit is never part
+of the startup memory budget.
+
+Snapshot records are the cheapest memory in the process. Before admission
+answers `memory_pressure`, it frees records by the host shortfall and checks
+again. Every later check of the same memory sample counts the freed bytes as
+available, so one large record can admit several queued lanes in one tick. Host pressure, the low watermark and a device table eviction clear
+them before streamed weight tables. Host pressure also stops new captures
+until the pressure ends, so a capture never refills memory that the next tick
+clears again. A model load clears the store, and a model unload drops the
+records that model wrote. `/metrics` reports `vf_context_memory_bytes`,
+`vf_context_memory_limit_bytes`, `vf_context_memory_records`,
+`vf_context_memory_hits_total` and `vf_context_memory_evictions_total`.
+
+A temporary scope (`store: false`) writes only its own records, reads both its
+own and the shared records, and drops all of its records when its connection
+closes. Nothing reaches disk. The store is empty after a restart, and a missing
+tip rebuilds its state from the response history.
+
 ## Residency and acquisition
 
 Active state is exclusively mutable. Warm state is parked in unified
 memory and cold state lives on disk. Acquisition selects the cheapest
-valid route for the longest matching prefix.
+valid route for the longest matching prefix. The serving path uses only the
+Restore route today, from disk segments or the memory store. The warm routes
+are not yet wired into it.
 
 | Route | Condition |
 | --- | --- |

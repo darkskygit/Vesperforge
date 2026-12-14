@@ -23,8 +23,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::context_store::ring::{CaptureStatus, CaptureTicket, Enqueue, WriteBehindRing};
 use crate::context_store::segment::{MAX_PAYLOAD_BYTES, Payload};
+use crate::context_store::memory::SHARED_SCOPE;
 use crate::context_store::{
-    BlockKey, BlockLease, CELL_BYTES, CellReadRequest, ContextStore, EphemeralStore, KeyDomain, RecordId,
+    BlockKey, BlockLease, CELL_BYTES, CellReadRequest, ContextStore, EphemeralStore, KeyDomain, MemoryStore,
+    RecordId,
 };
 use crate::deepseek41_loader::{PinnedShard, RegionDigest};
 use crate::moss_lora::Sha256;
@@ -102,17 +104,25 @@ impl SessionCache {
 }
 
 /// The records one request may read and write. A temporary scope writes only to its own
-/// encrypted store and reads both its own and durable records.
+/// records and reads both its own and shared records.
 #[derive(Clone)]
 pub struct CacheScope {
-    cache: Arc<SessionCache>,
-    ephemeral: Option<Arc<EphemeralStore>>,
+    records: Records,
     /// Wait for ring space instead of skipping a record.
     wait_for_ring: bool,
     /// Probe without touching, pinning or invalidating records.
     read_only: bool,
     /// Model-specific visual placeholder token IDs that must never enter pure-text snapshots.
     vision_pad_tokens: Vec<u32>,
+}
+
+/// Where the records of a scope live.
+#[derive(Clone)]
+enum Records {
+    /// A context store directory with its write-behind ring, and an optional temporary store.
+    Disk { cache: Arc<SessionCache>, ephemeral: Option<Arc<EphemeralStore>> },
+    /// A bounded memory store and the scope inside it. [`SHARED_SCOPE`] is the shared scope.
+    Memory { store: Arc<MemoryStore>, scope: u64 },
 }
 
 /// Keys of one checkpoint and one session identity.
@@ -140,6 +150,11 @@ impl Domain {
         hasher.update(&source_weights);
         hasher.update(&effective_weights);
         Self { weights: hasher.finalize(), identity }
+    }
+
+    /// The weights digest that every key of this domain covers.
+    pub fn weights(&self) -> [u8; 32] {
+        self.weights
     }
 
     fn keys(&self) -> KeyDomain<'_> {
@@ -170,11 +185,17 @@ impl Domain {
 #[derive(Clone, Debug, Default)]
 pub struct BlockChain {
     blocks: Vec<RecordId>,
+    /// Leading records of this prefill's export chain that a memory scope already stored.
+    stored: usize,
+    /// A memory scope evicted or could not fit a record of this prefill, so it stops capturing.
+    abandoned: bool,
 }
 
 impl BlockChain {
     pub fn clear(&mut self) {
         self.blocks.clear();
+        self.stored = 0;
+        self.abandoned = false;
     }
 
     pub fn extend_to(&mut self, domain: &Domain, tokens: &[u32], end: usize) -> &[RecordId] {
@@ -420,24 +441,32 @@ pub(crate) unsafe extern "C" fn drop_snapshot_context(context: *mut c_void) {
 }
 
 impl CacheScope {
+    fn with_records(records: Records) -> Self {
+        Self { records, wait_for_ring: false, read_only: false, vision_pad_tokens: Vec::new() }
+    }
+
     pub fn durable(cache: Arc<SessionCache>) -> Self {
-        Self {
-            cache,
-            ephemeral: None,
-            wait_for_ring: false,
-            read_only: false,
-            vision_pad_tokens: Vec::new(),
-        }
+        Self::with_records(Records::Disk { cache, ephemeral: None })
     }
 
     pub fn ephemeral(cache: Arc<SessionCache>, store: Arc<EphemeralStore>) -> Self {
-        Self {
-            cache,
-            ephemeral: Some(store),
-            wait_for_ring: false,
-            read_only: false,
-            vision_pad_tokens: Vec::new(),
-        }
+        Self::with_records(Records::Disk { cache, ephemeral: Some(store) })
+    }
+
+    /// The shared records of a memory store.
+    pub fn memory(store: Arc<MemoryStore>) -> Self {
+        Self::with_records(Records::Memory { store, scope: SHARED_SCOPE })
+    }
+
+    /// A temporary scope of a memory store from [`MemoryStore::open_scope`]. It writes only its
+    /// own records and reads both its own and the shared records.
+    pub fn memory_scope(store: Arc<MemoryStore>, scope: u64) -> Self {
+        Self::with_records(Records::Memory { store, scope })
+    }
+
+    /// The scopes a memory read checks, own records first.
+    fn memory_scopes(scope: u64) -> impl Iterator<Item = u64> {
+        std::iter::once(scope).chain((scope != SHARED_SCOPE).then_some(SHARED_SCOPE))
     }
 
     /// Configure model-specific visual placeholder token IDs (`image_pad`, `video_pad`) so any
@@ -469,23 +498,36 @@ impl CacheScope {
     }
 
     fn target(&self) -> usize {
-        self.ephemeral.as_ref().map_or(0, |store| Arc::as_ptr(store) as usize)
+        match &self.records {
+            Records::Disk { ephemeral, .. } => ephemeral.as_ref().map_or(0, |store| Arc::as_ptr(store) as usize),
+            Records::Memory { scope, .. } => *scope as usize,
+        }
     }
 
     /// Pin an indexed block for hot and cell reads in this request's scope.
     pub fn lease(&self, key: BlockKey) -> Option<BlockLease> {
-        self.ephemeral
-            .as_ref()
-            .and_then(|store| store.lease(key))
-            .or_else(|| self.cache.store.lease(key))
+        match &self.records {
+            Records::Disk { cache, ephemeral } => ephemeral
+                .as_ref()
+                .and_then(|store| store.lease(key))
+                .or_else(|| cache.store.lease(key)),
+            Records::Memory { store, scope } => {
+                Self::memory_scopes(*scope).find_map(|scope| store.lease(scope, key))
+            }
+        }
     }
 
     /// Invalidate the exact record behind a durable or connection-scoped lease.
     pub fn invalidate(&self, lease: &BlockLease) {
-        if let Some(store) = &self.ephemeral {
-            store.invalidate(lease);
+        match &self.records {
+            Records::Disk { cache, ephemeral } => {
+                if let Some(store) = ephemeral {
+                    store.invalidate(lease);
+                }
+                cache.store.invalidate(lease);
+            }
+            Records::Memory { store, .. } => store.invalidate_lease(lease),
         }
-        self.cache.store.invalidate(lease);
     }
 
     fn read_cells_into(
@@ -527,35 +569,50 @@ impl CacheScope {
         ticket: &CaptureTicket,
         requires: &[CaptureTicket],
     ) -> Enqueue {
-        match &self.ephemeral {
-            Some(store) => self
-                .cache
-                .ring
-                .try_enqueue_ephemeral_paged_after(store, id, bytes, cell_count, ticket, requires),
-            None => self
-                .cache
-                .ring
-                .try_enqueue_paged_after(id, bytes, cell_count, ticket, requires),
+        match &self.records {
+            Records::Disk { cache, ephemeral: Some(store) } => {
+                cache.ring.try_enqueue_ephemeral_paged_after(store, id, bytes, cell_count, ticket, requires)
+            }
+            Records::Disk { cache, ephemeral: None } => {
+                cache.ring.try_enqueue_paged_after(id, bytes, cell_count, ticket, requires)
+            }
+            // Memory records are stored at capture time by `enqueue`.
+            Records::Memory { .. } => Enqueue::Closed,
         }
     }
 
     fn present(&self, key: BlockKey) -> bool {
-        self.ephemeral.as_ref().is_some_and(|store| store.contains(key))
-            || if self.read_only { self.cache.store.indexed(key) } else { self.cache.store.contains(key) }
+        match &self.records {
+            Records::Disk { cache, ephemeral } => {
+                ephemeral.as_ref().is_some_and(|store| store.contains(key))
+                    || if self.read_only { cache.store.indexed(key) } else { cache.store.contains(key) }
+            }
+            Records::Memory { store, scope } => {
+                Self::memory_scopes(*scope).any(|scope| store.contains(scope, key, !self.read_only))
+            }
+        }
     }
 
     fn read(&self, key: BlockKey) -> Option<Arc<Payload>> {
+        let (cache, ephemeral) = match &self.records {
+            Records::Disk { cache, ephemeral } => (cache, ephemeral),
+            Records::Memory { store, scope } => {
+                return Self::memory_scopes(*scope).find_map(|scope| {
+                    if self.read_only { store.peek(scope, key) } else { store.restore(scope, key) }
+                });
+            }
+        };
         if self.read_only {
-            return self.ephemeral.as_ref().and_then(|store| store.peek(key))
-                .or_else(|| self.cache.store.peek(key))
+            return ephemeral.as_ref().and_then(|store| store.peek(key))
+                .or_else(|| cache.store.peek(key))
                 .map(Arc::new);
         }
-        if let Some(store) = &self.ephemeral
+        if let Some(store) = ephemeral
             && let Ok(Some(payload)) = store.restore(key)
         {
             return Some(payload);
         }
-        self.cache.store.restore(key).ok().flatten()
+        cache.store.restore(key).ok().flatten()
     }
 
     /// Locate the deepest canonical snapshot of `tokens` that ends at one of `boundaries`
@@ -750,7 +807,17 @@ impl CacheScope {
         let bytes: &[u8] = (*first).as_ref();
         let mut anchor = bytes[ANCHOR_HEADER..].to_vec();
         for part in 1..parts {
-            let part = self.read(domain.anchor(parent, end, part).key)?;
+            let Some(part) = self.read(domain.anchor(parent, end, part).key) else {
+                // A memory store can evict one part alone. Dropping the first part lets the
+                // next capture write the anchor again.
+                if matches!(self.records, Records::Memory { .. })
+                    && !self.read_only
+                    && let Some(lease) = self.lease(domain.anchor(parent, end, 0).key)
+                {
+                    self.invalidate(&lease);
+                }
+                return None;
+            };
             anchor.extend_from_slice((*part).as_ref());
         }
         Some(anchor)
@@ -822,8 +889,14 @@ impl CacheScope {
         let model = session.model();
         let Some((end, _)) = session.snapshot_boundary() else { return Ok(None) };
         model.verify_streaming_weights()?;
-        let Some(_capture) = self.cache.store.try_capture() else {
-            return Ok(None);
+        // A disk capture skips while collection runs. A memory capture skips under pressure.
+        let _capture = match &self.records {
+            Records::Disk { cache, .. } => match cache.store.try_capture() {
+                Some(guard) => Some(guard),
+                None => return Ok(None),
+            },
+            Records::Memory { store, .. } if store.paused() => return Ok(None),
+            Records::Memory { .. } => None,
         };
         let mut fault = None;
         let tip = self.store_parts(domain, domain_chain, canonical, tokens, end, write_anchor, |ends, sink| {
@@ -895,15 +968,31 @@ impl CacheScope {
             return None;
         }
         let mut local_ragged = BlockChain::default();
-        let ragged_chain = match domain_chain {
-            Some(chain) => chain.extend_to(domain, tokens, end),
-            None => local_ragged.extend_to(domain, tokens, end),
+        let state = match domain_chain {
+            Some(chain) => chain,
+            None => &mut local_ragged,
         };
+        let memory = matches!(self.records, Records::Memory { .. });
+        if memory && state.abandoned {
+            return None;
+        }
+        let prior = state.stored;
+        let ragged_chain: Vec<RecordId> = state.extend_to(domain, tokens, end).to_vec();
         let parent = ragged_chain.last()?.key;
         let tip = domain.anchor(parent, end, 0);
         let target = self.target();
-        let mut queued = self.cache.queued.lock().unwrap();
+        // Memory records are stored synchronously, so only a disk scope tracks queued records.
+        let mut memory_queued = HashMap::new();
+        let mut disk_queued = match &self.records {
+            Records::Disk { cache, .. } => Some(cache.queued.lock().unwrap()),
+            Records::Memory { .. } => None,
+        };
+        let queued: &mut HashMap<(usize, BlockKey), CaptureTicket> = match disk_queued.as_mut() {
+            Some(guard) => guard,
+            None => &mut memory_queued,
+        };
         queued.retain(|_, ticket| ticket.status() == CaptureStatus::Pending);
+        let weights = domain.weights;
         let stored = |key: BlockKey, queued: &HashMap<(usize, BlockKey), CaptureTicket>| {
             self.present(key) || queued.contains_key(&(target, key))
         };
@@ -920,11 +1009,11 @@ impl CacheScope {
                 // Reuse only the contiguous leading prefix that is still stored in canonical.
                 let shared_blocks = canon_chain
                     .iter()
-                    .take_while(|block| stored(block.key, &queued))
+                    .take_while(|block| stored(block.key, queued))
                     .count();
                 if anchor
                     && shared_blocks > 0
-                    && meta_id.is_some_and(|id| !stored(id.key, &queued))
+                    && meta_id.is_some_and(|id| !stored(id.key, queued))
                     && self.present(tip.key)
                     && ragged_chain.iter().all(|block| self.present(block.key))
                 {
@@ -935,22 +1024,39 @@ impl CacheScope {
                 hybrid_buf.extend_from_slice(&ragged_chain[shared_blocks..]);
                 (&hybrid_buf, shared_blocks * SNAPSHOT_BLOCK)
             }
-            _ => (ragged_chain, 0),
+            _ => (&ragged_chain[..], 0),
         };
+        // A record this prefill already stored in memory and now misses was evicted. Exporting
+        // it again would evict the next older record in turn, so each record is exported at most
+        // once per prefill and the lane stops capturing until its prefill restarts.
+        if memory && chain[..prior.min(chain.len())].iter().any(|block| !stored(block.key, queued)) {
+            state.abandoned = true;
+            return None;
+        }
         let missing: Vec<u64> = chain
             .iter()
-            .filter(|block| !stored(block.key, &queued))
+            .filter(|block| !stored(block.key, queued))
             .map(|block| block.end)
             .collect();
+        // Record what this prefill stored. A memory record that did not fit stops the lane.
+        let mut settle = |done: bool| {
+            if done {
+                state.stored = chain.len();
+            } else if memory {
+                state.abandoned = true;
+            }
+            done
+        };
         if !anchor {
             if missing.is_empty() {
+                settle(true);
                 return Some(parent);
             }
             let mut queued_blocks = 0_usize;
             let exported = export(&missing, &mut |record| match record {
                 SnapshotRecord::Block { end, bytes, cells } => {
                     let id = chain[end / SNAPSHOT_BLOCK - 1];
-                    let ok = self.enqueue(&mut queued, target, id, bytes, cells, &[]).is_some();
+                    let ok = self.enqueue(queued, target, weights, id, bytes, cells, &[]).is_some();
                     if ok {
                         queued_blocks += 1;
                     }
@@ -958,19 +1064,20 @@ impl CacheScope {
                 }
                 SnapshotRecord::Anchor { .. } => true,
             });
-            return (exported && queued_blocks == missing.len()).then_some(parent);
+            return settle(exported && queued_blocks == missing.len()).then_some(parent);
         }
-        let meta_stored = meta_id.is_none_or(|id| shared_prefix == 0 || stored(id.key, &queued));
+        let meta_stored = meta_id.is_none_or(|id| shared_prefix == 0 || stored(id.key, queued));
         // A stored first anchor part implies the other parts, because it is written only after
         // them. This check reads no payload.
-        if stored(tip.key, &queued) && missing.is_empty() && meta_stored {
+        if stored(tip.key, queued) && missing.is_empty() && meta_stored {
+            settle(true);
             return Some(tip.key);
         }
         let mut complete = false;
         let exported = export(&missing, &mut |record| match record {
             SnapshotRecord::Block { end, bytes, cells } => {
                 let id = chain[end / SNAPSHOT_BLOCK - 1];
-                self.enqueue(&mut queued, target, id, bytes, cells, &[]).is_some()
+                self.enqueue(queued, target, weights, id, bytes, cells, &[]).is_some()
             }
             SnapshotRecord::Anchor { bytes, .. } => {
                 let head = bytes.len().min(MAX_PAYLOAD_BYTES - ANCHOR_HEADER);
@@ -982,7 +1089,7 @@ impl CacheScope {
                 // and every other part, so it never becomes durable without them.
                 let mut requires = Vec::with_capacity(parts);
                 let mut queue = |id, bytes: &[u8], requires: &mut Vec<CaptureTicket>| {
-                    self.enqueue(&mut queued, target, id, bytes, 0, &[]).map(|ticket| requires.push(ticket)).is_some()
+                    self.enqueue(queued, target, weights, id, bytes, 0, &[]).map(|ticket| requires.push(ticket)).is_some()
                 };
                 let meta_ok = match meta_id {
                     Some(id) if shared_prefix > 0 => {
@@ -994,23 +1101,32 @@ impl CacheScope {
                     && bytes[head..].chunks(MAX_PAYLOAD_BYTES).enumerate().all(|(index, part)| {
                         queue(domain.anchor(parent, end, index as u64 + 1), part, &mut requires)
                     })
-                    && self.enqueue(&mut queued, target, tip, &first, 0, &requires).is_some();
+                    && self.enqueue(queued, target, weights, tip, &first, 0, &requires).is_some();
                 complete
             }
         });
-        (exported && complete).then_some(tip.key)
+        settle(exported && complete).then_some(tip.key)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn enqueue(
         &self,
         queued: &mut HashMap<(usize, BlockKey), CaptureTicket>,
         target: usize,
+        weights: [u8; 32],
         id: RecordId,
         bytes: &[u8],
         cells: usize,
         requires: &[CaptureTicket],
     ) -> Option<CaptureTicket> {
-        if self.wait_for_ring && !self.cache.ring.wait_for_space(bytes.len()) {
+        let cache = match &self.records {
+            Records::Disk { cache, .. } => cache,
+            // A record that every requirement precedes is complete once stored.
+            Records::Memory { store, scope } => {
+                return store.insert(*scope, id, bytes, cells, weights).then(CaptureTicket::stored);
+            }
+        };
+        if self.wait_for_ring && !cache.ring.wait_for_space(bytes.len()) {
             return None;
         }
         let ticket = CaptureTicket::default();
@@ -1765,33 +1881,6 @@ mod tests {
     }
 
     #[test]
-    fn storing_a_stored_snapshot_again_reads_no_payload() {
-        let dir = std::env::temp_dir().join(format!("vf-anchor-noread-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let cache = Arc::new(SessionCache::open(&dir).unwrap());
-        let domain = Domain::new([9; 32], vec![5]);
-        let tokens: Vec<u32> = (0..512).collect();
-        let tip = CacheScope::durable(cache.clone()).store(&domain, &tokens, 512, |ends, sink| {
-            ends.iter().all(|&end| sink(SnapshotRecord::Block { end: end as usize, bytes: b"block", cells: 0 }))
-                && sink(SnapshotRecord::Anchor { end: 512, bytes: b"anchor" })
-        });
-        Arc::into_inner(cache).unwrap().finish().unwrap();
-
-        // A second lane over the same prompt finds every record stored without reading one.
-        let cache = Arc::new(SessionCache::open(&dir).unwrap());
-        let before = cache.store().io_counters().read_bytes;
-        let again = CacheScope::durable(cache.clone()).store(&domain, &tokens, 512, |_, _| {
-            panic!("a stored snapshot should not export again");
-        });
-        let read = cache.store().io_counters().read_bytes - before;
-        Arc::into_inner(cache).unwrap().finish().unwrap();
-        fs::remove_dir_all(dir).unwrap();
-        assert!(tip.is_some());
-        assert_eq!(again, tip);
-        assert_eq!(read, 0);
-    }
-
-    #[test]
     fn failed_anchor_part_keeps_its_first_part_unwritten() {
         let dir = std::env::temp_dir().join(format!("vf-anchor-failed-part-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1819,109 +1908,6 @@ mod tests {
         assert!(queued.is_some());
         assert!(!tip_stored);
         assert!(plan.is_none());
-    }
-
-    #[test]
-    fn mixed_writer_keeps_a_complete_pure_ragged_snapshot() {
-        let dir = std::env::temp_dir().join(format!("vf-ragged-pure-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let cache = Arc::new(SessionCache::open(&dir).unwrap());
-        let scope = CacheScope::durable(cache.clone());
-        let canonical = Domain::new([7; 32], vec![0]);
-        let ragged = Domain::new([7; 32], vec![0, 1]);
-        let tokens: Vec<u32> = (0..512).collect();
-        let export = |blocks: &[u64], sink: &mut dyn FnMut(SnapshotRecord<'_>) -> bool| {
-            blocks.iter().all(|&end| sink(SnapshotRecord::Block {
-                end: end as usize, bytes: b"block", cells: 0,
-            })) && sink(SnapshotRecord::Anchor { end: 512, bytes: b"anchor" })
-        };
-        scope.store(&canonical, &tokens, 512, export).unwrap();
-        let tip = scope.store(&ragged, &tokens, 512, export).unwrap();
-        drop(scope);
-        Arc::into_inner(cache).unwrap().finish().unwrap();
-
-        let scope = CacheScope::durable(Arc::new(SessionCache::open(&dir).unwrap()));
-        let reused = scope.store_ragged(&canonical, &ragged, 256, &tokens, 512, |_, _| {
-            panic!("a complete ragged snapshot should not export again");
-        });
-        assert_eq!(reused, Some(tip));
-        let plan = scope.probe_ragged(&canonical, &ragged, &tokens, &[512]).unwrap();
-        assert_eq!(plan.canonical_prefix, 0);
-        assert_eq!(scope.load(&plan).unwrap().anchor(), b"anchor");
-        drop(scope);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn ragged_snapshot_reuses_canonical_prefix_and_exports_only_suffix() {
-        let dir = std::env::temp_dir().join(format!("vf-ragged-prefix-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let cache = Arc::new(SessionCache::open(&dir).unwrap());
-        let scope = CacheScope::durable(cache.clone());
-        let canonical = Domain::new([7; 32], vec![0]);
-        let ragged = Domain::new([7; 32], vec![0, 1]);
-        let tokens: Vec<u32> = (0..2048).collect();
-
-        // Canonical prefill stores four blocks through token 1024.
-        let mut exported_canon = Vec::new();
-        assert!(scope.store(&canonical, &tokens, 1024, |missing, sink| {
-            exported_canon = missing.to_vec();
-            missing.iter().all(|&end| {
-                let b = vec![(end / 256) as u8; 16];
-                sink(SnapshotRecord::Block { end: end as usize, bytes: &b, cells: 0 })
-            }) && sink(SnapshotRecord::Anchor { end: 1024, bytes: b"canon-1024" })
-        }).is_some());
-        assert_eq!(exported_canon, [256, 512, 768, 1024]);
-
-        // The ragged snapshot reuses four canonical blocks and exports the two suffix blocks.
-        let mut exported_rag1 = Vec::new();
-        assert!(scope.store_ragged(&canonical, &ragged, 1024, &tokens, 1536, |missing, sink| {
-            exported_rag1 = missing.to_vec();
-            missing.iter().all(|&end| {
-                let b = vec![100 + (end / 256) as u8; 16];
-                sink(SnapshotRecord::Block { end: end as usize, bytes: &b, cells: 0 })
-            }) && sink(SnapshotRecord::Anchor { end: 1536, bytes: b"rag-1536" })
-        }).is_some());
-        assert_eq!(exported_rag1, [1280, 1536]);
-
-        // Flush to durable segments and reopen cleanly.
-        drop(scope);
-        Arc::into_inner(cache).unwrap().finish().unwrap();
-
-        let reopened = Arc::new(SessionCache::open(&dir).unwrap());
-        let scope = CacheScope::durable(reopened.clone());
-        let boundaries = [256, 512, 768, 1024, 1280, 1536, 1792, 2048];
-        // An exact lane finds the canonical snapshot at token 1024.
-        let c_plan = scope.probe(&canonical, &tokens, &boundaries).unwrap();
-        assert_eq!(c_plan.end, 1024);
-        assert_eq!(c_plan.canonical_prefix, 1024);
-        // An auto lane finds the ragged snapshot at token 1536 with a canonical prefix of 1024 tokens.
-        let r_plan = scope.probe_ragged(&canonical, &ragged, &tokens, &boundaries).unwrap();
-        assert_eq!(r_plan.end, 1536);
-        assert_eq!(r_plan.canonical_prefix, 1024);
-        let restored = scope.load(&r_plan).unwrap();
-        assert_eq!(restored.anchor(), b"rag-1536");
-        assert_eq!(restored.block_count(), 6);
-        assert_eq!((*restored.read_block(0).unwrap()).as_ref(), &[1u8; 16]);
-        assert_eq!((*restored.read_block(3).unwrap()).as_ref(), &[4u8; 16]);
-        assert_eq!((*restored.read_block(4).unwrap()).as_ref(), &[105u8; 16]);
-        assert_eq!((*restored.read_block(5).unwrap()).as_ref(), &[106u8; 16]);
-
-        // Extending the ragged snapshot to token 2048 exports two more blocks.
-        let mut exported_rag2 = Vec::new();
-        assert!(scope.store_ragged(&canonical, &ragged, restored.canonical_prefix, &tokens, 2048, |missing, sink| {
-            exported_rag2 = missing.to_vec();
-            missing.iter().all(|&end| {
-                let b = vec![100 + (end / 256) as u8; 16];
-                sink(SnapshotRecord::Block { end: end as usize, bytes: &b, cells: 0 })
-            }) && sink(SnapshotRecord::Anchor { end: 2048, bytes: b"rag-2048" })
-        }).is_some());
-        assert_eq!(exported_rag2, [1792, 2048]);
-
-        drop(restored);
-        drop(scope);
-        Arc::into_inner(reopened).unwrap().finish().unwrap();
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2285,8 +2271,8 @@ mod tests {
             .anchor(Some(v1_block.key), SNAPSHOT_BLOCK as u64, &[], &[anchor_feature])
             .unwrap();
         let mut queued = HashMap::new();
-        assert!(scope.enqueue(&mut queued, 0, v1_block, b"legacy-v1-block", 0, &[]).is_some());
-        assert!(scope.enqueue(&mut queued, 0, v1_anchor, b"legacy-v1-anchor", 0, &[]).is_some());
+        assert!(scope.enqueue(&mut queued, 0, [0; 32], v1_block, b"legacy-v1-block", 0, &[]).is_some());
+        assert!(scope.enqueue(&mut queued, 0, [0; 32], v1_anchor, b"legacy-v1-anchor", 0, &[]).is_some());
         drop(queued);
         drop(scope);
         Arc::into_inner(cache).unwrap().finish().unwrap();
@@ -2401,28 +2387,279 @@ mod tests {
         assert_eq!(chain.extend_to(&domain, &other, SNAPSHOT_BLOCK - 1), &[]);
     }
 
+    /// A snapshot store under test: a context store directory or a bounded memory store.
+    enum Backend {
+        Disk { dir: PathBuf, cache: Option<Arc<SessionCache>> },
+        Memory(Arc<MemoryStore>),
+    }
+
+    impl Backend {
+        fn each(name: &str) -> [Self; 2] {
+            let dir = std::env::temp_dir().join(format!("vf-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            [Self::Disk { dir, cache: None }, Self::Memory(MemoryStore::new(1 << 30))]
+        }
+
+        fn scope(&mut self) -> CacheScope {
+            match self {
+                Self::Disk { dir, cache } => {
+                    CacheScope::durable(cache.get_or_insert_with(|| Arc::new(SessionCache::open(dir).unwrap())).clone())
+                }
+                Self::Memory(store) => CacheScope::memory(store.clone()),
+            }
+        }
+
+        /// Make every queued record durable and start a new scope over the same records.
+        fn reopen(&mut self) -> CacheScope {
+            if let Self::Disk { cache, .. } = self
+                && let Some(cache) = cache.take()
+            {
+                Arc::into_inner(cache).unwrap().finish().unwrap();
+            }
+            self.scope()
+        }
+
+        fn disk_reads(&self) -> u64 {
+            match self {
+                Self::Disk { cache: Some(cache), .. } => cache.store().io_counters().read_bytes,
+                _ => 0,
+            }
+        }
+
+        fn finish(mut self) {
+            self.reopen();
+            if let Self::Disk { dir, cache } = self {
+                drop(cache);
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[test]
+    fn storing_a_stored_snapshot_again_reads_no_payload() {
+        for mut backend in Backend::each("anchor-noread") {
+            let domain = Domain::new([9; 32], vec![5]);
+            let tokens: Vec<u32> = (0..512).collect();
+            let tip = backend.scope().store(&domain, &tokens, 512, |ends, sink| {
+                ends.iter().all(|&end| sink(SnapshotRecord::Block { end: end as usize, bytes: b"block", cells: 0 }))
+                    && sink(SnapshotRecord::Anchor { end: 512, bytes: b"anchor" })
+            });
+            // A second lane over the same prompt finds every record stored without reading one.
+            let scope = backend.reopen();
+            let before = backend.disk_reads();
+            let again = scope.store(&domain, &tokens, 512, |_, _| {
+                panic!("a stored snapshot should not export again");
+            });
+            assert_eq!(backend.disk_reads(), before);
+            assert!(tip.is_some());
+            assert_eq!(again, tip);
+            drop(scope);
+            backend.finish();
+        }
+    }
+
+    #[test]
+    fn mixed_writer_keeps_a_complete_pure_ragged_snapshot() {
+        for mut backend in Backend::each("ragged-pure") {
+            let scope = backend.scope();
+            let canonical = Domain::new([7; 32], vec![0]);
+            let ragged = Domain::new([7; 32], vec![0, 1]);
+            let tokens: Vec<u32> = (0..512).collect();
+            let export = |blocks: &[u64], sink: &mut dyn FnMut(SnapshotRecord<'_>) -> bool| {
+                blocks.iter().all(|&end| sink(SnapshotRecord::Block {
+                    end: end as usize, bytes: b"block", cells: 0,
+                })) && sink(SnapshotRecord::Anchor { end: 512, bytes: b"anchor" })
+            };
+            scope.store(&canonical, &tokens, 512, export).unwrap();
+            let tip = scope.store(&ragged, &tokens, 512, export).unwrap();
+            drop(scope);
+
+            let scope = backend.reopen();
+            let reused = scope.store_ragged(&canonical, &ragged, 256, &tokens, 512, |_, _| {
+                panic!("a complete ragged snapshot should not export again");
+            });
+            assert_eq!(reused, Some(tip));
+            let plan = scope.probe_ragged(&canonical, &ragged, &tokens, &[512]).unwrap();
+            assert_eq!(plan.canonical_prefix, 0);
+            assert_eq!(scope.load(&plan).unwrap().anchor(), b"anchor");
+            drop(scope);
+            backend.finish();
+        }
+    }
+
+    #[test]
+    fn ragged_snapshot_reuses_canonical_prefix_and_exports_only_suffix() {
+        for mut backend in Backend::each("ragged-prefix") {
+            let scope = backend.scope();
+            let canonical = Domain::new([7; 32], vec![0]);
+            let ragged = Domain::new([7; 32], vec![0, 1]);
+            let tokens: Vec<u32> = (0..2048).collect();
+
+            // Canonical prefill stores four blocks through token 1024.
+            let mut exported_canon = Vec::new();
+            assert!(scope.store(&canonical, &tokens, 1024, |missing, sink| {
+                exported_canon = missing.to_vec();
+                missing.iter().all(|&end| {
+                    let b = vec![(end / 256) as u8; 16];
+                    sink(SnapshotRecord::Block { end: end as usize, bytes: &b, cells: 0 })
+                }) && sink(SnapshotRecord::Anchor { end: 1024, bytes: b"canon-1024" })
+            }).is_some());
+            assert_eq!(exported_canon, [256, 512, 768, 1024]);
+
+            // The ragged snapshot reuses four canonical blocks and exports the two suffix blocks.
+            let mut exported_rag1 = Vec::new();
+            assert!(scope.store_ragged(&canonical, &ragged, 1024, &tokens, 1536, |missing, sink| {
+                exported_rag1 = missing.to_vec();
+                missing.iter().all(|&end| {
+                    let b = vec![100 + (end / 256) as u8; 16];
+                    sink(SnapshotRecord::Block { end: end as usize, bytes: &b, cells: 0 })
+                }) && sink(SnapshotRecord::Anchor { end: 1536, bytes: b"rag-1536" })
+            }).is_some());
+            assert_eq!(exported_rag1, [1280, 1536]);
+            drop(scope);
+
+            let scope = backend.reopen();
+            let boundaries = [256, 512, 768, 1024, 1280, 1536, 1792, 2048];
+            // An exact lane finds the canonical snapshot at token 1024.
+            let c_plan = scope.probe(&canonical, &tokens, &boundaries).unwrap();
+            assert_eq!(c_plan.end, 1024);
+            assert_eq!(c_plan.canonical_prefix, 1024);
+            // An auto lane finds the ragged snapshot at token 1536 with a canonical prefix of 1024 tokens.
+            let r_plan = scope.probe_ragged(&canonical, &ragged, &tokens, &boundaries).unwrap();
+            assert_eq!(r_plan.end, 1536);
+            assert_eq!(r_plan.canonical_prefix, 1024);
+            let restored = scope.load(&r_plan).unwrap();
+            assert_eq!(restored.anchor(), b"rag-1536");
+            assert_eq!(restored.block_count(), 6);
+            assert_eq!((*restored.read_block(0).unwrap()).as_ref(), &[1u8; 16]);
+            assert_eq!((*restored.read_block(3).unwrap()).as_ref(), &[4u8; 16]);
+            assert_eq!((*restored.read_block(4).unwrap()).as_ref(), &[105u8; 16]);
+            assert_eq!((*restored.read_block(5).unwrap()).as_ref(), &[106u8; 16]);
+
+            // Extending the ragged snapshot to token 2048 exports two more blocks.
+            let mut exported_rag2 = Vec::new();
+            assert!(scope.store_ragged(&canonical, &ragged, restored.canonical_prefix, &tokens, 2048, |missing, sink| {
+                exported_rag2 = missing.to_vec();
+                missing.iter().all(|&end| {
+                    let b = vec![100 + (end / 256) as u8; 16];
+                    sink(SnapshotRecord::Block { end: end as usize, bytes: &b, cells: 0 })
+                }) && sink(SnapshotRecord::Anchor { end: 2048, bytes: b"rag-2048" })
+            }).is_some());
+            assert_eq!(exported_rag2, [1792, 2048]);
+            drop(restored);
+            drop(scope);
+            backend.finish();
+        }
+    }
+
     #[test]
     fn vision_pad_tokens_are_structurally_excluded_from_snapshot_store_and_probe() {
-        let dir = std::env::temp_dir().join(format!("vf-sc-vision-gate-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let cache = Arc::new(SessionCache::open(&dir).unwrap());
-        let qwen_scope = CacheScope::durable(Arc::clone(&cache))
-            .with_vision_pad_tokens([248056, 248057]);
-        let domain = Domain::new([7u8; 32], b"qwen-test".to_vec());
-        let ragged = Domain::new([7u8; 32], b"qwen-test-ragged".to_vec());
+        for mut backend in Backend::each("sc-vision-gate") {
+            let qwen_scope = backend.scope().with_vision_pad_tokens([248056, 248057]);
+            let domain = Domain::new([7u8; 32], b"qwen-test".to_vec());
+            let ragged = Domain::new([7u8; 32], b"qwen-test-ragged".to_vec());
 
-        // Image pad placed in the tail AFTER SNAPSHOT_BLOCK must still block prefix store/probe.
-        let mut tail_media: Vec<u32> = (0..(SNAPSHOT_BLOCK * 2)).map(|i| i as u32 + 1).collect();
-        tail_media[SNAPSHOT_BLOCK + 5] = 248056;
-        assert!(qwen_scope.store(&domain, &tail_media, SNAPSHOT_BLOCK, |_, _| true).is_none());
-        assert!(qwen_scope.probe(&domain, &tail_media, &[SNAPSHOT_BLOCK]).is_none());
-        assert!(qwen_scope.probe_ragged(&domain, &ragged, &tail_media, &[SNAPSHOT_BLOCK]).is_none());
+            // Image pad placed in the tail AFTER SNAPSHOT_BLOCK must still block prefix store/probe.
+            let mut tail_media: Vec<u32> = (0..(SNAPSHOT_BLOCK * 2)).map(|i| i as u32 + 1).collect();
+            tail_media[SNAPSHOT_BLOCK + 5] = 248056;
+            assert!(qwen_scope.store(&domain, &tail_media, SNAPSHOT_BLOCK, |_, _| true).is_none());
+            assert!(qwen_scope.probe(&domain, &tail_media, &[SNAPSHOT_BLOCK]).is_none());
+            assert!(qwen_scope.probe_ragged(&domain, &ragged, &tail_media, &[SNAPSHOT_BLOCK]).is_none());
 
-        // GLM's 154854/154855 are ordinary text tokens on Qwen and must NOT be blocked.
-        let mut qwen_text: Vec<u32> = (0..(SNAPSHOT_BLOCK * 2)).map(|i| i as u32 + 1).collect();
-        qwen_text[10] = 154854;
-        assert!(!qwen_scope.has_vision_pad(&qwen_text));
-        let _ = std::fs::remove_dir_all(&dir);
+            // GLM's 154854/154855 are ordinary text tokens on Qwen and must NOT be blocked.
+            let mut qwen_text: Vec<u32> = (0..(SNAPSHOT_BLOCK * 2)).map(|i| i as u32 + 1).collect();
+            qwen_text[10] = 154854;
+            assert!(!qwen_scope.has_vision_pad(&qwen_text));
+            drop(qwen_scope);
+            backend.finish();
+        }
+    }
+
+    fn store_snapshot(scope: &CacheScope, domain: &Domain, tokens: &[u32], anchor: &[u8]) -> Option<BlockKey> {
+        let end = tokens.len();
+        scope.store(domain, tokens, end, |ends, sink| {
+            ends.iter().all(|&end| sink(SnapshotRecord::Block { end: end as usize, bytes: b"block", cells: 0 }))
+                && sink(SnapshotRecord::Anchor { end, bytes: anchor })
+        })
+    }
+
+    #[test]
+    fn memory_scope_exports_each_block_once_when_the_chain_outgrows_the_limit() {
+        use crate::context_store::segment::PAGE_BYTES;
+
+        // The limit holds three of the ten blocks a long prefill exports boundary by boundary.
+        let store = MemoryStore::new(3 * PAGE_BYTES as u64);
+        let scope = CacheScope::memory(store.clone());
+        let domain = Domain::new([13; 32], vec![1]);
+        let tokens: Vec<u32> = (0..2560).collect();
+        let mut chain = BlockChain::default();
+        let mut exported = 0_usize;
+        let mut stopped = None;
+        for boundary in 1..=10 {
+            let stored = scope.store_parts(&domain, Some(&mut chain), None, &tokens, boundary * 256, false, |missing, sink| {
+                missing.iter().all(|&end| {
+                    exported += PAGE_BYTES;
+                    sink(SnapshotRecord::Block { end: end as usize, bytes: &[boundary as u8; PAGE_BYTES], cells: 0 })
+                })
+            });
+            if stored.is_none() && stopped.is_none() {
+                stopped = Some(boundary);
+            }
+        }
+        // Once the store evicted the lane's oldest block, the lane stops instead of exporting
+        // that block again, so it never copies more than its chain.
+        assert!(exported <= 10 * PAGE_BYTES, "exported {exported} bytes");
+        assert_eq!(stopped, Some(5));
+        assert!(chain.abandoned);
+        chain.clear();
+        assert!(!chain.abandoned && chain.stored == 0);
+    }
+
+    #[test]
+    fn memory_temporary_scope_reads_shared_records_and_drops_its_own() {
+        let store = MemoryStore::new(1 << 30);
+        let shared = CacheScope::memory(store.clone());
+        let domain = Domain::new([11; 32], vec![1]);
+        let first: Vec<u32> = (0..512).collect();
+        let second: Vec<u32> = (1000..1512).collect();
+        assert!(store_snapshot(&shared, &domain, &first, b"shared").is_some());
+
+        let id = store.open_scope();
+        let temporary = CacheScope::memory_scope(store.clone(), id);
+        // A temporary scope reads shared records and writes only its own.
+        assert_eq!(temporary.find(&domain, &first, &[512]).unwrap().anchor(), b"shared");
+        assert!(store_snapshot(&temporary, &domain, &second, b"private").is_some());
+        assert!(shared.probe(&domain, &second, &[512]).is_none());
+        assert_eq!(temporary.find(&domain, &second, &[512]).unwrap().anchor(), b"private");
+        // Another temporary scope never sees it, and releasing the scope drops it.
+        let other = CacheScope::memory_scope(store.clone(), store.open_scope());
+        assert!(other.probe(&domain, &second, &[512]).is_none());
+        store.release_scope(id);
+        assert!(temporary.probe(&domain, &second, &[512]).is_none());
+        assert!(temporary.probe(&domain, &first, &[512]).is_some());
+    }
+
+    #[test]
+    fn memory_scope_skips_captures_under_pressure_and_misses_after_eviction() {
+        let store = MemoryStore::new(1 << 30);
+        let scope = CacheScope::memory(store.clone());
+        let domain = Domain::new([12; 32], vec![1]);
+        let tokens: Vec<u32> = (0..768).collect();
+        store.set_paused(true);
+        assert!(store_snapshot(&scope, &domain, &tokens, b"paused").is_none());
+        assert_eq!(store.stats().records, 0);
+        store.set_paused(false);
+        let tip = store_snapshot(&scope, &domain, &tokens, b"anchor");
+        assert!(tip.is_some());
+        let plan = scope.probe(&domain, &tokens, &[768]).unwrap();
+        // Evicting any block or the anchor turns the snapshot into a miss, never a partial restore.
+        store.reclaim(1);
+        assert!(scope.probe(&domain, &tokens, &[768]).is_none() || scope.load(&plan).is_none());
+        assert!(store.clear() > 0);
+        assert!(scope.load(&plan).is_none());
+        assert_eq!(store_snapshot(&scope, &domain, &tokens, b"anchor"), tip);
+        assert!(store.clear_weights(domain.weights) > 0);
+        assert!(scope.probe(&domain, &tokens, &[768]).is_none());
     }
 
     #[test]

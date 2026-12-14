@@ -576,7 +576,7 @@ async fn text_server(checkpoint: &std::path::Path, database: &std::path::Path, c
     )
     .unwrap();
     let config = Config { database: database.to_path_buf(), websocket: true, ..Config::default() };
-    let store = vf_serve::native::open_context_store(context, true).unwrap();
+    let store = vf_serve::native::open_context_store(context, true, 0).unwrap();
     let app = App::with_context(config, Some("native-e2e-token"), text, Arc::new(vf_serve::native::NoImages),
         device, store)
         .await

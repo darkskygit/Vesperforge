@@ -586,7 +586,8 @@ preserving exact receptive-field halos and global SE statistics across tiles.
 
 Exposes OpenAI-compatible `POST /v1/responses` (SSE), `GET /v1/responses`
 (WebSocket mode with `generate: false` prewarm, `store: false` encrypted
-ephemeral state when `context_store_dir` is configured, and
+ephemeral state when `context_store_dir` is configured and connection-scoped
+memory snapshots otherwise, and
 `response.interrupt`), `GET` / `DELETE /v1/responses/{id}`,
 `POST /v1/chat/completions`, `GET /v1/models`, `GET /v1/models/{id}`,
 `/health`, `/readyz`, model

@@ -1754,6 +1754,8 @@ impl Device for ModelDevice<'_> {
     }
 
     fn evict(&mut self) -> u64 {
+        // In-memory snapshots are the cheapest memory, so they go before the tables.
+        crate::context_store::memory::clear_all();
         let _ = self.model.evict_resident_tables_bytes();
         self.take_evicted_table_bytes()
     }

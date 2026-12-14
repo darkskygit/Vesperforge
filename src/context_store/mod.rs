@@ -4,6 +4,7 @@
 pub mod crypto;
 pub mod gc;
 pub mod key;
+pub mod memory;
 pub mod residency;
 pub mod ring;
 pub mod segment;
@@ -11,4 +12,5 @@ pub mod segment;
 pub use crate::governor::{AcquireRoute, DualGateBudget, ResidencyTier};
 pub use crypto::EphemeralColdPolicy;
 pub use key::{BlockKey, KeyDomain, PayloadKind, RecordId};
+pub use memory::{MemoryStats, MemoryStore};
 pub use segment::{BlockLease, CELL_BYTES, CellReadRequest, ContextStore, EphemeralStore};

@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokenizers::Tokenizer;
 use vesperforge::{
-    context_store::{BlockKey, ContextStore, EphemeralColdPolicy, EphemeralStore},
+    context_store::{BlockKey, ContextStore, EphemeralColdPolicy, EphemeralStore, MemoryStore},
     session_cache::{CacheScope, SessionCache},
     dialect::{
         self, AssistantTurn, Codec, ContentPart, ControlIds, Dialect, DialectKind, HistoryItem,
@@ -290,15 +290,70 @@ impl ContextStoreBackend for NativeContextStore {
     }
 }
 
+/// Bounded in-memory snapshot records for a server without a context store directory.
+/// Nothing is allocated at startup, and a capture that does not fit only skips the record.
+pub struct MemoryContextStore {
+    store: Arc<MemoryStore>,
+    scopes: Mutex<HashMap<String, u64>>,
+}
+
+impl MemoryContextStore {
+    pub fn new(limit_bytes: u64) -> Self {
+        Self { store: MemoryStore::process(limit_bytes), scopes: Mutex::default() }
+    }
+
+    pub fn store(&self) -> &Arc<MemoryStore> {
+        &self.store
+    }
+
+    fn scope_id(&self, scope: &ContextScope) -> u64 {
+        match scope {
+            ContextScope::Durable => vesperforge::context_store::memory::SHARED_SCOPE,
+            ContextScope::Ephemeral(id) => {
+                *self.scopes.lock().unwrap().entry(id.clone()).or_insert_with(|| self.store.open_scope())
+            }
+        }
+    }
+}
+
+impl ContextStoreBackend for MemoryContextStore {
+    fn contains_tip(&self, scope: &ContextScope, key: &[u8; 32]) -> bool {
+        let id = match scope {
+            ContextScope::Durable => vesperforge::context_store::memory::SHARED_SCOPE,
+            ContextScope::Ephemeral(id) => match self.scopes.lock().unwrap().get(id) {
+                Some(&id) => id,
+                None => return false,
+            },
+        };
+        self.store.contains(id, BlockKey(*key), true)
+    }
+
+    fn session_scope(&self, scope: &ContextScope) -> Option<CacheScope> {
+        Some(CacheScope::memory_scope(self.store.clone(), self.scope_id(scope)))
+    }
+
+    fn release_scope(&self, scope: &ContextScope) {
+        if let ContextScope::Ephemeral(id) = scope
+            && let Some(id) = self.scopes.lock().unwrap().remove(id)
+        {
+            self.store.release_scope(id);
+        }
+    }
+}
+
+/// Open the snapshot store. A directory keeps disk segments. Without one, a positive
+/// `memory_limit_bytes` keeps a bounded memory store and zero keeps no snapshots.
 pub fn open_context_store(
     dir: Option<&Path>,
     encrypted_ephemeral: bool,
+    memory_limit_bytes: u64,
 ) -> Result<Arc<dyn ContextStoreBackend>> {
     match dir {
         Some(path) => Ok(Arc::new(NativeContextStore::open(
             path,
             encrypted_ephemeral,
         )?)),
+        None if memory_limit_bytes > 0 => Ok(Arc::new(MemoryContextStore::new(memory_limit_bytes))),
         None => Ok(Arc::new(NoContextStore)),
     }
 }
@@ -311,6 +366,14 @@ struct LoadedMeta {
     layout: TextLayout,
     width: usize,
     streaming_weights: StreamingWeights,
+}
+
+impl LoadedMeta {
+    /// The weights digest of every snapshot key this model writes.
+    fn snapshot_weights(&self) -> Option<[u8; 32]> {
+        let source = self.layout.source_weight_fingerprint()?;
+        Some(self.layout.session_cache_domain(source, Plan::EXACT, false, false).weights())
+    }
 }
 
 /// Bounded HTTP-side concurrency and in-flight byte gate for image decoding.
@@ -2965,6 +3028,10 @@ impl Drop for ArbiterDevice {
         {
             let mut guard = self.loaded.write().unwrap();
             if guard.0 == self.generation {
+                // The unloaded model's in-memory snapshots can never be read again.
+                if let Some(weights) = guard.1.as_ref().and_then(|meta| meta.snapshot_weights()) {
+                    vesperforge::context_store::memory::clear_weights_all(weights);
+                }
                 guard.1 = None;
             }
         }
@@ -3378,6 +3445,8 @@ impl NativeModelLoader {
 
 impl crate::coordinator::ModelLoader for NativeModelLoader {
     fn start_load(&self, spec: &ModelSpec) -> Result<Box<dyn crate::coordinator::ShardLoader>> {
+        // In-memory snapshots are the cheapest memory, so a load frees them first.
+        vesperforge::context_store::memory::clear_all();
         match spec.kind {
             ModelKind::Text => {
                 let Some(text) = &self.text else {
@@ -3408,6 +3477,7 @@ impl crate::coordinator::ModelLoader for NativeModelLoader {
         match spec.kind {
             ModelKind::Text => self.start_load(spec),
             ModelKind::Image | ModelKind::Upscale => {
+                vesperforge::context_store::memory::clear_all();
                 let Some(images) = &self.images else {
                     return Err(Fault::new(
                         "model_not_found",

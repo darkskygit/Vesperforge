@@ -118,6 +118,11 @@ impl CaptureTicket {
     pub fn durable(&self) -> bool {
         self.status() == CaptureStatus::Durable
     }
+
+    /// A ticket for a record that was stored when it was captured.
+    pub(crate) fn stored() -> Self {
+        Self(Arc::new(AtomicU8::new(2)))
+    }
 }
 
 #[derive(Debug)]

@@ -620,6 +620,20 @@ async fn metrics(State(app): State<Arc<App>>) -> impl IntoResponse {
         handoff_used,
         handoff_max,
     );
+    let memory = vesperforge::context_store::memory::stats_all();
+    let _ = writeln!(
+        out,
+        "# TYPE vf_context_memory_bytes gauge\nvf_context_memory_bytes {}\n\
+         # TYPE vf_context_memory_limit_bytes gauge\nvf_context_memory_limit_bytes {}\n\
+         # TYPE vf_context_memory_records gauge\nvf_context_memory_records {}\n\
+         # TYPE vf_context_memory_hits_total counter\nvf_context_memory_hits_total {}\n\
+         # TYPE vf_context_memory_evictions_total counter\nvf_context_memory_evictions_total {}",
+        memory.bytes,
+        memory.limit_bytes,
+        memory.records,
+        memory.hits,
+        memory.evictions,
+    );
     let snapshots = app.device.model_snapshots();
     if !snapshots.is_empty() {
         out.push_str(

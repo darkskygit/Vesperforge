@@ -3287,7 +3287,11 @@ impl TextModel {
             projected_kv_growth,
             crate::bench_memory::live_memory_pressure,
             crate::bench_memory::live_metal_headroom,
-            mlx_synchronize_and_clear_cache,
+            // In-memory snapshots are the cheapest memory, so they go before the tables.
+            || {
+                crate::context_store::memory::clear_all();
+                mlx_synchronize_and_clear_cache();
+            },
         )
     }
 

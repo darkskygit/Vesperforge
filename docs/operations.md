@@ -184,6 +184,10 @@ to enable durable cache collection (minimum 512 MiB). Once the cache exceeds
 that size, maintenance tries to bring it down to 80 percent, retaining recent
 blocks and honoring active read leases. In the CLI, use `--context-cache DIR`
 and `--context-cache-max-gib N` to configure the directory and high watermark.
+Without `context_store_dir`, `context_memory_max_bytes` limits the in-memory
+snapshot store (default one eighth of host memory, at most 16 GiB, and off
+below 24 GiB). Use `--context-cache-memory-gib N` in the CLI, and `0` to turn it
+off (`docs/context-store.md`).
 The `[defaults]` table sets
 per-model residency defaults: `preload` (`false`), `pin` (`false`),
 `idle_ttl_seconds` (`0`), `switch_aging_ms` (`15000`), `queue_wait_timeout_ms`
