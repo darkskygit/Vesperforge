@@ -149,6 +149,112 @@ fn in_place_calibration_resumes_with_other_settings() {
     let bucket = metrics["kld_top128_tail_bucket"].as_f64().unwrap();
     assert!(0.0 <= bucket && bucket <= metrics["kld_strict_upper_bound"].as_f64().unwrap(), "{report}");
     assert!(!dir.0.join("model.vf-quantize.work").exists());
+
+    // Once the stream deleted a lossless layer of the in-place source, other settings are
+    // refused and the same settings finish.
+    let model = dir.0.join("streamed");
+    fs::create_dir_all(&model).unwrap();
+    official_checkpoint(&model);
+    let in_place = |tokens: u64, bpw: f64| {
+        let mut options = options(&model, &model, &calib, &cache);
+        options.target = Target::InPlace;
+        options.calibration.calib_tokens = tokens;
+        options.calibration.bpw = bpw;
+        options
+    };
+    let mut stopped = in_place(1024, 3.0);
+    stopped.stop = Stop::at(|point| matches!(point, Point::Committed { output } if *output == "model-layer-01-base.safetensors"));
+    assert!(quantize::run(&stopped, &mut std::io::sink()).unwrap_err().contains("stopped at"));
+    let error = quantize::run(&in_place(768, 3.5), &mut std::io::sink()).unwrap_err();
+    assert!(error.contains("already deleted lossless layers"), "{error}");
+    let mut lossless = in_place(1024, 3.0);
+    lossless.calibration = quantize::Calibration::default();
+    let error = quantize::run(&lossless, &mut std::io::sink()).unwrap_err();
+    assert!(error.contains("already deleted lossless layers"), "{error}");
+    // The resumed run, whose in-place sources of layers 0 and 1 are gone, still deletes
+    // layer 1's lossless shard once layer 1 is done.
+    let mut next = in_place(1024, 3.0);
+    next.stop = Stop::at(|point| matches!(point, Point::Committed { output } if *output == "model-layer-02-base.safetensors"));
+    assert!(quantize::run(&next, &mut std::io::sink()).unwrap_err().contains("stopped at"));
+    let work = dir.0.join("streamed.vf-quantize.work").join("out");
+    assert!(!work.join(shard_name(3)).exists(), "layer 1's lossless shard stays after a resume");
+    // A shard the journal records as replaced but that is still on disk (a stop between the
+    // two) goes on the next run and never reaches the output.
+    fs::write(work.join(shard_name(2)), b"orphan").unwrap();
+    quantize::run(&in_place(1024, 3.0), &mut std::io::sink()).unwrap();
+    assert!(!model.join(shard_name(2)).exists() && !model.join(shard_name(3)).exists());
+    for include_mtp in [true, false] {
+        DeepSeek41Manifest::inspect(&model, include_mtp).unwrap();
+    }
+}
+
+#[test]
+fn calibration_streams_lossless_layers_and_window_states() {
+    let dir = TempDir::new("stream");
+    let source = dir.0.join("src");
+    fs::create_dir_all(&source).unwrap();
+    official_checkpoint(&source);
+    let calib = dir.0.join("calib.jsonl");
+    corpus(&calib);
+    let cache = dir.0.join("cache");
+    // Three windows of 256 tokens: two train, one scores.
+    let options = |out: &Path| {
+        let mut options = options(&source, out, &calib, &cache);
+        options.calibration.calib_tokens = 768;
+        options
+    };
+    let whole = dir.0.join("whole");
+    let mut dry = options(&whole);
+    dry.dry_run = true;
+    let mut log = Vec::new();
+    quantize::run(&dry, &mut log).unwrap();
+    let log = String::from_utf8(log).unwrap();
+    assert!(log.contains("calibration windows: 3 of 256 tokens") && log.contains("calibration peak extra disk: about"), "{log}");
+    quantize::run(&options(&whole), &mut std::io::sink()).unwrap();
+
+    // After layer 1 commits, layer 0's lossless shard and window states are gone.
+    let out = dir.0.join("stream");
+    let work = dir.0.join("stream.vf-quantize.work");
+    let mut stopped = options(&out);
+    stopped.stop = Stop::at(|point| matches!(point, Point::Committed { output } if *output == "model-layer-01-base.safetensors"));
+    assert!(quantize::run(&stopped, &mut std::io::sink()).unwrap_err().contains("stopped at"));
+    assert!(!work.join("out").join(shard_name(2)).exists(), "layer 0's lossless shard stays");
+    assert!(work.join("out").join(shard_name(3)).exists(), "layer 1's lossless shard is gone too early");
+    assert!(!work.join("oqe/state/L00").exists(), "layer 0's window states stay");
+    // Layer 1 compared on the scoring window, whose old state stays until the commit.
+    assert!(work.join("oqe/state/L02/w00002.bin").exists());
+
+    // Stopped after the first training window advanced past layer 1: the window holds only
+    // its new state, and the rerun takes it as it is.
+    let mut stopped = options(&out);
+    stopped.stop = Stop::at(|point| matches!(point, Point::Advanced { layer: 1, window: 0 }));
+    assert!(quantize::run(&stopped, &mut std::io::sink()).unwrap_err().contains("stopped at"));
+    assert!(work.join("oqe/state/L02/w00000.bin").exists() && !work.join("oqe/state/L01/w00000.bin").exists());
+    assert!(work.join("oqe/state/L01/w00001.bin").exists() && !work.join("oqe/state/L02/w00001.bin").exists());
+    let advanced = fs::read(work.join("oqe/state/L02/w00000.bin")).unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut resumed = options(&out);
+    let record = seen.clone();
+    resumed.stop = Stop::at(move |point| {
+        if let Point::Advanced { layer, window } = point {
+            record.lock().unwrap().push((*layer, *window));
+        }
+        false
+    });
+    quantize::run(&resumed, &mut std::io::sink()).unwrap();
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.first(), Some(&(1, 1)), "the rerun advanced window 0 again: {seen:?}");
+    assert!(!advanced.is_empty());
+    let expected = weights(&whole);
+    let streamed = weights(&out);
+    assert_eq!(streamed.keys().collect::<Vec<_>>(), expected.keys().collect::<Vec<_>>());
+    for (name, bytes) in &expected {
+        assert!(streamed[name] == *bytes, "{name} differs after the streamed resumes");
+    }
+    assert_eq!(fs::read(out.join("config.json")).unwrap(), fs::read(whole.join("config.json")).unwrap());
+    for include_mtp in [true, false] {
+        DeepSeek41Manifest::inspect(&out, include_mtp).unwrap();
+    }
 }
 
 /// Calibration files in the index and the report beside it.

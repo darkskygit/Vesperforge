@@ -2,7 +2,11 @@
 //!
 //! The lossless repack in the staging directory is the teacher. Calibration windows run
 //! through it one layer at a time (`native/deepseek41_calib.hpp`), so only one layer's
-//! weights are resident:
+//! weights are resident. The repack itself streams: the Engram tables and the embedding
+//! come first, then the lossless shards of each layer when the layer needs them, and a
+//! shard whose last layer is done goes (its non-layer tensors move to a `rest-` file
+//! first). The window states advance one window at a time, so only one layer's states
+//! stay on disk:
 //!
 //! 1. The routed inputs of the training windows add up into FP32 Gram matrices, one group
 //!    of experts at a time, and GPTQ turns each group into 2-bit and 3-bit gate and up
@@ -40,7 +44,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Options, Point, Recipe, deepseek41,
+    Point, Recipe, Repack, deepseek41,
     journal::{self, Journal, OutputFile},
     source, writer,
     writer::{SafeTensorsWriter, TensorSpec},
@@ -213,6 +217,13 @@ struct CalibState {
     eval_windows: usize,
     /// The window files before layer 0 exist.
     began: bool,
+    /// Routed experts, hidden width and expert width, from the first run: a resumed
+    /// in-place run no longer has the source shards that tell them.
+    #[serde(default)]
+    experts: Option<(usize, usize, usize)>,
+    /// The layer every window state has reached.
+    #[serde(default)]
+    advanced: usize,
     layers: BTreeMap<usize, LayerDone>,
     /// Layers that hold a 3-bit gate and up file, best first.
     kept: Vec<usize>,
@@ -541,9 +552,11 @@ fn discard(state: &CalibState, dir: &Path, out: &Path) -> Result<(), String> {
     }
 }
 
-/// Drop a calibration that has not deleted any lossless file, so a lossless run can finish
-/// the repack. A calibration past that point can only resume.
-pub(crate) fn abandon(work: &Path, out: &Path, log: &mut dyn Write) -> Result<(), String> {
+/// Drop a calibration that has not reached its cleaning, so a lossless run can finish the
+/// repack. The lossless layers it already deleted come back from the source, which an
+/// in-place run no longer holds. A calibration past that point can only resume.
+pub(crate) fn abandon(repack: &mut Repack<'_>, log: &mut dyn Write) -> Result<(), String> {
+    let work = repack.work;
     let dir = work.join("oqe");
     let Some(state) = read_state(&dir.join(JOURNAL))? else {
         return Ok(());
@@ -555,46 +568,31 @@ pub(crate) fn abandon(work: &Path, out: &Path, log: &mut dyn Write) -> Result<()
             state.recipe
         ));
     }
+    repack.restore_replaced()?;
     writeln!(log, "dropping an unfinished calibration of {} layers", state.layers.len()).ok();
-    discard(&state, &dir, out)
+    discard(&state, &dir, repack.out)
 }
 
-/// Run or continue the calibrated recipe. `out` holds the finished lossless repack. On
-/// return it holds the calibrated checkpoint and `main_journal` lists its files.
-pub(crate) fn run(
-    options: &Options,
-    settings: &Settings<'_>,
-    source: &source::ShardSource,
-    work: &Path,
-    out: &Path,
-    main_journal: &mut Journal,
-    log: &mut dyn Write,
-) -> Result<(), String> {
-    let dir = work.join("oqe");
+/// Run or continue the calibrated recipe over the steps of `repack`, which it runs layer by
+/// layer as the calibration needs them. On return `repack.out` holds the calibrated
+/// checkpoint and the main journal lists its files.
+pub(crate) fn run(settings: &Settings<'_>, repack: &mut Repack<'_>, log: &mut dyn Write) -> Result<(), String> {
+    let dir = repack.work.join("oqe");
     let path = dir.join(JOURNAL);
-    let mut cj = match finishing(work, settings)? {
+    let mut cj = match finishing(repack.work, settings)? {
         Some(state) => CalibJournal { path, state },
         None => {
-            let tokens = corpus_tokens(&out.join("tokenizer.json"), settings.calib, settings.tokens as usize)?;
-            return calibrate_and_index(options, settings, source, work, out, main_journal, log, tokens);
+            let tokens = corpus_tokens(&repack.out.join("tokenizer.json"), settings.calib, settings.tokens as usize)?;
+            return calibrate_and_index(settings, repack, log, tokens);
         }
     };
-    finish(options, out, main_journal, &mut cj)
+    finish(repack, &mut cj)
 }
 
 /// Calibrate, index, verify and finish a run that has not begun to delete lossless layers.
-#[allow(clippy::too_many_arguments)]
-fn calibrate_and_index(
-    options: &Options,
-    settings: &Settings<'_>,
-    source: &source::ShardSource,
-    work: &Path,
-    out: &Path,
-    main_journal: &mut Journal,
-    log: &mut dyn Write,
-    tokens: Vec<u32>,
-) -> Result<(), String> {
-    let dir = work.join("oqe");
+fn calibrate_and_index(settings: &Settings<'_>, repack: &mut Repack<'_>, log: &mut dyn Write, tokens: Vec<u32>) -> Result<(), String> {
+    let (options, out) = (repack.options, repack.out);
+    let dir = repack.work.join("oqe");
     let (window, windows) = windows_for(tokens.len())?;
     let eval = (windows / 16).max(1);
     let used = &tokens[..window * windows];
@@ -625,10 +623,15 @@ fn calibrate_and_index(
         eval_windows: eval,
         ..CalibState::default()
     };
+    let mut fresh = fresh;
     let state = match read_state(&path)? {
         Some(state) if state.plan == plan => Some(state),
         Some(state) => {
-            // The lossless teacher is intact: calibrate again with the new settings.
+            // The checkpoint stays the same, and an in-place source may no longer tell its sizes.
+            fresh.experts = state.experts;
+            // The lossless layers this calibration deleted come back from the source, and
+            // the new settings calibrate again.
+            repack.restore_replaced()?;
             writeln!(log, "calibration settings or corpus changed, calibrating again").ok();
             discard(&state, &dir, out)?;
             None
@@ -641,27 +644,29 @@ fn calibrate_and_index(
     let mut cj = CalibJournal { path, state: state.unwrap_or(fresh) };
     cj.save()?;
     if cj.state.stage == Stage::Calibrating {
-        super::finalize(source, out)?;
-        calibrate(options, settings, out, &dir, used, &mut cj, log)?;
-        stage_rest(out, main_journal, &staged, &mut cj)?;
+        super::copy_extras(repack.source, out)?;
+        calibrate(settings, repack, &dir, used, &mut cj, log)?;
+        // The steps no layer reads (vision, the draft stage) run last.
+        repack.run_where(|_| true, log)?;
+        stage_rest(out, repack.journal, &staged, &mut cj)?;
         cj.state.stage = Stage::Staged;
         cj.save()?;
         options.stop.check(&Point::Calibration { stage: "staged" })?;
     }
     if cj.state.stage == Stage::Staged {
-        index(source, out, main_journal, &staged, &cj)?;
+        index(repack.source, out, repack.journal, &staged, &cj)?;
         cj.state.stage = Stage::Indexed;
         cj.save()?;
         options.stop.check(&Point::Calibration { stage: "indexed" })?;
     }
-    // The student is scored while the lossless teacher is still on disk.
+    // The student is scored before the cleaning.
     if settings.verify {
         let metrics = verify(out, &dir, &cj, used, log)?;
         let finite = ["kld_top128_tail_bucket", "kld_strict_upper_bound", "top1_agreement", "top5_recall"]
             .iter()
             .all(|key| metrics[*key].as_f64().is_some_and(f64::is_finite));
         if !finite {
-            return Err(format!("the calibrated checkpoint scores non-finite metrics, the lossless layers stay: {metrics}"));
+            return Err(format!("the calibrated checkpoint scores non-finite metrics: {metrics}"));
         }
         write_report(out, settings, &cj, used.len(), metrics)?;
     }
@@ -671,16 +676,16 @@ fn calibrate_and_index(
     cj.state.stage = Stage::Cleaning;
     cj.save()?;
     options.stop.check(&Point::Calibration { stage: "cleaning" })?;
-    finish(options, out, main_journal, &mut cj)
+    finish(repack, &mut cj)
 }
 
 /// Delete the lossless layers and the unused 2-bit files, then record the end.
-fn finish(options: &Options, out: &Path, main_journal: &mut Journal, cj: &mut CalibJournal) -> Result<(), String> {
+fn finish(repack: &mut Repack<'_>, cj: &mut CalibJournal) -> Result<(), String> {
     if cj.state.stage == Stage::Cleaning {
-        clean(out, main_journal, cj)?;
+        clean(repack.out, repack.journal, cj)?;
         cj.state.stage = Stage::Cleaned;
         cj.save()?;
-        options.stop.check(&Point::Calibration { stage: "cleaned" })?;
+        repack.options.stop.check(&Point::Calibration { stage: "cleaned" })?;
     }
     Ok(())
 }
@@ -721,37 +726,260 @@ fn write_report(out: &Path, settings: &Settings<'_>, cj: &CalibJournal, tokens: 
         .map_err(|err| err.to_string())
 }
 
+/// The layers whose tensors a repack step writes.
+fn step_layers(step: &deepseek41::Step) -> BTreeSet<usize> {
+    step.tensors
+        .iter()
+        .filter_map(|tensor| tensor.spec.name.strip_prefix("language_model.layers."))
+        .filter_map(|rest| rest.split('.').next()?.parse().ok())
+        .collect()
+}
+
+fn writes(step: &deepseek41::Step, prefix: &str) -> bool {
+    step.tensors.iter().any(|tensor| tensor.spec.name.starts_with(prefix))
+}
+
+/// Engram tables and their projections, which every layer host reads, and the embedding,
+/// which the windows start from. The Engram projection shards stay until the cleaning.
+fn bootstrap(step: &deepseek41::Step) -> bool {
+    step.kind == deepseek41::StepKind::Engram || engram_text(step) || writes(step, "language_model.embed.")
+}
+
+fn engram_text(step: &deepseek41::Step) -> bool {
+    step.kind == deepseek41::StepKind::Text && step.tensors.iter().any(|tensor| tensor.spec.name.contains(".engram."))
+}
+
+/// Whether layer `layer` reads what `step` writes: its own tensors, and for the last layer
+/// the final norm and the head.
+fn feeds(step: &deepseek41::Step, layer: usize, last: bool) -> bool {
+    step.kind == deepseek41::StepKind::Text
+        && (step_layers(step).contains(&layer)
+            || (last && (writes(step, "language_model.norm.") || writes(step, "language_model.head."))))
+}
+
+/// Disk use of a calibrated run, simulated over the repack steps. Byte counts of the
+/// calibrated files and window states are estimates.
+pub(crate) struct StreamedDisk {
+    /// Highest disk use of sources, outputs, calibrated files and window states together.
+    pub peak: u64,
+    pub calibrated: u64,
+    pub states: u64,
+    pub windows: usize,
+    pub window_tokens: usize,
+}
+
+/// Simulate the calibrated run: the lossless shards of each layer arrive when the layer
+/// needs them and go once it is done, the window states of one layer stay, and a source
+/// shard goes (fetched or consumed) once every step that reads it is done. `baseline` is
+/// the disk use before the run.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn streamed_disk(
+    steps: &[deepseek41::Step],
+    sizes: &BTreeMap<&str, u64>,
+    engram: &BTreeSet<&str>,
+    baseline: u64,
+    fetched: bool,
+    consume: bool,
+    tokens: u64,
+    bpw: f64,
+) -> StreamedDisk {
+    let spec = |name: &str| steps.iter().flat_map(|step| &step.tensors).find(|tensor| tensor.spec.name == name);
+    let hidden = spec("language_model.layers.0.ffn.gate.weight").map_or(0, |tensor| tensor.spec.shape[1]) as u64;
+    let layers = steps.iter().filter_map(|step| step_layers(step).last().copied()).max().map_or(0, |last| last + 1);
+    let elements = |layer: usize, projection: &str| {
+        spec(&format!("language_model.layers.{layer}.ffn.experts.{projection}.scales"))
+            .map_or(0, |tensor| tensor.spec.shape.iter().product::<usize>() as u64 * 32)
+    };
+    // Affine groups of 64 add a BF16 scale and bias: half a bit per weight.
+    let bytes_at = |weights: u64, bits: f64| (weights as f64 * (bits + 0.5) / 8.0) as u64;
+    let own = |layer: usize| -> u64 {
+        let prefix = format!("language_model.layers.{layer}.");
+        steps
+            .iter()
+            .flat_map(|step| &step.tensors)
+            .filter(|tensor| tensor.spec.name.starts_with(&prefix) && !tensor.spec.name.contains(".ffn.experts."))
+            .map(|tensor| tensor.spec.bytes)
+            .sum()
+    };
+    let k = kept_layers(bpw, layers);
+    let (window, windows) = windows_for(tokens as usize).unwrap_or((CHUNK_ROWS, 2));
+    let eval = (windows / 16).max(1) as u64;
+    // A window state holds about 16 bytes per hidden column of every row: the four
+    // residual streams in BF16 and the attention side state.
+    let per_window = window as u64 * 16 * hidden;
+
+    let mut live = baseline;
+    let mut peak = live;
+    let mut started = BTreeSet::new();
+    let mut left: BTreeMap<&str, usize> = BTreeMap::new();
+    for step in steps {
+        *left.entry(step.shard.as_str()).or_default() += 1;
+    }
+    let mut done = vec![false; steps.len()];
+    let mut run = |pick: &dyn Fn(&deepseek41::Step) -> bool, live: &mut u64, peak: &mut u64| {
+        for (index, step) in steps.iter().enumerate() {
+            if done[index] || !pick(step) {
+                continue;
+            }
+            done[index] = true;
+            if fetched && started.insert(step.shard.as_str()) {
+                *live += sizes[step.shard.as_str()];
+            }
+            if step.kind != deepseek41::StepKind::Engram {
+                *live += step.bytes;
+            }
+            *peak = (*peak).max(*live);
+            let count = left.get_mut(step.shard.as_str()).expect("planned shard");
+            *count -= 1;
+            if *count == 0 && !engram.contains(step.shard.as_str()) && (fetched || consume) {
+                *live -= sizes[step.shard.as_str()];
+            }
+        }
+    };
+    run(&with_vision(steps, bootstrap), &mut live, &mut peak);
+    live += windows as u64 * per_window;
+    peak = peak.max(live);
+    let mut calibrated = 0;
+    for layer in 0..layers {
+        let last = layer + 1 == layers;
+        run(&with_vision(steps, |step| feeds(step, layer, last)), &mut live, &mut peak);
+        let gate_up = elements(layer, "w1") + elements(layer, "w3");
+        let files = own(layer)
+            + bytes_at(elements(layer, "w2"), 3.0)
+            + if layer < k { bytes_at(gate_up, 3.0) } else { bytes_at(gate_up, 2.0) };
+        calibrated += files;
+        // The 2-bit files of kept layers stay until the cleaning.
+        live += files + if layer < k { bytes_at(gate_up, 2.0) } else { 0 };
+        // The scoring windows hold both states until the layer commits.
+        peak = peak.max(live + eval * per_window);
+        let keep = |step: &deepseek41::Step| {
+            engram_text(step) || writes(step, "language_model.norm.") || writes(step, "language_model.head.")
+        };
+        for step in steps.iter().filter(|step| step.kind == deepseek41::StepKind::Text && !keep(step)) {
+            if step_layers(step).last() == Some(&layer) {
+                let rest: u64 = step
+                    .tensors
+                    .iter()
+                    .filter(|tensor| !tensor.spec.name.starts_with("language_model.layers."))
+                    .map(|tensor| tensor.spec.bytes)
+                    .sum();
+                live = live - step.bytes + rest;
+            }
+        }
+    }
+    run(&|_| true, &mut live, &mut peak);
+    StreamedDisk { peak, calibrated, states: windows as u64 * per_window, windows, window_tokens: window }
+}
+
+/// `pick` and the vision steps of the source shards it reads, which are small, so a
+/// fetched or in-place source shard goes as soon as its layers are done.
+fn with_vision<'a>(steps: &'a [deepseek41::Step], pick: impl Fn(&deepseek41::Step) -> bool + 'a)
+    -> impl Fn(&deepseek41::Step) -> bool + 'a {
+    let shards: BTreeSet<&str> = steps.iter().filter(|step| pick(step)).map(|step| step.shard.as_str()).collect();
+    move |step| pick(step) || (step.kind == deepseek41::StepKind::Vision && shards.contains(step.shard.as_str()))
+}
+
+/// The committed lossless shards of the main journal (not the Engram tables).
+fn lossless_outputs(journal: &Journal) -> Vec<String> {
+    journal
+        .state
+        .done
+        .keys()
+        .filter(|name| !name.starts_with("engram/") && name.ends_with(".safetensors"))
+        .cloned()
+        .collect()
+}
+
+/// Index the committed lossless shards so far, for the next layer host.
+fn index_present(source: &source::ShardSource, out: &Path, journal: &Journal) -> Result<(), String> {
+    super::write_index(source, out, &lossless_outputs(journal))
+}
+
+/// Delete the replaced lossless shards that a stopped run journaled but did not unlink yet.
+fn remove_replaced(out: &Path, journal: &Journal) -> Result<(), String> {
+    for name in &journal.state.replaced {
+        remove_if_present(&out.join(name))?;
+    }
+    writer::sync_dir(out).map_err(|err| err.to_string())
+}
+
+/// The layers of the tensors in the shard `name` of `out`, and whether it also holds a
+/// tensor that must stay to the cleaning: an Engram projection, the final norm or the head.
+fn shard_layers(out: &Path, name: &str) -> Result<(BTreeSet<usize>, bool), String> {
+    let path = out.join(name);
+    let size = fs::metadata(&path).map_err(|err| format!("{}: {err}", path.display()))?.len();
+    let header = source::parse_header(name, &super::read_header(&path)?, size)?;
+    let layers = header
+        .tensors
+        .keys()
+        .filter_map(|tensor| tensor.strip_prefix("language_model.layers."))
+        .filter_map(|rest| rest.split('.').next()?.parse().ok())
+        .collect();
+    let keep = header.tensors.keys().any(|tensor| {
+        tensor.contains(".engram.") || tensor.starts_with("language_model.norm.") || tensor.starts_with("language_model.head.")
+    });
+    Ok((layers, keep))
+}
+
+/// The window states of `layer` advance to `layer + 1` one window at a time: each new
+/// state is durable before the old one goes, so the states of only one layer are on disk.
 fn calibrate(
-    options: &Options,
     settings: &Settings<'_>,
-    out: &Path,
+    repack: &mut Repack<'_>,
     dir: &Path,
     tokens: &[u32],
     cj: &mut CalibJournal,
     log: &mut dyn Write,
 ) -> Result<(), String> {
-    let host = DeepSeekLayerHost::open(out).map_err(|err| err.to_string())?;
-    let config = &host.manifest().config;
-    let layers = config.num_hidden_layers;
-    let k = kept_layers(settings.bpw, layers);
-    let windows = cj.state.windows;
-    let window = cj.state.window_tokens;
-    let eval_from = windows - cj.state.eval_windows;
-    let shape = |key: &str| host.manifest().tensors().get(key).map(|tensor| tensor.shape.clone());
-    let gate = shape("layers.0.ffn.gate.weight").ok_or("the checkpoint has no layer 0 router")?;
-    let w1 = shape("layers.0.ffn.experts.w1.weight").ok_or("the checkpoint has no layer 0 routed experts")?;
-    let (experts, hidden, inter) = (gate[0], gate[1], w1[1]);
+    let (options, out) = (repack.options, repack.out);
+    // A stopped run may have journaled a delete it did not finish.
+    remove_replaced(out, repack.journal)?;
+    // The sizes come from the plan, or for a resumed in-place run whose sources are gone,
+    // from the committed shards.
+    let spec = |name: &str| -> Result<Option<Vec<usize>>, String> {
+        if let Some(tensor) = repack.steps.iter().flat_map(|step| &step.tensors).find(|tensor| tensor.spec.name == name) {
+            return Ok(Some(tensor.spec.shape.clone()));
+        }
+        for file in lossless_outputs(repack.journal) {
+            let path = out.join(&file);
+            let size = fs::metadata(&path).map_err(|err| format!("{}: {err}", path.display()))?.len();
+            let header = source::parse_header(&file, &super::read_header(&path)?, size)?;
+            if let Some(tensor) = header.tensors.get(name) {
+                return Ok(Some(tensor.shape.clone()));
+            }
+        }
+        Ok(None)
+    };
+    let (experts, hidden, inter) = match cj.state.experts {
+        Some(dims) => dims,
+        None => {
+            let gate = spec("language_model.layers.0.ffn.gate.weight")?.ok_or("the checkpoint has no layer 0 router")?;
+            let w1 = spec("language_model.layers.0.ffn.experts.w1.weight")?.ok_or("the checkpoint has no layer 0 routed experts")?;
+            cj.state.experts = Some((gate[0], gate[1], w1[1]));
+            cj.save()?;
+            (gate[0], gate[1], w1[1])
+        }
+    };
     // A group's Gram matrices, the update and the new sum hold three copies at once, which
     // stay under an eighth of the memory.
     let budget = crate::text::host_memory_bytes().unwrap_or(64 << 30) / 24;
     let per_expert = 4 * (hidden * hidden + inter * inter) as u64;
     let group = ((budget / per_expert) as usize).clamp(1, experts);
-    writeln!(log, "calibration: {windows} windows of {window} tokens ({} for evaluation), {k} of {layers} layers keep 3-bit gate and up, {} experts per Gram group",
-             cj.state.eval_windows, group).ok();
+    let windows = cj.state.windows;
+    let window = cj.state.window_tokens;
+    let eval_from = windows - cj.state.eval_windows;
     let staged = dir.join("layers");
     let top_dir = dir.join("top");
 
+    repack.run_where(with_vision(repack.steps, bootstrap), log)?;
+    index_present(repack.source, out, repack.journal)?;
+    let open = || DeepSeekLayerHost::open(out).map_err(|err| err.to_string());
+    let layers = open()?.manifest().config.num_hidden_layers;
+    let k = kept_layers(settings.bpw, layers);
+    writeln!(log, "calibration: {windows} windows of {window} tokens ({} for evaluation), {k} of {layers} layers keep 3-bit gate and up, {} experts per Gram group",
+             cj.state.eval_windows, group).ok();
     if !cj.state.began {
+        let host = open()?;
         let _ = fs::remove_dir_all(dir.join("state"));
         let first = state_dir(dir, 0);
         fs::create_dir_all(&first).map_err(|err| err.to_string())?;
@@ -763,147 +991,221 @@ fn calibrate(
                 vf_dsv41_calib_begin(host.native(), ids.as_ptr(), ids.len(), CHUNK_ROWS as c_int, path.as_ptr(), err, cap)
             })?;
         }
-        host.unload("embed.").map_err(|err| err.to_string())?;
         writer::sync_dir(&first).map_err(|err| err.to_string())?;
         cj.state.began = true;
         cj.save()?;
     }
 
     for layer in 0..layers {
-        if cj.state.layers.contains_key(&layer) {
-            continue;
-        }
         let last = layer + 1 == layers;
         let layer_prefix = format!("layers.{layer}.");
-        host.load(|key| key.starts_with(&layer_prefix) || (last && (key.starts_with("norm.") || key.starts_with("head."))))
-            .map_err(|err| err.to_string())?;
         let input = state_dir(dir, layer);
         let output = state_dir(dir, layer + 1);
-        let _ = fs::remove_dir_all(&output);
-        fs::create_dir_all(&output).map_err(|err| err.to_string())?;
-
-        // Pass A and the solve, one expert group at a time.
-        let codes = LayerCodes(unsafe { vf_dsv41_calib_quant_new() });
-        if codes.0.is_null() {
-            return Err("out of memory for the layer codes".into());
-        }
-        let signs = match settings.recipe {
-            Recipe::Oqh => Some(LayerSigns::new(layer, hidden, inter)?),
-            _ => None,
-        };
-        if let Some(signs) = &signs {
-            call(|err, cap| unsafe {
-                vf_dsv41_calib_quant_set_oqh(
-                    host.native(), layer as c_int, codes.0, signs.gu_block as c_int, signs.gu.as_ptr(), signs.gu.len(),
-                    signs.down_block as c_int, signs.down.as_ptr(), signs.down.len(), err, cap,
-                )
-            })?;
-        }
-        let mut first = 0;
-        while first < experts {
-            let count = group.min(experts - first);
-            let mut raw = std::ptr::null_mut();
-            call(|err, cap| unsafe {
-                vf_dsv41_calib_gram_new(host.native(), first as c_int, count as c_int, &mut raw, err, cap)
-            })?;
-            let gram = Gram(raw);
-            for w in 0..eval_from {
-                let path = c_path(&window_path(&input, w))?;
-                call(|err, cap| unsafe {
-                    vf_dsv41_calib_gram_add(host.native(), layer as c_int, path.as_ptr(), gram.0, err, cap)
-                })?;
+        // The host of this layer, opened once the layer's lossless shards are in place.
+        let mut host = None;
+        let layer_host = |host: &mut Option<DeepSeekLayerHost>, repack: &mut Repack<'_>, log: &mut dyn Write| -> Result<(), String> {
+            if host.is_none() {
+                repack.run_where(with_vision(repack.steps, |step| feeds(step, layer, last)), log)?;
+                index_present(repack.source, out, repack.journal)?;
+                let opened = open()?;
+                opened
+                    .load(|key| key.starts_with(&layer_prefix) || (last && (key.starts_with("norm.") || key.starts_with("head."))))
+                    .map_err(|err| err.to_string())?;
+                *host = Some(opened);
             }
-            call(|err, cap| unsafe {
-                vf_dsv41_calib_solve(host.native(), layer as c_int, gram.0, codes.0, GPTQ_BATCH, err, cap)
-            })?;
-            first += count;
-        }
-        let mut count = 0usize;
-        let mut paths = [0i64; 6];
-        call(|err, cap| unsafe { vf_dsv41_calib_quant_finish(codes.0, &mut count, paths.as_mut_ptr(), err, cap) })?;
+            Ok(())
+        };
 
-        // Pass B: advance every window, compare the candidates on the evaluation windows.
-        let mut sums = [0f64; 3];
-        if last {
-            let _ = fs::remove_dir_all(&top_dir);
-            fs::create_dir_all(&top_dir).map_err(|err| err.to_string())?;
+        if !cj.state.layers.contains_key(&layer) {
+            layer_host(&mut host, repack, log)?;
+            let host = host.as_ref().expect("layer host");
+            fs::create_dir_all(&output).map_err(|err| err.to_string())?;
+            solve_layer(settings, host, layer, last, (experts, hidden, inter, group, k), dir, cj, log)?;
+            options.stop.check(&Point::Committed { output: &layer_file(layer, "base") })?;
         }
-        for w in 0..windows {
-            let eval = w >= eval_from;
+
+        // The training windows follow, each state durable before its old one goes.
+        for w in (0..eval_from).filter(|_| cj.state.advanced <= layer) {
+            if window_path(&output, w).exists() {
+                remove_if_present(&window_path(&input, w))?;
+                continue;
+            }
+            layer_host(&mut host, repack, log)?;
+            let host = host.as_ref().expect("layer host");
             let from = c_path(&window_path(&input, w))?;
             let to = c_path(&window_path(&output, w))?;
-            let top = if last && eval { Some(c_path(&window_path(&top_dir, w))?) } else { None };
             call(|err, cap| unsafe {
-                vf_dsv41_calib_advance(
-                    host.native(), layer as c_int, from.as_ptr(), to.as_ptr(),
-                    if eval { codes.0.cast_const() } else { std::ptr::null() },
-                    if eval { sums.as_mut_ptr() } else { std::ptr::null_mut() },
-                    top.as_ref().map_or(std::ptr::null(), |top| top.as_ptr()), err, cap,
-                )
+                vf_dsv41_calib_advance(host.native(), layer as c_int, from.as_ptr(), to.as_ptr(), std::ptr::null(),
+                                       std::ptr::null_mut(), std::ptr::null(), err, cap)
             })?;
+            remove_if_present(&window_path(&input, w))?;
+            options.stop.check(&Point::Advanced { layer, window: w })?;
         }
-        writer::sync_dir(&output).map_err(|err| err.to_string())?;
-        if last {
-            let mut records = Vec::new();
-            for w in eval_from..windows {
-                records.extend(fs::read(window_path(&top_dir, w)).map_err(|err| err.to_string())?);
-            }
-            writer::write_atomic(&dir.join("teacher_eval_top128.bin"), &records).map_err(|err| err.to_string())?;
+        for w in eval_from..windows {
+            remove_if_present(&window_path(&input, w))?;
         }
-        let mse_gu2 = sums[0] / sums[2];
-        let mse_gu3 = sums[1] / sums[2];
-        let delta = mse_gu2 - mse_gu3;
-
-        // The layer's files. A 3-bit gate and up file only when the layer ranks in the top k.
-        let mut done = LayerDone { delta, mse_gu2, mse_gu3, paths, files: BTreeMap::new() };
-        let mut ranked = cj.state.layers.clone();
-        ranked.insert(layer, done.clone());
-        let kept = rank(&ranked, k);
-        let tensors = codes.tensors(count)?;
-        let bank = format!("language_model.layers.{layer}.ffn.experts");
-        let mut own = Vec::new();
-        for (key, tensor) in host.manifest().tensors() {
-            if key.starts_with(&layer_prefix) && !key.starts_with(&format!("{layer_prefix}ffn.experts.")) {
-                own.push((tensor.name.clone(), deepseek41::dtype_name(&tensor.dtype)?, tensor.shape.clone(),
-                          tensor.path.clone(), tensor.range.start, tensor.range.end));
-            }
-        }
-        own.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut variants = vec![("base", own), ("gu2", Vec::new())];
-        if kept.contains(&layer) {
-            variants.push(("gu3", Vec::new()));
-        }
-        for (variant, extra) in variants {
-            let name = layer_file(layer, variant);
-            let written = write_codes(&staged.join(&name), &bank, &tensors, variant, extra, signs.as_ref())?;
-            done.files.insert(name.clone(), output_file(&name, &written));
-        }
-        drop(tensors);
-        drop(codes);
-        writeln!(log, "[layer {}/{layers}] delta {delta:.4e} (MSE 2-bit {mse_gu2:.4e}, 3-bit {mse_gu3:.4e})", layer + 1).ok();
-
-        // Commit, then unlink the 3-bit file of a layer that left the top k.
-        let evicted: Vec<usize> = cj.state.kept.iter().copied().filter(|l| !kept.contains(l)).collect();
-        for &l in &evicted {
-            cj.state.layers.get_mut(&l).expect("committed layer").files.remove(&layer_file(l, "gu3"));
-        }
-        cj.state.layers.insert(layer, done);
-        cj.state.kept = kept;
-        cj.save()?;
-        for l in evicted {
-            remove_if_present(&staged.join(layer_file(l, "gu3")))?;
-        }
-        writer::sync_dir(&staged).map_err(|err| err.to_string())?;
         let _ = fs::remove_dir_all(&input);
-        host.unload(&layer_prefix).map_err(|err| err.to_string())?;
-        if last {
-            host.unload("norm.").map_err(|err| err.to_string())?;
-            host.unload("head.").map_err(|err| err.to_string())?;
+        drop(host);
+        if cj.state.advanced <= layer {
+            cj.state.advanced = layer + 1;
+            cj.save()?;
         }
-        options.stop.check(&Point::Committed { output: &layer_file(layer, "base") })?;
+
+        // The lossless shards this layer read last go: the rest of a mixed shard first, then
+        // the journal, then the file. The journal and the headers tell them, also for the
+        // shards of a resumed in-place run whose sources are gone.
+        let mut finished = Vec::new();
+        for name in lossless_outputs(repack.journal).into_iter().filter(|name| !name.starts_with("vision-")) {
+            let (layers, keep) = shard_layers(out, &name)?;
+            if !keep && layers.last() == Some(&layer) {
+                finished.push(name);
+            }
+        }
+        for name in finished {
+            write_rest(out, &name, &staged, cj)?;
+            repack.journal.state.done.remove(&name);
+            repack.journal.state.replaced.insert(name.clone());
+            repack.journal.save()?;
+            remove_if_present(&out.join(&name))?;
+            writer::sync_dir(out).map_err(|err| err.to_string())?;
+        }
     }
     let _ = fs::remove_dir_all(dir.join("state"));
     let _ = fs::remove_dir_all(&top_dir);
+    Ok(())
+}
+
+/// Pass A, the solve and the evaluation windows of Pass B for `layer`, then its files and
+/// the commit. The evaluation windows keep their old states until the commit, so a rerun
+/// can compare again.
+#[allow(clippy::too_many_arguments)]
+fn solve_layer(
+    settings: &Settings<'_>,
+    host: &DeepSeekLayerHost,
+    layer: usize,
+    last: bool,
+    (experts, hidden, inter, group, k): (usize, usize, usize, usize, usize),
+    dir: &Path,
+    cj: &mut CalibJournal,
+    log: &mut dyn Write,
+) -> Result<(), String> {
+    let layers = host.manifest().config.num_hidden_layers;
+    let windows = cj.state.windows;
+    let eval_from = windows - cj.state.eval_windows;
+    let staged = dir.join("layers");
+    let top_dir = dir.join("top");
+    let layer_prefix = format!("layers.{layer}.");
+    let input = state_dir(dir, layer);
+    let output = state_dir(dir, layer + 1);
+    // Pass A and the solve, one expert group at a time.
+    let codes = LayerCodes(unsafe { vf_dsv41_calib_quant_new() });
+    if codes.0.is_null() {
+        return Err("out of memory for the layer codes".into());
+    }
+    let signs = match settings.recipe {
+        Recipe::Oqh => Some(LayerSigns::new(layer, hidden, inter)?),
+        _ => None,
+    };
+    if let Some(signs) = &signs {
+        call(|err, cap| unsafe {
+            vf_dsv41_calib_quant_set_oqh(
+                host.native(), layer as c_int, codes.0, signs.gu_block as c_int, signs.gu.as_ptr(), signs.gu.len(),
+                signs.down_block as c_int, signs.down.as_ptr(), signs.down.len(), err, cap,
+            )
+        })?;
+    }
+    let mut first = 0;
+    while first < experts {
+        let count = group.min(experts - first);
+        let mut raw = std::ptr::null_mut();
+        call(|err, cap| unsafe {
+            vf_dsv41_calib_gram_new(host.native(), first as c_int, count as c_int, &mut raw, err, cap)
+        })?;
+        let gram = Gram(raw);
+        for w in 0..eval_from {
+            let path = c_path(&window_path(&input, w))?;
+            call(|err, cap| unsafe {
+                vf_dsv41_calib_gram_add(host.native(), layer as c_int, path.as_ptr(), gram.0, err, cap)
+            })?;
+        }
+        call(|err, cap| unsafe {
+            vf_dsv41_calib_solve(host.native(), layer as c_int, gram.0, codes.0, GPTQ_BATCH, err, cap)
+        })?;
+        first += count;
+    }
+    let mut count = 0usize;
+    let mut paths = [0i64; 6];
+    call(|err, cap| unsafe { vf_dsv41_calib_quant_finish(codes.0, &mut count, paths.as_mut_ptr(), err, cap) })?;
+
+    // Pass B of the evaluation windows: compare the candidates.
+    let mut sums = [0f64; 3];
+    if last {
+        let _ = fs::remove_dir_all(&top_dir);
+        fs::create_dir_all(&top_dir).map_err(|err| err.to_string())?;
+    }
+    for w in eval_from..windows {
+        let from = c_path(&window_path(&input, w))?;
+        let to = c_path(&window_path(&output, w))?;
+        let top = if last { Some(c_path(&window_path(&top_dir, w))?) } else { None };
+        call(|err, cap| unsafe {
+            vf_dsv41_calib_advance(
+                host.native(), layer as c_int, from.as_ptr(), to.as_ptr(), codes.0.cast_const(), sums.as_mut_ptr(),
+                top.as_ref().map_or(std::ptr::null(), |top| top.as_ptr()), err, cap,
+            )
+        })?;
+    }
+    writer::sync_dir(&output).map_err(|err| err.to_string())?;
+    if last {
+        let mut records = Vec::new();
+        for w in eval_from..windows {
+            records.extend(fs::read(window_path(&top_dir, w)).map_err(|err| err.to_string())?);
+        }
+        writer::write_atomic(&dir.join("teacher_eval_top128.bin"), &records).map_err(|err| err.to_string())?;
+    }
+    let mse_gu2 = sums[0] / sums[2];
+    let mse_gu3 = sums[1] / sums[2];
+    let delta = mse_gu2 - mse_gu3;
+
+    // The layer's files. A 3-bit gate and up file only when the layer ranks in the top k.
+    let mut done = LayerDone { delta, mse_gu2, mse_gu3, paths, files: BTreeMap::new() };
+    let mut ranked = cj.state.layers.clone();
+    ranked.insert(layer, done.clone());
+    let kept = rank(&ranked, k);
+    let tensors = codes.tensors(count)?;
+    let bank = format!("language_model.layers.{layer}.ffn.experts");
+    let mut own = Vec::new();
+    for (key, tensor) in host.manifest().tensors() {
+        if key.starts_with(&layer_prefix) && !key.starts_with(&format!("{layer_prefix}ffn.experts.")) {
+            own.push((tensor.name.clone(), deepseek41::dtype_name(&tensor.dtype)?, tensor.shape.clone(),
+                      tensor.path.clone(), tensor.range.start, tensor.range.end));
+        }
+    }
+    own.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut variants = vec![("base", own), ("gu2", Vec::new())];
+    if kept.contains(&layer) {
+        variants.push(("gu3", Vec::new()));
+    }
+    for (variant, extra) in variants {
+        let name = layer_file(layer, variant);
+        let written = write_codes(&staged.join(&name), &bank, &tensors, variant, extra, signs.as_ref())?;
+        done.files.insert(name.clone(), output_file(&name, &written));
+    }
+    drop(tensors);
+    drop(codes);
+    writeln!(log, "[layer {}/{layers}] delta {delta:.4e} (MSE 2-bit {mse_gu2:.4e}, 3-bit {mse_gu3:.4e})", layer + 1).ok();
+
+    // Commit, then unlink the 3-bit file of a layer that left the top k.
+    let evicted: Vec<usize> = cj.state.kept.iter().copied().filter(|l| !kept.contains(l)).collect();
+    for &l in &evicted {
+        cj.state.layers.get_mut(&l).expect("committed layer").files.remove(&layer_file(l, "gu3"));
+    }
+    cj.state.layers.insert(layer, done);
+    cj.state.kept = kept;
+    cj.save()?;
+    for l in evicted {
+        remove_if_present(&staged.join(layer_file(l, "gu3")))?;
+    }
+    writer::sync_dir(&staged).map_err(|err| err.to_string())?;
     Ok(())
 }
 
@@ -932,25 +1234,34 @@ fn lossless_shards(out: &Path, main_journal: &Journal) -> Result<(Vec<String>, V
 fn stage_rest(out: &Path, main_journal: &Journal, staged: &Path, cj: &mut CalibJournal) -> Result<(), String> {
     let (_, mixed) = lossless_shards(out, main_journal)?;
     for name in mixed {
-        let rest = format!("rest-{name}");
-        if cj.state.rest.contains_key(&rest) {
-            continue;
-        }
-        let path = out.join(&name);
-        let size = fs::metadata(&path).map_err(|err| err.to_string())?.len();
-        let header = source::parse_header(&name, &super::read_header(&path)?, size)?;
-        let mut tensors = Vec::new();
-        for (tensor, info) in &header.tensors {
-            if !tensor.starts_with("language_model.layers.") {
-                tensors.push((tensor.clone(), deepseek41::dtype_name(&info.dtype)?, info.shape.clone(), path.clone(),
-                              info.start, info.end));
-            }
-        }
-        let written = copy_tensors(&staged.join(&rest), &tensors)?;
-        cj.state.rest.insert(rest.clone(), output_file(&rest, &written));
-        cj.save()?;
+        write_rest(out, &name, staged, cj)?;
     }
     Ok(())
+}
+
+/// Write the non-layer tensors of the lossless shard `name`, if it has any, to
+/// `rest-<name>` and record it.
+fn write_rest(out: &Path, name: &str, staged: &Path, cj: &mut CalibJournal) -> Result<(), String> {
+    let rest = format!("rest-{name}");
+    if cj.state.rest.contains_key(&rest) {
+        return Ok(());
+    }
+    let path = out.join(name);
+    let size = fs::metadata(&path).map_err(|err| err.to_string())?.len();
+    let header = source::parse_header(name, &super::read_header(&path)?, size)?;
+    let mut tensors = Vec::new();
+    for (tensor, info) in &header.tensors {
+        if !tensor.starts_with("language_model.layers.") {
+            tensors.push((tensor.clone(), deepseek41::dtype_name(&info.dtype)?, info.shape.clone(), path.clone(),
+                          info.start, info.end));
+        }
+    }
+    if tensors.is_empty() {
+        return Ok(());
+    }
+    let written = copy_tensors(&staged.join(&rest), &tensors)?;
+    cj.state.rest.insert(rest.clone(), output_file(&rest, &written));
+    cj.save()
 }
 
 /// Move the staged files into the output, then write the index and `config.json` of the
@@ -1027,6 +1338,7 @@ fn clean(out: &Path, main_journal: &mut Journal, cj: &CalibJournal) -> Result<()
             remove_if_present(&out.join(name))?;
         }
     }
+    remove_replaced(out, main_journal)?;
     writer::sync_dir(out).map_err(|err| err.to_string())?;
     main_journal.save()?;
     for include_mtp in [true, false] {

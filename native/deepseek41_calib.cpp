@@ -728,7 +728,7 @@ void set_layer_oqh(const Model& model, int layer, LayerQuant& out, int gu_block,
     }
     // The rotation kernel of each block size must match the host transform, as the load of
     // the result checks, before hours of calibration depend on it.
-    static std::array<bool, 3> checked{};
+    std::array<bool, 3> checked{};
     for (const auto* mask : {bank->gate.get(), bank->down.get()}) {
         auto& done = checked[mask->block == 256 ? 2 : mask->block == 128 ? 1 : 0];
         if (!done) {

@@ -693,8 +693,10 @@ over the evaluation windows and writes `quantize_report.json`: the KL
 divergence to the teacher over its top 128 tokens and one bucket for the rest
 (`kld_top128_tail_bucket`, a lower bound), an upper bound of the full KL
 divergence (`kld_strict_upper_bound`), top 1 agreement, top 5 recall and the
-gain of each layer. The lossless repack stays in the work directory until the
-calibrated layers replace it, so the run needs room for both.
+gain of each layer. The calibrated recipes repack the lossless shards of each
+layer when the layer needs them and delete them once the layer is done, and the
+window states of only one layer stay on disk, so the extra disk stays near the
+calibrated output plus one layer. `--dry-run` prints that estimate.
 
 `--recipe oqh` runs the same calibration on rotated routed experts
 (`"omlx_oqh"`). The input of every routed projection turns by fixed signs and
@@ -715,13 +717,15 @@ passes the loader's checkpoint check before one `rename` puts it in place.
 and `--dry-run` prints the steps with the disk and memory budget. An
 interrupted calibrated run continues from the first layer its journal does not
 hold and writes the same bytes. The run checks the corpus before it touches a
-source shard. `--verify` scores the result before the lossless layers go, and a
-non-finite score stops the run with them in place. Until the run records that
-it deletes the lossless layers, a rerun with other calibration settings or
-another corpus keeps the lossless repack and calibrates again, and a rerun
-without `--recipe oqe` drops the calibration and finishes the lossless
-checkpoint. After that record, only the same `--bpw` and `--calib-tokens`
-finish the run, and they no longer read the corpus.
+source shard. `--verify` scores the result before the cleaning, and a
+non-finite score stops the run. Until the cleaning, a rerun with other
+calibration settings or another corpus calibrates again, and a rerun without
+`--recipe oqe` or `oqh` drops the calibration and finishes the lossless
+checkpoint. Both repack the lossless layers the stream already deleted from the
+source again, which an `--in-place` run no longer has: once its stream deleted
+a layer, it only resumes with the same settings. After the cleaning, only the
+same `--recipe`, `--bpw` and `--calib-tokens` finish the run, and they no
+longer read the corpus.
 
 ## Repository layout
 

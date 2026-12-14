@@ -134,6 +134,8 @@ pub enum Point<'a> {
     /// The calibration journal recorded `stage` (`staged`, `indexed`, `cleaning`, `cleaned`),
     /// or the report is written and the cleaning not yet recorded (`reported`).
     Calibration { stage: &'a str },
+    /// The training window `window` holds its state after `layer`, and its old state is gone.
+    Advanced { layer: usize, window: usize },
     /// Every step is committed and the output is about to be checked and swapped in.
     Finalizing,
     /// An in-place target moved aside and the output not yet renamed into its place.
@@ -350,6 +352,137 @@ pub struct Report {
     pub steps_skipped: usize,
 }
 
+/// The lossless repack steps of a run and the state that runs them: in order for the
+/// lossless recipe, or as each layer needs them for the calibrated ones.
+pub(crate) struct Repack<'a> {
+    pub options: &'a Options,
+    pub steps: &'a [deepseek41::Step],
+    pub source: &'a mut ShardSource,
+    pub journal: &'a mut Journal,
+    pub work: &'a Path,
+    pub out: &'a Path,
+    pub report: Report,
+}
+
+impl Repack<'_> {
+    /// Whether step `index` is committed, or committed and then replaced by a calibrated file.
+    pub(crate) fn finished(&self, index: usize) -> bool {
+        let output = &self.steps[index].output;
+        self.journal.state.done.contains_key(output) || self.journal.state.replaced.contains(output)
+    }
+
+    /// Run step `index` and commit it.
+    pub(crate) fn run_step(&mut self, index: usize, log: &mut dyn Write) -> Result<(), String> {
+        let step = &self.steps[index];
+        let (source, out) = (&mut *self.source, self.out);
+        let engram_dest = matches!(source, ShardSource::Hf(_))
+            && source.shards().iter().any(|shard| shard.name == step.shard && deepseek41::is_engram_shard(shard));
+        let dest = engram_dest.then(|| out.join("engram").join(&step.shard));
+        let fetch = if source.needs_fetch(&step.shard, dest.as_deref()) {
+            source.shards().iter().find(|shard| shard.name == step.shard).map_or(0, |shard| shard.size)
+        } else {
+            0
+        };
+        let writes = match step.kind {
+            StepKind::Engram => 0,
+            _ => step.bytes,
+        };
+        let free = journal::free_bytes(self.work)?;
+        if free < writes + fetch {
+            return Err(format!(
+                "{} needs {} free and the volume has {}. Free space and rerun the same command to continue.",
+                step.output,
+                gib(writes + fetch),
+                gib(free)
+            ));
+        }
+        let path = source.ensure(&step.shard, dest.as_deref(), &self.options.stop)?;
+        let output = out.join(&step.output);
+        let file = match step.kind {
+            StepKind::Engram => {
+                // The source stays until the journal holds this step and the release.
+                if path != output {
+                    match fs::remove_file(&output) {
+                        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                            return Err(format!("{}: {err}", output.display()));
+                        }
+                        _ => {}
+                    }
+                    writer::place_file(&path, &output, false).map_err(|err| format!("{}: {err}", output.display()))?;
+                }
+                let shard = source.shards().iter().find(|shard| shard.name == step.shard).expect("planned shard");
+                let size = fs::metadata(&output).map_err(|err| err.to_string())?.len();
+                OutputFile {
+                    path: step.output.clone(),
+                    size,
+                    sha256: shard.sha256.map(|sha| hex_sha256(&sha)).unwrap_or_default(),
+                    payload: source.payload_digests().get(&step.shard).map(|sha| (shard.data_start, hex_sha256(sha))),
+                }
+            }
+            StepKind::Text | StepKind::Vision => {
+                let written = deepseek41::write_step(step, &path, &output)?;
+                OutputFile {
+                    path: step.output.clone(),
+                    size: written.size,
+                    sha256: hex_sha256(&written.sha256),
+                    payload: Some((written.payload_start, hex_sha256(&written.payload_sha256))),
+                }
+            }
+        };
+        writeln!(log, "[{}/{}] {} ({})", index + 1, self.steps.len(), step.output, gib(file.size)).ok();
+        self.journal.state.done.insert(step.output.clone(), file);
+        self.journal.save()?;
+        self.report.steps_run += 1;
+        self.options.stop.check(&Point::Committed { output: &step.output })
+    }
+
+    /// Record that no later step reads `shard`, then delete or let go of it.
+    pub(crate) fn release(&mut self, shard: &str) -> Result<(), String> {
+        // Journal first: a crash before the delete leaves a shard no later step reads,
+        // which the swap removes with the old directory.
+        self.journal.state.released.insert(shard.to_owned());
+        self.journal.save()?;
+        self.source.release(shard)?;
+        self.options.stop.check(&Point::Released { shard })
+    }
+
+    /// Run, in order, the unfinished steps that `pick` accepts, then release every source
+    /// shard whose steps are all finished.
+    pub(crate) fn run_where(&mut self, pick: impl Fn(&deepseek41::Step) -> bool, log: &mut dyn Write) -> Result<(), String> {
+        for index in 0..self.steps.len() {
+            if !self.finished(index) && pick(&self.steps[index]) {
+                self.run_step(index, log)?;
+            }
+        }
+        let shards: BTreeSet<&str> = self.steps.iter().map(|step| step.shard.as_str()).collect();
+        for shard in shards {
+            let all = (0..self.steps.len()).filter(|&i| self.steps[i].shard == shard).all(|i| self.finished(i));
+            if all && !self.journal.state.released.contains(shard) {
+                self.release(shard)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Give the replaced outputs back to their steps, so the next run writes them again
+    /// from the source. Only a source that still holds every shard can do that.
+    pub(crate) fn restore_replaced(&mut self) -> Result<(), String> {
+        if self.journal.state.replaced.is_empty() {
+            return Ok(());
+        }
+        if self.options.target == Target::InPlace {
+            return Err("this in-place run already deleted lossless layers of the source, so it can only resume \
+                        with the same settings"
+                .into());
+        }
+        let replaced = std::mem::take(&mut self.journal.state.replaced);
+        for step in self.steps.iter().filter(|step| replaced.contains(&step.output)) {
+            self.journal.state.released.remove(&step.shard);
+        }
+        self.journal.save()
+    }
+}
+
 fn absolute(path: &Path) -> Result<PathBuf, String> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let name = path.file_name().ok_or_else(|| format!("{} has no directory name", path.display()))?;
@@ -514,97 +647,43 @@ pub fn run(options: &Options, log: &mut dyn Write) -> Result<Report, String> {
     writer::write_atomic(&out.join(journal::INCOMPLETE), b"").map_err(|err| err.to_string())?;
     journal::remove_parts(&out)?;
 
-    let mut last_step = BTreeMap::new();
-    for (index, step) in steps.iter().enumerate() {
-        last_step.insert(step.shard.clone(), index);
-    }
-    let mut report = Report { target: target.clone(), ..Report::default() };
-    for (index, step) in steps.iter().enumerate() {
-        if journal.state.done.contains_key(&step.output) || journal.state.replaced.contains(&step.output) {
-            report.steps_skipped += 1;
-        } else {
-            let engram_dest = matches!(source, ShardSource::Hf(_))
-                && source.shards().iter().any(|shard| shard.name == step.shard && deepseek41::is_engram_shard(shard));
-            let dest = engram_dest.then(|| out.join("engram").join(&step.shard));
-            let fetch = if source.needs_fetch(&step.shard, dest.as_deref()) {
-                source.shards().iter().find(|shard| shard.name == step.shard).map_or(0, |shard| shard.size)
-            } else {
-                0
-            };
-            let writes = match step.kind {
-                StepKind::Engram => 0,
-                _ => step.bytes,
-            };
-            let free = journal::free_bytes(&work)?;
-            if free < writes + fetch {
-                return Err(format!(
-                    "{} needs {} free and the volume has {}. Free space and rerun the same command to continue.",
-                    step.output,
-                    gib(writes + fetch),
-                    gib(free)
-                ));
-            }
-            let path = source.ensure(&step.shard, dest.as_deref(), &options.stop)?;
-            let output = out.join(&step.output);
-            let file = match step.kind {
-                StepKind::Engram => {
-                    // The source stays until the journal holds this step and the release.
-                    if path != output {
-                        match fs::remove_file(&output) {
-                            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-                                return Err(format!("{}: {err}", output.display()));
-                            }
-                            _ => {}
-                        }
-                        writer::place_file(&path, &output, false)
-                            .map_err(|err| format!("{}: {err}", output.display()))?;
-                    }
-                    let shard = source.shards().iter().find(|shard| shard.name == step.shard).expect("planned shard");
-                    let size = fs::metadata(&output).map_err(|err| err.to_string())?.len();
-                    OutputFile {
-                        path: step.output.clone(),
-                        size,
-                        sha256: shard.sha256.map(|sha| hex_sha256(&sha)).unwrap_or_default(),
-                        payload: source.payload_digests().get(&step.shard).map(|sha| (shard.data_start, hex_sha256(sha))),
-                    }
-                }
-                StepKind::Text | StepKind::Vision => {
-                    let written = deepseek41::write_step(step, &path, &output)?;
-                    OutputFile {
-                        path: step.output.clone(),
-                        size: written.size,
-                        sha256: hex_sha256(&written.sha256),
-                        payload: Some((written.payload_start, hex_sha256(&written.payload_sha256))),
-                    }
-                }
-            };
-            writeln!(log, "[{}/{}] {} ({})", index + 1, steps.len(), step.output, gib(file.size)).ok();
-            journal.state.done.insert(step.output.clone(), file);
-            journal.save()?;
-            report.steps_run += 1;
-            options.stop.check(&Point::Committed { output: &step.output })?;
-        }
-        if last_step[&step.shard] == index && !journal.state.released.contains(&step.shard) {
-            // Journal first: a crash before the delete leaves a shard no later step reads,
-            // which the swap removes with the old directory.
-            journal.state.released.insert(step.shard.clone());
-            journal.save()?;
-            source.release(&step.shard)?;
-            options.stop.check(&Point::Released { shard: &step.shard })?;
-        }
-    }
-
+    let mut repack = Repack {
+        options,
+        steps: &steps,
+        source: &mut source,
+        journal: &mut journal,
+        work: &work,
+        out: &out,
+        report: Report { target: target.clone(), ..Report::default() },
+    };
     match &settings {
         None => {
-            calibrate::abandon(&work, &out, log)?;
+            // A calibration that did not finish gives its lossless outputs back first.
+            calibrate::abandon(&mut repack, log)?;
+            let mut last_step = BTreeMap::new();
+            for (index, step) in steps.iter().enumerate() {
+                last_step.insert(step.shard.clone(), index);
+            }
+            for (index, step) in steps.iter().enumerate() {
+                if repack.finished(index) {
+                    repack.report.steps_skipped += 1;
+                } else {
+                    repack.run_step(index, log)?;
+                }
+                if last_step[&step.shard] == index && !repack.journal.state.released.contains(&step.shard) {
+                    repack.release(&step.shard)?;
+                }
+            }
             options.stop.check(&Point::Finalizing)?;
-            finalize(&source, &out)?;
+            finalize(repack.source, &out)?;
         }
         Some(settings) => {
-            calibrate::run(options, settings, &source, &work, &out, &mut journal, log)?;
+            // The calibrated recipes repack each layer when they need it and delete it after.
+            calibrate::run(settings, &mut repack, log)?;
             options.stop.check(&Point::Finalizing)?;
         }
     }
+    let mut report = repack.report;
     journal.state.phase = Phase::Swapping;
     journal.save()?;
     let swapped = swap(options, &target, &work, &journal)?;
@@ -616,6 +695,7 @@ pub fn run(options: &Options, log: &mut dyn Write) -> Result<Report, String> {
 /// Write the index, `config.json` and the extra files, then check the output with the
 /// loader's manifest.
 fn finalize(source: &ShardSource, out: &Path) -> Result<(), String> {
+    copy_extras(source, out)?;
     let mut names: Vec<String> = fs::read_dir(out)
         .map_err(|err| err.to_string())?
         .filter_map(|entry| entry.ok().map(|entry| entry.file_name().to_string_lossy().into_owned()))
@@ -625,12 +705,17 @@ fn finalize(source: &ShardSource, out: &Path) -> Result<(), String> {
     write_index(source, out, &names)
 }
 
-/// Write the extra files, the index of the shards `names` and `config.json` with the layout
-/// of every packed projection, then check the output with the loader's manifest.
-fn write_index(source: &ShardSource, out: &Path, names: &[String]) -> Result<(), String> {
+/// Copy the extra files (tokenizer, notes, license) of the source into the output.
+fn copy_extras(source: &ShardSource, out: &Path) -> Result<(), String> {
     for name in source.extra_files() {
         source.copy_extra(name, &out.join(name))?;
     }
+    Ok(())
+}
+
+/// Write the index of the shards `names` and `config.json` with the layout of every packed
+/// projection, then check the output with the loader's manifest.
+fn write_index(source: &ShardSource, out: &Path, names: &[String]) -> Result<(), String> {
     let mut weight_map = BTreeMap::new();
     let mut layouts = deepseek41::Layouts::new();
     let mut rotations = deepseek41::Rotations::new();
@@ -798,12 +883,21 @@ fn dry_run(options: &Options, target: &Path, work: &Path, log: &mut dyn Write) -
             options.calibration.recipe.as_str(), options.calibration.calib_tokens, options.calibration.bpw,
             calibrate::kept_layers(options.calibration.bpw, layers),
             if options.calibration.verify { ", verified" } else { "" }).ok();
-        writeln!(log, "calibration disk: the lossless repack stays in the work directory until the calibrated layers replace it").ok();
+        let disk = calibrate::streamed_disk(&steps, &sizes, &engram, baseline, fetched, consume,
+            options.calibration.calib_tokens, options.calibration.bpw);
+        writeln!(log, "calibration disk: the lossless shards of each layer arrive when the layer needs them and go once it is done").ok();
+        writeln!(log, "calibration windows: {} of {} tokens, states about {} (one layer at a time)",
+            disk.windows, disk.window_tokens, gib(disk.states)).ok();
+        writeln!(log, "calibrated layers: about {}", gib(disk.calibrated)).ok();
+        writeln!(log, "calibration peak extra disk: about {} (volume free: {})", gib(disk.peak.saturating_sub(baseline)),
+            journal::free_bytes(target.parent().unwrap_or(Path::new("/"))).map(gib).unwrap_or_else(|err| err)).ok();
     }
     writeln!(log, "output: {} ({} in engram/)", gib(output_bytes),
         gib(steps.iter().filter(|step| step.kind == StepKind::Engram).map(|step| step.bytes).sum())).ok();
-    writeln!(log, "peak extra disk: {} (volume free: {})", gib(peak.saturating_sub(baseline)),
-        journal::free_bytes(target.parent().unwrap_or(Path::new("/"))).map(gib).unwrap_or_else(|err| err)).ok();
+    if options.calibration.recipe == Recipe::Lossless {
+        writeln!(log, "peak extra disk: {} (volume free: {})", gib(peak.saturating_sub(baseline)),
+            journal::free_bytes(target.parent().unwrap_or(Path::new("/"))).map(gib).unwrap_or_else(|err| err)).ok();
+    }
     writeln!(log, "memory: about {} of buffers", gib(3 * CHUNK_BYTES)).ok();
     for (index, step) in steps.iter().enumerate() {
         let kind = match step.kind {
