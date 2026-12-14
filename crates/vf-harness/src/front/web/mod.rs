@@ -30,7 +30,9 @@ use vf_harness_proto::rollback::{
 };
 use vf_harness_proto::search::SearchQuery;
 use vf_harness_proto::tree::SessionAddr;
-use vf_harness_proto::workspace::{ApplyPatchRequest, ApplyPatchResult};
+use vf_harness_proto::workspace::{
+    ApplyPatchRequest, ApplyPatchResult, RevertDiffRequest, UndoRevertRequest,
+};
 
 use self::session::{AuthSource, COOKIE_NAME, Sessions};
 use crate::kernel::model::{ContextProbeQuery, Delta};
@@ -382,6 +384,14 @@ fn router_with_assets(kernel: SessionKernel, web_assets: assets::Source) -> Rout
         .route("/v1/sessions", get(list_sessions).post(open_session))
         .route("/v1/sessions/{session}", patch(update_session))
         .route("/v1/sessions/{session}/diff", get(session_diff))
+        .route(
+            "/v1/sessions/{session}/diff/revert-hunk",
+            post(revert_session_diff),
+        )
+        .route(
+            "/v1/sessions/{session}/diff/undo-revert",
+            post(undo_session_diff_revert),
+        )
         .route(
             "/v1/sessions/{session}/worktree",
             get(session_worktree).delete(remove_session_worktree),
@@ -979,6 +989,60 @@ async fn events(
 /// The changes in a session's workspace against its base, for the changes view.
 async fn session_diff(State(state): State<AppState>, Path(session): Path<String>) -> Response {
     blocking_query(move || state.kernel.session_diff(&session)).await
+}
+
+/// Atomically reverts one file or one hunk in a session's workspace and returns the updated diff.
+async fn revert_session_diff(
+    State(state): State<AppState>,
+    Path(session): Path<String>,
+    body: Bytes,
+) -> Response {
+    let request: RevertDiffRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(err) => {
+            return error(KernelError::Invalid(format!(
+                "invalid revert request: {err}"
+            )));
+        }
+    };
+    match state.kernel.revert_session_diff(&session, request).await {
+        Ok(result) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(result),
+        )
+            .into_response(),
+        Err(err) => error(err),
+    }
+}
+
+/// Restores the single-slot in-memory snapshot captured before the last diff revert.
+async fn undo_session_diff_revert(
+    State(state): State<AppState>,
+    Path(session): Path<String>,
+    body: Bytes,
+) -> Response {
+    let request: UndoRevertRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(err) => {
+            return error(KernelError::Invalid(format!(
+                "invalid undo revert request: {err}"
+            )));
+        }
+    };
+    match state
+        .kernel
+        .undo_session_diff_revert(&session, &request.undo_id)
+        .await
+    {
+        Ok(result) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(result),
+        )
+            .into_response(),
+        Err(err) => error(err),
+    }
 }
 
 /// The isolated workspace a session works in.

@@ -17,7 +17,7 @@ use crate::sandbox::RunPolicy;
 
 pub(super) mod budget;
 mod commands;
-mod copies;
+pub(super) mod copies;
 mod feed;
 pub(super) mod mail;
 #[cfg(test)]

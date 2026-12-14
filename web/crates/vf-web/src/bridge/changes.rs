@@ -176,7 +176,7 @@ pub fn build_changes(state: &ClientState) -> (TopbarChanges, Vec<ChangedFileSumm
     }
 
     if let Some(diff) = &state.workspace_diff
-        && diff.git
+        && (diff.git || diff.has_baseline)
     {
         return from_git_diff_view(diff, &revertable_paths);
     }

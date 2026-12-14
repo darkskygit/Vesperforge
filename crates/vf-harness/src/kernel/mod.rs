@@ -472,6 +472,7 @@ struct Inner {
     plugin_reloads: Mutex<HashMap<(PathBuf, String), actions::PendingReload>>,
     sandbox_offers: Mutex<HashMap<i64, sandbox_action::Offer>>,
     rollback_plans: Mutex<HashMap<String, rollback::CachedPlan>>,
+    diff_undos: Mutex<HashMap<String, sessions::DiffUndoEntry>>,
     file_writes: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     model: Arc<dyn Model>,
     bus: broadcast::Sender<BusEvent>,
@@ -877,6 +878,7 @@ impl SessionKernel {
                 plugin_reloads: Mutex::new(HashMap::new()),
                 sandbox_offers: Mutex::new(HashMap::new()),
                 rollback_plans: Mutex::new(HashMap::new()),
+                diff_undos: Mutex::new(HashMap::new()),
                 file_writes: Mutex::new(HashMap::new()),
                 model: cfg.model,
                 bus,
@@ -1373,6 +1375,7 @@ impl SessionKernel {
                 plan_fp,
                 choices,
             } => {
+                self.inner.diff_undos.lock().unwrap().remove(&addr.session);
                 let kernel = self.clone();
                 tokio::task::spawn_blocking(move || {
                     kernel.file_rollback(&addr, &op, &plan_id, &plan_fp, &choices)

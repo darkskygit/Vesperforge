@@ -53,6 +53,22 @@ fn profile_and_temp_dir(
                 quote_path(path)?
             ));
         }
+        if let Some(ws) = policy.workspace_root.as_deref()
+            && let Ok(canon_ws) = Path::new(ws).canonicalize()
+        {
+            let dot_git = canon_ws.join(".git");
+            if std::fs::symlink_metadata(&dot_git).is_ok_and(|meta| meta.is_dir()) {
+                profile.push_str(&format!(
+                    "(deny file-write-unlink (literal {}))\n\
+                     (deny file-write* (literal {}) (literal {}) (subpath {}) (subpath {}))\n",
+                    quote_path(&dot_git)?,
+                    quote_path(&dot_git.join("config"))?,
+                    quote_path(&dot_git.join("config.lock"))?,
+                    quote_path(&dot_git.join("hooks"))?,
+                    quote_path(&dot_git.join("info"))?,
+                ));
+            }
+        }
     }
 
     profile.push_str(if policy.allow_network {

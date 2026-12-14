@@ -245,13 +245,13 @@ pub(super) const TEXT_LIMIT: u64 = 4 * 1024 * 1024;
 const CHUNK: usize = 64 * 1024;
 
 /// A file as Git records it: its mode, its length and where its bytes are.
-struct Entry {
-    mode: &'static str,
-    len: u64,
-    content: Content,
+pub(in crate::kernel) struct Entry {
+    pub(in crate::kernel) mode: &'static str,
+    pub(in crate::kernel) len: u64,
+    pub(in crate::kernel) content: Content,
 }
 
-enum Content {
+pub(in crate::kernel) enum Content {
     File(PathBuf),
     Link(Vec<u8>),
 }
@@ -265,7 +265,11 @@ impl Entry {
     }
 }
 
-fn entries(dir: &Path, prefix: &str, out: &mut BTreeMap<String, Entry>) -> Result<(), KernelError> {
+pub(in crate::kernel) fn entries(
+    dir: &Path,
+    prefix: &str,
+    out: &mut BTreeMap<String, Entry>,
+) -> Result<(), KernelError> {
     for child in fs::read_dir(dir)? {
         let child = child?;
         let name = child.file_name();
@@ -306,7 +310,7 @@ fn fill(file: &mut fs::File, buf: &mut [u8]) -> Result<usize, KernelError> {
 }
 
 /// Whether two entries hold the same bytes. Only equal lengths are read, chunk by chunk.
-fn same_bytes(a: &Entry, b: &Entry) -> Result<bool, KernelError> {
+pub(in crate::kernel) fn same_bytes(a: &Entry, b: &Entry) -> Result<bool, KernelError> {
     if a.len != b.len {
         return Ok(false);
     }
@@ -330,7 +334,7 @@ fn same_bytes(a: &Entry, b: &Entry) -> Result<bool, KernelError> {
 }
 
 /// The text of one side, or `None` when it is too large, not UTF-8 or holds a NUL byte.
-fn text(entry: Option<&Entry>) -> Result<Option<String>, KernelError> {
+pub(in crate::kernel) fn text(entry: Option<&Entry>) -> Result<Option<String>, KernelError> {
     let Some(entry) = entry else {
         return Ok(Some(String::new()));
     };
@@ -385,7 +389,7 @@ fn file_patch(
 }
 
 /// One hunk from the first to the last changed line, with up to three lines of context.
-fn hunk(patch: &mut String, before: &str, after: &str) {
+pub(in crate::kernel) fn hunk(patch: &mut String, before: &str, after: &str) {
     let old: Vec<&str> = before.split_inclusive('\n').collect();
     let new: Vec<&str> = after.split_inclusive('\n').collect();
     let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();

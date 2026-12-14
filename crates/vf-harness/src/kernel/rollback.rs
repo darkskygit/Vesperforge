@@ -804,6 +804,14 @@ pub(super) struct FileWriteGuard {
     _locks: Vec<(File, tokio::sync::OwnedMutexGuard<()>)>,
 }
 
+impl Drop for FileWriteGuard {
+    fn drop(&mut self) {
+        for (file, _) in &self._locks {
+            let _ = file.unlock();
+        }
+    }
+}
+
 impl SessionKernel {
     pub(super) async fn lock_tool_write(
         &self,

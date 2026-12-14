@@ -146,6 +146,22 @@ const ROUTES: &[ExpectedRoute] = routes![
     ),
     (
         "mod",
+        "POST",
+        "/v1/sessions/{session}/diff/revert-hunk",
+        "revert_session_diff",
+        "/v1/sessions/s/diff/revert-hunk",
+        Always
+    ),
+    (
+        "mod",
+        "POST",
+        "/v1/sessions/{session}/diff/undo-revert",
+        "undo_session_diff_revert",
+        "/v1/sessions/s/diff/undo-revert",
+        Always
+    ),
+    (
+        "mod",
         "GET",
         "/v1/sessions/{session}/worktree",
         "session_worktree",

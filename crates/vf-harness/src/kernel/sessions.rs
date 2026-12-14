@@ -6,14 +6,18 @@
 //! view fails and the view refreshes instead of overwriting it.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vf_harness_proto::events::{Envelope, ServerEvent};
 use vf_harness_proto::tree::{Node, NodeKind, SessionAddr};
-use vf_harness_proto::workspace::{ApplyPatchResult, GitDiffView, IsolationKind, WorktreeInfo};
+use sha2::{Digest as _, Sha256};
+use vf_harness_proto::workspace::{
+    ApplyPatchResult, GitDiffView, IsolationKind, RevertDiffRequest, RevertDiffResult,
+    WorktreeInfo,
+};
 
 use super::model::{Effort, ModelSelection, TitleInput, TitleTurn};
 use super::workspace_git::{self, Record};
@@ -1025,20 +1029,434 @@ impl SessionKernel {
             .ok_or_else(|| KernelError::NotFound(format!("session {uid} has no worktree")))?;
         self.apply_isolation_patch(dir, record.source, dry_run).await
     }
+}
+
+/// Maximum pre-revert file size captured into the single-slot in-memory undo buffer.
+const DIFF_UNDO_MAX_BYTES: u64 = 4 * 1024 * 1024;
+/// Lifetime of a single-slot in-memory diff undo snapshot.
+const DIFF_UNDO_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Clone)]
+pub(super) struct DiffUndoEntry {
+    pub(super) undo_id: String,
+    pub(super) created_at: std::time::Instant,
+    pub(super) root: PathBuf,
+    pub(super) rel: String,
+    pub(super) pre_state: PreRevertState,
+    pub(super) post_state: PostRevertDigest,
+}
+
+#[derive(Clone)]
+pub(super) enum PreRevertState {
+    Missing,
+    File { bytes: Vec<u8>, mode: Option<u32> },
+    Symlink(PathBuf),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum PostRevertDigest {
+    Missing,
+    File([u8; 32]),
+    Symlink(PathBuf),
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn capture_post_digest(path: &Path) -> Result<PostRevertDigest, KernelError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Ok(PostRevertDigest::Symlink(std::fs::read_link(path)?))
+        }
+        Ok(meta) if meta.is_file() => {
+            let bytes = std::fs::read(path)?;
+            Ok(PostRevertDigest::File(sha256_bytes(&bytes)))
+        }
+        Ok(_) => Err(KernelError::Rejected {
+            code: "file_changed",
+            message: "target path changed type on disk",
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(PostRevertDigest::Missing),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn capture_pre_state(path: &Path) -> Result<Option<PreRevertState>, KernelError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Ok(Some(PreRevertState::Symlink(std::fs::read_link(path)?)))
+        }
+        Ok(meta) if meta.is_file() => {
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt as _;
+                Some(meta.permissions().mode())
+            };
+            #[cfg(not(unix))]
+            let mode = None;
+            let bytes = std::fs::read(path)?;
+            Ok(Some(PreRevertState::File { bytes, mode }))
+        }
+        Ok(_) => Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Some(PreRevertState::Missing)),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn restore_pre_state(root: &Path, target: &Path, pre: &PreRevertState) -> Result<(), KernelError> {
+    match pre {
+        PreRevertState::Missing => {
+            if std::fs::symlink_metadata(target).is_ok() {
+                std::fs::remove_file(target)?;
+            }
+        }
+        PreRevertState::Symlink(link_target) => {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if std::fs::symlink_metadata(target).is_ok() {
+                std::fs::remove_file(target)?;
+            }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(link_target, target)?;
+            #[cfg(not(unix))]
+            {
+                let _ = link_target;
+                return Err(KernelError::Unsupported(
+                    "restoring a symbolic link needs a Unix host".to_owned(),
+                ));
+            }
+        }
+        PreRevertState::File { bytes, mode } => {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let parent = target.parent().unwrap_or(root);
+            let tmp = parent.join(format!(".vf-undo-{}.tmp", uuid::Uuid::new_v4()));
+            let written = (|| -> Result<(), KernelError> {
+                std::fs::write(&tmp, bytes)?;
+                #[cfg(unix)]
+                if let Some(bits) = mode {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(*bits))?;
+                }
+                #[cfg(not(unix))]
+                let _ = mode;
+                std::fs::rename(&tmp, target)?;
+                Ok(())
+            })();
+            if written.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            written?;
+        }
+    }
+    Ok(())
+}
+
+impl SessionKernel {
+    fn is_workspace_busy(&self, uid: &str, canonical_root: &Path) -> Result<bool, KernelError> {
+        self.with_db(|conn| {
+            if super::rollback::workspace_has_intent(conn, canonical_root)? {
+                return Ok(true);
+            }
+            let root_str = canonical_root.to_string_lossy();
+            let active: bool = conn.query_row(
+                &format!(
+                    "SELECT EXISTS (
+                        SELECT 1 FROM run r
+                        JOIN session s ON s.id = r.session_id
+                        WHERE r.{LIVE} AND (s.uid = ?1 OR s.workspace_root = ?2)
+                    )"
+                ),
+                rusqlite::params![uid, root_str.as_ref()],
+                |row| row.get(0),
+            )?;
+            Ok(active)
+        })
+    }
 
     /// The changes in the workspace of session `uid`. A worktree of its own or of its team copy
-    /// compares against its base and any other workspace against `HEAD`. A workspace outside Git, or one that is gone,
-    /// gives an empty view.
+    /// compares against its base, a plain copy compares against its `base` directory, and any
+    /// other workspace compares against `HEAD`. A workspace outside Git with no copy baseline, or
+    /// one that is gone, gives an empty view.
     pub fn session_diff(&self, uid: &str) -> Result<GitDiffView, KernelError> {
         let workspace = PathBuf::from(self.workspace_of(uid)?);
-        let (root, base) = match self.isolation_of(uid)? {
-            Some(record) if record.kind == IsolationKind::Worktree => (record.root, record.base),
-            _ => (workspace, None),
+        let (mut view, root) = match self.isolation_of(uid)? {
+            Some(record) if record.kind == IsolationKind::Copy => {
+                let Some(base_dir) = record.base_dir() else {
+                    return Ok(GitDiffView::default());
+                };
+                if !base_dir.is_dir() || !record.root.is_dir() {
+                    return Ok(GitDiffView::default());
+                }
+                let view = workspace_git::copy_diff(&base_dir, &record.root)?;
+                (view, record.root)
+            }
+            Some(record) if record.kind == IsolationKind::Worktree => {
+                if !record.root.is_dir() {
+                    return Ok(GitDiffView::default());
+                }
+                let view = workspace_git::workspace_diff(&record.root, record.base.as_deref())?;
+                (view, record.root)
+            }
+            _ => {
+                if !workspace.is_dir() {
+                    return Ok(GitDiffView::default());
+                }
+                let view = workspace_git::workspace_diff(&workspace, None)?;
+                (view, workspace)
+            }
         };
-        if !root.is_dir() {
-            return Ok(GitDiffView::default());
+        if let Ok(canon) = root.canonicalize() {
+            view.workspace_busy = self.is_workspace_busy(uid, &canon)?;
         }
-        workspace_git::workspace_diff(&root, base.as_deref())
+        Ok(view)
+    }
+
+    /// Atomically reverts one file or one hunk in the workspace of session `uid` under both the
+    /// workspace writer lease and the target file write lock, rejecting active rollback intents.
+    pub async fn revert_session_diff(
+        &self,
+        uid: &str,
+        request: RevertDiffRequest,
+    ) -> Result<RevertDiffResult, KernelError> {
+        enum Target {
+            Git { root: PathBuf, base: Option<String> },
+            Copy { base_dir: PathBuf, root: PathBuf },
+        }
+        let workspace = PathBuf::from(self.workspace_of(uid)?);
+        let target = match self.isolation_of(uid)? {
+            Some(record) if record.kind == IsolationKind::Copy => {
+                let base_dir = record.base_dir().ok_or_else(|| {
+                    KernelError::Invalid("isolated copy has no baseline directory".to_owned())
+                })?;
+                if !base_dir.is_dir() || !record.root.is_dir() {
+                    return Err(KernelError::NotFound(
+                        "isolated copy workspace is missing".to_owned(),
+                    ));
+                }
+                Target::Copy {
+                    base_dir: base_dir.canonicalize()?,
+                    root: record.root.canonicalize()?,
+                }
+            }
+            Some(record) if record.kind == IsolationKind::Worktree => {
+                if !record.root.is_dir() {
+                    return Err(KernelError::NotFound("worktree is missing".to_owned()));
+                }
+                Target::Git {
+                    root: record.root.canonicalize()?,
+                    base: record.base,
+                }
+            }
+            _ => {
+                if !workspace.is_dir() {
+                    return Err(KernelError::NotFound("workspace is missing".to_owned()));
+                }
+                Target::Git {
+                    root: workspace.canonicalize()?,
+                    base: None,
+                }
+            }
+        };
+        let root = match &target {
+            Target::Git { root, .. } | Target::Copy { root, .. } => root.clone(),
+        };
+        let (rel, confirm_irreversible) = match &request {
+            RevertDiffRequest::File {
+                path,
+                confirm_irreversible,
+            }
+            | RevertDiffRequest::Hunk {
+                path,
+                confirm_irreversible,
+                ..
+            } => (path.clone(), *confirm_irreversible),
+        };
+        let (canon_rel, full_target) = workspace_git::validate_revert_path(&root, &rel)?;
+        let lease = self.writer_lease(&root).await?;
+        let file_guard = self.lock_tool_write(&full_target).await?;
+        let intent_root = root.clone();
+        if self.with_db(|conn| super::rollback::workspace_has_intent(conn, &intent_root))? {
+            return Err(KernelError::Rejected {
+                code: "rollback_active",
+                message: "a rollback is already in progress in this workspace",
+            });
+        }
+
+        let canon_rel_task = canon_rel.clone();
+        let full_target_task = full_target.clone();
+        let outcome = tokio::task::spawn_blocking(
+            move || -> Result<(bool, Option<(PreRevertState, PostRevertDigest)>, GitDiffView), KernelError> {
+                let in_base = match &target {
+                    Target::Git { root, base } => {
+                        workspace_git::file_in_git_baseline(root, base.as_deref(), &canon_rel_task)?
+                    }
+                    Target::Copy { base_dir, .. } => {
+                        std::fs::symlink_metadata(base_dir.join(&canon_rel_task)).is_ok()
+                    }
+                };
+                let too_large = std::fs::symlink_metadata(&full_target_task)
+                    .is_ok_and(|meta| meta.is_file() && meta.len() > DIFF_UNDO_MAX_BYTES);
+                if too_large && !confirm_irreversible {
+                    let diff = match &target {
+                        Target::Git { root, base } => {
+                            workspace_git::workspace_diff(root, base.as_deref())?
+                        }
+                        Target::Copy { base_dir, root } => {
+                            workspace_git::copy_diff(base_dir, root)?
+                        }
+                    };
+                    return Ok((false, None, diff));
+                }
+                let pre_state = if too_large {
+                    None
+                } else {
+                    capture_pre_state(&full_target_task)?
+                };
+                match (&target, &request) {
+                    (
+                        Target::Git { root, .. } | Target::Copy { root, .. },
+                        RevertDiffRequest::Hunk { hunk, .. },
+                    ) => {
+                        workspace_git::revert_hunk(root, &canon_rel_task, hunk, in_base)?;
+                    }
+                    (Target::Git { root, base }, RevertDiffRequest::File { .. }) => {
+                        workspace_git::revert_file_git(root, base.as_deref(), &canon_rel_task)?;
+                    }
+                    (Target::Copy { base_dir, root }, RevertDiffRequest::File { .. }) => {
+                        workspace_git::revert_file_copy(base_dir, root, &canon_rel_task)?;
+                    }
+                }
+                let undo_pair = match pre_state {
+                    Some(pre) => Some((pre, capture_post_digest(&full_target_task)?)),
+                    None => None,
+                };
+                let diff = match target {
+                    Target::Git { root, base } => {
+                        workspace_git::workspace_diff(&root, base.as_deref())?
+                    }
+                    Target::Copy { base_dir, root } => workspace_git::copy_diff(&base_dir, &root)?,
+                };
+                Ok((true, undo_pair, diff))
+            },
+        )
+        .await
+        .map_err(|err| KernelError::Invalid(format!("revert task failed: {err}")))??;
+
+        let (reverted, undo_pair, mut diff) = outcome;
+        let undo_id = if reverted {
+            let mut undos = self.inner.diff_undos.lock().unwrap();
+            if let Some((pre_state, post_state)) = undo_pair {
+                let id = uuid::Uuid::new_v4().to_string();
+                undos.insert(
+                    uid.to_owned(),
+                    DiffUndoEntry {
+                        undo_id: id.clone(),
+                        created_at: std::time::Instant::now(),
+                        root: root.clone(),
+                        rel: canon_rel.clone(),
+                        pre_state,
+                        post_state,
+                    },
+                );
+                Some(id)
+            } else {
+                undos.remove(uid);
+                None
+            }
+        } else {
+            None
+        };
+        drop(file_guard);
+        drop(lease);
+        diff.workspace_busy = self.is_workspace_busy(uid, &root)?;
+        Ok(RevertDiffResult {
+            reverted,
+            path: canon_rel,
+            needs_confirm: !reverted,
+            undo_id,
+            diff,
+        })
+    }
+
+    /// Restores the single-slot in-memory snapshot captured before the last diff revert in
+    /// session `uid`, refusing if expired or if the file changed on disk since the revert.
+    pub async fn undo_session_diff_revert(
+        &self,
+        uid: &str,
+        undo_id: &str,
+    ) -> Result<RevertDiffResult, KernelError> {
+        self.workspace_of(uid)?;
+        let entry = {
+            let mut undos = self.inner.diff_undos.lock().unwrap();
+            match undos.get(uid) {
+                Some(entry) if entry.created_at.elapsed() <= DIFF_UNDO_TTL && entry.undo_id == undo_id => {
+                    entry.clone()
+                }
+                Some(entry) if entry.created_at.elapsed() > DIFF_UNDO_TTL => {
+                    undos.remove(uid);
+                    return Err(KernelError::Rejected {
+                        code: "undo_expired",
+                        message: "undo snapshot has expired",
+                    });
+                }
+                _ => {
+                    return Err(KernelError::Rejected {
+                        code: "undo_expired",
+                        message: "undo snapshot is missing or expired",
+                    });
+                }
+            }
+        };
+        let (canon_rel, full_target) =
+            workspace_git::validate_revert_path(&entry.root, &entry.rel)?;
+        let lease = self.writer_lease(&entry.root).await?;
+        let file_guard = self.lock_tool_write(&full_target).await?;
+        if self.with_db(|conn| super::rollback::workspace_has_intent(conn, &entry.root))? {
+            return Err(KernelError::Rejected {
+                code: "rollback_active",
+                message: "a rollback is already in progress in this workspace",
+            });
+        }
+        let root_for_restore = entry.root.clone();
+        let target_for_restore = full_target.clone();
+        let pre_state = entry.pre_state.clone();
+        let expected_post = entry.post_state.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), KernelError> {
+            let current = capture_post_digest(&target_for_restore)?;
+            if current != expected_post {
+                return Err(KernelError::Rejected {
+                    code: "file_changed",
+                    message: "file changed on disk after revert",
+                });
+            }
+            restore_pre_state(&root_for_restore, &target_for_restore, &pre_state)
+        })
+        .await
+        .map_err(|err| KernelError::Invalid(format!("undo revert task failed: {err}")))??;
+
+        {
+            let mut undos = self.inner.diff_undos.lock().unwrap();
+            if undos.get(uid).is_some_and(|e| e.undo_id == undo_id) {
+                undos.remove(uid);
+            }
+        }
+        drop(file_guard);
+        drop(lease);
+        let diff = self.session_diff(uid)?;
+        Ok(RevertDiffResult {
+            reverted: true,
+            path: canon_rel,
+            needs_confirm: false,
+            undo_id: None,
+            diff,
+        })
     }
 
     /// Removes the own Git worktree of `uid` when nothing in it differs from its base.

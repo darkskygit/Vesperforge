@@ -4,10 +4,16 @@
 use serde::{Deserialize, Serialize};
 
 /// The changes of a workspace against its base. `git` is false when the workspace is not in a
-/// Git repository, and then `files` is empty.
+/// Git repository, and `has_baseline` is true whenever the workspace has a Git or copy baseline.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitDiffView {
     pub git: bool,
+    /// True when the workspace has a baseline to compare against (Git repository or copy).
+    #[serde(default)]
+    pub has_baseline: bool,
+    /// True when the workspace has an active run or an unfinished rollback intent.
+    #[serde(default)]
+    pub workspace_busy: bool,
     /// The commit the changes are against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
@@ -39,6 +45,8 @@ pub struct GitFileDiff {
     pub removed: u64,
     pub binary: bool,
     pub truncated: bool,
+    #[serde(default)]
+    pub can_revert: bool,
     pub hunks: Vec<GitDiffHunk>,
 }
 
@@ -48,6 +56,8 @@ pub struct GitDiffHunk {
     pub old_lines: u64,
     pub new_start: u64,
     pub new_lines: u64,
+    #[serde(default)]
+    pub can_revert: bool,
     pub lines: Vec<GitDiffLine>,
 }
 
@@ -69,6 +79,8 @@ pub struct GitDiffLine {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_line: Option<u64>,
     pub text: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_newline: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,4 +132,43 @@ pub struct ApplyPatchResult {
 pub struct ApplyPatchRequest {
     #[serde(default)]
     pub dry_run: bool,
+}
+
+/// A request to revert one file or one hunk in a session workspace against its baseline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "scope", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RevertDiffRequest {
+    /// Reverts an entire changed or untracked file to its baseline.
+    File {
+        path: String,
+        #[serde(default)]
+        confirm_irreversible: bool,
+    },
+    /// Reverts one exact hunk. Fails with a conflict when truncated or surrounding lines shifted.
+    Hunk {
+        path: String,
+        hunk: GitDiffHunk,
+        #[serde(default)]
+        confirm_irreversible: bool,
+    },
+}
+
+/// The outcome of reverting one file or one hunk in a session workspace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevertDiffResult {
+    pub reverted: bool,
+    pub path: String,
+    #[serde(default)]
+    pub needs_confirm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_id: Option<String>,
+    /// Fresh diff view read immediately after the revert.
+    pub diff: GitDiffView,
+}
+
+/// A request to restore the single-slot in-memory snapshot captured before the last diff revert.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UndoRevertRequest {
+    pub undo_id: String,
 }

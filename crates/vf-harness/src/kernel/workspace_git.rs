@@ -63,6 +63,13 @@ impl Record {
             source_label: self.label.clone(),
         }
     }
+
+    /// The baseline directory of an `IsolationKind::Copy` workspace, beside `root`.
+    pub fn base_dir(&self) -> Option<PathBuf> {
+        (self.kind == IsolationKind::Copy)
+            .then(|| self.root.parent().map(|dir| dir.join("base")))
+            .flatten()
+    }
 }
 
 /// Reads the record of `dir`, or `None` when `dir` holds no isolated workspace.
@@ -87,15 +94,148 @@ pub(in crate::kernel) fn refuse_overlap(data: &Path, source: &Path) -> Result<()
     Ok(())
 }
 
+const GIT_ENV_REMOVE: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_PREFIX",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_EXEC_PATH",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+];
+
+fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|win| win.eq_ignore_ascii_case(needle))
+}
+
+fn clear_git_config_env(cmd: &mut Command) {
+    for var in GIT_ENV_REMOVE {
+        cmd.env_remove(var);
+    }
+    for (key, _) in std::env::vars_os() {
+        if let Some(name) = key.to_str()
+            && (name.starts_with("GIT_CONFIG_KEY_") || name.starts_with("GIT_CONFIG_VALUE_"))
+        {
+            cmd.env_remove(&key);
+        }
+    }
+}
+
+/// Finds the verified workspace repository top and its sandbox-writable local config files.
+fn find_verified_repo(dir: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
+    let canon = dir.canonicalize().ok()?;
+    for ancestor in canon.ancestors() {
+        let dot_git = ancestor.join(".git");
+        let Ok(meta) = fs::metadata(&dot_git) else {
+            continue;
+        };
+        let real_git = dot_git.canonicalize().unwrap_or(dot_git);
+        if meta.is_dir() {
+            return Some((ancestor.to_owned(), vec![real_git.join("config")]));
+        }
+        if meta.is_file() {
+            if let Some(admin) = admin_of(ancestor) {
+                let mut files = vec![admin.join("config"), admin.join("config.worktree")];
+                if let Ok(common_text) = fs::read_to_string(admin.join("commondir")) {
+                    let common = normalize(&admin.join(common_text.trim()));
+                    files.push(common.join("config"));
+                }
+                return Some((ancestor.to_owned(), files));
+            }
+        }
+        break;
+    }
+    None
+}
+
+/// Scans only repository-local config (with `--local --includes`, ignoring global/system config)
+/// for `filter.*` / `diff.*` drivers and returns `(key, value)` pairs to neutralize them via
+/// `GIT_CONFIG_COUNT`/`KEY_n`/`VALUE_n` (immune to `=` inside subsection names).
+fn neutralize_local_drivers(dir: &Path, config_files: &[PathBuf]) -> Vec<(String, String)> {
+    let mut needs_scan = false;
+    for path in config_files {
+        if let Ok(bytes) = fs::read(path)
+            && (contains_ascii_case_insensitive(&bytes, b"filter")
+                || contains_ascii_case_insensitive(&bytes, b"diff")
+                || contains_ascii_case_insensitive(&bytes, b"include"))
+        {
+            needs_scan = true;
+            break;
+        }
+    }
+    if !needs_scan {
+        return Vec::new();
+    }
+    let mut probe = Command::new("git");
+    probe
+        .arg("--no-pager")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "config",
+            "--includes",
+            "--name-only",
+            "-z",
+            "--get-regexp",
+            r"^(filter\..*\.(clean|smudge|process|required)|diff\..*\.(command|textconv))$",
+        ])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    clear_git_config_env(&mut probe);
+    let Ok(out) = probe.output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let mut overrides = Vec::new();
+    for key in fields(&out.stdout) {
+        let value = if key.ends_with(".required") {
+            "false".to_owned()
+        } else {
+            String::new()
+        };
+        overrides.push((key, value));
+    }
+    overrides
+}
+
 fn git(dir: &Path) -> Command {
+    let verified = find_verified_repo(dir);
     let mut cmd = Command::new("git");
     cmd.current_dir(dir)
         .args([
+            "--no-pager",
             "--literal-pathspecs",
             "-c",
             "core.hooksPath=/dev/null",
             "-c",
             "core.fsmonitor=false",
+            "-c",
+            "core.pager=cat",
+            "-c",
+            "core.editor=false",
+            "-c",
+            "core.sshCommand=false",
+            "-c",
+            "core.gitProxy=none",
+            "-c",
+            "protocol.allow=never",
             "-c",
             "core.quotePath=false",
             "-c",
@@ -110,17 +250,17 @@ fn git(dir: &Path) -> Command {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null());
-    for var in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_COMMON_DIR",
-        "GIT_PREFIX",
-        "GIT_CEILING_DIRECTORIES",
-    ] {
-        cmd.env_remove(var);
+    clear_git_config_env(&mut cmd);
+    if let Some((verified_top, config_files)) = &verified {
+        cmd.env("GIT_WORK_TREE", verified_top);
+        let overrides = neutralize_local_drivers(dir, config_files);
+        if !overrides.is_empty() {
+            cmd.env("GIT_CONFIG_COUNT", overrides.len().to_string());
+            for (idx, (key, value)) in overrides.into_iter().enumerate() {
+                cmd.env(format!("GIT_CONFIG_KEY_{idx}"), key);
+                cmd.env(format!("GIT_CONFIG_VALUE_{idx}"), value);
+            }
+        }
     }
     cmd
 }
@@ -655,6 +795,8 @@ fn changes(root: &Path, rev: &str) -> Result<Vec<(String, GitFileStatus)>, Kerne
             "--name-status",
             "-z",
             "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
             "--relative",
             "--ignore-submodules=all",
             rev,
@@ -707,6 +849,8 @@ pub(in crate::kernel) fn workspace_diff(
     let counts = numstat(&root, &rev)?;
     let mut view = GitDiffView {
         git: true,
+        has_baseline: true,
+        workspace_busy: false,
         base,
         files: Vec::new(),
         truncated: false,
@@ -720,6 +864,7 @@ pub(in crate::kernel) fn workspace_diff(
             removed: 0,
             binary: false,
             truncated: false,
+            can_revert: false,
             hunks: Vec::new(),
         };
         if status == GitFileStatus::Untracked {
@@ -741,6 +886,7 @@ pub(in crate::kernel) fn workspace_diff(
                 tracked_file(&root, &rev, &mut file, &mut budget)?;
             }
         }
+        finalize_can_revert(&mut file);
         view.truncated |= file.truncated;
         view.files.push(file);
     }
@@ -757,6 +903,8 @@ fn numstat(root: &Path, rev: &str) -> Result<Counts, KernelError> {
             "--numstat",
             "-z",
             "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
             "--relative",
             "--ignore-submodules=all",
             rev,
@@ -847,8 +995,15 @@ fn parse_hunks<'a>(
                 old_lines,
                 new_start,
                 new_lines,
+                can_revert: false,
                 lines: Vec::new(),
             });
+            continue;
+        }
+        if body.starts_with("\\ ") {
+            if let Some(last) = file.hunks.last_mut().and_then(|h| h.lines.last_mut()) {
+                last.no_newline = true;
+            }
             continue;
         }
         let (kind, text) = match body.as_bytes().first() {
@@ -883,6 +1038,7 @@ fn parse_hunks<'a>(
             old_line,
             new_line,
             text: text.to_owned(),
+            no_newline: false,
         });
     }
 }
@@ -939,8 +1095,14 @@ fn untracked_file(
         return Ok(true);
     }
     let mark = format!("@@ -0,0 +1,{} @@\n", lines.len());
-    let added = lines.iter().map(|line| format!("+{line}"));
-    let all: Vec<String> = std::iter::once(mark).chain(added).collect();
+    let mut all: Vec<String> = Vec::with_capacity(lines.len() + 2);
+    all.push(mark);
+    for line in &lines {
+        all.push(format!("+{line}"));
+    }
+    if lines.last().is_some_and(|line| !line.ends_with('\n')) {
+        all.push("\\ No newline at end of file\n".to_owned());
+    }
     parse_hunks(all.iter().map(String::as_str), file, budget);
     if *budget == 0 && file.hunks.is_empty() {
         file.truncated = true;
@@ -1297,6 +1459,557 @@ fn failing_path(line: &str, files: &[String], prefix: &str) -> Option<String> {
             rest.starts_with(&format!("{full}:")) || rest.starts_with(&format!("{file}:"))
         })
         .cloned()
+}
+
+fn hunk_is_complete(hunk: &GitDiffHunk) -> bool {
+    let (mut context, mut removed, mut added) = (0u64, 0u64, 0u64);
+    for line in &hunk.lines {
+        match line.kind {
+            GitLineKind::Context => context += 1,
+            GitLineKind::Removed => removed += 1,
+            GitLineKind::Added => added += 1,
+        }
+    }
+    context + removed == hunk.old_lines && context + added == hunk.new_lines && added + removed > 0
+}
+
+fn finalize_can_revert(file: &mut GitFileDiff) {
+    file.can_revert = true;
+    for hunk in &mut file.hunks {
+        hunk.can_revert = !file.truncated && hunk_is_complete(hunk);
+    }
+}
+
+/// The changes of a non-Git `IsolationKind::Copy` workspace at `root_dir` against its `base_dir`
+/// copy, sharing the `FILE_LINES` and `VIEW_BYTES` budgets of `workspace_diff`.
+pub(in crate::kernel) fn copy_diff(
+    base_dir: &Path,
+    root_dir: &Path,
+) -> Result<GitDiffView, KernelError> {
+    use std::collections::BTreeMap;
+
+    use super::team::copies::{self, Content};
+
+    let base_dir = base_dir.canonicalize()?;
+    let root_dir = root_dir.canonicalize()?;
+    let mut base_entries = BTreeMap::new();
+    let mut root_entries = BTreeMap::new();
+    copies::entries(&base_dir, "", &mut base_entries)?;
+    copies::entries(&root_dir, "", &mut root_entries)?;
+    let mut paths: Vec<&String> = base_entries.keys().chain(root_entries.keys()).collect();
+    paths.sort();
+    paths.dedup();
+
+    let mut view = GitDiffView {
+        git: false,
+        has_baseline: true,
+        workspace_busy: false,
+        base: None,
+        files: Vec::new(),
+        truncated: false,
+    };
+    let mut budget = VIEW_BYTES;
+    for path in paths {
+        if !safe_rel(path) {
+            continue;
+        }
+        let old = base_entries.get(path);
+        let new = root_entries.get(path);
+        let same_content = match (old, new) {
+            (Some(old), Some(new)) => copies::same_bytes(old, new)?,
+            _ => false,
+        };
+        if same_content && old.map(|e| e.mode) == new.map(|e| e.mode) {
+            continue;
+        }
+        let status = match (old, new) {
+            (None, Some(_)) => GitFileStatus::Added,
+            (Some(_), None) => GitFileStatus::Deleted,
+            (Some(old), Some(new)) if (old.mode == "120000") != (new.mode == "120000") => {
+                GitFileStatus::TypeChanged
+            }
+            _ => GitFileStatus::Modified,
+        };
+        let mut file = GitFileDiff {
+            path: path.clone(),
+            status,
+            added: 0,
+            removed: 0,
+            binary: false,
+            truncated: false,
+            can_revert: false,
+            hunks: Vec::new(),
+        };
+        let both_empty = old.map_or(0, |e| e.len) == 0 && new.map_or(0, |e| e.len) == 0;
+        if !same_content && !both_empty {
+            let (Some(before), Some(after)) = (copies::text(old)?, copies::text(new)?) else {
+                file.binary = true;
+                finalize_can_revert(&mut file);
+                view.files.push(file);
+                continue;
+            };
+            if budget == 0 {
+                file.truncated = true;
+                finalize_can_revert(&mut file);
+                view.truncated = true;
+                view.files.push(file);
+                continue;
+            }
+            let both_files_or_absent = old.is_none_or(|e| matches!(e.content, Content::File(_)))
+                && new.is_none_or(|e| matches!(e.content, Content::File(_)));
+            let hunk_text = if both_files_or_absent {
+                let old_path = match old {
+                    Some(entry) => match &entry.content {
+                        Content::File(path) => path.as_path(),
+                        Content::Link(_) => unreachable!(),
+                    },
+                    None => Path::new("/dev/null"),
+                };
+                let new_path = match new {
+                    Some(entry) => match &entry.content {
+                        Content::File(path) => path.as_path(),
+                        Content::Link(_) => unreachable!(),
+                    },
+                    None => Path::new("/dev/null"),
+                };
+                let out = output(
+                    git(&root_dir)
+                        .args([
+                            "diff",
+                            "--no-index",
+                            "--no-color",
+                            "--no-ext-diff",
+                            "--no-textconv",
+                            "--unified=3",
+                            "--",
+                        ])
+                        .arg(old_path)
+                        .arg(new_path),
+                    None,
+                )?;
+                if !out.status.code().is_some_and(|code| code == 0 || code == 1) {
+                    return Err(failed("diff --no-index", &out.stderr));
+                }
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            } else {
+                let mut patch = String::new();
+                copies::hunk(&mut patch, &before, &after);
+                patch
+            };
+            let mut lines = hunk_text.split_inclusive('\n');
+            let mut first = None;
+            for line in lines.by_ref() {
+                if line.starts_with("@@") {
+                    first = Some(line);
+                    break;
+                }
+            }
+            if let Some(first) = first {
+                let collected: Vec<&str> = std::iter::once(first).chain(lines).collect();
+                for line in &collected {
+                    if line.starts_with("@@") || line.starts_with("\\ ") {
+                        continue;
+                    }
+                    match line.as_bytes().first() {
+                        Some(b'+') => file.added += 1,
+                        Some(b'-') => file.removed += 1,
+                        _ => {}
+                    }
+                }
+                parse_hunks(collected.into_iter(), &mut file, &mut budget);
+            }
+        }
+        finalize_can_revert(&mut file);
+        view.truncated |= file.truncated;
+        view.files.push(file);
+    }
+    Ok(view)
+}
+
+fn path_touches_git_dir(
+    candidate: &Path,
+    canonical_root: &Path,
+    dot_git: &Path,
+    canon_dot_git: Option<&Path>,
+    worktree_admin: Option<&Path>,
+) -> bool {
+    if candidate == dot_git || candidate.starts_with(dot_git) {
+        return true;
+    }
+    if canon_dot_git.is_some_and(|g| candidate == g || candidate.starts_with(g)) {
+        return true;
+    }
+    if worktree_admin.is_some_and(|a| candidate == a || candidate.starts_with(a)) {
+        return true;
+    }
+    if let Ok(rel) = candidate.strip_prefix(canonical_root) {
+        for part in rel.components() {
+            if let Component::Normal(name) = part
+                && name
+                    .to_str()
+                    .is_none_or(|text| text.eq_ignore_ascii_case(".git"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Validates that `rel` is a strict normalized relative path inside `root` and outside `.git`
+/// (including case-insensitive `.GIT` and symlinks pointing into `.git` or a worktree admin dir).
+/// Returns `(canonical_rel, target_path)`.
+pub(in crate::kernel) fn validate_revert_path(
+    root: &Path,
+    rel: &str,
+) -> Result<(String, PathBuf), KernelError> {
+    if rel.is_empty()
+        || rel
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || matches!(b, b'\t' | b'"' | b'\\'))
+    {
+        return Err(KernelError::Invalid(format!("unsafe path {rel}")));
+    }
+    let mut parts = Vec::new();
+    for part in Path::new(rel).components() {
+        match part {
+            Component::Normal(name) => {
+                let Some(text) = name.to_str() else {
+                    return Err(KernelError::Invalid("path is not UTF-8".to_owned()));
+                };
+                if text.eq_ignore_ascii_case(".git") {
+                    return Err(KernelError::Invalid(
+                        "cannot revert files inside .git".to_owned(),
+                    ));
+                }
+                parts.push(text);
+            }
+            _ => {
+                return Err(KernelError::Invalid(format!("unsafe path {rel}")));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(KernelError::Invalid(format!("unsafe path {rel}")));
+    }
+    let canon_rel = parts.join("/");
+    if canon_rel != rel {
+        return Err(KernelError::Invalid(format!("non-canonical path {rel}")));
+    }
+    let canonical_root = root.canonicalize()?;
+    if !stays_inside(&canonical_root, &canon_rel) {
+        return Err(KernelError::Invalid(format!(
+            "path escapes workspace: {canon_rel}"
+        )));
+    }
+    let dot_git = canonical_root.join(".git");
+    let canon_dot_git = dot_git.canonicalize().ok();
+    let worktree_admin = admin_of(&canonical_root).and_then(|p| p.canonicalize().ok());
+    let mut cur = canonical_root.clone();
+    for (idx, part) in parts.iter().enumerate() {
+        cur.push(part);
+        let is_last = idx + 1 == parts.len();
+        if let Ok(real) = cur.canonicalize() {
+            if !is_last && !real.starts_with(&canonical_root) {
+                return Err(KernelError::Invalid(format!(
+                    "path escapes workspace: {canon_rel}"
+                )));
+            }
+            if path_touches_git_dir(
+                &real,
+                &canonical_root,
+                &dot_git,
+                canon_dot_git.as_deref(),
+                worktree_admin.as_deref(),
+            ) {
+                return Err(KernelError::Invalid(
+                    "cannot revert files inside .git".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok((canon_rel, canonical_root.join(parts.join("/"))))
+}
+
+/// Checks whether `canon_rel` exists in the Git baseline (`base` or `HEAD`).
+/// Returns `Err(no_baseline)` when `root` is not inside a Git repository.
+pub(in crate::kernel) fn file_in_git_baseline(
+    root: &Path,
+    base: Option<&str>,
+    canon_rel: &str,
+) -> Result<bool, KernelError> {
+    let Some(repo) = repo_of(root) else {
+        return Err(KernelError::Rejected {
+            code: "no_baseline",
+            message: "workspace has no baseline to revert against",
+        });
+    };
+    let (rev, _) = base_of(root, base)?;
+    let repo_rel = format!("{}{}", repo.prefix, canon_rel);
+    Ok(output(
+        git(&repo.top).args(["cat-file", "-e", &format!("{rev}:{repo_rel}")]),
+        None,
+    )?
+    .status
+    .success())
+}
+
+/// Atomically reverts one exact hunk in `root` using `git apply --reverse --numstat` and
+/// `git apply --reverse --check` before writing.
+pub(in crate::kernel) fn revert_hunk(
+    root: &Path,
+    path: &str,
+    hunk: &GitDiffHunk,
+    in_base: bool,
+) -> Result<(), KernelError> {
+    let (canon_rel, target) = validate_revert_path(root, path)?;
+    let on_disk = match fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(KernelError::Invalid(
+                    "cannot revert a hunk on a symbolic link".to_owned(),
+                ));
+            }
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err.into()),
+    };
+    for line in &hunk.lines {
+        if line.text.contains(['\n', '\r', '\0']) {
+            return Err(KernelError::Invalid(
+                "hunk line text must not contain control newlines".to_owned(),
+            ));
+        }
+    }
+    if !hunk_is_complete(hunk) {
+        return Err(KernelError::Rejected {
+            code: "hunk_truncated",
+            message: "hunk is incomplete or truncated and cannot be reverted",
+        });
+    }
+    let old_header = if in_base {
+        format!("a/{canon_rel}")
+    } else {
+        "/dev/null".to_owned()
+    };
+    let new_header = if on_disk {
+        format!("b/{canon_rel}")
+    } else {
+        "/dev/null".to_owned()
+    };
+    let mut patch = format!(
+        "--- {old_header}\n+++ {new_header}\n@@ -{},{} +{},{} @@\n",
+        hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
+    );
+    for line in &hunk.lines {
+        let prefix = match line.kind {
+            GitLineKind::Context => ' ',
+            GitLineKind::Removed => '-',
+            GitLineKind::Added => '+',
+        };
+        patch.push(prefix);
+        patch.push_str(&line.text);
+        patch.push('\n');
+        if line.no_newline {
+            patch.push_str("\\ No newline at end of file\n");
+        }
+    }
+    let repo = repo_of(root);
+    let prefix = repo.as_ref().map_or("", |repo| repo.prefix.as_str());
+    let (cwd, directory) = match &repo {
+        Some(repo) if !repo.prefix.is_empty() => (
+            repo.top.clone(),
+            Some(format!("--directory={}", repo.prefix)),
+        ),
+        Some(repo) => (repo.top.clone(), None),
+        None => (root.to_owned(), None),
+    };
+    let apply = |extra: &[&str]| {
+        let mut cmd = git(&cwd);
+        cmd.args([
+            "apply",
+            "--reverse",
+            "--unidiff-zero",
+            "--whitespace=nowarn",
+            "-C3",
+        ])
+        .args(extra);
+        if let Some(directory) = &directory {
+            cmd.arg(directory);
+        }
+        cmd
+    };
+    let listed = output(&mut apply(&["--numstat", "-z"]), Some(patch.as_bytes()))?;
+    if !listed.status.success() {
+        return Err(KernelError::Rejected {
+            code: "hunk_conflict",
+            message: "hunk patch is not valid for the target path",
+        });
+    }
+    let mut touched = Vec::new();
+    for field in fields(&listed.stdout) {
+        let touched_path = match field.splitn(3, '\t').nth(2) {
+            Some(p) => p.to_owned(),
+            None => field,
+        };
+        let touched_path = touched_path
+            .strip_prefix(prefix)
+            .unwrap_or(&touched_path)
+            .to_owned();
+        if !touched_path.is_empty() {
+            touched.push(touched_path);
+        }
+    }
+    if touched.len() != 1 || touched[0] != canon_rel {
+        return Err(KernelError::Rejected {
+            code: "hunk_conflict",
+            message: "hunk patch does not target the single requested file",
+        });
+    }
+    let checked = output(&mut apply(&["--check"]), Some(patch.as_bytes()))?;
+    if !checked.status.success() {
+        return Err(KernelError::Rejected {
+            code: "hunk_conflict",
+            message: "hunk no longer matches the file on disk",
+        });
+    }
+    let applied = output(&mut apply(&[]), Some(patch.as_bytes()))?;
+    if !applied.status.success() {
+        return Err(KernelError::Rejected {
+            code: "hunk_conflict",
+            message: "hunk could not be reverted cleanly",
+        });
+    }
+    Ok(())
+}
+
+/// Reverts one file in a Git repository or worktree to `base` (or `HEAD`), or deletes it if it
+/// does not exist in the baseline. Never removes a non-empty directory.
+pub(in crate::kernel) fn revert_file_git(
+    root: &Path,
+    base: Option<&str>,
+    path: &str,
+) -> Result<(), KernelError> {
+    let (canon_rel, target) = validate_revert_path(root, path)?;
+    let Some(repo) = repo_of(root) else {
+        return Err(KernelError::Rejected {
+            code: "no_baseline",
+            message: "workspace has no baseline to revert against",
+        });
+    };
+    let (rev, _) = base_of(root, base)?;
+    let repo_rel = format!("{}{}", repo.prefix, canon_rel);
+    let in_base = output(
+        git(&repo.top).args(["cat-file", "-e", &format!("{rev}:{repo_rel}")]),
+        None,
+    )?
+    .status
+    .success();
+    if in_base {
+        if let Ok(meta) = fs::symlink_metadata(&target)
+            && meta.is_dir()
+        {
+            if fs::read_dir(&target)?.next().is_some() {
+                return Err(KernelError::Rejected {
+                    code: "path_is_directory",
+                    message: "cannot revert file because a non-empty directory occupies that path",
+                });
+            }
+            fs::remove_dir(&target)?;
+        }
+        run(
+            git(root).args(["checkout", &rev, "--", &canon_rel]),
+            "checkout",
+            None,
+        )?;
+    } else {
+        if let Ok(meta) = fs::symlink_metadata(&target)
+            && meta.is_dir()
+        {
+            return Err(KernelError::Rejected {
+                code: "path_is_directory",
+                message: "cannot revert a directory path",
+            });
+        }
+        let _ = output(
+            git(root).args(["rm", "-f", "--cached", "--ignore-unmatch", "--", &canon_rel]),
+            None,
+        )?;
+        if fs::symlink_metadata(&target).is_ok() {
+            fs::remove_file(&target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Reverts one file in an `IsolationKind::Copy` workspace from `base_dir`, or deletes it if it
+/// does not exist in `base_dir`. Never removes a non-empty directory.
+pub(in crate::kernel) fn revert_file_copy(
+    base_dir: &Path,
+    root: &Path,
+    path: &str,
+) -> Result<(), KernelError> {
+    let (_canon_rel, target) = validate_revert_path(root, path)?;
+    let (_base_rel, base_target) = validate_revert_path(base_dir, path)?;
+    match fs::symlink_metadata(&base_target) {
+        Ok(base_meta) => {
+            if base_meta.is_dir() {
+                return Err(KernelError::Rejected {
+                    code: "path_is_directory",
+                    message: "cannot revert a directory path",
+                });
+            }
+            if let Ok(meta) = fs::symlink_metadata(&target)
+                && meta.is_dir()
+            {
+                if fs::read_dir(&target)?.next().is_some() {
+                    return Err(KernelError::Rejected {
+                        code: "path_is_directory",
+                        message: "cannot revert file because a non-empty directory occupies that path",
+                    });
+                }
+                fs::remove_dir(&target)?;
+            }
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if base_meta.file_type().is_symlink() {
+                if fs::symlink_metadata(&target).is_ok() {
+                    fs::remove_file(&target)?;
+                }
+                link(&fs::read_link(&base_target)?, &target)?;
+            } else if base_meta.is_file() {
+                let parent = target.parent().unwrap_or(root);
+                let tmp = parent.join(format!(".vf-revert-{}.tmp", uuid::Uuid::new_v4()));
+                let copied = (|| -> Result<(), KernelError> {
+                    fs::copy(&base_target, &tmp)?;
+                    fs::set_permissions(&tmp, base_meta.permissions())?;
+                    fs::rename(&tmp, &target)?;
+                    Ok(())
+                })();
+                if copied.is_err() {
+                    let _ = fs::remove_file(&tmp);
+                }
+                copied?;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Ok(meta) = fs::symlink_metadata(&target)
+                && meta.is_dir()
+            {
+                return Err(KernelError::Rejected {
+                    code: "path_is_directory",
+                    message: "cannot revert a directory path",
+                });
+            }
+            if fs::symlink_metadata(&target).is_ok() {
+                fs::remove_file(&target)?;
+            }
+        }
+        Err(err) => return Err(err.into()),
+    }
+    Ok(())
 }
 
 #[cfg(test)]

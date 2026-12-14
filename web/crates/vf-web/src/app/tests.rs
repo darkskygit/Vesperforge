@@ -2646,6 +2646,8 @@ fn diff_line_mention_reads_the_real_git_diff_and_settles_without_repaint() {
     app.set_now_ms(1_000);
     let diff = GitDiffView {
         git: true,
+        has_baseline: true,
+        workspace_busy: false,
         base: Some("dc737b5".to_owned()),
         truncated: false,
         files: vec![
@@ -2656,23 +2658,27 @@ fn diff_line_mention_reads_the_real_git_diff_and_settles_without_repaint() {
                 removed: 1,
                 binary: false,
                 truncated: false,
+                can_revert: true,
                 hunks: vec![GitDiffHunk {
                     old_start: 41,
                     old_lines: 2,
                     new_start: 41,
                     new_lines: 2,
+                    can_revert: true,
                     lines: vec![
                         GitDiffLine {
                             kind: GitLineKind::Removed,
                             old_line: Some(41),
                             new_line: None,
                             text: "old".to_owned(),
+                            no_newline: false,
                         },
                         GitDiffLine {
                             kind: GitLineKind::Added,
                             old_line: None,
                             new_line: Some(42),
                             text: "new".to_owned(),
+                            no_newline: false,
                         },
                     ],
                 }],
@@ -2684,16 +2690,19 @@ fn diff_line_mention_reads_the_real_git_diff_and_settles_without_repaint() {
                 removed: 0,
                 binary: false,
                 truncated: false,
+                can_revert: true,
                 hunks: vec![GitDiffHunk {
                     old_start: 0,
                     old_lines: 0,
                     new_start: 1,
                     new_lines: 1,
+                    can_revert: true,
                     lines: vec![GitDiffLine {
                         kind: GitLineKind::Added,
                         old_line: None,
                         new_line: Some(1),
                         text: "fn x() {}".to_owned(),
+                        no_newline: false,
                     }],
                 }],
             },
@@ -2736,7 +2745,7 @@ fn worktree_launchpad_applies_the_patch_and_archives() {
     }))
     .unwrap_or_else(|e| panic!("bad snapshot: {e}"));
     app.load_path_snapshot(snap);
-    app.set_session_diff("wt-1", GitDiffView { git: true, base: None, files: Vec::new(), truncated: false });
+    app.set_session_diff("wt-1", GitDiffView { git: true, has_baseline: true, workspace_busy: false, base: None, files: Vec::new(), truncated: false });
 
     let frame = app.render_frame(1440.0, 900.0, 1.0);
     assert!(frame.scene.hit_regions.iter().any(|h| h.action == "launchpad:workspace_menu"));
@@ -3048,6 +3057,7 @@ fn changes_drawer_scrolls_three_long_files_with_footers_to_the_bottom() {
                 old_line: None,
                 new_line: Some(i),
                 text: format!("let line_{i} = \"value_{i}\";"),
+                no_newline: false,
             });
         }
         GitFileDiff {
@@ -3057,11 +3067,13 @@ fn changes_drawer_scrolls_three_long_files_with_footers_to_the_bottom() {
             removed: 0,
             binary: false,
             truncated: false,
+            can_revert: true,
             hunks: vec![GitDiffHunk {
                 old_start: 0,
                 old_lines: 0,
                 new_start: 1,
                 new_lines: 20,
+                can_revert: true,
                 lines,
             }],
         }
@@ -3070,6 +3082,8 @@ fn changes_drawer_scrolls_three_long_files_with_footers_to_the_bottom() {
         "rich",
         GitDiffView {
             git: true,
+            has_baseline: true,
+            workspace_busy: false,
             base: Some("dc737b5".to_owned()),
             truncated: false,
             files: vec![
@@ -3129,6 +3143,7 @@ fn member_peek_scrolls_without_lead_changes_and_arms_the_apply_timer() {
             old_line: None,
             new_line: Some(1),
             text: long_line.to_owned(),
+            no_newline: false,
         }];
         for i in 2..=18 {
             lines.push(GitDiffLine {
@@ -3136,6 +3151,7 @@ fn member_peek_scrolls_without_lead_changes_and_arms_the_apply_timer() {
                 old_line: None,
                 new_line: Some(i),
                 text: format!("let m_{i} = {i};"),
+                no_newline: false,
             });
         }
         GitFileDiff {
@@ -3145,11 +3161,13 @@ fn member_peek_scrolls_without_lead_changes_and_arms_the_apply_timer() {
             removed: 0,
             binary: false,
             truncated: false,
+            can_revert: true,
             hunks: vec![GitDiffHunk {
                 old_start: 0,
                 old_lines: 0,
                 new_start: 1,
                 new_lines: 18,
+                can_revert: true,
                 lines,
             }],
         }
@@ -3193,6 +3211,8 @@ fn member_peek_scrolls_without_lead_changes_and_arms_the_apply_timer() {
         None,
         Some(GitDiffView {
             git: true,
+            has_baseline: true,
+            workspace_busy: false,
             base: Some("dc737b5".to_owned()),
             truncated: false,
             files: vec![
