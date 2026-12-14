@@ -70,7 +70,7 @@ void export_deepseek(dsv41::Session& state, const dsv41::Model& model,
     if (static_cast<uint64_t>(state.cursor) != length) {
         throw std::invalid_argument("DeepSeek snapshot length mismatch");
     }
-    if (state.cone.active) {
+    if (anchor && state.cone.active) {
         dsv41::flush_cone_tail(model, state, precision::exact);
     }
     dsv41::prepare_export_eval(state);

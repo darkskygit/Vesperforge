@@ -11,6 +11,7 @@
 #include "deepseek41.hpp"
 #include "deepseek41_reference.hpp"
 #include "flash_mtp.hpp"
+#include "session_snapshot.hpp"
 #include "text_readout.hpp"
 #include "weights_fixture.hpp"
 
@@ -1631,6 +1632,72 @@ void test_gate_b_mini_ced_parity() {
             require_true(mx::array_equal(mx::view(lref[0], mx::uint32),
                                          mx::view(lgot[0], mx::uint32)).item<bool>(),
                          "multi-block DB42/DA42 continuation must match 0-ULP");
+
+            // Non-anchor incremental DB42 block export must preserve DS_CONE without flushing.
+            Session s_cone_exp(cfg);
+            std::vector<Session*> cv{&s_cone_exp};
+            std::vector<std::vector<uint8_t>> inc_blocks;
+            std::vector<uint8_t> inc_anchor;
+            auto sink = [&](bool is_anchor, uint64_t, const std::vector<uint8_t>& rec, uint32_t) -> bool {
+                if (is_anchor) {
+                    inc_anchor = rec;
+                } else {
+                    inc_blocks.push_back(rec);
+                }
+                return true;
+            };
+            auto run_seg = [&](int start, int end) {
+                std::vector<int32_t> seg(p530.begin() + start, p530.begin() + end);
+                std::vector<Array> lg_seg;
+                forward_prefill_cohort(model, cv, {{seg, {}, false, false, false}}, nullptr,
+                                       vf::precision::exact, true, lg_seg);
+            };
+            run_seg(0, 128);
+            run_seg(128, 256);
+            require_true(s_cone_exp.cone.active != nullptr,
+                         "DS_CONE must be active before incremental block 1 export");
+            const std::array<uint64_t, 1> end256{256};
+            vf::snapshot::export_deepseek(s_cone_exp, model, id, 256, end256, false, sink);
+            require_true(s_cone_exp.cone.active != nullptr,
+                         "non-anchor DB42 block export must preserve DS_CONE");
+            require_true(s_cone_exp.cone.skipped_upper_rows > 0,
+                         "DS_CONE must retain skipped_upper_rows across non-anchor export");
+            const uint64_t skipped_at_256 = s_cone_exp.cone.skipped_upper_rows;
+
+            run_seg(256, 384);
+            run_seg(384, 512);
+            const std::array<uint64_t, 1> end512{512};
+            vf::snapshot::export_deepseek(s_cone_exp, model, id, 512, end512, false, sink);
+            require_true(s_cone_exp.cone.active != nullptr,
+                         "second non-anchor DB42 block export must preserve DS_CONE");
+            require_true(s_cone_exp.cone.skipped_upper_rows > skipped_at_256,
+                         "DS_CONE skipped_upper_rows must keep growing across non-anchor exports");
+
+            run_seg(512, 530);
+            vf::snapshot::export_deepseek(s_cone_exp, model, id, 530,
+                                          std::span<const uint64_t>{}, true, sink);
+            require_true(!s_cone_exp.cone.active,
+                         "anchor DA42 export must flush DS_CONE");
+            require_true(inc_blocks.size() == 2 && !inc_anchor.empty(),
+                         "incremental export must produce 2 DB42 blocks and 1 DA42 anchor");
+
+            Session s_cone_restored(cfg);
+            import_snapshot(s_cone_restored, inc_blocks, inc_anchor, id);
+            Session s_cold_ref(cfg);
+            std::vector<Session*> cold_v{&s_cold_ref};
+            std::vector<Array> lg_cold_pre;
+            forward_prefill_cohort(model, cold_v, {{p530, {}, true, false}}, nullptr,
+                                   vf::precision::exact, false, lg_cold_pre);
+            std::vector<Session*> crv{&s_cone_restored};
+            std::vector<Array> l_cold, l_rest;
+            forward_prefill_cohort(model, cold_v, {{tail12, {}, true, true}}, nullptr,
+                                   vf::precision::exact, false, l_cold);
+            forward_prefill_cohort(model, crv, {{tail12, {}, true, true}}, nullptr,
+                                   vf::precision::exact, false, l_rest);
+            mx::eval({l_cold[0], l_rest[0]});
+            require_true(mx::array_equal(mx::view(l_cold[0], mx::uint32),
+                                         mx::view(l_rest[0], mx::uint32)).item<bool>(),
+                         "cone-preserved incremental DB42/DA42 restore must match cold prefill 0-ULP");
         }
 
         // Wrong identity must throw
