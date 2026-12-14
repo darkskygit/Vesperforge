@@ -405,17 +405,12 @@
             "200K",
             "1M"
           ],
-          "fixedInputTokens": {
-            "8K": 7936,
-            "200K": 199744,
-            "1M": 999744
-          },
           "streamTargets": {
             "1": "1M",
             "4": "1M"
           },
           "methodologyNotes": [
-            "Longer transcripts are truncated at the prompt budget without repetition.",
+            "Prompts end at natural conversation boundaries.",
             "Single-stream and concurrent runs use the checkpoint's native NextN speculative head."
           ],
           "readme": {

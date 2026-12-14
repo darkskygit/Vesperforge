@@ -237,8 +237,8 @@ fixed-length prompts. The retained `512K` and `1M` points use 4× YaRN, with
 | GLM-5.3-Flash | SafeTensors | 200K | 4 | oMLX | 1,949.7 | 23.7 (65.6) | 395.3 | 373.9 / 390.0 | 193.1 |
 | DeepSeek-V4.1-Flash | SafeTensors | 200K | 1 | Vesperforge | 1,391.8 | 41.1 (41.2) | 146.6 | 143.5 | 213.0 |
 | DeepSeek-V4.1-Flash | SafeTensors | 200K | 4 | Vesperforge | 1,415.2 | 61.7 (61.7) | 572.8 | 564.6 / 564.6 | 208.7 |
-| Ling-3.2-air | SafeTensors (`FP8`) | 1M | 1 | Vesperforge | 746.8 | 19.0 (19.0) | 1,345.5 | 1,338.8 | 132.7 |
-| Ling-3.2-air | SafeTensors (`FP8`) | 1M | 4 | Vesperforge | 652.0 | 28.1 (28.1) | 6,151.6 | 6,133.6 / 6,133.6 | 152.2 |
+| Ling-3.2-air | SafeTensors (`FP8`) | 1M | 1 | Vesperforge | 772.4 | 41.5 (41.5) | 1,296.6 | 1,293.5 | 134.8 |
+| Ling-3.2-air | SafeTensors (`FP8`) | 1M | 4 | Vesperforge | 771.6 | 48.3 (48.8) | 5,187.1 | 5,176.6 / 5,176.6 | 161.1 |
 | Inkling-2-Mini | SafeTensors (`NVFP4`/`MXFP8`) | 1M | 1 | Vesperforge | 1,103.8 | 14.1 (14.1) | 914.8 | 905.8 | 54.0 |
 | Inkling-2-Mini | SafeTensors (`NVFP4`/`MXFP8`) | 200K | 4 | Vesperforge | 2,983.5 | 74.0 (74.4) | 274.7 | 267.8 / 267.8 | 48.5 |
 | Qwen3.8-27B | SafeTensors | 200K | 1 | Vesperforge | 864.6 | 45.9 (45.9) | 234.0 | 231.3 | 33.6 |

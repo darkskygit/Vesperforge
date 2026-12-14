@@ -107,6 +107,9 @@ default `8K W=1` run recorded `+0.50 MiB` host swap delta.
    distinct session so prefix caching cannot collapse the four prompts into
    one.
 
+   On M5 Ultra, the v0.0.49 `Ling-3.2-air` runs cut prompts at natural
+   conversation boundaries at every stop.
+
    On M5 Ultra, the v0.0.35 `Inkling-2-Mini` `8K` runs at `W=1` and `W=4`
    use the same concatenation and truncation, with 7,936 input tokens and
    128 output tokens per stream. The v0.0.36 `200K` runs end at natural
@@ -367,12 +370,12 @@ recorded version when known.
 
 | Context | W | Engine | TTFT min (s) | TTFT max (s) | Batch E2E (s) | Steady Decode (TG_active) | TG_union | Peak Memory (GiB) |
 | --- | --: | --- | --: | --: | --: | --: | --: | --: |
-| 8K | 1 | Vesperforge | 2.6 | 2.6 | 3.9 | 95.2 | 95.2 | 128.4 |
-| 200K | 1 | Vesperforge | 97.2 | 97.2 | 99.2 | 63.4 | 63.3 | 128.4 |
-| 1M | 1 | Vesperforge | 1,338.8 | 1,338.8 | 1,345.5 | 19.0 | 19.0 | 132.7 |
-| 8K | 4 | Vesperforge | 9.4 | 9.4 | 13.1 | 140.6 | 140.4 | 128.3 |
-| 200K | 4 | Vesperforge | 394.4 | 394.4 | 399.3 | 102.6 | 102.2 | 131.6 |
-| 1M | 4 | Vesperforge | 6,133.6 | 6,133.6 | 6,151.6 | 28.1 | 28.1 | 152.2 |
+| 8K | 1 | Vesperforge | 2.5 | 2.5 | 3.9 | 90.6 | 90.6 | 128.4 |
+| 200K | 1 | Vesperforge | 93.5 | 93.5 | 95.2 | 71.3 | 71.3 | 128.5 |
+| 1M | 1 | Vesperforge | 1,293.5 | 1,293.5 | 1,296.6 | 41.5 | 41.5 | 134.8 |
+| 8K | 4 | Vesperforge | 9.4 | 9.4 | 12.7 | 152.4 | 152.2 | 128.3 |
+| 200K | 4 | Vesperforge | 374.2 | 374.2 | 378.7 | 114.0 | 113.4 | 132.6 |
+| 1M | 4 | Vesperforge | 5,176.6 | 5,176.6 | 5,187.1 | 48.8 | 48.3 | 161.1 |
 
 #### Inkling-2-Mini
 
