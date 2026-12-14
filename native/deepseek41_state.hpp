@@ -14,6 +14,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -328,6 +329,21 @@ struct GlobalKvSlab {
         : main_bytes(mx::zeros({cap_rows, main_stride}, mx::uint8)),
           index_bytes(mx::zeros({cap_rows, index_stride}, mx::uint8)),
           capacity_rows(cap_rows) {}
+
+    GlobalKvSlab(int cap_rows, Array main_in, Array index_in)
+        : main_bytes(std::move(main_in)),
+          index_bytes(std::move(index_in)),
+          capacity_rows(cap_rows) {}
+
+    static std::shared_ptr<GlobalKvSlab> make_uninitialized(int cap_rows, int main_stride, int index_stride) {
+        const size_t m_bytes = static_cast<size_t>(cap_rows) * static_cast<size_t>(main_stride);
+        const size_t i_bytes = static_cast<size_t>(cap_rows) * static_cast<size_t>(index_stride);
+        auto m_buf = mx::allocator::malloc(std::max<size_t>(m_bytes, 1));
+        auto i_buf = mx::allocator::malloc(std::max<size_t>(i_bytes, 1));
+        Array m_arr(std::move(m_buf), {cap_rows, main_stride}, mx::uint8);
+        Array i_arr(std::move(i_buf), {cap_rows, index_stride}, mx::uint8);
+        return std::make_shared<GlobalKvSlab>(cap_rows, std::move(m_arr), std::move(i_arr));
+    }
 };
 
 class PagedGlobalPool {
@@ -412,18 +428,98 @@ public:
         length_ = static_cast<int>(end);
     }
 
-    void append_host_rows(const uint8_t* main_src, const uint8_t* index_src, int count) {
-        if (count <= 0) {
+    // Allocate a direct-write slab sized by `next_capacity(needed)` for snapshot restore.
+    // Buffers are immediately owned by MLX Arrays inside `GlobalKvSlab` (no raw leaks on throw).
+    void allocate_restored_slab(int needed) {
+        if (needed <= 0) {
             return;
+        }
+        if (max_rows_ > 0 && needed > max_rows_) {
+            throw std::length_error("CSA2 global pool restore exceeds session context limit");
+        }
+        const int new_cap = next_capacity(needed);
+        slab_ = GlobalKvSlab::make_uninitialized(new_cap, main_stride_, index_stride_);
+        length_ = 0;
+    }
+
+    // Write planar main and index bytes directly into the restored slab without slice_update.
+    void write_restored_rows(int row_start,
+                             std::span<const uint8_t> main_src,
+                             std::span<const uint8_t> index_src,
+                             int count) {
+        if (row_start < 0 || count < 0) {
+            throw std::invalid_argument("CSA2 global pool restore negative row range");
+        }
+        if (count == 0) {
+            return;
+        }
+        if (!slab_ || row_start + count > slab_->capacity_rows) {
+            throw std::out_of_range("CSA2 global pool restore exceeds slab capacity");
         }
         const size_t m_bytes = static_cast<size_t>(count) * static_cast<size_t>(main_stride_);
         const size_t i_bytes = static_cast<size_t>(count) * static_cast<size_t>(index_stride_);
-        auto m_buf = mx::allocator::malloc(m_bytes);
-        auto i_buf = mx::allocator::malloc(i_bytes);
-        std::memcpy(m_buf.buffer().raw_ptr(), main_src, m_bytes);
-        std::memcpy(i_buf.buffer().raw_ptr(), index_src, i_bytes);
-        append_gpu(Array(std::move(m_buf), {count, main_stride_}, mx::uint8),
-                   Array(std::move(i_buf), {count, index_stride_}, mx::uint8));
+        if (main_src.size() != m_bytes || index_src.size() != i_bytes) {
+            throw std::invalid_argument("CSA2 global pool restore source byte count mismatch");
+        }
+        auto validate = [&](const Array& arr, int stride, const char* which) {
+            if (!arr.is_available()) {
+                throw std::runtime_error(std::string("CSA2 restore slab ") + which + " not available");
+            }
+            if (arr.dtype() != mx::uint8 || !arr.flags().row_contiguous ||
+                arr.ndim() != 2 || arr.shape(0) != slab_->capacity_rows || arr.shape(1) != stride) {
+                throw std::runtime_error(std::string("CSA2 restore slab ") + which + " geometry mismatch");
+            }
+            if (arr.data<uint8_t>() == nullptr) {
+                throw std::runtime_error(std::string("CSA2 restore slab ") + which + " pointer is null");
+            }
+        };
+        validate(slab_->main_bytes, main_stride_, "main");
+        validate(slab_->index_bytes, index_stride_, "index");
+
+        const size_t m_off = static_cast<size_t>(row_start) * static_cast<size_t>(main_stride_);
+        const size_t i_off = static_cast<size_t>(row_start) * static_cast<size_t>(index_stride_);
+        if (m_off + m_bytes > slab_->main_bytes.nbytes() ||
+            i_off + i_bytes > slab_->index_bytes.nbytes()) {
+            throw std::runtime_error("CSA2 global pool restore copy out of bounds");
+        }
+        std::memcpy(slab_->main_bytes.data<uint8_t>() + m_off, main_src.data(), m_bytes);
+        std::memcpy(slab_->index_bytes.data<uint8_t>() + i_off, index_src.data(), i_bytes);
+    }
+
+    // Checked length commit for restored slabs, zero-filling any unwritten capacity tail.
+    void set_restored_rows(int rows) {
+        if (rows < 0 || rows > capacity_rows()) {
+            throw std::out_of_range("CSA2 global pool restored rows exceed capacity");
+        }
+        if (rows > 0 && !slab_) {
+            throw std::runtime_error("CSA2 global pool missing slab for restored rows");
+        }
+        if (slab_ && rows < slab_->capacity_rows) {
+            const size_t tail = static_cast<size_t>(slab_->capacity_rows - rows);
+            const size_t m_off = static_cast<size_t>(rows) * static_cast<size_t>(main_stride_);
+            const size_t m_tail = tail * static_cast<size_t>(main_stride_);
+            const size_t i_off = static_cast<size_t>(rows) * static_cast<size_t>(index_stride_);
+            const size_t i_tail = tail * static_cast<size_t>(index_stride_);
+            if (m_off + m_tail > slab_->main_bytes.nbytes() ||
+                i_off + i_tail > slab_->index_bytes.nbytes()) {
+                throw std::runtime_error("CSA2 global pool tail zero-fill out of bounds");
+            }
+            std::memset(slab_->main_bytes.data<uint8_t>() + m_off, 0, m_tail);
+            std::memset(slab_->index_bytes.data<uint8_t>() + i_off, 0, i_tail);
+        }
+        length_ = rows;
+    }
+
+    void collect_unevaluated_slab_roots(std::vector<Array>& out) const {
+        if (!slab_) {
+            return;
+        }
+        if (!slab_->main_bytes.is_available()) {
+            out.push_back(slab_->main_bytes);
+        }
+        if (!slab_->index_bytes.is_available()) {
+            out.push_back(slab_->index_bytes);
+        }
     }
 
     // O(1) zero-copy GPU slice of rows [0 .. count) (never concatenates pages).
@@ -441,16 +537,47 @@ public:
         return mx::slice(slab_->index_bytes, {0, 0}, {count, index_stride_});
     }
 
-    std::pair<Array, Array> read_range_eval(int row_start, int count) const {
-        if (count <= 0 || !slab_) {
-            return {mx::zeros({0, main_stride_}, mx::uint8), mx::zeros({0, index_stride_}, mx::uint8)};
+    // Copy planar [row_start, row_start + count) main bytes then index bytes directly into `writer`.
+    template <typename WriterT>
+    void copy_planar_rows_into(int row_start, int count, WriterT& writer) const {
+        if (row_start < 0 || count < 0 || row_start + count > length_) {
+            throw std::out_of_range("CSA2 global pool planar read out of range");
         }
-        Array m = mx::contiguous(mx::slice(slab_->main_bytes, {row_start, 0},
-                                           {row_start + count, main_stride_}));
-        Array i = mx::contiguous(mx::slice(slab_->index_bytes, {row_start, 0},
-                                           {row_start + count, index_stride_}));
-        mx::eval({m, i});
-        return {m, i};
+        if (count == 0) {
+            return;
+        }
+        if (!slab_) {
+            throw std::runtime_error("CSA2 global pool slab is null");
+        }
+        std::vector<Array> pending;
+        collect_unevaluated_slab_roots(pending);
+        if (!pending.empty()) {
+            mx::eval(pending);
+        }
+        auto validate = [&](const Array& arr, int stride, const char* which) {
+            const size_t expected_bytes =
+                static_cast<size_t>(slab_->capacity_rows) * static_cast<size_t>(stride);
+            if (!arr.is_available()) {
+                throw std::runtime_error(std::string("CSA2 export slab ") + which + " not evaluated");
+            }
+            if (arr.dtype() != mx::uint8 || !arr.flags().row_contiguous ||
+                arr.ndim() != 2 || arr.shape(0) != slab_->capacity_rows ||
+                arr.shape(1) != stride || arr.nbytes() != expected_bytes) {
+                throw std::runtime_error(std::string("CSA2 export slab ") + which + " geometry mismatch");
+            }
+            if (arr.template data<uint8_t>() == nullptr) {
+                throw std::runtime_error(std::string("CSA2 export slab ") + which + " pointer is null");
+            }
+        };
+        validate(slab_->main_bytes, main_stride_, "main");
+        validate(slab_->index_bytes, index_stride_, "index");
+
+        const size_t m_off = static_cast<size_t>(row_start) * static_cast<size_t>(main_stride_);
+        const size_t m_bytes = static_cast<size_t>(count) * static_cast<size_t>(main_stride_);
+        const size_t i_off = static_cast<size_t>(row_start) * static_cast<size_t>(index_stride_);
+        const size_t i_bytes = static_cast<size_t>(count) * static_cast<size_t>(index_stride_);
+        writer.bytes(slab_->main_bytes.template data<uint8_t>() + m_off, m_bytes);
+        writer.bytes(slab_->index_bytes.template data<uint8_t>() + i_off, i_bytes);
     }
 
     // O(1) zero-copy truncation: lowers logical length only, leaving GPU slab intact.

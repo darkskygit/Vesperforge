@@ -1,7 +1,12 @@
 #pragma once
 
-// Versioned attention-block (256-token CSA2 compressed bytes) and anchor snapshot
-// serialization for GPU-paged DeepSeek-V4.1 sessions with staged-atomic import.
+// Versioned planar attention-block (DB42) and anchor (DA42) snapshot serialization
+// for GPU-paged DeepSeek-V4.1 sessions with direct-slab atomic import.
+//
+// Both 256-token blocks (DB42) and anchor tail rows (DA42) store each owner's
+// CSA2 global KV rows in planar layout: the entire main plane (count * main_stride)
+// followed by the entire index plane (count * index_stride). Payload integrity is
+// verified by outer ContextStore SHA-256.
 
 #include "deepseek41_state.hpp"
 
@@ -15,8 +20,8 @@
 namespace vf::dsv41 {
 
 inline constexpr int kSnapshotBlockTokens = 256;
-inline constexpr uint32_t kBlockMagic = 0x31344244u;   // "DB41"
-inline constexpr uint32_t kAnchorMagic = 0x31344144u;  // "DA41"
+inline constexpr uint32_t kBlockMagic = 0x32344244u;   // "DB42"
+inline constexpr uint32_t kAnchorMagic = 0x32344144u;  // "DA42"
 inline constexpr uint32_t kSnapshotVersion = 1;
 
 struct SnapshotIdentity {
@@ -41,6 +46,7 @@ inline uint64_t fnv1a_64(const uint8_t* data, size_t len) {
 
 class Writer {
 public:
+    void reserve(size_t n) { buf_.reserve(n); }
     void u8(uint8_t v) { buf_.push_back(v); }
     void u32(uint32_t v) { append_pod(v); }
     void i32(int32_t v) { append_pod(v); }
@@ -48,9 +54,7 @@ public:
     void f32(float v) { append_pod(v); }
     void bytes(const uint8_t* p, size_t n) {
         if (n > 0) {
-            const size_t off = buf_.size();
-            buf_.resize(off + n);
-            std::memcpy(buf_.data() + off, p, n);
+            buf_.insert(buf_.end(), p, p + n);
         }
     }
 
@@ -61,18 +65,13 @@ public:
         u32(id.format_version);
     }
 
-    std::vector<uint8_t> finish_with_checksum() {
-        const uint64_t csum = fnv1a_64(buf_.data(), buf_.size());
-        u64(csum);
-        return std::move(buf_);
-    }
+    std::vector<uint8_t> finish() { return std::move(buf_); }
 
 private:
     template <typename T>
     void append_pod(T v) {
-        const size_t off = buf_.size();
-        buf_.resize(off + sizeof(T));
-        std::memcpy(buf_.data() + off, &v, sizeof(T));
+        const auto* raw = reinterpret_cast<const uint8_t*>(&v);
+        buf_.insert(buf_.end(), raw, raw + sizeof(T));
     }
 
     std::vector<uint8_t> buf_;
@@ -80,19 +79,7 @@ private:
 
 class Reader {
 public:
-    explicit Reader(std::span<const uint8_t> data) : data_(data) {
-        if (data_.size() < sizeof(uint64_t)) {
-            throw std::invalid_argument("deepseek41 snapshot: truncated record");
-        }
-        const size_t payload_len = data_.size() - sizeof(uint64_t);
-        uint64_t stored = 0;
-        std::memcpy(&stored, data_.data() + payload_len, sizeof(uint64_t));
-        const uint64_t computed = fnv1a_64(data_.data(), payload_len);
-        if (stored != computed) {
-            throw std::invalid_argument("deepseek41 snapshot: checksum mismatch");
-        }
-        payload_end_ = payload_len;
-    }
+    explicit Reader(std::span<const uint8_t> data) : data_(data), payload_end_(data.size()) {}
 
     uint8_t u8() { return read_pod<uint8_t>(); }
     uint32_t u32() { return read_pod<uint32_t>(); }
@@ -166,14 +153,34 @@ inline uint64_t config_digest(const Config& cfg) {
         w.i32(s);
         w.i32(cfg.compress_ratio(s));
     }
-    auto bytes = w.finish_with_checksum();
+    auto bytes = w.finish();
     return detail::fnv1a_64(bytes.data(), bytes.size());
+}
+
+// Batch-evaluate any unevaluated global KV slabs once before exporting blocks or anchor.
+inline void prepare_export_eval(const Session& session) {
+    std::vector<Array> roots;
+    roots.reserve(session.global_pools.size() * 2);
+    for (const auto& pool : session.global_pools) {
+        pool.collect_unevaluated_slab_roots(roots);
+    }
+    if (!roots.empty()) {
+        mx::eval(roots);
+    }
 }
 
 inline std::vector<uint8_t> export_block(const Session& session,
                                          const SnapshotIdentity& identity, int tok_end) {
     const int tok_start = tok_end - kSnapshotBlockTokens;
+    constexpr size_t kBlockHeaderBytes = 4u + 4u + 24u + 4u + 4u + 4u;
+    size_t exact_bytes = kBlockHeaderBytes;
+    for (const auto& pool : session.global_pools) {
+        const size_t count = static_cast<size_t>((tok_end - tok_start) / pool.ratio());
+        exact_bytes += 16u + count * static_cast<size_t>(pool.main_stride() + pool.index_stride());
+    }
+
     detail::Writer w;
+    w.reserve(exact_bytes);
     w.u32(kBlockMagic);
     w.u32(kSnapshotVersion);
     w.write_identity(identity);
@@ -185,25 +192,18 @@ inline std::vector<uint8_t> export_block(const Session& session,
         const int ratio = pool.ratio();
         const int row_start = tok_start / ratio;
         const int count = (tok_end - tok_start) / ratio;
-        auto [m_arr, i_arr] = pool.read_range_eval(row_start, count);
-        const auto* m_ptr = m_arr.data<uint8_t>();
-        const auto* i_ptr = i_arr.data<uint8_t>();
         w.i32(ratio);
         w.i32(count);
         w.i32(pool.main_stride());
         w.i32(pool.index_stride());
-        for (int r = 0; r < count; ++r) {
-            w.bytes(m_ptr + static_cast<size_t>(r) * pool.main_stride(),
-                    static_cast<size_t>(pool.main_stride()));
-            w.bytes(i_ptr + static_cast<size_t>(r) * pool.index_stride(),
-                    static_cast<size_t>(pool.index_stride()));
-        }
+        pool.copy_planar_rows_into(row_start, count, w);
     }
-    return w.finish_with_checksum();
+    return w.finish();
 }
 
 inline std::vector<std::vector<uint8_t>> export_blocks(const Session& session,
                                                        const SnapshotIdentity& identity) {
+    prepare_export_eval(session);
     const int count = session.cursor / kSnapshotBlockTokens;
     std::vector<std::vector<uint8_t>> blocks;
     blocks.reserve(static_cast<size_t>(count));
@@ -218,13 +218,38 @@ inline std::vector<uint8_t> export_anchor(const Session& session,
     if (session.cone.active) {
         throw std::logic_error("flush the DeepSeek cone before exporting an anchor");
     }
+    prepare_export_eval(session);
+    const int block_end_tokens = (session.cursor / kSnapshotBlockTokens) * kSnapshotBlockTokens;
+
+    size_t exact_bytes = (4u + 4u + 24u + 4u) + 4u;
+    for (size_t i = 0; i < session.global_pools.size(); ++i) {
+        const auto& pool = session.global_pools[i];
+        const int tail_rows = pool.length() - (block_end_tokens / pool.ratio());
+        exact_bytes += 20u;
+        if (tail_rows > 0) {
+            exact_bytes += static_cast<size_t>(tail_rows) *
+                           static_cast<size_t>(pool.main_stride() + pool.index_stride());
+        }
+        const auto& pend = session.ratio2_pending[i];
+        exact_bytes += 1u + 4u + 8u;
+        if (pend.has_pending && pend.kv_f32 && pend.score_f32) {
+            exact_bytes += (pend.kv_f32->size() + pend.score_f32->size()) * sizeof(float);
+        }
+    }
+    exact_bytes += 4u;
+    for (const auto& ring : session.swa_rings) {
+        const int valid = std::min(ring.length(), ring.window_size());
+        exact_bytes += 12u + static_cast<size_t>(valid) * static_cast<size_t>(ring.stride());
+    }
+    exact_bytes += static_cast<size_t>(kEngramHistoryLen) * 5u + 16u;
+
     detail::Writer w;
+    w.reserve(exact_bytes);
     w.u32(kAnchorMagic);
     w.u32(kSnapshotVersion);
     w.write_identity(identity);
     w.i32(session.cursor);
 
-    const int block_end_tokens = (session.cursor / kSnapshotBlockTokens) * kSnapshotBlockTokens;
     w.u32(static_cast<uint32_t>(session.global_pools.size()));
     for (size_t i = 0; i < session.global_pools.size(); ++i) {
         const auto& pool = session.global_pools[i];
@@ -238,15 +263,7 @@ inline std::vector<uint8_t> export_anchor(const Session& session,
         w.i32(pool.main_stride());
         w.i32(pool.index_stride());
         if (tail_rows > 0) {
-            auto [m_arr, i_arr] = pool.read_range_eval(tail_start, tail_rows);
-            const auto* m_ptr = m_arr.data<uint8_t>();
-            const auto* i_ptr = i_arr.data<uint8_t>();
-            for (int r = 0; r < tail_rows; ++r) {
-                w.bytes(m_ptr + static_cast<size_t>(r) * pool.main_stride(),
-                        static_cast<size_t>(pool.main_stride()));
-                w.bytes(i_ptr + static_cast<size_t>(r) * pool.index_stride(),
-                        static_cast<size_t>(pool.index_stride()));
-            }
+            pool.copy_planar_rows_into(tail_start, tail_rows, w);
         }
 
         const auto& pend = session.ratio2_pending[i];
@@ -259,9 +276,9 @@ inline std::vector<uint8_t> export_anchor(const Session& session,
             const uint32_t kv_len = static_cast<uint32_t>(kv_c.size());
             const uint32_t sc_len = static_cast<uint32_t>(sc_c.size());
             w.u32(kv_len);
-            for (uint32_t j = 0; j < kv_len; ++j) w.f32(kv_c.data<float>()[j]);
+            w.bytes(reinterpret_cast<const uint8_t*>(kv_c.data<float>()), kv_len * sizeof(float));
             w.u32(sc_len);
-            for (uint32_t j = 0; j < sc_len; ++j) w.f32(sc_c.data<float>()[j]);
+            w.bytes(reinterpret_cast<const uint8_t*>(sc_c.data<float>()), sc_len * sizeof(float));
         } else {
             w.u32(0);
             w.u32(0);
@@ -287,7 +304,7 @@ inline std::vector<uint8_t> export_anchor(const Session& session,
     w.u64(session.rng.state);
     w.u64(session.rng.step_count);
 
-    return w.finish_with_checksum();
+    return w.finish();
 }
 
 class SnapshotImporter {
@@ -318,10 +335,11 @@ public:
             throw std::invalid_argument("deepseek41 snapshot: anchor cursor out of bounds");
         }
         expected_blocks_ = cursor_ / kSnapshotBlockTokens;
+        next_rows_.assign(staged_.global_pools.size(), 0);
         for (auto& pool : staged_.global_pools) {
             const int rows = cursor_ / pool.ratio();
             if (rows > 0) {
-                pool.ensure_capacity(rows);
+                pool.allocate_restored_slab(rows);
             }
         }
     }
@@ -360,15 +378,13 @@ public:
                 main_stride != pool.main_stride() || index_stride != pool.index_stride()) {
                 throw std::invalid_argument("deepseek41 snapshot: block geometry mismatch");
             }
-            std::vector<uint8_t> main_tmp(static_cast<size_t>(count) * main_stride);
-            std::vector<uint8_t> idx_tmp(static_cast<size_t>(count) * index_stride);
-            for (int r = 0; r < count; ++r) {
-                auto mb = br.bytes(static_cast<size_t>(main_stride));
-                auto ib = br.bytes(static_cast<size_t>(index_stride));
-                std::memcpy(main_tmp.data() + static_cast<size_t>(r) * main_stride, mb.data(), mb.size());
-                std::memcpy(idx_tmp.data() + static_cast<size_t>(r) * index_stride, ib.data(), ib.size());
+            if (next_rows_[i] != tok_start / ratio) {
+                throw std::invalid_argument("deepseek41 snapshot: non-contiguous pool row cursor");
             }
-            pool.append_host_rows(main_tmp.data(), idx_tmp.data(), count);
+            auto mb = br.bytes(static_cast<size_t>(count) * static_cast<size_t>(main_stride));
+            auto ib = br.bytes(static_cast<size_t>(count) * static_cast<size_t>(index_stride));
+            pool.write_restored_rows(next_rows_[i], mb, ib, count);
+            next_rows_[i] += count;
         }
         br.require_eof();
         ++next_block_;
@@ -390,20 +406,19 @@ public:
             const int index_stride = ar_.i32();
             if (ratio != pool.ratio() || main_stride != pool.main_stride() ||
                 index_stride != pool.index_stride() || total_rows != cursor_ / ratio ||
-                tail_rows < 0 || pool.length() + tail_rows != total_rows) {
+                tail_rows < 0 || next_rows_[i] + tail_rows != total_rows) {
                 throw std::invalid_argument("deepseek41 snapshot: anchor tail geometry mismatch");
             }
             if (tail_rows > 0) {
-                std::vector<uint8_t> main_tmp(static_cast<size_t>(tail_rows) * main_stride);
-                std::vector<uint8_t> idx_tmp(static_cast<size_t>(tail_rows) * index_stride);
-                for (int r = 0; r < tail_rows; ++r) {
-                    auto mb = ar_.bytes(static_cast<size_t>(main_stride));
-                    auto ib = ar_.bytes(static_cast<size_t>(index_stride));
-                    std::memcpy(main_tmp.data() + static_cast<size_t>(r) * main_stride, mb.data(), mb.size());
-                    std::memcpy(idx_tmp.data() + static_cast<size_t>(r) * index_stride, ib.data(), ib.size());
-                }
-                pool.append_host_rows(main_tmp.data(), idx_tmp.data(), tail_rows);
+                auto mb = ar_.bytes(static_cast<size_t>(tail_rows) * static_cast<size_t>(main_stride));
+                auto ib = ar_.bytes(static_cast<size_t>(tail_rows) * static_cast<size_t>(index_stride));
+                pool.write_restored_rows(next_rows_[i], mb, ib, tail_rows);
+                next_rows_[i] += tail_rows;
             }
+            if (next_rows_[i] != total_rows) {
+                throw std::invalid_argument("deepseek41 snapshot: total restored rows mismatch");
+            }
+            pool.set_restored_rows(total_rows);
 
             auto& pend = staged_.ratio2_pending[i];
             pend.has_pending = ar_.u8() != 0;
@@ -473,6 +488,7 @@ private:
     int cursor_ = 0;
     int expected_blocks_ = 0;
     int next_block_ = 0;
+    std::vector<int> next_rows_;
 };
 
 inline void import_snapshot(Session& session,

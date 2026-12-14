@@ -1533,17 +1533,105 @@ void test_gate_b_mini_ced_parity() {
         Session s_restored(cfg);
         import_snapshot(s_restored, blocks, anchor, id);
 
-        // Corrupt anchor must throw AND leave s_restored completely uncorrupted!
-        auto bad_anchor = anchor;
-        bad_anchor[bad_anchor.size() / 2] ^= 0xFFu;
+        // Verify DB42/DA42 magics, reject legacy DB41/DA41, truncated, and out-of-order records
+        // while leaving s_restored completely unmutated!
+        require_true(blocks[0].size() >= 4 && blocks[0][0] == 'D' && blocks[0][1] == 'B' &&
+                         blocks[0][2] == '4' && blocks[0][3] == '2',
+                     "deepseek block must emit DB42 magic");
+        require_true(anchor.size() >= 4 && anchor[0] == 'D' && anchor[1] == 'A' &&
+                         anchor[2] == '4' && anchor[3] == '2',
+                     "deepseek anchor must emit DA42 magic");
+
+        auto legacy_anchor = anchor;
+        legacy_anchor[3] = '1';  // DA41
         bool threw = false;
         try {
-            import_snapshot(s_restored, blocks, bad_anchor, id);
+            import_snapshot(s_restored, blocks, legacy_anchor, id);
         } catch (const std::invalid_argument&) {
             threw = true;
         }
-        require_true(threw, "corrupt snapshot anchor must be rejected");
+        require_true(threw, "legacy DA41 anchor must be rejected");
         require_true(s_restored.cursor == 261, "failed import must not mutate live session");
+
+        auto legacy_blocks = blocks;
+        legacy_blocks[0][3] = '1';  // DB41
+        threw = false;
+        try {
+            import_snapshot(s_restored, legacy_blocks, anchor, id);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        require_true(threw, "legacy DB41 block must be rejected");
+
+        auto trunc_anchor = anchor;
+        trunc_anchor.pop_back();
+        threw = false;
+        try {
+            import_snapshot(s_restored, blocks, trunc_anchor, id);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        require_true(threw, "truncated snapshot anchor must be rejected");
+        require_true(s_restored.cursor == 261, "failed import must not mutate live session");
+
+        // Out-of-order block and abort must throw without leaking or mutating s_restored.
+        {
+            SnapshotImporter imp(s_restored, anchor, id, 261);
+            bool ooo_threw = false;
+            try {
+                imp.stage_block(1, blocks[0]);
+            } catch (const std::invalid_argument&) {
+                ooo_threw = true;
+            }
+            require_true(ooo_threw, "out-of-order block index must be rejected");
+            // Drop imp without calling finish() (abort path).
+        }
+        require_true(s_restored.cursor == 261, "aborted import must not mutate live session");
+
+        // Multi-block + tail (530 tok = 2 blocks + 18 tail) + async_eval immediate export parity.
+        {
+            std::vector<int32_t> p530(530);
+            for (int i = 0; i < 530; ++i) p530[static_cast<size_t>(i)] = (i * 11 + 5) % cfg.vocab_size;
+            Session s_multi(cfg);
+            std::vector<Session*> mv{&s_multi};
+            std::vector<Array> lg_m;
+            forward_prefill_cohort(model, mv, {{p530, {}, true, false}}, nullptr,
+                                   vf::precision::exact, true, lg_m);
+            // Re-export immediately after async_eval on global slabs.
+            std::vector<Array> slab_roots;
+            for (auto& pool : s_multi.global_pools) {
+                auto* slab = pool.page_ptr(0);
+                if (slab) {
+                    slab_roots.push_back(slab->main_bytes);
+                    slab_roots.push_back(slab->index_bytes);
+                }
+            }
+            mx::async_eval(slab_roots);
+            const auto mb_async = export_blocks(s_multi, id);
+            const auto ma_async = export_anchor(s_multi, id);
+            require_true(mb_async.size() == 2, "expected 2 blocks for 530-token snapshot");
+
+            Session s_multi_restored(cfg);
+            import_snapshot(s_multi_restored, mb_async, ma_async, id);
+            require_true(export_blocks(s_multi_restored, id) == mb_async,
+                         "multi-block DB42 re-export must match byte-for-byte");
+            require_true(export_anchor(s_multi_restored, id) == ma_async,
+                         "multi-block DA42 anchor re-export must match byte-for-byte");
+
+            // Continue 12 tokens on both and verify 0-ULP logits.
+            std::vector<int32_t> tail12(12);
+            for (int i = 0; i < 12; ++i) tail12[static_cast<size_t>(i)] = (i * 13 + 7) % cfg.vocab_size;
+            std::vector<Session*> rv{&s_multi}, gv{&s_multi_restored};
+            std::vector<Array> lref, lgot;
+            forward_prefill_cohort(model, rv, {{tail12, {}, true, true}}, nullptr,
+                                   vf::precision::exact, true, lref);
+            forward_prefill_cohort(model, gv, {{tail12, {}, true, true}}, nullptr,
+                                   vf::precision::exact, true, lgot);
+            mx::eval({lref[0], lgot[0]});
+            require_true(mx::array_equal(mx::view(lref[0], mx::uint32),
+                                         mx::view(lgot[0], mx::uint32)).item<bool>(),
+                         "multi-block DB42/DA42 continuation must match 0-ULP");
+        }
 
         // Wrong identity must throw
         SnapshotIdentity bad_id = id;

@@ -188,7 +188,8 @@ const DEEPSEEK_PREFILL_CHUNK: usize = 1024;
 /// Version of the DeepSeek prefill that shapes snapshot state. Version 1 could store state of
 /// shared `exact` chunks under the canonical keys. Raise it when equal keys would mix state
 /// from different prefill arithmetic or chunk geometry.
-const DEEPSEEK_PREFILL_VERSION: u8 = 3;
+/// DeepSeek snapshot identity version covering prefill arithmetic, chunk geometry, and DB42/DA42 format.
+const DEEPSEEK_PREFILL_VERSION: u8 = 4;
 const INKLING2_SNAPSHOT_VERSION: u8 = 5;
 const BAILING_SNAPSHOT_VERSION: u8 = 2;
 

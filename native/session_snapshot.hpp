@@ -73,6 +73,7 @@ void export_deepseek(dsv41::Session& state, const dsv41::Model& model,
     if (state.cone.active) {
         dsv41::flush_cone_tail(model, state, precision::exact);
     }
+    dsv41::prepare_export_eval(state);
     for (uint64_t end : ends) {
         if (!end || end > length || end % dsv41::kSnapshotBlockTokens) {
             throw std::invalid_argument("invalid DeepSeek snapshot block end");
