@@ -10,7 +10,7 @@ inline constexpr auto router_logits = R"metal(
     const uint expert = threadgroup_position_in_grid.x * 4 + simdgroup_index_in_threadgroup;
     const uint row = threadgroup_position_in_grid.y;
     const device bfloat16_t* vector = hidden + size_t(row) * 4096;
-    const device bfloat16_t* matrix = weight + size_t(expert) * 4096;
+    const auto matrix = weight + size_t(expert) * 4096;
 
     // MLX's float32 BM=4, BN=1 GEMV processes four consecutive
     // products per lane per 128 inputs and reduces with shuffle-down.

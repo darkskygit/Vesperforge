@@ -376,7 +376,8 @@ inline std::optional<glm_router::Selection> batch_router_rows(
     if (x.ndim() != 2 || rows < 1 || rows > 8 || x.shape(1) != glm_router::hidden ||
         weight.shape() != mx::Shape{glm_router::experts, glm_router::hidden} ||
         bias.shape() != mx::Shape{glm_router::experts} ||
-        x.dtype() != mx::bfloat16 || weight.dtype() != x.dtype() || bias.dtype() != x.dtype() ||
+        x.dtype() != mx::bfloat16 || !glm_router::supports_weight_dtype(weight.dtype()) ||
+        !glm_router::supports_weight_dtype(bias.dtype()) ||
         mx::default_device() != mx::Device::gpu || !glm_decode_profile::exact_fp32()) {
         return std::nullopt;
     }
@@ -1004,7 +1005,9 @@ inline void prewarm_batch_shapes(Weights& w) {
     const auto moe_name = prefix + "mlp";
     if (w.has(moe_name + ".switch_mlp.gate_proj.weight") &&
         w.has(moe_name + ".gate.weight") &&
-        w.has(moe_name + ".gate.e_score_correction_bias")) {
+        w.has(moe_name + ".gate.e_score_correction_bias") &&
+        glm_router::supports_weight_dtype(w.get(moe_name + ".gate.weight").dtype()) &&
+        glm_router::supports_weight_dtype(w.get(moe_name + ".gate.e_score_correction_bias").dtype())) {
         if (const auto plan = glm_decode_moe::make_plan(w, moe_name)) {
             const auto& gate_w = w.get(moe_name + ".gate.weight");
             const auto& bias_w = w.get(moe_name + ".gate.e_score_correction_bias");

@@ -37,11 +37,17 @@ inline bool verify_enabled() {
     return on;
 }
 
+// The router kernel widens each weight and bias element to FP32, so BF16 and FP32
+// checkpoints share one kernel source.
+inline bool supports_weight_dtype(mx::Dtype dtype) {
+    return dtype == mx::bfloat16 || dtype == mx::float32;
+}
+
 inline bool supports(const Array& x, const Array& weight, const Array& bias) {
     if (x.ndim() != 2 || x.shape(1) != hidden ||
         weight.shape() != mx::Shape{experts, hidden} || bias.shape() != mx::Shape{experts} ||
-        x.dtype() != mx::bfloat16 || weight.dtype() != x.dtype() || bias.dtype() != x.dtype() ||
-        mx::default_device() != mx::Device::gpu) {
+        x.dtype() != mx::bfloat16 || !supports_weight_dtype(weight.dtype()) ||
+        !supports_weight_dtype(bias.dtype()) || mx::default_device() != mx::Device::gpu) {
         return false;
     }
     const int rows = x.shape(0);

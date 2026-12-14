@@ -4,6 +4,8 @@
 //   A1  combine_zero_barrier (two simdgroups of R rows, no threadgroup barrier) against
 //       the baseline slot kernel combine_rows(..., 2), and activate_rows R=4 against R=2
 //   A2  glm_schedule::Decode front-loaded submission points and their final group
+//   router  glm_router::score and select with BF16 or FP32 gate weights and bias against
+//       glm_router::stock at widths 1, 2, 3, 4, 6 and 8
 //
 // Every MoE comparison is bitwise (raw BF16 bits) at widths 1, 2, 3 and 4, with and
 // without the shared expert, on synthetic Q4/Q8 weights, including tied and NaN router
@@ -215,6 +217,40 @@ void moe_probe() {
     std::printf("INFO A1 active gate_rows=%d down=%s rows=%d select=%d\n", on.gate_rows,
                 (on.down_rows & moe::zero_barrier) ? "nsg2" : "slots",
                 on.down_rows & ~moe::zero_barrier, on.select);
+}
+
+// Router kernel with BF16 or FP32 gate weights and bias against the stock FP32 graph.
+void router_dtypes() {
+    for (auto weight_dtype : {mx::bfloat16, mx::float32}) {
+        for (auto bias_dtype : {mx::bfloat16, mx::float32}) {
+            const auto gate = normal({288, 4096}, 91, 0.02f, weight_dtype);
+            const auto bias = normal({288}, 92, 0.05f, bias_dtype);
+            mx::eval(gate, bias);
+            const auto tag = std::string(" weight=") + (weight_dtype == mx::float32 ? "f32" : "bf16") +
+                             " bias=" + (bias_dtype == mx::float32 ? "f32" : "bf16");
+            for (int rows : {1, 2, 3, 4, 6, 8}) {
+                const auto x = normal({rows, 4096}, 900 + rows);
+                if (rows == 1 || rows == 2 || rows == 4) {
+                    check(vf::glm_router::supports(x, gate, bias),
+                          "router supports rows=" + std::to_string(rows) + tag);
+                }
+                const auto scores = vf::glm_router::score(x, gate, bias, true);
+                const auto selected = vf::glm_router::select(scores[0], scores[1]);
+                const auto diffs = vf::glm_router::compare(x, gate, bias, scores, selected);
+                uint64_t total = 0;
+                for (auto d : diffs) {
+                    total += d;
+                }
+                check(total == 0, "router raw/sigmoid/biased/ids/weights bitwise vs stock rows=" +
+                                      std::to_string(rows) + tag + " (" + std::to_string(total) +
+                                      " diff)");
+            }
+        }
+    }
+    const auto x = normal({1, 4096}, 910);
+    check(!vf::glm_router::supports(x, normal({288, 4096}, 93, 0.02f, mx::float16),
+                                    normal({288}, 94, 0.05f)),
+          "router rejects f16 weight");
 }
 
 // ---------------------------------------------------------------- A2 schedule
@@ -433,6 +469,7 @@ int main(int argc, char** argv) {
     }
     try {
         schedule();
+        router_dtypes();
         moe_exact();
         moe_probe();
         if (bench) {

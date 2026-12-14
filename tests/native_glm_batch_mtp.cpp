@@ -580,6 +580,43 @@ void test_mla_lane_pairs() {
     }
 }
 
+// batch_router_rows takes BF16 or FP32 gate weights and bias and matches the stock router per row.
+void test_router_rows_dtypes() {
+    const std::string name = "router";
+    for (auto weight_dtype : {mx::bfloat16, mx::float32}) {
+        for (auto bias_dtype : {mx::bfloat16, mx::float32}) {
+            Weights w;
+            w.tensors.emplace(name + ".gate.weight",
+                              mx::astype(random_fp32({glm_router::experts, glm_router::hidden}, 3101, 0.02f),
+                                         weight_dtype));
+            w.tensors.emplace(name + ".gate.e_score_correction_bias",
+                              mx::astype(random_fp32({glm_router::experts}, 3102, 0.05f), bias_dtype));
+            const auto& gate = w.get(name + ".gate.weight");
+            const auto& bias = w.get(name + ".gate.e_score_correction_bias");
+            mx::eval(gate, bias);
+            const auto tag = std::string(" weight=") + (weight_dtype == mx::float32 ? "f32" : "bf16") +
+                             " bias=" + (bias_dtype == mx::float32 ? "f32" : "bf16");
+            for (int rows : {1, 2, 4}) {
+                const auto x = random_bf16({rows, glm_router::hidden}, 3200 + rows);
+                const auto got = glm_mtp::detail::batch_router_rows(w, name, x, 0, rows);
+                check(got.has_value(), "router rows declined rows=" + std::to_string(rows) + tag);
+                for (int r = 0; r < rows; ++r) {
+                    const auto ref = glm_router::stock(
+                        mx::slice(x, {r, 0}, {r + 1, glm_router::hidden}), gate, bias).selected;
+                    const auto ids = mx::slice(got->ids, {r, 0}, {r + 1, glm_router::top_k});
+                    const auto weights = mx::slice(got->weights, {r, 0}, {r + 1, glm_router::top_k});
+                    const auto diff = glm_router::differences(ids, ref.ids) +
+                                      glm_router::differences(weights, ref.weights);
+                    mx::eval(diff);
+                    check(diff.item<int>() == 0, "router rows differ from stock rows=" +
+                                                     std::to_string(rows) + " row=" + std::to_string(r) + tag);
+                }
+            }
+        }
+    }
+    std::printf("PASS router rows bf16/f32 weight and bias bitwise vs stock at rows 1, 2, 4\n");
+}
+
 void test_readout_rows() {
     const auto weight = random_bf16({glm::hidden}, 8500, 0.5f);
     for (int rows = 1; rows <= 8; ++rows) {
@@ -1081,6 +1118,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         // The layer tests hold a few hundred MiB. The full model below holds several GiB.
+        test_router_rows_dtypes();
         test_kda_lane_pairs();
         test_mla_lane_pairs();
         test_readout_rows();
