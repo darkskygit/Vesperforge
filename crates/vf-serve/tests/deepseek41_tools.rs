@@ -1506,10 +1506,10 @@ impl Device for CohortSpy {
 }
 
 /// Four greedy `auto` lanes of a 1000-token prompt on the native device. Lane 0 captures a snapshot
-/// at each 256-token boundary. Snapshot blocks that the store already holds skip the export,
-/// which leaves the shared cohort in place. Exporting a block replays the cohort, so the next
-/// shared chunk starts a new one. A released lane reports the cohort its peers still hold,
-/// which keeps its memory lease until the cohort is gone.
+/// at each 256-token boundary. A block export keeps the shared cohort in place, whether lane 0
+/// writes the block or the store already holds it, so the next shared chunk stays in the same
+/// cohort. A released lane reports the cohort its peers still hold, which keeps its memory lease
+/// until the cohort is gone.
 #[test]
 fn native_cancelled_cohort_lane_reports_the_cohort_its_peers_hold() {
     use vesperforge::{
@@ -1570,21 +1570,21 @@ fn native_cancelled_cohort_lane_reports_the_cohort_its_peers_hold() {
         }
     };
 
-    // The store is empty, so lane 0 exports its first block.
+    // The store is empty, so lane 0 exports its first block and the cohort stays in place.
     let lanes = admit(&mut engine);
     engine.tick();
     let first = reported(0).expect("a shared prefill cohort");
     assert!((1..4).all(|slot| reported(slot) == Some(first)));
     engine.tick();
-    let second = reported(1).expect("a new shared prefill cohort");
-    assert_ne!(second, first);
-    assert!((0..4).all(|slot| reported(slot) == Some(second)));
-    assert!(!engine.cohort_active(first));
-    assert_eq!(engine.release(lanes[1]), Some(second));
-    assert!(engine.cohort_active(second));
-    // Lane 0 exports again and the three lanes no longer match the width of the cohort.
+    let second = reported(1).expect("a shared prefill cohort");
+    assert_eq!(second, first);
+    assert!((0..4).all(|slot| reported(slot) == Some(first)));
+    assert!(engine.cohort_active(first));
+    assert_eq!(engine.release(lanes[1]), Some(first));
+    assert!(engine.cohort_active(first));
+    // The three remaining lanes no longer match the width of the cohort.
     engine.tick();
-    assert!(!engine.cohort_active(second));
+    assert!(!engine.cohort_active(first));
     drain(&mut engine, &[lanes[0], lanes[2], lanes[3]]);
     assert!(cohorts.lock().unwrap().is_empty());
 
