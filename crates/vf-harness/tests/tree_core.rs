@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use rusqlite::Connection;
@@ -122,20 +123,28 @@ impl Model for BlockingModel {
     }
 }
 
-async fn wait_run_done(kernel: &SessionKernel, addr: &SessionAddr, after: u64) {
-    let mut stream = kernel.subscribe(addr, Cursor::After(after)).unwrap();
-    while let Some(env) = stream.next().await {
-        if matches!(
-            env.ev,
-            ServerEvent::RunState {
-                phase: RunPhase::Done | RunPhase::Failed | RunPhase::Aborted,
-                ..
+/// Waits for the terminal state of one run. It replays from the start of the branch log, so a run
+/// that ends before the caller subscribes still counts.
+async fn wait_run_done(kernel: &SessionKernel, addr: &SessionAddr, run: i64) {
+    let mut stream = kernel.subscribe(addr, Cursor::After(0)).unwrap();
+    let done = async {
+        while let Some(env) = stream.next().await {
+            if matches!(
+                env.ev,
+                ServerEvent::RunState {
+                    run_id,
+                    phase: RunPhase::Done | RunPhase::Failed | RunPhase::Aborted,
+                    ..
+                } if run_id == run
+            ) {
+                return;
             }
-        ) {
-            return;
         }
-    }
-    panic!("event stream closed before run ended");
+        panic!("event stream closed before run {run} ended");
+    };
+    tokio::time::timeout(Duration::from_secs(30), done)
+        .await
+        .unwrap_or_else(|_| panic!("run {run} did not end"));
 }
 
 fn core_registry() -> Arc<Registry> {
@@ -335,8 +344,7 @@ async fn pure_think_tool_step_persists_telemetry_snapshot_truncates_and_turn_det
         .unwrap();
 
     // Run Turn 1
-    let seq0 = kernel.snapshot(&addr).unwrap().last_seq;
-    kernel
+    let ack = kernel
         .dispatch(KernelCommand::Prompt {
             addr: addr.clone(),
             op: OpId("p1".to_owned()),
@@ -349,11 +357,11 @@ async fn pure_think_tool_step_persists_telemetry_snapshot_truncates_and_turn_det
         })
         .await
         .unwrap();
-    wait_run_done(&kernel, &addr, seq0).await;
+    wait_run_done(&kernel, &addr, ack.run.unwrap()).await;
 
     // Run Turn 2 (overwrites notes.txt in the workspace)
     let snap1 = kernel.snapshot(&addr).unwrap();
-    kernel
+    let ack = kernel
         .dispatch(KernelCommand::Prompt {
             addr: addr.clone(),
             op: OpId("p2".to_owned()),
@@ -366,7 +374,7 @@ async fn pure_think_tool_step_persists_telemetry_snapshot_truncates_and_turn_det
         })
         .await
         .unwrap();
-    wait_run_done(&kernel, &addr, snap1.last_seq).await;
+    wait_run_done(&kernel, &addr, ack.run.unwrap()).await;
 
     // Verify generation table recorded telemetry even on step 1 (pure <think> + tool_call)
     let conn = Connection::open(store.path().join("harness.sqlite")).unwrap();
@@ -551,7 +559,7 @@ async fn tree_detached_tips_labels_navigate_summary_and_team_isolation() {
 
     for (idx, text) in [(1, "Prompt 1"), (2, "Prompt 2"), (3, "Prompt 3")] {
         let snap = kernel.snapshot(&addr).unwrap();
-        kernel
+        let ack = kernel
             .dispatch(KernelCommand::Prompt {
                 addr: addr.clone(),
                 op: OpId(format!("p-{idx}")),
@@ -564,7 +572,7 @@ async fn tree_detached_tips_labels_navigate_summary_and_team_isolation() {
             })
             .await
             .unwrap();
-        wait_run_done(&kernel, &addr, snap.last_seq).await;
+        wait_run_done(&kernel, &addr, ack.run.unwrap()).await;
     }
 
     let snap_after_3 = kernel.snapshot(&addr).unwrap();
@@ -675,7 +683,7 @@ async fn tree_detached_tips_labels_navigate_summary_and_team_isolation() {
         .unwrap();
     assert!(failed_nav.nav.summary_run_id.is_some());
     assert_eq!(failed_nav.nav.head_node_id, Some(turn1_tip));
-    wait_run_done(&kernel, &addr, failed_nav.snapshot.last_seq).await;
+    wait_run_done(&kernel, &addr, failed_nav.nav.summary_run_id.unwrap()).await;
     assert_eq!(kernel.snapshot(&addr).unwrap().head, Some(turn1_tip));
 
     // Stale expected_rev must be rejected before mutating head.
@@ -756,7 +764,7 @@ async fn tree_detached_tips_labels_navigate_summary_and_team_isolation() {
         session: addr.session.clone(),
         branch: nav_fork.nav.branch_id.clone(),
     };
-    wait_run_done(&kernel, &fork_addr, nav_fork.snapshot.last_seq).await;
+    wait_run_done(&kernel, &fork_addr, nav_fork.nav.summary_run_id.unwrap()).await;
     let fork_snap = kernel.snapshot(&fork_addr).unwrap();
     let summary_node = fork_snap
         .nodes
@@ -991,7 +999,7 @@ async fn navigate_tree_rejects_active_run_with_run_active() {
         .unwrap();
 
     let notified = entered.notified();
-    kernel
+    let ack = kernel
         .dispatch(KernelCommand::Prompt {
             addr: addr.clone(),
             op: OpId("run-1".to_owned()),
@@ -1027,7 +1035,7 @@ async fn navigate_tree_rejects_active_run_with_run_active() {
     assert_eq!(err.code(), "run_active");
 
     release.notify_waiters();
-    wait_run_done(&kernel, &addr, 0).await;
+    wait_run_done(&kernel, &addr, ack.run.unwrap()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1097,7 +1105,7 @@ async fn navigate_restore_files_rejects_symlink_escape_and_preserves_unavailable
         .unwrap();
 
     // Turn 1 (clean anchor)
-    kernel
+    let ack = kernel
         .dispatch(KernelCommand::Prompt {
             addr: addr.clone(),
             op: OpId("t1".to_owned()),
@@ -1110,12 +1118,12 @@ async fn navigate_restore_files_rejects_symlink_escape_and_preserves_unavailable
         })
         .await
         .unwrap();
-    wait_run_done(&kernel, &addr, 0).await;
+    wait_run_done(&kernel, &addr, ack.run.unwrap()).await;
     let anchor_head = kernel.snapshot(&addr).unwrap().head.unwrap();
 
     // Turn 2 writes normal.txt, escape.txt, huge.bin
     let snap1 = kernel.snapshot(&addr).unwrap();
-    kernel
+    let ack = kernel
         .dispatch(KernelCommand::Prompt {
             addr: addr.clone(),
             op: OpId("t2".to_owned()),
@@ -1128,7 +1136,7 @@ async fn navigate_restore_files_rejects_symlink_escape_and_preserves_unavailable
         })
         .await
         .unwrap();
-    wait_run_done(&kernel, &addr, snap1.last_seq).await;
+    wait_run_done(&kernel, &addr, ack.run.unwrap()).await;
 
     // Tamper 1: replace escape.txt with a symlink pointing outside the workspace.
     #[cfg(unix)]
@@ -1272,7 +1280,7 @@ async fn branch_summary_rejects_steer_and_yields_to_new_prompt() {
 
     for (op, text) in [("p1", "Prompt 1"), ("p2", "Prompt 2")] {
         let snap = kernel.snapshot(&addr).unwrap();
-        kernel
+        let ack = kernel
             .dispatch(KernelCommand::Prompt {
                 addr: addr.clone(),
                 op: OpId(op.to_owned()),
@@ -1285,7 +1293,7 @@ async fn branch_summary_rejects_steer_and_yields_to_new_prompt() {
             })
             .await
             .unwrap();
-        wait_run_done(&kernel, &addr, snap.last_seq).await;
+        wait_run_done(&kernel, &addr, ack.run.unwrap()).await;
     }
     let snap = kernel.snapshot(&addr).unwrap();
     let turn1_tip = snap
@@ -1347,7 +1355,7 @@ async fn branch_summary_rejects_steer_and_yields_to_new_prompt() {
         .unwrap();
     assert!(prompt_ack.run.is_some());
     summary_release.notify_waiters();
-    wait_run_done(&kernel, &addr, snap_before_new.last_seq).await;
+    wait_run_done(&kernel, &addr, prompt_ack.run.unwrap()).await;
 
     let final_snap = kernel.snapshot(&addr).unwrap();
     assert!(
@@ -1408,7 +1416,7 @@ async fn nested_branches_pair_siblings_and_truncation_keeps_active_path() {
                 })
                 .await
                 .unwrap();
-            wait_run_done(&kernel, &addr, snap.last_seq).await;
+            wait_run_done(&kernel, &addr, ack.run.unwrap()).await;
             ack.node.unwrap()
         }
     };
@@ -1588,8 +1596,7 @@ async fn oversized_tool_result_is_capped_in_detail_and_complete_on_the_raw_route
     })
     .unwrap();
     let addr = kernel.open(workspace.path().to_path_buf(), HostInjection::default()).await.unwrap();
-    let before = kernel.snapshot(&addr).unwrap().last_seq;
-    kernel.dispatch(KernelCommand::Prompt {
+    let ack = kernel.dispatch(KernelCommand::Prompt {
         addr: addr.clone(),
         op: OpId("large-output-prompt".to_owned()),
         content: vec![ContentPart::Text { text: "Read the large result".to_owned() }],
@@ -1597,7 +1604,7 @@ async fn oversized_tool_result_is_capped_in_detail_and_complete_on_the_raw_route
         turn_key: None,
         plan_implement: false,
     }).await.unwrap();
-    wait_run_done(&kernel, &addr, before).await;
+    wait_run_done(&kernel, &addr, ack.run.unwrap()).await;
 
     let snap = kernel.snapshot(&addr).unwrap();
     let summary = snap.turn_summaries.first().unwrap();
