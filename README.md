@@ -706,10 +706,13 @@ passes the loader's checkpoint check before one `rename` puts it in place.
 and `--dry-run` prints the steps with the disk and memory budget. An
 interrupted calibrated run continues from the first layer its journal does not
 hold and writes the same bytes. The run checks the corpus before it touches a
-source shard. A rerun with other calibration settings or another corpus keeps
-the lossless repack and calibrates again, until the calibrated layers have
-replaced it. `--verify` scores the result before the lossless layers go, and a
-non-finite score stops the run with them in place.
+source shard. `--verify` scores the result before the lossless layers go, and a
+non-finite score stops the run with them in place. Until the run records that
+it deletes the lossless layers, a rerun with other calibration settings or
+another corpus keeps the lossless repack and calibrates again, and a rerun
+without `--recipe oqe` drops the calibration and finishes the lossless
+checkpoint. After that record, only the same `--bpw` and `--calib-tokens`
+finish the run, and they no longer read the corpus.
 
 ## Repository layout
 

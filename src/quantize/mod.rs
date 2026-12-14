@@ -116,6 +116,9 @@ pub enum Point<'a> {
     Committed { output: &'a str },
     /// The journal records that no later step reads `shard`.
     Released { shard: &'a str },
+    /// The calibration journal recorded `stage` (`staged`, `indexed`, `cleaning`, `cleaned`),
+    /// or the report is written and the cleaning not yet recorded (`reported`).
+    Calibration { stage: &'a str },
     /// Every step is committed and the output is about to be checked and swapped in.
     Finalizing,
     /// An in-place target moved aside and the output not yet renamed into its place.
@@ -485,7 +488,7 @@ pub fn run(options: &Options, log: &mut dyn Write) -> Result<Report, String> {
     };
     // A corpus that cannot calibrate stops the run before any source shard is let go.
     if let Some(settings) = &settings {
-        calibrate::preflight(&source, &out, settings)?;
+        calibrate::preflight(&source, &work, &out, settings)?;
     }
     writer::write_atomic(&out.join(journal::INCOMPLETE), b"").map_err(|err| err.to_string())?;
     journal::remove_parts(&out)?;
@@ -572,7 +575,7 @@ pub fn run(options: &Options, log: &mut dyn Write) -> Result<Report, String> {
 
     match &settings {
         None => {
-            calibrate::abandon(&work, &out)?;
+            calibrate::abandon(&work, &out, log)?;
             options.stop.check(&Point::Finalizing)?;
             finalize(&source, &out)?;
         }

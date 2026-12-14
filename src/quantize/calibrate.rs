@@ -175,8 +175,12 @@ enum Stage {
     Calibrating,
     /// Every layer and every rest shard is written in `oqe/layers/`.
     Staged,
-    /// The new files are in the output and the index points at them.
+    /// The new files are in the output and the index points at them. The lossless layers
+    /// are all still there, so other settings can calibrate again.
     Indexed,
+    /// The report is written and the deletes of lossless layer shards and unused 2-bit
+    /// files have begun. From here the run can only finish.
+    Cleaning,
     /// The lossless layer shards and the unused 2-bit files are gone.
     Cleaned,
 }
@@ -186,6 +190,13 @@ struct CalibState {
     version: u32,
     /// Identity of the settings and the calibration tokens.
     plan: String,
+    /// The settings in the plan that a rerun checks without reading the corpus.
+    #[serde(default)]
+    recipe: String,
+    #[serde(default)]
+    bpw: f64,
+    #[serde(default)]
+    calib_tokens: u64,
     windows: usize,
     window_tokens: usize,
     eval_windows: usize,
@@ -358,11 +369,42 @@ fn remove_if_present(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Run or continue the calibrated recipe. `out` holds the finished lossless repack. On
-/// return it holds the calibrated checkpoint and `main_journal` lists its files.
+fn read_state(path: &Path) -> Result<Option<CalibState>, String> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|err| format!("{}: {err}", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("{}: {err}", path.display())),
+    }
+}
+
+/// The calibration of `work` once it has begun to delete lossless layers. Such a run only
+/// finishes, with the settings it began with, and no longer reads the corpus.
+fn finishing(work: &Path, settings: &Settings<'_>) -> Result<Option<CalibState>, String> {
+    let Some(state) = read_state(&work.join("oqe").join(JOURNAL))? else {
+        return Ok(None);
+    };
+    if state.stage < Stage::Cleaning {
+        return Ok(None);
+    }
+    if state.recipe != "oqe" || state.bpw != settings.bpw || state.calib_tokens != settings.tokens {
+        return Err(format!(
+            "{} holds a calibration with --bpw {} and --calib-tokens {} that already deletes the lossless layers. \
+             Rerun with those settings, or pass --fresh to start over from the source.",
+            work.display(),
+            state.bpw,
+            state.calib_tokens
+        ));
+    }
+    Ok(Some(state))
+}
+
 /// Check the corpus before the run changes anything: the checkpoint's tokenizer goes to
-/// `out`, and the corpus must give at least two windows.
-pub(crate) fn preflight(source: &source::ShardSource, out: &Path, settings: &Settings<'_>) -> Result<(), String> {
+/// `out`, and the corpus must give at least two windows. A calibration that already
+/// deletes lossless layers skips the check.
+pub(crate) fn preflight(source: &source::ShardSource, work: &Path, out: &Path, settings: &Settings<'_>) -> Result<(), String> {
+    if finishing(work, settings)?.is_some() {
+        return Ok(());
+    }
     if !source.extra_files().iter().any(|name| name == "tokenizer.json") {
         return Err("--recipe oqe needs the checkpoint's tokenizer.json".into());
     }
@@ -371,38 +413,35 @@ pub(crate) fn preflight(source: &source::ShardSource, out: &Path, settings: &Set
     windows_for(tokens.len()).map(|_| ())
 }
 
-/// Remove a calibration that has not replaced the lossless layers: its files that already
-/// moved into `out` and its directory.
+/// Remove a calibration that has not deleted lossless layers: its files that already
+/// moved into `out`, its report and its directory.
 fn discard(state: &CalibState, dir: &Path, out: &Path) -> Result<(), String> {
     let files = state.layers.values().flat_map(|done| done.files.keys()).chain(state.rest.keys());
     for name in files {
         remove_if_present(&out.join(name))?;
     }
+    remove_if_present(&out.join("quantize_report.json"))?;
     match fs::remove_dir_all(dir) {
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {err}", dir.display())),
         _ => Ok(()),
     }
 }
 
-/// Drop a calibration that has not replaced any lossless file, so a lossless run can finish
+/// Drop a calibration that has not deleted any lossless file, so a lossless run can finish
 /// the repack. A calibration past that point can only resume.
-pub(crate) fn abandon(work: &Path, out: &Path) -> Result<(), String> {
+pub(crate) fn abandon(work: &Path, out: &Path, log: &mut dyn Write) -> Result<(), String> {
     let dir = work.join("oqe");
-    let path = dir.join(JOURNAL);
-    match fs::read(&path) {
-        Ok(bytes) => {
-            let state: CalibState = serde_json::from_slice(&bytes).map_err(|err| format!("{}: {err}", path.display()))?;
-            if state.stage >= Stage::Indexed {
-                return Err(format!(
-                    "{} holds a calibrated run that already replaced the lossless layers, so it can only resume with --recipe oqe",
-                    work.display()
-                ));
-            }
-            discard(&state, &dir, out)
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(format!("{}: {err}", path.display())),
+    let Some(state) = read_state(&dir.join(JOURNAL))? else {
+        return Ok(());
+    };
+    if state.stage >= Stage::Cleaning {
+        return Err(format!(
+            "{} holds a calibrated run that already deletes the lossless layers, so it can only resume with --recipe oqe",
+            work.display()
+        ));
     }
+    writeln!(log, "dropping an unfinished calibration of {} layers", state.layers.len()).ok();
+    discard(&state, &dir, out)
 }
 
 /// Run or continue the calibrated recipe. `out` holds the finished lossless repack. On
@@ -417,7 +456,30 @@ pub(crate) fn run(
     log: &mut dyn Write,
 ) -> Result<(), String> {
     let dir = work.join("oqe");
-    let tokens = corpus_tokens(&out.join("tokenizer.json"), settings.calib, settings.tokens as usize)?;
+    let path = dir.join(JOURNAL);
+    let mut cj = match finishing(work, settings)? {
+        Some(state) => CalibJournal { path, state },
+        None => {
+            let tokens = corpus_tokens(&out.join("tokenizer.json"), settings.calib, settings.tokens as usize)?;
+            return calibrate_and_index(options, settings, source, work, out, main_journal, log, tokens);
+        }
+    };
+    finish(options, out, main_journal, &mut cj)
+}
+
+/// Calibrate, index, verify and finish a run that has not begun to delete lossless layers.
+#[allow(clippy::too_many_arguments)]
+fn calibrate_and_index(
+    options: &Options,
+    settings: &Settings<'_>,
+    source: &source::ShardSource,
+    work: &Path,
+    out: &Path,
+    main_journal: &mut Journal,
+    log: &mut dyn Write,
+    tokens: Vec<u32>,
+) -> Result<(), String> {
+    let dir = work.join("oqe");
     let (window, windows) = windows_for(tokens.len())?;
     let eval = (windows / 16).max(1);
     let used = &tokens[..window * windows];
@@ -436,27 +498,26 @@ pub(crate) fn run(
         .as_bytes(),
     ));
     let path = dir.join(JOURNAL);
-    let fresh = CalibState { version: 1, plan: plan.clone(), windows, window_tokens: window, eval_windows: eval, ..CalibState::default() };
-    let state = match fs::read(&path) {
-        Ok(bytes) => {
-            let state: CalibState = serde_json::from_slice(&bytes).map_err(|err| format!("{}: {err}", path.display()))?;
-            if state.plan == plan {
-                Some(state)
-            } else if state.stage < Stage::Indexed {
-                // The lossless teacher is intact: calibrate again with the new settings.
-                writeln!(log, "calibration settings or corpus changed, calibrating again").ok();
-                discard(&state, &dir, out)?;
-                None
-            } else {
-                return Err(format!(
-                    "{} holds a calibration of other settings or another corpus that already replaced the lossless \
-                     layers. Rerun that command, or pass --fresh to start over from the source.",
-                    work.display()
-                ));
-            }
+    let fresh = CalibState {
+        version: 1,
+        plan: plan.clone(),
+        recipe: "oqe".into(),
+        bpw: settings.bpw,
+        calib_tokens: settings.tokens,
+        windows,
+        window_tokens: window,
+        eval_windows: eval,
+        ..CalibState::default()
+    };
+    let state = match read_state(&path)? {
+        Some(state) if state.plan == plan => Some(state),
+        Some(state) => {
+            // The lossless teacher is intact: calibrate again with the new settings.
+            writeln!(log, "calibration settings or corpus changed, calibrating again").ok();
+            discard(&state, &dir, out)?;
+            None
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(format!("{}: {err}", path.display())),
+        None => None,
     };
     let staged = dir.join("layers");
     fs::create_dir_all(&staged).map_err(|err| format!("{}: {err}", staged.display()))?;
@@ -469,27 +530,41 @@ pub(crate) fn run(
         stage_rest(out, main_journal, &staged, &mut cj)?;
         cj.state.stage = Stage::Staged;
         cj.save()?;
+        options.stop.check(&Point::Calibration { stage: "staged" })?;
     }
     if cj.state.stage == Stage::Staged {
         index(source, out, main_journal, &staged, &cj)?;
         cj.state.stage = Stage::Indexed;
         cj.save()?;
+        options.stop.check(&Point::Calibration { stage: "indexed" })?;
     }
-    if cj.state.stage == Stage::Indexed {
-        // The student is scored while the lossless teacher is still on disk.
-        if settings.verify {
-            let metrics = verify(out, &dir, &cj, used, log)?;
-            let finite = ["kld_top128_tail_bucket", "kld_strict_upper_bound", "top1_agreement", "top5_recall"]
-                .iter()
-                .all(|key| metrics[*key].as_f64().is_some_and(f64::is_finite));
-            if !finite {
-                return Err(format!("the calibrated checkpoint scores non-finite metrics, the lossless layers stay: {metrics}"));
-            }
-            write_report(out, settings, &cj, used.len(), metrics)?;
+    // The student is scored while the lossless teacher is still on disk.
+    if settings.verify {
+        let metrics = verify(out, &dir, &cj, used, log)?;
+        let finite = ["kld_top128_tail_bucket", "kld_strict_upper_bound", "top1_agreement", "top5_recall"]
+            .iter()
+            .all(|key| metrics[*key].as_f64().is_some_and(f64::is_finite));
+        if !finite {
+            return Err(format!("the calibrated checkpoint scores non-finite metrics, the lossless layers stay: {metrics}"));
         }
-        clean(out, main_journal, &cj)?;
+        write_report(out, settings, &cj, used.len(), metrics)?;
+    }
+    options.stop.check(&Point::Calibration { stage: "reported" })?;
+    // The journal holds the cleaning before the first delete, so no later run can
+    // calibrate again over a half deleted teacher.
+    cj.state.stage = Stage::Cleaning;
+    cj.save()?;
+    options.stop.check(&Point::Calibration { stage: "cleaning" })?;
+    finish(options, out, main_journal, &mut cj)
+}
+
+/// Delete the lossless layers and the unused 2-bit files, then record the end.
+fn finish(options: &Options, out: &Path, main_journal: &mut Journal, cj: &mut CalibJournal) -> Result<(), String> {
+    if cj.state.stage == Stage::Cleaning {
+        clean(out, main_journal, cj)?;
         cj.state.stage = Stage::Cleaned;
         cj.save()?;
+        options.stop.check(&Point::Calibration { stage: "cleaned" })?;
     }
     Ok(())
 }

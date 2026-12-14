@@ -395,3 +395,98 @@ fn in_place_calibration_resumes_with_other_settings() {
     assert!(0.0 <= bucket && bucket <= metrics["kld_strict_upper_bound"].as_f64().unwrap(), "{report}");
     assert!(!dir.0.join("model.vf-quantize.work").exists());
 }
+
+/// Calibration files in the index and the report beside it.
+fn calibrated_files(root: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("model-layer-") || name.starts_with("rest-") || name == "quantize_report.json")
+        .collect();
+    names.sort();
+    names
+}
+
+fn stop_at(mut options: Options, stage: &'static str) -> Options {
+    options.stop = Stop::at(move |point| matches!(point, Point::Calibration { stage: at } if *at == stage));
+    options
+}
+
+#[test]
+fn calibration_stages_decide_what_a_rerun_may_change() {
+    let dir = TempDir::new("stages");
+    let source = dir.0.join("src");
+    fs::create_dir_all(&source).unwrap();
+    official_checkpoint(&source);
+    let calib = dir.0.join("calib.jsonl");
+    corpus(&calib);
+    let cache = dir.0.join("cache");
+    let work = |out: &Path| out.with_file_name(format!("{}.vf-quantize.work", out.file_name().unwrap().to_string_lossy()));
+    let staged = |out: &Path| work(out).join("out");
+    let stopped = |options: Options, stage| {
+        let error = quantize::run(&stop_at(options, stage), &mut std::io::sink()).unwrap_err();
+        assert!(error.contains("stopped at"), "{error}");
+    };
+
+    // Stopped with the report written and the lossless layers intact: other settings
+    // calibrate again.
+    let out = dir.0.join("recalibrated");
+    stopped(options(&source, &out, &calib, &cache), "reported");
+    assert!(staged(&out).join("quantize_report.json").exists());
+    let mut other = options(&source, &out, &calib, &cache);
+    other.calibration.bpw = 3.5;
+    let mut log = Vec::new();
+    quantize::run(&other, &mut log).unwrap();
+    let log = String::from_utf8(log).unwrap();
+    assert!(log.contains("calibrating again"), "{log}");
+    let report: Value = serde_json::from_slice(&fs::read(out.join("quantize_report.json")).unwrap()).unwrap();
+    assert_eq!(report["gu3_layers"], json!([0, 1, 2, 3]), "{report}");
+    DeepSeek41Manifest::inspect(&out, true).unwrap();
+
+    // The same stop, then the lossless recipe: no calibration file and no report stays.
+    let out = dir.0.join("lossless");
+    stopped(options(&source, &out, &calib, &cache), "reported");
+    let mut lossless = options(&source, &out, &calib, &cache);
+    lossless.calibration = quantize::Calibration::default();
+    let mut log = Vec::new();
+    quantize::run(&lossless, &mut log).unwrap();
+    let log = String::from_utf8(log).unwrap();
+    assert!(log.contains("dropping an unfinished calibration of 4 layers"), "{log}");
+    assert_eq!(calibrated_files(&out), Vec::<String>::new());
+    for include_mtp in [true, false] {
+        DeepSeek41Manifest::inspect(&out, include_mtp).unwrap();
+    }
+    for i in 2..=5 {
+        assert!(out.join(shard_name(i)).exists(), "lossless layer shard {i} is missing");
+    }
+
+    // Stopped once the cleaning is recorded: other settings and the lossless recipe are
+    // refused, and the same settings finish.
+    let out = dir.0.join("cleaning");
+    stopped(options(&source, &out, &calib, &cache), "cleaning");
+    let mut other = options(&source, &out, &calib, &cache);
+    other.calibration.bpw = 3.5;
+    let error = quantize::run(&other, &mut std::io::sink()).unwrap_err();
+    assert!(error.contains("already deletes the lossless layers"), "{error}");
+    let mut lossless = options(&source, &out, &calib, &cache);
+    lossless.calibration = quantize::Calibration::default();
+    let error = quantize::run(&lossless, &mut std::io::sink()).unwrap_err();
+    assert!(error.contains("can only resume with --recipe oqe"), "{error}");
+    quantize::run(&options(&source, &out, &calib, &cache), &mut std::io::sink()).unwrap();
+    for include_mtp in [true, false] {
+        DeepSeek41Manifest::inspect(&out, include_mtp).unwrap();
+    }
+    assert!(out.join("quantize_report.json").exists());
+
+    // Stopped after the cleaning: the corpus may be gone, the swap still finishes.
+    let out = dir.0.join("cleaned");
+    let moved = dir.0.join("moved.jsonl");
+    stopped(options(&source, &out, &calib, &cache), "cleaned");
+    fs::rename(&calib, &moved).unwrap();
+    quantize::run(&options(&source, &out, &calib, &cache), &mut std::io::sink()).unwrap();
+    fs::rename(&moved, &calib).unwrap();
+    for include_mtp in [true, false] {
+        DeepSeek41Manifest::inspect(&out, include_mtp).unwrap();
+    }
+    assert!(!work(&out).exists());
+}
