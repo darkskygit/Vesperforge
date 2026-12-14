@@ -388,7 +388,7 @@ recorded version when known.
 
 | Context | W | Engine | TTFT min (s) | TTFT max (s) | Batch E2E (s) | Steady Decode (TG_active) | TG_union | Peak Memory (GiB) |
 | --- | --: | --- | --: | --: | --: | --: | --: | --: |
-| 8K | 1 | Vesperforge | 4.1 | 4.1 | 5.8 | 70.9 | 70.9 | 18.9 |
+| 8K | 1 | Vesperforge | 4.3 | 4.3 | 6.1 | 73.5 | 73.5 | 19.1 |
 | 8K | 1 | oMLX | 4.3 | 4.3 | 7.2 | 45.0 | 45.0 | 20.2 |
 | 32K | 1 | Vesperforge | 20.9 | 20.9 | 22.9 | 65.9 | 65.9 | 22.2 |
 | 32K | 1 | oMLX | 21.9 | 21.9 | 25.0 | 40.9 | 40.9 | 21.7 |

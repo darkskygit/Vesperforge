@@ -9,29 +9,29 @@
         "1": {
           "8K": {
             "metrics": {
-              "prefill": 1740.264765300609,
-              "decode": 70.89893449614452,
-              "memory": 18.889843702316284,
-              "tg_active": 70.90735115129544,
-              "e2e": 5.8498600419999995,
-              "ttft_min": 4.058577833,
-              "ttft_max": 4.058577833
+              "prefill": 1769.2052396536124,
+              "decode": 73.4745532605998,
+              "memory": 19.06464856863022,
+              "tg_active": 73.48055816966016,
+              "e2e": 6.065465209,
+              "ttft_min": 4.336975625,
+              "ttft_max": 4.336975625
             },
             "status": "ok",
-            "engineVersion": "0.0.42",
+            "engineVersion": "0.0.47",
             "checkpoint": "Jundot/Qwen3.8-27B-oQ4e-mtp",
             "provenance": {
               "source": "measured",
-              "releaseTag": "v0.0.42",
-              "tarballSha256": "3d348bac0194205c4ed0ba8e175ad32db338f96986fc10394f9b61c694b9133e",
-              "binarySha256": "63ab4e55ba3be47dc92bcb696aaf4d61c6f59437a20a9fbeb88671ef12435938",
+              "releaseTag": "v0.0.47",
+              "tarballSha256": "6a21b1384be85c068b0a62ab1f7434f3157a60eb50498d4be69ae184b3e42413",
+              "binarySha256": "13628ef53815d724f68e2b528a95b8b01335c3a03dd9c877ce85a2d6f02f4938",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 11.005574541166425,
-              "measuredAt": "2026-12-13T14:22:20.425005Z",
-              "cellDigest": "762e4f53448c2aa382c28f5c920625581c2a3b313c80b7c5d1ee7b86ac0b33f7",
+              "wallSeconds": 8.64816241688095,
+              "measuredAt": "2026-12-14T04:49:21.301084Z",
+              "cellDigest": "bfbdee325c3158c2d5402984ecb90cb18e15a54ac14ec9fba697790170d035f2",
               "inputTokens": [
-                7063
+                7673
               ],
               "outputTokens": [
                 128
