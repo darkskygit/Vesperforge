@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, GlassTier, HOST_SAFE_BOTTOM, SceneBuilder};
+use vf_gpui::scene::{FontWeight, GlassTier, HOST_SAFE_BOTTOM, HitHoverStyle, SceneBuilder};
 use vf_gpui::text::{TextMeasurer, TypeStep, truncate_middle, type_metrics};
 use vf_gpui::theme::{Color, ThemeMode, ThemeTokenStore};
 use vf_harness_proto::ext::{SandboxMode, SandboxPolicy};
@@ -543,6 +543,7 @@ pub fn render_security_dialog(
     theme: &ThemeTokenStore,
     mode: ThemeMode,
     measurer: &dyn TextMeasurer,
+    keys: crate::ui::Keycaps,
     scene: &mut SceneBuilder,
 ) {
     let total_count = queue.total_count();
@@ -725,6 +726,7 @@ pub fn render_security_dialog(
         measurer,
         &base,
         &xs,
+        keys,
         scene,
     );
 }
@@ -1571,6 +1573,7 @@ fn render_dialog_footer(
     measurer: &dyn TextMeasurer,
     base: &vf_gpui::text::TypeMetrics,
     xs: &vf_gpui::text::TypeMetrics,
+    keys: crate::ui::Keycaps,
     scene: &mut SceneBuilder,
 ) {
     let geom = theme.geometry();
@@ -1604,11 +1607,13 @@ fn render_dialog_footer(
         approve_base_label.to_owned()
     };
 
-    let hint_text = "Mod+Enter";
+    let hint_text = keys.chord("Mod+Enter");
+    let hint_text = hint_text.as_str();
     let show_hint_in_btn = armed && !is_applying;
-    let approve_text_w = measurer.measure_width(&approve_label, base.size, false);
+    let approve_text_w = measurer.measure_weighted(&approve_label, base.size, false, FontWeight::Medium);
+    let hint_text_w = measurer.measure_weighted(hint_text, xs.size, false, FontWeight::Medium);
     let hint_w = if show_hint_in_btn {
-        measurer.measure_width(hint_text, xs.size, false) + 2.0 * u
+        hint_text_w + 2.0 * u
     } else {
         0.0
     };
@@ -1657,6 +1662,7 @@ fn render_dialog_footer(
         Some(safe_w - 4.0 * u),
     );
     if !is_applying {
+        scene.set_hit_hover("dialog:safe", HitHoverStyle::Neutral { radius: geom.capsule(safe_rect.h) });
         scene.push_hit(HitRegion {
             id: "dialog:safe".to_owned(),
             rect: safe_rect,
@@ -1669,7 +1675,7 @@ fn render_dialog_footer(
     let (base_fill, base_fg) = if is_destructive {
         (theme.color(mode, "err"), theme.color(mode, "on-accent"))
     } else {
-        (theme.color(mode, "accent"), theme.color(mode, "on-accent"))
+        (theme.color(mode, "accent-fill"), theme.color(mode, "on-accent"))
     };
 
     let (btn_fill, btn_fg) = if gate_met {
@@ -1729,9 +1735,7 @@ fn render_dialog_footer(
     );
     if show_hint_in_btn {
         scene.text(
-            approve_rect.x + approve_rect.w
-                - 2.5 * u
-                - measurer.measure_width(hint_text, xs.size, false),
+            approve_rect.x + approve_rect.w - 2.5 * u - hint_text_w,
             approve_rect.y + 8.0,
             hint_text,
             btn_fg.faded(0.70),
@@ -1745,6 +1749,7 @@ fn render_dialog_footer(
     }
 
     if gate_met {
+        scene.set_hit_hover("dialog:approve", HitHoverStyle::Solid { radius: geom.capsule(approve_rect.h) });
         scene.push_hit(HitRegion {
             id: "dialog:approve".to_owned(),
             rect: approve_rect,
@@ -1755,13 +1760,14 @@ fn render_dialog_footer(
     }
 
     if active.key_hint_until_ms.is_some_and(|until| now_ms < until) {
-        let msg = "Press Mod+Enter to confirm";
+        let msg = format!("Press {hint_text} to confirm");
+        let msg = msg.as_str();
         let mw = measurer.measure_width(msg, xs.size, false);
         scene.text(
             (approve_rect.x + approve_rect.w - mw).max(rect.x),
             approve_rect.y + approve_rect.h + u,
             msg,
-            theme.color(mode, "ink-3"),
+            theme.color(mode, "ink-2"),
             xs.size,
             xs.line_height,
             false,

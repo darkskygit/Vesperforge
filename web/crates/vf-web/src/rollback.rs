@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, HOST_SAFE_BOTTOM, ICON_STROKE, IconId, SceneBuilder};
+use vf_gpui::scene::{FontWeight, HOST_SAFE_BOTTOM, HitHoverStyle, ICON_STROKE, IconId, SceneBuilder};
 use vf_gpui::text::{
     TextMeasurer, TextRun, TypeMetrics, TypeStep, truncate_middle, type_metrics, wrap_text_runs,
 };
@@ -19,8 +19,8 @@ use vf_harness_proto::tree::NodeKind;
 
 use crate::state::ClientState;
 use crate::ui::{
-    ButtonKind, block_hits, button, button_width, focus_ring, format_bytes, hit, label, mono_label,
-    short_hash,
+    ButtonKind, Keycaps, block_hits, button, button_hover, button_width, focus_ring, format_bytes,
+    hit, hit_styled, label, mono_label, short_hash,
 };
 
 pub const ARM_DELAY_MS: u64 = 500;
@@ -931,6 +931,7 @@ struct Ctx<'a> {
     xs: TypeMetrics,
     lg: TypeMetrics,
     code: TypeMetrics,
+    keys: Keycaps,
 }
 
 impl Ctx<'_> {
@@ -951,6 +952,7 @@ pub fn render_rollback(
     theme: &ThemeTokenStore,
     mode: ThemeMode,
     measurer: &dyn TextMeasurer,
+    keys: Keycaps,
     scene: &mut SceneBuilder,
 ) {
     let geom = theme.geometry().clone();
@@ -964,6 +966,7 @@ pub fn render_rollback(
         xs: type_metrics(geom.text_base, TypeStep::Xs),
         lg: type_metrics(geom.text_base, TypeStep::Lg),
         code: type_metrics(geom.text_base, TypeStep::Code),
+        keys,
     };
     let scrim = Rect::new(0.0, 0.0, viewport_w, viewport_h);
     scene.fill_rect(scrim, ctx.theme.scrim(ctx.mode), 0.0);
@@ -1277,9 +1280,9 @@ fn footer_buttons(
         dialog.approve_label()
     };
     let show_hint = !applying && !refused && dialog.restore_count() > 0;
-    let hint = "Mod+Enter";
+    let hint = ctx.keys.chord("Mod+Enter");
     let hint_w = if show_hint {
-        ctx.measurer.measure_width(hint, ctx.xs.size, false) + 2.0 * u
+        ctx.measurer.measure_width(&hint, ctx.xs.size, false) + 2.0 * u
     } else {
         0.0
     };
@@ -1305,7 +1308,7 @@ fn footer_buttons(
         applying,
     );
     if !applying {
-        hit(scene, cancel, "rollback:cancel", "");
+        hit_styled(scene, cancel, "rollback:cancel", "", button_hover(ctx.theme, cancel, ButtonKind::Secondary));
     }
     let enabled = if refused {
         true
@@ -1317,7 +1320,7 @@ fn footer_buttons(
     } else {
         ButtonKind::Primary
     };
-    let fill = if refused { "well" } else { "accent" };
+    let fill = if refused { "well" } else { "accent-fill" };
     let fg = if refused {
         ctx.c("ink")
     } else {
@@ -1373,25 +1376,26 @@ fn footer_buttons(
             scene,
             approve.x + approve.w - hint_w,
             approve.y + (32.0 - ctx.xs.line_height) * 0.5,
-            hint,
+            hint.as_str(),
             fg.faded(0.7),
             ctx.xs,
             FontWeight::Regular,
             hint_w,
         );
     }
+    let approve_hover = button_hover(ctx.theme, approve, kind);
     if refused {
-        hit(scene, approve, "rollback:check_again", "");
+        hit_styled(scene, approve, "rollback:check_again", "", approve_hover);
     } else if gate {
-        hit(scene, approve, "rollback:apply", "");
+        hit_styled(scene, approve, "rollback:apply", "", approve_hover);
     }
     if dialog.hint_until_ms.is_some_and(|t| now_ms < t) {
         label(
             scene,
             approve.x,
             approve.y + 32.0 + u,
-            "Press Mod+Enter to confirm",
-            ctx.c("ink-3"),
+            format!("Press {hint} to confirm"),
+            ctx.c("ink-2"),
             ctx.xs,
             FontWeight::Regular,
             approve.w.max(180.0),
@@ -2172,7 +2176,7 @@ fn render_drawer(
         dialog.focus == RollbackFocus::Details,
         false,
     );
-    hit(scene, det, "rollback:toggle_details", "");
+    hit_styled(scene, det, "rollback:toggle_details", "", button_hover(ctx.theme, det, ButtonKind::Ghost));
     fy += ctx.sm.line_height + u;
     if let Some(line) = refused {
         label(
@@ -2343,7 +2347,7 @@ fn render_compare_pane(
             false,
             false,
         );
-        hit(scene, back, "rollback:back", "");
+        hit_styled(scene, back, "rollback:back", "", button_hover(ctx.theme, back, ButtonKind::Ghost));
         x += 64.0;
     }
     let kind = dialog.conflict_text(&file);
@@ -2412,7 +2416,7 @@ fn render_compare_pane(
             cw,
         );
         if let Some(h) = hash {
-            hit(scene, chip, "rollback:copy_hash", h);
+            hit_styled(scene, chip, "rollback:copy_hash", h, HitHoverStyle::Neutral { radius: geom.capsule(chip.h) });
         }
         cx += cw + 2.0 * u;
     }
@@ -2678,7 +2682,7 @@ fn render_diff_area(
                 );
             }
             scene.pop_clip();
-            hit(scene, rect, "rollback:diff_area", "");
+            hit_styled(scene, rect, "rollback:diff_area", "", HitHoverStyle::None);
         }
     }
 }
@@ -2999,7 +3003,7 @@ pub fn render_record_card(
         geom.radius_card,
         false,
     );
-    hit(scene, bounds, "card:focus", node_id.to_string());
+    hit_styled(scene, bounds, "card:focus", node_id.to_string(), HitHoverStyle::None);
     let partial = rows.iter().any(|r| r.partial);
     let (cap_text, cap_color) = if partial {
         ("(!) Partly rolled back", c("warn"))
@@ -3150,7 +3154,7 @@ pub fn render_record_card(
             false,
             false,
         );
-        hit(scene, r, "rollback:undo", node_id.to_string());
+        hit_styled(scene, r, "rollback:undo", node_id.to_string(), button_hover(theme, r, ButtonKind::Secondary));
     }
     if let Some(w) = layout.save_width {
         let (x, y) = if layout.wrap_actions {
@@ -3173,7 +3177,7 @@ pub fn render_record_card(
             false,
             false,
         );
-        hit(scene, r, "rollback:save_menu", node_id.to_string());
+        hit_styled(scene, r, "rollback:save_menu", node_id.to_string(), button_hover(theme, r, ButtonKind::Ghost));
     }
     y += layout.actions_height();
     if save_open {
@@ -3590,6 +3594,7 @@ mod tests {
                 &theme,
                 ThemeMode::Light,
                 &measurer,
+                Keycaps::default(),
                 &mut scene,
             );
             let frame = scene.finish();
@@ -3721,6 +3726,7 @@ mod tests {
                 &theme,
                 ThemeMode::Dark,
                 &measurer,
+                Keycaps::default(),
                 &mut scene,
             );
             scene.finish()

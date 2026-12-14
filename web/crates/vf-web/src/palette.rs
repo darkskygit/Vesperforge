@@ -1,13 +1,15 @@
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, GlassTier, ICON_STROKE, IconId, PathData, SceneBuilder};
+use vf_gpui::scene::{
+    FontWeight, GlassTier, HitHoverStyle, ICON_STROKE, IconId, PathData, SceneBuilder,
+};
 use vf_gpui::text::TextMeasurer;
 
 use crate::launchpad::ModelResidency;
 use crate::tokens::{
     PALETTE_TOP, PALETTE_W, Palette2026, R_DECK, R_DECK_BTN, RectExt, TypeRole, truncate_end,
 };
-use crate::ui::{block_hits, hit};
+use crate::ui::{Keycaps, block_hits, hit, hit_styled};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PaletteGroup {
@@ -171,12 +173,14 @@ pub fn render_omni_palette(
     selected: usize,
     y_offset: f32,
     dom_input: bool,
+    keys: Keycaps,
 ) -> (Rect, Rect) {
+    let warm_label = format!("{} warm", keys.chord("Alt+Enter"));
     // Scrim backdrop
     let full = Rect::new(0.0, 0.0, vw, vh);
     scene.fill_rect(full, pal.scrim, 0.0);
     block_hits(scene, full, "palette:scrim");
-    hit(scene, full, "palette:close", "");
+    hit_styled(scene, full, "palette:close", "", HitHoverStyle::None);
 
     let pal_w = PALETTE_W.min((vw - 24.0).max(280.0));
     let pal_x = (vw - pal_w) * 0.5;
@@ -428,13 +432,13 @@ pub fn render_omni_palette(
                             3.0,
                             false,
                         );
-                        let warm_w = measurer.measure_width("⌥↵ warm", meta_tm.size, true) + 10.0;
+                        let warm_w = measurer.measure_width(&warm_label, meta_tm.size, true) + 10.0;
                         let wr = Rect::new(dot_x - 10.0 - warm_w, rcy - 8.5, warm_w, 17.0);
                         scene.stroke_rect(wr, pal.line, 1.0, 4.0, false);
                         scene.text(
                             wr.x + 5.0,
                             rcy - meta_tm.line_height * 0.5,
-                            "⌥↵ warm",
+                            &warm_label,
                             pal.fg3,
                             meta_tm.size,
                             meta_tm.line_height,

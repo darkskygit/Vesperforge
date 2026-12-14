@@ -8,7 +8,7 @@ use crate::tokens::{
     NARROW_BREAKPOINT, Palette2026, R_CHIP, RectExt, TOPBAR_H, TOPBAR_H_NARROW, TypeRole,
     truncate_end,
 };
-use crate::ui::{block_hits, hit, hit_with_tooltip};
+use crate::ui::{Keycaps, block_hits, hit, hit_with_tooltip};
 
 /// Summary of uncommitted/branch changes shown in the topbar Changes chip.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -38,6 +38,7 @@ pub fn render_topbar(
     map_open: bool,
     rect: Rect,
     viewport_w: f32,
+    keys: Keycaps,
 ) -> Rect {
     let narrow = viewport_w < NARROW_BREAKPOINT;
     let h = if narrow { TOPBAR_H_NARROW } else { TOPBAR_H };
@@ -90,10 +91,11 @@ pub fn render_topbar(
     rx = details_rect.x - 4.0;
 
     // `⌘K` Omni-Palette chip
+    let cmdk_key = keys.chord("Mod+K");
     let cmdk_w = if narrow {
         34.0
     } else {
-        9.0 + 16.0 + 6.0 + measurer.measure_width("⌘K", meta_tm.size, true) + 9.0
+        9.0 + 16.0 + 6.0 + measurer.measure_width(&cmdk_key, meta_tm.size, true) + 9.0
     };
     let cmdk_rect = Rect::new(rx - cmdk_w, cy - 13.0, cmdk_w, 26.0);
     draw_chip_bg(scene, pal, cmdk_rect, "topbar:cmdk", false);
@@ -104,7 +106,7 @@ pub fn render_topbar(
         scene.text(
             cmdk_rect.x + 30.0,
             cy - meta_tm.line_height * 0.5,
-            "⌘K",
+            &cmdk_key,
             pal.fg3,
             meta_tm.size,
             meta_tm.line_height,
@@ -415,7 +417,7 @@ pub fn render_topbar(
             None,
         );
         scene.push_hit(vf_gpui::input::HitRegion {
-            id: "ring0:branch".to_owned(),
+            id: "topbar:branch".to_owned(),
             rect: b_rect,
             cursor: vf_gpui::input::CursorKind::Pointer,
             action: "topbar:branch".to_owned(),

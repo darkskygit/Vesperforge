@@ -1,6 +1,6 @@
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, IconId, SceneBuilder};
+use vf_gpui::scene::{FontWeight, HitHoverStyle, IconId, SceneBuilder};
 use vf_gpui::text::{TextMeasurer, TypeStep, type_metrics};
 use vf_gpui::theme::{ThemeMode, ThemeTokenStore};
 
@@ -128,8 +128,10 @@ impl MemberView {
             false,
             Some((back_rect.w - 28.0).max(12.0)),
         );
+        let hover_id = "member:back_to_team".to_owned();
+        scene.set_hit_hover(&hover_id, HitHoverStyle::Neutral { radius: geom.capsule(back_rect.h) });
         scene.push_hit(HitRegion {
-            id: "member:back_to_team".to_owned(),
+            id: hover_id,
             rect: back_rect,
             cursor: CursorKind::Pointer,
             action: "member:back_to_team".to_owned(),
@@ -165,8 +167,10 @@ impl MemberView {
                 false,
                 Some((cp_rect.w - 32.0).max(20.0)),
             );
+            let hover_id = "member:open_copy_dialog".to_owned();
+            scene.set_hit_hover(&hover_id, HitHoverStyle::Neutral { radius: geom.capsule(cp_rect.h) });
             scene.push_hit(HitRegion {
-                id: "member:open_copy_dialog".to_owned(),
+                id: hover_id,
                 rect: cp_rect,
                 cursor: CursorKind::Pointer,
                 action: "member:open_copy_dialog".to_owned(),
@@ -495,7 +499,7 @@ impl MemberView {
         let ok_rect = Rect::new(card.x + card.w - pad - ok_w, btn_y, ok_w, 30.0);
         scene.fill_rect(
             ok_rect,
-            theme.color(mode, if can_submit { "accent" } else { "well" }),
+            theme.color(mode, if can_submit { "accent-fill" } else { "well" }),
             geom.capsule(ok_rect.h),
         );
         let otw = measurer.measure_width(ok_lbl, sm.size, false);
@@ -512,8 +516,10 @@ impl MemberView {
             Some(ok_rect.w - 12.0),
         );
         if can_submit {
+            let hover_id = "member:copy_confirm".to_owned();
+            scene.set_hit_hover(&hover_id, HitHoverStyle::Solid { radius: geom.capsule(ok_rect.h) });
             scene.push_hit(HitRegion {
-                id: "member:copy_confirm".to_owned(),
+                id: hover_id,
                 rect: ok_rect,
                 cursor: CursorKind::Pointer,
                 action: "member:copy_confirm".to_owned(),
@@ -540,8 +546,10 @@ impl MemberView {
             false,
             Some(cancel_rect.w - 12.0),
         );
+        let hover_id = "member:copy_cancel".to_owned();
+        scene.set_hit_hover(&hover_id, HitHoverStyle::Neutral { radius: geom.capsule(cancel_rect.h) });
         scene.push_hit(HitRegion {
-            id: "member:copy_cancel".to_owned(),
+            id: hover_id,
             rect: cancel_rect,
             cursor: CursorKind::Pointer,
             action: "member:copy_cancel".to_owned(),

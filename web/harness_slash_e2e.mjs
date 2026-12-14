@@ -248,9 +248,9 @@ paper = "${projectBackground}"
   const branchPath = addr => `/v1/sessions/${encodeURIComponent(addr.session)}/branches/${encodeURIComponent(addr.branch)}`;
   const activeAddress = `(() => {
     const query = new URL(location.href).searchParams;
-    // The left island names the branch once a session has more than one. A session with one
+    // The Topbar branch chip names the branch once a session has more than one. A session with one
     // branch has only main.
-    const active = (${hitId("ring0:branch")});
+    const active = (${hitId("topbar:branch")});
     return {
       session: query.get("session"), branch: query.get("branch") || "main",
       renderedBranch: active ? active.payload : "main",

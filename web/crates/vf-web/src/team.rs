@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, IconId, SceneBuilder};
+use vf_gpui::scene::{FontWeight, HitHoverStyle, IconId, SceneBuilder};
 use vf_gpui::text::{TextMeasurer, TypeStep, type_metrics};
 use vf_gpui::theme::{ThemeMode, ThemeTokenStore};
 
@@ -648,8 +648,10 @@ impl TeamView {
                 false,
                 Some(row.w - 24.0),
             );
+            let hover_id = format!("team:create_preset:{}", preset.as_str());
+            scene.set_hit_hover(&hover_id, HitHoverStyle::Neutral { radius: geom.radius_block });
             scene.push_hit(HitRegion {
-                id: format!("team:create_preset:{}", preset.as_str()),
+                id: hover_id,
                 rect: row,
                 cursor: CursorKind::Pointer,
                 action: "team:create_preset".to_owned(),
@@ -706,7 +708,7 @@ impl TeamView {
         } else if show_full_warn {
             "err"
         } else {
-            "accent"
+            "accent-fill"
         };
         let submit_fg = if can_submit { "on-accent" } else { "ink-3" };
         scene.fill_rect(
@@ -728,8 +730,10 @@ impl TeamView {
             Some(submit_rect.w - 12.0),
         );
         if can_submit {
+            let hover_id = "team:create_submit".to_owned();
+            scene.set_hit_hover(&hover_id, HitHoverStyle::Solid { radius: geom.capsule(submit_rect.h) });
             scene.push_hit(HitRegion {
-                id: "team:create_submit".to_owned(),
+                id: hover_id,
                 rect: submit_rect,
                 cursor: CursorKind::Pointer,
                 action: "team:create_submit".to_owned(),
@@ -756,8 +760,10 @@ impl TeamView {
             false,
             Some(cancel_rect.w - 12.0),
         );
+        let hover_id = "team:create_cancel".to_owned();
+        scene.set_hit_hover(&hover_id, HitHoverStyle::Neutral { radius: geom.capsule(cancel_rect.h) });
         scene.push_hit(HitRegion {
-            id: "team:create_cancel".to_owned(),
+            id: hover_id,
             rect: cancel_rect,
             cursor: CursorKind::Pointer,
             action: "team:create_cancel".to_owned(),

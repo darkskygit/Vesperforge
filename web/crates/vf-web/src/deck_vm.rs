@@ -94,6 +94,7 @@ pub(crate) fn build_deck_vm(
 
     DeckViewModel {
         pulse,
+        keys: crate::ui::Keycaps::new(app.key_router.control_is_mod()),
         input_text,
         placeholder,
         running,

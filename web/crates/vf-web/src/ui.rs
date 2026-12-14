@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder, SurfaceTier};
+use vf_gpui::scene::{FontWeight, HitHoverStyle, ICON_STROKE, IconId, SceneBuilder, SurfaceTier};
 use vf_gpui::text::{TextMeasurer, TypeMetrics};
 use vf_gpui::theme::{Color, ThemeMode, ThemeTokenStore};
 
@@ -127,6 +127,37 @@ pub fn mono_label(
     }
 }
 
+/// Drawn keycaps in the platform form. The host reports whether Control is the primary modifier.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Keycaps {
+    control_is_mod: bool,
+}
+
+impl Keycaps {
+    pub fn new(control_is_mod: bool) -> Self {
+        Self { control_is_mod }
+    }
+
+    /// Formats a chord written with the names `Mod`, `Shift`, `Alt`, `Ctrl` and `Enter`, such as
+    /// `Mod+Shift+Enter`. macOS gets `⌘⇧↵` and other platforms get `Ctrl+Shift+↵`.
+    pub fn chord(self, chord: &str) -> String {
+        let keys = chord.split('+').map(|key| match (key, self.control_is_mod) {
+            ("Enter", _) => "↵",
+            ("Mod", false) => "⌘",
+            ("Shift", false) => "⇧",
+            ("Alt", false) => "⌥",
+            ("Ctrl", false) => "⌃",
+            ("Mod", true) => "Ctrl",
+            (key, _) => key,
+        });
+        if self.control_is_mod {
+            keys.collect::<Vec<_>>().join("+")
+        } else {
+            keys.collect()
+        }
+    }
+}
+
 /// Registers a clickable region.
 pub fn hit(scene: &mut SceneBuilder, rect: Rect, action: &str, payload: impl Into<String>) {
     let payload = payload.into();
@@ -141,6 +172,24 @@ pub fn hit(scene: &mut SceneBuilder, rect: Rect, action: &str, payload: impl Int
         action: action.to_owned(),
         payload,
     });
+}
+
+/// Registers a clickable region that paints hover and press in `style`.
+pub fn hit_styled(
+    scene: &mut SceneBuilder,
+    rect: Rect,
+    action: &str,
+    payload: impl Into<String>,
+    style: HitHoverStyle,
+) {
+    let payload = payload.into();
+    let id = if payload.is_empty() {
+        action.to_owned()
+    } else {
+        format!("{action}:{payload}")
+    };
+    scene.set_hit_hover(&id, style);
+    hit(scene, rect, action, payload);
 }
 
 /// Registers a clickable region together with its hover tooltip metadata.
@@ -226,7 +275,7 @@ pub fn button(
     let u = geom.space_unit;
     let (fill, fg) = match kind {
         ButtonKind::Primary => (
-            Some(theme.color(mode, "accent")),
+            Some(theme.color(mode, "accent-fill")),
             theme.color(mode, "on-accent"),
         ),
         ButtonKind::Secondary => (Some(theme.color(mode, "well")), theme.color(mode, "ink")),
@@ -270,6 +319,18 @@ pub fn button(
         ControlLabel::Icon(_) => {}
     }
     rect
+}
+
+/// Hover style of a `button` of `kind` drawn in `rect`: solid for the primary button, neutral for
+/// the others, at the button's own radius.
+pub fn button_hover(theme: &ThemeTokenStore, rect: Rect, kind: ButtonKind) -> HitHoverStyle {
+    let radius = theme.geometry().capsule(rect.h);
+    match kind {
+        ButtonKind::Primary => HitHoverStyle::Solid { radius },
+        ButtonKind::Secondary | ButtonKind::Ghost | ButtonKind::GhostOnAccent => {
+            HitHoverStyle::Neutral { radius }
+        }
+    }
 }
 
 /// Linear interpolation of two rects with an ease out curve.
@@ -775,6 +836,37 @@ pub fn short_hash(hash: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keycaps_use_the_platform_form() {
+        let mac = Keycaps::new(false);
+        let ctrl = Keycaps::new(true);
+        let cases = [
+            ("Mod+Enter", "⌘↵", "Ctrl+↵"),
+            ("Mod+Shift+Enter", "⌘⇧↵", "Ctrl+Shift+↵"),
+            ("Mod+K", "⌘K", "Ctrl+K"),
+            ("Mod+N", "⌘N", "Ctrl+N"),
+            ("Mod+Z", "⌘Z", "Ctrl+Z"),
+            ("Alt+Enter", "⌥↵", "Alt+↵"),
+            ("Enter", "↵", "↵"),
+        ];
+        for (chord, want_mac, want_ctrl) in cases {
+            assert_eq!(mac.chord(chord), want_mac, "{chord} on macOS");
+            assert_eq!(ctrl.chord(chord), want_ctrl, "{chord} elsewhere");
+        }
+        assert_eq!(Keycaps::default(), mac, "a host that reports nothing gets the macOS form");
+    }
+
+    #[test]
+    fn button_hover_follows_button_kind_and_radius() {
+        let theme = ThemeTokenStore::default();
+        let r = Rect::new(0.0, 0.0, 96.0, 32.0);
+        let radius = theme.geometry().capsule(r.h);
+        assert_eq!(button_hover(&theme, r, ButtonKind::Primary), HitHoverStyle::Solid { radius });
+        for kind in [ButtonKind::Secondary, ButtonKind::Ghost, ButtonKind::GhostOnAccent] {
+            assert_eq!(button_hover(&theme, r, kind), HitHoverStyle::Neutral { radius });
+        }
+    }
 
     #[test]
     fn formatters_cover_sizes_clock_and_hash_prefix() {

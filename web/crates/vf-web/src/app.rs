@@ -815,6 +815,13 @@ impl VfWebApp {
             dialog.files_only = files_only;
             Some(dialog)
         });
+        self.dialogs = SecurityDialogQueue::new();
+        if self.demo.trust_dialog {
+            self.dialogs.enqueue_trust(crate::demo::trust_request(), 0, None);
+            if let Some(active) = self.dialogs.active.as_mut() {
+                active.key_hint_until_ms = Some(u64::MAX);
+            }
+        }
         self.fold = crate::stream::StreamFold::default();
         self.fold.reduced_motion = self.reduced_motion;
         for key in self.demo.open_work.clone() {

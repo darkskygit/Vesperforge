@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, PathData, SceneBuilder};
+use vf_gpui::scene::{FontWeight, HitHoverStyle, ICON_STROKE, IconId, PathData, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 
 use crate::inspector::{ChangedFileSummary, DiffCardRenderOpts, render_diff_file_card};
@@ -10,7 +10,7 @@ use crate::tokens::{
     PROSE_MAX_W, Palette2026, R_CARD, R_CHIP, R_PILL, RectExt, SPINE_OFFSET_X, SPINE_W,
     STICKY_HEADER_H, TypeRole, single_axis_bounds, truncate_end,
 };
-use crate::ui::hit;
+use crate::ui::{Keycaps, hit, hit_styled};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BentoAgentCard {
@@ -846,6 +846,7 @@ pub fn render_work_stream(
     bottom_pad: f32,
     anchoring: bool,
     read_only: bool,
+    keys: Keycaps,
 ) -> StreamLayout {
     turn_tops.clear();
     fold.deferred_split_menu = None;
@@ -976,7 +977,7 @@ pub fn render_work_stream(
                             if first_card_top.is_none() {
                                 first_card_top = Some(y);
                             }
-                            y = render_stream_card(scene, pal, measurer, card, turn.node_id, axis_x, y, axis_w, fold, now_ms, narrow);
+                            y = render_stream_card(scene, pal, measurer, card, turn.node_id, axis_x, y, axis_w, fold, now_ms, narrow, keys);
                         }
                         TurnBlock::Thought { .. } | TurnBlock::Tool(_) => {
                             y = render_step(scene, pal, measurer, turn, bi, &[], axis_x, y, axis_w, fold, now_ms);
@@ -1021,7 +1022,7 @@ pub fn render_work_stream(
                 TurnPiece::Exposed(bi) => match exposed_card(&turn.blocks[bi]) {
                     Some(card) => {
                         y += gap(PieceKind::Card);
-                        y = render_stream_card(scene, pal, measurer, &card, turn.node_id, axis_x, y, axis_w, fold, now_ms, narrow);
+                        y = render_stream_card(scene, pal, measurer, &card, turn.node_id, axis_x, y, axis_w, fold, now_ms, narrow, keys);
                     }
                     None => {
                         y += gap(PieceKind::Row);
@@ -1502,7 +1503,8 @@ fn render_sticky_prompt_bar(
         false,
         Some((axis_w - 80.0).max(80.0)),
     );
-    hit(scene, bar, "turn:scroll_to", turn.node_id.to_string());
+    // The bar spans the stage edge to edge, so its hover is square.
+    hit_styled(scene, bar, "turn:scroll_to", turn.node_id.to_string(), HitHoverStyle::Neutral { radius: 0.0 });
 }
 
 /// One turn as Markdown: the prompt as a quote, then the reply text. Steps and cards are left out.
@@ -2249,6 +2251,7 @@ fn render_stream_card(
     fold: &mut StreamFold,
     now_ms: u64,
     narrow: bool,
+    keys: Keycaps,
 ) -> f32 {
     let mono_tm = TypeRole::Mono.metrics();
     let meta_tm = TypeRole::mono_meta();
@@ -2346,7 +2349,7 @@ fn render_stream_card(
             scene.icon(IconId::Chip, Rect::new(sw_r.x + 11.0, by + 6.0, 16.0, 16.0), pal.bg1, ICON_STROKE);
             scene.text(sw_r.x + 33.0, by + 5.0, sw_label, pal.bg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
             scene.icon(IconId::ChevDown, Rect::new(sw_r.right() - 22.0, by + 8.0, 12.0, 12.0), pal.bg1, ICON_STROKE);
-            hit(scene, sw_r, "error:switch_model", "");
+            hit_styled(scene, sw_r, "error:switch_model", "", HitHoverStyle::Solid { radius: R_CHIP });
             bx = sw_r.right() + 8.0;
 
             if *has_image {
@@ -2414,8 +2417,10 @@ fn render_stream_card(
             let mut bx = card.x + 13.0;
             let allow_lbl = "Allow once";
             let allow_lbl_w = measurer.measure_weighted(allow_lbl, ui_tm.size, false, FontWeight::Medium);
-            let kbd_w = measurer.measure_width("⌘↵", meta_tm.size, true) + 10.0;
-            let allow_w = 11.0 + allow_lbl_w + 6.0 + kbd_w + 11.0;
+            let allow_key = keys.chord("Mod+Enter");
+            // A narrow card drops the keycap so the buttons stay on one line.
+            let kbd_w = if narrow { 0.0 } else { measurer.measure_width(&allow_key, meta_tm.size, true) + 10.0 };
+            let allow_w = 11.0 + allow_lbl_w + if narrow { 0.0 } else { 6.0 + kbd_w } + 11.0;
             let allow_r = Rect::new(bx, by, allow_w, 28.0);
             let allow_col = if *armed { pal.accent_bg } else { pal.accent_bg.faded(0.55) };
             let white = vf_gpui::theme::Color::rgb(255, 255, 255);
@@ -2423,21 +2428,23 @@ fn render_stream_card(
             let full_allow_r = Rect::new(bx, by, allow_w + split_w, 28.0);
             scene.fill_rect(full_allow_r, allow_col, R_CHIP);
             scene.text(allow_r.x + 11.0, by + 5.0, allow_lbl, white, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
-            let kbd_r = Rect::new(allow_r.right() - 11.0 - kbd_w, by + 5.0, kbd_w, 18.0);
-            scene.stroke_rect(kbd_r, white.faded(0.32), 1.0, 4.0, false);
-            scene.text(kbd_r.x + 5.0, by + 6.0, "⌘↵", white.faded(0.85), meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
-            hit(scene, allow_r, "approval:allow_once", approval_id);
+            if !narrow {
+                let kbd_r = Rect::new(allow_r.right() - 11.0 - kbd_w, by + 5.0, kbd_w, 18.0);
+                scene.stroke_rect(kbd_r, white.faded(0.32), 1.0, 4.0, false);
+                scene.text(kbd_r.x + 5.0, by + 6.0, &allow_key, white.faded(0.85), meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+            }
+            hit_styled(scene, allow_r, "approval:allow_once", approval_id, HitHoverStyle::Solid { radius: R_CHIP });
 
             if let Some(rule) = session_rule {
                 let split_r = Rect::new(allow_r.right(), by, 24.0, 28.0);
                 scene.fill_rect(Rect::new(allow_r.right(), by, 1.0, 28.0), white.faded(0.32), 0.0);
                 scene.icon(IconId::ChevDown, Rect::new(split_r.x + 6.0, by + 8.0, 12.0, 12.0), white, ICON_STROKE);
-                hit(scene, split_r, "approval:split_menu", approval_id);
+                hit_styled(scene, split_r, "approval:split_menu", approval_id, HitHoverStyle::Solid { radius: R_CHIP });
 
                 if fold.split_menu_for.as_deref() == Some(approval_id.as_str()) {
                     let hdr_lbl = "Allow in this session";
                     let hdr_tm = TypeRole::Meta.metrics();
-                    let kbd2_w = measurer.measure_width("⌘⇧↵", meta_tm.size, true) + 10.0;
+                    let kbd2_w = measurer.measure_width(&keys.chord("Mod+Shift+Enter"), meta_tm.size, true) + 10.0;
                     let hdr_w = measurer.measure_width(hdr_lbl, hdr_tm.size, false) + 24.0;
                     let rule_w = measurer.measure_width(&rule.label, mono_tm.size, true) + 52.0 + kbd2_w;
                     let menu_w = hdr_w.max(rule_w).clamp(220.0, 380.0);
@@ -2491,6 +2498,7 @@ pub fn render_deferred_split_menu(
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
     fold: &StreamFold,
+    keys: Keycaps,
 ) {
     let Some(menu) = &fold.deferred_split_menu else {
         return;
@@ -2502,7 +2510,8 @@ pub fn render_deferred_split_menu(
     let meta_tm = TypeRole::mono_meta();
     let hdr_tm = TypeRole::Meta.metrics();
     let hdr_lbl = "Allow in this session";
-    let kbd2_w = measurer.measure_width("⌘⇧↵", meta_tm.size, true) + 10.0;
+    let session_key = keys.chord("Mod+Shift+Enter");
+    let kbd2_w = measurer.measure_width(&session_key, meta_tm.size, true) + 10.0;
     let row_h = 30.0;
 
     scene.set_layer(vf_gpui::scene::LayerId::Overlay);
@@ -2549,7 +2558,7 @@ pub fn render_deferred_split_menu(
     scene.text(
         kbd2_r.x + 5.0,
         r1_cy - meta_tm.line_height * 0.5,
-        "⌘⇧↵",
+        &session_key,
         pal.fg3,
         meta_tm.size,
         meta_tm.line_height,
@@ -2818,7 +2827,7 @@ mod tests {
         let mut scene = SceneBuilder::new(1280.0, 400.0, 1.0);
         let mut tops = Vec::new();
         let stage = Rect::new(0.0, 40.0, 1280.0, 360.0);
-        let layout = render_work_stream(&mut scene, &pal, &Fixed, stage, scroll_y, 0.0, &[], turns, None, None, fold, &mut tops, now_ms, false, 100.0, anchoring, false);
+        let layout = render_work_stream(&mut scene, &pal, &Fixed, stage, scroll_y, 0.0, &[], turns, None, None, fold, &mut tops, now_ms, false, 100.0, anchoring, false, Keycaps::default());
         (layout, tops, scene.finish())
     }
 

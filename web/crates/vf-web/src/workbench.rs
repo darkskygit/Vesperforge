@@ -29,6 +29,7 @@ use crate::tokens::{
     RAIL_WIDTH, RectExt, TOPBAR_H, TOPBAR_H_NARROW, TypeRole,
 };
 use crate::topbar::render_topbar;
+use crate::ui::Keycaps;
 use crate::stream::render_work_stream;
 
 /// Renders the 2026 Single-Axis Local-Engine Workbench frame.
@@ -46,6 +47,7 @@ pub fn render_workbench_frame(
     app.tick_timers();
 
     let pal = Palette2026::for_mode(app.mode);
+    let keys = Keycaps::new(app.key_router.control_is_mod());
     let narrow = vw < NARROW_BREAKPOINT;
     let topbar_h = if narrow { TOPBAR_H_NARROW } else { TOPBAR_H };
 
@@ -123,7 +125,19 @@ pub fn render_workbench_frame(
     let mut scene = SceneBuilder::new(vw, vh, dpr);
     scene.set_cursor(app.current_cursor);
     app.interaction.tick(app.now_ms);
-    scene.set_interaction(app.interaction.snapshot(), app.mode);
+    let motion = app.interaction.snapshot();
+    #[cfg(feature = "visual-fixture")]
+    let motion = {
+        let mut motion = motion;
+        if app.demo.active {
+            for id in &app.demo.hovered {
+                motion.insert(id.clone(), vf_gpui::input::ControlMotion { hover: 1.0, press: 0.0 });
+            }
+        }
+        motion
+    };
+    scene.set_interaction(motion);
+    scene.set_palette_hover(pal.hover, pal.sel);
     scene.set_host_geometry(HostGeometry::default());
 
     // Update smooth typewriter reveal (`CATCHUP_RATE = 42.0`)
@@ -184,6 +198,7 @@ pub fn render_workbench_frame(
             &ws_name,
             app.now_ms,
             false,
+            keys,
         );
     }
 
@@ -254,6 +269,7 @@ pub fn render_workbench_frame(
         map_popover_open,
         Rect::new(left_w, 0.0, vw - left_w, topbar_h),
         vw,
+        keys,
     );
 
     // Reload strip below topbar when plugins are reloading or failed
@@ -398,7 +414,7 @@ pub fn render_workbench_frame(
 
     if demo_deck_showcase {
         #[cfg(feature = "visual-fixture")]
-        render_deck_states_showcase(&mut scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer), stage, app.now_ms, narrow);
+        render_deck_states_showcase(&mut scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer), stage, app.now_ms, narrow, keys);
     } else if is_empty {
         let starters = {
             #[cfg(feature = "visual-fixture")]
@@ -461,7 +477,7 @@ pub fn render_workbench_frame(
             crate::tray_attachments::sync(app, app.now_ms);
         }
         crate::deck::render_deck_overlays(&mut scene, &pal, &measurer, &vm, drawn.overlays);
-        crate::stream::render_deferred_split_menu(&mut scene, &pal, &measurer, &app.fold);
+        crate::stream::render_deferred_split_menu(&mut scene, &pal, &measurer, &app.fold, keys);
     } else {
         // Active / Team / Completed Single-Axis Work Stream
         let pulse = {
@@ -605,6 +621,7 @@ pub fn render_workbench_frame(
             bottom_pad,
             anchoring,
             app.state.is_read_only_member(),
+            keys,
         );
         let total_h = layout.total_h;
         // Content above the viewport changed height: keep what the reader sees in place.
@@ -672,7 +689,7 @@ pub fn render_workbench_frame(
             crate::tray_attachments::sync(app, app.now_ms);
         }
         crate::deck::render_deck_overlays(&mut scene, &pal, &measurer, &vm, drawn.overlays);
-        crate::stream::render_deferred_split_menu(&mut scene, &pal, &measurer, &app.fold);
+        crate::stream::render_deferred_split_menu(&mut scene, &pal, &measurer, &app.fold, keys);
     }
 
     // Narrow drawer rail
@@ -690,6 +707,7 @@ pub fn render_workbench_frame(
             &ws_name,
             app.now_ms,
             true,
+            keys,
         );
     }
 
@@ -761,6 +779,7 @@ pub fn render_workbench_frame(
             sel,
             pal_dy,
             !demo_active,
+            keys,
         );
         if !demo_active {
             scene.push_anchor(vf_gpui::anchor::DomAnchor::ephemeral_input(
@@ -824,6 +843,7 @@ pub fn render_workbench_frame(
             app.now_ms,
             vw,
             vh,
+            keys,
         );
     } else if let Some(dlg) = app.archive_worktree_dialog.as_ref() {
         crate::inspector::render_archive_worktree_dialog(
@@ -847,6 +867,7 @@ pub fn render_workbench_frame(
             &app.theme,
             app.mode,
             &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            keys,
             &mut scene,
         );
     } else if app.dialogs.is_open() {
@@ -859,6 +880,7 @@ pub fn render_workbench_frame(
             &app.theme,
             app.mode,
             &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+            keys,
             &mut scene,
         );
     }
@@ -1029,6 +1051,7 @@ fn render_deck_states_showcase(
     stage: Rect,
     now_ms: u64,
     narrow: bool,
+    keys: Keycaps,
 ) {
     let (_axis_x, axis_w) = crate::tokens::single_axis_bounds(stage.x, stage.w, narrow);
     let states: [(&str, PulseState, bool); 6] = [
@@ -1102,6 +1125,7 @@ fn render_deck_states_showcase(
         let deck_rect = Rect::new(deck_x, y, axis_w, deck_h);
         let vm = DeckViewModel {
             pulse,
+            keys,
             input_text: String::new(),
             placeholder: if running {
                 "Steer or queue".to_owned()
@@ -1309,14 +1333,14 @@ mod tests {
             let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
             let mut scene = vf_gpui::scene::SceneBuilder::new(1440.0, 900.0, 1.0);
             let Some(dialog) = app.rollback.as_mut() else { panic!("{name}: dialog") };
-            crate::rollback::render_rollback(dialog, 1, 1440.0, 900.0, 0, false, &theme, mode, &measurer, &mut scene);
+            crate::rollback::render_rollback(dialog, 1, 1440.0, 900.0, 0, false, &theme, mode, &measurer, crate::ui::Keycaps::default(), &mut scene);
             let frame = scene.finish();
             crate::ui::assert_chrome_copy_whitelist(
                 &frame,
                 None,
                 &[],
                 &["Rewind?", "Roll back files?", "Conversation and files", "Files only", "Cancel", "Rewind", "Roll back files",
-                    "Mod+Enter", "Restore before", "Delete", fact, "2 files changed by commands are not restored."],
+                    "Restore before", "Delete", fact, "2 files changed by commands are not restored."],
             );
         }
     }

@@ -2,12 +2,12 @@ use std::collections::VecDeque;
 
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, PathData, SceneBuilder};
+use vf_gpui::scene::{FontWeight, HitHoverStyle, PathData, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 
 use crate::layout_row::{HRow, PULSE_GAP, PULSE_PAD_X, PULSE_PH_GAP, SPINNER_BOX, SPINNER_R, STAGE_TRACK_W};
 use crate::tokens::{PULSE_BAR_H, Palette2026, RectExt, TypeRole, truncate_end};
-use crate::ui::hit;
+use crate::ui::{Keycaps, hit_styled};
 
 /// 6 Pulse Bar states (`r2-fable-unified.md` §1.2 & `2026-deck-states-light.png`) plus Team pulse.
 #[derive(Clone, Debug, PartialEq)]
@@ -127,6 +127,7 @@ pub fn render_pulse_bar(
     rect: Rect,
     now_ms: u64,
     narrow: bool,
+    keys: Keycaps,
 ) {
     if matches!(pulse, PulseState::Idle) || rect.h <= 0.0 {
         return;
@@ -250,10 +251,11 @@ pub fn render_pulse_bar(
 
             // Right buttons: `Allow once ⌘↵` (accent) + `Jump`
             let allow_label = "Allow once";
+            let allow_key = keys.chord("Mod+Enter");
             let allow_w =
                 7.0 + measurer.measure_weighted(allow_label, meta_tm.size, false, FontWeight::Medium)
                     + 5.0
-                    + measurer.measure_width("⌘↵", meta_tm.size, true)
+                    + measurer.measure_width(&allow_key, meta_tm.size, true)
                     + 7.0;
             let ax0 = row.alloc_right(allow_w, None);
             let allow_rect = Rect::new(ax0, cy - 10.0, allow_w, 20.0);
@@ -276,7 +278,7 @@ pub fn render_pulse_bar(
             scene.text(
                 ax,
                 cy - meta_tm.line_height * 0.5,
-                "⌘↵",
+                &allow_key,
                 white.faded(0.82),
                 meta_tm.size,
                 meta_tm.line_height,
@@ -285,7 +287,7 @@ pub fn render_pulse_bar(
                 false,
                 None,
             );
-            hit(scene, allow_rect, "approval:allow_once", approval_id);
+            hit_styled(scene, allow_rect, "approval:allow_once", approval_id, HitHoverStyle::Solid { radius: 5.0 });
 
             let jump_w = 14.0 + measurer.measure_width("Jump", meta_tm.size, false);
             let jx0 = row.alloc_right(jump_w, Some(14.0));
@@ -304,8 +306,10 @@ pub fn render_pulse_bar(
                 false,
                 None,
             );
+            let jump_id = format!("pulse:jump:{approval_id}");
+            scene.set_hit_hover(&jump_id, HitHoverStyle::Neutral { radius: 5.0 });
             scene.push_hit(HitRegion {
-                id: format!("pulse:jump:{approval_id}"),
+                id: jump_id,
                 rect: jump_rect,
                 cursor: CursorKind::Pointer,
                 action: "pulse:jump_approval".to_owned(),

@@ -12,7 +12,7 @@ use crate::app::VfWebApp;
 use crate::composer::{AttachmentUploadState, DraftAttachment};
 use crate::lightbox::ViewerItem;
 use crate::tokens::{M_EXIT, Palette2026, R_CHIP, RectExt, TypeRole};
-use crate::ui::{KeyedPresenceAnimator, hit, hit_with_tooltip};
+use crate::ui::{KeyedPresenceAnimator, block_hits, hit, hit_with_tooltip};
 
 pub const TRAY_ATTACH_H: f32 = 56.0;
 pub const THUMB: f32 = 48.0;
@@ -227,8 +227,8 @@ pub fn render(
     // The row scrolls inside the input's own 15 px margins. The top keeps 4 px for the badges.
     let clip = Rect::new(slot_rect.x + INSET_X, slot_rect.y + TOP - 4.0, view_w, slot_rect.h - TOP + 4.0);
     scene.push_clip(clip);
-    // The row scrolls sideways under a wheel or a trackpad.
-    hit(scene, clip, "tray:attachments", "");
+    // The row scrolls sideways under a wheel or a trackpad. The region is not a control.
+    block_hits(scene, clip, "tray:attachments");
     let y = slot_rect.y + TOP;
     for (a, x, p) in drawn {
         let r = Rect::new(slot_rect.x + INSET_X + x - scroll_x, y, THUMB, THUMB);

@@ -2,12 +2,12 @@
 //! shows its own pixels, and zooms and pans under the pointer.
 
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, LayerId, SceneBuilder};
+use vf_gpui::scene::{FontWeight, HitHoverStyle, ICON_STROKE, IconId, LayerId, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 use vf_gpui::theme::Color;
 
 use crate::tokens::{M_MOVE, Palette2026, RectExt, TypeRole, VIEWER_SCRIM, truncate_end};
-use crate::ui::{block_hits, hit, hit_with_tooltip, lerp_rect};
+use crate::ui::{block_hits, hit_styled, hit_with_tooltip, lerp_rect};
 
 /// How long the image takes to return to its thumbnail.
 pub const VIEWER_CLOSE_MS: u64 = 140;
@@ -282,11 +282,11 @@ impl ViewerState {
             // Nothing takes a click while the image returns.
             block_hits(scene, viewport, "viewer:closing");
         } else {
-            hit(scene, viewport, "viewer:scrim", "");
+            hit_styled(scene, viewport, "viewer:scrim", "", HitHoverStyle::None);
         }
         scene.image_cover(&item.hash, rect, 10.0);
         if !closing {
-            hit(scene, rect, "viewer:image", "");
+            hit_styled(scene, rect, "viewer:image", "", HitHoverStyle::None);
             let white = Color::rgb(255, 255, 255);
             let close = Rect::new(viewport.right() - 16.0 - 28.0, viewport.y + 16.0, 28.0, 28.0);
             let m = scene.motion("viewer:close");

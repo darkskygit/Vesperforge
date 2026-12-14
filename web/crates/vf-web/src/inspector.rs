@@ -2,14 +2,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
+use vf_gpui::scene::{FontWeight, HitHoverStyle, ICON_STROKE, IconId, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 
 use crate::syntax::{highlight_line, lang_from_path, syntax_color};
 use crate::tokens::{
     INSPECTOR_MAX_W, Palette2026, R_CARD, R_CHIP, RectExt, TOPBAR_H, TypeRole, truncate_end,
 };
-use crate::ui::{block_hits, hit, hit_with_tooltip};
+use crate::ui::{Keycaps, block_hits, hit, hit_styled, hit_with_tooltip};
 
 /// On-demand Right Stage mode (`0px` closed by default; `420-560px` when open).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -581,7 +581,7 @@ fn draw_apply_header_actions(
         false,
         None,
     );
-    hit(scene, apply_r, apply_action, payload);
+    hit_styled(scene, apply_r, apply_action, payload, HitHoverStyle::Solid { radius: R_CHIP });
 
     let cp_r = Rect::new(apply_r.x - 6.0 - 28.0, cy - 14.0, 28.0, 28.0);
     let cp_motion = scene.motion(copy_action);
@@ -1535,6 +1535,7 @@ pub fn render_apply_preflight_dialog(
     now_ms: u64,
     vw: f32,
     vh: f32,
+    keys: Keycaps,
 ) {
     scene.set_layer(vf_gpui::scene::LayerId::Overlay);
     scene.fill_rect(Rect::new(0.0, 0.0, vw, vh), scrim, 0.0);
@@ -1592,7 +1593,8 @@ pub fn render_apply_preflight_dialog(
     let white = vf_gpui::theme::Color::rgb(255, 255, 255);
     let armed = now_ms.saturating_sub(dlg.opened_at_ms) >= 500;
     let can_apply = !has_err && !dlg.applying && armed;
-    let kbd_w = measurer.measure_width("⌘↵", meta_tm.size, true) + 8.0;
+    let apply_key = keys.chord("Mod+Enter");
+    let kbd_w = measurer.measure_width(&apply_key, meta_tm.size, true) + 8.0;
     let apply_lbl_w = measurer.measure_weighted("Apply", ui_tm.size, false, FontWeight::Medium);
     let apply_w = 14.0 + apply_lbl_w + 8.0 + kbd_w + 10.0;
     let apply_r = Rect::new(r.right() - 20.0 - apply_w, by, apply_w, 28.0);
@@ -1600,9 +1602,9 @@ pub fn render_apply_preflight_dialog(
     scene.text(apply_r.x + 14.0, by + 5.0, "Apply", white, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
     let kr = Rect::new(apply_r.x + 14.0 + apply_lbl_w + 8.0, by + 5.5, kbd_w, 17.0);
     scene.stroke_rect(kr, white.faded(0.32), 1.0, 4.0, false);
-    scene.text(kr.x + 4.0, by + 6.0, "⌘↵", white.faded(0.85), meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+    scene.text(kr.x + 4.0, by + 6.0, &apply_key, white.faded(0.85), meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
     if can_apply {
-        hit(scene, apply_r, "worktree:apply_confirm", "");
+        hit_styled(scene, apply_r, "worktree:apply_confirm", "", HitHoverStyle::Solid { radius: R_CHIP });
     }
 
     let cancel_w = 14.0 + measurer.measure_width("Cancel", ui_tm.size, false) + 14.0;
@@ -1651,7 +1653,7 @@ pub fn render_archive_worktree_dialog(
     let cancel_r = Rect::new(r.right() - 20.0 - cancel_w, by, cancel_w, 28.0);
     scene.fill_rect(cancel_r, pal.accent_bg, R_CHIP);
     scene.text(cancel_r.x + 16.0, by + 5.0, "Cancel", white, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
-    hit(scene, cancel_r, "worktree:archive_cancel", "");
+    hit_styled(scene, cancel_r, "worktree:archive_cancel", "", HitHoverStyle::Solid { radius: R_CHIP });
 
     let disc_lbl = "Discard and archive";
     let disc_w = 14.0 + measurer.measure_width(disc_lbl, ui_tm.size, false) + 14.0;

@@ -12,7 +12,7 @@ use crate::tokens::{
     NARROW_BREAKPOINT, Palette2026, R_CHIP, RAIL_ROW_H, RAIL_WIDTH, RectExt, TOPBAR_H, TypeRole,
     format_relative_time, truncate_end,
 };
-use crate::ui::block_hits;
+use crate::ui::{Keycaps, block_hits};
 
 /// Auto-collapse predicate (`r2-fable-unified.md` §1.1 & `r2-carbon.md` §1.1):
 /// collapses to `0px` when `sessions.len() <= 1 && !has_team && !has_other_active` or `< 900px`.
@@ -57,6 +57,7 @@ pub fn render_run_rail(
     preferred_ws: &str,
     now_ms: u64,
     as_drawer: bool,
+    keys: Keycaps,
 ) {
     if rect.w <= 0.0 || rect.h <= 0.0 {
         return;
@@ -104,7 +105,8 @@ pub fn render_run_rail(
         Some((new_btn.w - 72.0).max(40.0)),
     );
     // `⌘N` kbd badge on right
-    let kbd_w = measurer.measure_width("⌘N", meta_tm.size, true) + 8.0;
+    let new_key = keys.chord("Mod+N");
+    let kbd_w = measurer.measure_width(&new_key, meta_tm.size, true) + 8.0;
     let kbd_rect = Rect::new(
         new_btn.right() - 10.0 - kbd_w,
         new_btn.y + (new_btn.h - 16.0) * 0.5,
@@ -115,7 +117,7 @@ pub fn render_run_rail(
     scene.text(
         kbd_rect.x + 4.0,
         kbd_rect.y,
-        "⌘N",
+        &new_key,
         pal.fg3,
         meta_tm.size,
         meta_tm.line_height,

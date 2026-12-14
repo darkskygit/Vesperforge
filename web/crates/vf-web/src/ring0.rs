@@ -2,7 +2,8 @@ use vf_gpui::boundary::{PluginHealthRecord, PluginHealthState, ReloadReport, Rel
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{
-    FontWeight, GlassTier, HOST_ISLAND_TOP, HOST_SAFE_BOTTOM, ICON_STROKE, IconId, SceneBuilder,
+    FontWeight, GlassTier, HOST_ISLAND_TOP, HOST_SAFE_BOTTOM, HitHoverStyle, ICON_STROKE, IconId,
+    SceneBuilder,
 };
 use vf_gpui::text::{TextMeasurer, TypeStep, truncate_middle, type_metrics};
 use vf_gpui::theme::{Color, ThemeDiagnostic, ThemeMode, ThemeTokenStore};
@@ -352,7 +353,9 @@ fn island_icon(scene: &mut SceneBuilder, id: IconId, rect: Rect, color: Color) {
     );
 }
 
+/// Registers an island control. Its hover follows the island's capsule.
 fn island_hit(scene: &mut SceneBuilder, id: &str, rect: Rect, action: &str, payload: &str) {
+    scene.set_hit_hover(id, HitHoverStyle::Neutral { radius: rect.h * 0.5 });
     scene.push_hit(HitRegion {
         id: id.to_owned(),
         rect,
@@ -1023,8 +1026,10 @@ fn render_menu_rows(
             false,
             Some(pill.w - 4.0),
         );
+        let hover_id = format!("host_menu:theme:{payload}");
+        scene.set_hit_hover(&hover_id, if active { HitHoverStyle::Solid { radius: geom.capsule(pill.h) } } else { HitHoverStyle::Neutral { radius: geom.capsule(pill.h) } });
         scene.push_hit(HitRegion {
-            id: format!("host_menu:theme:{payload}"),
+            id: hover_id,
             rect: pill,
             cursor: CursorKind::Pointer,
             action: "ring0:set_theme".to_owned(),
@@ -1079,8 +1084,10 @@ fn render_menu_rows(
             false,
             Some(pill.w - 4.0),
         );
+        let hover_id = format!("host_menu:glass:{payload}");
+        scene.set_hit_hover(&hover_id, if active { HitHoverStyle::Solid { radius: geom.capsule(pill.h) } } else { HitHoverStyle::Neutral { radius: geom.capsule(pill.h) } });
         scene.push_hit(HitRegion {
-            id: format!("host_menu:glass:{payload}"),
+            id: hover_id,
             rect: pill,
             cursor: CursorKind::Pointer,
             action: "ring0:set_glass".to_owned(),
@@ -1173,8 +1180,10 @@ fn render_menu_rows(
             false,
             Some(rrect.w - 4.0),
         );
+        let hover_id = "host_menu:reconnect".to_owned();
+        scene.set_hit_hover(&hover_id, HitHoverStyle::Neutral { radius: geom.capsule(rrect.h) });
         scene.push_hit(HitRegion {
-            id: "host_menu:reconnect".to_owned(),
+            id: hover_id,
             rect: rrect,
             cursor: CursorKind::Pointer,
             action: "ring0:reconnect".to_owned(),
@@ -1559,7 +1568,7 @@ fn render_popover_row(
             let btn_w = 96.0;
             bx -= btn_w;
             let brect = Rect::new(bx, cy + 4.0, btn_w, 24.0);
-            scene.fill_rect(brect, theme.color(mode, "accent"), geom.capsule(brect.h));
+            scene.fill_rect(brect, theme.color(mode, "accent-fill"), geom.capsule(brect.h));
             scene.text(
                 brect.x + 10.0,
                 brect.y + 4.0,
@@ -1572,8 +1581,10 @@ fn render_popover_row(
                 false,
                 Some(btn_w - 8.0),
             );
+            let hover_id = format!("health_pop:review_trust:{}", rec.plugin_id);
+            scene.set_hit_hover(&hover_id, HitHoverStyle::Solid { radius: geom.capsule(brect.h) });
             scene.push_hit(HitRegion {
-                id: format!("health_pop:review_trust:{}", rec.plugin_id),
+                id: hover_id,
                 rect: brect,
                 cursor: CursorKind::Pointer,
                 action: "ring0:review_trust".to_owned(),
@@ -1597,8 +1608,10 @@ fn render_popover_row(
                 theme.color(mode, "ink"),
                 ICON_STROKE,
             );
+            let hover_id = format!("health_pop:more:{}", rec.plugin_id);
+            scene.set_hit_hover(&hover_id, HitHoverStyle::Neutral { radius: geom.capsule(more_rect.h) });
             scene.push_hit(HitRegion {
-                id: format!("health_pop:more:{}", rec.plugin_id),
+                id: hover_id,
                 rect: more_rect,
                 cursor: CursorKind::Pointer,
                 action: "health_pop:toggle_overflow".to_owned(),
@@ -1626,8 +1639,10 @@ fn render_popover_row(
                 false,
                 None,
             );
+            let hover_id = format!("health_pop:reload:{}", rec.plugin_id);
+            scene.set_hit_hover(&hover_id, HitHoverStyle::Neutral { radius: geom.capsule(reload_rect.h) });
             scene.push_hit(HitRegion {
-                id: format!("health_pop:reload:{}", rec.plugin_id),
+                id: hover_id,
                 rect: reload_rect,
                 cursor: CursorKind::Pointer,
                 action: "ring0:reload_plugin".to_owned(),
@@ -1658,8 +1673,10 @@ fn render_popover_row(
                     false,
                     None,
                 );
+                let hover_id = format!("health_pop:reset:{}", rec.plugin_id);
+                scene.set_hit_hover(&hover_id, HitHoverStyle::Neutral { radius: geom.capsule(reset_rect.h) });
                 scene.push_hit(HitRegion {
-                    id: format!("health_pop:reset:{}", rec.plugin_id),
+                    id: hover_id,
                     rect: reset_rect,
                     cursor: CursorKind::Pointer,
                     action: "ring0:retry_plugin".to_owned(),
@@ -1688,8 +1705,10 @@ fn render_popover_row(
                     false,
                     None,
                 );
+                let hover_id = format!("health_pop:details:{}", rec.plugin_id);
+                scene.set_hit_hover(&hover_id, HitHoverStyle::Neutral { radius: geom.capsule(det_rect.h) });
                 scene.push_hit(HitRegion {
-                    id: format!("health_pop:details:{}", rec.plugin_id),
+                    id: hover_id,
                     rect: det_rect,
                     cursor: CursorKind::Pointer,
                     action: "health_pop:toggle_details".to_owned(),
@@ -1953,8 +1972,10 @@ pub fn render_reload_strip(
             false,
             None,
         );
+        let hover_id = "reload_strip:reload".to_owned();
+        scene.set_hit_hover(&hover_id, HitHoverStyle::Neutral { radius: geom.capsule(reload_rect.h) });
         scene.push_hit(HitRegion {
-            id: "reload_strip:reload".to_owned(),
+            id: hover_id,
             rect: reload_rect,
             cursor: CursorKind::Pointer,
             action: "reload:rerun".to_owned(),
@@ -1985,8 +2006,10 @@ pub fn render_reload_strip(
         false,
         None,
     );
+    let hover_id = "reload_strip:details".to_owned();
+    scene.set_hit_hover(&hover_id, HitHoverStyle::Neutral { radius: geom.capsule(det_rect.h) });
     scene.push_hit(HitRegion {
-        id: "reload_strip:details".to_owned(),
+        id: hover_id,
         rect: det_rect,
         cursor: CursorKind::Pointer,
         action: "reload:toggle_details".to_owned(),

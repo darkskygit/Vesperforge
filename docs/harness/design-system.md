@@ -174,6 +174,8 @@ Weights: 400 body, 500 names, the current item and prompt blocks, 600 the empty 
 
 Spacing in units of `space-unit` (u): 0.5u, 1u, 1.5u, 2u, 3u, 4u, 6u, 8u (2, 4, 6, 8, 12, 16, 24, 32 px at default).
 
+Hover and press come in four classes. Icon keys, chips, menu rows, list rows and outlined buttons fill with `hover`, then `selected` on press. Solid buttons (`accent-fill`, `err`) take 10 percent white on hover and 10 percent black on press. Both follow the control's own radius and draw no outline. Regions such as scrims, scroll areas and whole cards show nothing. A pointer hit with no style of its own gets the first class at a 6 px radius.
+
 Motion: 120 ms for hover and press, 160 ms for disclosure and tab changes, 200 ms for popovers and dialogs, ease out. The first message moves the run dock from the center to the bottom in 240 ms with `transform` only. Switching to an existing session places it at once. `prefers-reduced-motion` sets all durations to 0. The running spinner rotates once per second and stops under reduced motion.
 
 Elevation: the run dock floats on a soft shadow and a 150 px fade above it. The command palette and popovers use a deeper shadow. Dark mode relies on the surface ladder `canvas` < `paper` < `bubble` < `card-raised`.
@@ -224,7 +226,7 @@ The workbench is one column of work with its controls around it. Every part belo
 
 ```text
 +-- Run Rail 232 px --+-- Topbar 40 px (44 px narrow) --------------------------------+-- Right Stage --+
-| workspace           |  workspace / session   [branch v]  [+A -D]   [Mod+K]  [i] [=] | Details | Trail |
+| workspace           |  workspace / session   [branch v]  [+A -D]      [⌘K]  [i] [=] | Details | Trail |
 | sessions by group   +-----------------------------------------------------------------+ Changes | Team  |
 | [...] row menu      |                                                    toast  [Undo]|                 |
 |                     |   Work Stream: prompts, work rows, replies, cards               | drawer 360 to   |
@@ -241,7 +243,7 @@ The workbench is one column of work with its controls around it. Every part belo
 | Part | Spec |
 |---|---|
 | Run Rail | 232 px on the left. Sessions grouped by workspace, newest first, one state per row (`Asks you`, running, failed, unread, then the age). The row `···` menu holds `Rename`, `Copy as Markdown`, `Export Markdown` and `Archive`. It collapses on narrow screens and opens as a drawer over a scrim. |
-| Topbar | 40 px, 44 px narrow. Breadcrumb of workspace and session, the branch chip that opens the branch map, the `+A −D` chip that opens Changes, the `Mod+K` chip, the drawer button and the host menu button. |
+| Topbar | 40 px, 44 px narrow. Breadcrumb of workspace and session, the branch chip that opens the branch map, the `+A −D` chip that opens Changes, the `⌘K` chip, the drawer button and the host menu button. |
 | Work Stream | One axis, centered in the stage, the width of the Command Deck. It scrolls under the deck, which keeps a 150 px fade above it. Section 9.3. |
 | Command Deck | Floats 16 px above the stage bottom (10 px narrow), radius 14. From the top: the Pulse Bar while a run works, the tray, the composer text area and a 40 px control row. The tray and the Pulse Bar grow the deck upward, so the text area never moves. Section 9.6. |
 | Right Stage | A drawer under the Topbar with the `Details`, `Trail`, `Changes` and `Team` tabs. It slides in over `M_DRAWER` and the stage narrows with it. On narrow screens it is not shown. |
@@ -541,7 +543,7 @@ The branch chip in the Topbar opens the branch map: one row per branch with its 
 Rewind moves the head to before a turn and puts its prompt back in the composer. It starts from the `↶` key of a prompt, from `z` on a focused prompt, from `/rewind`, and from `Esc` twice within 400 ms when no run is active and the draft is empty. An `Esc` that stopped a run blocks the double press for 1000 ms. Rewind runs the file rollback preflight first (section 15.1):
 
 - With no file changes in the range there is no dialog. The head moves to the parent of the turn, its prompt fills the composer and the toast reads `Rewound` with `Undo`. `Undo` or `Mod+Z` moves the head back and clears the draft.
-- With file changes the 560 px rewind dialog opens: the title (`Rewind?`, or `Roll back files?` for files only), a 28 px switch `Conversation and files` (the default) and `Files only`, one sentence that follows the switch ("Moves the conversation back to before this message and restores N files." or "Restores N files. The conversation stays."), the file list, the one warning about commands when there is one, and `Cancel` (default focus) beside `Rewind` or `Roll back files` with `Mod+Enter`. With `Conversation and files` the head moves back once the rollback record is the branch head, and the toast reads `Rewound N files` with `Undo`. `Undo` moves the head back to the record, and once the server reports that move it opens the undo review of the rollback.
+- With file changes the 560 px rewind dialog opens: the title (`Rewind?`, or `Roll back files?` for files only), a 28 px switch `Conversation and files` (the default) and `Files only`, one sentence that follows the switch ("Moves the conversation back to before this message and restores N files." or "Restores N files. The conversation stays."), the file list, the one warning about commands when there is one, and `Cancel` (default focus) beside `Rewind` or `Roll back files` with the `⌘↵` keycap. With `Conversation and files` the head moves back once the rollback record is the branch head, and the toast reads `Rewound N files` with `Undo`. `Undo` moves the head back to the record, and once the server reports that move it opens the undo review of the rollback.
 - The rewound prompt returns with its images as ready attachments.
 - Rewinding the first turn of a session, which has no parent, opens its prompt as the edit that starts a new session.
 
@@ -686,7 +688,7 @@ Uses the shared dialog contract (section 13). Three variants by the most sensiti
    |  Applies to this call with these exact arguments only.                   |
    |  Any change to the arguments needs a new approval.                       |
    |                                                                          |
-   |                              [ Keep denied ]   [ Allow once  Mod+Enter ] |
+   |                                     [ Keep denied ]   [ Allow once  ⌘↵ ] |
    +--------------------------------------------------------------------------+
 ```
 
@@ -706,13 +708,13 @@ Protected read variant:
    |                                                                          |
    |  [ ] I understand this call can read ~/.ssh/id_ed25519                   |
    |                                                                          |
-   |                         [ Keep denied ]   [ Allow read once  Mod+Enter ] |
+   |                                [ Keep denied ]   [ Allow read once  ⌘↵ ] |
    +--------------------------------------------------------------------------+
 ```
 
 | Variant | Title | Adds lines | Approving button | Arm delay | Extra gate |
 |---|---|---|---|---|---|
-| Write outside the writable roots | Allow once? | `deny` | "Allow once", `accent` | 500 ms | None |
+| Write outside the writable roots | Allow once? | `deny` | "Allow once", `accent-fill` | 500 ms | None |
 | Network | Allow network once? | "network on" in `deny`, plus "Reaches any host" `sm` `ink-3` | "Allow once", `accent` | 500 ms | None |
 | Protected read | Allow reading a protected path? | `err` | "Allow read once", `err` fill, `on-accent` (5.33 Light, 6.77 Dark) | 1500 ms | Checkbox must be ticked. `Mod+Enter` does nothing until it is. |
 
@@ -765,7 +767,7 @@ For a container, SSH or VM backend, `runner_crashed` means the provider could no
 
 ## 11. Keyboard map
 
-`Mod` is `Cmd` on macOS and `Ctrl` elsewhere. Reserved keys are handled before any plugin keymap and cannot be rebound.
+`Mod` is `Cmd` on macOS and `Ctrl` elsewhere. A keycap drawn in the interface shows the platform form: `⌘` on macOS and `Ctrl+` on other platforms, so `Mod+Enter` draws as `⌘↵` or `Ctrl+↵`. This document draws the macOS form. Reserved keys are handled before any plugin keymap and cannot be rebound.
 
 | Key | Action | Reserved |
 |---|---|---|
@@ -807,7 +809,7 @@ Both security dialogs (workspace plugin trust in section 13.1 and sandbox allow 
 | Field grid | Two columns. Label column 96 px, `sm` (12/18) `ink-3` (5.31 Light, 4.67 Dark on `card-raised`). Value column mono `sm` `ink`, middle truncated with the full value in a tooltip and in Copy. Row height 24 px, row gap 1u. |
 | Footer | Right aligned buttons, 32 px high, capsules, gap 2u, `base` weight 500. Footer top margin 6u. The safe button is on the left of the pair and holds default focus. |
 | Arm delay | The approving button is disabled for 500 ms after open (1500 ms for a protected read, 10.3) and shows a left to right fill sweep of `accent` at 24 percent alpha over the same time. Under `prefers-reduced-motion` the sweep is replaced by the label "Ready in 0.5 s" counting down, the delay stays. |
-| Keys | `Esc` and `Enter` (on the default button or anywhere outside the approving button) choose the safe answer. `Enter` or `Space` on the focused approving button does not approve. It shows the inline hint "Press Mod+Enter to confirm" (`xs`, `ink-3`, under the button) for 2 s. Only a pointer click on the armed approving button or `Mod+Enter` after arming approves. Key repeat events are ignored. |
+| Keys | `Esc` and `Enter` (on the default button or anywhere outside the approving button) choose the safe answer. `Enter` or `Space` on the focused approving button does not approve. It shows the inline hint "Press ⌘↵ to confirm" (`xs`, `ink-2`, under the button) for 2 s. Only a pointer click on the armed approving button or `Mod+Enter` after arming approves. Key repeat events are ignored. |
 | Focus | Focus is trapped inside the dialog. Tab order follows reading order. On close, focus returns to the element that opened the dialog, or to the transcript if that element is gone. |
 | Queue | One dialog at a time. Further requests queue and the title row shows "1 of 3" (`xs`, `ink-3`, right aligned). There is no "apply to all" button in either dialog. |
 
@@ -847,7 +849,7 @@ Opening policy: the modal opens on its own once, at session load, for each pendi
    |  Trust applies to this workspace and this exact content.                   |
    |  Any change to the plugin files asks again.                                |
    |                                                                            |
-   |                   [ Keep read-only preview ]   [ Trust this hash  Mod+Enter ]
+   |                          [ Keep read-only preview ]   [ Trust this hash  ⌘↵ ]
    +----------------------------------------------------------------------------+
 ```
 
@@ -880,7 +882,7 @@ Changed plugin variant inserts a callout under the identity block and changes th
 | Risk tag | `high`: icon `[!]` and word in `err`. `elevated`: icon `[!]` and word in `warn`. Plain rows show an `ink-3` dot and no word. Color is never the only signal: the word is always present for high and elevated. |
 | Sandbox line | One `sm` `ink-3` line under the rows, from the effective `SandboxPolicy` for Tier C1 and the worker caps for Tier B: "Runs inside the OS sandbox. Workspace write. Network off." or "Runs in a JS worker. 64 MB memory, 2 s per call." with the real values from the worker caps, never hardcoded in the client |
 | Scope note | `sm` `ink-3`. Fixed copy as in the layout. Trust applies to one workspace, plugin ID and content hash (`workspace`, `plugin_id`, `content_hash`). |
-| Buttons | Safe: "Keep read-only preview", `well` fill, `ink`. Approving: "Trust this hash", `accent` fill, `on-accent` (5.99 Light, 8.31 Dark), with the key hint "Mod+Enter" in the same button at 70 percent alpha, `xs`. Arm delay 500 ms. |
+| Buttons | Safe: "Keep read-only preview", `well` fill, `ink`. Approving: "Trust this hash", `accent-fill` fill, `on-accent` (5.99 Light, 8.31 Dark), with the keycap "⌘↵" in the same button at 70 percent alpha, `xs`. Arm delay 500 ms. |
 
 Risk mapping (computed by the kernel from the manifest, the client only renders it):
 
@@ -989,7 +991,7 @@ Two sizes. Without conflicts it is the 560 px dialog. With at least one conflict
    |  Every branch shares this folder and sees these files.                    |
    |  The agent is told about this rollback in its next turn.                  |
    |                                                                           |
-   |                              [ Cancel ]   [ Roll back 4 files  Mod+Enter ] |
+   |                                     [ Cancel ]   [ Roll back 4 files  ⌘↵ ] |
    +---------------------------------------------------------------------------+
 ```
 
@@ -1005,7 +1007,7 @@ Two sizes. Without conflicts it is the 560 px dialog. With at least one conflict
 | Folded rows | `already_restored` rows fold to "> N already match", `sm` `ink-3`. They need no write. |
 | Many files | Above 200 rows the list virtualizes. The body scrolls, the title and footer stay fixed (section 13). |
 | What happens | Section label `sm` weight 500 `ink`. Lines `sm` `ink`, built from the plan. Fixed sentences only, chosen by condition (15.6). |
-| Buttons | Safe: "Cancel", `well` fill. Approving: "Roll back N files", or for a rewind "Rewind" or "Roll back files" after the switch, `accent` fill, with "Mod+Enter" at 70 percent alpha. N follows the checked rows. With N = 0 the button is disabled and reads "Nothing to roll back". |
+| Buttons | Safe: "Cancel", `well` fill. Approving: "Roll back N files", or for a rewind "Rewind" or "Roll back files" after the switch, `accent-fill` fill, with "⌘↵" at 70 percent alpha. N follows the checked rows. With N = 0 the button is disabled and reads "Nothing to roll back". |
 
 ### 15.4 Compare drawer (with conflicts)
 
@@ -1029,7 +1031,7 @@ Two sizes. Without conflicts it is the 560 px dialog. With at least one conflict
    |                                |                        The current version is saved first.           |
    +--------------------------------+---------------------------------------------------------------------+
    |  What happens  Writes 3 files. Keeps 1. Saves each overwritten file first.  [Details]                 |
-   |                                                       [ Cancel ]   [ Roll back 3 files  Mod+Enter ]   |
+   |                                                              [ Cancel ]   [ Roll back 3 files  ⌘↵ ]   |
    +------------------------------------------------------------------------------------------------------+
 ```
 
@@ -1185,6 +1187,6 @@ The `file_rollback` node `meta` holds `{"range", "plan_fp", "files": [{"path", "
 | `1`, `2` | Conflict file selected, focus not in a text field, no IME composition | Keep current, Restore before |
 | `Left`, `Right` | Diff tabs | Switch tab |
 | `Mod+Enter` | Dialog, armed | Roll back. Pointer click on the armed button does the same. |
-| `Enter`, `Space` | Focused approving button | Does not approve. Shows "Press Mod+Enter to confirm" for 2 s (section 13). Key repeat events are ignored. |
+| `Enter`, `Space` | Focused approving button | Does not approve. Shows "Press ⌘↵ to confirm" for 2 s (section 13). Key repeat events are ignored. |
 | `Enter` | File row, diff tab or choice radio | Acts on that control: opens the file, picks the tab or the choice. It never cancels there, so a review is not lost to a stray key. |
 | `Esc`, `Enter` | Anywhere else outside the approving button | Cancel (section 13) |

@@ -333,6 +333,11 @@ impl KeyRouter {
         self.control_is_mod = enabled;
     }
 
+    /// Whether Control is the primary modifier, as the host reported it.
+    pub fn control_is_mod(&self) -> bool {
+        self.control_is_mod
+    }
+
     fn plugin_chord(&self, mut chord: KeyChord) -> KeyChord {
         if self.control_is_mod && chord.ctrl {
             chord.mod_primary = true;

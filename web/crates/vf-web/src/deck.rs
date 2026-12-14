@@ -1,6 +1,6 @@
 use vf_gpui::anchor::DomAnchor;
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
+use vf_gpui::scene::{FontWeight, HitHoverStyle, ICON_STROKE, IconId, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 
 use crate::deck_popovers::{
@@ -12,12 +12,14 @@ use crate::tokens::{
     DECK_BOTTOM_GAP, DECK_BOTTOM_GAP_NARROW, DECK_FADE_H, Palette2026, R_DECK, R_DECK_BTN,
     RectExt, TypeRole, single_axis_bounds,
 };
-use crate::ui::{block_hits, hit, hit_with_tooltip};
+use crate::ui::{Keycaps, block_hits, hit, hit_styled, hit_with_tooltip};
 
 /// Inputs needed to render the unified 2026 Command Deck.
 #[derive(Clone, Debug)]
 pub struct DeckViewModel {
     pub pulse: PulseState,
+    /// Platform form of the keycaps the Pulse Bar draws.
+    pub keys: Keycaps,
     pub input_text: String,
     pub placeholder: String,
     pub running: bool,
@@ -161,7 +163,7 @@ pub fn render_command_deck(
         let pulse_clip = Rect::new(deck_rect.x, deck_rect.y, deck_rect.w, pulse_h);
         let pulse_rect = Rect::new(deck_rect.x, deck_rect.y, deck_rect.w, vm.pulse.height());
         scene.push_clip(pulse_clip);
-        render_pulse_bar(scene, pal, measurer, &vm.pulse, pulse_rect, now_ms, narrow);
+        render_pulse_bar(scene, pal, measurer, &vm.pulse, pulse_rect, now_ms, narrow, vm.keys);
         scene.pop_clip();
     }
 
@@ -375,26 +377,27 @@ pub fn render_command_deck(
             scene.stroke_rect(kr, pal.bg1.faded(0.35), 1.0, 4.0, false);
             scene.text(kr.x + 5.0, cy - meta_tm.line_height * 0.5, "esc", pal.bg1.faded(0.75), meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
         }
-        hit(scene, sr, if vm.is_team { "team:stop_all" } else { "composer:stop" }, "");
+        let stop_action = if vm.is_team { "team:stop_all" } else { "composer:stop" };
+        hit_styled(scene, sr, stop_action, "", HitHoverStyle::Solid { radius: R_DECK_BTN });
 
         // `↵` hands the draft to the run now, `⌥↵` holds it until the run ends. While a queued
         // item is open, `↵` saves it back and `esc` drops the edit.
-        let hints: &[(&str, &str)] = if vm.queue_editing {
-            &[("esc", "cancel"), ("↵", "save")]
+        let hints = if vm.queue_editing {
+            [("esc".to_owned(), "cancel"), ("↵".to_owned(), "save")]
         } else {
-            &[("⌥↵", "queue"), ("↵", "steer")]
+            [(vm.keys.chord("Alt+Enter"), "queue"), ("↵".to_owned(), "steer")]
         };
         if !narrow && (vm.queue_editing || !vm.input_text.trim().is_empty()) {
             let mut hx = sr.x - 10.0;
-            for &(keys, word) in hints {
+            for (keys, word) in &hints {
                 let kbd_w = 8.0 + measurer.measure_width(keys, 10.5, true);
                 let word_w = measurer.measure_width(word, 12.0, false);
                 hx -= word_w;
-                scene.text(hx, cy - 9.0, word, pal.fg3, 12.0, 18.0, false, FontWeight::Regular, false, None);
+                scene.text(hx, cy - 9.0, *word, pal.fg3, 12.0, 18.0, false, FontWeight::Regular, false, None);
                 hx -= 6.0 + kbd_w;
                 let kr = Rect::new(hx, cy - 8.0, kbd_w, 16.0);
                 scene.stroke_rect(kr, pal.line, 1.0, 4.0, false);
-                scene.text(kr.x + 4.0, cy - 8.0, keys, pal.fg3, 10.5, 16.0, true, FontWeight::Regular, false, None);
+                scene.text(kr.x + 4.0, cy - 8.0, keys.as_str(), pal.fg3, 10.5, 16.0, true, FontWeight::Regular, false, None);
                 hx -= 12.0;
             }
         }
@@ -418,11 +421,11 @@ pub fn render_command_deck(
             }
         }
         match &vm.send {
-            SendState::Ready => hit(scene, sr, "composer:send", ""),
+            SendState::Ready => hit_styled(scene, sr, "composer:send", "", HitHoverStyle::Solid { radius: R_DECK_BTN }),
             SendState::Uploading => block_hits(scene, sr, "composer:send_waiting"),
             SendState::Empty => block_hits(scene, sr, "composer:send_empty"),
             SendState::Blocked { reason } => {
-                crate::ui::hit_with_tooltip(scene, sr, "composer:send_blocked", "", reason.clone(), None);
+                crate::ui::inert_with_tooltip(scene, sr, "composer:send_blocked", "composer:send_blocked", reason);
             }
         }
     }
@@ -506,6 +509,7 @@ mod tests {
         let deck_rect = DeckTrayState::apply_to_deck_rect(base_rect, tray_h);
         let vm = DeckViewModel {
             pulse: PulseState::Idle,
+            keys: Keycaps::default(),
             input_text: String::new(),
             placeholder: "Ask, or type / for commands".to_owned(),
             running: false,
@@ -576,6 +580,7 @@ mod tests {
         let deck_rect = bottom_deck_rect(stage, &pulse, false);
         let vm = DeckViewModel {
             pulse,
+            keys: Keycaps::default(),
             input_text: input.to_owned(),
             placeholder: "Steer or queue".to_owned(),
             running,

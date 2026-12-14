@@ -8,7 +8,7 @@ use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::{
     EdgeInsets, FlexDirection, FlexItemSpec, Rect, layout_flex_items, layout_split_panes,
 };
-use vf_gpui::scene::{FontWeight, IconId, SceneBuilder};
+use vf_gpui::scene::{FontWeight, HitHoverStyle, IconId, SceneBuilder};
 use vf_gpui::text::{TextMeasurer, TypeStep, type_metrics};
 use vf_gpui::theme::{Color, ThemeMode, ThemeTokenStore};
 use vf_harness_proto::expr::{EvalBudget, EvalContext, EvalError, eval_expr, eval_template};
@@ -866,8 +866,15 @@ fn render_node(
                     local: ctx.local.clone(),
                     item: ctx.item.cloned(),
                 });
+                let id = format!("btn:{}:{action_idx}", env.instance_id);
+                let radius = geom.capsule(brect.h);
+                let solid = matches!(tone, Some(Tone::Accent | Tone::Danger));
+                scene.set_hit_hover(
+                    &id,
+                    if solid { HitHoverStyle::Solid { radius } } else { HitHoverStyle::Neutral { radius } },
+                );
                 scene.push_hit(HitRegion {
-                    id: format!("btn:{}:{action_idx}", env.instance_id),
+                    id,
                     rect: brect,
                     cursor: CursorKind::Pointer,
                     action: "view:button".to_owned(),
@@ -1069,8 +1076,10 @@ fn render_node(
                 });
                 idx
             });
+            let id = format!("select:{}:{}", env.instance_id, bind_local);
+            scene.set_hit_hover(&id, HitHoverStyle::Neutral { radius: geom.capsule(box_rect.h) });
             scene.push_hit(HitRegion {
-                id: format!("select:{}:{}", env.instance_id, bind_local),
+                id,
                 rect: box_rect,
                 cursor: CursorKind::Pointer,
                 action: "view:cycle_select".to_owned(),

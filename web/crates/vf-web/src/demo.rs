@@ -49,6 +49,10 @@ pub struct DemoOverride {
     pub queue_expanded: bool,
     /// A rewind review: the plan, whether `Files only` is picked.
     pub rewind: Option<(serde_json::Value, bool)>,
+    /// Hit ids drawn as hovered beside the pointer's one, so one frame shows several hovers.
+    pub hovered: Vec<String>,
+    /// A plugin trust dialog is open with its key hint showing.
+    pub trust_dialog: bool,
     /// A toast with an action: its text and action label.
     pub undo_toast: Option<(String, String)>,
     /// Work rows that start open.
@@ -100,6 +104,24 @@ fn queued(n: usize) -> Vec<QueuedMessage> {
             },
         })
         .collect()
+}
+
+/// A workspace plugin waiting for trust.
+pub fn trust_request() -> crate::state::TrustRequest {
+    use crate::state::{PermissionRisk, PluginPermission, PluginTier, TrustRequest};
+    TrustRequest {
+        plugin_id: "lint-bot".to_owned(),
+        content_hash: "3f9a1c0e7b2d4a6f8e1c3b5d7f9a0c2e4b6d8f0a1c3e5b7d9f1a3c5e7b9d0f2a".to_owned(),
+        manifest_path: ".vesperforge/plugins/lint-bot/plugin.toml".to_owned(),
+        tier: PluginTier::B,
+        capabilities: vec!["tools".to_owned()],
+        permissions: vec![
+            PluginPermission { verb: "Read".to_owned(), detail: "src/**".to_owned(), risk: PermissionRisk::Plain },
+            PluginPermission { verb: "Run".to_owned(), detail: "cargo clippy".to_owned(), risk: PermissionRisk::Elevated },
+        ],
+        sandbox_summary: "Runs in the workspace sandbox without network.".to_owned(),
+        previous_trust: None,
+    }
 }
 
 fn rewind_plan(untracked: bool) -> serde_json::Value {
@@ -200,16 +222,16 @@ pub const DEMO_SCENES: &[&str] = &[
     "changes-binary", "changes-line-hover", "changes-long-path", "changes-maximized", "cmdk-error",
     "cmdk-prefix-at", "cmdk-prefix-slash", "context", "ctx-popover-full", "ctx-popover-no-kv",
     "ctx-popover-no-window", "ctx-popover-pending", "danger", "deck-running-empty",
-    "deck-running-typing", "deck-states", "empty", "launchpad-inplace", "launchpad-resident",
-    "launchpad-worktree-chip", "map", "model-menu-3-states", "model-menu-evict-busy",
-    "model-menu-no-state", "narrow", "peek-running", "perm-menu-rules", "prompt-with-mentions",
-    "rail-menu-export", "rail-worktree-row", "rewind-dialog-default", "rewind-dialog-files-only",
-    "rewind-dialog-untracked", "rewind-no-files-toast", "slash-with-skills", "step-durations",
-    "step-rule-marker", "stream-thumbs", "team", "topbar-worktree-crumb", "tray-attach-1",
-    "tray-attach-5-scroll", "tray-attach-failed", "tray-attach-unsupported",
-    "tray-attach-uploading", "tray-queue-1", "tray-queue-3", "tray-queue-6-fold",
-    "tray-queue-6-open", "tray-queue-and-attach", "tray-queue-editing", "tray-queue-paused",
-    "viewer-100", "viewer-fit", "work-row-open",
+    "deck-running-typing", "deck-states", "dialog-keycap", "empty", "hover-four-classes",
+    "launchpad-inplace", "launchpad-resident", "launchpad-worktree-chip", "map",
+    "model-menu-3-states", "model-menu-evict-busy", "model-menu-no-state", "narrow", "peek-running",
+    "perm-menu-rules", "prompt-with-mentions", "rail-menu-export", "rail-worktree-row",
+    "rewind-dialog-default", "rewind-dialog-files-only", "rewind-dialog-untracked",
+    "rewind-no-files-toast", "slash-with-skills", "step-durations", "step-rule-marker",
+    "stream-thumbs", "team", "topbar-worktree-crumb", "tray-attach-1", "tray-attach-5-scroll",
+    "tray-attach-failed", "tray-attach-unsupported", "tray-attach-uploading", "tray-queue-1",
+    "tray-queue-3", "tray-queue-6-fold", "tray-queue-6-open", "tray-queue-and-attach",
+    "tray-queue-editing", "tray-queue-paused", "viewer-100", "viewer-fit", "work-row-open",
 ];
 
 /// Fixed content handles of the fixture images. The screenshot host registers a picture for
@@ -606,6 +628,16 @@ pub fn load_demo(name: &str, mode: ThemeMode) -> DemoOverride {
             ..base(mode)
         },
         "rewind-dialog-default" => DemoOverride { pulse: None, rewind: Some((rewind_plan(false), false)), ..base(mode) },
+        // One hover of each class: a segment, the outlined and the solid button, and the scrim.
+        "hover-four-classes" => DemoOverride {
+            pulse: None,
+            rewind: Some((rewind_plan(false), false)),
+            hovered: ["rollback:mode:files", "rollback:cancel", "rollback:apply", "rollback:noop"]
+                .map(str::to_owned)
+                .to_vec(),
+            ..base(mode)
+        },
+        "dialog-keycap" => DemoOverride { pulse: None, trust_dialog: true, ..base(mode) },
         "rewind-dialog-files-only" => DemoOverride { pulse: None, rewind: Some((rewind_plan(false), true)), ..base(mode) },
         "rewind-dialog-untracked" => DemoOverride { pulse: None, rewind: Some((rewind_plan(true), false)), ..base(mode) },
         "work-row-open" => DemoOverride { pulse: None, turns: work_turns(), open_work: vec![(1, 0)], ..base(mode) },

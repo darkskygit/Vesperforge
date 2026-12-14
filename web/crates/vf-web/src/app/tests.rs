@@ -192,14 +192,14 @@ fn a_rewind_with_file_changes_offers_conversation_or_files_and_moves_back_after_
         let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
         let mut scene = vf_gpui::scene::SceneBuilder::new(1440.0, 900.0, 1.0);
         let Some(dialog) = app.rollback.as_mut() else { panic!("dialog") };
-        crate::rollback::render_rollback(dialog, 1, 1440.0, 900.0, 0, false, &theme, mode, &measurer, &mut scene);
+        crate::rollback::render_rollback(dialog, 1, 1440.0, 900.0, 0, false, &theme, mode, &measurer, crate::ui::Keycaps::default(), &mut scene);
         scene.finish()
     };
     crate::ui::assert_chrome_copy_whitelist(
         &dialog_only,
         None,
         &["src/lib.rs"],
-        &["Rewind?", "Conversation and files", "Files only", "Cancel", "Rewind", "Mod+Enter",
+        &["Rewind?", "Conversation and files", "Files only", "Cancel", "Rewind",
             "Restore before", "Moves the conversation back to before this message and restores 1 file.",
             "2 files changed by commands are not restored."],
     );

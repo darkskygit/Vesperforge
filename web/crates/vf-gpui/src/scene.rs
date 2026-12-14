@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -601,6 +601,26 @@ pub struct SceneCheckpoint {
     cursor: CursorKind,
 }
 
+/// How the scene paints hover and press on a pointer hit region that has no hover of its own.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum HitHoverStyle {
+    /// Icon keys, chips, menu rows, list rows and outlined buttons: the palette `hover` fill, then
+    /// the palette `sel` fill on press, at the control's own radius.
+    Neutral { radius: f32 },
+    /// Solid primary buttons: 10% white over the fill on hover and 10% black on press.
+    Solid { radius: f32 },
+    /// Regions such as scrims, scroll areas and whole cards, and controls that draw their own hover.
+    None,
+}
+
+impl HitHoverStyle {
+    /// The style of a pointer hit region that registers none.
+    pub const DEFAULT: Self = Self::Neutral { radius: 6.0 };
+}
+
+const SOLID_HOVER: Color = Color::rgba(255, 255, 255, 26);
+const SOLID_PRESS: Color = Color::rgba(0, 0, 0, 26);
+
 /// Accumulates layered draw commands, interactive hit regions, and DOM overlay anchors.
 #[derive(Debug)]
 pub struct SceneBuilder {
@@ -618,10 +638,9 @@ pub struct SceneBuilder {
     cursor: CursorKind,
     interaction: BTreeMap<String, ControlMotion>,
     overlays: BTreeMap<String, f32>,
-    styled_hits: BTreeSet<String>,
-    hover_tint: Option<Color>,
-    press_tint: Option<Color>,
-    hover_border: Option<Color>,
+    hit_hover: BTreeMap<String, HitHoverStyle>,
+    hover_fill: Color,
+    press_fill: Color,
     hits_inert: bool,
     tooltips: BTreeMap<String, TooltipSpec>,
 }
@@ -647,10 +666,9 @@ impl SceneBuilder {
             cursor: CursorKind::Default,
             interaction: BTreeMap::new(),
             overlays: BTreeMap::new(),
-            styled_hits: BTreeSet::new(),
-            hover_tint: None,
-            press_tint: None,
-            hover_border: None,
+            hit_hover: BTreeMap::new(),
+            hover_fill: Color::rgba(0, 0, 0, 0),
+            press_fill: Color::rgba(0, 0, 0, 0),
             hits_inert: false,
             tooltips: BTreeMap::new(),
         }
@@ -685,25 +703,15 @@ impl SceneBuilder {
         );
     }
 
-    /// Attaches the current frame's interactive hover/press snapshot and theme-derived overlay colors.
-    pub fn set_interaction(
-        &mut self,
-        interaction: BTreeMap<String, ControlMotion>,
-        mode: ThemeMode,
-    ) {
+    /// Attaches the current frame's interactive hover/press snapshot.
+    pub fn set_interaction(&mut self, interaction: BTreeMap<String, ControlMotion>) {
         self.interaction = interaction;
-        match mode {
-            ThemeMode::Light => {
-                self.hover_tint = Some(Color::rgba(21, 26, 31, 20));
-                self.press_tint = Some(Color::rgba(21, 26, 31, 34));
-                self.hover_border = Some(Color::rgba(21, 26, 31, 28));
-            }
-            ThemeMode::Dark => {
-                self.hover_tint = Some(Color::rgba(255, 255, 255, 22));
-                self.press_tint = Some(Color::rgba(255, 255, 255, 38));
-                self.hover_border = Some(Color::rgba(255, 255, 255, 32));
-            }
-        }
+    }
+
+    /// Sets the palette fills that `HitHoverStyle::Neutral` paints on hover and on press.
+    pub fn set_palette_hover(&mut self, hover: Color, active: Color) {
+        self.hover_fill = hover;
+        self.press_fill = active;
     }
 
     /// Returns the eased hover/press progress for `id`.
@@ -711,9 +719,14 @@ impl SceneBuilder {
         self.interaction.get(id).copied().unwrap_or_default()
     }
 
-    /// Marks `id` as having custom hover/press styling so `push_hit` skips the automatic overlay.
+    /// Sets how `push_hit` paints hover and press for the pointer hit region `id`.
+    pub fn set_hit_hover(&mut self, id: &str, style: HitHoverStyle) {
+        self.hit_hover.insert(id.to_owned(), style);
+    }
+
+    /// Marks `id` as drawing its own hover and press, which is `HitHoverStyle::None`.
     pub fn mark_hit_styled(&mut self, id: &str) {
-        self.styled_hits.insert(id.to_owned());
+        self.set_hit_hover(id, HitHoverStyle::None);
     }
 
     /// Attaches the current frame's eased overlay entrance progress (`0.0..=1.0`) per key.
@@ -1330,32 +1343,27 @@ impl SceneBuilder {
                 return;
             }
         }
+        let style = self
+            .hit_hover
+            .get(&region.id)
+            .copied()
+            .unwrap_or(HitHoverStyle::DEFAULT);
+        let fills = match style {
+            HitHoverStyle::Neutral { radius } => Some((self.hover_fill, self.press_fill, radius)),
+            HitHoverStyle::Solid { radius } => Some((SOLID_HOVER, SOLID_PRESS, radius)),
+            HitHoverStyle::None => None,
+        };
         if region.cursor == CursorKind::Pointer
-            && !self.styled_hits.contains(&region.id)
+            && let Some((hover, press, radius)) = fills
             && let Some(motion) = self.interaction.get(&region.id).copied()
-            && (motion.hover > 0.001 || motion.press > 0.001)
         {
-            let radius = (region.rect.h * 0.5).min(14.0);
-            if motion.hover > 0.001
-                && let Some(tint) = self.hover_tint
-            {
-                self.fill_rect(region.rect, tint.faded(motion.hover), radius);
+            // Press replaces hover instead of stacking on it.
+            let hover_alpha = motion.hover * (1.0 - motion.press);
+            if hover_alpha > 0.001 {
+                self.fill_rect(region.rect, hover.faded(hover_alpha), radius);
             }
-            if motion.press > 0.001
-                && let Some(tint) = self.press_tint
-            {
-                self.fill_rect(region.rect, tint.faded(motion.press), radius);
-            }
-            if motion.hover > 0.001
-                && let Some(border) = self.hover_border
-            {
-                self.stroke_rect(
-                    region.rect,
-                    border.faded(motion.hover.max(motion.press)),
-                    0.75,
-                    radius,
-                    false,
-                );
+            if motion.press > 0.001 {
+                self.fill_rect(region.rect, press.faded(motion.press), radius);
             }
         }
         self.hit_regions.push(region);
@@ -1612,6 +1620,74 @@ fn key_glass_backdrops(content: &[DrawCommand], overlay: &mut [DrawCommand]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hit_hover_styles_paint_by_class() {
+        let hover = Color::rgba(0, 0, 0, 10);
+        let sel = Color::rgba(0, 0, 0, 17);
+        let rect = Rect::new(10.0, 10.0, 80.0, 28.0);
+        let fills = |id: &str, cursor: CursorKind, style: Option<HitHoverStyle>, press: f32| {
+            let mut scene = SceneBuilder::new(200.0, 100.0, 1.0);
+            scene.set_palette_hover(hover, sel);
+            scene.set_interaction(BTreeMap::from([(
+                id.to_owned(),
+                ControlMotion { hover: 1.0, press },
+            )]));
+            if let Some(style) = style {
+                scene.set_hit_hover(id, style);
+            }
+            scene.push_hit(HitRegion {
+                id: id.to_owned(),
+                rect,
+                cursor,
+                action: id.to_owned(),
+                payload: String::new(),
+            });
+            let frame = scene.finish();
+            assert!(
+                !frame.commands.iter().any(|c| matches!(c, DrawCommand::StrokeRect { .. })),
+                "{id}: hover draws no outline"
+            );
+            frame
+                .commands
+                .into_iter()
+                .filter_map(|c| match c {
+                    DrawCommand::FillRect { color, radius, .. } => Some((color, radius)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let cases: [(&str, CursorKind, Option<HitHoverStyle>, f32, Vec<(String, f32)>); 7] = [
+            ("plain", CursorKind::Pointer, None, 0.0, vec![(hover.to_css(), 6.0)]),
+            ("plain_down", CursorKind::Pointer, None, 1.0, vec![(sel.to_css(), 6.0)]),
+            (
+                "secondary",
+                CursorKind::Pointer,
+                Some(HitHoverStyle::Neutral { radius: 16.0 }),
+                0.0,
+                vec![(hover.to_css(), 16.0)],
+            ),
+            (
+                "primary",
+                CursorKind::Pointer,
+                Some(HitHoverStyle::Solid { radius: 16.0 }),
+                0.0,
+                vec![(SOLID_HOVER.to_css(), 16.0)],
+            ),
+            (
+                "primary_down",
+                CursorKind::Pointer,
+                Some(HitHoverStyle::Solid { radius: 16.0 }),
+                1.0,
+                vec![(SOLID_PRESS.to_css(), 16.0)],
+            ),
+            ("custom", CursorKind::Pointer, Some(HitHoverStyle::None), 1.0, vec![]),
+            ("scrim", CursorKind::Default, None, 1.0, vec![]),
+        ];
+        for (id, cursor, style, press, want) in cases {
+            assert_eq!(fills(id, cursor, style, press), want, "{id}");
+        }
+    }
 
     #[test]
     fn anchor_is_clipped_below_host_islands_and_above_the_dock() {
