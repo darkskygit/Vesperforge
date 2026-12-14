@@ -902,6 +902,9 @@ impl SessionKernel {
             summary.workspace = workspace;
         }
         self.emit(envs);
+        if update.archived == Some(true) {
+            self.cancel_session_reviews(uid);
+        }
         summary.isolation = self.isolation_of(uid)?.map(|record| record.kind);
         Ok(summary)
     }
@@ -1153,7 +1156,9 @@ impl SessionKernel {
             }
             remove_worktree_in_tx(tx, uid, &dir)?;
             Ok(())
-        })
+        })?;
+        self.cancel_session_reviews(uid);
+        Ok(())
     }
 
     /// Applies the patch of the own isolated workspace of session `uid` to the workspace it was

@@ -248,6 +248,38 @@ const ROUTES: &[ExpectedRoute] = routes![
         "/v1/sessions/s/branches/b/btw",
         Always
     ),
+    (
+        "mod",
+        "GET",
+        "/v1/sessions/{session}/branches/{branch}/review",
+        "review",
+        "/v1/sessions/s/branches/b/review",
+        Always
+    ),
+    (
+        "mod",
+        "POST",
+        "/v1/sessions/{session}/branches/{branch}/review",
+        "start_review",
+        "/v1/sessions/s/branches/b/review",
+        Always
+    ),
+    (
+        "mod",
+        "POST",
+        "/v1/sessions/{session}/branches/{branch}/review/{review}/cancel",
+        "cancel_review",
+        "/v1/sessions/s/branches/b/review/r/cancel",
+        Always
+    ),
+    (
+        "mod",
+        "PATCH",
+        "/v1/sessions/{session}/branches/{branch}/review/findings/{finding}",
+        "update_review_finding",
+        "/v1/sessions/s/branches/b/review/findings/f",
+        Always
+    ),
     ("mod", "GET", "/v1/search", "search", "/v1/search", Always),
     (
         "mod",

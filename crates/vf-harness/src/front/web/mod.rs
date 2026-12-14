@@ -28,6 +28,7 @@ use vf_harness_proto::events::{ActionResponse, BtwFrame, BtwRequest, KernelComma
 use vf_harness_proto::rollback::{
     FileRollbackDiffRequest, FileRollbackPreflight, FileRollbackUndoPreflight,
 };
+use vf_harness_proto::review::{ReviewFindingUpdate, ReviewRequest};
 use vf_harness_proto::search::SearchQuery;
 use vf_harness_proto::tree::SessionAddr;
 use vf_harness_proto::workspace::{
@@ -47,6 +48,8 @@ const MAX_PROBE_BODY_BYTES: usize = 16 * 1024;
 const MAX_CONCURRENT_PROBES: usize = 8;
 /// Largest accepted side question JSON body.
 const MAX_BTW_BODY_BYTES: usize = 64 * 1024;
+/// Largest accepted review JSON body.
+const MAX_REVIEW_BODY_BYTES: usize = 16 * 1024;
 /// Maximum concurrent side questions served by one web router.
 const MAX_CONCURRENT_BTW: usize = 4;
 
@@ -425,6 +428,20 @@ fn router_with_assets(kernel: SessionKernel, web_assets: assets::Source) -> Rout
             "/v1/sessions/{session}/branches/{branch}/btw",
             post(btw).layer(DefaultBodyLimit::max(MAX_BTW_BODY_BYTES)),
         )
+        .route(
+            "/v1/sessions/{session}/branches/{branch}/review",
+            get(review)
+                .post(start_review)
+                .layer(DefaultBodyLimit::max(MAX_REVIEW_BODY_BYTES)),
+        )
+        .route(
+            "/v1/sessions/{session}/branches/{branch}/review/{review}/cancel",
+            post(cancel_review),
+        )
+        .route(
+            "/v1/sessions/{session}/branches/{branch}/review/findings/{finding}",
+            patch(update_review_finding).layer(DefaultBodyLimit::max(MAX_REVIEW_BODY_BYTES)),
+        )
         .route("/v1/search", get(search))
         .route("/v1/models", get(list_models))
         .route("/v1/models/{id}/warm", post(warm_model))
@@ -471,6 +488,7 @@ fn error_status(err: &KernelError) -> StatusCode {
         KernelError::Rejected { code, .. } => match *code {
             "surface_forbidden" => StatusCode::FORBIDDEN,
             "layout_unknown" | "layout_ineligible" => StatusCode::BAD_REQUEST,
+            "rate_limit" => StatusCode::TOO_MANY_REQUESTS,
             _ => StatusCode::CONFLICT,
         },
         KernelError::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
@@ -888,6 +906,77 @@ impl BtwStream {
             Err(_) => self.last.take(),
         }
     }
+}
+
+/// Starts a review of the branch's workspace changes and answers at once. The review reports on
+/// the branch's `/events` stream with `review_updated`. The body is empty or `{"focus"}`.
+async fn start_review(
+    State(state): State<AppState>,
+    Path((session, branch)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let request: ReviewRequest = if body.iter().all(u8::is_ascii_whitespace) {
+        ReviewRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(request) => request,
+            Err(err) => {
+                return error(KernelError::Invalid(format!(
+                    "invalid review request: {err}"
+                )));
+            }
+        }
+    };
+    let addr = SessionAddr { session, branch };
+    // A session read cold must see its plugins before its guards vote on review tools.
+    let _ = state.kernel.refresh_workspace_plugins(&addr).await;
+    blocking_query(move || state.kernel.start_review(&addr, request)).await
+}
+
+/// The latest review of the branch, as `{"review": ReviewView | null}`. A client that missed the
+/// last `review_updated` event reads it here.
+async fn review(
+    State(state): State<AppState>,
+    Path((session, branch)): Path<(String, String)>,
+) -> Response {
+    let addr = SessionAddr { session, branch };
+    let kernel = state.kernel.clone();
+    match tokio::task::spawn_blocking(move || kernel.review(&addr)).await {
+        Ok(Ok(review)) => (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({ "review": review })),
+        )
+            .into_response(),
+        Ok(Err(err)) => error(err),
+        Err(err) => error(KernelError::Io(std::io::Error::other(err))),
+    }
+}
+
+/// Cancels a running review. Its findings stay, and cancelling an ended review changes nothing.
+async fn cancel_review(
+    State(state): State<AppState>,
+    Path((session, branch, review)): Path<(String, String, String)>,
+) -> Response {
+    let addr = SessionAddr { session, branch };
+    blocking_query(move || state.kernel.cancel_review(&addr, &review)).await
+}
+
+/// Sets the status of one finding of the branch's review.
+async fn update_review_finding(
+    State(state): State<AppState>,
+    Path((session, branch, finding)): Path<(String, String, String)>,
+    body: Bytes,
+) -> Response {
+    let update: ReviewFindingUpdate = match serde_json::from_slice(&body) {
+        Ok(update) => update,
+        Err(err) => {
+            return error(KernelError::Invalid(format!(
+                "invalid finding update: {err}"
+            )));
+        }
+    };
+    let addr = SessionAddr { session, branch };
+    blocking_query(move || state.kernel.set_review_finding(&addr, &finding, update.status)).await
 }
 
 /// Searches session titles and conversation text across sessions.

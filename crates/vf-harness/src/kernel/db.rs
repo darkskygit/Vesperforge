@@ -400,6 +400,42 @@ CREATE TABLE IF NOT EXISTS delivery (
     CHECK ((status = 'refused') = (reason IS NOT NULL))
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_delivery_open ON delivery(recipient, message_id) WHERE status = 'delivered';
+
+-- The latest review of a branch. It never touches the branch's nodes. `owner` is the process
+-- that runs it, so a start marks the running reviews of a dead process as failed.
+CREATE TABLE IF NOT EXISTS branch_review (
+    review_id        TEXT PRIMARY KEY,
+    session_id       INTEGER NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+    branch_id        TEXT NOT NULL,
+    owner            TEXT NOT NULL,
+    status           TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed', 'cancelled')),
+    model            TEXT NOT NULL,
+    base             TEXT,
+    error            TEXT,
+    started_ms       INTEGER NOT NULL,
+    ended_ms         INTEGER,
+    -- The SHA-256 of each changed file's diff when the review started, by path.
+    file_hashes_json TEXT NOT NULL DEFAULT '{}',
+    -- Set when the prompt left out lines of some file's diff.
+    diff_truncated   INTEGER NOT NULL DEFAULT 0 CHECK (diff_truncated IN (0, 1)),
+    UNIQUE (session_id, branch_id)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_branch_review_running ON branch_review(owner) WHERE status = 'running';
+
+-- One finding of a review, in report order. A person's status survives reloads.
+CREATE TABLE IF NOT EXISTS branch_review_finding (
+    id              TEXT PRIMARY KEY,
+    review_id       TEXT NOT NULL REFERENCES branch_review(review_id) ON DELETE CASCADE,
+    seq             INTEGER NOT NULL,
+    severity        TEXT NOT NULL CHECK (severity IN ('issue', 'suggestion')),
+    path            TEXT,
+    line            INTEGER,
+    end_line        INTEGER,
+    body            TEXT NOT NULL,
+    file_diff_hash  TEXT,
+    status          TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'steered', 'dismissed')),
+    UNIQUE (review_id, seq)
+) STRICT;
 "#;
 
 /// Opens one connection to the shared database with the multi-process settings every connection

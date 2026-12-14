@@ -2858,7 +2858,7 @@ fn diff_line_mention_reads_the_real_git_diff_and_settles_without_repaint() {
     let diff = GitDiffView {
         git: true,
         has_baseline: true,
-        workspace_busy: false,
+        workspace_busy: false, file_hashes: Default::default(),
         base: Some("dc737b5".to_owned()),
         truncated: false,
         files: vec![
@@ -2967,7 +2967,7 @@ fn worktree_launchpad_applies_the_patch_and_archives() {
     }))
     .unwrap_or_else(|e| panic!("bad snapshot: {e}"));
     app.load_path_snapshot(snap);
-    app.set_session_diff("wt-1", GitDiffView { git: true, has_baseline: true, workspace_busy: false, base: None, files: Vec::new(), truncated: false });
+    app.set_session_diff("wt-1", GitDiffView { git: true, has_baseline: true, workspace_busy: false, file_hashes: Default::default(), base: None, files: Vec::new(), truncated: false });
 
     let frame = app.render_frame(1440.0, 900.0, 1.0);
     assert!(frame.scene.hit_regions.iter().any(|h| h.action == "launchpad:workspace_menu"));
@@ -3310,7 +3310,7 @@ fn changes_drawer_scrolls_three_long_files_with_footers_to_the_bottom() {
         GitDiffView {
             git: true,
             has_baseline: true,
-            workspace_busy: false,
+            workspace_busy: false, file_hashes: Default::default(),
             base: Some("dc737b5".to_owned()),
             truncated: false,
             files: vec![
@@ -3439,7 +3439,7 @@ fn member_peek_scrolls_without_lead_changes_and_arms_the_apply_timer() {
         Some(GitDiffView {
             git: true,
             has_baseline: true,
-            workspace_busy: false,
+            workspace_busy: false, file_hashes: Default::default(),
             base: Some("dc737b5".to_owned()),
             truncated: false,
             files: vec![
@@ -3880,7 +3880,7 @@ fn diff_revert_hunk_file_undo_conflict_and_irreversible_confirm() {
     app.state.workspace_diff = Some(GitDiffView {
         git: true,
         has_baseline: true,
-        workspace_busy: false,
+        workspace_busy: false, file_hashes: Default::default(),
         base: Some("abc".to_owned()),
         files: vec![GitFileDiff {
             path: "src/lib.rs".to_owned(),
@@ -3993,7 +3993,7 @@ fn diff_revert_hunk_file_undo_conflict_and_irreversible_confirm() {
     app.state.workspace_diff = Some(GitDiffView {
         git: true,
         has_baseline: true,
-        workspace_busy: false,
+        workspace_busy: false, file_hashes: Default::default(),
         base: Some("abc".to_owned()),
         files: vec![GitFileDiff {
             path: "src/lib.rs".to_owned(),

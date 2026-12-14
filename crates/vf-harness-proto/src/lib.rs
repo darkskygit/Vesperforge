@@ -6,6 +6,7 @@ pub mod ext;
 pub mod layout;
 pub mod models;
 pub mod plan;
+pub mod review;
 pub mod rollback;
 pub mod search;
 pub mod theme;

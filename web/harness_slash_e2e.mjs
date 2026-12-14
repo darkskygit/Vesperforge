@@ -150,7 +150,7 @@ id = "repo.slash"
 version = "1"
 
 [[command]]
-name = "review"
+name = "audit"
 description = "Review the current changes"
 template = 'Review this fixture'
 
@@ -161,7 +161,7 @@ template = 'This fixture must not send'
 
 [[keybinding]]
 chord = "Mod+Alt+J"
-command = "review"
+command = "audit"
 
 [theme.colors]
 paper = "${projectBackground}"
@@ -348,7 +348,7 @@ paper = "${projectBackground}"
   async function assertBuiltinsOnly() {
     await type("/");
     await visible("built-in tree command", hit("/tree"));
-    assert.equal(await evaluate(`Boolean(${hit("/review")})`), false);
+    assert.equal(await evaluate(`Boolean(${hit("/audit")})`), false);
   }
 
   await navigate(addr);
@@ -362,7 +362,7 @@ paper = "${projectBackground}"
       assert((await api(branchPath(addr))).run, "The captured stream must still be running");
     } else {
       await type("/");
-      await visible("project command and built-in tree", `(${hit("/review")}) && (${hit("/tree")})`);
+      await visible("project command and built-in tree", `(${hit("/audit")}) && (${hit("/tree")})`);
     }
     await capture(cdp, screenshotsDir, replay.scene, replay, addr.session);
     assert.deepEqual(cdp.errors, []);
@@ -370,20 +370,20 @@ paper = "${projectBackground}"
     return;
   }
   await assertBackground(projectBackground);
-  await type("/revi");
-  await visible("project command and description", `(${hit("/review")}) &&
+  await type("/aud");
+  await visible("project command and description", `(${hit("/audit")}) &&
     [...slashFixture.frame.scene.commands, ...(slashFixture.frame.scene.overlay ?? [])].some(item => item.op === "text" && item.text.includes("Review the current changes"))`);
   await key("Tab", 9);
-  await visible("Tab completion", 'document.getElementById("vf-composer").value === "/review"');
+  await visible("Tab completion", 'document.getElementById("vf-composer").value === "/audit"');
   assert.equal(cdp.prompts.length, 0);
   await key("Enter", 13);
   await confirmExpansion(0);
 
-  await type("/revi");
-  await click((await visible("clickable project command", hit("/review"))).rect);
+  await type("/aud");
+  await click((await visible("clickable project command", hit("/audit"))).rect);
   await confirmExpansion(1);
 
-  await type("/review");
+  await type("/audit");
   const send = await visible("Composer Send", `slashFixture.frame.scene.hit_regions.find(
     item => item.action === "composer:send")`);
   await click(send.rect);
@@ -433,7 +433,7 @@ paper = "${projectBackground}"
   });
   await visible("disabled project command removed by SSE", `
     slashFixture.events.some(event => event.type === "doc_patch" && event.value?.disabled &&
-      event.plugin_id === "repo.slash") && (${hit("/tree")}) && !(${hit("/review")})`);
+      event.plugin_id === "repo.slash") && (${hit("/tree")}) && !(${hit("/audit")})`);
   await assertBackground(defaultBackground);
   await capture(cdp, screenshotsDir, "slash-builtins-only");
   await navigate(other);
@@ -451,7 +451,7 @@ paper = "${projectBackground}"
   });
   await visible("enabled project command restored by SSE", `
     slashFixture.events.some(event => event.type === "doc_patch" && event.value?.disabled === false &&
-      event.plugin_id === "repo.slash") && (${hit("/review")})`);
+      event.plugin_id === "repo.slash") && (${hit("/audit")})`);
   await assertBackground(projectBackground);
   await toggleSafeMode(addr, true);
   await assertBuiltinsOnly();
@@ -459,12 +459,12 @@ paper = "${projectBackground}"
   await toggleSafeMode(addr, false);
   await assertBackground(projectBackground);
   await type("/");
-  await visible("re-enabled project command", hit("/review"));
+  await visible("re-enabled project command", hit("/audit"));
   await rm(manifestPath);
   await api(branchPath(addr));
   await visible("removed project command cleared by SSE", `
     slashFixture.events.some(event => event.type === "doc_patch" && event.value?.removed &&
-      event.plugin_id === "repo.slash") && (${hit("/tree")}) && !(${hit("/review")})`);
+      event.plugin_id === "repo.slash") && (${hit("/tree")}) && !(${hit("/audit")})`);
   await assertBackground(defaultBackground);
 
   await cdp.send("Emulation.setDeviceMetricsOverride", {

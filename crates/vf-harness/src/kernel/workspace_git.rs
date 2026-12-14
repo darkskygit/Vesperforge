@@ -378,7 +378,7 @@ fn fields(bytes: &[u8]) -> Vec<String> {
 }
 
 /// A relative path that stays below its root: no root, no `..` and not empty.
-fn safe_rel(path: &str) -> bool {
+pub(in crate::kernel) fn safe_rel(path: &str) -> bool {
     let path = Path::new(path);
     !path.as_os_str().is_empty()
         && path
@@ -388,7 +388,7 @@ fn safe_rel(path: &str) -> bool {
 
 /// Joins `rel` below `root` when `rel` is safe and no link on the way leads out of `root`. The
 /// last component may be a link: it is never followed.
-fn join_inside(root: &Path, rel: &str) -> Option<PathBuf> {
+pub(in crate::kernel) fn join_inside(root: &Path, rel: &str) -> Option<PathBuf> {
     if !safe_rel(rel) {
         return None;
     }
@@ -850,7 +850,7 @@ pub(in crate::kernel) fn workspace_diff(
     let mut view = GitDiffView {
         git: true,
         has_baseline: true,
-        workspace_busy: false,
+        workspace_busy: false, file_hashes: Default::default(),
         base,
         files: Vec::new(),
         truncated: false,
@@ -890,7 +890,58 @@ pub(in crate::kernel) fn workspace_diff(
         view.truncated |= file.truncated;
         view.files.push(file);
     }
+    view.file_hashes = file_hashes(&view.files);
     Ok(view)
+}
+
+/// The SHA-256 of each file's diff by path.
+fn file_hashes(files: &[GitFileDiff]) -> std::collections::BTreeMap<String, String> {
+    files
+        .iter()
+        .map(|file| (file.path.clone(), file_hash(file)))
+        .collect()
+}
+
+/// The lowercase hex SHA-256 of one file's diff: its status, counts and every hunk line. A file
+/// whose lines a view cut keeps its counts in the hash, so a change past the cut still shows.
+pub(in crate::kernel) fn file_hash(file: &GitFileDiff) -> String {
+    use sha2::{Digest, Sha256};
+    let header = format!(
+        "{}\0{:?}\0{}\0{}\0{}\0{}\0",
+        file.path, file.status, file.added, file.removed, file.binary, file.truncated
+    );
+    let mut digest = Sha256::new();
+    digest.update(header.as_bytes());
+    digest.update(unified_hunks(file).as_bytes());
+    digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The hunks of one file as unified diff text.
+pub(in crate::kernel) fn unified_hunks(file: &GitFileDiff) -> String {
+    let mut out = String::new();
+    for hunk in &file.hunks {
+        out.push_str(&format!(
+            "@@ -{},{} +{},{} @@\n",
+            hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
+        ));
+        for line in &hunk.lines {
+            out.push(match line.kind {
+                GitLineKind::Context => ' ',
+                GitLineKind::Added => '+',
+                GitLineKind::Removed => '-',
+            });
+            out.push_str(&line.text);
+            out.push('\n');
+            if line.no_newline {
+                out.push_str("\\ No newline at end of file\n");
+            }
+        }
+    }
+    out
 }
 
 /// Added and removed lines per path, `None` for a binary file.
@@ -1503,7 +1554,7 @@ pub(in crate::kernel) fn copy_diff(
     let mut view = GitDiffView {
         git: false,
         has_baseline: true,
-        workspace_busy: false,
+        workspace_busy: false, file_hashes: Default::default(),
         base: None,
         files: Vec::new(),
         truncated: false,
@@ -1623,6 +1674,7 @@ pub(in crate::kernel) fn copy_diff(
         view.truncated |= file.truncated;
         view.files.push(file);
     }
+    view.file_hashes = file_hashes(&view.files);
     Ok(view)
 }
 

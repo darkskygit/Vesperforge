@@ -29,13 +29,13 @@ card = "#276089"
 radius-card = 12
 
 [[command]]
-name = "review"
+name = "audit"
 description = "Review the current changes"
 template = 'Review ${$doc.args}'
 
 [[keybinding]]
 chord = "Mod+Alt+J"
-command = "review"
+command = "audit"
 "##;
 
 struct FixtureModel;
@@ -126,9 +126,9 @@ impl Fixture {
 }
 
 fn assert_declarations(value: &Value) {
-    assert_eq!(value["commands"][0]["name"], "review");
+    assert_eq!(value["commands"][0]["name"], "audit");
     assert_eq!(value["theme"]["colors"]["card"], "#276089");
-    assert_eq!(value["keybindings"][0]["command"], "review");
+    assert_eq!(value["keybindings"][0]["command"], "audit");
 }
 
 fn assert_no_declarations(value: &Value) {
@@ -471,14 +471,14 @@ async fn theme_self_checks_are_bounded_and_recoverable_after_removal() {
 #[test]
 fn manifest_checks_declaration_templates_and_keybinding_targets() {
     let manifest = Manifest::parse(PLUGIN).unwrap();
-    assert_eq!(manifest.commands[0].name, "review");
+    assert_eq!(manifest.commands[0].name, "audit");
     for (source, pointer) in [
         (
             PLUGIN.replace("${$doc.args}", "${$invalid}"),
             "/command/0/template",
         ),
         (
-            PLUGIN.replace("command = \"review\"", "command = \"unknown\""),
+            PLUGIN.replace("command = \"audit\"", "command = \"unknown\""),
             "/keybinding/0/command",
         ),
     ] {

@@ -3,6 +3,7 @@ use serde_json::Value;
 
 use crate::layout::StageLayoutRef;
 use crate::plan::{AskUserAnswer, AskUserRequest, PlanSnapshot};
+use crate::review::ReviewView;
 use crate::rollback::{FileRollbackOutcomeEntry, FileRollbackSelection};
 use crate::tree::{ExecStatus, Node, OpId, SessionAddr};
 
@@ -165,6 +166,13 @@ pub enum ServerEvent {
         branch_id: String,
         node_id: i64,
         outcomes: Vec<FileRollbackOutcomeEntry>,
+    },
+    /// The review of a branch started, reported a finding, changed a finding's status or ended.
+    /// It carries the whole review, so the latest event replaces what a client shows.
+    ReviewUpdated {
+        session_uid: String,
+        branch_id: String,
+        review: ReviewView,
     },
     Error {
         code: String,

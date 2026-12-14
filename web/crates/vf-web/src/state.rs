@@ -2719,6 +2719,8 @@ impl ClientState {
                 }
                 self.apply_rollback_outcomes(node_id, &outcomes);
             }
+            // The client shows no review yet.
+            ServerEvent::ReviewUpdated { .. } => {}
             ServerEvent::PlanUpdated {
                 session_uid,
                 branch_id,

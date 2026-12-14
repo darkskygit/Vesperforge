@@ -1,6 +1,8 @@
 //! Workspace views: the changes of a workspace against its base, the isolated copy a session or
 //! member works in, and the outcome of applying a patch.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 /// The changes of a workspace against its base. `git` is false when the workspace is not in a
@@ -20,6 +22,10 @@ pub struct GitDiffView {
     pub files: Vec<GitFileDiff>,
     /// Some file lost its lines because the view reached its byte limit.
     pub truncated: bool,
+    /// The SHA-256 of each file's diff by path. A review finding names the hash it read, so a
+    /// client can tell which findings a later change made stale.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub file_hashes: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

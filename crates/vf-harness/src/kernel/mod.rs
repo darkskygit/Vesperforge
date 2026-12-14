@@ -15,6 +15,7 @@ pub mod handoff;
 pub(crate) mod history;
 mod hooks;
 mod plugin_state;
+mod review;
 pub use driver::loop_driver;
 mod layout;
 pub mod lock;
@@ -434,6 +435,9 @@ pub struct PathSnapshot {
     /// Team membership metadata when this session belongs to a team.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub member: Option<MemberDetailMeta>,
+    /// The latest review of the branch, kept apart from its nodes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<vf_harness_proto::review::ReviewView>,
     /// Sequence of the latest durable event of the branch, read with the state above.
     /// `Cursor::After(last_seq)` continues from this snapshot without replaying it.
     pub last_seq: u64,
@@ -505,6 +509,10 @@ struct Inner {
     search: Arc<search::SearchStore>,
     /// Wakes the thread that brings the search index up to committed rows.
     search_wake: std::sync::mpsc::SyncSender<()>,
+    /// Reviews this process runs.
+    reviews: review::Reviews,
+    /// Slots of the reviews that may run at once.
+    review_slots: Arc<tokio::sync::Semaphore>,
 }
 
 /// The transport independent session kernel. Clones share one instance.
@@ -911,6 +919,10 @@ impl SessionKernel {
                     .map_or(LOG_POLL, |interval| interval.max(Duration::from_millis(1))),
                 search: search.clone(),
                 search_wake,
+                reviews: review::Reviews::default(),
+                review_slots: Arc::new(tokio::sync::Semaphore::new(
+                    review::MAX_CONCURRENT_REVIEWS,
+                )),
             }),
         };
         // A start catches up with the rows written since the checkpoint. A rebuild of a store
@@ -2563,6 +2575,7 @@ impl SessionKernel {
             let b = tree::branch(conn, s.id, addr)?;
             let mut nodes = tree::path(conn, &addr.session, b.head)?;
             tool_action::restore_unknown_status(conn, s.id, &mut nodes)?;
+            let review = review::branch_review(conn, s.id, &addr.branch)?;
             let mut run = conn
                 .query_row(
                     &format!(
@@ -2711,6 +2724,7 @@ impl SessionKernel {
                     usage,
                     context: None,
                     member,
+                    review,
                     last_seq,
                 },
                 s.workspace_root,
@@ -2878,7 +2892,8 @@ impl SessionKernel {
             let sql = format!(
                 "SELECT owner FROM run WHERE {LIVE} AND owner != ?1
                  UNION SELECT owner FROM file_rollback_file WHERE state = 'intent' AND owner != ?1
-                 UNION SELECT owner FROM host_action_pending WHERE state = 'pending' AND owner != ?1"
+                 UNION SELECT owner FROM host_action_pending WHERE state = 'pending' AND owner != ?1
+                 UNION SELECT owner FROM branch_review WHERE status = 'running' AND owner != ?1"
             );
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([&self.inner.owner], |row| row.get(0))?;
@@ -2926,6 +2941,7 @@ impl SessionKernel {
                 "UPDATE host_action_pending SET state = 'unknown' WHERE owner = ?1 AND state = 'pending'",
                 [owner],
             )?;
+            Self::fail_reviews_of(tx, owner)?;
             let mut sessions: Vec<i64> = runs.iter().map(|run| run.4).collect();
             sessions.sort_unstable();
             sessions.dedup();

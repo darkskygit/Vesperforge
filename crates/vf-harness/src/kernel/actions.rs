@@ -1373,7 +1373,7 @@ mod tests {
 id = "repo.declarations"
 version = "1"
 [[command]]
-name = "review"
+name = "audit"
 description = "Review version one"
 template = "Review these changes"
 "#;

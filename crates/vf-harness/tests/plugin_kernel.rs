@@ -28,7 +28,7 @@ version = "1.0"
 capabilities = ["L0", "L4"]
 
 [[command]]
-name = "review"
+name = "audit"
 description = "Review the current change"
 
 [[section]]
@@ -180,7 +180,7 @@ async fn preview_and_reload_publish_declarations_only_in_the_granted_workspace()
     );
     assert_eq!(preview.manifest.views[0].id, "status");
     assert_eq!(preview.manifest.views[0].title, "Review");
-    assert_eq!(preview.manifest.commands[0].name, "review");
+    assert_eq!(preview.manifest.commands[0].name, "audit");
 
     let error = registry
         .plugin_reload(&host, workspace.path(), &directory)
@@ -212,7 +212,7 @@ async fn preview_and_reload_publish_declarations_only_in_the_granted_workspace()
         ]
     );
     assert_eq!(pinned.views()[0].1.id, "status");
-    assert_eq!(pinned.commands()[0].1.name, "review");
+    assert_eq!(pinned.commands()[0].1.name, "audit");
     assert_eq!(
         pinned.plugin_try("tool_guard", Some("write"), &input),
         attempt
