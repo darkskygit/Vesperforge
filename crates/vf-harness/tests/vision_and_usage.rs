@@ -76,7 +76,7 @@ impl Model for Recorder {
 fn start(dir: &Path) -> (SessionKernel, Arc<Recorder>) {
     let model = Arc::new(Recorder::default());
     let kernel = SessionKernel::start(KernelConfig {
-        data_dir: dir.to_path_buf(),
+        data_dir: dir.join("data"),
         model: model.clone(),
         registry: Arc::new(Registry::new(Vec::new())),
         streams: None,
@@ -135,7 +135,7 @@ fn user(text: &str, images: Vec<ImagePart>) -> Message {
 
 /// Appends a compaction node to `main` and moves the head onto it.
 fn compact(dir: &Path, addr: &SessionAddr) {
-    let conn = db::open(&dir.join("harness.sqlite")).unwrap();
+    let conn = db::open(&dir.join("data/harness.sqlite")).unwrap();
     let (session, head, rev): (i64, i64, i64) = conn
         .query_row(
             "SELECT s.id, b.head_node_id, b.rev FROM session s JOIN branch b ON b.session_id = s.id
@@ -160,8 +160,10 @@ fn compact(dir: &Path, addr: &SessionAddr) {
 async fn stored_images_reach_the_model_until_a_compaction_and_usage_counts_cache_writes() {
     let dir = tempfile::tempdir().unwrap();
     let (kernel, model) = start(dir.path());
+    let ws = dir.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
     let addr = kernel
-        .open(dir.path().to_path_buf(), HostInjection::default())
+        .open(ws, HostInjection::default())
         .await
         .unwrap();
     let png = kernel.blobs().put(PNG, "image/png").unwrap();
@@ -197,7 +199,7 @@ async fn stored_images_reach_the_model_until_a_compaction_and_usage_counts_cache
             vec![user("look", vec![image("image/png", PNG)])]
         );
     }
-    let conn = db::open(&dir.path().join("harness.sqlite")).unwrap();
+    let conn = db::open(&dir.path().join("data/harness.sqlite")).unwrap();
     let stored: (i64, i64, i64, i64) = conn
         .query_row(
             "SELECT tokens_in, tokens_out, cache_read, cache_write FROM generation ORDER BY id DESC LIMIT 1",
@@ -258,12 +260,14 @@ async fn attach_without_a_system_prompt_keeps_the_branch_prompt() {
         system_prompt: prompt.map(str::to_owned),
         contributions: Vec::new(),
     };
+    let ws = dir.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
     let addr = kernel
-        .open(dir.path().to_path_buf(), host(Some("Be terse.")))
+        .open(ws, host(Some("Be terse.")))
         .await
         .unwrap();
     let configs = || {
-        let conn = db::open(&dir.path().join("harness.sqlite")).unwrap();
+        let conn = db::open(&dir.path().join("data/harness.sqlite")).unwrap();
         conn.query_row(
             "SELECT COUNT(*) FROM node WHERE kind = 'config'",
             [],
@@ -363,8 +367,10 @@ async fn a_live_peer_refreshes_only_the_persisted_host_prompt() {
         system_prompt: Some(text.to_owned()),
         ..HostInjection::default()
     };
+    let ws = dir.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
     let addr = writer
-        .open(dir.path().to_owned(), host("Original prompt."))
+        .open(ws, host("Original prompt."))
         .await
         .unwrap();
     let peer_host = || HostInjection {
@@ -438,9 +444,11 @@ async fn an_empty_reattach_drops_the_tools_of_the_previous_host() {
         parameters: json!({ "type": "object" }),
         class: ExecClass::Mcp,
     }));
+    let ws = dir.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
     let addr = kernel
         .open(
-            dir.path().to_path_buf(),
+            ws,
             HostInjection {
                 system_prompt: None,
                 contributions: vec![Contribution {
@@ -638,8 +646,10 @@ async fn usage_preserves_cached_input_once() {
         release: Notify::new(),
     });
     let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
     let kernel = SessionKernel::start(KernelConfig {
-        data_dir: dir.path().to_owned(),
+        data_dir: dir.path().join("data"),
         model: model.clone(),
         registry: Arc::new(Registry::new(Vec::new())),
         streams: None,
@@ -647,7 +657,7 @@ async fn usage_preserves_cached_input_once() {
     })
     .unwrap();
     let addr = kernel
-        .open(dir.path().to_owned(), HostInjection::default())
+        .open(ws, HostInjection::default())
         .await
         .unwrap();
     let mut events = kernel.subscribe(&addr, Cursor::Live).unwrap();

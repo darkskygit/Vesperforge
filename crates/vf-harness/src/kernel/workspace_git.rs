@@ -83,15 +83,91 @@ pub(in crate::kernel) fn record(dir: &Path) -> Result<Option<Record>, KernelErro
     }
 }
 
-/// Refuses a source that contains the data directory or lies inside it.
-pub(in crate::kernel) fn refuse_overlap(data: &Path, source: &Path) -> Result<(), KernelError> {
-    if data.starts_with(source) || source.starts_with(data) {
-        return Err(KernelError::Rejected {
-            code: "copy_overlaps_workspace",
-            message: "the data directory and the shared workspace contain each other",
-        });
+const WORKSPACE_OVERLAP: KernelError = KernelError::Rejected {
+    code: "workspace_overlap",
+    message: "Choose a project folder, not /, your home or a Vesperforge data folder",
+};
+
+/// Validates and canonicalizes a workspace directory path.
+///
+/// Rejects nonexistent paths, non-directories, filesystem root, `$HOME`, the data directory
+/// (in both directions), `$VESPERFORGE_HOME` itself, and internal subdirectories
+/// (`state`, `models`, `cache`, `logs`) while allowing `$VESPERFORGE_HOME/workspace` and normal
+/// project folders.
+pub fn validate_workspace(
+    vesperforge_home: Option<&Path>,
+    data_dir: Option<&Path>,
+    raw: &Path,
+) -> Result<PathBuf, KernelError> {
+    let home = super::home::user_home();
+    validate_workspace_with_home(home.as_deref(), vesperforge_home, data_dir, raw)
+}
+
+pub(crate) fn validate_workspace_with_home(
+    home: Option<&Path>,
+    vesperforge_home: Option<&Path>,
+    data_dir: Option<&Path>,
+    raw: &Path,
+) -> Result<PathBuf, KernelError> {
+    let expanded =
+        super::home::expand_tilde_with_home(raw, home).map_err(KernelError::Invalid)?;
+    let meta = match fs::metadata(&expanded) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(KernelError::Invalid(format!(
+                "No such directory: {}",
+                expanded.display()
+            )));
+        }
+        Err(err) => {
+            return Err(KernelError::Invalid(format!(
+                "Cannot access directory: {}: {err}",
+                expanded.display()
+            )));
+        }
+    };
+    if !meta.is_dir() {
+        return Err(KernelError::Invalid(format!(
+            "Not a directory: {}",
+            expanded.display()
+        )));
     }
-    Ok(())
+    let canon = fs::canonicalize(&expanded).map_err(|err| {
+        KernelError::Invalid(format!(
+            "Cannot access directory: {}: {err}",
+            expanded.display()
+        ))
+    })?;
+
+    if canon.parent().is_none() {
+        return Err(WORKSPACE_OVERLAP);
+    }
+    if let Some(home_dir) = home {
+        let home_canon = fs::canonicalize(home_dir).unwrap_or_else(|_| home_dir.to_path_buf());
+        if canon == home_canon {
+            return Err(WORKSPACE_OVERLAP);
+        }
+    }
+    if let Some(data) = data_dir {
+        let data_canon = fs::canonicalize(data).unwrap_or_else(|_| data.to_path_buf());
+        if data_canon.starts_with(&canon) || canon.starts_with(&data_canon) {
+            return Err(WORKSPACE_OVERLAP);
+        }
+    }
+    if let Some(vf_home) = vesperforge_home {
+        let vf_canon = fs::canonicalize(vf_home).unwrap_or_else(|_| vf_home.to_path_buf());
+        if canon == vf_canon {
+            return Err(WORKSPACE_OVERLAP);
+        }
+        for reserved in ["state", "models", "cache", "logs"] {
+            let blocked = vf_canon.join(reserved);
+            let blocked_canon = fs::canonicalize(&blocked).unwrap_or(blocked);
+            if canon.starts_with(&blocked_canon) {
+                return Err(WORKSPACE_OVERLAP);
+            }
+        }
+    }
+    Ok(canon)
 }
 
 const GIT_ENV_REMOVE: &[&str] = &[

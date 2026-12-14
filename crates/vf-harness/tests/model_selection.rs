@@ -95,7 +95,7 @@ impl Fixture {
             hold: Notify::new(),
         });
         let kernel = SessionKernel::start(KernelConfig {
-            data_dir: data.path().to_path_buf(),
+            data_dir: data.path().join("data"),
             model: model.clone(),
             registry: Arc::new(Registry::new(builtin::core_contributions(
                 PermissionMode::Ask,
@@ -324,7 +324,7 @@ async fn selection_waits_for_an_idle_branch_and_skips_team_members() {
     );
 
     // A team member keeps the model it started with.
-    let mut conn = db::open(&f.data.path().join("harness.sqlite")).unwrap();
+    let mut conn = db::open(&f.data.path().join("data/harness.sqlite")).unwrap();
     let session: i64 = conn
         .query_row(
             "SELECT id FROM session WHERE uid = ?1",

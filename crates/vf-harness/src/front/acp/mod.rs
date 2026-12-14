@@ -350,10 +350,11 @@ impl Conn {
         self.insert(id.clone(), overlay.expect("a scoped host has an overlay"));
         // Nothing can call a client tool before this response, so the id is always set in time.
         let _ = session.set(id.clone());
+        self.kernel.ensure_dynamic_models().await;
         let selection = self
             .kernel
             .model_catalog()
-            .map(|catalog| catalog.default_selection());
+            .and_then(|catalog| catalog.default_selection());
         Ok(json!({ "sessionId": id, "configOptions": self.config_options(selection.as_ref()) }))
     }
 

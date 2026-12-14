@@ -26,7 +26,7 @@ const CONTEXT: usize = 3;
 
 impl SessionKernel {
     /// The data directory of this kernel.
-    pub(in crate::kernel) fn data_dir(&self) -> Result<PathBuf, KernelError> {
+    pub(crate) fn data_dir(&self) -> Result<PathBuf, KernelError> {
         let data = self
             .inner
             .file_locks_dir
@@ -52,9 +52,8 @@ impl SessionKernel {
     /// what it made and returns the error, and the member must not start: a member of a team with
     /// copies never falls back to the shared root.
     pub async fn prepare_copy(&self, member: &str, shared: &Path) -> Result<PathBuf, KernelError> {
-        let shared = shared.canonicalize()?;
+        let shared = self.validate_workspace(shared)?;
         let dir = self.copy_of(member)?;
-        workspace_git::refuse_overlap(&self.data_dir()?, &shared)?;
         if dir.exists() {
             return Err(KernelError::Conflict(format!("member {member} already has a copy")));
         }

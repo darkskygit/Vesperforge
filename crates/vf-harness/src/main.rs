@@ -19,9 +19,9 @@ const USAGE: &str = "usage: vesperforge-harness <serve | acp | js-worker> [optio
        vesperforge-harness --version
 
 serve and acp options:
-  --data-dir DIR            database and lock directory (default ~/.vf)
-  --base-url URL            model endpoint, such as a local vesperforge-serve (required)
-  --model NAME              model ID (required, repeat for selectable IDs, the first is the default)
+  --data-dir DIR            database and lock directory (default ~/.vesperforge/state/harness)
+  --base-url URL            model endpoint (default http://127.0.0.1:8080/v1)
+  --model NAME              model ID (optional, repeat for pinned selectable IDs)
   --protocol NAME           responses, chat, anthropic or gemini (default responses)
   --permission-mode MODE    plan, ask or full-access (default ask)
   --streams N               model steps of team runs that run at once, shared fairly between
@@ -31,6 +31,8 @@ serve and acp options:
 serve options:
   --listen ADDR             listen address (default 127.0.0.1:7878)
   --web-dir DIR             override the bundled web shell with this directory
+  --default-workspace DIR   fallback workspace directory (default ~/.vesperforge/workspace)
+  --service                 always use --default-workspace for default session cwd
 
 js-worker --timeout-ms MS [--max-interrupt-polls N] -- ENTRY runs a classic plugin script over stdio JSON-RPC.
 acp speaks the Agent Client Protocol on stdin and stdout.
@@ -147,6 +149,8 @@ struct Args {
     listen: String,
     web_dir: Option<PathBuf>,
     data_dir: PathBuf,
+    default_workspace: Option<PathBuf>,
+    service: bool,
     base_url: String,
     models: Vec<String>,
     protocol: String,
@@ -159,6 +163,8 @@ impl Args {
         let mut listen = "127.0.0.1:7878".to_owned();
         let mut web_dir = None;
         let mut data_dir = None;
+        let mut default_workspace = None;
+        let mut service = false;
         let mut base_url = None;
         let mut models = Vec::new();
         let mut protocol = "responses".to_owned();
@@ -178,7 +184,15 @@ impl Args {
             match flag.as_str() {
                 "--listen" if serve => listen = value()?,
                 "--web-dir" if serve => web_dir = Some(PathBuf::from(value()?)),
-                "--data-dir" => data_dir = Some(PathBuf::from(value()?)),
+                "--default-workspace" if serve => {
+                    let expanded = vf_harness::kernel::home::expand_tilde(&PathBuf::from(value()?))?;
+                    default_workspace = Some(expanded);
+                }
+                "--service" if serve => service = true,
+                "--data-dir" => {
+                    let expanded = vf_harness::kernel::home::expand_tilde(&PathBuf::from(value()?))?;
+                    data_dir = Some(expanded);
+                }
                 "--base-url" => base_url = Some(value()?),
                 "--model" => {
                     let model = iter
@@ -206,19 +220,23 @@ impl Args {
         }
         let data_dir = match data_dir {
             Some(dir) => dir,
-            None => {
-                PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set, pass --data-dir")?)
-                    .join(".vf")
-            }
+            None => vf_harness::kernel::home::default_data_dir()?,
         };
-        if models.is_empty() {
-            return Err("--model is required".to_owned());
+        let default_workspace = match default_workspace {
+            Some(dir) => Some(dir),
+            None => vf_harness::kernel::home::default_workspace_dir().ok(),
+        };
+        if models.is_empty() && matches!(protocol.as_str(), "anthropic" | "gemini") {
+            return Err("--model is required for anthropic and gemini protocols".to_owned());
         }
         Ok(Self {
             listen,
             web_dir,
             data_dir,
-            base_url: base_url.ok_or("--base-url is required")?,
+            default_workspace,
+            service,
+            base_url: base_url
+                .unwrap_or_else(|| vf_harness::kernel::home::DEFAULT_BASE_URL.to_owned()),
             models,
             protocol,
             permission,
@@ -227,7 +245,17 @@ impl Args {
     }
 
     /// Starts the kernel with the built-in tools and the model endpoint.
-    fn kernel(self) -> Result<(SessionKernel, String), String> {
+    fn kernel(self) -> Result<(SessionKernel, String, Option<PathBuf>, bool), String> {
+        if !self.data_dir.join("harness.sqlite").exists()
+            && let Some(legacy) = vf_harness::kernel::home::legacy_sqlite_path()
+            && legacy.exists()
+        {
+            eprintln!(
+                "vesperforge-harness: existing database found at {}. The default data directory is now {}. Pass --data-dir to keep using it.",
+                legacy.display(),
+                self.data_dir.display()
+            );
+        }
         let protocol = AdapterModel::protocol(&self.protocol)
             .ok_or_else(|| format!("unknown protocol {}", self.protocol))?;
         let api_key = Secret::new(std::env::var("VF_HARNESS_API_KEY").unwrap_or_default());
@@ -245,7 +273,7 @@ impl Args {
             self.streams,
         )
         .map_err(|err| err.to_string())?;
-        Ok((kernel, self.listen))
+        Ok((kernel, self.listen, self.default_workspace, self.service))
     }
 }
 
@@ -307,7 +335,7 @@ fn acp(args: Args) -> ExitCode {
     });
     let code = runtime.block_on(async move {
         let kernel = match args.kernel() {
-            Ok((kernel, _)) => kernel,
+            Ok((kernel, _, _, _)) => kernel,
             Err(msg) => {
                 eprintln!("vesperforge-harness acp: {msg}");
                 return ExitCode::FAILURE;
@@ -355,7 +383,7 @@ fn serve(args: Args) -> ExitCode {
     };
     runtime.block_on(async move {
         let web_dir = args.web_dir.clone();
-        let (kernel, listen) = match args.kernel() {
+        let (kernel, listen, default_workspace, service) = match args.kernel() {
             Ok(started) => started,
             Err(msg) => {
                 eprintln!("vesperforge-harness serve: {msg}");
@@ -375,7 +403,12 @@ fn serve(args: Args) -> ExitCode {
             .local_addr()
             .map_err(|err| format!("bind {listen}: {err}"))
             .and_then(|addr| {
-                let app = vf_harness::front::web::serve_router(kernel, web_dir);
+                let app = vf_harness::front::web::serve_router(
+                    kernel,
+                    web_dir,
+                    default_workspace,
+                    service,
+                );
                 vf_harness::front::web::guard(app, addr, token).map(|app| (addr, app))
             });
         let (addr, app) = match app {
@@ -401,4 +434,72 @@ fn serve(args: Args) -> ExitCode {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_arg_serve_uses_home_defaults_and_dynamic_catalog() {
+        let args = Args::parse(Vec::new(), true).expect("zero-arg serve parses");
+        assert_eq!(args.base_url, vf_harness::kernel::home::DEFAULT_BASE_URL);
+        assert!(args.models.is_empty());
+        assert!(!args.service);
+        assert!(
+            args.data_dir.ends_with(PathBuf::from("state").join("harness")),
+            "unexpected data_dir: {}",
+            args.data_dir.display()
+        );
+        assert!(
+            args.default_workspace
+                .as_ref()
+                .is_some_and(|dir| dir.ends_with("workspace")),
+            "unexpected default_workspace: {:?}",
+            args.default_workspace
+        );
+    }
+
+    #[test]
+    fn serve_parses_service_and_default_workspace_flags() {
+        let raw = vec![
+            OsString::from("--service"),
+            OsString::from("--default-workspace"),
+            OsString::from("/tmp/custom-ws"),
+            OsString::from("--data-dir"),
+            OsString::from("/tmp/custom-data"),
+        ];
+        let args = Args::parse(raw, true).expect("serve flags parse");
+        assert!(args.service);
+        assert_eq!(args.default_workspace, Some(PathBuf::from("/tmp/custom-ws")));
+        assert_eq!(args.data_dir, PathBuf::from("/tmp/custom-data"));
+    }
+
+    #[test]
+    fn acp_rejects_serve_only_flags() {
+        assert!(Args::parse(vec![OsString::from("--service")], false).is_err());
+        assert!(
+            Args::parse(
+                vec![
+                    OsString::from("--default-workspace"),
+                    OsString::from("/tmp/ws"),
+                ],
+                false
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn non_openai_protocols_require_explicit_model() {
+        for protocol in ["anthropic", "gemini"] {
+            let err = Args::parse(
+                vec![OsString::from("--protocol"), OsString::from(protocol)],
+                true,
+            )
+            .err()
+            .expect("expected missing --model error");
+            assert!(err.contains("--model is required"), "{protocol}: {err}");
+        }
+    }
 }

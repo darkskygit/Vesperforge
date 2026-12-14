@@ -200,7 +200,7 @@ async fn btw_route_sends_tools_with_no_tool_choice_and_no_store_and_leaves_the_b
     )
     .unwrap();
     let kernel = SessionKernel::start(KernelConfig {
-        data_dir: dir.path().to_path_buf(),
+        data_dir: dir.path().join("data"),
         registry: Arc::new(registry(Arc::default())),
         model: Arc::new(model),
         streams: None,
@@ -404,8 +404,10 @@ async fn keep_btw_mid_batch_anchors_before_the_batch_and_leaves_no_open_call() {
     let dir = tempfile::tempdir().unwrap();
     let gate = Arc::new(Gate::default());
     let model = Arc::new(ScriptModel::default());
+    let ws = dir.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
     let kernel = SessionKernel::start(KernelConfig {
-        data_dir: dir.path().to_path_buf(),
+        data_dir: dir.path().join("data"),
         registry: Arc::new(registry(gate.clone())),
         model: model.clone(),
         streams: None,
@@ -413,7 +415,7 @@ async fn keep_btw_mid_batch_anchors_before_the_batch_and_leaves_no_open_call() {
     })
     .unwrap();
     let addr = kernel
-        .open(dir.path().to_path_buf(), HostInjection::default())
+        .open(ws, HostInjection::default())
         .await
         .unwrap();
     let mut events = kernel.subscribe(&addr, Cursor::Live).unwrap();

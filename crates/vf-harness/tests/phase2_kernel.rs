@@ -244,7 +244,7 @@ async fn assert_spellings_share_one_write_lock(left: &'static str, right: &'stat
     .unwrap();
     assert_linked_spellings_share_one_file_lock(left, right).await;
 
-    let conn = db::open(&data.path().join("harness.sqlite")).unwrap();
+    let conn = db::open(&data.path().join("data/harness.sqlite")).unwrap();
     let images = |addr: &SessionAddr, path: &str| -> (Option<String>, Option<String>) {
         conn.query_row(
             "SELECT f.before_blob_hash, f.after_blob_hash FROM fs_write_file f
@@ -421,7 +421,7 @@ fn start_controlled_writer(data: &Path, writer: Arc<ControlledWrite>) -> Session
         item: Item::Tool(writer),
     });
     SessionKernel::start(KernelConfig {
-        data_dir: data.to_owned(),
+        data_dir: data.join("data"),
         model: Arc::new(Script),
         registry: Arc::new(Registry::new(contributions)),
         streams: None,
@@ -464,7 +464,7 @@ async fn assert_file_write_images(
 
     tokio::time::timeout(Duration::from_secs(5), async {
         first.wrote.notified().await;
-        let lock_dir = data.path().join("file-locks");
+        let lock_dir = data.path().join("data/file-locks");
         let meta = fs::symlink_metadata(&second_file).unwrap();
         let mut path_key = b"path:".to_vec();
         if names_match(&root, "Foo", "foo") {
@@ -511,7 +511,7 @@ async fn assert_file_write_images(
     assert_eq!(fs::read(&first_file).unwrap(), b"second write");
     assert_eq!(fs::read(&second_file).unwrap(), b"second write");
 
-    let conn = db::open(&data.path().join("harness.sqlite")).unwrap();
+    let conn = db::open(&data.path().join("data/harness.sqlite")).unwrap();
     for (addr, path, expected_before, expected_after) in [
         (&a_addr, first_path, &b"original"[..], &b"first write"[..]),
         (
@@ -672,7 +672,7 @@ impl Fixture {
         let root = data.path().canonicalize().unwrap().join("workspace");
         fs::create_dir(&root).unwrap();
         let kernel = SessionKernel::start(KernelConfig {
-            data_dir: data.path().to_path_buf(),
+            data_dir: data.path().join("data"),
             model: Arc::new(Script),
             registry: Arc::new(Registry::new(builtin::core_contributions(
                 PermissionMode::FullAccess,
@@ -694,7 +694,7 @@ impl Fixture {
     }
 
     fn conn(&self) -> Connection {
-        db::open(&self.data.path().join("harness.sqlite")).unwrap()
+        db::open(&self.data.path().join("data/harness.sqlite")).unwrap()
     }
 
     fn preflight(&self) -> FileRollbackPlan {
@@ -1432,7 +1432,7 @@ async fn builtin_file_images_support_diff_apply_undo_and_garbage_collection() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(stored, alias.to_str().unwrap());
+    assert_eq!(stored, f.root.to_str().unwrap());
     fs::write(f.root.join("old.txt"), "original\n").unwrap();
     turn(&f, "write-old", "write old.txt").await;
     turn(&f, "edit-old", "edit old.txt").await;
@@ -2021,7 +2021,7 @@ async fn workspace_run_and_rollback_intents_exclude_each_other_and_recover_dead_
         params![session, call],
     ).unwrap();
     let record = conn.last_insert_rowid();
-    let locks = f.data.path().join("locks");
+    let locks = f.data.path().join("data/locks");
     let live = ProcLock::acquire(&locks, "live-fixture").unwrap();
     let dead = ProcLock::acquire(&locks, "dead-fixture").unwrap();
     drop(dead);

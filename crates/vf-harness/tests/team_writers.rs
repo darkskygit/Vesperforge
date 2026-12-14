@@ -213,7 +213,7 @@ fn start(data: &Path, tools: &Arc<Tools>, driver: Option<Arc<Delegate>>) -> Sess
     ];
     items.extend(driver.map(|driver| item(Item::Driver(driver))));
     SessionKernel::start(KernelConfig {
-        data_dir: data.to_owned(),
+        data_dir: data.join("data"),
         model: Arc::new(Script),
         registry: Arc::new(Registry::new(items)),
         streams: None,
@@ -367,7 +367,7 @@ async fn nested_roots_serialize_writable_batches() {
     tools.wait_logged("vote n2").await;
     // A waiting call has recorded no write intent, so it holds no file lock either.
     let intents = |addr: &SessionAddr| -> i64 {
-        db::open(&data.path().join("harness.sqlite"))
+        db::open(&data.path().join("data/harness.sqlite"))
             .unwrap()
             .query_row(
                 "SELECT COUNT(*) FROM exec e JOIN run r ON r.id = e.run_id
@@ -403,7 +403,7 @@ async fn parent_releases_its_lease_before_a_subtask_writes() {
         subtask: "gate child".into(),
     });
     let kernel = start(data.path(), &tools, Some(driver));
-    let mut parent = Session::open(&kernel, data.path().canonicalize().unwrap()).await;
+    let mut parent = Session::open(&kernel, data.path().canonicalize().unwrap().join("workspace")).await;
     parent.prompt("gate parent").await;
     assert_eq!(parent.ended().await, RunPhase::Done);
     let log: Vec<String> = tools

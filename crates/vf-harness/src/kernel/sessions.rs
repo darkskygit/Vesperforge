@@ -130,6 +130,8 @@ pub struct SessionUpdate {
     pub title: Option<String>,
     #[serde(default)]
     pub archived: Option<bool>,
+    #[serde(default)]
+    pub cwd: Option<String>,
 }
 
 /// Sessions a person sees in the list: every session outside a team, and the lead of each team,
@@ -822,24 +824,41 @@ impl SessionKernel {
         Ok(page)
     }
 
-    /// Sets the title or the archive flag a person chose. It fails when the metadata changed
-    /// since `expected_meta_rev`, when it changes a team session other than the title of a lead,
-    /// which renames the team, and when a run is active in a session being archived. A title a person sets is never replaced by a generated one.
+    /// Sets the title, the archive flag or the workspace directory of an empty session. It fails
+    /// when the metadata changed since `expected_meta_rev`, when it changes a team session other
+    /// than the title of a lead, which renames the team, when a run is active in a session being
+    /// archived, or when a workspace switch targets a non-empty, archived, isolated or busy
+    /// session. A title a person sets is never replaced by a generated one.
     pub fn update_session(
         &self,
         uid: &str,
         update: SessionUpdate,
     ) -> Result<SessionSummary, KernelError> {
-        if update.title.is_none() && update.archived.is_none() {
+        if update.title.is_none() && update.archived.is_none() && update.cwd.is_none() {
             return Err(KernelError::Invalid(
-                "set a title or the archive flag".into(),
+                "set a title, the archive flag or a workspace directory".into(),
             ));
         }
         let title = update.title.as_deref().map(checked_title).transpose()?;
+        let new_workspace = update
+            .cwd
+            .as_deref()
+            .map(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(KernelError::Invalid("cwd must not be empty".into()));
+                }
+                self.validate_workspace(Path::new(trimmed))
+            })
+            .transpose()?;
         let (mut summary, envs) = self.write(|tx| {
             let session = super::tree::session(tx, uid)?;
-            // A person renames a team through the row of its lead. No team session is archived.
-            if update.archived.is_some() || !team::leads(tx, session.id)? {
+            // A person renames a team through the row of its lead. No team session is archived
+            // or switches workspace.
+            if update.archived.is_some()
+                || new_workspace.is_some()
+                || !team::leads(tx, session.id)?
+            {
                 team::admit_write(tx, session.id)?;
             }
             let meta_rev: i64 = tx.query_row(
@@ -866,15 +885,71 @@ impl SessionKernel {
                     });
                 }
             }
+            if new_workspace.is_some() {
+                if session.archived || update.archived == Some(true) {
+                    return Err(KernelError::Rejected {
+                        code: "session_archived",
+                        message: "archived sessions cannot change workspace",
+                    });
+                }
+                let has_run: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM run WHERE session_id = ?1)",
+                    [session.id],
+                    |row| row.get(0),
+                )?;
+                if has_run {
+                    return Err(KernelError::Rejected {
+                        code: "session_not_empty",
+                        message: "only an empty session can change workspace",
+                    });
+                }
+                let has_non_config_node: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM node WHERE session_id = ?1 AND kind <> 'config')",
+                    [session.id],
+                    |row| row.get(0),
+                )?;
+                let branch_count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM branch WHERE session_id = ?1",
+                    [session.id],
+                    |row| row.get(0),
+                )?;
+                if has_non_config_node || branch_count != 1 {
+                    return Err(KernelError::Rejected {
+                        code: "session_not_empty",
+                        message: "only an empty session can change workspace",
+                    });
+                }
+                if session.source_workspace.is_some() || self.isolation_of(uid)?.is_some() {
+                    return Err(KernelError::Rejected {
+                        code: "session_isolated",
+                        message: "isolated sessions cannot change workspace",
+                    });
+                }
+                let running_jobs: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM background_job WHERE session_id = ?1 AND status = 'running'",
+                    [session.id],
+                    |row| row.get(0),
+                )?;
+                if running_jobs > 0 {
+                    return Err(KernelError::Rejected {
+                        code: "workspace_busy",
+                        message: "stop running background jobs before changing workspace",
+                    });
+                }
+            }
+            let workspace_str = new_workspace
+                .as_deref()
+                .map(|path| path.to_string_lossy().into_owned());
             let (active_branch, title_source): (String, String) = tx.query_row(
                 "UPDATE session SET
                      title = COALESCE(?2, title),
                      title_source = CASE WHEN ?2 IS NULL THEN title_source ELSE 'user' END,
                      archived = COALESCE(?3, archived),
+                     workspace_root = COALESCE(?4, workspace_root),
                      meta_rev = meta_rev + 1
                  WHERE id = ?1
                  RETURNING active_branch, title_source",
-                params![session.id, title, update.archived],
+                params![session.id, title, update.archived, workspace_str],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             let mut rows = summaries(self, tx, &summary_sql("WHERE id = ?1"), [session.id])?;
@@ -886,9 +961,14 @@ impl SessionKernel {
                 session: uid.to_owned(),
                 branch: active_branch,
             };
-            let key = match (title.is_some(), update.archived.is_some()) {
-                (true, false) => "title",
-                (false, true) => "archived",
+            let key = match (
+                title.is_some(),
+                update.archived.is_some(),
+                new_workspace.is_some(),
+            ) {
+                (true, false, false) => "title",
+                (false, true, false) => "archived",
+                (false, false, true) => "workspace",
                 _ => "meta",
             };
             let env = session_patch(
@@ -900,6 +980,7 @@ impl SessionKernel {
                     "title": summary.title,
                     "title_source": title_source,
                     "archived": summary.archived,
+                    "workspace": summary.workspace,
                     "meta_rev": summary.meta_rev,
                 }),
             )?;
@@ -1115,8 +1196,7 @@ impl SessionKernel {
         cwd: PathBuf,
         host: HostInjection,
     ) -> Result<SessionAddr, KernelError> {
-        let source = cwd.canonicalize()?;
-        workspace_git::refuse_overlap(&self.data_dir()?, &source)?;
+        let source = self.validate_workspace(&cwd)?;
         let uid = uuid::Uuid::now_v7().to_string();
         let dir = self.worktree_dir(&uid)?;
         let lease = self.writer_lease(&source).await?;

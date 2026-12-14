@@ -47,7 +47,7 @@ impl Fixture {
         let root = data.path().canonicalize().unwrap().join("outer/workspace");
         fs::create_dir_all(&root).unwrap();
         let kernel = SessionKernel::start(KernelConfig {
-            data_dir: data.path().to_path_buf(),
+            data_dir: data.path().join("data"),
             model: Arc::new(Idle),
             registry: Arc::new(Registry::new(builtin::core_contributions(
                 PermissionMode::Ask,
@@ -69,7 +69,7 @@ impl Fixture {
     }
 
     fn conn(&self) -> Connection {
-        db::open(&self.data.path().join("harness.sqlite")).unwrap()
+        db::open(&self.data.path().join("data/harness.sqlite")).unwrap()
     }
 
     async fn open(&self, workspace: &Path) -> SessionAddr {

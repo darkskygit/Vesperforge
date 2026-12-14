@@ -862,6 +862,7 @@ async fn archiving_a_session_or_removing_its_worktree_cancels_its_review() {
                         expected_meta_rev: 0,
                         title: None,
                         archived: Some(true),
+                        cwd: None,
                     },
                 )
                 .unwrap();

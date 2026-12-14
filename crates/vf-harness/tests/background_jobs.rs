@@ -202,8 +202,10 @@ fn start_harness(
 ) -> SessionKernel {
     if let Some(policy) = policy {
         let registry = Arc::new(Registry::new(builtin::core_contributions(mode)));
+        let data_dir = data.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
         let trust = vf_harness::ext::trust::TrustStore::json_file(
-            data.path().join("plugin-trust.json"),
+            data_dir.join("plugin-trust.json"),
         )
         .unwrap();
         let plugin_host = Arc::new(vf_harness::ext::reload::PluginHost::new(
@@ -211,7 +213,7 @@ fn start_harness(
             policy,
         ));
         let cfg = KernelConfig {
-            data_dir: data.path().to_path_buf(),
+            data_dir,
             model,
             registry,
             streams: None,
@@ -219,7 +221,7 @@ fn start_harness(
         };
         SessionKernel::start_with_plugin_host(cfg, plugin_host).unwrap()
     } else {
-        builtin::start_kernel(data.path().to_path_buf(), model, mode, None).unwrap()
+        builtin::start_kernel(data.path().join("data"), model, mode, None).unwrap()
     }
 }
 
@@ -752,6 +754,7 @@ async fn job_archive_kills_grandchildren_without_wake() {
                 title: None,
                 archived: Some(true),
                 expected_meta_rev: 0,
+                cwd: None,
             },
         )
         .unwrap();
@@ -932,7 +935,7 @@ async fn kernel_startup_recovers_stale_running_jobs_as_lost() {
     let addr = {
         let kernel = start_harness(&data, model.clone(), PermissionMode::FullAccess, None);
         let addr = kernel.open(root, HostInjection::default()).await.unwrap();
-        let conn = db::open(&data.path().join("harness.sqlite")).unwrap();
+        let conn = db::open(&data.path().join("data/harness.sqlite")).unwrap();
         let session_id: i64 = conn
             .query_row(
                 "SELECT id FROM session WHERE uid = ?1",

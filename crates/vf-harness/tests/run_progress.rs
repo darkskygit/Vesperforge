@@ -102,7 +102,7 @@ async fn kernel_for(up: Upstream, dir: &std::path::Path) -> SessionKernel {
     )
     .unwrap();
     SessionKernel::start(KernelConfig {
-        data_dir: dir.to_path_buf(),
+        data_dir: dir.join("data"),
         model: Arc::new(model),
         registry: Arc::new(Registry::new(Vec::new())),
         streams: None,
@@ -115,8 +115,10 @@ type Stage = (RunProgressStage, Option<u64>, Option<u64>, Option<f32>);
 
 /// Runs one prompt and returns every progress event of the run in order.
 async fn progress_of_one_prompt(kernel: &SessionKernel, dir: &std::path::Path) -> Vec<Stage> {
+    let ws = dir.join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
     let addr = kernel
-        .open(dir.to_path_buf(), HostInjection::default())
+        .open(ws, HostInjection::default())
         .await
         .unwrap();
     let mut events: EventStream = kernel.subscribe(&addr, Cursor::Live).unwrap();

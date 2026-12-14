@@ -464,8 +464,9 @@ mod tests {
             log_poll: None,
         })
         .unwrap();
+        let ws = tempfile::tempdir().unwrap();
         let addr = kernel
-            .open(dir.path().to_owned(), HostInjection::default())
+            .open(ws.path().to_owned(), HostInjection::default())
             .await
             .unwrap();
         let (completed, unknown, unknown_retry, unknown_skip) = kernel.write(|tx| {

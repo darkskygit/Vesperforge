@@ -79,6 +79,10 @@ pub struct ModelCatalogStatus {
     pub models: BTreeMap<String, ModelStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wired_limit_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<String>,
 }
 
 #[cfg(test)]

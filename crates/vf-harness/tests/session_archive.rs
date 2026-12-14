@@ -54,20 +54,26 @@ impl Model for Answer {
     }
 }
 
+fn ws(dir: &Path) -> std::path::PathBuf {
+    let path = dir.join("workspace");
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
+
 fn start(dir: &Path) -> (SessionKernel, Connection) {
     start_with(dir, Arc::new(Answer::default()))
 }
 
 fn start_with(dir: &Path, model: Arc<Answer>) -> (SessionKernel, Connection) {
     let kernel = SessionKernel::start(KernelConfig {
-        data_dir: dir.to_owned(),
+        data_dir: dir.join("data"),
         model,
         registry: Arc::new(Registry::new(vec![])),
         streams: None,
         log_poll: None,
     })
     .unwrap();
-    (kernel, db::open(&dir.join("harness.sqlite")).unwrap())
+    (kernel, db::open(&dir.join("data/harness.sqlite")).unwrap())
 }
 
 fn object_counts(conn: &Connection) -> Vec<(String, i64)> {
@@ -157,7 +163,7 @@ async fn round_trip_keeps_shared_history_detached_nodes_and_deduplicated_attachm
     let source = tempfile::tempdir().unwrap();
     let (kernel, sql) = start(source.path());
     let main = kernel
-        .open(source.path().to_owned(), HostInjection::default())
+        .open(ws(source.path()), HostInjection::default())
         .await
         .unwrap();
     let hash = prompt(&kernel, &main).await;
@@ -194,7 +200,7 @@ async fn round_trip_keeps_shared_history_detached_nodes_and_deduplicated_attachm
     )
     .unwrap();
     let unrelated = kernel
-        .open(source.path().to_owned(), HostInjection::default())
+        .open(ws(source.path()), HostInjection::default())
         .await
         .unwrap();
     config(&kernel, &unrelated, "unrelated").await;
@@ -303,7 +309,7 @@ async fn corrupt_or_aborted_import_leaves_no_session_or_blob() {
     let source = tempfile::tempdir().unwrap();
     let (kernel, _) = start(source.path());
     let addr = kernel
-        .open(source.path().into(), HostInjection::default())
+        .open(ws(source.path()), HostInjection::default())
         .await
         .unwrap();
     let hash = prompt(&kernel, &addr).await;
@@ -350,7 +356,7 @@ async fn tool_links_remap_without_replaying_approvals_or_sandbox_grants() {
     let source = tempfile::tempdir().unwrap();
     let (kernel, sql) = start(source.path());
     let addr = kernel
-        .open(source.path().into(), HostInjection::default())
+        .open(ws(source.path()), HostInjection::default())
         .await
         .unwrap();
     sql.execute_batch(r#"
@@ -421,7 +427,7 @@ async fn archive_model_selection_is_inert_and_cannot_be_forged_active() {
     let dir = tempfile::tempdir().unwrap();
     let (kernel, sql) = start(dir.path());
     let addr = kernel
-        .open(dir.path().into(), HostInjection::default())
+        .open(ws(dir.path()), HostInjection::default())
         .await
         .unwrap();
     sql.execute_batch(
@@ -473,7 +479,7 @@ async fn dot_names_round_trip_as_plugin_ids_but_are_invalid_branch_ids() {
     let dir = tempfile::tempdir().unwrap();
     let (kernel, sql) = start(dir.path());
     let addr = kernel
-        .open(dir.path().into(), HostInjection::default())
+        .open(ws(dir.path()), HostInjection::default())
         .await
         .unwrap();
     config(&kernel, &addr, "state").await;
@@ -514,7 +520,7 @@ async fn valid_checksum_cannot_hide_invalid_graph_state_or_missing_content() {
     let dir = tempfile::tempdir().unwrap();
     let (kernel, sql) = start(dir.path());
     let addr = kernel
-        .open(dir.path().into(), HostInjection::default())
+        .open(ws(dir.path()), HostInjection::default())
         .await
         .unwrap();
     // Import back into a store that already holds the file. Even here the
@@ -571,7 +577,7 @@ async fn explicit_compaction_covers_only_a_settled_parent_on_its_own_path() {
     let dir = tempfile::tempdir().unwrap();
     let (kernel, sql) = start(dir.path());
     let addr = kernel
-        .open(dir.path().into(), HostInjection::default())
+        .open(ws(dir.path()), HostInjection::default())
         .await
         .unwrap();
     // Call b is settled only on the path to 15. The other path has a legacy
@@ -619,7 +625,7 @@ async fn host_prompts_and_file_history_remain_read_only_across_another_export() 
     let (kernel, sql) = start(source.path());
     let addr = kernel
         .open(
-            source.path().into(),
+            ws(source.path()),
             HostInjection {
                 system_prompt: Some("old host".into()),
                 ..Default::default()
@@ -837,7 +843,7 @@ async fn explicit_reattach_of_the_archived_prompt_survives_restart_exactly_once(
     };
     let source = tempfile::tempdir().unwrap();
     let (kernel, _) = start(source.path());
-    let addr = kernel.open(source.path().into(), host()).await.unwrap();
+    let addr = kernel.open(ws(source.path()), host()).await.unwrap();
     let bytes = kernel.export_session(&addr.session).unwrap();
     let dest = tempfile::tempdir().unwrap();
     let model = Arc::new(Answer::default());
@@ -894,7 +900,7 @@ async fn input_override_retains_a_remapped_user_target_on_its_own_path() {
     let dir = tempfile::tempdir().unwrap();
     let (kernel, sql) = start(dir.path());
     let addr = kernel
-        .open(dir.path().into(), HostInjection::default())
+        .open(ws(dir.path()), HostInjection::default())
         .await
         .unwrap();
     sql.execute_batch(
@@ -924,7 +930,7 @@ async fn archived_unknown_call_keeps_its_uncertainty_when_the_conversation_conti
     let source = tempfile::tempdir().unwrap();
     let (kernel, sql) = start(source.path());
     let addr = kernel
-        .open(source.path().into(), HostInjection::default())
+        .open(ws(source.path()), HostInjection::default())
         .await
         .unwrap();
     sql.execute_batch(r#"
@@ -970,7 +976,7 @@ async fn archive_preserves_the_distinction_between_unknown_and_skipped_results()
     let source = tempfile::tempdir().unwrap();
     let (kernel, sql) = start(source.path());
     let addr = kernel
-        .open(source.path().into(), HostInjection::default())
+        .open(ws(source.path()), HostInjection::default())
         .await
         .unwrap();
     sql.execute_batch(r#"
@@ -1051,7 +1057,7 @@ async fn copy_path_does_not_grant_rollback() {
     let (kernel, mut sql) = start_with(source.path(), model.clone());
     let addr = kernel
         .open(
-            source.path().into(),
+            ws(source.path()),
             HostInjection {
                 system_prompt: Some("old host".into()),
                 ..Default::default()
@@ -1268,7 +1274,7 @@ async fn image_sizes_follow_stored_content() {
     let source = tempfile::tempdir().unwrap();
     let (kernel, sql) = start(source.path());
     let addr = kernel
-        .open(source.path().into(), HostInjection::default())
+        .open(ws(source.path()), HostInjection::default())
         .await
         .unwrap();
     let files: [(Vec<u8>, &str); 3] = [

@@ -508,13 +508,41 @@ pub struct PathModelOption {
     pub status: vf_harness_proto::models::ModelStatus,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// `GET /v1/models`: the catalog with fresh status and the server's wired memory limit.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelCatalogPage {
     #[serde(default)]
     pub models: Vec<PathModelOption>,
     #[serde(default)]
     pub wired_limit_bytes: Option<u64>,
+    #[serde(default = "default_true")]
+    pub reachable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<String>,
+}
+
+impl Default for ModelCatalogPage {
+    fn default() -> Self {
+        Self {
+            models: Vec::new(),
+            wired_limit_bytes: None,
+            reachable: true,
+            error: None,
+            models_dir: None,
+            endpoint: None,
+            config_path: None,
+        }
+    }
 }
 
 /// Active model and reasoning effort selected for the next run of a branch.

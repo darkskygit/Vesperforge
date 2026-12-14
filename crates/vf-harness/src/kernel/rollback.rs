@@ -1893,9 +1893,10 @@ mod tests {
     #[tokio::test]
     async fn untracked_summaries_use_the_arguments_frozen_for_approval() {
         let dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
         let kernel = start(dir.path());
         let addr = kernel
-            .open(dir.path().into(), Default::default())
+            .open(ws.path().into(), Default::default())
             .await
             .unwrap();
         kernel.write(|tx| {

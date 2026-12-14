@@ -195,6 +195,7 @@ impl ToolGuard for Lookup {
 
 struct Fixture {
     dir: tempfile::TempDir,
+    data: tempfile::TempDir,
     registry: Arc<Registry>,
     kernel: SessionKernel,
     addr: SessionAddr,
@@ -240,8 +241,9 @@ impl Fixture {
             ..Script::default()
         });
         let registry = Arc::new(Registry::new(items));
+        let data = tempfile::tempdir().unwrap();
         let kernel = SessionKernel::start(KernelConfig {
-            data_dir: dir.path().to_owned(),
+            data_dir: data.path().to_owned(),
             model: script.clone(),
             registry: registry.clone(),
             streams: None,
@@ -255,6 +257,7 @@ impl Fixture {
         let events = kernel.subscribe(&addr, Cursor::Live).unwrap();
         Self {
             dir,
+            data,
             registry,
             kernel,
             addr,
@@ -368,7 +371,7 @@ async fn frozen_rewrite_reaches_guard_approval_ledger_and_tool_without_changing_
         std::slice::from_ref(&frozen)
     );
     assert!(f.lookup.calls.lock().unwrap().is_empty());
-    let conn = db::open(&f.dir.path().join("harness.sqlite")).unwrap();
+    let conn = db::open(&f.data.path().join("harness.sqlite")).unwrap();
     let stored: String = conn
         .query_row(
             "SELECT final_args_json FROM exec WHERE state = 'awaiting' AND approval_fp = ?1",
@@ -837,7 +840,7 @@ async fn approval_cannot_start_a_tool_after_policy_replacement() {
         .unwrap();
     f.phase(RunPhase::Done).await;
     assert!(f.lookup.calls.lock().unwrap().is_empty());
-    let conn = db::open(&f.dir.path().join("harness.sqlite")).unwrap();
+    let conn = db::open(&f.data.path().join("harness.sqlite")).unwrap();
     let state: String = conn
         .query_row("SELECT state FROM exec", [], |row| row.get(0))
         .unwrap();
@@ -901,7 +904,7 @@ async fn parallel_receipts_keep_call_order_and_a_fenced_result_cannot_commit_sta
             assert_eq!(results[0]["call_id"], "slow");
             assert_eq!(results[1]["call_id"], "fast");
         }
-        let conn = db::open(&f.dir.path().join("harness.sqlite")).unwrap();
+        let conn = db::open(&f.data.path().join("harness.sqlite")).unwrap();
         let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!(count("SELECT COUNT(*) FROM exec WHERE state='done'"), 2);
         assert_eq!(
@@ -1200,7 +1203,7 @@ async fn conflicting_post_tool_decoration_leaves_the_receipt_and_independent_car
         result.meta.as_ref().unwrap()["ui_details"]["plugins"],
         json!({"other":{"title":"fresh"}})
     );
-    let conn = db::open(&f.dir.path().join("harness.sqlite")).unwrap();
+    let conn = db::open(&f.data.path().join("harness.sqlite")).unwrap();
     let value: String = conn
         .query_row(
             "SELECT value_json FROM session_kv WHERE plugin_id='lookup' AND state_key='raw'",
@@ -1260,7 +1263,7 @@ async fn rejected_input_state_discards_all_rewrites_that_read_the_rejected_text(
                 "state_patch":[{"scope":"session","op":"set","key":"ok","value":true}]
             })),
         ],false).await;
-        let conn = db::open(&f.dir.path().join("harness.sqlite")).unwrap();
+        let conn = db::open(&f.data.path().join("harness.sqlite")).unwrap();
         conn.execute(
             "INSERT INTO session_kv SELECT id,'quota','first',?1 FROM session",
             [json!("x".repeat(20 * 1024)).to_string()],
@@ -1314,7 +1317,7 @@ async fn state_conflict_after_approval_rolls_back_the_whole_rewrite_and_denies_l
     f.phase(RunPhase::Parked).await;
     let pending = f.kernel.snapshot(&f.addr).unwrap().approvals.pop().unwrap();
     assert_eq!(pending.args, json!({"key":"second"}));
-    let conn = db::open(&f.dir.path().join("harness.sqlite")).unwrap();
+    let conn = db::open(&f.data.path().join("harness.sqlite")).unwrap();
     conn.execute(
         "INSERT INTO session_kv SELECT id,'b','two','3' FROM session",
         [],
@@ -1377,7 +1380,7 @@ async fn cancel_during_post_tool_stops_decoration_and_preserves_a_completed_call
         .unwrap();
     assert_eq!(result.body, "original result");
     assert!(result.meta.as_ref().unwrap()["ui_details"]["plugins"].is_null());
-    let conn = db::open(&f.dir.path().join("harness.sqlite")).unwrap();
+    let conn = db::open(&f.data.path().join("harness.sqlite")).unwrap();
     assert_eq!(
         conn.query_row("SELECT state FROM exec", [], |r| r.get::<_, String>(0))
             .unwrap(),
@@ -1395,7 +1398,7 @@ async fn cancelling_two_writers_marks_only_the_started_call_unknown() {
     })
     .await
     .unwrap();
-    let conn = db::open(&f.dir.path().join("harness.sqlite")).unwrap();
+    let conn = db::open(&f.data.path().join("harness.sqlite")).unwrap();
     let states = || {
         conn.query_row("SELECT group_concat(state) FROM exec", [], |r| {
             r.get::<_, String>(0)
@@ -1474,11 +1477,13 @@ async fn host_driver_conflicts_only_with_the_project_in_its_workspace_on_open_an
 async fn a_host_without_a_driver_can_reopen_a_missing_workspace() {
     let f = Fixture::new(vec![], false).await;
     let path = f.dir.path().join("missing");
+    std::fs::create_dir_all(&path).unwrap();
     let addr = f
         .kernel
         .open(path.clone(), HostInjection::default())
         .await
         .unwrap();
+    std::fs::remove_dir(&path).unwrap();
     f.kernel
         .attach(
             &addr,
@@ -1730,7 +1735,7 @@ async fn policy_change_during_the_sandbox_retry_lock_keeps_the_receipt_without_f
         .collect::<Vec<_>>();
     assert_eq!(receipts.len(), 1);
     assert_eq!(receipts[0].id, denied.id);
-    let conn = db::open(&f.dir.path().join("harness.sqlite")).unwrap();
+    let conn = db::open(&f.data.path().join("harness.sqlite")).unwrap();
     assert_eq!(
         conn.query_row(
             "SELECT state FROM exec WHERE call_node_id=?1",
@@ -1795,7 +1800,7 @@ async fn guard_denial_commits_the_body_before_one_terminal_event_and_survives_re
     assert_eq!(terminal, 1);
     assert!(f.lookup.calls.lock().unwrap().is_empty());
     let call = receipt.unwrap();
-    let conn = db::open(&f.dir.path().join("harness.sqlite")).unwrap();
+    let conn = db::open(&f.data.path().join("harness.sqlite")).unwrap();
     let stored: (String, String) = conn
         .query_row(
             "SELECT state,final_args_json FROM exec WHERE call_node_id=?1",
@@ -1812,7 +1817,7 @@ async fn guard_denial_commits_the_body_before_one_terminal_event_and_survives_re
     drop(f.events);
     drop(f.kernel);
     let reopened = SessionKernel::start(KernelConfig {
-        data_dir: f.dir.path().to_owned(),
+        data_dir: f.data.path().to_owned(),
         model: f.script,
         registry: f.registry,
         streams: None,

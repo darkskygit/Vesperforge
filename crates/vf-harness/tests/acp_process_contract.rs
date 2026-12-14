@@ -135,13 +135,14 @@ fn options(model: &str) -> Value {
 #[tokio::test]
 async fn launch_model_is_consistent_read_only_and_absent_for_paths() {
     let dir = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
     let work = dir.path();
     let url = "http://127.0.0.1:1/v1";
     let bare = "fixture-model:1";
     let mut acp = Acp::start(work, bare, url);
     acp.result("initialize", json!({ "protocolVersion": 1 }))
         .await;
-    let new = acp.result("session/new", json!({ "cwd": work })).await;
+    let new = acp.result("session/new", json!({ "cwd": ws.path() })).await;
     assert_eq!(new["configOptions"], options(bare));
     let id = &new["sessionId"];
     for (key, value) in [
@@ -372,9 +373,10 @@ async fn real_process_switches_models_and_replays_signatures_only_to_their_ident
     for protocol in ["responses", "chat"] {
         let dir = tempfile::tempdir().unwrap();
         let (base, recorded, mut titles, server) = record_requests().await;
+        let ws = tempfile::tempdir().unwrap();
         let mut acp = Acp::start_models(dir.path(), &[A, B, A, "fixture-a"], &base, protocol);
         acp.result("initialize", json!({"protocolVersion":1})).await;
-        let opened = acp.result("session/new", json!({"cwd":dir.path()})).await;
+        let opened = acp.result("session/new", json!({"cwd":ws.path()})).await;
         let choices = opened["configOptions"][0]["options"].as_array().unwrap();
         assert_eq!(
             choices
@@ -652,8 +654,9 @@ async fn mcp_sse_diagnostics_reach_the_model_wire_and_store_after_redaction() {
     let mut acp = Acp::start(dir.path(), MODEL, &format!("{base}/v1"));
     acp.result("initialize", json!({ "protocolVersion": 1 }))
         .await;
+    let ws = tempfile::tempdir().unwrap();
     let new = acp.result("session/new", json!({
-        "cwd": dir.path(),
+        "cwd": ws.path(),
         "mcpServers": [{
             "type": "http", "name": "docs", "url": format!("{base}/mcp?api_key={QUERY_WIRE}&lang=en"),
             "headers": { "Authorization": format!("Bearer   {TOKEN}"), "X-Example-Key": API_KEY },

@@ -295,7 +295,7 @@ fn start_with_script(
     contribs.extend(contributions);
     let registry = Arc::new(Registry::new(contribs));
     let kernel = SessionKernel::start(KernelConfig {
-        data_dir: dir.to_path_buf(),
+        data_dir: dir.join("data"),
         model: model.clone(),
         registry: registry.clone(),
         streams: None,
@@ -453,9 +453,15 @@ impl Client {
         .await
     }
 
+fn ws(dir: &Path) -> std::path::PathBuf {
+    let path = dir.join("workspace");
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
+
     async fn new_session(&mut self, cwd: &Path) -> String {
         let result = self
-            .result("session/new", json!({ "cwd": cwd, "mcpServers": [] }))
+            .result("session/new", json!({ "cwd": Client::ws(cwd), "mcpServers": [] }))
             .await;
         result["sessionId"].as_str().unwrap().to_owned()
     }
@@ -906,7 +912,7 @@ async fn client_terminal_tool_asks_then_creates_waits_reads_and_releases() {
     let create = c.until(|f| is_request(f, "terminal/create")).await;
     assert_eq!(create["params"]["command"], "echo");
     assert_eq!(create["params"]["args"], json!(["hi"]));
-    assert_eq!(create["params"]["cwd"], dir.path().to_str().unwrap());
+    assert_eq!(create["params"]["cwd"], Client::ws(dir.path()).canonicalize().unwrap().to_str().unwrap());
     c.reply(&create["id"], json!({ "terminalId": "term-1" }))
         .await;
     let wait = c.until(|f| is_request(f, "terminal/wait_for_exit")).await;
@@ -1036,7 +1042,7 @@ async fn pipelined_requests_take_effect_in_input_order() {
         json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
                 "params": { "protocolVersion": 1, "clientCapabilities": caps } }),
         json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new",
-                "params": { "cwd": dir.path(), "mcpServers": [] } }),
+                "params": { "cwd": Client::ws(dir.path()), "mcpServers": [] } }),
         json!({ "jsonrpc": "2.0", "id": 3, "method": "session/load",
                 "params": { "sessionId": session, "cwd": dir.path(), "mcpServers": [] } }),
         json!({ "jsonrpc": "2.0", "id": 4, "method": "session/prompt",
@@ -1450,7 +1456,7 @@ async fn client_read_text_file_tool_round_trips_through_the_client() {
         .await;
     let read = c.until(|f| is_request(f, "fs/read_text_file")).await;
     assert_eq!(read["params"]["sessionId"], session.as_str());
-    let want_path = dir.path().canonicalize().unwrap().join("notes.txt");
+    let want_path = Client::ws(dir.path()).canonicalize().unwrap().join("notes.txt");
     assert_eq!(read["params"]["path"], want_path.to_str().unwrap());
     c.reply(&read["id"], json!({ "content": "synthetic notes" }))
         .await;
@@ -1781,7 +1787,7 @@ fn main_addr(session: &str) -> SessionAddr {
 
 fn assert_mcp_credentials_absent(dir: &Path) {
     use rusqlite::types::ValueRef;
-    let conn = db::open(&dir.join("harness.sqlite")).unwrap();
+    let conn = db::open(&dir.join("data/harness.sqlite")).unwrap();
     let mut tables = conn
         .prepare("SELECT name FROM sqlite_schema WHERE type = 'table'")
         .unwrap();
@@ -1832,7 +1838,7 @@ async fn http_mcp_tools_page_and_run_through_the_guard_with_turn_usage() {
             .result(
                 "session/new",
                 json!({
-                    "cwd": dir.path(),
+                    "cwd": Client::ws(dir.path()),
                     "mcpServers": mcp_servers(&url, is_ask),
                 }),
             )
@@ -1952,7 +1958,7 @@ async fn http_mcp_reattach_and_disconnect_close_only_their_overlay() {
         .result(
             "session/new",
             json!({
-                "cwd": dir.path(),
+                "cwd": Client::ws(dir.path()),
                 "mcpServers": mcp_servers(&url, true),
             }),
         )
@@ -2067,7 +2073,7 @@ async fn http_mcp_discovery_is_cancelled_on_disconnect() {
         .call(
             "session/new",
             json!({
-                "cwd": dir.path(),
+                "cwd": Client::ws(dir.path()),
                 "mcpServers": mcp_servers(&url, false),
             }),
         )
@@ -2081,7 +2087,7 @@ async fn http_mcp_discovery_is_cancelled_on_disconnect() {
         "the client disconnected"
     );
     task.await.unwrap().unwrap();
-    let conn = db::open(&dir.path().join("harness.sqlite")).unwrap();
+    let conn = db::open(&dir.path().join("data/harness.sqlite")).unwrap();
     assert_eq!(
         conn.query_row("SELECT count(*) FROM session", [], |row| row
             .get::<_, i64>(0))

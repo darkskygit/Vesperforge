@@ -299,6 +299,14 @@ const ROUTES: &[ExpectedRoute] = routes![
     ("mod", "GET", "/v1/search", "search", "/v1/search", Always),
     (
         "mod",
+        "GET",
+        "/v1/fs/dirs",
+        "list_fs_dirs",
+        "/v1/fs/dirs",
+        Always
+    ),
+    (
+        "mod",
         "POST",
         "/v1/sessions/{session}/permissions",
         "set_permissions",
@@ -1068,7 +1076,7 @@ async fn context_probe_route_forwards_projection_and_degrades_gently() {
     )
     .unwrap();
     let kernel = SessionKernel::start(KernelConfig {
-        data_dir: store.path().to_path_buf(),
+        data_dir: store.path().join("data"),
         registry: Arc::new(Registry::new(Vec::new())),
         model: Arc::new(adapter),
         streams: None,

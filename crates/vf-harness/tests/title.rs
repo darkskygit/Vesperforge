@@ -243,6 +243,7 @@ async fn title_tool_obeys_manual_lock() {
                 expected_meta_rev: summary(&h.kernel, &fine).meta_rev,
                 title: Some("Mine".to_owned()),
                 archived: None,
+                cwd: None,
             },
         )
         .unwrap();
@@ -590,6 +591,7 @@ async fn third_turn_claim_is_once_and_user_wins() {
                 expected_meta_rev: summary(&kernel, &mine).meta_rev,
                 title: Some("Mine".to_owned()),
                 archived: None,
+                cwd: None,
             },
         )
         .unwrap();

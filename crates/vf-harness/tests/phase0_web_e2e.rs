@@ -590,8 +590,16 @@ async fn phase0_http_sse_approval_tool_move_head_and_reconnect_e2e() {
     let base = format!("http://{addr}");
     let client = reqwest::Client::new();
 
-    let bad_open = post_json(&client, format!("{base}/v1/sessions"), json!({ "cwd": "" })).await;
+    let bad_open = post_json(
+        &client,
+        format!("{base}/v1/sessions"),
+        json!({ "cwd": workspace_dir.path().join("does-not-exist") }),
+    )
+    .await;
     assert_eq!(bad_open.status(), 400);
+
+    let default_open = post_json(&client, format!("{base}/v1/sessions"), json!({ "cwd": "" })).await;
+    assert_eq!(default_open.status(), 200);
 
     let rel_open = post_json(
         &client,

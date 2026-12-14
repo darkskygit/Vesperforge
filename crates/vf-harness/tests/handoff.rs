@@ -121,7 +121,7 @@ impl Fixture {
         });
         // The built-in contributions bring tools, so a handoff request is the one without them.
         let kernel = SessionKernel::start(KernelConfig {
-            data_dir: data.path().to_path_buf(),
+            data_dir: data.path().join("data"),
             model: model.clone(),
             registry: Arc::new(Registry::new(builtin::core_contributions(
                 PermissionMode::Ask,
@@ -306,7 +306,7 @@ async fn manual_handoff_fences_changed_head() {
     let generation = checkpoint
         .gen_id
         .expect("the checkpoint names its generation");
-    let counts: (i64, i64) = db::open(&f.data.path().join("harness.sqlite"))
+    let counts: (i64, i64) = db::open(&f.data.path().join("data/harness.sqlite"))
         .unwrap()
         .query_row(
             "SELECT tokens_in, tokens_out FROM generation WHERE id = ?1",

@@ -13,6 +13,7 @@ pub mod db;
 mod driver;
 pub mod handoff;
 pub(crate) mod history;
+pub mod home;
 mod hooks;
 mod jobs;
 mod plugin_state;
@@ -29,7 +30,7 @@ pub mod sessions;
 mod team;
 mod tool_action;
 mod tree;
-mod workspace_git;
+pub mod workspace_git;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -490,6 +491,7 @@ struct Inner {
     db: Mutex<Connection>,
     locks_dir: PathBuf,
     file_locks_dir: PathBuf,
+    vesperforge_home: Option<PathBuf>,
     owner: String,
     _lock: ProcLock,
     registry: Arc<Registry>,
@@ -850,7 +852,8 @@ impl SessionKernel {
         cfg: KernelConfig,
         permission_mode: Option<PermissionMode>,
     ) -> Result<Self, KernelError> {
-        std::fs::create_dir_all(&cfg.data_dir)?;
+        let vesperforge_home = home::resolve_vesperforge_home();
+        home::prepare_state_dir(&cfg.data_dir, vesperforge_home.as_deref())?;
         let trust =
             crate::ext::trust::TrustStore::json_file(cfg.data_dir.join("plugin-trust.json"))?;
         let plugin_host = Arc::new(crate::ext::reload::PluginHost::for_workspaces(Arc::new(
@@ -872,7 +875,8 @@ impl SessionKernel {
         plugin_host: Arc<crate::ext::reload::PluginHost>,
         permission_mode: Option<PermissionMode>,
     ) -> Result<Self, KernelError> {
-        std::fs::create_dir_all(&cfg.data_dir)?;
+        let vesperforge_home = home::resolve_vesperforge_home();
+        home::prepare_state_dir(&cfg.data_dir, vesperforge_home.as_deref())?;
         let locks_dir = cfg.data_dir.join("locks");
         let owner = uuid::Uuid::new_v4().simple().to_string();
         let lock = ProcLock::acquire(&locks_dir, &owner)?;
@@ -905,6 +909,7 @@ impl SessionKernel {
                 db: Mutex::new(conn),
                 locks_dir,
                 file_locks_dir: cfg.data_dir.join("file-locks"),
+                vesperforge_home,
                 owner,
                 _lock: lock,
                 registry: cfg.registry,
@@ -961,6 +966,18 @@ impl SessionKernel {
     /// Instance id of this process, the `owner` of every run it drives.
     pub fn owner(&self) -> &str {
         &self.inner.owner
+    }
+
+    /// Resolved `$VESPERFORGE_HOME` (or `~/.vesperforge`) when available.
+    pub fn vesperforge_home(&self) -> Option<&Path> {
+        self.inner.vesperforge_home.as_deref()
+    }
+
+    /// Validates and canonicalizes a workspace directory against the kernel's data directory and
+    /// Vesperforge home layout.
+    pub fn validate_workspace(&self, raw: &Path) -> Result<PathBuf, KernelError> {
+        let data = self.data_dir().ok();
+        workspace_git::validate_workspace(self.vesperforge_home(), data.as_deref(), raw)
     }
 
     /// Durable revision of the branch projection.
@@ -1072,6 +1089,13 @@ impl SessionKernel {
         host: HostInjection,
         owner: Option<watch::Sender<()>>,
     ) -> Result<(SessionAddr, Option<HostOverlay>), KernelError> {
+        let cwd = match source_workspace {
+            Some(source) => {
+                self.validate_workspace(source)?;
+                cwd
+            }
+            None => self.validate_workspace(&cwd)?,
+        };
         let addr = SessionAddr {
             session: uid,
             branch: "main".to_owned(),
@@ -1129,7 +1153,14 @@ impl SessionKernel {
                 )));
             }
             let mut path = tree::path(tx, &addr.session, b.head)?;
-            let selection = self.model_selection(&path)?;
+            let selection = match self.model_selection(&path) {
+                Ok(selection) => selection,
+                Err(KernelError::Rejected {
+                    code: "no_model_available",
+                    ..
+                }) => None,
+                Err(err) => return Err(err),
+            };
             let prompt_blob = if host.system_prompt.is_some() {
                 supplied_blob
             } else if let Some((text, hash)) = Self::stored_host_prompt(tx, b.head)? {
@@ -1349,6 +1380,15 @@ impl SessionKernel {
 
     /// Applies one command.
     pub async fn dispatch(&self, cmd: KernelCommand) -> Result<Ack, KernelError> {
+        if matches!(
+            cmd,
+            KernelCommand::Prompt { .. }
+                | KernelCommand::Compact { .. }
+                | KernelCommand::SelectModel { .. }
+                | KernelCommand::Action { .. }
+        ) {
+            self.ensure_dynamic_models().await;
+        }
         match cmd {
             KernelCommand::Prompt {
                 addr,
@@ -1998,48 +2038,70 @@ impl SessionKernel {
                 ));
             }
             let path = tree::path(tx, &addr.session, b.head)?;
-            let current = self.model_selection(&path)?;
             let catalog = self
                 .model_catalog()
                 .filter(|catalog| catalog.is_public())
                 .ok_or_else(|| {
                     KernelError::Invalid("no selectable model is available".to_owned())
                 })?;
-            let current = current.expect("the catalog has a default model");
-            let switches = choice
-                .model
-                .as_ref()
-                .is_some_and(|model| *model != current.model);
-            if choice.effort.is_some()
-                && !switches
-                && !catalog
-                    .options()
-                    .iter()
-                    .any(|option| option.id == current.model && !option.efforts.is_empty())
-            {
-                return Err(KernelError::Invalid(
-                    "reasoning effort is unavailable".to_owned(),
-                ));
-            }
-            let selection = ModelSelection {
-                effort: match choice.effort {
-                    Some(effort) => effort,
-                    None if switches => Effort::Auto,
-                    None => current.effort,
-                },
-                model: choice.model.unwrap_or_else(|| current.model.clone()),
+            let current = match self.model_selection(&path) {
+                Ok(current) => current,
+                Err(KernelError::Rejected {
+                    code: "model_config_unavailable" | "no_model_available",
+                    ..
+                }) if choice.model.is_some() => None,
+                Err(err) => return Err(err),
+            };
+            let selection = match &current {
+                Some(current) => {
+                    let switches = choice
+                        .model
+                        .as_ref()
+                        .is_some_and(|model| *model != current.model);
+                    if choice.effort.is_some()
+                        && !switches
+                        && !catalog
+                            .options()
+                            .iter()
+                            .any(|option| option.id == current.model && !option.efforts.is_empty())
+                    {
+                        return Err(KernelError::Invalid(
+                            "reasoning effort is unavailable".to_owned(),
+                        ));
+                    }
+                    ModelSelection {
+                        effort: match choice.effort {
+                            Some(effort) => effort,
+                            None if switches => Effort::Auto,
+                            None => current.effort,
+                        },
+                        model: choice.model.unwrap_or_else(|| current.model.clone()),
+                    }
+                }
+                None => {
+                    let Some(model) = choice.model else {
+                        return Err(KernelError::Rejected {
+                            code: "no_model_available",
+                            message: "The model endpoint lists no models",
+                        });
+                    };
+                    ModelSelection {
+                        model,
+                        effort: choice.effort.unwrap_or(Effort::Auto),
+                    }
+                }
             };
             if !catalog.accepts(&selection) {
                 return Err(KernelError::Invalid(
                     "the model or reasoning effort is unavailable".to_owned(),
                 ));
             }
-            if current == selection {
+            if current.as_ref() == Some(&selection) {
                 let ack = Ack {
                     branch: Some(addr.branch.clone()),
                     ..Ack::default()
                 };
-                return Ok((ack, current, Vec::new()));
+                return Ok((ack, selection, Vec::new()));
             }
             let (ack, envs) = Self::append_config(
                 tx,
@@ -3264,9 +3326,10 @@ mod tests {
             log_poll: None,
         })
         .unwrap();
+        let ws = tempfile::tempdir().unwrap();
         let (old_owner, _) = watch::channel(());
         let (addr, old) = kernel
-            .open_host(dir.path().into(), HostInjection::default(), Some(old_owner))
+            .open_host(ws.path().into(), HostInjection::default(), Some(old_owner))
             .await
             .unwrap();
         let old = old.unwrap();
@@ -3403,8 +3466,9 @@ mod tests {
             log_poll: None,
         })
         .unwrap();
+        let ws = tempfile::tempdir().unwrap();
         let addr = kernel
-            .open(dir.path().into(), HostInjection::default())
+            .open(ws.path().into(), HostInjection::default())
             .await
             .unwrap();
         probe.kernel.set(Arc::downgrade(&kernel.inner)).unwrap();
@@ -3511,8 +3575,9 @@ mod tests {
                 log_poll: None,
             })
             .unwrap();
+            let ws = tempfile::tempdir().unwrap();
             let addr = kernel
-                .open(dir.path().into(), HostInjection::default())
+                .open(ws.path().into(), HostInjection::default())
                 .await
                 .unwrap();
             release_writer(&kernel);
@@ -3646,6 +3711,7 @@ mod tests {
         .flat_map(|point| [Origin::Project, Origin::UserGlobal].map(|origin| (point, origin)))
         {
             let dir = tempfile::tempdir().unwrap();
+            let data = tempfile::tempdir().unwrap();
             let plugin = dir.path().join(".vf");
             std::fs::create_dir_all(&plugin).unwrap();
             std::fs::write(
@@ -3664,7 +3730,7 @@ mod tests {
             ));
             let registry = Arc::new(Registry::new(vec![]));
             let old_hook: Arc<dyn LifecycleHook> = Arc::new(Renewal {
-                root: dir.path().into(),
+                root: data.path().into(),
                 point,
                 replace: (origin == Origin::UserGlobal).then(|| Arc::downgrade(&registry)),
             });
@@ -3693,7 +3759,7 @@ mod tests {
             registry.publish_global(items).unwrap();
             let use_tool = matches!(point, HookPoint::PrepareToolArgs | HookPoint::PostTool);
             let kernel = SessionKernel::start(KernelConfig {
-                data_dir: dir.path().into(),
+                data_dir: data.path().into(),
                 model: Arc::new(Answers {
                     use_tool,
                     ..Default::default()
@@ -3801,9 +3867,10 @@ mod tests {
             })
             .unwrap()
         };
+        let ws = tempfile::tempdir().unwrap();
         let kernel = start();
         let addr = kernel
-            .open(dir.path().to_owned(), HostInjection::default())
+            .open(ws.path().to_owned(), HostInjection::default())
             .await
             .unwrap();
         let action = "cancel_plugin_trust";
@@ -3888,8 +3955,9 @@ mod tests {
             log_poll: None,
         })
         .unwrap();
+        let ws = tempfile::tempdir().unwrap();
         let addr = kernel
-            .open(dir.path().to_path_buf(), HostInjection::default())
+            .open(ws.path().to_path_buf(), HostInjection::default())
             .await
             .unwrap();
         let mut stream = kernel.subscribe(&addr, Cursor::Live).unwrap();
@@ -3998,8 +4066,9 @@ mod tests {
             log_poll: None,
         })
         .unwrap();
+        let ws = tempfile::tempdir().unwrap();
         let addr = kernel
-            .open(dir.path().to_path_buf(), HostInjection::default())
+            .open(ws.path().to_path_buf(), HostInjection::default())
             .await
             .unwrap();
         let mut live = kernel.subscribe(&addr, Cursor::Live).unwrap();
@@ -4103,8 +4172,9 @@ mod tests {
             log_poll: None,
         })
         .unwrap();
+        let ws = tempfile::tempdir().unwrap();
         let addr = kernel
-            .open(dir.path().to_path_buf(), HostInjection::default())
+            .open(ws.path().to_path_buf(), HostInjection::default())
             .await
             .unwrap();
         let idle = Arc::strong_count(&kernel.inner);

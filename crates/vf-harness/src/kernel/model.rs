@@ -4,7 +4,7 @@ pub(crate) mod usage;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -126,14 +126,15 @@ pub(crate) struct ModelChoice {
 
 pub(crate) const MODEL_SELECTION_SOURCE: &str = "model_selection";
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ModelOption {
     pub id: String,
     /// Encodable named values. A nonempty list also permits Auto.
+    #[serde(default)]
     pub efforts: Vec<Effort>,
     /// What the inference server last reported for the model. Empty for a server without a
     /// model lifecycle.
-    #[serde(flatten)]
+    #[serde(flatten, default)]
     pub status: ModelStatus,
 }
 
@@ -178,9 +179,23 @@ impl Drop for ModelWindowCache {
     }
 }
 
-/// Immutable startup choices, validated once before any client can read or change them.
-pub struct ModelCatalog {
+/// Whether the catalog was pinned on the command line or discovered dynamically from the backend.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CatalogMode {
+    Pinned,
+    Dynamic,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CatalogState {
     models: Vec<ModelOption>,
+    default_id: Option<String>,
+}
+
+/// Model choices for the kernel, either pinned at startup or refreshed dynamically from `/models`.
+pub struct ModelCatalog {
+    state: RwLock<CatalogState>,
+    mode: CatalogMode,
     public: bool,
 }
 
@@ -202,21 +217,63 @@ impl ModelCatalog {
         if !public && multiple {
             return Err("multiple models require public model IDs");
         }
+        let default_id = models.first().cloned();
         Ok(Self {
-            models: models
-                .into_iter()
-                .map(|id| ModelOption {
-                    efforts: if public { efforts(&id) } else { Vec::new() },
-                    id,
-                    status: ModelStatus::default(),
-                })
-                .collect(),
+            state: RwLock::new(CatalogState {
+                models: models
+                    .into_iter()
+                    .map(|id| ModelOption {
+                        efforts: if public { efforts(&id) } else { Vec::new() },
+                        id,
+                        status: ModelStatus::default(),
+                    })
+                    .collect(),
+                default_id,
+            }),
+            mode: CatalogMode::Pinned,
             public,
         })
     }
 
-    pub fn options(&self) -> &[ModelOption] {
-        if self.public { &self.models } else { &[] }
+    /// Creates an empty dynamic catalog populated from `{base_url}/models`.
+    pub fn dynamic() -> Self {
+        Self {
+            state: RwLock::new(CatalogState::default()),
+            mode: CatalogMode::Dynamic,
+            public: true,
+        }
+    }
+
+    pub fn mode(&self) -> CatalogMode {
+        self.mode
+    }
+
+    pub fn is_dynamic(&self) -> bool {
+        self.mode == CatalogMode::Dynamic
+    }
+
+    /// Replaces the dynamic catalog options and default model ID. No-op in pinned mode.
+    pub fn update_dynamic(&self, models: Vec<ModelOption>, default_id: Option<String>) {
+        if self.mode != CatalogMode::Dynamic {
+            return;
+        }
+        let mut guard = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.models = models;
+        guard.default_id = default_id;
+    }
+
+    pub fn options(&self) -> Vec<ModelOption> {
+        if !self.public {
+            return Vec::new();
+        }
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .models
+            .clone()
     }
 
     /// Projects endpoint metadata onto the public catalog, retaining unknown windows.
@@ -230,15 +287,27 @@ impl ModelCatalog {
             .collect()
     }
 
-    pub fn default_selection(&self) -> ModelSelection {
-        ModelSelection {
-            model: self.models[0].id.clone(),
+    pub fn default_selection(&self) -> Option<ModelSelection> {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let model = guard
+            .default_id
+            .clone()
+            .or_else(|| guard.models.first().map(|option| option.id.clone()))?;
+        Some(ModelSelection {
+            model,
             effort: Effort::Auto,
-        }
+        })
     }
 
     pub fn accepts(&self, selection: &ModelSelection) -> bool {
-        self.models.iter().any(|option| {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.models.iter().any(|option| {
             option.id == selection.model
                 && (selection.effort == Effort::Auto || option.efforts.contains(&selection.effort))
         })
@@ -249,7 +318,7 @@ impl ModelCatalog {
     }
 }
 
-fn is_public_model_id(model: &str) -> bool {
+pub(crate) fn is_public_model_id(model: &str) -> bool {
     fn id_part(part: &str) -> bool {
         let bytes = part.as_bytes();
         bytes.first().is_some_and(u8::is_ascii_alphanumeric)
@@ -444,6 +513,15 @@ pub trait Model: Send + Sync {
         })
     }
 
+    /// Queries windows and runtime status with a diagnostic message on failure.
+    fn model_metadata_result(&self) -> BoxFuture<'_, Result<ModelMetadata, String>> {
+        Box::pin(async {
+            self.model_metadata()
+                .await
+                .ok_or_else(|| "could not reach the model endpoint".to_owned())
+        })
+    }
+
     /// Backends without an identity do not receive stored signatures.
     fn identity(&self, _selection: Option<&ModelSelection>) -> Option<ModelIdentity> {
         None
@@ -475,14 +553,38 @@ pub trait Model: Send + Sync {
     fn evict<'a>(&'a self, _model: &'a str) -> BoxFuture<'a, ResidencyOutcome> {
         Box::pin(async { ResidencyOutcome::unsupported() })
     }
+
+    /// Sanitized display URL of the configured model endpoint (no userinfo or query), if HTTP.
+    fn endpoint_display(&self) -> Option<String> {
+        None
+    }
+
+    /// Whether the configured model endpoint points at loopback (`127.0.0.1`, `::1`, `localhost`).
+    fn is_loopback_endpoint(&self) -> bool {
+        false
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// The launch catalog with each model's status and the server's wired memory limit.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ModelCatalogView {
     pub models: Vec<ModelOption>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wired_limit_bytes: Option<u64>,
+    #[serde(default = "default_true")]
+    pub reachable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<String>,
 }
 
 /// Answer to a request to load or unload a model.
@@ -636,17 +738,75 @@ impl SessionKernel {
             .and_then(|status| status.wired_limit_bytes)
     }
 
-    /// Reads the server's model list now and publishes it, so a reader sees the effect of a
-    /// load or an unload at once. A failed read keeps the last published list.
-    pub async fn refresh_models(&self) -> ModelCatalogView {
-        if self.model_catalog().is_some_and(ModelCatalog::is_public)
-            && let Some(metadata) = self.inner.model.model_metadata().await
+    fn loopback_config_path(&self) -> Option<String> {
+        if !self.inner.model.is_loopback_endpoint() {
+            return None;
+        }
+        self.vesperforge_home()
+            .map(|home| home.join("vesperforge.toml").to_string_lossy().into_owned())
+    }
+
+    /// Populates an empty dynamic catalog once before an action needs a model selection.
+    pub(crate) async fn ensure_dynamic_models(&self) {
+        if self
+            .model_catalog()
+            .is_some_and(|catalog| catalog.is_dynamic() && catalog.default_selection().is_none())
         {
-            super::lock(&self.model_windows).store(Some(metadata));
+            let _ = self.refresh_models().await;
+        }
+    }
+
+    /// Reads the server's model list now and publishes it, so a reader sees the effect of a
+    /// load or an unload at once. A failed read keeps the last published list and reports
+    /// `reachable: false` with the error message.
+    pub async fn refresh_models(&self) -> ModelCatalogView {
+        let endpoint = self.inner.model.endpoint_display();
+        let loopback = self.inner.model.is_loopback_endpoint();
+        if self.model_catalog().is_some_and(ModelCatalog::is_public) {
+            match self.inner.model.model_metadata_result().await {
+                Ok(metadata) => {
+                    let models_dir = metadata.status.models_dir.clone();
+                    let config_path = if loopback {
+                        metadata
+                            .status
+                            .config_path
+                            .clone()
+                            .or_else(|| self.loopback_config_path())
+                    } else {
+                        None
+                    };
+                    super::lock(&self.model_windows).store(Some(metadata));
+                    return ModelCatalogView {
+                        models: self.model_options(),
+                        wired_limit_bytes: self.wired_limit_bytes(),
+                        reachable: true,
+                        error: None,
+                        models_dir,
+                        endpoint,
+                        config_path,
+                    };
+                }
+                Err(err) => {
+                    return ModelCatalogView {
+                        models: self.model_options(),
+                        wired_limit_bytes: self.wired_limit_bytes(),
+                        reachable: false,
+                        error: Some(err),
+                        models_dir: None,
+                        endpoint,
+                        config_path: self.loopback_config_path(),
+                    };
+                }
+            }
         }
         ModelCatalogView {
             models: self.model_options(),
             wired_limit_bytes: self.wired_limit_bytes(),
+            reachable: true,
+            error: None,
+            models_dir: None,
+            endpoint,
+            config_path: self.loopback_config_path(),
         }
     }
 
@@ -678,7 +838,16 @@ impl SessionKernel {
                     message: "restore a compatible startup model list and protocol",
                 });
         }
-        Ok(catalog.map(ModelCatalog::default_selection))
+        match catalog {
+            Some(catalog) => match catalog.default_selection() {
+                Some(selection) => Ok(Some(selection)),
+                None => Err(KernelError::Rejected {
+                    code: "no_model_available",
+                    message: "The model endpoint lists no models",
+                }),
+            },
+            None => Ok(None),
+        }
     }
 }
 

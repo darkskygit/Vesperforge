@@ -33,7 +33,7 @@ impl Model for UnusedModel {
 
 fn start(dir: &Path) -> SessionKernel {
     SessionKernel::start(KernelConfig {
-        data_dir: dir.to_path_buf(),
+        data_dir: dir.join("data"),
         registry: Arc::new(Registry::new(Vec::new())),
         model: Arc::new(UnusedModel),
         streams: None,
@@ -44,7 +44,7 @@ fn start(dir: &Path) -> SessionKernel {
 
 /// Appends one node under the branch head and moves the head to it, as a committed step does.
 fn append(dir: &Path, addr: &SessionAddr, kind: NodeKind, body: &str, call: Option<i64>) -> i64 {
-    let mut conn = db::open(&dir.join("harness.sqlite")).unwrap();
+    let mut conn = db::open(&dir.join("data/harness.sqlite")).unwrap();
     db::write_tx(&mut conn, |tx| {
         let (session, head): (i64, Option<i64>) = tx.query_row(
             "SELECT s.id, b.head_node_id FROM session s JOIN branch b ON b.session_id = s.id
@@ -158,6 +158,7 @@ async fn search_recalls_people_text_and_titles_and_never_tool_or_reasoning_text(
                 expected_meta_rev: 0,
                 title: Some("移动端 gammatitle".to_owned()),
                 archived: None,
+                cwd: None,
             },
         )
         .unwrap();
@@ -248,6 +249,7 @@ async fn search_drops_archived_sessions_only_when_asked() {
                 expected_meta_rev: 0,
                 title: None,
                 archived: Some(true),
+                cwd: None,
             },
         )
         .unwrap();
@@ -357,8 +359,8 @@ async fn damaged_or_foreign_checkpoints_rebuild_the_index_on_start() {
             kernel.persist_search_index().unwrap();
             (addr, node)
         };
-        assert!(dir.path().join("search.idx").exists());
-        corrupt(dir.path(), how);
+        assert!(dir.path().join("data/search.idx").exists());
+        corrupt(&dir.path().join("data"), how);
         {
             let kernel = start(dir.path());
             // Waits for the rebuild the start began in the background.
@@ -436,7 +438,7 @@ async fn index_build_and_query_timings_for_five_thousand_messages() {
         "stream",
     ];
     {
-        let mut conn = db::open(&dir.path().join("harness.sqlite")).unwrap();
+        let mut conn = db::open(&dir.path().join("data/harness.sqlite")).unwrap();
         db::write_tx(&mut conn, |tx| {
             let session: i64 =
                 tx.query_row("SELECT id FROM session WHERE uid = ?1", [&addr.session], |r| r.get(0))?;
@@ -463,14 +465,14 @@ async fn index_build_and_query_timings_for_five_thousand_messages() {
         })
         .unwrap();
     }
-    std::fs::remove_file(dir.path().join("search.idx")).ok();
-    std::fs::remove_file(dir.path().join("search.watermark.json")).ok();
+    std::fs::remove_file(dir.path().join("data/search.idx")).ok();
+    std::fs::remove_file(dir.path().join("data/search.watermark.json")).ok();
     let started = Instant::now();
     let kernel = start(dir.path());
     let start_ms = started.elapsed().as_secs_f64() * 1e3;
     kernel.persist_search_index().unwrap();
     let rebuild_ms = started.elapsed().as_secs_f64() * 1e3;
-    let index_bytes = std::fs::metadata(dir.path().join("search.idx"))
+    let index_bytes = std::fs::metadata(dir.path().join("data/search.idx"))
         .unwrap()
         .len();
     eprintln!(

@@ -45,7 +45,7 @@ impl Fixture {
 
     async fn on(data: TempDir) -> Self {
         let kernel = SessionKernel::start(KernelConfig {
-            data_dir: data.path().to_path_buf(),
+            data_dir: data.path().join("data"),
             model: Arc::new(Idle),
             registry: Arc::new(Registry::new(Vec::new())),
             streams: None,
@@ -65,7 +65,7 @@ impl Fixture {
     }
 
     fn conn(&self) -> Connection {
-        db::open(&self.data.path().join("harness.sqlite")).unwrap()
+        db::open(&self.data.path().join("data/harness.sqlite")).unwrap()
     }
 
     /// Opens a session in a new workspace whose branch last moved at `updated_ms`.
@@ -583,7 +583,8 @@ const LEGACY_SESSION: &str = "CREATE TABLE session (
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn titles_from_an_older_build_count_as_set_by_a_person() {
     let data = tempfile::tempdir().unwrap();
-    let conn = db::open(&data.path().join("harness.sqlite")).unwrap();
+    std::fs::create_dir_all(data.path().join("data")).unwrap();
+    let conn = db::open(&data.path().join("data/harness.sqlite")).unwrap();
     conn.execute_batch(LEGACY_SESSION).unwrap();
     for (uid, title) in [("titled", "Imported plan"), ("untitled", "")] {
         conn.execute(
@@ -615,10 +616,11 @@ async fn titles_from_an_older_build_count_as_set_by_a_person() {
 #[tokio::test]
 async fn startup_backfills_legacy_worktree_sources() {
     let data = tempfile::tempdir().unwrap();
-    let conn = db::open(&data.path().join("harness.sqlite")).unwrap();
+    std::fs::create_dir_all(data.path().join("data")).unwrap();
+    let conn = db::open(&data.path().join("data/harness.sqlite")).unwrap();
     conn.execute_batch(LEGACY_SESSION).unwrap();
     let uid = uuid::Uuid::now_v7().to_string();
-    let record_dir = data.path().join("worktrees").join(&uid);
+    let record_dir = data.path().join("data/worktrees").join(&uid);
     let worktree = record_dir.join("root");
     let source = data.path().join("repo");
     std::fs::create_dir_all(&worktree).unwrap();

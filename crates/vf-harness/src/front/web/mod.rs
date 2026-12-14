@@ -62,6 +62,8 @@ struct AppState {
     kernel: SessionKernel,
     started: Instant,
     web_assets: assets::Source,
+    default_workspace: Option<PathBuf>,
+    service_mode: bool,
     data_tickets: plugin_data::Tickets,
     recovery_nonces: std::sync::Arc<std::sync::Mutex<recovery::Nonces>>,
     probe_slots: std::sync::Arc<tokio::sync::Semaphore>,
@@ -328,30 +330,59 @@ pub fn router(kernel: SessionKernel) -> Router {
 
 /// Builds the router with optional static web shell asset hosting from `web_dir`.
 pub fn router_with_web_dir(kernel: SessionKernel, web_dir: Option<PathBuf>) -> Router {
+    router_with_options(
+        kernel,
+        web_dir,
+        crate::kernel::home::default_workspace_dir().ok(),
+        false,
+    )
+}
+
+/// Builds the router with explicit web assets, fallback workspace and service-mode policy.
+pub fn router_with_options(
+    kernel: SessionKernel,
+    web_dir: Option<PathBuf>,
+    default_workspace: Option<PathBuf>,
+    service_mode: bool,
+) -> Router {
     router_with_assets(
         kernel,
         web_dir.map_or(assets::Source::Disabled, assets::Source::Directory),
+        default_workspace,
+        service_mode,
     )
 }
 
 /// Builds the CLI router. An explicit directory takes precedence over the embedded shell.
-pub fn serve_router(kernel: SessionKernel, web_dir: Option<PathBuf>) -> Router {
+pub fn serve_router(
+    kernel: SessionKernel,
+    web_dir: Option<PathBuf>,
+    default_workspace: Option<PathBuf>,
+    service_mode: bool,
+) -> Router {
     if web_dir.is_some() {
-        return router_with_web_dir(kernel, web_dir);
+        return router_with_options(kernel, web_dir, default_workspace, service_mode);
     }
     #[cfg(feature = "embed-web")]
     let source = assets::Source::Embedded;
     #[cfg(not(feature = "embed-web"))]
     let source = assets::Source::Disabled;
-    router_with_assets(kernel, source)
+    router_with_assets(kernel, source, default_workspace, service_mode)
 }
 
-fn router_with_assets(kernel: SessionKernel, web_assets: assets::Source) -> Router {
+fn router_with_assets(
+    kernel: SessionKernel,
+    web_assets: assets::Source,
+    default_workspace: Option<PathBuf>,
+    service_mode: bool,
+) -> Router {
     let serve_assets = !matches!(web_assets, assets::Source::Disabled);
     let state = AppState {
         kernel,
         started: Instant::now(),
         web_assets,
+        default_workspace,
+        service_mode,
         recovery_nonces: Default::default(),
         data_tickets: Default::default(),
         probe_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PROBES)),
@@ -448,6 +479,7 @@ fn router_with_assets(kernel: SessionKernel, web_assets: assets::Source) -> Rout
             patch(update_review_finding).layer(DefaultBodyLimit::max(MAX_REVIEW_BODY_BYTES)),
         )
         .route("/v1/search", get(search))
+        .route("/v1/fs/dirs", get(list_fs_dirs))
         .route("/v1/models", get(list_models))
         .route("/v1/models/{id}/warm", post(warm_model))
         .route("/v1/models/{id}/evict", post(evict_model))
@@ -503,6 +535,7 @@ fn error_status(err: &KernelError) -> StatusCode {
 
 #[derive(Deserialize)]
 struct OpenBody {
+    #[serde(default)]
     cwd: String,
     #[serde(default)]
     system_prompt: Option<String>,
@@ -512,12 +545,35 @@ struct OpenBody {
 }
 
 async fn open_session(State(state): State<AppState>, Json(body): Json<OpenBody>) -> Response {
-    if body.cwd.trim().is_empty() {
-        return error(KernelError::Invalid("cwd must not be empty".to_owned()));
-    }
-    let cwd = match std::path::absolute(PathBuf::from(&body.cwd)) {
-        Ok(path) => path,
-        Err(err) => return error(KernelError::Invalid(format!("invalid cwd: {err}"))),
+    let raw = body.cwd.trim();
+    let cwd = if raw.is_empty() || raw == "." {
+        let current = (!state.service_mode)
+            .then(|| std::env::current_dir().ok())
+            .flatten()
+            .filter(|dir| state.kernel.validate_workspace(dir).is_ok());
+        match current {
+            Some(dir) => dir,
+            None => {
+                let Some(default_ws) = state.default_workspace.clone() else {
+                    return error(KernelError::Invalid(
+                        "no default workspace is configured".to_owned(),
+                    ));
+                };
+                if let Err(err) = std::fs::create_dir_all(&default_ws) {
+                    return error(KernelError::Io(err));
+                }
+                default_ws
+            }
+        }
+    } else {
+        let expanded = match crate::kernel::home::expand_tilde(std::path::Path::new(raw)) {
+            Ok(path) => path,
+            Err(msg) => return error(KernelError::Invalid(msg)),
+        };
+        match std::path::absolute(expanded) {
+            Ok(path) => path,
+            Err(err) => return error(KernelError::Invalid(format!("invalid cwd: {err}"))),
+        }
     };
     let host = HostInjection {
         system_prompt: body.system_prompt,
@@ -545,8 +601,7 @@ async fn list_sessions(
     blocking_query(move || state.kernel.list_sessions(&query)).await
 }
 
-/// Changes only the title and the archive flag. Any other field, a path or a grant among them,
-/// fails the request.
+/// Changes the title, the archive flag or the workspace directory of an empty session.
 async fn update_session(
     State(state): State<AppState>,
     Path(session): Path<String>,
@@ -556,7 +611,25 @@ async fn update_session(
         Ok(body) => body,
         Err(err) => return error(KernelError::Invalid(err.body_text())),
     };
-    blocking_query(move || state.kernel.update_session(&session, update)).await
+    let switched_cwd = update.cwd.is_some();
+    let kernel = state.kernel.clone();
+    let uid = session.clone();
+    match tokio::task::spawn_blocking(move || kernel.update_session(&uid, update)).await {
+        Ok(Ok(summary)) => {
+            if switched_cwd {
+                let _ = state
+                    .kernel
+                    .refresh_workspace_plugins(&SessionAddr {
+                        session,
+                        branch: "main".to_owned(),
+                    })
+                    .await;
+            }
+            Json(summary).into_response()
+        }
+        Ok(Err(err)) => error(err),
+        Err(err) => error(KernelError::Io(std::io::Error::other(err))),
+    }
 }
 
 #[derive(Deserialize)]
@@ -826,6 +899,7 @@ async fn btw(
             .into_response();
     };
     let addr = SessionAddr { session, branch };
+    state.kernel.ensure_dynamic_models().await;
     let kernel = state.kernel.clone();
     let prepared = tokio::task::spawn_blocking(move || kernel.prepare_btw(&addr, &request)).await;
     let call = match prepared {
@@ -933,6 +1007,7 @@ async fn start_review(
         }
     };
     let addr = SessionAddr { session, branch };
+    state.kernel.ensure_dynamic_models().await;
     // A session read cold must see its plugins before its guards vote on review tools.
     let _ = state.kernel.refresh_workspace_plugins(&addr).await;
     blocking_query(move || state.kernel.start_review(&addr, request)).await
@@ -984,6 +1059,212 @@ async fn update_review_finding(
     blocking_query(move || state.kernel.set_review_finding(&addr, &finding, update.status)).await
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FsDirsQuery {
+    #[serde(default)]
+    prefix: String,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct FsDirEntry {
+    path: String,
+    display: String,
+    selectable: bool,
+}
+
+#[derive(Serialize)]
+struct FsDirsResponse {
+    dirs: Vec<FsDirEntry>,
+    has_more: bool,
+}
+
+/// Read-only directory completion for workspace selection. Never calls `stat`, `realpath` or
+/// `read_dir` on regular child directories so listing `$HOME` on macOS triggers no folder privacy
+/// prompts.
+async fn list_fs_dirs(
+    State(state): State<AppState>,
+    query: Result<Query<FsDirsQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(err) => return error(KernelError::Invalid(err.body_text())),
+    };
+    let limit = query.limit.unwrap_or(20).clamp(1, 50);
+    let raw_prefix = if query.prefix.is_empty() {
+        "~/"
+    } else {
+        query.prefix.as_str()
+    };
+    let home = crate::kernel::home::user_home();
+    let expanded = if raw_prefix == "~" {
+        let Some(home_dir) = &home else {
+            return error(KernelError::Invalid(
+                "HOME is not set to an absolute path".to_owned(),
+            ));
+        };
+        home_dir.to_string_lossy().into_owned()
+    } else if let Some(rest) = raw_prefix.strip_prefix("~/") {
+        let Some(home_dir) = &home else {
+            return error(KernelError::Invalid(
+                "HOME is not set to an absolute path".to_owned(),
+            ));
+        };
+        format!(
+            "{}/{rest}",
+            home_dir.to_string_lossy().trim_end_matches('/')
+        )
+    } else {
+        raw_prefix.to_owned()
+    };
+    if !std::path::Path::new(&expanded).is_absolute() {
+        return error(KernelError::Invalid(
+            "prefix must be an absolute path".to_owned(),
+        ));
+    }
+    let (parent_dir, name_prefix) = if expanded.ends_with('/') {
+        (PathBuf::from(&expanded), String::new())
+    } else if let Some((parent, name)) = expanded.rsplit_once('/') {
+        let parent_dir = if parent.is_empty() {
+            PathBuf::from("/")
+        } else {
+            PathBuf::from(parent)
+        };
+        (parent_dir, name.to_owned())
+    } else {
+        return error(KernelError::Invalid(
+            "prefix must be an absolute path".to_owned(),
+        ));
+    };
+
+    let kernel = state.kernel.clone();
+    let result = tokio::task::spawn_blocking(move || -> FsDirsResponse {
+        let Ok(parent_canon) = std::fs::canonicalize(&parent_dir) else {
+            return FsDirsResponse {
+                dirs: Vec::new(),
+                has_more: false,
+            };
+        };
+        let entries = match std::fs::read_dir(&parent_canon) {
+            Ok(entries) => entries,
+            Err(_) => {
+                return FsDirsResponse {
+                    dirs: Vec::new(),
+                    has_more: false,
+                };
+            }
+        };
+        let home_canon = home
+            .as_deref()
+            .and_then(|dir| std::fs::canonicalize(dir).ok());
+        let data_canon = kernel
+            .data_dir()
+            .ok()
+            .map(|dir| std::fs::canonicalize(&dir).unwrap_or(dir));
+        let vf_home_canon = kernel
+            .vesperforge_home()
+            .map(|dir| std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
+        let blocked_internal: Vec<PathBuf> = vf_home_canon
+            .as_ref()
+            .map(|vf_home| {
+                ["state", "models", "cache", "logs"]
+                    .into_iter()
+                    .map(|reserved| {
+                        let candidate = vf_home.join(reserved);
+                        std::fs::canonicalize(&candidate).unwrap_or(candidate)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let classify = |canon: &std::path::Path| -> Option<bool> {
+            if let Some(data) = &data_canon
+                && canon.starts_with(data)
+            {
+                return None;
+            }
+            if blocked_internal.iter().any(|blocked| canon.starts_with(blocked)) {
+                return None;
+            }
+            let traversable_ancestor = canon.parent().is_none()
+                || home_canon.as_deref() == Some(canon)
+                || vf_home_canon.as_deref() == Some(canon)
+                || data_canon
+                    .as_deref()
+                    .is_some_and(|data| data.starts_with(canon));
+            Some(!traversable_ancestor)
+        };
+
+        let show_hidden = name_prefix.starts_with('.');
+        let prefix_lower = name_prefix.to_ascii_lowercase();
+        let mut dirs = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name.starts_with('.') && !show_hidden {
+                continue;
+            }
+            if !name.to_ascii_lowercase().starts_with(&prefix_lower) {
+                continue;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let canon = if file_type.is_dir() {
+                parent_canon.join(&name)
+            } else if file_type.is_symlink() {
+                let path = entry.path();
+                if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+                    continue;
+                }
+                let Ok(target) = std::fs::canonicalize(&path) else {
+                    continue;
+                };
+                target
+            } else {
+                continue;
+            };
+            let Some(selectable) = classify(&canon) else {
+                continue;
+            };
+            let display = match &home_canon {
+                Some(hc) => match canon.strip_prefix(hc) {
+                    Ok(rel) if !rel.as_os_str().is_empty() => format!("~/{}", rel.display()),
+                    Ok(_) => "~".to_owned(),
+                    Err(_) => canon.to_string_lossy().into_owned(),
+                },
+                None => canon.to_string_lossy().into_owned(),
+            };
+            dirs.push(FsDirEntry {
+                path: canon.to_string_lossy().into_owned(),
+                display,
+                selectable,
+            });
+        }
+        dirs.sort_by(|a, b| {
+            a.display
+                .to_ascii_lowercase()
+                .cmp(&b.display.to_ascii_lowercase())
+                .then_with(|| a.display.cmp(&b.display))
+        });
+        let has_more = dirs.len() > limit;
+        dirs.truncate(limit);
+        FsDirsResponse { dirs, has_more }
+    })
+    .await;
+
+    match result {
+        Ok(resp) => ([(header::CACHE_CONTROL, "no-store")], Json(resp)).into_response(),
+        Err(err) => error(KernelError::Io(std::io::Error::other(err))),
+    }
+}
+
 /// Searches session titles and conversation text across sessions.
 async fn search(
     State(state): State<AppState>,
@@ -1018,12 +1299,25 @@ async fn evict_model(State(state): State<AppState>, Path(id): Path<String>) -> R
     } else {
         StatusCode::OK
     };
-    let body = json!({
+    let mut body = json!({
         "supported": outcome.supported,
         "status": outcome.status,
         "models": view.models,
         "wired_limit_bytes": view.wired_limit_bytes,
+        "reachable": view.reachable,
     });
+    if let Some(err) = view.error {
+        body["error"] = json!(err);
+    }
+    if let Some(dir) = view.models_dir {
+        body["models_dir"] = json!(dir);
+    }
+    if let Some(endpoint) = view.endpoint {
+        body["endpoint"] = json!(endpoint);
+    }
+    if let Some(config_path) = view.config_path {
+        body["config_path"] = json!(config_path);
+    }
     (status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 

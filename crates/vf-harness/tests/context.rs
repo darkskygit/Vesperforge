@@ -111,7 +111,7 @@ impl Fixture {
             held: Notify::new(),
         });
         let kernel = SessionKernel::start(KernelConfig {
-            data_dir: data.path().to_path_buf(),
+            data_dir: data.path().join("data"),
             model: model.clone(),
             registry: Arc::new(Registry::new(Vec::new())),
             streams: None,
@@ -166,7 +166,7 @@ impl Fixture {
 
     fn save_user_limits(&self, limits: Value) {
         std::fs::write(
-            self.data.path().join("context-limits.json"),
+            self.data.path().join("data/context-limits.json"),
             limits.to_string(),
         )
         .unwrap();
@@ -324,7 +324,7 @@ async fn thresholds_follow_branch_and_model() {
         "{not json",
         r#"{"fixture-b": {"cap": "secret"}}"#,
     ] {
-        std::fs::write(f.data.path().join("context-limits.json"), broken).unwrap();
+        std::fs::write(f.data.path().join("data/context-limits.json"), broken).unwrap();
         let view = f.context(&addr);
         let error = view
             .limits_error

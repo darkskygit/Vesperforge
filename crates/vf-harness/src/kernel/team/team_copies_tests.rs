@@ -122,8 +122,8 @@ async fn failure_never_writes_shared_root() {
     // A copy that cannot be made leaves nothing behind and gives no root to start in.
     let first = uid();
     let refused = [
-        (first.clone(), dir.path().to_owned(), "copy_overlaps_workspace"),
-        (first.clone(), dir.path().join("missing"), "io"),
+        (first.clone(), dir.path().to_owned(), "workspace_overlap"),
+        (first.clone(), dir.path().join("missing"), "invalid"),
         ("not-a-session".to_owned(), shared.clone(), "invalid"),
     ];
     for (member, root, code) in refused {
@@ -144,7 +144,16 @@ async fn failure_never_writes_shared_root() {
         let root = kernel.prepare_copy(member, &shared).await.unwrap();
         assert_eq!(root, copies.join(member).join("root"));
         assert_eq!(files(&root), original);
-        let addr = kernel.open(root.clone(), HostInjection::default()).await.unwrap();
+        let (addr, _) = kernel
+            .open_as(
+                uuid::Uuid::now_v7().to_string(),
+                root.clone(),
+                Some(&shared),
+                HostInjection::default(),
+                None,
+            )
+            .await
+            .unwrap();
         let events = kernel.subscribe(&addr, Cursor::Live).unwrap();
         kernel
             .dispatch(KernelCommand::Prompt {
@@ -357,6 +366,7 @@ async fn git_copies_and_session_worktrees_apply_fail_closed_and_clean_up() {
                 expected_meta_rev: 1,
                 title: None,
                 archived: Some(false),
+                cwd: None,
             },
         )
         .unwrap();

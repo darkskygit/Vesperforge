@@ -197,7 +197,7 @@ fn start_with_options(
         },
     ]);
     let kernel = SessionKernel::start(KernelConfig {
-        data_dir: dir.to_path_buf(),
+        data_dir: dir.join("data"),
         model: model.clone(),
         registry: Arc::new(registry),
         streams: None,
@@ -259,12 +259,12 @@ fn committed(env: &Envelope, kind: NodeKind, body: &str) -> Option<i64> {
 }
 
 fn sql_count(dir: &Path, sql: &str) -> i64 {
-    let conn = db::open(&dir.join("harness.sqlite")).unwrap();
+    let conn = db::open(&dir.join("data/harness.sqlite")).unwrap();
     conn.query_row(sql, [], |row| row.get(0)).unwrap()
 }
 
 fn sql_text(dir: &Path, sql: &str) -> String {
-    let conn = db::open(&dir.join("harness.sqlite")).unwrap();
+    let conn = db::open(&dir.join("data/harness.sqlite")).unwrap();
     conn.query_row(sql, [], |row| row.get(0)).unwrap()
 }
 
@@ -281,14 +281,14 @@ async fn replay_checks_generation_completeness_session_and_each_identity_compone
     );
     let addr = h
         .kernel
-        .open(dir.path().into(), HostInjection::default())
+        .open({ let p = dir.path().join("workspace"); std::fs::create_dir_all(&p).unwrap(); p }, HostInjection::default())
         .await
         .unwrap();
     h.kernel
-        .open(dir.path().into(), HostInjection::default())
+        .open({ let p = dir.path().join("workspace"); std::fs::create_dir_all(&p).unwrap(); p }, HostInjection::default())
         .await
         .unwrap();
-    let mut conn = db::open(&dir.path().join("harness.sqlite")).unwrap();
+    let mut conn = db::open(&dir.path().join("data/harness.sqlite")).unwrap();
     let tx = conn.transaction().unwrap();
     let mut parent = None;
     let mut tags = Vec::new();
@@ -449,7 +449,7 @@ async fn revert_and_fork_add_no_turn_no_tool_and_no_node() {
     let h = start(dir.path(), ToolDecision::Allow);
     let main = h
         .kernel
-        .open(dir.path().to_path_buf(), HostInjection::default())
+        .open({ let p = dir.path().join("workspace"); std::fs::create_dir_all(&p).unwrap(); p }, HostInjection::default())
         .await
         .unwrap();
     let mut events = h.kernel.subscribe(&main, Cursor::Live).unwrap();
@@ -545,7 +545,7 @@ async fn late_parallel_result_lands_on_old_branch_only() {
     let h = start(dir.path(), ToolDecision::Allow);
     let main = h
         .kernel
-        .open(dir.path().to_path_buf(), HostInjection::default())
+        .open({ let p = dir.path().join("workspace"); std::fs::create_dir_all(&p).unwrap(); p }, HostInjection::default())
         .await
         .unwrap();
     let mut main_events = h.kernel.subscribe(&main, Cursor::Live).unwrap();
@@ -639,7 +639,7 @@ async fn recovery_seals_dead_runs_marks_intent_unknown_and_spares_live_owner() {
     let live = start(dir.path(), ToolDecision::Allow);
     let main = live
         .kernel
-        .open(dir.path().to_path_buf(), HostInjection::default())
+        .open({ let p = dir.path().join("workspace"); std::fs::create_dir_all(&p).unwrap(); p }, HostInjection::default())
         .await
         .unwrap();
     let mut events = live.kernel.subscribe(&main, Cursor::Live).unwrap();
@@ -665,7 +665,7 @@ async fn recovery_seals_dead_runs_marks_intent_unknown_and_spares_live_owner() {
     }
     let (live_branch, draft_branch) = (branches[0].clone(), branches[1].clone());
 
-    let conn = db::open(&dir.path().join("harness.sqlite")).unwrap();
+    let conn = db::open(&dir.path().join("data/harness.sqlite")).unwrap();
     let session_id: i64 = conn
         .query_row(
             "SELECT id FROM session WHERE uid = ?1",
@@ -707,7 +707,7 @@ async fn recovery_seals_dead_runs_marks_intent_unknown_and_spares_live_owner() {
         rusqlite::params![session_id, live_branch, live.kernel.owner(), head, ""],
     )
     .unwrap();
-    std::fs::write(dir.path().join("locks/proc-deadbeef01.lock"), b"").unwrap();
+    std::fs::write(dir.path().join("data/locks/proc-deadbeef01.lock"), b"").unwrap();
     drop(conn);
 
     let second = start(dir.path(), ToolDecision::Allow);
@@ -738,10 +738,10 @@ async fn recovery_seals_dead_runs_marks_intent_unknown_and_spares_live_owner() {
         ),
         "unknown"
     );
-    assert!(!dir.path().join("locks/proc-deadbeef01.lock").exists());
+    assert!(!dir.path().join("data/locks/proc-deadbeef01.lock").exists());
     assert!(
         dir.path()
-            .join(format!("locks/proc-{}.lock", live.kernel.owner()))
+            .join(format!("data/locks/proc-{}.lock", live.kernel.owner()))
             .exists()
     );
 
@@ -791,7 +791,7 @@ async fn steer_is_idempotent_consumed_at_step_boundary_and_unapplied_on_cancel()
     let h = start(dir.path(), ToolDecision::Allow);
     let main = h
         .kernel
-        .open(dir.path().to_path_buf(), HostInjection::default())
+        .open({ let p = dir.path().join("workspace"); std::fs::create_dir_all(&p).unwrap(); p }, HostInjection::default())
         .await
         .unwrap();
     let mut events = h.kernel.subscribe(&main, Cursor::Live).unwrap();
@@ -921,7 +921,7 @@ async fn approval_waits_durably_and_resolves_once_by_fingerprint() {
     let h = start(dir.path(), ToolDecision::AskHuman);
     let main = h
         .kernel
-        .open(dir.path().to_path_buf(), HostInjection::default())
+        .open({ let p = dir.path().join("workspace"); std::fs::create_dir_all(&p).unwrap(); p }, HostInjection::default())
         .await
         .unwrap();
     let mut events = h.kernel.subscribe(&main, Cursor::Live).unwrap();
@@ -1012,7 +1012,7 @@ async fn progress_names_each_stage_the_kernel_saw_and_no_counts_it_was_not_told(
     let h = start(dir.path(), ToolDecision::Allow);
     let main = h
         .kernel
-        .open(dir.path().to_path_buf(), HostInjection::default())
+        .open({ let p = dir.path().join("workspace"); std::fs::create_dir_all(&p).unwrap(); p }, HostInjection::default())
         .await
         .unwrap();
     let mut events = h.kernel.subscribe(&main, Cursor::Live).unwrap();
@@ -1058,9 +1058,11 @@ async fn progress_names_each_stage_the_kernel_saw_and_no_counts_it_was_not_told(
 #[test]
 fn concurrent_immediate_writers_never_see_busy_and_one_active_run_per_branch() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("harness.sqlite");
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    let path = dir.path().join("data/harness.sqlite");
     let lock =
-        vf_harness::kernel::lock::ProcLock::acquire(&dir.path().join("locks"), "schema").unwrap();
+        vf_harness::kernel::lock::ProcLock::acquire(&dir.path().join("data/locks"), "schema")
+            .unwrap();
     db::ensure_schema(&mut db::open(&path).unwrap(), &lock).unwrap();
     let threads: Vec<_> = (0..8)
         .map(|t| {
@@ -1122,7 +1124,7 @@ async fn host_overlay_is_mounted_before_open_returns_and_rejects_shadowing() {
             item: Item::Tool(host_tool),
         }],
     };
-    let main = h.kernel.open(dir.path().to_path_buf(), host).await.unwrap();
+    let main = h.kernel.open({ let p = dir.path().join("workspace"); std::fs::create_dir_all(&p).unwrap(); p }, host).await.unwrap();
     let snap = h.kernel.snapshot(&main).unwrap();
     let config = snap.nodes.first().unwrap();
     assert_eq!(config.kind, NodeKind::Config);
@@ -1159,7 +1161,7 @@ async fn host_overlay_is_mounted_before_open_returns_and_rejects_shadowing() {
 
     let other = h
         .kernel
-        .open(dir.path().to_path_buf(), HostInjection::default())
+        .open({ let p = dir.path().join("workspace"); std::fs::create_dir_all(&p).unwrap(); p }, HostInjection::default())
         .await
         .unwrap();
     let mut other_events = h.kernel.subscribe(&other, Cursor::Live).unwrap();
@@ -1187,7 +1189,7 @@ async fn host_overlay_is_mounted_before_open_returns_and_rejects_shadowing() {
         }],
     };
     assert!(matches!(
-        h.kernel.open(dir.path().to_path_buf(), bad).await,
+        h.kernel.open({ let p = dir.path().join("workspace"); std::fs::create_dir_all(&p).unwrap(); p }, bad).await,
         Err(KernelError::Invalid(_))
     ));
     assert_eq!(
@@ -1236,7 +1238,7 @@ async fn resolve_from_another_process_is_refused() {
     let other = start(dir.path(), ToolDecision::AskHuman);
     let main = owner
         .kernel
-        .open(dir.path().to_path_buf(), HostInjection::default())
+        .open({ let p = dir.path().join("workspace"); std::fs::create_dir_all(&p).unwrap(); p }, HostInjection::default())
         .await
         .unwrap();
     let mut events = owner.kernel.subscribe(&main, Cursor::Live).unwrap();
@@ -1293,7 +1295,7 @@ async fn move_head_closes_a_parked_turn_and_frees_the_branch() {
     let h = start(dir.path(), ToolDecision::AskHuman);
     let main = h
         .kernel
-        .open(dir.path().to_path_buf(), HostInjection::default())
+        .open({ let p = dir.path().join("workspace"); std::fs::create_dir_all(&p).unwrap(); p }, HostInjection::default())
         .await
         .unwrap();
     let mut events = h.kernel.subscribe(&main, Cursor::Live).unwrap();
@@ -1389,7 +1391,7 @@ async fn move_head_fences_a_running_turn_and_keeps_its_late_result_off_the_branc
     let h = start(dir.path(), ToolDecision::Allow);
     let main = h
         .kernel
-        .open(dir.path().to_path_buf(), HostInjection::default())
+        .open({ let p = dir.path().join("workspace"); std::fs::create_dir_all(&p).unwrap(); p }, HostInjection::default())
         .await
         .unwrap();
     let mut events = h.kernel.subscribe(&main, Cursor::Live).unwrap();
@@ -1456,7 +1458,7 @@ async fn reused_op_id_with_another_request_conflicts_and_a_retry_is_idempotent()
     let h = start(dir.path(), ToolDecision::Allow);
     let main = h
         .kernel
-        .open(dir.path().to_path_buf(), HostInjection::default())
+        .open({ let p = dir.path().join("workspace"); std::fs::create_dir_all(&p).unwrap(); p }, HostInjection::default())
         .await
         .unwrap();
     let mut events = h.kernel.subscribe(&main, Cursor::Live).unwrap();
@@ -1517,7 +1519,7 @@ async fn snapshot_last_seq_resumes_the_stream_without_replaying_history() {
     let h = start(dir.path(), ToolDecision::Allow);
     let main = h
         .kernel
-        .open(dir.path().to_path_buf(), HostInjection::default())
+        .open({ let p = dir.path().join("workspace"); std::fs::create_dir_all(&p).unwrap(); p }, HostInjection::default())
         .await
         .unwrap();
     let mut events = h.kernel.subscribe(&main, Cursor::Live).unwrap();
@@ -1574,7 +1576,7 @@ async fn subscription_receives_commits_of_another_process() {
     let writer = start_with_options(dir.path(), ToolDecision::Allow, ScriptModel::default(), poll);
     let main = reader
         .kernel
-        .open(dir.path().to_path_buf(), HostInjection::default())
+        .open({ let p = dir.path().join("workspace"); std::fs::create_dir_all(&p).unwrap(); p }, HostInjection::default())
         .await
         .unwrap();
     let mut events = reader.kernel.subscribe(&main, Cursor::Live).unwrap();

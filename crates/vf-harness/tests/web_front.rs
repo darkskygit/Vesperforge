@@ -49,8 +49,10 @@ async fn web_front_serves_recovery_blobs_commands_and_events() {
     let registry = Arc::new(Registry::new(builtin::core_contributions(
         PermissionMode::Ask,
     )));
+    let ws = dir.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
     let kernel = SessionKernel::start(KernelConfig {
-        data_dir: dir.path().to_path_buf(),
+        data_dir: dir.path().join("data"),
         model: model.clone(),
         registry,
         streams: None,
@@ -155,7 +157,7 @@ async fn web_front_serves_recovery_blobs_commands_and_events() {
         &post_json(
             &client,
             format!("{base}/v1/sessions"),
-            json!({ "cwd": dir.path() }),
+            json!({ "cwd": ws }),
         )
         .await
         .text()
@@ -239,7 +241,7 @@ async fn web_front_serves_recovery_blobs_commands_and_events() {
     assert_eq!(web_snapshot(&client, &base, &addr).await, compacted);
 
     // A model that writes no usable note fails the handoff and changes nothing.
-    let echo_base = serve_router(router(web_kernel(dir.path(), Arc::new(Echo)))).await;
+    let echo_base = serve_router(router(web_kernel(&dir.path().join("data"), Arc::new(Echo)))).await;
     let refused = post_json(
         &client,
         format!("{echo_base}/v1/commands"),
@@ -256,8 +258,10 @@ async fn web_front_serves_recovery_blobs_commands_and_events() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn off_loopback_listener_needs_a_token_and_every_route_checks_it() {
     let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
     let kernel = SessionKernel::start(KernelConfig {
-        data_dir: dir.path().to_path_buf(),
+        data_dir: dir.path().join("data"),
         model: Arc::new(Echo),
         registry: Arc::new(Registry::new(Vec::new())),
         streams: None,
@@ -364,7 +368,7 @@ async fn off_loopback_listener_needs_a_token_and_every_route_checks_it() {
         .post(format!("{base}/v1/sessions"))
         .header("authorization", &bearer)
         .header("content-type", "application/json")
-        .body(json!({ "cwd": dir.path() }).to_string())
+        .body(json!({ "cwd": ws }).to_string())
         .send()
         .await
         .unwrap();
@@ -898,7 +902,8 @@ title = "Panel"
 spec = { slot = { slot = "sidebar_right" }, root = { kind = "text", value = "Fixed" } }
 "#;
     std::fs::write(&manifest, good.replace("title = \"Panel\"\n", "")).unwrap();
-    let kernel = web_kernel(data.path(), Arc::new(Echo));
+    let store = tempfile::tempdir().unwrap();
+    let kernel = web_kernel(store.path(), Arc::new(Echo));
     let addr = kernel
         .open(data.path().to_path_buf(), Default::default())
         .await
@@ -972,12 +977,13 @@ impl Model for RecordingModel {
 async fn http_restart_restores_the_system_prompt_without_appending_configuration() {
     let data = tempfile::tempdir().unwrap();
     let client = reqwest::Client::new();
+    let ws = tempfile::tempdir().unwrap();
     let original = serve_router(router(web_kernel(data.path(), Arc::new(Echo)))).await;
     let addr = json_response(
         post_json(
             &client,
             format!("{original}/v1/sessions"),
-            json!({"cwd": data.path(), "system_prompt": "Follow the fictional fixture."}),
+            json!({"cwd": ws.path(), "system_prompt": "Follow the fictional fixture."}),
         )
         .await,
     )
@@ -1386,7 +1392,8 @@ async fn browser_authentication_and_logout_preserve_listener_local_tickets() {
 #[tokio::test]
 async fn logout_capability_in_the_snapshot_depends_on_the_browser_lease() {
     let data = tempfile::tempdir().unwrap();
-    let kernel = web_kernel(data.path(), Arc::new(Echo));
+    let store = tempfile::tempdir().unwrap();
+    let kernel = web_kernel(store.path(), Arc::new(Echo));
     let addr = kernel
         .open(data.path().to_path_buf(), Default::default())
         .await
@@ -1447,7 +1454,8 @@ async fn logout_and_full_revocation_close_only_the_affected_event_streams() {
     use vf_harness_proto::tree::OpId;
 
     let data = tempfile::tempdir().unwrap();
-    let kernel = web_kernel(data.path(), Arc::new(Echo));
+    let store = tempfile::tempdir().unwrap();
+    let kernel = web_kernel(store.path(), Arc::new(Echo));
     let addr = kernel
         .open(data.path().to_path_buf(), Default::default())
         .await
@@ -1726,7 +1734,8 @@ async fn logout_and_full_revocation_close_only_the_affected_event_streams() {
 #[tokio::test]
 async fn host_command_validation_and_replay_use_the_original_revision_and_input() {
     let data = tempfile::tempdir().unwrap();
-    let kernel = web_kernel(data.path(), Arc::new(Echo));
+    let store = tempfile::tempdir().unwrap();
+    let kernel = web_kernel(store.path(), Arc::new(Echo));
     let addr = kernel
         .open(data.path().to_path_buf(), Default::default())
         .await

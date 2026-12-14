@@ -249,7 +249,7 @@ fn open(dir: &Path, script: &Arc<Script>) -> SessionKernel {
         items.push(contribution(Item::Hook(script.clone())));
     }
     SessionKernel::start(KernelConfig {
-        data_dir: dir.into(),
+        data_dir: dir.join("data"),
         model: script.clone(),
         registry: Arc::new(Registry::new(items)),
         streams: None,
@@ -284,9 +284,11 @@ impl Turn {
     async fn start(dir: &Path, vote: ToolDecision, depth: u8, mode: Mode) -> Self {
         let script = Arc::new(Script::new(vote, depth, mode));
         let kernel = open(dir, &script);
+        let ws = dir.join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
         let addr = kernel
             .open(
-                dir.into(),
+                ws,
                 HostInjection {
                     contributions: vec![contribution(Item::Guard(script.clone()))],
                     ..HostInjection::default()
@@ -630,7 +632,7 @@ fn forwarded_updates(dir: &Path) -> i64 {
 }
 
 fn count(dir: &Path, sql: &str) -> i64 {
-    db::open(&dir.join("harness.sqlite"))
+    db::open(&dir.join("data/harness.sqlite"))
         .unwrap()
         .query_row(sql, [], |row| row.get(0))
         .unwrap()
@@ -1129,8 +1131,10 @@ async fn mixed_host_injection_passes_only_guards_to_children_and_grandchildren()
         // The core driver can delegate again. Losing the session guard
         // would let the global policy approve the leaf tool.
         let core = Arc::new(Script::new(ToolDecision::Allow, depth, Mode::Normal));
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
         let kernel = SessionKernel::start(KernelConfig {
-            data_dir: dir.path().into(),
+            data_dir: dir.path().join("data"),
             model: core.clone(),
             registry: Arc::new(Registry::new(vec![
                 Contribution {
@@ -1146,7 +1150,7 @@ async fn mixed_host_injection_passes_only_guards_to_children_and_grandchildren()
         .unwrap();
         let addr = kernel
             .open(
-                dir.path().into(),
+                ws,
                 HostInjection {
                     contributions: vec![
                         contribution(Item::Driver(host.clone())),

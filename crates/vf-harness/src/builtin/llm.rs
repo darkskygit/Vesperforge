@@ -3,7 +3,7 @@
 //! `llm_adapter` builds the request and parses the stream. This module only moves bytes, so a
 //! cancelled run drops the response future and the connection closes at once.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use llm_adapter::backend::{
@@ -27,8 +27,9 @@ use crate::kernel::Secret;
 use crate::kernel::model::usage::uncached_prompt_tokens;
 use crate::kernel::model::{
     CacheProbe, CacheProbeStatus, Delta, Effort, Message, Model, ModelCatalog, ModelError,
-    ModelIdentity, ModelMetadata, ModelRequest, ModelSelection, ModelTurn, ModelWindows, Progress,
-    TitleGenerator, TitleInput, ToolCallReq, Usage, ResidencyOutcome, title_messages,
+    ModelIdentity, ModelMetadata, ModelOption, ModelRequest, ModelSelection, ModelTurn,
+    ModelWindows, Progress, ResidencyOutcome, TitleGenerator, TitleInput, ToolCallReq, Usage,
+    is_public_model_id, title_messages,
 };
 
 /// Stream event in which `vesperforge-serve` reports the stage of a response.
@@ -56,9 +57,18 @@ impl AdapterModel {
         api_key: Secret,
         client: reqwest::Client,
     ) -> Result<Self, &'static str> {
-        let probe = backend_config(&base_url, "");
-        let catalog =
-            ModelCatalog::new(models, |model| encodable_efforts(&probe, protocol, model))?;
+        let catalog = if models.is_empty() {
+            if !matches!(
+                protocol,
+                ChatProtocol::OpenaiResponses | ChatProtocol::OpenaiChatCompletions
+            ) {
+                return Err("--model is required for anthropic and gemini protocols");
+            }
+            ModelCatalog::dynamic()
+        } else {
+            let probe = backend_config(&base_url, "");
+            ModelCatalog::new(models, |model| encodable_efforts(&probe, protocol, model))?
+        };
         let provider = identity_hash("endpoint", base_url.as_bytes());
         Ok(Self {
             protocol,
@@ -90,9 +100,30 @@ impl AdapterModel {
         }
     }
 
-    async fn fetch_model_list(&self) -> Option<Value> {
-        self.get_json(&format!("{}/models", self.base_url.trim_end_matches('/')))
+    async fn fetch_model_list_result(&self) -> Result<Value, String> {
+        let url = format!("{}/models", self.base_url.trim_end_matches('/'));
+        let mut request = self.client.get(&url).timeout(Duration::from_secs(5));
+        let token = self.api_key.expose();
+        if !token.is_empty() {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.map_err(|err| {
+            if err.is_timeout() {
+                "timed out waiting for the model endpoint".to_owned()
+            } else {
+                "could not reach the model endpoint".to_owned()
+            }
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("model endpoint returned HTTP {}", status.as_u16()));
+        }
+        let body = response
+            .bytes()
             .await
+            .map_err(|_| "could not read the model list response".to_owned())?;
+        serde_json::from_slice(&body)
+            .map_err(|_| "model endpoint returned an invalid model list".to_owned())
     }
 
     async fn probe(&self, req: ModelRequest) -> CacheProbe {
@@ -103,10 +134,13 @@ impl AdapterModel {
                 return CacheProbe::unknown();
             }
         };
-        let selected = req
+        let Some(selected) = req
             .selection
             .clone()
-            .unwrap_or_else(|| self.catalog.default_selection());
+            .or_else(|| self.catalog.default_selection())
+        else {
+            return CacheProbe::unknown();
+        };
         let Ok(http) = self.encode(&req, &selected) else {
             return CacheProbe::unknown();
         };
@@ -318,10 +352,16 @@ impl AdapterModel {
         req: ModelRequest,
         sink: &(dyn Fn(Delta) + Send + Sync),
     ) -> Result<ModelTurn, ModelError> {
-        let selected = req
+        let Some(selected) = req
             .selection
             .clone()
-            .unwrap_or_else(|| self.catalog.default_selection());
+            .or_else(|| self.catalog.default_selection())
+        else {
+            return Err(ModelError {
+                kind: "config".to_owned(),
+                message: "The model endpoint lists no models".to_owned(),
+            });
+        };
         let http = self.encode(&req, &selected)?;
         let HttpBody::Json(body) = &http.body else {
             return Err(ModelError {
@@ -576,6 +616,24 @@ fn percent(value: &Value) -> Option<f32> {
         .map(|pct| pct as f32)
 }
 
+fn parse_model_status(entry: &Value) -> ModelStatus {
+    ModelStatus {
+        state: entry["state"].as_str().and_then(ModelState::parse),
+        residency_tier: entry["residency_tier"].as_str().map(str::to_owned),
+        pinned: entry["pinned"].as_bool(),
+        resident_wired_bytes: entry["resident_wired_bytes"].as_u64(),
+        active_lanes: entry["active_lanes"].as_u64(),
+        load_progress_pct: load_percent(entry),
+        input_modalities: entry["input_modalities"].as_array().map(|kinds| {
+            kinds
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        }),
+    }
+}
+
 /// Reads the windows and runtime status of the catalog models from a `/models` list. A field the
 /// server did not send stays `None`. `None` when the list has no `data` array.
 fn catalog_metadata(catalog: &ModelCatalog, list: &Value) -> Option<ModelMetadata> {
@@ -595,29 +653,25 @@ fn catalog_metadata(catalog: &ModelCatalog, list: &Value) -> Option<ModelMetadat
         .iter()
         .filter_map(|option| {
             let entry = entries.get(option.id.as_str())?;
-            let status = ModelStatus {
-                state: entry["state"].as_str().and_then(ModelState::parse),
-                residency_tier: entry["residency_tier"].as_str().map(str::to_owned),
-                pinned: entry["pinned"].as_bool(),
-                resident_wired_bytes: entry["resident_wired_bytes"].as_u64(),
-                active_lanes: entry["active_lanes"].as_u64(),
-                load_progress_pct: load_percent(entry),
-                input_modalities: entry["input_modalities"].as_array().map(|kinds| {
-                    kinds
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                }),
-            };
+            let status = parse_model_status(entry);
             (!status.is_empty()).then(|| (option.id.clone(), status))
         })
         .collect();
+    let models_dir = list["models_dir"]
+        .as_str()
+        .filter(|dir| !dir.is_empty())
+        .map(str::to_owned);
+    let config_path = list["config_path"]
+        .as_str()
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned);
     Some(ModelMetadata {
         windows,
         status: ModelCatalogStatus {
             models,
             wired_limit_bytes: list["wired_limit_bytes"].as_u64().filter(|&bytes| bytes > 0),
+            models_dir,
+            config_path,
         },
     })
 }
@@ -1143,19 +1197,53 @@ impl Model for AdapterModel {
     }
 
     fn model_metadata(&self) -> BoxFuture<'_, Option<ModelMetadata>> {
+        Box::pin(async { self.model_metadata_result().await.ok() })
+    }
+
+    fn model_metadata_result(&self) -> BoxFuture<'_, Result<ModelMetadata, String>> {
         Box::pin(async {
             if !matches!(
                 self.protocol,
                 ChatProtocol::OpenaiResponses | ChatProtocol::OpenaiChatCompletions
-            ) || self.catalog.options().is_empty()
+            ) || (!self.catalog.is_dynamic() && !self.catalog.is_public())
             {
-                return Some(ModelMetadata {
+                return Ok(ModelMetadata {
                     windows: self.catalog.model_windows(|_| None),
                     status: ModelCatalogStatus::default(),
                 });
             }
-            let list = self.fetch_model_list().await?;
-            Some(catalog_metadata(&self.catalog, &list)?)
+            let list = self.fetch_model_list_result().await?;
+            let data = list["data"]
+                .as_array()
+                .ok_or_else(|| "model endpoint returned an invalid model list".to_owned())?;
+            if self.catalog.is_dynamic() {
+                let probe = backend_config(&self.base_url, "");
+                let mut seen = HashSet::new();
+                let mut options = Vec::new();
+                for entry in data {
+                    let Some(id) = entry["id"].as_str() else {
+                        continue;
+                    };
+                    if !is_public_model_id(id) || !seen.insert(id.to_owned()) {
+                        continue;
+                    }
+                    let status = parse_model_status(entry);
+                    let efforts = encodable_efforts(&probe, self.protocol, id);
+                    options.push(ModelOption {
+                        id: id.to_owned(),
+                        efforts,
+                        status,
+                    });
+                }
+                let default_id = options
+                    .iter()
+                    .find(|option| option.status.state == Some(ModelState::Loaded))
+                    .or_else(|| options.first())
+                    .map(|option| option.id.clone());
+                self.catalog.update_dynamic(options, default_id);
+            }
+            catalog_metadata(&self.catalog, &list)
+                .ok_or_else(|| "model endpoint returned an invalid model list".to_owned())
         })
     }
 
@@ -1185,6 +1273,37 @@ impl Model for AdapterModel {
 
     fn evict<'a>(&'a self, model: &'a str) -> BoxFuture<'a, ResidencyOutcome> {
         Box::pin(self.evict_model(model))
+    }
+
+    fn endpoint_display(&self) -> Option<String> {
+        let Ok(mut url) = reqwest::Url::parse(&self.base_url) else {
+            return Some(
+                self.base_url
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or(&self.base_url)
+                    .to_owned(),
+            );
+        };
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        url.set_query(None);
+        url.set_fragment(None);
+        Some(url.to_string().trim_end_matches('/').to_owned())
+    }
+
+    fn is_loopback_endpoint(&self) -> bool {
+        let Ok(url) = reqwest::Url::parse(&self.base_url) else {
+            return false;
+        };
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        bare.eq_ignore_ascii_case("localhost")
+            || bare
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
     }
 }
 
@@ -1342,7 +1461,7 @@ mod tests {
             .unwrap();
             let request = title_request(None, &input);
             let http = adapter
-                .encode(&request, &adapter.catalog.default_selection())
+                .encode(&request, &adapter.catalog.default_selection().unwrap())
                 .unwrap();
             let HttpBody::Json(body) = &http.body else {
                 panic!("a title request is JSON");
@@ -1474,7 +1593,7 @@ mod tests {
             reqwest::Client::new(),
         )
         .unwrap();
-        let selected = model.catalog.default_selection();
+        let selected = model.catalog.default_selection().unwrap();
         let assistant = |opaque: Option<Vec<u8>>| ModelRequest {
             selection: None,
             messages: vec![Message::Assistant {
@@ -1612,7 +1731,7 @@ mod tests {
                 disable_tool_calls: false,
                 ephemeral_store: false,
             },
-            &model.catalog.default_selection(),
+            &model.catalog.default_selection().unwrap(),
         );
         let source = |mime: &str| CoreContent::Image {
             source: json!({ "data": "Zm9v", "media_type": mime }),
@@ -1804,7 +1923,7 @@ mod tests {
                 reqwest::Client::new(),
             )
             .unwrap();
-            let selected = adapter.catalog.default_selection();
+            let selected = adapter.catalog.default_selection().unwrap();
             let http = adapter.encode(&req, &selected).unwrap();
             assert_eq!(
                 http.headers

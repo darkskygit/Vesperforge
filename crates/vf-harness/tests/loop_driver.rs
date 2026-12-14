@@ -243,8 +243,10 @@ impl Fixture {
             log_poll: None,
         })
         .unwrap();
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
         let addr = kernel
-            .open(dir.path().canonicalize().unwrap(), HostInjection::default())
+            .open(ws.canonicalize().unwrap(), HostInjection::default())
             .await
             .unwrap();
         let events = kernel.subscribe(&addr, Cursor::Live).unwrap();

@@ -840,6 +840,7 @@ async fn start_member_copy_isolates_workspace_and_exports_patch() {
                 expected_meta_rev: 0,
                 title: Some("Alpha Team".to_owned()),
                 archived: None,
+                cwd: None,
             },
         )
         .unwrap();
