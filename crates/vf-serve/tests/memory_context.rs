@@ -196,14 +196,14 @@ mod admission {
     const RESERVE: u64 = 64 * MIB;
     const LANE: Memory = Memory { wired: 4 * MIB, peak: 4 * MIB };
 
-    fn spec() -> ModelSpec {
+    fn spec(id: &str) -> ModelSpec {
         ModelSpec {
-            id: "model".into(),
+            id: id.into(),
             kind: ModelKind::Text,
             family: "mock".into(),
-            path: PathBuf::from("/virtual/model"),
+            path: PathBuf::from(format!("/virtual/{id}")),
             max_position_embeddings: 4096,
-            weights_digest: "digest-model".into(),
+            weights_digest: format!("digest-{id}"),
             disk_fingerprint: None,
             precision: PrecisionMode::Auto,
             convert_target: "auto".into(),
@@ -231,8 +231,9 @@ mod admission {
         }
     }
 
-    /// A loaded model and `queued` requests that wait for host memory.
-    fn engine(queued: usize) -> AdmissionEngine {
+    /// A loaded model with no running lane and `queued` requests that wait for host memory,
+    /// beside loaded idle models without requests.
+    fn engine_with_idle(queued: usize, idle: &[&str]) -> AdmissionEngine {
         let budget = DualGateBudget {
             metal_cap_bytes: 1 << 40,
             policy_cap_bytes: 1 << 40,
@@ -240,21 +241,36 @@ mod admission {
             max_active_lanes: 8,
         };
         let config = AdmissionConfig { budget, max_queued: 16, max_queue_bytes: 1 << 20, max_stall_ms: 60_000 };
-        let mut engine = AdmissionEngine::new(config, ModelRegistry::new(vec![spec()]).unwrap()).unwrap();
+        let mut engine = AdmissionEngine::new(config, ModelRegistry::new(
+            std::iter::once("model").chain(idle.iter().copied()).map(spec).collect(),
+        )
+        .unwrap()).unwrap();
         let request = |at| QueueRequest { model_id: "model".into(), lane_memory: LANE, payload_bytes: 64, enqueued_at_ms: at };
         let (_, actions) = engine.enqueue(request(0), 0, 1 << 40).unwrap();
         let (generation, op_id) = actions.iter().find_map(|action| match action {
             Action::StartLoad { generation, op_id, .. } => Some((*generation, *op_id)),
             _ => None,
         }).unwrap();
-        let (loaded, _) = engine.on_load_complete("model", generation, op_id, 8 * MIB, 8 * MIB, 1, 1, 1 << 40);
+        let (loaded, actions) = engine.on_load_complete("model", generation, op_id, 8 * MIB, 8 * MIB, 1, 1, 1 << 40);
         assert!(loaded);
+        let grant_id = actions.iter().find_map(|action| match action {
+            Action::Admit(grant) => Some(grant.grant_id),
+            _ => None,
+        }).unwrap();
+        assert!(engine.release_grant(grant_id, 1, 1, RESERVE).is_empty());
         // No memory store lives yet, so these wait for host memory.
         for at in 0..queued {
             let (_, actions) = engine.enqueue(request(2 + at as u64), 2, RESERVE).unwrap();
             assert!(!actions.iter().any(|action| matches!(action, Action::Admit(_))));
         }
+        for id in idle {
+            engine.mark_preloaded(id, 8 * MIB, 8 * MIB, 1, 0, 0).unwrap();
+        }
         engine
+    }
+
+    fn engine(queued: usize) -> AdmissionEngine {
+        engine_with_idle(queued, &[])
     }
 
     fn fill(store: &MemoryStore, records: &[usize]) {
@@ -296,5 +312,32 @@ mod admission {
         let actions = engine.tick(10, RESERVE, 0);
         assert_eq!(admitted(&actions), 2);
         assert_eq!(store.stats().records, 0);
+    }
+
+    #[test]
+    fn os_pressure_never_evicts_a_loaded_model_with_queued_requests() {
+        let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        // (host memory below the reserve, loaded idle models without requests, models evicted)
+        let cases: [(u64, &[&str], &[&str]); 4] = [
+            (0, &[], &[]),
+            (4 * MIB, &[], &[]),
+            (0, &["idle"], &["idle"]),
+            (4 * MIB, &["idle"], &["idle"]),
+        ];
+        for (deficit, idle, expected) in cases {
+            let mut engine = engine_with_idle(1, idle);
+            let actions = engine.tick(10, RESERVE - deficit, 2);
+            memory::set_paused_all(false);
+            let evicted: Vec<&str> = actions
+                .iter()
+                .filter_map(|action| match action {
+                    Action::EvictL2 { model_id, .. } => Some(model_id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(evicted, expected, "deficit {deficit}, idle {idle:?}: {actions:?}");
+            let queued = engine.snapshots().into_iter().find(|snapshot| snapshot.id == "model").unwrap();
+            assert_eq!((queued.state.as_str(), queued.queued_requests), ("loaded", 1), "{actions:?}");
+        }
     }
 }

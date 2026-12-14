@@ -1658,6 +1658,9 @@ impl AdmissionEngine {
                     && (resident_wired > 0 || resident_peak > 0)
                     && slot.is_idle()
                     && !slot.spec.pinned
+                    // A model with queued requests loads again on the next admission pass, so
+                    // evicting it frees nothing and only stalls its queue.
+                    && self.queues.get(id).is_none_or(VecDeque::is_empty)
                 {
                     Some((id, slot.last_used_ms, resident_peak))
                 } else {
