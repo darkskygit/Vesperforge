@@ -1463,7 +1463,7 @@ void ernie55_forward(Session& state, std::span<const uint32_t> ids, const int32_
                                         (precision::current().plan & precision::c_ernie55_prefill) == 0)
         : ernie55::forward_prefill(model, *state.ernie55, tokens,
                                   plan & ~precision::c_ernie55_prefill, false,
-                                  !(plan & precision::c_ernie55_prefill));
+                                  !(plan & precision::c_ernie55_prefill), seed != nullptr);
     if (seed) *seed = read_scores(scores, logits);
 }
 
@@ -2558,7 +2558,8 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
             const std::span<const uint32_t> ids{segment.tokens, segment.rows};
             ernie55_validate(*state, ids, segment.positions, 3);
             tokens.emplace_back(ids.begin(), ids.end());
-            lanes.push_back({&*state->ernie55, tokens.back()});
+            const bool want_readout = (segment.flags & vf_cohort_emit_seed) != 0;
+            lanes.push_back({&*state->ernie55, tokens.back(), want_readout});
         }
         const auto logits = ernie55::forward_prefill_cohort(*model.ernie55, lanes,
             plan & ~precision::c_ernie55_prefill, false, !(plan & precision::c_ernie55_prefill));

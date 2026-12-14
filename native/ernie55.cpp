@@ -548,7 +548,7 @@ Array run_prefill_cohort(const Ernie55Model& model, std::span<const PrefillLane>
             if (offset >= lane.tokens.size()) continue;
             const size_t count = std::min(per_lane, lane.tokens.size() - offset);
             more |= offset + count < lane.tokens.size();
-            chunk.push_back({lane.session, lane.tokens.subspan(offset, count)});
+            chunk.push_back({lane.session, lane.tokens.subspan(offset, count), lane.want_readout});
             active.push_back(i);
         }
         const auto logits = run_chunk(model, chunk, full_logits, exact_prefill, draft_exact_lanes);
@@ -557,7 +557,8 @@ Array run_prefill_cohort(const Ernie55Model& model, std::span<const PrefillLane>
         for (size_t i = 0; i < chunk.size(); ++i) {
             const int count = full_logits ? static_cast<int>(chunk[i].tokens.size()) : 1;
             const auto lane_index = active[i];
-            if (full_logits || offset + chunk[i].tokens.size() == lanes[lane_index].tokens.size()) {
+            if (full_logits || (lanes[lane_index].want_readout &&
+                                offset + chunk[i].tokens.size() == lanes[lane_index].tokens.size())) {
                 auto scores = mx::slice(logits, {start, 0}, {start + count, model.config.vocab_size});
                 outputs[lane_index].push_back(scores);
                 roots.push_back(scores);
@@ -571,8 +572,17 @@ Array run_prefill_cohort(const Ernie55Model& model, std::span<const PrefillLane>
         }
         mx::eval(roots);
     }
+    const bool any_output = std::any_of(
+        outputs.begin(), outputs.end(), [](const auto& lane) { return !lane.empty(); });
+    if (!any_output) {
+        return mx::zeros({0, model.config.vocab_size}, mx::float32);
+    }
     std::vector<Array> result;
-    for (const auto& lane : outputs) result.push_back(join(lane));
+    result.reserve(outputs.size());
+    Array zero_row = mx::zeros({1, model.config.vocab_size}, mx::float32);
+    for (const auto& lane : outputs) {
+        result.push_back(lane.empty() ? zero_row : join(lane));
+    }
     return join(result);
 }
 
@@ -585,8 +595,8 @@ Array forward_prefill_cohort(const Ernie55Model& model, std::span<const PrefillL
 
 Array forward_prefill(const Ernie55Model& model, Ernie55Session& session,
                       std::span<const int32_t> tokens, precision::Plan plan, bool full_logits,
-                      bool exact_prefill) {
-    const PrefillLane lane{&session, tokens};
+                      bool exact_prefill, bool want_readout) {
+    const PrefillLane lane{&session, tokens, want_readout};
     return forward_prefill_cohort(model, {&lane, 1}, plan, full_logits, exact_prefill);
 }
 

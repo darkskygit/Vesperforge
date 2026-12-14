@@ -82,11 +82,13 @@ struct Ernie55Session {
 struct PrefillLane {
     Ernie55Session* session;
     std::span<const int32_t> tokens;
+    bool want_readout = true;
 };
 
 Array forward_prefill(const Ernie55Model& model, Ernie55Session& session,
                       std::span<const int32_t> tokens, precision::Plan plan = precision::exact,
-                      bool full_logits = false, bool exact_prefill = false);
+                      bool full_logits = false, bool exact_prefill = false,
+                      bool want_readout = true);
 Array forward_prefill_cohort(const Ernie55Model& model, std::span<const PrefillLane> lanes,
                              precision::Plan plan = precision::exact, bool full_logits = false,
                              bool exact_prefill = false);

@@ -560,6 +560,47 @@ void test_small_batch_async_eval_parity() {
     for (const auto& r : roots) check(r.is_available(), "no dangling lazy graph after async_eval decode");
 }
 
+void test_want_readout_parity() {
+    auto model = fixture(false, 1200, 10);
+    std::array<int32_t, 20> p0{};
+    std::array<int32_t, 20> p1{};
+    for (size_t i = 0; i < 20; ++i) {
+        p0[i] = static_cast<int32_t>((3 * i + 1) % model.config.vocab_size);
+        p1[i] = static_cast<int32_t>((7 * i + 2) % model.config.vocab_size);
+    }
+    const std::span<const int32_t> s0 = p0;
+    const std::span<const int32_t> s1 = p1;
+
+    // 1. Single-lane want_readout = false returns 0 rows and keeps state 0-ULP identical.
+    Ernie55Session ref0(model);
+    (void)forward_prefill(model, ref0, s0.first(16), vf::precision::exact, false, true, true);
+    auto ref0_cont = forward_prefill(model, ref0, s0.subspan(16, 4), vf::precision::exact, false, true, true);
+
+    Ernie55Session skip0(model);
+    auto empty0 = forward_prefill(model, skip0, s0.first(16), vf::precision::exact, false, true, false);
+    check(empty0.shape(0) == 0, "single-lane want_readout=false must return 0 rows");
+    auto got0_cont = forward_prefill(model, skip0, s0.subspan(16, 4), vf::precision::exact, false, true, true);
+    identical(got0_cont, ref0_cont, "ernie55 single-lane want_readout=false continuation 0-ULP");
+
+    // 2. Cohort: all want_readout=false returns 0 rows.
+    Ernie55Session all_a(model), all_b(model);
+    std::array<PrefillLane, 2> all_skip{{{&all_a, s0.first(16), false}, {&all_b, s1.first(16), false}}};
+    auto all_empty = forward_prefill_cohort(model, all_skip, vf::precision::exact, false, true);
+    check(all_empty.shape(0) == 0, "all-skip cohort must return 0 rows");
+
+    // 3. Cohort: mixed {false, true} returns 2 rows with lane 1 matching ref 0-ULP and lane 0 state intact.
+    Ernie55Session ref1(model);
+    auto ref1_logits = forward_prefill(model, ref1, s1.first(16), vf::precision::exact, false, true, true);
+
+    Ernie55Session mix_a(model), mix_b(model);
+    std::array<PrefillLane, 2> mixed{{{&mix_a, s0.first(16), false}, {&mix_b, s1.first(16), true}}};
+    auto mixed_logits = forward_prefill_cohort(model, mixed, vf::precision::exact, false, true);
+    check(mixed_logits.shape(0) == 2, "mixed cohort must keep lane-indexed rows");
+    identical(slice(mixed_logits, 1, 2), ref1_logits, "mixed cohort emitted lane 0-ULP");
+    auto mix_a_cont = forward_prefill(model, mix_a, s0.subspan(16, 4), vf::precision::exact, false, true, true);
+    identical(mix_a_cont, ref0_cont, "mixed cohort skipped lane continuation 0-ULP");
+}
+
 }  // namespace
 
 int main() {
@@ -569,6 +610,7 @@ int main() {
         test_nax_prefill_parity();
         test_dspark_end_to_end();
         test_small_batch_async_eval_parity();
+        test_want_readout_parity();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "ERNIE 5.5 trunk test failed: " << error.what() << '\n';

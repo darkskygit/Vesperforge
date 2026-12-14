@@ -1018,6 +1018,108 @@ void test_inkling2() {
     std::printf("PASS inkling2 (dspark on/off, tail, wrapped-swa, rejections + abort + cross-format)\n");
 }
 
+void test_fastpath_byte_parity() {
+    using namespace vf::snapshot;
+    namespace qsa = vf::qsa_paged;
+
+    // 1. readable() fastpath (available + row_contiguous), non-contiguous fallback, and async_eval.
+    Array base = mx::reshape(mx::arange(0, 2 * 512 * 32, mx::float32), {2, 512, 32});
+    Array hot = mx::astype(base, mx::bfloat16);
+    mx::eval(hot);
+    require(hot.is_available() && hot.flags().row_contiguous, "hot must be available and contiguous");
+    Array got_hot = readable(hot);
+    require(got_hot.data<uint8_t>() == hot.data<uint8_t>(), "readable fastpath must avoid copy");
+
+    Array transposed = mx::transpose(hot, {1, 0, 2});
+    mx::eval(transposed);
+    require(!transposed.flags().row_contiguous, "transposed must be non-contiguous");
+    Array got_t = readable(transposed);
+    Array ref_t = mx::contiguous(transposed);
+    mx::eval(ref_t);
+    require(got_t.flags().row_contiguous && got_t.nbytes() == ref_t.nbytes() &&
+                std::memcmp(got_t.data<uint8_t>(), ref_t.data<uint8_t>(), ref_t.nbytes()) == 0,
+            "readable non-contiguous fallback must match contiguous+eval bytes");
+
+    // Trigger async_eval and immediately export via readable() and Writer::array().
+    Array async_src = mx::astype(
+        mx::matmul(mx::ones({256, 256}, mx::float32), mx::full({256, 256}, 0.25f, mx::float32)),
+        mx::bfloat16);
+    mx::async_eval(async_src);
+    Writer async_w;
+    async_w.array(async_src);
+    Array async_ref = mx::contiguous(async_src);
+    mx::eval(async_ref);
+    Writer ref_w;
+    ref_w.header(async_ref.dtype(), async_ref.shape());
+    ref_w.bytes(async_ref.data<uint8_t>(), async_ref.nbytes());
+    require(async_w.data() == ref_w.data(), "async_eval anchor export must match contiguous+eval byte-for-byte");
+
+    // 2. block_record() byte-for-byte parity vs legacy (contiguous+eval + resize + read_cell).
+    Array k_raw = mx::astype(
+        mx::reshape(mx::arange(0, qsa::heads * 512 * qsa::dim, mx::float32), {qsa::heads, 512, qsa::dim}) * 0.01f,
+        mx::bfloat16);
+    Array v_raw = mx::astype(
+        mx::reshape(mx::arange(0, qsa::heads * 512 * qsa::dim, mx::float32), {qsa::heads, 512, qsa::dim}) * -0.02f,
+        mx::bfloat16);
+    mx::async_eval({k_raw, v_raw});
+    // Batch-eval then readable, matching export_session fastpath.
+    std::vector<Array> roots;
+    if (!k_raw.is_available()) roots.push_back(k_raw);
+    if (!v_raw.is_available()) roots.push_back(v_raw);
+    if (!roots.empty()) mx::eval(roots);
+    Array k_ready = readable(k_raw);
+    Array v_ready = readable(v_raw);
+
+    std::vector<std::optional<Collected>> fields;
+    fields.push_back(Collected{got_hot, 1, RowMap{1, 0}});
+    fields.emplace_back();
+    std::vector<ColdExport> cold{{nullptr, k_ready, v_ready}};
+    const auto fast_bytes = block_record(fields, 512, cold);
+
+    // Reference legacy serializer (unconditional contiguous+eval + resize + qsa_paged::read_cell).
+    Writer legacy;
+    legacy.put<uint32_t>(block_magic);
+    legacy.put<uint32_t>(version);
+    legacy.put<uint64_t>(512);
+    const uint32_t cells = static_cast<uint32_t>(cold.size() * qsa::pages_per_block);
+    legacy.put<uint32_t>(0);
+    legacy.put<uint32_t>(cells);
+    for (const auto& field : fields) {
+        legacy.put<uint8_t>(field ? 1 : 0);
+        if (!field) continue;
+        Array st = mx::contiguous(field->storage);
+        mx::eval(st);
+        const int first = field->map.rows(512 - block_tokens);
+        const int last = field->map.rows(512);
+        auto shape = st.shape();
+        const int cap = shape[field->axis];
+        shape[field->axis] = last - first;
+        legacy.header(st.dtype(), shape);
+        const auto [outer, inner] = split(shape, field->axis);
+        const size_t rb = inner * st.dtype().size();
+        const auto* base_p = st.data<uint8_t>();
+        for (size_t o = 0; o < outer; ++o) {
+            legacy.bytes(base_p + (o * cap + first) * rb, (last - first) * rb);
+        }
+    }
+    const size_t padded = (legacy.data().size() + hot_alignment - 1) / hot_alignment * hot_alignment;
+    const auto hot_bytes = static_cast<uint32_t>(padded);
+    legacy.data().resize(padded + size_t(cells) * qsa::cell_bytes);
+    std::memcpy(legacy.data().data() + 2 * sizeof(uint32_t) + sizeof(uint64_t), &hot_bytes, sizeof(hot_bytes));
+    Array k_leg = mx::contiguous(k_raw);
+    Array v_leg = mx::contiguous(v_raw);
+    mx::eval({k_leg, v_leg});
+    auto* cell_ptr = legacy.data().data() + padded;
+    const int first_page = static_cast<int>(512 - block_tokens) / qsa::page_rows;
+    for (int i = 0; i < qsa::pages_per_block; ++i) {
+        qsa::read_cell(k_leg, v_leg, (first_page + i) * qsa::page_rows, cell_ptr);
+        cell_ptr += qsa::cell_bytes;
+    }
+
+    require(fast_bytes == legacy.data(), "fastpath block_record must match legacy serializer byte-for-byte");
+    std::printf("PASS fastpath (readable, async_eval, reserve + zero-fill-free cold cells)\n");
+}
+
 }  // namespace snapshot_test
 
 int main(int argc, char** argv) {
@@ -1081,6 +1183,9 @@ int main(int argc, char** argv) {
         }
         if (wanted("inkling2")) {
             test_inkling2();
+        }
+        if (wanted("fastpath")) {
+            test_fastpath_byte_parity();
         }
         std::printf("ALL PASSED\n");
         return 0;

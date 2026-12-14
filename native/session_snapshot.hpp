@@ -208,6 +208,9 @@ inline std::pair<size_t, size_t> split(const mx::Shape& shape, int axis) {
 
 // An evaluated row-contiguous array, so its rows can be read through its data pointer.
 inline Array readable(const Array& value) {
+    if (value.is_available() && value.flags().row_contiguous) {
+        return value;
+    }
     auto out = mx::contiguous(value);
     mx::eval(out);
     if (!out.flags().row_contiguous) {
@@ -245,6 +248,8 @@ public:
         const auto* bytes = reinterpret_cast<const uint8_t*>(&value);
         out_.insert(out_.end(), bytes, bytes + sizeof(T));
     }
+
+    void reserve(size_t capacity) { out_.reserve(capacity); }
 
     void bytes(const uint8_t* data, size_t size) { out_.insert(out_.end(), data, data + size); }
 
@@ -564,11 +569,35 @@ struct ColdExport {
 inline std::vector<uint8_t> block_record(const std::vector<std::optional<Collected>>& fields, int64_t end,
                                          std::span<const ColdExport> layers) {
     Writer out;
+    constexpr size_t layout_offset = 2 * sizeof(uint32_t) + sizeof(uint64_t);
+    const auto cells = static_cast<uint32_t>(layers.size() * qsa_paged::pages_per_block);
+
+    // Precompute exact byte length to avoid geometric reallocations and cell-region zero-fill.
+    size_t hot_size = layout_offset + (cells ? 2 * sizeof(uint32_t) : 0);
+    for (const auto& field : fields) {
+        hot_size += sizeof(uint8_t);
+        if (!field) {
+            continue;
+        }
+        const auto& storage = field->storage;
+        const int first = field->map.rows(end - block_tokens);
+        const int last = field->map.rows(end);
+        auto shape = storage.shape();
+        shape[field->axis] = last - first;
+        hot_size += 2 * sizeof(uint8_t) + shape.size() * sizeof(int32_t);
+        const auto [outer, inner] = split(shape, field->axis);
+        hot_size += outer * static_cast<size_t>(last - first) * inner * storage.dtype().size();
+    }
+    if (cells) {
+        const size_t padded_est = (hot_size + hot_alignment - 1) / hot_alignment * hot_alignment;
+        out.reserve(padded_est + size_t(cells) * qsa_paged::cell_bytes);
+    } else {
+        out.reserve(hot_size);
+    }
+
     out.put<uint32_t>(block_magic);
     out.put<uint32_t>(version);
     out.put<uint64_t>(static_cast<uint64_t>(end));
-    constexpr size_t layout_offset = 2 * sizeof(uint32_t) + sizeof(uint64_t);
-    const auto cells = static_cast<uint32_t>(layers.size() * qsa_paged::pages_per_block);
     if (cells) {
         out.put<uint32_t>(0);
         out.put<uint32_t>(cells);
@@ -596,9 +625,17 @@ inline std::vector<uint8_t> block_record(const std::vector<std::optional<Collect
         const auto padded = (out.data().size() + hot_alignment - 1) / hot_alignment * hot_alignment;
         require(padded <= std::numeric_limits<uint32_t>::max(), "hot block is too large");
         const auto hot_bytes = static_cast<uint32_t>(padded);
-        out.data().resize(padded + size_t(cells) * qsa_paged::cell_bytes);
+        // Zero-fill only the alignment padding gap before appending cold cell planes directly.
+        out.data().resize(padded, 0);
         std::memcpy(out.data().data() + layout_offset, &hot_bytes, sizeof(hot_bytes));
-        auto* cell = out.data().data() + padded;
+        auto append_plane = [&](const Array& arr, int row) {
+            const auto* in = arr.data<uint8_t>();
+            const int in_rows = arr.shape(1);
+            for (int h = 0; h < qsa_paged::heads; ++h) {
+                out.bytes(in + (size_t(h) * in_rows + row) * qsa_paged::row_bytes,
+                          qsa_paged::page_rows * qsa_paged::row_bytes);
+            }
+        };
         for (const auto& [pool, k, v] : layers) {
             const int batch = pool ? std::min(qsa_paged::pages_per_block, pool->slot_capacity())
                                    : qsa_paged::pages_per_block;
@@ -613,11 +650,13 @@ inline std::vector<uint8_t> block_record(const std::vector<std::optional<Collect
                 for (int i = sub; i < stop; ++i) {
                     const int token = (first + i) * qsa_paged::page_rows;
                     const int row = pool ? pool->physical_row(token) : token;
-                    qsa_paged::read_cell(pool ? pool->keys : k, pool ? pool->values : v, row, cell);
-                    cell += qsa_paged::cell_bytes;
+                    append_plane(pool ? pool->keys : k, row);
+                    append_plane(pool ? pool->values : v, row);
                 }
             }
         }
+        require(out.data().size() == padded + size_t(cells) * qsa_paged::cell_bytes,
+                "cold block size mismatch");
     }
     return std::move(out.data());
 }
@@ -661,7 +700,7 @@ void export_session(S& session, int64_t length, std::span<const uint64_t> ends, 
                     "trunk QSA cells require head-major BF16 K/V");
             capacity = cache->keys->shape(1);
             if (!ends.empty()) {
-                cold.push_back({nullptr, readable(*cache->keys), readable(*cache->values)});
+                cold.push_back({nullptr, *cache->keys, *cache->values});
             }
         }
         if (anchor) op.anchor.put<int32_t>(capacity);
@@ -669,14 +708,32 @@ void export_session(S& session, int64_t length, std::span<const uint64_t> ends, 
     if (!ends.empty()) {
         std::vector<Array> roots;
         for (const auto& field : op.fields) {
-            if (field) {
+            if (field && !field->storage.is_available()) {
                 roots.push_back(field->storage);
             }
         }
-        mx::eval(roots);
+        for (const auto& layer : cold) {
+            if (!layer.pool) {
+                if (!layer.keys.is_available()) {
+                    roots.push_back(layer.keys);
+                }
+                if (!layer.values.is_available()) {
+                    roots.push_back(layer.values);
+                }
+            }
+        }
+        if (!roots.empty()) {
+            mx::eval(roots);
+        }
         for (auto& field : op.fields) {
             if (field) {
                 field->storage = readable(field->storage);
+            }
+        }
+        for (auto& layer : cold) {
+            if (!layer.pool) {
+                layer.keys = readable(layer.keys);
+                layer.values = readable(layer.values);
             }
         }
         for (const auto end : ends) {
