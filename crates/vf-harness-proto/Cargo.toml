@@ -1,6 +1,6 @@
 [package]
 name = "vf-harness-proto"
-version = "0.0.48"
+version = "0.0.49"
 edition = "2024"
 rust-version = "1.92"
 description = "Shared protocol DTOs, declarative view specs, and bounded expression evaluator for the Vesperforge harness"
