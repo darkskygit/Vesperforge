@@ -1,20 +1,20 @@
 //! What a person reads of a team: a snapshot of its members, waits and posts, and the ordered
 //! events after a team sequence number.
 //!
-//! Both read only committed rows of one team. A post shows its committed body and the status of
-//! each delivery. A member's drafts, reasoning, tool calls and tool output never show: they stay
-//! in the member's own session. Events carry ids and states, never a body, so a reader takes
-//! bodies from the snapshot.
+//! A post shows its committed body and delivery states. Raw drafts, reasoning and tool output
+//! stay in the member session. The journal replays committed entries, and live pulses coalesce
+//! the latest activity and diff counts separately.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::kernel::{BusEvent, KernelError, SessionKernel, path_input, tree};
-use vf_harness_proto::events::ServerEvent;
+use vf_harness_proto::events::{ServerEvent, TeamPreset};
 use vf_harness_proto::tree::{Node, SessionAddr};
 
 /// Posts each part of a snapshot shows at most, newest kept.
@@ -37,145 +37,18 @@ pub(super) const EVENTS: &str = "SELECT json_extract(c.payload_json, '$.ev.value
        AND json_extract(c.payload_json, '$.ev.value.seq') > ?2
      ORDER BY team_seq, c.seq";
 
-/// The read-only view of one team.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct TeamSnapshot {
-    pub team: i64,
-    /// Trimmed non-empty title of the lead session, if any.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// Session of the lead.
-    pub lead: String,
-    /// The team sequence number the snapshot includes. Events after it follow the snapshot.
-    pub last_seq: u64,
-    /// Whether the team takes posts from other teams.
-    pub receive_external: bool,
-    pub members: Vec<MemberView>,
-    /// What members wait for, from the waits they asked for.
-    pub wait_for: Vec<TeamWait>,
-    /// Posts from a person or to the person, and stopped or failed runs, oldest first.
-    pub main: Vec<MainEntry>,
-    /// Posts between members and member handoff summaries, oldest first.
-    pub activity: Vec<PostView>,
-    /// Workspace file changes made by team members.
-    pub changes: Vec<TeamChangeRow>,
-    /// Other teams' leads available in the same harness for cross-team sends.
-    pub external_leads: Vec<ExternalLeadOption>,
-}
+use vf_harness_proto::team::{
+    ExternalLeadOption, TeamActivityEventKind, TeamChangeRow, TeamDeliveryView as DeliveryView, TeamDiffStats,
+    TeamJournalEvent, TeamMemberActivityEvent, TeamMemberRun as MemberRun,
+    TeamMemberView as MemberView, TeamPatchState, TeamPostView as PostView, TeamWait,
+};
+pub(super) use vf_harness_proto::team::{TeamEvent, TeamFeedEntry as MainEntry, TeamSnapshot};
 
-/// Another team's lead selectable as a cross-team recipient.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct ExternalLeadOption {
-    pub team: i64,
-    pub name: String,
-    pub lead_session: String,
-    pub receive_external: bool,
-}
-
-/// One workspace file changed by a team member.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct TeamChangeRow {
-    pub path: String,
-    pub kind: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub member: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct MemberView {
-    pub session: String,
-    pub name: String,
-    pub lead: bool,
-    /// `active` or `exited`.
-    pub status: String,
-    /// The run that works now. A person stops it by its id and epoch.
-    pub run: Option<MemberRun>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub context_used: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub context_window: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub context_effective: Option<u64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct MemberRun {
-    pub id: i64,
-    pub epoch: i64,
-    /// `running` or `parked`.
-    pub status: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct TeamWait {
-    pub member: String,
-    pub kind: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub request_id: Option<i64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct PostView {
-    pub message: i64,
-    /// The member session that sent it, or `None` for a person.
-    pub from: Option<String>,
-    /// The other team a post came from. It shows only this team's recipients and deliveries.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub from_team: Option<i64>,
-    /// `user`, `everyone`, `lead`, member sessions or lead sessions of other teams, joined with
-    /// commas.
-    pub to: String,
-    pub body: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reply_to: Option<i64>,
-    pub needs_reply: bool,
-    pub created_ms: i64,
-    pub deliveries: Vec<DeliveryView>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct DeliveryView {
-    pub to: String,
-    pub status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum MainEntry {
-    Post(PostView),
-    /// A run of a member that a person stopped or that failed. It shows no arguments or output.
-    Run {
-        member: String,
-        run: i64,
-        status: String,
-        at_ms: i64,
-    },
-}
-
-impl MainEntry {
-    fn at(&self) -> i64 {
-        match self {
-            Self::Post(post) => post.created_ms,
-            Self::Run { at_ms, .. } => *at_ms,
-        }
+fn entry_time(entry: &MainEntry) -> i64 {
+    match entry {
+        MainEntry::Post(post) => post.created_ms,
+        MainEntry::Run { at_ms, .. } => *at_ms,
     }
-}
-
-/// One team sequence number: a post, a delivery that changed, a wake the limit refused, a wait,
-/// a stop a person asked for, or a closed run.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct TeamEvent {
-    pub seq: u64,
-    /// `post`, `picked_up`, `refused`, `wake_limit`, `wait`, `stopping` or `run_closed`.
-    pub kind: String,
-    /// The ids and states the event names. It never holds a body.
-    pub subject: Value,
 }
 
 /// The events of one team in order. It ends when the team's kernel stops.
@@ -213,23 +86,45 @@ pub(super) fn lead_id(conn: &Connection, team: i64) -> Result<i64, KernelError> 
 struct MemberContextInput {
     nodes: Vec<Node>,
     used: Option<u64>,
+    applied: Option<String>,
+    applied_paths: Vec<String>,
+    workspace: String,
 }
 
 struct SnapshotData {
     snapshot: TeamSnapshot,
+    workspace: PathBuf,
     member_contexts: Vec<MemberContextInput>,
     db_changes: BTreeMap<String, Vec<(String, String)>>,
 }
 
 fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
     let lead = lead_of(conn, team)?;
-    let (last_seq, receive_external, lead_title): (i64, bool, String) = conn.query_row(
-        "SELECT t.seq, t.receive_external, s.title
+    let (last_seq, receive_external, lead_title, preset, archived, workspace): (
+        i64,
+        bool,
+        String,
+        String,
+        bool,
+        String,
+    ) = conn.query_row(
+        "SELECT t.seq, t.receive_external, s.title, t.preset, s.archived, s.workspace_root
          FROM team t JOIN session s ON s.id = t.lead_session_id
          WHERE t.id = ?1",
         [team],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        },
     )?;
+    let preset: TeamPreset = serde_json::from_value(Value::String(preset))
+        .map_err(|err| KernelError::Invalid(err.to_string()))?;
     let name = {
         let trimmed = lead_title.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
@@ -240,16 +135,21 @@ fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
     {
         let mut stmt = conn.prepare_cached(
             "SELECT s.id, s.uid, s.title, m.status, m.wait_for, r.id, r.epoch, r.status,
-                    (SELECT b.head_node_id FROM branch b WHERE b.session_id = s.id AND b.id = 'main')
+                    (SELECT b.head_node_id FROM branch b WHERE b.session_id = s.id AND b.id = 'main'),
+                    p.role, (SELECT mail.body FROM message mail JOIN delivery d ON d.message_id = mail.id
+                       WHERE d.recipient = s.id AND (mail.source_node = m.source_node
+                           OR (m.started_by IS NULL AND mail.sender_scope = 'create'))
+                       ORDER BY mail.id LIMIT 1), s.workspace_root
              FROM member m JOIN session s ON s.id = m.session_id
+             LEFT JOIN team_member_profile p ON p.session_id = m.session_id
              LEFT JOIN run r ON r.id = (SELECT x.id FROM run x WHERE x.session_id = s.id
-                 AND x.branch_id = 'main' AND x.status IN ('running', 'parked')
+                 AND x.branch_id = 'main' AND x.status IN ('running', 'parked', 'fenced')
                  ORDER BY x.id DESC LIMIT 1)
              WHERE m.team_id = ?1 ORDER BY m.session_id",
         )?;
         let mut rows = stmt.query([team])?;
         while let Some(row) = rows.next()? {
-            let _session_id: i64 = row.get(0)?;
+            let session_id: i64 = row.get(0)?;
             let session: String = row.get(1)?;
             let title: String = row.get(2)?;
             let status: String = row.get(3)?;
@@ -278,7 +178,20 @@ fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
             };
             let nodes = tree::path(conn, &session, head)?;
             let (used, _) = path_input(conn, &addr, head)?;
-            member_contexts.push(MemberContextInput { nodes, used });
+            let (applied, applied_paths) = super::copies::applied_patch(conn, session_id)?;
+            member_contexts.push(MemberContextInput {
+                nodes,
+                used,
+                applied,
+                applied_paths,
+                workspace: row.get(11)?,
+            });
+            let brief_summary = row.get::<_, Option<String>>(10)?.and_then(|brief| {
+                brief
+                    .lines()
+                    .next()
+                    .map(|line| line.trim().chars().take(80).collect())
+            });
             members.push(MemberView {
                 lead: session == lead,
                 session,
@@ -288,6 +201,9 @@ fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
                 context_used: used,
                 context_window: None,
                 context_effective: None,
+                role: row.get(9)?,
+                brief_summary,
+                ..MemberView::default()
             });
         }
     }
@@ -295,11 +211,13 @@ fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
         conn,
         team,
         "AND (m.target = 'user' OR m.source_node IS NULL)",
+        None,
     )?;
     let mut activity = posts(
         conn,
         team,
         "AND m.target <> 'user' AND m.source_node IS NOT NULL",
+        None,
     )?;
     {
         let mut stmt = conn.prepare_cached(
@@ -322,6 +240,11 @@ fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
                 reply_to: None,
                 needs_reply: false,
                 created_ms: row.get(3)?,
+                options: Vec::new(),
+                multiple: false,
+                allow_custom: false,
+                answered: false,
+                selected_ids: Vec::new(),
                 deliveries: Vec::new(),
                 kind: Some("handoff".to_owned()),
             })
@@ -349,13 +272,35 @@ fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
                 run: row.get(1)?,
                 status: row.get(2)?,
                 at_ms: row.get(3)?,
+                applied: None,
+                diff_stats: None,
             })
         })?;
         for run in runs {
             main.push(run?);
         }
     }
-    main.sort_by_key(MainEntry::at);
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT s.uid, r.at_ms, r.applied, r.diff_stats_json
+             FROM team_retirement r JOIN member m ON m.session_id = r.session_id
+             JOIN session s ON s.id = m.session_id WHERE m.team_id = ?1 ORDER BY r.at_ms, s.id",
+        )?;
+        let mut rows = stmt.query([team])?;
+        while let Some(row) = rows.next()? {
+            let stats = serde_json::from_str(&row.get::<_, String>(3)?)
+                .map_err(|err| KernelError::Invalid(err.to_string()))?;
+            main.push(MainEntry::Run {
+                member: row.get(0)?,
+                run: 0,
+                status: "retired".to_owned(),
+                at_ms: row.get(1)?,
+                applied: Some(row.get(2)?),
+                diff_stats: Some(stats),
+            });
+        }
+    }
+    main.sort_by_key(entry_time);
     let external_leads = {
         let mut stmt = conn.prepare_cached(
             "SELECT t.id, s.title, s.uid, t.receive_external
@@ -430,6 +375,9 @@ fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
             team,
             name,
             lead,
+            preset,
+            allow_full_preset: false,
+            archived,
             last_seq: last_seq.max(0) as u64,
             receive_external,
             members,
@@ -439,6 +387,7 @@ fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
             changes: Vec::new(),
             external_leads,
         },
+        workspace: PathBuf::from(workspace),
         member_contexts,
         db_changes,
     })
@@ -458,20 +407,34 @@ END";
 /// The newest posts of `team` that `filter` keeps, oldest first. A post belongs to the team it
 /// comes from and to each team a member of which took a delivery of it. A team that a post came
 /// to sees only its own recipients and their deliveries, never the rest of the list.
-fn posts(conn: &Connection, team: i64, filter: &str) -> Result<Vec<PostView>, KernelError> {
+fn posts(
+    conn: &Connection,
+    team: i64,
+    filter: &str,
+    message: Option<i64>,
+) -> Result<Vec<PostView>, KernelError> {
     let sql = format!(
         "SELECT * FROM (SELECT m.id, s.uid, m.target, m.body, m.reply_to, m.needs_reply, m.created_ms,
-                {ORIGIN} AS origin
+                {ORIGIN} AS origin,
+                m.needs_reply AND (EXISTS (
+                    SELECT 1 FROM member sender WHERE sender.session_id = n.session_id AND sender.status = 'exited'
+                ) OR EXISTS (
+                    SELECT 1 FROM message a WHERE a.reply_to = m.id
+                    AND (a.source_node IS NULL OR EXISTS (
+                        SELECT 1 FROM delivery d WHERE d.message_id = a.id AND d.recipient = n.session_id
+                        AND d.status <> 'refused'
+                    ) OR (m.source_node IS NULL AND a.target = 'user'))
+                )) AS answered
             FROM message m LEFT JOIN node n ON n.id = m.source_node
             LEFT JOIN session s ON s.id = n.session_id
             WHERE (origin = ?1 OR EXISTS (SELECT 1 FROM delivery d JOIN member x
                 ON x.session_id = d.recipient WHERE d.message_id = m.id AND x.team_id = ?1
                 AND d.status <> 'refused'))
-            {filter} ORDER BY m.id DESC LIMIT ?2) ORDER BY 1"
+            AND (?3 IS NULL OR m.id = ?3) {filter} ORDER BY m.id DESC LIMIT ?2) ORDER BY 1"
     );
     let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt
-        .query_map(params![team, POSTS as i64], |row| {
+        .query_map(params![team, POSTS as i64, message], |row| {
             Ok(PostView {
                 message: row.get(0)?,
                 from: row.get(1)?,
@@ -483,6 +446,11 @@ fn posts(conn: &Connection, team: i64, filter: &str) -> Result<Vec<PostView>, Ke
                 from_team: row
                     .get::<_, Option<i64>>(7)?
                     .filter(|origin| *origin != team),
+                options: Vec::new(),
+                multiple: false,
+                allow_custom: false,
+                answered: row.get(8)?,
+                selected_ids: Vec::new(),
                 deliveries: Vec::new(),
                 kind: None,
             })
@@ -497,6 +465,11 @@ fn posts(conn: &Connection, team: i64, filter: &str) -> Result<Vec<PostView>, Ke
     )?;
     let mut out = Vec::with_capacity(rows.len());
     for mut post in rows {
+        let details = super::mail::post_details(conn, post.message)?;
+        post.options = details.options;
+        post.multiple = details.multiple;
+        post.allow_custom = details.allow_custom;
+        post.selected_ids = details.selected_ids;
         let only = post.from_team.map(|_| team);
         post.deliveries = deliveries
             .query_map(params![post.message, only], |row| {
@@ -522,7 +495,7 @@ fn posts(conn: &Connection, team: i64, filter: &str) -> Result<Vec<PostView>, Ke
 
 /// The events of `team` after team sequence number `after`, one per number, from the logs of its
 /// members.
-fn events(conn: &Connection, team: i64, after: u64) -> Result<Vec<TeamEvent>, KernelError> {
+fn events(conn: &Connection, team: i64, after: u64) -> Result<Vec<TeamJournalEvent>, KernelError> {
     let mut stmt = conn.prepare_cached(EVENTS)?;
     let rows = stmt.query_map(
         params![team, i64::try_from(after).unwrap_or(i64::MAX)],
@@ -541,15 +514,44 @@ fn events(conn: &Connection, team: i64, after: u64) -> Result<Vec<TeamEvent>, Ke
             .map_err(|err| KernelError::Invalid(format!("team event: {err}")))?;
         grouped.entry(seq).or_default().push((member, value));
     }
-    Ok(grouped
+    grouped
         .into_iter()
-        .map(|(seq, rows)| event(seq.max(0) as u64, rows))
-        .collect())
+        .map(|(seq, rows)| {
+            let mut event = event(seq.max(0) as u64, rows);
+            if let Some(message) = event.subject["message"].as_i64()
+                && let Some(post) = posts(conn, team, "", Some(message))?.into_iter().next()
+            {
+                event.subject["post"] = json!(post);
+            }
+            if event.kind == "run_closed"
+                && matches!(event.subject["status"].as_str(), Some("aborted" | "failed"))
+                && let (Some(member), Some(run), Some(status)) = (
+                    event.subject["member"].as_str(),
+                    event.subject["run"].as_i64(),
+                    event.subject["status"].as_str(),
+                )
+            {
+                let at_ms =
+                    conn.query_row("SELECT updated_ms FROM run WHERE id = ?1", [run], |row| {
+                        row.get(0)
+                    })?;
+                event.subject["entry"] = json!(MainEntry::Run {
+                    member: member.to_owned(),
+                    run,
+                    status: status.to_owned(),
+                    at_ms,
+                    applied: None,
+                    diff_stats: None,
+                });
+            }
+            Ok(event)
+        })
+        .collect()
 }
 
 /// One event from the log entries of one team sequence number. A post has an entry on the
 /// sender's log and one on each recipient's. The others have one entry.
-fn event(seq: u64, rows: Vec<(String, Value)>) -> TeamEvent {
+fn event(seq: u64, rows: Vec<(String, Value)>) -> TeamJournalEvent {
     let mut subject = Map::new();
     let mut kind = String::new();
     let mut recipients = Vec::new();
@@ -599,7 +601,15 @@ fn event(seq: u64, rows: Vec<(String, Value)>) -> TeamEvent {
             other => {
                 kind = other.to_owned();
                 subject.insert("member".to_owned(), json!(member));
-                for key in ["node", "reason", "limit", "run"] {
+                for key in [
+                    "node",
+                    "reason",
+                    "limit",
+                    "run",
+                    "entry",
+                    "diff_stats",
+                    "patch_state",
+                ] {
                     if let Some(field) = value.get(key) {
                         subject.insert(key.to_owned(), field.clone());
                     }
@@ -613,11 +623,21 @@ fn event(seq: u64, rows: Vec<(String, Value)>) -> TeamEvent {
     if kind == "post" {
         subject.insert("delivered".to_owned(), json!(recipients));
     }
-    TeamEvent {
+    TeamJournalEvent {
         seq,
         kind,
         subject: Value::Object(subject),
     }
+}
+
+pub(super) fn recorded_stats(conn: &Connection, session: i64) -> Result<TeamDiffStats, KernelError> {
+    let files: i64 = conn.query_row(
+        "SELECT COUNT(DISTINCT f.file_path) FROM fs_write_file f
+         JOIN exec e ON e.call_node_id = f.call_node_id AND e.state = 'done'
+         JOIN node n ON n.id = f.call_node_id WHERE n.session_id = ?1",
+        [session], |row| row.get(0),
+    )?;
+    Ok(TeamDiffStats { files: files.max(0) as u64, ..TeamDiffStats::default() })
 }
 
 fn is_team_event(event: &ServerEvent) -> bool {
@@ -630,43 +650,80 @@ impl SessionKernel {
     pub fn team_snapshot(&self, team: i64) -> Result<TeamSnapshot, KernelError> {
         let SnapshotData {
             mut snapshot,
+            workspace,
             member_contexts,
             mut db_changes,
         } = self.with_db(|conn| {
             let tx = conn.transaction()?;
             snapshot(&tx, team)
         })?;
-        let mut seen = HashSet::new();
+        snapshot.allow_full_preset = self.allows_full_team(&workspace);
+        let pulses: HashMap<_, _> = self
+            .inner
+            .team_pulses
+            .team(team)
+            .into_iter()
+            .map(|pulse| (pulse.session_uid, pulse.activity))
+            .collect();
+        let waiting: HashSet<_> = snapshot.wait_for.iter().map(|wait| wait.member.as_str()).collect();
+        let mut claimed = HashMap::<String, usize>::new();
+        let mut copy_paths = Vec::with_capacity(snapshot.members.len());
         for (member, ctx) in snapshot.members.iter_mut().zip(member_contexts.iter()) {
             let (used, window, effective) = self.member_context_summary(&ctx.nodes, ctx.used);
             member.context_used = used;
             member.context_window = window;
             member.context_effective = effective;
-            let member_label = if member.name.trim().is_empty() {
-                member.session.clone()
+            member.model = self
+                .model_selection(&ctx.nodes)
+                .ok()
+                .flatten()
+                .map(|selection| selection.model);
+            member.activity = pulses.get(&member.session).cloned().flatten().filter(|activity| {
+                !snapshot.archived && member.status == "active" && (member.run.is_some()
+                    || (activity.kind == vf_harness_proto::team::TeamActivityKind::Waiting
+                        && waiting.contains(member.session.as_str())))
+            });
+            member.has_copy = self.copy_record(&member.session).ok().flatten().is_some();
+            let (state, stats, rows) =
+                match self.copy_summary(&member.session, ctx.applied.as_deref()) {
+                    Err(KernelError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                        (TeamPatchState::Clean, Default::default(), Vec::new())
+                    }
+                    result => result?,
+                };
+            member.patch_state = state;
+            let changes: Vec<_> = if member.has_copy || !rows.is_empty()
+                || self.was_member_copy(&member.session, std::path::Path::new(&ctx.workspace))
+            {
+                member.diff_stats = stats;
+                rows.into_iter().map(|(path, kind)| (path, kind.to_owned())).collect()
             } else {
-                member.name.clone()
+                let changes = db_changes.remove(&member.session).unwrap_or_default();
+                member.diff_stats.files = changes.len() as u64;
+                changes
             };
-            if let Some(copy_rows) = self.copy_changes(&member.session)? {
-                for (path, kind) in copy_rows {
-                    if seen.insert((member.session.clone(), path.clone())) {
-                        snapshot.changes.push(TeamChangeRow {
-                            path,
-                            kind: kind.to_owned(),
-                            member: Some(member_label.clone()),
-                        });
-                    }
-                }
-            } else if let Some(rows) = db_changes.remove(&member.session) {
-                for (path, kind) in rows {
-                    if seen.insert((member.session.clone(), path.clone())) {
-                        snapshot.changes.push(TeamChangeRow {
-                            path,
-                            kind,
-                            member: Some(member_label.clone()),
-                        });
-                    }
-                }
+            let mut paths: HashSet<String> = changes.iter().map(|(path, _)| path.clone()).collect();
+            paths.extend(ctx.applied_paths.iter().cloned());
+            for path in &paths {
+                *claimed.entry(path.clone()).or_default() += 1;
+            }
+            copy_paths.push(paths);
+            snapshot
+                .changes
+                .extend(changes.into_iter().map(|(path, kind)| TeamChangeRow {
+                    path,
+                    kind,
+                    member: Some(if member.lead { "lead".to_owned() } else { member.name.clone() }),
+                    session: Some(member.session.clone()),
+                }));
+        }
+        for (member, paths) in snapshot.members.iter_mut().zip(copy_paths) {
+            if member.patch_state == TeamPatchState::Pending
+                && paths
+                    .iter()
+                    .any(|path| claimed.get(path).copied().unwrap_or(0) > 1)
+            {
+                member.patch_state = TeamPatchState::Conflict;
             }
         }
         Ok(snapshot)
@@ -677,6 +734,7 @@ impl SessionKernel {
     /// a commit of another process shows within the poll interval.
     pub fn subscribe_team(&self, team: i64, after: u64) -> Result<TeamStream, KernelError> {
         let mut live = self.inner.bus.subscribe();
+        let mut pulses = self.inner.team_pulses.bus.subscribe();
         self.with_db(|conn| lead_of(conn, team))?;
         let (tx, rx) = mpsc::channel(64);
         let kernel = self.clone();
@@ -688,13 +746,24 @@ impl SessionKernel {
             );
             poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut last = after;
+            let cadence = Duration::from_millis(250);
+            let mut pulse_tick =
+                tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
+            pulse_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut pending: BTreeMap<_, _> = kernel
+                .inner
+                .team_pulses
+                .team(team)
+                .into_iter()
+                .map(|pulse| (pulse.session_uid.clone(), pulse))
+                .collect();
             loop {
                 let read = kernel.with_db(|conn| events(conn, team, last));
                 match read {
                     Ok(events) => {
                         for event in events {
                             last = event.seq;
-                            if tx.send(event).await.is_err() {
+                            if tx.send(TeamEvent::Journal(event)).await.is_err() {
                                 return;
                             }
                         }
@@ -707,6 +776,27 @@ impl SessionKernel {
                 loop {
                     tokio::select! {
                         () = tx.closed() => return,
+                        _ = pulse_tick.tick() => {
+                            for subject in std::mem::take(&mut pending).into_values() {
+                                let pulse = TeamMemberActivityEvent {
+                                    seq: 0, kind: TeamActivityEventKind::MemberActivity, subject,
+                                };
+                                if tx.send(TeamEvent::MemberActivity(pulse)).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        recv = pulses.recv() => match recv {
+                            Ok((id, pulse)) if id == team => {
+                                pending.insert(pulse.session_uid.clone(), pulse);
+                            }
+                            Ok(_) => {}
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                pending.extend(kernel.inner.team_pulses.team(team).into_iter()
+                                    .map(|pulse| (pulse.session_uid.clone(), pulse)));
+                            }
+                            Err(broadcast::error::RecvError::Closed) => return,
+                        },
                         _ = poll.tick() => break,
                         recv = live.recv() => match recv {
                             Ok(BusEvent { envelope, .. }) if is_team_event(&envelope.ev) => break,

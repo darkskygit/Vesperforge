@@ -3,22 +3,27 @@
 //! A session is a member when the `member` table names it. The row is written with the session
 //! and never changes, so the identity always comes from the database and never from a request.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::json;
 use vf_harness_proto::events::Envelope;
 use vf_harness_proto::ext::SandboxMode;
+use vf_harness_proto::models::ModelSelection;
+use vf_harness_proto::tree::SessionAddr;
 
 use super::{KernelError, SessionKernel, db};
-use crate::builtin::team::StartArgs;
+use crate::builtin::team::StartRequest;
 use crate::ext::ToolOutput;
 use crate::sandbox::RunPolicy;
 
+pub(super) mod activity;
 pub(super) mod budget;
-mod commands;
+pub(super) mod commands;
 pub(super) mod copies;
 mod feed;
+pub use feed::TeamStream;
 pub(super) mod mail;
 #[cfg(test)]
 mod team_budget_tests;
@@ -59,7 +64,7 @@ pub(in crate::kernel) fn members_to_wake(
         "SELECT DISTINCT s.uid, m.session_id FROM delivery d
          JOIN member m ON m.session_id = d.recipient JOIN session s ON s.id = m.session_id
          JOIN message g ON g.id = d.message_id LEFT JOIN node n ON n.id = g.source_node
-         WHERE d.status = 'delivered' AND (m.team_id = ?1
+         WHERE d.status = 'delivered' AND m.status = 'active' AND (m.team_id = ?1
              OR (SELECT x.team_id FROM member x WHERE x.session_id = n.session_id) = ?1
              OR g.sender_scope = 'person:' || ?1)
          ORDER BY m.session_id",
@@ -142,17 +147,15 @@ impl SessionKernel {
     }
 }
 
-/// Starts a member of the team that `lead` leads, for its call `call_node`. In this transaction
-/// the member gets its session, its `main` branch and its member row, and the brief goes to it as
-/// its first post. The member starts with nothing else: no history of the lead and no copy of
-/// anything the lead saw. A call that already started a member returns its first receipt, and
-/// fails when its arguments changed. Returns the tool output and whether `prepared` was used.
-pub(in crate::kernel) fn start_member_in_tx(
+/// Starts every member and commits their briefs with the tool result. The caller wakes the
+/// whole roster after the transaction commits.
+pub(in crate::kernel) fn start_members_in_tx(
     tx: &Transaction<'_>,
     lead: i64,
     call_node: i64,
-    args: &StartArgs,
-    prepared: Option<&PreparedCopy>,
+    request: &StartRequest,
+    prepared: &[Option<Result<PreparedCopy, String>>],
+    inherited: Option<&ModelSelection>,
     envs: &mut Vec<Envelope>,
 ) -> Result<(ToolOutput, bool), KernelError> {
     let team: Option<i64> = tx
@@ -180,70 +183,136 @@ pub(in crate::kernel) fn start_member_in_tx(
             "call {call_node} is not in the lead session"
         )));
     }
+    let args_json =
+        serde_json::to_string(request).map_err(|err| KernelError::Invalid(err.to_string()))?;
+    let replay: Option<(String, String)> = tx
+        .query_row(
+            "SELECT args_json, receipt_json FROM team_start_receipt WHERE call_node = ?1",
+            [call_node],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let changed = || ToolOutput::error("this call already started a different member or batch");
+    if let Some((stored, receipt)) = replay {
+        return Ok((
+            if stored == args_json {
+                ToolOutput::ok(receipt)
+            } else {
+                changed()
+            },
+            false,
+        ));
+    }
     let lead_workspace: String = tx.query_row(
         "SELECT workspace_root FROM session WHERE id = ?1",
         [lead],
         |row| row.get(0),
     )?;
-    let started: Option<(String, String, String)> = tx
-        .query_row(
-            "SELECT s.uid, s.title, s.workspace_root FROM member m JOIN session s ON s.id = m.session_id
-             WHERE m.started_by = ?1 AND m.source_node = ?2",
-            params![lead, call_node],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?;
-    if let Some((uid, name, member_workspace)) = started {
-        let brief = mail::post_of(tx, call_node)?;
-        let out = match brief {
-            Some((message, brief))
-                if name == args.name
+    let legacy: Option<(String, String, String)> = tx.query_row(
+        "SELECT s.uid, s.title, s.workspace_root FROM member m JOIN session s ON s.id = m.session_id
+         WHERE m.started_by = ?1 AND m.source_node = ?2 LIMIT 1",
+        params![lead, call_node],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional()?;
+    if let Some((uid, name, workspace)) = legacy {
+        let out = match (request, mail::post_of(tx, call_node)?) {
+            (StartRequest::Single(args), Some((message, brief)))
+                if name.eq_ignore_ascii_case(&args.name)
                     && brief == args.brief
-                    && (member_workspace != lead_workspace) == args.copy =>
+                    && (workspace != lead_workspace) == args.copy
+                    && args.role.is_none()
+                    && args.selection.is_none() =>
             {
-                receipt(&uid, &name, message)
+                ToolOutput::ok(receipt(&uid, &name, message).to_string())
             }
-            _ => ToolOutput::error("this call already started a different member"),
+            _ => changed(),
         };
         return Ok((out, false));
     }
-    let (uid, workspace, used_copy) = if args.copy {
-        let Some(copy) = prepared else {
-            return Err(KernelError::Invalid(
-                "member copy must be prepared before starting the member".to_owned(),
+    let mut names = HashSet::new();
+    for args in request.members() {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM member m JOIN session s ON s.id = m.session_id
+             WHERE m.team_id = ?1 AND m.started_by IS NOT NULL AND s.title = ?2 COLLATE NOCASE)",
+            params![team, args.name],
+            |row| row.get(0),
+        )?;
+        if exists || !names.insert(&args.name) {
+            return Ok((
+                ToolOutput::error(format!("member name {} is already in use", args.name)),
+                false,
             ));
+        }
+    }
+    if let Some(error) = prepared
+        .iter()
+        .flatten()
+        .find_map(|copy| copy.as_ref().err())
+    {
+        return Ok((ToolOutput::error(error.clone()), false));
+    }
+    let mut receipts = Vec::new();
+    for (index, args) in request.members().iter().enumerate() {
+        let (uid, workspace) = if args.copy {
+            let copy = prepared
+                .get(index)
+                .and_then(Option::as_ref)
+                .and_then(|copy| copy.as_ref().ok())
+                .ok_or_else(|| {
+                    KernelError::Invalid("member copy must be prepared before starting".into())
+                })?;
+            let workspace = copy
+                .root
+                .to_str()
+                .ok_or_else(|| KernelError::Invalid("member copy path is not UTF-8".into()))?;
+            (copy.uid.clone(), workspace)
+        } else {
+            (uuid::Uuid::now_v7().to_string(), lead_workspace.as_str())
         };
-        let workspace = copy
-            .root
-            .to_str()
-            .ok_or_else(|| KernelError::Invalid("member copy path is not UTF-8".to_owned()))?
-            .to_owned();
-        (copy.uid.clone(), workspace, true)
-    } else {
-        (uuid::Uuid::now_v7().to_string(), lead_workspace, false)
-    };
-    let now = db::now_ms();
+        let now = db::now_ms();
+        tx.execute(
+            "INSERT INTO session (uid, workspace_root, title, title_source, created_ms)
+             VALUES (?1, ?2, ?3, 'agent', ?4)",
+            params![uid, workspace, args.name, now],
+        )?;
+        let member = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO branch (session_id, id, name, head_node_id, rev, updated_ms)
+             VALUES (?1, 'main', 'main', NULL, 0, ?2)",
+            params![member, now],
+        )?;
+        set_initial_selection(
+            tx,
+            member,
+            &uid,
+            args.selection.as_ref().or(inherited),
+            envs,
+        )?;
+        tx.execute(
+            "INSERT INTO member (session_id, team_id, started_by, source_node) VALUES (?1, ?2, ?3, ?4)",
+            params![member, team, lead, call_node],
+        )?;
+        tx.execute(
+            "INSERT INTO team_member_profile (session_id, role) VALUES (?1, ?2)",
+            params![member, args.role],
+        )?;
+        let message = mail::brief_in_tx(tx, team, call_node, member, &uid, &args.brief, envs)?;
+        receipts.push(receipt(&uid, &args.name, message));
+    }
+    let result = match request {
+        StartRequest::Single(_) => receipts.into_iter().next().unwrap_or_default(),
+        StartRequest::Batch(_) => json!({ "members": receipts }),
+    }
+    .to_string();
     tx.execute(
-        "INSERT INTO session (uid, workspace_root, title, title_source, created_ms)
-         VALUES (?1, ?2, ?3, 'agent', ?4)",
-        params![uid, workspace, args.name, now],
+        "INSERT INTO team_start_receipt (call_node, args_json, receipt_json) VALUES (?1, ?2, ?3)",
+        params![call_node, args_json, result],
     )?;
-    let member = tx.last_insert_rowid();
-    tx.execute(
-        "INSERT INTO branch (session_id, id, name, head_node_id, rev, updated_ms)
-         VALUES (?1, 'main', 'main', NULL, 0, ?2)",
-        params![member, now],
-    )?;
-    tx.execute(
-        "INSERT INTO member (session_id, team_id, started_by, source_node) VALUES (?1, ?2, ?3, ?4)",
-        params![member, team, lead, call_node],
-    )?;
-    let message = mail::brief_in_tx(tx, team, call_node, member, &uid, &args.brief, envs)?;
-    Ok((receipt(&uid, &args.name, message), used_copy))
+    Ok((ToolOutput::ok(result), true))
 }
 
-fn receipt(uid: &str, name: &str, message: i64) -> ToolOutput {
-    ToolOutput::ok(json!({ "member": uid, "name": name, "message": message }).to_string())
+fn receipt(uid: &str, name: &str, message: i64) -> serde_json::Value {
+    json!({ "member": uid, "name": name, "message": message })
 }
 
 /// Admits a change that a member session never makes: one a person or a host asks for, a
@@ -287,4 +356,115 @@ pub(super) fn run_policy(
             Ok(RunPolicy { access, network })
         })
         .transpose()
+}
+
+fn set_initial_selection(
+    tx: &Transaction<'_>,
+    session: i64,
+    uid: &str,
+    selection: Option<&ModelSelection>,
+    envs: &mut Vec<Envelope>,
+) -> Result<(), KernelError> {
+    if let Some(selection) = selection {
+        let addr = SessionAddr {
+            session: uid.to_owned(),
+            branch: "main".to_owned(),
+        };
+        let branch = super::tree::branch(tx, session, &addr)?;
+        let (_, events) = SessionKernel::append_config(
+            tx,
+            session,
+            &addr,
+            &branch,
+            None,
+            "",
+            json!({
+                "source": super::MODEL_SELECTION_SOURCE,
+                "model": selection.model,
+                "effort": selection.effort,
+            }),
+        )?;
+        envs.extend(events);
+    }
+    Ok(())
+}
+
+impl SessionKernel {
+    pub(in crate::kernel) fn validate_team_selection(
+        &self,
+        selection: Option<&ModelSelection>,
+    ) -> Result<(), KernelError> {
+        if let Some(selection) = selection
+            && !self
+                .model_catalog()
+                .is_some_and(|catalog| catalog.is_public() && catalog.accepts(selection))
+        {
+            return Err(KernelError::Invalid(
+                "the model or reasoning effort is unavailable".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Returns the stable role section of a team member's prompt.
+pub(super) fn role_section(conn: &Connection, session: i64) -> Result<Option<String>, KernelError> {
+    let role: Option<(bool, String, Option<String>)> = conn
+        .query_row(
+            "SELECT m.started_by IS NULL, s.title, p.role FROM member m
+         JOIN session s ON s.id = m.session_id
+         LEFT JOIN team_member_profile p ON p.session_id = m.session_id
+         WHERE m.session_id = ?1",
+            [session],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    Ok(role.map(|(lead, name, role)| {
+        if lead {
+            concat!(
+                "Team role: lead. Ordinary assistant text is invisible to the user. ",
+                "Use send with to: \"user\" for every user-facing report or question. ",
+                "For a question, set needs_reply and call wait_for on its message id. ",
+                "Split independent work and start members in parallel with start_member and copy: true. ",
+                "Review their results, integrate accepted work, and send the final report to the user."
+            ).to_owned()
+        } else {
+            let responsibilities = role.as_deref().unwrap_or("the scope assigned in your brief");
+            format!(
+                "Team role: {name}. Your responsibilities: {responsibilities}. Stay within your \
+                 assigned scope and do not rewrite another member's work. When done or blocked, \
+                 use send with to: \"lead\" and reply_to set to the relevant message id. Include the \
+                 concrete result or blocker."
+            )
+        }
+    }))
+}
+
+impl SessionKernel {
+    pub(super) fn allows_full_team(&self, workspace: &Path) -> bool {
+        self.sandbox_grants
+            && self
+                .inner
+                .plugin_host
+                .run_boundary(
+                    workspace,
+                    RunPolicy {
+                        access: SandboxMode::DangerFullAccess,
+                        network: true,
+                    },
+                )
+                .is_ok_and(|boundary| boundary.mode == SandboxMode::DangerFullAccess)
+    }
+}
+
+impl SessionKernel {
+    /// A turn and an offline member workspace operation may not start together. The lock
+    /// covers admission across kernel processes and the OS releases it if an owner exits.
+    pub(in crate::kernel) fn try_member_admission(
+        &self, uid: &str,
+    ) -> Result<Option<std::fs::File>, KernelError> {
+        let key = assetpack::Hash32::sha3_256(uid.as_bytes()).to_hex();
+        let path = self.inner.file_locks_dir.join("team-admission").join(key);
+        Ok(super::lock::try_lock_file(&path, false)?)
+    }
 }

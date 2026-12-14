@@ -13,6 +13,7 @@ use vf_harness::kernel::model::{
 };
 use vf_harness::kernel::{Ack, Cursor, EventStream, KernelError, SessionKernel, db};
 use vf_harness_proto::events::{KernelCommand, RunPhase, ServerEvent, TeamPreset};
+use vf_harness_proto::team::TeamEvent;
 use vf_harness_proto::tree::{OpId, SessionAddr};
 
 fn text(text: &str) -> ModelTurn {
@@ -99,6 +100,8 @@ async fn create(kernel: &SessionKernel, workspace: &str, brief: &str) -> (i64, S
             workspace: workspace.to_owned(),
             preset: TeamPreset::WorkspaceWrite,
             brief: brief.to_owned(),
+            selection: None,
+            session_uid: None,
         })
         .await
         .unwrap();
@@ -163,10 +166,15 @@ async fn events(kernel: &SessionKernel, team: i64) -> Vec<(String, Value)> {
     let mut stream = kernel.subscribe_team(team, 0).unwrap();
     let mut out = Vec::new();
     for seq in 1..=last {
-        let event = tokio::time::timeout(Duration::from_secs(10), stream.next())
-            .await
-            .unwrap()
-            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let TeamEvent::Journal(event) = stream.next().await.unwrap() {
+                    break event;
+                }
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(event.seq, seq);
         out.push((event.kind, event.subject));
     }
@@ -295,7 +303,8 @@ async fn fanout_freezes_targets_and_limits_wakes() {
         beta_feed[3],
         (
             "post".to_owned(),
-            json!({ "from": alpha_lead, "from_team": alpha, "message": beta_view["activity"][0]["message"], "delivered": [beta_lead] })
+            json!({ "from": alpha_lead, "from_team": alpha, "message": beta_view["activity"][0]["message"],
+                "delivered": [beta_lead], "post": beta_view["activity"][0] })
         )
     );
     assert_eq!(beta_feed[4].0, "picked_up");
@@ -313,6 +322,7 @@ async fn fanout_freezes_targets_and_limits_wakes() {
             body: "all hands".to_owned(),
             reply_to: None,
             needs_reply: false,
+            selected_ids: Vec::new(),
         })
         .await
         .unwrap();
@@ -382,11 +392,18 @@ async fn fanout_freezes_targets_and_limits_wakes() {
         format!("lead,{beta_lead},{gamma_lead}")
     );
 
-    // Each team numbers its own events, and none of them carries a body.
-    for team in [alpha, beta, gamma] {
-        let feed = serde_json::to_string(&events(&kernel, team).await).unwrap();
-        for body in ["ask", "all hands", "brief"] {
-            assert!(!feed.contains(body), "{body} in {feed}");
+    // The recipient sees only its own delivery in a cross-team journal entry.
+    for (kind, subject) in events(&kernel, beta).await {
+        if kind == "post" && subject["from_team"] == alpha {
+            let post = &subject["post"];
+            assert_eq!(post["from_team"], alpha);
+            assert!(
+                post["deliveries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|d| d["to"] == beta_lead)
+            );
         }
     }
 

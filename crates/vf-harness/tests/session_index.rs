@@ -525,16 +525,12 @@ async fn patch_takes_only_metadata_and_folds_team_members() {
         uids(&f.list(false)),
         [fine.session.as_str(), lead.session.as_str()]
     );
-    // A person renames the team through its lead. No other change reaches a team session.
-    for (addr, body) in [
-        (&member, json!({"expected_meta_rev": 0, "title": "renamed"})),
-        (&lead, json!({"expected_meta_rev": 0, "archived": true})),
-        (
-            &lead,
-            json!({"expected_meta_rev": 0, "title": "renamed", "archived": false}),
-        ),
+    // A person edits team metadata through the lead.
+    for body in [
+        json!({"expected_meta_rev": 0, "title": "renamed"}),
+        json!({"expected_meta_rev": 0, "archived": true}),
     ] {
-        let (status, refused) = f.patch(addr, body.clone()).await;
+        let (status, refused) = f.patch(&member, body.clone()).await;
         assert_eq!(status, 409, "{body} gave {refused}");
         assert_eq!(refused["code"], "member_session");
     }
@@ -557,6 +553,16 @@ async fn patch_takes_only_metadata_and_folds_team_members() {
         source, "user",
         "a generated title or the lead's tool never replaces it"
     );
+    let (status, archived) = f.patch(&lead, json!({
+        "expected_meta_rev": 1, "archived": true
+    })).await;
+    assert_eq!(status, 200, "{archived}");
+    assert_eq!(uids(&f.list(true)), [lead.session.as_str()]);
+    let (status, restored) = f.patch(&lead, json!({
+        "expected_meta_rev": 2, "archived": false
+    })).await;
+    assert_eq!(status, 200, "{restored}");
+    assert_eq!(uids(&f.list(false)), [fine.session.as_str(), lead.session.as_str()]);
     let (status, _) = f
         .patch(
             &SessionAddr {

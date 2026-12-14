@@ -174,7 +174,6 @@ pub(crate) async fn wait_for_lock(path: PathBuf, shared: bool) -> io::Result<Fil
 }
 
 /// Takes an OS lock on `path` without waiting. Returns `None` while another holder keeps it.
-#[cfg(test)]
 pub(crate) fn try_lock_file(path: &Path, shared: bool) -> io::Result<Option<File>> {
     let file = open_lock_file(path)?;
     loop {
@@ -310,7 +309,7 @@ mod tests {
     fn live_older_lock_blocks_start_and_current_marks_coexist() {
         let dir = tempfile::tempdir().unwrap_or_else(|err| panic!("tempdir: {err}"));
         let legacy_path = dir.path().join("proc-legacy.lock");
-        for older in [&b""[..], b"v2\n"] {
+        for older in [&b""[..], b"v2\n", b"v3\n"] {
             std::fs::write(&legacy_path, older).unwrap_or_else(|err| panic!("write: {err}"));
             let legacy =
                 std::fs::File::open(&legacy_path).unwrap_or_else(|err| panic!("open: {err}"));
@@ -329,7 +328,7 @@ mod tests {
         let second =
             ProcLock::acquire(dir.path(), "current-2").unwrap_or_else(|err| panic!("{err}"));
         let mark = std::fs::read(dir.path().join("proc-current-2.lock")).unwrap_or_default();
-        assert_eq!(mark, b"v3\n");
+        assert_eq!(mark, format!("v{}\n", crate::kernel::db::WRITE_LOCK_PROTOCOL).into_bytes());
         let claimed =
             ProcLock::claim_dead(dir.path(), "legacy").unwrap_or_else(|err| panic!("{err}"));
         assert!(

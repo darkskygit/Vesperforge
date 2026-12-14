@@ -649,6 +649,8 @@ async fn ask_user_fails_at_once_in_a_team_and_over_acp() {
             workspace: workspace.to_string_lossy().into_owned(),
             preset: TeamPreset::WorkspaceWrite,
             brief: format!("call ask_user {}", ask_args()),
+            selection: None,
+            session_uid: None,
         })
         .await
         .unwrap();
@@ -1049,6 +1051,7 @@ async fn update_plan_keeps_the_plan_of_each_path() {
                 expected_meta_rev: 0,
                 title: None,
                 archived: Some(true),
+                force: false,
                 cwd: None,
             },
         )
@@ -1061,6 +1064,7 @@ async fn update_plan_keeps_the_plan_of_each_path() {
                 expected_meta_rev: 1,
                 title: None,
                 archived: Some(false),
+                force: false,
                 cwd: None,
             },
         )

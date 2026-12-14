@@ -20,6 +20,7 @@ use vf_harness_proto::events::{
     ApprovalDecision, ApprovalId, ContentPart, Envelope, RunPhase, RunProgressStage, ServerEvent,
 };
 use vf_harness_proto::ext::{SandboxMode, SandboxPolicy};
+use vf_harness_proto::team::TeamActivityKind;
 use vf_harness_proto::tree::{ExecClass, ExecStatus, NodeKind, SessionAddr};
 
 use super::context;
@@ -37,9 +38,9 @@ use crate::builtin::guard::{ApprovalBinding, PermissionMode, SessionApprovals, S
 use crate::builtin::plan_tools::{ASK_USER, ASK_USER_UNAVAILABLE};
 use vf_harness_proto::events::SessionRuleView;
 use crate::builtin::history::HISTORY_TOOLS;
-use crate::builtin::job_tools::{JOB_START, JOB_STOP, JOB_TOOLS, JOB_WAIT};
+use crate::builtin::job_tools::{JOB_LIST, JOB_START, JOB_STOP, JOB_TOOLS, JOB_WAIT};
 use crate::builtin::session::SET_TITLE;
-use crate::builtin::team::{SEND, START_MEMBER, WAIT_FOR};
+use crate::builtin::team::{RETIRE_MEMBER, SEND, START_MEMBER, TEAM_TOOLS, WAIT_FOR, parse_retire};
 use crate::builtin::tools::{CoalescingSink, OUTPUT_SINK, OutputSink};
 use crate::ext::state::StatePatch;
 use crate::ext::{
@@ -84,7 +85,7 @@ enum Outcome<'a> {
         &'a KernelCall,
         ExecClass,
         &'a str,
-        Option<&'a Result<team::PreparedCopy, String>>,
+        &'a [Option<Result<team::PreparedCopy, String>>],
     ),
 }
 
@@ -106,7 +107,7 @@ enum End {
     Cancelled,
 }
 
-enum IdleFinish {
+pub(super) enum IdleFinish {
     Busy,
     Done(Option<TitleClaim>),
 }
@@ -265,6 +266,16 @@ async fn finish_drive(
         }
     }
     lock(&kernel.inner.live).remove(&start.run_id);
+    if addr.branch == "main" && kernel.is_member(start.session_id).unwrap_or(false) {
+        let stopped = kernel.stop_run_jobs(addr, start).await;
+        let stats = if stopped {
+            kernel.member_write_stats(addr, start).await
+        } else {
+            None
+        };
+        kernel.member_idle(addr, start, stats);
+        kernel.wake_team(start.session_id);
+    }
     if done {
         kernel.drain_pending_job_wake(addr);
     } else {
@@ -593,6 +604,7 @@ async fn step_loop(
     let mut calls: Vec<(i64, ToolCallReq)> = Vec::new();
     let mut step = 0_u64;
     let mut first = true;
+    let root_main = principal.is_root() && addr.branch == "main";
     // The lane of a team member, found on its first piece of work, and the tokens its last
     // model step used.
     let mut lane: Option<Arc<RunLane>> = None;
@@ -738,6 +750,14 @@ async fn step_loop(
                     },
                     (None, _) => None,
                 };
+                if root_main {
+                kernel.member_activity(
+                    addr,
+                    start,
+                    Some((TeamActivityKind::Thinking, "Thinking")),
+                    None,
+                );
+                }
                 let view = kernel.request_view(addr, start)?;
                 let (req, step_base_seq) = kernel.build_request(addr, start, &view)?;
                 let draft = Mutex::new(Draft::sent_now());
@@ -795,6 +815,33 @@ async fn step_loop(
                         ..Progress::stage(RunProgressStage::RunningTool)
                     },
                 );
+                let mut activity = calls
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (_, call))| {
+                        let summary = call
+                            .args
+                            .get("command")
+                            .or_else(|| call.args.get("cmd"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(&call.name);
+                        (index, summary.to_owned())
+                    })
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                if root_main && let Some((_, summary)) = activity.first_key_value() {
+                    kernel.member_activity(
+                        addr,
+                        start,
+                        Some((TeamActivityKind::Tool, summary)),
+                        None,
+                    );
+                }
+                let writes = calls.iter().any(|(_, call)| {
+                    snap.tool_with_origin(&call.name)
+                        .is_some_and(|(_, _, tool)| {
+                            matches!(tool.spec().class, ExecClass::FsWrite | ExecClass::Shell)
+                        })
+                });
                 let mut tasks = JoinSet::new();
                 let mut batch = Vec::with_capacity(pending);
                 let writers = WriterBatch::new(start.workspace.clone(), pending);
@@ -805,30 +852,50 @@ async fn step_loop(
                             .team_budget(start.session_id)?
                             .map(|budget| Arc::new(SessionKernel::run_lane(&budget)));
                     }
-                    tasks.spawn(run_tool(
+                    let (kernel, addr, start, principal, snap, turn, lane, cancel) = (
                         kernel.clone(),
                         addr.clone(),
                         start.clone(),
                         principal.clone(),
                         snap.clone(),
-                        call_node,
-                        call,
                         writers.turn(index),
                         lane.clone(),
                         cancel.clone(),
-                    ));
+                    );
+                    tasks.spawn(async move {
+                        let result = run_tool(
+                            kernel, addr, start, principal, snap, call_node, call, turn, lane,
+                            cancel,
+                        )
+                        .await;
+                        (index, result)
+                    });
                 }
                 // Each worker observes cancellation. Drain it so an already completed
                 // call can commit its receipt even if a decorator was still waiting.
                 let mut fenced = false;
                 while let Some(result) = tasks.join_next().await {
-                    fenced |= result.map_err(|err| {
-                        KernelError::Invalid(format!("tool task failed: {err}"))
-                    })??;
+                    let (index, result) = result
+                        .map_err(|err| KernelError::Invalid(format!("tool task failed: {err}")))?;
+                    fenced |= result?;
+                    let displayed = activity
+                        .first_key_value()
+                        .is_some_and(|(key, _)| *key == index);
+                    activity.remove(&index);
+                    if root_main && displayed {
+                        let next = activity
+                            .first_key_value()
+                            .map(|(_, summary)| (TeamActivityKind::Tool, summary.as_str()));
+                        kernel.member_activity(addr, start, next, None);
+                    }
                 }
                 // The batch has ended, so its writer lease goes before any hook, model step or
                 // subtask can make the run wait.
                 drop(writers);
+                if root_main && writes {
+                    let stats = kernel.member_write_stats(addr, start).await;
+                    kernel.member_activity(addr, start, None, stats);
+                }
                 if *cancel.borrow() {
                     return Ok(End::Cancelled);
                 }
@@ -850,8 +917,8 @@ async fn step_loop(
                 }
                 // A member that asked to wait ends its turn here, unless a post already came.
                 if kernel.waited(&waits)?
-                    && let IdleFinish::Done(claim) =
-                        kernel.finish_if_idle(addr, start, None, principal.is_root())?
+                    && let IdleFinish::Done(claim) = kernel
+                        .finish_if_idle(addr, start, None, principal.is_root())?
                 {
                     return Ok(End::Done(claim));
                 }
@@ -873,8 +940,8 @@ async fn step_loop(
                     CheckedDirective::AwaitUser { question } => Some(question),
                     _ => None,
                 };
-                if let IdleFinish::Done(claim) =
-                    kernel.finish_if_idle(addr, start, question, principal.is_root())?
+                if let IdleFinish::Done(claim) = kernel
+                    .finish_if_idle(addr, start, question, principal.is_root())?
                 {
                     return Ok(End::Done(claim));
                 }
@@ -1187,15 +1254,18 @@ async fn run_tool(
     };
     let class = tool.spec().class;
     let commits = origin == Origin::Core && KernelCall::commits(tool_id, &call.name);
+    let retires = origin == Origin::Core && tool_id == TEAM_TOOLS && call.name == RETIRE_MEMBER;
     // Plan mode denies a call that has side effects by policy below, whoever makes it.
     let refused = match call.name.as_str() {
         _ if plan && class != ExecClass::Read => None,
         SEND if commits && team.is_none() => Some("only a team member can send"),
         WAIT_FOR if commits && team.is_none() => Some("only a team member can wait"),
-        START_MEMBER
-            if commits && !kernel.with_db(|conn| team::leads(conn, start.session_id))? =>
+        START_MEMBER | RETIRE_MEMBER
+            if (commits || retires) && (!principal.is_root()
+                || addr.branch != "main"
+                || !kernel.with_db(|conn| team::leads(conn, start.session_id))?) =>
         {
-            Some("only the lead of a team starts members")
+            Some("only the lead of a team manages members")
         }
         // A synchronous call works for its parent, so it never names the parent's session.
         SET_TITLE if commits && !principal.is_root() => Some("a subtask cannot rename its session"),
@@ -1212,12 +1282,13 @@ async fn run_tool(
         }
         _ if origin == Origin::Core
             && tool_id == JOB_TOOLS
-            && (team.is_some()
-                || !start.interactive
-                || !principal.is_root()
-                || kernel.is_member(start.session_id)?) =>
+            && (!principal.is_root()
+                || match &team {
+                    Some(team) => team.boundary.mode == SandboxMode::ReadOnly,
+                    None => !start.interactive,
+                }) =>
         {
-            Some("background jobs are only available in interactive root sessions")
+            Some("background jobs require an interactive root session or a writable team session")
         }
         _ => None,
     };
@@ -1234,6 +1305,7 @@ async fn run_tool(
     // A call that will not write lets later calls of its batch write at once. A read-only
     // boundary confines a command to reads, so it does not take the write lease either.
     let turn = (writers::writes(class)
+        && !retires
         && !plan
         && team
             .as_ref()
@@ -1452,22 +1524,44 @@ async fn run_tool(
         // The kernel writes what the call does in the transaction of its receipt, so the call
         // needs no lease, no intent and no tool body.
         let committed = KernelCall::parse(&call.name, &args).map_err(KernelError::Invalid)?;
-        let prepared_copy = if let KernelCall::StartMember(ref start_args) = committed
-            && start_args.copy
-        {
-            match kernel
-                .prepare_member_copy(start.session_id, call_node)
-                .await?
-            {
-                team::CopyPrep::Skip => None,
-                team::CopyPrep::Prepared(copy) => Some(Ok(copy)),
-                team::CopyPrep::Failed(message) => Some(Err(message)),
+        let prepared_copies = match &committed {
+            KernelCall::StartMember(request) => {
+                for member in request.members() {
+                    if let Err(err) = kernel.validate_team_selection(member.selection.as_ref()) {
+                        return kernel.commit_result(
+                            &addr,
+                            &start,
+                            call_node,
+                            &call,
+                            ToolOutput::error(err.to_string()),
+                            None,
+                        );
+                    }
+                }
+                let copies = request.members().iter().map(|member| async {
+                    if !member.copy {
+                        return None;
+                    }
+                    match kernel
+                        .prepare_member_copy(start.session_id, call_node)
+                        .await
+                    {
+                        Ok(team::CopyPrep::Skip) => None,
+                        Ok(team::CopyPrep::Prepared(copy)) => Some(Ok(copy)),
+                        Ok(team::CopyPrep::Failed(message)) => Some(Err(message)),
+                        Err(err) => Some(Err(err.to_string())),
+                    }
+                });
+                futures_util::future::join_all(copies).await
             }
-        } else {
-            None
+            _ => Vec::new(),
         };
         if *cancel.borrow() {
-            if let Some(Ok(copy)) = &prepared_copy {
+            for copy in prepared_copies
+                .iter()
+                .flatten()
+                .filter_map(|copy| copy.as_ref().ok())
+            {
                 let _ = kernel.remove_copy(&copy.uid);
             }
             return Ok(false);
@@ -1476,7 +1570,7 @@ async fn run_tool(
             Some(lane) => Some(tokio::select! {
                 biased;
                 () = cancelled(&mut cancel) => {
-                    if let Some(Ok(copy)) = &prepared_copy {
+                    for copy in prepared_copies.iter().flatten().filter_map(|copy| copy.as_ref().ok()) {
                         let _ = kernel.remove_copy(&copy.uid);
                     }
                     return Ok(false);
@@ -1490,7 +1584,7 @@ async fn run_tool(
             &start,
             call_node,
             &call,
-            Outcome::Commit(&committed, class, &fp, prepared_copy.as_ref()),
+            Outcome::Commit(&committed, class, &fp, &prepared_copies),
             None,
             json!({}),
             false,
@@ -1591,7 +1685,22 @@ async fn run_tool(
         Err(err) => return Err(err),
     };
     let started = Instant::now();
-    let (out, patch) = if origin == Origin::Core && tool_id == HISTORY_TOOLS {
+    let (out, patch) = if retires {
+        let args = parse_retire(&args).map_err(KernelError::Invalid)?;
+        let out = if args.apply_first
+            && team.as_ref().is_some_and(|team| team.boundary.mode == SandboxMode::ReadOnly)
+        {
+            ToolOutput::error("applying a member patch requires a writable team preset")
+        } else {
+            let team = kernel.with_db(|conn| team::member_for(conn, start.session_id))?
+                .ok_or_else(|| KernelError::Invalid("lead has no team".into()))?;
+            match kernel.retire_team_member(team, &args.member, args.apply_first).await {
+                Ok(ack) => ToolOutput::ok(ack.result.unwrap_or_default().to_string()),
+                Err(err) => ToolOutput::error(err.to_string()),
+            }
+        };
+        (out, StatePatch::default())
+    } else if origin == Origin::Core && tool_id == HISTORY_TOOLS {
         // Only the kernel knows the path of the call, so it reads the page itself.
         let out = kernel.history(&addr.session, call_node, &args)?;
         (out, StatePatch::default())
@@ -1612,6 +1721,10 @@ async fn run_tool(
                 }
             }
             JOB_STOP => kernel.tool_job_stop(&addr, &args).await?,
+            JOB_LIST => {
+                let jobs = kernel.with_db(|conn| kernel.session_jobs(conn, start.session_id))?;
+                ToolOutput::ok(json!({"jobs": jobs}).to_string())
+            }
             _ => ToolOutput::error(format!("unknown job tool {}", call.name)),
         };
         (out, StatePatch::default())
@@ -2344,7 +2457,7 @@ impl SessionKernel {
         })?;
         tools.retain(|tool| match tool.name.as_str() {
             SEND | WAIT_FOR => member,
-            START_MEMBER => leads,
+            START_MEMBER | RETIRE_MEMBER => leads,
             SET_TITLE => names,
             _ => true,
         });
@@ -2482,6 +2595,9 @@ impl SessionKernel {
     /// Opens a turn of an idle member whose inputs are its waiting posts, and adopts them in the
     /// same transaction.
     fn wake(&self, member: &str) -> Result<(), KernelError> {
+        let Some(_admission) = self.try_member_admission(member)? else {
+            return Ok(());
+        };
         let addr = SessionAddr {
             session: member.to_owned(),
             branch: "main".to_owned(),
@@ -2514,7 +2630,9 @@ impl SessionKernel {
             // again. Only posts of members count against the team's wakes.
             if posts.iter().any(team::mail::Waiting::from_person) {
                 team::budget::reset_wakes(tx, team_id)?;
-            } else if let Err(limit) = team::budget::charge_wake(tx, team_id)? {
+            } else if !posts.iter().any(team::mail::Waiting::is_system)
+                && let Err(limit) = team::budget::charge_wake(tx, team_id)?
+            {
                 team::mail::wake_refused_in_tx(tx, team_id, s.id, &addr, limit, &mut envs)?;
                 return Ok((None, envs));
             }
@@ -2535,7 +2653,7 @@ impl SessionKernel {
     /// Ends the run as `done` unless steer or a post arrived since the last boundary. Both
     /// serialize with finish on the write lock, so an entry is either consumed or refused, never
     /// lost.
-    fn finish_if_idle(
+    pub(super) fn finish_if_idle(
         &self,
         addr: &SessionAddr,
         start: &RunStart,
@@ -3037,11 +3155,23 @@ impl SessionKernel {
     ) -> Result<bool, KernelError> {
         let sends = matches!(
             outcome,
-            Outcome::Commit(KernelCall::Send(_) | KernelCall::StartMember(_), ..)
+            Outcome::Commit(
+                KernelCall::Send(_) | KernelCall::StartMember(_) | KernelCall::WaitFor(_),
+                ..
+            )
         );
-        let prepared_uid = match outcome {
-            Outcome::Commit(_, _, _, Some(Ok(copy))) => Some(copy.uid.as_str()),
-            _ => None,
+        let prepared = match outcome {
+            Outcome::Commit(_, _, _, prepared) => prepared,
+            _ => &[],
+        };
+        let discard_copies = || {
+            for copy in prepared
+                .iter()
+                .flatten()
+                .filter_map(|copy| copy.as_ref().ok())
+            {
+                let _ = self.remove_copy(&copy.uid);
+            }
         };
         let written = self.write(|tx| {
             let mut envs = Vec::new();
@@ -3064,32 +3194,14 @@ impl SessionKernel {
                     &committed
                 }
                 Outcome::Commit(KernelCall::StartMember(args), _, _, prepared) => {
-                    committed = match prepared {
-                        Some(Err(message)) => ToolOutput::error(message.clone()),
-                        Some(Ok(copy)) => {
-                            let (out, used) = team::start_member_in_tx(
-                                tx,
-                                start.session_id,
-                                call_node,
-                                args,
-                                Some(copy),
-                                &mut envs,
-                            )?;
-                            used_copy = used;
-                            out
-                        }
-                        None => {
-                            let (out, _) = team::start_member_in_tx(
-                                tx,
-                                start.session_id,
-                                call_node,
-                                args,
-                                None,
-                                &mut envs,
-                            )?;
-                            out
-                        }
-                    };
+                    let (out, used) = team::start_members_in_tx(
+                        tx, start.session_id, call_node, args, prepared, start.selection.as_ref().filter(|_| {
+                            self.model_catalog().is_some_and(super::model::ModelCatalog::is_public)
+                        }),
+                        &mut envs,
+                    )?;
+                    used_copy = used;
+                    committed = out;
                     &committed
                 }
                 Outcome::Commit(KernelCall::WaitFor(message), ..) => {
@@ -3206,14 +3318,12 @@ impl SessionKernel {
         let (fenced, envs, used_copy) = match written {
             Ok(value) => value,
             Err(err) => {
-                if let Some(uid) = prepared_uid {
-                    let _ = self.remove_copy(uid);
-                }
+                discard_copies();
                 return Err(err);
             }
         };
-        if !used_copy && let Some(uid) = prepared_uid {
-            let _ = self.remove_copy(uid);
+        if !used_copy {
+            discard_copies();
         }
         self.emit(envs);
         if sends && !fenced {

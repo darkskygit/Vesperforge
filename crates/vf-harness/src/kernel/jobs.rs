@@ -163,6 +163,7 @@ struct JobMutableState {
 pub(super) struct JobEntry {
     pub job_id: String,
     pub session_id: i64,
+    run_id: i64,
     pub session_uid: String,
     pub branch_id: String,
     pub call_node_id: i64,
@@ -601,6 +602,7 @@ impl SessionKernel {
         let entry = Arc::new(JobEntry {
             job_id: job_id.clone(),
             session_id: start.session_id,
+            run_id: start.run_id,
             session_uid: addr.session.clone(),
             branch_id: addr.branch.clone(),
             call_node_id: call_node,
@@ -1075,6 +1077,16 @@ impl SessionKernel {
         Ok(results.into_iter().flatten().collect())
     }
 
+    /// Cleans up the closed turn's jobs without touching a newer turn of the session.
+    pub(super) async fn stop_run_jobs(&self, addr: &SessionAddr, start: &RunStart) -> bool {
+        let jobs: Vec<String> = lock(&self.inner.jobs.entries).values()
+            .filter(|entry| entry.session_id == start.session_id && entry.run_id == start.run_id)
+            .map(|entry| entry.job_id.clone()).collect();
+        let stopped = !jobs.is_empty();
+        let _ = futures_util::future::join_all(jobs.iter().map(|job| self.stop_job(&addr.session, job))).await;
+        stopped
+    }
+
     /// Synchronously stops all live background jobs of session `uid` (used by archive and worktree
     /// removal paths). Marks `stop_requested = true`, sends `SIGKILL` to `pgid > 1`, updates DB
     /// to `stopped`, and emits `JobUpdated`.
@@ -1289,5 +1301,118 @@ async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
         if rx.changed().await.is_err() {
             std::future::pending::<()>().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builtin::{self, guard::PermissionMode};
+    use crate::ext::BoxFuture;
+    use crate::kernel::HostInjection;
+    use crate::kernel::model::{Delta, Model, ModelError, ModelRequest, ModelTurn};
+
+    struct IdleModel;
+
+    impl Model for IdleModel {
+        fn family(&self) -> &str {
+            "idle"
+        }
+
+        fn complete<'a>(
+            &'a self,
+            _: ModelRequest,
+            _: &'a (dyn Fn(Delta) + Send + Sync),
+        ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
+            Box::pin(async { Ok(ModelTurn::default()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_mail_preserves_jobs_and_retirement_reclaims_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let kernel = builtin::start_kernel(
+            dir.path().join("data"), Arc::new(IdleModel), PermissionMode::Ask, None,
+        ).unwrap();
+        let lead = kernel.open(workspace.clone(), HostInjection::default()).await.unwrap();
+        let member = kernel.open(workspace, HostInjection::default()).await.unwrap();
+        let (session_id, call_node_id, run_id) = kernel.write(|tx| {
+            let lead = tree::session(tx, &lead.session)?.id;
+            let member = tree::session(tx, &member.session)?.id;
+            tx.execute("INSERT INTO team (id, lead_session_id, preset, budget)
+                VALUES (1, ?1, 'workspace_write', '{}')", [lead])?;
+            tx.execute("INSERT INTO member (session_id, team_id) VALUES (?1, 1)", [lead])?;
+            tx.execute("INSERT INTO node (session_id, kind, body, created_ms)
+                VALUES (?1, 'tool_call', '', 0)", [lead])?;
+            let start = tx.last_insert_rowid();
+            tx.execute("INSERT INTO member (session_id, team_id, started_by, source_node)
+                VALUES (?1, 1, ?2, ?3)", params![member, lead, start])?;
+            tx.execute("INSERT INTO node (session_id, kind, body, created_ms)
+                VALUES (?1, 'tool_call', '', 0)", [member])?;
+            let call = tx.last_insert_rowid();
+            tx.execute("INSERT INTO background_job
+                (job_id, session_id, branch_id, call_node_id, owner, command, status, started_ms, tail_json)
+                VALUES ('job_fixture', ?1, 'main', ?2, ?3, 'fixture', 'running', 0, '[]')",
+                params![member, call, kernel.owner()])?;
+            tx.execute(
+                "INSERT INTO run (session_id, branch_id, owner, epoch, status, updated_ms, lock_protocol)
+                 VALUES (?1, 'main', ?2, 1, 'running', 0, ?3)",
+                params![member, kernel.owner(), db::WRITE_LOCK_PROTOCOL],
+            )?;
+            let run_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO message (sender_scope, op, body, target, created_ms)
+                 VALUES ('person:1', 'queued', 'queued input', 'member', 0)", [],
+            )?;
+            let message = tx.last_insert_rowid();
+            tx.execute("INSERT INTO delivery (message_id, recipient, status)
+                        VALUES (?1, ?2, 'delivered')", params![message, member])?;
+            Ok((member, call, run_id))
+        }).unwrap();
+
+        let entry = Arc::new(JobEntry {
+            job_id: "job_fixture".to_owned(),
+            session_id,
+            run_id,
+            session_uid: member.session.clone(),
+            branch_id: "main".to_owned(),
+            call_node_id,
+            command: "fixture".to_owned(),
+            started_ms: 0,
+            pgid: None,
+            state: Mutex::new(JobMutableState {
+                status: JobStatus::Running,
+                ended_ms: None,
+                tail: TailBuffer::default(),
+                stop_requested: false,
+                observed_exit: false,
+                reaped: false,
+            }),
+            changed: watch::channel(0).0,
+            reaped_notify: Arc::new(Notify::new()),
+        });
+        lock(&kernel.inner.jobs.entries).insert(entry.job_id.clone(), entry.clone());
+
+        let start = RunStart {
+            run_id, epoch: 1, session_id,
+            workspace: dir.path().join("workspace"),
+            selection: None, interactive: false, inherited_guards: Vec::new(),
+        };
+        assert!(matches!(
+            kernel.finish_if_idle(&member, &start, None, true).unwrap(),
+            super::super::driver::IdleFinish::Busy
+        ));
+        assert!(!lock(&entry.state).stop_requested);
+        kernel.write(|tx| {
+            tx.execute("UPDATE run SET status = 'done' WHERE id = ?1", [run_id])?;
+            Ok(())
+        }).unwrap();
+        kernel.retire_team_member(1, &member.session, false).await.unwrap();
+        assert!(lock(&entry.state).stop_requested);
+        assert!(lock(&kernel.inner.jobs.entries).is_empty());
+        let jobs = kernel.with_db(|conn| kernel.session_jobs(conn, session_id)).unwrap();
+        assert_eq!(jobs[0].status, JobStatus::Stopped);
     }
 }

@@ -10,6 +10,7 @@ pub mod plan;
 pub mod review;
 pub mod rollback;
 pub mod search;
+pub mod team;
 pub mod theme;
 pub mod tree;
 pub mod view;

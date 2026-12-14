@@ -116,14 +116,14 @@ impl Fixture {
         let call = conn.last_insert_rowid();
         conn.execute(
             "INSERT INTO run (session_id, branch_id, owner, epoch, tail_node_id, status, updated_ms, lock_protocol)
-             VALUES (?1, 'main', ?2, 1, ?3, 'done', 1, 3)",
-            params![session, self.kernel.owner(), call],
+             VALUES (?1, 'main', ?2, 1, ?3, 'done', 1, ?4)",
+            params![session, self.kernel.owner(), call, db::WRITE_LOCK_PROTOCOL],
         )
         .unwrap();
         let run = conn.last_insert_rowid();
         conn.execute(
-            "INSERT INTO exec (call_node_id, run_id, class, state, lock_protocol) VALUES (?1, ?2, 'fs_write', 'done', 3)",
-            params![call, run],
+            "INSERT INTO exec (call_node_id, run_id, class, state, lock_protocol) VALUES (?1, ?2, 'fs_write', 'done', ?3)",
+            params![call, run, db::WRITE_LOCK_PROTOCOL],
         )
         .unwrap();
         conn.execute(
@@ -143,8 +143,8 @@ impl Fixture {
         let conn = self.conn();
         conn.execute(
             "INSERT INTO run (session_id, branch_id, owner, epoch, status, updated_ms, lock_protocol)
-             VALUES (?1, ?2, ?3, ?4, ?5, 1, 3)",
-            params![self.session_id(addr), addr.branch, self.kernel.owner(), epoch as i64, status],
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
+            params![self.session_id(addr), addr.branch, self.kernel.owner(), epoch as i64, status, db::WRITE_LOCK_PROTOCOL],
         )
         .unwrap();
         FileRollbackBlocker {
@@ -165,11 +165,11 @@ impl Fixture {
         .unwrap();
         conn.execute(
             "INSERT INTO exec (call_node_id, run_id, class, state, write_target, lock_protocol)
-             VALUES (?1, ?2, 'fs_write', 'intent', ?3, 3)",
+             VALUES (?1, ?2, 'fs_write', 'intent', ?3, ?4)",
             params![
                 conn.last_insert_rowid(),
                 blocker.run_id,
-                target.to_str().unwrap()
+                target.to_str().unwrap(), db::WRITE_LOCK_PROTOCOL,
             ],
         )
         .unwrap();

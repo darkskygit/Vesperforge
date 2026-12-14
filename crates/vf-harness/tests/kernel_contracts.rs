@@ -684,27 +684,27 @@ async fn recovery_seals_dead_runs_marks_intent_unknown_and_spares_live_owner() {
         rusqlite::params![call_x, session_id],
     )
     .unwrap();
-    let insert_run = "INSERT INTO run (session_id, branch_id, owner, epoch, tail_node_id, status, draft_json, updated_ms, lock_protocol) VALUES (?1, ?2, ?3, 9, ?4, 'running', ?5, 0, 3)";
+    let insert_run = "INSERT INTO run (session_id, branch_id, owner, epoch, tail_node_id, status, draft_json, updated_ms, lock_protocol) VALUES (?1, ?2, ?3, 9, ?4, 'running', ?5, 0, ?6)";
     conn.execute(
         insert_run,
-        rusqlite::params![session_id, "main", "deadbeef01", call_x, ""],
+        rusqlite::params![session_id, "main", "deadbeef01", call_x, "", db::WRITE_LOCK_PROTOCOL],
     )
     .unwrap();
     let dead_tool_run = conn.last_insert_rowid();
     conn.execute(
-        "INSERT INTO exec (call_node_id, run_id, class, state, lock_protocol) VALUES (?1, ?2, 'shell', 'intent', 3)",
-        rusqlite::params![call_x, dead_tool_run],
+        "INSERT INTO exec (call_node_id, run_id, class, state, lock_protocol) VALUES (?1, ?2, 'shell', 'intent', ?3)",
+        rusqlite::params![call_x, dead_tool_run, db::WRITE_LOCK_PROTOCOL],
     )
     .unwrap();
     let draft = json!({ "text": "partial answer", "reasoning": "half thought" }).to_string();
     conn.execute(
         insert_run,
-        rusqlite::params![session_id, draft_branch, "deadbeef01", head, draft],
+        rusqlite::params![session_id, draft_branch, "deadbeef01", head, draft, db::WRITE_LOCK_PROTOCOL],
     )
     .unwrap();
     conn.execute(
         insert_run,
-        rusqlite::params![session_id, live_branch, live.kernel.owner(), head, ""],
+        rusqlite::params![session_id, live_branch, live.kernel.owner(), head, "", db::WRITE_LOCK_PROTOCOL],
     )
     .unwrap();
     std::fs::write(dir.path().join("data/locks/proc-deadbeef01.lock"), b"").unwrap();
@@ -1091,8 +1091,8 @@ fn concurrent_immediate_writers_never_see_busy_and_one_active_run_per_branch() {
     let conn = db::open(&path).unwrap();
     let run = |branch: &str, status: &str| {
         conn.execute(
-            "INSERT INTO run (session_id, branch_id, owner, epoch, status, updated_ms, lock_protocol) VALUES (1, ?1, 'o1', 1, ?2, 0, 3)",
-            rusqlite::params![branch, status],
+            "INSERT INTO run (session_id, branch_id, owner, epoch, status, updated_ms, lock_protocol) VALUES (1, ?1, 'o1', 1, ?2, 0, ?3)",
+            rusqlite::params![branch, status, db::WRITE_LOCK_PROTOCOL],
         )
     };
     run("main", "running").unwrap();

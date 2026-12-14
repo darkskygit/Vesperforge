@@ -483,8 +483,13 @@ fn router_with_assets(
         .route("/v1/models", get(list_models))
         .route("/v1/models/{id}/warm", post(warm_model))
         .route("/v1/models/{id}/evict", post(evict_model))
+        .route("/v1/teams", post(create_team))
         .route("/v1/teams/{team}", get(team_snapshot))
         .route("/v1/teams/{team}/events", get(team_events))
+        .route(
+            "/v1/teams/{team}/members/{session}/retire",
+            post(retire_team_member),
+        )
         .route(
             "/v1/teams/{team}/members/{session}/patch",
             get(team_member_patch),
@@ -1558,6 +1563,64 @@ async fn team_member_patch(
     }
 }
 
+#[derive(Deserialize)]
+struct CreateTeamBody {
+    op: vf_harness_proto::tree::OpId,
+    workspace: String,
+    preset: vf_harness_proto::events::TeamPreset,
+    brief: String,
+    selection: Option<vf_harness_proto::models::ModelSelection>,
+    session_uid: Option<String>,
+}
+
+async fn create_team(State(state): State<AppState>, Json(body): Json<CreateTeamBody>) -> Response {
+    command(
+        State(state),
+        Json(KernelCommand::CreateTeam {
+            op: body.op,
+            workspace: body.workspace,
+            preset: body.preset,
+            brief: body.brief,
+            selection: body.selection,
+            session_uid: body.session_uid,
+        }),
+    )
+    .await
+}
+
+async fn retire_team_member(
+    State(state): State<AppState>,
+    Path((team, session)): Path<(i64, String)>,
+    body: Bytes,
+) -> Response {
+    #[derive(Default, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RetireRequest {
+        #[serde(default)]
+        apply_first: bool,
+    }
+    let request: RetireRequest = if body.is_empty() {
+        RetireRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(request) => request,
+            Err(err) => {
+                return error(KernelError::Invalid(format!(
+                    "invalid retire request: {err}"
+                )));
+            }
+        }
+    };
+    match state
+        .kernel
+        .retire_team_member(team, &session, request.apply_first)
+        .await
+    {
+        Ok(ack) => ([(header::CACHE_CONTROL, "no-store")], Json(ack)).into_response(),
+        Err(err) => error(err),
+    }
+}
+
 /// The read-only view of one team for its lead's page. It holds committed posts and states only.
 async fn team_snapshot(State(state): State<AppState>, Path(team): Path<i64>) -> Response {
     match tokio::task::spawn_blocking(move || state.kernel.team_snapshot(team)).await {
@@ -1596,11 +1659,13 @@ async fn team_events(
         futures_util::stream::unfold((stream, lease), |(mut stream, mut lease)| async move {
             let next_event = async {
                 let event = stream.next().await?;
-                Some(
-                    Event::default()
-                        .id(event.seq.to_string())
-                        .data(serde_json::to_string(&event).unwrap_or_default()),
-                )
+                let frame =
+                    Event::default().data(serde_json::to_string(&event).unwrap_or_default());
+                Some(if event.seq() == 0 {
+                    frame
+                } else {
+                    frame.id(event.seq().to_string())
+                })
             };
             let event = match lease.as_mut() {
                 Some(lease) => lease.next(next_event).await?,

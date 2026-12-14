@@ -42,8 +42,8 @@ pub fn build_bento_agents(team: &TeamState, peeked_uid: Option<&str>) -> Vec<Ben
                     context_fraction: (used as f32 / win as f32).clamp(0.0, 1.0),
                     handoff_fraction: (eff as f32 / win as f32).clamp(0.1, 0.95),
                     tokens_label: format_ctx_short(used),
-                    added: 0,
-                    removed: 0,
+                    added: usize::try_from(m.diff_stats.added).unwrap_or(usize::MAX),
+                    removed: usize::try_from(m.diff_stats.removed).unwrap_or(usize::MAX),
                     selected: peeked_uid == Some(m.session.as_str()),
                 },
             )
@@ -86,8 +86,17 @@ pub fn build_member_peek(team: &TeamState, session_uid: &str) -> Option<MemberPe
             })
             .collect()
     };
-    let patch_added = files.iter().map(|f| f.added).sum();
-    let patch_removed = files.iter().map(|f| f.removed).sum();
+    let (patch_added, patch_removed) = if cached.is_some() {
+        (
+            files.iter().map(|f| f.added).sum(),
+            files.iter().map(|f| f.removed).sum(),
+        )
+    } else {
+        (
+            usize::try_from(member.diff_stats.added).unwrap_or(usize::MAX),
+            usize::try_from(member.diff_stats.removed).unwrap_or(usize::MAX),
+        )
+    };
 
     Some(MemberPeekData {
         name: member.name.clone(),

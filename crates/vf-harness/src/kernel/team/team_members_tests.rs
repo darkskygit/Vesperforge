@@ -8,8 +8,8 @@ use tokio::sync::watch;
 use vf_harness_proto::events::{ContentPart, KernelCommand, RunPhase, ServerEvent};
 use vf_harness_proto::tree::{Node, NodeKind, OpId, SessionAddr};
 
-use super::start_member_in_tx;
-use crate::builtin::team::StartArgs;
+use super::start_members_in_tx;
+use crate::builtin::team::{StartArgs, StartRequest};
 use crate::builtin::{self, guard::PermissionMode};
 use crate::ext::BoxFuture;
 use crate::kernel::model::{
@@ -21,6 +21,7 @@ use crate::kernel::{Cursor, EventStream, HostInjection, SessionKernel, db};
 /// when `asks`, asks the lead for a hint and waits for the reply.
 struct Script {
     open: watch::Receiver<bool>,
+    hint_released: watch::Receiver<bool>,
     asks: bool,
     /// The tools each request offered, by the last input it answered.
     tools: Mutex<Vec<(String, Vec<String>)>>,
@@ -85,6 +86,7 @@ impl Model for Script {
                     }
                 }
                 Some(Message::User { text: input, .. }) if input.ends_with("need a hint") => {
+                    let _ = self.hint_released.clone().wait_for(|open| *open).await;
                     text("noted")
                 }
                 Some(Message::User { text: input, .. }) if input.contains("in reply to") => {
@@ -107,6 +109,7 @@ struct Team {
     conn: Connection,
     lead: SessionAddr,
     lead_id: i64,
+    release_hint: watch::Sender<bool>,
 }
 
 fn id_of(conn: &Connection, uid: &str) -> i64 {
@@ -136,8 +139,10 @@ async fn started(dir: &Path, asks: bool) -> (Team, SessionAddr) {
     let workspace = dir.join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let (open, gate) = watch::channel(false);
+    let (release_hint, hint_released) = watch::channel(false);
     let script = Arc::new(Script {
         open: gate,
+        hint_released,
         asks,
         tools: Mutex::default(),
     });
@@ -177,7 +182,21 @@ async fn started(dir: &Path, asks: bool) -> (Team, SessionAddr) {
     })
     .unwrap();
     open.send_replace(true);
-    until_ended(&mut events).await;
+    if asks {
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(30), events.next())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(event.ev, ServerEvent::NodeCommitted { node, .. }
+                if node.kind == NodeKind::ToolResult && node.call_id.as_deref() == Some("start"))
+            {
+                break;
+            }
+        }
+    } else {
+        until_ended(&mut events).await;
+    }
     let uid: String = conn
         .query_row(
             "SELECT s.uid FROM member m JOIN session s ON s.id = m.session_id WHERE m.started_by = ?1",
@@ -198,6 +217,7 @@ async fn started(dir: &Path, asks: bool) -> (Team, SessionAddr) {
             conn,
             lead,
             lead_id,
+            release_hint,
         },
         member,
     )
@@ -267,7 +287,7 @@ async fn start_once_with_fresh_brief() {
     assert_eq!(
         path[0].body,
         format!(
-            "Message {message} from {}:\ncheck the build",
+            "Message #{message} from lead ({}):\ncheck the build",
             team.lead.session
         )
     );
@@ -315,19 +335,25 @@ async fn start_once_with_fresh_brief() {
             .unwrap()
     };
     let before = count(&team.conn);
-    let args = |name: &str| StartArgs {
-        name: name.into(),
-        brief: "check the build".into(),
-        copy: false,
+    let args = |name: &str| {
+        StartRequest::Single(StartArgs {
+            name: name.into(),
+            brief: "check the build".into(),
+            copy: false,
+            role: None,
+            selection: None,
+        })
     };
     let member_id = id_of(&team.conn, &member.session);
     let (lead, call) = (team.lead_id, start.id);
     let (again, changed, refused) = db::write_tx(&mut team.conn, |tx| {
         let mut envs = Vec::new();
-        let (again, _) = start_member_in_tx(tx, lead, call, &args("tester"), None, &mut envs)?;
-        let (changed, _) = start_member_in_tx(tx, lead, call, &args("other"), None, &mut envs)?;
+        let (again, _) =
+            start_members_in_tx(tx, lead, call, &args("tester"), &[], None, &mut envs)?;
+        let (changed, _) =
+            start_members_in_tx(tx, lead, call, &args("other"), &[], None, &mut envs)?;
         let (refused, _) =
-            start_member_in_tx(tx, member_id, call, &args("tester"), None, &mut envs)?;
+            start_members_in_tx(tx, member_id, call, &args("tester"), &[], None, &mut envs)?;
         assert!(envs.is_empty());
         Ok((again, changed, refused))
     })
@@ -399,6 +425,7 @@ async fn wait_ends_the_turn_until_a_reply() {
         Ok(reply)
     })
     .unwrap();
+    team.release_hint.send_replace(true);
     team.kernel.wake_team(team.lead_id);
     until_ended(&mut events).await;
     assert_eq!(wait(&team.conn), None);

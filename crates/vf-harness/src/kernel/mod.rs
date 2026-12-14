@@ -28,6 +28,7 @@ mod search;
 pub mod secret;
 pub mod sessions;
 mod team;
+pub use team::TeamStream;
 mod tool_action;
 mod tree;
 pub mod workspace_git;
@@ -370,6 +371,8 @@ pub struct PermissionsView {
     pub sandbox: SandboxMode,
     pub allow_network: bool,
     #[serde(default)]
+    pub allow_full_access: bool,
+    #[serde(default)]
     pub has_wider_project_guards: bool,
     /// The mode the session had before it entered plan mode, which leaving the plan restores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -516,6 +519,7 @@ struct Inner {
     /// Call nodes whose receipt records a plan mode block, until the receipt commits.
     plan_blocks: Mutex<std::collections::HashSet<i64>>,
     teams: team::budget::Teams,
+    team_pulses: team::activity::Pulses,
     jobs: jobs::JobManager,
     log_poll: Duration,
     search: Arc<search::SearchStore>,
@@ -929,6 +933,7 @@ impl SessionKernel {
                 rule_hits: Mutex::new(HashMap::new()),
                 plan_blocks: Mutex::new(std::collections::HashSet::new()),
                 teams: team::budget::Teams::new(cfg.streams),
+                team_pulses: team::activity::Pulses::default(),
                 jobs: jobs::JobManager::default(),
                 log_poll: cfg
                     .log_poll
@@ -1496,7 +1501,16 @@ impl SessionKernel {
                 workspace,
                 preset,
                 brief,
-            } => self.create_team(&op, &workspace, preset, &brief),
+                selection,
+                session_uid,
+            } => self.create_team(
+                &op,
+                &workspace,
+                preset,
+                &brief,
+                selection.as_ref(),
+                session_uid.as_deref(),
+            ),
             KernelCommand::Post {
                 op,
                 team,
@@ -1504,7 +1518,16 @@ impl SessionKernel {
                 body,
                 reply_to,
                 needs_reply,
-            } => self.post(&op, team, &targets, &body, reply_to, needs_reply),
+                selected_ids,
+            } => self.post(
+                &op,
+                team,
+                &targets,
+                &body,
+                reply_to,
+                needs_reply,
+                &selected_ids,
+            ),
             KernelCommand::StopMembers { team, targets } => self.stop_members(team, &targets),
             KernelCommand::SetExternalInbox { team, enabled } => {
                 self.set_external_inbox(team, enabled)
@@ -2857,6 +2880,7 @@ impl SessionKernel {
                 mode,
                 sandbox: policy.mode,
                 allow_network: policy.allow_network,
+                allow_full_access: self.allows_full_team(workspace_path),
                 has_wider_project_guards,
                 pre_plan_mode: pre_plan_mode.filter(|_| mode == PermissionMode::Plan),
             });

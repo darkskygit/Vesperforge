@@ -50,6 +50,7 @@ async fn snapshot_reports_effective_policy() {
                 "mode": wire_mode,
                 "sandbox": "workspace-write",
                 "allow_network": false,
+                "allow_full_access": false,
                 "has_wider_project_guards": false,
             })
         );

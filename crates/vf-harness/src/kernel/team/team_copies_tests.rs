@@ -3,6 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use rusqlite::params;
 use serde_json::json;
 use tokio::sync::watch;
 use vf_harness_proto::events::{ContentPart, KernelCommand, RunPhase, ServerEvent};
@@ -266,29 +267,47 @@ async fn git_copies_and_session_worktrees_apply_fail_closed_and_clean_up() {
     // A member copy of a repository is a worktree without the build output.
     let lead = kernel.open(shared.clone(), HostInjection::default()).await.unwrap();
     let member = kernel.open(shared.clone(), HostInjection::default()).await.unwrap();
+    let other = kernel.open(shared.clone(), HostInjection::default()).await.unwrap();
     let root = kernel.prepare_copy(&member.session, &shared).await.unwrap();
+    let other_root = kernel.prepare_copy(&other.session, &shared).await.unwrap();
     assert!(root.join(".git").is_file());
     assert!(!root.join("target").exists());
     let mut conn = db::open(&dir.path().join("data/harness.sqlite")).unwrap();
     db::write_tx(&mut conn, |tx| {
         let lead = crate::kernel::tree::session(tx, &lead.session)?.id;
-        let member = crate::kernel::tree::session(tx, &member.session)?.id;
         tx.execute(
             "INSERT INTO team (id, lead_session_id, preset, budget) VALUES (1, ?1, 'workspace_write', '{}')",
             [lead],
         )?;
-        for session in [lead, member] {
-            tx.execute("INSERT INTO member (session_id, team_id) VALUES (?1, 1)", [session])?;
+        tx.execute("INSERT INTO member (session_id, team_id) VALUES (?1, 1)", [lead])?;
+        tx.execute("INSERT INTO node (session_id, kind, body, created_ms) VALUES (?1, 'tool_call', '', 0)", [lead])?;
+        let call = tx.last_insert_rowid();
+        for (addr, root) in [(&member, &root), (&other, &other_root)] {
+            let id = crate::kernel::tree::session(tx, &addr.session)?.id;
+            tx.execute(
+                "UPDATE session SET workspace_root = ?2 WHERE id = ?1",
+                params![id, root.to_string_lossy()],
+            )?;
+            tx.execute(
+                "INSERT INTO member (session_id, team_id, started_by, source_node) VALUES (?1, 1, ?2, ?3)",
+                params![id, lead, call],
+            )?;
         }
         Ok(())
     })
     .unwrap();
     std::fs::write(root.join("notes.txt"), "one\nTWO\n").unwrap();
     std::fs::write(root.join("added.txt"), "hi\n").unwrap();
-    let changes = kernel.copy_changes(&member.session).unwrap().unwrap();
+    let (_, _, changes) = kernel.copy_summary(&member.session, None).unwrap();
     assert_eq!(changes, [("added.txt".to_owned(), "added"), ("notes.txt".to_owned(), "modified")]);
     let view = kernel.session_diff(&member.session).unwrap();
     assert_eq!(view.files.len(), 2);
+
+    std::fs::write(other_root.join("notes.txt"), "one\nconflicting change\n").unwrap();
+    let view = kernel.team_snapshot(1).unwrap();
+    assert_eq!(view.members.iter().filter(|member| {
+        member.patch_state == vf_harness_proto::team::TeamPatchState::Conflict
+    }).count(), 2);
 
     // A dirty touched file refuses the patch and leaves the shared root as it was.
     std::fs::write(shared.join("notes.txt"), "one\ntwo\nmine\n").unwrap();
@@ -305,8 +324,25 @@ async fn git_copies_and_session_worktrees_apply_fail_closed_and_clean_up() {
         kernel.apply_team_member_patch(2, &member.session, false).await.unwrap_err().code(),
         "not_found"
     );
-    kernel.remove_copy(&member.session).unwrap();
+    let ledger: String = conn.query_row(
+        "SELECT p.applied_sha256 FROM team_member_profile p JOIN session s ON s.id = p.session_id
+         WHERE s.uid = ?1", [&member.session], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(ledger, super::copies::patch_hash(&kernel.export_patch(&member.session).unwrap()));
+    let err = kernel.retire_team_member(1, &other.session, true).await.unwrap_err();
+    assert_eq!(err.code(), "conflict");
+    assert!(err.to_string().contains("notes.txt") && other_root.is_dir());
+    let active = kernel.team_snapshot(1).unwrap().members.into_iter().find(|m| m.session == other.session).unwrap();
+    assert_eq!(active.status, "active");
+    let ack = kernel.retire_team_member(1, &member.session, true).await.unwrap();
+    assert_eq!(ack.result.unwrap()["diff_stats"], json!({"files": 2, "added": 2, "removed": 1}));
     assert!(!root.exists());
+    assert_eq!(
+        kernel.apply_team_member_patch(1, &member.session, false).await.unwrap_err().code(),
+        "member_session",
+    );
+    kernel.retire_team_member(1, &other.session, false).await.unwrap();
+    assert!(!other_root.exists());
     git(&shared, &["reset", "--quiet", "--hard"]);
     std::fs::remove_file(shared.join("added.txt")).unwrap();
 
@@ -366,6 +402,7 @@ async fn git_copies_and_session_worktrees_apply_fail_closed_and_clean_up() {
                 expected_meta_rev: 1,
                 title: None,
                 archived: Some(false),
+                force: false,
                 cwd: None,
             },
         )

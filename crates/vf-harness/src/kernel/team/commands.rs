@@ -3,17 +3,17 @@
 //! Each command commits in one transaction and wakes members only after the commit. The kernel
 //! takes the team, the recipients and the runs from the database and never from the request.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
-use vf_harness_proto::events::{StopTarget, TeamPreset};
-use vf_harness_proto::ext::SandboxMode;
+use vf_harness_proto::events::{Envelope, StopTarget, TeamPreset};
+use vf_harness_proto::models::ModelSelection;
+use vf_harness_proto::team::{TeamDiffStats, TeamFeedEntry};
 use vf_harness_proto::tree::{OpId, SessionAddr};
 
 use super::mail;
 use crate::kernel::{Ack, KernelError, LIVE, SessionKernel, db, lock};
-use crate::sandbox::RunPolicy;
 
 /// Key scope of the brief that starts a team. The op of `CreateTeam` names the team through it.
 const CREATE_SCOPE: &str = "create";
@@ -61,6 +61,8 @@ impl SessionKernel {
         workspace: &str,
         preset: TeamPreset,
         brief: &str,
+        selection: Option<&ModelSelection>,
+        session_uid: Option<&str>,
     ) -> Result<Ack, KernelError> {
         let root = Path::new(workspace);
         if !root.is_absolute() || !root.is_dir() {
@@ -68,24 +70,25 @@ impl SessionKernel {
                 "workspace {workspace} is not an absolute directory"
             )));
         }
-        if preset == TeamPreset::Full {
-            let full = RunPolicy {
-                access: SandboxMode::DangerFullAccess,
-                network: true,
-            };
-            let boundary = self.inner.plugin_host.run_boundary(root, full)?;
-            if boundary.mode != SandboxMode::DangerFullAccess {
-                return Err(KernelError::Rejected {
-                    code: "preset_unavailable",
-                    message: "the host does not open full access",
-                });
-            }
+        if preset == TeamPreset::Full && !self.allows_full_team(root) {
+            return Err(KernelError::Rejected {
+                code: "preset_unavailable",
+                message: "the host does not open full access",
+            });
         }
-        let (ack, envs, lead) = self.write(|tx| {
+        let args_json = json!({ "selection": selection, "session_uid": session_uid }).to_string();
+        let (ack, envs, lead, promoted) = self.write(|tx| {
             let mut envs = Vec::new();
             if let Some((message, body)) = mail::person_post_of(tx, CREATE_SCOPE, &op.0)? {
                 let (team, lead, uid, root, stored) = team_of_brief(tx, message)?;
-                if (body.as_str(), root.as_str(), stored.as_str())
+                let started_args: Option<String> = tx.query_row(
+                    "SELECT args_json FROM team_creation WHERE team_id = ?1", [team],
+                    |row| row.get(0),
+                ).optional()?;
+                let same_args = started_args.as_deref().map_or(
+                    selection.is_none() && session_uid.is_none(), |stored| stored == args_json,
+                );
+                if !same_args || (body.as_str(), root.as_str(), stored.as_str())
                     != (brief, workspace, preset.as_str())
                 {
                     return Err(KernelError::Conflict(format!(
@@ -100,20 +103,46 @@ impl SessionKernel {
                     result: Some(created(team, &uid, message)),
                     ..Ack::default()
                 };
-                return Ok((ack, envs, lead));
+                return Ok((ack, envs, lead, None));
             }
-            let uid = uuid::Uuid::now_v7().to_string();
-            let now = db::now_ms();
-            tx.execute(
-                "INSERT INTO session (uid, workspace_root, created_ms) VALUES (?1, ?2, ?3)",
-                params![uid, workspace, now],
-            )?;
-            let lead = tx.last_insert_rowid();
-            tx.execute(
-                "INSERT INTO branch (session_id, id, name, head_node_id, rev, updated_ms)
-                 VALUES (?1, 'main', 'main', NULL, 0, ?2)",
-                params![lead, now],
-            )?;
+            self.validate_team_selection(selection)?;
+            let convertible = if let Some(uid) = session_uid {
+                let id: Option<i64> = tx.query_row(
+                    "SELECT s.id FROM session s WHERE s.uid = ?1 AND s.archived = 0
+                        AND s.workspace_root = ?2 AND s.source_workspace IS NULL AND s.active_branch = 'main'
+                        AND (SELECT COUNT(*) FROM branch WHERE session_id = s.id) = 1
+                        AND NOT EXISTS (SELECT 1 FROM member WHERE session_id = s.id)
+                        AND NOT EXISTS (SELECT 1 FROM run WHERE session_id = s.id)
+                        AND NOT EXISTS (SELECT 1 FROM node WHERE session_id = s.id AND kind <> 'config')",
+                    params![uid, workspace], |row| row.get(0),
+                ).optional()?;
+                if let Some(id) = id && self.isolation_of(uid)?.is_none() {
+                    Some((id, uid.to_owned()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let promoted = convertible.as_ref().map(|(_, uid)| uid.clone());
+            let (lead, uid) = if let Some(existing) = convertible {
+                existing
+            } else {
+                let uid = uuid::Uuid::now_v7().to_string();
+                let now = db::now_ms();
+                tx.execute(
+                    "INSERT INTO session (uid, workspace_root, created_ms) VALUES (?1, ?2, ?3)",
+                    params![uid, workspace, now],
+                )?;
+                let lead = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO branch (session_id, id, name, head_node_id, rev, updated_ms)
+                     VALUES (?1, 'main', 'main', NULL, 0, ?2)",
+                    params![lead, now],
+                )?;
+                (lead, uid)
+            };
+            super::set_initial_selection(tx, lead, &uid, selection, &mut envs)?;
             // The team names its lead and the lead row names the team. The foreign key that
             // ties them is checked at commit.
             tx.execute(
@@ -121,6 +150,7 @@ impl SessionKernel {
                 params![lead, preset.as_str()],
             )?;
             let team = tx.last_insert_rowid();
+            tx.execute("INSERT INTO team_creation VALUES (?1, ?2)", params![team, args_json])?;
             tx.execute(
                 "INSERT INTO member (session_id, team_id) VALUES (?1, ?2)",
                 params![lead, team],
@@ -134,6 +164,7 @@ impl SessionKernel {
                 brief,
                 None,
                 false,
+                &[],
                 &mut envs,
             )?;
             let ack = Ack {
@@ -142,8 +173,11 @@ impl SessionKernel {
                 result: Some(created(team, &uid, post.message)),
                 ..Ack::default()
             };
-            Ok((ack, envs, lead))
+            Ok((ack, envs, lead, promoted))
         })?;
+        if let Some(uid) = promoted {
+            lock(&self.inner.session_approvals).remove(&uid);
+        }
         self.emit(envs);
         self.wake_team(lead);
         Ok(ack)
@@ -160,6 +194,7 @@ impl SessionKernel {
         body: &str,
         reply_to: Option<i64>,
         needs_reply: bool,
+        selected_ids: &[String],
     ) -> Result<Ack, KernelError> {
         let (ack, envs, lead) = self.write(|tx| {
             let lead = super::feed::lead_id(tx, team)?;
@@ -173,6 +208,7 @@ impl SessionKernel {
                 body,
                 reply_to,
                 needs_reply,
+                selected_ids,
                 &mut envs,
             )?;
             let ack = Ack {
@@ -296,4 +332,217 @@ impl SessionKernel {
             ..Ack::default()
         })
     }
+}
+
+pub(super) fn member_id(
+    conn: &rusqlite::Connection,
+    team: i64,
+    member: &str,
+) -> Result<i64, KernelError> {
+    conn.query_row(
+        "SELECT m.session_id FROM member m JOIN session s ON s.id = m.session_id
+         WHERE m.team_id = ?1 AND (s.uid = ?2 OR (m.started_by IS NOT NULL AND s.title = ?2 COLLATE NOCASE))
+         ORDER BY (s.uid = ?2) DESC, m.session_id LIMIT 1",
+        params![team, member], |row| row.get(0),
+    ).optional()?.ok_or_else(|| KernelError::NotFound(format!("member {member} not found in team {team}")))
+}
+
+struct Retirement {
+    uid: String,
+    stats: TeamDiffStats,
+    applied: bool,
+}
+
+impl Retirement {
+    fn value(&self) -> Value {
+        json!({"member": self.uid, "status": "exited", "applied": self.applied, "diff_stats": self.stats})
+    }
+}
+
+impl SessionKernel {
+    pub async fn retire_team_member(
+        &self,
+        team: i64,
+        member: &str,
+        apply_first: bool,
+    ) -> Result<Ack, KernelError> {
+        let (lead, shared, id, uid) = self.with_db(|conn| {
+            let lead = super::feed::lead_id(conn, team)?;
+            let shared: String = conn.query_row(
+                "SELECT workspace_root FROM session WHERE id = ?1",
+                [lead],
+                |row| row.get(0),
+            )?;
+            let id = member_id(conn, team, member)?;
+            let uid: String =
+                conn.query_row("SELECT uid FROM session WHERE id = ?1", [id], |row| {
+                    row.get(0)
+                })?;
+            Ok((lead, PathBuf::from(shared), id, uid))
+        })?;
+        let lease = self.writer_lease(&shared).await?;
+        let kernel = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _lease = lease;
+            let admission = kernel.try_member_admission(&uid)?.ok_or_else(|| {
+                KernelError::Busy("the member is opening a turn or updating its workspace".into())
+            })?;
+            let outcome = (|| {
+                let previous = kernel.with_db(|conn| {
+                    check_retirement(conn, id)?;
+                    let previous = retirement_of(conn, id, &uid)?;
+                    if apply_first && previous.is_none() {
+                        super::copies::check_patch_admission(conn, id)?;
+                    }
+                    Ok(previous)
+                })?;
+                let retirement = if let Some(previous) = previous {
+                    previous
+                } else {
+                    let patch = kernel.read_member_patch(&uid)?;
+                    let ledger = kernel.with_db(|conn| super::copies::applied_patch(conn, id))?;
+                    let mut applied = patch
+                        .as_ref()
+                        .is_some_and(|patch| ledger.0.as_ref() == Some(&patch.hash));
+                    let mut merged = None;
+                    if let Some(patch) = &patch
+                        && apply_first
+                        && !applied
+                        && patch.stats.files > 0
+                    {
+                        let (result, record) = patch.apply(&shared, &ledger, false)?;
+                        if !result.applied {
+                            let paths = result.conflicts.join(", ");
+                            return Err(KernelError::Conflict(if paths.is_empty() {
+                                result.message
+                            } else {
+                                format!("{} ({paths})", result.message)
+                            }));
+                        }
+                        applied = true;
+                        merged = record;
+                    }
+                    let retired = Retirement {
+                        uid: uid.clone(),
+                        applied,
+                        stats: match patch {
+                            Some(patch) => patch.stats,
+                            None => kernel.with_db(|conn| super::feed::recorded_stats(conn, id))?,
+                        },
+                    };
+                    let envs = kernel.write(|tx| {
+                        check_retirement(tx, id)?;
+                        if let Some(merged) = &merged {
+                            merged.record(tx, id)?;
+                        }
+                        commit_retirement(tx, team, id, &retired)
+                    })?;
+                    kernel.emit(envs);
+                    retired
+                };
+                kernel.stop_all_jobs_sync(&uid);
+                kernel.cancel_session_reviews(&uid);
+                kernel.remove_copy(&uid)?;
+                Ok(Ack {
+                    status: Some("exited".to_owned()),
+                    result: Some(retirement.value()),
+                    ..Ack::default()
+                })
+            })();
+            drop(admission);
+            kernel.wake_team(lead);
+            outcome
+        })
+        .await
+        .map_err(|err| KernelError::Io(std::io::Error::other(err)))?
+    }
+}
+
+fn check_retirement(conn: &rusqlite::Connection, session: i64) -> Result<(), KernelError> {
+    let allowed: bool = conn.query_row(
+        "SELECT m.started_by IS NOT NULL AND NOT s.archived FROM member m
+         JOIN session s ON s.id = m.session_id WHERE m.session_id = ?1",
+        [session],
+        |row| row.get(0),
+    )?;
+    if !allowed {
+        return Err(KernelError::Rejected {
+            code: "member_session",
+            message: "retire an active member other than the lead",
+        });
+    }
+    super::copies::check_member_idle(conn, session)
+}
+
+fn retirement_of(
+    conn: &rusqlite::Connection,
+    id: i64,
+    uid: &str,
+) -> Result<Option<Retirement>, KernelError> {
+    let previous: Option<(bool, String)> = conn
+        .query_row(
+            "SELECT applied, diff_stats_json FROM team_retirement WHERE session_id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    previous
+        .map(|(applied, raw)| {
+            let stats =
+                serde_json::from_str(&raw).map_err(|err| KernelError::Invalid(err.to_string()))?;
+            Ok(Retirement {
+                uid: uid.to_owned(),
+                applied,
+                stats,
+            })
+        })
+        .transpose()
+}
+
+fn commit_retirement(
+    tx: &Transaction<'_>,
+    team: i64,
+    id: i64,
+    retired: &Retirement,
+) -> Result<Vec<Envelope>, KernelError> {
+    let Retirement {
+        uid,
+        applied,
+        stats,
+    } = retired;
+    let mut envs = Vec::new();
+    let at_ms = db::now_ms();
+    let raw = serde_json::to_string(&stats).map_err(|err| KernelError::Invalid(err.to_string()))?;
+    tx.execute(
+        "INSERT INTO team_retirement VALUES (?1, ?2, ?3, ?4)",
+        params![id, at_ms, applied, raw],
+    )?;
+    tx.execute(
+        "UPDATE member SET status = 'exited', wait_for = NULL WHERE session_id = ?1",
+        [id],
+    )?;
+    let addr = SessionAddr {
+        session: uid.clone(),
+        branch: "main".to_owned(),
+    };
+    super::mail::acknowledge_closed_recipients(tx, None, Some(id), &mut envs)?;
+    super::mail::refuse_in_tx(tx, team, id, &addr, "the member retired", &mut envs)?;
+    let entry = TeamFeedEntry::Run {
+        member: uid.clone(),
+        run: 0,
+        status: "retired".to_owned(),
+        at_ms,
+        applied: Some(*applied),
+        diff_stats: Some(*stats),
+    };
+    envs.push(mail::member_event(
+        tx,
+        team,
+        id,
+        &addr,
+        "member_retired",
+        json!({ "entry": entry }),
+        None,
+    )?);
+    Ok(envs)
 }

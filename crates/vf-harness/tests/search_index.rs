@@ -158,6 +158,7 @@ async fn search_recalls_people_text_and_titles_and_never_tool_or_reasoning_text(
                 expected_meta_rev: 0,
                 title: Some("移动端 gammatitle".to_owned()),
                 archived: None,
+                force: false,
                 cwd: None,
             },
         )
@@ -249,6 +250,7 @@ async fn search_drops_archived_sessions_only_when_asked() {
                 expected_meta_rev: 0,
                 title: None,
                 archived: Some(true),
+                force: false,
                 cwd: None,
             },
         )

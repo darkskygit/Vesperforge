@@ -16,7 +16,10 @@ use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-use vf_harness_proto::workspace::{ApplyPatchResult, GitFileStatus, IsolationKind};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use sha2::{Digest, Sha256};
+use vf_harness_proto::team::{TeamDiffStats, TeamPatchState};
+use vf_harness_proto::workspace::{ApplyPatchResult, GitDiffView, GitFileStatus, IsolationKind};
 
 use crate::kernel::workspace_git::{self, Record};
 use crate::kernel::{KernelError, SessionKernel};
@@ -42,7 +45,10 @@ impl SessionKernel {
     }
 
     /// The record of the copy of `member`, or `None` when it has none.
-    pub(in crate::kernel) fn copy_record(&self, member: &str) -> Result<Option<Record>, KernelError> {
+    pub(in crate::kernel) fn copy_record(
+        &self,
+        member: &str,
+    ) -> Result<Option<Record>, KernelError> {
         workspace_git::record(&self.copy_of(member)?)
     }
 
@@ -55,7 +61,9 @@ impl SessionKernel {
         let shared = self.validate_workspace(shared)?;
         let dir = self.copy_of(member)?;
         if dir.exists() {
-            return Err(KernelError::Conflict(format!("member {member} already has a copy")));
+            return Err(KernelError::Conflict(format!(
+                "member {member} already has a copy"
+            )));
         }
         let lease = self.writer_lease(&shared).await?;
         let made = tokio::task::spawn_blocking(move || workspace_git::isolate(&shared, &dir))
@@ -74,7 +82,9 @@ impl SessionKernel {
     pub fn export_patch(&self, member: &str) -> Result<Vec<u8>, KernelError> {
         let dir = self.copy_of(member)?;
         if !dir.is_dir() {
-            return Err(KernelError::NotFound(format!("member {member} has no copy")));
+            return Err(KernelError::NotFound(format!(
+                "member {member} has no copy"
+            )));
         }
         isolation_patch(&dir)
     }
@@ -121,7 +131,11 @@ impl SessionKernel {
     /// Exports the patch of `member` only when the database records `member` as a member of
     /// `team`. Returns `NotFound` when the team or member does not exist, when `member` belongs
     /// to another team, or when `member` has no copy.
-    pub fn export_team_member_patch(&self, team: i64, member: &str) -> Result<Vec<u8>, KernelError> {
+    pub fn export_team_member_patch(
+        &self,
+        team: i64,
+        member: &str,
+    ) -> Result<Vec<u8>, KernelError> {
         self.member_of_team(team, member)?;
         self.export_patch(member)
     }
@@ -137,19 +151,69 @@ impl SessionKernel {
         dry_run: bool,
     ) -> Result<ApplyPatchResult, KernelError> {
         let shared = self.member_of_team(team, member)?;
-        let dir = self.copy_of(member)?;
-        if !dir.is_dir() {
-            return Err(KernelError::NotFound(format!("member {member} has no copy")));
-        }
-        self.apply_isolation_patch(dir, shared, dry_run).await
+        let lease = self.writer_lease(&shared).await?;
+        let kernel = self.clone();
+        let uid = member.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _lease = lease;
+            let admission = kernel.try_member_admission(&uid)?.ok_or_else(|| {
+                KernelError::Busy("the member is opening a turn or updating its workspace".into())
+            })?;
+            let outcome = (|| {
+                let id = kernel.with_db(|conn| {
+                    let id = super::commands::member_id(conn, team, &uid)?;
+                    check_patch_admission(conn, id)?;
+                    Ok(id)
+                })?;
+                let patch = kernel.read_member_patch(&uid)?.ok_or_else(|| {
+                    KernelError::NotFound(format!("member {uid} has no copy"))
+                })?;
+                let ledger = kernel.with_db(|conn| applied_patch(conn, id))?;
+                let (result, applied) = patch.apply(&shared, &ledger, dry_run)?;
+                if result.applied {
+                    let env = kernel.write(|tx| {
+                        check_patch_admission(tx, id)?;
+                        if let Some(applied) = &applied {
+                            applied.record(tx, id)?;
+                        }
+                        let addr = vf_harness_proto::tree::SessionAddr {
+                            session: uid.clone(), branch: "main".to_owned(),
+                        };
+                        super::mail::member_event(
+                            tx, team, id, &addr, "patch_state",
+                            serde_json::json!({"patch_state": TeamPatchState::Applied, "diff_stats": patch.stats}),
+                            None,
+                        )
+                    })?;
+                    kernel.emit(vec![env]);
+                }
+                Ok(result)
+            })();
+            drop(admission);
+            if let Ok(lead) = kernel.with_db(|conn| super::feed::lead_id(conn, team)) {
+                kernel.wake_team(lead);
+            }
+            outcome
+        }).await.map_err(|err| KernelError::Io(std::io::Error::other(err)))?
     }
 
-    /// Lists changed `(path, kind)` pairs in the copy of `member` against its base, or `None`
-    /// when `member` has no workspace copy on disk.
-    pub(super) fn copy_changes(
+    pub(super) fn read_member_patch(&self, uid: &str) -> Result<Option<MemberPatch>, KernelError> {
+        let Some(diff) = self.member_copy_diff(uid)? else {
+            return Ok(None);
+        };
+        let bytes = self.export_patch(uid)?;
+        let hash = patch_hash(&bytes);
+        Ok(Some(MemberPatch {
+            bytes,
+            hash,
+            stats: diff_stats(&diff),
+        }))
+    }
+
+    pub(super) fn member_copy_diff(
         &self,
         member: &str,
-    ) -> Result<Option<Vec<(String, &'static str)>>, KernelError> {
+    ) -> Result<Option<GitDiffView>, KernelError> {
         let Ok(dir) = self.copy_of(member) else {
             return Ok(None);
         };
@@ -159,38 +223,76 @@ impl SessionKernel {
         if let Some(record) = workspace_git::record(&dir)?
             && record.kind == IsolationKind::Worktree
         {
-            let Some(files) = workspace_git::changed_files(&record.root, record.base.as_deref())?
-            else {
-                return Ok(Some(Vec::new()));
-            };
-            let kind = |status| match status {
-                GitFileStatus::Added | GitFileStatus::Untracked => "added",
-                GitFileStatus::Deleted => "deleted",
-                GitFileStatus::Modified | GitFileStatus::TypeChanged => "modified",
-            };
-            return Ok(Some(files.into_iter().map(|(path, status)| (path, kind(status))).collect()));
+            return workspace_git::workspace_diff(&record.root, record.base.as_deref()).map(Some);
         }
-        let mut base = BTreeMap::new();
-        let mut root = BTreeMap::new();
-        entries(&dir.join("base"), "", &mut base)?;
-        entries(&dir.join("root"), "", &mut root)?;
-        let mut paths: Vec<&String> = base.keys().chain(root.keys()).collect();
-        paths.sort();
-        paths.dedup();
-        let mut out = Vec::new();
-        for path in paths {
-            match (base.get(path), root.get(path)) {
-                (None, Some(_)) => out.push((path.clone(), "added")),
-                (Some(_), None) => out.push((path.clone(), "deleted")),
-                (Some(old), Some(new)) => {
-                    if old.mode != new.mode || !same_bytes(old, new)? {
-                        out.push((path.clone(), "modified"));
-                    }
-                }
-                (None, None) => {}
-            }
+        workspace_git::copy_diff(&dir.join("base"), &dir.join("root")).map(Some)
+    }
+
+    pub(super) fn copy_summary(
+        &self,
+        member: &str,
+        applied: Option<&str>,
+    ) -> Result<(TeamPatchState, TeamDiffStats, Vec<(String, &'static str)>), KernelError> {
+        let Some(diff) = self.member_copy_diff(member)? else {
+            let state = if applied.is_some() {
+                TeamPatchState::Applied
+            } else {
+                TeamPatchState::Clean
+            };
+            return Ok((state, TeamDiffStats::default(), Vec::new()));
+        };
+        let stats = diff_stats(&diff);
+        let state = if diff.files.is_empty() {
+            TeamPatchState::Clean
+        } else if let Some(applied) = applied
+            && patch_hash(&self.export_patch(member)?) == applied
+        {
+            TeamPatchState::Applied
+        } else {
+            TeamPatchState::Pending
+        };
+        let files = diff
+            .files
+            .into_iter()
+            .map(|file| {
+                let kind = match file.status {
+                    GitFileStatus::Added | GitFileStatus::Untracked => "added",
+                    GitFileStatus::Deleted => "deleted",
+                    GitFileStatus::Modified | GitFileStatus::TypeChanged => "modified",
+                };
+                (file.path, kind)
+            })
+            .collect();
+        Ok((state, stats, files))
+    }
+
+    pub(in crate::kernel) fn was_member_copy(&self, uid: &str, root: &Path) -> bool {
+        self.copy_of(uid)
+            .is_ok_and(|directory| root.starts_with(directory))
+    }
+
+    pub(in crate::kernel) fn unapplied_member_copy(
+        &self,
+        uid: &str,
+        applied: Option<&str>,
+    ) -> Result<bool, KernelError> {
+        if self.copy_record(uid)?.is_none() {
+            return Ok(false);
         }
-        Ok(Some(out))
+        let patch = self.export_patch(uid)?;
+        Ok(!patch.is_empty() && applied != Some(&patch_hash(&patch)))
+    }
+
+    pub(in crate::kernel) fn restore_member_copy(
+        &self,
+        uid: &str,
+        shared: &Path,
+    ) -> Result<PathBuf, KernelError> {
+        let dir = self.copy_of(uid)?;
+        match workspace_git::record(&dir)? {
+            Some(record) => Ok(record.root),
+            None => Ok(workspace_git::isolate(shared, &dir)?.root),
+        }
     }
 
     /// Removes the copy of `member` if it exists, and for a worktree its own entry in the
@@ -198,6 +300,149 @@ impl SessionKernel {
     pub(in crate::kernel) fn remove_copy(&self, member: &str) -> Result<(), KernelError> {
         workspace_git::remove(&self.copy_of(member)?)
     }
+}
+
+/// A copy and its return patch read under the member admission and shared writer locks.
+pub(super) struct MemberPatch {
+    bytes: Vec<u8>,
+    pub hash: String,
+    pub stats: TeamDiffStats,
+}
+
+pub(super) struct AppliedPatch {
+    hash: String,
+    paths: Vec<String>,
+}
+
+impl MemberPatch {
+    pub(super) fn apply(
+        &self,
+        shared: &Path,
+        ledger: &(Option<String>, Vec<String>),
+        dry_run: bool,
+    ) -> Result<(ApplyPatchResult, Option<AppliedPatch>), KernelError> {
+        let (previous, paths) = ledger;
+        if previous.as_ref() == Some(&self.hash) {
+            return Ok((
+                ApplyPatchResult {
+                    applied: !dry_run,
+                    dry_run,
+                    files: paths.clone(),
+                    ..ApplyPatchResult::default()
+                },
+                None,
+            ));
+        }
+        let result = workspace_git::apply_patch(shared, &self.bytes, dry_run)?;
+        let record = if result.applied {
+            let mut paths = paths.clone();
+            paths.extend_from_slice(&result.files);
+            paths.sort();
+            paths.dedup();
+            Some(AppliedPatch {
+                hash: self.hash.clone(),
+                paths,
+            })
+        } else {
+            None
+        };
+        Ok((result, record))
+    }
+}
+
+impl AppliedPatch {
+    pub(super) fn record(&self, tx: &Transaction<'_>, session: i64) -> Result<(), KernelError> {
+        let paths = serde_json::to_string(&self.paths)
+            .map_err(|err| KernelError::Invalid(err.to_string()))?;
+        tx.execute(
+            "INSERT INTO team_member_profile (session_id, applied_sha256, applied_paths)
+             VALUES (?1, ?2, ?3) ON CONFLICT(session_id) DO UPDATE SET
+             applied_sha256 = excluded.applied_sha256, applied_paths = excluded.applied_paths",
+            params![session, self.hash, paths],
+        )?;
+        Ok(())
+    }
+}
+
+pub(super) fn check_patch_admission(conn: &Connection, session: i64) -> Result<(), KernelError> {
+    let (archived, exited): (bool, bool) = conn.query_row(
+        "SELECT s.archived, m.status = 'exited' FROM session s JOIN member m ON m.session_id = s.id
+         WHERE s.id = ?1",
+        [session],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if archived || exited {
+        return Err(KernelError::Rejected {
+            code: if archived {
+                "session_archived"
+            } else {
+                "member_session"
+            },
+            message: "patches apply only from active team members",
+        });
+    }
+    check_member_idle(conn, session)?;
+    let reaping: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM background_job WHERE session_id = ?1 AND status = 'running')",
+        [session],
+        |row| row.get(0),
+    )?;
+    if reaping {
+        return Err(KernelError::Rejected {
+            code: "run_active",
+            message: "wait for the member's jobs to stop before applying its patch",
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn check_member_idle(conn: &Connection, session: i64) -> Result<(), KernelError> {
+    let busy: bool = conn.query_row(
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM run WHERE session_id = ?1 AND {})",
+            crate::kernel::LIVE
+        ),
+        [session],
+        |row| row.get(0),
+    )?;
+    if busy {
+        return Err(KernelError::Rejected {
+            code: "run_active",
+            message: "stop the member before changing its workspace",
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn diff_stats(diff: &GitDiffView) -> TeamDiffStats {
+    TeamDiffStats {
+        files: diff.files.len() as u64,
+        added: diff.files.iter().map(|file| file.added).sum(),
+        removed: diff.files.iter().map(|file| file.removed).sum(),
+    }
+}
+
+pub(super) fn patch_hash(patch: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(patch))
+}
+
+pub(in crate::kernel) fn applied_patch(
+    conn: &Connection,
+    session: i64,
+) -> Result<(Option<String>, Vec<String>), KernelError> {
+    let stored: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT applied_sha256, applied_paths FROM team_member_profile WHERE session_id = ?1",
+            [session],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let (hash, paths) = stored.unwrap_or_default();
+    let paths = paths
+        .map(|raw| serde_json::from_str(&raw).map_err(|err| KernelError::Invalid(err.to_string())))
+        .transpose()?
+        .unwrap_or_default();
+    Ok((hash, paths))
 }
 
 /// The changes of the isolated workspace in `dir` against its base as a Git style patch. A
@@ -285,12 +530,30 @@ pub(in crate::kernel) fn entries(
             let target = fs::read_link(child.path())?;
             let bytes = target.as_os_str().as_encoded_bytes().to_vec();
             let len = bytes.len() as u64;
-            out.insert(path, Entry { mode: "120000", len, content: Content::Link(bytes) });
+            out.insert(
+                path,
+                Entry {
+                    mode: "120000",
+                    len,
+                    content: Content::Link(bytes),
+                },
+            );
         } else if kind.is_file() {
             let meta = child.metadata()?;
-            let mode = if executable(&meta) { "100755" } else { "100644" };
+            let mode = if executable(&meta) {
+                "100755"
+            } else {
+                "100644"
+            };
             let content = Content::File(child.path());
-            out.insert(path, Entry { mode, len: meta.len(), content });
+            out.insert(
+                path,
+                Entry {
+                    mode,
+                    len: meta.len(),
+                    content,
+                },
+            );
         }
     }
     Ok(())

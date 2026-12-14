@@ -93,6 +93,39 @@ impl JobStopArgs {
     }
 }
 
+pub(crate) const JOB_LIST: &str = "job_list";
+
+pub(crate) struct JobList(ToolSpec);
+
+impl JobList {
+    pub(crate) fn new() -> Self {
+        Self(ToolSpec {
+            name: JOB_LIST.to_owned(),
+            description: "List managed background jobs from this session.".to_owned(),
+            parameters: json!({"type": "object", "properties": {}, "additionalProperties": false}),
+            class: ExecClass::Read,
+        })
+    }
+}
+
+impl Tool for JobList {
+    fn spec(&self) -> &ToolSpec {
+        &self.0
+    }
+
+    fn freeze_args(&self, args: Value) -> Result<Value, String> {
+        if args.as_object().is_some_and(serde_json::Map::is_empty) {
+            Ok(args)
+        } else {
+            Err("job_list takes no arguments".to_owned())
+        }
+    }
+
+    fn call<'a>(&'a self, _: Value, _: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
+        Box::pin(async { ToolOutput::error("job_list runs through the session kernel") })
+    }
+}
+
 pub(crate) struct JobStart(ToolSpec);
 pub(crate) struct JobWait(ToolSpec);
 pub(crate) struct JobStop(ToolSpec);

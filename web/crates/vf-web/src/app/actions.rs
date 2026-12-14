@@ -521,6 +521,21 @@ impl VfWebApp {
                 workspace,
                 preset,
                 brief,
+                session_uid: (self.is_empty_launchpad())
+                    .then(|| {
+                        self.state
+                            .session
+                            .as_ref()
+                            .map(|session| session.uid.clone())
+                    })
+                    .flatten(),
+                selection: self.state.model_selection.as_ref().map(|selected| {
+                    vf_harness_proto::models::ModelSelection {
+                        model: selected.model.clone(),
+                        effort: vf_harness_proto::models::Effort::parse(&selected.effort)
+                            .unwrap_or_default(),
+                    }
+                }),
             });
             return true;
         }

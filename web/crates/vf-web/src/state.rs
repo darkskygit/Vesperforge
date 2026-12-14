@@ -579,6 +579,8 @@ pub struct PermissionsView {
     pub sandbox: SandboxMode,
     pub allow_network: bool,
     #[serde(default)]
+    pub allow_full_access: bool,
+    #[serde(default)]
     pub has_wider_project_guards: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_plan_mode: Option<PermissionMode>,
@@ -1150,6 +1152,8 @@ pub enum ClientIntent {
         workspace: String,
         preset: vf_harness_proto::events::TeamPreset,
         brief: String,
+        selection: Option<vf_harness_proto::models::ModelSelection>,
+        session_uid: Option<String>,
     },
     TeamPost {
         op_id: String,
@@ -1158,6 +1162,7 @@ pub enum ClientIntent {
         body: String,
         reply_to: Option<i64>,
         needs_reply: bool,
+        selected_ids: Vec<String>,
     },
     StopTeamMembers {
         team_id: i64,
@@ -1497,12 +1502,16 @@ impl ClientIntent {
                 workspace,
                 preset,
                 brief,
+                selection,
+                session_uid,
             } => {
                 let command = KernelCommand::CreateTeam {
                     op: OpId(op_id.clone()),
                     workspace: workspace.clone(),
                     preset: *preset,
                     brief: brief.clone(),
+                    selection: selection.clone(),
+                    session_uid: session_uid.clone(),
                 };
                 return Ok(json!({
                     "kind": "create_team",
@@ -1516,6 +1525,7 @@ impl ClientIntent {
                 body,
                 reply_to,
                 needs_reply,
+                selected_ids,
             } => {
                 let command = KernelCommand::Post {
                     op: OpId(op_id.clone()),
@@ -1524,6 +1534,7 @@ impl ClientIntent {
                     body: body.clone(),
                     reply_to: *reply_to,
                     needs_reply: *needs_reply,
+                    selected_ids: selected_ids.clone(),
                 };
                 return Ok(json!({
                     "kind": "team_post",

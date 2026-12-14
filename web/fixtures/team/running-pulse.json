@@ -1,0 +1,199 @@
+{
+  "activity": [
+    {
+      "allow_custom": false,
+      "answered": false,
+      "body": "Check the result",
+      "created_ms": 2000,
+      "deliveries": [
+        {
+          "reason": null,
+          "status": "picked_up",
+          "to": "s-tester"
+        }
+      ],
+      "from": "s-lead",
+      "from_team": null,
+      "kind": null,
+      "message": 2,
+      "multiple": false,
+      "needs_reply": false,
+      "reply_to": null,
+      "to": "s-tester"
+    },
+    {
+      "allow_custom": false,
+      "answered": false,
+      "body": "Write the notes\nDetails",
+      "created_ms": 3000,
+      "deliveries": [
+        {
+          "reason": null,
+          "status": "picked_up",
+          "to": "s-writer"
+        }
+      ],
+      "from": "s-lead",
+      "from_team": null,
+      "kind": null,
+      "message": 3,
+      "multiple": false,
+      "needs_reply": false,
+      "reply_to": null,
+      "to": "s-writer"
+    },
+    {
+      "allow_custom": false,
+      "answered": false,
+      "body": "Check the gate",
+      "created_ms": 4000,
+      "deliveries": [
+        {
+          "reason": null,
+          "status": "picked_up",
+          "to": "s-tester"
+        }
+      ],
+      "from": "s-lead",
+      "from_team": null,
+      "kind": null,
+      "message": 4,
+      "multiple": false,
+      "needs_reply": true,
+      "reply_to": null,
+      "to": "s-tester"
+    }
+  ],
+  "allow_full_preset": false,
+  "archived": false,
+  "changes": [
+    {
+      "kind": "added",
+      "member": "tester",
+      "path": "check.txt",
+      "session": "s-tester"
+    },
+    {
+      "kind": "added",
+      "member": "writer",
+      "path": "notes.txt",
+      "session": "s-writer"
+    }
+  ],
+  "external_leads": [],
+  "last_seq": 0,
+  "lead": "s-lead",
+  "main": [
+    {
+      "allow_custom": false,
+      "answered": false,
+      "body": "Coordinate the release",
+      "created_ms": 1000,
+      "deliveries": [
+        {
+          "reason": null,
+          "status": "picked_up",
+          "to": "s-lead"
+        }
+      ],
+      "from": null,
+      "from_team": null,
+      "kind": null,
+      "message": 1,
+      "multiple": false,
+      "needs_reply": false,
+      "reply_to": null,
+      "to": "lead",
+      "type": "post"
+    }
+  ],
+  "members": [
+    {
+      "activity": {
+        "kind": "waiting",
+        "started_ms": 5000,
+        "summary": "Waiting for a reply"
+      },
+      "brief_summary": "Coordinate the release",
+      "context_effective": null,
+      "context_used": 0,
+      "context_window": null,
+      "diff_stats": {
+        "added": 0,
+        "files": 0,
+        "removed": 0
+      },
+      "has_copy": false,
+      "lead": true,
+      "model": "selected",
+      "name": "",
+      "patch_state": "clean",
+      "role": null,
+      "run": null,
+      "session": "s-lead",
+      "status": "active"
+    },
+    {
+      "activity": {
+        "kind": "thinking",
+        "started_ms": 6000,
+        "summary": "Thinking"
+      },
+      "brief_summary": "Check the result",
+      "context_effective": null,
+      "context_used": 0,
+      "context_window": null,
+      "diff_stats": {
+        "added": 0,
+        "files": 1,
+        "removed": 0
+      },
+      "has_copy": false,
+      "lead": false,
+      "model": "selected",
+      "name": "tester",
+      "patch_state": "clean",
+      "role": "Verify the release",
+      "run": {
+        "epoch": 2,
+        "id": 101,
+        "status": "running"
+      },
+      "session": "s-tester",
+      "status": "active"
+    },
+    {
+      "activity": null,
+      "brief_summary": "Write the notes",
+      "context_effective": null,
+      "context_used": 0,
+      "context_window": null,
+      "diff_stats": {
+        "added": 2,
+        "files": 1,
+        "removed": 0
+      },
+      "has_copy": true,
+      "lead": false,
+      "model": "alternate",
+      "name": "writer",
+      "patch_state": "pending",
+      "role": "Edit the notes",
+      "run": null,
+      "session": "s-writer",
+      "status": "active"
+    }
+  ],
+  "name": null,
+  "preset": "workspace_write",
+  "receive_external": true,
+  "team": 1,
+  "wait_for": [
+    {
+      "kind": "inbox",
+      "member": "s-lead",
+      "request_id": 4,
+      "target": "s-tester"
+    }
+  ]
+}

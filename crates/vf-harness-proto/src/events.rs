@@ -339,10 +339,11 @@ host_actions! {
 
 /// The access every run of a team works under. Read-only and workspace write keep the network
 /// off. Full access needs a host that opens it.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Default, Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TeamPreset {
     ReadOnly,
+    #[default]
     WorkspaceWrite,
     Full,
 }
@@ -469,6 +470,10 @@ pub enum KernelCommand {
         workspace: String,
         preset: TeamPreset,
         brief: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selection: Option<crate::models::ModelSelection>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_uid: Option<String>,
     },
     /// A person's post from the chat of `team`. A target is `lead`, `everyone`, the session of one
     /// member or the lead session of another team. The recipients are fixed when the post commits,
@@ -482,6 +487,8 @@ pub enum KernelCommand {
         reply_to: Option<i64>,
         #[serde(default)]
         needs_reply: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        selected_ids: Vec<String>,
     },
     /// Stops the runs a person saw in the snapshot of `team`. A target whose run ended or that a
     /// newer turn replaced is skipped.
@@ -1030,6 +1037,8 @@ mod tests {
                 workspace: "/work".to_owned(),
                 preset: TeamPreset::WorkspaceWrite,
                 brief: "plan the release".to_owned(),
+                selection: None,
+                session_uid: None,
             },
             KernelCommand::Post {
                 op: op(),
@@ -1038,6 +1047,7 @@ mod tests {
                 body: "go on".to_owned(),
                 reply_to: Some(4),
                 needs_reply: false,
+                selected_ids: Vec::new(),
             },
             KernelCommand::StopMembers {
                 team: 1,

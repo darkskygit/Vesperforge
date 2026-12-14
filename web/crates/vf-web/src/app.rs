@@ -1020,6 +1020,7 @@ impl VfWebApp {
                 mode: crate::state::PermissionMode::FullAccess,
                 sandbox: vf_harness_proto::ext::SandboxMode::DangerFullAccess,
                 allow_network: true,
+                allow_full_access: true,
                 has_wider_project_guards: false,
                 pre_plan_mode: None,
             });
@@ -1252,6 +1253,7 @@ impl VfWebApp {
                 mode: crate::state::PermissionMode::Plan,
                 sandbox: vf_harness_proto::ext::SandboxMode::ReadOnly,
                 allow_network: false,
+                allow_full_access: false,
                 has_wider_project_guards: false,
                 pre_plan_mode: Some(crate::state::PermissionMode::Ask),
             });
@@ -1292,6 +1294,7 @@ impl VfWebApp {
                 mode: crate::state::PermissionMode::Ask,
                 sandbox: vf_harness_proto::ext::SandboxMode::WorkspaceWrite,
                 allow_network: false,
+                allow_full_access: false,
                 has_wider_project_guards: false,
                 pre_plan_mode: None,
             });
@@ -1321,6 +1324,9 @@ impl VfWebApp {
             if name == "at-team-members" {
                 self.team = Some(team::TeamState::new(team::TeamSnapshot {
                     team: 1,
+                    preset: vf_harness_proto::events::TeamPreset::WorkspaceWrite,
+                    allow_full_preset: false,
+                    archived: false,
                     name: Some("Release checklist".to_owned()),
                     lead: "s-lead".to_owned(),
                     last_seq: 1,
@@ -1335,6 +1341,7 @@ impl VfWebApp {
                             context_used: None,
                             context_window: None,
                             context_effective: None,
+                            ..team::TeamMemberView::default()
                         },
                         team::TeamMemberView {
                             session: "s-w1".to_owned(),
@@ -1345,6 +1352,7 @@ impl VfWebApp {
                             context_used: None,
                             context_window: None,
                             context_effective: None,
+                            ..team::TeamMemberView::default()
                         },
                         team::TeamMemberView {
                             session: "s-w2".to_owned(),
@@ -1355,6 +1363,7 @@ impl VfWebApp {
                             context_used: None,
                             context_window: None,
                             context_effective: None,
+                            ..team::TeamMemberView::default()
                         },
                     ],
                     wait_for: Vec::new(),

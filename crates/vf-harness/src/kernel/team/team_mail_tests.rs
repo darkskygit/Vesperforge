@@ -414,6 +414,7 @@ async fn send_receipt_and_delivery_are_atomic() {
         body: body.to_owned(),
         reply_to: None,
         needs_reply: true,
+        details: Default::default(),
     };
     let (again, changed) = db::write_tx(&mut conn, |tx| {
         let mut envs = Vec::new();

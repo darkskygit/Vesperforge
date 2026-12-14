@@ -3663,6 +3663,9 @@ fn member_peek_scrolls_without_lead_changes_and_arms_the_apply_timer() {
     };
     app.load_team_snapshot(team::TeamSnapshot {
         team: 1,
+        preset: vf_harness_proto::events::TeamPreset::WorkspaceWrite,
+        allow_full_preset: false,
+        archived: false,
         name: Some("t".to_owned()),
         lead: "lead".to_owned(),
         last_seq: 0,
@@ -3677,6 +3680,7 @@ fn member_peek_scrolls_without_lead_changes_and_arms_the_apply_timer() {
                 context_used: None,
                 context_window: None,
                 context_effective: None,
+                ..team::TeamMemberView::default()
             },
             team::TeamMemberView {
                 session: "w1".to_owned(),
@@ -3687,6 +3691,7 @@ fn member_peek_scrolls_without_lead_changes_and_arms_the_apply_timer() {
                 context_used: None,
                 context_window: None,
                 context_effective: None,
+                ..team::TeamMemberView::default()
             },
         ],
         wait_for: Vec::new(),
@@ -3852,6 +3857,9 @@ fn selecting_a_skill_keeps_the_draft_and_uses_the_team_draft() {
     // Team Deck routes both mention:select_skill and composer:insert_mention to team draft key.
     app.load_team_snapshot(team::TeamSnapshot {
         team: 1,
+        preset: vf_harness_proto::events::TeamPreset::WorkspaceWrite,
+        allow_full_preset: false,
+        archived: false,
         name: Some("t".to_owned()),
         lead: "s-1".to_owned(),
         last_seq: 0,
@@ -4913,6 +4921,7 @@ fn plan_card_projection_implement_and_rewind_restoration() {
             mode: crate::state::PermissionMode::Plan,
             sandbox: vf_harness_proto::ext::SandboxMode::ReadOnly,
             allow_network: false,
+            allow_full_access: false,
             has_wider_project_guards: false,
             pre_plan_mode: Some(crate::state::PermissionMode::FullAccess),
         }),
@@ -5100,6 +5109,7 @@ fn ask_user_keyboard_and_slash_plan_flows() {
             mode: crate::state::PermissionMode::Ask,
             sandbox: vf_harness_proto::ext::SandboxMode::WorkspaceWrite,
             allow_network: false,
+            allow_full_access: false,
             has_wider_project_guards: false,
             pre_plan_mode: None,
         }),
@@ -5220,6 +5230,7 @@ fn ask_user_escape_blur_no_stop_and_allow_custom_send_state() {
             mode: crate::state::PermissionMode::Ask,
             sandbox: vf_harness_proto::ext::SandboxMode::WorkspaceWrite,
             allow_network: false,
+            allow_full_access: false,
             has_wider_project_guards: false,
             pre_plan_mode: None,
         }),

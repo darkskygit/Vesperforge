@@ -491,6 +491,7 @@ impl VfWebApp {
             body,
             reply_to,
             needs_reply: false,
+            selected_ids: Vec::new(),
         })
     }
 

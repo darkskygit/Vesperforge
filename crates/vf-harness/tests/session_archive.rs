@@ -359,7 +359,7 @@ async fn tool_links_remap_without_replaying_approvals_or_sandbox_grants() {
         .open(ws(source.path()), HostInjection::default())
         .await
         .unwrap();
-    sql.execute_batch(r#"
+    sql.execute_batch(&r#"
         INSERT INTO node (id, session_id, parent_id, kind, call_node_id, call_id, meta_json, created_ms) VALUES
             (10,1,NULL,'tool_call',NULL,'one','{"tool":"example","args":{},"thought":"private-signature"}',1),
             (11,1,10,'tool_result',10,'one','{"is_error":true,"ui_details":{"sandbox":{"grant":"private-grant"}}}',2),
@@ -367,12 +367,12 @@ async fn tool_links_remap_without_replaying_approvals_or_sandbox_grants() {
             (13,1,12,'tool_call',NULL,'two','{"tool":"example","args":{},"retry_of":10}',4);
         UPDATE branch SET head_node_id = 13;
         INSERT INTO run (id, session_id, branch_id, owner, epoch, tail_node_id, status, draft_json, updated_ms, lock_protocol)
-            VALUES (1,1,'main','fixture',1,13,'parked','{"text":"private-draft"}',5,3);
+            VALUES (1,1,'main','fixture',1,13,'parked','{"text":"private-draft"}',5,@protocol);
         INSERT INTO exec (call_node_id, run_id, class, state, approval_fp, lock_protocol)
-            VALUES (13,1,'shell','awaiting','private-approval',3);
+            VALUES (13,1,'shell','awaiting','private-approval',@protocol);
         INSERT INTO steer_queue (session_id,run_id,op_id,payload_json,status,created_ms)
             VALUES (1,1,'pending','"private-steer"','queued',6);
-    "#).unwrap();
+    "#.replace("@protocol", &db::WRITE_LOCK_PROTOCOL.to_string())).unwrap();
     assert_eq!(
         kernel.export_session(&addr.session).unwrap_err().code(),
         "busy"
@@ -653,24 +653,24 @@ async fn host_prompts_and_file_history_remain_read_only_across_another_export() 
           (12,1,11,'compaction',NULL,'{{"covered_through":11}}',4);
         UPDATE branch SET head_node_id = 12;
         INSERT INTO run (session_id,branch_id,owner,epoch,status,updated_ms,lock_protocol)
-          VALUES (1,'main','fixture',1,'done',4,3);
+          VALUES (1,'main','fixture',1,'done',4,{protocol});
         INSERT INTO exec (call_node_id,run_id,class,state,lock_protocol)
-          VALUES (10,1,'fs_write','done',3);
+          VALUES (10,1,'fs_write','done',{protocol});
         INSERT INTO fs_write_file VALUES (10,'demo','{before}','{after}',
             '{{"Present":{{"hash":"{before}","bytes":6,"lines":1}}}}',
             '{{"Present":{{"hash":"{after}","bytes":5,"lines":1}}}}');
         INSERT INTO file_rollback_file (node_id,file_path,owner,workspace_root,state,outcome,
             initial_outcome,saved_blob_hash,preserved_json,updated_ms,restore_json,lock_protocol)
           VALUES (11,'demo','fixture','/old-root','done','restored','pending','{saved}',
-            '[{{"hash":"{preserved}","bytes":9,"lines":1}}]',3,'{{"Present":{{"hash":"{before}","bytes":6,"lines":1}}}}',3);
+            '[{{"hash":"{preserved}","bytes":9,"lines":1}}]',3,'{{"Present":{{"hash":"{before}","bytes":6,"lines":1}}}}',{protocol});
         INSERT INTO file_rollback_file (node_id,file_path,owner,workspace_root,state,initial_outcome,updated_ms,restore_json,lock_protocol)
-          VALUES (11,'lost','fixture','/old-root','unknown','pending',3,'"Missing"',3);
+          VALUES (11,'lost','fixture','/old-root','unknown','pending',3,'"Missing"',{protocol});
         INSERT INTO file_rollback_file (node_id,file_path,owner,workspace_root,state,outcome,
             initial_outcome,updated_ms,restore_json,lock_protocol)
-          VALUES (11,'untouched','fixture','/old-root','done','kept','kept',3,'"Missing"',3);
+          VALUES (11,'untouched','fixture','/old-root','done','kept','kept',3,'"Missing"',{protocol});
         INSERT INTO plugin_state_patch VALUES (10,'sample','key','{{"target":10}}'),(11,'sample','key',NULL);
         INSERT INTO session_kv VALUES (1,'sample','key','null');
-    "#)).unwrap();
+    "#, protocol = db::WRITE_LOCK_PROTOCOL)).unwrap();
     let bytes = kernel.export_session(&addr.session).unwrap();
     let dest = tempfile::tempdir().unwrap();
     let model = Arc::new(Answer::default());
@@ -933,15 +933,15 @@ async fn archived_unknown_call_keeps_its_uncertainty_when_the_conversation_conti
         .open(ws(source.path()), HostInjection::default())
         .await
         .unwrap();
-    sql.execute_batch(r#"
+    sql.execute_batch(&r#"
         INSERT INTO node (id, session_id, kind, call_id, meta_json, created_ms)
             VALUES (10,1,'tool_call','write-one','{"tool":"write","args":{}}',1);
         UPDATE branch SET head_node_id = 10;
         INSERT INTO run (id, session_id, branch_id, owner, epoch, tail_node_id, status, updated_ms, lock_protocol)
-            VALUES (1,1,'main','fixture',1,10,'interrupted',2,3);
+            VALUES (1,1,'main','fixture',1,10,'interrupted',2,@protocol);
         INSERT INTO exec (call_node_id, run_id, class, state, lock_protocol)
-            VALUES (10,1,'fs_write','unknown',3);
-    "#).unwrap();
+            VALUES (10,1,'fs_write','unknown',@protocol);
+    "#.replace("@protocol", &db::WRITE_LOCK_PROTOCOL.to_string())).unwrap();
     let bytes = kernel.export_session(&addr.session).unwrap();
     let dest = tempfile::tempdir().unwrap();
     let model = Arc::new(Answer::default());
@@ -979,16 +979,16 @@ async fn archive_preserves_the_distinction_between_unknown_and_skipped_results()
         .open(ws(source.path()), HostInjection::default())
         .await
         .unwrap();
-    sql.execute_batch(r#"
+    sql.execute_batch(&r#"
         INSERT INTO node (id, session_id, parent_id, kind, call_id, meta_json, created_ms) VALUES
             (10,1,NULL,'tool_call','write-one','{"tool":"write","args":{}}',1),
             (11,1,10,'tool_call','write-two','{"tool":"write","args":{}}',2);
         UPDATE branch SET head_node_id = 11;
         INSERT INTO run (id, session_id, branch_id, owner, epoch, tail_node_id, status, updated_ms, lock_protocol)
-            VALUES (1,1,'main','fixture',1,11,'interrupted',3,3);
+            VALUES (1,1,'main','fixture',1,11,'interrupted',3,@protocol);
         INSERT INTO exec (call_node_id, run_id, class, state, approval_fp, lock_protocol)
-            VALUES (10,1,'fs_write','unknown','old-approval',3);
-    "#).unwrap();
+            VALUES (10,1,'fs_write','unknown','old-approval',@protocol);
+    "#.replace("@protocol", &db::WRITE_LOCK_PROTOCOL.to_string())).unwrap();
 
     // The prompt closes the live record. Only the result can now explain the uncertainty.
     prompt(&kernel, &addr).await;
@@ -1079,11 +1079,11 @@ async fn copy_path_does_not_grant_rollback() {
         UPDATE branch SET head_node_id = 13, rev = 4 WHERE id = 'main';
         INSERT INTO branch (session_id,id,name,head_node_id,rev,updated_ms) VALUES (1,'side','side',14,1,6);
         INSERT INTO run (id,session_id,branch_id,owner,epoch,tail_node_id,status,updated_ms,lock_protocol)
-          VALUES (1,1,'main','fixture',1,13,'running',7,3);
+          VALUES (1,1,'main','fixture',1,13,'running',7,{protocol});
         INSERT INTO exec (call_node_id,run_id,class,state,lock_protocol) VALUES
-          (10,1,'fs_write','done',3),(12,1,'fs_write','intent',3);
+          (10,1,'fs_write','done',{protocol}),(12,1,'fs_write','intent',{protocol});
         INSERT INTO exec (call_node_id,run_id,class,state,approval_fp,lock_protocol)
-          VALUES (13,1,'shell','awaiting','private-approval',3);
+          VALUES (13,1,'shell','awaiting','private-approval',{protocol});
         INSERT INTO fs_write_file VALUES (10,'demo','{before}','{after}',
             '{{"Present":{{"hash":"{before}","bytes":6,"lines":1}}}}',
             '{{"Present":{{"hash":"{after}","bytes":5,"lines":1}}}}');
@@ -1093,7 +1093,7 @@ async fn copy_path_does_not_grant_rollback() {
         INSERT INTO plugin_state_patch VALUES (10,'sample','key','{{"target":10}}'),(14,'sample','key','"side"');
         INSERT INTO team (id, lead_session_id, preset, budget) VALUES (1, 1, 'workspace_write', '{{}}');
         INSERT INTO member (session_id, team_id) VALUES (1, 1);
-    "#);
+    "#, protocol = db::WRITE_LOCK_PROTOCOL);
     db::write_tx(&mut sql, |tx| Ok(tx.execute_batch(&fixture)?)).unwrap();
     assert_eq!(
         kernel.export_session(&addr.session).unwrap_err().code(),

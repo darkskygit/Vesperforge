@@ -131,6 +131,8 @@ pub struct SessionUpdate {
     #[serde(default)]
     pub archived: Option<bool>,
     #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
     pub cwd: Option<String>,
 }
 
@@ -147,7 +149,7 @@ const COVERED: &str = "SELECT s.id UNION ALL SELECT m.session_id FROM member m
 /// the person answers yet.
 const TEAM_ASKS: &str = "EXISTS (SELECT 1 FROM message q JOIN node n ON n.id = q.source_node
      JOIN member x ON x.session_id = n.session_id
-     WHERE x.team_id = t.id AND q.target = 'user' AND q.needs_reply
+     WHERE x.team_id = t.id AND x.status = 'active' AND q.target = 'user' AND q.needs_reply
      AND NOT EXISTS (SELECT 1 FROM message a WHERE a.reply_to = q.id AND a.source_node IS NULL))";
 
 fn summary_sql(filter: &str) -> String {
@@ -688,6 +690,76 @@ fn commit_generated(
     Ok(())
 }
 
+#[derive(PartialEq, Eq)]
+struct ArchiveMember {
+    id: i64,
+    uid: String,
+    title: String,
+    title_source: String,
+    workspace: String,
+    status: String,
+    applied_sha256: Option<String>,
+}
+
+fn archive_roster(conn: &Connection, team: i64, lead: i64) -> Result<Vec<ArchiveMember>, KernelError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT s.id, s.uid, s.title, s.title_source, s.workspace_root, m.status, p.applied_sha256
+         FROM member m JOIN session s ON s.id = m.session_id
+         LEFT JOIN team_member_profile p ON p.session_id = s.id
+         WHERE m.team_id = ?1 AND s.id <> ?2 ORDER BY s.id",
+    )?;
+    Ok(stmt.query_map(params![team, lead], |row| {
+        Ok(ArchiveMember {
+            id: row.get(0)?, uid: row.get(1)?, title: row.get(2)?, title_source: row.get(3)?,
+            workspace: row.get(4)?, status: row.get(5)?, applied_sha256: row.get(6)?,
+        })
+    })?.collect::<rusqlite::Result<_>>()?)
+}
+
+fn check_metadata_revision(
+    conn: &Connection, session: i64, expected: u64,
+) -> Result<(), KernelError> {
+    let rev: i64 = conn.query_row("SELECT meta_rev FROM session WHERE id = ?1", [session], |row| row.get(0))?;
+    if rev.max(0) as u64 != expected {
+        return Err(KernelError::Rejected {
+            code: "session_meta_stale",
+            message: "the session changed since it was read. Refresh and try again",
+        });
+    }
+    Ok(())
+}
+
+fn check_archive_idle(
+    conn: &Connection,
+    session: i64,
+    team: Option<i64>,
+) -> Result<(), KernelError> {
+    let busy: bool = conn.query_row(
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM run WHERE {LIVE} AND
+            (session_id = ?1 OR session_id IN (SELECT session_id FROM member WHERE team_id = ?2)))"
+        ),
+        params![session, team],
+        |row| row.get(0),
+    )?;
+    // A closed team turn may still be reaping its background processes.
+    let reaping = if let Some(team) = team {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM background_job j JOIN member m ON m.session_id = j.session_id
+             WHERE m.team_id = ?1 AND j.status = 'running')", [team], |row| row.get::<_, bool>(0),
+        )?
+    } else {
+        false
+    };
+    if busy || reaping {
+        return Err(KernelError::Rejected {
+            code: "run_active",
+            message: "stop active runs before archiving",
+        });
+    }
+    Ok(())
+}
+
 impl SessionKernel {
     /// Claims the one generated title of `session` inside an active write transaction.
     pub(in crate::kernel) fn claim_title_in_tx(
@@ -851,38 +923,131 @@ impl SessionKernel {
                 self.validate_workspace(Path::new(trimmed))
             })
             .transpose()?;
-        let (mut summary, envs) = self.write(|tx| {
-            let session = super::tree::session(tx, uid)?;
-            // A person renames a team through the row of its lead. No team session is archived
-            // or switches workspace.
-            if update.archived.is_some()
-                || new_workspace.is_some()
-                || !team::leads(tx, session.id)?
-            {
+        let archive_team = if update.archived.is_some() {
+            self.with_db(|conn| {
+                let session = tree::session(conn, uid)?;
+                if !team::leads(conn, session.id)? {
+                    return Ok(None);
+                }
+                let id = team::member_for(conn, session.id)?;
+                if update.archived == Some(true) {
+                    check_archive_idle(conn, session.id, id)?;
+                }
+                Ok(id.map(|id| (id, session.id, PathBuf::from(session.workspace_root))))
+            })?
+        } else {
+            None
+        };
+        let _lease = archive_team
+            .as_ref()
+            .map(|(_, _, workspace)| {
+                self.try_writer_lease(workspace)?
+                    .ok_or_else(|| KernelError::Busy("the team workspace is busy".into()))
+            })
+            .transpose()?;
+        let mut copy_members = std::collections::HashSet::new();
+        let mut admissions = Vec::new();
+        let mut restored_copies = std::collections::HashMap::new();
+        let roster = if let (Some((team, lead, shared)), Some(archived)) = (&archive_team, update.archived) {
+            let roster = self.with_db(|conn| {
+                check_metadata_revision(conn, *lead, update.expected_meta_rev)?;
+                if archived {
+                    check_archive_idle(conn, *lead, Some(*team))?;
+                }
+                archive_roster(conn, *team, *lead)
+            })?;
+            let locked = std::iter::once(uid)
+                .chain(roster.iter().map(|member| member.uid.as_str()))
+                .try_for_each(|member| {
+                    let admission = self.try_member_admission(member)?.ok_or_else(|| {
+                        KernelError::Busy("a team member is opening a turn".into())
+                    })?;
+                    admissions.push(admission);
+                    Ok(())
+                });
+            if let Err(err) = locked {
+                drop(admissions);
+                self.wake_team(*lead);
+                return Err(err);
+            }
+            let prepared = (|| {
+                if archived {
+                    self.with_db(|conn| check_archive_idle(conn, *lead, Some(*team)))?;
+                }
+                for member in &roster {
+                    let isolated = self.was_member_copy(&member.uid, Path::new(&member.workspace));
+                    if isolated {
+                        copy_members.insert(member.uid.clone());
+                    }
+                    if archived && isolated && !update.force
+                        && self.unapplied_member_copy(&member.uid, member.applied_sha256.as_deref())?
+                    {
+                        return Err(KernelError::Rejected {
+                            code: "dirty_team_copies",
+                            message: "the team has unapplied member changes. Set force to archive and discard them",
+                        });
+                    }
+                    if !archived && isolated && member.status == "active"
+                        && self.copy_record(&member.uid)?.is_none()
+                    {
+                        let root = self.restore_member_copy(&member.uid, shared)?;
+                        restored_copies.insert(member.uid.clone(), root.to_string_lossy().into_owned());
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(err) = prepared {
+                for member in restored_copies.keys() {
+                    let _ = self.remove_copy(member);
+                }
+                drop(admissions);
+                self.wake_team(*lead);
+                return Err(err);
+            }
+            roster
+        } else {
+            Vec::new()
+        };
+        let written = self.write(|tx| {
+            let session = tree::session(tx, uid)?;
+            // Only the lead renames, archives or restores a team.
+            let leads_team = team::leads(tx, session.id)?;
+            if new_workspace.is_some() || !leads_team {
                 team::admit_write(tx, session.id)?;
             }
-            let meta_rev: i64 = tx.query_row(
-                "SELECT meta_rev FROM session WHERE id = ?1",
-                [session.id],
-                |row| row.get(0),
-            )?;
-            if meta_rev.max(0) as u64 != update.expected_meta_rev {
-                return Err(KernelError::Rejected {
-                    code: "session_meta_stale",
-                    message: "the session changed since it was read. Refresh and try again",
-                });
+            let team_id = archive_team.as_ref().map(|(id, _, _)| *id);
+            if update.archived.is_some() && leads_team && team_id.is_none() {
+                return Err(KernelError::Busy("the session just became a team lead".into()));
             }
+            check_metadata_revision(tx, session.id, update.expected_meta_rev)?;
             if update.archived == Some(true) {
-                let busy: bool = tx.query_row(
-                    &format!("SELECT EXISTS (SELECT 1 FROM run WHERE session_id = ?1 AND {LIVE})"),
-                    [session.id],
-                    |row| row.get(0),
-                )?;
-                if busy {
-                    return Err(KernelError::Rejected {
-                        code: "run_active",
-                        message: "a run is active in this session",
-                    });
+                check_archive_idle(tx, session.id, team_id)?;
+            }
+            let mut envs = Vec::new();
+            let mut members = Vec::new();
+            if let (Some(team_id), Some(archived)) = (team_id, update.archived) {
+                if archive_roster(tx, team_id, session.id)? != roster {
+                    return Err(KernelError::Busy("the team roster changed. Refresh and try again".into()));
+                }
+                for member in &roster {
+                    let ArchiveMember { id, uid, title, title_source, workspace, .. } = member;
+                    let copy = copy_members.contains(uid);
+                    let workspace = restored_copies.get(uid).unwrap_or(workspace);
+                    let revision: i64 = tx.query_row(
+                        "UPDATE session SET archived = ?2, workspace_root = ?3, meta_rev = meta_rev + 1
+                         WHERE id = ?1 RETURNING meta_rev", params![id, archived, workspace],
+                        |row| row.get(0),
+                    )?;
+                    let addr = SessionAddr { session: uid.clone(), branch: "main".to_owned() };
+                    envs.push(session_patch(tx, *id, &addr, "archived", json!({
+                        "title": title, "title_source": title_source, "archived": archived,
+                        "workspace": workspace, "meta_rev": revision,
+                    }))?);
+                    if archived {
+                        team::mail::refuse_in_tx(tx, team_id, *id, &addr, team::mail::ARCHIVED, &mut envs)?;
+                        tx.execute("UPDATE member SET wait_for = NULL WHERE session_id = ?1", [id])?;
+                    }
+                    members.push((uid.clone(), copy));
                 }
             }
             if new_workspace.is_some() {
@@ -984,20 +1149,52 @@ impl SessionKernel {
                     "meta_rev": summary.meta_rev,
                 }),
             )?;
-            Ok((summary, vec![env]))
-        })?;
+            envs.push(env);
+            if let Some(team_id) = team_id && update.archived == Some(true) {
+                team::mail::refuse_in_tx(tx, team_id, session.id, &addr, team::mail::ARCHIVED, &mut envs)?;
+                tx.execute("UPDATE member SET wait_for = NULL WHERE session_id = ?1", [session.id])?;
+            }
+            Ok((summary, envs, members))
+        });
+        let (mut summary, envs, members) = match written {
+            Ok(result) => result,
+            Err(err) => {
+                for member in restored_copies.keys() {
+                    let _ = self.remove_copy(member);
+                }
+                drop(admissions);
+                if let Some((_, lead, _)) = archive_team.as_ref() {
+                    self.wake_team(*lead);
+                }
+                return Err(err);
+            }
+        };
+        self.emit(envs);
         if update.archived == Some(true) {
             self.stop_all_jobs_sync(uid);
             summary.running_jobs = 0;
             // The archive has committed. A worktree that stays only costs disk and the person
             // can still remove it.
-            if let Ok(Some(workspace)) = self.reclaim_clean_worktree(uid) {
+            if archive_team.is_none()
+                && let Ok(Some(workspace)) = self.reclaim_clean_worktree(uid)
+            {
                 summary.workspace = workspace;
             }
-        }
-        self.emit(envs);
-        if update.archived == Some(true) {
             self.cancel_session_reviews(uid);
+            let mut cleanups = Ok(());
+            for (member, isolated) in members {
+                self.stop_all_jobs_sync(&member);
+                self.cancel_session_reviews(&member);
+                if isolated {
+                    let result = self.remove_copy(&member);
+                    cleanups = cleanups.and(result);
+                }
+            }
+            cleanups?;
+        }
+        drop(admissions);
+        if let (Some((_, lead, _)), Some(false)) = (&archive_team, update.archived) {
+            self.wake_team(*lead);
         }
         summary.isolation = self.isolation_of(uid)?.map(|record| record.kind);
         Ok(summary)
@@ -1165,7 +1362,7 @@ impl SessionKernel {
     }
 
     /// The isolated workspace of session `uid`: its own worktree, else its team copy.
-    fn isolation_of(&self, uid: &str) -> Result<Option<Record>, KernelError> {
+    pub(super) fn isolation_of(&self, uid: &str) -> Result<Option<Record>, KernelError> {
         if uuid::Uuid::parse_str(uid).is_err() {
             return Ok(None);
         }

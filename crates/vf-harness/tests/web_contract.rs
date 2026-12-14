@@ -362,6 +362,7 @@ const ROUTES: &[ExpectedRoute] = routes![
         "/v1/models/m/evict",
         Always
     ),
+    ("mod", "POST", "/v1/teams", "create_team", "/v1/teams", Always),
     (
         "mod",
         "GET",
@@ -376,6 +377,14 @@ const ROUTES: &[ExpectedRoute] = routes![
         "/v1/teams/{team}/events",
         "team_events",
         "/v1/teams/1/events",
+        Always
+    ),
+    (
+        "mod",
+        "POST",
+        "/v1/teams/{team}/members/{session}/retire",
+        "retire_team_member",
+        "/v1/teams/1/members/s/retire",
         Always
     ),
     (

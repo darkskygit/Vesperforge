@@ -263,7 +263,10 @@ async fn crash_between_commits_adopts_once() {
     assert_eq!(adopted.kind, NodeKind::Inject);
     assert_eq!(
         adopted.body,
-        format!("Message {message} from {}:\nhello", team.lead.session)
+        format!(
+            "Message #{message} from lead ({}):\nhello",
+            team.lead.session
+        )
     );
     assert_eq!(
         adopted.meta.as_ref().unwrap()["from"],
@@ -330,8 +333,8 @@ async fn post_during_a_run_joins_before_it_ends() {
     assert_eq!(
         team.inputs(),
         [
-            format!("Message {first} from {lead}:\nplan"),
-            format!("Message {second} from {lead}:\nchange"),
+            format!("Message #{first} from lead ({lead}):\nplan"),
+            format!("Message #{second} from lead ({lead}):\nchange"),
         ]
     );
     assert_eq!(
@@ -462,7 +465,7 @@ async fn member_wakes_stop_at_the_limit_and_a_person_resets_them() {
         [
             (
                 NodeKind::Inject,
-                format!("Message {waiting} from {lead_uid}, needs a reply:\nthree")
+                format!("Message #{waiting} from lead ({lead_uid}), needs a reply:\nthree")
             ),
             (NodeKind::User, "four".to_owned()),
             (NodeKind::Assistant, "noted".to_owned()),

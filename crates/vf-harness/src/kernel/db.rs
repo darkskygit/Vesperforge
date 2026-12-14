@@ -11,7 +11,8 @@ use super::lock::ProcLock;
 /// the instance lock file carries it as its mark. `ensure_schema` installs triggers that refuse
 /// rows from an older build and writes to member sessions from a build that does not know the
 /// member rules. Protocol 2 changed the file write lock keys. Protocol 3 added teams.
-pub const WRITE_LOCK_PROTOCOL: i64 = 3;
+/// Protocol 4 gates team turn admission with the member workspace lock.
+pub const WRITE_LOCK_PROTOCOL: i64 = 4;
 
 /// Tables whose rows belong to one session, with the expression that names the session of the
 /// row `{row}`. A member session changes only in a transaction that records the current write
@@ -386,6 +387,31 @@ BEGIN SELECT RAISE(ABORT, 'team lead is immutable'); END;
 CREATE TRIGGER IF NOT EXISTS team_preset BEFORE UPDATE OF preset ON team
 BEGIN SELECT RAISE(ABORT, 'team preset is immutable'); END;
 
+CREATE TABLE IF NOT EXISTS team_member_profile (
+    session_id      INTEGER PRIMARY KEY REFERENCES member(session_id),
+    role            TEXT,
+    applied_sha256  TEXT,
+    applied_paths   TEXT
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS team_creation (
+    team_id         INTEGER PRIMARY KEY REFERENCES team(id),
+    args_json       TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS team_retirement (
+    session_id      INTEGER PRIMARY KEY REFERENCES member(session_id),
+    at_ms           INTEGER NOT NULL,
+    applied         INTEGER NOT NULL CHECK (applied IN (0, 1)),
+    diff_stats_json TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS team_start_receipt (
+    call_node       INTEGER PRIMARY KEY REFERENCES node(id),
+    args_json       TEXT NOT NULL,
+    receipt_json    TEXT NOT NULL
+) STRICT;
+
 -- A committed post. `UNIQUE (sender_scope, op)` makes a retry return the first post.
 CREATE TABLE IF NOT EXISTS message (
     id              INTEGER PRIMARY KEY,
@@ -404,6 +430,11 @@ CREATE TRIGGER IF NOT EXISTS message_sent BEFORE UPDATE ON message
 BEGIN SELECT RAISE(ABORT, 'a committed post is immutable'); END;
 CREATE TRIGGER IF NOT EXISTS message_kept BEFORE DELETE ON message
 BEGIN SELECT RAISE(ABORT, 'a committed post is never deleted'); END;
+
+CREATE TABLE IF NOT EXISTS team_question (
+    message_id      INTEGER PRIMARY KEY REFERENCES message(id),
+    details_json    TEXT NOT NULL
+) STRICT;
 
 -- One row per post and member recipient. A post to a person has no delivery. The adopted node
 -- belongs to the recipient session.

@@ -1900,7 +1900,7 @@ mod tests {
             .await
             .unwrap();
         kernel.write(|tx| {
-            tx.execute_batch(r#"
+            tx.execute_batch(&r#"
                 INSERT INTO node (id, session_id, parent_id, kind, call_id, meta_json, created_ms) VALUES
                     (10,1,NULL,'tool_call','a','{"tool":"bash","args":{"command":"echo proposed"}}',1),
                     (11,1,10,'tool_call','b','{"tool":"write","args":{"path":"proposed.txt"}}',2),
@@ -1908,13 +1908,13 @@ mod tests {
                     (13,1,12,'tool_call','d','{"tool":"bash","args":{"command":"echo legacy"}}',4);
                 UPDATE branch SET head_node_id = 13;
                 INSERT INTO run (id, session_id, branch_id, owner, epoch, status, updated_ms, lock_protocol)
-                    VALUES (1,1,'main','fixture',1,'done',5,3);
+                    VALUES (1,1,'main','fixture',1,'done',5,@protocol);
                 INSERT INTO exec (call_node_id,run_id,class,state,approval_fp,final_args_json,lock_protocol) VALUES
-                    (10,1,'shell','done','a','{"command":"echo approved"}',3),
-                    (11,1,'fs_write','unknown','b','{"path":"approved.txt"}',3),
-                    (12,1,'plugin','failed','c','{}',3),
-                    (13,1,'shell','done',NULL,NULL,3);
-            "#)?;
+                    (10,1,'shell','done','a','{"command":"echo approved"}',@protocol),
+                    (11,1,'fs_write','unknown','b','{"path":"approved.txt"}',@protocol),
+                    (12,1,'plugin','failed','c','{}',@protocol),
+                    (13,1,'shell','done',NULL,NULL,@protocol);
+            "#.replace("@protocol", &db::WRITE_LOCK_PROTOCOL.to_string()))?;
             Ok(())
         }).unwrap();
         let plan = kernel

@@ -771,6 +771,7 @@ async fn job_archive_kills_grandchildren_without_wake() {
             SessionUpdate {
                 title: None,
                 archived: Some(true),
+                force: false,
                 expected_meta_rev: 0,
                 cwd: None,
             },
@@ -1103,7 +1104,7 @@ async fn remove_session_worktree_precheck_preserves_running_jobs() {
 }
 
 #[tokio::test]
-async fn job_tools_refused_in_team_sessions() {
+async fn job_tools_refused_in_read_only_team_sessions() {
     let data = tempfile::tempdir().unwrap();
     let root = data.path().canonicalize().unwrap().join("team-ws");
     fs::create_dir_all(&root).unwrap();
@@ -1117,8 +1118,10 @@ async fn job_tools_refused_in_team_sessions() {
         .dispatch(KernelCommand::CreateTeam {
             op: OpId("op-team".to_owned()),
             workspace: root.to_string_lossy().into_owned(),
-            preset: vf_harness_proto::events::TeamPreset::WorkspaceWrite,
+            preset: vf_harness_proto::events::TeamPreset::ReadOnly,
             brief: "try background job".to_owned(),
+            selection: None,
+            session_uid: None,
         })
         .await
         .unwrap();
@@ -1162,8 +1165,9 @@ async fn job_tools_refused_in_team_sessions() {
         .find(|n| n.kind == NodeKind::ToolResult)
         .expect("tool result");
     assert!(
-        res.body
-            .contains("background jobs are only available in interactive root sessions"),
+        res.body.contains(
+            "background jobs require an interactive root session or a writable team session"
+        ),
         "unexpected team refusal: {}",
         res.body
     );

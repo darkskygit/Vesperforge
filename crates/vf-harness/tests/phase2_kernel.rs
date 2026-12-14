@@ -896,7 +896,7 @@ fn data_directory_refuses_an_older_write_lock_protocol_in_both_directions() {
     assert_ne!(a.owner(), b.owner());
     for kernel in [&a, &b] {
         let lock = locks.join(format!("proc-{}.lock", kernel.owner()));
-        assert_eq!(fs::read(&lock).unwrap(), b"v3\n");
+        assert_eq!(fs::read(&lock).unwrap(), format!("v{}\n", db::WRITE_LOCK_PROTOCOL).into_bytes());
         let file = fs::OpenOptions::new().write(true).open(&lock).unwrap();
         assert!(matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)));
     }
@@ -919,7 +919,7 @@ fn data_directory_refuses_an_older_write_lock_protocol_in_both_directions() {
          VALUES (1, 'file', 'legacy', '/workspace', 'intent', 'pending', 1, '\"Missing\"')",
     ] {
         let err = conn.execute(sql, []).unwrap_err();
-        assert!(err.to_string().contains("write lock protocol v3"), "{sql}: {err}");
+        assert!(err.to_string().contains(&format!("write lock protocol v{}", db::WRITE_LOCK_PROTOCOL)), "{sql}: {err}");
     }
     conn.execute(
         "INSERT INTO run (session_id, branch_id, owner, epoch, status, updated_ms, lock_protocol)
@@ -1161,7 +1161,7 @@ fn team_schema_fences_legacy_writers() {
             |row| row.get(0),
         )
         .unwrap();
-    assert!(rebuilt.contains("< 3"), "{rebuilt}");
+    assert!(rebuilt.contains(&format!("< {}", db::WRITE_LOCK_PROTOCOL)), "{rebuilt}");
 
     // An older build starting alone runs its schema again. That changes nothing.
     let version = |conn: &Connection| -> i64 {
@@ -1176,7 +1176,7 @@ fn team_schema_fences_legacy_writers() {
     assert_eq!(version(&conn), before);
     drop(second);
 
-    // The older build keeps every session without a member, but new runs need protocol 3.
+    // The older build keeps every session without a member, but new runs need the current protocol.
     for sql in [
         "INSERT INTO branch VALUES (1, 'side', 'side', 1, 0, 2)",
         "UPDATE branch SET head_node_id = 1, rev = rev + 1 WHERE session_id = 1 AND id = 'main'",
@@ -1192,7 +1192,7 @@ fn team_schema_fences_legacy_writers() {
             [],
         )
         .unwrap_err();
-    assert!(err.to_string().contains("write lock protocol v3"), "{err}");
+    assert!(err.to_string().contains(&format!("write lock protocol v{}", db::WRITE_LOCK_PROTOCOL)), "{err}");
 
     let mut writer = legacy();
     db::write_tx(&mut writer, |tx| {
@@ -1219,6 +1219,10 @@ fn team_schema_fences_legacy_writers() {
 
     // A writer that does not record the write protocol cannot change a member session, even
     // with rows of the current protocol. Every refused write leaves the session as it was.
+    let member_run = format!(
+        "INSERT INTO run (session_id, branch_id, owner, epoch, status, updated_ms, lock_protocol)
+         VALUES (3, 'main', 'legacy', 2, 'done', 5, {})", db::WRITE_LOCK_PROTOCOL,
+    );
     for sql in [
         "UPDATE session SET archived = 1 WHERE id = 3",
         "DELETE FROM session WHERE id = 3",
@@ -1226,8 +1230,7 @@ fn team_schema_fences_legacy_writers() {
         "UPDATE branch SET head_node_id = 12, rev = rev + 1 WHERE session_id = 3",
         "INSERT INTO node (session_id, parent_id, kind, body, created_ms) VALUES (3, 13, 'user', 'steer', 5)",
         "UPDATE node SET body = 'edited' WHERE id = 12",
-        "INSERT INTO run (session_id, branch_id, owner, epoch, status, updated_ms, lock_protocol)
-         VALUES (3, 'main', 'legacy', 2, 'done', 5, 3)",
+        member_run.as_str(),
         "UPDATE run SET status = 'aborted' WHERE id = 2",
         "UPDATE exec SET state = 'unknown' WHERE call_node_id = 13",
         "INSERT INTO steer_queue (session_id, run_id, op_id, payload_json, status, created_ms)
@@ -1241,7 +1244,7 @@ fn team_schema_fences_legacy_writers() {
         let err = conn.execute(sql, []).unwrap_err();
         assert!(
             err.to_string()
-                .contains("member sessions require write lock protocol v3"),
+                .contains(&format!("member sessions require write lock protocol v{}", db::WRITE_LOCK_PROTOCOL)),
             "{sql}: {err}"
         );
     }

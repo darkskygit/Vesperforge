@@ -18,6 +18,7 @@ use vf_harness::kernel::sessions::{SessionQuery, SessionStatus};
 use vf_harness::kernel::{Ack, Cursor, EventStream, KernelConfig, KernelError, SessionKernel, db};
 use vf_harness_proto::events::{KernelCommand, RunPhase, ServerEvent, StopTarget, TeamPreset};
 use vf_harness_proto::ext::SandboxPolicy;
+use vf_harness_proto::team::TeamEvent;
 use vf_harness_proto::tree::{OpId, SessionAddr};
 
 /// Answers each request with text once a permit is given.
@@ -78,6 +79,8 @@ async fn create(kernel: &SessionKernel, op_id: &str, workspace: &str, brief: &st
             workspace: workspace.to_owned(),
             preset: TeamPreset::WorkspaceWrite,
             brief: brief.to_owned(),
+            selection: None,
+            session_uid: None,
         })
         .await
         .unwrap()
@@ -187,6 +190,7 @@ async fn stop_snapshot_skips_new_turn() {
             body: "next step".to_owned(),
             reply_to: None,
             needs_reply: false,
+            selected_ids: Vec::new(),
         })
         .await
         .unwrap();
@@ -258,10 +262,7 @@ async fn stop_snapshot_skips_new_turn() {
     let mut closed_runs = Vec::new();
     let last = view["last_seq"].as_u64().unwrap();
     while kinds.len() < last as usize {
-        let event = tokio::time::timeout(Duration::from_secs(10), feed.next())
-            .await
-            .unwrap()
-            .unwrap();
+        let event = journal_next(&mut feed).await;
         if event.kind == "stopping" {
             assert_eq!(event.subject, json!({ "member": lead, "run": new.0 }));
         }
@@ -283,12 +284,13 @@ async fn stop_snapshot_skips_new_turn() {
         ]
     );
     assert_eq!(
-        closed_runs,
-        [
-            json!({ "member": lead, "run": old.0, "status": "done" }),
-            json!({ "member": lead, "run": new.0, "status": "aborted" }),
-        ]
+        closed_runs[0],
+        json!({ "member": lead, "run": old.0, "status": "done" })
     );
+    assert_eq!(closed_runs[1]["member"], lead);
+    assert_eq!(closed_runs[1]["run"], new.0);
+    assert_eq!(closed_runs[1]["status"], "aborted");
+    assert_eq!(closed_runs[1]["entry"]["status"], "aborted");
 
     // A replayed create returns its team, and the same op never starts a second one.
     let replay = create(&kernel, "start", &workspace, "plan the release").await;
@@ -300,6 +302,8 @@ async fn stop_snapshot_skips_new_turn() {
             workspace: workspace.clone(),
             preset: TeamPreset::WorkspaceWrite,
             brief: "a different plan".to_owned(),
+            selection: None,
+            session_uid: None,
         })
         .await
         .unwrap_err();
@@ -391,10 +395,7 @@ async fn team_feed_from_commands_hides_private_output() {
     let mut events = Vec::new();
     let mut tester = None;
     while events.len() < 7 {
-        let event = tokio::time::timeout(Duration::from_secs(30), feed.next())
-            .await
-            .expect("no team event within 30 s")
-            .unwrap();
+        let event = journal_next(&mut feed).await;
         if event.seq == 3 {
             tester = event.subject["delivered"][0].as_str().map(str::to_owned);
         }
@@ -434,6 +435,7 @@ async fn team_feed_from_commands_hides_private_output() {
             body: "use the cache".to_owned(),
             reply_to: Some(report),
             needs_reply: false,
+            selected_ids: Vec::new(),
         })
         .await
         .unwrap();
@@ -446,6 +448,7 @@ async fn team_feed_from_commands_hides_private_output() {
             body: "use the cache".to_owned(),
             reply_to: Some(report),
             needs_reply: false,
+            selected_ids: Vec::new(),
         })
         .await
         .unwrap();
@@ -497,9 +500,11 @@ async fn team_feed_from_commands_hides_private_output() {
         assert!(!page.contains(text), "{text} in {page}");
     }
 
-    // The events name every post once, a person's without a sender, and never carry text.
+    // The events carry committed posts. A person's post has no sender.
     while events.len() < view["last_seq"].as_u64().unwrap() as usize {
-        events.push(feed.next().await.unwrap());
+        if let Some(TeamEvent::Journal(event)) = feed.next().await {
+            events.push(event);
+        }
     }
     let posts: Vec<_> = events
         .iter()
@@ -517,15 +522,10 @@ async fn team_feed_from_commands_hides_private_output() {
         ]
     );
     let wire = serde_json::to_string(&events).unwrap();
-    for text in PRIVATE.iter().chain(&[
-        "plan the work",
-        "check the build",
-        "public report",
-        "progress update",
-        "use the cache",
-    ]) {
+    for text in PRIVATE {
         assert!(!wire.contains(text), "{text} in {wire}");
     }
+    assert!(wire.contains("public report"));
 
     // A tool post is bound to the call that made it, and a person's post to no call.
     let conn = db::open(&dir.path().join("data/harness.sqlite")).unwrap();
@@ -591,6 +591,8 @@ async fn copy_path_starts_in_ask() {
             workspace: workspace.clone(),
             preset: TeamPreset::Full,
             brief: "plan the release".to_owned(),
+            selection: None,
+            session_uid: None,
         })
         .await
         .unwrap();
@@ -674,6 +676,8 @@ async fn copy_path_starts_in_ask() {
             workspace: workspace.clone(),
             preset: TeamPreset::WorkspaceWrite,
             brief: "another plan".to_owned(),
+            selection: None,
+            session_uid: None,
         })
         .await
         .unwrap();
@@ -840,6 +844,7 @@ async fn start_member_copy_isolates_workspace_and_exports_patch() {
                 expected_meta_rev: 0,
                 title: Some("Alpha Team".to_owned()),
                 archived: None,
+                force: false,
                 cwd: None,
             },
         )
@@ -992,4 +997,505 @@ async fn start_member_copy_failure_creates_no_member() {
         snapshot(&kernel, team)["members"].as_array().unwrap().len(),
         1
     );
+}
+
+struct TeamContractModel {
+    catalog: vf_harness::kernel::model::ModelCatalog,
+    member_gate: Semaphore,
+    assignment_gate: Semaphore,
+}
+
+impl Model for TeamContractModel {
+    fn family(&self) -> &str {
+        "team-test"
+    }
+
+    fn catalog(&self) -> Option<&vf_harness::kernel::model::ModelCatalog> {
+        Some(&self.catalog)
+    }
+
+    fn complete<'a>(
+        &'a self,
+        request: ModelRequest,
+        _: &'a (dyn Fn(Delta) + Send + Sync),
+    ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
+        Box::pin(async move {
+            let role = request
+                .messages
+                .iter()
+                .find_map(|message| match message {
+                    Message::System { text } if text.starts_with("Team role:") => Some(text),
+                    _ => None,
+                })
+                .unwrap();
+            let selection = request.selection.as_ref().unwrap();
+            let is_lead = role.starts_with("Team role: lead.");
+            assert_eq!(
+                selection.model,
+                if role.starts_with("Team role: writer.") {
+                    "alternate"
+                } else {
+                    "selected"
+                }
+            );
+            assert_eq!(
+                selection.effort.as_str(),
+                if role.starts_with("Team role: writer.") {
+                    "low"
+                } else {
+                    "high"
+                }
+            );
+            if is_lead {
+                assert!(role.contains("invisible to the user") && role.contains("copy: true"));
+            } else {
+                assert!(role.contains("do not rewrite"));
+                assert!(role.contains("reply_to"));
+            }
+            Ok(match request.messages.last() {
+                Some(Message::User { text: input, .. }) if input == "Coordinate the release" => {
+                    call(
+                        "start",
+                        "start_member",
+                        json!({"members": [
+                            {"name": "Tester", "role": "Verify the release", "brief": "Check the result"},
+                            {"name": "Writer", "role": "Edit the notes", "brief": "Write the notes\nDetails",
+                             "copy": true, "selection": {"model": "alternate", "effort": "low"}}
+                        ]}),
+                        "",
+                    )
+                }
+                Some(Message::User { text: input, .. }) if input.ends_with("Check the result") => {
+                    call("check-write", "write", json!({"path": "check.txt", "content": "checked\n"}), "")
+                }
+                Some(Message::ToolResult { call_id, is_error, .. }) if call_id == "check-write" => {
+                    assert!(!is_error);
+                    text("available")
+                }
+                Some(Message::User { text: input, .. })
+                    if input.ends_with("Write the notes\nDetails") =>
+                {
+                    assert!(role.contains("Edit the notes"));
+                    call(
+                        "write",
+                        "write",
+                        json!({"path": "notes.txt", "content": "first\nsecond\n"}),
+                        "",
+                    )
+                }
+                Some(Message::User { text: input, .. }) if input.ends_with("Check the gate") => {
+                    assert!(input.starts_with("Message #") && input.contains("from lead ("));
+                    self.member_gate.acquire().await.unwrap().forget();
+                    text("finished without replying")
+                }
+                Some(Message::User { text: input, .. })
+                    if input.contains("[System: member tester ended run") =>
+                {
+                    call(
+                        "question",
+                        "send",
+                        json!({"to": "user", "body": "Ship this build?", "needs_reply": true,
+                            "options": [{"id": "ship", "label": "Ship"}, {"id": "hold", "label": "Hold", "detail": "Wait for review"}]}),
+                        "",
+                    )
+                }
+                Some(Message::User { text: input, .. }) if input.contains("(selected ship)") => {
+                    call("retire", "retire_member", json!({"member": "TESTER"}), "")
+                }
+                Some(Message::ToolResult { call_id, is_error, content }) if call_id == "retire" => {
+                    assert!(!is_error, "{content}");
+                    assert_eq!(serde_json::from_str::<Value>(content).unwrap()["status"], "exited");
+                    text("decision received")
+                }
+                Some(Message::ToolResult { call_id, is_error, .. }) if call_id == "write" => {
+                    assert!(!is_error);
+                    call("start-job", "job_start", json!({"command": "printf ready"}), "")
+                }
+                Some(Message::ToolResult { call_id, content, is_error }) if call_id == "start-job" => {
+                    assert!(!is_error, "{content}");
+                    let job: Value = serde_json::from_str(content).unwrap();
+                    call("wait-job", "job_wait", json!({"job_id": job["job_id"]}), "")
+                }
+                Some(Message::ToolResult { call_id, content, is_error }) if call_id == "wait-job" => {
+                    assert!(!is_error && content.contains("ready"), "{content}");
+                    call("list-jobs", "job_list", json!({}), "")
+                }
+                Some(Message::ToolResult { call_id, content, is_error }) if call_id == "list-jobs" => {
+                    assert!(!is_error, "{content}");
+                    let list: Value = serde_json::from_str(content).unwrap();
+                    call("stop-job", "job_stop", json!({"job_id": list["jobs"][0]["job_id"]}), "")
+                }
+                Some(Message::ToolResult { call_id, is_error, .. }) if call_id == "stop-job" => {
+                    assert!(!is_error);
+                    text("notes written")
+                }
+                Some(Message::ToolResult { content, .. }) if content.contains("\"members\"") => {
+                    self.assignment_gate.acquire().await.unwrap().forget();
+                    call(
+                        "assign",
+                        "send",
+                        json!({"to": "TESTER", "body": "Check the gate", "needs_reply": true}),
+                        "",
+                    )
+                }
+                Some(Message::ToolResult { content, .. })
+                    if content.contains("\"deliveries\"") || content.contains("\"user\"") =>
+                {
+                    let receipt: Value = serde_json::from_str(content).unwrap();
+                    call(
+                        "wait",
+                        "wait_for",
+                        json!({"message": receipt["message"]}),
+                        "",
+                    )
+                }
+                Some(Message::ToolResult { .. }) => text("notes written"),
+                other => panic!("unexpected team input {other:?}"),
+            })
+        })
+    }
+}
+
+async fn journal_next(
+    feed: &mut vf_harness::kernel::TeamStream,
+) -> vf_harness_proto::team::TeamJournalEvent {
+    loop {
+        if let TeamEvent::Journal(event) =
+            tokio::time::timeout(Duration::from_secs(30), feed.next())
+                .await
+                .unwrap()
+                .unwrap()
+        {
+            return event;
+        }
+    }
+}
+
+fn check_team_fixture(mut snapshot: Value, members: &[(&str, &str)], fixture: &str, expected: &str) {
+    fn normalize(value: &mut Value, members: &[(&str, &str)]) {
+        match value {
+            Value::String(text) => {
+                if let Some((_, label)) = members.iter().find(|(uid, _)| text == uid) {
+                    *text = (*label).to_owned();
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|item| normalize(item, members)),
+            Value::Object(fields) => {
+                for (key, value) in fields {
+                    if key == "last_seq" || (key == "context_used" && value.is_number()) {
+                        *value = json!(0);
+                    } else {
+                        normalize(value, members);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut latest = 0;
+    for feed in ["main", "activity"] {
+        for entry in snapshot[feed].as_array_mut().unwrap() {
+            if let Some(id) = entry["message"].as_i64() {
+                let at = 1000 * id;
+                latest = latest.max(at);
+                entry["created_ms"] = json!(at);
+            }
+        }
+    }
+    for entry in snapshot["main"].as_array_mut().unwrap() {
+        if entry.get("at_ms").is_some() {
+            latest += 1000;
+            entry["at_ms"] = json!(latest);
+        }
+    }
+    for (index, member) in snapshot["members"].as_array_mut().unwrap().iter_mut().enumerate() {
+        if let Some(activity) = member["activity"].as_object_mut() {
+            latest += 1000;
+            activity.insert("started_ms".to_owned(), json!(latest));
+        }
+        if let Some(run) = member["run"].as_object_mut() {
+            run.insert("id".to_owned(), json!(100 + index));
+        }
+    }
+    normalize(&mut snapshot, members);
+    let rendered = format!("{}\n", serde_json::to_string_pretty(&snapshot).unwrap());
+    if let Some(dir) = std::env::var_os("VF_TEAM_FIXTURE_DIR") {
+        std::fs::write(std::path::PathBuf::from(dir).join(fixture), rendered).unwrap();
+    } else {
+        assert_eq!(rendered, expected, "{fixture}");
+    }
+}
+
+async fn snapshot_when(
+    kernel: &SessionKernel, team: i64, ready: impl Fn(&Value) -> bool,
+) -> Value {
+    let mut feed = kernel.subscribe_team(team, 0).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let view = snapshot(kernel, team);
+            if ready(&view) {
+                return view;
+            }
+            feed.next().await.unwrap();
+        }
+    }).await.expect("team did not reach the fixture state")
+}
+
+fn member_view<'a>(snapshot: &'a Value, uid: &str) -> &'a Value {
+    snapshot["members"].as_array().unwrap().iter()
+        .find(|member| member["session"] == uid).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn team_contract_uses_real_commands_and_delivers_a_system_reply() {
+    use vf_harness::kernel::model::{Effort, ModelCatalog, ModelSelection};
+    use vf_harness::kernel::{HostInjection, sessions::SessionUpdate};
+    use vf_harness_proto::team::{TeamPatchState, TeamSnapshot};
+
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(TeamContractModel {
+        catalog: ModelCatalog::new(
+            vec![
+                "default".to_owned(),
+                "selected".to_owned(),
+                "alternate".to_owned(),
+            ],
+            |_| vec![Effort::Low, Effort::High],
+        )
+        .unwrap(),
+        member_gate: Semaphore::new(0),
+        assignment_gate: Semaphore::new(0),
+    });
+    let (kernel, workspace) = kernel(dir.path(), model.clone());
+    let launchpad = kernel
+        .open(workspace.clone().into(), HostInjection::default())
+        .await
+        .unwrap();
+    let start = KernelCommand::CreateTeam {
+        op: op("coordinate"),
+        workspace: workspace.clone(),
+        preset: TeamPreset::WorkspaceWrite,
+        brief: "Coordinate the release".to_owned(),
+        selection: Some(ModelSelection {
+            model: "selected".to_owned(),
+            effort: Effort::High,
+        }),
+        session_uid: Some(launchpad.session.clone()),
+    };
+    let ack = kernel.dispatch(start.clone()).await.unwrap();
+    let (team, lead) = team_of(&ack);
+    assert_eq!(lead, launchpad.session);
+    assert!(kernel.dispatch(start).await.unwrap().duplicate);
+    let mut feed = kernel.subscribe_team(team, 0).unwrap();
+    snapshot_when(&kernel, team, |view| view["members"].as_array().unwrap().len() == 3).await;
+    let before = kernel.team_snapshot(team).unwrap();
+    let tester = before.members.iter().find(|member| member.name == "tester").unwrap();
+    let tester_uid = tester.session.clone();
+    let writer = before.members.iter().find(|member| member.name == "writer").unwrap().session.clone();
+    assert_eq!(tester.model.as_deref(), Some("selected"));
+    assert!(!tester.has_copy);
+    assert_eq!(tester.patch_state, TeamPatchState::Clean);
+    for (uid, finished) in [(&tester_uid, "available"), (&writer, "notes written")] {
+        let mut events = kernel.subscribe(&main_branch(uid), Cursor::After(0)).unwrap();
+        said_then_ended(&mut events, finished).await;
+    }
+    model.assignment_gate.add_permits(1);
+    loop {
+        let event = journal_next(&mut feed).await;
+        if event.kind == "wait" {
+            assert_eq!(event.subject["target"], tester_uid);
+            break;
+        }
+    }
+    let ids = [(&*lead, "s-lead"), (&*tester_uid, "s-tester"), (&*writer, "s-writer")];
+    let expected_meta_rev = kernel
+        .list_sessions(&SessionQuery::default())
+        .unwrap()
+        .sessions[0]
+        .meta_rev;
+    let archive = |expected_meta_rev, archived, force| SessionUpdate {
+        expected_meta_rev,
+        title: None,
+        archived: Some(archived),
+        force,
+        cwd: None,
+    };
+    assert_eq!(
+        kernel
+            .update_session(&lead, archive(expected_meta_rev, true, false))
+            .unwrap_err()
+            .code(),
+        "run_active"
+    );
+
+    let running = snapshot_when(&kernel, team, |view| {
+        member_view(view, &tester_uid)["activity"]["kind"] == "thinking"
+            && member_view(view, &tester_uid)["run"]["status"] == "running"
+            && member_view(view, &writer)["activity"].is_null()
+            && member_view(view, &lead)["activity"]["kind"] == "waiting"
+    }).await;
+    let tester_view = member_view(&running, &tester_uid);
+    assert_eq!(tester_view["diff_stats"]["files"], 1);
+    assert_eq!(tester_view["patch_state"], "clean");
+    let mut pulse_feed = kernel.subscribe_team(team, before.last_seq).unwrap();
+    loop {
+        if let TeamEvent::MemberActivity(event) = tokio::time::timeout(Duration::from_secs(30), pulse_feed.next())
+            .await.unwrap().unwrap()
+            && event.subject.session_uid == tester_uid && event.subject.activity.is_some()
+        {
+            assert_eq!(event.subject.member, "tester");
+            break;
+        }
+    }
+    check_team_fixture(running, &ids, "running-pulse.json",
+        include_str!("../../../web/fixtures/team/running-pulse.json"));
+    model.member_gate.add_permits(1);
+    let question = loop {
+        let event = journal_next(&mut feed).await;
+        if event.kind == "wait" && event.subject["target"] == "user" {
+            break event.subject["request_id"].as_i64().unwrap();
+        }
+    };
+    loop {
+        let event = journal_next(&mut feed).await;
+        if event.kind == "run_closed" && event.subject["member"] == lead {
+            break;
+        }
+    }
+    let raw = snapshot_when(&kernel, team, |view| {
+        member_view(view, &tester_uid)["activity"].is_null()
+            && member_view(view, &lead)["activity"]["kind"] == "waiting"
+            && view["members"].as_array().unwrap().iter().all(|member| member["run"].is_null())
+    }).await;
+    assert_eq!(raw["preset"], "workspace_write");
+    assert!(raw["allow_full_preset"].is_boolean());
+    let view: TeamSnapshot = serde_json::from_value(raw.clone()).unwrap();
+    assert_eq!(serde_json::to_value(view).unwrap(), raw);
+    let writer_view = raw["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|member| member["session"] == writer)
+        .unwrap();
+    assert_eq!(writer_view["role"], "Edit the notes");
+    assert_eq!(writer_view["brief_summary"], "Write the notes");
+    assert_eq!(writer_view["model"], "alternate");
+    assert_eq!(
+        writer_view["diff_stats"],
+        json!({"files": 1, "added": 2, "removed": 0})
+    );
+    assert_eq!(writer_view["patch_state"], "pending");
+    assert_eq!(
+        raw["changes"].as_array().unwrap().iter().find(|change| change["session"] == writer).unwrap().clone(),
+        json!({"session": writer, "member": "writer", "path": "notes.txt", "kind": "added"})
+    );
+    let question_view = raw["main"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["message"] == question)
+        .unwrap();
+    assert_eq!(
+        question_view["options"],
+        json!([
+            {"id": "ship", "label": "Ship"}, {"id": "hold", "label": "Hold", "detail": "Wait for review"}
+        ])
+    );
+    assert_eq!(question_view["answered"], false);
+    assert!(raw["activity"].as_array().unwrap().iter().any(|entry| {
+        entry["from"] == tester_uid
+            && entry["body"]
+                .as_str()
+                .is_some_and(|body| body.contains("without replying"))
+    }));
+
+    check_team_fixture(raw, &ids, "member-question.json",
+        include_str!("../../../web/fixtures/team/member-question.json"));
+
+    let reply = |id: &str, selected: &str| KernelCommand::Post {
+        op: op(id),
+        team,
+        targets: vec![tester_uid.clone()],
+        body: "Ship".to_owned(),
+        reply_to: Some(question),
+        needs_reply: false,
+        selected_ids: vec![selected.to_owned()],
+    };
+    assert!(kernel.dispatch(reply("invalid", "unknown")).await.is_err());
+    let mut lead_events = kernel.subscribe(&launchpad, Cursor::After(0)).unwrap();
+    kernel.dispatch(reply("decision", "ship")).await.unwrap();
+    said_then_ended(&mut lead_events, "decision received").await;
+    let raw = snapshot(&kernel, team);
+    let posts = raw["main"].as_array().unwrap();
+    assert_eq!(
+        posts
+            .iter()
+            .find(|entry| entry["message"] == question)
+            .unwrap()["answered"],
+        true
+    );
+    assert!(
+        posts
+            .iter()
+            .any(|entry| entry["selected_ids"] == json!(["ship"]))
+    );
+    assert_eq!(
+        kernel
+            .update_session(&writer, archive(0, true, false))
+            .unwrap_err()
+            .code(),
+        "member_session"
+    );
+    assert_eq!(
+        kernel
+            .update_session(&lead, archive(expected_meta_rev, true, false))
+            .unwrap_err()
+            .code(),
+        "dirty_team_copies"
+    );
+    assert!(!snapshot(&kernel, team)["archived"].as_bool().unwrap());
+
+    let retired_view = snapshot_when(&kernel, team, |view| {
+        member_view(view, &lead)["activity"].is_null()
+            && member_view(view, &tester_uid)["status"] == "exited"
+    }).await;
+    assert!(
+        retired_view["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|member| member["session"] == tester_uid && member["status"] == "exited")
+    );
+    assert!(
+        retired_view["main"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["member"] == tester_uid
+                && entry["status"] == "retired"
+                && entry["applied"] == false)
+    );
+    check_team_fixture(retired_view, &ids, "retired-and-answered.json",
+        include_str!("../../../web/fixtures/team/retired-and-answered.json"));
+    let archived = kernel
+        .update_session(&lead, archive(expected_meta_rev, true, true))
+        .unwrap();
+    let copies = dir.path().join("data/team-copies");
+    assert!(!copies.join(&writer).exists());
+    let conn = db::open(&dir.path().join("data/harness.sqlite")).unwrap();
+    let members_with_archive = |archived| {
+        conn.query_row(
+        "SELECT COUNT(*) FROM session s JOIN member m ON m.session_id = s.id WHERE m.team_id = ?1 AND s.archived = ?2",
+        rusqlite::params![team, archived], |row| row.get::<_, i64>(0),
+    ).unwrap()
+    };
+    assert_eq!(members_with_archive(true), 3);
+    check_team_fixture(snapshot(&kernel, team), &ids, "archived.json",
+        include_str!("../../../web/fixtures/team/archived.json"));
+    kernel
+        .update_session(&lead, archive(archived.meta_rev, false, false))
+        .unwrap();
+    assert_eq!(members_with_archive(false), 3);
+    assert!(copies.join(writer).join("root").is_dir());
 }

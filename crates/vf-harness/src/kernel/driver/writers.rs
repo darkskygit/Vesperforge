@@ -76,8 +76,10 @@ impl SessionKernel {
     }
 
     /// Takes the lease on `workspace` only when no other run holds an overlapping one now.
-    #[cfg(test)]
-    fn try_writer_lease(&self, workspace: &Path) -> Result<Option<WriterLease>, KernelError> {
+    pub(in crate::kernel) fn try_writer_lease(
+        &self,
+        workspace: &Path,
+    ) -> Result<Option<WriterLease>, KernelError> {
         let chain = self.lease_chain(workspace)?;
         let mut lease = WriterLease {
             locks: Vec::with_capacity(chain.len()),

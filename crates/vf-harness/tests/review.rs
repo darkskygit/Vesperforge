@@ -862,6 +862,7 @@ async fn archiving_a_session_or_removing_its_worktree_cancels_its_review() {
                         expected_meta_rev: 0,
                         title: None,
                         archived: Some(true),
+                        force: false,
                         cwd: None,
                     },
                 )
@@ -909,8 +910,8 @@ async fn a_fenced_run_or_a_rollback_intent_refuses_a_review() {
         .unwrap();
     db.execute(
         "INSERT INTO run (session_id, branch_id, owner, epoch, status, updated_ms, lock_protocol)
-         VALUES (?1, 'other', 'gone', 1, 'fenced', 0, 3)",
-        [session],
+         VALUES (?1, 'other', 'gone', 1, 'fenced', 0, ?2)",
+        rusqlite::params![session, vf_harness::kernel::db::WRITE_LOCK_PROTOCOL],
     )
     .unwrap();
     assert!(matches!(
@@ -928,8 +929,8 @@ async fn a_fenced_run_or_a_rollback_intent_refuses_a_review() {
     db.execute(
         "INSERT INTO file_rollback_file (node_id, file_path, owner, workspace_root, state,
              initial_outcome, updated_ms, restore_json, lock_protocol)
-         VALUES (1, 'src/lib.rs', 'gone', ?1, 'intent', 'restored', 0, '{}', 3)",
-        [repo.to_string_lossy()],
+         VALUES (1, 'src/lib.rs', 'gone', ?1, 'intent', 'restored', 0, '{}', ?2)",
+        rusqlite::params![repo.to_string_lossy(), vf_harness::kernel::db::WRITE_LOCK_PROTOCOL],
     )
     .unwrap();
     assert!(matches!(

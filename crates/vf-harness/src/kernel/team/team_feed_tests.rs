@@ -4,6 +4,7 @@ use std::time::Duration;
 use rusqlite::{Connection, Transaction, params};
 use serde_json::{Value, json};
 
+use vf_harness_proto::team::TeamJournalEvent;
 use vf_harness_proto::tree::SessionAddr;
 
 use super::feed::{EVENTS, MainEntry, TeamEvent, TeamStream};
@@ -75,6 +76,7 @@ fn post(conn: &mut Connection, sender: i64, call: i64, to: &str, body: &str) -> 
         body: body.to_owned(),
         reply_to: None,
         needs_reply: true,
+        details: Default::default(),
     };
     let out = db::write_tx(conn, |tx| {
         post_in_tx(tx, sender, call, &args, &mut Vec::new())
@@ -118,8 +120,15 @@ async fn sessions(
     (kernel, addrs, conn)
 }
 
-async fn next(stream: &mut TeamStream) -> TeamEvent {
-    tokio::time::timeout(Duration::from_secs(10), stream.next())
+async fn next(stream: &mut TeamStream) -> TeamJournalEvent {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = stream.next().await {
+            if let TeamEvent::Journal(event) = event {
+                return Some(event);
+            }
+        }
+        None
+    })
         .await
         .expect("no team event within 10 s")
         .expect("the team stream ended")
@@ -224,32 +233,29 @@ async fn resume_excludes_private_output() {
         assert!(!page.contains(text), "{text} in {page}");
     }
 
-    // The events name each post and its recipients without a body, and a resume starts after
-    // its cursor.
+    // The events carry each committed post and its recipients. A resume starts after its cursor.
     let mut stream = kernel.subscribe_team(1, 0).unwrap();
     let first = next(&mut stream).await;
     let second = next(&mut stream).await;
     assert_eq!((first.seq, first.kind.as_str()), (1, "post"));
     assert_eq!(
         first.subject,
-        json!({ "from": addrs[1].session, "to": "user", "message": to_user["message"], "delivered": [] })
+        json!({ "from": addrs[1].session, "to": "user", "message": to_user["message"], "delivered": [],
+            "post": main })
     );
     assert_eq!((second.seq, second.kind.as_str()), (2, "post"));
     assert_eq!(second.subject["delivered"], json!([addrs[0].session]));
     let mut resumed = kernel.subscribe_team(1, 1).unwrap();
     assert_eq!(next(&mut resumed).await, second);
 
-    // A new post reaches both open streams, and no event ever carries text.
+    // A new post reaches both open streams without exposing drafts or other teams.
     let late = append(&mut conn, member, "tool_call", "", json!({"tool": "send"}));
     post(&mut conn, member, late, "user", "late report");
     let third = next(&mut stream).await;
     assert_eq!(next(&mut resumed).await, third);
     assert_eq!((third.seq, third.kind.as_str()), (3, "post"));
     let events = serde_json::to_string(&[first, second, third]).unwrap();
-    for text in PRIVATE
-        .iter()
-        .chain(&["public report", "status", "late report", "another team"])
-    {
+    for text in PRIVATE.iter().chain(&["another team"]) {
         assert!(!events.contains(text), "{text} in {events}");
     }
     assert!(kernel.team_snapshot(9).is_err());
@@ -280,7 +286,7 @@ fn team_events_read_the_team_index_only() {
 type Setup = fn(&Transaction<'_>, i64) -> rusqlite::Result<usize>;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn delivery_events_name_ids_and_states_only() {
+async fn delivery_events_include_the_changed_post() {
     let cases: [(&str, Setup); 3] = [
         ("picked_up", |_, _| Ok(0)),
         ("refused", |tx, member| {
@@ -341,13 +347,15 @@ async fn delivery_events_name_ids_and_states_only() {
             _ => json!({ "member": addrs[1].session, "limit": 0 }),
         };
         let mut stream = kernel.subscribe_team(1, 1).unwrap();
-        let event = next(&mut stream).await;
+        let mut event = next(&mut stream).await;
+        if kind == "picked_up" || kind == "refused" {
+            assert_eq!(event.subject["post"]["body"], "private brief");
+            event.subject.as_object_mut().unwrap().remove("post");
+        }
         assert_eq!(
             (event.seq, event.kind.as_str(), &event.subject),
             (2, kind, &subject)
         );
-        let text = serde_json::to_string(&event).unwrap();
-        assert!(!text.contains("private brief"), "{text}");
     }
 }
 
@@ -435,6 +443,7 @@ async fn team_snapshot_projects_handoffs_changes_external_leads_and_wait_events(
                 body: "need review".to_owned(),
                 reply_to: None,
                 needs_reply: true,
+                details: Default::default(),
             },
             &mut envs,
         )?;
@@ -476,6 +485,11 @@ async fn team_snapshot_projects_handoffs_changes_external_leads_and_wait_events(
     assert_eq!(snap.changes[0].path, "src/main.rs");
     assert_eq!(snap.changes[0].kind, "added");
     assert_eq!(snap.changes[0].member.as_deref(), Some("Worker"));
+    assert_eq!(snap.changes[0].session.as_deref(), Some(addrs[1].session.as_str()));
+    let worker = snap.members.iter().find(|member| member.session == addrs[1].session).unwrap();
+    assert_eq!(worker.diff_stats.files, 1);
+    assert!(!worker.has_copy);
+    assert_eq!(worker.patch_state, vf_harness_proto::team::TeamPatchState::Clean);
 
     let mut stream = kernel.subscribe_team(1, 0).unwrap();
     let ev1 = next(&mut stream).await;

@@ -26,7 +26,7 @@ use crate::kernel::{KernelConfig, KernelError, SessionKernel};
 /// A core tool call the kernel commits with its receipt. No tool body runs for it.
 pub(crate) enum KernelCall {
     Send(team::SendArgs),
-    StartMember(team::StartArgs),
+    StartMember(team::StartRequest),
     WaitFor(i64),
     SetTitle(String),
     UpdatePlan(plan_tools::PlanArgs),
@@ -49,7 +49,7 @@ impl KernelCall {
     pub(crate) fn parse(name: &str, args: &Value) -> Result<Self, String> {
         match name {
             team::SEND => team::SendArgs::parse(args).map(Self::Send),
-            team::START_MEMBER => team::StartArgs::parse(args).map(Self::StartMember),
+            team::START_MEMBER => team::StartRequest::parse(args).map(Self::StartMember),
             team::WAIT_FOR => team::parse_wait(args).map(Self::WaitFor),
             session::SET_TITLE => session::parse_title(args).map(Self::SetTitle),
             plan_tools::UPDATE_PLAN => plan_tools::PlanArgs::parse(args).map(Self::UpdatePlan),
@@ -121,6 +121,12 @@ fn contributions(guard: Arc<guard::CoreGuard>) -> Vec<Contribution> {
         origin: Origin::Core,
         plugin_id: team::TEAM_TOOLS.to_owned(),
         order: 0,
+        item: Item::Tool(Arc::new(team::RetireMember::new())),
+    });
+    out.push(Contribution {
+        origin: Origin::Core,
+        plugin_id: team::TEAM_TOOLS.to_owned(),
+        order: 0,
         item: Item::Tool(Arc::new(team::WaitFor::new())),
     });
     out.push(Contribution {
@@ -164,6 +170,12 @@ fn contributions(guard: Arc<guard::CoreGuard>) -> Vec<Contribution> {
         plugin_id: job_tools::JOB_TOOLS.to_owned(),
         order: 0,
         item: Item::Tool(Arc::new(job_tools::JobStop::new())),
+    });
+    out.push(Contribution {
+        origin: Origin::Core,
+        plugin_id: job_tools::JOB_TOOLS.to_owned(),
+        order: 0,
+        item: Item::Tool(Arc::new(job_tools::JobList::new())),
     });
     out.push(Contribution {
         origin: Origin::Core,

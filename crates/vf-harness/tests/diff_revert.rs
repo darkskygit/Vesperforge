@@ -667,11 +667,12 @@ async fn revert_rejects_active_rollback_intent() {
     conn.execute(
         "INSERT INTO file_rollback_file
             (node_id, file_path, owner, workspace_root, state, initial_outcome, updated_ms, restore_json, lock_protocol)
-         VALUES (?1, ?2, 'test-owner', ?3, 'intent', 'restored', 1, '{}', 3)",
+         VALUES (?1, ?2, 'test-owner', ?3, 'intent', 'restored', 1, '{}', ?4)",
         rusqlite::params![
             node_id,
             repo.join("multi.txt").to_string_lossy(),
-            repo.to_string_lossy()
+            repo.to_string_lossy(),
+            vf_harness::kernel::db::WRITE_LOCK_PROTOCOL,
         ],
     )
     .unwrap();

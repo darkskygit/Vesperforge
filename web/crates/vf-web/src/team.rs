@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, HitHoverStyle, IconId, SceneBuilder};
@@ -18,145 +17,12 @@ pub enum TeamSidebarTab {
     Changes,
 }
 
-/// Read-only team snapshot returned by `GET /v1/teams/{id}`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct TeamSnapshot {
-    pub team: i64,
-    #[serde(default)]
-    pub name: Option<String>,
-    pub lead: String,
-    #[serde(default)]
-    pub last_seq: u64,
-    #[serde(default)]
-    pub receive_external: bool,
-    #[serde(default)]
-    pub members: Vec<TeamMemberView>,
-    #[serde(default)]
-    pub wait_for: Vec<TeamWait>,
-    #[serde(default)]
-    pub main: Vec<TeamMainEntry>,
-    #[serde(default)]
-    pub activity: Vec<TeamPostView>,
-    #[serde(default)]
-    pub changes: Vec<TeamChangeRow>,
-    /// Other teams' leads available in the same harness for cross-team multi-lead sends.
-    #[serde(default)]
-    pub external_leads: Vec<ExternalLeadOption>,
-}
-
-/// Another team's lead selectable as a cross-team post recipient (never stoppable locally).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExternalLeadOption {
-    pub team: i64,
-    pub name: String,
-    pub lead_session: String,
-    #[serde(default = "default_true")]
-    pub receive_external: bool,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct TeamMemberView {
-    pub session: String,
-    pub name: String,
-    #[serde(default)]
-    pub lead: bool,
-    #[serde(default)]
-    pub status: String,
-    #[serde(default)]
-    pub run: Option<TeamMemberRun>,
-    #[serde(default)]
-    pub context_used: Option<u64>,
-    #[serde(default)]
-    pub context_window: Option<u64>,
-    #[serde(default)]
-    pub context_effective: Option<u64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TeamMemberRun {
-    pub id: i64,
-    pub epoch: i64,
-    #[serde(default)]
-    pub status: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TeamWait {
-    pub member: String,
-    pub kind: String,
-    #[serde(default)]
-    pub target: Option<String>,
-    #[serde(default)]
-    pub request_id: Option<i64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TeamPostView {
-    pub message: i64,
-    #[serde(default)]
-    pub from: Option<String>,
-    #[serde(default)]
-    pub from_team: Option<i64>,
-    #[serde(default)]
-    pub to: String,
-    #[serde(default)]
-    pub body: String,
-    #[serde(default)]
-    pub reply_to: Option<i64>,
-    #[serde(default)]
-    pub needs_reply: bool,
-    #[serde(default)]
-    pub created_ms: i64,
-    #[serde(default)]
-    pub deliveries: Vec<TeamDeliveryView>,
-    /// Optional entry kind (e.g. `"handoff"`), kept out of the main feed and shown in sidebar Activity.
-    #[serde(default)]
-    pub kind: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TeamDeliveryView {
-    pub to: String,
-    pub status: String,
-    #[serde(default)]
-    pub reason: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum TeamMainEntry {
-    Post(TeamPostView),
-    Run {
-        member: String,
-        run: i64,
-        status: String,
-        at_ms: i64,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TeamChangeRow {
-    pub path: String,
-    #[serde(default)]
-    pub kind: String,
-    #[serde(default)]
-    pub member: Option<String>,
-    #[serde(default)]
-    pub session: Option<String>,
-}
-
-/// Incremental team SSE event from `GET /v1/teams/{id}/events?after=…`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct TeamEvent {
-    pub seq: u64,
-    pub kind: String,
-    #[serde(default)]
-    pub subject: Value,
-}
+#[cfg(any(test, feature = "visual-fixture"))]
+pub use vf_harness_proto::team::TeamMemberView;
+use vf_harness_proto::team::TeamPostView;
+pub use vf_harness_proto::team::{
+    TeamEvent, TeamFeedEntry as TeamMainEntry, TeamMemberRun, TeamSnapshot,
+};
 
 /// Permission preset offered in the CreateTeam dialog (matches kernel `TeamPreset`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -369,27 +235,136 @@ impl TeamState {
     /// Applies an incremental team event. Returns true when a snapshot refresh is needed
     /// (for example `post`, which carries ids without the committed body).
     pub fn apply_event(&mut self, ev: TeamEvent) -> bool {
-        if ev.seq > 0 && ev.seq <= self.snapshot.last_seq {
+        let event = match &ev {
+            TeamEvent::MemberActivity(pulse) => {
+                if !self.snapshot.archived && let Some(member) = self
+                    .snapshot
+                    .members
+                    .iter_mut()
+                    .find(|member| member.session == pulse.subject.session_uid && member.status == "active")
+                {
+                    member.activity = pulse.subject.activity.clone();
+                    member.diff_stats = pulse.subject.diff_stats;
+                }
+                return false;
+            }
+            TeamEvent::Journal(event) => event,
+        };
+        if event.seq <= self.snapshot.last_seq {
             return false;
         }
-        if ev.seq > self.snapshot.last_seq {
-            self.snapshot.last_seq = ev.seq;
-        }
-        let needs_refresh = matches!(
-            ev.kind.as_str(),
-            "post" | "picked_up" | "refused" | "wake_limit" | "run" | "run_closed" | "wait"
-        );
-        if ev.kind == "stopping"
-            && let Some(member) = ev.subject.get("member").and_then(Value::as_str)
-            && let Some(m) = self
-                .snapshot
-                .members
-                .iter_mut()
-                .find(|m| m.session == member)
-            && let Some(run) = m.run.as_mut()
+        self.snapshot.last_seq = event.seq;
+        let mut needs_refresh = matches!(event.kind.as_str(), "wake_limit" | "run");
+        if let Some(raw) = event.subject.get("post")
+            && let Ok(post) = serde_json::from_value::<TeamPostView>(raw.clone())
         {
-            run.status = "stopping".to_owned();
+            let is_main = is_published_main_post(&post);
+            if let Some(reply_to) = post.reply_to {
+                for entry in &mut self.snapshot.main {
+                    if let TeamMainEntry::Post(question) = entry
+                        && question.message == reply_to
+                    {
+                        question.answered = true;
+                    }
+                }
+            }
+            if event.kind == "post" {
+                // A new member's first post can reach the stream before its roster row.
+                needs_refresh |= post.deliveries.iter().any(|delivery| {
+                    !self
+                        .snapshot
+                        .members
+                        .iter()
+                        .any(|member| member.session == delivery.to)
+                        && !self
+                            .snapshot
+                            .external_leads
+                            .iter()
+                            .any(|lead| lead.lead_session == delivery.to)
+                });
+            }
+            if is_main {
+                if let Some(previous) =
+                    self.snapshot.main.iter_mut().find_map(|entry| match entry {
+                        TeamMainEntry::Post(previous) if previous.message == post.message => {
+                            Some(previous)
+                        }
+                        _ => None,
+                    })
+                {
+                    *previous = post;
+                } else {
+                    self.snapshot.main.push(TeamMainEntry::Post(post));
+                }
+            } else if let Some(previous) = self.snapshot.activity.iter_mut().find(|entry| {
+                entry.kind.as_deref() != Some("handoff") && entry.message == post.message
+            }) {
+                *previous = post;
+            } else {
+                self.snapshot.activity.push(post);
+            }
+        } else if matches!(event.kind.as_str(), "post" | "picked_up" | "refused") {
+            needs_refresh = true;
         }
+        if let Some(raw) = event.subject.get("entry")
+            && let Ok(entry) = serde_json::from_value::<TeamMainEntry>(raw.clone())
+            && !self.snapshot.main.contains(&entry)
+        {
+            self.snapshot.main.push(entry);
+        }
+        let uid = event.subject["member"].as_str();
+        if let Some(member) = self
+            .snapshot
+            .members
+            .iter_mut()
+            .find(|member| Some(member.session.as_str()) == uid)
+        {
+            match event.kind.as_str() {
+                "stopping" => {
+                    if let Some(run) = member.run.as_mut() {
+                        run.status = "stopping".to_owned();
+                    }
+                }
+                "run_closed" => {
+                    if member
+                        .run
+                        .as_ref()
+                        .is_some_and(|run| Some(run.id) == event.subject["run"].as_i64())
+                    {
+                        member.run = None;
+                    }
+                }
+                "member_retired" => {
+                    member.status = "exited".to_owned();
+                    member.run = None;
+                    member.activity = None;
+                    member.has_copy = false;
+                    self.snapshot
+                        .wait_for
+                        .retain(|wait| wait.member != member.session);
+                    for entry in &mut self.snapshot.main {
+                        if let TeamMainEntry::Post(post) = entry
+                            && post.from.as_deref() == Some(member.session.as_str())
+                        {
+                            post.answered |= post.needs_reply;
+                        }
+                    }
+                }
+                "patch_state" => {
+                    if let Ok(state) = serde_json::from_value(event.subject["patch_state"].clone())
+                    {
+                        member.patch_state = state;
+                    }
+                    if let Ok(stats) = serde_json::from_value(event.subject["diff_stats"].clone()) {
+                        member.diff_stats = stats;
+                    }
+                    needs_refresh = true;
+                }
+                _ => {}
+            }
+        }
+        // Run state and waits can change between post adoption and the next snapshot.
+        needs_refresh |= matches!(event.kind.as_str(), "picked_up" | "run_closed" | "wait");
         self.live_events.push(ev);
         if self.live_events.len() > 64 {
             let drop_n = self.live_events.len() - 64;

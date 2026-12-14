@@ -358,6 +358,7 @@ async fn patch_session_cwd_switches_empty_session_and_rejects_non_empty_archived
                 expected_meta_rev: 0,
                 title: None,
                 archived: Some(true),
+                force: false,
                 cwd: None,
             },
         )
