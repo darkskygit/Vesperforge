@@ -1741,8 +1741,14 @@ async fn team_fixture_records_live_tool_failed_and_stopped_members() {
     };
     kernel.dispatch(stop(team, packager, run_of(&before_stop, packager).unwrap())).await.unwrap();
     let view = snapshot_when(&kernel, team, |view| {
-        member_view(view, verifier)["activity"]["kind"] == "tool"
-            && view["main"].as_array().unwrap().iter().any(|entry| entry["status"] == "aborted")
+        view["main"].as_array().unwrap().iter().any(|entry| entry["status"] == "aborted")
+            && view["members"].as_array().unwrap().iter().all(|member| {
+                if member["session"] == verifier {
+                    member["activity"]["kind"] == "tool"
+                } else {
+                    member["run"].is_null() && member["activity"].is_null()
+                }
+            })
     }).await;
     let verification_run = run_of(&view, verifier).unwrap();
     kernel.dispatch(stop(team, verifier, verification_run)).await.unwrap();

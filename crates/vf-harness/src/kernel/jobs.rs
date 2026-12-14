@@ -761,7 +761,7 @@ impl SessionKernel {
 
             let exit_code = status.ok().and_then(|s| s.code());
             let ended_ms = db::now_ms();
-            let (final_status, persisted_tail, wake_summary, final_view, should_wake) = {
+            let (final_status, persisted_tail, wake_summary, final_view) = {
                 let mut state = lock(&task_entry.state);
                 let final_status = if state.stop_requested {
                     JobStatus::Stopped
@@ -783,9 +783,7 @@ impl SessionKernel {
                     ended_ms: Some(ended_ms),
                     tail_lines: persisted_tail.clone(),
                 };
-                let should_wake =
-                    matches!(final_status, JobStatus::Exited { .. }) && !state.observed_exit;
-                (final_status, persisted_tail, wake_summary, view, should_wake)
+                (final_status, persisted_tail, wake_summary, view)
             };
             let next = task_entry.changed.borrow().wrapping_add(1);
             let _ = task_entry.changed.send(next);
@@ -796,9 +794,10 @@ impl SessionKernel {
                     sandbox_grants,
                     model_windows,
                 };
-                lock(&kernel.inner.jobs.entries).remove(&task_entry.job_id);
                 let tail_json =
                     serde_json::to_string(&persisted_tail).unwrap_or_else(|_| "[]".to_owned());
+                // Keep the entry live until the row is final, so `job_wait`, `job_list` and
+                // `job_stop` never fall back to the stale `running` row.
                 let updated = kernel.write(|tx| {
                     let changed = tx.execute(
                         "UPDATE background_job
@@ -829,11 +828,15 @@ impl SessionKernel {
                     )?;
                     Ok(vec![env])
                 });
+                lock(&kernel.inner.jobs.entries).remove(&task_entry.job_id);
                 if let Ok(envs) = updated {
                     kernel.emit(envs);
                 }
                 task_entry.reaped_notify.notify_waiters();
 
+                // A `job_wait` that saw the exit during persistence already took the result.
+                let should_wake = matches!(final_status, JobStatus::Exited { .. })
+                    && !lock(&task_entry.state).observed_exit;
                 if should_wake {
                     let reason = match exit_code {
                         Some(code) => format!("exited {code}"),
@@ -1095,7 +1098,7 @@ impl SessionKernel {
             let mut map = lock(&self.inner.jobs.entries);
             let ids: Vec<String> = map
                 .values()
-                .filter(|entry| entry.session_uid == uid)
+                .filter(|entry| entry.session_uid == uid && !lock(&entry.state).reaped)
                 .map(|entry| entry.job_id.clone())
                 .collect();
             ids.into_iter().filter_map(|id| map.remove(&id)).collect()
@@ -1414,5 +1417,84 @@ mod tests {
         assert!(lock(&kernel.inner.jobs.entries).is_empty());
         let jobs = kernel.with_db(|conn| kernel.session_jobs(conn, session_id)).unwrap();
         assert_eq!(jobs[0].status, JobStatus::Stopped);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn job_wait_reads_final_state_while_reaper_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let gate = workspace.join("exit.gate");
+        assert!(std::process::Command::new("mkfifo").arg(&gate).status().unwrap().success());
+        let kernel = builtin::start_kernel(
+            dir.path().join("data"), Arc::new(IdleModel), PermissionMode::Ask, None,
+        ).unwrap();
+        let addr = kernel.open(workspace.clone(), HostInjection::default()).await.unwrap();
+        let (session_id, call_node, run_id) = kernel.write(|tx| {
+            let session = tree::session(tx, &addr.session)?.id;
+            tx.execute("INSERT INTO node (session_id, kind, body, created_ms)
+                VALUES (?1, 'tool_call', '', 0)", [session])?;
+            let call = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO run (session_id, branch_id, owner, epoch, status, updated_ms, lock_protocol)
+                 VALUES (?1, 'main', ?2, 1, 'running', 0, ?3)",
+                params![session, kernel.owner(), db::WRITE_LOCK_PROTOCOL],
+            )?;
+            Ok((session, call, tx.last_insert_rowid()))
+        }).unwrap();
+        let start = RunStart {
+            run_id, epoch: 1, session_id,
+            workspace: workspace.clone(),
+            selection: None, interactive: false, inherited_guards: Vec::new(),
+        };
+        let ctx = ToolCtx { workspace: workspace.clone(), run: crate::sandbox::RunPolicy::HOST };
+        let command = format!("cat '{}' > /dev/null; printf ready", gate.display());
+        let started = kernel
+            .tool_job_start(&addr, &start, call_node, &json!({"command": command}), &ctx, None)
+            .await
+            .unwrap();
+        assert!(!started.is_error, "{}", started.content);
+        let job_id = serde_json::from_str::<Value>(&started.content).unwrap()["job_id"]
+            .as_str().unwrap().to_owned();
+        let entry = lock(&kernel.inner.jobs.entries).get(&job_id).cloned().unwrap();
+        let mut changed = entry.changed.subscribe();
+        let persisted = entry.reaped_notify.notified();
+
+        // Hold the database so the reaper stops inside its final write.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let kernel = kernel.clone();
+            std::thread::spawn(move || {
+                let _db = lock(&kernel.inner.db);
+                locked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })
+        };
+        locked_rx.recv().unwrap();
+        drop(std::fs::OpenOptions::new().write(true).open(&gate).unwrap());
+        while !lock(&entry.state).reaped {
+            changed.changed().await.unwrap();
+        }
+
+        assert!(lock(&kernel.inner.jobs.entries).contains_key(&job_id));
+        let (_cancel_tx, mut cancel) = watch::channel(false);
+        let waited = kernel
+            .tool_job_wait(&addr, &start, &json!({"job_id": job_id}), &mut cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        let waited: Value = serde_json::from_str(&waited.content).unwrap();
+        assert_eq!(waited["status"], json!({"state": "exited", "exit_code": 0}));
+        assert_eq!(waited["tail_lines"], json!(["ready"]));
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        persisted.await;
+        assert!(!lock(&kernel.inner.jobs.entries).contains_key(&job_id));
+        let jobs = kernel.with_db(|conn| kernel.session_jobs(conn, session_id)).unwrap();
+        assert_eq!(jobs[0].status, JobStatus::Exited { exit_code: Some(0) });
+        assert_eq!(jobs[0].tail_lines, vec!["ready".to_owned()]);
     }
 }
