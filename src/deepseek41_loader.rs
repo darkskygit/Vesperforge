@@ -1297,7 +1297,7 @@ fn from_bf16(bits: u16) -> f32 {
     f32::from_bits(u32::from(bits) << 16)
 }
 
-fn to_bf16(value: f32) -> u16 {
+pub(crate) fn to_bf16(value: f32) -> u16 {
     let bits = value.to_bits();
     ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
 }
@@ -1306,7 +1306,7 @@ fn exponent_of(value: f64) -> i32 {
     ((value.to_bits() >> 52) as i32) - 1023
 }
 
-fn power_of_two(exponent: i32) -> f64 {
+pub(crate) fn power_of_two(exponent: i32) -> f64 {
     f64::from_bits(((exponent + 1023) as u64) << 52)
 }
 
@@ -1320,7 +1320,7 @@ fn encode_e4m3(value: f64) -> u8 {
     }
 }
 
-fn decode_e4m3(code: u8) -> f64 {
+pub(crate) fn decode_e4m3(code: u8) -> f64 {
     let exponent = i32::from(code >> 3);
     let mantissa = f64::from(code & 7);
     if exponent == 0 {

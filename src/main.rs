@@ -35,6 +35,8 @@ const MAX_STOP_BYTES: usize = 4096;
 const HELP: &str = "Usage: vesperforge (--prompt TEXT | --prompt-file PATH) [OPTIONS]
        vesperforge --requests PATH [--streams 1|2|4] [OPTIONS]
        vesperforge probe [--help]   Measure this Mac's kernels or a local model
+       vesperforge quantize [--help]
+                                    Convert a checkpoint, local or from Hugging Face
 
 Options:
   -p, --prompt TEXT      User message (reads stdin automatically when piped)
@@ -2060,6 +2062,9 @@ fn main() -> ExitCode {
     let mut args: Vec<OsString> = env::args_os().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "probe") {
         return probe::main(args.split_off(1));
+    }
+    if args.first().is_some_and(|arg| arg == "quantize") {
+        return vesperforge::quantize::main(args.split_off(1));
     }
     vesperforge::signal::install();
     let result = parse_args(args).and_then(|command| {

@@ -112,7 +112,9 @@ Each format loads every variant except these:
   hold the `mxfp8` projection `engram.wkv.weight` (`U32`) with
   `engram.wkv.scales` (`U8`), and the sidecar shards under `engram/` hold the
   table `engram.embed.weight` (`F8_E4M3`) with `engram.embed.scale`
-  (`F8_E8M0`). Official upstream `FP8`/`FP4` snapshots do not load directly.
+  (`F8_E8M0`). Official upstream `FP8`/`FP4` snapshots do not load directly:
+  convert them once with `vesperforge quantize` (see
+  [Convert a checkpoint](#convert-a-checkpoint)).
 - Ling-3.2-air loads the native block-`FP8` SafeTensors checkpoint (`120.4 GiB`,
   `bailing_moe_v3_vl` / `bailing_hybrid`) directly without offline conversion,
   activates its native `NextN` speculative head by default in batch runs and
@@ -652,11 +654,43 @@ vesperforge probe compare before.json after.json
 See [`docs/probe.md`](docs/probe.md) for the cases, the timing protocol and the
 result fields.
 
+## Convert a checkpoint
+
+`vesperforge quantize` repacks the official DeepSeek-V4.1-Flash checkpoint into
+the layout above, bit for bit: dense `FP8` weights become `mxfp8`,
+`attn.wo_a` becomes `BF16`, the `FP4` routed experts become stacked `mxfp4`
+banks and the Engram shards move to `engram/` without a copy. It reads a local
+directory or fetches a Hugging Face repository shard by shard, pinned to one
+commit and checked against each file's LFS SHA-256 (`HF_ENDPOINT` and
+`HF_TOKEN` apply).
+
+```sh
+vesperforge quantize --repo deepseek-ai/DeepSeek-V4.1-Flash-1214 --out ~/models/dsv41-1214 --dry-run
+vesperforge quantize --repo deepseek-ai/DeepSeek-V4.1-Flash-1214 --out ~/models/dsv41-1214
+vesperforge quantize --model ~/models/DeepSeek-V4.1-Flash-1214 --in-place
+```
+
+The lossless output of DeepSeek-V4.1-Flash-1214 takes about 477 GiB on disk:
+288 GiB of main shards that stay resident and 189 GiB of Engram tables that
+stream from disk. It does not fit a 256 GB Mac, which needs the calibrated
+low-bit recipes.
+
+The run stages its output in `<target>.vf-quantize.work/` on the same volume
+and commits each finished shard to a journal there. Run the same command again
+after an interruption to continue. `--in-place` deletes each source shard once
+every output that reads it is durable, so the peak disk use stays near the size
+of the checkpoint, and the original weights are gone afterwards. The output
+passes the loader's checkpoint check before one `rename` puts it in place.
+`--reuse-engram DIR` takes the Engram shards from DIR instead of fetching them,
+and `--dry-run` prints the steps with the disk and memory budget. Calibrated
+low-bit recipes (`--recipe`, `--bpw`, `--target-memory-gib`, `--calib`) are
+not available yet and stop the run with an error.
+
 ## Repository layout
 
 | Path | Contents |
 | --- | --- |
-| `src/` | Rust runtime: CLI, dialects, streaming tool-call parser, grammar masks, `F_NOCACHE` context store, MOSS LoRA, upscaler, `ImageFrame` pipeline |
+| `src/` | Rust runtime: CLI, dialects, streaming tool-call parser, grammar masks, `F_NOCACHE` context store, MOSS LoRA, upscaler, `ImageFrame` pipeline, `quantize` checkpoint conversion |
 | `src/bin/` | `vesperforge-image`, `vesperforge-upscale`, benchmark, quality, lossy-gate and checkpoint tools |
 | `crates/vf-serve/` | `vesperforge-serve` HTTP/SSE + WebSocket `Responses API` and image-job daemon |
 | `native/` | C++20 model graphs and Metal kernels behind a small C ABI |

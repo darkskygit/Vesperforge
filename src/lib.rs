@@ -33,6 +33,7 @@ pub mod precision;
 pub mod protocol;
 pub mod quant_config;
 pub mod quant_convert;
+pub mod quantize;
 pub mod reclaim_telemetry;
 pub mod sampling;
 pub mod scheduler;

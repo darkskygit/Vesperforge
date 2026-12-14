@@ -84,7 +84,7 @@ fn enable_nocache(file: &File) -> io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-struct StreamHasher {
+pub(crate) struct StreamHasher {
     ctx: [u32; 26],
 }
 
@@ -97,13 +97,13 @@ unsafe extern "C" {
 
 #[cfg(target_os = "macos")]
 impl StreamHasher {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut ctx = [0u32; 26];
         unsafe { CC_SHA256_Init(ctx.as_mut_ptr()) };
         Self { ctx }
     }
 
-    fn update(&mut self, data: &[u8]) {
+    pub(crate) fn update(&mut self, data: &[u8]) {
         for chunk in data.chunks(u32::MAX as usize) {
             unsafe {
                 CC_SHA256_Update(
@@ -115,7 +115,7 @@ impl StreamHasher {
         }
     }
 
-    fn finalize(mut self) -> [u8; 32] {
+    pub(crate) fn finalize(mut self) -> [u8; 32] {
         let mut out = [0u8; 32];
         unsafe { CC_SHA256_Final(out.as_mut_ptr(), self.ctx.as_mut_ptr()) };
         out
@@ -123,7 +123,7 @@ impl StreamHasher {
 }
 
 #[cfg(not(target_os = "macos"))]
-type StreamHasher = Sha256;
+pub(crate) type StreamHasher = Sha256;
 
 #[cfg(target_os = "macos")]
 struct AlignedBuf {
@@ -401,6 +401,28 @@ fn write_sidecar(dir: &Path, updates: &[(RegionKey, [u8; 32])]) {
     if write_ok.is_err() || fs::rename(&tmp_path, &sidecar_path).is_err() {
         let _ = fs::remove_file(&tmp_path);
     }
+}
+
+/// Record region digests that are already known, such as those computed while a file was
+/// written, so the next fingerprint of these files skips reading them.
+pub(crate) fn remember_digests(
+    regions: &[(&File, u64, u64, [u8; 32])],
+    cache_dir: Option<&Path>,
+) -> io::Result<()> {
+    let mut updates = Vec::with_capacity(regions.len());
+    for &(file, start, end, digest) in regions {
+        updates.push((RegionKey::from_metadata(&file.metadata()?, start, end), digest));
+    }
+    if let Ok(mut cache) = memory_cache().lock() {
+        if cache.len() + updates.len() > MAX_MEMORY_ENTRIES {
+            cache.clear();
+        }
+        cache.extend(updates.iter().copied());
+    }
+    if let Some(dir) = resolve_cache_dir(cache_dir) {
+        write_sidecar(&dir, &updates);
+    }
+    Ok(())
 }
 
 struct OpenedRegion<'a> {
