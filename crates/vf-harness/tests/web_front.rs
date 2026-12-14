@@ -54,6 +54,7 @@ async fn web_front_serves_recovery_blobs_commands_and_events() {
         model: model.clone(),
         registry,
         streams: None,
+        log_poll: None,
     })
     .unwrap();
     let base = serve_router(router(kernel)).await;
@@ -260,6 +261,7 @@ async fn off_loopback_listener_needs_a_token_and_every_route_checks_it() {
         model: Arc::new(Echo),
         registry: Arc::new(Registry::new(Vec::new())),
         streams: None,
+        log_poll: None,
     })
     .unwrap();
     const TOKEN: &str = "fictional-token-0000";
@@ -409,6 +411,7 @@ fn web_kernel(data: &std::path::Path, model: Arc<dyn Model>) -> SessionKernel {
         model,
         registry: Arc::new(Registry::new(Vec::new())),
         streams: None,
+        log_poll: None,
     })
     .unwrap()
 }

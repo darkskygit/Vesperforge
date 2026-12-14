@@ -461,6 +461,7 @@ mod tests {
                 item: Item::Tool(counter.clone()),
             }])),
             streams: None,
+            log_poll: None,
         })
         .unwrap();
         let addr = kernel

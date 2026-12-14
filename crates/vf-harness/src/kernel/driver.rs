@@ -1051,7 +1051,7 @@ impl SessionKernel {
             }
             // A different process may enqueue input or move the branch.
             tokio::select! {
-                _ = tokio::time::sleep(super::LOG_POLL) => (),
+                _ = tokio::time::sleep(self.inner.log_poll) => (),
                 changed = cancel.changed() => if changed.is_err() {return Ok(Some(End::Cancelled));},
             }
         }

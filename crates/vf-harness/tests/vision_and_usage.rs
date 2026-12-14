@@ -79,6 +79,7 @@ fn start(dir: &Path) -> (SessionKernel, Arc<Recorder>) {
         model: model.clone(),
         registry: Arc::new(Registry::new(Vec::new())),
         streams: None,
+        log_poll: None,
     })
     .unwrap();
     (kernel, model)
@@ -641,6 +642,7 @@ async fn usage_preserves_cached_input_once() {
         model: model.clone(),
         registry: Arc::new(Registry::new(Vec::new())),
         streams: None,
+        log_poll: None,
     })
     .unwrap();
     let addr = kernel

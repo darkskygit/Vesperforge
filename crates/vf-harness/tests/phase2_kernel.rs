@@ -425,6 +425,7 @@ fn start_controlled_writer(data: &Path, writer: Arc<ControlledWrite>) -> Session
         model: Arc::new(Script),
         registry: Arc::new(Registry::new(contributions)),
         streams: None,
+        log_poll: None,
     })
     .unwrap()
 }
@@ -677,6 +678,7 @@ impl Fixture {
                 PermissionMode::FullAccess,
             ))),
             streams: None,
+            log_poll: None,
         })
         .unwrap();
         let addr = kernel
@@ -870,6 +872,7 @@ fn data_directory_refuses_an_older_write_lock_protocol_in_both_directions() {
                 PermissionMode::FullAccess,
             ))),
             streams: None,
+            log_poll: None,
         })
     };
 
@@ -969,6 +972,7 @@ fn schema_refuses_an_older_build_that_starts_after_the_instance_lock() {
         model: Arc::new(Script),
         registry: Arc::new(Registry::new(Vec::new())),
         streams: None,
+        log_poll: None,
     });
     assert!(started.is_err());
     let held: Vec<_> = fs::read_dir(broken.path().join("locks"))
@@ -1069,6 +1073,7 @@ fn start_kernel(data: &Path) -> Result<SessionKernel, vf_harness::kernel::Kernel
         model: Arc::new(Script),
         registry: Arc::new(Registry::new(Vec::new())),
         streams: None,
+        log_poll: None,
     })
 }
 

@@ -10,9 +10,9 @@ use super::feed::{EVENTS, MainEntry, TeamEvent, TeamStream};
 use super::mail::{ARCHIVED, post_in_tx};
 use crate::builtin::team::SendArgs;
 use crate::builtin::{self, guard::PermissionMode};
-use crate::ext::BoxFuture;
+use crate::ext::{BoxFuture, Registry};
 use crate::kernel::model::{Delta, Model, ModelError, ModelRequest, ModelTurn};
-use crate::kernel::{HostInjection, SessionKernel, db};
+use crate::kernel::{HostInjection, KernelConfig, SessionKernel, db};
 
 struct NoModel;
 
@@ -92,11 +92,17 @@ async fn sessions(
 ) -> (SessionKernel, Vec<SessionAddr>, Connection) {
     let workspace = dir.join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
-    let kernel = builtin::start_kernel(
-        dir.join("data"),
-        Arc::new(NoModel),
-        PermissionMode::Ask,
-        None,
+    let kernel = SessionKernel::start_with_permission_mode(
+        KernelConfig {
+            data_dir: dir.join("data"),
+            model: Arc::new(NoModel),
+            registry: Arc::new(Registry::new(builtin::core_contributions(
+                PermissionMode::Ask,
+            ))),
+            streams: None,
+            log_poll: Some(Duration::from_millis(15)),
+        },
+        Some(PermissionMode::Ask),
     )
     .unwrap();
     let mut addrs = Vec::new();

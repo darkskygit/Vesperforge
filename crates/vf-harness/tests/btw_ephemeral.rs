@@ -204,6 +204,7 @@ async fn btw_route_sends_tools_with_no_tool_choice_and_no_store_and_leaves_the_b
         registry: Arc::new(registry(Arc::default())),
         model: Arc::new(model),
         streams: None,
+        log_poll: None,
     })
     .unwrap();
     let addr = kernel
@@ -408,6 +409,7 @@ async fn keep_btw_mid_batch_anchors_before_the_batch_and_leaves_no_open_call() {
         registry: Arc::new(registry(gate.clone())),
         model: model.clone(),
         streams: None,
+        log_poll: None,
     })
     .unwrap();
     let addr = kernel

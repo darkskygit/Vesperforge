@@ -93,6 +93,7 @@ impl Harness {
             model: model.clone(),
             registry: Arc::new(Registry::new(items)),
             streams: None,
+            log_poll: None,
         })
         .unwrap();
         let addr = kernel

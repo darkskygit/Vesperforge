@@ -106,13 +106,13 @@ async function connectCdp(url, onEvent) {
   });
   return {
     close: () => ws.close(),
-    send(method, params = {}) {
+    send(method, params = {}, timeoutMs = 20_000) {
       return new Promise((resolveCall, reject) => {
         const id = ++next;
         const timer = setTimeout(() => {
           pending.delete(id);
           reject(new Error(`Chromium command timed out: ${method}`));
-        }, 20_000);
+        }, timeoutMs);
         pending.set(id, { resolve: resolveCall, reject, timer });
         ws.send(JSON.stringify({ id, method, params }));
       });
@@ -325,7 +325,7 @@ async function main() {
       const reply = await cdp.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true })
         .catch(async error => {
           // A page that stops answering leaves a picture and the expression it hung on.
-          const pic = await Promise.race([cdp.send("Page.captureScreenshot", { format: "png" }), delay(5000, null)]).catch(() => null);
+          const pic = await cdp.send("Page.captureScreenshot", { format: "png" }, 5000).catch(() => null);
           if (pic && values.shots) await writeFile(join(values.shots, "hang.png"), Buffer.from(pic.data, "base64"));
           throw new Error(`${error.message} on ${expression.slice(0, 160)}`);
         });
@@ -1111,8 +1111,15 @@ async function main() {
     check(Boolean(viewerCaption?.endsWith("KB")), `the viewer shows the image's size and bytes (${viewerCaption})`);
     await shot("image-viewer");
     await key("Escape", "Escape", 27);
-    await until("viewer closed", async () => !(await hit("viewer:close")) && !(await hit("viewer:image")), 3000).catch(() => null);
-    check(!(await hit("viewer:close")) && !(await hit("viewer:image")), "Escape closes the viewer");
+    await until(
+      "viewer closed",
+      async () => !(await hit("viewer:close")) && !(await hit("viewer:image")) && !(await hit("viewer:closing")),
+      3000,
+    ).catch(() => null);
+    check(
+      !(await hit("viewer:close")) && !(await hit("viewer:image")) && !(await hit("viewer:closing")),
+      "Escape closes the viewer",
+    );
 
     // A handoff preset reaches the kernel and survives a reload.
     await click("composer:usage_menu");

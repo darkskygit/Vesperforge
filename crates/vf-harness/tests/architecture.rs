@@ -178,6 +178,7 @@ fn is_paused(attrs: &[syn::Attribute], block: &syn::Block) -> bool {
 struct ClockScan {
     test: usize,
     paused: usize,
+    use_prefix: Vec<String>,
     found: Vec<String>,
     test_modules: Vec<(Vec<syn::Attribute>, String)>,
 }
@@ -195,7 +196,7 @@ impl ClockScan {
             let before = at.checked_sub(1).map(|at| words[at]);
             let timer = matches!(*word, "sleep" | "sleep_until")
                 && before != Some("thread")
-                && (what == "path" || before == Some("time"));
+                && (matches!(what, "path" | "use") || before == Some("time"));
             if !(timer && self.paused > 0) {
                 self.found.push(format!("{what} `{text}`"));
                 return;
@@ -263,8 +264,42 @@ impl<'ast> Visit<'ast> for ClockScan {
         visit::visit_path(self, path);
     }
 
+    fn visit_use_tree(&mut self, tree: &'ast syn::UseTree) {
+        match tree {
+            syn::UseTree::Path(path) => {
+                self.use_prefix.push(path.ident.to_string());
+                self.visit_use_tree(&path.tree);
+                self.use_prefix.pop();
+            }
+            syn::UseTree::Name(name) => {
+                self.use_prefix.push(name.ident.to_string());
+                let full = self.use_prefix.join("::");
+                self.check(&full, "use");
+                self.use_prefix.pop();
+            }
+            syn::UseTree::Rename(rename) => {
+                self.use_prefix.push(rename.ident.to_string());
+                let full = self.use_prefix.join("::");
+                self.check(&full, "use");
+                self.use_prefix.pop();
+            }
+            syn::UseTree::Group(group) => {
+                for item in &group.items {
+                    self.visit_use_tree(item);
+                }
+            }
+            syn::UseTree::Glob(_) => {}
+        }
+    }
+
     fn visit_lit_str(&mut self, lit: &'ast syn::LitStr) {
         self.check(&lit.value(), "string");
+    }
+
+    fn visit_lit_byte_str(&mut self, lit: &'ast syn::LitByteStr) {
+        let bytes = lit.value();
+        let text = String::from_utf8_lossy(&bytes);
+        self.check(&text, "byte string");
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
@@ -282,6 +317,7 @@ fn clock_waits(
     let mut scan = ClockScan {
         test: usize::from(whole_file_is_test || is_test(&file.attrs)),
         paused: 0,
+        use_prefix: Vec::new(),
         found: Vec::new(),
         test_modules: Vec::new(),
     };
@@ -322,11 +358,27 @@ fn clock_waits(
     (found, modules)
 }
 
+fn may_hold_clock_wait_or_mod(text: &str) -> bool {
+    text.contains("sleep")
+        || text.contains("park_timeout")
+        || text.lines().any(|line| {
+            let line = line.split("//").next().unwrap_or("").trim();
+            line.contains("mod ") && line.ends_with(';')
+        })
+}
+
 #[test]
 fn tests_never_wait_on_the_wall_clock() {
     let mut found = Vec::new();
     let mut scanned = 0;
-    for krate in [root(), root().join("../vf-harness-proto")] {
+    let repo = root().join("../..");
+    let crates = [
+        root(),
+        root().join("../vf-harness-proto"),
+        repo.join("web/crates/vf-web"),
+        repo.join("web/crates/vf-gpui"),
+    ];
+    for krate in crates {
         let mut sources = rust_files(&krate.join("src"));
         let tests = krate.join("tests");
         let mut test_files: BTreeSet<PathBuf> = if tests.is_dir() {
@@ -344,14 +396,7 @@ fn tests_never_wait_on_the_wall_clock() {
         // name a test module in another file, so the others need no parse.
         let files: Vec<(PathBuf, syn::File)> = sources
             .into_iter()
-            .filter(|(_, text)| {
-                text.contains("sleep")
-                    || text.contains("park_timeout")
-                    || text.lines().any(|line| {
-                        let line = line.trim();
-                        line.contains("mod ") && line.ends_with(';')
-                    })
-            })
+            .filter(|(_, text)| may_hold_clock_wait_or_mod(text))
             .map(|(path, text)| {
                 let file = syn::parse_file(&text)
                     .unwrap_or_else(|err| panic!("parse {}: {err}", path.display()));
@@ -373,12 +418,197 @@ fn tests_never_wait_on_the_wall_clock() {
             }
         }
     }
-    assert!(scanned > 50, "scanned only {scanned} files");
+    assert!(scanned > 100, "scanned only {scanned} files");
     assert!(
         found.is_empty(),
         "tests must wait on events, never on the wall clock:\n{}",
         found.join("\n")
     );
+}
+
+/// Top-level JS E2E helper functions allowed to call `delay(...)` or `setTimeout(...)` for
+/// polling backoff (`until`) or process/CDP lifecycle timeout guards.
+const ALLOWED_JS_TIMER_HELPERS: [&str; 5] = [
+    "until",
+    "stop",
+    "closeChrome",
+    "launch",
+    "connectCdp",
+];
+
+fn js_top_level_fn_name(line: &str) -> Option<&str> {
+    let trimmed = line.strip_prefix("export ").unwrap_or(line);
+    let trimmed = trimmed.strip_prefix("async ").unwrap_or(trimmed);
+    let rest = trimmed.strip_prefix("function ")?;
+    let name = rest
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .next()?;
+    (!name.is_empty()).then_some(name)
+}
+
+fn has_shell_sleep(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    for (idx, _) in code.match_indices("sleep") {
+        let prev_ok = idx == 0
+            || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+        let rest = &code[idx + "sleep".len()..];
+        let next_ws = rest.starts_with(' ') || rest.starts_with('\t');
+        if prev_ok && next_ws {
+            let after_ws = rest.trim_start_matches([' ', '\t']);
+            if after_ws.starts_with(|ch: char| ch.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    idents(code).any(|word| matches!(word, "usleep" | "nanosleep"))
+}
+
+fn has_call(code: &str, name: &str) -> bool {
+    let bytes = code.as_bytes();
+    for (idx, _) in code.match_indices(name) {
+        let prev_ok = idx == 0
+            || !(bytes[idx - 1].is_ascii_alphanumeric()
+                || bytes[idx - 1] == b'_'
+                || bytes[idx - 1] == b'.');
+        let after = code[idx + name.len()..].trim_start();
+        if prev_ok && after.starts_with('(') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `(code_without_line_comment, brace_delta)` ignoring `//` and braces inside string
+/// literals.
+fn scan_js_line(raw: &str) -> (String, i32) {
+    let mut code = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut brace_delta: i32 = 0;
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            code.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == '/' && chars.peek() == Some(&'/') {
+            break;
+        }
+        code.push(ch);
+        match ch {
+            '\'' | '"' | '`' => quote = Some(ch),
+            '{' => brace_delta += 1,
+            '}' => brace_delta -= 1,
+            _ => {}
+        }
+    }
+    (code, brace_delta)
+}
+
+/// Scans a browser E2E script for shell `sleep <N>`, `setInterval`, or behavioral `delay(...)` /
+/// `setTimeout(...)` outside the named poller and process/CDP timeout helpers.
+fn js_e2e_clock_waits(path: &Path, text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut current_fn: Option<String> = None;
+    let mut brace_depth: i32 = 0;
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let (code, brace_delta) = scan_js_line(raw_line);
+        let trimmed = code.trim();
+        if brace_depth == 0 {
+            if let Some(name) = js_top_level_fn_name(trimmed) {
+                current_fn = Some(name.to_owned());
+            } else if !trimmed.is_empty() && !trimmed.starts_with("import ") {
+                current_fn = None;
+            }
+        }
+        if has_shell_sleep(&code) {
+            found.push(format!(
+                "{}:{line_no}: shell sleep `{trimmed}`",
+                path.display()
+            ));
+        }
+        if has_call(&code, "setInterval") {
+            found.push(format!(
+                "{}:{line_no}: setInterval `{trimmed}`",
+                path.display()
+            ));
+        }
+        let is_import = trimmed.starts_with("import ");
+        let in_allowed = current_fn
+            .as_deref()
+            .is_some_and(|name| ALLOWED_JS_TIMER_HELPERS.contains(&name));
+        if !is_import && !in_allowed && (has_call(&code, "delay") || has_call(&code, "setTimeout"))
+        {
+            found.push(format!(
+                "{}:{line_no}: wall-clock wait outside allowed helpers `{trimmed}`",
+                path.display()
+            ));
+        }
+        brace_depth = (brace_depth + brace_delta).max(0);
+        if brace_depth == 0 && brace_delta < 0 {
+            current_fn = None;
+        }
+    }
+    found
+}
+
+#[test]
+fn js_e2e_tests_never_wait_on_the_wall_clock() {
+    let repo = root().join("../..");
+    let scripts = [
+        "tools/harness_web_e2e.mjs",
+        "tools/harness_interaction_e2e.mjs",
+        "tools/capture_visual_fixtures.mjs",
+        "web/harness_slash_e2e.mjs",
+    ];
+    let mut found = Vec::new();
+    for rel in scripts {
+        let path = repo.join(rel);
+        let text = fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+        found.extend(js_e2e_clock_waits(&path, &text));
+    }
+    assert!(
+        found.is_empty(),
+        "browser E2E scripts must not wait on the wall clock:\n{}",
+        found.join("\n")
+    );
+}
+
+#[test]
+fn js_e2e_clock_scan_rejects_wall_clock_waits() {
+    let sample = r#"
+import { setTimeout as delay } from "node:timers/promises";
+
+async function until(description, probe) {
+  await delay(40);
+}
+
+async function stop(info) {
+  if (!await Promise.race([info.finished, delay(2000, false, { ref: false })])) {}
+}
+
+async function testFlow() {
+  await delay(200);
+  await new Promise(resolve => setTimeout(resolve, 100));
+  const timer = setInterval(() => {}, 50);
+  run("sleep 5");
+}
+"#;
+    let found = js_e2e_clock_waits(Path::new("fixture.mjs"), sample);
+    assert_eq!(found.len(), 4, "{found:#?}");
+    assert!(found.iter().any(|item| item.contains("delay(200)")));
+    assert!(found.iter().any(|item| item.contains("setTimeout(resolve, 100)")));
+    assert!(found.iter().any(|item| item.contains("setInterval")));
+    assert!(found.iter().any(|item| item.contains("shell sleep")));
 }
 
 #[test]
@@ -393,20 +623,25 @@ fn clock_scan_finds_each_kind_of_wait() {
             #[test]
             fn shell() { run("sleep 5"); }
             #[test]
+            fn shell_bytes() { run(b"sleep 5"); }
+            #[test]
             fn in_macro() { assert!(done(), "{:?}", tokio::time::sleep_until(at)); }
             #[tokio::test(start_paused = true)]
             async fn paused() { tokio::time::sleep(D).await; std::thread::sleep(D); }
+            #[tokio::test(start_paused = true)]
+            async fn paused_bare_import() { use std::thread::sleep; sleep(D); }
             #[tokio::test]
             async fn paused_in_body() { tokio::time::pause(); tokio::time::sleep(D).await; }
         }
         #[cfg(test)]
-        mod out_of_line;
+        mod out_of_line; // comment
     "#;
     let path = root().join("src/fixture.rs");
     let parse = |text: &str| syn::parse_file(text).unwrap();
     let (found, modules) = clock_waits(&path, &parse(source), false);
-    assert_eq!(found.len(), 5, "{found:#?}");
+    assert_eq!(found.len(), 7, "{found:#?}");
     assert_eq!(modules, [root().join("src/fixture/out_of_line/mod.rs")]);
+    assert!(may_hold_clock_wait_or_mod("mod out_of_line; // comment"));
     let helper = parse("fn helper() { std::thread::park_timeout(D); }");
     let (found, _) = clock_waits(&path, &helper, true);
     assert_eq!(found.len(), 1);

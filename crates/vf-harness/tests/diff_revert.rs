@@ -44,6 +44,7 @@ fn start_kernel(data_dir: &Path) -> SessionKernel {
         model: Arc::new(NoopModel),
         registry,
         streams: None,
+        log_poll: None,
     })
     .unwrap()
 }

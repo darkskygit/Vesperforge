@@ -143,7 +143,10 @@ python3 -B -m unittest discover -s tests -p 'test_*.py'
 - Keep tests deterministic with fixed seeds and synthetic weights. Never add sleeps, retries or longer timeouts to hide
   a flaky result. Find the uncontrolled input and remove it.
 - A test waits on an event, a channel, a pipe or the paused tokio clock, never on the wall clock.
-  `crates/vf-harness/tests/architecture.rs` rejects thread sleeps, unpaused tokio timers and shell `sleep` in harness tests.
+  `crates/vf-harness/tests/architecture.rs` rejects thread sleeps, unpaused tokio timers, shell `sleep` and behavioral
+  `delay`/`setTimeout` waits across Rust tests (`vf-harness`, `vf-harness-proto`, `vf-web`, `vf-gpui`) and browser E2E
+  scripts (`tools/harness_web_e2e.mjs`, `tools/harness_interaction_e2e.mjs`, `tools/capture_visual_fixtures.mjs`,
+  `web/harness_slash_e2e.mjs`).
 - Give each test a name that matches what it asserts. Put similar cases in one table-driven test.
 
 ### Tiered verification and benchmark discipline

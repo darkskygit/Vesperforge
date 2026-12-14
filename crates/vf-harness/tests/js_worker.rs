@@ -177,7 +177,9 @@ async fn js_execution_limits_count_toward_the_circuit_breaker() {
         let root = tempfile::tempdir().unwrap();
         let workspace = root.path().canonicalize().unwrap();
         let trust = Arc::new(TrustStore::default());
-        let host = PluginHost::new(trust.clone(), SandboxPolicy::read_only()).with_js_worker(BIN);
+        let host = PluginHost::new(trust.clone(), SandboxPolicy::read_only())
+            .with_js_worker(BIN)
+            .with_js_interrupt_polls(2_000);
         let registry = Registry::new(vec![]);
         let directory = write_plugin(&workspace, "fixture", MANIFEST, SCRIPT);
         let preview = grant(&trust, &workspace, &directory);

@@ -48,6 +48,7 @@ impl Fixture {
             model: Arc::new(Idle),
             registry: Arc::new(Registry::new(Vec::new())),
             streams: None,
+            log_poll: None,
         })
         .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

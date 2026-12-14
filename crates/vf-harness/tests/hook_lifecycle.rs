@@ -245,6 +245,7 @@ impl Fixture {
             model: script.clone(),
             registry: registry.clone(),
             streams: None,
+            log_poll: None,
         })
         .unwrap();
         let addr = kernel
@@ -1815,6 +1816,7 @@ async fn guard_denial_commits_the_body_before_one_terminal_event_and_survives_re
         model: f.script,
         registry: f.registry,
         streams: None,
+        log_poll: None,
     })
     .unwrap();
     let snapshot = reopened.snapshot(&f.addr).unwrap();

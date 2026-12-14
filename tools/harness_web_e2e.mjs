@@ -601,7 +601,7 @@ export async function findChrome() {
   throw new Error("Chromium was not found. Set CHROME_BIN to its executable.");
 }
 
-async function until(description, probe, ms = 15_000) {
+export async function until(description, probe, ms = 15_000) {
   const deadline = performance.now() + ms;
   while (performance.now() < deadline) {
     const result = await probe();
@@ -810,7 +810,8 @@ function observePage() {
 // (`TITLE_INSTRUCTION` in the harness model contract).
 const titleInstruction = "Write a short title for the conversation the user shows you";
 
-async function receiveModelRequest(req, res, { requests, titles, mockErrors }, replay) {
+async function receiveModelRequest(req, res, state, replay) {
+  const { requests, titles, mockErrors } = state;
   try {
     // The harness reads context windows from the model list. This fixture publishes none.
     if (req.method === "GET" && req.url === "/v1/models") {
@@ -858,11 +859,11 @@ async function receiveModelRequest(req, res, { requests, titles, mockErrors }, r
       return;
     }
     if (replay?.scene === "stream-glass") {
-      // A long reply in small deltas, so rows grow at the tail and the list scrolls.
+      // A long reply in small deltas, paced by rendered frames so rows grow at the tail.
       for (let i = 0; i < streamGlassDeltas; i += 1) {
         const paragraphEnd = i % 24 === 23 ? "\n\n" : " ";
         chunk(i === 0 ? { role: "assistant", content: "Streaming" } : { content: `word${i}${paragraphEnd}` }, null);
-        await delay(25);
+        if (state.streamGlassStep) await state.streamGlassStep(i);
       }
       chunk({}, "stop", { prompt_tokens: 33, completion_tokens: streamGlassDeltas, total_tokens: 33 + streamGlassDeltas });
       res.end("data: [DONE]\n\n");
@@ -1198,10 +1199,19 @@ async function runWeb({ harnessBin, webDir, screenshotsDir, replay }, chromeBin,
         previousContent = content;
       });
     })()`);
-    await evaluate("streamGlass.on = true");
-    await submitPrompt("Stream a long reply", enter);
-    await until("streamed reply", async () =>
-      !(await readBranch()).run && await canvasText(`word${streamGlassDeltas - 1}`), 60_000);
+    state.streamGlassStep = async index => {
+      if ((index + 1) % 4 !== 0) return;
+      const target = `word${index}`;
+      await until(target, () => canvasText(target), 15_000);
+    };
+    try {
+      await evaluate("streamGlass.on = true");
+      await submitPrompt("Stream a long reply", enter);
+      await until("streamed reply", async () =>
+        !(await readBranch()).run && await canvasText(`word${streamGlassDeltas - 1}`), 60_000);
+    } finally {
+      state.streamGlassStep = null;
+    }
     const frames = await evaluate("streamGlass.on = false, streamGlass.frames");
     assert(frames.length >= 30, `Only ${frames.length} streamed frames`);
     const quantiles = values => {

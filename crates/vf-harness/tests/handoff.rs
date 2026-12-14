@@ -127,6 +127,7 @@ impl Fixture {
                 PermissionMode::Ask,
             ))),
             streams: None,
+            log_poll: None,
         })
         .unwrap();
         let root = data.path().join("workspace");

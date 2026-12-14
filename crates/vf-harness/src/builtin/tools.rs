@@ -640,7 +640,11 @@ unsafe extern "C" {
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
         #[cfg(unix)]
-        if let Some(pgid) = self.0.and_then(|id| i32::try_from(id).ok()) {
+        if let Some(pgid) = self
+            .0
+            .and_then(|id| i32::try_from(id).ok())
+            .filter(|&id| id > 1)
+        {
             const SIGKILL: i32 = 9;
             // SAFETY: `kill` only sends a signal. The group id came from the child we spawned as
             // a group leader. An empty group makes it return ESRCH, which is fine.
@@ -968,12 +972,23 @@ mod tests {
             )
             .await;
         assert!(!out.is_error, "{}", out.content);
+        struct PidGuard(Option<i32>);
+        impl Drop for PidGuard {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0.filter(|&id| id > 1) {
+                    // SAFETY: `pid` is the background child captured by the test, guarded to > 1.
+                    unsafe { kill(pid, 9) };
+                }
+            }
+        }
         let pid = out.content.lines().next().unwrap().trim().to_owned();
+        let mut guard = PidGuard(pid.parse::<i32>().ok());
         let mut rest = Vec::new();
         tokio::time::timeout(Duration::from_secs(30), done.read_to_end(&mut rest))
             .await
             .unwrap_or_else(|_| panic!("background process {pid} survived the call"))
             .unwrap();
+        guard.0 = None;
         assert!(rest.is_empty());
     }
 }

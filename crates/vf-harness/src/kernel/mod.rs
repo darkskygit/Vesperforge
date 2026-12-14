@@ -160,6 +160,9 @@ pub struct KernelConfig {
     /// Model steps of team runs that run at once, shared fairly between teams. `None` sends them
     /// to the model as they come, for a backend that serves concurrent streams in one batch.
     pub streams: Option<std::num::NonZeroUsize>,
+    /// How often subscriptions and parked runs poll the shared log for commits from other
+    /// processes. `None` uses the 500 ms default.
+    pub log_poll: Option<Duration>,
 }
 
 /// Section key of the system prompt a host injects, and the `node_blob` slot that keeps its
@@ -488,6 +491,7 @@ struct Inner {
     /// Call nodes whose receipt records a plan mode block, until the receipt commits.
     plan_blocks: Mutex<std::collections::HashSet<i64>>,
     teams: team::budget::Teams,
+    log_poll: Duration,
     search: Arc<search::SearchStore>,
     /// Wakes the thread that brings the search index up to committed rows.
     search_wake: std::sync::mpsc::SyncSender<()>,
@@ -889,6 +893,9 @@ impl SessionKernel {
                 rule_hits: Mutex::new(HashMap::new()),
                 plan_blocks: Mutex::new(std::collections::HashSet::new()),
                 teams: team::budget::Teams::new(cfg.streams),
+                log_poll: cfg
+                    .log_poll
+                    .map_or(LOG_POLL, |interval| interval.max(Duration::from_millis(1))),
                 search: search.clone(),
                 search_wake,
             }),
@@ -2426,8 +2433,11 @@ impl SessionKernel {
         let kernel = self.clone();
         let addr = addr.clone();
         tokio::spawn(async move {
-            let mut poll =
-                tokio::time::interval_at(tokio::time::Instant::now() + LOG_POLL, LOG_POLL);
+            let poll_interval = kernel.inner.log_poll;
+            let mut poll = tokio::time::interval_at(
+                tokio::time::Instant::now() + poll_interval,
+                poll_interval,
+            );
             poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut last = start;
             let mut last_turn_end_seq = last_boundary;
@@ -2469,9 +2479,9 @@ impl SessionKernel {
                     }
                 }
                 let replay_to = tokio::select! {
+                    biased;
                     // A dropped stream ends the task at once, so an idle branch holds no kernel.
                     () = tx.closed() => return,
-                    _ = poll.tick() => Some(u64::MAX),
                     recv = live.recv() => match recv {
                         Ok(BusEvent { envelope: env, step_base_seq }) => match env.seq {
                             // Volatile drafts may be dropped under backpressure. They never block the kernel.
@@ -2489,6 +2499,7 @@ impl SessionKernel {
                         Err(broadcast::error::RecvError::Lagged(_)) => Some(u64::MAX),
                         Err(broadcast::error::RecvError::Closed) => return,
                     },
+                    _ = poll.tick() => Some(u64::MAX),
                 };
                 if let Some(until) = replay_to {
                     // Writers broadcast after commit, so live order may differ from commit order.
@@ -3195,6 +3206,7 @@ mod tests {
             model: Arc::new(model),
             registry: Arc::new(Registry::new(Vec::new())),
             streams: None,
+            log_poll: None,
         })
         .unwrap();
         let (old_owner, _) = watch::channel(());
@@ -3333,6 +3345,7 @@ mod tests {
             model: probe.clone(),
             registry: Arc::new(Registry::new(items.into())),
             streams: None,
+            log_poll: None,
         })
         .unwrap();
         let addr = kernel
@@ -3440,6 +3453,7 @@ mod tests {
                 model: model.clone(),
                 registry,
                 streams: None,
+                log_poll: None,
             })
             .unwrap();
             let addr = kernel
@@ -3631,6 +3645,7 @@ mod tests {
                 }),
                 registry: registry.clone(),
                 streams: None,
+                log_poll: None,
             })
             .unwrap();
             let addr = kernel
@@ -3727,6 +3742,7 @@ mod tests {
                 model: Arc::new(NoModel),
                 registry: Arc::new(Registry::new(Vec::new())),
                 streams: None,
+                log_poll: None,
             })
             .unwrap()
         };
@@ -3814,6 +3830,7 @@ mod tests {
             model: Arc::new(NoModel),
             registry: Arc::new(Registry::new(Vec::new())),
             streams: None,
+            log_poll: None,
         })
         .unwrap();
         let addr = kernel
@@ -3923,6 +3940,7 @@ mod tests {
             model: Arc::new(NoModel),
             registry: Arc::new(Registry::new(Vec::new())),
             streams: None,
+            log_poll: None,
         })
         .unwrap();
         let addr = kernel
@@ -4027,6 +4045,7 @@ mod tests {
             model: Arc::new(NoModel),
             registry: Arc::new(Registry::new(Vec::new())),
             streams: None,
+            log_poll: None,
         })
         .unwrap();
         let addr = kernel

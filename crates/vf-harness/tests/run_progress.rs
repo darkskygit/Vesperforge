@@ -106,6 +106,7 @@ async fn kernel_for(up: Upstream, dir: &std::path::Path) -> SessionKernel {
         model: Arc::new(model),
         registry: Arc::new(Registry::new(Vec::new())),
         streams: None,
+        log_poll: None,
     })
     .unwrap()
 }
@@ -305,6 +306,7 @@ async fn models_list_and_evict_route_a_model_id_with_a_slash() {
         model: Arc::new(model),
         registry: Arc::new(Registry::new(Vec::new())),
         streams: None,
+        log_poll: None,
     })
     .unwrap();
     let base = serve(router(kernel)).await;

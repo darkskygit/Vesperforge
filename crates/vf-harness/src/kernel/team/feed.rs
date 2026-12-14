@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, mpsc};
 
-use crate::kernel::{BusEvent, KernelError, LOG_POLL, SessionKernel, path_input, tree};
+use crate::kernel::{BusEvent, KernelError, SessionKernel, path_input, tree};
 use vf_harness_proto::events::ServerEvent;
 use vf_harness_proto::tree::{Node, SessionAddr};
 
@@ -681,8 +681,11 @@ impl SessionKernel {
         let (tx, rx) = mpsc::channel(64);
         let kernel = self.clone();
         tokio::spawn(async move {
-            let mut poll =
-                tokio::time::interval_at(tokio::time::Instant::now() + LOG_POLL, LOG_POLL);
+            let poll_interval = kernel.inner.log_poll;
+            let mut poll = tokio::time::interval_at(
+                tokio::time::Instant::now() + poll_interval,
+                poll_interval,
+            );
             poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut last = after;
             loop {

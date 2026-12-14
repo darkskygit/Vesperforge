@@ -240,6 +240,7 @@ impl Fixture {
             model: model.clone(),
             registry: registry.clone(),
             streams: None,
+            log_poll: None,
         })
         .unwrap();
         let addr = kernel

@@ -53,6 +53,7 @@ impl Fixture {
                 PermissionMode::Ask,
             ))),
             streams: None,
+            log_poll: None,
         })
         .unwrap();
         let addr = kernel

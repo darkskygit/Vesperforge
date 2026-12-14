@@ -253,6 +253,7 @@ fn open(dir: &Path, script: &Arc<Script>) -> SessionKernel {
         model: script.clone(),
         registry: Arc::new(Registry::new(items)),
         streams: None,
+        log_poll: Some(Duration::from_millis(15)),
     })
     .unwrap()
 }
@@ -1140,6 +1141,7 @@ async fn mixed_host_injection_passes_only_guards_to_children_and_grandchildren()
                 contribution(Item::Tool(core.clone())),
             ])),
             streams: None,
+            log_poll: Some(Duration::from_millis(15)),
         })
         .unwrap();
         let addr = kernel

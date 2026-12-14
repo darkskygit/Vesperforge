@@ -10,10 +10,11 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs, promisify } from "node:util";
 
-import { chromePort, closeChrome, configureReplay, connectCdp, findChrome, launchChrome } from "./harness_web_e2e.mjs";
+import {
+  chromePort, closeChrome, configureReplay, connectCdp, findChrome, launchChrome, until,
+} from "./harness_web_e2e.mjs";
 
 const execFile = promisify(execFileCb);
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -127,7 +128,11 @@ async function renderSceneInTab(scene, dark, width, height, images) {
   }
   await document.fonts.ready;
   window.__vfRenderNow();
-  await new Promise(r => setTimeout(r, 0));
+  await new Promise(r => {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => r();
+    channel.port2.postMessage(null);
+  });
   return true;
 }
 
@@ -252,12 +257,11 @@ async function main() {
         const bootMissed = missing.length;
         const bootErrors = activeErrors;
         await send("Page.navigate", { url: `${origin}/?demo=${encodeURIComponent(first.scene)}&theme=${first.theme}` });
-        const deadline = performance.now() + 15_000;
-        while (!(await evaluate("Boolean(window.__vfLastFrame && typeof window.__vfRenderFixture === 'function')").catch(() => false))) {
-          assert(performance.now() < deadline,
-            `${first.scene}: no fixture frame. Build the Web package with --features visual-fixture`);
-          await delay(40);
-        }
+        await until(
+          `${first.scene}: no fixture frame. Build the Web package with --features visual-fixture`,
+          () => evaluate("Boolean(window.__vfLastFrame && typeof window.__vfRenderFixture === 'function')").catch(() => false),
+          15_000,
+        );
 
         for (let taskIdx = 0; taskIdx < workerTasks.length; taskIdx += 1) {
           const { scene, theme, width, height, orderIndex } = workerTasks[taskIdx];

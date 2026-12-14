@@ -1383,6 +1383,7 @@ template = "Review these changes"
             model: Arc::new(IdleModel),
             registry: Arc::new(Registry::new(Vec::new())),
             streams: None,
+            log_poll: None,
         })
         .unwrap();
         let addr = kernel

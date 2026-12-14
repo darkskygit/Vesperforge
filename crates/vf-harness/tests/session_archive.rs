@@ -64,6 +64,7 @@ fn start_with(dir: &Path, model: Arc<Answer>) -> (SessionKernel, Connection) {
         model,
         registry: Arc::new(Registry::new(vec![])),
         streams: None,
+        log_poll: None,
     })
     .unwrap();
     (kernel, db::open(&dir.join("harness.sqlite")).unwrap())

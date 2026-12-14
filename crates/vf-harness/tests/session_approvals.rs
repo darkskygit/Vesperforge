@@ -165,6 +165,7 @@ async fn a_session_approval_skips_the_question_but_never_the_read_only_sandbox()
         model: Arc::new(Shell),
         registry: Arc::new(Registry::new(contributions)),
         streams: None,
+        log_poll: None,
     })
     .unwrap();
     let blocked = workspace.join("blocked.txt");

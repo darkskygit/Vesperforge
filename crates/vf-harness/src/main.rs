@@ -32,7 +32,7 @@ serve options:
   --listen ADDR             listen address (default 127.0.0.1:7878)
   --web-dir DIR             override the bundled web shell with this directory
 
-js-worker --timeout-ms MS -- ENTRY runs a classic plugin script over stdio JSON-RPC.
+js-worker --timeout-ms MS [--max-interrupt-polls N] -- ENTRY runs a classic plugin script over stdio JSON-RPC.
 acp speaks the Agent Client Protocol on stdin and stdout.
 The model API key is read from VF_HARNESS_API_KEY.
 With VF_HARNESS_TOKEN, API clients send Authorization: Bearer <token> and browsers sign in.
@@ -74,16 +74,56 @@ fn main() -> ExitCode {
 }
 
 fn js_worker(args: &[OsString]) -> ExitCode {
-    let [flag, milliseconds, separator, entry] = args else {
-        eprintln!("usage: vesperforge-harness js-worker --timeout-ms MS -- ENTRY");
-        return ExitCode::from(2);
-    };
-    let timeout = milliseconds
-        .to_str()
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|value| (1..=10_000).contains(value));
-    let Some(timeout) = timeout.filter(|_| flag == "--timeout-ms" && separator == "--") else {
-        eprintln!("js-worker expects --timeout-ms between 1 and 10000 followed by -- ENTRY");
+    let mut timeout: Option<u64> = None;
+    let mut max_interrupt_polls = vf_harness::js_worker::DEFAULT_MAX_INTERRUPT_POLLS;
+    let mut iter = args.iter();
+    let mut entry: Option<&OsString> = None;
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            entry = iter.next();
+            if iter.next().is_some() {
+                entry = None;
+            }
+            break;
+        }
+        match arg.to_str() {
+            Some("--timeout-ms") => {
+                timeout = iter
+                    .next()
+                    .and_then(|v| v.to_str())
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|v| (1..=10_000).contains(v));
+                if timeout.is_none() {
+                    eprintln!(
+                        "js-worker expects --timeout-ms between 1 and 10000 followed by -- ENTRY"
+                    );
+                    return ExitCode::from(2);
+                }
+            }
+            Some("--max-interrupt-polls") => {
+                let Some(polls) = iter
+                    .next()
+                    .and_then(|v| v.to_str())
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|&v| v >= 1)
+                else {
+                    eprintln!("js-worker expects --max-interrupt-polls >= 1");
+                    return ExitCode::from(2);
+                };
+                max_interrupt_polls = polls;
+            }
+            _ => {
+                eprintln!(
+                    "usage: vesperforge-harness js-worker --timeout-ms MS [--max-interrupt-polls N] -- ENTRY"
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let (Some(timeout), Some(entry)) = (timeout, entry) else {
+        eprintln!(
+            "js-worker expects --timeout-ms between 1 and 10000 followed by -- ENTRY"
+        );
         return ExitCode::from(2);
     };
     let result = vf_harness::js_worker::run(
@@ -92,6 +132,7 @@ fn js_worker(args: &[OsString]) -> ExitCode {
         std::io::stderr().lock(),
         std::fs::File::open(entry),
         std::time::Duration::from_millis(timeout),
+        max_interrupt_polls,
     );
     match result {
         Ok(()) => ExitCode::SUCCESS,

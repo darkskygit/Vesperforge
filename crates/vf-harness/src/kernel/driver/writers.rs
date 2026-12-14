@@ -252,6 +252,7 @@ mod tests {
             model: Arc::new(NoModel),
             registry: Arc::new(Registry::new(Vec::new())),
             streams: None,
+            log_poll: None,
         })
         .unwrap()
     }

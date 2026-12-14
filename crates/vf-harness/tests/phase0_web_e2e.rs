@@ -193,6 +193,7 @@ fn start_kernel(data_dir: &Path, model: Arc<dyn Model>) -> SessionKernel {
         model,
         registry: Arc::new(Registry::new(contribs)),
         streams: None,
+        log_poll: None,
     })
     .unwrap()
 }

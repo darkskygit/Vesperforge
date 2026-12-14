@@ -242,6 +242,7 @@ async fn approved_print(host: PluginHost) -> Node {
             model: Arc::new(PrintModel),
             registry,
             streams: None,
+            log_poll: None,
         },
         Arc::new(host),
     )

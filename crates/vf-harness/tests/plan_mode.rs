@@ -602,6 +602,7 @@ async fn plan_mode_shell_fails_closed_without_a_sandbox() {
             model: Arc::new(Script),
             registry: Arc::new(Registry::new(contributions)),
             streams: None,
+            log_poll: None,
         },
         Some(PermissionMode::FullAccess),
     )

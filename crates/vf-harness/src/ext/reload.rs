@@ -34,7 +34,9 @@ pub struct PluginHost {
     breakers: Mutex<HashMap<PathBuf, Arc<CircuitBreaker>>>,
     policy: Option<SandboxPolicy>,
     timeout: Duration,
+    handshake_timeout: Option<Duration>,
     js_worker: Option<PathBuf>,
+    js_interrupt_polls: Option<u64>,
     pub(crate) backend: Arc<dyn SandboxBackend>,
 }
 
@@ -45,7 +47,9 @@ impl PluginHost {
             breakers: Mutex::new(HashMap::new()),
             policy: Some(policy),
             timeout: Duration::from_secs(2),
+            handshake_timeout: None,
             js_worker: None,
+            js_interrupt_polls: None,
             backend: Arc::from(default_backend()),
         }
     }
@@ -63,9 +67,20 @@ impl PluginHost {
         self
     }
 
+    pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = Some(timeout.clamp(Duration::from_millis(1), Duration::from_secs(30)));
+        self
+    }
+
     /// Use a host-supplied harness binary, for example from an integration test.
     pub fn with_js_worker(mut self, path: impl Into<PathBuf>) -> Self {
         self.js_worker = Some(path.into());
+        self
+    }
+
+    /// Override the QuickJS interrupt poll budget per call.
+    pub fn with_js_interrupt_polls(mut self, polls: u64) -> Self {
+        self.js_interrupt_polls = Some(polls.max(1));
         self
     }
 
@@ -414,7 +429,7 @@ impl Registry {
             ));
         }
         let (candidate, process) = tokio::time::timeout(
-            host.timeout * 3,
+            host.handshake_timeout.unwrap_or(host.timeout * 3),
             prepare(
                 host,
                 content,
@@ -617,10 +632,12 @@ async fn prepare(
         PluginRunner::Command { argv } => Some(("/run/0", Launcher::Command(&argv[1..]))),
         PluginRunner::JsWorker { .. } => Some((
             "/entry",
-            Launcher::JsWorker(
-                host.js_worker_exe()
+            Launcher::JsWorker {
+                program: host
+                    .js_worker_exe()
                     .map_err(|err| Diagnostic::new("/entry", err))?,
-            ),
+                max_interrupt_polls: host.js_interrupt_polls,
+            },
         )),
         _ => None,
     };

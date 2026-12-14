@@ -298,6 +298,7 @@ fn start_with_script(
         model: model.clone(),
         registry: registry.clone(),
         streams: None,
+        log_poll: None,
     })
     .unwrap();
     Harness {

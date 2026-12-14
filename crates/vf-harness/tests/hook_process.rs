@@ -879,6 +879,7 @@ async fn illegal_js_driver_directives_quarantine_once_per_run_and_fall_back_to_c
             model: model.clone(),
             registry,
             streams: None,
+            log_poll: None,
         },
         host.clone(),
     )

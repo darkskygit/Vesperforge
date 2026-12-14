@@ -40,7 +40,10 @@ pub(crate) const MAX_FRAME: usize = 256 * 1024;
 
 pub(crate) enum Launcher<'a> {
     Command(&'a [String]),
-    JsWorker(PathBuf),
+    JsWorker {
+        program: PathBuf,
+        max_interrupt_polls: Option<u64>,
+    },
 }
 
 pub(crate) struct Process {
@@ -134,28 +137,37 @@ impl Process {
         timeout: Duration,
         backend: Arc<dyn SandboxBackend>,
     ) -> io::Result<Self> {
-        let (staged, program, args) = match launcher {
+        let (staged, program, args, rpc_timeout) = match launcher {
             Launcher::Command(args) => {
                 let staged = StagedEntry::new(entry, "entry", 0o500)?;
                 let program = staged.path.clone();
-                (staged, program, args.to_vec())
+                (staged, program, args.to_vec(), timeout)
             }
-            Launcher::JsWorker(program) => {
+            Launcher::JsWorker {
+                program,
+                max_interrupt_polls,
+            } => {
                 let staged = StagedEntry::new(entry, "entry.js", 0o400)?;
-                let args = vec![
+                let inner = crate::js_worker::interrupt_budget(timeout);
+                let mut args = vec![
                     "js-worker".into(),
                     "--timeout-ms".into(),
-                    crate::js_worker::interrupt_budget(timeout)
-                        .as_millis()
-                        .to_string(),
-                    "--".into(),
+                    inner.as_millis().to_string(),
+                ];
+                if let Some(polls) = max_interrupt_polls {
+                    args.push("--max-interrupt-polls".into());
+                    args.push(polls.to_string());
+                }
+                args.push("--".into());
+                args.push(
                     staged
                         .path
                         .to_str()
                         .ok_or_else(|| io::Error::other("staged plugin path must be UTF-8"))?
                         .to_owned(),
-                ];
-                (staged, program, args)
+                );
+                let outer = crate::js_worker::host_rpc_timeout(inner);
+                (staged, program, args, outer)
             }
         };
         Ok(Self {
@@ -165,7 +177,7 @@ impl Process {
             gate,
             probe_policy: policy.tighten(&SandboxPolicy::read_only()),
             policy,
-            timeout,
+            timeout: rpc_timeout,
             backend,
         })
     }

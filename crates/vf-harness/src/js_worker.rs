@@ -3,6 +3,8 @@
 use std::cell::RefCell;
 use std::io::{self, BufRead, Read, Write};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rquickjs::context::intrinsic::{
@@ -19,6 +21,7 @@ use crate::ext::{hooks::HookPoint, proc::MAX_FRAME, trust::ENTRY_LIMIT};
 
 const JS_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const JS_STACK_LIMIT_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_MAX_INTERRUPT_POLLS: u64 = 250_000;
 const LOG_LIMIT: usize = 8 * 1024;
 const ERROR_CHARS: usize = 1024;
 const BOOTSTRAP: &[u8] = b"const module = { exports: {} }; const exports = module.exports; module;";
@@ -28,6 +31,11 @@ pub(crate) fn interrupt_budget(timeout: Duration) -> Duration {
     timeout
         .saturating_sub((timeout / 4).min(Duration::from_millis(100)))
         .max(Duration::from_millis(1))
+}
+
+/// Host-side outer timeout for a JS worker RPC, leaving room for startup and response flush.
+pub(crate) fn host_rpc_timeout(inner: Duration) -> Duration {
+    inner + (inner / 2).max(Duration::from_millis(1000))
 }
 
 pub(crate) fn sandbox_summary(timeout: Duration) -> String {
@@ -46,7 +54,9 @@ pub fn run(
     mut stderr: impl Write,
     source: io::Result<impl Read>,
     timeout: Duration,
+    max_interrupt_polls: u64,
 ) -> io::Result<()> {
+    let max_interrupt_polls = max_interrupt_polls.max(1);
     let source = source.and_then(|file| {
         let mut bytes = Vec::new();
         file.take(ENTRY_LIMIT + 1).read_to_end(&mut bytes)?;
@@ -73,7 +83,7 @@ pub fn run(
         } else if !frame.ends_with(b"\n") {
             error(None, -32700, "JavaScript request must end in a newline")
         } else {
-            respond(&frame, &source, timeout, &logs)
+            respond(&frame, &source, timeout, max_interrupt_polls, &logs)
         };
         let mut reply = serde_json::to_vec(&response)?;
         if reply.len() >= MAX_FRAME {
@@ -121,6 +131,7 @@ fn respond(
     frame: &[u8],
     source: &io::Result<Vec<u8>>,
     timeout: Duration,
+    max_interrupt_polls: u64,
     logs: &Rc<RefCell<Vec<u8>>>,
 ) -> RpcResponse {
     let Ok(value) = serde_json::from_slice::<Value>(frame) else {
@@ -180,7 +191,7 @@ fn respond(
     let result = source
         .as_ref()
         .map_err(|err| format!("cannot read JavaScript entry: {err}"))
-        .and_then(|source| execute(source, call, timeout, logs));
+        .and_then(|source| execute(source, call, timeout, max_interrupt_polls, logs));
     match result {
         Ok(result) => RpcResponse::ok(id, result),
         Err(message) => error(id, -32000, &message),
@@ -199,14 +210,26 @@ fn execute(
     source: &[u8],
     call: Call<'_>,
     timeout: Duration,
+    max_interrupt_polls: u64,
     logs: &Rc<RefCell<Vec<u8>>>,
 ) -> Result<Value, String> {
     let deadline = Instant::now() + timeout;
+    let interrupted = Arc::new(AtomicBool::new(false));
     let runtime = Runtime::new().map_err(|err| err.to_string())?;
     runtime.set_memory_limit(JS_MEMORY_LIMIT_BYTES);
     runtime.set_max_stack_size(JS_STACK_LIMIT_BYTES);
-    // QuickJS calls the handler at its own VM polling interval.
-    runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
+    // QuickJS calls the handler at its own VM polling interval. Stop on either a deterministic
+    // poll budget or the wall-clock deadline (for slow native RegExp or JSON work).
+    let handler_interrupted = interrupted.clone();
+    let polls = AtomicU64::new(0);
+    runtime.set_interrupt_handler(Some(Box::new(move || {
+        let count = polls.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        let hit = count >= max_interrupt_polls || Instant::now() >= deadline;
+        if hit {
+            handler_interrupted.store(true, Ordering::Relaxed);
+        }
+        hit
+    })));
     let context = Context::custom::<(
         Date,
         RegExpCompiler,
@@ -221,17 +244,17 @@ fn execute(
     let compiler =
         Context::custom::<(Eval, RegExpCompiler)>(&runtime).map_err(|err| err.to_string())?;
     let result = context.with(|ctx| {
-        install_globals(&ctx, logs).map_err(|err| js_error(&ctx, err, deadline))?;
-        let module = run_script(&compiler, &ctx, BOOTSTRAP, deadline)?
+        install_globals(&ctx, logs).map_err(|err| js_error(&ctx, err, deadline, &interrupted))?;
+        let module = run_script(&compiler, &ctx, BOOTSTRAP, deadline, &interrupted)?
             .into_object()
             .ok_or("cannot initialize the JavaScript module")?;
-        run_script(&compiler, &ctx, source, deadline)?;
+        run_script(&compiler, &ctx, source, deadline, &interrupted)?;
         module
             .get("exports")
             .and_then(|exports| dispatch(&ctx, exports, call))
-            .map_err(|err| js_error(&ctx, err, deadline))
+            .map_err(|err| js_error(&ctx, err, deadline, &interrupted))
     });
-    if Instant::now() >= deadline {
+    if interrupted.load(Ordering::Relaxed) || Instant::now() >= deadline {
         return Err("JavaScript request timed out".into());
     }
     let json = result?;
@@ -284,6 +307,7 @@ fn run_script<'js>(
     ctx: &Ctx<'js>,
     source: &[u8],
     deadline: Instant,
+    interrupted: &AtomicBool,
 ) -> Result<JsValue<'js>, String> {
     let mut source = source.to_vec();
     source.push(0);
@@ -303,23 +327,23 @@ fn run_script<'js>(
                 as _,
         );
         if qjs::JS_IsException(compiled) {
-            return Err(js_error(&origin, Error::Exception, deadline));
+            return Err(js_error(&origin, Error::Exception, deadline, interrupted));
         }
         let mut len = 0;
         let buffer = qjs::JS_WriteObject(raw, &mut len, compiled, qjs::JS_WRITE_OBJ_BYTECODE as _);
         qjs::JS_FreeValue(raw, compiled);
         if buffer.is_null() {
-            return Err(js_error(&origin, Error::Exception, deadline));
+            return Err(js_error(&origin, Error::Exception, deadline, interrupted));
         }
         let program = qjs::JS_ReadObject(target, buffer, len, qjs::JS_READ_OBJ_BYTECODE as _);
         qjs::js_free(raw, buffer.cast());
         if qjs::JS_IsException(program) {
-            return Err(js_error(ctx, Error::Exception, deadline));
+            return Err(js_error(ctx, Error::Exception, deadline, interrupted));
         }
         // JS_EvalFunction consumes program even when execution throws.
         let result = qjs::JS_EvalFunction(target, program);
         if qjs::JS_IsException(result) {
-            return Err(js_error(ctx, Error::Exception, deadline));
+            return Err(js_error(ctx, Error::Exception, deadline, interrupted));
         }
         Ok(JsValue::from_raw(ctx.clone(), result))
     }
@@ -398,8 +422,8 @@ fn call_named<'js>(
     }
 }
 
-fn js_error(ctx: &Ctx<'_>, err: Error, deadline: Instant) -> String {
-    if Instant::now() >= deadline {
+fn js_error(ctx: &Ctx<'_>, err: Error, deadline: Instant, interrupted: &AtomicBool) -> String {
+    if interrupted.load(Ordering::Relaxed) || Instant::now() >= deadline {
         return "JavaScript request timed out".into();
     }
     if matches!(err, Error::Exception) {
@@ -423,6 +447,15 @@ mod tests {
     use serde_json::json;
 
     fn exchange(source: &str, frames: &[u8]) -> (Vec<Value>, String) {
+        exchange_with(source, frames, Duration::from_secs(2), DEFAULT_MAX_INTERRUPT_POLLS)
+    }
+
+    fn exchange_with(
+        source: &str,
+        frames: &[u8],
+        timeout: Duration,
+        max_interrupt_polls: u64,
+    ) -> (Vec<Value>, String) {
         let mut output = Vec::new();
         let mut logs = Vec::new();
         run(
@@ -430,7 +463,8 @@ mod tests {
             &mut output,
             &mut logs,
             Ok(source.as_bytes()),
-            Duration::from_secs(2),
+            timeout,
+            max_interrupt_polls,
         )
         .unwrap();
         let responses = output
@@ -527,5 +561,19 @@ mod tests {
         }
         let (replies, _) = exchange("", &vec![b' '; MAX_FRAME + 1]);
         assert_eq!(replies[0]["error"]["code"], -32600);
+    }
+
+    #[test]
+    fn interrupt_poll_budget_stops_infinite_loop_deterministically() {
+        let (replies, _) = exchange_with(
+            "while (true) {}",
+            INIT,
+            Duration::from_secs(10),
+            500,
+        );
+        assert_eq!(replies[0]["error"]["code"], -32000);
+        assert_eq!(replies[0]["error"]["message"], "JavaScript request timed out");
+        assert!(host_rpc_timeout(Duration::from_millis(1900)) >= Duration::from_millis(2900));
+        assert!(host_rpc_timeout(Duration::from_millis(4000)) >= Duration::from_millis(6000));
     }
 }

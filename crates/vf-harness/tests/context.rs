@@ -115,6 +115,7 @@ impl Fixture {
             model: model.clone(),
             registry: Arc::new(Registry::new(Vec::new())),
             streams: None,
+            log_poll: None,
         })
         .unwrap();
         let root = data.path().join("workspace");

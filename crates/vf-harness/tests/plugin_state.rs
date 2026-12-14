@@ -64,6 +64,7 @@ mod rpc {
                 model: Arc::new(OneTool),
                 registry: Arc::new(registry),
                 streams: None,
+                log_poll: None,
             },
             Arc::new(host),
         )

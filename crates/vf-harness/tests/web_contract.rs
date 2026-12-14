@@ -757,6 +757,7 @@ async fn configured_routes_report_their_allowed_methods() {
         registry: Arc::new(Registry::new(Vec::new())),
         model: Arc::new(UnusedModel),
         streams: None,
+        log_poll: None,
     })
     .unwrap();
     for (protected, with_assets) in [(true, true), (true, false), (false, true), (false, false)] {
@@ -1023,6 +1024,7 @@ async fn context_probe_route_forwards_projection_and_degrades_gently() {
         registry: Arc::new(Registry::new(Vec::new())),
         model: Arc::new(adapter),
         streams: None,
+        log_poll: None,
     })
     .unwrap();
     let addr = kernel

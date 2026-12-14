@@ -109,6 +109,7 @@ fn harness(dir: &Path, driver: Option<Arc<dyn LoopDriver>>) -> Harness {
         model: script.clone(),
         registry: Arc::new(Registry::new(contributions)),
         streams: None,
+        log_poll: None,
     })
     .unwrap();
     Harness {

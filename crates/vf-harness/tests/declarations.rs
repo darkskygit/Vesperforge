@@ -82,6 +82,7 @@ impl Fixture {
                 model: Arc::new(FixtureModel),
                 registry: Arc::new(Registry::new(Vec::new())),
                 streams: None,
+                log_poll: None,
             },
             host,
         )
@@ -525,6 +526,7 @@ sandbox = "workspace-write"
                 model: Arc::new(FixtureModel),
                 registry: Arc::new(Registry::new(Vec::new())),
                 streams: None,
+                log_poll: None,
             },
             host,
         )

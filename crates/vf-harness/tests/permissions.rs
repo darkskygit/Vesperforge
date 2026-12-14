@@ -77,6 +77,7 @@ async fn snapshot_reports_effective_policy() {
         model: Arc::new(Idle),
         registry: Arc::new(Registry::new(Vec::new())),
         streams: None,
+        log_poll: None,
     })
     .unwrap();
     let addr = kernel
@@ -185,6 +186,7 @@ async fn a_switched_approval_mode_survives_a_restart_and_is_broadcast() {
         model: Arc::new(Idle),
         registry: Arc::new(Registry::new(Vec::new())),
         streams: None,
+        log_poll: None,
     })
     .unwrap();
     let addr = embedded

@@ -167,10 +167,19 @@ struct Harness {
 }
 
 fn start(dir: &Path, vote: ToolDecision) -> Harness {
-    start_with_model(dir, vote, ScriptModel::default())
+    start_with_options(dir, vote, ScriptModel::default(), None)
 }
 
 fn start_with_model(dir: &Path, vote: ToolDecision, model: ScriptModel) -> Harness {
+    start_with_options(dir, vote, model, None)
+}
+
+fn start_with_options(
+    dir: &Path,
+    vote: ToolDecision,
+    model: ScriptModel,
+    log_poll: Option<Duration>,
+) -> Harness {
     let model = Arc::new(model);
     let gate = Gate::new();
     let registry = Registry::new(vec![
@@ -192,6 +201,7 @@ fn start_with_model(dir: &Path, vote: ToolDecision, model: ScriptModel) -> Harne
         model: model.clone(),
         registry: Arc::new(registry),
         streams: None,
+        log_poll,
     })
     .unwrap();
     Harness {
@@ -1559,8 +1569,9 @@ async fn snapshot_last_seq_resumes_the_stream_without_replaying_history() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subscription_receives_commits_of_another_process() {
     let dir = tempfile::tempdir().unwrap();
-    let reader = start(dir.path(), ToolDecision::Allow);
-    let writer = start(dir.path(), ToolDecision::Allow);
+    let poll = Some(Duration::from_millis(15));
+    let reader = start_with_options(dir.path(), ToolDecision::Allow, ScriptModel::default(), poll);
+    let writer = start_with_options(dir.path(), ToolDecision::Allow, ScriptModel::default(), poll);
     let main = reader
         .kernel
         .open(dir.path().to_path_buf(), HostInjection::default())

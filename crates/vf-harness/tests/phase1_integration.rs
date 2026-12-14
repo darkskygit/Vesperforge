@@ -78,6 +78,14 @@ struct Harness {
 
 impl Harness {
     async fn new(workspace: TempDir, policy: Option<SandboxPolicy>) -> Self {
+        Self::with_handshake_timeout(workspace, policy, None).await
+    }
+
+    async fn with_handshake_timeout(
+        workspace: TempDir,
+        policy: Option<SandboxPolicy>,
+        handshake_timeout: Option<Duration>,
+    ) -> Self {
         let data = tempfile::tempdir().unwrap();
         let model = Arc::new(Script::default());
         let mut items: Vec<_> = core_tools_with_sandbox_policy(policy)
@@ -99,16 +107,19 @@ impl Harness {
         });
         let registry = Arc::new(Registry::new(items));
         let trust = Arc::new(TrustStore::json_file(data.path().join("trust.json")).unwrap());
-        let host = Arc::new(
-            PluginHost::new(trust.clone(), SandboxPolicy::read_only())
-                .with_js_worker(env!("CARGO_BIN_EXE_vesperforge-harness")),
-        );
+        let mut host = PluginHost::new(trust.clone(), SandboxPolicy::read_only())
+            .with_js_worker(env!("CARGO_BIN_EXE_vesperforge-harness"));
+        if let Some(timeout) = handshake_timeout {
+            host = host.with_timeout(timeout).with_handshake_timeout(timeout);
+        }
+        let host = Arc::new(host);
         let kernel = SessionKernel::start_with_plugin_host(
             KernelConfig {
                 data_dir: data.path().into(),
                 model: model.clone(),
                 registry: registry.clone(),
                 streams: None,
+                log_poll: None,
             },
             host.clone(),
         )
@@ -928,6 +939,28 @@ async fn a_failed_or_cancelled_trust_does_not_persist_an_entry() {
     assert!(
         !h.trust
             .is_trusted(h.workspace.path(), id, &pending.content_hash)
+            .unwrap()
+    );
+    assert!(h.registry.plugin_doc(h.workspace.path(), id).is_none());
+}
+
+#[tokio::test]
+async fn short_handshake_timeout_rejects_stalled_worker_without_persisting_trust() {
+    if !require_native() {
+        return;
+    }
+    let workspace = tempfile::tempdir().unwrap();
+    let directory = plugin(workspace.path());
+    let worker = workspace.path().join(&directory).join("worker");
+    fs::write(&worker, "#!/bin/sh\nkill -STOP $$\n").unwrap();
+    let h = Harness::with_handshake_timeout(workspace, None, Some(Duration::from_millis(80))).await;
+    let preview = PluginPreview::read(h.workspace.path(), &directory).unwrap();
+    let id = &preview.manifest.id;
+    let input = json!({"plugin_id": id, "content_hash": preview.content_hash});
+    assert!(h.action(&h.addr, "trust_plugin", input).await.is_err());
+    assert!(
+        !h.trust
+            .is_trusted(h.workspace.path(), id, &preview.content_hash)
             .unwrap()
     );
     assert!(h.registry.plugin_doc(h.workspace.path(), id).is_none());

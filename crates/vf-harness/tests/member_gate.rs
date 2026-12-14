@@ -225,6 +225,7 @@ async fn all_fronts_reject_member_mutation() {
         model: Arc::new(Idle),
         registry: Arc::new(Registry::new(Vec::new())),
         streams: None,
+        log_poll: None,
     })
     .unwrap();
     let open = || kernel.open(workspace.clone(), HostInjection::default());
@@ -490,6 +491,7 @@ async fn recovery_keeps_members_linear() {
         model: Arc::new(Idle),
         registry: Arc::new(Registry::new(Vec::new())),
         streams: None,
+        log_poll: None,
     })
     .unwrap();
     let lead = kernel
@@ -702,6 +704,7 @@ async fn member_runs_never_branch_or_park() {
                 })),
             }])),
             streams: None,
+            log_poll: None,
         })
         .unwrap();
         let addr = kernel

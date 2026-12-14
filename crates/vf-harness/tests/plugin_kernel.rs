@@ -542,7 +542,7 @@ async fn process_contract() {
     let trust = Arc::new(TrustStore::default());
     let canonical = workspace.path().canonicalize().unwrap();
     let policy = SandboxPolicy::workspace_write(canonical.to_str().unwrap());
-    let host = PluginHost::new(trust.clone(), policy).with_timeout(Duration::from_secs(1));
+    let host = PluginHost::new(trust.clone(), policy).with_timeout(Duration::from_millis(50));
     let registry = Registry::new(vec![core("Core")]);
     let untrusted = registry
         .plugin_reload(&host, workspace.path(), &directory)
@@ -632,12 +632,28 @@ async fn process_contract() {
         "{}",
         timeout.content
     );
+    #[cfg(unix)]
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    struct PidGuard(Option<i32>);
+    impl Drop for PidGuard {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            if let Some(pid) = self.0.filter(|&id| id > 1) {
+                // SAFETY: `pid` is the test child recorded by the worker, guarded to > 1.
+                unsafe { kill(pid, 9) };
+            }
+        }
+    }
     let pid = fs::read_to_string(workspace.path().join("child-pid")).unwrap();
+    let mut guard = PidGuard(pid.trim().parse::<i32>().ok());
     let mut rest = Vec::new();
     tokio::time::timeout(Duration::from_secs(30), exited.read_to_end(&mut rest))
         .await
         .unwrap_or_else(|_| panic!("timed-out plugin left the running child {}", pid.trim()))
         .unwrap();
+    guard.0 = None;
     assert!(rest.is_empty());
 
     for _ in 0..2 {

@@ -217,6 +217,7 @@ fn start(data: &Path, tools: &Arc<Tools>, driver: Option<Arc<Delegate>>) -> Sess
         model: Arc::new(Script),
         registry: Arc::new(Registry::new(items)),
         streams: None,
+        log_poll: None,
     })
     .unwrap()
 }

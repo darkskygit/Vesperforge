@@ -577,6 +577,7 @@ async fn copy_path_starts_in_ask() {
             model: model.clone(),
             registry: Arc::new(Registry::new(Vec::new())),
             streams: None,
+            log_poll: None,
         },
         Arc::new(PluginHost::new(
             Arc::new(TrustStore::default()),

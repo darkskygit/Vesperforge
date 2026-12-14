@@ -37,6 +37,7 @@ fn start(dir: &Path) -> SessionKernel {
         registry: Arc::new(Registry::new(Vec::new())),
         model: Arc::new(UnusedModel),
         streams: None,
+        log_poll: None,
     })
     .unwrap()
 }

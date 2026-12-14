@@ -79,6 +79,7 @@ pub fn start_kernel(
             model,
             registry,
             streams,
+            log_poll: None,
         },
         Some(permission_mode),
     )
