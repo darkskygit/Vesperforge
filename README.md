@@ -10,8 +10,8 @@ interpreter or virtual environment.
 
 <!-- benchmarks:hero -->
 On a single 256 GB Mac Studio, Vesperforge runs Qwen4-35B-A3B at 1M context.
-It prefills at `7,481 tok/s` and decodes at `253.6 tok/s` in one session.
-Four 1M-token sessions reach `361.6 tok/s`, `30.6×` the throughput of [oMLX Lightning](https://github.com/jundot/omlx).
+It prefills at `7,668 tok/s` and decodes at `216.2 tok/s` in one session.
+Four 1M-token sessions reach `332.1 tok/s`, `28.1×` the throughput of [oMLX Lightning](https://github.com/jundot/omlx).
 Built on [Apple MLX](https://github.com/ml-explore/mlx) with select Metal kernels adapted
 from [oMLX](https://github.com/jundot/omlx) (see [THIRD_PARTY.md](THIRD_PARTY.md)),
 Vesperforge runs bit-exact fused kernels by default (`--precision auto`), with
@@ -168,9 +168,9 @@ Historical `llama.cpp b13132` runs on M5 Ultra and M5
 Pro used `-kvu` for unified KV, and the [M5 Ultra `1M W=4` stall](docs/benchmark-history.md#additional-runtimes-on-apple-m5-ultra-256-gib)
 was recorded with `b13019`.
 
-On M5 Ultra, the Vesperforge v0.0.35 SafeTensors sweep for Qwen4-35B-A3B cuts
-prompts at natural conversation boundaries from `8K` to `512K` and uses
-`1,040,000` tokens per stream at `1M`. Historical competitor rows at the
+On M5 Ultra, the Vesperforge v0.0.49 SafeTensors sweep for Qwen4-35B-A3B cuts
+prompts at natural conversation boundaries at every stop, with 1,039,578 to
+1,039,916 tokens per stream at `1M`. Historical competitor rows at the
 shorter stops use fixed-length prompts. Context labels indicate target
 depths. See the [prompt and checkpoint rules](docs/benchmarks.md#precision-and-fairness-rules)
 for the other models and hosts.
@@ -208,12 +208,12 @@ fixed-length prompts. The retained `512K` and `1M` points use 4× YaRN, with
 <!-- benchmarks:m5-ultra-text -->
 | Model | Format | Ctx | W | Runtime | Prefill tok/s | TG tok/s | E2E s | TTFT s | Memory GiB |
 | --- | --- | --- | --: | --- | --: | --: | --: | --: | --: |
-| Qwen4-35B-A3B | SafeTensors | 1M | 1 | Vesperforge | 7,480.8 | 253.6 (261.4) | 139.5 | 139.0 | 64.6 |
+| Qwen4-35B-A3B | SafeTensors | 1M | 1 | Vesperforge | 7,667.5 | 216.2 (222.5) | 136.2 | 135.6 | 65.0 |
 | Qwen4-35B-A3B | SafeTensors | 1M | 1 | oMLX | 6,522.6 | 90.5 | 160.8 | 159.4 | 96.4 |
 | Qwen4-35B-A3B | SafeTensors | 1M | 1 | oMLX Lightning | 6,147.1 | 61.3 | 171.3 | 169.2 | 84.0 |
 | Qwen4-35B-A3B | SafeTensors | 1M | 1 | `inferd 0.7.3` (`exact`, BF16 KV) | 2,208.1 | 114.6 | 472.1 | 471.0 | 187.2 |
 | Qwen4-35B-A3B | SafeTensors | 1M | 1 | `inferd 0.7.3` (`fast`, 8-bit KV) | 2,214.9 | 114.8 | 470.7 | 469.6 | 181.7 |
-| Qwen4-35B-A3B | SafeTensors | 1M | 4 | Vesperforge | 7,498.4 | 361.6 (365.6) | 556.2 | 554.8 / 554.8 | 132.3 |
+| Qwen4-35B-A3B | SafeTensors | 1M | 4 | Vesperforge | 7,617.7 | 332.1 (336.6) | 547.5 | 545.9 / 545.9 | 132.6 |
 | Qwen4-35B-A3B | SafeTensors | 1M | 4 | oMLX | n/a | n/a | n/a | n/a | >218 (aborted) |
 | Qwen4-35B-A3B | SafeTensors | 1M | 4 | oMLX Lightning | 6,041.8 | 11.8 (16.9) | 715.0 | 672.0 / 688.5 | 183.7 |
 | Qwen4-35B-A3B | GGUF | 1M | 1 | Vesperforge | 6,522.5 | 90.8 (92.5) | 160.8 | 159.4 | 63.6 |

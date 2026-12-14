@@ -83,9 +83,9 @@ default `8K W=1` run recorded `+0.50 MiB` host swap delta.
    `Qwen3.8-27B` sweeps cut prompts at natural conversation boundaries,
    as did the v0.0.8 Vesperforge `Qwen4-35B-A3B` GGUF sweep on M5 Max.
 
-   On M5 Ultra, the Vesperforge v0.0.35 SafeTensors `Qwen4-35B-A3B` sweep uses
-   natural conversation boundaries from `8K` to `512K` and retains
-   `1,040,000` tokens per stream at `1M`. Historical M5 Ultra competitors
+   On M5 Ultra, the Vesperforge v0.0.49 SafeTensors `Qwen4-35B-A3B` sweep uses
+   natural conversation boundaries at every stop, with 1,039,578 to 1,039,916
+   tokens per stream at `1M`. Historical M5 Ultra competitors
    used fixed lengths at the shorter stops. The M5 Max SafeTensors
    `Qwen4-35B-A3B` sweep uses fixed target lengths.
 
@@ -229,56 +229,56 @@ recorded version when known.
 
 | Context | W | Engine | TTFT min (s) | TTFT max (s) | Batch E2E (s) | Steady Decode (TG_active) | TG_union | Peak Memory (GiB) |
 | --- | --: | --- | --: | --: | --: | --: | --: | --: |
-| 8K | 1 | Vesperforge (SafeTensors) | 0.9 | 0.9 | 1.3 | 321.6 | 315.8 | 36.1 |
+| 8K | 1 | Vesperforge (SafeTensors) | 0.8 | 0.8 | 1.3 | 229.5 | 226.1 | 36.0 |
 | 8K | 1 | Vesperforge (GGUF) | 0.9 | 0.9 | 2.1 | 105.6 | 105.2 | 35.8 |
 | 8K | 1 | oMLX | 0.9 | 0.9 | 1.6 | 181.8 | 181.8 | 36.2 |
 | 8K | 1 | oMLX Lightning | 0.9 | 0.9 | 2.3 | 93.8 | 93.8 | 37.2 |
 | 8K | 1 | inferd exact | 1.3 | 1.3 | 1.7 | n/a | 337.8 | 186.7 |
 | 8K | 1 | llama.cpp (GGUF) | 3.1 | 3.1 | 4.4 | n/a | 97.9 | 21.3 |
-| 32K | 1 | Vesperforge (SafeTensors) | 3.4 | 3.4 | 3.7 | 367.2 | 357.3 | 37.1 |
+| 32K | 1 | Vesperforge (SafeTensors) | 3.7 | 3.7 | 4.2 | 248.5 | 244.8 | 36.7 |
 | 32K | 1 | oMLX | 3.4 | 3.4 | 4.1 | 170.1 | 170.1 | 37.1 |
-| 64K | 1 | Vesperforge (SafeTensors) | 7.0 | 7.0 | 7.7 | 194.6 | 192.2 | 39.7 |
+| 64K | 1 | Vesperforge (SafeTensors) | 6.8 | 6.8 | 7.3 | 237.0 | 232.5 | 40.0 |
 | 64K | 1 | oMLX | 6.8 | 6.8 | 7.6 | 161.2 | 161.2 | 38.2 |
-| 128K | 1 | Vesperforge (SafeTensors) | 14.2 | 14.2 | 14.9 | 178.1 | 175.3 | 44.8 |
+| 128K | 1 | Vesperforge (SafeTensors) | 14.0 | 14.0 | 14.6 | 230.4 | 226.3 | 44.3 |
 | 128K | 1 | Vesperforge (GGUF) | 15.1 | 15.1 | 16.4 | 100.6 | 99.0 | 45.1 |
 | 128K | 1 | oMLX | 13.8 | 13.8 | 14.7 | 141.1 | 141.1 | 40.5 |
 | 128K | 1 | oMLX Lightning | 14.4 | 14.4 | 15.7 | 98.5 | 98.5 | 41.7 |
 | 128K | 1 | inferd exact | 22.8 | 22.8 | 23.6 | n/a | 159.4 | 186.7 |
 | 128K | 1 | llama.cpp (GGUF) | 54.3 | 54.3 | 56.0 | n/a | 77.4 | 29.0 |
-| 256K | 1 | Vesperforge (SafeTensors) | 29.0 | 29.0 | 29.7 | 198.6 | 194.9 | 47.4 |
+| 256K | 1 | Vesperforge (SafeTensors) | 28.6 | 28.6 | 29.3 | 183.0 | 179.3 | 47.0 |
 | 256K | 1 | oMLX | 28.9 | 28.9 | 29.9 | 130.2 | 130.2 | 46.0 |
-| 512K | 1 | Vesperforge (SafeTensors) | 61.6 | 61.6 | 62.4 | 174.0 | 169.2 | 53.3 |
+| 512K | 1 | Vesperforge (SafeTensors) | 61.6 | 61.6 | 62.3 | 201.5 | 195.4 | 53.3 |
 | 512K | 1 | oMLX | 64.6 | 64.6 | 65.7 | 112.0 | 112.0 | 58.6 |
 | 512K | 1 | oMLX Lightning | 68.0 | 68.0 | 69.7 | 75.7 | 75.7 | 55.4 |
-| 1M | 1 | Vesperforge (SafeTensors) | 139.0 | 139.0 | 139.5 | 261.4 | 253.6 | 64.6 |
+| 1M | 1 | Vesperforge (SafeTensors) | 135.6 | 135.6 | 136.2 | 222.5 | 216.2 | 65.0 |
 | 1M | 1 | Vesperforge (GGUF) | 159.4 | 159.4 | 160.8 | 92.5 | 90.8 | 63.6 |
 | 1M | 1 | oMLX | 159.4 | 159.4 | 160.8 | 90.5 | 90.5 | 96.4 |
 | 1M | 1 | oMLX Lightning | 169.2 | 169.2 | 171.3 | 61.3 | 61.3 | 84.0 |
 | 1M | 1 | inferd exact | 471.0 | 471.0 | 472.1 | n/a | 114.6 | 187.2 |
 | 1M | 1 | inferd fast | 469.6 | 469.6 | 470.7 | n/a | 114.8 | 181.7 |
 | 1M | 1 | llama.cpp (GGUF) | 650.1 | 650.1 | 653.9 | n/a | 33.4 | 57.5 |
-| 8K | 4 | Vesperforge (SafeTensors) | 4.9 | 4.9 | 6.1 | 417.7 | 410.8 | 41.1 |
+| 8K | 4 | Vesperforge (SafeTensors) | 4.2 | 4.2 | 5.4 | 426.2 | 420.5 | 41.0 |
 | 8K | 4 | Vesperforge (GGUF) | 3.6 | 3.6 | 5.6 | 247.0 | 246.1 | 36.7 |
 | 8K | 4 | oMLX | 3.4 | 7.7 | 9.0 | 216.9 | 90.5 | 36.5 |
 | 8K | 4 | oMLX Lightning | 1.1 | 5.4 | 6.6 | 198.8 | 92.7 | 38.2 |
 | 8K | 4 | inferd exact | 2.3 | 4.6 | 5.6 | n/a | 153.7 | 186.7 |
 | 8K | 4 | llama.cpp (GGUF) | 5.4 | 12.5 | 14.5 | n/a | 55.6 | 23.8 |
-| 32K | 4 | Vesperforge (SafeTensors) | 14.2 | 14.2 | 15.5 | 406.3 | 400.7 | 44.4 |
+| 32K | 4 | Vesperforge (SafeTensors) | 13.3 | 13.3 | 14.5 | 428.7 | 421.6 | 43.3 |
 | 32K | 4 | oMLX | 11.2 | 14.5 | 15.8 | 226.6 | 108.6 | 41.7 |
-| 64K | 4 | Vesperforge (SafeTensors) | 28.0 | 28.0 | 29.3 | 405.8 | 399.6 | 47.3 |
+| 64K | 4 | Vesperforge (SafeTensors) | 26.8 | 26.8 | 28.0 | 419.9 | 414.2 | 47.3 |
 | 64K | 4 | oMLX | 24.6 | 28.4 | 29.9 | 204.3 | 96.4 | 46.8 |
-| 128K | 4 | Vesperforge (SafeTensors) | 57.1 | 57.1 | 58.4 | 389.0 | 382.1 | 53.3 |
+| 128K | 4 | Vesperforge (SafeTensors) | 56.1 | 56.1 | 57.3 | 408.5 | 403.1 | 53.0 |
 | 128K | 4 | Vesperforge (GGUF) | 60.6 | 60.6 | 62.9 | 230.1 | 225.7 | 53.1 |
 | 128K | 4 | oMLX | 52.6 | 56.9 | 59.0 | 154.1 | 79.8 | 55.9 |
 | 128K | 4 | oMLX Lightning | 54.8 | 60.1 | 63.2 | 105.3 | 60.6 | 56.1 |
 | 128K | 4 | inferd exact | 24.2 | 102.2 | 103.3 | n/a | 6.4 | 186.9 |
 | 128K | 4 | llama.cpp (GGUF) | 57.4 | 231.0 | 233.5 | n/a | 2.9 | 44.1 |
-| 256K | 4 | Vesperforge (SafeTensors) | 117.6 | 117.6 | 119.0 | 375.8 | 368.2 | 64.4 |
+| 256K | 4 | Vesperforge (SafeTensors) | 117.8 | 117.8 | 119.1 | 415.4 | 409.2 | 64.6 |
 | 256K | 4 | oMLX | 113.3 | 118.8 | 121.7 | 110.8 | 60.5 | 74.3 |
-| 512K | 4 | Vesperforge (SafeTensors) | 256.1 | 256.1 | 257.6 | 357.3 | 352.8 | 87.3 |
+| 512K | 4 | Vesperforge (SafeTensors) | 249.4 | 249.4 | 250.8 | 367.7 | 362.7 | 87.3 |
 | 512K | 4 | oMLX | 256.2 | 264.4 | 268.8 | 73.8 | 40.2 | 118.1 |
 | 512K | 4 | oMLX Lightning | 269.0 | 279.6 | 286.8 | 49.4 | 28.6 | 118.2 |
-| 1M | 4 | Vesperforge (SafeTensors) | 554.8 | 554.8 | 556.2 | 365.6 | 361.6 | 132.3 |
+| 1M | 4 | Vesperforge (SafeTensors) | 545.9 | 545.9 | 547.5 | 336.6 | 332.1 | 132.6 |
 | 1M | 4 | Vesperforge (GGUF) | 679.7 | 679.7 | 682.3 | 198.9 | 196.3 | 125.3 |
 | 1M | 4 | oMLX | n/a | n/a | n/a | n/a | n/a | >218 (aborted) |
 | 1M | 4 | oMLX Lightning | 672.0 | 688.5 | 715.0 | 16.9 | 11.8 | 183.7 |

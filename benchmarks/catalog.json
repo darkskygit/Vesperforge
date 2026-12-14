@@ -159,7 +159,7 @@
           "inputs": "Text, images",
           "weights": "SafeTensors, GGUF",
           "context": "1M",
-          "contextNote": "Engineering sessions, 1,040,000 tokens at full context",
+          "contextNote": "Engineering sessions up to 1,039,916 tokens at full context",
           "checkpoint": "4-bit MLX SafeTensors",
           "publicCheckpoints": {
             "vf": [
@@ -191,9 +191,6 @@
             "512K",
             "1M"
           ],
-          "fixedInputTokens": {
-            "1M": 1040000
-          },
           "streamTargets": {
             "1": "1M",
             "4": "1M"
@@ -206,7 +203,7 @@
           },
           "methodologyNotes": [
             "The benchmark guide lists the historical Vesperforge SafeTensors runs that used modified weights.",
-            "The latest SafeTensors sweep cuts shorter prompts at conversation turns and uses a fixed length at full context.",
+            "The latest SafeTensors sweep cuts prompts at conversation turns at every stop.",
             "Earlier rival sweeps used fixed-length prompts at the shorter stops.",
             "The SafeTensors checkpoint includes a speculative head. The chart uses the standard GGUF checkpoint without a speculative head.",
             "llama.cpp uses unified KV where supported. inferd starts a fresh server for each measurement.",

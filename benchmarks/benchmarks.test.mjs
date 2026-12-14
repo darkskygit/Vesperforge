@@ -110,7 +110,7 @@ test("benchmark corrections keep measured data and methods in their declared rec
   assert.deepStrictEqual(metrics, q27.metrics);
   assert.equal(q27.provenance.source, "measured");
   const q27Four = series("m5-ultra", "q27", "vf").streams[4]["200K"];
-  assert.deepStrictEqual(q27Four.provenance.inputTokens, [200391, 202584, 221849, 221073]);
+  assert.deepStrictEqual(q27Four.provenance.inputTokens, [199947, 200075, 199528, 190810]);
   assert.deepStrictEqual(q27Four.provenance.outputTokens, [128, 128, 128, 128]);
   assert.doesNotMatch(panel("m5-max", "moss").methodologyNotes.join(" "), /prescaled|FP16/);
   const readme = readFileSync(join(defaultRepoRoot, "README.md"), "utf8");
@@ -957,6 +957,14 @@ test("self-series schemas, ingest and verification reject every stopped state", 
 
 test("text token evidence validates the requested stop and each submitted stream", async (t) => {
   const root = fixture(t);
+  const catalogPath = join(root, "benchmarks/catalog.json");
+  const catalog = readJson(catalogPath);
+  catalog.machines.find(({ id }) => id === "m5-ultra").panels.find(({ id }) => id === "qwen4").fixedInputTokens = { "1M": 1040000 };
+  writeJson(catalogPath, catalog);
+  const resultPath = resultFile(root, "m5-ultra", "qwen4");
+  const current = readJson(resultPath);
+  for (const cells of Object.values(current.series.vf.streams)) delete cells["1M"];
+  writeJson(resultPath, current);
   const opts = { machine: "m5-ultra", model: "qwen4" };
   const shortLane = receipt("32K", { ...opts, streams: 4, inputTokens: [32001, 12000, 32003, 32004] });
   const invalid = [
