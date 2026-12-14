@@ -269,22 +269,9 @@ fn resolve_cache_dir(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(dir) = explicit {
         return Some(dir.to_path_buf());
     }
-    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("vesperforge"));
-    }
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(|home| {
-            let base = PathBuf::from(home);
-            #[cfg(target_os = "macos")]
-            {
-                base.join("Library/Caches/vesperforge")
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                base.join(".cache/vesperforge")
-            }
-        })
+    let dir = crate::paths::default_cache_dir().ok()?;
+    crate::paths::prepare_cache_dir(&dir).ok()?;
+    Some(dir)
 }
 
 fn parse_hex_sha256(hex: &str) -> Option<[u8; 32]> {

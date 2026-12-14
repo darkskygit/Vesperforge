@@ -12,8 +12,8 @@ fn command(dir: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_vesperforge-serve"));
     command
         .current_dir(dir)
-        .env("VESPERFORGE_STATE_DIR", dir.join("state"))
-        .env("XDG_CACHE_HOME", dir.join("cache"))
+        .env("VESPERFORGE_HOME", dir.join("home"))
+        .env_remove("VESPERFORGE_STATE_DIR")
         .env_remove("VF_QUICKSTART_MISSING_TOKEN");
     command
 }
@@ -59,7 +59,8 @@ fn startup_errors_report_usage_config_and_token_failures() {
         assert!(stderr.contains(message), "{stderr}");
         assert!(!stderr.contains("Error: Custom"), "{stderr}");
     }
-    assert!(!dir.path().join("state").exists());
+    assert!(!dir.path().join("home").exists());
+    assert!(!dir.path().join("missing.toml").exists());
 }
 
 struct Server(Child);
@@ -132,22 +133,67 @@ async fn quickstart_detects_weights_and_creates_the_isolated_default_database() 
         models(command(dir.path()).args(["--model=mini.upscale.safetensors", "--port=0"])).await;
     assert_eq!(catalog["data"][0]["id"], "mini.upscale");
     assert_eq!(catalog["data"][0]["kind"], "upscale");
-    assert!(dir.path().join("state/serve.sqlite").is_file());
+    assert!(dir.path().join("home/state/serve.sqlite").is_file());
     assert!(!dir.path().join("vesperforge.sqlite").exists());
+    assert!(!dir.path().join("home/vesperforge.toml").exists());
 }
 
 #[tokio::test]
-async fn toml_listen_overrides_preserve_the_relative_database_default() {
+async fn toml_listen_overrides_and_relative_paths_follow_the_config_directory() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("server.toml"), "listen = '0.0.0.0:8080'").unwrap();
-    let catalog = models(command(dir.path()).args([
-        "--config=server.toml",
+    let etc = dir.path().join("etc");
+    let cwd = dir.path().join("cwd");
+    std::fs::create_dir_all(&etc).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::write(etc.join("server.toml"), "listen = '0.0.0.0:8080'\ndatabase = 'serve.sqlite'").unwrap();
+    let mut command = command(dir.path());
+    command.current_dir(&cwd).args([
+        "--config=../etc/server.toml",
         "--listen=0.0.0.0:8080",
         "--host=localhost",
         "--port=0",
-    ]))
-    .await;
+    ]);
+    let catalog = models(&mut command).await;
     assert_eq!(catalog["data"], serde_json::json!([]));
-    assert!(dir.path().join("vesperforge.sqlite").is_file());
-    assert!(!dir.path().join("state").exists());
+    assert!(etc.join("serve.sqlite").is_file());
+    assert_eq!(std::fs::read_dir(&cwd).unwrap().count(), 0);
+    assert!(!dir.path().join("home").exists());
+}
+
+#[tokio::test]
+async fn config_and_database_flags_start_without_home() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("server.toml"), "").unwrap();
+    let mut command = command(dir.path());
+    command
+        .env_remove("HOME")
+        .env_remove("VESPERFORGE_HOME")
+        .args(["--config=server.toml", "--database=db.sqlite", "--port=0"]);
+    let catalog = models(&mut command).await;
+    assert_eq!(catalog["data"], serde_json::json!([]));
+    assert!(dir.path().join("db.sqlite").is_file());
+    assert!(!dir.path().join("home").exists());
+}
+
+#[tokio::test]
+async fn first_start_without_flags_creates_the_home_and_serves_no_models() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = models(command(dir.path()).arg("--port=0")).await;
+    assert_eq!(catalog["data"], serde_json::json!([]));
+    let home = dir.path().join("home");
+    assert!(home.join("vesperforge.toml").is_file());
+    for name in ["models", "workspace", "cache", "state"] {
+        assert!(home.join(name).is_dir(), "{name}");
+    }
+    assert!(home.join("state/serve.sqlite").is_file());
+    let mode = std::fs::metadata(home.join("state")).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    assert!(!dir.path().join("vesperforge.sqlite").exists());
+
+    // A second start reads the same file.
+    let config = std::fs::read(home.join("vesperforge.toml")).unwrap();
+    let catalog = models(command(dir.path()).arg("--port=0")).await;
+    assert_eq!(catalog["data"], serde_json::json!([]));
+    assert_eq!(std::fs::read(home.join("vesperforge.toml")).unwrap(), config);
 }

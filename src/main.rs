@@ -28,7 +28,7 @@ use vesperforge::stream_parser::{ParserConfig, StreamParser, ThinkParser};
 use vesperforge::text::{CopyStep, DFlash2Step, MtpStep, SavepointId, TextError, TextOutput, TextSession};
 use vesperforge::vision::{self, Vision};
 
-const DEFAULT_MODEL: &str = "models/Qwen3.8-Flash-Next-oQ4e-mtp";
+const DEFAULT_MODEL: &str = "Qwen3.8-Flash-Next-oQ4e-mtp";
 const DEFAULT_MAX_TOKENS: usize = 128;
 const MAX_STOP_SEQUENCES: usize = 4;
 const MAX_STOP_BYTES: usize = 4096;
@@ -40,7 +40,7 @@ Options:
   -p, --prompt TEXT      User message (reads stdin automatically when piped)
       --prompt-file PATH Read a UTF-8 user message from a file, or use - for stdin
       --system TEXT      System message
-  -m, --model PATH       Checkpoint directory or GGUF file (default: ~/models/Qwen3.8-Flash-Next-oQ4e-mtp)
+  -m, --model PATH       Checkpoint directory or GGUF file (default: ~/.vesperforge/models/Qwen3.8-Flash-Next-oQ4e-mtp)
       --image PATH       Attach an image (repeat to attach multiple images)
   -n, --max-tokens N     Maximum generated tokens (default: until EOS in --prompt, 128 in --requests)
       --context-length N Explicit runtime context length budget in tokens
@@ -1056,9 +1056,7 @@ fn collect_context_cache(
 fn model_path(model: Option<PathBuf>) -> CliResult<PathBuf> {
     match model {
         Some(path) => Ok(path),
-        None => env::var_os("HOME")
-            .map(|home| PathBuf::from(home).join(DEFAULT_MODEL))
-            .ok_or_else(|| "Set HOME or pass --model".into()),
+        None => Ok(vesperforge::paths::default_models_dir()?.join(DEFAULT_MODEL)),
     }
 }
 

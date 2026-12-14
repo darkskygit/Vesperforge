@@ -582,7 +582,15 @@ preserving exact receptive-field halos and global SE statistics across tiles.
 ./target/release/vesperforge-serve --config serve.toml
 # Or launch a single model without a config file:
 ./target/release/vesperforge-serve --model /path/to/models/Qwen4-35B-A3B --port 8080
+# Or read ~/.vesperforge/vesperforge.toml, which the first start creates:
+./target/release/vesperforge-serve
 ```
+
+`VESPERFORGE_HOME` (default `~/.vesperforge`) holds `vesperforge.toml`, the
+default checkpoint directory `models/`, `workspace/`, the rebuildable `cache/`
+and the private `state/` with the daemon database. Time Machine skips `models/`
+and `cache/`. `brew services start vesperforge`
+runs the daemon this way under launchd.
 
 Exposes OpenAI-compatible `POST /v1/responses` (SSE), `GET /v1/responses`
 (WebSocket mode with `generate: false` prewarm, `store: false` encrypted

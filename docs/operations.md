@@ -15,23 +15,56 @@ The daemon listens on `127.0.0.1:8080`, detects the model kind from the
 checkpoint, and preloads a text checkpoint at startup when it fits the memory
 budget so `/readyz` waits until loading finishes. Pass `--no-preload` to defer
 loading until the first request. Use `--kind` to override detection and
-`--model-id` to override the name derived from the path. Quickstart stores its
-SQLite database in
-`$VESPERFORGE_STATE_DIR/serve.sqlite`, then
-`$XDG_STATE_HOME/vesperforge/serve.sqlite` if the first variable is unset, or
-`~/Library/Application Support/vesperforge/serve.sqlite` on macOS when both
-are unset. Use `--database PATH` to select another file.
+`--model-id` to override the name derived from the path.
 
-For a TOML deployment, use `vesperforge-serve --config vesperforge.toml` or
-run without flags to read `./vesperforge.toml`. In either mode, `--listen`
-sets the address and `--host` and `--port` override its individual parts.
-Use `--help` for all options or `--version` to print the installed version.
+## Home directory
+
+`VESPERFORGE_HOME` selects the home directory. A leading `~` expands to
+`$HOME`, and the default is `~/.vesperforge`:
+
+```text
+vesperforge.toml   server configuration
+models/            default checkpoint directory of vesperforge and vesperforge-image
+workspace/         harness working directory
+cache/             weight digests and other rebuildable data
+state/             serve.sqlite, mode 0700
+```
+
+`models/`, `cache/` and `state/` carry `.metadata_never_index`. On macOS,
+Time Machine skips `models/` and `cache/` because their data can be
+downloaded or rebuilt, and it backs up `state/`.
+
+Run `vesperforge-serve` without `--config` or `--model` to read
+`$VESPERFORGE_HOME/vesperforge.toml`. When that file is missing, the daemon
+creates the directories and a configuration that listens on `127.0.0.1:8080`
+with no models, then starts. Add a `[models.<id>]` table and restart to serve
+a checkpoint. An explicit `--config PATH` that does not exist is an error, and
+the daemon creates nothing.
+
+A leading `~` in a configuration path expands to `$HOME`. Other relative
+paths resolve against the directory that holds the file, not the working
+directory. Without `database`, the daemon
+stores its SQLite database in `$VESPERFORGE_STATE_DIR/serve.sqlite`, or
+`$VESPERFORGE_HOME/state/serve.sqlite` when that variable is unset. A leading
+`~` in `VESPERFORGE_STATE_DIR` expands to `$HOME` as well. Model mode
+uses the same default. `--database PATH` overrides both in either mode, and
+`--listen` sets the address while `--host` and `--port` override its
+individual parts. Use `--help` for all options or `--version` to print the
+installed version.
+
+Earlier releases kept the database in
+`~/Library/Application Support/vesperforge/serve.sqlite`. Move that file to
+`~/.vesperforge/state/serve.sqlite` to keep stored responses. The daemon only
+prints a hint when it finds the old directory.
+
+With Homebrew, `brew services start vesperforge` runs `vesperforge-serve`
+without flags under launchd and logs to `$(brew --prefix)/var/log/vesperforge.log`.
 
 ## Configuration
 
 ```toml
 listen = "127.0.0.1:8080"
-database = "vesperforge.sqlite"
+database = "state/serve.sqlite"
 websocket = true
 max_active_lanes = 16
 device_max_wait_ms = 1000
@@ -84,9 +117,8 @@ checkpoint layer bit-widths match). `convert_target`
 (`auto`, `bf16`, `q8` or `oq4`) sets the layout of Hugging Face `FP8` and
 activation-order `GPTQ` SafeTensors weights, and `quant_cache_dir` keeps
 converted shards for the next start. Full-shard SHA-256 weight digests cache in
-`.vf-weight-digests-v1` under `quant_cache_dir`, `$XDG_CACHE_HOME/vesperforge`,
-`~/Library/Caches/vesperforge` on macOS or `~/.cache/vesperforge` elsewhere,
-keyed by `(dev, ino, size, start, end, mtime_ns, ctime_ns)`. Set
+`.vf-weight-digests-v1` under `quant_cache_dir`, or `$VESPERFORGE_HOME/cache`
+without it, keyed by `(dev, ino, size, start, end, mtime_ns, ctime_ns)`. Set
 `VESPERFORGE_VERIFY_WEIGHT_DIGEST=1` to bypass the sidecar and rehash every
 shard on filesystems with weaker metadata semantics such as exFAT or network
 mounts.

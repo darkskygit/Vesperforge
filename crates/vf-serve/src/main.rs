@@ -4,7 +4,7 @@ use std::{
     future::Future,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::ExitCode,
     sync::Arc,
     time::Duration,
@@ -26,6 +26,9 @@ use vf_serve::{
 
 const USAGE: &str = "Usage: vesperforge-serve [--config PATH | --model PATH] [OPTIONS]
 
+Without --config or --model, reads $VESPERFORGE_HOME/vesperforge.toml
+(default ~/.vesperforge/vesperforge.toml) and creates it on first use.
+
   -m, --model PATH                     Serve one checkpoint without a config file
       --kind KIND                      text, moss-image, anima, krea2, h3-image or upscale
       --model-id ID                    Override the name derived from the model path
@@ -35,7 +38,7 @@ const USAGE: &str = "Usage: vesperforge-serve [--config PATH | --model PATH] [OP
       --bearer-token-env ENV           Read the token from ENV
       --precision MODE                 auto or exact
       --no-preload                     Defer model loading until the first request in model mode
-      --database PATH                  Set the SQLite path in model mode
+      --database PATH                  Set the SQLite path
       --context-cache DIR              Set the cache directory
       --context-cache-max-gib N        Enable cache collection above N GiB
       --context-cache-memory-gib N     Keep up to N GiB of snapshots in memory without
@@ -148,10 +151,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
                 opts.model_only_option = Some(flag.into());
                 opts.no_preload = true;
             }
-            "--database" => {
-                opts.model_only_option = Some(flag.into());
-                opts.database = Some(value()?.into());
-            }
+            "--database" => opts.database = Some(value()?.into()),
             _ => return Err(format!("Unknown option {flag}. See --help.")),
         }
     }
@@ -165,8 +165,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
 }
 
 impl Options {
-    fn into_config(self) -> StartupResult<(Config, bool, bool)> {
-        let mut create_state_dir = false;
+    fn into_config(self) -> StartupResult<(Config, bool)> {
         let implicit_preload = self.model.is_some() && !self.no_preload;
         let mut config = if let Some(path) = self.model {
             let id = match self.model_id {
@@ -186,16 +185,17 @@ impl Options {
             };
             let database = match self.database {
                 Some(path) => path,
-                None => {
-                    create_state_dir = true;
-                    default_database()?
-                }
+                None => default_database()?,
             };
             let mut entry = self.model_entry;
             entry.path = Some(path);
             Config { database, models: BTreeMap::from([(id, entry)]), ..Config::default() }
         } else {
-            Config::load(self.config.as_deref().unwrap_or_else(|| Path::new("vesperforge.toml")))?
+            let path = match self.config {
+                Some(path) => path,
+                None => default_config()?,
+            };
+            Config::load(&path, self.database)?
         };
         if let Some(listen) = self.listen {
             config.listen = listen;
@@ -218,8 +218,35 @@ impl Options {
         if self.context_memory_bytes.is_some() {
             config.context_memory_max_bytes = self.context_memory_bytes;
         }
-        Ok((config, create_state_dir, implicit_preload))
+        Ok((config, implicit_preload))
     }
+}
+
+/// The configuration in the home directory, written with the home layout on first use.
+fn default_config() -> StartupResult<PathBuf> {
+    let home = vesperforge::paths::vesperforge_home()?;
+    if Config::init_home(&home)? {
+        eprintln!(
+            "vesperforge-serve: created {}. Put checkpoints in {} and add them to it.",
+            home.join(vesperforge::paths::CONFIG_FILE).display(),
+            home.join("models").display(),
+        );
+        if let Some(old) = std::env::var_os("HOME")
+            .map(|user| PathBuf::from(user).join("Library/Application Support/vesperforge"))
+            .filter(|old| old.is_dir())
+        {
+            eprintln!(
+                "vesperforge-serve: to keep stored responses, move {} to {}.",
+                old.join("serve.sqlite").display(),
+                default_database()?.display(),
+            );
+        }
+    }
+    Ok(home.join(vesperforge::paths::CONFIG_FILE))
+}
+
+fn default_database() -> StartupResult<PathBuf> {
+    Ok(vesperforge::paths::default_state_dir()?.join("serve.sqlite"))
 }
 
 fn should_auto_preload(spec: &vf_serve::registry::ModelSpec, budget: &DualGateBudget) -> bool {
@@ -228,31 +255,6 @@ fn should_auto_preload(spec: &vf_serve::registry::ModelSpec, budget: &DualGateBu
     }
     let (wired, peak) = spec.static_preload_memory();
     wired <= budget.metal_cap_bytes && peak <= budget.policy_cap_bytes
-}
-
-fn default_database() -> StartupResult<PathBuf> {
-    let dir = match std::env::var_os("VESPERFORGE_STATE_DIR").filter(|path| !path.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => {
-            let base = std::env::var_os("XDG_STATE_HOME")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .or_else(|| {
-                    let home = PathBuf::from(std::env::var_os("HOME")?);
-                    if !home.is_absolute() {
-                        return None;
-                    }
-                    Some(if cfg!(target_os = "macos") {
-                        home.join("Library").join("Application Support")
-                    } else {
-                        home.join(".local").join("state")
-                    })
-                })
-                .ok_or("Cannot find the application state directory. Set --database or VESPERFORGE_STATE_DIR.")?;
-            base.join("vesperforge")
-        }
-    };
-    Ok(dir.join("serve.sqlite"))
 }
 
 #[tokio::main]
@@ -285,7 +287,7 @@ async fn main() -> ExitCode {
 }
 
 async fn serve(opts: Options) -> StartupResult<()> {
-    let (config, create_state_dir, implicit_preload) = opts.into_config()?;
+    let (config, implicit_preload) = opts.into_config()?;
     let token = config
         .bearer_token_env
         .as_deref()
@@ -431,9 +433,10 @@ async fn serve(opts: Options) -> StartupResult<()> {
 
     let listen = config.listen;
     let drain = Duration::from_secs(config.drain_seconds);
-    if create_state_dir && let Some(parent) = config.database.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|err| format!("Cannot create state directory {}: {err}", parent.display()))?;
+    if default_database().is_ok_and(|default| default == config.database)
+        && let Some(state) = config.database.parent()
+    {
+        vesperforge::paths::prepare_state_dir(state)?;
     }
     let app = App::with_context_and_registry(
         config,
@@ -563,14 +566,14 @@ mod tests {
         let Command::Serve(opts) = parse_args(["--model", "/tmp/inkling2"].map(OsString::from)).unwrap() else {
             panic!("expected serve command");
         };
-        let (config, _, implicit_preload) = opts.into_config().unwrap();
+        let (config, implicit_preload) = opts.into_config().unwrap();
         assert!(implicit_preload);
         assert_eq!(config.models["inkling2"].preload, None);
 
         let Command::Serve(opts) = parse_args(["--model", "/tmp/inkling2", "--no-preload"].map(OsString::from)).unwrap() else {
             panic!("expected serve command");
         };
-        let (config, _, implicit_preload) = opts.into_config().unwrap();
+        let (config, implicit_preload) = opts.into_config().unwrap();
         assert!(!implicit_preload);
         assert_eq!(config.models["inkling2"].preload, None);
 

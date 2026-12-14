@@ -600,7 +600,7 @@ fn anima_split_files_and_explicit_overrides_ignore_unrelated_root() {
     assert_eq!(resolved.qwen_tokenizer, qtok);
     assert_eq!(resolved.t5_tokenizer, t5tok);
 
-    // Passing an unrelated existing directory (such as default ~/models/MOSS-Image) with an
+    // Passing an unrelated existing directory (such as default ~/.vesperforge/models/MOSS-Image) with an
     // explicit --transformer file must resolve relative to the transformer, not the unrelated root.
     let unrelated = TempDir::new("unrelated-moss-root");
     let via_tf = resolve_anima_paths(unrelated.path(), Some(&tf), None, None, None, None).unwrap();

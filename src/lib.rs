@@ -28,6 +28,7 @@ pub mod moss;
 pub mod moss_lora;
 mod oqh;
 mod ple;
+pub mod paths;
 pub mod precision;
 pub mod protocol;
 pub mod quant_config;

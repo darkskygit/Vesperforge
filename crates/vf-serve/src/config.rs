@@ -293,7 +293,7 @@ impl Default for Config {
         Self {
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080),
             public_base_url: None,
-            database: "vesperforge.sqlite".into(),
+            database: "serve.sqlite".into(),
             bearer_token_env: None,
             websocket: true,
             max_connections: 128,
@@ -326,6 +326,17 @@ impl Default for Config {
         }
     }
 }
+
+/// The configuration that `vesperforge-serve` writes on its first start without flags.
+pub const INITIAL_CONFIG: &str = r#"# Put checkpoints in the models directory next to this file and add a table
+# for each one. Relative paths resolve against this file's directory.
+#
+# [models.qwen4]
+# kind = "text"
+# path = "models/Qwen4-35B-A3B"
+
+listen = "127.0.0.1:8080"
+"#;
 
 pub(crate) fn valid_authority(raw: &str) -> bool {
     if raw.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()
@@ -360,12 +371,75 @@ impl Config {
             .map_err(|err| Fault::new("invalid_config", format!("Invalid configuration: {err}")))
     }
 
-    pub fn load(path: &Path) -> std::result::Result<Self, Box<dyn std::error::Error>> {
+    /// Reads a TOML file. A leading `~` in a path expands to `$HOME`, and other relative paths
+    /// resolve against the directory that holds the file. `database` replaces the file's
+    /// database. Without either, the database is `serve.sqlite` in the default state directory.
+    pub fn load(path: &Path, database: Option<PathBuf>) -> std::result::Result<Self, Box<dyn std::error::Error>> {
         let raw = std::fs::read_to_string(path).map_err(|err| {
             std::io::Error::new(err.kind(), format!("Cannot read configuration {}: {err}", path.display()))
         })?;
-        Self::parse_toml(&raw)
-            .map_err(|fault| format!("{}: {}: {}", path.display(), fault.code, fault.message).into())
+        let mut config = Self::parse_toml(&raw)
+            .map_err(|fault| format!("{}: {}: {}", path.display(), fault.code, fault.message))?;
+        let base = std::path::absolute(path)?;
+        config.rebase(base.parent().unwrap_or(Path::new("/")))?;
+        if let Some(database) = database {
+            config.database = database;
+        } else if !raw.parse::<toml::Table>().is_ok_and(|table| table.contains_key("database")) {
+            config.database = vesperforge::paths::default_state_dir()?.join("serve.sqlite");
+        }
+        Ok(config)
+    }
+
+    /// Prepares the home layout and writes a configuration without models at
+    /// `home/vesperforge.toml` unless one exists. Returns whether this call wrote it.
+    pub fn init_home(home: &Path) -> std::io::Result<bool> {
+        vesperforge::paths::prepare_home(home)?;
+        let path = home.join(vesperforge::paths::CONFIG_FILE);
+        if path.exists() {
+            return Ok(false);
+        }
+        let temp = home.join(format!(".{}.{}.tmp", vesperforge::paths::CONFIG_FILE, std::process::id()));
+        std::fs::write(&temp, INITIAL_CONFIG)?;
+        // A hard link never replaces a file that another process created first.
+        let linked = std::fs::hard_link(&temp, &path);
+        let _ = std::fs::remove_file(&temp);
+        match linked {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(err) => Err(std::io::Error::new(err.kind(), format!("Cannot create {}: {err}", path.display()))),
+        }
+    }
+
+    /// Expands a leading `~` in every path of the configuration and joins the remaining
+    /// relative paths onto `base`.
+    pub fn rebase(&mut self, base: &Path) -> std::io::Result<()> {
+        let resolve = |path: &mut PathBuf| -> std::io::Result<()> {
+            let expanded = vesperforge::paths::expand_tilde(path)?;
+            *path = if expanded.is_relative() { base.join(expanded) } else { expanded };
+            Ok(())
+        };
+        resolve(&mut self.database)?;
+        if let Some(dir) = &mut self.context_store_dir {
+            resolve(dir)?;
+        }
+        for entry in self.models.values_mut() {
+            for path in [
+                &mut entry.path,
+                &mut entry.quant_cache_dir,
+                &mut entry.transformer,
+                &mut entry.text_encoder,
+                &mut entry.vae,
+                &mut entry.tokenizer,
+                &mut entry.t5_tokenizer,
+                &mut entry.lora_dir,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                resolve(path)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn normalized_public_base(&self) -> Result<Option<String>> {
@@ -563,6 +637,92 @@ mod tests {
             assert_eq!(model.lane_base_bytes, 21474836480);
             assert_eq!(model.lane_bytes_per_token, 139264);
         }
+    }
+
+    #[test]
+    fn init_home_writes_a_loadable_config_without_models_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        assert!(Config::init_home(&home).unwrap());
+        assert!(!Config::init_home(&home).unwrap());
+        for name in ["models", "workspace", "cache", "state"] {
+            assert!(home.join(name).is_dir(), "{name}");
+        }
+        for name in ["cache", "state"] {
+            assert!(home.join(name).join(".metadata_never_index").is_file(), "{name}");
+        }
+        let mode = std::fs::metadata(home.join("state")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let names: Vec<_> = std::fs::read_dir(&home).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 5, "{names:?}");
+
+        let path = home.join("vesperforge.toml");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), INITIAL_CONFIG);
+        let config = Config::load(&path, None).unwrap();
+        config.validate(None).unwrap();
+        assert!(config.models.is_empty());
+        assert_eq!(config.context_store_dir, None);
+        assert_eq!(config.listen, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080));
+        assert!(config.database.ends_with("serve.sqlite"));
+        assert!(config.database.is_absolute());
+    }
+
+    #[test]
+    fn load_resolves_relative_paths_against_the_config_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("etc");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("serve.toml");
+        std::fs::write(&path, r#"
+            database = "state/serve.sqlite"
+            context_store_dir = "cache/context"
+
+            [models.text]
+            path = "models/text"
+            quant_cache_dir = "cache/quant"
+
+            [models.moss]
+            kind = "moss-image"
+            transformer = "t.safetensors"
+            text_encoder = "/abs/e.safetensors"
+            vae = "v.safetensors"
+            tokenizer = "tok"
+            t5_tokenizer = "t5"
+            lora_dir = "lora"
+        "#).unwrap();
+        let config = Config::load(&path, None).unwrap();
+        assert_eq!(config.database, dir.join("state/serve.sqlite"));
+        assert_eq!(config.context_store_dir, Some(dir.join("cache/context")));
+        let text = &config.models["text"];
+        assert_eq!(text.path, Some(dir.join("models/text")));
+        assert_eq!(text.quant_cache_dir, Some(dir.join("cache/quant")));
+        let moss = &config.models["moss"];
+        assert_eq!(moss.path, None);
+        assert_eq!(moss.transformer, Some(dir.join("t.safetensors")));
+        assert_eq!(moss.text_encoder, Some(PathBuf::from("/abs/e.safetensors")));
+        assert_eq!(moss.vae, Some(dir.join("v.safetensors")));
+        assert_eq!(moss.tokenizer, Some(dir.join("tok")));
+        assert_eq!(moss.t5_tokenizer, Some(dir.join("t5")));
+        assert_eq!(moss.lora_dir, Some(dir.join("lora")));
+    }
+
+    #[test]
+    fn rebase_expands_a_leading_tilde_before_joining_the_config_directory() {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert!(home.is_absolute());
+        let mut config = Config::parse_toml(r#"
+            context_store_dir = "~/.vesperforge/cache/context"
+
+            [models.text]
+            path = "~/Downloads/Qwen4"
+            quant_cache_dir = "~other/quant"
+        "#).unwrap();
+        config.rebase(Path::new("/etc/vf")).unwrap();
+        assert_eq!(config.context_store_dir, Some(home.join(".vesperforge/cache/context")));
+        assert_eq!(config.models["text"].path, Some(home.join("Downloads/Qwen4")));
+        assert_eq!(config.models["text"].quant_cache_dir, Some(PathBuf::from("/etc/vf/~other/quant")));
+        assert_eq!(config.database, PathBuf::from("/etc/vf/serve.sqlite"));
     }
 
     #[test]

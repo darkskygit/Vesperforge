@@ -26,6 +26,28 @@ class Vesperforge < Formula
     doc.install "README.md", "THIRD_PARTY.md"
   end
 
+  def post_install
+    (var/"vesperforge").mkpath
+    (var/"log").mkpath
+  end
+
+  def caveats
+    <<~EOS
+      The server reads ~/.vesperforge/vesperforge.toml and creates it on first start.
+      Put checkpoints in ~/.vesperforge/models and add a [models.<id>] table for each.
+      Run `brew services start vesperforge` to start the server at login.
+    EOS
+  end
+
+  service do
+    run [opt_bin/"vesperforge-serve"]
+    keep_alive crashed: true
+    working_dir var/"vesperforge"
+    log_path var/"log/vesperforge.log"
+    error_log_path var/"log/vesperforge.log"
+    environment_variables PATH: std_service_path_env
+  end
+
   test do
     assert_match version.to_s, shell_output("#{bin}/vesperforge --version")
     assert_match version.to_s, shell_output("#{bin}/vesperforge-serve --version")

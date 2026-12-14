@@ -45,7 +45,7 @@ const HELP: &str =
 Auto-detects MOSS-Image, MiniMax-H3-Image, Anima and Krea 2 checkpoints from
 --model or component paths. Reads non-empty stdin when piped without --prompt.
 
-  -m, --model PATH         Model root directory or single-file checkpoint (default: ~/models/MOSS-Image)
+  -m, --model PATH         Model root directory or single-file checkpoint (default: ~/.vesperforge/models/MOSS-Image)
   --transformer PATH       Denoiser file (MOSS, Anima, Krea 2) or Diffusers transformer dir (H3, Anima, Krea 2)
   --text-encoder PATH      Text encoder file (MOSS, Anima, Krea 2) or Diffusers text_encoder dir (H3, Anima, Krea 2)
   --vae PATH               VAE weights file (MOSS, Anima, Krea 2) or Diffusers vae dir (H3, Anima, Krea 2)
@@ -1700,10 +1700,7 @@ fn resolve_model_root(explicit: Option<&Path>) -> Result<PathBuf> {
             }
             Ok(root.to_path_buf())
         }
-        None => Ok(
-            PathBuf::from(env::var_os("HOME").ok_or("Set HOME or pass --model")?)
-                .join("models/MOSS-Image"),
-        ),
+        None => Ok(vesperforge::paths::default_models_dir()?.join("MOSS-Image")),
     }
 }
 
