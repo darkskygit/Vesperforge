@@ -2119,7 +2119,7 @@ fn resolve_tool_choice(
 ) -> Result<(Vec<ToolDef>, bool, bool)> {
     if let Some(mode) = choice.as_str() {
         return match mode {
-            "none" => Ok((Vec::new(), false, false)),
+            "none" => Ok((tools, false, false)),
             "auto" => {
                 let enabled = !tools.is_empty();
                 Ok((tools, enabled, false))
@@ -2137,7 +2137,7 @@ fn resolve_tool_choice(
     }
     if let Some(kind) = choice["type"].as_str() {
         return match kind {
-            "none" => Ok((Vec::new(), false, false)),
+            "none" => Ok((tools, false, false)),
             "auto" => {
                 let enabled = !tools.is_empty();
                 Ok((tools, enabled, false))
@@ -2308,7 +2308,7 @@ impl TextEngineBackend for NativeText {
         let parser = self.dialect.as_ref().map(|dialect| {
             StreamParser::new(ParserConfig {
                 dialect: dialect.clone(),
-                tools,
+                tools: if tools_enabled { tools } else { Vec::new() },
                 starts_in_reasoning,
                 reasoning_prefix,
                 parallel_tool_calls: request.parallel_tool_calls,
@@ -7857,5 +7857,93 @@ mod multimodal_tests {
         assert!(mem.wired <= native.checkpoint_bytes && mem.wired > native.vision_cold_bytes);
         assert_eq!(native.resident_memory().wired, mem.wired);
         assert_eq!(native.input_modalities("deepseek41-mm-start"), vec!["text", "image"]);
+    }
+
+    #[test]
+    fn tool_choice_none_preserves_tool_prompt_prefix_and_disables_tool_parsing() {
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        let config = TextModelConfig {
+            id: "tool-choice-none-test".into(),
+            checkpoint: fixture.0.clone(),
+            lane_base_bytes: 1,
+            lane_bytes_per_token: 1,
+            lane_reserve_tokens: 16,
+            precision: PrecisionMode::Exact,
+            convert_target: None,
+            quant_cache_dir: None,
+        };
+        let gib = 1u64 << 30;
+        let native = NativeText::load_with_host(config, None, None, 1, || Some([64 * gib, 56 * gib, 1, 0])).unwrap();
+
+        let declared_tools = vec![json!({
+            "type": "function",
+            "name": "get_weather",
+            "description": "Look up current weather",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"]
+            }
+        })];
+        let make_req = |tools: Vec<Value>, tool_choice: Value| TextRequest {
+            scope: ContextScope::Durable,
+            context_store: Arc::new(NoContextStore),
+            id: "tool-choice-none-req".into(),
+            model: native.models().remove(0),
+            input: json!("hello"),
+            instructions: Some("be concise".into()),
+            history: Vec::new(),
+            tools,
+            tool_choice,
+            parallel_tool_calls: true,
+            reasoning: json!(false),
+            sampling: vesperforge::protocol::SamplingSpec::default(),
+            generate: true,
+        };
+
+        let rendered_no_tools = native.render(&make_req(Vec::new(), json!("none"))).unwrap();
+        let rendered_auto = native.render(&make_req(declared_tools.clone(), json!("auto"))).unwrap();
+        let rendered_none = native.render(&make_req(declared_tools.clone(), json!("none"))).unwrap();
+        let rendered_none_obj = native
+            .render(&make_req(declared_tools.clone(), json!({"type": "none"})))
+            .unwrap();
+
+        assert!(rendered_no_tools.tools.is_empty());
+        assert!(!rendered_no_tools.tools_enabled);
+        assert!(rendered_auto.tools_enabled);
+        assert!(!rendered_auto.strict_tools);
+        assert!(rendered_auto.ids.len() > rendered_no_tools.ids.len());
+
+        // Prompt token IDs match token-for-token with tool_choice="auto" for KV prefix cache hits.
+        assert_eq!(rendered_none.ids, rendered_auto.ids);
+        assert_eq!(rendered_none_obj.ids, rendered_auto.ids);
+        assert!(!rendered_none.tools_enabled);
+        assert!(!rendered_none.strict_tools);
+        assert!(!rendered_none_obj.tools_enabled);
+        assert!(!rendered_none_obj.strict_tools);
+
+        // No tool grammar is compiled and StreamParser does not parse tool calls when tools_enabled=false.
+        let req_none = make_req(declared_tools, json!("none"));
+        assert!(grammar_spec(&req_none, &rendered_none.tools, rendered_none.strict_tools, rendered_none.starts_in_reasoning)
+            .unwrap()
+            .is_none());
+        let dialect = native.dialect.as_ref().unwrap().clone();
+        let mut parser = StreamParser::new(ParserConfig {
+            dialect,
+            tools: rendered_none.tools.clone(),
+            starts_in_reasoning: false,
+            reasoning_prefix: Vec::new(),
+            parallel_tool_calls: true,
+            tools_enabled: rendered_none.tools_enabled,
+            call_id_prefix: "call_".into(),
+        });
+        let raw_call = "<｜DSML｜ calls><｜DSML｜ invoke name=\"get_weather\"><｜DSML｜ parameter name=\"city\" string=\"true\">Tokyo</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
+        let _ = parser.push(200, raw_call.as_bytes());
+        let outcome = parser.finish(None, StopReason::EndTurn);
+        assert!(
+            outcome.tool_calls.is_empty(),
+            "tool_choice=none must never parse tool calls"
+        );
+        assert_eq!(outcome.content, raw_call);
     }
 }
