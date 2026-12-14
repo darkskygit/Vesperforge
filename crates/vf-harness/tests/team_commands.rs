@@ -1068,37 +1068,20 @@ impl Model for TeamContractModel {
         _: &'a (dyn Fn(Delta) + Send + Sync),
     ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
         Box::pin(async move {
-            let role = request
-                .messages
-                .iter()
-                .find_map(|message| match message {
-                    Message::System { text } if text.starts_with("Team role:") => Some(text),
-                    _ => None,
-                })
-                .unwrap();
+            let system: Vec<_> = request.messages.iter().filter_map(|message| match message {
+                Message::System { text } => Some(text.as_str()),
+                _ => None,
+            }).collect();
+            let is_lead = system.iter().any(|text| text.starts_with("Team role: lead."));
+            let writer = system.iter().any(|text| text.starts_with("Team member identity: writer."));
             let selection = request.selection.as_ref().unwrap();
-            let is_lead = role.starts_with("Team role: lead.");
-            assert_eq!(
-                selection.model,
-                if role.starts_with("Team role: writer.") {
-                    "alternate"
-                } else {
-                    "selected"
-                }
-            );
-            assert_eq!(
-                selection.effort.as_str(),
-                if role.starts_with("Team role: writer.") {
-                    "low"
-                } else {
-                    "high"
-                }
-            );
+            assert_eq!(selection.model, if writer { "alternate" } else { "selected" });
+            assert_eq!(selection.effort.as_str(), if writer { "low" } else { "high" });
             if is_lead {
-                assert!(role.contains("invisible to the user") && role.contains("copy: true"));
+                assert!(system.iter().any(|text| text.contains("invisible to the user")
+                    && text.contains("copy: true") && text.contains("member_diff")));
             } else {
-                assert!(role.contains("do not rewrite"));
-                assert!(role.contains("reply_to"));
+                assert!(system.iter().any(|text| text.contains("do not rewrite") && text.contains("reply_to")));
             }
             Ok(match request.messages.last() {
                 Some(Message::User { text: input, .. }) if input == "Coordinate the release" => {
@@ -1123,7 +1106,7 @@ impl Model for TeamContractModel {
                 Some(Message::User { text: input, .. })
                     if input.ends_with("Write the notes\nDetails") =>
                 {
-                    assert!(role.contains("Edit the notes"));
+                    assert!(system.contains(&"Team member identity: writer. Your responsibilities: Edit the notes."));
                     call(
                         "write",
                         "write",

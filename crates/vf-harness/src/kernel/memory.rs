@@ -270,8 +270,18 @@ fn write_memory(dir: &Path, args: &Value) -> Result<String, String> {
 
 impl SessionKernel {
     fn session_memory_dir_in(&self, conn: &Connection, session_id: i64) -> Result<PathBuf, KernelError> {
-        let (ws, src): (String, Option<String>) = conn.query_row("SELECT workspace_root, source_workspace FROM session WHERE id = ?1", [session_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        memory_dir(&self.data_dir()?, self.vesperforge_home(), Path::new(&ws), src.as_deref().map(Path::new)).map_err(KernelError::Invalid)
+        let workspace: String = conn.query_row(
+            "SELECT COALESCE(lead.source_workspace, lead.workspace_root, s.source_workspace, s.workspace_root)
+             FROM session s
+             LEFT JOIN member m ON m.session_id = s.id
+             LEFT JOIN team t ON t.id = m.team_id
+             LEFT JOIN session lead ON lead.id = t.lead_session_id
+             WHERE s.id = ?1",
+            [session_id],
+            |row| row.get(0),
+        )?;
+        memory_dir(&self.data_dir()?, self.vesperforge_home(), Path::new(&workspace), None)
+            .map_err(KernelError::Invalid)
     }
 
     pub(crate) async fn freeze_memory_snapshot(&self, session_id: i64) -> Result<(), KernelError> {

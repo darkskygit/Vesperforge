@@ -409,8 +409,15 @@ impl SessionKernel {
     }
 }
 
-/// Returns the stable role section of a team member's prompt.
-pub(super) fn role_section(conn: &Connection, session: i64) -> Result<Option<String>, KernelError> {
+const WORKER_TEAM_PROTOCOL: &str = concat!(
+    "Stay within your assigned scope and do not rewrite another member's work. ",
+    "When done or blocked, use send with to: \"lead\" and reply_to set to the relevant message id. ",
+    "Include the concrete result or blocker. A line \"Message #N from <name> (<id>)\" is a post ",
+    "from your team, not a new request from the user. Once your report returns delivered and ",
+    "no tool work is left, end the turn with one short plain text reply and no tool calls."
+);
+
+pub(super) fn role_notes(conn: &Connection, session: i64) -> Result<Vec<String>, KernelError> {
     let role: Option<(bool, String, Option<String>)> = conn
         .query_row(
             "SELECT m.started_by IS NULL, s.title, p.role FROM member m
@@ -421,13 +428,14 @@ pub(super) fn role_section(conn: &Connection, session: i64) -> Result<Option<Str
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    Ok(role.map(|(lead, name, role)| {
+    Ok(role.map_or_else(Vec::new, |(lead, name, role)| {
         if lead {
-            concat!(
+            const LEAD_ROLE_PROTOCOL: &str = concat!(
                 "Team role: lead. Ordinary assistant text is invisible to the user. ",
                 "Use send with to: \"user\" for every user-facing report or question. ",
                 "For a question, set needs_reply and call wait_for on its message id. ",
                 "Split independent work and start members in parallel with start_member and copy: true. ",
+                "Use member_diff to review a member's changes and merge_check before merging a copy. ",
                 "Review their results, integrate accepted work, and send the final report to the user. ",
                 "To wait for a member's report, call wait_for on the message id that start_member returned. ",
                 "Project memory is read-only during team runs, so if the user asks to remember something, tell them to save it in a single-agent chat. ",
@@ -435,17 +443,14 @@ pub(super) fn role_section(conn: &Connection, session: i64) -> Result<Option<Str
                 "A line \"Message #N from <name> (<id>)\" is a post from your team, not a new request from the user. ",
                 "Once a report sent without needs_reply returns delivered and no tool work is left, ",
                 "end the turn with one short plain text reply and no tool calls."
-            ).to_owned()
+            );
+            vec![LEAD_ROLE_PROTOCOL.to_owned()]
         } else {
             let responsibilities = role.as_deref().unwrap_or("the scope assigned in your brief");
-            format!(
-                "Team role: {name}. Your responsibilities: {responsibilities}. Stay within your \
-                 assigned scope and do not rewrite another member's work. When done or blocked, \
-                 use send with to: \"lead\" and reply_to set to the relevant message id. Include the \
-                 concrete result or blocker. A line \"Message #N from <name> (<id>)\" is a post from \
-                 your team, not a new request from the user. Once your report returns delivered and \
-                 no tool work is left, end the turn with one short plain text reply and no tool calls."
-            )
+            vec![
+                WORKER_TEAM_PROTOCOL.to_owned(),
+                format!("Team member identity: {name}. Your responsibilities: {responsibilities}."),
+            ]
         }
     }))
 }

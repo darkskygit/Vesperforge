@@ -10,17 +10,18 @@
 //! separates results only. It adds no sandbox: full access still reaches every other directory,
 //! and a symbolic link keeps its target.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Read as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 use vf_harness_proto::team::{TeamDiffStats, TeamPatchState};
 use vf_harness_proto::workspace::{ApplyPatchResult, GitDiffView, GitFileStatus, IsolationKind};
 
+use crate::builtin::team::MemberDiffArgs;
 use crate::kernel::workspace_git::{self, Record};
 use crate::kernel::{KernelError, SessionKernel};
 
@@ -165,7 +166,7 @@ impl SessionKernel {
                     check_patch_admission(conn, id)?;
                     Ok(id)
                 })?;
-                let patch = kernel.read_member_patch(&uid)?.ok_or_else(|| {
+                let (patch, _) = kernel.read_member_patch(&uid)?.ok_or_else(|| {
                     KernelError::NotFound(format!("member {uid} has no copy"))
                 })?;
                 let ledger = kernel.with_db(|conn| applied_patch(conn, id))?;
@@ -197,17 +198,85 @@ impl SessionKernel {
         }).await.map_err(|err| KernelError::Io(std::io::Error::other(err)))?
     }
 
-    pub(super) fn read_member_patch(&self, uid: &str) -> Result<Option<MemberPatch>, KernelError> {
+    pub(in crate::kernel) fn inspect_team_member_diff(
+        &self,
+        team: i64,
+        args: &MemberDiffArgs,
+    ) -> Result<String, KernelError> {
+        use super::commands::{member_id, retirement_of};
+        let filter = args.path.as_deref().map(|p| p.strip_prefix(".").unwrap_or(p));
+        if filter.is_some_and(|p| p.as_os_str().as_encoded_bytes().contains(&0)
+            || p.components().any(|c| matches!(c, Component::Prefix(_) | Component::RootDir | Component::ParentDir))) {
+            return Err(KernelError::Invalid("path must be workspace-relative and contain no parent directory".into()));
+        }
+        let (id, uid, name) = self.with_db(|conn| {
+            let id = member_id(conn, team, args.member.trim())?;
+            let (uid, name) = conn.query_row("SELECT uid, title FROM session WHERE id = ?1", [id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+            Ok((id, uid, name))
+        })?;
+        let header = format!("Member {name} ({uid}):");
+        let retirement = || self.with_db(|conn| retirement_of(conn, id, &uid));
+        let mut retired = retirement()?;
+        let mut patch = Ok(None);
+        if retired.is_none() {
+            patch = self.read_member_patch(&uid);
+            retired = retirement()?;
+        }
+        if let Some(retired) = retired {
+            let stats = retired.stats;
+            return Ok(format!(
+                "{header} retired, applied={}, files={} (+{} -{}). Workspace copy was removed at retirement.",
+                retired.applied, stats.files, stats.added, stats.removed
+            ));
+        }
+        let Some((patch, diff)) = patch? else {
+            return Ok(format!("{header} shared workspace (copy: false), no isolated patch."));
+        };
+        let ledger = self.with_db(|conn| applied_patch(conn, id))?;
+        let (check, _) = patch.apply(&self.member_of_team(team, &uid)?, &ledger, true)?;
+        let TeamDiffStats { files, added, removed } = patch.stats;
+        let (state, merge_check) = if ledger.0.as_ref() == Some(&patch.hash) {
+            ("applied", "already_applied")
+        } else if !check.message.is_empty() || !check.conflicts.is_empty() {
+            ("pending", "conflict")
+        } else {
+            (if files == 0 { "clean" } else { "pending" }, "clean")
+        };
+        let mut out = format!("{header} state={state}, files={files} (+{added} -{removed}), merge_check={merge_check}\n");
+        if merge_check == "conflict" {
+            let _ = writeln!(out, "{}\nconflicts: {}", check.message, check.conflicts.join(", "));
+        }
+        let mut headers = HashSet::new();
+        for file in diff.files.into_iter().filter(|f| filter.is_none_or(|p| Path::new(&f.path).starts_with(p))) {
+            if filter.is_some() {
+                headers.insert(format!("diff --git a/{0} b/{0}", file.path));
+                if let Some(quoted) = quote_diff_path(&file.path) {
+                    headers.insert(format!("diff --git \"a/{quoted}\" \"b/{quoted}\""));
+                }
+            }
+            let _ = writeln!(out, "{} {} (+{} -{})", file_kind(file.status), file.path, file.added, file.removed);
+        }
+        let diff = String::from_utf8_lossy(&patch.bytes);
+        let mut include = filter.is_none();
+        let headers = &headers;
+        let lines = diff.split_inclusive('\n').filter(move |line| {
+            if filter.is_some() && line.starts_with("diff --git ") {
+                include = headers.contains(line.strip_suffix('\n').unwrap_or(line));
+            }
+            include
+        });
+        append_diff_page(&mut out, lines, args);
+        Ok(out)
+    }
+
+    pub(super) fn read_member_patch(&self, uid: &str) -> Result<Option<(MemberPatch, GitDiffView)>, KernelError> {
         let Some(diff) = self.member_copy_diff(uid)? else {
             return Ok(None);
         };
         let bytes = self.export_patch(uid)?;
         let hash = patch_hash(&bytes);
-        Ok(Some(MemberPatch {
-            bytes,
-            hash,
-            stats: diff_stats(&diff),
-        }))
+        Ok(Some((MemberPatch { bytes, hash, stats: diff_stats(&diff) }, diff)))
     }
 
     pub(super) fn member_copy_diff(
@@ -254,14 +323,7 @@ impl SessionKernel {
         let files = diff
             .files
             .into_iter()
-            .map(|file| {
-                let kind = match file.status {
-                    GitFileStatus::Added | GitFileStatus::Untracked => "added",
-                    GitFileStatus::Deleted => "deleted",
-                    GitFileStatus::Modified | GitFileStatus::TypeChanged => "modified",
-                };
-                (file.path, kind)
-            })
+            .map(|file| (file.path, file_kind(file.status)))
             .collect();
         Ok((state, stats, files))
     }
@@ -299,6 +361,56 @@ impl SessionKernel {
     /// repository and nothing else.
     pub(in crate::kernel) fn remove_copy(&self, member: &str) -> Result<(), KernelError> {
         workspace_git::remove(&self.copy_of(member)?)
+    }
+}
+
+fn file_kind(status: GitFileStatus) -> &'static str {
+    match status {
+        GitFileStatus::Added | GitFileStatus::Untracked => "added",
+        GitFileStatus::Deleted => "deleted",
+        GitFileStatus::Modified | GitFileStatus::TypeChanged => "modified",
+    }
+}
+
+fn quote_diff_path(path: &str) -> Option<String> {
+    let mut quoted = String::new();
+    for c in path.chars() {
+        match c {
+            '\x07' => quoted.push_str("\\a"),
+            '\x08' => quoted.push_str("\\b"),
+            '\x0b' => quoted.push_str("\\v"),
+            '\x0c' => quoted.push_str("\\f"),
+            '\t' | '\n' | '\r' | '\\' | '"' => quoted.extend(c.escape_default()),
+            c if c.is_ascii_control() => { let _ = write!(quoted, "\\{:03o}", c as u8); }
+            _ => quoted.push(c),
+        }
+    }
+    (quoted != path).then_some(quoted)
+}
+
+fn append_diff_page<'a>(out: &mut String, lines: impl Iterator<Item = &'a str> + Clone, args: &MemberDiffArgs) {
+    let start = args.offset.map_or(0, |offset| offset.get() - 1);
+    let limit = args.limit.map_or(500, |limit| limit.get());
+    let mut budget = if args.limit.is_some() { 64 * 1024 } else { 32 * 1024 };
+    let total = lines.clone().count();
+    let mut shown = 0;
+    let mut clipped = false;
+    for line in lines.skip(start).take(limit) {
+        if line.len() > budget {
+            if shown == 0 {
+                clipped = true;
+                let _ = writeln!(out, "{}", &line[..line.floor_char_boundary(budget - 1)]);
+                shown = 1;
+            }
+            break;
+        }
+        out.push_str(line);
+        budget -= line.len();
+        shown += 1;
+    }
+    if shown > 0 && (clipped || start + shown < total) {
+        let end = start + shown;
+        let _ = writeln!(out, "[Showing diff lines {}-{end} of {total}. Call member_diff with offset: {} to read more.]", start + 1, end + 1);
     }
 }
 

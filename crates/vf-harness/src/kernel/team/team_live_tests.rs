@@ -12,7 +12,7 @@ use vf_harness_proto::tree::{OpId, SessionAddr};
 use crate::builtin::{self, guard::PermissionMode};
 use crate::ext::BoxFuture;
 use crate::kernel::model::{
-    Delta, Message, Model, ModelError, ModelRequest, ModelTurn, ToolCallReq,
+    CacheProbe, Delta, Message, Model, ModelError, ModelRequest, ModelTurn, ToolCallReq,
 };
 use crate::kernel::{Cursor, EventStream, HostInjection, SessionKernel, db};
 
@@ -23,6 +23,8 @@ struct Live {
     open: watch::Receiver<bool>,
     step: Step,
     results: Mutex<HashMap<String, (String, bool)>>,
+    requests: Mutex<Vec<ModelRequest>>,
+    probes: Mutex<Vec<ModelRequest>>,
 }
 
 impl Model for Live {
@@ -41,8 +43,14 @@ impl Model for Live {
             if let Some(Message::ToolResult { call_id, content, is_error }) = &last {
                 self.results.lock().unwrap().insert(call_id.clone(), (content.clone(), *is_error));
             }
+            self.requests.lock().unwrap().push(request);
             Ok((self.step)(last).await)
         })
+    }
+
+    fn probe_context(&self, request: ModelRequest) -> BoxFuture<'_, CacheProbe> {
+        self.probes.lock().unwrap().push(request);
+        Box::pin(async { CacheProbe::unknown() })
     }
 }
 
@@ -84,6 +92,7 @@ struct Team {
     model: Arc<Live>,
     conn: Connection,
     events: EventStream,
+    lead: SessionAddr,
 }
 
 /// A lead that leads team 1 and got the prompt `lead`.
@@ -91,7 +100,13 @@ async fn team(dir: &Path, step: Step) -> Team {
     let workspace = dir.join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let (open, gate) = watch::channel(false);
-    let model = Arc::new(Live { open: gate, step, results: Mutex::default() });
+    let model = Arc::new(Live {
+        open: gate,
+        step,
+        results: Mutex::default(),
+        requests: Mutex::default(),
+        probes: Mutex::default(),
+    });
     let kernel =
         builtin::start_kernel(dir.join("data"), model.clone(), PermissionMode::Ask, None).unwrap();
     let lead = kernel.open(workspace, HostInjection::default()).await.unwrap();
@@ -120,7 +135,7 @@ async fn team(dir: &Path, step: Step) -> Team {
     })
     .unwrap();
     open.send_replace(true);
-    Team { kernel, model, conn, events }
+    Team { kernel, model, conn, events, lead }
 }
 
 /// Waits until `key` names a committed node of the stream, by call id or by text, and the run
@@ -454,4 +469,340 @@ async fn repeated_post_after_delivery_is_blocked_and_converges_run_to_done() {
     assert_eq!((team.run_status(lead), team.run_status(member)), ("done".into(), "done".into()));
     let steps = steps.lock().unwrap().clone();
     assert!(!steps.iter().any(|step| step == "l-sum-3" || step == "m-bad-2"), "{steps:?}");
+}
+
+async fn review_team(dir: &Path) -> Team {
+    let mut team = team(dir, Box::new(|last| Box::pin(async move {
+        let input = user(&last);
+        if input == "lead" {
+            call("start-workers", "start_member", json!({"members": [
+                {"name": "alpha", "brief": "Implement alpha", "copy": true, "role": "backend"},
+                {"name": "beta", "brief": "Test beta", "copy": false, "role": "tests"}
+            ]}))
+        } else if input.ends_with("Test beta") {
+            call("forged-worker", "member_diff", json!({"member": "alpha"}))
+        } else if input == "forge" {
+            call("forged-solo", "member_diff", json!({"member": "alpha"}))
+        } else if let Some(args) = input.strip_prefix("review ") {
+            call("review", "member_diff", serde_json::from_str(args).unwrap())
+        } else {
+            text("done")
+        }
+    }))).await;
+    assert_eq!(
+        ended_after(&mut team.events, "start-workers").await,
+        RunPhase::Done
+    );
+    assert!(!team.result("start-workers").1);
+    for name in ["alpha", "beta"] {
+        let (_, addr) = team.member(name);
+        let mut events = team.kernel.subscribe(&addr, Cursor::After(0)).unwrap();
+        assert_eq!(ended_after(&mut events, "done").await, RunPhase::Done);
+    }
+    team
+}
+
+impl Team {
+    fn member_root(&self, name: &str) -> std::path::PathBuf {
+        let (id, _) = self.member(name);
+        let path: String = self
+            .conn
+            .query_row(
+                "SELECT workspace_root FROM session WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        path.into()
+    }
+
+    fn inspect(&self, args: Value) -> Result<String, crate::kernel::KernelError> {
+        self.kernel
+            .inspect_team_member_diff(1, &serde_json::from_value(args).unwrap())
+    }
+
+    async fn prompt(&self, addr: &SessionAddr, input: String) {
+        self.kernel
+            .dispatch(KernelCommand::Prompt {
+                addr: addr.clone(),
+                op: OpId(input.clone()),
+                content: vec![ContentPart::Text { text: input }],
+                expected_head: None,
+                turn_key: None,
+                plan_implement: false,
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn first_member_requests_share_tools_rules_memory_and_protocol() {
+    use crate::kernel::memory::memory_dir;
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let data = dir.path().join("data");
+    std::fs::create_dir(&workspace).unwrap();
+    let rules = "A".repeat(16 * 1024);
+    std::fs::write(workspace.join("AGENTS.md"), &rules).unwrap();
+    let memory = memory_dir(&data, None, &workspace, None).unwrap();
+    std::fs::create_dir_all(&memory).unwrap();
+    std::fs::write(memory.join("MEMORY.md"), "Keep examples reproducible.\n").unwrap();
+    let team = review_team(dir.path()).await;
+    let requests = team.model.requests.lock().unwrap();
+    let first = |name| {
+        let (_, addr) = team.member(name);
+        requests
+            .iter()
+            .find(|req| req.cache_key.as_deref() == Some(&addr.session))
+            .unwrap()
+    };
+    let (alpha, beta) = (first("alpha"), first("beta"));
+    assert_eq!(alpha.tools, beta.tools);
+    assert_eq!(alpha.messages[..4], beta.messages[..4]);
+    for (message, expected) in alpha.messages[..4].iter().zip([
+        crate::builtin::CORE_SYSTEM_PROMPT,
+        rules.as_str(),
+        "Keep examples reproducible.",
+        "Stay within your assigned scope",
+    ]) {
+        assert!(matches!(message, Message::System { text } if text.contains(expected)));
+    }
+    for (req, identity, brief) in [
+        (
+            alpha,
+            "Team member identity: alpha. Your responsibilities: backend.",
+            "Implement alpha",
+        ),
+        (
+            beta,
+            "Team member identity: beta. Your responsibilities: tests.",
+            "Test beta",
+        ),
+    ] {
+        assert_eq!(
+            req.messages[4],
+            Message::System {
+                text: identity.into()
+            }
+        );
+        assert!(matches!(&req.messages[5], Message::User { text, .. } if text.ends_with(brief)));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn member_diff_is_visible_and_callable_only_to_the_lead() {
+    let dir = tempfile::tempdir().unwrap();
+    let team = review_team(dir.path()).await;
+    let (_, beta) = team.member("beta");
+    assert_eq!(
+        team.result("forged-worker"),
+        ("only the lead of a team manages members".into(), true)
+    );
+
+    let solo = team
+        .kernel
+        .open(dir.path().join("workspace"), HostInjection::default())
+        .await
+        .unwrap();
+    let mut events = team.kernel.subscribe(&solo, Cursor::Live).unwrap();
+    team.prompt(&solo, "forge".into()).await;
+    assert_eq!(
+        ended_after(&mut events, "forged-solo").await,
+        RunPhase::Done
+    );
+    assert_eq!(
+        team.result("forged-solo"),
+        ("only the lead of a team manages members".into(), true)
+    );
+
+    for (addr, allowed) in [(&solo, false), (&beta, false), (&team.lead, true)] {
+        let mut tools = team.kernel.pin_workspace(addr).unwrap().tools();
+        team.kernel
+            .with_db(|conn| {
+                let id = crate::kernel::tree::session(conn, &addr.session)?.id;
+                crate::kernel::driver::retain_session_tools(conn, id, &mut tools)
+            })
+            .unwrap();
+        assert_eq!(tools.iter().any(|tool| tool.name == "member_diff"), allowed);
+        team.kernel
+            .probe_context(addr, Default::default())
+            .await
+            .unwrap();
+        let probes = team.model.probes.lock().unwrap();
+        assert_eq!(
+            probes
+                .last()
+                .unwrap()
+                .tools
+                .iter()
+                .any(|tool| tool.name == "member_diff"),
+            allowed
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn member_diff_checks_clean_patch_and_filters_by_path_component() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut team = review_team(dir.path()).await;
+    let shared = dir.path().join("workspace");
+    let copy = team.member_root("alpha");
+    let clean = team.inspect(json!({"member": "alpha"})).unwrap();
+    assert!(clean.contains("state=clean, files=0 (+0 -0), merge_check=clean"));
+    std::fs::create_dir(copy.join("dir")).unwrap();
+    std::fs::create_dir(copy.join("directory")).unwrap();
+    for file in ["a.rs", "dir/b.rs", "directory/c.rs"] {
+        std::fs::write(copy.join(file), "member edit\n").unwrap();
+    }
+    let lease = team.kernel.writer_lease(&shared).await.unwrap();
+    let (_, addr) = team.member("alpha");
+    let member_admission = team
+        .kernel
+        .try_member_admission(&addr.session)
+        .unwrap()
+        .unwrap();
+    team.kernel
+        .dispatch(KernelCommand::Post {
+            op: OpId("review".into()),
+            team: 1,
+            targets: vec!["lead".into()],
+            body: format!("review {}", json!({"member": "ALPHA"})),
+            reply_to: None,
+            needs_reply: false,
+            selected_ids: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        ended_after(&mut team.events, "review").await,
+        RunPhase::Done
+    );
+    let (report, error) = team.result("review");
+    assert!(!error, "{report}");
+    assert!(
+        report.contains("state=pending, files=3 (+3 -0), merge_check=clean"),
+        "{report}"
+    );
+    for path in ["a.rs", "dir/b.rs", "directory/c.rs"] {
+        assert!(report.contains(&format!("diff --git a/{path} b/{path}")));
+    }
+    let filtered = team
+        .inspect(json!({"member": addr.session, "path": "dir"}))
+        .unwrap();
+    assert!(filtered.contains("added dir/b.rs (+1 -0)"));
+    assert!(filtered.contains("diff --git a/dir/b.rs b/dir/b.rs"));
+    assert!(!filtered.contains("a.rs") && !filtered.contains("directory/"));
+    for path in ["/dir", "../dir", "dir/../a.rs"] {
+        assert!(
+            team.inspect(json!({"member": "alpha", "path": path}))
+                .is_err()
+        );
+    }
+    drop(member_admission);
+    drop(lease);
+    assert!(
+        team.kernel
+            .apply_team_member_patch(1, &addr.session, false)
+            .await
+            .unwrap()
+            .applied
+    );
+    let applied = team.inspect(json!({"member": "alpha"})).unwrap();
+    assert!(applied.contains("state=applied, files=3 (+3 -0), merge_check=already_applied"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn member_diff_reports_conflicts_without_writing_either_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("workspace");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::write(shared.join("a.rs"), "base\n").unwrap();
+    let team = review_team(dir.path()).await;
+    let copy = team.member_root("alpha");
+    std::fs::write(copy.join("a.rs"), "member\n").unwrap();
+    std::fs::write(shared.join("a.rs"), "lead\n").unwrap();
+    let shared_before = std::fs::read(shared.join("a.rs")).unwrap();
+    let copy_before = std::fs::read(copy.join("a.rs")).unwrap();
+    let report = team.inspect(json!({"member": "alpha"})).unwrap();
+    assert!(
+        report.contains("state=pending, files=1 (+1 -1), merge_check=conflict"),
+        "{report}"
+    );
+    assert!(report.contains("conflicts: a.rs"));
+    assert_eq!(std::fs::read(shared.join("a.rs")).unwrap(), shared_before);
+    assert_eq!(std::fs::read(copy.join("a.rs")).unwrap(), copy_before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn member_diff_pages_lines_and_clips_large_utf8_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let team = review_team(dir.path()).await;
+    let copy = team.member_root("alpha");
+    let (_, addr) = team.member("alpha");
+    let short_diff: String = (1..=609).map(|n| format!("第 {n} 行 🦀\n")).collect();
+    std::fs::write(copy.join("a.rs"), short_diff).unwrap();
+    let patch = team.kernel.export_patch(&addr.session).unwrap();
+    let patch = std::str::from_utf8(&patch).unwrap();
+    let expected = patch.lines().collect::<Vec<_>>();
+    let first = team.inspect(json!({"member": "alpha"})).unwrap();
+    assert!(first.contains(&format!(
+        "[Showing diff lines 1-500 of {}. Call member_diff with offset: 501 to read more.]",
+        expected.len()
+    )));
+    assert_eq!(
+        first.lines().skip(2).take(500).collect::<Vec<_>>(),
+        expected[..500]
+    );
+    let second = team
+        .inspect(json!({"member": "alpha", "offset": 501, "limit": 200}))
+        .unwrap();
+    assert_eq!(second.lines().skip(2).collect::<Vec<_>>(), expected[500..]);
+
+    std::fs::write(copy.join("a.rs"), format!("{}\n", "界🦀".repeat(11_000))).unwrap();
+    let patch = team.kernel.export_patch(&addr.session).unwrap();
+    let patch = std::str::from_utf8(&patch).unwrap();
+    let long = patch.lines().last().unwrap();
+    let offset = patch.lines().count();
+    for (limit, budget) in [(None, 32 * 1024), (Some(200), 64 * 1024)] {
+        let report = team
+            .inspect(json!({"member": "alpha", "offset": offset, "limit": limit}))
+            .unwrap();
+        let clipped = report.lines().nth(2).unwrap();
+        assert_eq!(clipped, &long[..long.floor_char_boundary(budget - 1)]);
+        assert!(report.contains(&format!(
+            "Call member_diff with offset: {} to read more.",
+            offset + 1
+        )));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn member_diff_reports_shared_and_retired_members() {
+    let dir = tempfile::tempdir().unwrap();
+    let team = review_team(dir.path()).await;
+    let (_, beta) = team.member("beta");
+    assert_eq!(
+        team.inspect(json!({"member": "beta"})).unwrap(),
+        format!(
+            "Member beta ({}): shared workspace (copy: false), no isolated patch.",
+            beta.session
+        )
+    );
+    let copy = team.member_root("alpha");
+    let (_, alpha) = team.member("alpha");
+    std::fs::write(copy.join("a.rs"), "retained\n").unwrap();
+    team.kernel
+        .retire_team_member(1, "alpha", true)
+        .await
+        .unwrap();
+    assert!(!copy.exists());
+    assert_eq!(
+        team.inspect(json!({"member": alpha.session})).unwrap(),
+        format!(
+            "Member alpha ({}): retired, applied=true, files=1 (+1 -0). Workspace copy was removed at retirement.",
+            alpha.session
+        )
+    );
 }

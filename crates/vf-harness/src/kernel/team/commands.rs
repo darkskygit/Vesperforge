@@ -351,10 +351,10 @@ pub(super) fn member_id(
     ).optional()?.ok_or_else(|| KernelError::NotFound(format!("member {member} not found in team {team}")))
 }
 
-struct Retirement {
+pub(super) struct Retirement {
     uid: String,
-    stats: TeamDiffStats,
-    applied: bool,
+    pub(super) stats: TeamDiffStats,
+    pub(super) applied: bool,
 }
 
 impl Retirement {
@@ -403,7 +403,7 @@ impl SessionKernel {
                 let retirement = if let Some(previous) = previous {
                     previous
                 } else {
-                    let patch = kernel.read_member_patch(&uid)?;
+                    let patch = kernel.read_member_patch(&uid)?.map(|(patch, _)| patch);
                     let ledger = kernel.with_db(|conn| super::copies::applied_patch(conn, id))?;
                     let mut applied = patch
                         .as_ref()
@@ -559,7 +559,7 @@ fn check_retirement(conn: &rusqlite::Connection, session: i64) -> Result<(), Ker
     super::copies::check_member_idle(conn, session)
 }
 
-fn retirement_of(
+pub(super) fn retirement_of(
     conn: &rusqlite::Connection,
     id: i64,
     uid: &str,

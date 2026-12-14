@@ -129,6 +129,12 @@ fn contributions(guard: Arc<guard::CoreGuard>, memory: bool) -> Vec<Contribution
         origin: Origin::Core,
         plugin_id: team::TEAM_TOOLS.to_owned(),
         order: 0,
+        item: Item::Tool(Arc::new(team::MemberDiff::new())),
+    });
+    out.push(Contribution {
+        origin: Origin::Core,
+        plugin_id: team::TEAM_TOOLS.to_owned(),
+        order: 0,
         item: Item::Tool(Arc::new(team::WaitFor::new())),
     });
     out.push(Contribution {

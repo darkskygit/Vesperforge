@@ -41,7 +41,9 @@ use crate::builtin::history::HISTORY_TOOLS;
 use crate::kernel::memory::{MEMORY_TOOLS, MEMORY_WRITE};
 use crate::builtin::job_tools::{JOB_LIST, JOB_START, JOB_STOP, JOB_TOOLS, JOB_WAIT};
 use crate::builtin::session::SET_TITLE;
-use crate::builtin::team::{RETIRE_MEMBER, SEND, START_MEMBER, TEAM_TOOLS, WAIT_FOR, parse_retire};
+use crate::builtin::team::{
+    MEMBER_DIFF, MemberDiffArgs, RETIRE_MEMBER, SEND, START_MEMBER, TEAM_TOOLS, WAIT_FOR, parse_retire,
+};
 use crate::builtin::tools::{CoalescingSink, OUTPUT_SINK, OutputSink};
 use crate::ext::state::StatePatch;
 use crate::ext::{
@@ -1341,13 +1343,14 @@ async fn run_tool(
     let class = tool.spec().class;
     let commits = origin == Origin::Core && KernelCall::commits(tool_id, &call.name);
     let retires = origin == Origin::Core && tool_id == TEAM_TOOLS && call.name == RETIRE_MEMBER;
+    let inspects = origin == Origin::Core && tool_id == TEAM_TOOLS && call.name == MEMBER_DIFF;
     // Plan mode denies a call that has side effects by policy below, whoever makes it.
     let refused = match call.name.as_str() {
         _ if plan && class != ExecClass::Read => None,
         SEND if commits && team.is_none() => Some("only a team member can send"),
         WAIT_FOR if commits && team.is_none() => Some("only a team member can wait"),
-        START_MEMBER | RETIRE_MEMBER
-            if (commits || retires) && (!principal.is_root()
+        START_MEMBER | RETIRE_MEMBER | MEMBER_DIFF
+            if (commits || retires || inspects) && (!principal.is_root()
                 || addr.branch != "main"
                 || !kernel.with_db(|conn| team::leads(conn, start.session_id))?) =>
         {
@@ -1796,6 +1799,22 @@ async fn run_tool(
                 Ok(ack) => ToolOutput::ok(ack.result.unwrap_or_default().to_string()),
                 Err(err) => ToolOutput::error(err.to_string()),
             }
+        };
+        (out, StatePatch::default())
+    } else if inspects {
+        let team = kernel.with_db(|conn| team::member_for(conn, start.session_id))?
+            .ok_or_else(|| KernelError::Invalid("lead has no team".into()))?;
+        let (kernel, parsed) = (kernel.clone(), serde_json::from_value::<MemberDiffArgs>(args.clone()));
+        let out = tokio::task::spawn_blocking(move || {
+            let parsed = parsed
+                .map_err(|err| KernelError::Invalid(err.to_string()))?;
+            kernel.inspect_team_member_diff(team, &parsed)
+        })
+            .await
+            .map_err(|err| KernelError::HostActionFailed(format!("member diff failed: {err}")))?;
+        let out = match out {
+            Ok(text) => ToolOutput::ok(text),
+            Err(err) => ToolOutput::error(err.to_string()),
         };
         (out, StatePatch::default())
     } else if origin == Origin::Core && tool_id == HISTORY_TOOLS {
@@ -3572,9 +3591,7 @@ fn tool_event(
     }
 }
 
-/// Keeps the tools `session` can use: only a team member sends and waits, only a lead starts and
-/// retires members, and only a session outside a team or a lead names itself. Runs and context
-/// probes both call this, so a probe sends the same tools as the run it previews.
+/// Filters tools by session role for runs and context probes.
 pub(super) fn retain_session_tools(
     conn: &rusqlite::Connection,
     session: i64,
@@ -3586,7 +3603,7 @@ pub(super) fn retain_session_tools(
     let mcp = !member || team::run_policy(conn, session)? == Some(RunPolicy::HOST);
     tools.retain(|tool| match tool.name.as_str() {
         SEND | WAIT_FOR => member,
-        START_MEMBER | RETIRE_MEMBER => leads,
+        START_MEMBER | RETIRE_MEMBER | MEMBER_DIFF => leads,
         SET_TITLE => names,
         MEMORY_WRITE => !member && !leads,
         _ => tool.class != ExecClass::Mcp || mcp,

@@ -880,19 +880,18 @@ impl SessionKernel {
             let pos = rules.partition_point(|r| r.call.is_none());
             rules.insert(pos, RuleNote { call: None, text });
         }
-        let role = super::team::role_section(conn, session_id)?;
-        let sections = if let Some(role) = role {
-            let mut sections = sections.to_vec();
-            sections.push(("team_role".to_owned(), role));
-            std::borrow::Cow::Owned(sections)
-        } else {
-            std::borrow::Cow::Borrowed(sections)
-        };
+        let pos = rules.partition_point(|r| r.call.is_none());
+        rules.splice(
+            pos..pos,
+            super::team::role_notes(conn, session_id)?
+                .into_iter()
+                .map(|text| RuleNote { call: None, text }),
+        );
         Ok(project(&ProjectionInput {
             path: &path,
             opaque: &opaque,
             replayable: &replayable,
-            sections: &sections,
+            sections,
             images: &images,
             rules: &rules,
         }))

@@ -1,5 +1,6 @@
-//! Team tools. The kernel commits them in the transaction of their receipt, so a tool body never
-//! runs: the tool only states its arguments.
+//! Team tools declare their arguments and the kernel handles their execution.
+
+use std::num::NonZeroUsize;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -9,7 +10,7 @@ use vf_harness_proto::tree::ExecClass;
 
 use crate::ext::{BoxFuture, Tool, ToolCtx, ToolOutput, ToolSpec};
 
-/// Plugin id of the team tools. The kernel commits a call of a tool it registers.
+/// Plugin id of the team tools handled by the kernel.
 pub(crate) const TEAM_TOOLS: &str = "core.team";
 
 /// Name of the tool a member sends a post with.
@@ -358,6 +359,48 @@ impl Tool for RetireMember {
 
     fn call<'a>(&'a self, _: Value, _: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async { ToolOutput::error("retire_member is committed by the kernel") })
+    }
+}
+
+pub(crate) const MEMBER_DIFF: &str = "member_diff";
+
+pub(crate) struct MemberDiff(ToolSpec);
+
+impl MemberDiff {
+    pub(crate) fn new() -> Self {
+        Self(ToolSpec {
+            name: MEMBER_DIFF.into(),
+            description: "Review a member's patch and check whether it can be merged.".into(),
+            parameters: json!({
+                "type": "object", "required": ["member"], "additionalProperties": false,
+                "properties": {
+                    "member": { "type": "string", "description": "Member name or session id" },
+                    "path": { "type": "string", "description": "Workspace-relative file or directory" },
+                    "offset": { "type": "integer", "minimum": 1 },
+                    "limit": { "type": "integer", "minimum": 1 }
+                }
+            }),
+            class: ExecClass::Read,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MemberDiffArgs {
+    pub member: String,
+    pub path: Option<std::path::PathBuf>,
+    pub offset: Option<NonZeroUsize>,
+    pub limit: Option<NonZeroUsize>,
+}
+
+impl Tool for MemberDiff {
+    fn spec(&self) -> &ToolSpec {
+        &self.0
+    }
+
+    fn call<'a>(&'a self, _: Value, _: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
+        Box::pin(async { ToolOutput::error("member_diff is handled by the kernel") })
     }
 }
 
