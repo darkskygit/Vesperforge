@@ -1150,8 +1150,14 @@ inline Array merge_bound_partials(const std::vector<Array>& parts, const Array& 
 // Remote-page decode attention on Metal 4 NAX (`C_VERIFY_NAX_SDPA` candidate).
 // A remote split sits at least `rel_extent` rows behind every query, so it has no relative
 // bias and no causal clip. Four simdgroups split head_dim into 32-wide slices. Each 16-row tile
-// of `t_len * GQA_RATIO` query rows runs QK and PV through matmul2d with BF16 probabilities and
-// FP32 partials in the same (m, l, acc) layout as the SIMT pass 1, so pass 2 is unchanged.
+// of `t_len * GQA_RATIO` query rows runs QK and PV through matmul2d with FP32 partials in the
+// same (m, l, acc) layout as the SIMT pass 1, so pass 2 is unchanged. PV takes each FP32
+// probability as two BF16 terms, w = bfloat(w) + bfloat(w - bfloat(w)), with two runs into the
+// same FP32 accumulator: one BF16 probability alone moves the output by up to 2^-9 of each
+// weight, the pair by about 2^-17.
+//
+// Threadgroup memory per launch: partial_scores 3 x 16 x 32 FP32 (6,144 B), prob and prob_lo
+// 16 x 32 BF16 each (1,024 B each), alpha_sh 16 FP32 (64 B): 8,256 B of the 32 KiB limit.
 inline constexpr char kNaxRemoteHeader[] = R"metal(
 #if __METAL_VERSION__ >= 400
 #include <metal_tensor>
@@ -1206,6 +1212,7 @@ inline constexpr char kNaxRemoteTail[] = R"metal(
 
     threadgroup float partial_scores[3][H][BK];
     threadgroup bfloat prob[H][BK];
+    threadgroup bfloat prob_lo[H][BK];
     threadgroup float alpha_sh[H];
 
     auto q_ct = qk_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
@@ -1239,6 +1246,7 @@ inline constexpr char kNaxRemoteTail[] = R"metal(
     float2 m(-INFINITY);
     float2 l(0.0f);
     ShBf p_view(&prob[0][0], Extents(BK, H), Strides{1, BK});
+    ShBf p_lo_view(&prob_lo[0][0], Extents(BK, H), Strides{1, BK});
 
     for (int tile = 0; tile < SPLIT; tile += BK) {
         #pragma clang loop unroll(full)
@@ -1293,7 +1301,9 @@ inline constexpr char kNaxRemoteTail[] = R"metal(
                     const int i = row >> 3;
                     const float w = isfinite(m[i]) ? exp(s_acc[e] - m[i]) : 0.0f;
                     weights[i] += w;
-                    prob[row][xy[0]] = bfloat(w);
+                    const bfloat w_hi = bfloat(w);
+                    prob[row][xy[0]] = w_hi;
+                    prob_lo[row][xy[0]] = bfloat(w - float(w_hi));
                 }
             }
             weights += simd_shuffle_xor(weights, ushort(1));
@@ -1309,6 +1319,7 @@ inline constexpr char kNaxRemoteTail[] = R"metal(
         }
         DevBf v_view((device bfloat*)(v_base + size_t(tile) * row_stride), Extents(BD, BK), Strides{1, row_stride});
         pv_op.run(p_view, v_view, o_acc);
+        pv_op.run(p_lo_view, v_view, o_acc);
     }
 
     if (sg == 0 && (lane & 9u) == 0u) {
@@ -1380,6 +1391,16 @@ inline std::vector<Array> nax_remote_pass1(const Array& q, std::span<const Array
         {128 * splits, 1, num_kv_heads * m_tiles}, {128, 1, 1},
         {{"HEAD_DIM", head_dim}, {"GQA_RATIO", gqa_ratio}, {"M_TILES", m_tiles}},
         std::nullopt, false, {});
+}
+
+// The FP32 attention of pass 1 partials [splits, T, H] and the sink, merged as pass 2 merges
+// them before it rounds to BF16. Checks compare remote kernels with it.
+inline Array merge_partials_fp32(const Array& m, const Array& l, const Array& acc, const Array& sink) {
+    const auto s = mx::astype(sink, mx::float32);
+    const auto top = mx::maximum(mx::max(m, 0), s);
+    const auto scale = mx::exp(m - mx::expand_dims(top, 0));
+    const auto den = mx::exp(s - top) + mx::sum(scale * l, 0);
+    return mx::sum(mx::expand_dims(scale, -1) * acc, 0) / mx::expand_dims(den, -1);
 }
 
 // Remote full splits go through NAX in groups of up to eight pages. The page that crosses
@@ -1462,9 +1483,11 @@ inline std::optional<Array> nax_remote_global_decode(
 // Thread-local NAX remote decode steps by total verify rows across lanes (1..32).
 inline thread_local std::array<uint64_t, 33> nax_sdpa_calls{};
 
-// One check per process that the NAX remote pass 1 stays finite and within 5e-3 of the
-// SIMT pass 1 on 512 synthetic rows for T = 1, 3 and 5. A failure or exception keeps the
-// candidate off for the rest of the process.
+// One check per process that the NAX remote pass 1 stays finite and matches the SIMT pass 1 on
+// 512 synthetic rows for T = 1, 3 and 5: the FP32 attention of both within 5e-5 relative L2
+// (the BF16 + BF16 probabilities measure about 1e-6 on NAX GPUs), and the BF16 outputs within
+// 5e-3. A failure or exception keeps the candidate off for the rest of the
+// process.
 inline bool nax_sdpa_self_test() {
     static const bool passed = [] {
         try {
@@ -1494,8 +1517,12 @@ inline bool nax_sdpa_self_test() {
                     simt[0], simt[1], simt[2], sink, splits, t, heads, dim, true);
                 const Array finite = mx::all(mx::isfinite(got));
                 const Array error = mx::max(mx::abs(mx::astype(got, mx::float32) - mx::astype(want, mx::float32)));
-                mx::eval({finite, error});
-                if (!finite.item<bool>() || !(error.item<float>() < 5e-3f)) {
+                const Array exact = attn_decode_detail::merge_partials_fp32(simt[0], simt[1], simt[2], sink);
+                const Array drift = mx::sqrt(mx::sum(mx::square(
+                                        attn_decode_detail::merge_partials_fp32(nax[0], nax[1], nax[2], sink) - exact))) /
+                                    mx::sqrt(mx::sum(mx::square(exact)));
+                mx::eval({finite, error, drift});
+                if (!finite.item<bool>() || !(error.item<float>() < 5e-3f) || !(drift.item<float>() < 5e-5f)) {
                     return false;
                 }
             }

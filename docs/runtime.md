@@ -99,7 +99,10 @@ advance that request.
   (`VESPERFORGE_CANDIDATE_PLAN=C_VERIFY_NAX_SDPA`). On NAX GPUs it moves global
   decode and DSpark verification attention over full remote 256-row splits,
   at least `rel_extent` rows behind every query, to Metal 4 NAX for one to eight
-  rows per lane. It binds up to eight pages per launch. The page that crosses the
+  rows per lane. It binds up to eight pages per launch, and multiplies V by each
+  FP32 probability as two BF16 terms (the BF16 value and its BF16 residual) into
+  one FP32 accumulator, so its attention stays within about 1e-6 relative L2 of
+  the exact kernel. A load-time check refuses the candidate above 5e-5. The page that crosses the
   relative window and every other split keep the exact SIMT kernel. Above
   262,144 tokens the candidate raises the DSpark draft cap to four tokens (three
   at width four). A non-finite verification replays that step on the exact path.

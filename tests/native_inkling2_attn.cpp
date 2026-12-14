@@ -1799,6 +1799,38 @@ void test_nax_remote_decode() {
         check(bits_equal(nax, stock), "short context must keep the SIMT path");
     }
 
+    // BF16 + BF16 probabilities: the FP32 attention of the NAX pass 1 stays within 5e-5
+    // relative L2 of the SIMT pass 1 on a real 4096-row page with a long tail of large logits.
+    if (mx::metal::is_nax_available()) {
+        constexpr int rows = kDefaultKvPageRows;
+        constexpr int splits = rows / kDecodeSplitBlockK;
+        constexpr int gqa = heads / kv_heads;
+        auto k = mx::astype(rand_bf16({rows, kv_heads, hd}, rng, 1.0f), mx::float32);
+        std::vector<float> loud(rows, 1.0f);
+        for (int row = 0; row < rows; row += 97) loud[static_cast<size_t>(row)] = 4.0f;
+        k = mx::astype(k * mx::reshape(Array(loud.data(), {rows}, mx::float32), {rows, 1, 1}), mx::bfloat16);
+        const auto v = rand_bf16({rows, kv_heads, hd}, rng, 1.0f);
+        mx::eval({k, v});
+        for (int t_len : {1, 4, 8}) {
+            const auto q = rand_bf16({t_len, heads, hd}, rng, 1.5f);
+            const auto r = mx::zeros({t_len, heads, d_rel}, mx::bfloat16);
+            const auto sink = rand_bf16({t_len, heads}, rng);
+            const Array keys[] = {k};
+            const Array values[] = {v};
+            const auto nax = attn_decode_detail::nax_remote_pass1(q, keys, values, rows, splits, hd, gqa);
+            const auto simt = attn_decode_detail::decode_split_pass1_metal(
+                q, r, sink, rel, k, v, rows + extent, 0, 0, rows, 0, 0, extent, splits, hd, d_rel, gqa,
+                false, true, false, true, false);
+            const auto exact = attn_decode_detail::merge_partials_fp32(simt[0], simt[1], simt[2], sink);
+            const auto got = attn_decode_detail::merge_partials_fp32(nax[0], nax[1], nax[2], sink);
+            const float drift = (mx::sqrt(mx::sum(mx::square(got - exact))) /
+                                 mx::sqrt(mx::sum(mx::square(exact)))).item<float>();
+            std::cout << "  NAX remote T=" << t_len << ": FP32 relative L2 " << drift << "\n";
+            check(drift < 5e-5f, "NAX remote FP32 attention drifted " + std::to_string(drift) + " at T=" +
+                  std::to_string(t_len));
+        }
+    }
+
     // The process self check runs the same kernels against the SIMT pass on any Metal 4 GPU.
     check(nax_sdpa_self_test(), "NAX remote self check must pass");
 
