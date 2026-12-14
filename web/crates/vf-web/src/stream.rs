@@ -2075,10 +2075,10 @@ fn render_receipt(
 
 pub(crate) fn tool_icon(tool: &str) -> IconId {
     match tool {
-        "read" => IconId::Eye,
+        "read" | "memory_read" => IconId::Eye,
         "bash" | "job_start" => IconId::Terminal,
         "job_wait" => IconId::Clock,
-        "edit" => IconId::Pencil,
+        "edit" | "memory_write" => IconId::Pencil,
         "write" => IconId::FilePlus,
         "history" => IconId::Clock,
         "set_title" => IconId::Pencil,
@@ -2598,7 +2598,37 @@ fn render_stream_card(
             if let Some(cid) = approval_id.split(':').next() {
                 fold.approval_collapse.sync(&format!("approval:{cid}"), true, now_ms);
             }
-            let card = Rect::new(x, y, w, 122.0);
+            let multiline = scope_tags.first().map(String::as_str) == Some("memory_write");
+            let gutter_w = if multiline { measurer.measure_width("+ ", mono_tm.size, true) } else { 0.0 };
+            let (hdr_file, hdr_verb, body_rows) = if multiline {
+                let mut lines = command.split('\n');
+                let first = lines.next().unwrap_or("");
+                let (f, v) = first.split_once('\t').unwrap_or((first, ""));
+                let body_w = (w - 48.0 - gutter_w).max(40.0);
+                let mut rows: Vec<(Option<(&'static str, vf_gpui::theme::Color)>, String)> = Vec::new();
+                for raw in lines {
+                    let (marker, body) = if let Some(rest) = raw.strip_prefix('+') {
+                        (Some(("+", pal.green)), rest)
+                    } else if let Some(rest) = raw.strip_prefix('\u{2212}') {
+                        (Some(("\u{2212}", pal.red)), rest)
+                    } else {
+                        (None, raw)
+                    };
+                    let wrapped = measurer.wrap_lines(body, body_w, mono_tm.size, true);
+                    if wrapped.is_empty() {
+                        rows.push((marker, String::new()));
+                    } else {
+                        for (i, seg) in wrapped.into_iter().enumerate() {
+                            rows.push((if i == 0 { marker } else { None }, seg));
+                        }
+                    }
+                }
+                (f, v, rows)
+            } else {
+                ("", "", Vec::new())
+            };
+            let cmd_h = if multiline { ((1 + body_rows.len()) as f32 * mono_tm.line_height + 12.0).max(32.0) } else { 32.0 };
+            let card = Rect::new(x, y, w, 90.0 + cmd_h);
             scene.fill_rect(card, pal.amber_bg, R_CARD);
             scene.stroke_rect(card, pal.amber_line, 1.0, R_CARD, false);
 
@@ -2618,11 +2648,26 @@ fn render_stream_card(
             }
 
             // Command box
-            let cmd_box = Rect::new(card.x + 13.0, hy + 30.0, card.w - 26.0, 32.0);
+            let cmd_box = Rect::new(card.x + 13.0, hy + 30.0, card.w - 26.0, cmd_h);
             scene.fill_rect(cmd_box, pal.bg1, R_CHIP);
             scene.stroke_rect(cmd_box, pal.line, 1.0, R_CHIP, false);
-            let clipped_cmd = truncate_end(measurer, command, mono_tm.size, true, cmd_box.w - 22.0);
-            scene.text(cmd_box.x + 11.0, cmd_box.y + 6.0, clipped_cmd, pal.fg1, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, Some(cmd_box.w - 22.0));
+            if multiline {
+                scene.text(cmd_box.x + 11.0, cmd_box.y + 6.0, hdr_file, pal.fg1, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+                if !hdr_verb.is_empty() {
+                    let vx = cmd_box.x + 11.0 + measurer.measure_width(hdr_file, mono_tm.size, true) + measurer.measure_width("  ", mono_tm.size, true);
+                    scene.text(vx, cmd_box.y + 6.0, hdr_verb, pal.fg3, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+                }
+                for (i, (marker, line)) in body_rows.iter().enumerate() {
+                    let ry = cmd_box.y + 6.0 + (i + 1) as f32 * mono_tm.line_height;
+                    if let Some((sym, col)) = marker {
+                        scene.text(cmd_box.x + 11.0, ry, *sym, *col, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+                    }
+                    scene.text(cmd_box.x + 11.0 + gutter_w, ry, line, pal.fg1, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+                }
+            } else {
+                let clipped_cmd = truncate_end(measurer, command, mono_tm.size, true, cmd_box.w - 22.0);
+                scene.text(cmd_box.x + 11.0, cmd_box.y + 6.0, clipped_cmd, pal.fg1, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, Some(cmd_box.w - 22.0));
+            }
 
             // Action buttons
             let by = cmd_box.bottom() + 10.0;

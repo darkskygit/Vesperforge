@@ -299,10 +299,14 @@ pub fn build_slash_items(
     composer: &ComposerState,
     state: &ClientState,
     text: &str,
+    team: bool,
 ) -> Vec<MentionItem> {
     let query = text.trim().to_ascii_lowercase();
     let mut out = Vec::new();
     for cmd in BUILTIN_SLASH_COMMANDS {
+        if cmd.command == "/memory" && (team || state.is_read_only_member()) {
+            continue;
+        }
         if cmd.command.to_ascii_lowercase().starts_with(&query) {
             out.push(MentionItem {
                 kind: MentionKind::BuiltinCmd,

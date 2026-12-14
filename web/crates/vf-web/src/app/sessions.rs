@@ -429,7 +429,7 @@ impl super::VfWebApp {
         if self.team.is_some() {
             items.retain(|item| !item.action.starts_with("branch:") && item.action != "composer:select_model"
                 && !(item.action == "palette:slash" && matches!(item.payload.as_str(),
-                    "/tree" | "/fork" | "/rewind" | "/handoff" | "/review" | "/btw" | "/plan")));
+                    "/tree" | "/fork" | "/rewind" | "/handoff" | "/review" | "/btw" | "/plan" | "/memory")));
         }
         let local = crate::palette::filter_palette_items(&items, &self.palette_query);
         crate::palette::compose_palette(local, &self.message_search, &self.palette_query)

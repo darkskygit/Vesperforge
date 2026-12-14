@@ -1287,7 +1287,7 @@ pub fn render_workbench_frame(
                 );
             }
         } else if app.composer.slash_menu_open {
-            let items = crate::mention_menu::build_slash_items(&app.composer, &app.state, &draft.text);
+            let items = crate::mention_menu::build_slash_items(&app.composer, &app.state, &draft.text, app.team.is_some());
             if !items.is_empty() {
                 let sel = app.composer.slash_selected.min(items.len() - 1);
                 crate::mention_menu::render_mention_popup(

@@ -38,6 +38,7 @@ use crate::builtin::guard::{ApprovalBinding, PermissionMode, SessionApprovals, S
 use crate::builtin::plan_tools::{ASK_USER, ASK_USER_UNAVAILABLE};
 use vf_harness_proto::events::SessionRuleView;
 use crate::builtin::history::HISTORY_TOOLS;
+use crate::kernel::memory::{MEMORY_TOOLS, MEMORY_WRITE};
 use crate::builtin::job_tools::{JOB_LIST, JOB_START, JOB_STOP, JOB_TOOLS, JOB_WAIT};
 use crate::builtin::session::SET_TITLE;
 use crate::builtin::team::{RETIRE_MEMBER, SEND, START_MEMBER, TEAM_TOOLS, WAIT_FOR, parse_retire};
@@ -254,6 +255,7 @@ pub(crate) async fn drive(
     mut cancel: watch::Receiver<bool>,
 ) {
     let outcome = async {
+        kernel.freeze_memory_snapshot(start.session_id).await?;
         let mut driver = pin_driver(&kernel, &addr, &start, None).await?;
         step_loop(
             &kernel,
@@ -1374,6 +1376,9 @@ async fn run_tool(
         {
             Some("background jobs require an interactive root session or a writable team session")
         }
+        MEMORY_WRITE if origin == Origin::Core && tool_id == MEMORY_TOOLS
+            && (team.is_some() || kernel.is_member(start.session_id)?) =>
+            Some("project memory is read-only in team sessions"),
         _ => None,
     };
     if let Some(reason) = refused {
@@ -1796,6 +1801,12 @@ async fn run_tool(
     } else if origin == Origin::Core && tool_id == HISTORY_TOOLS {
         // Only the kernel knows the path of the call, so it reads the page itself.
         let out = kernel.history(&addr.session, call_node, &args)?;
+        (out, StatePatch::default())
+    } else if origin == Origin::Core && tool_id == MEMORY_TOOLS {
+        let (k, a, t, s) = (kernel.clone(), args.clone(), call.name.clone(), start.session_id);
+        let out = tokio::task::spawn_blocking(move || k.run_memory_tool(s, &t, &a))
+            .await
+            .map_err(|err| KernelError::HostActionFailed(format!("memory tool failed: {err}")))??;
         (out, StatePatch::default())
     } else if origin == Origin::Core && tool_id == JOB_TOOLS {
         let out = match call.name.as_str() {
@@ -2542,6 +2553,7 @@ impl SessionKernel {
         let identity = self.inner.model.identity(start.selection.as_ref());
         let sections = snap.sections();
         let mut tools = snap.tools();
+        let memory_enabled = self.inner.registry.has_core_tool(super::memory::MEMORY_READ);
         self.with_db(|conn| retain_session_tools(conn, start.session_id, &mut tools))?;
         self.with_db(|conn| {
             let step_base_seq = tree::last_seq(conn, start.session_id, &addr.branch)?;
@@ -2550,13 +2562,14 @@ impl SessionKernel {
                 [start.run_id],
                 |row| row.get(0),
             )?;
-            let messages = Self::project_path(
+            let messages = self.project_path(
                 conn,
                 addr,
                 start.session_id,
                 tail,
                 (&family, identity),
                 &sections,
+                memory_enabled,
             )?;
             Ok((
                 ModelRequest {
@@ -3575,6 +3588,7 @@ pub(super) fn retain_session_tools(
         SEND | WAIT_FOR => member,
         START_MEMBER | RETIRE_MEMBER => leads,
         SET_TITLE => names,
+        MEMORY_WRITE => !member && !leads,
         _ => tool.class != ExecClass::Mcp || mcp,
     });
     Ok(())

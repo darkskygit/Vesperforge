@@ -114,14 +114,16 @@ impl SessionKernel {
         })?;
         let identity = self.inner.model.identity(selection.as_ref());
         let sections = snap.sections();
+        let memory_enabled = self.inner.registry.has_core_tool(super::memory::MEMORY_READ);
         let mut messages = self.with_db(|conn| {
-            Self::project_path(
+            self.project_path(
                 conn,
                 addr,
                 session_id,
                 anchor,
                 (&family, identity),
                 &sections,
+                memory_enabled,
             )
         })?;
         messages.push(Message::User {

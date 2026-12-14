@@ -21,6 +21,7 @@ mod review;
 pub use driver::loop_driver;
 mod layout;
 pub mod lock;
+pub(crate) mod memory;
 pub mod model;
 mod rollback;
 mod sandbox_action;

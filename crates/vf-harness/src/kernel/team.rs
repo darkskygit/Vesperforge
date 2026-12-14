@@ -430,6 +430,7 @@ pub(super) fn role_section(conn: &Connection, session: i64) -> Result<Option<Str
                 "Split independent work and start members in parallel with start_member and copy: true. ",
                 "Review their results, integrate accepted work, and send the final report to the user. ",
                 "To wait for a member's report, call wait_for on the message id that start_member returned. ",
+                "Project memory is read-only during team runs, so if the user asks to remember something, tell them to save it in a single-agent chat. ",
                 "Do not send the same task again. ",
                 "A line \"Message #N from <name> (<id>)\" is a post from your team, not a new request from the user. ",
                 "Once a report sent without needs_reply returns delivered and no tool work is left, ",

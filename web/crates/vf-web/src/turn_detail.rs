@@ -72,7 +72,7 @@ fn cache(prompt: u64, read: u64, write: u64) -> String {
 
 fn step_arg(args: &serde_json::Value) -> Option<std::borrow::Cow<'_, str>> {
     crate::bridge::search_summary(args).map(std::borrow::Cow::Owned).or_else(|| {
-        ["command", "path", "query"].iter().find_map(|key| {
+        ["command", "path", "file", "query"].iter().find_map(|key| {
             Some(std::borrow::Cow::Borrowed(args.get(*key)?.as_str()?.lines().next()?))
         })
     })

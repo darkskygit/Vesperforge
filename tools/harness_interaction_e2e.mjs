@@ -832,9 +832,9 @@ async function main() {
         composer.style.pointerEvents === "auto";
     })()`), "slash completion above the composer keeps textarea pointer input");
     // A short viewport forces the unfiltered slash list down over the composer.
-    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 424, deviceScaleFactor: 2, mobile: false });
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 452, deviceScaleFactor: 2, mobile: false });
     await until("slash completion in the short viewport", () => evaluate(
-      'vfObserved.frame?.scene.height === 424 && document.getElementById("vf-composer").style.pointerEvents === "none"'));
+      'vfObserved.frame?.scene.height === 452 && document.getElementById("vf-composer").style.pointerEvents === "none"'));
     check(Boolean(await hit("composer:run_slash", "/btw")), "slash completion stays open after resizing");
     check(await evaluate('document.activeElement?.id === "vf-composer"'), "slash completion keeps the composer focused");
     await cdp.send("Input.imeSetComposition", { text: "b", selectionStart: 1, selectionEnd: 1 });

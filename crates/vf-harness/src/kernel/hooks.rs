@@ -735,14 +735,16 @@ impl SessionKernel {
         let family = self.inner.model.family().to_owned();
         let identity = self.inner.model.identity(selection.as_ref());
         let sections = snap.sections();
+        let memory_enabled = self.inner.registry.has_core_tool(super::memory::MEMORY_READ);
         let messages = self.with_db(|conn| {
-            Self::project_path(
+            self.project_path(
                 conn,
                 addr,
                 base.session,
                 base.head,
                 (&family, identity),
                 &sections,
+                memory_enabled,
             )
         })?;
         let request = super::handoff::build_handoff(super::model::ModelRequest {

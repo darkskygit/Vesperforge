@@ -3974,6 +3974,8 @@ fn approval_and_mention_scenes_keep_chrome_copy_to_the_whitelist() {
         "Start a new session",
         "Choose model and reasoning effort",
         "Toggle Plan mode or plan a prompt",
+        "Show what this project remembers",
+        "/memory",
         "Rewind to before the last turn",
         "Review the changes with a clean context",
         "Compact context into a handoff checkpoint",
@@ -7752,4 +7754,225 @@ fn sandbox_auto_on_a_wide_host_shows_the_narrower_boundary_it_runs_under() {
     assert!(rows(&app).contains(&("Network".to_owned(), "Allowed".to_owned())));
     let frame = app.render_frame(1440.0, 900.0, 1.0);
     assert!(frame.scene.hit_regions.iter().any(|h| h.action == "topbar:danger_badge"));
+}
+
+#[test]
+fn memory_slash_command_icons_approval_preview_and_changes_isolation() {
+    use vf_gpui::scene::IconId;
+
+    assert_eq!(crate::stream::tool_icon("memory_read"), IconId::Eye);
+    assert_eq!(crate::stream::tool_icon("memory_write"), IconId::Pencil);
+
+    // /memory stages its prompt in solo chats and is hidden in team and read-only member views.
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.load_path_snapshot(PathSnapshot {
+        archived: false,
+        title: String::new(),
+        addr: vf_harness_proto::tree::SessionAddr { session: "s1".to_owned(), branch: "main".to_owned() },
+        head: None,
+        rev: 1,
+        view_revision: 1,
+        last_seq: 1,
+        nodes: Vec::new(),
+        run: None,
+        failure: None,
+        approvals: Vec::new(),
+        session_rules: Vec::new(),
+        wait_for: Vec::new(),
+        plan: None,
+        questions: Vec::new(),
+        plugins: Vec::new(),
+        branches: Vec::new(),
+        stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
+        file_rollback_files: Vec::new(),
+        usage: None,
+        permissions: None,
+        models: Vec::new(),
+        wired_limit_bytes: None,
+        selection: None,
+        context: None,
+        can_sign_out: false,
+        workspace: None,
+        member: None,
+        jobs: Vec::new(),
+        review: None,
+        turn_summaries: Vec::new(),
+    });
+    let solo_items = crate::mention_menu::build_slash_items(&app.composer, &app.state, "/mem", false);
+    assert!(solo_items.iter().any(|i| i.label == "/memory"));
+    let team_items = crate::mention_menu::build_slash_items(&app.composer, &app.state, "/mem", true);
+    assert!(!team_items.iter().any(|i| i.label == "/memory"));
+
+    let mut intents = Vec::new();
+    app.execute_slash_command("/memory", "s1", "main", &mut intents);
+    assert_eq!(app.composer.draft_for("s1", "main").text, "Show this project's memory as it is.");
+    assert!(intents.iter().any(|i| matches!(i, ClientIntent::FocusComposer)));
+
+    // Approval card formatting for memory_write (add, delete, clear) and zero Changes entries.
+    app.state.apply_server_event(ServerEventEnvelope {
+        seq: 2,
+        event: vf_harness_proto::events::ServerEvent::ApprovalRequested {
+            session_uid: "s1".to_owned(),
+            branch_id: "main".to_owned(),
+            run_id: 1,
+            approval: ApprovalId { call_node_id: 11, fingerprint: "fp11".to_owned() },
+            tool: "memory_write".to_owned(),
+            args: json!({ "file": "MEMORY.md", "content": "Prefer\n  nextest\nfor tests." }),
+            principal: "root:1".to_owned(),
+            session_rule: None,
+            scope_tags: Vec::new(),
+        },
+    });
+    app.state.apply_server_event(ServerEventEnvelope {
+        seq: 3,
+        event: vf_harness_proto::events::ServerEvent::ApprovalRequested {
+            session_uid: "s1".to_owned(),
+            branch_id: "main".to_owned(),
+            run_id: 1,
+            approval: ApprovalId { call_node_id: 12, fingerprint: "fp12".to_owned() },
+            tool: "memory_write".to_owned(),
+            args: json!({ "file": "build.md", "delete": true }),
+            principal: "root:1".to_owned(),
+            session_rule: None,
+            scope_tags: Vec::new(),
+        },
+    });
+    app.state.apply_server_event(ServerEventEnvelope {
+        seq: 4,
+        event: vf_harness_proto::events::ServerEvent::ApprovalRequested {
+            session_uid: "s1".to_owned(),
+            branch_id: "main".to_owned(),
+            run_id: 1,
+            approval: ApprovalId { call_node_id: 13, fingerprint: "fp13".to_owned() },
+            tool: "memory_write".to_owned(),
+            args: json!({ "file": "MEMORY.md", "content": "   " }),
+            principal: "root:1".to_owned(),
+            session_rule: None,
+            scope_tags: Vec::new(),
+        },
+    });
+    assert_eq!(
+        crate::bridge::exec_command_str(app.state.execs.get(&11).unwrap()).as_deref(),
+        Some("MEMORY.md\trewrite\n+Prefer\n+  nextest\n+for tests.")
+    );
+    assert_eq!(
+        crate::bridge::exec_command_str(app.state.execs.get(&12).unwrap()).as_deref(),
+        Some("build.md\tdelete")
+    );
+    assert_eq!(
+        crate::bridge::exec_command_str(app.state.execs.get(&13).unwrap()).as_deref(),
+        Some("MEMORY.md\tclear")
+    );
+    assert!(crate::bridge::build_changes(&app.state).1.is_empty());
+}
+
+#[test]
+fn memory_write_approval_card_renders_full_wrapped_text_without_truncation() {
+    let long_single_line = (0..30).map(|i| format!("fact{i:02}word")).collect::<Vec<_>>().join(" ");
+    assert!(long_single_line.len() > 300);
+    let twenty_lines = (1..=20).map(|i| format!("rule line {i:02} keep deterministic")).collect::<Vec<_>>().join("\n");
+
+    let cases: [(&str, serde_json::Value, &str, Vec<String>); 4] = [
+        (
+            "300-char single line",
+            json!({ "file": "MEMORY.md", "content": long_single_line }),
+            "rewrite",
+            vec!["MEMORY.md".to_owned(), long_single_line.clone()],
+        ),
+        (
+            "20-line content",
+            json!({ "file": "MEMORY.md", "content": twenty_lines }),
+            "rewrite",
+            std::iter::once("MEMORY.md".to_owned()).chain(twenty_lines.lines().map(str::to_owned)).collect(),
+        ),
+        (
+            "old_text + new_text replace",
+            json!({ "file": "build.md", "old_text": "old one\nold two", "new_text": "new one\nnew two" }),
+            "replace",
+            vec!["build.md".to_owned(), "old one".to_owned(), "old two".to_owned(), "new one".to_owned(), "new two".to_owned()],
+        ),
+        (
+            "old_text + empty new_text deletion",
+            json!({ "file": "build.md", "old_text": "drop this line", "new_text": "" }),
+            "remove",
+            vec!["build.md".to_owned(), "drop this line".to_owned()],
+        ),
+    ];
+
+    let render_approval = |idx: usize, args: serde_json::Value| {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.set_reduced_motion(true);
+        let call_id = 100 + idx as i64;
+        app.load_path_snapshot(PathSnapshot {
+            archived: false,
+            title: String::new(),
+            addr: vf_harness_proto::tree::SessionAddr { session: "s1".to_owned(), branch: "main".to_owned() },
+            head: Some(call_id),
+            rev: 1,
+            view_revision: 1,
+            last_seq: 1,
+            nodes: vec![
+                vf_harness_proto::tree::Node {
+                    id: 1, session_uid: "s1".to_owned(), parent_id: None, kind: vf_harness_proto::tree::NodeKind::User,
+                    gen_id: None, call_node_id: None, call_id: None,
+                    body: "Save memory".to_owned(), body_bytes: Some(11), body_truncated: false, meta: None, blobs: Vec::new(), created_ms: 1,
+                },
+                vf_harness_proto::tree::Node {
+                    id: call_id, session_uid: "s1".to_owned(), parent_id: Some(1), kind: vf_harness_proto::tree::NodeKind::ToolCall,
+                    gen_id: Some(1), call_node_id: None, call_id: Some("c1".to_owned()),
+                    body: String::new(), body_bytes: Some(0), body_truncated: false,
+                    meta: Some(json!({ "tool": "memory_write", "args": args })),
+                    blobs: Vec::new(), created_ms: 2,
+                },
+            ],
+            run: None, failure: None, approvals: Vec::new(), session_rules: Vec::new(),
+            wait_for: Vec::new(), plan: None, questions: Vec::new(), plugins: Vec::new(),
+            branches: Vec::new(), stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
+            file_rollback_files: Vec::new(), usage: None, permissions: None, models: Vec::new(),
+            wired_limit_bytes: None, selection: None, context: None, can_sign_out: false,
+            workspace: None, member: None, jobs: Vec::new(), review: None, turn_summaries: Vec::new(),
+        });
+        app.state.apply_server_event(ServerEventEnvelope {
+            seq: 2,
+            event: vf_harness_proto::events::ServerEvent::ApprovalRequested {
+                session_uid: "s1".to_owned(), branch_id: "main".to_owned(), run_id: 1,
+                approval: ApprovalId { call_node_id: call_id, fingerprint: format!("fp{idx}") },
+                tool: "memory_write".to_owned(), args, principal: "root:1".to_owned(),
+                session_rule: None, scope_tags: Vec::new(),
+            },
+        });
+        app.render_frame(1440.0, 900.0, 1.0)
+    };
+
+    for (idx, (label, args, verb, expected_parts)) in cases.into_iter().enumerate() {
+        let frame = render_approval(idx, args);
+        let mono_texts: Vec<&str> = frame.scene.commands.iter()
+            .filter_map(|cmd| match cmd {
+                vf_gpui::scene::DrawCommand::Text { text, mono: true, .. } if text != "memory_write" && !text.contains("Enter") && !text.contains("↵") && !text.contains("Ctrl+") && !text.contains("⌘") => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(mono_texts.contains(&verb), "{label}: missing verb `{verb}` in {mono_texts:?}");
+        let normalized_rendered: String = mono_texts.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
+        for part in &expected_parts {
+            let norm_part: String = part.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(normalized_rendered.contains(&norm_part), "{label}: missing `{norm_part}` in `{normalized_rendered}`");
+        }
+        assert!(!mono_texts.contains(&"clear"), "{label}: must not mislabel as clear");
+    }
+
+    // Same `- item` payload rendered as `rewrite` vs `remove` must differ in verb, marker char, and marker color.
+    let f_write = render_approval(10, json!({ "file": "MEMORY.md", "content": "- item" }));
+    let f_remove = render_approval(11, json!({ "file": "MEMORY.md", "old_text": "- item", "new_text": "" }));
+    let find_text = |frame: &crate::app::RenderedAppFrame, target: &str| {
+        frame.scene.commands.iter().find_map(|cmd| match cmd {
+            vf_gpui::scene::DrawCommand::Text { text, color, mono: true, .. } if text == target => Some(color.clone()),
+            _ => None,
+        })
+    };
+    assert!(find_text(&f_write, "rewrite").is_some() && find_text(&f_remove, "remove").is_some());
+    assert!(find_text(&f_write, "- item").is_some() && find_text(&f_remove, "- item").is_some());
+    let add_color = find_text(&f_write, "+").expect("rewrite must draw + gutter marker");
+    let del_color = find_text(&f_remove, "\u{2212}").expect("remove must draw Unicode minus gutter marker");
+    assert_ne!(add_color, del_color, "add and delete gutter markers must use distinct colors");
 }

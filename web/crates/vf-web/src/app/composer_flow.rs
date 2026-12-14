@@ -800,7 +800,9 @@ impl VfWebApp {
         branch_id: &str,
         intents: &mut Vec<ClientIntent>,
     ) {
-        if self.team.is_some() && matches!(cmd, "/tree" | "/fork" | "/rewind" | "/handoff" | "/review" | "/btw" | "/plan") {
+        if (self.team.is_some() || self.state.is_read_only_member())
+            && matches!(cmd, "/tree" | "/fork" | "/rewind" | "/handoff" | "/review" | "/btw" | "/plan" | "/memory")
+        {
             return;
         }
         if cmd == "/team" {
@@ -817,6 +819,12 @@ impl VfWebApp {
             // The command takes a question, so it fills the Deck and waits for one.
             self.composer.set_draft_text(session_uid, branch_id, "/btw ".to_owned());
             self.composer.slash_completed();
+            self.composer.focused = true;
+            intents.push(ClientIntent::FocusComposer);
+            return;
+        }
+        if cmd == "/memory" {
+            self.composer.stage_slash_text(session_uid, branch_id, "Show this project's memory as it is.".to_owned());
             self.composer.focused = true;
             intents.push(ClientIntent::FocusComposer);
             return;

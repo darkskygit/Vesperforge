@@ -141,7 +141,7 @@ pub(crate) fn render(app: &mut VfWebApp, scene: &mut SceneBuilder, pal: &Palette
         }
         if hittable && row.line == Some(row.id) && !flat {
             let size = if narrow { 44.0 } else { 24.0 };
-            hit(scene, Rect::new(nx - size / 2.0, cy - size / 2.0, size, size), "nav:toggle", row.id.to_string());
+            hit_styled(scene, Rect::new(nx - size / 2.0, cy - size / 2.0, size, size), "nav:toggle", row.id.to_string(), HitHoverStyle::None);
         }
         let mut right = r.right() - 8.0;
         if selected && !narrow && row.time > 0 && panel.label.is_none() {

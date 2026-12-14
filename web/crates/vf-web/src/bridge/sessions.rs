@@ -88,7 +88,7 @@ pub fn build_palette_items(
         });
     }
     for item in BUILTIN_SLASH_COMMANDS {
-        if item.command == "/tree" && state.is_read_only_member() { continue; }
+        if matches!(item.command, "/tree" | "/memory") && state.is_read_only_member() { continue; }
         out.push(PaletteItem {
             group: PaletteGroup::Commands,
             title: if item.command == "/tree" { "Session tree".to_owned() } else { item.command.to_owned() },

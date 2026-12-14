@@ -1446,7 +1446,9 @@ pub(crate) fn session_tree(
                                 None => pattern.to_owned(),
                             });
                         }
-                        path.or_else(|| a.get("command").and_then(Value::as_str)).map(str::to_owned)
+                        path.or_else(|| a.get("file").and_then(Value::as_str))
+                            .or_else(|| a.get("command").and_then(Value::as_str))
+                            .map(str::to_owned)
                     })
                     .map(|s| preview_line(&s, 80))
                     .unwrap_or_default();

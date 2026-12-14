@@ -21,7 +21,31 @@ pub use team::build_member_peek;
 
 use crate::state::ExecOverlay;
 
-pub(super) fn exec_command_str(exec: &ExecOverlay) -> Option<String> {
+pub(crate) fn exec_command_str(exec: &ExecOverlay) -> Option<String> {
+    if exec.tool_name == "memory_write" {
+        let args = exec.record.final_args.as_ref().filter(|v| v.is_object()).unwrap_or(&exec.ui_details);
+        let file = args.get("file").and_then(|v| v.as_str()).unwrap_or("MEMORY.md");
+        if args.get("delete").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return Some(format!("{file}\tdelete"));
+        }
+        if let Some(old) = args.get("old_text").and_then(|v| v.as_str()) {
+            let new = args.get("new_text").and_then(|v| v.as_str()).unwrap_or("");
+            let verb = if new.is_empty() { "remove" } else { "replace" };
+            let mut out = format!("{file}\t{verb}");
+            for line in old.split('\n') { out.push_str("\n\u{2212}"); out.push_str(line); }
+            if !new.is_empty() {
+                for line in new.split('\n') { out.push_str("\n+"); out.push_str(line); }
+            }
+            return Some(out);
+        }
+        if let Some(text) = args.get("content").and_then(|v| v.as_str()) {
+            if text.trim().is_empty() { return Some(format!("{file}\tclear")); }
+            let mut out = format!("{file}\trewrite");
+            for line in text.split('\n') { out.push_str("\n+"); out.push_str(line); }
+            return Some(out);
+        }
+        return Some(format!("{file}\trewrite"));
+    }
     if let Some(cmd) = exec
         .ui_details
         .get("command")

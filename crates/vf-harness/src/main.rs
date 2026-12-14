@@ -35,6 +35,7 @@ serve, acp and run options:
   --model NAME              model ID (optional, repeat for pinned selectable IDs, once for run)
   --protocol NAME           responses, chat, anthropic or gemini (default responses)
   --permission-mode MODE    plan, ask, sandbox-auto or full-access (default sandbox-auto)
+  --no-memory               disable project memory tools and prompt snapshots
   --streams N               model steps of team runs that run at once, shared fairly between
                             teams (default unbounded, for a backend that batches concurrent
                             streams)
@@ -179,6 +180,7 @@ struct Args {
     models: Vec<String>,
     protocol: String,
     permission: PermissionMode,
+    memory: bool,
     streams: Option<NonZeroUsize>,
     mcp: McpConfig,
     run: cli::RunArgs,
@@ -197,6 +199,7 @@ impl Args {
         let mut models = Vec::new();
         let mut protocol = "responses".to_owned();
         let mut permission = PermissionMode::SandboxAuto;
+        let mut memory = true;
         let mut streams = None;
         let mut mcp_config = None;
         let (mut cli, mut prompt) = (cli::RunArgs::default(), None);
@@ -284,6 +287,7 @@ impl Args {
                         return Err("run takes one PROMPT".to_owned());
                     }
                 }
+                "--no-memory" => memory = false,
                 "--streams" => {
                     streams = Some(
                         value()?
@@ -317,6 +321,7 @@ impl Args {
             models,
             protocol,
             permission,
+            memory,
             streams,
             mcp: McpConfig::load(mcp_config.as_deref())?,
             run: cli::RunArgs {
@@ -353,7 +358,10 @@ impl Args {
         )?;
         let (registry, mcp) = self
             .mcp
-            .install(builtin::core_contributions(self.permission))
+            .install(builtin::core_contributions_with_memory(
+                self.permission,
+                self.memory,
+            ))
             .await;
         let kernel = SessionKernel::start_with_permission_mode(
             KernelConfig {

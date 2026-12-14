@@ -158,6 +158,11 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandItem<'static>] = &[
         action: "/plan",
     },
     SlashCommandItem {
+        command: "/memory",
+        description: "Show what this project remembers",
+        action: "/memory",
+    },
+    SlashCommandItem {
         command: "/rewind",
         description: "Rewind to before the last turn",
         action: "/rewind",

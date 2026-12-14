@@ -687,6 +687,12 @@ impl Registry {
         }
     }
 
+    /// Whether a core tool named `name` is registered in the global layer.
+    pub fn has_core_tool(&self, name: &str) -> bool {
+        self.global.read().unwrap_or_else(PoisonError::into_inner).items.iter()
+            .any(|c| c.origin == Origin::Core && matches!(&c.item, Item::Tool(t) if t.spec().name == name))
+    }
+
     /// Replaces the global contributions and returns the new revision.
     pub fn publish_global(&self, contribs: Vec<Contribution>) -> Result<u64, OverlayError> {
         let mut global = self.global.write().unwrap_or_else(PoisonError::into_inner);

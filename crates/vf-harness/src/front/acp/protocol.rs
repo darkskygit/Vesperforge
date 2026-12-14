@@ -276,9 +276,9 @@ fn decode_base64(text: &str) -> Option<Vec<u8>> {
 /// ACP tool kind of a canonical tool name.
 pub fn tool_kind(tool: &str) -> &'static str {
     match tool {
-        "read" | "client_read_text_file" => "read",
+        "read" | "client_read_text_file" | "memory_read" => "read",
         "glob" | "grep" => "search",
-        "edit" | "write" | "client_write_text_file" => "edit",
+        "edit" | "write" | "client_write_text_file" | "memory_write" => "edit",
         "bash" | "client_terminal" => "execute",
         _ => "other",
     }

@@ -481,7 +481,7 @@ fn tool_summary(details: &serde_json::Value, args: Option<&serde_json::Value>) -
         return summary;
     }
     let pick = |v: &serde_json::Value| -> Option<String> {
-        for key in ["path", "title", "query", "command", "message", "name", "pattern", "url"] {
+        for key in ["path", "file", "title", "query", "command", "message", "name", "pattern", "url"] {
             if let Some(s) = v
                 .get(key)
                 .and_then(serde_json::Value::as_str)

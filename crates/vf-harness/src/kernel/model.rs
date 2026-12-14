@@ -802,12 +802,14 @@ impl SessionKernel {
     /// model identity that produced them. The caller asks the backend for `family` and
     /// `identity` before it takes the database lock.
     pub(super) fn project_path(
+        &self,
         conn: &rusqlite::Connection,
         addr: &vf_harness_proto::tree::SessionAddr,
         session_id: i64,
         tail: Option<i64>,
         (family, identity): (&str, Option<ModelIdentity>),
         sections: &[(String, String)],
+        memory_enabled: bool,
     ) -> Result<Vec<Message>, KernelError> {
         use rusqlite::{OptionalExtension, params};
 
@@ -873,7 +875,11 @@ impl SessionKernel {
             [session_id],
             |row| row.get(0),
         )?;
-        let rules = workspace_rules(conn, Path::new(&workspace), tail)?;
+        let mut rules = workspace_rules(conn, Path::new(&workspace), tail)?;
+        if let Some(text) = self.memory_projection_in(conn, session_id, memory_enabled)? {
+            let pos = rules.partition_point(|r| r.call.is_none());
+            rules.insert(pos, RuleNote { call: None, text });
+        }
         let role = super::team::role_section(conn, session_id)?;
         let sections = if let Some(role) = role {
             let mut sections = sections.to_vec();
@@ -949,14 +955,16 @@ impl SessionKernel {
         }
         let identity = self.inner.model.identity(selection.as_ref());
         let sections = snap.sections();
+        let memory_enabled = self.inner.registry.has_core_tool(super::memory::MEMORY_READ);
         let messages = self.with_db(|conn| {
-            Self::project_path(
+            self.project_path(
                 conn,
                 addr,
                 session_id,
                 target_head,
                 (&family, identity),
                 &sections,
+                memory_enabled,
             )
         })?;
         let mut request = ModelRequest {

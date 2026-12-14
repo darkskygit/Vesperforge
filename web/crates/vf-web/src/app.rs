@@ -3983,8 +3983,7 @@ impl VfWebApp {
                     && key_code != 229
                 {
                     let draft = self.composer.draft_for(&session_uid, &branch_id);
-                    let items =
-                        crate::mention_menu::build_slash_items(&self.composer, &self.state, &draft.text);
+                    let items = crate::mention_menu::build_slash_items(&self.composer, &self.state, &draft.text, self.team.is_some());
                     if !items.is_empty() {
                         match key.as_str() {
                             "ArrowDown" => {

@@ -7,6 +7,7 @@ use vf_harness_proto::tree::ExecClass;
 
 use super::job_tools::{JOB_START, JOB_STOP, JOB_WAIT};
 use crate::ext::{GuardInput, Origin, ToolDecision, ToolGuard};
+use crate::kernel::memory::MEMORY_WRITE;
 
 /// Approval mode of a fine-grained session. The launch flag sets the default. A person can switch
 /// one session through the host API. A model or tool payload never can.
@@ -34,6 +35,11 @@ impl ToolGuard for CoreGuard {
     fn decide(&self, input: &GuardInput<'_>) -> Result<ToolDecision, String> {
         Ok(match (input.class, input.preset, input.approval.unwrap_or(self.mode)) {
             (ExecClass::Read, ..) => ToolDecision::Allow,
+            (ExecClass::FsWrite, Some(_), _)
+                if input.origin == Origin::Core && input.tool == MEMORY_WRITE =>
+            {
+                ToolDecision::Deny
+            }
             (ExecClass::FsWrite, Some(preset), _) if preset.access == SandboxMode::ReadOnly => {
                 ToolDecision::Deny
             }
