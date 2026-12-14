@@ -40,6 +40,7 @@ mod team_strip;
 mod team_tab;
 pub mod tokens;
 pub mod tooltip;
+mod turn_detail;
 pub mod topbar;
 pub mod tray_attachments;
 pub mod tray_queue;

@@ -1531,3 +1531,94 @@ async fn nested_branches_pair_siblings_and_truncation_keeps_active_path() {
         "fork/prompt/move must emit TreeUpdated with updated_siblings"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_tool_result_is_capped_in_detail_and_complete_on_the_raw_route() {
+    use vf_harness::ext::{Contribution, Item, Origin, Tool, ToolCtx, ToolOutput, ToolSpec};
+    use vf_harness_proto::tree::{ExecClass, TURN_DETAIL_RAW_OUTPUT_LIMIT_BYTES};
+
+    struct LargeOutput(ToolSpec, String);
+
+    impl Tool for LargeOutput {
+        fn spec(&self) -> &ToolSpec {
+            &self.0
+        }
+
+        fn call<'a>(&'a self, _args: Value, _ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
+            Box::pin(async { ToolOutput::ok(self.1.clone()) })
+        }
+    }
+
+    let output = format!("{}é\nEnd of tool output.\n", "x".repeat(2_200_000));
+    let mut contributions = builtin::core_contributions(builtin::guard::PermissionMode::FullAccess);
+    contributions.push(Contribution {
+        origin: Origin::Core,
+        plugin_id: "test-output".to_owned(),
+        order: 0,
+        item: Item::Tool(Arc::new(LargeOutput(
+            ToolSpec {
+                name: "large_output".to_owned(),
+                description: "Generate a large test result.".to_owned(),
+                parameters: json!({"type": "object"}),
+                class: ExecClass::Read,
+            },
+            output.clone(),
+        ))),
+    });
+    let model = ScriptedModel::new(vec![
+        ModelTurn {
+            tool_calls: vec![ToolCallReq {
+                call_id: "large-output".to_owned(),
+                name: "large_output".to_owned(),
+                args: json!({}),
+                thought: None,
+            }],
+            ..Default::default()
+        },
+        ModelTurn { text: "Finished.".to_owned(), ..Default::default() },
+    ]);
+    let store = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let kernel = SessionKernel::start(KernelConfig {
+        data_dir: store.path().to_path_buf(),
+        model: Arc::new(model),
+        registry: Arc::new(Registry::new(contributions)),
+        streams: None,
+        log_poll: None,
+    })
+    .unwrap();
+    let addr = kernel.open(workspace.path().to_path_buf(), HostInjection::default()).await.unwrap();
+    let before = kernel.snapshot(&addr).unwrap().last_seq;
+    kernel.dispatch(KernelCommand::Prompt {
+        addr: addr.clone(),
+        op: OpId("large-output-prompt".to_owned()),
+        content: vec![ContentPart::Text { text: "Read the large result".to_owned() }],
+        expected_head: None,
+        turn_key: None,
+        plan_implement: false,
+    }).await.unwrap();
+    wait_run_done(&kernel, &addr, before).await;
+
+    let snap = kernel.snapshot(&addr).unwrap();
+    let summary = snap.turn_summaries.first().unwrap();
+    let node = snap.nodes.iter().find(|node| node.kind == NodeKind::ToolResult).unwrap();
+    assert!(node.body_truncated);
+    assert_eq!(node.body_bytes, Some(output.len() as u64));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1/sessions/{}", listener.local_addr().unwrap(), addr.session);
+    let server = tokio::spawn(async move { axum::serve(listener, router(kernel)).await.unwrap() });
+    let client = reqwest::Client::new();
+    let detail = client.get(format!("{base}/turns/{}?tip={}", summary.turn_node_id, summary.tip_node_id))
+        .send().await.unwrap().error_for_status().unwrap().text().await.unwrap();
+    let detail: TurnDetailView = serde_json::from_str(&detail).unwrap();
+    let tool = detail.steps.iter().flat_map(|step| &step.tool_calls).next().unwrap();
+    assert_eq!(tool.result_node_id, Some(node.id));
+    assert!(tool.output_truncated);
+    assert_eq!(tool.output_total_bytes, output.len() as u64);
+    assert_eq!(tool.output, output[..TURN_DETAIL_RAW_OUTPUT_LIMIT_BYTES]);
+    let raw = client.get(format!("{base}/nodes/{}/raw", node.id)).send().await.unwrap().error_for_status().unwrap();
+    assert_eq!(raw.headers()["content-type"], "text/plain; charset=utf-8");
+    assert_eq!(raw.text().await.unwrap(), output);
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+}

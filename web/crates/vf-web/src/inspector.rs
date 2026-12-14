@@ -18,6 +18,7 @@ pub enum RightStageMode {
     Closed,
     /// Session details: model, workspace, permissions, context, tools, files and branches.
     Details,
+    TurnDetail { turn: i64 },
     /// The session tree: turns, forks and branch heads.
     Trail,
     Changes,
@@ -42,7 +43,7 @@ impl RightStageMode {
     /// The drawer tab this mode belongs to.
     pub fn tab(&self) -> Option<&'static str> {
         match self {
-            Self::Details => Some("details"),
+            Self::Details | Self::TurnDetail { .. } => Some("details"),
             Self::Trail => Some("trail"),
             Self::Changes => Some("changes"),
             Self::Team | Self::MemberPeek { .. } => Some("team"),
@@ -110,7 +111,7 @@ pub struct MemberPeekData {
 }
 
 /// Shared diff-drawer and Member Peek interaction state passed into `render_right_stage`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct InspectorDiffViewState<'a> {
     pub expanded_diffs: Option<&'a BTreeSet<String>>,
     pub collapsed_diffs: Option<&'a BTreeSet<String>>,
@@ -121,6 +122,7 @@ pub struct InspectorDiffViewState<'a> {
     pub flash_line: Option<(&'a str, usize)>,
     pub worktree_active: bool,
     pub has_team: bool,
+    pub(crate) turn_app: Option<&'a crate::app::VfWebApp>,
     pub(crate) team_state: Option<&'a crate::app::team::TeamState>,
     pub(crate) wall_ms: i64,
     pub(crate) clock_offset_ms: i64,
@@ -144,6 +146,8 @@ pub struct InspectorDiffViewState<'a> {
 #[derive(Clone, Debug, Default)]
 pub struct DiffCardRenderOpts<'a> {
     pub is_stream: bool,
+    pub historical: bool,
+    pub mention_read_only: bool,
     pub expanded: bool,
     pub full_expanded: bool,
     pub narrow: bool,
@@ -172,6 +176,7 @@ pub struct RightStageMetrics {
     pub review_tops: Vec<(String, f32)>,
     /// Height of the scrolling Changes content area.
     pub viewport_h: f32,
+    pub(crate) turn_draw: Option<crate::turn_detail::DrawMetrics>,
 }
 
 /// Renders the Right Stage (`Changes` / `Map` / `MemberPeek`) matching `2026-team-light.png`.
@@ -314,6 +319,15 @@ pub fn render_right_stage(
     scene.push_clip(body);
     match mode {
         RightStageMode::Closed | RightStageMode::Map => {}
+        RightStageMode::TurnDetail { turn } => {
+            let metrics = diff_state.turn_app.map_or_else(RightStageMetrics::default, |app| {
+                let (mut metrics, draw) = crate::turn_detail::render(scene, pal, measurer, body, app, *turn, changes, diff_state.narrow);
+                metrics.turn_draw = Some(draw);
+                metrics
+            });
+            scene.pop_clip();
+            return metrics;
+        }
         RightStageMode::Details => render_details_body(scene, pal, measurer, details, body),
         RightStageMode::Trail => render_trail_body(scene, pal, measurer, trail, body),
         RightStageMode::Team => {
@@ -418,6 +432,8 @@ pub fn render_right_stage(
                     .unwrap_or(0.0);
                 let opts = DiffCardRenderOpts {
                     is_stream: false,
+                    historical: false,
+                    mention_read_only: false,
                     expanded,
                     full_expanded,
                     narrow: diff_state.narrow,
@@ -454,6 +470,7 @@ pub fn render_right_stage(
                 diff_max_scroll_x,
                 review_tops,
                 viewport_h: changes_body.h,
+                turn_draw: None,
             };
         }
         RightStageMode::PluginPanel { .. } => {}
@@ -750,6 +767,8 @@ fn render_member_peek_body(
             .unwrap_or(0.0);
         let opts = DiffCardRenderOpts {
             is_stream: false,
+            historical: false,
+            mention_read_only: false,
             expanded,
             full_expanded,
             narrow: diff_state.narrow,
@@ -870,7 +889,7 @@ fn render_general_findings(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_diff_file_card_measured(
+pub(crate) fn render_diff_file_card_measured(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
@@ -881,7 +900,7 @@ fn render_diff_file_card_measured(
     opts: &DiffCardRenderOpts<'_>,
     review_tops: &mut Vec<(String, f32)>,
 ) -> (f32, f32) {
-    let head_h = if opts.is_stream { 36.0 } else { 34.0 };
+    let head_h = if opts.historical && opts.narrow { 44.0 } else if opts.is_stream { 36.0 } else { 34.0 };
     let preview_limit = if !opts.expanded {
         0
     } else if opts.full_expanded {
@@ -1085,7 +1104,9 @@ fn render_diff_file_card_measured(
 
     // Header click target (pushed before action-slot buttons)
     let head_r = Rect::new(card.x, card.y, card.w, head_h);
-    let head_action = if opts.is_stream {
+    let head_action = if opts.historical {
+        "detail:file"
+    } else if opts.is_stream {
         "topbar:changes"
     } else {
         "diff:toggle_file"
@@ -1127,7 +1148,7 @@ fn render_diff_file_card_measured(
         );
         scene.mark_hit_styled(&menu_id);
         hit(scene, menu_r, "diff:file_menu", &file.path);
-    } else if !(opts.is_stream && opts.narrow) {
+    } else if !opts.historical && !(opts.is_stream && opts.narrow) {
         // On narrow viewports, a non-revertable file has only `@`, so show it directly without a 1-item `···` menu.
         let show_actions = header_hovered
             || opts.file_action_menu_open
@@ -1211,6 +1232,15 @@ fn render_diff_file_card_measured(
         scene.line(card.x, card.y + head_h, card.right(), card.y + head_h, pal.line, 1.0);
         let lang = lang_from_path(&file.path);
         scene.push_clip(code_rect);
+        if opts.historical {
+            scene.push_hit(HitRegion {
+                id: format!("detail:diff:{}", file.path),
+                rect: code_rect,
+                cursor: CursorKind::Default,
+                action: "detail:diff".to_owned(),
+                payload: file.path.clone(),
+            });
+        }
 
         let num_col_w = 40.0;
         let sign_col_w = 14.0;
@@ -1333,21 +1363,20 @@ fn render_diff_file_card_measured(
             }
             scene.push_clip(code_clip);
             let mut tx = code_x - opts.scroll_x;
+            let line_start = scene.selectable_len();
+            if opts.historical && line.text.is_empty() {
+                scene.record_selectable_text(Rect::new(tx, ly, 0.0, mono_tm.line_height),
+                    "", measurer, mono_tm, FontWeight::Regular);
+            }
             for span in highlight_line(lang, &line.text) {
                 let seg = line.text.get(span.start..span.end).unwrap_or("");
                 if !seg.is_empty() {
-                    scene.text(
-                        tx,
-                        ly,
-                        seg,
-                        syntax_color(span.kind, pal),
-                        mono_tm.size,
-                        mono_tm.line_height,
-                        true,
-                        FontWeight::Regular,
-                        false,
-                        None,
-                    );
+                    scene.text(tx, ly, seg, syntax_color(span.kind, pal), mono_tm.size,
+                        mono_tm.line_height, true, FontWeight::Regular, false, None);
+                    if opts.historical {
+                        scene.record_selectable_text(Rect::new(tx, ly, 0.0, mono_tm.line_height),
+                            seg, measurer, mono_tm, FontWeight::Regular);
+                    }
                     tx += measurer.measure_width(seg, mono_tm.size, true);
                 }
             }
@@ -1355,14 +1384,24 @@ fn render_diff_file_card_measured(
             max_scroll_x = max_scroll_x.max((line_w + 16.0 - code_clip.w).max(0.0));
             scene.pop_clip();
 
+            if opts.historical {
+                scene.selectable_break(line_start, vf_gpui::selection::SpanBreak::Line);
+            }
             if hunk_pending {
                 // Dim pending hunk rows to 40% visual contrast and suppress all hits.
                 scene.fill_rect(row_r, pal.well.faded(0.6), 0.0);
-            } else if !opts.is_stream
+            } else if !opts.is_stream && !opts.mention_read_only
                 && let Some(no) = line.line_no
             {
                 scene.mark_hit_styled(&line_hit_id);
-                if opts.narrow {
+                if opts.historical {
+                    let gutter = Rect::new(code_rect.x, ly, num_col_w, row_h);
+                    if opts.narrow && !is_focused {
+                        hit(scene, gutter, "diff:focus_line", format!("{}:{idx}", file.path));
+                    } else {
+                        hit(scene, gutter, "diff:mention_line", format!("{}:{no}", file.path));
+                    }
+                } else if opts.narrow {
                     scene.push_hit(HitRegion {
                         id: line_hit_id,
                         rect: row_r,

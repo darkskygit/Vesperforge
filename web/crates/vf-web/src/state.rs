@@ -1742,6 +1742,7 @@ impl ClientIntent {
 pub struct ClientState {
     pub session: Option<SessionMeta>,
     pub branches: BTreeMap<String, Branch>,
+    pub(crate) turn_summaries: BTreeMap<i64, TurnSummary>,
     pub nodes: BTreeMap<i64, Node>,
     pub execs: BTreeMap<i64, ExecOverlay>,
     external_approval_call: Option<i64>,
@@ -1882,6 +1883,7 @@ impl ClientState {
         Self {
             session: None,
             branches: BTreeMap::new(),
+            turn_summaries: BTreeMap::new(),
             nodes: BTreeMap::new(),
             execs: BTreeMap::new(),
             approval_scope_tags: BTreeMap::new(),
@@ -2126,6 +2128,7 @@ impl ClientState {
             .map(|b| (b.id.clone(), b))
             .collect();
         self.nodes.clear();
+        self.turn_summaries.clear();
         self.wait_for = None;
         self.plan = None;
         self.pending_questions.clear();
@@ -2390,6 +2393,7 @@ impl ClientState {
         let plan = snap.plan;
         let questions = snap.questions;
         let review = snap.review;
+        let turn_summaries = snap.turn_summaries;
         self.load_snapshot(SessionSnapshot {
             session: SessionMeta {
                 uid: session_uid.clone(),
@@ -2407,6 +2411,7 @@ impl ClientState {
             plugins: snap.plugins,
             models: Vec::new(),
         });
+        self.turn_summaries = turn_summaries.into_iter().map(|s| (s.turn_node_id, s)).collect();
         self.jobs = snap.jobs.into_iter().map(|job| (job.job_id.clone(), job)).collect();
         self.stage_layout_saved = stage_layout;
         self.usage = context
@@ -2942,6 +2947,11 @@ impl ClientState {
                 {
                     self.review = Some(review);
                 }
+            }
+            ServerEvent::TreeUpdated { session_uid, turn_summary: Some(summary), .. }
+                if self.matches_session(&session_uid) =>
+            {
+                self.turn_summaries.insert(summary.turn_node_id, summary);
             }
             ServerEvent::TreeUpdated { .. } => {}
             ServerEvent::PlanUpdated {

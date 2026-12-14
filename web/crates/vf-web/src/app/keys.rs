@@ -82,15 +82,21 @@ impl VfWebApp {
             surface.unwrap_or(SurfaceId::WorkspaceEditor).close(self);
             return (true, Vec::new());
         }
-        if self.state.is_read_only_member() {
-            if key == "Escape" && (self.host_menu_open || self.shortcuts_open) {
-                SurfaceId::HostMenu.close(self);
-                SurfaceId::Shortcuts.close(self);
-                return (true, Vec::new());
-            }
-            return (false, Vec::new());
-        }
         let mut intents = Vec::new();
+        if self.state.is_read_only_member() {
+            if key == "Escape" {
+                if let Some(surface) = self.top_escape_surface() { surface.close(self); return (true, intents); }
+                return (self.close_turn_detail(), intents);
+            }
+            if !prefer_text && !alt && !shift && !self.has_drawer_blocking_overlay() {
+                if mod_primary && self.turn_detail_target().is_some() && matches!(key.as_str(), "ArrowUp" | "ArrowDown") {
+                    self.step_user_turn(key == "ArrowDown");
+                    return (self.open_focused_turn_detail(&mut intents), intents);
+                }
+                if !mod_primary && !ctrl { return (self.turn_detail_key(&key, &mut intents), intents); }
+            }
+            return (false, intents);
+        }
         let chord = KeyChord {
             mod_primary,
             ctrl,
@@ -147,6 +153,11 @@ impl VfWebApp {
             return (true, intents);
         }
 
+        if !prefer_text && !self.composer.focused && !mod_primary && !ctrl && !alt && !shift
+            && !self.has_drawer_blocking_overlay()
+        {
+            if self.turn_detail_key(&key, &mut intents) { return (true, intents); }
+        }
         if self.team.is_some() && !self.has_drawer_blocking_overlay() {
             if !mod_primary && !ctrl && !alt && key == "Tab" && self.composer.focused && !self.mention_open
                 && let Some(id) = self.team.as_ref().and_then(|team| team.latest_question())
@@ -493,6 +504,7 @@ impl VfWebApp {
             KeyRouteResult::Reserved(ReservedAction::InterruptOrClose) => {
                 if let Some(surface) = self.top_escape_surface() {
                     surface.close(self);
+                } else if self.close_turn_detail() {
                 } else if self.panels.drawer_left_open {
                     self.panels.drawer_left_open = false;
                 } else if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT
@@ -577,11 +589,15 @@ impl VfWebApp {
                 true
             }
             KeyRouteResult::Host(HostAction::PrevUserTurn) => {
+                let detail = self.turn_detail_target().is_some();
                 self.step_user_turn(false);
+                if detail { self.open_focused_turn_detail(&mut intents); }
                 true
             }
             KeyRouteResult::Host(HostAction::NextUserTurn) => {
+                let detail = self.turn_detail_target().is_some();
                 self.step_user_turn(true);
+                if detail { self.open_focused_turn_detail(&mut intents); }
                 true
             }
             KeyRouteResult::Host(HostAction::CommandPalette) => {
@@ -731,11 +747,12 @@ impl VfWebApp {
     }
 
     pub(super) fn step_user_turn(&mut self, forward: bool) {
+        let detail = self.turn_detail_target().is_some();
         let user_ids: Vec<i64> = self
             .state
             .active_branch_path()
             .into_iter()
-            .filter(|n| n.kind == NodeKind::User)
+            .filter(|n| if detail { crate::bridge::turn_detail::is_turn_start(n) } else { n.kind == NodeKind::User })
             .map(|n| n.id)
             .collect();
         if user_ids.is_empty() {

@@ -27,6 +27,10 @@ impl VfWebApp {
         {
             return true;
         }
+        if action == "turn:details" || action.starts_with("detail:") {
+            self.detail_action(action, payload, intents);
+            return true;
+        }
         if action.starts_with("proc:") {
             match action {
                 "proc:toggle" => {
@@ -1745,7 +1749,7 @@ impl VfWebApp {
             "composer:send_blocked" | "composer:send_waiting" | "composer:send_empty" | "composer:evict_blocked"
             | "launchpad:evict_blocked" | "launchpad:ws_input_bg" | "launchpad:ws_menu_bg"
             | "launchpad:engine_unreachable" | "tray:attachments" | "viewer:closing"
-            | "turn:attachment" | "turn:receipt" => {}
+            | "turn:attachment" => {}
             "viewer:open" | "viewer:open_draft" => {
                 self.open_viewer(action, payload);
             }
@@ -2188,6 +2192,7 @@ impl VfWebApp {
             }
             "turn:toggle_step" => {
                 if let Ok(nid) = payload.parse::<i64>() {
+                    self.set_focused_node(Some(nid));
                     self.pin_stream_for_toggle();
                     if !self.fold.steps.insert(nid) {
                         self.fold.steps.remove(&nid);

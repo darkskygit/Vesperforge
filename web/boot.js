@@ -387,6 +387,8 @@ function renderFrame(widthCorrection) {
     console.error("render_frame failed", err);
     return;
   }
+  const detail = addressLoad ? null : client.take_turn_detail_request();
+  if (detail) void fetchTurnDetail(JSON.parse(detail), addressGeneration);
   document.title = frame.title || "VF Harness";
   syncAwayIcon(frame.away);
   securityDialogOpen = Boolean(frame.security_dialog_open);
@@ -1530,9 +1532,40 @@ function requireSignIn(generation) {
   scheduleRender();
 }
 
-async function getText(url) {
+async function fetchTurnDetail(req, intentGeneration) {
+  const current = () => client && !addressLoad && intentGeneration === addressGeneration &&
+    req.session_uid === client.active_session_uid() && req.branch_id === client.active_branch_id();
+  const base = `/v1/sessions/${encodeURIComponent(req.session_uid)}`;
+  const url = req.node == null
+    ? `${base}/turns/${req.turn}?tip=${req.tip}`
+    : `${base}/nodes/${req.node}/raw`;
+  const result = await getText(url, req.node != null ? 4 * 1024 * 1024 : null);
+  if (!current()) {
+    if (client?.discard_turn_detail_request(req.generation)) scheduleRender();
+    return;
+  }
+  const active = client.turn_detail_is_current(req.generation);
+  client.finish_turn_detail_request(req.generation, result.ok, result.text);
+  if (active && result.status === 401) requireSignIn(intentGeneration);
+  scheduleRender();
+}
+
+async function getText(url, maxBytes = null) {
   try {
     const res = await fetch(url);
+    if (res.ok && maxBytes !== null && res.body) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let text = "";
+      while (maxBytes > 0) {
+        const { value, done } = await reader.read();
+        if (done) return { ok: true, status: res.status, text: text + decoder.decode() };
+        text += decoder.decode(value.subarray(0, maxBytes), { stream: true });
+        maxBytes -= value.length;
+      }
+      await reader.cancel();
+      return { ok: true, status: res.status, text };
+    }
     return { ok: res.ok, status: res.status, text: await res.text() };
   } catch (err) {
     return { ok: false, status: 0, text: jsonBody({ code: "transport", message: String(err) }) };

@@ -164,7 +164,7 @@ impl SurfaceId {
             Self::Shortcuts => app.shortcuts_open,
             Self::Processes => app.processes.open,
             Self::SplitMenu => app.fold.split_menu_for.is_some(),
-            Self::TurnMenu => app.turn_menu.is_some(),
+            Self::TurnMenu => app.turn_menu.is_some() || app.turn_detail.menu,
             Self::FileActionMenu => app.file_action_menu.is_some(),
             Self::CardMenu => app.state.card_menu_open.is_some(),
             Self::SessionsMenu => app.sessions.menu.is_some(),
@@ -205,7 +205,7 @@ impl SurfaceId {
             Self::Shortcuts => app.shortcuts_open = false,
             Self::Processes => app.processes.open = false,
             Self::SplitMenu => app.fold.split_menu_for = None,
-            Self::TurnMenu => app.turn_menu = None,
+            Self::TurnMenu => { app.turn_menu = None; app.turn_detail.menu = false; }
             Self::FileActionMenu => app.file_action_menu = None,
             Self::CardMenu => app.state.card_menu_open = None,
             Self::SessionsMenu => app.sessions.menu = None,
@@ -254,7 +254,7 @@ impl SurfaceId {
                 action,
                 "approval:split_menu" | "approval:split_menu_bg" | "approval:allow_session"
             ),
-            Self::TurnMenu => action == "turn:more_menu",
+            Self::TurnMenu => matches!(action, "turn:more_menu" | "detail:menu"),
             Self::FileActionMenu => action == "diff:file_menu",
             Self::CardMenu => matches!(action, "card:menu" | "rollback:open"),
             Self::SessionsMenu => matches!(action, "sessions:menu" | "sessions:noop"),

@@ -786,7 +786,7 @@ fn every_rendered_hit_action_has_a_handler() {
         "composer:set_permission", "inspector:tab", "map:pin", "tree:checkout", "prose:link", "prose:copy_code",
         "launchpad:team", "turn:scroll_to", "turn:toggle_work", "turn:toggle_step",
         "composer:queue_send_now", "composer:queue_edit", "composer:queue_delete", "composer:queue_expand",
-        "turn:rewind", "sessions:copy_md", "sessions:export_md", "toast:action", "turn:receipt",
+        "turn:rewind", "sessions:copy_md", "sessions:export_md", "toast:action", "turn:details",
         "viewer:open", "viewer:close", "viewer:scrim", "viewer:image", "viewer:open_draft",
         "composer:retry_attachment", "tray:attachments", "composer:set_handoff", "composer:handoff_now",
         "composer:send_waiting", "composer:send_empty"] {
@@ -1179,7 +1179,7 @@ fn a_finished_turn_carries_its_receipt() {
     let turns = crate::bridge::build_stream_turns(&rich_app(false).state, 0);
     let receipt = turns.first().and_then(|t| t.receipt.clone()).unwrap_or_else(|| panic!("no receipt"));
     assert_eq!(receipt.decode_tok_s, Some(41.2));
-    assert_eq!(receipt.detail.as_deref(), Some("TTFT 0.8 s"));
+
     assert!(receipt.items(false).contains(&"decode 41.2 tok/s".to_owned()));
 }
 
@@ -7422,4 +7422,156 @@ fn a_new_public_post_clears_the_members_previous_failure() {
     next.body = "The manifest has been verified".to_owned();
     team.snapshot.main.push(team::TeamMainEntry::Post(next));
     assert_eq!(shape(&team), crate::bridge::team::MemberShape::Idle);
+}
+
+#[test]
+fn turn_detail_discards_old_responses_and_retries_the_selected_turn() {
+    let mut app = rich_app(false);
+    let mut intents = Vec::new();
+    app.handle_hit_action("turn:details", "1:3", &mut intents);
+    let old = app.take_turn_detail_request().unwrap();
+    app.handle_hit_action("turn:details", "6", &mut intents);
+    let current = app.take_turn_detail_request().unwrap();
+    app.finish_turn_detail_request(old.generation, false, String::new());
+    assert!(app.turn_detail_is_current(current.generation));
+    app.fail_turn_detail_request();
+    assert!(app.turn_detail.failed);
+    assert!(app.take_turn_detail_request().is_none());
+    app.handle_hit_action("detail:retry", "", &mut intents);
+    let retry = app.take_turn_detail_request().unwrap();
+    app.begin_address_load();
+    assert!(!app.turn_detail_is_current(retry.generation));
+    assert!(app.take_turn_detail_request().is_none());
+    assert!(matches!(app.right_stage, crate::inspector::RightStageMode::Details));
+}
+
+#[test]
+fn kernel_turn_detail_fixture_uses_the_live_response_path() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../fixtures/turn-detail-protocol.json"
+    )).unwrap();
+    let snapshot: PathSnapshot = serde_json::from_value(fixture["snapshot"].clone()).unwrap();
+    let expected: vf_harness_proto::tree::TurnDetailView =
+        serde_json::from_value(fixture["detail"].clone()).unwrap();
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.reduced_motion = true;
+    let session = snapshot.addr.session.clone();
+    app.load_path_snapshot(snapshot);
+    app.handle_hit_action("turn:details", &expected.turn_node_id.to_string(), &mut Vec::new());
+    let request = app.take_turn_detail_request().unwrap();
+    assert!(app.turn_detail_is_current(request.generation));
+    app.finish_turn_detail_request(request.generation, true, fixture["detail"].to_string());
+    let stored = app.turn_detail.detail(&session, expected.turn_node_id, expected.tip_node_id).unwrap();
+    assert_eq!(stored.wire, expected);
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(frame.scene.hit_regions.iter().any(|hit|
+        hit.action == "detail:file" && hit.payload == "detail-notes.txt"));
+    app.close_turn_detail();
+    app.handle_hit_action("turn:details", &expected.turn_node_id.to_string(), &mut Vec::new());
+    assert!(app.take_turn_detail_request().is_none(), "the previous response was cached");
+}
+
+#[test]
+fn a_steer_receipt_opens_the_enclosing_turn() {
+    let mut app = rich_app(false);
+    app.state.nodes.get_mut(&6).unwrap().meta = Some(json!({"steered": true}));
+    app.handle_hit_action("turn:details", "6:7", &mut Vec::new());
+    assert!(matches!(app.right_stage, crate::inspector::RightStageMode::TurnDetail { turn: 1 }));
+    assert!(app.turn_detail.expanded.contains(&7));
+    assert!(app.take_turn_detail_request().is_some());
+}
+
+#[test]
+fn standalone_member_turn_details_are_read_only_at_both_widths() {
+    use crate::inspector::RightStageMode;
+    for width in [390.0, 1440.0] {
+        let fixture: Value = serde_json::from_str(include_str!("../../../../fixtures/turn-detail-protocol.json")).unwrap();
+        let mut snapshot: PathSnapshot = serde_json::from_value(fixture["snapshot"].clone()).unwrap();
+        snapshot.member = Some(serde_json::from_value(json!({
+            "session_uid": snapshot.addr.session, "name": "Reader",
+        })).unwrap());
+        let turn = fixture["detail"]["turn_node_id"].as_i64().unwrap();
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.reduced_motion = true;
+        app.load_path_snapshot(snapshot);
+        app.set_focused_node(Some(turn));
+        assert!(app.route_key_down(false, false, false, false, "i".into(), "", "main").0);
+        let req = app.take_turn_detail_request().unwrap();
+        app.finish_turn_detail_request(req.generation, true, fixture["detail"].to_string());
+        app.turn_detail.files.insert("detail-notes.txt".into());
+        let frame = app.render_frame(width, 900.0, 1.0);
+        let hits = &frame.scene.hit_regions;
+        assert!(hits.iter().any(|h| h.action == "detail:copy"));
+        assert!(!hits.iter().any(|h| matches!(h.action.as_str(),
+            "turn:rewind" | "turn:fork" | "detail:menu" | "diff:mention_line" | "diff:focus_line")));
+        for key in ["j", "k", "Enter", "e", "c"] {
+            assert!(app.route_key_down(false, false, false, false, key.into(), "", "main").0);
+        }
+        assert!(app.route_key_down(true, false, false, false, "ArrowUp".into(), "", "main").0);
+        assert!(app.route_key_down(false, false, false, false, "Escape".into(), "", "main").0);
+        assert_eq!(app.right_stage, RightStageMode::Details);
+    }
+}
+
+#[test]
+fn raw_requests_queue_in_order_and_keep_only_bounded_output() {
+    let mut app = rich_app(false);
+    app.handle_hit_action("turn:details", "1", &mut Vec::new());
+    let initial = app.take_turn_detail_request().unwrap();
+    app.turn_detail.request_raw(30);
+    app.turn_detail.request_raw(31);
+    app.turn_detail.request_raw(30);
+    // A successful detail response normally clears the first request. Use a stale response
+    // after the tip advanced to release it while leaving the queue intact.
+    let root = app.state.nodes.get(&5).unwrap().clone();
+    app.state.nodes.insert(11, vf_harness_proto::tree::Node { id: 11, parent_id: Some(5), ..root });
+    app.state.nodes.get_mut(&6).unwrap().parent_id = Some(11);
+    app.finish_turn_detail_request(initial.generation, false, String::new());
+    for node in [30, 31] {
+        let req = app.take_turn_detail_request().unwrap();
+        assert_eq!(req.node, Some(node));
+        app.finish_turn_detail_request(req.generation, true, "é".repeat(3 * 1024 * 1024));
+        assert_eq!(app.turn_detail.raw(node).unwrap().0.len(), 4 * 1024 * 1024);
+    }
+    app.turn_detail.request_raw(32);
+    let req = app.take_turn_detail_request().unwrap();
+    assert_eq!(req.node, Some(32));
+    app.finish_turn_detail_request(req.generation, true, "more".to_owned());
+    assert!(app.turn_detail.raw(30).is_none());
+    assert!(app.turn_detail.raw(31).is_some());
+}
+
+#[test]
+fn copying_historical_diff_lines_preserves_an_empty_line() {
+    use crate::inspector::{ChangedFileSummary, DiffCardRenderOpts, DiffPreviewLine, render_diff_file_card};
+    use crate::tokens::Palette2026;
+    use vf_gpui::{scene::SceneBuilder, selection::{SelectionIndex, SpanBreak}};
+    let measure = vf_gpui::text::CachedTextMeasurer::default();
+    let mut scene = SceneBuilder::new(420.0, 300.0, 1.0);
+    scene.begin_selectable_text();
+    scene.set_selectable_owner(i64::MIN, 1);
+    let file = ChangedFileSummary {
+        path: "notes.txt".to_owned(),
+        status_char: 'A',
+        added: 3,
+        removed: 0,
+        binary: false,
+        truncated: false,
+        has_revert: false,
+        preview_lines: ["before", "", "after"].into_iter().enumerate().map(|(idx, text)| DiffPreviewLine {
+            line_no: Some(idx + 1),
+            sign: '+',
+            text: text.to_owned(),
+            is_hunk_sep: false,
+        }).collect(),
+    };
+    let opts = DiffCardRenderOpts { historical: true, expanded: true, full_expanded: true, ..Default::default() };
+    render_diff_file_card(&mut scene, &Palette2026::light(), &measure, &file, 0.0, 0.0, 420.0, &opts);
+    let spans = scene.take_selectable_text();
+    assert_eq!(spans.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), ["before", "", "after"]);
+    assert!(spans.iter().all(|s| s.owner == (i64::MIN, 1) && s.break_after == SpanBreak::Line));
+    let mut selection = SelectionIndex::new();
+    selection.set_spans(spans);
+    selection.select_all();
+    assert_eq!(selection.selected_text(), "before\n\nafter");
 }

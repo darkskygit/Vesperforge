@@ -3,6 +3,7 @@ mod models;
 mod sessions;
 mod stream;
 pub(crate) mod team;
+pub(crate) mod turn_detail;
 
 pub use changes::{build_changes, format_unified_patch, from_git_diff_view, hunk_revertable_map};
 pub use models::{
@@ -14,6 +15,7 @@ pub use sessions::{
     build_trail,
 };
 pub use stream::build_stream_turns;
+pub(crate) use stream::{prompt_attachments, turn_wall_ms};
 pub(crate) use team::build_bento_agents;
 pub use team::build_member_peek;
 

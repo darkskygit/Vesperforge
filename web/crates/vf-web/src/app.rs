@@ -51,6 +51,7 @@ use crate::surfaces::{Dismiss, LayerKind, SurfaceId};
 use crate::view_renderer::ViewButtonAction;
 
 mod actions;
+mod turn_detail;
 mod composer_flow;
 mod keys;
 mod team_flow;
@@ -595,6 +596,7 @@ pub struct VfWebApp {
     pub(crate) last_transcript_viewport_h: f32,
     pub telemetry: crate::pulse::TelemetryTracker,
     pub right_stage: crate::inspector::RightStageMode,
+    pub(crate) turn_detail: crate::bridge::turn_detail::TurnInspector,
     pub inspector_w: f32,
     pub inspector_maximized: bool,
     pub rail_open_override: Option<bool>,
@@ -654,6 +656,8 @@ pub struct VfWebApp {
     pub pending_archive_check: Option<(String, u64)>,
     pub selection: vf_gpui::selection::SelectionIndex,
     pub(crate) selection_bounds: Rect,
+    pub(crate) detail_selection: vf_gpui::selection::SelectionIndex,
+    pub(crate) detail_selection_bounds: Rect,
     selection_pointer: Option<(f32, f32)>,
     pub queue_tray: crate::tray_queue::QueueTrayState,
     /// The queued item the last delete removed, for its `Undo`.
@@ -868,6 +872,7 @@ impl VfWebApp {
             last_transcript_viewport_h: 400.0,
             telemetry: crate::pulse::TelemetryTracker::default(),
             right_stage: crate::inspector::RightStageMode::Closed,
+            turn_detail: Default::default(),
             inspector_w: crate::tokens::INSPECTOR_DEFAULT_W,
             inspector_maximized: false,
             rail_open_override: None,
@@ -919,6 +924,8 @@ impl VfWebApp {
             pending_archive_check: None,
             selection: vf_gpui::selection::SelectionIndex::new(),
             selection_bounds: Rect::default(),
+            detail_selection: vf_gpui::selection::SelectionIndex::new(),
+            detail_selection_bounds: Rect::default(),
             selection_pointer: None,
             queue_tray: crate::tray_queue::QueueTrayState::default(),
             queue_undo: None,
@@ -1989,6 +1996,7 @@ impl VfWebApp {
             self.processes = crate::proc_popover::Processes::default();
         }
         if session_changed || prev_branch != branch {
+            self.close_turn_detail();
             self.selection.set_spans(Vec::new());
             self.selection_pointer = None;
             self.fold.commands.clear();
@@ -2770,6 +2778,7 @@ impl VfWebApp {
     }
 
     pub fn begin_address_load(&mut self) {
+        self.close_turn_detail();
         self.address_loading = true;
         self.pending_archive_check = None;
         self.set_focused_node(None);
@@ -3116,6 +3125,12 @@ impl VfWebApp {
         let mut at = |d: u64| {
             next = Some(next.map_or(d, |c: u64| c.min(d)));
         };
+        if self.turn_detail_target().is_some() && self.turn_detail.loading() && !self.reduced_motion {
+            at(50);
+        }
+        if self.turn_detail_target().is_some()
+            && let Some(until) = self.turn_detail.copied_at.map(|at| at.saturating_add(1_200))
+            && until > self.now_ms { at(until - self.now_ms); }
         if self.team.is_none()
             && !self.state.is_read_only_member()
             && (self.state.running_jobs() > 0 || self.state.waiting_job().is_some())
@@ -3273,18 +3288,24 @@ impl VfWebApp {
     }
 
     fn can_start_selection_at(&self, x: f32, y: f32, hit: Option<&vf_gpui::input::HitRegion>) -> bool {
-        hit.is_none_or(|region| matches!(region.action.as_str(), "turn:hover" | "team:post_hover" | "proc:output"))
-            && self.selection_bounds.w > 0.0
-            && self.selection_bounds.h > 0.0
-            && self.selection_bounds.contains(x, y)
+        hit.is_none_or(|region| matches!(region.action.as_str(), "turn:hover" | "team:post_hover" | "proc:output" | "detail:well" | "detail:files" | "detail:diff" | "inspector:bg"))
+            && [self.selection_bounds, self.detail_selection_bounds].iter()
+                .any(|b| b.w > 0.0 && b.h > 0.0 && b.contains(x, y))
     }
 
     fn over_stream_text(&self, x: f32, y: f32, hit: Option<&vf_gpui::input::HitRegion>) -> bool {
-        self.can_start_selection_at(x, y, hit) && self.selection.contains(x, y)
+        self.can_start_selection_at(x, y, hit) && if self.detail_selection_bounds.contains(x, y) {
+            self.detail_selection.contains(x, y)
+        } else { self.selection.contains(x, y) }
     }
 
     fn selection_scroll_delta(&self) -> f32 {
         let Some((_, y)) = self.selection_pointer else { return 0.0 };
+        if self.detail_selection.is_dragging() {
+            let scroll = self.turn_detail.scroll;
+            let speed = self.detail_selection.autoscroll_speed(y, self.detail_selection_bounds);
+            return (scroll + speed).clamp(0.0, self.right_stage_metrics.max_scroll_y) - scroll;
+        }
         let bounds = self.selection_bounds;
         if !self.selection.is_dragging() || bounds.h <= 0.0 || (y >= bounds.y && y <= bounds.y + bounds.h) {
             return 0.0;
@@ -3301,19 +3322,28 @@ impl VfWebApp {
         if delta == 0.0 {
             return false;
         }
-        self.transcript_scroll.scroll_by(delta, &self.last_transcript_metrics, self.last_transcript_viewport_h);
+        if self.detail_selection.is_dragging() {
+            self.turn_detail.scroll += delta;
+        } else {
+            self.transcript_scroll.scroll_by(delta, &self.last_transcript_metrics, self.last_transcript_viewport_h);
+        }
         true
     }
 
     pub(crate) fn extend_text_selection(&mut self) {
         if let Some((x, y)) = self.selection_pointer {
             let measurer = crate::browser_measure::LiveMeasurer::new(&self.measurer);
-            self.selection.drag(x, y, &measurer, Some(self.selection_bounds));
+            if self.detail_selection.is_dragging() {
+                self.detail_selection.drag(x, y, &measurer, Some(self.detail_selection_bounds));
+            } else {
+                self.selection.drag(x, y, &measurer, Some(self.selection_bounds));
+            }
         }
     }
 
     fn clear_text_selection(&mut self) {
         self.selection.clear();
+        self.detail_selection.clear();
         self.selection_pointer = None;
     }
 
@@ -3334,7 +3364,7 @@ impl VfWebApp {
         }
         match event {
             UiEvent::PointerMove { x, y } => {
-                if self.selection.is_dragging() {
+                if self.selection.is_dragging() || self.detail_selection.is_dragging() {
                     self.selection_pointer = Some((x, y));
                     self.extend_text_selection();
                 }
@@ -3408,7 +3438,17 @@ impl VfWebApp {
                     .cloned();
                 if button == 0 && !touch && self.can_start_selection_at(x, y, hit.as_ref()) {
                     let measurer = crate::browser_measure::LiveMeasurer::new(&self.measurer);
-                    let pressed = self.selection.press(x, y, clicks.max(1).into(), shift, &measurer);
+                    let selection = if self.detail_selection_bounds.contains(x, y) {
+                        self.selection.clear();
+                        &mut self.detail_selection
+                    } else {
+                        self.detail_selection.clear();
+                        &mut self.selection
+                    };
+                    let pressed = selection.press(x, y, clicks.max(1).into(), shift, &measurer);
+                    if let Some(turn) = hit.as_ref().filter(|r| r.action == "turn:hover").and_then(|r| r.payload.parse().ok()) {
+                        self.set_focused_node(Some(turn));
+                    }
                     self.selection_pointer = pressed.then_some((x, y));
                     self.close_transient_overlays();
                 } else if let Some(region) = hit {
@@ -3439,6 +3479,7 @@ impl VfWebApp {
             }
             UiEvent::PointerUp { .. } => {
                 self.selection.release();
+                self.detail_selection.release();
                 self.selection_pointer = None;
                 self.inspector_drag = None;
                 self.interaction.set_pressed(None, self.now_ms);
@@ -3502,6 +3543,20 @@ impl VfWebApp {
                     };
                     let in_right_drawer = x >= self.last_viewport.0 - drawer_w;
                     if in_right_drawer {
+                        if self.turn_detail_target().is_some() {
+                            if delta_x.abs() > 0.1 && let Some((action, _, payload)) = &hit_info {
+                                let path = if action == "diff:mention_line" {
+                                    payload.rsplit_once(':').map(|(path, _)| path).unwrap_or(payload)
+                                } else { payload };
+                                if let Some(max) = self.right_stage_metrics.diff_max_scroll_x.get(path) {
+                                    let scroll = self.turn_detail.scroll_x.entry(path.to_owned()).or_default();
+                                    *scroll = (*scroll + delta_x).clamp(0.0, *max);
+                                }
+                            }
+                            self.turn_detail.scroll = (self.turn_detail.scroll + delta_y)
+                                .clamp(0.0, self.right_stage_metrics.max_scroll_y);
+                            return intents;
+                        }
                         if matches!(
                             self.right_stage,
                             crate::inspector::RightStageMode::Changes

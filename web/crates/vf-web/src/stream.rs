@@ -102,8 +102,6 @@ pub struct TurnReceipt {
     pub decode_tok_s: Option<f64>,
     /// Cache share of the prompt, shown only above zero.
     pub cached_percent: Option<u8>,
-    /// The hover text, such as `18.4k in · 412 out · TTFT 0.8 s`.
-    pub detail: Option<String>,
 }
 
 impl TurnReceipt {
@@ -112,7 +110,7 @@ impl TurnReceipt {
     pub fn items(&self, narrow: bool) -> Vec<String> {
         let mut items = Vec::with_capacity(4);
         if let Some(ms) = self.duration_ms {
-            items.push(format!("{:.1}s", ms as f64 / 1000.0));
+            items.push(format_receipt_duration(ms));
         }
         if let Some(rate) = self.prefill_tok_s {
             items.push(format!("prefill {} tok/s", crate::pulse::format_prefill_rate(rate as f32)));
@@ -125,6 +123,10 @@ impl TurnReceipt {
         }
         items
     }
+}
+
+pub(crate) fn format_receipt_duration(ms: u64) -> String {
+    format!("{:.1}s", ms as f64 / 1000.0)
 }
 
 /// Space between a turn's last block and its receipt line.
@@ -294,6 +296,7 @@ pub struct StreamFold {
     pub frame_hovered_turn: Option<i64>,
     pub frame_turn_menu: Option<i64>,
     pub frame_read_only: bool,
+    pub(crate) inspected_turn: Option<i64>,
     pub(crate) commands: BTreeMap<i64, CommandTail>,
     pub(crate) waiting_job: bool,
     /// Last rendered content-space Y of plan rows and ask cards for jump-to scrolling.
@@ -347,6 +350,7 @@ impl Default for StreamFold {
             frame_hovered_turn: None,
             frame_turn_menu: None,
             frame_read_only: false,
+            inspected_turn: None,
             commands: BTreeMap::new(),
             waiting_job: false,
             plan_row_tops: BTreeMap::new(),
@@ -769,6 +773,7 @@ pub fn render_work_stream(
                 narrow,
                 fold.copy_check(turn.node_id, now_ms),
                 read_only,
+                fold.inspected_turn == Some(turn.node_id),
             ) };
             if relay < 0.999 {
                 scene.pop_layer();
@@ -1138,6 +1143,7 @@ fn render_prompt_block(
     narrow: bool,
     copied: Option<f32>,
     read_only: bool,
+    inspected: bool,
 ) -> f32 {
     let prompt_tm = TypeRole::Prompt.metrics();
     let pad_l = 14.0;
@@ -1146,7 +1152,7 @@ fn render_prompt_block(
 
     // Right aux cluster width
     let sib_w: f32 = if !read_only && turn.sibling_total > 1 { 58.0 } else { 0.0 };
-    let aux_w = sib_w + if narrow { 26.0 } else { 0.0 };
+    let aux_w = sib_w + if narrow { if sib_w > 0.0 { 44.0 } else { 26.0 } } else { 0.0 };
 
     let text_max_w = (w - pad_l - pad_r - aux_w - 12.0).max(120.0);
     let lines: Vec<_> = wrap_text_lines_with_breaks(
@@ -1162,6 +1168,7 @@ fn render_prompt_block(
     let hit_id = format!("turn:prompt:{}", turn.node_id);
 
     scene.fill_rect(card, pal.bg2, R_CARD);
+    if inspected { scene.stroke_rect(card, pal.line3, 1.0, R_CARD, false); }
     scene.push_hit(HitRegion {
         id: hit_id,
         rect: card,
@@ -1222,7 +1229,7 @@ fn render_prompt_block(
     }
 
     // Right aux: sibling switcher + hover action cluster (or `···` on narrow)
-    let mut rx = card.right() - pad_r;
+    let mut rx = card.right() - if narrow { 44.0 } else { pad_r };
     if !read_only && turn.sibling_total > 1 {
         let meta_tm = TypeRole::mono_meta();
         let next_r = Rect::new(rx - 18.0, ty + 3.0, 16.0, 16.0);
@@ -1238,21 +1245,23 @@ fn render_prompt_block(
     }
 
     if narrow {
-        let mr = Rect::new(rx - 22.0, ty, 22.0, 22.0);
+        let mr = Rect::new(card.right() - 33.0, card.y + 11.0, 22.0, 22.0);
         scene.icon(IconId::More, Rect::new(mr.x + 4.0, mr.y + 4.0, 14.0, 14.0), pal.fg3, ICON_STROKE);
-        hit(scene, mr, "turn:more_menu", turn.node_id.to_string());
-        rx = mr.x - 2.0;
+        hit(scene, Rect::new(card.right() - 44.0, card.y, 44.0, 44.0), "turn:more_menu", turn.node_id.to_string());
     }
     if (narrow && menu_open) || (!narrow && is_hovered) {
         // A read-only view keeps only copy, which changes nothing.
         let acts = [
             (IconId::Copy, "turn:copy", "Copy"),
+            (IconId::Inspector, "turn:details", "Details"),
             (IconId::Undo, "turn:rewind", "Rewind"),
             (IconId::Fork, "turn:fork", "Fork"),
             (IconId::Pencil, "turn:edit", "Edit"),
         ];
-        for (ic, act, name) in acts.into_iter().take(if read_only { 1 } else { 4 }) {
-            let ar = Rect::new(rx - 22.0, ty, 22.0, 22.0);
+        for (i, (ic, act, name)) in acts.into_iter().take(if read_only { 2 } else { 5 }).enumerate() {
+            let ar = if narrow {
+                Rect::new(card.right() - 44.0 * (i + 2) as f32 + 11.0, card.y + 11.0, 22.0, 22.0)
+            } else { Rect::new(rx - 22.0, ty, 22.0, 22.0) };
             let act_id = format!("{act}:{}", turn.node_id);
             let motion = scene.motion(&act_id);
             scene.fill_rect(ar, pal.hover, 5.0);
@@ -1271,8 +1280,9 @@ fn render_prompt_block(
                 }
                 None => scene.icon(ic, icon_r, pal.fg2, ICON_STROKE),
             }
-            let keycap = (act == "turn:rewind").then_some("z");
-            crate::ui::hit_with_tooltip(scene, ar, act, turn.node_id.to_string(), name, keycap);
+            let keycap = match act { "turn:rewind" => Some("z"), "turn:details" => Some("i"), _ => None };
+            let target = if narrow { Rect::new(ar.x - 11.0, ar.y - 11.0, 44.0, 44.0) } else { ar };
+            crate::ui::hit_with_tooltip(scene, target, act, turn.node_id.to_string(), name, keycap);
             rx = ar.x - 2.0;
         }
     }
@@ -1762,6 +1772,12 @@ fn render_step(
     let block = &turn.blocks[idx];
     let opened = step_open(block, fold);
     let stage = scene_stage(scene);
+    let key_size = if scene.viewport_width() < crate::tokens::NARROW_BREAKPOINT { 44.0 } else { 20.0 };
+    let detail_key = |scene: &mut SceneBuilder, top: f32, step: i64| {
+        let r = Rect::new(x + w - key_size, top, key_size, key_size);
+        scene.icon(IconId::Maximize, Rect::new(r.x + (key_size - 14.0) / 2.0, r.y + (key_size - 14.0) / 2.0, 14.0, 14.0), pal.fg3, ICON_STROKE);
+        crate::ui::hit_with_tooltip(scene, r, "turn:details", format!("{}:{step}", turn.node_id), "Open in details", Some("i"));
+    };
     match block {
         TurnBlock::Thought { node_id, duration_ms, detail, live } => {
             let expandable = !detail.is_empty() || !narration.is_empty();
@@ -1773,7 +1789,17 @@ fn render_step(
                     let mut y = render_narration(scene, pal, measurer, turn, narration, x, top, w);
                     if !detail.is_empty() {
                         scene.set_selectable_owner(turn.node_id, (idx + 1) as u32);
-                        y = render_step_detail(scene, pal, measurer, detail, x + 18.0, y, w.min(PROSE_MAX_W) - 18.0);
+                        detail_key(scene, y, *node_id);
+                        let width = (w - key_size - 18.0).min(PROSE_MAX_W);
+                        let tm = TypeRole::Ui.metrics();
+                        let hidden = wrap_text_lines_with_breaks(measurer, detail, width.max(120.0), tm.size, false).count().saturating_sub(40);
+                        y = render_step_detail(scene, pal, measurer, detail, x + 18.0, y, width);
+                        if hidden > 0 {
+                            scene.text(x + 18.0, y, format!("{hidden} more lines"), pal.fg3, 12.0, 20.0, false, FontWeight::Regular, false, None);
+                            let h = key_size.max(20.0);
+                            hit(scene, Rect::new(x + 18.0, y, width, h), "turn:details", format!("{}:{node_id}", turn.node_id));
+                            y += h;
+                        }
                     }
                     y
                 })
@@ -1810,7 +1836,10 @@ fn render_step(
                         let mut y = render_narration(scene, pal, measurer, turn, narration, x, top, w);
                         if !step.output.is_empty() {
                             scene.set_selectable_owner(turn.node_id, (idx + 1) as u32);
-                            y = render_tool_output(scene, pal, measurer, &step.output, step.tool == "bash", x + 18.0, y, w - 18.0);
+                            detail_key(scene, y, step.node_id);
+                            let detail = format!("{}:{}", turn.node_id, step.node_id);
+                            y = render_tool_output(scene, pal, measurer, &step.output, step.tool == "bash",
+                                x + 18.0, y, w - 18.0 - key_size, Some(&detail), key_size.max(20.0));
                         }
                         y
                     })
@@ -2001,8 +2030,7 @@ fn render_work_row(
     row.bottom()
 }
 
-/// The receipt line under a finished turn, faint mono text on the prose axis. The whole line
-/// shows the detail on hover. Returns its bottom, or `y` less the gap when nothing is known.
+/// The receipt line under a finished turn. Returns its bottom, or the old position if empty.
 #[allow(clippy::too_many_arguments)]
 fn render_receipt(
     scene: &mut SceneBuilder,
@@ -2021,23 +2049,24 @@ fn render_receipt(
         return y - RECEIPT_GAP;
     }
     let tm = TypeRole::mono_meta();
+    let id = format!("turn:details:{turn_node}");
+    let color = if scene.motion(&id).hover > 0.0 { pal.fg2 } else { pal.fg3 };
     let mut x = axis_x;
     for item in &items {
         let w = measurer.measure_width(item, tm.size, true);
         if x + w > axis_x + axis_w {
             break;
         }
-        scene.text(x, y, item, pal.fg3.faded(alpha), tm.size, tm.line_height, true, FontWeight::Regular, false, None);
+        scene.text(x, y, item, color.faded(alpha), tm.size, tm.line_height, true, FontWeight::Regular, false, None);
         x += w + RECEIPT_ITEM_GAP;
     }
-    if let Some(detail) = receipt.detail.as_deref() {
-        let line = Rect::new(axis_x, y, (x - RECEIPT_ITEM_GAP - axis_x).max(0.0), tm.line_height);
-        crate::ui::inert_with_tooltip(scene, line, &format!("turn:receipt:{turn_node}"), "turn:receipt", detail);
-    }
+    let h = if narrow { 44.0 } else { tm.line_height };
+    let line = Rect::new(axis_x, y - if narrow { RECEIPT_GAP } else { 0.0 }, (x - RECEIPT_ITEM_GAP - axis_x).max(44.0), h);
+    crate::ui::hit_with_tooltip(scene, line, "turn:details", turn_node.to_string(), "Details", Some("i"));
     y + tm.line_height
 }
 
-fn tool_icon(tool: &str) -> IconId {
+pub(crate) fn tool_icon(tool: &str) -> IconId {
     match tool {
         "read" => IconId::Eye,
         "bash" | "job_start" => IconId::Terminal,
@@ -2168,6 +2197,8 @@ fn render_tool_output(
     x: f32,
     y: f32,
     w: f32,
+    detail: Option<&str>,
+    note_h: f32,
 ) -> f32 {
     const MAX_LINES: usize = 14;
     let mono_tm = TypeRole::Mono.metrics();
@@ -2175,7 +2206,7 @@ fn render_tool_output(
     let hidden = lines.len().saturating_sub(MAX_LINES);
     let shown: &[&str] = if tail { &lines[hidden..] } else { &lines[..lines.len() - hidden] };
     let note = (hidden > 0).then(|| if tail { format!("{hidden} earlier lines") } else { format!("{hidden} more lines") });
-    let note_h = if note.is_some() { 20.0 } else { 0.0 };
+    let note_h = if note.is_some() { note_h } else { 0.0 };
     let h = 12.0 + (shown.len().max(1) as f32) * 20.0 + note_h;
     let card = Rect::new(x, y + 2.0, w, h);
     scene.fill_rect(card, pal.well, R_CHIP);
@@ -2184,7 +2215,8 @@ fn render_tool_output(
     let mut ly = card.y + 6.0;
     if tail && let Some(n) = &note {
         scene.text(card.x + 12.0, ly, n, pal.fg3, 12.0, 20.0, false, FontWeight::Regular, false, None);
-        ly += 20.0;
+        if let Some(id) = detail { hit(scene, Rect::new(card.x + 12.0, ly, w - 24.0, note_h), "turn:details", id); }
+        ly += note_h;
     }
     let start = scene.selectable_len();
     for line in shown {
@@ -2198,6 +2230,7 @@ fn render_tool_output(
     scene.selectable_break(start, SpanBreak::Block);
     if !tail && let Some(n) = &note {
         scene.text(card.x + 12.0, ly, n, pal.fg3, 12.0, 20.0, false, FontWeight::Regular, false, None);
+        if let Some(id) = detail { hit(scene, Rect::new(card.x + 12.0, ly, w - 24.0, note_h), "turn:details", id); }
     }
     scene.pop_clip();
     card.bottom() + 6.0
@@ -2424,6 +2457,8 @@ fn render_stream_card(
         } => {
             let opts = DiffCardRenderOpts {
                 is_stream: true,
+                historical: false,
+                mention_read_only: false,
                 expanded: !file.preview_lines.is_empty(),
                 full_expanded: *expanded,
                 narrow,
@@ -3171,7 +3206,6 @@ mod tests {
             prefill_tok_s: Some(1_900.0),
             decode_tok_s: Some(47.3),
             cached_percent: Some(94),
-            detail: Some("18.4k in · 412 out · TTFT 0.8 s".to_owned()),
         });
         let mut fold = StreamFold::default();
         let (bare, _, _) = {
@@ -3186,10 +3220,10 @@ mod tests {
         }
         assert_eq!(with.total_h - bare.total_h, RECEIPT_GAP + TypeRole::mono_meta().line_height);
         assert_eq!(
-            frame.tooltips.get("turn:receipt:1").map(|t| t.label.as_str()),
-            Some("18.4k in · 412 out · TTFT 0.8 s")
+            frame.tooltips.get("turn:details:1").map(|t| t.label.as_str()),
+            Some("Details")
         );
-        assert!(frame.hit_regions.iter().any(|h| h.id == "turn:receipt:1" && h.cursor == CursorKind::Default));
+        assert!(frame.hit_regions.iter().any(|h| h.id == "turn:details:1" && h.cursor == CursorKind::Pointer));
 
         // The run ending starts a fade that settles.
         fold.receipt_in = Some(1_000);

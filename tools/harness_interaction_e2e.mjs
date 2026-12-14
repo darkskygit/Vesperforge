@@ -240,7 +240,15 @@ function modelServer(state) {
         { text: "Decision received." },
       ] : null;
       // Scripted turns: each step streams optional reasoning and text, then one call or the end.
-      const script = reviewing ? state.reviewScript : teamScript || fixtures || (lastUser.includes("EDITS") ? [
+      const script = reviewing ? state.reviewScript : teamScript || fixtures || (lastUser.includes("DETAIL_RUN") ? [
+        { think: Array.from({ length: 80 }, (_, i) => `Thought line ${i + 1}.`).join("\n"),
+          call: ["bash", { command: "i=1; while [ \"$i\" -le 200 ]; do printf 'check line %03d\\n' \"$i\"; i=$((i+1)); done; exit 3" }] },
+        { call: ["write", { path: "detail-notes.txt", content: "status: checked\noutput: reviewed\n" }] },
+        { text: "Inspection complete. The notes record the result." },
+      ] : lastUser.includes("DETAIL_RAW") ? [
+        { call: ["read", { path: "large-detail.txt" }] },
+        { text: "Read complete." },
+      ] : lastUser.includes("EDITS") ? [
         { think: "Write the notes, then run the check.", call: ["write", { path: "notes.txt", content: "one\ntwo\n" }] },
         { call: ["bash", { command: "echo checking; exit 3" }] },
         { text: "EDITS_DONE 写好了 `notes.txt`，检查命令失败了一次。" },
@@ -981,6 +989,191 @@ async function main() {
     check(past.length === 0, `no text runs past the right edge (${JSON.stringify(past.slice(0, 3))})`);
     await shot("tools-markdown");
 
+    // The real harness supplies both the inline detail and the full raw response.
+    const detailSession = await api("/v1/sessions", { cwd: workspace });
+    const longOutput = ("large read output " + "x".repeat(1000) + "\n").repeat(2100) + "RAW_OUTPUT_END\n";
+    await writeFile(join(workspace, "large-detail.txt"), longOutput);
+    await open(detailSession);
+    await sendPrompt("DETAIL_RUN Verify the workspace checks and update the notes");
+    const detailSnap = await waitIdle(detailSession, "turn detail fixture completed");
+    const turnId = detailSnap.nodes.find(n => n.kind === "user").id;
+    const detailSummary = detailSnap.turn_summaries.find(turn => turn.turn_node_id === turnId);
+    assert(detailSummary, "the session path supplies per-turn telemetry");
+    const canonical = await api(`/v1/sessions/${detailSession.session}/branches/${detailSession.branch}/turns/${turnId}?tip=${detailSummary.tip_node_id}`);
+    assert(canonical.files.some(f => f.diff.path === "detail-notes.txt"),
+      `expected a tracked write: ${JSON.stringify({ steps: canonical.steps.map(s => s.tool_calls.map(t =>
+        [t.tool, t.output_total_bytes, t.is_error])), files: canonical.files.map(f => f.diff.path), failure: detailSnap.failure })}`);
+    if (values.shots) {
+      await mkdir(values.shots, { recursive: true });
+      await writeFile(join(values.shots, "turn-detail-protocol.json"), JSON.stringify({
+        snapshot: { addr: detailSnap.addr, head: detailSnap.head, nodes: detailSnap.nodes, rev: detailSnap.rev,
+          branches: detailSnap.branches, turn_summaries: detailSnap.turn_summaries },
+        detail: canonical,
+      }, null, 2) + "\n");
+    }
+    const callId = tool => String(detailSnap.nodes.find(n => n.kind === "tool_call" && n.meta?.tool === tool).id);
+    const thoughtId = String(detailSnap.nodes.find(n => n.kind === "reasoning").id);
+    const openDetail = async () => {
+      await click("turn:details", String(turnId));
+      await until("turn summary and historical files", async () =>
+        (await hasText("Prefill")) && (await hit("detail:file", "detail-notes.txt"))).catch(async error => {
+        throw new Error(`${error.message}; canvas: ${JSON.stringify((await texts()).slice(-65))}, detail requests: ${
+          await evaluate(`JSON.stringify(performance.getEntriesByType("resource").filter(r => r.name.includes("/turns/"))
+            .map(r => [new URL(r.name).pathname, r.responseStatus]))`)}`);
+      });
+    };
+    const drawerWheel = async deltaY => {
+      const [x, y] = center(await hit("detail:back"));
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x, y: y + 160, deltaX: 0, deltaY });
+      await waitFrames();
+    };
+    assert(!(await hasText("check line 200")), "the collapsed stream does not paint the final command line");
+    await openDetail();
+    assert(await hit("detail:copy", String(turnId)));
+    assert(!(await hit("detail:menu")));
+    const detailBoxes = await textBoxes();
+    const stepsLabel = detailBoxes.find(box => box.text === "Steps");
+    assert(stepsLabel && detailBoxes.some(box => box.text === "3" && box.x > stepsLabel.x && box.y === stepsLabel.y));
+    const timeLabel = detailBoxes.find(box => box.text === "Time");
+    const timeValue = timeLabel && detailBoxes.find(box => box.x > timeLabel.x &&
+      Math.abs(box.y - timeLabel.y) < 1);
+    const wall = timeValue?.text.split(" · ").find(part => /^\d+\.\ds$/.test(part));
+    assert(wall && detailBoxes.some(box => box.text === wall && box.x < timeLabel.x),
+      "Time repeats the wall duration from the flow receipt");
+    await click("detail:file", "detail-notes.txt");
+    await until("historical diff", () => hasText("status: checked"));
+    await shot("turn-detail-light");
+    await click("detail:step", thoughtId);
+    await until("reasoning text", () => hasText("Thought line 2"));
+    await drawerWheel(1_600);
+    await until("full reasoning beyond the stream cap", () => hasText("Thought line 80"));
+    await drawerWheel(-100_000);
+    await click("detail:step", thoughtId);
+    await click("detail:step", callId("bash"));
+    const lines = await until("first two command lines", async () => {
+      const text = await textBoxes();
+      const a = text.find(c => c.text === "check line 001");
+      const b = text.find(c => c.text === "check line 002");
+      return a && b ? [a, b] : null;
+    });
+    const [a, b] = lines;
+    const x = a.x + 0.1, y = a.y + 10;
+    const endX = b.x + await evaluate(`__vfMeasureText(${JSON.stringify(b.text)}, 12, true, 400)`) - 0.1;
+    await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", buttons: 1, clickCount: 1, x, y });
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", button: "left", buttons: 1, x: endX, y: b.y + 10 });
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", x: endX, y: b.y + 10 });
+    await waitFrames();
+    await copyChord();
+    assert.equal(await evaluate("navigator.clipboard.readText()"), "check line 001\ncheck line 002");
+    await shot("turn-detail-selection");
+    await evaluate('document.getElementById("vf-composer").focus()');
+    await waitFrames();
+    assert.equal(await evaluate("vfObserved.client.selection_text()"), "", "input focus clears drawer selection");
+    await drawerWheel(100_000);
+    await until("last command line in Details", () => hasText("check line 200")).catch(async error => {
+      await shot("turn-detail-scroll-failure");
+      const visible = (await texts()).filter(text => text.startsWith("check line "));
+      throw new Error(`${error.message}; visible lines ${visible.at(0)} through ${visible.at(-1)}; expected last ${JSON.stringify(canonical.steps.flatMap(s =>
+        s.tool_calls).find(t => t.tool === "bash").output.split("\n").slice(-3))}`);
+    });
+    await key("Escape", "Escape", 27);
+    await until("Escape returns to session details", async () =>
+      (await hasText("Workspace")) && !(await hit("detail:back")));
+    log("PASS the real turn shows full reasoning and command output and copies selected lines");
+
+    await navigate(`/?${new URLSearchParams({ session: detailSession.session, branch: detailSession.branch, theme: "dark" })}`);
+    await openDetail();
+    await click("detail:file", "detail-notes.txt");
+    await until("reopened historical diff", () => hasText("status: checked"));
+    await shot("turn-detail-dark");
+    const rawSession = await api("/v1/sessions", { cwd: workspace });
+    await open(rawSession);
+    await sendPrompt("DETAIL_RAW Read the large test report");
+    const rawSnap = await waitIdle(rawSession, "large output recorded");
+    const rawTurn = rawSnap.nodes.find(n => n.kind === "user").id;
+    const rawCall = rawSnap.nodes.find(n => n.kind === "tool_call" && n.meta?.tool === "read").id;
+    const result = rawSnap.nodes.find(n => n.call_node_id === rawCall && n.kind === "tool_result");
+    assert(result.body_truncated && Buffer.byteLength(result.body) <= 4096);
+    const turnPath = `/v1/sessions/${rawSession.session}/turns/${rawTurn}`;
+    const detail = await api(`${turnPath}?tip=${rawSnap.head}`);
+    const read = detail.steps.flatMap(step => step.tool_calls).find(tool => tool.call_node_id === rawCall);
+    assert(read.output.startsWith(result.body) && Buffer.byteLength(read.output) === result.body_bytes);
+    const nextPage = read.output.match(/Pass offset=(\d+) to read more/);
+    assert(nextPage && !read.output_truncated);
+    await open(rawSession);
+    await click("turn:details", String(rawTurn));
+    await until("real read detail response", () => evaluate(`performance.getEntriesByType("resource").some(r =>
+      new URL(r.name).pathname === ${JSON.stringify(turnPath)} && r.responseStatus === 200)`));
+    await waitFrames();
+    await click("detail:step", String(rawCall));
+    await until("read window output", () => hit("detail:well", `${rawCall}:output`));
+    await drawerWheel(100_000);
+    await until("read window pagination hint beyond the inline preview", () => hasText(nextPage[0]));
+    assert(!(await hit("detail:raw", String(result.id))));
+    log("PASS a real read uses the 4 KiB path preview and restores the full ReadWindow with its next offset");
+
+    await open(rawSession);
+    const rawPath = `/v1/sessions/${rawSession.session}/nodes/${result.id}/raw`;
+    const shownBytes = await evaluate(`(() => {
+      const native = window.fetch;
+      window.__vfTurnDetailFetch = native;
+      const prefix = ("large read output " + "x".repeat(1000) + "\\n").repeat(2100).slice(0, 2 * 1024 * 1024);
+      const tail = "\\nRAW_OUTPUT_END\\n";
+      const totalBytes = 2_200_000;
+      const padding = ("raw continuation " + "x".repeat(990) + "\\n").repeat(110);
+      const wire = ${JSON.stringify(detail)};
+      const call = wire.steps.flatMap(step => step.tool_calls).find(tool => tool.call_node_id === ${rawCall});
+      Object.assign(call, { output: prefix, output_total_bytes: totalBytes, output_truncated: true });
+      window.__vfTurnDetailReads = [];
+      window.fetch = (input, options) => {
+        const path = new URL(typeof input === "string" ? input : input.url, location.href).pathname;
+        if (path === ${JSON.stringify(turnPath)}) {
+          window.__vfTurnDetailReads.push("detail");
+          return Promise.resolve(new Response(JSON.stringify(wire), { headers: { "content-type": "application/json" } }));
+        }
+        if (path === ${JSON.stringify(rawPath)}) {
+          window.__vfTurnDetailReads.push("raw");
+          return Promise.resolve(new Response(prefix + padding.slice(0, totalBytes - prefix.length - tail.length) + tail));
+        }
+        return native(input, options);
+      };
+      return totalBytes;
+    })()`);
+    try {
+      await click("turn:details", String(rawTurn));
+      await until("large turn detail response", () => evaluate('window.__vfTurnDetailReads.includes("detail")'));
+      await waitFrames();
+      await click("detail:step", String(rawCall));
+      await until("large output preview", () => hit("detail:well", `${rawCall}:output`));
+      await drawerWheel(100_000);
+      const raw = await until("raw expansion on a large read", () => hit("detail:raw", String(result.id)));
+      assert(!(await hasText("RAW_OUTPUT_END")));
+      await click("detail:raw", raw.payload);
+      await until("raw output returned", () => evaluate('window.__vfTurnDetailReads.includes("raw")'));
+      await drawerWheel(100_000);
+      await until("last line of raw output", () => hasText("RAW_OUTPUT_END"));
+      await shot("turn-detail-raw");
+      assert.deepEqual(await evaluate("window.__vfTurnDetailReads"), ["detail", "raw"]);
+      log(`PASS the browser renders the last line of the ${shownBytes}-byte raw response fixture`);
+    } finally {
+      await evaluate("window.fetch = window.__vfTurnDetailFetch; delete window.__vfTurnDetailFetch; delete window.__vfTurnDetailReads");
+    }
+    const detailIdle = await waitIdleFrames("turn details");
+    check(detailIdle.nextTimer === null && detailIdle.renders === 0, "turn details stay idle after the raw response");
+
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: false });
+    await open(detailSession);
+    await click("turn:details", String(turnId));
+    await until("narrow turn details", () => hit("detail:step", callId("bash")));
+    await click("detail:menu");
+    const detailHits = (await hits()).filter(h => /^(detail:(step|menu|back|copy|all)|turn:(rewind|fork))$/.test(h.action));
+    assert(detailHits.length && detailHits.every(h => h.rect.h >= 44), "narrow drawer actions have 44 px targets");
+    await click("detail:menu");
+    await shot("turn-detail-narrow");
+    log("PASS reload restores the recorded detail and the 390 px drawer actions are at least 44 px tall");
+    await key("Escape", "Escape", 27);
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
+
     // Consequences show on a folded row: changed lines open Changes, a failed command marks it red.
     const editSession = await api("/v1/sessions", { cwd: workspace });
     await open(editSession);
@@ -992,8 +1185,13 @@ async function main() {
     const editTexts = await texts();
     const pill = await hit("topbar:changes");
     const editRow = await hit("turn:toggle_work");
-    const redMarks = await evaluate(`(vfObserved.frame?.scene.commands ?? []).filter(c => c.op === "icon" && c.id === "x" &&
-      c.rect.y >= ${editRow?.rect.y ?? -1} && c.rect.y + c.rect.h <= ${(editRow?.rect.y ?? -1) + (editRow?.rect.h ?? 0)}).length`);
+    assert(editRow, "the collapsed edit turn has a work row");
+    const redMarks = await evaluate(`(() => {
+      const row = ${JSON.stringify(editRow.rect)};
+      return (vfObserved.frame?.scene.commands ?? []).filter(c => c.op === "icon" && c.id === "x" &&
+        c.rect.x >= row.x && c.rect.x + c.rect.w <= row.x + row.w &&
+        c.rect.y >= row.y && c.rect.y + c.rect.h <= row.y + row.h).length;
+    })()`);
     log(`  change pill ${JSON.stringify(pill?.payload)} red marks ${redMarks}`);
     check(editTexts.includes("3") && editTexts.includes("steps") && editTexts.includes("+2") && Boolean(pill),
       "a folded row with a file write shows +2 as a pill that opens Changes");
@@ -2034,14 +2232,14 @@ async function main() {
       "the team topbar does not use the Solo title");
     await click("topbar:details");
     const teamHitRegions = await hits();
-    check(!teamHitRegions.some(({ action }) => /^(?:tree:|branch:|map:|turn:(?:rewind|fork|edit)$|topbar:branch$)/.test(action)),
-      "team stage has no Tree, Branch, Fork or Rewind hits");
+    check(!teamHitRegions.some(({ action }) => /^(?:tree:|branch:|map:|turn:(?:rewind|fork|edit|details)$|topbar:branch$)/.test(action)),
+      "team stage has no Tree, Branch, Fork, Rewind or turn detail hits");
     await click("team:peek", createdTeam.members.find(member => !member.lead).session);
-    check(!(await hits()).some(({ action }) => action === "team:branch_member" || action.startsWith("tree:")),
-      "member preview has no Tree or Branch hits");
+    check(!(await hits()).some(({ action }) => action === "team:branch_member" || action.startsWith("tree:") || action === "turn:details"),
+      "member preview has no Tree, Branch or turn detail hits");
     const teamRequests = await evaluate("window.vfTeamRequests");
-    check(!teamRequests.some(path => /\/branches(?:\/|$)|\/tree(?:\/|$)/.test(path)),
-      "opening a team and its member preview issues no Tree or Branch requests");
+    check(!teamRequests.some(path => /\/(?:branches|tree|turns)(?:\/|$)/.test(path)),
+      "opening a team and its member preview issues no Tree, Branch or turn detail requests");
 
     check(state.consoleErrors.length === 0, `console.error ${state.consoleErrors.length}: ${JSON.stringify(state.consoleErrors.slice(0, 5))}`);
     check(state.pageErrors.length === 0, `pageerror ${state.pageErrors.length}: ${JSON.stringify(state.pageErrors.slice(0, 5))}`);

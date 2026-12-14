@@ -1,0 +1,327 @@
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Range;
+use std::sync::Arc;
+
+use serde::Serialize;
+use vf_harness_proto::tree::{Node, NodeKind, TurnDetailView, TurnStepDetail, TurnSummary, TurnToolCallDetail};
+
+use crate::app::VfWebApp;
+use crate::inspector::{ChangedFileSummary, RightStageMode};
+use crate::state::ClientState;
+
+pub(crate) struct Detail {
+    pub wire: TurnDetailView,
+    pub files: Vec<ChangedFileSummary>,
+    pub outputs: BTreeMap<i64, OutputLines>,
+}
+
+impl Detail {
+    #[cfg(any(test, target_arch = "wasm32"))]
+    fn decode(raw: &str) -> Option<Self> {
+        let wire: TurnDetailView = serde_json::from_str(raw).ok()?;
+        let diff =
+            vf_harness_proto::workspace::GitDiffView { files: wire.files.iter().map(|file| file.diff.clone()).collect(), ..Default::default() };
+        let (_, files) = super::from_git_diff_view(&diff);
+        let outputs = wire.steps.iter().flat_map(|s| &s.tool_calls).map(|t| (t.call_node_id, OutputLines::new(&t.output))).collect();
+        Some(Self { wire, files, outputs })
+    }
+}
+
+/// Indexes output once so a frame walks only the lines it paints.
+pub(crate) struct OutputLines {
+    pub ranges: Vec<Range<usize>>,
+    pub longest: Range<usize>,
+}
+
+impl OutputLines {
+    pub fn new(text: &str) -> Self {
+        let mut start = 0;
+        let mut longest = 0..0;
+        let ranges = text
+            .split_inclusive('\n')
+            .map(|line| {
+                let end = start + line.strip_suffix('\n').map_or(line, |s| s.strip_suffix('\r').unwrap_or(s)).len();
+                let range = start..end;
+                start += line.len();
+                if range.len() > longest.len() {
+                    longest = range.clone();
+                }
+                range
+            })
+            .collect();
+        Self { ranges, longest }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct TurnInspector {
+    pub scroll: f32,
+    pub scroll_x: BTreeMap<String, f32>,
+    pub expanded: BTreeSet<i64>,
+    pub files: BTreeSet<String>,
+    pub focused: Option<i64>,
+    pub locate: Option<String>,
+    pub menu: bool,
+    pub prompt_open: bool,
+    pub failed: bool,
+    pub raw_failures: BTreeSet<i64>,
+    raw: VecDeque<(i64, String, OutputLines)>,
+    pub anchor: Option<(String, f32)>,
+    pub copied_at: Option<u64>,
+    cache: VecDeque<((String, i64, i64), Arc<Detail>)>,
+    generation: u32,
+    pending: Option<Request>,
+    queued_raw: VecDeque<i64>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Request {
+    pub generation: u32,
+    session_uid: String,
+    branch_id: String,
+    turn: i64,
+    tip: i64,
+    pub node: Option<i64>,
+}
+
+impl TurnInspector {
+    pub fn reset(&mut self) {
+        let cache = std::mem::take(&mut self.cache);
+        let generation = self.generation;
+        *self = Self { cache, generation, ..Self::default() };
+    }
+
+    pub fn detail(&self, session: &str, turn: i64, tip: i64) -> Option<&Arc<Detail>> {
+        self.cache.iter().find(|((sid, id, leaf), _)| (sid.as_str(), *id, *leaf) == (session, turn, tip)).map(|(_, value)| value)
+    }
+
+    pub fn loading(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn raw(&self, node: i64) -> Option<(&str, &OutputLines)> {
+        self.raw.iter().find(|(id, _, _)| *id == node).map(|(_, text, lines)| (text.as_str(), lines))
+    }
+
+    pub fn raw_pending(&self, node: i64) -> bool {
+        self.queued_raw.contains(&node) || self.pending.as_ref().is_some_and(|req| req.node == Some(node))
+    }
+
+    pub fn request_raw(&mut self, node: i64) {
+        if self.raw(node).is_none() && !self.raw_pending(node) {
+            self.raw_failures.remove(&node);
+            self.queued_raw.push_back(node);
+        }
+    }
+}
+
+pub(crate) fn is_turn_start(node: &Node) -> bool {
+    node.kind == NodeKind::User && !node.meta.as_ref().is_some_and(|m| m["steered"] == true || m.get("job_wake").is_some())
+}
+
+pub(crate) fn turn_nodes(state: &ClientState, turn: i64) -> Vec<&Node> {
+    state
+        .active_branch_path()
+        .into_iter()
+        .skip_while(|node| node.id != turn)
+        .enumerate()
+        .take_while(|(idx, node)| *idx == 0 || !is_turn_start(node))
+        .map(|(_, node)| node)
+        .collect()
+}
+
+pub(crate) fn preview(state: &ClientState, nodes: &[&Node], live: bool) -> Option<TurnDetailView> {
+    let prompt = *nodes.first()?;
+    let tip = nodes.last()?.id;
+    let results: BTreeMap<_, _> = nodes
+        .iter()
+        .filter(|n| matches!(n.kind, NodeKind::ToolResult | NodeKind::SkippedToolResult))
+        .filter_map(|node| node.call_node_id.map(|id| (id, *node)))
+        .collect();
+    let mut steps = Vec::new();
+    for node in &nodes[1..] {
+        let mut step = TurnStepDetail {
+            step_index: steps.len() as u32 + 1,
+            gen_id: node.gen_id,
+            model: None,
+            effort: None,
+            reasoning_node_id: None,
+            reasoning: String::new(),
+            text_node_id: None,
+            text: String::new(),
+            telemetry: Default::default(),
+            tool_calls: Vec::new(),
+        };
+        match node.kind {
+            NodeKind::Reasoning => {
+                step.reasoning_node_id = Some(node.id);
+                step.reasoning.clone_from(&node.body);
+            }
+            NodeKind::Assistant => {
+                step.text_node_id = Some(node.id);
+                step.text.clone_from(&node.body);
+            }
+            NodeKind::ToolCall => {
+                let exec = state.execs.get(&node.id);
+                let result = results.get(&node.id);
+                let output = if let Some(result) = result {
+                    result.body.clone()
+                } else {
+                    state.live_output.get(&node.id).map(|tail| tail.lines().collect::<Vec<_>>().join("\n")).unwrap_or_default()
+                };
+                let meta = node.meta.as_ref();
+                step.tool_calls.push(TurnToolCallDetail {
+                    call_node_id: node.id,
+                    result_node_id: result.map(|r| r.id),
+                    call_id: node.call_id.clone(),
+                    tool: exec
+                        .map(|e| e.tool_name.clone())
+                        .or_else(|| meta?.get("tool")?.as_str().map(str::to_owned))
+                        .unwrap_or_else(|| "tool".to_owned()),
+                    args: exec
+                        .and_then(|e| e.record.final_args.clone())
+                        .or_else(|| meta?.get("args").cloned())
+                        .or_else(|| serde_json::from_str(&node.body).ok())
+                        .unwrap_or_default(),
+                    output_total_bytes: result.and_then(|r| r.body_bytes).unwrap_or(output.len() as u64),
+                    output_truncated: result.is_some_and(|r| r.body_truncated),
+                    output,
+                    is_error: exec.is_some_and(|e| e.is_error),
+                    exit_code: None,
+                    duration_ms: exec.and_then(|e| e.duration_ms),
+                    approval_source: None,
+                    changed_file: None,
+                });
+            }
+            _ => continue,
+        }
+        steps.push(step);
+    }
+    if live && let Some(run) = state.active_branch_id().and_then(|id| state.active_runs.get(id)) {
+        steps.push(TurnStepDetail {
+            step_index: steps.len() as u32 + 1,
+            gen_id: None,
+            model: None,
+            effort: None,
+            reasoning_node_id: Some(i64::MAX - 1),
+            reasoning: run.streaming_reasoning.clone(),
+            text_node_id: Some(i64::MAX),
+            text: run.streaming_text.clone(),
+            telemetry: Default::default(),
+            tool_calls: Vec::new(),
+        });
+    }
+    Some(TurnDetailView {
+        turn_node_id: prompt.id,
+        tip_node_id: tip,
+        branch_id: state.active_branch_id().map(str::to_owned),
+        prompt: prompt.body.clone(),
+        created_ms: prompt.created_ms,
+        bookmark_label: None,
+        summary: state.turn_summaries.get(&prompt.id).cloned().unwrap_or(TurnSummary {
+            turn_node_id: prompt.id,
+            tip_node_id: tip,
+            ..Default::default()
+        }),
+        steps,
+        files: Vec::new(),
+    })
+}
+
+impl VfWebApp {
+    pub(crate) fn turn_detail_target(&self) -> Option<(i64, bool)> {
+        if self.address_loading || self.team.is_some() {
+            return None;
+        }
+        let RightStageMode::TurnDetail { turn } = self.right_stage else { return None };
+        let live = self.run_busy() && self.state.active_branch_path().iter().rev().find(|n| is_turn_start(n)).is_some_and(|n| n.id == turn);
+        Some((turn, live))
+    }
+
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn take_turn_detail_request(&mut self) -> Option<Request> {
+        let (turn, live) = self.turn_detail_target()?;
+        let session = &self.state.session.as_ref()?.uid;
+        let branch = self.state.active_branch_id()?;
+        let tip = turn_nodes(&self.state, turn).last()?.id;
+        let ui = &mut self.turn_detail;
+        if ui.pending.is_some() || ui.failed || live {
+            return None;
+        }
+        let node = ui.queued_raw.pop_front();
+        if node.is_none() && ui.detail(session, turn, tip).is_some() {
+            return None;
+        }
+        ui.generation = ui.generation.wrapping_add(1);
+        let request = || Request { generation: ui.generation, session_uid: session.clone(), branch_id: branch.to_owned(), turn, tip, node };
+        ui.pending = Some(request());
+        Some(request())
+    }
+
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn turn_detail_is_current(&self, generation: u32) -> bool {
+        self.turn_detail.pending.as_ref().is_some_and(|req| {
+            req.generation == generation
+                && self.turn_detail_target() == Some((req.turn, false))
+                && self.state.session.as_ref().is_some_and(|s| s.uid == req.session_uid)
+                && self.state.active_branch_id() == Some(req.branch_id.as_str())
+                && turn_nodes(&self.state, req.turn).last().is_some_and(|n| n.id == req.tip)
+        })
+    }
+
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn fail_turn_detail_request(&mut self) {
+        if let Some(generation) = self.turn_detail.pending.as_ref().map(|req| req.generation) {
+            self.finish_turn_detail_request(generation, false, String::new());
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn discard_turn_detail_request(&mut self, generation: u32) -> bool {
+        self.turn_detail.pending.take_if(|req| req.generation == generation).is_some()
+    }
+
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn finish_turn_detail_request(&mut self, generation: u32, ok: bool, mut body: String) {
+        let current = self.turn_detail_is_current(generation);
+        let ui = &mut self.turn_detail;
+        let Some(req) = ui.pending.take_if(|req| req.generation == generation) else { return };
+        if !current {
+            return;
+        }
+        if ok
+            && ui.scroll > 0.0
+            && let Some(draw) = &self.right_stage_metrics.turn_draw
+        {
+            ui.anchor = draw
+                .positions
+                .iter()
+                .min_by(|(_, a), (_, b)| (*a - ui.scroll).abs().total_cmp(&(*b - ui.scroll).abs()))
+                .map(|(id, y)| (id.clone(), y - ui.scroll));
+        }
+        if let Some(node) = req.node {
+            if ok {
+                body.truncate(body.floor_char_boundary(4 * 1024 * 1024));
+                body.shrink_to_fit();
+                if ui.raw.len() == 2 {
+                    ui.raw.pop_front();
+                }
+                let lines = OutputLines::new(&body);
+                ui.raw.push_back((node, body, lines));
+            } else {
+                ui.raw_failures.insert(node);
+            }
+        } else if ok
+            && let Some(detail) = Detail::decode(&body)
+            && detail.wire.turn_node_id == req.turn
+            && detail.wire.tip_node_id == req.tip
+        {
+            ui.cache.push_back(((req.session_uid, req.turn, req.tip), Arc::new(detail)));
+            if ui.cache.len() > 4 {
+                ui.cache.pop_front();
+            }
+        } else {
+            ui.failed = true;
+        }
+    }
+}

@@ -73,6 +73,12 @@ pub fn render_workbench_frame(
     };
     let left_w = if rail_open { RAIL_WIDTH } else { 0.0 };
 
+    if app.turn_detail_target().is_none() {
+        app.detail_selection_bounds = Rect::default();
+        app.detail_selection.set_spans(Vec::new());
+    } else if app.detail_selection.is_dragging() {
+        app.scroll_text_selection();
+    }
     let active_right = {
         #[cfg(feature = "visual-fixture")]
         if app.demo.active && !has_team {
@@ -459,6 +465,7 @@ pub fn render_workbench_frame(
             flash_line,
             worktree_active: worktree_active && !has_team,
             has_team,
+            turn_app: app.turn_detail_target().map(|_| &*app),
             team_state: app.team.as_ref(),
             wall_ms: app.job_wall_ms() as i64,
             clock_offset_ms: app.state.clock_offset_ms,
@@ -491,6 +498,7 @@ pub fn render_workbench_frame(
             &diff_state,
         );
         app.right_stage_metrics = right_metrics;
+        app.settle_turn_detail_draw(&mut scene, &pal);
         app.settle_review_scroll();
     } else if !narrow {
         app.right_stage_metrics = crate::inspector::RightStageMetrics::default();
@@ -531,11 +539,9 @@ pub fn render_workbench_frame(
         && !app.address_loading
         && !app.processes.open
         && !(narrow && (app.panels.drawer_left_open || right_drawer_open));
-    let selection_scrolled = selection_enabled && app.scroll_text_selection();
+    let selection_scrolled = selection_enabled && !app.detail_selection.is_dragging() && app.scroll_text_selection();
     app.selection_bounds = Rect::default();
-    if !selection_enabled {
-        app.selection.set_spans(Vec::new());
-    }
+    if !selection_enabled { app.selection.set_spans(Vec::new()); }
 
     if demo_deck_showcase {
         #[cfg(feature = "visual-fixture")]
@@ -764,6 +770,7 @@ pub fn render_workbench_frame(
         } else {
             app.transcript_scroll.scroll_y
         };
+        app.fold.inspected_turn = app.turn_detail_target().map(|(turn, _)| turn);
         app.fold.waiting_job = matches!(draw_pulse, PulseState::WaitingJob { .. });
         app.fold.has_draft = !draft_text.trim().is_empty();
         // The approval split menu flips up from the card top while a card shows.
@@ -1011,6 +1018,7 @@ pub fn render_workbench_frame(
             flash_line,
             worktree_active: worktree_active && !has_team,
             has_team,
+            turn_app: app.turn_detail_target().map(|_| &*app),
             team_state: app.team.as_ref(),
             wall_ms: app.job_wall_ms() as i64,
             clock_offset_ms: app.state.clock_offset_ms,
@@ -1043,6 +1051,7 @@ pub fn render_workbench_frame(
                 false,
                 &diff_state,
             );
+            app.settle_turn_detail_draw(&mut scene, &pal);
             app.settle_review_scroll();
         } else {
             scene.with_hits_inert(|scene| {

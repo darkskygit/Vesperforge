@@ -150,6 +150,23 @@ impl WasmClient {
             .map_err(|err| JsValue::from_str(&format!("serialize frame: {err}")))
     }
 
+    pub fn take_turn_detail_request(&mut self) -> Option<String> {
+        let request = self.app.take_turn_detail_request()?;
+        serde_json::to_string(&request).ok()
+    }
+
+    pub fn turn_detail_is_current(&self, generation: u32) -> bool {
+        self.app.turn_detail_is_current(generation)
+    }
+
+    pub fn discard_turn_detail_request(&mut self, generation: u32) -> bool {
+        self.app.discard_turn_detail_request(generation)
+    }
+
+    pub fn finish_turn_detail_request(&mut self, generation: u32, ok: bool, body: String) {
+        self.app.finish_turn_detail_request(generation, ok, body);
+    }
+
     pub fn set_connection_connected(&mut self) {
         self.app.state.connection = crate::state::ConnectionStatus::Connected;
     }
@@ -159,6 +176,7 @@ impl WasmClient {
     }
 
     pub fn set_connection_error(&mut self, message: &str) {
+        self.app.fail_turn_detail_request();
         self.app.state.connection = crate::state::ConnectionStatus::LoadError {
             message: message.to_owned(),
         };
@@ -562,7 +580,11 @@ impl WasmClient {
 
     /// Returns the active canvas text selection for `Cmd+C` clipboard copy.
     pub fn selection_text(&self) -> String {
-        self.app.selection.selected_text()
+        if self.app.detail_selection.has_selection() {
+            self.app.detail_selection.selected_text()
+        } else {
+            self.app.selection.selected_text()
+        }
     }
 
     /// Loads a deterministic 2026 visual-fixture state (`empty`, `active`,

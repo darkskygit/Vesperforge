@@ -645,6 +645,8 @@ Below 900 px the Right Stage opens as a full-height overlay drawer (`min(viewpor
 
 In `Changes`, reverting a file or a single hunk executes directly against the workspace baseline and shows a 6 s `Reverted` toast with `Undo` (`Mod+Z` triggers it while visible; conflicts show `File changed on disk. Nothing reverted.` and stale restores show `File changed on disk. Nothing restored.`). Hovering a hunk or focusing a line reveals a 20 by 20 revert key on its first line; hovering a revert key draws a 2 px `accent` range bar down the affected lines (extending through `+N lines` when the hunk continues into folded lines). While a run holds a write lease, revert keys render at 40 percent opacity with a `Running` tooltip. When the kernel cannot record an undo snapshot, it returns `needs_confirm` and opens the 3-line Ring 0 `Revert <path>?` dialog (section 13).
 
+A solo turn opens under `Details` from its receipt, prompt actions or an expanded step. The drawer shows the turn's wall time, measured usage, full step text, tool results and historical diffs. Reasoning and reply headers show generation measurements on hover. Use `Show all` to fetch a large stored result and drag to select text in the drawer. A standalone read-only member session offers the same inspection and copy actions. Team and its member preview stay on their own tabs.
+
 ### 9.9 Copy, export and away notices
 
 `Copy as Markdown` and `Export Markdown` sit in the Rail row menu between `Rename` and `Archive`, and in `Mod+K` for the open session. Both write the conversation of the branch as Markdown: the title as a heading, then each turn with its prompt as a quote and its reply text. Copy puts it on the clipboard. Export saves a `.md` file named after the title with no dialog. A session that is not open is read from its `main` branch snapshot first.
@@ -857,7 +859,7 @@ For a container, SSH or VM backend, `runner_crashed` means the provider could no
 
 | Key | Action | Reserved |
 |---|---|---|
-| `Esc` | Close the top popover, drop an edit, exit `Other` back to the question card, skip a focused question card, drop the `/btw` card, stop the run on the active branch or choose the safe answer in a security dialog | Yes |
+| `Esc` | Close the top popover, return from turn details to session details, drop an edit, exit `Other` back to the question card, skip a focused question card, drop the `/btw` card, stop the run on the active branch or choose the safe answer in a security dialog | Yes |
 | `Esc` `Esc` | Rewind the last turn: within 400 ms, no run, empty draft, and not within 1000 ms of an `Esc` that stopped a run | No |
 | `↵`, `⌥↵` | In the composer: send, or steer a running turn. Queue the draft while a run works. On a focused question card: confirm the cursor option or submit selected options | No |
 | `Tab` | Move focus between the composer and a pending Plan or Question card, or drill down into the selected directory with `/` in the Launchpad workspace path editor | No |
@@ -874,11 +876,14 @@ For a container, SSH or VM backend, `runner_crashed` means the provider could no
 | `Mod+Shift+T` | Focus the tree | No |
 | `Mod+B` | Toggle the Run Rail or its narrow drawer. | No |
 | `Mod+Alt+B` | Toggle Right Stage | No |
-| `Mod+Up`, `Mod+Down` | Previous or next user turn | No |
+| `Mod+Up`, `Mod+Down` | Previous or next user turn. Follow that turn in the open Details drawer | No |
 | `End` | Jump to latest | No |
 | `Mod+Z` | Undo the visible `Reverted` or rewind `Undo` toast, or the last head move | No |
 | `z` | Rewind to before the focused prompt, roll back files to before the focused step, or in `Changes` revert the focused hunk or file | No |
 | `r` | Toggle Raw on the focused tool card, or in `Changes` review the changes | Yes, host owned |
+| `i` | Open Details for the focused prompt or step outside text input | Yes, host owned |
+| `j`, `k` | In turn details, focus the next or previous step | No |
+| `↵`, `e`, `c` | In turn details, toggle the focused step, toggle all steps, or copy the focused step output | No |
 | `n`, `p` | In `Changes`: focus the next or previous review finding | No |
 | `↵`, `⌫` | In `Changes` on a focused finding: steer it into the Deck, or dismiss it | No |
 

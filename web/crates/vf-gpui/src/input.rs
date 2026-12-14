@@ -452,6 +452,9 @@ fn reserved_source_name(chord: &KeyChord) -> Option<&'static str> {
     if !chord.mod_primary && !chord.ctrl && !chord.alt && !chord.shift && chord.key == "r" {
         return Some("host.reserved:tool_raw_toggle");
     }
+    if !chord.mod_primary && !chord.ctrl && !chord.alt && !chord.shift && chord.key == "i" {
+        return Some("host.reserved:turn_details");
+    }
     None
 }
 

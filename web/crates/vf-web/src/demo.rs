@@ -2823,7 +2823,6 @@ fn demo_receipt(duration_ms: u64, prefill: Option<f64>, decode: Option<f64>, cac
         prefill_tok_s: prefill,
         decode_tok_s: decode,
         cached_percent: cached,
-        detail: Some("18.4k in · 412 out · TTFT 0.8 s".to_owned()),
     }
 }
 

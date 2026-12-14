@@ -14,6 +14,21 @@ use crate::stream::{
 use super::changes::edit_counts;
 use super::{exec_changed_path, exec_command_str};
 
+pub(crate) fn prompt_attachments(node: &vf_harness_proto::tree::Node) -> Vec<StreamAttachment> {
+    node
+        .blobs
+        .iter()
+        .map(|b| StreamAttachment {
+        // The kernel names slots by position, which says nothing a person needs.
+        name: if b.slot.starts_with("attachment:") { String::new() } else { b.slot.clone() },
+        content_hash: b.content_hash.clone(),
+        mime: b.mime.clone(),
+        size: b.image_size,
+        byte_len: b.byte_len,
+    })
+    .collect()
+}
+
 /// Projects `ClientState` active branch nodes into 2026 `StreamTurn`s. Each turn keeps its
 /// reasoning, text and tool calls in path order, so a reply reads the way the run went.
 pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> {
@@ -55,18 +70,7 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
                 let (sib_idx, sibs) = state
                     .inline_fork_info(node.id)
                     .map_or((1, 1), |(pos, total, _)| (pos.max(1), total.max(1)));
-                let attachments = node
-                    .blobs
-                    .iter()
-                    .map(|b| StreamAttachment {
-                        // The kernel names slots by position, which says nothing a person needs.
-                        name: if b.slot.starts_with("attachment:") { String::new() } else { b.slot.clone() },
-                        content_hash: b.content_hash.clone(),
-                        mime: b.mime.clone(),
-                        size: b.image_size,
-                        byte_len: b.byte_len,
-                    })
-                    .collect();
+                let attachments = prompt_attachments(node);
                 let mut blocks = Vec::new();
                 if hide_prompt && let Some(plan) = &last_plan {
                     // The implement turn's proxy Plan row becomes the single record for this plan;
@@ -268,8 +272,7 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
         turns.push(last);
     }
 
-    // Cache reuse and token counts are known for the latest model call only, so only the last
-    // turn shows them.
+    // Older snapshots can supply only the latest call's cache usage.
     let usage = state.usage_detail.as_ref();
     let cached = usage.and_then(|u| {
         let read = u.cache_read_tokens?;
@@ -283,24 +286,18 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
             continue;
         }
         let last = Some(turn.node_id) == last_id;
-        let duration_ms = turn
-            .ends_ms
-            .iter()
-            .copied()
-            .max()
-            .filter(|&end| turn.start_ms > 0 && end > turn.start_ms)
-            .map(|end| (end - turn.start_ms) as u64);
-        let tokens = if last {
-            usage.map(|u| {
-                let prompt = crate::state::prompt_token_total(u.input_tokens, u.cache_read_tokens, u.cache_write_tokens);
-                ((prompt > 0).then_some(prompt), u.output_tokens)
-            })
-        } else {
-            None
-        };
-        turn.receipt = timing.receipt(turn.node_id, duration_ms, if last { cached } else { None }, tokens.unwrap_or_default());
+        let duration_ms = turn_wall_ms(turn.start_ms, turn.ends_ms.iter().copied());
+        let summary = state.turn_summaries.get(&turn.node_id);
+        let cache = summary.filter(|s| s.prompt_tokens > 0).map(|s| {
+            (s.cache_read as f64 * 100.0 / s.prompt_tokens as f64).round() as u8
+        }).or(if last { cached } else { None });
+        turn.receipt = timing.receipt(turn.node_id, duration_ms, cache, summary);
     }
     turns
+}
+
+pub(crate) fn turn_wall_ms(start: i64, ends: impl Iterator<Item = i64>) -> Option<u64> {
+    ends.max().filter(|&end| start > 0 && end > start).map(|end| (end - start) as u64)
 }
 
 /// Prefill or decode rate of a turn over its model calls, weighted by tokens. A call that
@@ -371,8 +368,7 @@ impl RateSum {
     }
 }
 
-/// What the model calls of each turn measured: the first reply's time to first token, the
-/// prefill and decode rates and the decoded tokens.
+/// Rates from node metadata when a snapshot predates per-turn summaries.
 #[derive(Default)]
 struct TurnTiming {
     turns: std::collections::BTreeMap<i64, TurnRates>,
@@ -380,52 +376,31 @@ struct TurnTiming {
 
 #[derive(Default)]
 struct TurnRates {
-    ttft_ms: Option<u64>,
     prefill: RateSum,
     decode: RateSum,
-    /// Decoded tokens over the turn's calls.
-    out_tokens: u64,
 }
 
 impl TurnTiming {
     fn note(&mut self, turn: i64, meta: Option<&serde_json::Value>) {
         let Some(meta) = meta else { return };
         let entry = self.turns.entry(turn).or_default();
-        if entry.ttft_ms.is_none() {
-            entry.ttft_ms = meta.get("ttft_ms").and_then(serde_json::Value::as_u64);
-        }
         entry.prefill.note(meta, &PREFILL_KEYS);
         entry.decode.note(meta, &DECODE_KEYS);
-        entry.out_tokens += meta.get("decode_tokens").and_then(serde_json::Value::as_u64).unwrap_or(0);
     }
 
-    /// The turn's receipt with its hover detail `18.4k in · 412 out · TTFT 0.8 s`. `None` when
-    /// nothing is known.
     fn receipt(
         &self,
         turn: i64,
         duration_ms: Option<u64>,
         cached_percent: Option<u8>,
-        (input, output): (Option<u64>, Option<u64>),
+        summary: Option<&vf_harness_proto::tree::TurnSummary>,
     ) -> Option<crate::stream::TurnReceipt> {
         let rates = self.turns.get(&turn);
-        let decoded = rates.map(|r| r.out_tokens).filter(|&t| t > 0);
-        let mut detail = Vec::new();
-        if let Some(input) = input {
-            detail.push(format!("{} in", crate::composer::format_tokens(input)));
-        }
-        if let Some(out) = decoded.or(output) {
-            detail.push(format!("{out} out"));
-        }
-        if let Some(ms) = rates.and_then(|r| r.ttft_ms) {
-            detail.push(format!("TTFT {:.1} s", ms as f64 / 1000.0));
-        }
         let receipt = crate::stream::TurnReceipt {
             duration_ms,
-            prefill_tok_s: rates.and_then(|r| r.prefill.rate()),
-            decode_tok_s: rates.and_then(|r| r.decode.rate()),
+            prefill_tok_s: summary.and_then(|s| s.prefill_tok_s).or_else(|| rates?.prefill.rate()),
+            decode_tok_s: summary.and_then(|s| s.decode_tok_s).or_else(|| rates?.decode.rate()),
             cached_percent: cached_percent.filter(|&p| p > 0),
-            detail: (!detail.is_empty()).then(|| detail.join(" · ")),
         };
         (!receipt.items(false).is_empty()).then_some(receipt)
     }
@@ -745,26 +720,25 @@ mod tests {
         // A one token reply measures no rate.
         timing.note(4, Some(&serde_json::json!({"prefill_tokens": 1, "prefill_ms": 1, "decode_tokens": 1, "decode_ms": 1})));
 
-        let first = timing.receipt(1, Some(12_400), Some(94), (Some(18_400), Some(7))).unwrap_or_default();
+        let first = timing.receipt(1, Some(12_400), Some(94), None).unwrap_or_default();
         assert_eq!(first.prefill_tok_s.map(|r| r.round()), Some(1333.0));
         assert_eq!(first.decode_tok_s.map(|r| (r * 100.0).round() / 100.0), Some(49.75));
-        assert_eq!(first.detail.as_deref(), Some("18k in · 400 out · TTFT 0.8 s"), "the turn's decoded tokens win over the last call's usage");
         assert_eq!(
             first.items(false),
             ["12.4s", "prefill 1.3k tok/s", "decode 49.8 tok/s", "cached 94%"].map(str::to_owned)
         );
 
-        let second = timing.receipt(2, None, Some(0), (None, None)).unwrap_or_default();
+        let second = timing.receipt(2, None, Some(0), None).unwrap_or_default();
         assert_eq!((second.prefill_tok_s, second.decode_tok_s), (Some(1500.0), Some(47.3)));
         assert_eq!(second.items(false), ["prefill 1.5k tok/s", "decode 47.3 tok/s"].map(str::to_owned));
 
-        let third = timing.receipt(3, None, None, (None, None)).unwrap_or_default();
+        let third = timing.receipt(3, None, None, None).unwrap_or_default();
         assert_eq!(third.prefill_tok_s.map(|r| r.round()), Some(12800.0));
         assert_eq!(third.decode_tok_s.map(|r| r.round()), Some(100.0));
 
-        let one = timing.receipt(4, None, None, (None, None));
+        let one = timing.receipt(4, None, None, None);
         assert_eq!(one.as_ref().map(|r| (r.prefill_tok_s, r.decode_tok_s)), None, "{one:?}");
 
-        assert_eq!(timing.receipt(5, None, None, (None, None)), None, "a turn without figures has no line");
+        assert_eq!(timing.receipt(5, None, None, None), None, "a turn without figures has no line");
     }
 }
