@@ -203,14 +203,13 @@ recalculation of some of those values.
 
 ### Apple M5 Ultra (256 GiB): language models
 
-DeepSeek-V4.1-Flash v0.0.35 covers `8K` to `200K` at `W=1` and `8K` to
-`128K` at `W=4`. The four-stream `200K` row retains v0.0.22.
+DeepSeek-V4.1-Flash v0.0.49 covers `8K` to `200K` at `W=1` and `W=4`.
 
-Qwen3.8-Flash-Next v0.0.32 cuts prompts at natural conversation boundaries
+Qwen3.8-Flash-Next v0.0.49 cuts prompts at natural conversation boundaries
 within the native 262,144-token context. It covers `8K` to `256K` at `W=1`
-and `8K` to `128K` at `W=4`. The other five points retain v0.0.14 and
-fixed-length prompts. The retained `512K` and `1M` points use 4× YaRN, with
-998,000 tokens per stream at `1M`.
+and `W=4`. The other four points retain v0.0.14 and fixed-length prompts.
+The retained `512K` and `1M` points use 4× YaRN, with 998,000 tokens per
+stream at `1M`.
 
 <!-- benchmarks:m5-ultra-text -->
 | Model | Format | Ctx | W | Runtime | Prefill tok/s | TG tok/s | E2E s | TTFT s | Memory GiB |

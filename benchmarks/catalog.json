@@ -293,9 +293,6 @@
             "512K",
             "1M"
           ],
-          "fixedInputTokens": {
-            "1M": 998000
-          },
           "streamTargets": {
             "1": "1M",
             "4": "1M"

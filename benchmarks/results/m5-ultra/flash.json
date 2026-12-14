@@ -9,29 +9,29 @@
         "1": {
           "8K": {
             "metrics": {
-              "prefill": 5225.033580491981,
-              "decode": 148.84548049931175,
-              "memory": 104.39962381124496,
-              "tg_active": 149.76392329516847,
-              "e2e": 2.311597667,
-              "ttft_min": 1.458363833,
-              "ttft_max": 1.458363833
+              "prefill": 5328.64714912724,
+              "decode": 184.34464028844855,
+              "memory": 104.48701103031635,
+              "tg_active": 185.74016422905464,
+              "e2e": 2.210326292,
+              "ttft_min": 1.521399292,
+              "ttft_max": 1.521399292
             },
             "status": "ok",
-            "engineVersion": "0.0.42",
+            "engineVersion": "0.0.49",
             "checkpoint": "Jundot/Qwen3.8-Flash-Next-oQ4e-mtp",
             "provenance": {
               "source": "measured",
-              "releaseTag": "v0.0.42",
-              "tarballSha256": "3d348bac0194205c4ed0ba8e175ad32db338f96986fc10394f9b61c694b9133e",
-              "binarySha256": "63ab4e55ba3be47dc92bcb696aaf4d61c6f59437a20a9fbeb88671ef12435938",
+              "releaseTag": "v0.0.49",
+              "tarballSha256": "f813147077148ae4b78175c5bf8504f5b7509690bb68ca908370d9c8638cf11f",
+              "binarySha256": "aede4cedd97e387f6b9e8c8eb6d0c305b5faccb43f886d4d05ca87906cf3f887",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 14.74166554119438,
-              "measuredAt": "2026-12-13T13:35:30.528218Z",
-              "cellDigest": "5562abf9ee1533d51e5d140348ae719bfc71373408680724b9e38b6080e1a1e8",
+              "wallSeconds": 14.844209459144622,
+              "measuredAt": "2026-12-14T12:30:43.053345Z",
+              "cellDigest": "7a5a70b3ca0da64c53ca84a75de645332ed942bcb59605eaf2d7dfcd99d8a1d3",
               "inputTokens": [
-                7620
+                8107
               ],
               "outputTokens": [
                 128
@@ -40,29 +40,29 @@
           },
           "32K": {
             "metrics": {
-              "prefill": 5087.440985569279,
-              "decode": 132.6530657116294,
-              "memory": 108.69541548192501,
-              "tg_active": 134.70961115303845,
-              "e2e": 6.9206970000000005,
-              "ttft_min": 5.963312417,
-              "ttft_max": 5.963312417
+              "prefill": 5074.040782462293,
+              "decode": 148.76455871761604,
+              "memory": 109.61756518483162,
+              "tg_active": 150.4104308643701,
+              "e2e": 7.227513500000001,
+              "ttft_min": 6.373815542,
+              "ttft_max": 6.373815542
             },
             "status": "ok",
-            "engineVersion": "0.0.42",
+            "engineVersion": "0.0.49",
             "checkpoint": "Jundot/Qwen3.8-Flash-Next-oQ4e-mtp",
             "provenance": {
               "source": "measured",
-              "releaseTag": "v0.0.42",
-              "tarballSha256": "3d348bac0194205c4ed0ba8e175ad32db338f96986fc10394f9b61c694b9133e",
-              "binarySha256": "63ab4e55ba3be47dc92bcb696aaf4d61c6f59437a20a9fbeb88671ef12435938",
+              "releaseTag": "v0.0.49",
+              "tarballSha256": "f813147077148ae4b78175c5bf8504f5b7509690bb68ca908370d9c8638cf11f",
+              "binarySha256": "aede4cedd97e387f6b9e8c8eb6d0c305b5faccb43f886d4d05ca87906cf3f887",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 19.34034666698426,
-              "measuredAt": "2026-12-13T13:23:46.646101Z",
-              "cellDigest": "f95834309a4beced94129b0030a54c092b87e84ba2dfff89caa120e29487a3e8",
+              "wallSeconds": 19.961252291919664,
+              "measuredAt": "2026-12-14T12:31:03.082318Z",
+              "cellDigest": "5cf4e86f44012f6d45666fa2f4f317107513895be6d5d86edd76317dac9b3d29",
               "inputTokens": [
-                30338
+                32341
               ],
               "outputTokens": [
                 128
@@ -71,29 +71,29 @@
           },
           "64K": {
             "metrics": {
-              "prefill": 5185.684457184009,
-              "decode": 134.47898130583337,
-              "memory": 110.36826702207327,
-              "tg_active": 136.42423733797182,
-              "e2e": 13.655725834,
-              "ttft_min": 12.711340334,
-              "ttft_max": 12.711340334
+              "prefill": 5168.661444922694,
+              "decode": 126.23533476156578,
+              "memory": 110.96815118938684,
+              "tg_active": 128.22569350422086,
+              "e2e": 13.215021166,
+              "ttft_min": 12.208963707999999,
+              "ttft_max": 12.208963707999999
             },
             "status": "ok",
-            "engineVersion": "0.0.42",
+            "engineVersion": "0.0.49",
             "checkpoint": "Jundot/Qwen3.8-Flash-Next-oQ4e-mtp",
             "provenance": {
               "source": "measured",
-              "releaseTag": "v0.0.42",
-              "tarballSha256": "3d348bac0194205c4ed0ba8e175ad32db338f96986fc10394f9b61c694b9133e",
-              "binarySha256": "63ab4e55ba3be47dc92bcb696aaf4d61c6f59437a20a9fbeb88671ef12435938",
+              "releaseTag": "v0.0.49",
+              "tarballSha256": "f813147077148ae4b78175c5bf8504f5b7509690bb68ca908370d9c8638cf11f",
+              "binarySha256": "aede4cedd97e387f6b9e8c8eb6d0c305b5faccb43f886d4d05ca87906cf3f887",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 26.18406462506391,
-              "measuredAt": "2026-12-13T13:24:12.886262Z",
-              "cellDigest": "6c9ea230dc037140d51f40659415157d7cfba0724575b77b77493a39099014c3",
+              "wallSeconds": 26.009885458974168,
+              "measuredAt": "2026-12-14T12:31:29.172538Z",
+              "cellDigest": "b328c8355e1b443c7df3dcfe641198cb5dc3fb1c46e74ebba800c492196fdde0",
               "inputTokens": [
-                65917
+                63104
               ],
               "outputTokens": [
                 128
@@ -102,29 +102,29 @@
           },
           "128K": {
             "metrics": {
-              "prefill": 5121.240119587949,
-              "decode": 142.9878665788096,
-              "memory": 113.64753349125385,
-              "tg_active": 144.9931959944842,
-              "e2e": 26.475739667000003,
-              "ttft_min": 25.587552417,
-              "ttft_max": 25.587552417
+              "prefill": 5102.526506424776,
+              "decode": 134.151097579704,
+              "memory": 113.17710504680872,
+              "tg_active": 135.53176412707447,
+              "e2e": 26.539701375,
+              "ttft_min": 25.593007667,
+              "ttft_max": 25.593007667
             },
             "status": "ok",
-            "engineVersion": "0.0.42",
+            "engineVersion": "0.0.49",
             "checkpoint": "Jundot/Qwen3.8-Flash-Next-oQ4e-mtp",
             "provenance": {
               "source": "measured",
-              "releaseTag": "v0.0.42",
-              "tarballSha256": "3d348bac0194205c4ed0ba8e175ad32db338f96986fc10394f9b61c694b9133e",
-              "binarySha256": "63ab4e55ba3be47dc92bcb696aaf4d61c6f59437a20a9fbeb88671ef12435938",
+              "releaseTag": "v0.0.49",
+              "tarballSha256": "f813147077148ae4b78175c5bf8504f5b7509690bb68ca908370d9c8638cf11f",
+              "binarySha256": "aede4cedd97e387f6b9e8c8eb6d0c305b5faccb43f886d4d05ca87906cf3f887",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 39.057211166014895,
-              "measuredAt": "2026-12-13T13:24:52.007454Z",
-              "cellDigest": "83437cc1176c9c8bf56cc182304ed759b8cd597ea1ae065f40493be2b733c07e",
+              "wallSeconds": 39.25489616720006,
+              "measuredAt": "2026-12-14T12:32:08.501969Z",
+              "cellDigest": "62b8a1831a4b9937fd8a3e0cb965f7e74ea0b9ae6734d46294b2d7d4bba837a4",
               "inputTokens": [
-                131040
+                130589
               ],
               "outputTokens": [
                 128
@@ -133,29 +133,29 @@
           },
           "256K": {
             "metrics": {
-              "prefill": 5017.199139962819,
-              "decode": 123.84946576840554,
-              "memory": 116.26902396976948,
-              "tg_active": 125.78191759588422,
-              "e2e": 52.781805416,
-              "ttft_min": 51.756367,
-              "ttft_max": 51.756367
+              "prefill": 5002.355372287643,
+              "decode": 123.54765644026467,
+              "memory": 116.89048408716917,
+              "tg_active": 125.08863058887765,
+              "e2e": 53.382280625,
+              "ttft_min": 52.354337209,
+              "ttft_max": 52.354337209
             },
             "status": "ok",
-            "engineVersion": "0.0.42",
+            "engineVersion": "0.0.49",
             "checkpoint": "Jundot/Qwen3.8-Flash-Next-oQ4e-mtp",
             "provenance": {
               "source": "measured",
-              "releaseTag": "v0.0.42",
-              "tarballSha256": "3d348bac0194205c4ed0ba8e175ad32db338f96986fc10394f9b61c694b9133e",
-              "binarySha256": "63ab4e55ba3be47dc92bcb696aaf4d61c6f59437a20a9fbeb88671ef12435938",
+              "releaseTag": "v0.0.49",
+              "tarballSha256": "f813147077148ae4b78175c5bf8504f5b7509690bb68ca908370d9c8638cf11f",
+              "binarySha256": "aede4cedd97e387f6b9e8c8eb6d0c305b5faccb43f886d4d05ca87906cf3f887",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 65.40338362497278,
-              "measuredAt": "2026-12-13T13:25:57.515219Z",
-              "cellDigest": "e1fa0e0407f2a8f71870b705bb5fe441a77506eac438db0284e71b5712e2edb1",
+              "wallSeconds": 65.83967937505804,
+              "measuredAt": "2026-12-14T12:33:14.416312Z",
+              "cellDigest": "04e2c647c39c52a20bdb2ab17b7a987c9ac9f33d0d9d74a8488df022cb3afafd",
               "inputTokens": [
-                259672
+                261895
               ],
               "outputTokens": [
                 128
@@ -198,32 +198,32 @@
         "4": {
           "8K": {
             "metrics": {
-              "prefill": 4553.787426455692,
-              "decode": 209.69427359199895,
-              "memory": 110.62873481959105,
-              "tg_active": 211.152261310806,
-              "e2e": 11.093818082999999,
-              "ttft_min": 8.671243582999999,
-              "ttft_max": 8.671243582999999
+              "prefill": 4371.532913215726,
+              "decode": 216.29026923579823,
+              "memory": 110.44125005602837,
+              "tg_active": 217.6999913462539,
+              "e2e": 9.752734541999999,
+              "ttft_min": 7.404038959,
+              "ttft_max": 7.404038959
             },
             "status": "ok",
-            "engineVersion": "0.0.42",
+            "engineVersion": "0.0.49",
             "checkpoint": "Jundot/Qwen3.8-Flash-Next-oQ4e-mtp",
             "provenance": {
               "source": "measured",
-              "releaseTag": "v0.0.42",
-              "tarballSha256": "3d348bac0194205c4ed0ba8e175ad32db338f96986fc10394f9b61c694b9133e",
-              "binarySha256": "63ab4e55ba3be47dc92bcb696aaf4d61c6f59437a20a9fbeb88671ef12435938",
+              "releaseTag": "v0.0.49",
+              "tarballSha256": "f813147077148ae4b78175c5bf8504f5b7509690bb68ca908370d9c8638cf11f",
+              "binarySha256": "aede4cedd97e387f6b9e8c8eb6d0c305b5faccb43f886d4d05ca87906cf3f887",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 23.584835290908813,
-              "measuredAt": "2026-12-13T13:27:50.765260Z",
-              "cellDigest": "10c8a632af27afa5187840344c5390097d79adcb9df343be8827de3c8df6bb73",
+              "wallSeconds": 22.60224924981594,
+              "measuredAt": "2026-12-14T12:33:37.061924Z",
+              "cellDigest": "52ada5df5ac18fdfcea9971b276d2e00b282dbd92766dcc7be94a7e7fb33ecaa",
               "inputTokens": [
-                7620,
-                11057,
-                9940,
-                10870
+                8107,
+                8185,
+                7910,
+                8165
               ],
               "outputTokens": [
                 128,
@@ -235,32 +235,32 @@
           },
           "32K": {
             "metrics": {
-              "prefill": 4840.4884000336115,
-              "decode": 202.645406778556,
-              "memory": 112.95226685702801,
-              "tg_active": 204.0129059897641,
-              "e2e": 29.426646125,
-              "ttft_min": 26.919804208000002,
-              "ttft_max": 26.919804208000002
+              "prefill": 4767.228985184092,
+              "decode": 213.93592144366596,
+              "memory": 112.57133123278618,
+              "tg_active": 215.48647829665893,
+              "e2e": 27.139873,
+              "ttft_min": 24.765330209,
+              "ttft_max": 24.765330209
             },
             "status": "ok",
-            "engineVersion": "0.0.42",
+            "engineVersion": "0.0.49",
             "checkpoint": "Jundot/Qwen3.8-Flash-Next-oQ4e-mtp",
             "provenance": {
               "source": "measured",
-              "releaseTag": "v0.0.42",
-              "tarballSha256": "3d348bac0194205c4ed0ba8e175ad32db338f96986fc10394f9b61c694b9133e",
-              "binarySha256": "63ab4e55ba3be47dc92bcb696aaf4d61c6f59437a20a9fbeb88671ef12435938",
+              "releaseTag": "v0.0.49",
+              "tarballSha256": "f813147077148ae4b78175c5bf8504f5b7509690bb68ca908370d9c8638cf11f",
+              "binarySha256": "aede4cedd97e387f6b9e8c8eb6d0c305b5faccb43f886d4d05ca87906cf3f887",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 42.23335712496191,
-              "measuredAt": "2026-12-13T13:28:33.061805Z",
-              "cellDigest": "6285d4a82abf098ef0bc2833b34ada62bb0f09966ddfbf60809efb15da638839",
+              "wallSeconds": 39.890791499987245,
+              "measuredAt": "2026-12-14T12:34:17.034779Z",
+              "cellDigest": "368acbfc9fead77e09d75a8c6793ef5722ebdb1a37be0b159cea08a014f0f234",
               "inputTokens": [
-                30338,
-                36644,
-                31276,
-                32047
+                32341,
+                24465,
+                30726,
+                30530
               ],
               "outputTokens": [
                 128,
@@ -272,32 +272,32 @@
           },
           "64K": {
             "metrics": {
-              "prefill": 4842.150904737305,
-              "decode": 211.6473942313204,
-              "memory": 116.25414665043354,
-              "tg_active": 213.33787235694072,
-              "e2e": 56.930943667,
-              "ttft_min": 54.530725125,
-              "ttft_max": 54.530725125
+              "prefill": 4839.130970695376,
+              "decode": 209.9351246452007,
+              "memory": 116.34640144556761,
+              "tg_active": 211.55970031918778,
+              "e2e": 54.235090417,
+              "ttft_min": 51.81529525,
+              "ttft_max": 51.81529525
             },
             "status": "ok",
-            "engineVersion": "0.0.42",
+            "engineVersion": "0.0.49",
             "checkpoint": "Jundot/Qwen3.8-Flash-Next-oQ4e-mtp",
             "provenance": {
               "source": "measured",
-              "releaseTag": "v0.0.42",
-              "tarballSha256": "3d348bac0194205c4ed0ba8e175ad32db338f96986fc10394f9b61c694b9133e",
-              "binarySha256": "63ab4e55ba3be47dc92bcb696aaf4d61c6f59437a20a9fbeb88671ef12435938",
+              "releaseTag": "v0.0.49",
+              "tarballSha256": "f813147077148ae4b78175c5bf8504f5b7509690bb68ca908370d9c8638cf11f",
+              "binarySha256": "aede4cedd97e387f6b9e8c8eb6d0c305b5faccb43f886d4d05ca87906cf3f887",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 69.40674179210328,
-              "measuredAt": "2026-12-13T13:29:42.559581Z",
-              "cellDigest": "febddeb9f08acaa75164702e7149385a6845de62ea496d3007b07ec003b49a6b",
+              "wallSeconds": 66.80875912494957,
+              "measuredAt": "2026-12-14T12:35:23.919415Z",
+              "cellDigest": "1c0eed194462849bb9809b2e4c0d7e3daa60c83de59f3814bfa451e173f3cea6",
               "inputTokens": [
-                65917,
-                66765,
-                63987,
-                67377
+                63104,
+                60960,
+                64697,
+                61980
               ],
               "outputTokens": [
                 128,
@@ -309,32 +309,32 @@
           },
           "128K": {
             "metrics": {
-              "prefill": 4459.833693941615,
-              "decode": 209.26452787059563,
-              "memory": 123.09240357577801,
-              "tg_active": 211.02894502047147,
-              "e2e": 120.14045899999999,
-              "ttft_min": 117.7129095,
-              "ttft_max": 117.7129095
+              "prefill": 4756.1053070720745,
+              "decode": 215.19369126652504,
+              "memory": 123.2007868885994,
+              "tg_active": 216.69153285184981,
+              "e2e": 111.774137084,
+              "ttft_min": 109.413473084,
+              "ttft_max": 109.413473084
             },
             "status": "ok",
-            "engineVersion": "0.0.42",
+            "engineVersion": "0.0.49",
             "checkpoint": "Jundot/Qwen3.8-Flash-Next-oQ4e-mtp",
             "provenance": {
               "source": "measured",
-              "releaseTag": "v0.0.42",
-              "tarballSha256": "3d348bac0194205c4ed0ba8e175ad32db338f96986fc10394f9b61c694b9133e",
-              "binarySha256": "63ab4e55ba3be47dc92bcb696aaf4d61c6f59437a20a9fbeb88671ef12435938",
+              "releaseTag": "v0.0.49",
+              "tarballSha256": "f813147077148ae4b78175c5bf8504f5b7509690bb68ca908370d9c8638cf11f",
+              "binarySha256": "aede4cedd97e387f6b9e8c8eb6d0c305b5faccb43f886d4d05ca87906cf3f887",
               "swapDeltaMib": 0,
               "benchGuardOk": true,
-              "wallSeconds": 132.6742588330526,
-              "measuredAt": "2026-12-13T13:31:55.323693Z",
-              "cellDigest": "3a02c3ef9c7bfbd51cf1457e8feba214b3c74f01c4a1aacaffe3ef9cf025407e",
+              "wallSeconds": 124.51611737487838,
+              "measuredAt": "2026-12-14T12:37:28.477583Z",
+              "cellDigest": "ad5312e52e2db4f63f99d9f7ffd04da9ab526cd9668d30397a5f529e3a3e7b3f",
               "inputTokens": [
-                131040,
-                131713,
-                128697,
-                133530
+                130589,
+                130953,
+                130519,
+                128321
               ],
               "outputTokens": [
                 128,
@@ -345,19 +345,40 @@
             }
           },
           "256K": {
-            "status": "ok",
-            "engineVersion": "0.0.14",
             "metrics": {
-              "prefill": 4463.1,
-              "decode": 180.2,
-              "memory": 134.8,
-              "tg_active": 183.5,
-              "e2e": 237.8,
-              "ttft_min": 234.9,
-              "ttft_max": 234.9
+              "prefill": 4671.740391467372,
+              "decode": 209.73248164930493,
+              "memory": 136.49723470956087,
+              "tg_active": 211.4435384059225,
+              "e2e": 226.306791208,
+              "ttft_min": 223.884658041,
+              "ttft_max": 223.884658041
             },
+            "status": "ok",
+            "engineVersion": "0.0.49",
+            "checkpoint": "Jundot/Qwen3.8-Flash-Next-oQ4e-mtp",
             "provenance": {
-              "source": "legacy_imported_0065b411"
+              "source": "measured",
+              "releaseTag": "v0.0.49",
+              "tarballSha256": "f813147077148ae4b78175c5bf8504f5b7509690bb68ca908370d9c8638cf11f",
+              "binarySha256": "aede4cedd97e387f6b9e8c8eb6d0c305b5faccb43f886d4d05ca87906cf3f887",
+              "swapDeltaMib": 0,
+              "benchGuardOk": true,
+              "wallSeconds": 238.88535904092714,
+              "measuredAt": "2026-12-14T12:41:27.406946Z",
+              "cellDigest": "928d873d522580f9c52ea9ff06fed8c099eb25e95dc2633020427b5ac7a13951",
+              "inputTokens": [
+                261895,
+                261889,
+                261362,
+                260785
+              ],
+              "outputTokens": [
+                128,
+                128,
+                128,
+                128
+              ]
             }
           },
           "512K": {

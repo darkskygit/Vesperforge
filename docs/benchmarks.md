@@ -89,12 +89,11 @@ default `8K W=1` run recorded `+0.50 MiB` host swap delta.
    used fixed lengths at the shorter stops. The M5 Max SafeTensors
    `Qwen4-35B-A3B` sweep uses fixed target lengths.
 
-   The M5 Ultra `Qwen3.8-Flash-Next` v0.0.32 sweep cuts prompts at natural
+   The M5 Ultra `Qwen3.8-Flash-Next` v0.0.49 sweep cuts prompts at natural
    conversation boundaries within the native 262,144-token context. It
-   covers `8K` to `256K` at `W=1` and `8K` to `128K` at `W=4`. The five
-   remaining Vesperforge points use the fixed-length v0.0.14 measurements.
-   The retained `W=4` `256K` point is within the native context. The retained
-   `512K` and `1M` points use 4× YaRN, with 998,000 tokens per stream at `1M`.
+   covers `8K` to `256K` at `W=1` and `W=4`. The four remaining Vesperforge
+   points use the fixed-length v0.0.14 measurements. The retained `512K` and
+   `1M` points use 4× YaRN, with 998,000 tokens per stream at `1M`.
 
    M5 Ultra `DeepSeek-V4.1-Flash` has v0.0.49 measurements from `8K` to
    `200K` at `W=1` and `W=4`.
@@ -290,34 +289,34 @@ recorded version when known.
 
 | Context | W | Engine | TTFT min (s) | TTFT max (s) | Batch E2E (s) | Steady Decode (TG_active) | TG_union | Peak Memory (GiB) |
 | --- | --: | --- | --: | --: | --: | --: | --: | --: |
-| 8K | 1 | Vesperforge | 1.5 | 1.5 | 2.3 | 149.8 | 148.8 | 104.4 |
+| 8K | 1 | Vesperforge | 1.5 | 1.5 | 2.2 | 185.7 | 184.3 | 104.5 |
 | 8K | 1 | oMLX | 1.7 | 1.7 | 2.7 | 117.6 | 117.6 | 103.1 |
 | 8K | 1 | oMLX Lightning | 1.7 | 1.7 | 3.4 | 77.1 | 77.1 | 105.4 |
-| 32K | 1 | Vesperforge | 6.0 | 6.0 | 6.9 | 134.7 | 132.7 | 108.7 |
+| 32K | 1 | Vesperforge | 6.4 | 6.4 | 7.2 | 150.4 | 148.8 | 109.6 |
 | 32K | 1 | oMLX | 6.4 | 6.4 | 7.5 | 111.5 | 111.5 | 104.1 |
-| 64K | 1 | Vesperforge | 12.7 | 12.7 | 13.7 | 136.4 | 134.5 | 110.4 |
+| 64K | 1 | Vesperforge | 12.2 | 12.2 | 13.2 | 128.2 | 126.2 | 111.0 |
 | 64K | 1 | oMLX | 12.8 | 12.8 | 14.0 | 105.2 | 105.2 | 105.2 |
-| 128K | 1 | Vesperforge | 25.6 | 25.6 | 26.5 | 145.0 | 143.0 | 113.6 |
+| 128K | 1 | Vesperforge | 25.6 | 25.6 | 26.5 | 135.5 | 134.2 | 113.2 |
 | 128K | 1 | oMLX | 25.8 | 25.8 | 27.2 | 95.1 | 95.1 | 107.9 |
 | 128K | 1 | oMLX Lightning | 26.7 | 26.7 | 28.1 | 87.2 | 87.2 | 110.4 |
-| 256K | 1 | Vesperforge | 51.8 | 51.8 | 52.8 | 125.8 | 123.8 | 116.3 |
+| 256K | 1 | Vesperforge | 52.4 | 52.4 | 53.4 | 125.1 | 123.5 | 116.9 |
 | 256K | 1 | oMLX | 53.3 | 53.3 | 54.7 | 88.7 | 88.7 | 113.8 |
 | 512K | 1 | Vesperforge | 115.2 | 115.2 | 116.2 | 129.0 | 127.1 | 122.0 |
 | 512K | 1 | oMLX | 115.2 | 115.2 | 116.8 | 77.8 | 77.8 | 127.6 |
 | 1M | 1 | Vesperforge | 242.5 | 242.5 | 243.4 | 148.0 | 146.5 | 134.1 |
 | 1M | 1 | oMLX | 252.5 | 252.5 | 254.5 | 65.6 | 65.6 | 163.5 |
 | 1M | 1 | oMLX Lightning | 263.8 | 263.8 | 267.5 | 34.4 | 34.4 | 153.1 |
-| 8K | 4 | Vesperforge | 8.7 | 8.7 | 11.1 | 211.2 | 209.7 | 110.6 |
+| 8K | 4 | Vesperforge | 7.4 | 7.4 | 9.8 | 217.7 | 216.3 | 110.4 |
 | 8K | 4 | oMLX | 3.7 | 11.9 | 13.6 | 144.7 | 51.5 | 103.6 |
 | 8K | 4 | oMLX Lightning | 2.1 | 11.3 | 13.3 | 109.0 | 45.3 | 105.4 |
-| 32K | 4 | Vesperforge | 26.9 | 26.9 | 29.4 | 204.0 | 202.6 | 113.0 |
+| 32K | 4 | Vesperforge | 24.8 | 24.8 | 27.1 | 215.5 | 213.9 | 112.6 |
 | 32K | 4 | oMLX | 20.9 | 27.2 | 29.2 | 138.9 | 61.2 | 108.7 |
-| 64K | 4 | Vesperforge | 54.5 | 54.5 | 56.9 | 213.3 | 211.6 | 116.3 |
+| 64K | 4 | Vesperforge | 51.8 | 51.8 | 54.2 | 211.6 | 209.9 | 116.3 |
 | 64K | 4 | oMLX | 46.3 | 53.1 | 55.3 | 128.1 | 56.7 | 112.5 |
-| 128K | 4 | Vesperforge | 117.7 | 117.7 | 120.1 | 211.0 | 209.3 | 123.1 |
+| 128K | 4 | Vesperforge | 109.4 | 109.4 | 111.8 | 216.7 | 215.2 | 123.2 |
 | 128K | 4 | oMLX | 98.7 | 106.3 | 109.2 | 102.4 | 48.1 | 124.9 |
 | 128K | 4 | oMLX Lightning | 101.5 | 110.8 | 114.4 | 81.1 | 39.6 | 126.6 |
-| 256K | 4 | Vesperforge | 234.9 | 234.9 | 237.8 | 183.5 | 180.2 | 134.8 |
+| 256K | 4 | Vesperforge | 223.9 | 223.9 | 226.3 | 211.4 | 209.7 | 136.5 |
 | 256K | 4 | oMLX | 208.3 | 217.7 | 221.6 | 77.8 | 38.2 | 147.2 |
 | 512K | 4 | Vesperforge | 497.2 | 497.2 | 500.2 | 176.6 | 171.7 | 161.6 |
 | 512K | 4 | oMLX | 454.6 | 467.4 | 473.2 | 54.0 | 27.2 | 194.4 |
