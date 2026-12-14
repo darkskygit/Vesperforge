@@ -16,6 +16,19 @@
 //       prefill of 64, 1,024 and 2,048 rows through flash_prefill_seg on NAX. The shared
 //       expert reads the unrotated input, and a bank without signs (the MTP head) runs
 //       unrotated through the fused kernels.
+//   R7  GLM-5.3-Flash rotated banks (H 4096, I 2048, top-8 of 288 router rows on 16 synthetic
+//       experts): the stock path (the real b4/b5 g128 layout, split gate and up signs) at
+//       decode, unsorted and sorted prefill rows, the fused decode plan (g64 b4) through
+//       glm53::moe v1 and v2, glm_decode_moe at widths 1, 2 and 4 with and without in-kernel
+//       routes, moe_decode_v2_apply and the batched MTP rows, all against stock MLX
+//       operations and the host transform bit for bit (Tier A). The routed output also
+//       matches the unrotated FP32 product of the unfolded weights within 1e-2 relative L2
+//       (Tier B), and fails it without the rotation. Unrotated banks keep the fused shared
+//       expert and match the same reference.
+//   R8  GLM bank table: NextN aliases take the canonical prefix with their rotations, the
+//       load check accepts trunk banks 3 to 44 and the NextN bank only when NextN loads, and
+//       refuses a dense layer bank, a hot weight overlay and the shared expert in a rotated
+//       fused launch.
 //
 // c++ -std=c++20 -O2 -Wall -Wextra -Werror -Inative -isystem "$MLX_ROOT/include" \
 //   -isystem "$MLX_ROOT/include/metal_cpp" native/deepseek41.cpp tests/native_oqh_fwht.cpp \
@@ -283,8 +296,8 @@ void r5_bank_table() {
     CHECK(oqh::self_check(*a) && oqh::self_check(*mask(640, 128, 4)), "the load-time kernel check failed");
     vf::Model model(false, false);
     model.layers.push_back({"language_model.model.layers.0", true, false});
-    model.oqh = std::make_unique<oqh::Topology>();
-    model.oqh->add("language_model.model.layers.1.mlp.switch_mlp.down_proj", 256, 512, d->words.data(),
+    model.weights.oqh = std::make_unique<oqh::Topology>();
+    model.weights.oqh->add("language_model.model.layers.1.mlp.switch_mlp.down_proj", 256, 512, d->words.data(),
                    d->words.size());
     bool stray = false;
     try {
@@ -356,9 +369,9 @@ void add_layer(vf::Model& model, const Geo& g, const Layer& l, uint64_t seed) {
     const auto gate = mask(hidden, 256, static_cast<uint32_t>(seed + 8));
     const auto up = l.shared_signs ? gate : mask(hidden, 256, static_cast<uint32_t>(seed + 9));
     const auto down = mask(inner, down_block, static_cast<uint32_t>(seed + 10));
-    model.oqh->add(routed + ".gate_proj", 256, hidden, gate->words.data(), gate->words.size());
-    model.oqh->add(routed + ".up_proj", 256, hidden, up->words.data(), up->words.size());
-    model.oqh->add(routed + ".down_proj", down_block, inner, down->words.data(), down->words.size());
+    model.weights.oqh->add(routed + ".gate_proj", 256, hidden, gate->words.data(), gate->words.size());
+    model.weights.oqh->add(routed + ".up_proj", 256, hidden, up->words.data(), up->words.size());
+    model.weights.oqh->add(routed + ".down_proj", down_block, inner, down->words.data(), down->words.size());
 }
 
 // What the layer must compute, from stock MLX operations and the host transform. `skip`
@@ -370,7 +383,7 @@ Array reference(const vf::Model& model, const Geo& g, const std::string& mlp, co
     const auto& w = model.weights;
     const int rows = x.shape(0);
     const auto routed = mlp + ".switch_mlp";
-    const auto* bank = model.oqh ? model.oqh->find(routed) : nullptr;
+    const auto* bank = model.weights.rotation(routed);
     auto logits = w.linear(x, mlp + ".gate", exact);
     auto probabilities = mx::softmax(logits, -1, true);
     auto candidates = mx::argpartition(probabilities, experts - top_k, -1);
@@ -431,14 +444,14 @@ void moe_case(const Geo& g, std::span<const Layer> layers) {
         vf::Model model(false, false);
         model.top_k = g.top_k;
         model.normalize_top_k = true;
-        model.oqh = std::make_unique<oqh::Topology>();
+        model.weights.oqh = std::make_unique<oqh::Topology>();
         model.prefill_gate_up = prefill_gate_up;
         add_layer(model, g, layer, seed);
         seed += 100;
         const std::string mlp = layer.prefix;
         if (model.prefill_gate_up) {
             const auto routed = mlp + ".switch_mlp";
-            const auto* rotation = model.oqh ? model.oqh->find(routed) : nullptr;
+            const auto* rotation = model.weights.rotation(routed);
             if (!rotation || rotation->up == rotation->gate) {
                 vf::flash_prefill_seg::prewarm(model.weights, routed, g.hidden, model.top_k);
             }
@@ -516,6 +529,426 @@ void r6_moe() {
     moe_case(Geo{"80b", 2560, 640, 512, 10}, flash);
 }
 
+// ---------------------------------------------------------------------------------------
+// GLM-5.3-Flash.
+
+namespace glm = vf::glm53;
+namespace gmoe = vf::glm_decode_moe;
+constexpr int glm_experts = 16;
+constexpr int glm_hidden = glm::hidden;
+constexpr int glm_inner = gmoe::intermediate;
+
+struct GlmBank {
+    const char* tag;
+    int gu_group, gu_bits, down_group, down_bits;
+    bool rotate_gate_up, split, rotate_down;
+};
+
+// Router rows for 288 experts whose bias keeps every route on the first 16, a routed bank of
+// 16 experts and an 8-bit shared expert.
+void glm_layer(Weights& w, const std::string& name, const GlmBank& b, uint64_t seed) {
+    w.tensors.insert_or_assign(name + ".gate.weight", normal({gmoe::experts, glm_hidden}, seed, 0.02f));
+    auto bias = mx::astype(mx::concatenate({mx::full({glm_experts}, 4.0f),
+                                            mx::zeros({gmoe::experts - glm_experts})}, 0), mx::bfloat16);
+    mx::eval(bias);
+    w.tensors.insert_or_assign(name + ".gate.e_score_correction_bias", bias);
+    const auto routed = name + ".switch_mlp";
+    affine(w, routed + ".gate_proj", {glm_experts, glm_inner, glm_hidden}, b.gu_group, b.gu_bits, seed + 1);
+    affine(w, routed + ".up_proj", {glm_experts, glm_inner, glm_hidden}, b.gu_group, b.gu_bits, seed + 2);
+    affine(w, routed + ".down_proj", {glm_experts, glm_hidden, glm_inner}, b.down_group, b.down_bits, seed + 3);
+    affine(w, name + ".shared_experts.gate_proj", {glm_inner, glm_hidden}, 64, 8, seed + 4);
+    affine(w, name + ".shared_experts.up_proj", {glm_inner, glm_hidden}, 64, 8, seed + 5);
+    affine(w, name + ".shared_experts.down_proj", {glm_hidden, glm_inner}, 64, 8, seed + 6);
+    if (!b.rotate_gate_up && !b.rotate_down) {
+        return;
+    }
+    if (!w.oqh) {
+        w.oqh = std::make_unique<oqh::Topology>();
+    }
+    if (b.rotate_gate_up) {
+        const auto gate = mask(glm_hidden, 256, static_cast<uint32_t>(seed + 8));
+        const auto up = b.split ? mask(glm_hidden, 256, static_cast<uint32_t>(seed + 9)) : gate;
+        w.oqh->add(routed + ".gate_proj", 256, glm_hidden, gate->words.data(), gate->words.size());
+        w.oqh->add(routed + ".up_proj", 256, glm_hidden, up->words.data(), up->words.size());
+    }
+    if (b.rotate_down) {
+        const auto down = mask(glm_inner, 256, static_cast<uint32_t>(seed + 10));
+        w.oqh->add(routed + ".down_proj", 256, glm_inner, down->words.data(), down->words.size());
+    }
+}
+
+// The routes and weights of the stock GLM router, of all rows at once or (batched decode)
+// of each row alone.
+vf::glm_router::Selection glm_routes(const Weights& w, const std::string& name, const Array& x,
+                                     bool per_row = false) {
+    const auto route = [&](const Array& rows) {
+        return vf::glm_router::stock(rows, w.get(name + ".gate.weight"),
+                                     w.get(name + ".gate.e_score_correction_bias")).selected;
+    };
+    auto selected = route(x);
+    if (per_row && x.shape(0) > 1) {
+        std::vector<Array> ids, weights;
+        for (int r = 0; r < x.shape(0); ++r) {
+            auto one = route(glm::row_slice(x, r, r + 1));
+            ids.push_back(one.ids);
+            weights.push_back(one.weights);
+        }
+        selected = {mx::concatenate(ids, 0), mx::concatenate(weights, 0)};
+    }
+    mx::eval(selected.ids, selected.weights);
+    return selected;
+}
+
+// What a GLM layer must compute, from stock MLX operations and the host transform. `skip`
+// leaves out one rotation ('g' gate and up, 'd' down) or rotates the shared expert input too
+// ('s'). 64 rows or more take the sorted gathered QMM, as the sorted prefill does.
+// Batched decode is row exact: with `per_row` each row runs alone.
+Array glm_reference(const Weights& w, const std::string& name, const Array& x, bool routed_only = false,
+                    char skip = 0, bool per_row = false) {
+    const int rows = x.shape(0);
+    if (per_row && rows > 1) {
+        std::vector<Array> parts;
+        for (int r = 0; r < rows; ++r) {
+            parts.push_back(glm_reference(w, name, glm::row_slice(x, r, r + 1), routed_only, skip));
+        }
+        auto out = mx::concatenate(parts, 0);
+        mx::eval(out);
+        return out;
+    }
+    const auto routed = name + ".switch_mlp.";
+    const auto* bank = w.rotation(name + ".switch_mlp");
+    const auto rotate = [&](const Array& v, const std::shared_ptr<const oqh::Mask>& m) {
+        return m ? host_fwht(v, *m) : v;
+    };
+    const bool input_rotation = bank && skip != 'g';
+    const auto x_gate = input_rotation ? rotate(x, bank->gate) : x;
+    const auto x_up = input_rotation ? rotate(x, bank->up) : x;
+    const auto [ids, weights] = glm_routes(w, name, x);
+    Array down = x;
+    if (rows < 64) {
+        auto gate = w.expert(mx::expand_dims(x_gate, {1, 2}), ids, routed + "gate_proj");
+        auto up = w.expert(mx::expand_dims(x_up, {1, 2}), ids, routed + "up_proj");
+        auto act = vf::glm_prefill_moe::clamped_swiglu(gate, up);
+        if (bank && skip != 'd') {
+            act = rotate(act, bank->down);
+        }
+        down = w.expert(act, ids, routed + "down_proj");
+    } else {
+        const auto maps = vf::glm_prefill_moe::stock_route_maps(ids);
+        auto gate = w.expert(mx::expand_dims(mx::take(x_gate, maps.row_map, 0), 1), maps.sorted_ids,
+                             routed + "gate_proj", true);
+        auto up = w.expert(mx::expand_dims(mx::take(x_up, maps.row_map, 0), 1), maps.sorted_ids,
+                           routed + "up_proj", true);
+        auto act = vf::glm_prefill_moe::clamped_swiglu(gate, up);
+        if (bank && skip != 'd') {
+            act = rotate(act, bank->down);
+        }
+        down = mx::take(w.expert(act, maps.sorted_ids, routed + "down_proj", true), maps.inverse, 0);
+    }
+    auto mixed = mx::astype(mx::sum(glm::fp32(mx::reshape(down, {rows, gmoe::top_k, glm_hidden})) *
+                                        mx::expand_dims(weights, -1), 1), x.dtype());
+    if (routed_only) {
+        return mixed;
+    }
+    return mixed + glm::mlp(w, name + ".shared_experts", skip == 's' ? x_gate : x);
+}
+
+// The fused decode plan of a 16-expert bank, bound as make_plan binds a 288-expert one.
+std::optional<gmoe::Plan> glm_plan(const Weights& w, const std::string& name, int group) {
+    const auto rotation = gmoe::fused_rotation(w, name);
+    if (!rotation) {
+        return std::nullopt;
+    }
+    using vf::flash_decode_moe::projection;
+    const auto routed = name + ".switch_mlp.";
+    const auto shared = name + ".shared_experts.";
+    auto gate = projection(w, routed + "gate_proj", glm_hidden, glm_inner, 4, group, glm_experts, true);
+    auto up = projection(w, routed + "up_proj", glm_hidden, glm_inner, 4, group, glm_experts, true);
+    auto down = projection(w, routed + "down_proj", glm_inner, glm_hidden, 4, group, glm_experts, true);
+    auto sg = projection(w, shared + "gate_proj", glm_hidden, glm_inner, 8, 64, 0, false);
+    auto su = projection(w, shared + "up_proj", glm_hidden, glm_inner, 8, 64, 0, false);
+    auto sd = projection(w, shared + "down_proj", glm_inner, glm_hidden, 8, 64, 0, false);
+    if (!gate || !up || !down || !sg || !su || !sd) {
+        return std::nullopt;
+    }
+    return gmoe::Plan{*gate, *up, *down, *sg, *su, *sd, group, 64, rotation->first, rotation->second};
+}
+
+// Relative L2 distance of `actual` from the FP32 routed product of the unfolded weights:
+// each rotated weight row r becomes s * (H r) / sqrt(B), the unrotated row it encodes.
+double glm_unfolded_error(const Weights& w, const oqh::Bank* bank, const std::string& name, const Array& x,
+                          const Array& actual) {
+    const auto routed = name + ".switch_mlp.";
+    const auto [ids, weights] = glm_routes(w, name, x);
+    const auto ids32 = mx::astype(ids, mx::int32);
+    mx::eval(ids32);
+    const auto unfold = [](Array dense, const oqh::Mask* m) {
+        if (!m) {
+            return dense;
+        }
+        const int n = dense.shape(0), k = dense.shape(1), block = m->block;
+        std::vector<float> h(static_cast<size_t>(block) * block);
+        for (int i = 0; i < block; ++i) {
+            for (int j = 0; j < block; ++j) {
+                h[static_cast<size_t>(i) * block + j] =
+                    ((__builtin_popcount(static_cast<unsigned>(i & j)) & 1) ? -1.0f : 1.0f) /
+                    std::sqrt(static_cast<float>(block));
+            }
+        }
+        std::vector<float> signs(k);
+        for (int c = 0; c < k; ++c) {
+            const int s = c % m->cols;
+            signs[c] = ((m->words[s / 32] >> (s % 32)) & 1u) ? -1.0f : 1.0f;
+        }
+        auto blocks = mx::matmul(mx::reshape(dense, {n, k / block, block}), Array(h.data(), {block, block}));
+        return mx::multiply(mx::reshape(blocks, {n, k}), Array(signs.data(), {k}));
+    };
+    const auto dense = [&](const std::string& proj, int e, const oqh::Mask* m) {
+        const auto base = routed + proj;
+        const auto q = w.quant(base);
+        const auto pick = [&](const Array& a) { return mx::take(a, Array(e), 0); };
+        auto d = mx::dequantize(pick(w.get(base + ".weight")), pick(w.get(base + ".scales")),
+                                pick(w.get(base + ".biases")), q.group_size, q.bits, "affine",
+                                std::nullopt, mx::float32);
+        return unfold(d, m);
+    };
+    const int rows = x.shape(0);
+    const auto xf = glm::fp32(x);
+    std::vector<Array> outputs;
+    for (int r = 0; r < rows; ++r) {
+        const auto xr = mx::reshape(mx::slice(xf, {r, 0}, {r + 1, glm_hidden}), {glm_hidden, 1});
+        Array sum = mx::zeros({glm_hidden, 1}, mx::float32);
+        for (int j = 0; j < gmoe::top_k; ++j) {
+            const int e = ids32.data<int32_t>()[r * gmoe::top_k + j];
+            const auto g = mx::minimum(mx::matmul(dense("gate_proj", e, bank ? bank->gate.get() : nullptr), xr),
+                                       Array(10.0f));
+            const auto u = mx::clip(mx::matmul(dense("up_proj", e, bank ? bank->up.get() : nullptr), xr),
+                                    Array(-10.0f), Array(10.0f));
+            const auto a = g * mx::sigmoid(g) * u;
+            const auto d = mx::matmul(dense("down_proj", e, bank ? bank->down.get() : nullptr), a);
+            sum = sum + mx::slice(weights, {r, j}, {r + 1, j + 1}) * d;
+            mx::eval(sum);
+        }
+        outputs.push_back(mx::reshape(sum, {1, glm_hidden}));
+    }
+    const auto expected = mx::concatenate(outputs, 0);
+    const auto error = mx::sqrt(mx::sum(mx::square(glm::fp32(actual) - expected))) /
+                       mx::sqrt(mx::sum(mx::square(expected)));
+    mx::eval(error);
+    return error.item<float>();
+}
+
+void glm_stock_case(const GlmBank& b, uint64_t seed) {
+    Weights w;
+    const auto name = glm::layer_name(3) + ".mlp";
+    glm_layer(w, name, b, seed);
+    CHECK(!gmoe::make_plan(w, name), "%s: a 16-expert bank bound the 288-expert fused plan", b.tag);
+    CHECK(gmoe::fused_rotation(w, name).has_value() == !b.split,
+          "%s: fused rotation %s", b.tag, b.split ? "accepted split signs" : "refused shared signs");
+    const vf::glm_schedule::Decode fused(8, 0);
+    uint64_t seen[3] = {};
+    for (int rows : {1, 2, 4, 8, 64, 256}) {
+        gmoe::State state;
+        const auto x = activations(rows, glm_hidden, seed + 100 + rows);
+        const auto before = gmoe::counts.layers;
+        const auto out = glm::moe(w, name, x, 3, rows >= 64, state, rows == 1 ? &fused : nullptr);
+        mx::eval(out);
+        CHECK(gmoe::counts.layers == before, "%s rows %d: the fused decode kernels ran", b.tag, rows);
+        const auto miss = mismatches(out, glm_reference(w, name, x));
+        CHECK(miss == 0, "%s rows %d: %" PRIu64 " elements differ", b.tag, rows, miss);
+        if (rows == 2) {
+            for (int i = 0; i < 3; ++i) {
+                seen[i] += mismatches(out, glm_reference(w, name, x, false, "gds"[i]));
+            }
+        }
+    }
+    for (int i = 0; i < 3; ++i) {
+        const bool rotated = i == 1 ? b.rotate_down : b.rotate_gate_up;
+        CHECK(!rotated || seen[i] != 0, "%s: the comparison does not see rotation '%c'", b.tag, "gds"[i]);
+    }
+    if (b.rotate_gate_up || b.rotate_down) {
+        gmoe::State state;
+        const auto x = activations(2, glm_hidden, seed + 900);
+        const auto routed = glm::moe(w, name, x, 3, false, state, nullptr, true);
+        const auto* bank = w.rotation(name + ".switch_mlp");
+        const double error = glm_unfolded_error(w, bank, name, x, routed);
+        auto rotations = std::move(w.oqh);
+        const auto plain = glm::moe(w, name, x, 3, false, state, nullptr, true);
+        const double without = glm_unfolded_error(w, rotations->find(name + ".switch_mlp"), name, x, plain);
+        w.oqh = std::move(rotations);
+        std::printf("   %s Tier B: relative L2 %.3g, without rotation %.3g\n", b.tag, error, without);
+        CHECK(error < 1e-2, "%s: rotated routed output differs from the unfolded product by %g", b.tag, error);
+        CHECK(without > 0.5, "%s: dropping the rotation kept the output close (%g)", b.tag, without);
+    }
+    mx::clear_cache();
+}
+
+void glm_fused_case(const GlmBank& b, uint64_t seed) {
+    Weights w;
+    const auto name = glm::layer_name(3) + ".mlp";
+    glm_layer(w, name, b, seed);
+    const auto plan = glm_plan(w, name, b.gu_group);
+    CHECK(plan.has_value(), "%s: no fused plan", b.tag);
+    if (!plan) {
+        return;
+    }
+    const bool rotated = b.rotate_gate_up || b.rotate_down;
+    CHECK(plan->rotated() == rotated && plan->fuses_shared(true) == !rotated,
+          "%s: plan rotation or shared fusion is wrong", b.tag);
+    const auto& gate = w.get(name + ".gate.weight");
+    const auto& bias = w.get(name + ".gate.e_score_correction_bias");
+    const auto score = [&](const Array& x) {
+        auto s = vf::glm_router::score(x, gate, bias, false);
+        return std::pair{s[0], s[1]};
+    };
+    const auto select = [&](const Array& sg, const Array& bi) {
+        auto r = vf::glm_router::select(sg, bi);
+        return std::pair{r.ids, r.weights};
+    };
+    const auto& v2 = gmoe::v2_status(*plan, score, select);
+    std::printf("   %s fused decode: gate_rows=%d down_rows=%d select=%d\n", b.tag, v2.gate_rows,
+                v2.down_rows & ~gmoe::zero_barrier, v2.select);
+    // The kernels on their own, at every width and variant, with routes given and selected.
+    for (int lanes : {1, 2, 4}) {
+        const auto x = activations(lanes, glm_hidden, seed + 200 + lanes);
+        const auto [ids, weights] = glm_routes(w, name, x, true);
+        const auto expected = glm_reference(w, name, x, true, 0, true);
+        for (int gate_rows : {2, 4}) {
+            for (int down_rows : {2, 4, gmoe::zero_barrier | gmoe::zero_barrier_rows}) {
+                const auto act = gmoe::activate_rows(*plan, x, &ids, false, gate_rows).out;
+                const auto out = gmoe::combine_rows(*plan, act, ids, weights, false, down_rows);
+                const auto miss = mismatches(out, expected);
+                CHECK(miss == 0, "%s lanes %d gate %d down %d: %" PRIu64 " elements differ", b.tag, lanes,
+                      gate_rows, down_rows, miss);
+            }
+            auto [sg, bi] = score(x);
+            auto picked = gmoe::activate_rows(*plan, x, nullptr, false, gate_rows, &sg, &bi);
+            const auto out = gmoe::combine_rows(*plan, picked.out, *picked.ids, *picked.weights, false, 2);
+            const auto miss = mismatches(out, expected);
+            CHECK(miss == 0, "%s lanes %d in-kernel routes gate %d: %" PRIu64 " elements differ", b.tag, lanes,
+                  gate_rows, miss);
+        }
+        bool refused = false;
+        try {
+            mx::eval(gmoe::activate_rows(*plan, x, &ids, true, 2).out);
+        } catch (const std::logic_error&) {
+            refused = true;
+        }
+        CHECK(refused == rotated, "%s lanes %d: shared expert fusion %s", b.tag, lanes,
+              refused ? "refused" : "accepted");
+        if (!rotated) {
+            const auto act = gmoe::activate_rows(*plan, x, &ids, true, 2).out;
+            const auto out = gmoe::combine_rows(*plan, act, ids, weights, true, 2);
+            const auto miss = mismatches(out, glm_reference(w, name, x, false, 0, true));
+            CHECK(miss == 0, "%s lanes %d fused shared expert: %" PRIu64 " elements differ", b.tag, lanes, miss);
+        }
+        if (lanes > 1) {
+            const bool fuse_shared = plan->fuses_shared(true);
+            auto out = glm::moe_decode_v2_apply(w, name, x, 3, *plan, v2, fuse_shared, std::nullopt);
+            if (!fuse_shared) {
+                out = out + glm::batch_shared_expert(w, name, x);
+            }
+            const auto miss = mismatches(out, glm_reference(w, name, x, false, 0, true));
+            CHECK(miss == 0, "%s lanes %d moe_decode_v2_apply: %" PRIu64 " elements differ", b.tag, lanes, miss);
+        }
+    }
+    // The layer: v2 at one row, v1 with the stock comparison, and the batched MTP rows.
+    for (const uint32_t flags : {8u, 8u | 16u}) {
+        const vf::glm_schedule::Decode decode(flags, 0);
+        gmoe::State state;
+        state.plans.get(vf::precision::current().effective(), [&] { return plan; });
+        const auto x = activations(1, glm_hidden, seed + 300 + flags);
+        const auto before = gmoe::counts.layers;
+        const auto out = glm::moe(w, name, x, 3, false, state, &decode);
+        mx::eval(out);
+        CHECK(gmoe::counts.layers == before + 1, "%s flags %u: the fused decode kernels did not run", b.tag, flags);
+        const auto miss = mismatches(out, glm_reference(w, name, x));
+        CHECK(miss == 0, "%s flags %u layer: %" PRIu64 " elements differ", b.tag, flags, miss);
+    }
+    for (int rows : {2, 3, 4}) {
+        const vf::glm_schedule::Decode decode(8, 0);
+        gmoe::State state;
+        state.plans.get(vf::precision::current().effective(), [&] { return plan; });
+        std::vector<gmoe::State> lanes(rows);
+        std::vector<gmoe::State*> fallback;
+        for (auto& lane : lanes) {
+            fallback.push_back(&lane);
+        }
+        const auto x = activations(rows, glm_hidden, seed + 400 + rows);
+        const auto out = vf::glm_mtp::detail::batch_moe_rows(w, name, x, state, fallback, 3, decode);
+        const auto miss = mismatches(out, glm_reference(w, name, x, false, 0, true));
+        CHECK(miss == 0, "%s batched MTP rows %d: %" PRIu64 " elements differ", b.tag, rows, miss);
+    }
+    if (rotated) {
+        const vf::glm_schedule::Decode decode(8, 0);
+        gmoe::State state;
+        state.plans.get(vf::precision::current().effective(), [&] { return plan; });
+        const auto x = activations(1, glm_hidden, seed + 900);
+        const auto routed = glm::moe(w, name, x, 3, false, state, &decode, true);
+        const double error = glm_unfolded_error(w, w.rotation(name + ".switch_mlp"), name, x, routed);
+        std::printf("   %s Tier B (fused): relative L2 %.3g\n", b.tag, error);
+        CHECK(error < 1e-2, "%s: fused rotated output differs from the unfolded product by %g", b.tag, error);
+    }
+    mx::clear_cache();
+}
+
+void r7_glm() {
+    std::printf("== R7 GLM rotated banks\n");
+    // The released layout: gate and up b4 g128, down b5 g128, blocks of 256.
+    glm_stock_case({"real-b4b5g128", 128, 4, 128, 5, true, false, true}, 11000);
+    glm_stock_case({"split-g64", 64, 4, 64, 4, true, true, true}, 12000);
+    glm_stock_case({"gate-only-g128", 128, 4, 128, 5, true, false, false}, 13000);
+    glm_stock_case({"plain-g128", 128, 4, 128, 5, false, false, false}, 14000);
+    glm_fused_case({"fused-g64", 64, 4, 64, 4, true, false, true}, 15000);
+    glm_fused_case({"fused-input-g64", 64, 4, 64, 4, true, false, false}, 16000);
+    glm_fused_case({"fused-down-g64", 64, 4, 64, 4, false, false, true}, 17000);
+    glm_fused_case({"fused-plain-g64", 64, 4, 64, 4, false, false, false}, 18000);
+}
+
+void r8_glm_bank_table() {
+    std::printf("== R8 GLM bank table\n");
+    const auto gate = mask(glm_hidden, 256, 91);
+    const auto down = mask(glm_inner, 256, 92);
+    const auto nextn = glm::layer_name(glm::layers);
+    // NextN aliases take the canonical prefix together with their rotations.
+    for (const char* alias : {"model.layers.45.", "language_model.model.layers.45."}) {
+        Weights w;
+        w.oqh = std::make_unique<oqh::Topology>();
+        const auto routed = std::string(alias) + "mlp.switch_mlp";
+        w.tensors.emplace(routed + ".gate_proj.weight", mx::zeros({1}, mx::uint32));
+        w.oqh->add(routed + ".gate_proj", 256, glm_hidden, gate->words.data(), gate->words.size());
+        vf::glm_mtp::canonicalize(w);
+        CHECK(!w.rotation(routed) && w.rotation(nextn + ".mlp.switch_mlp") &&
+                  w.rotation(nextn + ".mlp.switch_mlp")->gate,
+              "alias %s kept its rotated bank name", alias);
+        CHECK(w.has(nextn + ".mlp.switch_mlp.gate_proj.weight"), "alias %s kept its tensor name", alias);
+    }
+    // The load check: trunk banks 3 to 44, the NextN bank only with NextN.
+    const auto check = [&](const std::string& layer, bool nextn_loads, bool overlay = false) {
+        vf::Model model(false, false);
+        model.mtp_requested = nextn_loads;
+        auto& w = model.weights;
+        w.oqh = std::make_unique<oqh::Topology>();
+        const auto routed = layer + ".mlp.switch_mlp";
+        affine(w, routed + ".down_proj", {2, 128, glm_inner}, 128, 5, 93);
+        if (overlay) {
+            w.tensors.insert_or_assign(routed + ".down_proj.fast.weight", mx::zeros({1}, mx::uint32));
+        }
+        w.oqh->add(routed + ".down_proj", 256, glm_inner, down->words.data(), down->words.size());
+        try {
+            vf::check_glm_oqh(model);
+        } catch (const std::runtime_error&) {
+            return false;
+        }
+        return true;
+    };
+    CHECK(check(glm::layer_name(3), false) && check(glm::layer_name(44), false), "a trunk bank was refused");
+    CHECK(check(nextn, true), "the NextN bank was refused with NextN loaded");
+    CHECK(!check(nextn, false), "the NextN bank was accepted without NextN");
+    CHECK(!check(glm::layer_name(2), true), "a dense layer bank was accepted");
+    CHECK(!check(glm::layer_name(3), false, true), "a rotated bank with a hot weight overlay was accepted");
+}
+
 }  // namespace
 
 int main() {
@@ -527,6 +960,8 @@ int main() {
         r4_width_invariance();
         r5_bank_table();
         r6_moe();
+        r7_glm();
+        r8_glm_bank_table();
     } catch (const std::exception& e) {
         CHECK(false, "exception: %s", e.what());
     }

@@ -407,9 +407,17 @@ inline Array batch_moe_rows(const Weights& w, const std::string& name, const Arr
     const int profile_width = (rows == 2 || rows == 4) ? rows : (rows == 3 ? 2 : 4);
     const bool batched = glm_decode_moe::batched_enabled(profile_width) &&
         decode.fused_moe() && x.dtype() == mx::bfloat16;
-    const bool fuse_shared = batched && !w.has_fast_mlp(name + ".shared_experts") &&
+    const glm_decode_moe::Plan* bound = nullptr;
+    if (batched) {
+        if (const auto& plan = plan_state.plans.get(precision::current().effective(),
+                                                    [&] { return glm_decode_moe::make_plan(w, name); })) {
+            bound = &*plan;
+        }
+    }
+    const bool fuse_shared = bound && bound->fuses_shared(
+        !w.has_fast_mlp(name + ".shared_experts") &&
         ((rows == 2 && glm_decode_moe::batch_shared_enabled(2)) ||
-         (rows == 4 && glm_decode_moe::batch_shared_enabled(4)));
+         (rows == 4 && glm_decode_moe::batch_shared_enabled(4))));
     std::optional<Array> shared;
     if (!fuse_shared) {
         shared = batch_shared_expert(w, name, x);
@@ -421,16 +429,8 @@ inline Array batch_moe_rows(const Weights& w, const std::string& name, const Arr
         return routed + *shared;
     };
 
-    const glm_decode_moe::Plan* v2_plan = nullptr;
-    const glm_decode_moe::V2Status* v2 = nullptr;
-    if (batched) {
-        const auto& bound = plan_state.plans.get(
-            precision::current().effective(), [&] { return glm_decode_moe::make_plan(w, name); });
-        if (bound) {
-            v2_plan = &*bound;
-            v2 = moe_decode_v2(w, name, *bound, profile_width, decode);
-        }
-    }
+    const glm_decode_moe::V2Status* v2 =
+        bound ? moe_decode_v2(w, name, *bound, profile_width, decode) : nullptr;
 
     auto selection = batch_router_rows(w, name, x, layer, profile_width);
     const auto ensure_selection = [&] {
@@ -467,9 +467,9 @@ inline Array batch_moe_rows(const Weights& w, const std::string& name, const Arr
     if (v2) {
         ensure_selection();
         auto active = glm_decode_moe::activate_rows(
-            *v2_plan, x, &selection->ids, fuse_shared, v2->gate_rows);
+            *bound, x, &selection->ids, fuse_shared, v2->gate_rows);
         auto result = glm_decode_moe::combine_rows(
-            *v2_plan, active.out, selection->ids, selection->weights, fuse_shared, v2->down_rows);
+            *bound, active.out, selection->ids, selection->weights, fuse_shared, v2->down_rows);
         if (rows <= 4) {
             ++glm_decode_moe::v2_counts.layers[rows];
             ++glm_decode_moe::counts.batched_layers[rows];
@@ -480,11 +480,6 @@ inline Array batch_moe_rows(const Weights& w, const std::string& name, const Arr
         return fuse_shared ? result : separate(result);
     }
 
-    if (!batched) {
-        return separate(singleton());
-    }
-    const auto& bound = plan_state.plans.get(
-        precision::current().effective(), [&] { return glm_decode_moe::make_plan(w, name); });
     if (!bound) {
         return separate(singleton());
     }
@@ -1029,8 +1024,9 @@ inline void prewarm_batch_shapes(Weights& w) {
                 mx::eval(x);
                 auto scores = glm_router::score(x, gate_w, bias_w, false);
                 auto sel = glm_router::select(scores[0], scores[1]);
-                const bool fuse_shared = (r == 2 && glm_decode_moe::batch_shared_enabled(2)) ||
-                    (r == 4 && glm_decode_moe::batch_shared_enabled(4));
+                const bool fuse_shared = plan->fuses_shared(
+                    (r == 2 && glm_decode_moe::batch_shared_enabled(2)) ||
+                    (r == 4 && glm_decode_moe::batch_shared_enabled(4)));
                 auto act = glm_decode_moe::activate_rows(
                     *plan, x, &sel.ids, fuse_shared, v2.gate_rows);
                 out.push_back(glm_decode_moe::combine_rows(

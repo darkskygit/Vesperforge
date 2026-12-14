@@ -857,7 +857,7 @@ inline Array moe(const Weights& w, const std::string& name, const Array& x, int 
         });
         if (bound) {
             if (const auto* on = moe_decode_v2(w, name, *bound, 1, *decode)) {
-                const bool fuse_shared = !w.has_fast_mlp(name + ".shared_experts");
+                const bool fuse_shared = bound->fuses_shared(!w.has_fast_mlp(name + ".shared_experts"));
                 auto out = moe_decode_v2_apply(w, name, x, layer, *bound, *on, fuse_shared,
                                                std::move(routes));
                 ++glm_decode_moe::counts.layers;
@@ -872,7 +872,7 @@ inline Array moe(const Weights& w, const std::string& name, const Array& x, int 
         glm_router::stock(x, w.get(name + ".gate.weight"),
                           w.get(name + ".gate.e_score_correction_bias")).selected;
     const auto shared = name + ".shared_experts";
-    const bool fuse_shared = !routed_only && !w.has_fast_mlp(shared);
+    bool fuse_shared = !routed_only && !w.has_fast_mlp(shared);
     const auto add_shared = [&](const Array& mixed) {
         return routed_only ? mixed : mixed + mlp(w, shared, x);
     };
@@ -884,6 +884,7 @@ inline Array moe(const Weights& w, const std::string& name, const Array& x, int 
         });
         if (bound) {
             const auto& plan = *bound;
+            fuse_shared = plan.fuses_shared(fuse_shared);
             auto active = glm_decode_moe::activate(plan, x, ids, fuse_shared);
             fused = glm_decode_moe::combine(plan, active, ids, weights, fuse_shared);
             ++glm_decode_moe::counts.layers;
@@ -894,6 +895,16 @@ inline Array moe(const Weights& w, const std::string& name, const Array& x, int 
     }
 
     const auto experts = name + ".switch_mlp.";
+    // A rotated bank (`omlx_oqh`) reads its inputs in the rotated basis: gate and up rotate x,
+    // down rotates the activations. The router and the shared expert read x.
+    const auto* rotation = w.rotation(name + ".switch_mlp");
+    const auto rotate = [&](const std::shared_ptr<const oqh::Mask>& mask) {
+        return mask ? oqh::fwht(x, *mask) : x;
+    };
+    const Array x_gate = rotation ? rotate(rotation->gate) : x;
+    const bool one_input = !rotation || rotation->gate == rotation->up;
+    const Array x_up = one_input ? x_gate : rotate(rotation->up);
+    const bool rotated_down = rotation && rotation->down;
     const bool sort = sort_prefill && rows >= 64;
     const bool compiled_act = glm_prefill_moe::compiled_act_enabled();
     auto act_fn = [&](const Array& gate, const Array& up) {
@@ -938,15 +949,20 @@ inline Array moe(const Weights& w, const std::string& name, const Array& x, int 
             glm_prefill_phases::charge(glm_prefill_phases::moe_sort, ids, *row_map, *inverse);
         }
 
-        if (glm_prefill_moe::available()) {
-            sorted_down = glm_prefill_moe::routed(w, experts, x, ids, *row_map);
+        // The fused kernels feed one input to gate and up. The gate/up and down kernel
+        // runs down on its own activations, so a rotated down takes the gate/up kernel only.
+        if (glm_prefill_moe::available() && one_input) {
+            if (!rotated_down) {
+                sorted_down = glm_prefill_moe::routed(w, experts, x_gate, ids, *row_map);
+            }
             if (!sorted_down) {
-                activated = glm_prefill_moe::activate(w, experts, x, ids, *row_map);
+                activated = glm_prefill_moe::activate(w, experts, x_gate, ids, *row_map);
             }
         }
         if (!activated && !sorted_down) {
-            auto input = mx::expand_dims(mx::take(x, *row_map, 0), 1);
-            auto up = w.expert(input, ids, experts + "up_proj", true);
+            auto input = mx::expand_dims(mx::take(x_gate, *row_map, 0), 1);
+            auto input_up = one_input ? input : mx::expand_dims(mx::take(x_up, *row_map, 0), 1);
+            auto up = w.expert(input_up, ids, experts + "up_proj", true);
             auto gate = w.expert(input, ids, experts + "gate_proj", true);
             activated = act_fn(gate, up);
         }
@@ -954,11 +970,15 @@ inline Array moe(const Weights& w, const std::string& name, const Array& x, int 
             glm_prefill_phases::charge(glm_prefill_phases::moe_gate_up, *activated);
         }
     } else {
-        auto input = mx::expand_dims(x, std::vector<int>{1, 2});
-        auto up = w.expert(input, ids, experts + "up_proj", false);
+        auto input = mx::expand_dims(x_gate, std::vector<int>{1, 2});
+        auto input_up = one_input ? input : mx::expand_dims(x_up, std::vector<int>{1, 2});
+        auto up = w.expert(input_up, ids, experts + "up_proj", false);
         auto gate = w.expert(input, ids, experts + "gate_proj", false);
         activated = act_fn(gate, up);
         glm_prefill_phases::charge(glm_prefill_phases::moe_gate_up, *activated);
+    }
+    if (activated && rotated_down) {
+        activated = oqh::fwht(*activated, *rotation->down);
     }
 
     auto down = [&] {

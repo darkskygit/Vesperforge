@@ -368,8 +368,16 @@ inline Array batch_moe(const Weights& w, const std::string& name, const Array& x
     const int width = static_cast<int>(caches.size());
     const bool batched = glm_decode_moe::batched_enabled(width) &&
         decode.fused_moe() && x.dtype() == mx::bfloat16;
-    const bool fuse_shared = batched && glm_decode_moe::batch_shared_enabled(width) &&
-        !w.has_fast_mlp(name + ".shared_experts");
+    auto& state = caches.front()[layer].decode_moe;
+    const glm_decode_moe::Plan* bound = nullptr;
+    if (batched) {
+        if (const auto& plan = state.plans.get(precision::current().effective(),
+                                               [&] { return glm_decode_moe::make_plan(w, name); })) {
+            bound = &*plan;
+        }
+    }
+    const bool fuse_shared = bound && bound->fuses_shared(
+        glm_decode_moe::batch_shared_enabled(width) && !w.has_fast_mlp(name + ".shared_experts"));
     std::optional<Array> shared;
     if (!fuse_shared) {
         shared = batch_shared_expert(w, name, x);
@@ -381,18 +389,9 @@ inline Array batch_moe(const Weights& w, const std::string& name, const Array& x
         return routed + *shared;
     };
     // The kernels select routes inside the gate/up grid when they can.
-    const glm_decode_moe::Plan* v2_plan = nullptr;
-    const glm_decode_moe::V2Status* v2 = nullptr;
-    if (batched) {
-        const auto& bound = caches.front()[layer].decode_moe.plans.get(
-            precision::current().effective(), [&] { return glm_decode_moe::make_plan(w, name); });
-        if (bound) {
-            v2_plan = &*bound;
-            v2 = moe_decode_v2(w, name, *bound, width, decode);
-        }
-    }
+    const glm_decode_moe::V2Status* v2 = bound ? moe_decode_v2(w, name, *bound, width, decode) : nullptr;
     if (v2) {
-        auto result = moe_decode_v2_apply(w, name, x, layer, *v2_plan, *v2, fuse_shared, std::nullopt);
+        auto result = moe_decode_v2_apply(w, name, x, layer, *bound, *v2, fuse_shared, std::nullopt);
         ++glm_decode_moe::counts.batched_layers[width];
         if (fuse_shared) {
             ++glm_decode_moe::counts.shared_layers[width];
@@ -416,13 +415,6 @@ inline Array batch_moe(const Weights& w, const std::string& name, const Array& x
                        &decode, true, std::move(selected));
         });
     };
-    if (!batched) {
-        return separate(singleton());
-    }
-    auto& state = caches.front()[layer].decode_moe;
-    const auto& bound = state.plans.get(precision::current().effective(), [&] {
-        return glm_decode_moe::make_plan(w, name);
-    });
     if (!bound) {
         return separate(singleton());
     }

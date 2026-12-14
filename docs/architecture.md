@@ -26,7 +26,7 @@ No artificial context ceilings (such as 200K or 256K cliffs) are hardcoded in ei
 ## 3. Ragged Cohort Prefill and Multi-Stream Batched MTP Decode
 
 ### Ragged Cohort Prefill (`vf_text_cohort_prefill_p`)
-- **Sorted NAX MoE (`seg_nax`)**: Both `GLM-5.3-Flash` (`BM=128, BK=128`) and `Qwen4-35B-A3B` / `Qwen3.8-Flash-Next` (`BM=64/96/128` selected by average expert density, `4/5/6/8-bit` affine including block Hadamard rotated routed experts) build a single counting-sort expert tile schedule per layer and reuse it across `gate_up` and `down_proj`.
+- **Sorted NAX MoE (`seg_nax`)**: Both `GLM-5.3-Flash` (`BM=128, BK=128`) and `Qwen4-35B-A3B` / `Qwen3.8-Flash-Next` (`BM=64/96/128` selected by average expert density, `4/5/6/8-bit` affine including block Hadamard rotated routed experts) build a single counting-sort expert tile schedule per layer and reuse it across `gate_up` and `down_proj`. A rotated `GLM-5.3-Flash` bank feeds its rotated input to the kernels. With a rotated `down_proj` it runs the `gate_up` kernel, rotates the activations and runs the stock `down_proj`. Its fused decode kernels bind the rotations in their plan and never fuse the shared expert, which reads the unrotated input.
 - **Fused HC and Routers**: Multi-stream hyper-connections fold pre/post mixing across adjacent sites in register-resident chains; MoE routers fuse `logits + top-k + normalization` and counting-sort dispatch maps.
 
 ### Concurrent Decode and `2W`-Row Batched MTP

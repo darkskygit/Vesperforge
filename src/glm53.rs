@@ -331,16 +331,12 @@ pub(crate) fn text_tensor(name: &str) -> bool {
     text_tensor_with_mtp(name, false)
 }
 
+/// The prefixes of the NextN layer: the canonical one and the two aliases oMLX recognizes.
+pub(crate) const NEXTN_PREFIXES: [&str; 3] =
+    ["model.language_model.layers.45.", "language_model.model.layers.45.", "model.layers.45."];
+
 pub(crate) fn text_tensor_with_mtp(name: &str, include_mtp: bool) -> bool {
-    if include_mtp
-        && [
-            "model.language_model.layers.45.",
-            "language_model.model.layers.45.",
-            "model.layers.45.",
-        ]
-        .iter()
-        .any(|&prefix| name.starts_with(prefix))
-    {
+    if include_mtp && NEXTN_PREFIXES.iter().any(|&prefix| name.starts_with(prefix)) {
         return true;
     }
     if let Some(tensor) = name.strip_prefix("model.language_model.layers.") {

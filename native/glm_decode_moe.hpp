@@ -5,6 +5,7 @@
 
 #include "flash_decode_moe.hpp"
 #include "glm_decode_profile.hpp"
+#include "oqh_fwht.hpp"
 
 #include <array>
 #include <atomic>
@@ -35,6 +36,16 @@ struct Plan {
     Projection shared_down;
     int routed_group = 64;
     int shared_group = 64;
+    // Rotations of an `omlx_oqh` bank, bound with its weights so that every launch applies
+    // them: gate and up read `input` rotated, down reads each routed activation rotated by
+    // `down_rotation`. The shared expert reads the unrotated input, so a rotated plan never
+    // fuses it.
+    std::shared_ptr<const oqh::Mask> input = nullptr;
+    std::shared_ptr<const oqh::Mask> down_rotation = nullptr;
+
+    bool rotated() const { return input || down_rotation; }
+    // Whether a launch that wants the shared expert fused can fuse it.
+    bool fuses_shared(bool want) const { return want && !rotated(); }
 };
 
 // Fused bindings derived from the weights, keyed by the call's precision plan.
@@ -61,7 +72,25 @@ inline bool batch_shared_enabled(int width) {
     return glm_decode_profile::allows(glm_decode_profile::shared_moe_widths(), width);
 }
 
+// The rotations a fused plan of bank `name` binds, or null when the fused kernels cannot
+// run it: they feed one input row to gate and up, so their signs must be equal.
+inline std::optional<std::pair<std::shared_ptr<const oqh::Mask>, std::shared_ptr<const oqh::Mask>>>
+fused_rotation(const Weights& w, const std::string& name) {
+    const auto* bank = w.rotation(name + ".switch_mlp");
+    if (!bank) {
+        return std::pair{nullptr, nullptr};
+    }
+    if (bank->gate != bank->up) {
+        return std::nullopt;
+    }
+    return std::pair{bank->gate, bank->down};
+}
+
 inline std::optional<Plan> make_plan(const Weights& w, const std::string& name) {
+    const auto rotation = fused_rotation(w, name);
+    if (!rotation) {
+        return std::nullopt;
+    }
     const auto routed = name + ".switch_mlp.";
     const auto shared = name + ".shared_experts.";
     const int rg = w.quant(routed + "gate_proj").group_size;
@@ -76,7 +105,8 @@ inline std::optional<Plan> make_plan(const Weights& w, const std::string& name) 
     if (!gate || !up || !down || !shared_gate || !shared_up || !shared_down) {
         return std::nullopt;
     }
-    return Plan{*gate, *up, *down, *shared_gate, *shared_up, *shared_down, rg, sg};
+    return Plan{*gate, *up, *down, *shared_gate, *shared_up, *shared_down, rg, sg,
+                rotation->first, rotation->second};
 }
 
 // Router top-k replayed inside the gate/up kernel (the vf_glm_router_select loop of
@@ -209,8 +239,11 @@ inline Activated activate_rows(const Plan& plan, const Array& x, const Array* id
          "sgw", "sgs", "sgb", "suw", "sus", "sub"},
         {"out", "ids", "weights"}, gate_up_source(true),
         std::string(flash_decode_moe::metal_header) + select_header);
+    if (shared && plan.rotated()) {
+        throw std::logic_error("a rotated GLM expert bank cannot fuse the shared expert");
+    }
     const bool select = sigmoid && biased;
-    std::vector<Array> inputs{x};
+    std::vector<Array> inputs{plan.input ? oqh::fwht(x, *plan.input) : x};
     if (select) {
         inputs.insert(inputs.end(), {*sigmoid, *biased});
     } else {
@@ -316,6 +349,19 @@ inline constexpr int zero_barrier = 0x100;
 // Down + routed reduction. Each simdgroup (one per slot) computes R output rows.
 inline Array combine_rows(const Plan& plan, const Array& activated, const Array& ids,
                           const Array& scores, bool shared, int rows) {
+    if (plan.down_rotation) {
+        // The activations of one lane lie end to end ([lanes, K, I] or [K * I] without the
+        // shared slot), and every slot of I columns reads the same signs.
+        if (shared) {
+            throw std::logic_error("a rotated GLM expert bank cannot fuse the shared expert");
+        }
+        Plan bare = plan;
+        bare.down_rotation.reset();
+        const int lanes = ids.shape(0);
+        const auto rows2d = mx::reshape(activated, {lanes, top_k * intermediate});
+        const auto rotated = mx::reshape(oqh::fwht(rows2d, *plan.down_rotation), activated.shape());
+        return combine_rows(bare, rotated, ids, scores, shared, rows);
+    }
     if (rows & zero_barrier) {
         return combine_zero_barrier(plan, activated, ids, scores, shared, rows & ~zero_barrier);
     }
@@ -451,7 +497,12 @@ inline bool v2_same(const Array& lhs, const Array& rhs) {
 // Score(x) -> {sigmoid, biased}; Select(sigmoid, biased) -> {ids, weights}: the
 // two-launch decode router.
 template<class Score, class Select>
-const V2Status& v2_status(const Plan& plan, Score&& score, Select&& select) {
+const V2Status& v2_status(const Plan& bound, Score&& score, Select&& select) {
+    // The variants differ only in their kernels, which a rotation does not change, so the
+    // probe compares them on the unrotated bank with and without the shared expert.
+    Plan plan = bound;
+    plan.input.reset();
+    plan.down_rotation.reset();
     auto& probe = v2_probe(plan);
     auto& status = probe.status;
     if (probe.done.load(std::memory_order_acquire)) {

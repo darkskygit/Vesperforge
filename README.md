@@ -91,10 +91,11 @@ Each format loads every variant except these:
   `bitsandbytes`, fail at load.
 - MLX checkpoints with block Hadamard rotated routed experts (`"omlx_oqh"`
   version 1, rotation block 128 or 256, 2/3/4/5/6/8-bit affine groups with
-  `group_size` 32, 64 or 128) load on Qwen4-35B-A3B and Qwen3.8-Flash-Next
-  when every rotated tensor is a `switch_mlp` projection. Rotated dense
-  projections, per-row scales (`.rscale`), rotated GGUF checkpoints, and
-  GLM-5.3-Flash or DeepSeek-V4.1-Flash rotated checkpoints fail at load.
+  `group_size` 32, 64 or 128) load on Qwen4-35B-A3B, Qwen3.8-Flash-Next and
+  GLM-5.3-Flash (trunk and NextN layers) when every rotated tensor is a
+  `switch_mlp` projection. Rotated dense projections, per-row scales
+  (`.rscale`), rotated GGUF checkpoints, and DeepSeek-V4.1-Flash rotated
+  checkpoints fail at load.
 - A GLM-5.3-Flash SafeTensors checkpoint needs `model.safetensors.index.json`.
   Official `FP8` snapshots convert during load, while headline benchmarks run
   the 4-bit quantized MLX SafeTensors checkpoint.

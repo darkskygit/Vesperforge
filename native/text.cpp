@@ -189,9 +189,6 @@ struct Model {
     mutable std::optional<glm53::Parameters> glm;
     mutable std::optional<glm_mtp::Parameters> glm_nextn;
     std::vector<uint32_t> glm_mtp_eos;
-    // Rotated routed expert banks of an `omlx_oqh` checkpoint. Other models keep it empty.
-    std::unique_ptr<oqh::Topology> oqh;
-
     Model(bool yarn_4x, bool dense_27b) : rotary(yarn_4x), dense_27b(dense_27b) {}
 
     ~Model() {
@@ -898,7 +895,7 @@ std::string flash_moe_routes(const Model& model) {
         const auto mlp = layer.prefix + ".mlp";
         const auto routed = mlp + ".switch_mlp";
         const auto expert = mlp + ".shared_expert";
-        const auto* rotation = model.oqh ? model.oqh->find(routed) : nullptr;
+        const auto* rotation = model.weights.rotation(routed);
         const auto reason = [&](const std::string& prefix, const std::string& selector = {}) {
             for (const auto* proj : {".gate_proj", ".up_proj", ".down_proj"}) {
                 if (const auto why = format(prefix + proj); !why.empty()) return why;
@@ -992,7 +989,7 @@ Array moe(const Model& model, const std::string& prefix, const Array& x,
     // A rotated bank reads its inputs in the rotated basis: gate and up rotate x before the
     // gather, down rotates the activations. The router and the shared expert read x.
     const auto routed = prefix + ".switch_mlp";
-    const oqh::Bank* rotation = model.oqh ? model.oqh->find(routed) : nullptr;
+    const oqh::Bank* rotation = model.weights.rotation(routed);
     const auto rotate_input = [&](const std::shared_ptr<const oqh::Mask>& mask) {
         return mask ? oqh::fwht(x, *mask) : x;
     };
@@ -5285,20 +5282,13 @@ void check_flash_moe(const Weights& w, const std::string& prefix, int expert_cou
     check_projection(w, prefix + ".mlp.shared_expert_gate", hidden, 1);
 }
 
-// Every rotated bank must be a routed expert bank of a trunk layer or of the loaded MTP head,
-// and every mask must match the input width of its projection. The rotation kernel of each
-// block size runs once at load on a fixed input and must equal the host transform.
-void check_oqh(const Model& model) {
-    const auto& w = model.weights;
-    std::unordered_set<std::string> banks;
-    for (const auto& layer : model.layers) {
-        banks.insert(layer.prefix + ".mlp.switch_mlp");
-    }
-    if (model.flash_mtp) {
-        banks.insert(model.flash_mtp->layer + ".mlp.switch_mlp");
-    }
+// Every rotated bank must be one of `banks`, the routed expert banks of the trunk and of the
+// loaded MTP head, and every mask must match the input width of its projection. A rotated
+// projection has no hot weight overlay, which would read the unrotated input. The rotation
+// kernel of each block size runs once at load on a fixed input and must equal the host transform.
+void check_oqh_banks(const Weights& w, const std::unordered_set<std::string>& banks) {
     std::array<bool, 2> checked{};
-    for (const auto& [bank, rotation] : model.oqh->banks) {
+    for (const auto& [bank, rotation] : w.oqh->banks) {
         if (!banks.contains(bank)) {
             throw std::runtime_error("rotated bank " + bank + " is not a routed expert bank of this model");
         }
@@ -5311,6 +5301,9 @@ void check_oqh(const Model& model) {
             const auto name = bank + projection;
             if (!w.has(name + ".weight") || !w.has(name + ".scales")) {
                 throw std::runtime_error("rotated projection " + name + " is not loaded");
+            }
+            if (w.has(name + ".fast.weight")) {
+                throw std::runtime_error("rotated projection " + name + " has a hot weight overlay");
             }
             const auto& packed = w.get(name + ".weight");
             const int bits = w.quant(name).bits;
@@ -5326,6 +5319,30 @@ void check_oqh(const Model& model) {
             }
         }
     }
+}
+
+void check_oqh(const Model& model) {
+    std::unordered_set<std::string> banks;
+    for (const auto& layer : model.layers) {
+        banks.insert(layer.prefix + ".mlp.switch_mlp");
+    }
+    if (model.flash_mtp) {
+        banks.insert(model.flash_mtp->layer + ".mlp.switch_mlp");
+    }
+    check_oqh_banks(model.weights, banks);
+}
+
+// The routed banks of GLM layers 3 to 44, and of the NextN layer 45 when it loads. The
+// NextN aliases must already carry the canonical prefix.
+void check_glm_oqh(const Model& model) {
+    std::unordered_set<std::string> banks;
+    for (int layer = 3; layer < glm53::layers; ++layer) {
+        banks.insert(glm53::layer_name(layer) + ".mlp.switch_mlp");
+    }
+    if (model.mtp_requested) {
+        banks.insert(glm53::layer_name(glm53::layers) + ".mlp.switch_mlp");
+    }
+    check_oqh_banks(model.weights, banks);
 }
 
 void check_flash_mtp(Model& model) {
@@ -5419,7 +5436,7 @@ std::vector<Array> flash_decode_warmup(const Model& model, int lanes, int lane_r
     std::vector<MoeSig> seen_moe;
     const auto moe_sig = [&](const std::string& mlp) -> MoeSig {
         const auto routed = mlp + ".switch_mlp";
-        const auto* rot = model.oqh ? model.oqh->find(routed) : nullptr;
+        const auto* rot = model.weights.rotation(routed);
         const bool shared_in = !rot || rot->up == rot->gate;
         if (const auto plan = flash_decode_moe::make_plan(w, mlp, false)) {
             return {plan->gu_bits, plan->gu_group, plan->down_bits, plan->down_group,
@@ -6451,13 +6468,13 @@ int vf_text_oqh_mask(void* model, const char* prefix, int block, int cols, const
                      size_t count, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         auto& state = *static_cast<vf::Model*>(model);
-        if (state.deepseek || state.glm || state.dense_27b) {
-            throw std::runtime_error("rotated expert banks need a Flash-Next or Qwen4 MoE checkpoint");
+        if (state.deepseek || state.dense_27b) {
+            throw std::runtime_error("rotated expert banks need a Flash-Next, Qwen4 MoE or GLM checkpoint");
         }
-        if (!state.oqh) {
-            state.oqh = std::make_unique<vf::oqh::Topology>();
+        if (!state.weights.oqh) {
+            state.weights.oqh = std::make_unique<vf::oqh::Topology>();
         }
-        state.oqh->add(prefix, block, cols, words, count);
+        state.weights.oqh->add(prefix, block, cols, words, count);
     });
 }
 
@@ -6801,8 +6818,8 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
             }
             return;
         }
-        if (model.oqh && (model.dense_27b || model.glm)) {
-            throw std::runtime_error("rotated expert banks need a Flash-Next or Qwen4 MoE checkpoint");
+        if (model.weights.oqh && model.dense_27b) {
+            throw std::runtime_error("rotated expert banks need a Flash-Next, Qwen4 MoE or GLM checkpoint");
         }
         auto& weights = model.weights;
         weights.has_fast_hot_weights = std::any_of(weights.tensors.begin(), weights.tensors.end(),
@@ -6815,6 +6832,14 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
             }
             vf::check_projection(weights, "lm_head", vf::glm53::hidden, vf::glm53::vocabulary);
             vf::check_shape(weights, prefix + "norm.weight", {vf::glm53::hidden});
+            // NextN aliases take the canonical prefix first, so that the rotated banks are
+            // checked before the NextN prewarm runs them.
+            if (model.mtp_requested) {
+                vf::glm_mtp::canonicalize(model.weights);
+            }
+            if (weights.oqh) {
+                vf::check_glm_oqh(model);
+            }
             if (model.mtp_requested) {
                 auto& nextn = model.glm_nextn.emplace();
                 vf::glm_mtp::prepare(model.weights, nextn);
@@ -6893,7 +6918,7 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
                 vf::mx::eval(vf::verify_readout(vf::mx::zeros({2, vf::vocabulary}, vf::mx::bfloat16)));
             }
         }
-        if (model.oqh) {
+        if (weights.oqh) {
             vf::check_oqh(model);
         }
         // Make the resident PLE shards host-addressable at load, so the first request's second
@@ -6915,7 +6940,7 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
         if (model.prefill_gate_up) {
             for (const auto& layer : model.layers) {
                 const auto routed = layer.prefix + ".mlp.switch_mlp";
-                const auto* rotation = model.oqh ? model.oqh->find(routed) : nullptr;
+                const auto* rotation = model.weights.rotation(routed);
                 if (!rotation || rotation->up == rotation->gate) {
                     vf::flash_prefill_seg::prewarm(weights, routed, geom.hidden_size, model.top_k);
                 }

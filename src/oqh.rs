@@ -41,11 +41,13 @@ pub(crate) fn is_signs(name: &str) -> bool {
 
 /// Check the tensors that the model loads (`names`) against the rotated projections of `config`.
 /// A rotated projection that `accepts` loads needs its weight, groups and signs, and no plain
-/// groups. A rotation tensor of any other projection is an error.
+/// groups. A rotation tensor of any other projection is an error. `heads` are the prefixes of
+/// the model's own speculative layer (for example the GLM NextN layer), see [`loads`].
 pub(crate) fn check_names<'a>(
     config: Option<&OqhConfig>,
     names: impl IntoIterator<Item = &'a str>,
     accepts: &dyn Fn(&str) -> bool,
+    heads: &[&str],
 ) -> Result<(), String> {
     let names: BTreeSet<&str> = names.into_iter().collect();
     let rotated = |prefix: &str| config.is_some_and(|config| config.tensors.contains_key(prefix));
@@ -64,7 +66,7 @@ pub(crate) fn check_names<'a>(
         return Ok(());
     };
     for prefix in config.tensors.keys() {
-        if !loads(prefix, accepts)? {
+        if !loads(prefix, accepts, heads)? {
             continue;
         }
         for suffix in [".weight", SCALES, BIASES, SIGNS] {
@@ -82,12 +84,16 @@ pub(crate) fn check_names<'a>(
 }
 
 /// Whether the model loads the rotated projection `prefix`. Only a projection of the optional
-/// MTP head may stay unloaded. Any other prefix that the model does not load (a misspelled or
+/// MTP head (`mtp.`, `language_model.mtp.` or one of `heads`, the model's own speculative
+/// layer) may stay unloaded. Any other prefix that the model does not load (a misspelled or
 /// unprefixed name) is an error, so that no listed rotation is silently dropped.
-pub(crate) fn loads(prefix: &str, accepts: &dyn Fn(&str) -> bool) -> Result<bool, String> {
+pub(crate) fn loads(prefix: &str, accepts: &dyn Fn(&str) -> bool, heads: &[&str]) -> Result<bool, String> {
     if accepts(&format!("{prefix}.weight")) {
         Ok(true)
-    } else if prefix.starts_with("mtp.") || prefix.starts_with("language_model.mtp.") {
+    } else if prefix.starts_with("mtp.")
+        || prefix.starts_with("language_model.mtp.")
+        || heads.iter().any(|head| prefix.starts_with(head))
+    {
         Ok(false)
     } else {
         Err(format!("rotated projection {prefix} is not a tensor of this model"))
@@ -202,7 +208,7 @@ mod tests {
     }
 
     fn check(config: Option<&OqhConfig>, names: &[String]) -> Result<(), String> {
-        check_names(config, names.iter().map(String::as_str), &all)
+        check_names(config, names.iter().map(String::as_str), &all, &[])
     }
 
     #[test]
@@ -225,13 +231,39 @@ mod tests {
         with_mtp.tensors.insert(mtp.to_owned(), SPEC);
         let no_mtp = |name: &str| !name.starts_with("mtp.") && !name.starts_with("language_model.mtp.");
         let trunk: Vec<_> = rotated_names().into_iter().filter(|name| no_mtp(name)).collect();
-        check_names(Some(&with_mtp), trunk.iter().map(String::as_str), &no_mtp).unwrap();
-        assert_eq!(loads(mtp, &no_mtp), Ok(false));
-        assert_eq!(loads("language_model.mtp.layers.0.mlp.switch_mlp.up_proj", &no_mtp), Ok(false));
-        assert_eq!(loads(GATE, &no_mtp), Ok(true));
+        check_names(Some(&with_mtp), trunk.iter().map(String::as_str), &no_mtp, &[]).unwrap();
+        assert_eq!(loads(mtp, &no_mtp, &[]), Ok(false));
+        assert_eq!(loads("language_model.mtp.layers.0.mlp.switch_mlp.up_proj", &no_mtp, &[]), Ok(false));
+        assert_eq!(loads(GATE, &no_mtp, &[]), Ok(true));
         // Plain checkpoints without rotation tensors pass without a config.
         let plain: Vec<_> = rotated_names().into_iter().filter(|name| !name.contains("switch_mlp.") || name.starts_with("mtp.")).collect();
         check(None, &plain).unwrap();
+    }
+
+    #[test]
+    fn oqh_glm_nextn_rotations_stay_unloaded_without_the_head() {
+        let heads = crate::glm53::NEXTN_PREFIXES;
+        let trunk = "model.language_model.layers.3.mlp.switch_mlp.gate_proj";
+        let no_nextn = |name: &str| crate::glm53::text_tensor(name);
+        for head in heads {
+            let nextn = format!("{head}mlp.switch_mlp.down_proj");
+            let config = OqhConfig {
+                tensors: [trunk, nextn.as_str()].into_iter().map(|prefix| (prefix.to_owned(), SPEC)).collect(),
+            };
+            // Without the head, its rotations neither load nor need tensors.
+            assert_eq!(loads(&nextn, &no_nextn, &heads), Ok(false), "{head}");
+            let names: Vec<String> =
+                [".weight", SCALES, BIASES, SIGNS].iter().map(|suffix| format!("{trunk}{suffix}")).collect();
+            check_names(Some(&config), names.iter().map(String::as_str), &no_nextn, &heads).unwrap();
+            // Other models keep treating the same prefix as a trunk layer that must load.
+            assert!(loads(&nextn, &no_nextn, &[]).is_err(), "{head}");
+            // With the head, its rotations load and need every tensor.
+            let with_nextn = |name: &str| crate::glm53::text_tensor_with_mtp(name, true);
+            assert_eq!(loads(&nextn, &with_nextn, &heads), Ok(true), "{head}");
+            assert!(check_names(Some(&config), names.iter().map(String::as_str), &with_nextn, &heads).is_err());
+        }
+        assert_eq!(loads(trunk, &no_nextn, &heads), Ok(true));
+        assert!(loads("model.language_model.layers.44.mlp.switch_mlp.up_proj", &|_: &str| false, &heads).is_err());
     }
 
     #[test]
@@ -262,9 +294,9 @@ mod tests {
         let mut misnamed = config.clone();
         misnamed.tensors.insert(unprefixed.to_owned(), SPEC);
         let text = |name: &str| name.starts_with("language_model.");
-        assert!(loads(unprefixed, &text).is_err());
+        assert!(loads(unprefixed, &text, &[]).is_err());
         let names: Vec<_> = rotated_names().into_iter().filter(|name| text(name)).collect();
-        assert!(check_names(Some(&misnamed), names.iter().map(String::as_str), &text).is_err());
+        assert!(check_names(Some(&misnamed), names.iter().map(String::as_str), &text, &[]).is_err());
     }
 
     fn signs_bytes(values: &[f32], dtype: &str) -> Vec<u8> {

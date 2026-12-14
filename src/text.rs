@@ -1948,7 +1948,7 @@ impl TextModel {
         let family = cfg.family()?;
         let flash_next = family != ModelFamily::Dense27B;
         if quantization.oqh.is_some() && (!flash_next || gguf.is_some()) {
-            return Err(file_error(&path.join("config.json"), "rotated expert banks need a Flash-Next or Qwen4 MoE checkpoint"));
+            return Err(file_error(&path.join("config.json"), "rotated expert banks need a Flash-Next, Qwen4 MoE or GLM checkpoint"));
         }
         let auto = if flash_next { auto_mtp.flash } else { auto_mtp.dense };
         let mtp = mtp || (auto && has_checkpoint_mtp(path, flash_next, gguf));
@@ -2550,8 +2550,8 @@ impl TextModel {
         }
         let quantization = Quantization::from_config(&raw)
             .map_err(|err| file_error(&path.join("config.json"), err))?;
-        if quantization.oqh.is_some() {
-            return Err(file_error(&path.join("config.json"), "rotated expert banks need a Flash-Next or Qwen4 MoE checkpoint"));
+        if quantization.oqh.is_some() && gguf.is_some() {
+            return Err(file_error(&path.join("config.json"), "rotated expert banks need MLX tensors"));
         }
         let quant = &quantization;
         let defaults = quant.native_defaults();
@@ -2932,8 +2932,11 @@ impl TextModel {
         let limits = crate::bench_memory::wired_limits();
         let host = host_memory_bytes().unwrap_or(0);
         let wired = load_policy::current_wired_limit();
+        // The GLM NextN layer is a trunk-named layer that loads only with the head.
+        let oqh_heads: &[&str] =
+            if model.glm_prefill_width.is_some() { &crate::glm53::NEXTN_PREFIXES } else { &[] };
         if let Some((metadata, mut shards)) = read_text_checkpoint_index(path, loading.index(), &accepts, needs_index)? {
-            let masks = take_oqh_masks(quant, &mut shards, &accepts, pinned)?;
+            let masks = take_oqh_masks(quant, &mut shards, &accepts, oqh_heads, pinned)?;
             let layouts = quant
                 .packed_layouts(loaded_names(shards.iter().flat_map(|(_, names)| names)).iter().map(String::as_str))
                 .map_err(TextError::other)?;
@@ -3041,7 +3044,7 @@ impl TextModel {
             // A rotated checkpoint names every tensor it loads, so that each loads under its
             // model name and the signs stay out of the model.
             let mut rotated = vec![(shard.clone(), single_shard_names(header.tensors.keys(), &accepts))];
-            let masks = take_oqh_masks(quant, &mut rotated, &accepts, pinned)?;
+            let masks = take_oqh_masks(quant, &mut rotated, &accepts, oqh_heads, pinned)?;
             let layouts = quant
                 .packed_layouts(loaded_names(rotated[0].1.iter()).iter().map(String::as_str))
                 .map_err(TextError::other)?;
@@ -7145,10 +7148,16 @@ fn take_oqh_masks(
     quant: &Quantization,
     shards: &mut [(PathBuf, Vec<String>)],
     accepts: &dyn Fn(&str) -> bool,
+    heads: &[&str],
     pinned: impl Fn(&Path) -> std::io::Result<PinnedShard>,
 ) -> Result<Vec<oqh::Mask>, TextError> {
-    oqh::check_names(quant.oqh.as_ref(), shards.iter().flat_map(|(_, names)| names).map(String::as_str), accepts)
-        .map_err(TextError::other)?;
+    oqh::check_names(
+        quant.oqh.as_ref(),
+        shards.iter().flat_map(|(_, names)| names).map(String::as_str),
+        accepts,
+        heads,
+    )
+    .map_err(TextError::other)?;
     let Some(config) = &quant.oqh else {
         return Ok(Vec::new());
     };
@@ -7171,7 +7180,7 @@ fn take_oqh_masks(
     };
     let mut masks = Vec::new();
     for (prefix, spec) in &config.tensors {
-        if !oqh::loads(prefix, accepts).map_err(TextError::other)? {
+        if !oqh::loads(prefix, accepts, heads).map_err(TextError::other)? {
             continue;
         }
         let (_, weight) = tensor(&format!("{prefix}.weight"))?;
@@ -13028,7 +13037,7 @@ mod tests {
         };
         let accepts = |_: &str| true;
         let mut shards = vec![(path.clone(), names(&path))];
-        let masks = take_oqh_masks(&quant, &mut shards, &accepts, |path: &Path| PinnedShard::open(path)).unwrap();
+        let masks = take_oqh_masks(&quant, &mut shards, &accepts, &[], |path: &Path| PinnedShard::open(path)).unwrap();
         assert_eq!(masks.len(), 1);
         assert_eq!((masks[0].prefix.as_str(), masks[0].block, masks[0].cols), (gate, 256, 256));
         for column in 0..256 {
@@ -13050,11 +13059,11 @@ mod tests {
         broken[100] = 0.0;
         let path = write_rotated_shard(&dir, &broken);
         let mut shards = vec![(path.clone(), names(&path))];
-        assert!(take_oqh_masks(&quant, &mut shards, &accepts, |path: &Path| PinnedShard::open(path)).is_err());
+        assert!(take_oqh_masks(&quant, &mut shards, &accepts, &[], |path: &Path| PinnedShard::open(path)).is_err());
         // Without "omlx_oqh" the rotation tensors stop the load.
         let plain = Quantization::from_config(&serde_json::json!({"quantization": {"group_size": 64, "bits": 4}})).unwrap();
         let mut shards = vec![(path.clone(), names(&path))];
-        assert!(take_oqh_masks(&plain, &mut shards, &accepts, |path: &Path| PinnedShard::open(path)).is_err());
+        assert!(take_oqh_masks(&plain, &mut shards, &accepts, &[], |path: &Path| PinnedShard::open(path)).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -13079,7 +13088,7 @@ mod tests {
         assert!(names.iter().any(|name| name == "language_model.lm_head.weight"));
         assert!(!names.iter().any(|name| name.starts_with("mtp.")), "the MTP head does not load");
         let mut rotated = vec![(path.clone(), names)];
-        let masks = take_oqh_masks(&quant, &mut rotated, &accepts, |path: &Path| PinnedShard::open(path)).unwrap();
+        let masks = take_oqh_masks(&quant, &mut rotated, &accepts, &[], |path: &Path| PinnedShard::open(path)).unwrap();
         assert_eq!(masks.len(), 1);
         assert_eq!(masks[0].words[0] & 0b111_1111, 0b100_0010);
         let loaded = loaded_names(rotated[0].1.iter());

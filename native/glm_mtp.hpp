@@ -81,10 +81,10 @@ inline void (*&batch_prewarm_hook())(Weights&) {
     return hook;
 }
 
-inline void prepare(Weights& w, Parameters& params) {
-    // GLM VLM stores NextN under the canonical prefix. Also accept the two
-    // NextN-only aliases oMLX recognizes, including their quant overrides.
-    const auto canonicalize = [&](auto& entries, std::string_view alias) {
+// GLM VLM stores NextN under the canonical prefix. Also accept the two NextN-only
+// aliases oMLX recognizes, including their quant overrides and rotated banks.
+inline void canonicalize(Weights& w) {
+    const auto rename = [&](auto& entries, std::string_view alias) {
         std::vector<std::string> names;
         for (const auto& [name, value] : entries) {
             if (name.starts_with(alias)) {
@@ -100,10 +100,17 @@ inline void prepare(Weights& w, Parameters& params) {
         }
     };
     for (const auto* alias : {"model.layers.45.", "language_model.model.layers.45."}) {
-        canonicalize(w.tensors, alias);
-        canonicalize(w.overrides, alias);
-        canonicalize(w.modes, alias);
+        rename(w.tensors, alias);
+        rename(w.overrides, alias);
+        rename(w.modes, alias);
+        if (w.oqh) {
+            rename(w.oqh->banks, alias);
+        }
     }
+}
+
+inline void prepare(Weights& w, Parameters& params) {
+    canonicalize(w);
     for (const auto* name : {"enorm.weight", "hnorm.weight", "input_layernorm.weight",
                              "post_attention_layernorm.weight", "shared_head.norm.weight"}) {
         if (w.get(prefix + name).shape() != mx::Shape{glm53::hidden}) {

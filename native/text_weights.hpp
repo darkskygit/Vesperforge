@@ -4,6 +4,7 @@
 #include "device_verdicts.hpp"
 #include "metal_kernel.hpp"
 #include "nax_verify_qmv.hpp"
+#include "oqh_fwht.hpp"
 #include "row_exact_qmv.hpp"
 
 #include <mlx/mlx.h>
@@ -293,6 +294,8 @@ struct Weights {
     mutable std::unordered_set<std::uintptr_t> nax_finite_affine_scales;
     mutable bool nax_verify_ready = false;
     mutable bool nax_verify_g32_ready = false;
+    // Rotated routed expert banks of an `omlx_oqh` checkpoint. Other models keep it empty.
+    std::unique_ptr<oqh::Topology> oqh;
     QuantMode default_mode = QuantMode::affine;
     bool pair_exact_four = false;
     bool has_fast_hot_weights = false;
@@ -343,6 +346,12 @@ struct Weights {
             return std::nullopt;
         }
         return it->second;
+    }
+
+    // The rotations of the routed expert bank `bank` (`<mlp>.switch_mlp`), or null when it
+    // runs unrotated.
+    const oqh::Bank* rotation(const std::string& bank) const {
+        return oqh ? oqh->find(bank) : nullptr;
     }
 
     bool has_fast(const std::string& prefix) const {
