@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::AsyncReadExt;
 use vf_harness::ext::breaker::{CircuitBreaker, Health};
 use vf_harness::ext::manifest::Manifest;
 use vf_harness::ext::reload::{PluginHost, PluginPreview, ReloadStage};
@@ -542,7 +541,9 @@ async fn process_contract() {
     let trust = Arc::new(TrustStore::default());
     let canonical = workspace.path().canonicalize().unwrap();
     let policy = SandboxPolicy::workspace_write(canonical.to_str().unwrap());
-    let host = PluginHost::new(trust.clone(), policy).with_timeout(Duration::from_millis(50));
+    // Keep the default request budget. Each request starts a sandboxed worker, and on macOS that
+    // start alone can take longer than a short budget.
+    let host = PluginHost::new(trust.clone(), policy);
     let registry = Registry::new(vec![core("Core")]);
     let untrusted = registry
         .plugin_reload(&host, workspace.path(), &directory)
@@ -616,16 +617,14 @@ async fn process_contract() {
     assert!(workspace.path().join("tool-write").exists());
 
     // The stopped child is the only writer of `child-exit`, which reads to its end once the
-    // child has exited.
+    // child has exited. A blocking reader thread sees that end on every platform.
     let exit = workspace.path().join("child-exit");
     let made = std::process::Command::new("mkfifo")
         .arg(&exit)
         .status()
         .unwrap();
     assert!(made.success());
-    let mut exited = tokio::net::unix::pipe::OpenOptions::new()
-        .open_receiver(&exit)
-        .unwrap();
+    let exited = read_fifo_to_end(exit);
     let timeout = tool.call(json!({"mode": "timeout"}), &ctx).await;
     assert!(
         timeout.is_error && timeout.content.contains("timed out"),
@@ -648,10 +647,10 @@ async fn process_contract() {
     }
     let pid = fs::read_to_string(workspace.path().join("child-pid")).unwrap();
     let mut guard = PidGuard(pid.trim().parse::<i32>().ok());
-    let mut rest = Vec::new();
-    tokio::time::timeout(Duration::from_secs(30), exited.read_to_end(&mut rest))
+    let rest = tokio::time::timeout(Duration::from_secs(30), exited)
         .await
         .unwrap_or_else(|_| panic!("timed-out plugin left the running child {}", pid.trim()))
+        .unwrap()
         .unwrap();
     guard.0 = None;
     assert!(rest.is_empty());
@@ -794,4 +793,18 @@ async fn reload_cas_keeps_concurrent_global_publication() {
         registry.pin(&addr()).sections(),
         [("core".to_owned(), "Concurrent core".to_owned())]
     );
+}
+
+/// Opens `fifo` for reading on a blocking thread and sends what it reads once every writer has
+/// closed it.
+fn read_fifo_to_end(fifo: PathBuf) -> tokio::sync::oneshot::Receiver<std::io::Result<Vec<u8>>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let read = fs::File::open(&fifo).and_then(|mut file| {
+            let mut rest = Vec::new();
+            std::io::Read::read_to_end(&mut file, &mut rest).map(|_| rest)
+        });
+        let _ = tx.send(read);
+    });
+    rx
 }

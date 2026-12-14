@@ -1581,10 +1581,11 @@ async fn stop_job_completes_when_detached_grandchild_holds_pipe() {
     mkfifo(&hold);
     mkfifo(&detach_hold);
 
-    // Spawn a grandchild in its own session (`setsid`) that keeps stdout open while waiting on
-    // `detach_hold`, while the main job prints READY and blocks on `hold`.
+    // Spawn a grandchild in its own session that prints READY once it has left the job's
+    // process group and keeps stdout open while waiting on `detach_hold`. The main job blocks on
+    // `hold`. POSIX `setsid()` comes from Perl because macOS has no `setsid` command.
     let bg_cmd = format!(
-        "setsid sh -c \"cat '{}' > /dev/null\" < /dev/null & printf 'READY\\n'; cat '{}' > /dev/null",
+        "perl -MPOSIX -e 'POSIX::setsid() or die; exec @ARGV' sh -c \"printf 'READY\\n'; cat '{}' > /dev/null\" < /dev/null & cat '{}' > /dev/null",
         detach_hold.display(),
         hold.display()
     );

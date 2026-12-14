@@ -1178,10 +1178,8 @@ mod tests {
         }
         // The background process blocks on `hold`, which never gets a writer, and is the only
         // writer of `done` once the shell lets go of it. So `done` reads to its end exactly when
-        // that process has exited.
-        let mut done = tokio::net::unix::pipe::OpenOptions::new()
-            .open_receiver(dir.path().join("done"))
-            .unwrap();
+        // that process has exited. A blocking reader thread sees that end on every platform.
+        let done = read_fifo_to_end(dir.path().join("done"));
         let ctx = ToolCtx {
             workspace: dir.path().to_path_buf(),
             run: RunPolicy::HOST,
@@ -1204,12 +1202,27 @@ mod tests {
         }
         let pid = out.content.lines().next().unwrap().trim().to_owned();
         let mut guard = PidGuard(pid.parse::<i32>().ok());
-        let mut rest = Vec::new();
-        tokio::time::timeout(Duration::from_secs(30), done.read_to_end(&mut rest))
+        let rest = tokio::time::timeout(Duration::from_secs(30), done)
             .await
             .unwrap_or_else(|_| panic!("background process {pid} survived the call"))
+            .unwrap()
             .unwrap();
         guard.0 = None;
         assert!(rest.is_empty());
+    }
+
+    /// Opens `fifo` for reading on a blocking thread and sends what it reads once every writer
+    /// has closed it.
+    #[cfg(unix)]
+    fn read_fifo_to_end(fifo: PathBuf) -> tokio::sync::oneshot::Receiver<std::io::Result<Vec<u8>>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let read = std::fs::File::open(&fifo).and_then(|mut file| {
+                let mut rest = Vec::new();
+                std::io::Read::read_to_end(&mut file, &mut rest).map(|_| rest)
+            });
+            let _ = tx.send(read);
+        });
+        rx
     }
 }
