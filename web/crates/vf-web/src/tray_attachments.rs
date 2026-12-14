@@ -196,6 +196,13 @@ pub fn viewer_items(items: &[DraftAttachment]) -> Vec<(String, ViewerItem)> {
         .collect()
 }
 
+/// Advances thumbnail presence and shift state before the tray slot opens its first pixel,
+/// keeping thumbnail entrance in lockstep with the tray height tween.
+pub fn sync(app: &VfWebApp, now_ms: u64) {
+    let items = draft_items(app);
+    let _ = app.tray_attachments.borrow_mut().layout(&items, now_ms);
+}
+
 /// Renders the Command Deck attachments tray slot inside `slot_rect`.
 pub fn render(
     app: &VfWebApp,

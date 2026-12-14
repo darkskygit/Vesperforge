@@ -8,6 +8,7 @@ pub mod composer;
 pub mod deck;
 pub mod deck_popovers;
 pub mod deck_tray;
+pub(crate) mod deck_vm;
 #[cfg(feature = "visual-fixture")]
 pub mod demo;
 pub mod dialogs;
@@ -24,8 +25,6 @@ pub mod rail;
 pub mod recovery;
 pub mod ring0;
 pub mod rollback;
-pub mod slot_panels;
-pub mod stage_layout;
 pub mod state;
 pub mod stream;
 pub mod syntax;

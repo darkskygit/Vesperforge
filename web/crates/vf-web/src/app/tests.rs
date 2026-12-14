@@ -1,0 +1,3474 @@
+use super::*;
+use crate::tokens::TypeRole;
+
+/// A session with every kind of turn the work stream draws: forked prompts, reasoning,
+/// reads, a command, a file write, a denied call, a pending approval and a failed run.
+fn rich_app(narrow: bool) -> VfWebApp {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    let snap = serde_json::from_value(json!({
+        "addr": {"session": "rich", "branch": "main"}, "head": 9, "rev": 3,
+        "workspace": "/work/demo",
+        "models": [{"id": "model-a", "efforts": ["low", "high"], "state": "loaded",
+                "resident_wired_bytes": 21400000000u64, "active_lanes": 0, "input_modalities": ["text"]},
+            {"id": "model-b", "state": "cold", "input_modalities": ["text", "image"]}],
+        "wired_limit_bytes": 192000000000u64,
+        "selection": {"model": "model-a", "effort": "high"},
+        "context": {"model": "model-a", "used": 40000, "window": 131072, "effective": 78000},
+        "permissions": {"mode": "full-access", "sandbox": "workspace-write", "allow_network": false},
+        "branches": [{"session_uid": "rich", "id": "main", "name": "main", "head_node_id": 9, "rev": 3, "updated_ms": 0},
+            {"session_uid": "rich", "id": "alt", "name": "alt", "head_node_id": 10, "rev": 1, "updated_ms": 0}],
+        "nodes": [
+            {"id": 1, "session_uid": "rich", "kind": "user", "body": "first prompt", "created_ms": 0},
+            {"id": 2, "session_uid": "rich", "parent_id": 1, "kind": "reasoning", "body": "thinking", "created_ms": 1,
+                "meta": {"duration_ms": 1200}},
+            {"id": 3, "session_uid": "rich", "parent_id": 2, "kind": "tool_call", "gen_id": 1, "created_ms": 2,
+                "meta": {"tool": "bash", "args": {"command": "cargo test"}}},
+            {"id": 4, "session_uid": "rich", "parent_id": 3, "kind": "tool_call", "gen_id": 1, "created_ms": 3,
+                "meta": {"tool": "write", "args": {"path": "src/lib.rs", "content": "x"}}},
+            {"id": 5, "session_uid": "rich", "parent_id": 4, "kind": "assistant", "body": "Done `x` here.\n```rust\nfn a() {}\n```", "created_ms": 4,
+                "meta": {"ttft_ms": 800, "tok_s": 41.2}},
+            {"id": 6, "session_uid": "rich", "parent_id": 5, "kind": "user", "body": "second prompt", "created_ms": 5},
+            {"id": 7, "session_uid": "rich", "parent_id": 6, "kind": "tool_call", "gen_id": 2, "created_ms": 6,
+                "meta": {"tool": "write", "args": {"path": "denied.txt", "content": "y"}}},
+            {"id": 8, "session_uid": "rich", "parent_id": 7, "call_node_id": 7, "kind": "tool_result", "body": "Denied", "created_ms": 7,
+                "meta": {"tool": "write", "status": "denied", "is_error": true}},
+            {"id": 9, "session_uid": "rich", "parent_id": 8, "kind": "user", "body": "third prompt", "created_ms": 8,
+                "blobs": [{"slot": "shot.png", "recipe_hash": "00", "content_hash": "ab".repeat(32), "mime": "image/png", "byte_len": 4, "image_size": [10, 10]}]},
+            {"id": 10, "session_uid": "rich", "parent_id": 8, "kind": "user", "body": "third prompt, other try", "created_ms": 9}
+        ],
+        "run": {"id": 3, "epoch": 1, "status": "failed"},
+    }))
+    .unwrap_or_else(|err| panic!("fixture snapshot: {err}"));
+    app.load_path_snapshot(snap);
+    app.state.run_failures.insert(
+        "main".to_owned(),
+        (3, "model: HTTP 501: The checkpoint adapter has no multimodal execution binding".to_owned()),
+    );
+    let page = serde_json::from_value(json!({"sessions": [
+        {"uid": "rich", "workspace": "/work/demo", "title": "Rich", "archived": false, "meta_rev": 1,
+            "branch_count": 2, "preview": "", "updated_ms": 1, "status": "failed"},
+        {"uid": "other", "workspace": "/work/demo", "title": "Other", "archived": false, "meta_rev": 1,
+            "branch_count": 1, "preview": "", "updated_ms": 1, "status": "idle"}
+    ]}))
+    .unwrap_or_else(|err| panic!("fixture page: {err}"));
+    app.dispatch_ui_event(UiEvent::SessionsLoaded { page, now_ms: 10 });
+    if narrow {
+        app.turn_menu = Some(1);
+    }
+    app
+}
+
+
+fn seed_queue(app: &mut VfWebApp, n: usize) {
+    let draft = app.composer.drafts.entry(("rich".to_owned(), "main".to_owned())).or_default();
+    draft.queued = (0..n)
+        .map(|i| crate::composer::QueuedMessage {
+            id: format!("q-{i}"),
+            text: format!("follow up {i}"),
+            attachments: Vec::new(),
+        })
+        .collect();
+}
+
+fn esc(app: &mut VfWebApp) -> Vec<ClientIntent> {
+    app.route_key_down(false, false, false, false, "Escape".to_owned(), "rich", "main").1
+}
+
+fn rewind_preflight(intents: &[ClientIntent]) -> bool {
+    intents.iter().any(|i| {
+        matches!(i, ClientIntent::RollbackPreflight { anchor: Some(8), tip: 9, .. })
+    })
+}
+
+#[test]
+fn escape_twice_rewinds_the_last_turn_but_not_right_after_an_escape_stopped_a_run() {
+    let mut app = rich_app(false);
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    app.now_ms = 10_000;
+    assert!(esc(&mut app).is_empty());
+    app.now_ms += 500;
+    assert!(!rewind_preflight(&esc(&mut app)), "presses 500 ms apart are not a double press");
+    app.now_ms += ESCAPE_TWICE_MS;
+    assert!(rewind_preflight(&esc(&mut app)), "two presses within 400 ms rewind the last turn");
+    assert!(app.rollback_pending.as_ref().is_some_and(|p| p.rewind && p.node_id == Some(9)));
+
+    // An Escape that stopped a run blocks the double press for 1000 ms.
+    let mut app = rich_app(false);
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    app.now_ms = 20_000;
+    app.escape_stopped_ms = Some(app.now_ms);
+    app.last_escape_ms = Some(app.now_ms);
+    app.now_ms += 200;
+    assert!(!rewind_preflight(&esc(&mut app)));
+    app.now_ms += 200;
+    assert!(!rewind_preflight(&esc(&mut app)));
+    app.now_ms += ESCAPE_AFTER_STOP_MS;
+    let _ = esc(&mut app);
+    app.now_ms += 100;
+    assert!(rewind_preflight(&esc(&mut app)), "after 1000 ms the double press works again");
+
+    // A draft in the composer keeps Escape from rewinding.
+    let mut app = rich_app(false);
+    app.composer.set_draft_text("rich", "main", "draft".to_owned());
+    app.now_ms = 30_000;
+    let _ = esc(&mut app);
+    app.now_ms += 100;
+    assert!(!rewind_preflight(&esc(&mut app)));
+}
+
+fn no_files_plan() -> FileRollbackPlan {
+    serde_json::from_value(json!({
+        "kind": "file_rollback_plan", "plan_id": "p1", "plan_fp": "f1",
+        "range": {"anchor_node_id": 8, "tip_node_id": 9, "steps": 1, "first_step": 9},
+        "files": [], "untracked": [], "blocked": "no_tracked_files"
+    }))
+    .unwrap_or_else(|err| panic!("plan: {err}"))
+}
+
+fn files_plan(untracked: usize) -> FileRollbackPlan {
+    serde_json::from_value(json!({
+        "kind": "file_rollback_plan", "plan_id": "p2", "plan_fp": "f2",
+        "range": {"anchor_node_id": 8, "tip_node_id": 9, "steps": 1, "first_step": 9},
+        "files": [{"path": "src/lib.rs", "change": "modified", "status": "clean",
+            "default_choice": "restore_before", "call_node_ids": [4], "binary": false,
+            "before": {"hash": "a1", "bytes": 10, "lines": 1},
+            "after": {"hash": "b2", "bytes": 12, "lines": 1},
+            "current": {"hash": "b2", "bytes": 12, "lines": 1}}],
+        "untracked": (0..untracked).map(|i| json!({"call_node_id": 3, "tool": "bash", "summary": format!("cmd {i}")})).collect::<Vec<_>>(),
+        "blocked": null
+    }))
+    .unwrap_or_else(|err| panic!("plan: {err}"))
+}
+
+#[test]
+fn a_rewind_without_file_changes_moves_the_head_loads_the_prompt_and_undoes() {
+    let mut app = rich_app(false);
+    let mut intents = Vec::new();
+    assert!(app.handle_hit_action("turn:rewind", "9", &mut intents));
+    assert!(rewind_preflight(&intents));
+    app.handle_rollback_plan(no_files_plan());
+    assert!(app.rollback.is_none(), "no dialog without file changes");
+    assert!(app.frame_intents.iter().any(|i| matches!(i, ClientIntent::MoveHead { target_node_id: 8, .. })));
+    assert_eq!(app.composer.draft_for("rich", "main").text, "third prompt");
+    let toast = app.undo_toast.clone().unwrap_or_else(|| panic!("undo toast"));
+    assert_eq!((toast.text.as_str(), toast.action_label.as_str()), ("Rewound", "Undo"));
+    app.frame_intents.clear();
+    let mut intents = Vec::new();
+    assert!(app.handle_hit_action("toast:action", "", &mut intents));
+    assert!(intents.iter().any(|i| matches!(i, ClientIntent::MoveHead { target_node_id: 9, .. })), "Undo moves the head back");
+    assert!(app.composer.draft_for("rich", "main").text.is_empty());
+}
+
+#[test]
+fn a_rewind_with_file_changes_offers_conversation_or_files_and_moves_back_after_the_rollback() {
+    let mut app = rich_app(false);
+    let mut intents = Vec::new();
+    app.handle_hit_action("turn:rewind", "9", &mut intents);
+    app.handle_rollback_plan(files_plan(2));
+    let dialog = app.rollback.as_ref().unwrap_or_else(|| panic!("dialog"));
+    assert_eq!(dialog.rewinds_conversation(), Some(9));
+    assert_eq!(dialog.approve_label(), "Rewind");
+    assert_eq!(
+        crate::rollback::untracked_warning(&dialog.plan).as_deref(),
+        Some("2 files changed by commands are not restored.")
+    );
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    let texts: Vec<String> = frame.scene.commands.iter().filter_map(|c| match c {
+        vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.clone()),
+        _ => None,
+    }).collect();
+    for want in ["Rewind?", "Conversation and files", "Files only", "Rewind",
+        "Moves the conversation back to before this message and restores 1 file."] {
+        assert!(texts.iter().any(|t| t == want), "{want} is drawn");
+    }
+    assert_eq!(texts.iter().filter(|t| t.contains("changed by commands")).count(), 1, "one warning line");
+    for gone in ["Range", "What happens", "Conflicts", "not undone", "The conversation stays."] {
+        assert!(!texts.iter().any(|t| t.contains(gone)), "{gone} is not drawn in a rewind");
+    }
+    // The rewind review keeps its words to the switch, one sentence, the warning and the buttons.
+    let dialog_only = {
+        let theme = app.theme.clone();
+        let mode = app.mode;
+        let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
+        let mut scene = vf_gpui::scene::SceneBuilder::new(1440.0, 900.0, 1.0);
+        let Some(dialog) = app.rollback.as_mut() else { panic!("dialog") };
+        crate::rollback::render_rollback(dialog, 1, 1440.0, 900.0, 0, false, &theme, mode, &measurer, &mut scene);
+        scene.finish()
+    };
+    crate::ui::assert_chrome_copy_whitelist(
+        &dialog_only,
+        None,
+        &["src/lib.rs"],
+        &["Rewind?", "Conversation and files", "Files only", "Cancel", "Rewind", "Mod+Enter",
+            "Restore before", "Moves the conversation back to before this message and restores 1 file.",
+            "2 files changed by commands are not restored."],
+    );
+    assert!(frame.scene.hit_regions.iter().any(|h| h.action == "rollback:mode" && h.payload == "files"));
+    app.handle_hit_action("rollback:mode", "files", &mut intents);
+    let dialog = app.rollback.as_ref().unwrap_or_else(|| panic!("dialog"));
+    assert_eq!((dialog.approve_label().as_str(), dialog.rewinds_conversation()), ("Roll back files", None));
+    assert_eq!(crate::rollback::rewind_fact(dialog), "Restores 1 file. The conversation stays.");
+    app.handle_hit_action("rollback:mode", "conversation", &mut intents);
+
+    // The rollback lands as the new head, then the conversation moves back with one undo.
+    app.rollback = None;
+    app.pending_rewind = Some(PendingRewind { record: 11, node_id: 9, files: 1 });
+    app.finish_pending_rewind();
+    assert!(app.pending_rewind.is_some(), "waits until the record is the head");
+    if let Some(b) = app.state.branches.get_mut("main") {
+        b.head_node_id = Some(11);
+    }
+    app.finish_pending_rewind();
+    assert!(app.frame_intents.iter().any(|i| matches!(i, ClientIntent::MoveHead { target_node_id: 8, .. })));
+    let toast = app.undo_toast.clone().unwrap_or_else(|| panic!("toast"));
+    assert_eq!((toast.text.as_str(), toast.payload.as_str()), ("Rewound 1 file", "11"));
+
+    // Undo moves the head back first. The undo review waits for the server to confirm it,
+    // because the review reads the record on the path of the head.
+    let mut intents = Vec::new();
+    app.handle_hit_action("toast:action", "", &mut intents);
+    assert!(intents.iter().any(|i| matches!(i, ClientIntent::MoveHead { target_node_id: 11, .. })));
+    assert!(!intents.iter().any(|i| matches!(i, ClientIntent::RollbackUndoPreflight { .. })), "no review in the same frame");
+    let mut later = Vec::new();
+    app.finish_pending_undo_rewind(&mut later);
+    assert!(later.is_empty(), "the client's own head move is not the server's");
+    if let Some(b) = app.state.branches.get_mut("main") {
+        b.head_node_id = Some(11);
+        b.rev += 1;
+    }
+    app.finish_pending_undo_rewind(&mut later);
+    assert!(later.iter().any(|i| matches!(i, ClientIntent::RollbackUndoPreflight { record: 11, .. })));
+}
+
+#[test]
+fn a_wrapping_draft_grows_the_text_area_without_moving_the_deck_bottom() {
+    let mut app = rich_app(false);
+    let anchor = |app: &mut VfWebApp| {
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        frame.scene.dom_anchors.iter().find(|a| a.id == "vf-composer").map(|a| a.rect)
+    };
+    let Some(one) = anchor(&mut app) else { panic!("composer anchor") };
+    app.composer.set_draft_text("rich", "main", "line one\nline two\nline three".to_owned());
+    let Some(three) = anchor(&mut app) else { panic!("composer anchor") };
+    assert!((three.h - one.h - 2.0 * TypeRole::Prompt.metrics().line_height).abs() < 0.5, "{one:?} {three:?}");
+    assert!((three.y + three.h - (one.y + one.h)).abs() < 0.5, "the text area grows upward");
+    app.composer.set_draft_text("rich", "main", "line\n".repeat(200));
+    let Some(capped) = anchor(&mut app) else { panic!("composer anchor") };
+    assert!(capped.h <= 900.0 * 0.4 + 1.0, "growth stops at 40 percent of the stage ({})", capped.h);
+}
+
+#[test]
+fn a_short_queued_run_that_ends_before_its_ack_still_sends_the_next_item() {
+    let mut app = rich_app(false);
+    seed_queue(&mut app, 1);
+    let target = SendTarget {
+        kind: SubmitKind::Prompt,
+        turn_key: "t-1".to_owned(),
+        head_node_id: Some(9),
+        op_id: "op-q".to_owned(),
+    };
+    let item = crate::composer::QueuedMessage { id: "q-x".to_owned(), text: "earlier".to_owned(), attachments: Vec::new() };
+    app.composer.begin_pending_queued_send("rich", "main", target, item);
+    app.state.mark_run_terminal(77);
+    app.handle_prompt_response("op-q", true, false, None, Some(77));
+    assert!(
+        app.frame_intents.iter().any(|i| matches!(i, ClientIntent::Submit { text, .. } if text == "follow up 0")),
+        "{:?}",
+        app.frame_intents
+    );
+}
+
+#[test]
+fn a_rewound_prompt_keeps_its_images() {
+    let mut app = rich_app(false);
+    let mut intents = Vec::new();
+    app.rewind_conversation(9, 0, None, &mut intents);
+    let draft = app.composer.draft_for("rich", "main");
+    assert_eq!(draft.text, "third prompt");
+    assert_eq!(draft.attachments.len(), 1);
+    assert_eq!(draft.attachments[0].state, AttachmentUploadState::Ready { recipe_hash: "00".to_owned() });
+}
+
+#[test]
+fn a_read_only_member_view_offers_no_rewind() {
+    let mut app = rich_app(false);
+    app.state.member_view = Some(
+        serde_json::from_value(json!({"session_uid": "rich", "name": "worker-1"}))
+            .unwrap_or_else(|err| panic!("member meta: {err}")),
+    );
+    assert!(app.state.is_read_only_member());
+    let mut intents = Vec::new();
+    for action in ["turn:rewind", "turn:edit", "turn:fork", "turn:undo_rewind"] {
+        app.handle_hit_action(action, "9", &mut intents);
+    }
+    assert!(intents.is_empty() && app.rollback_pending.is_none());
+    app.now_ms = 5_000;
+    let _ = esc(&mut app);
+    app.now_ms += 100;
+    assert!(!rewind_preflight(&esc(&mut app)));
+    app.hovered_turn = Some(9);
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(frame.scene.hit_regions.iter().any(|h| h.action == "turn:copy"));
+    assert!(!frame.scene.hit_regions.iter().any(|h| matches!(h.action.as_str(), "turn:rewind" | "turn:edit" | "turn:fork")));
+}
+
+#[test]
+fn rewind_replaces_rollback_in_the_slash_menu() {
+    let names: Vec<&str> = BUILTIN_SLASH_COMMANDS.iter().map(|c| c.command).collect();
+    assert!(names.contains(&"/rewind") && !names.contains(&"/rollback"));
+    let mut app = rich_app(false);
+    let mut intents = Vec::new();
+    app.execute_slash_command("/rewind", "rich", "main", &mut intents);
+    assert!(rewind_preflight(&intents));
+}
+
+#[test]
+fn queue_keys_steer_queue_edit_in_place_and_undo_a_delete() {
+    let mut app = rich_app(false);
+    seed_queue(&mut app, 2);
+    app.composer.focused = true;
+    let key = |app: &mut VfWebApp, key: &str| {
+        app.dispatch_ui_event(UiEvent::ComposerKeyDown { key: key.to_owned(), shift: false, key_code: 0, is_composing: false })
+    };
+    // Up in an empty draft opens the last queued item, Enter puts it back in place.
+    key(&mut app, "ArrowUp");
+    let draft = app.composer.draft_for("rich", "main");
+    assert_eq!((draft.text.as_str(), draft.editing_queue_id.as_deref()), ("follow up 1", Some("q-1")));
+    app.composer.set_draft_text("rich", "main", "follow up 1, edited".to_owned());
+    let intents = key(&mut app, "Enter");
+    assert!(intents.is_empty(), "saving an edit sends nothing");
+    let draft = app.composer.draft_for("rich", "main");
+    assert_eq!(draft.queued.iter().map(|q| q.text.as_str()).collect::<Vec<_>>(), ["follow up 0", "follow up 1, edited"]);
+    assert!(draft.editing_queue_id.is_none() && draft.text.is_empty());
+    // Escape drops an edit and keeps the item.
+    key(&mut app, "ArrowUp");
+    app.composer.set_draft_text("rich", "main", "scratch".to_owned());
+    key(&mut app, "Escape");
+    let draft = app.composer.draft_for("rich", "main");
+    assert!(draft.text.is_empty() && draft.editing_queue_id.is_none());
+    assert_eq!(draft.queued.len(), 2);
+    // A delete can be undone from the toast.
+    let mut intents = Vec::new();
+    app.handle_hit_action("composer:queue_delete", "q-0", &mut intents);
+    assert_eq!(app.composer.draft_for("rich", "main").queued.len(), 1);
+    assert_eq!(app.undo_toast.as_ref().map(|t| t.until_ms - app.now_ms), Some(UNDO_TOAST_MS));
+    app.handle_hit_action("toast:action", "", &mut intents);
+    let queued: Vec<String> = app.composer.draft_for("rich", "main").queued.iter().map(|q| q.id.clone()).collect();
+    assert_eq!(queued, ["q-0", "q-1"]);
+}
+
+#[test]
+fn queue_tray_draws_rows_without_chrome_text() {
+    let mut app = rich_app(false);
+    seed_queue(&mut app, 3);
+    if let Some(d) = app.composer.drafts.get_mut(&("rich".to_owned(), "main".to_owned())) {
+        d.queue_paused = true;
+        d.sent_steers.push(crate::composer::SentSteerItem { op_id: "op".to_owned(), text: "steer now".to_owned(), confirmed: true });
+    }
+    app.hovered_hit_id = Some("queue:row:queued:q-0".to_owned());
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    // The tray grows in over `M_ENTER`.
+    app.now_ms += crate::tokens::M_ENTER;
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    let Some(rect) = app.queue_tray.rect else { panic!("queue tray drawn") };
+    crate::ui::assert_chrome_copy_whitelist(
+        &frame.scene,
+        Some(rect),
+        &["follow up 0", "follow up 1", "follow up 2", "steer now"],
+        &[],
+    );
+    // 4 rows fold to 2 rows and a `+2` row on a wide screen.
+    assert!(frame.scene.hit_regions.iter().any(|h| h.action == "composer:queue_expand"));
+    assert!(frame.scene.hit_regions.iter().any(|h| h.action == "composer:queue_send_now" && h.payload == "q-0"), "a paused queue sends now");
+    assert!(frame.scene.tooltips.contains_key("composer:queue_delete:q-0"));
+    // A click focuses a row and shows its keys without a pointer over it.
+    app.hovered_hit_id = None;
+    let mut intents = Vec::new();
+    app.handle_hit_action("queue:focus", "queued:q-0", &mut intents);
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(frame.scene.hit_regions.iter().any(|h| h.action == "composer:queue_edit" && h.payload == "q-0"));
+}
+
+#[test]
+fn copy_puts_the_whole_turn_as_markdown_and_shows_a_check_that_settles() {
+    let mut app = rich_app(false);
+    app.now_ms = 1_000;
+    let mut intents = Vec::new();
+    app.handle_hit_action("turn:copy", "1", &mut intents);
+    let Some(ClientIntent::CopyText { text }) = intents.first() else { panic!("copy intent") };
+    assert!(text.starts_with("> first prompt\n"), "{text}");
+    assert!(text.contains("Done `x` here."), "{text}");
+    assert!(app.state.toast.is_none() && app.undo_toast.is_none(), "a copy shows no toast");
+    assert!(app.fold.is_animating(1_000 + crate::stream::COPIED_MS - 1));
+    assert!(!app.fold.is_animating(1_000 + crate::stream::COPIED_MS));
+}
+
+#[test]
+fn export_saves_the_active_conversation_and_fetches_another_one() {
+    let mut app = rich_app(false);
+    let mut intents = Vec::new();
+    app.handle_hit_action("sessions:export_md", "rich", &mut intents);
+    let Some(ClientIntent::DownloadText { file_name, text }) = intents.first() else { panic!("{intents:?}") };
+    assert_eq!(file_name, "rich.md");
+    assert!(text.starts_with("# Rich\n") && text.contains("> third prompt"), "{text}");
+    let mut intents = Vec::new();
+    app.handle_hit_action("sessions:copy_md", "other", &mut intents);
+    assert!(matches!(intents.first(), Some(ClientIntent::FetchExportSnapshot { session_uid, copy: true, file_name, .. })
+        if session_uid == "other" && file_name == "other.md"));
+    let intents = app.dispatch_ui_event(UiEvent::ExportSnapshotLoaded {
+        snapshot: json!({"addr": {"session": "other", "branch": "main"}, "head": 1, "rev": 1, "plugins": [],
+            "nodes": [{"id": 1, "session_uid": "other", "kind": "user", "body": "hello", "created_ms": 0}]}).to_string(),
+        title: "Other".to_owned(),
+        copy: true,
+        file_name: "other.md".to_owned(),
+    });
+    assert!(matches!(intents.first(), Some(ClientIntent::CopyText { text }) if text == "# Other\n\n> hello\n"));
+}
+
+#[test]
+fn a_hidden_page_marks_its_title_until_the_reader_returns() {
+    let mut app = rich_app(false);
+    app.state.notify_when_away = true;
+    app.dispatch_ui_event(UiEvent::Visibility { hidden: true });
+    app.away_busy = true;
+    app.sync_away();
+    assert_eq!(app.away_mark(), Some(AwayMark::Done), "a run that ended while hidden");
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(frame.title.starts_with("✓ "), "{}", frame.title);
+    assert_eq!(frame.away, Some(AwayMark::Done));
+    assert!(frame.intents.iter().any(|i| matches!(i, ClientIntent::NotifyAway { title } if title.starts_with("✓ "))));
+    app.dispatch_ui_event(UiEvent::Visibility { hidden: false });
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(!frame.title.starts_with("✓ ") && frame.away.is_none());
+    // A visible page never marks itself.
+    app.away_busy = true;
+    app.sync_away();
+    assert_eq!(app.away_mark(), None);
+    let mut intents = Vec::new();
+    app.state.notify_when_away = false;
+    app.handle_hit_action("ring0:toggle_notify_away", "", &mut intents);
+    assert_eq!(intents, [ClientIntent::SetNotifyAway { enabled: true }]);
+}
+
+fn tool_session() -> VfWebApp {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    let snap = serde_json::from_value(json!({
+        "addr": {"session": "tools", "branch": "main"}, "head": 10, "rev": 2,
+        "permissions": {"mode": "ask", "sandbox": "workspace-write", "allow_network": false},
+        "branches": [{"session_uid": "tools", "id": "main", "name": "main", "head_node_id": 10, "rev": 2, "updated_ms": 50},
+            {"session_uid": "tools", "id": "b2", "name": "branch-1", "head_node_id": 1, "rev": 1, "updated_ms": 40}],
+        "branch_map": [
+            {"id": "main", "name": "main", "fork_node_id": 10, "turns": 1, "ahead": 0, "latest_prompt": "try the tools", "updated_ms": 50},
+            {"id": "b2", "name": "branch-1", "fork_node_id": 1, "turns": 1, "ahead": 0, "latest_prompt": "try the tools", "updated_ms": 40}
+        ],
+        "nodes": [
+            {"id": 1, "session_uid": "tools", "kind": "user", "body": "try the tools", "created_ms": 0},
+            {"id": 2, "session_uid": "tools", "parent_id": 1, "kind": "reasoning", "body": "look first", "created_ms": 1,
+                "meta": {"duration_ms": 1500}},
+            {"id": 3, "session_uid": "tools", "parent_id": 2, "kind": "assistant", "body": "text one", "created_ms": 1},
+            {"id": 4, "session_uid": "tools", "parent_id": 3, "kind": "tool_call", "gen_id": 1, "created_ms": 1,
+                "meta": {"tool": "bash", "args": {"command": "ls"}}},
+            {"id": 5, "session_uid": "tools", "parent_id": 4, "call_node_id": 4, "kind": "tool_result", "body": "a.txt", "created_ms": 2,
+                "meta": {"tool": "bash", "status": "done", "is_error": false}},
+            {"id": 6, "session_uid": "tools", "parent_id": 5, "kind": "reasoning", "body": "read it", "created_ms": 3},
+            {"id": 7, "session_uid": "tools", "parent_id": 6, "kind": "reasoning", "body": "then answer", "created_ms": 3},
+            {"id": 8, "session_uid": "tools", "parent_id": 7, "kind": "tool_call", "gen_id": 2, "created_ms": 3,
+                "meta": {"tool": "read", "args": {"path": "a.txt"}}},
+            {"id": 9, "session_uid": "tools", "parent_id": 8, "call_node_id": 8, "kind": "tool_result", "body": "hello", "created_ms": 4,
+                "meta": {"tool": "read", "status": "done", "is_error": false}},
+            {"id": 10, "session_uid": "tools", "parent_id": 9, "kind": "assistant", "body": "| a | b |\n|---|---|\n| **x** | y |", "created_ms": 5}
+        ]
+    }))
+    .unwrap_or_else(|err| panic!("fixture snapshot: {err}"));
+    app.load_path_snapshot(snap);
+    app
+}
+
+#[test]
+fn a_turn_keeps_reasoning_text_and_tool_calls_in_path_order() {
+    use crate::stream::{ToolStatus, TurnBlock};
+    let app = tool_session();
+    let turns = crate::bridge::build_stream_turns(&app.state, 0);
+    let blocks = &turns[0].blocks;
+    let kinds: Vec<String> = blocks
+        .iter()
+        .map(|b| match b {
+            TurnBlock::Thought { duration_ms, detail, .. } => format!("thought {duration_ms:?} {detail}"),
+            TurnBlock::Prose(text) => format!("prose {text}"),
+            TurnBlock::Tool(step) => format!("tool {} {} {:?}", step.tool, step.summary, step.status),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "thought Some(1500) look first".to_owned(),
+            "prose text one".to_owned(),
+            format!("tool bash ls {:?}", ToolStatus::Done),
+            "thought None read it\n\nthen answer".to_owned(),
+            format!("tool read a.txt {:?}", ToolStatus::Done),
+            "prose | a | b |\n|---|---|\n| **x** | y |".to_owned(),
+        ],
+        "adjacent reasoning joins, a read is a tool row and never a diff"
+    );
+    let mut app = tool_session();
+    let draw = |app: &mut VfWebApp| -> Vec<(String, f32)> {
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        frame
+            .scene
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                vf_gpui::scene::DrawCommand::Text { text, y, .. } => Some((text.clone(), *y)),
+                _ => None,
+            })
+            .collect()
+    };
+    let closed = draw(&mut app);
+    let y_in = |texts: &[(String, f32)], needle: &str| texts.iter().find(|(t, _)| t == needle).map(|(_, y)| *y);
+    let steps_y = y_in(&closed, "steps").unwrap_or_else(|| panic!("no work row: {closed:?}"));
+    assert!(y_in(&closed, "4").is_some_and(|y| (y - steps_y).abs() <= 1.0), "the row counts four steps");
+    assert!(steps_y < y_in(&closed, "x").unwrap_or(0.0), "the row sits above the answer");
+    for hidden in ["Thought 1.5s", "text one", "ls", "read"] {
+        assert!(y_in(&closed, hidden).is_none(), "{hidden} folds into the row");
+    }
+    let mut intents = Vec::new();
+    assert!(app.handle_hit_action("turn:toggle_work", "1:0", &mut intents));
+    let texts = draw(&mut app);
+    let y_of = |needle: &str| y_in(&texts, needle).unwrap_or_else(|| panic!("{needle} not drawn: {texts:?}"));
+    let order = [y_of("steps"), y_of("Thought 1.5s"), y_of("text one"), y_of("ls"), y_of("Thought"), y_of("read"), y_of("x")];
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "steps open in path order: {order:?}");
+    assert!(!texts.iter().any(|(t, _)| t.contains("**") || t.contains("|---") || *t == "Thought 1s"));
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(!frame.scene.hit_regions.iter().any(|h| h.action == "diff:revert_file" || h.action == "topbar:changes" && h.payload == "a.txt"),
+        "no tool here edits a file");
+    app.handle_hit_action("turn:toggle_work", "1:0", &mut intents);
+    assert!(y_in(&draw(&mut app), "ls").is_none(), "a second click folds the steps again");
+}
+
+#[test]
+fn the_branch_map_shows_the_session_branches_and_its_pin_stays_local() {
+    use crate::inspector::BranchMapRow;
+    let mut app = tool_session();
+    let rows = crate::bridge::build_branch_map(&app.state, 1000);
+    assert!(matches!(&rows[0], BranchMapRow::Fork { text, branches: 2 } if text == "try the tools"), "{rows:?}");
+    assert!(matches!(&rows[1], BranchMapRow::Branch { name, head: false, .. } if name == "branch-1"), "{rows:?}");
+    assert!(matches!(&rows[2], BranchMapRow::Branch { name, head: true, turns, .. } if name == "main" && turns == "1 turn"), "{rows:?}");
+
+    let mut intents = Vec::new();
+    assert!(app.handle_hit_action("topbar:branch", "", &mut intents));
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    let texts: Vec<String> = frame
+        .scene
+        .commands
+        .iter()
+        .chain(&frame.scene.overlay)
+        .filter_map(|c| match c {
+            vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.iter().any(|t| t == "branch-1") && !texts.iter().any(|t| t.contains("fetch") || t.contains("backoff")),
+        "{texts:?}"
+    );
+    assert!(app.handle_hit_action("map:pin", "", &mut intents));
+    assert!(app.map_pinned && intents.is_empty(), "the pin sends nothing: {intents:?}");
+    // A click outside a pinned map leaves it open. Escape closes it.
+    let _ = app.dispatch_ui_event(UiEvent::PointerDown { x: 700.0, y: 600.0, clicks: 1, shift: false, button: 0 });
+    assert!(matches!(app.right_stage, crate::inspector::RightStageMode::Map));
+    let _ = app.dispatch_ui_event(UiEvent::KeyDown {
+        mod_primary: false, ctrl: false, alt: false, shift: false, key: "Escape".to_owned(), repeat: false,
+    });
+    assert!(matches!(app.right_stage, crate::inspector::RightStageMode::Closed) && !app.map_pinned);
+    // Unpinned, a click outside closes it.
+    assert!(app.handle_hit_action("topbar:branch", "", &mut intents));
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    let _ = app.dispatch_ui_event(UiEvent::PointerDown { x: 700.0, y: 600.0, clicks: 1, shift: false, button: 0 });
+    assert!(matches!(app.right_stage, crate::inspector::RightStageMode::Closed));
+}
+
+#[test]
+fn closing_branch_map_registers_no_hit_regions() {
+    let mut app = tool_session();
+    let mut intents = Vec::new();
+    app.now_ms = 1_000;
+    assert!(app.handle_hit_action("topbar:branch", "", &mut intents));
+    let open_frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(open_frame.scene.hit_regions.iter().any(|h| h.action == "map:pin"));
+    let Some(checkout_rect) = open_frame
+        .scene
+        .hit_regions
+        .iter()
+        .find(|h| h.action == "tree:checkout")
+        .map(|h| h.rect)
+    else {
+        panic!("branch map renders a checkout hit region");
+    };
+
+    let _ = app.dispatch_ui_event(UiEvent::PointerDown {
+        x: checkout_rect.x + checkout_rect.w * 0.5,
+        y: checkout_rect.y + checkout_rect.h * 0.5,
+        clicks: 1,
+        shift: false,
+        button: 0,
+    });
+    assert!(matches!(app.right_stage, crate::inspector::RightStageMode::Closed));
+
+    app.now_ms += 40;
+    let closing_frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(
+        !closing_frame
+            .scene
+            .hit_regions
+            .iter()
+            .any(|h| matches!(h.action.as_str(), "map:pin" | "tree:checkout" | "map:popover")),
+        "closing animation must not leave map hits: {:?}",
+        closing_frame.scene.hit_regions
+    );
+}
+
+#[test]
+fn the_permission_menu_switches_the_session_mode_and_follows_the_broadcast() {
+    let mut app = tool_session();
+    let mut intents = Vec::new();
+    app.handle_hit_action("composer:perm_menu", "", &mut intents);
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(frame.scene.hit_regions.iter().any(|h| h.action == "composer:set_permission" && h.payload == "full-access"));
+    assert!(app.handle_hit_action("composer:set_permission", "full-access", &mut intents));
+    assert_eq!(
+        intents,
+        vec![ClientIntent::SetPermissionMode {
+            session_uid: "tools".to_owned(),
+            mode: crate::state::PermissionMode::FullAccess,
+        }]
+    );
+    assert_eq!(app.state.permissions.as_ref().map(|p| p.mode), Some(crate::state::PermissionMode::FullAccess));
+    assert!(!app.permission_menu_open);
+    app.ingest_server_event(ServerEventEnvelope {
+        seq: 3,
+        event: vf_harness_proto::events::ServerEvent::DocPatch {
+            session_uid: "tools".to_owned(),
+            scope: "session_meta".to_owned(),
+            plugin_id: "session".to_owned(),
+            branch_id: Some("main".to_owned()),
+            key: Some("permissions".to_owned()),
+            value: json!({"mode": "ask"}),
+        },
+    });
+    assert_eq!(app.state.permissions.as_ref().map(|p| p.mode), Some(crate::state::PermissionMode::Ask));
+}
+
+#[test]
+fn the_drawer_tabs_switch_without_closing_and_the_changes_chip_opens_changes() {
+    use crate::inspector::RightStageMode;
+    let mut app = tool_session();
+    let mut intents = Vec::new();
+    app.handle_hit_action("topbar:details", "", &mut intents);
+    assert_eq!(app.right_stage, RightStageMode::Details);
+    for (tab, mode) in [("trail", RightStageMode::Trail), ("changes", RightStageMode::Changes), ("details", RightStageMode::Details)] {
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        assert!(frame.scene.hit_regions.iter().any(|h| h.action == "inspector:tab" && h.payload == tab), "tab {tab} is drawn");
+        assert!(app.handle_hit_action("inspector:tab", tab, &mut intents));
+        assert_eq!(app.right_stage, mode);
+    }
+    app.handle_hit_action("inspector:tab", "trail", &mut intents);
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(frame.scene.hit_regions.iter().any(|h| h.action == "turn:scroll_to" && h.payload == "1"), "trail rows scroll to their turn");
+    app.handle_hit_action("topbar:changes", "", &mut intents);
+    assert_eq!(app.right_stage, RightStageMode::Changes);
+    app.handle_hit_action("topbar:details", "", &mut intents);
+    assert_eq!(app.right_stage, RightStageMode::Closed, "the inspector button closes the drawer from any tab");
+}
+
+#[test]
+fn every_rendered_hit_action_has_a_handler() {
+    type Setup = fn(&mut VfWebApp);
+    let scenes: &[(&str, bool, Setup)] = &[
+        ("stream", false, |_| {}),
+        ("narrow", true, |_| {}),
+        ("hovered prompt", false, |a| a.hovered_turn = Some(6)),
+        ("model menu", false, |a| a.composer.model_menu_open = true),
+        ("permission menu", false, |a| a.permission_menu_open = true),
+        ("context popover", false, |a| a.composer.usage_popover_open = true),
+        ("details", false, |a| a.right_stage = crate::inspector::RightStageMode::Details),
+        ("changes", false, |a| a.right_stage = crate::inspector::RightStageMode::Changes),
+        ("branch map", false, |a| a.right_stage = crate::inspector::RightStageMode::Map),
+        ("palette", false, |a| a.command_palette_open = true),
+        ("row menu", false, |a| a.sessions.menu = Some("rich".to_owned())),
+        ("open steps", false, |a| {
+            a.fold.work.insert((1, 0));
+            a.fold.steps.insert(2);
+        }),
+        ("queue tray", false, |a| {
+            a.set_reduced_motion(true);
+            seed_queue(a, 4);
+            a.hovered_hit_id = Some("queue:row:queued:q-0".to_owned());
+        }),
+        ("undo toast", false, |a| {
+            a.undo_toast = Some(UndoToast {
+                text: "Removed".to_owned(),
+                action_label: "Undo".to_owned(),
+                action: "composer:queue_restore".to_owned(),
+                payload: "q-0".to_owned(),
+                until_ms: u64::MAX,
+                tone: Tone::Default,
+            });
+        }),
+        ("toast", false, |a| a.state.toast = Some(ToastMessage { text: "note".to_owned(), tone: Tone::Default })),
+        ("host menu", false, |a| a.host_menu_open = true),
+        ("trail tab", false, |a| a.right_stage = crate::inspector::RightStageMode::Trail),
+        ("team tab", false, |a| a.right_stage = crate::inspector::RightStageMode::Team),
+        ("pinned branch map", false, |a| {
+            a.right_stage = crate::inspector::RightStageMode::Map;
+            a.map_pinned = true;
+        }),
+        ("viewer", false, |a| a.open_viewer("viewer:open", "9:0")),
+        ("drafted", false, |a| a.composer.set_draft_text("rich", "main", "next".to_owned())),
+        ("attachment tray", false, |a| {
+            a.set_reduced_motion(true);
+            for (id, state) in [
+                ("up", AttachmentUploadState::Uploading { progress_pct: 30 }),
+                ("bad", AttachmentUploadState::Failed { message: "HTTP 500".to_owned() }),
+                ("ok", AttachmentUploadState::Ready { recipe_hash: "cd".repeat(32) }),
+            ] {
+                a.composer.add_attachment("rich", "main", DraftAttachment {
+                    id: id.to_owned(),
+                    name: format!("{id}.png"),
+                    mime: "image/png".to_owned(),
+                    byte_len: 10,
+                    state,
+                    size: Some([20, 10]),
+                    preview: None,
+                });
+            }
+        }),
+        ("markdown", false, |a| {
+            if let Some(node) = a.state.nodes.get_mut(&5) {
+                node.body = "## Done\n\n| a | b |\n|---|---|\n| **x** | [docs](https://example.com) |\n\n```sh\nls\n```".to_owned();
+            }
+        }),
+    ];
+    let mut seen = BTreeSet::new();
+    for (name, narrow, setup) in scenes {
+        let (w, h) = if *narrow { (390.0, 844.0) } else { (1440.0, 900.0) };
+        let mut app = rich_app(*narrow);
+        setup(&mut app);
+        let _ = app.render_frame(w, h, 1.0);
+        let frame = app.render_frame(w, h, 1.0);
+        for region in &frame.scene.hit_regions {
+            if !seen.insert((region.action.clone(), region.payload.clone())) {
+                continue;
+            }
+            let mut probe = rich_app(*narrow);
+            setup(&mut probe);
+            let _ = probe.render_frame(w, h, 1.0);
+            let mut intents = Vec::new();
+            assert!(
+                probe.handle_hit_action(&region.action, &region.payload, &mut intents),
+                "{name}: no handler for hit action {:?} (payload {:?}, id {:?})",
+                region.action,
+                region.payload,
+                region.id
+            );
+        }
+    }
+    for action in ["composer:send", "composer:model_menu", "composer:perm_menu", "composer:usage_menu",
+        "composer:attach", "topbar:details", "topbar:cmdk", "topbar:sidebar", "error:switch_model",
+        "error:edit_prompt", "error:remove_image_retry", "turn:copy", "sessions:menu", "composer:select_model",
+        "composer:set_permission", "inspector:tab", "map:pin", "tree:checkout", "prose:link", "prose:copy_code",
+        "team:open_create", "turn:scroll_to", "turn:toggle_work", "turn:toggle_step",
+        "composer:queue_send_now", "composer:queue_edit", "composer:queue_delete", "composer:queue_expand",
+        "turn:rewind", "sessions:copy_md", "sessions:export_md", "toast:action", "turn:receipt",
+        "viewer:open", "viewer:close", "viewer:scrim", "viewer:image", "viewer:open_draft",
+        "composer:retry_attachment", "tray:attachments", "composer:set_handoff", "composer:handoff_now",
+        "composer:send_waiting", "composer:send_empty"] {
+        assert!(seen.iter().any(|(a, _)| a == action), "no scene renders {action}");
+    }
+}
+
+#[test]
+fn the_model_menu_shows_server_residency_and_its_slot_keys_send_lifecycle_intents() {
+    let mut app = rich_app(false);
+    let mut intents = Vec::new();
+    app.handle_hit_action("composer:model_menu", "", &mut intents);
+    assert_eq!(intents, vec![ClientIntent::RefreshModels], "opening the menu reads fresh status");
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    // The menu floats on the overlay layer, above the tray.
+    let texts: Vec<&str> = frame.scene.overlay.iter().filter_map(|c| match c {
+        vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    assert!(texts.contains(&"21.4 GB"), "a resident row shows its wired memory: {texts:?}");
+    assert!(texts.contains(&"21.4 / 192 GB"), "the fact line shows used over the limit: {texts:?}");
+    intents.clear();
+    assert!(app.handle_hit_action("composer:evict_model", "model-a", &mut intents));
+    assert!(app.handle_hit_action("composer:warm_model", "model-b", &mut intents));
+    assert_eq!(intents, vec![
+        ClientIntent::EvictModel { model: "model-a".to_owned() },
+        ClientIntent::WarmModel { model: "model-b".to_owned() },
+    ]);
+    assert!(app.composer.model_menu_open, "lifecycle keys keep the menu open");
+    // A model serving a request cannot be unloaded.
+    if let Some(m) = app.state.models.first_mut() {
+        m.status.active_lanes = Some(1);
+    }
+    intents.clear();
+    app.handle_hit_action("composer:evict_model", "model-a", &mut intents);
+    assert!(intents.is_empty());
+    // Fresh status replaces the snapshot's.
+    app.dispatch_ui_event(UiEvent::ModelsLoaded {
+        error: None,
+        page: serde_json::from_value(json!({"models": [
+            {"id": "model-a", "efforts": ["low", "high"], "state": "cold"},
+            {"id": "model-b", "state": "loading", "load_progress_pct": 37.0}
+        ]})).unwrap_or_default(),
+    });
+    assert_eq!(app.state.wired_limit_bytes, None);
+    app.dispatch_ui_event(UiEvent::ModelsLoaded {
+        page: Default::default(),
+        error: Some("Could not unload model-a".to_owned()),
+    });
+    assert_eq!(app.state.models.len(), 2, "a failed read keeps the list");
+    assert_eq!(app.state.toast.as_ref().map(|t| t.text.as_str()), Some("Could not unload model-a"));
+    let menu = crate::bridge::build_model_menu(&app.state, false);
+    assert_eq!(menu.rows[1].value.as_deref(), Some("37%"));
+    assert!(menu.wired.is_none(), "no limit, no fact line");
+}
+
+#[test]
+fn deck_popovers_sit_above_the_tray_and_give_back_the_layer() {
+    const MODEL_KEYS: &[&str] = &[
+        "composer:select_model", "composer:select_effort", "composer:warm_model",
+        "composer:evict_model", "composer:evict_blocked",
+    ];
+    const USAGE_KEYS: &[&str] = &["composer:set_handoff", "composer:handoff_now"];
+    let mut app = rich_app(true);
+    app.set_reduced_motion(true);
+    for i in 0..6 {
+        app.composer.add_attachment("rich", "main", DraftAttachment {
+            id: format!("img-{i}"),
+            name: format!("img-{i}.png"),
+            mime: "image/png".to_owned(),
+            byte_len: 10,
+            state: AttachmentUploadState::Ready { recipe_hash: "cd".repeat(32) },
+            size: Some([20, 10]),
+            preview: None,
+        });
+    }
+    let mut intents = Vec::new();
+    for opener in ["composer:model_menu", "composer:usage_menu"] {
+        app.composer.model_menu_open = false;
+        app.composer.usage_popover_open = false;
+        app.handle_hit_action(opener, "", &mut intents);
+        let frame = app.render_frame(390.0, 844.0, 1.0);
+        let (surface, keys) = if opener == "composer:model_menu" {
+            ("composer:menu_bg", MODEL_KEYS)
+        } else {
+            ("composer:usage_popover", USAGE_KEYS)
+        };
+        crate::ui::assert_overlay_wins_hit_and_restores_layer(&frame.scene, surface, keys, None);
+        let pop = frame.scene.hit_regions.iter().find(|r| r.action == surface).map(|r| r.rect);
+        let Some(pop) = pop else { panic!("{opener} opens its surface") };
+        // Every thumbnail point the popover covers answers to the popover.
+        for thumb in frame.scene.hit_regions.iter().filter(|r| r.action == "viewer:open_draft") {
+            let (x, y) = (thumb.rect.x + thumb.rect.w * 0.5, thumb.rect.y + 2.0);
+            if pop.contains(x, y) {
+                let top = vf_gpui::input::hit_test(&frame.scene.hit_regions, x, y).map(|r| r.action.as_str());
+                assert_ne!(top, Some("viewer:open_draft"), "{opener}: a thumbnail takes a click meant for the popover");
+            }
+        }
+    }
+    let pal = crate::tokens::Palette2026::light();
+    let mut scene = vf_gpui::scene::SceneBuilder::new(800.0, 600.0, 1.0);
+    crate::ui::hit(&mut scene, vf_gpui::layout::Rect::new(0.0, 0.0, 800.0, 600.0), "page:bg", "");
+    crate::deck_popovers::render_context_popover(
+        &mut scene,
+        &pal,
+        &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+        vf_gpui::layout::Rect::new(300.0, 500.0, 50.0, 28.0),
+        &crate::deck_popovers::ContextPopover { window: Some(1000), ..Default::default() },
+    );
+    let layer = scene.layer();
+    crate::ui::assert_overlay_wins_hit_and_restores_layer(&scene.finish(), "composer:usage_popover", USAGE_KEYS, Some(layer));
+}
+
+#[test]
+fn an_enter_never_sends_an_image_the_model_cannot_read_or_a_failed_upload() {
+    let mut app = rich_app(false);
+    app.composer.set_draft_text("rich", "main", "look".to_owned());
+    app.composer.add_attachment("rich", "main", DraftAttachment {
+        id: "img".to_owned(),
+        name: "img.png".to_owned(),
+        mime: "image/png".to_owned(),
+        byte_len: 10,
+        state: AttachmentUploadState::Ready { recipe_hash: "ef".repeat(32) },
+        size: Some([10, 10]),
+        preview: None,
+    });
+    assert!(app.submit_composer("rich", "main").is_none(), "model-a reads text only");
+    app.composer.update_attachment_state("rich", "main", "img", AttachmentUploadState::Failed { message: "HTTP 500".to_owned() });
+    if let Some(m) = app.state.models.first_mut() {
+        m.status.input_modalities = Some(vec!["text".to_owned(), "image".to_owned()]);
+    }
+    assert!(app.submit_composer("rich", "main").is_none(), "a failed upload holds the send");
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(frame.scene.hit_regions.iter().any(|r| r.action == "composer:send_blocked"));
+    app.composer.update_attachment_state("rich", "main", "img", AttachmentUploadState::Ready { recipe_hash: "ef".repeat(32) });
+    assert!(app.submit_composer("rich", "main").is_some(), "a model that reads images takes it");
+    // An empty draft shows a dim key that sends nothing.
+    app.composer.clear_attachments("rich", "main");
+    app.composer.set_draft_text("rich", "main", String::new());
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(frame.scene.hit_regions.iter().any(|r| r.action == "composer:send_empty"));
+}
+
+fn start_running(app: &mut VfWebApp) {
+    app.state.active_runs.insert("main".to_owned(), crate::state::ActiveRunState {
+        run_id: 4,
+        epoch: 1,
+        phase: RunPhase::Running,
+        turn_key: Some("t-run".to_owned()),
+        resume_turn_key: None,
+        started_ms: 0,
+        elapsed_s: 0,
+        streaming_text: String::new(),
+        streaming_reasoning: String::new(),
+        reasoning_collapsed: false,
+        active_tool_count: 0,
+        progress: None,
+    });
+}
+
+fn set_reads_images(app: &mut VfWebApp, reads: bool) {
+    let modalities = if reads { vec!["text", "image"] } else { vec!["text"] };
+    if let Some(m) = app.state.models.first_mut() {
+        m.status.input_modalities = Some(modalities.into_iter().map(str::to_owned).collect());
+    }
+}
+
+fn image_draft(app: &mut VfWebApp, state: AttachmentUploadState) {
+    app.composer.set_draft_text("rich", "main", "look".to_owned());
+    app.composer.add_attachment("rich", "main", DraftAttachment {
+        id: "img".to_owned(),
+        name: "img.png".to_owned(),
+        mime: "image/png".to_owned(),
+        byte_len: 10,
+        state,
+        size: Some([10, 10]),
+        preview: None,
+    });
+}
+
+fn ready() -> AttachmentUploadState {
+    AttachmentUploadState::Ready { recipe_hash: "ef".repeat(32) }
+}
+
+fn alt_enter(app: &mut VfWebApp) -> bool {
+    app.route_key_down(false, false, true, false, "Enter".to_owned(), "rich", "main").0
+}
+
+fn queued_ids(app: &VfWebApp) -> Vec<String> {
+    app.composer.draft_for("rich", "main").queued.iter().map(|q| q.id.clone()).collect()
+}
+
+#[test]
+fn alt_enter_never_queues_an_image_a_text_only_model_cannot_read() {
+    let mut app = rich_app(false);
+    start_running(&mut app);
+    app.composer.focused = true;
+    image_draft(&mut app, ready());
+    alt_enter(&mut app);
+    let mut intents = Vec::new();
+    app.handle_hit_action("composer:queue", "", &mut intents);
+    let draft = app.composer.draft_for("rich", "main");
+    assert!(draft.queued.is_empty(), "model-a reads text only");
+    assert_eq!((draft.text.as_str(), draft.attachments.len()), ("look", 1), "the draft stays in the composer");
+    set_reads_images(&mut app, true);
+    assert!(alt_enter(&mut app), "a model that reads images queues it");
+    assert_eq!(queued_ids(&app).len(), 1);
+}
+
+#[test]
+fn alt_enter_never_queues_a_failed_upload() {
+    let mut app = rich_app(false);
+    start_running(&mut app);
+    set_reads_images(&mut app, true);
+    app.composer.focused = true;
+    image_draft(&mut app, AttachmentUploadState::Failed { message: "HTTP 500".to_owned() });
+    alt_enter(&mut app);
+    assert!(app.composer.enqueue_draft("rich", "main").is_none());
+    let draft = app.composer.draft_for("rich", "main");
+    assert!(draft.queued.is_empty(), "a failed upload holds the queue like the send");
+    assert_eq!(draft.attachments.len(), 1, "the failed file stays to retry or remove");
+    app.composer.update_attachment_state("rich", "main", "img", ready());
+    assert!(alt_enter(&mut app));
+    assert_eq!(queued_ids(&app).len(), 1);
+}
+
+#[test]
+fn a_queued_image_pauses_the_queue_after_a_switch_to_a_text_only_model() {
+    let mut app = rich_app(false);
+    start_running(&mut app);
+    set_reads_images(&mut app, true);
+    app.composer.focused = true;
+    image_draft(&mut app, ready());
+    assert!(alt_enter(&mut app));
+    // The run ends after the switch to a model that reads text only.
+    set_reads_images(&mut app, false);
+    app.state.active_runs.remove("main");
+    assert!(app.dispatch_next_queued("rich", "main").is_none());
+    let draft = app.composer.draft_for("rich", "main");
+    assert!(draft.queue_paused, "the queue waits for the user");
+    assert_eq!(queued_ids(&app), ["q-1"], "the item stays queued");
+    assert!(!app.composer.has_pending_send_for("rich", "main"), "nothing goes out");
+    // Back on a model that reads images, the item sends with its image.
+    set_reads_images(&mut app, true);
+    let intent = app.send_queued_now("rich", "main", "q-1");
+    assert!(
+        matches!(intent, Some(ClientIntent::Submit { ref attachment_blobs, .. }) if attachment_blobs.len() == 1),
+        "{intent:?}"
+    );
+    assert!(queued_ids(&app).is_empty());
+}
+
+#[test]
+fn steer_and_send_now_keep_a_queued_image_a_text_only_model_cannot_read() {
+    let mut app = rich_app(false);
+    start_running(&mut app);
+    set_reads_images(&mut app, true);
+    app.composer.focused = true;
+    image_draft(&mut app, ready());
+    assert!(alt_enter(&mut app));
+    set_reads_images(&mut app, false);
+    let mut intents = Vec::new();
+    app.handle_hit_action("composer:queue_steer", "q-1", &mut intents);
+    assert!(intents.is_empty(), "steer holds an image the model cannot read");
+    assert_eq!(queued_ids(&app), ["q-1"]);
+    app.state.active_runs.remove("main");
+    app.handle_hit_action("composer:queue_send_now", "q-1", &mut intents);
+    assert!(intents.is_empty(), "send now holds an image the model cannot read");
+    assert_eq!(queued_ids(&app), ["q-1"]);
+    assert!(!app.composer.has_pending_send_for("rich", "main"));
+}
+
+#[test]
+fn a_pinned_or_busy_model_names_why_it_cannot_unload() {
+    let mut app = rich_app(false);
+    if let Some(m) = app.state.models.first_mut() {
+        m.status.pinned = Some(true);
+    }
+    let menu = crate::bridge::build_model_menu(&app.state, false);
+    assert_eq!(menu.rows[0].slot, Some(crate::deck_popovers::ModelSlot::Unload { blocked: Some("Pinned") }));
+    let mut intents = Vec::new();
+    app.handle_hit_action("composer:evict_model", "model-a", &mut intents);
+    assert!(intents.is_empty(), "a pinned model is not unloaded");
+    // The selected model's efforts start with auto, checked like the chip.
+    app.state.model_selection = Some(crate::state::PathModelSelection { model: "model-a".to_owned(), effort: String::new() });
+    let menu = crate::bridge::build_model_menu(&app.state, false);
+    assert_eq!(menu.efforts.first(), Some(&("auto".to_owned(), true)));
+}
+
+#[test]
+fn an_endpoint_without_a_lifecycle_draws_no_residency_dots() {
+    let mut app = rich_app(false);
+    for m in &mut app.state.models {
+        m.status = Default::default();
+    }
+    let menu = crate::bridge::build_model_menu(&app.state, true);
+    assert!(menu.rows.iter().all(|r| r.residency.is_none() && r.slot.is_none() && r.value.is_none() && !r.reads_images));
+    assert!(crate::bridge::model_residency(&app.state.models[0], String::new).is_none());
+}
+
+#[test]
+fn a_preset_goes_to_the_kernel_and_waits_while_a_run_works() {
+    let mut app = rich_app(false);
+    let mut intents = Vec::new();
+    assert!(app.handle_hit_action("composer:set_handoff", "40", &mut intents));
+    assert!(matches!(intents.as_slice(), [ClientIntent::SetContextConfig { limits, .. }] if limits.ratio == Some(40)));
+    assert_eq!(app.state.context.as_ref().map(|c| c.ratio), Some(40));
+    assert_eq!(app.state.context.as_ref().and_then(|c| c.effective), Some(131072 * 40 / 100));
+    // The popover opens with a probe and stays open across a preset.
+    intents.clear();
+    app.composer.usage_popover_open = false;
+    app.handle_hit_action("composer:usage_menu", "", &mut intents);
+    assert!(app.composer.usage_popover_open);
+    assert!(intents.iter().any(|i| matches!(i, ClientIntent::ProbeContextCache { .. })));
+    app.state.active_runs.insert("main".to_owned(), crate::state::ActiveRunState {
+        run_id: 4,
+        epoch: 1,
+        phase: RunPhase::Running,
+        turn_key: None,
+        resume_turn_key: None,
+        started_ms: 0,
+        elapsed_s: 0,
+        streaming_text: String::new(),
+        streaming_reasoning: String::new(),
+        reasoning_collapsed: false,
+        active_tool_count: 0,
+        progress: None,
+    });
+    intents.clear();
+    app.handle_hit_action("composer:set_handoff", "80", &mut intents);
+    assert_eq!(app.state.context.as_ref().and_then(|c| c.pending.as_ref()).and_then(|p| p.ratio), Some(80));
+    assert!(app.state.toast.is_none(), "a pending preset shows as a dashed segment, not a toast");
+}
+
+#[test]
+fn the_viewer_opens_from_a_prompt_thumbnail_steps_and_closes_with_escape() {
+    let mut app = rich_app(false);
+    app.now_ms = 1_000;
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    let thumb = frame.scene.hit_regions.iter().find(|r| r.action == "viewer:open").map(|r| r.rect);
+    let Some(thumb) = thumb else { panic!("the prompt shows its image as a thumbnail") };
+    assert!((thumb.h - 64.0).abs() < 0.01 && thumb.w >= 48.0 && thumb.w <= 112.0);
+    app.dispatch_ui_event(UiEvent::PointerDown { x: thumb.x + 4.0, y: thumb.y + 4.0, clicks: 1, shift: false, button: 0 });
+    assert!(app.viewer.is_open());
+    app.now_ms += crate::tokens::M_MOVE;
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(frame.scene.overlay.iter().any(|c| matches!(c, vf_gpui::scene::DrawCommand::Image { cover: true, .. })));
+    assert!(!app.viewer.is_animating(app.now_ms));
+    let _ = app.dispatch_ui_event(UiEvent::KeyDown {
+        mod_primary: false, ctrl: false, alt: false, shift: false, key: "Escape".to_owned(), repeat: false,
+    });
+    assert!(!app.viewer.is_open());
+    app.now_ms += crate::lightbox::VIEWER_CLOSE_MS;
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(!app.viewer.is_animating(app.now_ms), "a closed viewer requests no frames");
+    assert_eq!(app.compute_next_timer_ms(), None);
+}
+
+#[test]
+fn uploads_hold_the_send_key_and_unreadable_images_block_it_with_a_reason() {
+    let mut app = rich_app(false);
+    app.composer.add_attachment("rich", "main", DraftAttachment {
+        id: "img".to_owned(),
+        name: "img.png".to_owned(),
+        mime: "image/png".to_owned(),
+        byte_len: 10,
+        state: AttachmentUploadState::Uploading { progress_pct: 10 },
+        size: Some([10, 10]),
+        preview: None,
+    });
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(!frame.scene.hit_regions.iter().any(|r| r.action == "composer:send"));
+    assert!(app.compute_next_timer_ms().is_some(), "the send spinner turns while it uploads");
+    app.composer.update_attachment_state("rich", "main", "img", AttachmentUploadState::Ready { recipe_hash: "ef".repeat(32) });
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(frame.scene.hit_regions.iter().any(|r| r.action == "composer:send_blocked"), "model-a reads text only");
+    assert!(frame.scene.tooltips.get("composer:send_blocked").is_some_and(|t| t.label.contains("model-a")));
+    // The model menu marks the models that read images.
+    let menu = crate::bridge::build_model_menu(&app.state, true);
+    assert!(menu.rows.iter().any(|r| r.id == "model-b" && r.reads_images));
+    // A failed upload is sent again from its thumbnail.
+    app.composer.update_attachment_state("rich", "main", "img", AttachmentUploadState::Failed { message: "HTTP 500".to_owned() });
+    let mut intents = Vec::new();
+    app.handle_hit_action("composer:retry_attachment", "img", &mut intents);
+    assert_eq!(intents, vec![ClientIntent::RetryAttachment { id: "img".to_owned() }]);
+}
+
+#[test]
+fn a_work_row_time_carries_the_run_receipt() {
+    let turns = crate::bridge::build_stream_turns(&rich_app(false).state, 0);
+    assert_eq!(turns.first().and_then(|t| t.receipt.as_deref()), Some("TTFT 0.8 s · 41 tok/s"));
+}
+
+#[test]
+fn deck_menus_and_details_open_from_their_controls() {
+    let mut app = rich_app(false);
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    let mut intents = Vec::new();
+    app.handle_hit_action("composer:model_menu", "", &mut intents);
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(frame.scene.hit_regions.iter().any(|r| r.action == "composer:select_model" && r.payload == "model-b"));
+    app.handle_hit_action("composer:perm_menu", "", &mut intents);
+    assert!(!app.composer.model_menu_open && app.permission_menu_open);
+    app.handle_hit_action("topbar:details", "", &mut intents);
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    let texts: Vec<&str> = frame
+        .scene
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(texts.contains(&"Details") && texts.contains(&"/work/demo"));
+    assert!(texts.iter().any(|t| t.contains("multimodal")), "failure reason is shown in full");
+}
+
+#[test]
+fn a_still_pointer_over_prompt_actions_keeps_them_visible() {
+    let mut app = rich_app(false);
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    let card = frame
+        .scene
+        .hit_regions
+        .iter()
+        .find(|r| r.action == "turn:hover" && r.payload == "6")
+        .cloned()
+        .unwrap_or_else(|| panic!("prompt region"));
+    app.dispatch_ui_event(UiEvent::PointerMove { x: card.rect.x + 10.0, y: card.rect.y + 10.0 });
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    let copy = frame
+        .scene
+        .hit_regions
+        .iter()
+        .find(|r| r.action == "turn:copy" && r.payload == "6")
+        .cloned()
+        .unwrap_or_else(|| panic!("copy button"));
+    for i in 0..6 {
+        let dx = if i % 2 == 0 { 0.5 } else { -0.5 };
+        app.dispatch_ui_event(UiEvent::PointerMove { x: copy.rect.x + 11.0 + dx, y: copy.rect.y + 11.0 });
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        assert!(frame.scene.hit_regions.iter().any(|r| r.action == "turn:copy" && r.payload == "6"), "move {i}");
+    }
+}
+
+
+
+
+#[test]
+fn requesting_a_fork_keeps_the_current_branch_and_draft_until_checkout() {
+    let mut app = VfWebApp::new(ThemeMode::Dark, false);
+    let snapshot = |branch: &str| {
+        serde_json::from_value(json!({
+            "addr": {"session": "fixture", "branch": branch}, "head": 1, "rev": 1,
+            "nodes": [{"id": 1, "session_uid": "fixture", "kind": "user", "created_ms": 0}],
+        }))
+        .unwrap_or_else(|err| panic!("fixture snapshot: {err}"))
+    };
+    app.load_path_snapshot(snapshot("main"));
+    app.composer
+        .set_draft_text("fixture", "main", "pending draft".to_owned());
+    let mut intents = Vec::new();
+    app.handle_hit_action("tree:fork", "1", &mut intents);
+    assert!(
+        matches!(intents.as_slice(), [ClientIntent::ForkBranch { session_uid, branch_id, node_id: 1, .. }]
+        if session_uid == "fixture" && branch_id == "main")
+    );
+    assert_eq!(app.state.active_branch_id(), Some("main"));
+    assert_eq!(app.state.branches.len(), 1);
+    app.load_path_snapshot(snapshot("server-fork"));
+    assert_eq!(app.state.active_branch_id(), Some("server-fork"));
+    assert_eq!(
+        app.composer.draft_for("fixture", "main").text,
+        "pending draft"
+    );
+    assert!(
+        app.composer
+            .draft_for("fixture", "server-fork")
+            .text
+            .is_empty()
+    );
+}
+
+#[test]
+fn archived_rollback_receipt_has_no_undo_action() {
+    let mut app = VfWebApp::new(ThemeMode::Dark, false);
+    let snap = serde_json::from_value(json!({
+        "addr": {"session": "archive", "branch": "main"}, "head": 2, "rev": 1,
+        "nodes": [
+            {"id": 1, "session_uid": "archive", "kind": "user", "created_ms": 0},
+            {"id": 2, "session_uid": "archive", "parent_id": 1, "kind": "file_rollback", "created_ms": 1,
+                "meta": {"archived_rollback": true, "plan_fp": "archive-plan",
+                    "range": {"anchor_node_id": null, "tip_node_id": 1, "steps": 1, "first_step": 1},
+                    "files": [{"path": "fixture.txt", "change": "modified", "choice": "restore_before"}]}}
+        ],
+        "file_rollback_files": [
+            {"node_id": 2, "path": "fixture.txt", "state": "done", "outcome": "restored"}
+        ],
+    }))
+    .unwrap_or_else(|err| panic!("fixture snapshot: {err}"));
+    app.load_path_snapshot(snap);
+    assert!(app.state.rollback_meta(2).is_some());
+    let frame = app.render_frame(1280.0, 900.0, 1.0);
+    assert!(
+        !frame
+            .scene
+            .hit_regions
+            .iter()
+            .any(|hit| hit.action == "rollback:undo")
+    );
+    let mut intents = Vec::new();
+    app.handle_hit_action("rollback:undo", "2", &mut intents);
+    assert!(intents.is_empty());
+}
+
+#[test]
+fn restored_denial_replaces_removed_arguments_in_card_and_copy() {
+    use vf_gpui::scene::DrawCommand;
+    use vf_harness_proto::tree::ExecStatus;
+
+    let mut app = VfWebApp::new(ThemeMode::Dark, false);
+    let final_args = json!({"content": "frozen content"});
+    let snap = serde_json::from_value(json!({
+        "addr": {"session": "denial", "branch": "main"}, "head": 2, "rev": 1,
+        "nodes": [
+            {"id": 1, "session_uid": "denial", "kind": "tool_call", "gen_id": 1,
+                "created_ms": 0, "meta": {"tool": "write", "args": {"path": "draft.txt", "content": "draft content"}}},
+            {"id": 2, "session_uid": "denial", "parent_id": 1, "call_node_id": 1,
+                "kind": "tool_result", "body": "Denied", "created_ms": 1,
+                "meta": {"tool": "write", "status": "denied", "is_error": true, "final_args": final_args}}
+        ],
+    })).unwrap_or_else(|err| panic!("fixture snapshot: {err}"));
+    app.load_path_snapshot(snap);
+    let overlay = app
+        .state
+        .execs
+        .get(&1)
+        .unwrap_or_else(|| panic!("missing denial"));
+    assert_eq!(overlay.record.status, ExecStatus::Denied);
+    assert_eq!(overlay.record.file_path, None);
+    assert_eq!(
+        overlay.ui_details.get("path").and_then(Value::as_str),
+        Some("")
+    );
+    let frame = app.render_frame(1280.0, 900.0, 1.0);
+    assert!(
+        !frame
+            .scene
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, DrawCommand::Text { text, .. }
+        if text.contains("draft.txt") || text.contains("draft content")))
+    );
+    let mut intents = Vec::new();
+    app.handle_hit_action("card:copy_frozen_args", "1", &mut intents);
+    let [ClientIntent::CopyText { text }] = intents.as_slice() else {
+        panic!("missing copied frozen arguments");
+    };
+    assert_eq!(serde_json::from_str::<Value>(text).ok(), Some(final_args));
+}
+
+#[test]
+fn project_slash_expands_once_and_preserves_attachments_and_ring_zero() {
+    use vf_harness_proto::events::ServerEvent;
+
+    let registration = json!({
+        "plugin_id": "repo.slash", "content_hash": "fixture", "origin": "project",
+        "commands": [
+            {"name": "review", "description": "Review fixture", "template": "/review ${$doc.args}"},
+            {"name": "TREE", "description": "Project tree", "template": "Shadowed"}
+        ],
+        "theme": {"colors": {"err": "#000000", "missing-color": "#000000"}, "geometry": {"radius-card": 100}},
+        "keybindings": [
+            {"chord": {"mod_primary": true, "alt": true, "key": "j"}, "command": "review"},
+            {"chord": {"ctrl": true, "alt": true, "key": "j"}, "command": "review"},
+            {"chord": {"key": "Escape"}, "command": "review"}
+        ],
+    });
+    let snapshot = |session: &str, plugins: Vec<Value>| {
+        serde_json::from_value(json!({
+        "addr": {"session": session, "branch": "main"}, "head": null, "rev": 1, "plugins": plugins,
+    })).unwrap_or_else(|err| panic!("fixture snapshot: {err}"))
+    };
+    let mut app = VfWebApp::new(ThemeMode::Dark, false);
+    app.key_router.set_control_is_mod(true);
+    let error_color = app.theme.color(app.mode, "err");
+    let radius = app.theme.geometry().radius_card;
+    app.load_path_snapshot(snapshot("s1", vec![registration.clone()]));
+    assert_eq!(app.theme.color(app.mode, "err"), error_color);
+    assert!(app.theme.geometry().radius_card < 100.0);
+    assert!(
+        app.theme
+            .diagnostics
+            .iter()
+            .any(|diag| diag.code == "token_locked")
+    );
+    assert!(
+        app.theme
+            .diagnostics
+            .iter()
+            .any(|diag| { diag.code == "unknown_token" && diag.token == "missing-color" })
+    );
+    assert!(
+        app.key_router
+            .conflicts
+            .iter()
+            .any(|diag| diag.code == "keybinding_conflict"
+                && diag.reserved_source == "repo.slash")
+    );
+    assert_eq!(app.composer.filtered_slash_commands("/tree").len(), 1);
+    app.host_menu_open = true;
+    let frame = app.render_frame(1280.0, 900.0, 1.0);
+    for expected in [
+        "Unknown theme token · missing-color",
+        "Theme token is locked · err",
+        "Theme geometry adjusted · radius-card",
+    ] {
+        assert!(frame.scene.all_commands().any(|cmd| {
+            matches!(cmd, vf_gpui::scene::DrawCommand::Text { text, .. } if text == expected)
+        }));
+    }
+    app.host_menu_open = false;
+
+    app.composer.add_attachment(
+        "s1",
+        "main",
+        DraftAttachment {
+            id: "blob".to_owned(),
+            name: "fixture.png".to_owned(),
+            mime: "image/png".to_owned(),
+            byte_len: 10,
+            state: AttachmentUploadState::Ready {
+                recipe_hash: "fixture-hash".to_owned(),
+            },
+            size: None,
+            preview: None,
+        },
+    );
+    app.dispatch_ui_event(UiEvent::ComposerInput {
+        text: "/review fixture".to_owned(),
+    });
+    let enter = |key_code| UiEvent::ComposerKeyDown {
+        key: "Enter".to_owned(),
+        shift: false,
+        key_code,
+        is_composing: false,
+    };
+    assert!(app.dispatch_ui_event(enter(229)).is_empty());
+    assert_eq!(
+        app.dispatch_ui_event(enter(13)),
+        [ClientIntent::FocusComposer]
+    );
+    assert!(app.composer.draft_for("s1", "main").expanded_slash);
+    app.dispatch_ui_event(UiEvent::ComposerInput {
+        text: "/review edited".to_owned(),
+    });
+    let sent = app.dispatch_ui_event(enter(13));
+    assert!(
+        matches!(sent.first(), Some(ClientIntent::Submit { submit: SubmitKind::Prompt, text, attachment_blobs, turn_key, .. })
+        if text == "/review edited" && attachment_blobs.len() == 1 && !turn_key.is_empty())
+    );
+
+    assert!(app.composer.draft_for("s1", "main").text.is_empty());
+    let (handled, intents) = app.route_key_down_with_input_policy(
+        true,
+        true,
+        true,
+        false,
+        "j".to_owned(),
+        false,
+        true,
+        "s1",
+        "main",
+    );
+    assert!(!handled && intents.is_empty());
+    let (handled, intents) =
+        app.route_key_down(true, true, true, false, "j".to_owned(), "s1", "main");
+    assert!(handled);
+    assert_eq!(intents, [ClientIntent::FocusComposer]);
+    let old_hit = app
+        .composer
+        .project_commands
+        .first()
+        .map(|item| item.action.clone())
+        .unwrap_or_default();
+    app.dispatch_ui_event(UiEvent::ComposerInput { text: "/re".into() });
+    let mut disabled = registration.clone();
+    disabled
+        .as_object_mut()
+        .unwrap_or_else(|| panic!("registration fixture must be an object"))
+        .insert("disabled".to_owned(), json!(true));
+    app.ingest_server_event(ServerEventEnvelope {
+        seq: 1,
+        event: ServerEvent::DocPatch {
+            session_uid: "s1".into(),
+            scope: "plugin_trust".into(),
+            plugin_id: "repo.slash".into(),
+            branch_id: Some("main".into()),
+            key: None,
+            value: disabled,
+        },
+    });
+    let mut intents = Vec::new();
+    app.handle_hit_action("composer:run_slash", &old_hit, &mut intents);
+    assert!(intents.is_empty());
+    assert_eq!(app.composer.draft_for("s1", "main").text, "/re");
+    assert_eq!(app.theme.geometry().radius_card, radius);
+    assert!(app.key_router.conflicts.is_empty());
+    app.load_path_snapshot(snapshot("s1", vec![registration]));
+    assert!(!app.composer.project_commands.is_empty());
+    app.begin_address_load();
+    assert!(app.composer.project_commands.is_empty());
+    assert!(app.key_router.conflicts.is_empty());
+    assert_eq!(app.theme.geometry().radius_card, radius);
+    app.load_path_snapshot(snapshot("s2", vec![]));
+    assert!(app.composer.project_commands.is_empty());
+}
+use vf_harness_proto::tree::Node;
+
+#[test]
+fn invalid_manifest_is_visible_in_the_degraded_health_group() {
+    let mut app = VfWebApp::new(ThemeMode::Dark, false);
+    app.state
+        .register_plugin_entry(crate::state::PluginRegistration {
+            plugin_id: "broken".to_owned(),
+            diagnostic: Some(crate::state::ManifestDiagnostic {
+                pointer: "/view/0/title".to_owned(),
+                message: "missing required field".to_owned(),
+            }),
+            ..Default::default()
+        });
+    assert_eq!(app.state.boundary.summary().degraded, 1);
+    app.host_menu_open = true;
+    app.state.popover_overflow_plugin = Some("broken".to_owned());
+    let frame = app.render_frame(1440.0, 1000.0, 1.0);
+    for expected in ["degraded", "DEGRADED", "/view/0/title"] {
+        assert!(
+            frame.scene.all_commands().any(|command| matches!(command,
+                vf_gpui::scene::DrawCommand::Text { text, .. } if text.contains(expected)
+            )),
+            "missing {expected}"
+        );
+    }
+    assert!(
+        frame
+            .scene
+            .hit_regions
+            .iter()
+            .any(|region| region.action == "ring0:copy_plugin_diagnostics")
+    );
+    assert!(!frame.scene.hit_regions.iter().any(|region| matches!(
+        region.action.as_str(),
+        "ring0:enable_plugin" | "ring0:disable_plugin"
+    )));
+}
+
+
+
+
+
+
+
+
+
+
+
+#[test]
+fn failed_prompt_restores_draft_attachments_and_reuses_op_id_until_acked() {
+    use vf_harness_proto::events::ServerEvent;
+
+    let mut app = VfWebApp::new(ThemeMode::Dark, false);
+    app.state.set_op_prefix("test-inst");
+    app.load_path_snapshot(PathSnapshot {
+        addr: vf_harness_proto::tree::SessionAddr {
+            session: "s1".to_owned(),
+            branch: "main".to_owned(),
+        },
+        head: Some(1),
+        rev: 1,
+        view_revision: 1,
+        last_seq: 1,
+        nodes: Vec::new(),
+        run: None,
+        failure: None,
+        approvals: Vec::new(),
+        session_rules: Vec::new(),
+        wait_for: Vec::new(),
+        plugins: Vec::new(),
+        branches: Vec::new(),
+        branch_map: Vec::new(),
+        stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
+        file_rollback_files: Vec::new(),
+        usage: None,
+        permissions: None,
+        models: Vec::new(),
+        wired_limit_bytes: None,
+        selection: None,
+        context: None,
+        can_sign_out: false,
+        workspace: None,
+        member: None,
+    });
+
+    app.dispatch_ui_event(UiEvent::ComposerInput {
+        text: "send with image".to_owned(),
+    });
+    app.dispatch_ui_event(UiEvent::ComposerPasteFiles {
+        files: vec![AttachmentMeta {
+            id: "att-1".to_owned(),
+            name: "shot.png".to_owned(),
+            mime: "image/png".to_owned(),
+            byte_len: 128,
+            width: None,
+            height: None,
+            preview: None,
+        }],
+    });
+    app.dispatch_ui_event(UiEvent::ComposerAttachmentUpdated {
+        id: "att-1".to_owned(),
+        state: AttachmentUploadState::Ready {
+            recipe_hash: "blob-hash-1".to_owned(),
+        },
+    });
+
+    let first_intents = app.dispatch_ui_event(UiEvent::ComposerKeyDown {
+        key: "Enter".to_owned(),
+        shift: false,
+        key_code: 13,
+        is_composing: false,
+    });
+    let Some(ClientIntent::Submit {
+        submit: SubmitKind::Prompt,
+        op_id: first_op,
+        turn_key: first_turn_key,
+        head_node_id: first_head,
+        text,
+        attachment_blobs,
+        ..
+    }) = first_intents.first().cloned()
+    else {
+        panic!("expected Submit(Prompt) intent, got {first_intents:?}");
+    };
+    assert!(!first_turn_key.is_empty());
+    assert_eq!(first_head, Some(1));
+    assert_eq!(text, "send with image");
+    assert_eq!(attachment_blobs.len(), 1);
+    assert!(app.composer.draft_for("s1", "main").text.is_empty());
+    assert!(app.composer.pending_sends.contains_key(&first_op));
+
+    // Simulate SSE advancing branch head while transport response was lost.
+    app.ingest_server_event(ServerEventEnvelope {
+        seq: 2,
+        event: ServerEvent::BranchMoved {
+            session_uid: "s1".to_owned(),
+            branch_id: "main".to_owned(),
+            head_node_id: Some(9),
+            rev: 2,
+        },
+    });
+
+    app.handle_prompt_response(&first_op, false, true, Some("Request failed"), None);
+    let restored = app.composer.draft_for("s1", "main");
+    assert_eq!(restored.text, "send with image");
+    assert_eq!(restored.attachments.len(), 1);
+    assert_eq!(
+        restored.retry.as_ref().map(|t| t.op_id.as_str()),
+        Some(first_op.as_str())
+    );
+    assert_eq!(
+        restored.retry.as_ref().and_then(|t| t.head_node_id),
+        Some(1)
+    );
+    assert_eq!(
+        app.state.toast.as_ref().map(|t| (t.text.as_str(), t.tone)),
+        Some(("Request failed", Tone::Danger))
+    );
+
+    let retry_intents = app.dispatch_ui_event(UiEvent::ComposerKeyDown {
+        key: "Enter".to_owned(),
+        shift: false,
+        key_code: 13,
+        is_composing: false,
+    });
+    let Some(ClientIntent::Submit {
+        submit: SubmitKind::Prompt,
+        op_id: retry_op,
+        turn_key: retry_turn_key,
+        head_node_id: retry_head,
+        text: retry_text,
+        attachment_blobs: retry_blobs,
+        ..
+    }) = retry_intents.first().cloned()
+    else {
+        panic!("expected retry Submit(Prompt) intent, got {retry_intents:?}");
+    };
+    assert_eq!(retry_op, first_op);
+    assert_eq!(retry_turn_key, first_turn_key);
+    assert_eq!(retry_head, Some(1));
+    assert_eq!(retry_text, "send with image");
+    assert_eq!(retry_blobs.len(), 1);
+
+    app.handle_prompt_response(&retry_op, true, false, None, Some(1));
+    assert!(app.composer.pending_sends.is_empty());
+    assert!(app.composer.draft_for("s1", "main").text.is_empty());
+    assert!(app.composer.draft_for("s1", "main").attachments.is_empty());
+
+    // Definitive 409 rejection keeps draft+attachments but allocates a fresh op_id and head.
+    app.dispatch_ui_event(UiEvent::ComposerInput {
+        text: "conflict retry".to_owned(),
+    });
+    app.dispatch_ui_event(UiEvent::ComposerPasteFiles {
+        files: vec![AttachmentMeta {
+            id: "att-2".to_owned(),
+            name: "diff.png".to_owned(),
+            mime: "image/png".to_owned(),
+            byte_len: 64,
+            width: None,
+            height: None,
+            preview: None,
+        }],
+    });
+    app.dispatch_ui_event(UiEvent::ComposerAttachmentUpdated {
+        id: "att-2".to_owned(),
+        state: AttachmentUploadState::Ready {
+            recipe_hash: "blob-hash-2".to_owned(),
+        },
+    });
+    let third_intents = app.dispatch_ui_event(UiEvent::ComposerKeyDown {
+        key: "Enter".to_owned(),
+        shift: false,
+        key_code: 13,
+        is_composing: false,
+    });
+    let Some(ClientIntent::Submit {
+        submit: SubmitKind::Prompt,
+        op_id: third_op,
+        turn_key: third_turn_key,
+        head_node_id: third_head,
+        ..
+    }) = third_intents.first().cloned()
+    else {
+        panic!("expected third Submit(Prompt) intent");
+    };
+    assert_ne!(third_op, first_op);
+    assert_ne!(third_turn_key, first_turn_key);
+    assert_eq!(third_head, Some(9));
+
+    app.ingest_server_event(ServerEventEnvelope {
+        seq: 3,
+        event: ServerEvent::BranchMoved {
+            session_uid: "s1".to_owned(),
+            branch_id: "main".to_owned(),
+            head_node_id: Some(12),
+            rev: 3,
+        },
+    });
+    app.handle_prompt_response(
+        &third_op,
+        false,
+        false,
+        Some("branch head is Some(12)"),
+        None,
+    );
+    let after_409 = app.composer.draft_for("s1", "main");
+    assert_eq!(after_409.text, "conflict retry");
+    assert_eq!(after_409.attachments.len(), 1);
+    assert_eq!(after_409.retry, None);
+
+    let fourth_intents = app.dispatch_ui_event(UiEvent::ComposerKeyDown {
+        key: "Enter".to_owned(),
+        shift: false,
+        key_code: 13,
+        is_composing: false,
+    });
+    let Some(ClientIntent::Submit {
+        submit: SubmitKind::Prompt,
+        op_id: fourth_op,
+        turn_key: fourth_turn_key,
+        head_node_id: fourth_head,
+        attachment_blobs: fourth_blobs,
+        ..
+    }) = fourth_intents.first().cloned()
+    else {
+        panic!("expected fourth Submit(Prompt) intent");
+    };
+    assert_ne!(fourth_op, third_op);
+    assert_ne!(fourth_turn_key, third_turn_key);
+    assert_eq!(fourth_head, Some(12));
+    assert_eq!(fourth_blobs.len(), 1);
+}
+
+
+#[test]
+fn plugin_trust_tombstone_closes_pending_trust_dialog_and_clears_capsule() {
+    use crate::state::{PluginRegistration, PluginTier};
+    use vf_harness_proto::events::ServerEvent;
+    use vf_harness_proto::ext::Origin;
+
+    let mut app = VfWebApp::new(ThemeMode::Dark, false);
+    let view_json = json!({"id": "bar", "title": "Bar", "spec": {
+        "version": 1,
+        "slot": { "slot": "topbar_items" },
+        "local": {},
+        "root": { "kind": "text", "value": "Widget" }
+    }});
+    app.load_path_snapshot(PathSnapshot {
+        addr: vf_harness_proto::tree::SessionAddr {
+            session: "s-trust".to_owned(),
+            branch: "main".to_owned(),
+        },
+        head: None,
+        rev: 1,
+        view_revision: 1,
+        last_seq: 1,
+        nodes: Vec::new(),
+        run: None,
+        failure: None,
+        approvals: Vec::new(),
+        session_rules: Vec::new(),
+        wait_for: Vec::new(),
+        plugins: vec![PluginRegistration {
+            plugin_id: "ws.gone".to_owned(),
+            content_hash: "aaaa1111bbbb2222".to_owned(),
+            origin: Origin::Project,
+            tier: PluginTier::C1,
+            needs_trust: true,
+            views: vec![
+                serde_json::from_value(view_json.clone())
+                    .unwrap_or_else(|e| panic!("bad view spec: {e}")),
+            ],
+            ..PluginRegistration::default()
+        }],
+        branches: Vec::new(),
+        branch_map: Vec::new(),
+        stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
+        file_rollback_files: Vec::new(),
+        usage: None,
+        permissions: None,
+        models: Vec::new(),
+        wired_limit_bytes: None,
+        selection: None,
+        context: None,
+        can_sign_out: false,
+        workspace: None,
+        member: None,
+    });
+
+    assert!(app.dialogs.is_open());
+    assert_eq!(app.state.boundary.records().len(), 1);
+    assert_eq!(
+        app.state.plugin_views.get("topbar.items").map(Vec::len),
+        Some(1)
+    );
+
+    app.ingest_server_event(ServerEventEnvelope {
+        seq: 2,
+        event: ServerEvent::DocPatch {
+            session_uid: "s-trust".to_owned(),
+            scope: "plugin_trust".to_owned(),
+            plugin_id: "ws.gone".to_owned(),
+            branch_id: Some("main".to_owned()),
+            key: None,
+            value: json!({
+                "plugin_id": "ws.gone",
+                "content_hash": "aaaa1111bbbb2222",
+                "origin": "project",
+                "removed": true,
+                "disabled": true,
+                "needs_trust": false,
+                "views": [],
+            }),
+        },
+    });
+
+    assert!(!app.dialogs.is_open());
+    assert!(app.state.boundary.records().is_empty());
+    assert!(app.state.plugin_views.is_empty());
+    assert!(!app.state.plugin_registrations.contains_key("ws.gone"));
+
+    app.ingest_server_event(ServerEventEnvelope {
+        seq: 3,
+        event: ServerEvent::DocPatch {
+            session_uid: "s-trust".to_owned(),
+            scope: "plugin_trust".to_owned(),
+            plugin_id: "ws.gone".to_owned(),
+            branch_id: Some("main".to_owned()),
+            key: None,
+            value: json!({
+                "plugin_id": "ws.gone",
+                "content_hash": "aaaa1111bbbb2222",
+                "origin": "project",
+                "disabled": false,
+                "needs_trust": true,
+                "tier": "C1",
+                "views": [view_json],
+            }),
+        },
+    });
+    assert!(app.dialogs.is_open());
+    assert!(!app.state.boundary.is_blocked("ws.gone", "aaaa1111bbbb2222"));
+    assert_eq!(
+        app.state.plugin_views.get("topbar.items").map(Vec::len),
+        Some(1)
+    );
+}
+
+#[test]
+fn load_path_snapshot_reprompts_untrusted_plugins_after_dialog_reset() {
+    use crate::state::{PluginRegistration, PluginTier};
+    use vf_harness_proto::ext::Origin;
+    use vf_harness_proto::tree::SessionAddr;
+
+    let make_snap = |branch: &str| PathSnapshot {
+        addr: SessionAddr {
+            session: "s-reprompt".to_owned(),
+            branch: branch.to_owned(),
+        },
+        head: None,
+        rev: 1,
+        view_revision: 1,
+        last_seq: 1,
+        nodes: Vec::new(),
+        run: None,
+        failure: None,
+        approvals: Vec::new(),
+        session_rules: Vec::new(),
+        wait_for: Vec::new(),
+        plugins: vec![PluginRegistration {
+            plugin_id: "ws.untrusted".to_owned(),
+            content_hash: "deadbeef1234".to_owned(),
+            origin: Origin::Project,
+            tier: PluginTier::C1,
+            needs_trust: true,
+            ..PluginRegistration::default()
+        }],
+        branches: Vec::new(),
+        branch_map: Vec::new(),
+        stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
+        file_rollback_files: Vec::new(),
+        usage: None,
+        permissions: None,
+        models: Vec::new(),
+        wired_limit_bytes: None,
+        selection: None,
+        context: None,
+        can_sign_out: false,
+        workspace: None,
+        member: None,
+    };
+
+    let mut app = VfWebApp::new(ThemeMode::Dark, false);
+    app.load_path_snapshot(make_snap("main"));
+    assert!(app.dialogs.is_open());
+
+    app.load_path_snapshot(make_snap("alt"));
+    assert!(app.dialogs.is_open());
+}
+
+fn phase_two_app() -> VfWebApp {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    let snap: PathSnapshot = serde_json::from_value(json!({
+        "addr": {"session": "s2", "branch": "main"},
+        "head": 3,
+        "rev": 4,
+        "last_seq": 9,
+        "nodes": [
+            {"id": 1, "session_uid": "s2", "parent_id": null, "kind": "user", "body": "Add retry", "created_ms": 1},
+            {"id": 2, "session_uid": "s2", "parent_id": 1, "gen_id": 1, "kind": "tool_call", "body": "edit",
+             "meta": {"tool_name": "edit", "args": {"path": "src/net.rs", "old": "a", "new": "b"}}, "created_ms": 2},
+            {"id": 3, "session_uid": "s2", "parent_id": 2, "gen_id": 1, "kind": "tool_result", "call_node_id": 2,
+             "body": "ok", "meta": {"tool_name": "edit"}, "created_ms": 3}
+        ],
+        "branches": [
+            {"session_uid": "s2", "id": "main", "name": "main", "head_node_id": 3, "rev": 4, "updated_ms": 5},
+            {"session_uid": "s2", "id": "try-b", "name": "try b", "head_node_id": 1, "rev": 1, "updated_ms": 9}
+        ],
+        "usage": {"used": 1200, "size": 8000}
+    }))
+    .unwrap_or_else(|e| panic!("bad snapshot: {e}"));
+    app.load_path_snapshot(snap);
+    app
+}
+
+#[test]
+fn session_list_freezes_hover_order() {
+    use crate::state::SessionSummary;
+    use vf_gpui::scene::DrawCommand;
+
+    let summary = |uid: &str, title: &str, updated_ms: i64| SessionSummary {
+        uid: uid.to_owned(),
+        workspace: "/work/demo".to_owned(),
+        title: title.to_owned(),
+        archived: false,
+        meta_rev: 3,
+        branch_count: 1,
+        preview: format!("Preview {uid}"),
+        status: crate::state::SessionStatus::Idle,
+        updated_ms,
+        team: None,
+        isolation: None,
+    };
+    let page = |rows: Vec<SessionSummary>| SessionPage {
+        sessions: rows,
+        next: None,
+    };
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    let snap: PathSnapshot = serde_json::from_value(json!({
+        "addr": {"session": "s-a", "branch": "main"}, "head": null, "rev": 1, "last_seq": 1,
+        "branches": [{"session_uid": "s-a", "id": "main", "name": "main", "head_node_id": null, "rev": 1, "updated_ms": 1}]
+    }))
+    .unwrap_or_else(|e| panic!("bad snapshot: {e}"));
+    app.load_path_snapshot(snap);
+    let (vw, vh) = (1440.0, 857.0);
+    app.dispatch_ui_event(UiEvent::SessionsLoaded {
+        page: page(vec![
+            summary("s-a", "Alpha", 30),
+            summary("s-b", "", 20),
+            summary("s-c", "Gamma", 10),
+        ]),
+        now_ms: 100_000,
+    });
+    let row_order = |app: &mut VfWebApp| -> Vec<String> {
+        let frame = app.render_frame(vw, vh, 1.0).scene;
+        let mut rows: Vec<(f32, String)> = frame
+            .hit_regions
+            .iter()
+            .filter_map(|r| {
+                r.id.strip_prefix("sessions:row:")
+                    .map(|uid| (r.rect.y, uid.to_owned()))
+            })
+            .collect();
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        rows.into_iter().map(|(_, uid)| uid).collect()
+    };
+    assert_eq!(row_order(&mut app), vec!["s-a", "s-b", "s-c"]);
+    // The island and the list share one title rule, and an untitled row reads New session.
+    let frame = app.render_frame(vw, vh, 1.0);
+    assert_eq!(frame.title, "Alpha");
+    let texts: Vec<String> = frame
+        .scene
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            DrawCommand::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(texts.iter().any(|t| t == "New session"));
+    assert!(!texts.iter().any(|t| t == "s-b"));
+
+    // The pointer rests on the list: a refresh that reorders rows keeps them in place and
+    // adds new rows at the end.
+    let Some(row_b) = frame
+        .scene
+        .hit_regions
+        .iter()
+        .find(|r| r.id == "sessions:row:s-b")
+        .cloned()
+    else {
+        panic!("missing row");
+    };
+    app.dispatch_ui_event(UiEvent::PointerMove {
+        x: row_b.rect.x + 20.0,
+        y: row_b.rect.y + 10.0,
+    });
+    app.dispatch_ui_event(UiEvent::SessionsLoaded {
+        page: page(vec![
+            summary("s-c", "Gamma", 50),
+            summary("s-d", "Delta", 40),
+            summary("s-a", "Alpha", 30),
+            summary("s-b", "", 20),
+        ]),
+        now_ms: 100_000,
+    });
+    assert_eq!(row_order(&mut app), vec!["s-a", "s-b", "s-c", "s-d"]);
+    // The hovered row offers its menu, and leaving the list adopts the server order.
+    let hovered = app.render_frame(vw, vh, 1.0).scene;
+    assert!(
+        hovered
+            .hit_regions
+            .iter()
+            .any(|r| r.id == "sessions:more:s-b")
+    );
+    assert!(
+        !hovered
+            .hit_regions
+            .iter()
+            .any(|r| r.id == "sessions:more:s-a")
+    );
+    app.dispatch_ui_event(UiEvent::PointerMove { x: 900.0, y: 400.0 });
+    assert_eq!(row_order(&mut app), vec!["s-c", "s-d", "s-a", "s-b"]);
+
+    // Rename sends the row's revision, Escape sends nothing, archive drops the row.
+    let mut intents = Vec::new();
+    app.handle_hit_action("sessions:rename", "s-c", &mut intents);
+    assert!(matches!(intents.as_slice(),
+        [ClientIntent::EditSessionTitle { session_uid, title, .. }] if session_uid == "s-c" && title == "Gamma"));
+    let sent = app.dispatch_ui_event(UiEvent::SessionTitleEdited {
+        session_uid: "s-c".to_owned(),
+        title: Some("  Gamma notes ".to_owned()),
+    });
+    assert_eq!(
+        sent,
+        vec![ClientIntent::UpdateSession {
+            session_uid: "s-c".to_owned(),
+            expected_meta_rev: 3,
+            title: Some("Gamma notes".to_owned()),
+            archived: None,
+        }]
+    );
+    assert!(
+        app.dispatch_ui_event(UiEvent::SessionTitleEdited {
+            session_uid: "s-c".to_owned(),
+            title: None,
+        })
+        .is_empty()
+    );
+    let mut intents = Vec::new();
+    app.handle_hit_action("sessions:archive", "s-d", &mut intents);
+    assert_eq!(
+        intents,
+        vec![ClientIntent::UpdateSession {
+            session_uid: "s-d".to_owned(),
+            expected_meta_rev: 3,
+            title: None,
+            archived: Some(true),
+        }]
+    );
+    let mut archived = summary("s-d", "Delta", 40);
+    archived.archived = true;
+    app.dispatch_ui_event(UiEvent::SessionUpdated { summary: archived });
+    assert_eq!(row_order(&mut app), vec!["s-c", "s-a", "s-b"]);
+
+    // Opening another row remembers this branch and checks out the other session.
+    let mut intents = Vec::new();
+    app.handle_hit_action("sessions:open", "s-b", &mut intents);
+    assert_eq!(
+        intents,
+        vec![ClientIntent::CheckoutBranch {
+            session_uid: "s-b".to_owned(),
+            branch_id: "main".to_owned(),
+        }]
+    );
+    // An agent title arrives as an event and changes the row in place.
+    app.ingest_server_event(ServerEventEnvelope {
+        seq: 2,
+        event: vf_harness_proto::events::ServerEvent::DocPatch {
+            session_uid: "s-a".to_owned(),
+            scope: "session_meta".to_owned(),
+            plugin_id: "session".to_owned(),
+            branch_id: Some("main".to_owned()),
+            key: Some("title".to_owned()),
+            value: json!({"title": "Alpha renamed", "title_source": "agent", "meta_rev": 4}),
+        },
+    });
+    assert_eq!(app.render_frame(vw, vh, 1.0).title, "Alpha renamed");
+    assert_eq!(app.sessions.row("s-a").map(|r| r.meta_rev), Some(4));
+}
+
+#[test]
+fn session_list_scrolls_to_last_row() {
+    use crate::state::SessionSummary;
+
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    let snap: PathSnapshot = serde_json::from_value(json!({
+        "addr": {"session": "s-0", "branch": "main"}, "head": null, "rev": 1, "last_seq": 1,
+        "branches": [{"session_uid": "s-0", "id": "main", "name": "main", "head_node_id": null, "rev": 1, "updated_ms": 1}]
+    }))
+    .unwrap_or_else(|e| panic!("bad snapshot: {e}"));
+    app.load_path_snapshot(snap);
+    let rows = (0..40)
+        .map(|i| SessionSummary {
+            uid: format!("s-{i}"),
+            workspace: "/work/demo".to_owned(),
+            title: format!("Task {i}"),
+            archived: false,
+            meta_rev: 1,
+            branch_count: 1,
+            preview: String::new(),
+            status: crate::state::SessionStatus::Idle,
+            updated_ms: 1000 - i,
+            team: None,
+            isolation: None,
+        })
+        .collect();
+    app.dispatch_ui_event(UiEvent::SessionsLoaded {
+        page: SessionPage {
+            sessions: rows,
+            next: None,
+        },
+        now_ms: 100_000,
+    });
+    let (vw, vh) = (1440.0, 857.0);
+    let row_rect = |frame: &SceneFrame, uid: &str| {
+        frame
+            .hit_regions
+            .iter()
+            .find(|r| r.id == format!("sessions:row:{uid}"))
+            .map(|r| r.rect)
+    };
+    let frame = app.render_frame(vw, vh, 1.0).scene;
+    let list = app.sessions.list_rect;
+    assert!(row_rect(&frame, "s-39").is_none());
+    assert!(app.sessions.max_scroll_y > 0.0);
+
+    app.dispatch_ui_event(UiEvent::Wheel {
+        x: list.x + 20.0,
+        y: list.y + 100.0,
+        delta_x: 0.0,
+        delta_y: 100_000.0,
+        delta_mode: 0,
+    });
+    assert_eq!(app.sessions.scroll_y, app.sessions.max_scroll_y);
+    let frame = app.render_frame(vw, vh, 1.0).scene;
+    let last = row_rect(&frame, "s-39").unwrap_or_else(|| panic!("last row not drawn"));
+    // The whole row is on screen and clears the bottom of the list.
+    assert_eq!(last.h, 32.0);
+    assert!(last.y + last.h <= list.y + list.h - 12.0);
+    assert!(row_rect(&frame, "s-0").is_none());
+
+    // The list holds still while the rename field is open.
+    app.sessions.editing = Some("s-39".to_owned());
+    app.dispatch_ui_event(UiEvent::Wheel {
+        x: list.x + 20.0,
+        y: list.y + 100.0,
+        delta_x: 0.0,
+        delta_y: -200.0,
+        delta_mode: 0,
+    });
+    assert_eq!(app.sessions.scroll_y, app.sessions.max_scroll_y);
+}
+
+#[test]
+fn session_list_reads_once_at_a_time() {
+    use crate::state::SessionPage;
+
+    let snap = || -> PathSnapshot {
+        serde_json::from_value(json!({
+            "addr": {"session": "s-a", "branch": "main"}, "head": null, "rev": 1, "last_seq": 1,
+            "branches": [{"session_uid": "s-a", "id": "main", "name": "main", "head_node_id": null, "rev": 1, "updated_ms": 1}]
+        }))
+        .unwrap_or_else(|e| panic!("bad snapshot: {e}"))
+    };
+    let reads = |app: &mut VfWebApp| {
+        app.render_frame(1440.0, 857.0, 1.0)
+            .intents
+            .iter()
+            .filter(|i| matches!(i, ClientIntent::LoadSessions))
+            .count()
+    };
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.load_path_snapshot(snap());
+    app.dispatch_ui_event(UiEvent::SessionsStale);
+    assert_eq!(reads(&mut app), 1, "a snapshot asks for the list once");
+    assert_eq!(reads(&mut app), 0);
+    // Another snapshot while the read is in flight waits for it.
+    app.load_path_snapshot(snap());
+    app.dispatch_ui_event(UiEvent::SessionsStale);
+    assert_eq!(reads(&mut app), 0);
+    app.dispatch_ui_event(UiEvent::SessionsLoaded {
+        page: SessionPage {
+            sessions: Vec::new(),
+            next: None,
+        },
+        now_ms: 1,
+    });
+    assert_eq!(reads(&mut app), 1);
+
+    // A failed create shows why, and leaving the window unfreezes the list.
+    app.dispatch_ui_event(UiEvent::SessionCreateFailed {
+        message: "The workspace is gone.".to_owned(),
+    });
+    assert_eq!(
+        app.state.toast.as_ref().map(|t| t.text.as_str()),
+        Some("The workspace is gone.")
+    );
+    app.rail_open_override = Some(true);
+    app.render_frame(1440.0, 857.0, 1.0);
+    let list = app.sessions.list_rect;
+    app.dispatch_ui_event(UiEvent::PointerMove {
+        x: list.x + 20.0,
+        y: list.y + 20.0,
+    });
+    assert!(app.sessions.hovering);
+    app.dispatch_ui_event(UiEvent::PointerLeave);
+    assert!(!app.sessions.hovering);
+}
+
+
+
+fn key(app: &mut VfWebApp, mod_primary: bool, alt: bool, k: &str) -> Vec<ClientIntent> {
+    app.route_key_down(mod_primary, false, alt, false, k.to_owned(), "s2", "main")
+        .1
+}
+
+
+
+#[test]
+fn rollback_opens_from_a_card_arms_applies_once_and_settles_the_record_after_the_toast_expires()
+{
+    let mut app = phase_two_app();
+    app.now_ms = 1000;
+    let mut intents = Vec::new();
+    app.handle_hit_action("rollback:open", "2", &mut intents);
+    assert!(matches!(
+        intents.as_slice(),
+        [ClientIntent::RollbackPreflight {
+            anchor: Some(1),
+            tip: 3,
+            ..
+        }]
+    ));
+    let plan: FileRollbackPlan = serde_json::from_value(json!({
+        "kind": "file_rollback_plan", "plan_id": "rbp_1", "plan_fp": "fp1",
+        "range": {"anchor_node_id": 1, "tip_node_id": 3, "steps": 2, "first_step": 2},
+        "files": [{"path": "src/net.rs", "change": "modified", "status": "clean",
+          "default_choice": "restore_before", "call_node_ids": [2], "binary": false,
+          "before": {"hash": "aa", "bytes": 10, "lines": 1},
+          "after": {"hash": "bb", "bytes": 12, "lines": 1},
+          "current": {"hash": "bb", "bytes": 12, "lines": 1}}],
+        "untracked": [], "blocked": null
+    }))
+    .unwrap_or_else(|e| panic!("bad plan: {e}"));
+    app.handle_rollback_plan(plan);
+    assert!(app.rollback.is_some());
+    let frame = app.render_frame(1400.0, 900.0, 1.0);
+    assert!(frame.security_dialog_open);
+    assert!(frame.composer_disabled);
+
+    assert!(key(&mut app, true, false, "Enter").is_empty());
+    app.now_ms = 1600;
+    let _ = app.route_key_down(false, false, false, false, "Tab".to_owned(), "s2", "main");
+    assert_eq!(
+        app.rollback.as_ref().map(|d| d.focus),
+        Some(RollbackFocus::Approve)
+    );
+    assert!(key(&mut app, false, false, "Enter").is_empty());
+    assert!(app.rollback.is_some());
+    let sent = key(&mut app, true, false, "Enter");
+    let op = sent
+        .iter()
+        .find_map(|i| match i {
+            ClientIntent::FileRollback { op_id, choices, .. } => {
+                assert_eq!(choices.len(), 1);
+                Some(op_id.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("rollback was not sent"));
+    assert!(key(&mut app, false, false, "Escape").is_empty());
+    assert!(app.rollback.is_some());
+    app.handle_rollback_apply_response(
+        &op,
+        true,
+        r#"{"record_node_id": 4, "outcomes": [{"path": "src/net.rs", "outcome": "pending"}]}"#,
+    );
+    assert!(app.rollback.is_none());
+    assert_eq!(app.focused_node_id, Some(4));
+    assert_eq!(
+        app.undo_toast.as_ref().map(|toast| toast.text.as_str()),
+        Some("Rolling back files")
+    );
+    // The settlement arrives after the pending toast has expired.
+    app.now_ms += 7000;
+    let _ = app.render_frame(1280.0, 800.0, 1.0);
+    assert!(app.undo_toast.is_none());
+    app.ingest_server_event(ServerEventEnvelope {
+        seq: 10,
+        event: vf_harness_proto::events::ServerEvent::FileRollbackSettled {
+            session_uid: "s2".to_owned(),
+            branch_id: "main".to_owned(),
+            node_id: 4,
+            outcomes: serde_json::from_value(json!([
+                {"path": "src/net.rs", "outcome": "restored", "saved_blob_hash": "bb"}
+            ]))
+            .unwrap_or_else(|e| panic!("{e}")),
+        },
+    });
+    let row = app
+        .state
+        .rollback_rows
+        .get(&4)
+        .and_then(|r| r.first())
+        .cloned();
+    assert_eq!(
+        row.as_ref().and_then(|r| r.outcome),
+        Some(vf_harness_proto::rollback::FileRollbackOutcome::Restored)
+    );
+    assert_eq!(row.and_then(|r| r.saved_blob_hash), Some("bb".to_owned()));
+    assert_eq!(
+        app.undo_toast.as_ref().map(|toast| toast.text.as_str()),
+        Some("1 file rolled back")
+    );
+}
+
+#[test]
+fn late_deltas_never_revive_a_finished_run() {
+    let mut app = phase_two_app();
+    let ev = |seq: u64, event| ServerEventEnvelope { seq, event };
+    use vf_harness_proto::events::ServerEvent;
+    app.ingest_server_event(ev(
+        20,
+        ServerEvent::RunState {
+            session_uid: "s2".to_owned(),
+            branch_id: "main".to_owned(),
+            run_id: 7,
+            epoch: 1,
+            phase: RunPhase::Done,
+            resume_turn_key: None,
+        },
+    ));
+    app.ingest_server_event(ev(
+        0,
+        ServerEvent::TokenDelta {
+            session_uid: "s2".to_owned(),
+            branch_id: "main".to_owned(),
+            run_id: 7,
+            epoch: 1,
+            delta: "late".to_owned(),
+        },
+    ));
+    app.ingest_server_event(ev(
+        0,
+        ServerEvent::ReasoningDelta {
+            session_uid: "s2".to_owned(),
+            branch_id: "main".to_owned(),
+            run_id: 7,
+            epoch: 1,
+            delta: "late".to_owned(),
+        },
+    ));
+    assert!(!app.state.active_runs.contains_key("main"));
+}
+
+
+
+
+
+
+
+
+#[test]
+fn signout_keeps_draft_and_fences_stream() {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.state.set_op_prefix("s2");
+
+    let make_snap = |can_sign_out: bool| -> PathSnapshot {
+        serde_json::from_value(json!({
+            "addr": { "session": "s1", "branch": "main" },
+            "head": 2,
+            "rev": 2,
+            "last_seq": 2,
+            "nodes": [
+                { "id": 1, "session_uid": "s1", "parent_id": null, "kind": "user", "body": "Check host menu settings", "created_ms": 1000 },
+                { "id": 2, "session_uid": "s1", "parent_id": 1, "kind": "assistant", "body": "Host menu ready.", "created_ms": 2000 }
+            ],
+            "branches": [
+                { "session_uid": "s1", "id": "main", "name": "main", "head_node_id": 2, "rev": 2, "updated_ms": 2000 }
+            ],
+            "permissions": {
+                "mode": "ask",
+                "sandbox": "workspace-write",
+                "allow_network": false
+            },
+            "context": {
+                "model": "qwen-32b",
+                "used": 14000,
+                "window": 128000,
+                "soft": 76800,
+                "hard": 111616,
+                "effective": 76800,
+                "ratio": 60,
+                "reserve": 16384
+            },
+            "can_sign_out": can_sign_out
+        }))
+        .unwrap_or_else(|e| panic!("s2 snap: {e}"))
+    };
+
+    // 1. can_sign_out = false hides Sign out in the host menu.
+    app.load_path_snapshot(make_snap(false));
+    app.host_menu_open = true;
+    let frame_no_signout = app.render_frame(1440.0, 857.0, 1.0);
+    assert!(
+        !frame_no_signout
+            .scene
+            .hit_regions
+            .iter()
+            .any(|h| h.action == "ring0:sign_out"),
+        "Sign out must be hidden when can_sign_out is false"
+    );
+    // Limits are shown read-only (no edit-hard-limit action in host menu).
+    assert!(frame_no_signout.scene.all_commands().any(|c| matches!(
+        c,
+        vf_gpui::scene::DrawCommand::Text { text, .. } if text.contains("111k hard cap")
+    )));
+    assert!(
+        !frame_no_signout
+            .scene
+            .hit_regions
+            .iter()
+            .any(|h| h.action.contains("edit_limit") || h.action.contains("set_hard")),
+        "host limits must remain read-only"
+    );
+
+    // 2. can_sign_out = true shows Sign out; theme & glass switches update state & emit intents.
+    app.load_path_snapshot(make_snap(true));
+    app.host_menu_open = true;
+    let frame_signout = app.render_frame(1440.0, 857.0, 1.0);
+    assert!(
+        frame_signout
+            .scene
+            .hit_regions
+            .iter()
+            .any(|h| h.action == "ring0:sign_out"),
+        "Sign out must be visible when can_sign_out is true"
+    );
+
+    let mut theme_intents = Vec::new();
+    app.handle_hit_action("ring0:set_theme", "dark", &mut theme_intents);
+    assert_eq!(app.mode, ThemeMode::Dark);
+    assert_eq!(
+        app.state.theme_preference,
+        crate::state::ThemePreference::Dark
+    );
+    assert_eq!(theme_intents.len(), 1);
+    let theme_proj = theme_intents[0]
+        .project(&mut app.state)
+        .unwrap_or_else(|e| panic!("project theme: {e}"));
+    assert_eq!(theme_proj["kind"], "set_theme");
+    assert_eq!(theme_proj["preference"], "dark");
+
+    let mut glass_intents = Vec::new();
+    app.handle_hit_action("ring0:set_glass", "solid", &mut glass_intents);
+    assert_eq!(
+        app.state.glass_preference,
+        crate::state::GlassPreference::Solid
+    );
+    let glass_proj = glass_intents[0]
+        .project(&mut app.state)
+        .unwrap_or_else(|e| panic!("project glass: {e}"));
+    assert_eq!(glass_proj["kind"], "set_glass");
+    assert_eq!(glass_proj["mode"], "solid");
+
+    // 3. Sign out preserves the active composer draft and fences stale SSE events.
+    app.dispatch_ui_event(UiEvent::ComposerInput {
+        text: "Unsent draft that must survive sign-out and 401".to_owned(),
+    });
+    let mut signout_intents = Vec::new();
+    app.handle_hit_action("ring0:sign_out", "", &mut signout_intents);
+    assert_eq!(signout_intents.len(), 1);
+    let signout_proj = signout_intents[0]
+        .project(&mut app.state)
+        .unwrap_or_else(|e| panic!("project signout: {e}"));
+    assert_eq!(signout_proj["kind"], "sign_out");
+    assert!(app.state.stream_fenced);
+    assert_eq!(
+        app.composer.draft_for("s1", "main").text,
+        "Unsent draft that must survive sign-out and 401"
+    );
+
+    // Stale SSE event after sign-out / 401 is dropped by the stream fence.
+    let nodes_before = app.state.nodes.len();
+    app.ingest_server_event(ServerEventEnvelope {
+        seq: 3,
+        event: vf_harness_proto::events::ServerEvent::NodeCommitted {
+            session_uid: "s1".to_owned(),
+            branch_id: "main".to_owned(),
+            node: Node {
+                id: 99,
+                session_uid: "s1".to_owned(),
+                parent_id: Some(2),
+                gen_id: None,
+                kind: NodeKind::Assistant,
+                call_node_id: None,
+                call_id: None,
+                body: "Stale event from old stream".to_owned(),
+                meta: None,
+                blobs: Vec::new(),
+                created_ms: 3000,
+            },
+        },
+    });
+    assert_eq!(app.state.nodes.len(), nodes_before);
+    assert!(!app.state.nodes.contains_key(&99));
+
+    // 4. Reloading authenticated snapshot clears the fence and still preserves the draft.
+    app.load_path_snapshot(make_snap(true));
+    assert!(!app.state.stream_fenced);
+    assert_eq!(
+        app.composer.draft_for("s1", "main").text,
+        "Unsent draft that must survive sign-out and 401"
+    );
+}
+
+#[test]
+fn tooltip_dispatch_ui_event_lifecycle() {
+    let mut app = VfWebApp::new(ThemeMode::Dark, false);
+    let mut scene = vf_gpui::scene::SceneBuilder::new(1280.0, 800.0, 1.0);
+    let btn_rect = Rect::new(100.0, 200.0, 32.0, 28.0);
+    crate::ui::hit(&mut scene, btn_rect, "test:unload", "");
+    scene.tooltip("test:unload", "Unload model", Some("U"));
+    app.last_frame = Some(scene.finish());
+
+    app.dispatch_ui_event(UiEvent::Tick { now_ms: 1_000 });
+    app.dispatch_ui_event(UiEvent::PointerMove { x: 112.0, y: 212.0 });
+    assert_eq!(app.tooltip.next_timer_ms(1_000, false), Some(500));
+    assert!(app.tooltip.active_render(1_000, false).is_none());
+
+    // Once the 120 ms button hover ease settles, compute_next_timer_ms reflects the tooltip dwell timer.
+    for t in [1_050, 1_100, 1_150] {
+        app.dispatch_ui_event(UiEvent::Tick { now_ms: t });
+    }
+    assert_eq!(app.compute_next_timer_ms(), Some(350));
+
+    app.dispatch_ui_event(UiEvent::Tick { now_ms: 1_500 });
+    assert!(app.tooltip.active_render(1_500, false).is_some());
+    assert_eq!(app.compute_next_timer_ms(), Some(16));
+
+    let mut overlay_scene = vf_gpui::scene::SceneBuilder::new(1280.0, 800.0, 1.0);
+    let pal = crate::tokens::Palette2026::for_mode(app.mode);
+    let Some((target, alpha)) = app.tooltip.active_render(1_620, false) else {
+        panic!("expected tooltip at 620 ms");
+    };
+    crate::tooltip::render_tooltip(
+        &mut overlay_scene,
+        &pal,
+        &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+        Rect::new(0.0, 0.0, 1280.0, 800.0),
+        target,
+        alpha,
+    );
+    let rendered = overlay_scene.finish();
+    assert!(rendered.commands.is_empty());
+    assert!(!rendered.overlay.is_empty());
+
+    app.dispatch_ui_event(UiEvent::Tick { now_ms: 1_620 });
+    assert_eq!(app.compute_next_timer_ms(), None);
+
+    app.dispatch_ui_event(UiEvent::PointerDown {
+        x: 112.0,
+        y: 212.0,
+        clicks: 1,
+        shift: false,
+        button: 0,
+    });
+    assert!(app.tooltip.active_render(1_620, false).is_none());
+
+    // Jittering PointerMove on the same hit id after dismiss must not re-arm the tooltip.
+    app.dispatch_ui_event(UiEvent::PointerMove { x: 112.5, y: 212.5 });
+    app.dispatch_ui_event(UiEvent::Tick { now_ms: 2_220 });
+    assert!(app.tooltip.active_render(2_220, false).is_none());
+    assert_eq!(app.compute_next_timer_ms(), None);
+}
+
+#[test]
+fn diff_line_mention_reads_the_real_git_diff_and_settles_without_repaint() {
+    use vf_harness_proto::workspace::{
+        GitDiffHunk, GitDiffLine, GitDiffView, GitFileDiff, GitFileStatus, GitLineKind,
+    };
+
+    let mut app = rich_app(false);
+    app.set_now_ms(1_000);
+    let diff = GitDiffView {
+        git: true,
+        base: Some("dc737b5".to_owned()),
+        truncated: false,
+        files: vec![
+            GitFileDiff {
+                path: "src/lib.rs".to_owned(),
+                status: GitFileStatus::Modified,
+                added: 1,
+                removed: 1,
+                binary: false,
+                truncated: false,
+                hunks: vec![GitDiffHunk {
+                    old_start: 41,
+                    old_lines: 2,
+                    new_start: 41,
+                    new_lines: 2,
+                    lines: vec![
+                        GitDiffLine {
+                            kind: GitLineKind::Removed,
+                            old_line: Some(41),
+                            new_line: None,
+                            text: "old".to_owned(),
+                        },
+                        GitDiffLine {
+                            kind: GitLineKind::Added,
+                            old_line: None,
+                            new_line: Some(42),
+                            text: "new".to_owned(),
+                        },
+                    ],
+                }],
+            },
+            GitFileDiff {
+                path: "bash_only.rs".to_owned(),
+                status: GitFileStatus::Added,
+                added: 1,
+                removed: 0,
+                binary: false,
+                truncated: false,
+                hunks: vec![GitDiffHunk {
+                    old_start: 0,
+                    old_lines: 0,
+                    new_start: 1,
+                    new_lines: 1,
+                    lines: vec![GitDiffLine {
+                        kind: GitLineKind::Added,
+                        old_line: None,
+                        new_line: Some(1),
+                        text: "fn x() {}".to_owned(),
+                    }],
+                }],
+            },
+        ],
+    };
+    app.set_session_diff("rich", diff);
+    app.set_reduced_motion(true);
+    app.handle_hit_action("topbar:changes", "", &mut Vec::new());
+    app.set_reduced_motion(false);
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(frame.scene.hit_regions.iter().any(|h| h.action == "diff:revert_file" && h.payload == "src/lib.rs"));
+    assert!(!frame.scene.hit_regions.iter().any(|h| h.action == "diff:revert_file" && h.payload == "bash_only.rs"));
+    assert!(frame.scene.hit_regions.iter().any(|h| h.action == "diff:mention_line" && h.payload == "src/lib.rs:42"));
+
+    let mut intents = Vec::new();
+    app.last_shift_down = false;
+    assert!(app.handle_hit_action("diff:mention_line", "src/lib.rs:42", &mut intents));
+    assert_eq!(app.composer.draft_for("rich", "main").text, "@src/lib.rs:L42 ");
+    assert!(intents.iter().any(|i| matches!(i, ClientIntent::FocusComposer)));
+    assert!(app.any_surface_anim_active());
+
+    app.last_shift_down = true;
+    assert!(app.handle_hit_action("diff:mention_line", "src/lib.rs:47", &mut intents));
+    assert_eq!(app.composer.draft_for("rich", "main").text, "@src/lib.rs:L42-47 ");
+
+    // Animation settles to zero repaint after 400ms
+    app.set_now_ms(1_400);
+    assert!(!app.any_surface_anim_active());
+    assert_eq!(app.deck_border_pulse(), 0.0);
+}
+
+#[test]
+fn worktree_launchpad_applies_the_patch_and_archives() {
+    use vf_harness_proto::workspace::{ApplyPatchResult, GitDiffView, IsolationKind};
+
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    let snap: PathSnapshot = serde_json::from_value(json!({
+        "addr": {"session": "wt-1", "branch": "main"}, "head": null, "rev": 1, "last_seq": 1,
+        "branches": [{"session_uid": "wt-1", "id": "main", "name": "main", "head_node_id": null, "rev": 1, "updated_ms": 1}]
+    }))
+    .unwrap_or_else(|e| panic!("bad snapshot: {e}"));
+    app.load_path_snapshot(snap);
+    app.set_session_diff("wt-1", GitDiffView { git: true, base: None, files: Vec::new(), truncated: false });
+
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(frame.scene.hit_regions.iter().any(|h| h.action == "launchpad:workspace_menu"));
+
+    let mut intents = Vec::new();
+    assert!(app.handle_hit_action("launchpad:set_workspace", "worktree", &mut intents));
+    assert!(app.launchpad_worktree);
+
+    // Preflight conflict disables confirm; clean preflight requires arming delay + Mod+Enter
+    app.set_now_ms(1_000);
+    app.handle_apply_patch_result(
+        "worktree",
+        "wt-1",
+        true,
+        ApplyPatchResult {
+            applied: false,
+            dry_run: true,
+            files: vec!["src/lib.rs".to_owned()],
+            conflicts: Vec::new(),
+            message: String::new(),
+        },
+        &mut intents,
+    );
+    // Bare Enter never confirms; Mod+Enter before 500ms arming delay does not confirm
+    let out_bare = app.route_phase_two_key(false, false, false, false, "Enter", false);
+    assert!(out_bare.is_some_and(|v| v.is_empty()));
+    let out_early = app.route_phase_two_key(true, false, false, false, "Enter", false);
+    assert!(out_early.is_some_and(|v| v.is_empty()));
+    app.set_now_ms(1_600);
+    let out_armed = app.route_phase_two_key(true, false, false, false, "Enter", false);
+    assert!(out_armed.is_some_and(|v| v.iter().any(|i| matches!(i, ClientIntent::ApplyWorktree { dry_run: false, .. }))));
+
+    app.handle_apply_patch_result(
+        "worktree",
+        "wt-1",
+        false,
+        ApplyPatchResult {
+            applied: false,
+            dry_run: true,
+            files: vec!["src/lib.rs".to_owned()],
+            conflicts: vec!["src/lib.rs".to_owned()],
+            message: "conflict".to_owned(),
+        },
+        &mut intents,
+    );
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(!frame.scene.hit_regions.iter().any(|h| h.action == "worktree:apply_confirm"));
+    assert!(frame.scene.hit_regions.iter().any(|h| h.action == "worktree:apply_cancel"));
+
+    // Real ServerEvent triggers diff refresh
+    use vf_harness_proto::events::{RunPhase, ServerEvent};
+    use vf_harness_proto::tree::ExecStatus;
+    assert!(VfWebApp::should_refresh_diff(&ServerEvent::ToolCallUpdated {
+        session_uid: "s".to_owned(),
+        branch_id: "main".to_owned(),
+        run_id: 1,
+        call_node_id: 2,
+        tool: "bash".to_owned(),
+        status: ExecStatus::Done,
+    }));
+    assert!(VfWebApp::should_refresh_diff(&ServerEvent::RunState {
+        session_uid: "s".to_owned(),
+        branch_id: "main".to_owned(),
+        run_id: 1,
+        epoch: 1,
+        phase: RunPhase::Done,
+        resume_turn_key: None,
+    }));
+    assert!(!VfWebApp::should_refresh_diff(&ServerEvent::RunState {
+        session_uid: "s".to_owned(),
+        branch_id: "main".to_owned(),
+        run_id: 1,
+        epoch: 1,
+        phase: RunPhase::Running,
+        resume_turn_key: None,
+    }));
+    assert!(VfWebApp::should_refresh_diff(&ServerEvent::FileRollbackSettled {
+        session_uid: "s".to_owned(),
+        branch_id: "main".to_owned(),
+        node_id: 3,
+        outcomes: Vec::new(),
+    }));
+
+    // Dirty worktree archive opens Keep/Discard modal
+    app.sessions.rows.push(SessionSummary {
+        uid: "wt-1".to_owned(),
+        workspace: "vesperforge".to_owned(),
+        title: "wt".to_owned(),
+        archived: false,
+        meta_rev: 2,
+        branch_count: 1,
+        preview: String::new(),
+        status: crate::state::SessionStatus::Idle,
+        updated_ms: 1,
+        team: None,
+        isolation: Some(IsolationKind::Worktree),
+    });
+    assert!(app.handle_hit_action("sessions:archive", "wt-1", &mut intents));
+    assert!(intents.iter().any(|i| matches!(i, ClientIntent::CheckArchiveWorktree { .. })));
+}
+
+#[test]
+fn approval_collapse_stops_redrawing_after_its_duration() {
+    let mut fold = crate::stream::StreamFold::default();
+    fold.approval_collapse.begin_frame();
+    assert_eq!(fold.approval_collapse.sync("approval:42", true, 1_000), 1.0);
+    fold.approval_collapse.end_frame(1_000);
+    assert!(!fold.approval_collapse.is_animating(1_000));
+
+    fold.approval_collapse.begin_frame();
+    let mid = fold.approval_collapse.sync("approval:42", false, 1_000);
+    assert!((mid - 1.0).abs() < 1e-4);
+    fold.approval_collapse.end_frame(1_000);
+    assert!(fold.approval_collapse.is_animating(1_000));
+
+    let done_ms = 1_000 + crate::tokens::M_ENTER + 1;
+    fold.approval_collapse.begin_frame();
+    let end_t = fold.approval_collapse.sync("approval:42", false, done_ms);
+    assert!(end_t <= 0.001);
+    fold.approval_collapse.end_frame(done_ms);
+    assert!(!fold.approval_collapse.is_animating(done_ms));
+}
+
+#[test]
+fn approval_request_fills_the_session_rule_and_sends_allow_in_session() {
+    let mut app = VfWebApp::new(ThemeMode::Dark, false);
+    app.load_path_snapshot(PathSnapshot {
+        addr: vf_harness_proto::tree::SessionAddr {
+            session: "s1".to_owned(),
+            branch: "main".to_owned(),
+        },
+        head: None,
+        rev: 1,
+        view_revision: 1,
+        last_seq: 1,
+        nodes: Vec::new(),
+        run: None,
+        failure: None,
+        approvals: Vec::new(),
+        session_rules: Vec::new(),
+        wait_for: Vec::new(),
+        plugins: Vec::new(),
+        branches: Vec::new(),
+        branch_map: Vec::new(),
+        stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
+        file_rollback_files: Vec::new(),
+        usage: None,
+        permissions: None,
+        models: Vec::new(),
+        wired_limit_bytes: None,
+        selection: None,
+        context: None,
+        can_sign_out: false,
+        workspace: None,
+        member: None,
+    });
+    let rule = vf_harness_proto::events::SessionRuleView {
+        id: "cmd:cargo test".to_owned(),
+        kind: vf_harness_proto::events::SessionRuleKind::Command,
+        label: "cargo test".to_owned(),
+    };
+    app.state.apply_server_event(ServerEventEnvelope {
+        seq: 2,
+        event: vf_harness_proto::events::ServerEvent::ApprovalRequested {
+            session_uid: "s1".to_owned(),
+            branch_id: "main".to_owned(),
+            run_id: 1,
+            approval: ApprovalId {
+                call_node_id: 9,
+                fingerprint: "fp9".to_owned(),
+            },
+            tool: "bash".to_owned(),
+            args: json!({ "command": "cargo test -p vf-web" }),
+            principal: "root:1".to_owned(),
+            session_rule: Some(rule.clone()),
+        },
+    });
+    assert_eq!(
+        app.state.execs.get(&9).and_then(|o| o.session_rule.as_ref()),
+        Some(&rule)
+    );
+    let mut intents = Vec::new();
+    app.handle_hit_action("approval:split_menu", "9:fp9", &mut intents);
+    assert_eq!(app.fold.split_menu_for.as_deref(), Some("9:fp9"));
+    app.handle_hit_action("approval:allow_session", "9:fp9", &mut intents);
+    assert!(app.fold.split_menu_for.is_none());
+    assert!(matches!(
+        intents.as_slice(),
+        [ClientIntent::ResolveApproval {
+            approval: ApprovalId { call_node_id: 9, .. },
+            decision: ApprovalDecision::AllowSession,
+        }]
+    ));
+}
+
+#[test]
+fn at_mention_ignores_emails_and_drills_into_directories() {
+    assert_eq!(crate::mention_menu::active_at_token("lin@example.com"), None);
+    assert_eq!(
+        crate::mention_menu::active_at_token("inspect @crates/vf"),
+        Some((8, "crates/vf"))
+    );
+    assert_eq!(crate::mention_menu::active_at_token("@"), Some((0, "")));
+
+    let mut st = ClientState::new(false);
+    st.workspace_files = vec![
+        "crates/vf-harness/".to_owned(),
+        "crates/vf-web/src/app.rs".to_owned(),
+        "web/other.rs".to_owned(),
+    ];
+    let items = crate::mention_menu::build_at_items(&st, None, "crates/");
+    assert_eq!(items.len(), 2);
+    assert_eq!(items.first().map(|i| i.is_dir), Some(true));
+    assert!(items.iter().all(|i| i.insert_text.starts_with("@crates/")));
+}
+
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn bento_and_changes_scenes_keep_chrome_copy_to_the_whitelist() {
+    let allowed_chrome: &[&str] = &[
+        "New session", "Active", "vesperforge", "northstar",
+        "Details", "Trail", "Changes", "Team", "Apply",
+        "Send", "Stop", "Stop all", "Ask", "Full access",
+        "In place", "Worktree", "Warm", "Start a team", "External",
+        "Needs approval", "Running", "Idle",
+        "Thought 6.0s", "Thought 8.0s", "steps", "Picked up", "lead",
+        "Why does fetch give up on the first timeout?",
+        "Add a retry with backoff to fetch() and keep the tests green.",
+        "Compare against this screenshot and list what is still off.",
+        "Steer or queue", "Ask, or type / for commands", "Direct the team",
+        "Decoding", "KV", "prefill", "steer", "lanes", "tok",
+        "Allow once", "Deny", "Deny and steer", "workspace write",
+        "Read 4 files", "Lead", "Coordinating 2 tasks",
+        "fetch retry backoff", "Port CLI flags to derive", "Release 0.9 checklist",
+        "Explain scheduler admission", "Glass alignment check", "Profile cold start",
+        "Mobile table selection", "index export bench",
+        "Freeze main and list what blocks 0.9.",
+        "Verify liquid glass and hover feedback on every clickable control.",
+        "report ready, 3 findings", "patch ready, 2 files",
+        "Two blockers. Hover and press feedback is missing on some controls, and the glass tiers drift",
+        "between light and dark.", "refreshes the glass snapshots.", ". worker-2",
+        "2 running", "@Everyone", "@Lead", "Workspace write", "tok/s", "worker-2 wants to run",
+        "Splitting this in two. worker-1 audits hover and press states in",
+        ". worker-2 refreshes the glass snapshots.",
+        "All 12 tests pass. The retry is exponential from 200 ms, capped at 5 s, and only fires on timeouts, so other errors still surface immediately.",
+        "calls send once and returns the first error, so a single timeout fails the whole call.",
+        "I'll add the retry in one place so every caller gets it.",
+        "Fixed optical centering in", "and the glass budget check. Context accounting now matches the pill.",
+        "covers the cap and the timeout-only path. Callers need no cha",
+        "DeepSeek-V4.1", "Qwen3.8-27B", "High", "Qwen4-35B-A3B",
+        "Resume fetch retry backoff", "Review 3 modified files", "New session",
+        "worker-1", "worker-2", "worker-3", "worker-4", "worker-5", "worker-6",
+        "worker-7", "worker-8", "worker-9", "worker-10", "worker-11", "spawned", "wants to run",
+    ];
+
+    // Reply text of the fixture turns as it wraps beside an open drawer. It is data, not chrome.
+    let fixture_prose: &[&str] = &[
+        "12 passed", "calls", "in", "covers the cap and", "the whole call.",
+        "All 12 tests pass. The retry is exponential from 200 ms, capped at 5 s, and only fires on",
+        "once and returns the first error, so a single timeout fails",
+        "the timeout-only path. Callers need no cha",
+        "timeouts, so other errors still surface immediately.",
+    ];
+    for (name, vw, vh) in [
+        ("bento-4", 1440.0, 900.0),
+        ("bento-6", 1440.0, 900.0),
+        ("bento-12", 1440.0, 900.0),
+        ("changes-3-open", 1440.0, 900.0),
+        ("changes-8-collapsed", 1440.0, 900.0),
+        ("changes-apply-header", 1440.0, 900.0),
+        ("launchpad-worktree-chip", 1440.0, 900.0),
+        ("peek-running", 1440.0, 900.0),
+    ] {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.load_demo_state(name);
+        let frame = app.render_frame(vw, vh, 1.0);
+        assert!(!frame.scene.commands.is_empty(), "{name} rendered empty");
+        crate::ui::assert_chrome_copy_whitelist(&frame.scene, None, fixture_prose, allowed_chrome);
+        if name == "bento-12" {
+            assert!(frame.scene.hit_regions.iter().any(|h| h.action == "inspector:tab" && h.payload == "team"));
+        }
+        if name == "changes-apply-header" {
+            for tab in ["details", "trail", "changes"] {
+                assert!(frame.scene.hit_regions.iter().any(|h| h.action == "inspector:tab" && h.payload == tab), "missing tab {tab}");
+            }
+            assert!(!frame.scene.hit_regions.iter().any(|h| h.action == "inspector:tab" && h.payload == "team"));
+        }
+        if name == "peek-running" {
+            for tab in ["details", "trail", "changes", "team"] {
+                assert!(frame.scene.hit_regions.iter().any(|h| h.action == "inspector:tab" && h.payload == tab), "peek missing tab {tab}");
+            }
+        }
+    }
+}
+
+#[test]
+fn changes_drawer_scrolls_three_long_files_with_footers_to_the_bottom() {
+    use crate::tokens::RectExt;
+    use vf_harness_proto::workspace::{
+        GitDiffHunk, GitDiffLine, GitDiffView, GitFileDiff, GitFileStatus, GitLineKind,
+    };
+
+    let mut app = rich_app(false);
+    let make_file = |path: &str| {
+        let mut lines = Vec::new();
+        for i in 1..=20 {
+            lines.push(GitDiffLine {
+                kind: GitLineKind::Added,
+                old_line: None,
+                new_line: Some(i),
+                text: format!("let line_{i} = \"value_{i}\";"),
+            });
+        }
+        GitFileDiff {
+            path: path.to_owned(),
+            status: GitFileStatus::Modified,
+            added: 20,
+            removed: 0,
+            binary: false,
+            truncated: false,
+            hunks: vec![GitDiffHunk {
+                old_start: 0,
+                old_lines: 0,
+                new_start: 1,
+                new_lines: 20,
+                lines,
+            }],
+        }
+    };
+    app.set_session_diff(
+        "rich",
+        GitDiffView {
+            git: true,
+            base: Some("dc737b5".to_owned()),
+            truncated: false,
+            files: vec![
+                make_file("src/one.rs"),
+                make_file("src/two.rs"),
+                make_file("src/three.rs"),
+            ],
+        },
+    );
+    app.set_reduced_motion(true);
+    app.handle_hit_action("topbar:changes", "", &mut Vec::new());
+    app.set_reduced_motion(false);
+
+    let _ = app.render_frame(1280.0, 620.0, 1.0);
+    assert!(app.right_stage_metrics.max_scroll_y > 0.0);
+
+    let _ = app.dispatch_ui_event(UiEvent::Wheel {
+        x: 1120.0,
+        y: 300.0,
+        delta_x: 0.0,
+        delta_y: 5000.0,
+        delta_mode: 0,
+    });
+    let frame = app.render_frame(1280.0, 620.0, 1.0);
+    assert!(app.diff_scroll_y > 0.0);
+
+    let Some(last_footer) = frame
+        .scene
+        .hit_regions
+        .iter()
+        .find(|h| h.action == "diff:expand" && h.payload == "src/three.rs")
+    else {
+        panic!("third file should render a +N lines footer");
+    };
+    assert!(
+        last_footer.rect.bottom() <= 620.0,
+        "last file footer bottom {} must fit inside viewport 620.0",
+        last_footer.rect.bottom()
+    );
+}
+
+#[test]
+fn member_peek_scrolls_without_lead_changes_and_arms_the_apply_timer() {
+    use crate::tokens::RectExt;
+    use vf_harness_proto::workspace::{
+        ApplyPatchResult, GitDiffHunk, GitDiffLine, GitDiffView, GitFileDiff, GitFileStatus,
+        GitLineKind,
+    };
+
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    assert!(app.state.workspace_diff.is_none());
+
+    let long_line = "let very_long_identifier_name_that_exceeds_drawer_width = 1234567890_1234567890_1234567890;";
+    let make_file = |path: &str| {
+        let mut lines = vec![GitDiffLine {
+            kind: GitLineKind::Added,
+            old_line: None,
+            new_line: Some(1),
+            text: long_line.to_owned(),
+        }];
+        for i in 2..=18 {
+            lines.push(GitDiffLine {
+                kind: GitLineKind::Added,
+                old_line: None,
+                new_line: Some(i),
+                text: format!("let m_{i} = {i};"),
+            });
+        }
+        GitFileDiff {
+            path: path.to_owned(),
+            status: GitFileStatus::Modified,
+            added: 18,
+            removed: 0,
+            binary: false,
+            truncated: false,
+            hunks: vec![GitDiffHunk {
+                old_start: 0,
+                old_lines: 0,
+                new_start: 1,
+                new_lines: 18,
+                lines,
+            }],
+        }
+    };
+    app.load_team_snapshot(team::TeamSnapshot {
+        team: 1,
+        name: Some("t".to_owned()),
+        lead: "lead".to_owned(),
+        last_seq: 0,
+        receive_external: false,
+        members: vec![
+            team::TeamMemberView {
+                session: "lead".to_owned(),
+                name: "Lead".to_owned(),
+                lead: true,
+                status: "idle".to_owned(),
+                run: None,
+                context_used: None,
+                context_window: None,
+                context_effective: None,
+            },
+            team::TeamMemberView {
+                session: "w1".to_owned(),
+                name: "worker-1".to_owned(),
+                lead: false,
+                status: "running".to_owned(),
+                run: None,
+                context_used: None,
+                context_window: None,
+                context_effective: None,
+            },
+        ],
+        wait_for: Vec::new(),
+        main: Vec::new(),
+        activity: Vec::new(),
+        changes: Vec::new(),
+        external_leads: Vec::new(),
+    });
+    app.set_member_peek_data(
+        "w1",
+        None,
+        Some(GitDiffView {
+            git: true,
+            base: Some("dc737b5".to_owned()),
+            truncated: false,
+            files: vec![
+                make_file("src/m1.rs"),
+                make_file("src/m2.rs"),
+                make_file("src/m3.rs"),
+            ],
+        }),
+    );
+    app.set_reduced_motion(true);
+    app.handle_hit_action("team:peek", "w1", &mut Vec::new());
+    app.set_reduced_motion(false);
+
+    let frame1 = app.render_frame(1280.0, 620.0, 1.0);
+    assert!(app.right_stage_metrics.max_scroll_y > 0.0);
+
+    let Some(line_hit) = frame1
+        .scene
+        .hit_regions
+        .iter()
+        .find(|h| h.action == "diff:mention_line" && h.payload == "src/m1.rs:1")
+    else {
+        panic!("member peek line hit");
+    };
+    let _ = app.dispatch_ui_event(UiEvent::Wheel {
+        x: line_hit.rect.x + 8.0,
+        y: line_hit.rect.y + 8.0,
+        delta_x: 120.0,
+        delta_y: 0.0,
+        delta_mode: 0,
+    });
+    assert!(app.diff_scroll_x.get("src/m1.rs").copied().unwrap_or(0.0) > 0.0);
+
+    let _ = app.dispatch_ui_event(UiEvent::Wheel {
+        x: 1120.0,
+        y: 300.0,
+        delta_x: 0.0,
+        delta_y: 5000.0,
+        delta_mode: 0,
+    });
+    let frame2 = app.render_frame(1280.0, 620.0, 1.0);
+    assert!(app.diff_scroll_y > 0.0);
+    let Some(last_footer) = frame2
+        .scene
+        .hit_regions
+        .iter()
+        .find(|h| h.action == "diff:expand" && h.payload == "src/m3.rs")
+    else {
+        panic!("member third file should render a +N lines footer");
+    };
+    assert!(last_footer.rect.bottom() <= 620.0);
+
+    app.now_ms = 1000;
+    app.apply_dialog = Some(crate::inspector::ApplyPreflightDialog {
+        target: crate::inspector::ApplyTargetKind::Worktree {
+            session_uid: "s1".to_owned(),
+        },
+        target_label: "main".to_owned(),
+        result: ApplyPatchResult {
+            applied: false,
+            dry_run: true,
+            files: vec!["src/a.rs".to_owned()],
+            conflicts: Vec::new(),
+            message: String::new(),
+        },
+        applying: false,
+        opened_at_ms: 1000,
+    });
+    assert_eq!(app.compute_next_timer_ms(), Some(500));
+    app.now_ms = 1500;
+    assert_eq!(app.compute_next_timer_ms(), None);
+}
+
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn bottom_approval_split_menu_flips_upward_and_wins_the_hit_test() {
+    let mut app = VfWebApp::new(ThemeMode::Dark, false);
+    app.load_demo_state("approval-split-menu-bottom");
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    let total_h = app.last_transcript_metrics.first().map_or(0.0, |m| m.height);
+    let max_scroll = (total_h - app.last_transcript_viewport_h).max(0.0);
+    app.transcript_scroll.scroll_y = max_scroll;
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    let Some(allow_session) = frame
+        .scene
+        .hit_regions
+        .iter()
+        .find(|r| r.action == "approval:allow_session")
+    else {
+        panic!("approval:allow_session hit region must exist");
+    };
+    let Some(allow_once) = frame
+        .scene
+        .hit_regions
+        .iter()
+        .find(|r| r.action == "approval:allow_once")
+    else {
+        panic!("approval:allow_once hit region must exist");
+    };
+    let Some(deck_bg) = frame
+        .scene
+        .hit_regions
+        .iter()
+        .find(|r| r.action == "deck:bg")
+    else {
+        panic!("deck:bg hit region must exist");
+    };
+    assert!(
+        allow_session.rect.y + allow_session.rect.h <= allow_once.rect.y,
+        "split menu ({}) must flip upward above the Allow once button ({})",
+        allow_session.rect.y + allow_session.rect.h,
+        allow_once.rect.y
+    );
+    assert!(
+        allow_session.rect.y + allow_session.rect.h <= deck_bg.rect.y,
+        "split menu must sit above the deck when at the bottom of a long stream"
+    );
+    let cx = allow_session.rect.x + allow_session.rect.w * 0.5;
+    let cy = allow_session.rect.y + allow_session.rect.h * 0.5;
+    let Some(hit) = vf_gpui::input::hit_test(&frame.scene.hit_regions, cx, cy) else {
+        panic!("hit_test must find a region");
+    };
+    assert_eq!(hit.action, "approval:allow_session");
+    crate::ui::assert_overlay_wins_hit_and_restores_layer(&frame.scene, "approval:split_menu_bg", &["approval:allow_session"], None);
+}
+
+#[test]
+fn selecting_a_skill_keeps_the_draft_and_uses_the_team_draft() {
+    let mut app = VfWebApp::new(ThemeMode::Dark, false);
+    app.state.session = Some(vf_harness_proto::tree::SessionMeta {
+        uid: "s-1".to_owned(),
+        workspace_root: "/tmp/ws".to_owned(),
+        title: "Test".to_owned(),
+        active_branch: "main".to_owned(),
+        created_ms: 0,
+        archived: false,
+    });
+    app.composer.set_draft_text("s-1", "main", "check tests".to_owned());
+    let mut intents = Vec::new();
+    assert!(app.handle_hit_action("mention:select_skill", "/review ", &mut intents));
+    assert_eq!(app.composer.draft_for("s-1", "main").text, "/review check tests");
+
+    // Slash-prefixed draft is replaced rather than doubled.
+    app.composer.set_draft_text("s-1", "main", "/rev".to_owned());
+    assert!(app.handle_hit_action("mention:select_skill", "/review ", &mut intents));
+    assert_eq!(app.composer.draft_for("s-1", "main").text, "/review ");
+
+    // Team Deck routes both mention:select_skill and composer:insert_mention to team draft key.
+    app.load_team_snapshot(team::TeamSnapshot {
+        team: 1,
+        name: Some("t".to_owned()),
+        lead: "s-1".to_owned(),
+        last_seq: 0,
+        receive_external: false,
+        members: Vec::new(),
+        wait_for: Vec::new(),
+        main: Vec::new(),
+        activity: Vec::new(),
+        changes: Vec::new(),
+        external_leads: Vec::new(),
+    });
+    let Some(tkey) = app.active_team_draft_key() else {
+        panic!("active_team_draft_key must exist when team is active");
+    };
+    app.composer.set_draft_text(&tkey, "main", "hello team".to_owned());
+    assert!(app.handle_hit_action("mention:select_skill", "/deploy ", &mut intents));
+    assert_eq!(app.composer.draft_for(&tkey, "main").text, "/deploy hello team");
+    assert!(app.handle_hit_action("composer:insert_mention", "@alice", &mut intents));
+    assert_eq!(app.composer.draft_for(&tkey, "main").text, "/deploy hello team @alice ");
+}
+
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn approval_and_mention_scenes_keep_chrome_copy_to_the_whitelist() {
+    let fixture_data = [
+        "vesperforge",
+        "main",
+        "Scoped approval check",
+        "Mentions and rules",
+        "Symbol convergence",
+        "Run the web crate unit tests.",
+        "Audit the stream layout and scroll metrics.",
+        "Review the web mentions and approval UI.",
+        "Verified that the stream axis reserves 28px above the Command Deck.",
+        "When an approval card sits at the bottom of the scroll viewport, the split dropdown flips",
+        "upward above the button so the Deck never covers it.",
+        "Next I will run the web crate unit test suite to verify the hit-test order on the Overlay",
+        "layer.",
+        "Ready to run the test command.",
+        "Thought 3.0s",
+        "Checked the layout and rule markers.",
+        "Qwen3.8-27B",
+        "High",
+        "Glass alignment check",
+        "Release 0.9 checklist",
+        "fetch retry backoff",
+        "Image tiling bench",
+        "Explain scheduler admission",
+        "Mobile table selection",
+        "Port CLI flags to derive",
+        "Profile cold start",
+        "northstar",
+        "index export bench",
+        "Lead",
+        "worker-1",
+        "worker-2",
+        "@diff",
+        "app.rs",
+        "web/crates/vf-web/src/app.rs",
+        "driver.rs",
+        "stream.rs",
+        "vf-harness/",
+        "/audit",
+        "/clear",
+        "/fork",
+        "/handoff",
+        "/model",
+        "/new",
+        "/recovery",
+        "/rewind",
+        "/safe",
+        "/tree",
+    ];
+    let allowed = [
+        "New session",
+        "Search",
+        "Filter",
+        "bash wants to run",
+        "workspace write, network off",
+        "Allow once",
+        "Allow in this session",
+        "Deny",
+        "Ask",
+        "Full access",
+        "Sandbox",
+        "Workspace write",
+        "External",
+        "Direct the team",
+        "@Lead",
+        "Ask, or type / for commands",
+        "Details",
+        "Files",
+        "Members",
+        "Commands",
+        "Sessions",
+        "Branches",
+        "Active",
+        "Ready",
+        "Send",
+        "New",
+        "Focus the branch tree panel",
+        "Fork a new branch at the active head",
+        "Toggle Safe mode",
+        "Open the zero-Wasm recovery page",
+        "Clear the current composer draft",
+        "Start a new session",
+        "Choose model and reasoning effort",
+        "Rewind to before the last turn",
+        "Compact context into a handoff checkpoint",
+        "Run security audit",
+    ];
+    for scene_name in [
+        "approval-plain",
+        "approval-split",
+        "approval-split-menu",
+        "approval-split-menu-bottom",
+        "perm-menu-rules",
+        "at-empty-query",
+        "at-team-members",
+        "slash-with-skills",
+        "cmdk-prefix-slash",
+        "cmdk-prefix-at",
+    ] {
+        let mut app = VfWebApp::new(ThemeMode::Dark, false);
+        app.load_demo_state(scene_name);
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        crate::ui::assert_chrome_copy_whitelist(&frame.scene, None, &fixture_data, &allowed);
+    }
+}

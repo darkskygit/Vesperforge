@@ -404,11 +404,6 @@ impl WasmClient {
         self.app.state.clock_offset_ms = clamp(offset_ms) as i64;
     }
 
-    /// Settles `set_stage_layout`. `raw` is the response body.
-    pub fn handle_stage_layout_response_json(&mut self, op_id: &str, ok: bool, raw: &str) {
-        self.app.handle_stage_layout_response(op_id, ok, raw);
-    }
-
     /// Opens the rollback review for a preflight plan.
     pub fn handle_rollback_plan_json(&mut self, raw: &str) -> Result<(), JsValue> {
         let plan: vf_harness_proto::rollback::FileRollbackPlan = serde_json::from_str(raw)
@@ -458,19 +453,6 @@ impl WasmClient {
     /// Settles `file_rollback`. `raw` is the response body.
     pub fn handle_rollback_apply_response_json(&mut self, op_id: &str, ok: bool, raw: &str) {
         self.app.handle_rollback_apply_response(op_id, ok, raw);
-    }
-
-    /// Reports a compare snapshot that could not be read, so the pane offers `Retry`.
-    pub fn handle_compare_snapshot_error(&mut self, branch_id: &str, message: &str) {
-        self.app.handle_compare_snapshot_error(branch_id, message);
-    }
-
-    /// Loads the read only snapshot of the branch that `Host(CompareTranscript)` shows.
-    pub fn load_compare_snapshot_json(&mut self, raw: &str) -> Result<(), JsValue> {
-        let snap: PathSnapshot = serde_json::from_str(raw)
-            .map_err(|err| JsValue::from_str(&format!("invalid compare snapshot: {err}")))?;
-        self.app.load_compare_snapshot(snap);
-        Ok(())
     }
 
     pub fn debug_state_json(&self) -> String {

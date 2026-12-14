@@ -1,0 +1,2168 @@
+use super::*;
+
+impl VfWebApp {
+    /// Opening or closing a row grows the stream below it. Stop following the tail so the row
+    /// the reader clicked stays where it is on screen.
+    pub(super) fn pin_stream_for_toggle(&mut self) {
+        let scroll = &mut self.transcript_scroll;
+        if scroll.follow_tail {
+            scroll.follow_tail = false;
+            scroll.anchor_id = Some("stream".to_owned());
+            scroll.anchor_offset_in_item = scroll.scroll_y;
+        }
+    }
+
+    pub(super) fn handle_hit_action(&mut self, action: &str, payload: &str, intents: &mut Vec<ClientIntent>) -> bool {
+        let session_uid = self
+            .state
+            .session
+            .as_ref()
+            .map(|s| s.uid.clone())
+            .unwrap_or_default();
+        let branch_id = self.state.active_branch_id().unwrap_or("main").to_owned();
+
+        if action == "toast:dismiss" {
+            self.state.toast = None;
+            self.state.toast_action = None;
+            return true;
+        }
+        if action == "topbar:sidebar" {
+            let narrow = self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT;
+            if narrow {
+                self.panels.drawer_left_open = !self.panels.drawer_left_open;
+            } else {
+                let current = self.rail_open_override.unwrap_or_else(|| {
+                    !crate::rail::should_auto_collapse_rail(
+                        &self.sessions,
+                        self.team.is_some() || self.is_demo_team(),
+                        self.state.session.as_ref().map(|s| s.uid.as_str()),
+                        self.last_viewport.0,
+                    )
+                });
+                self.rail_open_override = Some(!current);
+            }
+            return true;
+        }
+        if action == "topbar:cmdk" {
+            self.command_palette_open = !self.command_palette_open;
+            self.command_palette_selected = 0;
+            self.palette_query.clear();
+            self.palette_anim.trigger(self.command_palette_open, self.now_ms, self.reduced_motion);
+            if self.command_palette_open && !self.state.skills_loaded && !session_uid.is_empty() {
+                intents.push(ClientIntent::FetchWorkspaceSkills { session_uid });
+            }
+            return true;
+        }
+        if action == "topbar:changes" {
+            if !payload.is_empty() {
+                let was_open = self.right_stage.is_drawer();
+                self.right_stage = crate::inspector::RightStageMode::Changes;
+                self.expanded_diffs.insert(payload.to_owned());
+                self.collapsed_diffs.remove(payload);
+                #[cfg(feature = "visual-fixture")]
+                if self.demo.active {
+                    self.demo.right_stage = crate::inspector::RightStageMode::Changes;
+                }
+                if !was_open {
+                    self.drawer_anim.trigger(true, self.now_ms, self.reduced_motion);
+                }
+                // Scroll drawer to the selected file card
+                let (_, files) = crate::bridge::build_changes(&self.state);
+                let default_open = files.len() <= 3;
+                let mut offset = 0.0_f32;
+                for f in &files {
+                    if f.path == payload {
+                        break;
+                    }
+                    let exp = if default_open {
+                        !self.collapsed_diffs.contains(&f.path)
+                    } else {
+                        self.expanded_diffs.contains(&f.path)
+                    };
+                    let rows = if exp { f.preview_lines.len().min(12) } else { 0 };
+                    let bh = if rows == 0 { 0.0 } else { 8.0 + rows as f32 * 20.0 };
+                    offset += 34.0 + bh + 10.0;
+                }
+                self.diff_scroll_y = offset;
+                return true;
+            }
+            let next = if matches!(self.right_stage, crate::inspector::RightStageMode::Changes) {
+                crate::inspector::RightStageMode::Closed
+            } else {
+                crate::inspector::RightStageMode::Changes
+            };
+            let opening = matches!(next, crate::inspector::RightStageMode::Changes);
+            let was_open = self.right_stage.is_drawer();
+            self.right_stage = next.clone();
+            #[cfg(feature = "visual-fixture")]
+            if self.demo.active {
+                self.demo.right_stage = next;
+            }
+            // Switching tabs inside an open drawer does not slide it again.
+            if opening != was_open {
+                self.drawer_anim.trigger(opening, self.now_ms, self.reduced_motion);
+            }
+            return true;
+        }
+        if action == "topbar:branch" {
+            let next = if matches!(self.right_stage, crate::inspector::RightStageMode::Map) {
+                crate::inspector::RightStageMode::Closed
+            } else {
+                crate::inspector::RightStageMode::Map
+            };
+            let opening = matches!(next, crate::inspector::RightStageMode::Map);
+            if !opening {
+                self.map_pinned = false;
+            }
+            self.right_stage = next.clone();
+            #[cfg(feature = "visual-fixture")]
+            if self.demo.active {
+                self.demo.right_stage = next;
+            }
+            self.map_anim.trigger(opening, self.now_ms, self.reduced_motion);
+            return true;
+        }
+        if action == "palette:close" {
+            self.command_palette_open = false;
+            #[cfg(feature = "visual-fixture")]
+            {
+                self.demo.palette_open = false;
+            }
+            self.palette_query.clear();
+            self.palette_anim.trigger(false, self.now_ms, self.reduced_motion);
+            return true;
+        }
+        if action == "palette:slash" {
+            self.command_palette_open = false;
+            self.palette_query.clear();
+            self.palette_anim.trigger(false, self.now_ms, self.reduced_motion);
+            self.run_palette_command(payload, &session_uid, &branch_id, intents);
+            return true;
+        }
+        if action == "inspector:close" {
+            let was_map = matches!(self.right_stage, crate::inspector::RightStageMode::Map);
+            self.right_stage = crate::inspector::RightStageMode::Closed;
+            self.inspector_maximized = false;
+            #[cfg(feature = "visual-fixture")]
+            if self.demo.active {
+                self.demo.right_stage = crate::inspector::RightStageMode::Closed;
+            }
+            if was_map {
+                self.map_anim.trigger(false, self.now_ms, self.reduced_motion);
+            } else {
+                self.drawer_anim.trigger(false, self.now_ms, self.reduced_motion);
+            }
+            return true;
+        }
+        if action == "inspector:maximize" {
+            self.inspector_maximized = !self.inspector_maximized;
+            return true;
+        }
+        if action == "inspector:tab" {
+            let Some(next) = crate::inspector::RightStageMode::from_tab(payload) else {
+                return true;
+            };
+            let opening = !self.right_stage.is_drawer();
+            self.right_stage = next.clone();
+            #[cfg(feature = "visual-fixture")]
+            if self.demo.active {
+                self.demo.right_stage = next;
+            }
+            if opening {
+                self.drawer_anim.trigger(true, self.now_ms, self.reduced_motion);
+            }
+            return true;
+        }
+        if action == "team:peek" {
+            let next = crate::inspector::RightStageMode::MemberPeek {
+                session_uid: payload.to_owned(),
+            };
+            self.right_stage = next.clone();
+            self.diff_scroll_y = 0.0;
+            #[cfg(feature = "visual-fixture")]
+            if self.demo.active {
+                self.demo.right_stage = next;
+                return true;
+            }
+            if !payload.is_empty() {
+                intents.push(ClientIntent::LoadMemberPeek {
+                    session_uid: payload.to_owned(),
+                });
+            }
+            return true;
+        }
+        if action == "diff:toggle_file" {
+            let (_, files) = crate::bridge::build_changes(&self.state);
+            let default_open = files.len() <= 3;
+            if default_open {
+                if !self.collapsed_diffs.insert(payload.to_owned()) {
+                    self.collapsed_diffs.remove(payload);
+                }
+            } else if !self.expanded_diffs.insert(payload.to_owned()) {
+                self.expanded_diffs.remove(payload);
+            }
+            return true;
+        }
+        if action == "diff:expand" {
+            if !self.full_diffs.insert(payload.to_owned()) {
+                self.full_diffs.remove(payload);
+            }
+            return true;
+        }
+        if action == "diff:mention_file" {
+            self.insert_mention(payload, None, false, intents);
+            return true;
+        }
+        if action == "diff:mention_line" {
+            if let Some((path, line_s)) = payload.rsplit_once(':')
+                && let Ok(line_no) = line_s.parse::<usize>()
+            {
+                self.insert_mention(path, Some(line_no), self.last_shift_down, intents);
+            }
+            return true;
+        }
+        if action == "composer:set_handoff" {
+            // The preset goes to the kernel. An idle branch shows the new line at once, and a
+            // running one shows it as pending until its next safe step.
+            if let Ok(pct) = payload.parse::<u8>()
+                && let Some(intent) = self.state.set_context_limits(crate::state::PathContextLimits {
+                    ratio: Some(pct),
+                    ..Default::default()
+                })
+            {
+                let running = self.state.active_branch_id().is_some_and(|b| self.state.active_runs.contains_key(b));
+                if !running && let Some(ctx) = self.state.context.as_mut() {
+                    ctx.ratio = pct;
+                    if let Some(win) = ctx.window {
+                        ctx.effective = Some((win * u64::from(pct)) / 100);
+                    }
+                }
+                intents.push(intent);
+            }
+            return true;
+        }
+        if action == "launchpad:slash" {
+            self.composer.set_draft_text(&session_uid, &branch_id, payload.to_owned());
+            return true;
+        }
+        if action == "launchpad:review_modified" {
+            self.right_stage = crate::inspector::RightStageMode::Changes;
+            return true;
+        }
+        if action == "pulse:jump_approval" {
+            self.transcript_scroll.scroll_by(
+                1e9,
+                &self.last_transcript_metrics,
+                self.last_transcript_viewport_h,
+            );
+            return true;
+        }
+        if action == "member:back_to_team" {
+            let team_id = payload
+                .parse::<i64>()
+                .ok()
+                .or_else(|| self.state.member_view.as_ref().and_then(|m| m.team_id))
+                .or_else(|| self.team.as_ref().map(|t| t.snapshot.team));
+            self.copy_member_dialog.open = false;
+            self.copy_member_dialog.error = None;
+            self.state.close_member_view();
+            if let Some(team_id) = team_id {
+                intents.push(ClientIntent::OpenTeam { team_id });
+            }
+            return true;
+        }
+        if action == "member:open_copy_dialog" {
+            if let Some(meta) = self.state.member_view.as_ref()
+                && let Some(node_id) = self
+                    .focused_node_id
+                    .or_else(|| self.state.active_branch().and_then(|b| b.head_node_id))
+            {
+                let cwd = self.current_workspace().unwrap_or_default();
+                self.copy_member_dialog = member::CopyMemberPathDialogState {
+                    open: true,
+                    session_uid: meta.session_uid.clone(),
+                    branch_id: self.state.active_branch_id().unwrap_or("main").to_owned(),
+                    member_name: meta.name.clone(),
+                    node_id,
+                    cwd,
+                    error: None,
+                };
+            }
+            return true;
+        }
+        if action == "member:copy_cwd_focus" {
+            return true;
+        }
+        if action == "member:copy_cancel" {
+            self.copy_member_dialog.open = false;
+            self.copy_member_dialog.error = None;
+            return true;
+        }
+        if action == "member:copy_confirm" {
+            if self.copy_member_dialog.open {
+                let cwd = self.copy_member_dialog.cwd.trim().to_owned();
+                if cwd.is_empty() {
+                    self.copy_member_dialog.error = Some("Workspace path is required.".to_owned());
+                    return true;
+                }
+                let op_id = self.state.next_op_id();
+                let dlg = &self.copy_member_dialog;
+                intents.push(ClientIntent::CopyPath {
+                    session_uid: dlg.session_uid.clone(),
+                    branch_id: dlg.branch_id.clone(),
+                    op_id,
+                    node: dlg.node_id,
+                    cwd,
+                });
+                self.copy_member_dialog.error = None;
+            }
+            return true;
+        }
+        if action == "team:load_patch" {
+            if let Some(team) = self.team.as_mut()
+                && !payload.is_empty()
+            {
+                let team_id = team.snapshot.team;
+                team.selected_patch_member = Some(payload.to_owned());
+                team.selected_patch_text = None;
+                team.selected_patch_error = None;
+                intents.push(ClientIntent::LoadMemberPatch {
+                    team_id,
+                    session_uid: payload.to_owned(),
+                });
+            }
+            return true;
+        }
+        if action == "team:toggle_recipient" {
+            if let Some(team) = self.team.as_mut() {
+                team.toggle_recipient(payload);
+            }
+            return true;
+        }
+        if action == "team:tab" {
+            if let Some(team) = self.team.as_mut() {
+                team.active_tab = match payload {
+                    "activity" => team::TeamSidebarTab::Activity,
+                    "changes" => team::TeamSidebarTab::Changes,
+                    _ => team::TeamSidebarTab::Members,
+                };
+            }
+            return true;
+        }
+        if action == "team:open_member" {
+            if let Some(team) = self.team.as_ref()
+                && let Some(m) = team.snapshot.members.iter().find(|m| m.session == payload)
+            {
+                let status = m
+                    .run
+                    .as_ref()
+                    .map(|r| r.status.clone())
+                    .unwrap_or_else(|| m.status.clone());
+                self.state.open_member_view(crate::state::MemberDetailMeta {
+                    team_id: Some(team.snapshot.team),
+                    team_name: team.snapshot.name.clone(),
+                    session_uid: m.session.clone(),
+                    name: m.name.clone(),
+                    lead: m.lead,
+                    status,
+                });
+                intents.push(ClientIntent::OpenMember {
+                    team_id: team.snapshot.team,
+                    session_uid: m.session.clone(),
+                });
+            }
+            return true;
+        }
+        if action == "ring0:open_create_team" || action == "team:open_create" {
+            self.open_create_team_dialog();
+            return true;
+        }
+        if action == "team:create_brief_focus" {
+            return true;
+        }
+        if action == "team:create_preset" {
+            if let Some(preset) = team::TeamPresetOption::from_str_opt(payload) {
+                self.create_team_dialog.preset = preset;
+            }
+            return true;
+        }
+        if action == "team:create_cancel" {
+            self.create_team_dialog.open = false;
+            return true;
+        }
+        if action == "team:create_submit" {
+            let workspace = self.create_team_dialog.workspace.trim().to_owned();
+            let brief = self.create_team_dialog.brief.trim().to_owned();
+            if workspace.is_empty() || brief.is_empty() {
+                return true;
+            }
+            let op_id = self.state.next_op_id();
+            let preset = self.create_team_dialog.preset.to_proto();
+            self.create_team_dialog.open = false;
+            intents.push(ClientIntent::CreateTeam {
+                op_id,
+                workspace,
+                preset,
+                brief,
+            });
+            return true;
+        }
+        if action == "team:reply_to" {
+            if let Ok(msg_id) = payload.parse::<i64>()
+                && let Some(team) = self.team.as_mut()
+            {
+                let sender = team
+                    .snapshot
+                    .main
+                    .iter()
+                    .find_map(|e| match e {
+                        team::TeamMainEntry::Post(p) if p.message == msg_id => Some(
+                            p.from
+                                .as_deref()
+                                .map(|sid| team.member_name(sid).to_owned())
+                                .unwrap_or_else(|| "You".to_owned()),
+                        ),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| format!("#{msg_id}"));
+                team.reply_to = Some((msg_id, sender));
+                self.composer.focused = true;
+                intents.push(ClientIntent::FocusComposer);
+            }
+            return true;
+        }
+        if action == "team:cancel_reply" {
+            if let Some(team) = self.team.as_mut() {
+                team.reply_to = None;
+            }
+            return true;
+        }
+        if action == "team:toggle_external_inbox" {
+            if let Some(team) = self.team.as_mut() {
+                let enabled = payload == "on";
+                team.snapshot.receive_external = enabled;
+                intents.push(ClientIntent::SetTeamExternalInbox {
+                    team_id: team.snapshot.team,
+                    enabled,
+                });
+            }
+            return true;
+        }
+        if action == "team:stop_member" {
+            if let Some(team) = self.team.as_ref()
+                && let Some(target) = team.stop_target_for_member(payload)
+            {
+                intents.push(ClientIntent::StopTeamMembers {
+                    team_id: team.snapshot.team,
+                    targets: vec![target],
+                });
+            }
+            return true;
+        }
+        if action == "team:stop_all" {
+            if let Some(team) = self.team.as_ref() {
+                let targets = team.active_local_stop_targets();
+                if !targets.is_empty() {
+                    intents.push(ClientIntent::StopTeamMembers {
+                        team_id: team.snapshot.team,
+                        targets,
+                    });
+                }
+            }
+            return true;
+        }
+        if self.state.is_read_only_member() && member::MemberView::is_blocked_action(action) {
+            return true;
+        }
+
+        if self.rollback.is_some() {
+            if action.starts_with("rollback:") {
+                self.handle_phase_two_hit(action, payload, intents);
+                return true;
+            }
+            if !action.starts_with("ring0:") {
+                return true;
+            }
+        }
+        if self.dialogs.is_open() && !action.starts_with("dialog:") && !action.starts_with("ring0:")
+        {
+            return true;
+        }
+        if self.handle_phase_two_hit(action, payload, intents) {
+            return true;
+        }
+
+        match action {
+            "dialog:scrim" | "dialog:noop" | "health_pop:noop" => {}
+            "dialog:safe" => {
+                let mut next_id = || self.state.next_op_id();
+                let outcome = trigger_safe_action(
+                    &mut self.dialogs,
+                    self.now_ms,
+                    &session_uid,
+                    &branch_id,
+                    &mut next_id,
+                );
+                self.apply_dialog_outcome(outcome, intents);
+            }
+            "dialog:approve" => {
+                let mut next_id = || self.state.next_op_id();
+                let outcome = trigger_approve_action(
+                    &mut self.dialogs,
+                    self.now_ms,
+                    &session_uid,
+                    &branch_id,
+                    &mut next_id,
+                );
+                self.apply_dialog_outcome(outcome, intents);
+            }
+            "dialog:copy_hash" => {
+                if let Some(active) = self.dialogs.active.as_mut()
+                    && let QueuedSecurityDialog::Trust(t) = &active.payload
+                {
+                    intents.push(ClientIntent::CopyText {
+                        text: t.req.content_hash.clone(),
+                    });
+                    active.copied_until_ms = Some(self.now_ms.saturating_add(1500));
+                }
+            }
+            "dialog:toggle_perms" => {
+                if let Some(active) = self.dialogs.active.as_mut()
+                    && let QueuedSecurityDialog::Trust(t) = &mut active.payload
+                {
+                    t.show_all_permissions = !t.show_all_permissions;
+                }
+            }
+            "dialog:toggle_checkbox" => {
+                if let Some(active) = self.dialogs.active.as_mut()
+                    && let QueuedSecurityDialog::Elevation(el) = &mut active.payload
+                {
+                    el.checkbox_checked = !el.checkbox_checked;
+                }
+            }
+            "view:set_local" => {
+                if let Ok(v) = serde_json::from_str::<Value>(payload)
+                    && let (Some(inst), Some(key), Some(val)) = (
+                        v.get("instance").and_then(Value::as_str),
+                        v.get("key").and_then(Value::as_str),
+                        v.get("value").cloned(),
+                    )
+                {
+                    self.state.set_local_value(inst, key, val);
+                }
+            }
+            "view:toggle_local" => {
+                if let Ok(v) = serde_json::from_str::<Value>(payload)
+                    && let (Some(inst), Some(key)) = (
+                        v.get("instance").and_then(Value::as_str),
+                        v.get("key").and_then(Value::as_str),
+                    )
+                {
+                    let def = v.get("default").and_then(Value::as_bool).unwrap_or(false);
+                    self.state.toggle_local_bool(inst, key, def);
+                    if let Some(idx) = v.get("action_idx").and_then(Value::as_u64)
+                        && let Some(act) = self.last_actions.get(idx as usize).cloned()
+                    {
+                        self.activate_view_action(act, intents);
+                    }
+                }
+            }
+            "view:cycle_select" => {
+                if let Ok(v) = serde_json::from_str::<Value>(payload)
+                    && let (Some(inst), Some(key), Some(next_val)) = (
+                        v.get("instance").and_then(Value::as_str),
+                        v.get("key").and_then(Value::as_str),
+                        v.get("next_value").cloned(),
+                    )
+                {
+                    self.state.set_local_value(inst, key, next_val);
+                    if let Some(idx) = v.get("action_idx").and_then(Value::as_u64)
+                        && let Some(act) = self.last_actions.get(idx as usize).cloned()
+                    {
+                        self.activate_view_action(act, intents);
+                    }
+                }
+            }
+            "view:focus_input" => {
+                if let Ok(v) = serde_json::from_str::<Value>(payload)
+                    && let Some(inst) = v.get("instance").and_then(Value::as_str)
+                {
+                    self.state.toast = Some(ToastMessage {
+                        text: format!("Focused input {inst}"),
+                        tone: Tone::Default,
+                    });
+                }
+            }
+            "view:button" => {
+                if let Ok(idx) = payload.parse::<usize>()
+                    && let Some(act) = self.last_actions.get(idx).cloned()
+                {
+                    self.activate_view_action(act, intents);
+                }
+            }
+            "card:focus" => {
+                if let Ok(cid) = payload.parse::<i64>() {
+                    self.set_focused_node(Some(cid));
+                }
+            }
+            "card:toggle_raw" => {
+                if let Ok(nid) = payload.parse::<i64>() {
+                    self.toggle_raw_with_anchor(nid);
+                }
+            }
+            "card:copy_frozen_args" => {
+                if let Ok(cid) = payload.parse::<i64>() {
+                    self.set_focused_node(Some(cid));
+                    self.copy_frozen_args(cid, intents);
+                }
+            }
+            "card:toggle_sandbox_details" => {
+                if let Ok(cid) = payload.parse::<i64>() {
+                    self.set_focused_node(Some(cid));
+                    if !self.state.sandbox_details_open.insert(cid) {
+                        self.state.sandbox_details_open.remove(&cid);
+                    }
+                }
+            }
+            "card:toggle_all_denials" => {
+                if let Ok(cid) = payload.parse::<i64>() {
+                    self.set_focused_node(Some(cid));
+                    if !self.state.sandbox_all_denials_open.insert(cid) {
+                        self.state.sandbox_all_denials_open.remove(&cid);
+                    }
+                }
+            }
+            "sandbox:copy_details" => {
+                if let Ok(cid) = payload.parse::<i64>()
+                    && let Some(ov) = self.state.execs.get(&cid)
+                    && let Some(SandboxUiDetails::PolicyDenied {
+                        policy, denials, ..
+                    }) = &ov.sandbox_details
+                {
+                    let mut lines = vec![format!("{} ({})", ov.tool_name, denials.len())];
+                    for d in denials {
+                        let op = d.access.as_deref().unwrap_or(d.denied_op.as_str());
+                        let tgt = d
+                            .target_hint
+                            .as_deref()
+                            .map(|t| abbreviate_home(t, Some(policy)))
+                            .unwrap_or_else(|| "-".to_owned());
+                        lines.push(format!("{op}: {tgt} ({})", d.stderr_excerpt));
+                    }
+                    self.state.toast = Some(ToastMessage {
+                        text: "Copied sandbox details".to_owned(),
+                        tone: Tone::Default,
+                    });
+                    intents.push(ClientIntent::CopyText {
+                        text: lines.join("\n"),
+                    });
+                }
+            }
+            "sandbox:keep_denied" => {
+                if let Ok(cid) = payload.parse::<i64>()
+                    && let Some(ov) = self.state.execs.get_mut(&cid)
+                {
+                    ov.sandbox_decision = SandboxDecisionState::KeptDenied;
+                    let op_id = self.state.next_op_id();
+                    intents.push(ClientIntent::SandboxKeepDenied {
+                        session_uid,
+                        branch_id,
+                        call_node_id: cid,
+                        op_id,
+                    });
+                }
+            }
+            "sandbox:open_elevation" => {
+                if let Ok(cid) = payload.parse::<i64>()
+                    && let Some(ov) = self.state.execs.get(&cid)
+                    && let Some(SandboxUiDetails::PolicyDenied {
+                        policy,
+                        denials,
+                        grant: Some(grant),
+                    }) = &ov.sandbox_details
+                    && grant_allows_elevation(policy, denials, Some(grant))
+                {
+                    let cmd = ov
+                        .ui_details
+                        .get("command")
+                        .or_else(|| ov.ui_details.get("path"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(ov.tool_name.as_str())
+                        .to_owned();
+                    self.dialogs.enqueue_elevation(
+                        ElevationRequest {
+                            call_node_id: cid,
+                            tool_name: ov.tool_name.clone(),
+                            command_or_arg: cmd,
+                            policy: policy.clone(),
+                            denials: denials.clone(),
+                            grant: grant.clone(),
+                        },
+                        self.now_ms,
+                        self.focused_node_id,
+                    );
+                }
+            }
+            "transcript:fork_prev" | "transcript:fork_next" => {
+                if let Ok(nid) = payload.parse::<i64>()
+                    && let Some((pos, _, siblings)) = self.state.inline_fork_info(nid)
+                {
+                    let cur_idx = pos.saturating_sub(1);
+                    let target_idx = if action == "transcript:fork_prev" {
+                        cur_idx
+                            .checked_sub(1)
+                            .unwrap_or_else(|| siblings.len().saturating_sub(1))
+                    } else {
+                        (cur_idx + 1) % siblings.len()
+                    };
+                    if let Some(&target_nid) = siblings.get(target_idx)
+                        && let Some(intent) = self.state.checkout_branch_containing_node(target_nid)
+                    {
+                        intents.push(intent);
+                    }
+                }
+            }
+            "tree:checkout" => {
+                if let Some(intent) = self.state.checkout_branch(payload) {
+                    intents.push(intent);
+                }
+            }
+            "tree:fork" => {
+                let target = payload
+                    .parse::<i64>()
+                    .ok()
+                    .or_else(|| self.state.active_branch().and_then(|b| b.head_node_id));
+                if let Some(nid) = target
+                    && let Some(intent) = self.state.fork_at_node(nid)
+                {
+                    intents.push(intent);
+                }
+            }
+            "parallel:adopt" => {
+                if let Ok(v) = serde_json::from_str::<Value>(payload)
+                    && let (Some(cid), Some(src)) = (
+                        v.get("call_node_id").and_then(Value::as_i64),
+                        v.get("source_branch").and_then(Value::as_str),
+                    )
+                    && let Some(intent) = self.state.adopt_receipt(cid, src)
+                {
+                    intents.push(intent);
+                }
+            }
+            "parallel:run_here" => {
+                if let Ok(cid) = payload.parse::<i64>()
+                    && !self.state.is_read_only_unknown(cid)
+                {
+                    let op_id = self.state.next_op_id();
+                    intents.push(ClientIntent::RunToolHere {
+                        session_uid,
+                        branch_id,
+                        call_node_id: cid,
+                        op_id,
+                    });
+                }
+            }
+            "parallel:skip" => {
+                if let Ok(cid) = payload.parse::<i64>()
+                    && !self.state.is_read_only_unknown(cid)
+                {
+                    let op_id = self.state.next_op_id();
+                    intents.push(ClientIntent::MarkToolSkipped {
+                        session_uid,
+                        branch_id,
+                        call_node_id: cid,
+                        op_id,
+                    });
+                }
+            }
+            "exec:mark_done" | "exec:run_again" => {
+                if let Ok(cid) = payload.parse::<i64>()
+                    && !self.state.is_read_only_unknown(cid)
+                {
+                    let op_id = self.state.next_op_id();
+                    intents.push(ClientIntent::ResolveUnknownExec {
+                        session_uid,
+                        branch_id,
+                        call_node_id: cid,
+                        mark_done: action == "exec:mark_done",
+                        op_id,
+                    });
+                }
+            }
+            "exec:approve" | "exec:deny" => {
+                let decision = if action == "exec:approve" {
+                    ApprovalDecision::Allow
+                } else {
+                    ApprovalDecision::Deny
+                };
+                if let Some((call_id, fingerprint)) = payload.split_once(':')
+                    && let Ok(call_node_id) = call_id.parse::<i64>()
+                    && let Some(approval) = self.state.visible_approval(call_node_id)
+                    && approval.fingerprint == fingerprint
+                    && let Some(intent) = self.approval_intent(approval, decision)
+                {
+                    intents.push(intent);
+                }
+            }
+            "composer:send" => {
+                if self.active_team_draft_key().is_some() {
+                    if let Some(intent) = self.submit_team_post() {
+                        intents.push(intent);
+                    }
+                } else if self
+                    .composer
+                    .draft_for(&session_uid, &branch_id)
+                    .editing_queue_id
+                    .is_some()
+                {
+                    self.queue_composer_draft(&session_uid, &branch_id);
+                } else if let Some(intent) = self.submit_or_expand_slash(&session_uid, &branch_id) {
+                    intents.push(intent);
+                }
+            }
+            "composer:deny_and_steer" => {
+                self.trigger_deny_and_steer(intents);
+            }
+            "composer:cancel_fork_edit" => {
+                self.composer.cancel_fork_edit(&session_uid, &branch_id);
+            }
+            "composer:toggle_model_menu" => {
+                self.composer.model_menu_open = !self.composer.model_menu_open;
+                if self.composer.model_menu_open {
+                    self.composer.usage_popover_open = false;
+                    self.composer.slash_completed();
+                }
+            }
+            "composer:toggle_usage_popover" => {
+                self.composer.usage_popover_open = !self.composer.usage_popover_open;
+                if self.composer.usage_popover_open {
+                    self.composer.model_menu_open = false;
+                    if let Some(intent) = self.probe_context_cache_intent(false) {
+                        intents.push(intent);
+                    }
+                }
+            }
+            "composer:set_context_ratio" => {
+                if let Ok(ratio) = payload.parse::<u8>()
+                    && let Some(intent) =
+                        self.state
+                            .set_context_limits(crate::state::PathContextLimits {
+                                ratio: Some(ratio),
+                                ..Default::default()
+                            })
+                {
+                    intents.push(intent);
+                }
+            }
+            "composer:handoff" => {
+                if let Some(intent) = self.state.request_handoff() {
+                    self.composer.usage_popover_open = false;
+                    intents.push(intent);
+                }
+            }
+            "composer:select_model" => {
+                if let Some(intent) = self.state.select_model(payload.to_owned(), None) {
+                    self.composer.model_menu_open = false;
+                    intents.push(intent);
+                }
+            }
+            "composer:select_effort" => {
+                let model = self
+                    .state
+                    .model_selection
+                    .as_ref()
+                    .map(|s| s.model.clone())
+                    .unwrap_or_else(|| self.composer.selected_model.clone());
+                if let Some(intent) = self.state.select_model(model, Some(payload.to_owned())) {
+                    self.composer.model_menu_open = false;
+                    intents.push(intent);
+                }
+            }
+            "palette:close" => {
+                self.command_palette_open = false;
+            }
+            "palette:run" => {
+                self.command_palette_open = false;
+                self.run_palette_command(payload, &session_uid, &branch_id, intents);
+            }
+            "shortcuts:close" => {
+                self.shortcuts_open = false;
+            }
+            "composer:queue" => {
+                self.queue_composer_draft(&session_uid, &branch_id);
+            }
+            "composer:queue_steer" => {
+                if let Some(intent) = self.steer_queued_now(&session_uid, &branch_id, payload) {
+                    intents.push(intent);
+                }
+            }
+            "composer:queue_send_now" => {
+                if let Some(intent) = self.send_queued_now(&session_uid, &branch_id, payload) {
+                    intents.push(intent);
+                }
+            }
+            "composer:queue_edit" => {
+                if self.composer.edit_queued(&session_uid, &branch_id, payload) {
+                    self.composer.focused = true;
+                    intents.push(ClientIntent::FocusComposer);
+                }
+            }
+            "composer:queue_delete" => {
+                if let Some((index, item)) =
+                    self.composer
+                        .delete_queued(&session_uid, &branch_id, payload)
+                {
+                    self.queue_tray.note_deleted(payload);
+                    self.queue_undo = Some((session_uid.clone(), branch_id.clone(), index, item));
+                    self.state.toast = None;
+                    self.undo_toast = Some(UndoToast {
+                        text: "Removed".to_owned(),
+                        action_label: "Undo".to_owned(),
+                        action: "composer:queue_restore".to_owned(),
+                        payload: payload.to_owned(),
+                        until_ms: self.now_ms.saturating_add(UNDO_TOAST_MS),
+                        tone: Tone::Default,
+                    });
+                }
+            }
+            "composer:queue_restore" => {
+                if let Some((sid, bid, index, item)) = self.queue_undo.take() {
+                    self.composer.restore_queued(&sid, &bid, index, item);
+                }
+            }
+            "composer:queue_expand" => {
+                self.queue_tray.expanded = true;
+            }
+            "composer:queue_collapse" => {
+                self.queue_tray.expanded = false;
+                self.queue_tray.scroll_y = 0.0;
+            }
+            "queue:focus" => {
+                self.queue_tray.focused = if self.queue_tray.focused.as_deref() == Some(payload) {
+                    None
+                } else {
+                    Some(payload.to_owned())
+                };
+            }
+            "composer:stop" => {
+                if let Some(intent) = self.stop_active_run(&session_uid, &branch_id) {
+                    intents.push(intent);
+                }
+            }
+            "composer:inspect" => {
+                if !session_uid.is_empty() && !payload.is_empty() {
+                    intents.push(ClientIntent::CheckoutBranch {
+                        session_uid,
+                        branch_id: payload.to_owned(),
+                    });
+                }
+            }
+            "composer:pick_attachments" => {
+                let offline = matches!(
+                    self.state.connection,
+                    crate::state::ConnectionStatus::Reconnecting { .. }
+                        | crate::state::ConnectionStatus::LoadError { .. }
+                );
+                if !offline && !session_uid.is_empty() {
+                    intents.push(ClientIntent::PickAttachments);
+                }
+            }
+            "composer:perm_menu_noop" => {}
+            "perm:revoke" => {
+                if !session_uid.is_empty()
+                    && !payload.is_empty()
+                {
+                    let label = self
+                        .state
+                        .session_rules
+                        .iter()
+                        .find(|r| r.id == payload)
+                        .map(|r| r.label.clone())
+                        .unwrap_or_else(|| payload.to_owned());
+                    intents.push(ClientIntent::RevokeSessionRule {
+                        session_uid,
+                        rule_id: payload.to_owned(),
+                        label,
+                    });
+                }
+            }
+            "perm:restore" => {
+                if !session_uid.is_empty() && !payload.is_empty() {
+                    intents.push(ClientIntent::RestoreSessionRule {
+                        session_uid,
+                        rule_id: payload.to_owned(),
+                    });
+                }
+            }
+            "mention:select" => {
+                if !session_uid.is_empty() {
+                    let (draft_sid, draft_bid) = self
+                        .active_team_draft_key()
+                        .map_or_else(|| (session_uid.clone(), branch_id.clone()), |k| (k, "main".to_owned()));
+                    let draft = self.composer.draft_for(&draft_sid, &draft_bid);
+                    let next_text = if let Some((at_idx, _)) =
+                        crate::mention_menu::active_at_token(&draft.text)
+                    {
+                        let prefix = draft.text.get(..at_idx).unwrap_or("");
+                        format!("{prefix}{payload}")
+                    } else {
+                        format!("{}{payload}", draft.text)
+                    };
+                    self.composer.set_draft_text(&draft_sid, &draft_bid, next_text);
+                    self.mention_selected = 0;
+                    if payload.ends_with('/') {
+                        self.mention_open = true;
+                        let dir_q = payload.trim_start_matches('@').to_owned();
+                        self.last_files_query_sent = Some(dir_q.clone());
+                        intents.push(ClientIntent::FetchWorkspaceFiles {
+                            session_uid,
+                            query: dir_q,
+                        });
+                    } else {
+                        self.mention_open = false;
+                    }
+                    self.composer.focused = true;
+                    intents.push(ClientIntent::FocusComposer);
+                }
+            }
+            "mention:select_skill" => {
+                if !session_uid.is_empty() {
+                    let (draft_sid, draft_bid) = self
+                        .active_team_draft_key()
+                        .map_or_else(|| (session_uid.clone(), branch_id.clone()), |k| (k, "main".to_owned()));
+                    let existing = self.composer.draft_for(&draft_sid, &draft_bid).text;
+                    let trimmed = existing.trim_start();
+                    let next_text = if !trimmed.is_empty() && !trimmed.starts_with('/') {
+                        let prefix = if payload.ends_with(' ') {
+                            payload.to_owned()
+                        } else {
+                            format!("{payload} ")
+                        };
+                        format!("{prefix}{trimmed}")
+                    } else {
+                        payload.to_owned()
+                    };
+                    self.composer.set_draft_text(&draft_sid, &draft_bid, next_text);
+                    self.composer.slash_completed();
+                    self.composer.focused = true;
+                    intents.push(ClientIntent::FocusComposer);
+                }
+            }
+            "composer:insert_mention" => {
+                if !session_uid.is_empty() {
+                    let (draft_sid, draft_bid) = self
+                        .active_team_draft_key()
+                        .map_or_else(|| (session_uid.clone(), branch_id.clone()), |k| (k, "main".to_owned()));
+                    let draft = self.composer.draft_for(&draft_sid, &draft_bid);
+                    let sep = if draft.text.is_empty() || draft.text.ends_with(char::is_whitespace) {
+                        ""
+                    } else {
+                        " "
+                    };
+                    let suffix = if payload.ends_with(' ') || payload.ends_with('/') { "" } else { " " };
+                    let next_text = format!("{}{sep}{payload}{suffix}", draft.text);
+                    self.composer.set_draft_text(&draft_sid, &draft_bid, next_text);
+                    self.composer.focused = true;
+                    intents.push(ClientIntent::FocusComposer);
+                }
+            }
+            "composer:run_slash" => {
+                let draft = self.composer.draft_for(&session_uid, &branch_id);
+                if self.composer.slash_menu_open
+                    && self
+                        .composer
+                        .filtered_slash_commands(&draft.text)
+                        .iter()
+                        .any(|item| item.action == payload)
+                {
+                    self.execute_slash_command(payload, &session_uid, &branch_id, intents);
+                }
+            }
+            "composer:remove_attachment" => {
+                if !session_uid.is_empty() {
+                    self.composer
+                        .remove_attachment(&session_uid, &branch_id, payload);
+                }
+            }
+            "ring0:branch_menu" => {
+                self.focus_tree();
+            }
+            "ring0:toggle_host_menu" => {
+                self.host_menu_open = !self.host_menu_open;
+                self.popover_scroll_y = 0.0;
+                if !self.host_menu_open {
+                    self.state.popover_overflow_plugin = None;
+                }
+            }
+            "ring0:toggle_sidebar" => self.toggle_sidebar_left(),
+            "sessions:noop" => {}
+            "sessions:new_menu" => {
+                self.sessions_new_menu_open = !self.sessions_new_menu_open;
+            }
+            "sessions:new" => {
+                self.sessions_new_menu_open = false;
+                let cwd = self
+                    .sessions
+                    .row(&session_uid)
+                    .map_or_else(|| ".".to_owned(), |row| row.workspace.clone());
+                intents.push(ClientIntent::NewSession { cwd });
+            }
+            "sessions:open" => {
+                self.sessions.menu = None;
+                self.sessions_new_menu_open = false;
+                if let Some(team_id) = self
+                    .sessions
+                    .row(payload)
+                    .and_then(|row| row.team.as_ref())
+                    .map(|t| t.id)
+                {
+                    if let Some(row) = self.sessions.row(payload) {
+                        self.sessions.seen.insert(row.uid.clone(), row.updated_ms);
+                    }
+                    intents.push(ClientIntent::OpenTeam { team_id });
+                } else if payload != session_uid || self.team.is_some() {
+                    if !session_uid.is_empty() {
+                        self.sessions
+                            .branch_of
+                            .insert(session_uid.clone(), branch_id.clone());
+                    }
+                    if let Some(row) = self.sessions.row(payload) {
+                        self.sessions.seen.insert(row.uid.clone(), row.updated_ms);
+                    }
+                    let branch = self
+                        .sessions
+                        .branch_of
+                        .get(payload)
+                        .cloned()
+                        .unwrap_or_else(|| "main".to_owned());
+                    intents.push(ClientIntent::CheckoutBranch {
+                        session_uid: payload.to_owned(),
+                        branch_id: branch,
+                    });
+                }
+            }
+            "sessions:menu" => {
+                self.sessions.menu = if self.sessions.menu.as_deref() == Some(payload) {
+                    None
+                } else {
+                    Some(payload.to_owned())
+                };
+            }
+            "sessions:rename" => {
+                self.sessions.menu = None;
+                let rect = self
+                    .sessions
+                    .row_rects
+                    .iter()
+                    .find(|(uid, _)| uid == payload)
+                    .map(|(_, r)| Rect::new(r.x + 4.0, r.y + 4.0, r.w - 8.0, r.h - 8.0));
+                if let (Some(row), Some(rect)) = (self.sessions.row(payload), rect) {
+                    let (title, placeholder) = display_title(&row.title, &row.uid, None);
+                    intents.push(ClientIntent::EditSessionTitle {
+                        session_uid: payload.to_owned(),
+                        rect,
+                        title: if placeholder { String::new() } else { title },
+                    });
+                    self.sessions.editing = Some(payload.to_owned());
+                }
+            }
+            "sessions:archive" => {
+                self.sessions.menu = None;
+                if let Some(row) = self.sessions.row(payload).cloned() {
+                    if row.isolation == Some(vf_harness_proto::workspace::IsolationKind::Worktree) {
+                        self.pending_archive_check = Some((payload.to_owned(), row.meta_rev));
+                        intents.push(ClientIntent::CheckArchiveWorktree {
+                            session_uid: payload.to_owned(),
+                            expected_meta_rev: row.meta_rev,
+                        });
+                    } else {
+                        intents.push(ClientIntent::UpdateSession {
+                            session_uid: payload.to_owned(),
+                            expected_meta_rev: row.meta_rev,
+                            title: None,
+                            archived: Some(true),
+                        });
+                    }
+                }
+            }
+            "sessions:new_worktree" => {
+                self.command_palette_open = false;
+                self.palette_query.clear();
+                let cwd = self.current_workspace().unwrap_or_else(|| ".".to_owned());
+                intents.push(ClientIntent::NewWorktreeSession { cwd });
+            }
+            "launchpad:workspace_menu" => {
+                self.composer.model_menu_open = false;
+                self.permission_menu_open = false;
+                self.workspace_menu_open = !self.workspace_menu_open;
+            }
+            "launchpad:set_workspace" => {
+                self.workspace_menu_open = false;
+                self.launchpad_worktree = payload == "worktree";
+            }
+            "worktree:copy_patch" => {
+                if let Some(diff) = &self.state.workspace_diff {
+                    intents.push(ClientIntent::CopyText {
+                        text: crate::bridge::format_unified_patch(diff),
+                    });
+                }
+            }
+            "worktree:apply" => {
+                if let Some(s) = &self.state.session {
+                    intents.push(ClientIntent::ApplyWorktree {
+                        session_uid: s.uid.clone(),
+                        dry_run: true,
+                    });
+                }
+            }
+            "team:apply_patch" => {
+                if let Some(team) = &self.team
+                    && !payload.is_empty()
+                {
+                    intents.push(ClientIntent::ApplyTeamMemberPatch {
+                        team_id: team.snapshot.team,
+                        session_uid: payload.to_owned(),
+                        dry_run: true,
+                    });
+                }
+            }
+            "worktree:apply_confirm" => {
+                if let Some(dlg) = self.apply_dialog.as_mut()
+                    && dlg.result.conflicts.is_empty()
+                    && dlg.result.message.is_empty()
+                    && !dlg.applying
+                {
+                    dlg.applying = true;
+                    match &dlg.target {
+                        crate::inspector::ApplyTargetKind::Worktree { session_uid } => {
+                            intents.push(ClientIntent::ApplyWorktree {
+                                session_uid: session_uid.clone(),
+                                dry_run: false,
+                            });
+                        }
+                        crate::inspector::ApplyTargetKind::TeamMember { team_id, session_uid } => {
+                            intents.push(ClientIntent::ApplyTeamMemberPatch {
+                                team_id: *team_id,
+                                session_uid: session_uid.clone(),
+                                dry_run: false,
+                            });
+                        }
+                    }
+                }
+            }
+            "worktree:apply_cancel" => {
+                self.apply_dialog = None;
+            }
+            "worktree:archive_cancel" => {
+                self.archive_worktree_dialog = None;
+            }
+            "worktree:archive_discard" => {
+                if let Some(dlg) = self.archive_worktree_dialog.take() {
+                    intents.push(ClientIntent::RemoveWorktreeAndArchive {
+                        session_uid: dlg.session_uid,
+                        expected_meta_rev: dlg.expected_meta_rev,
+                    });
+                }
+            }
+            "topbar:worktree_info" | "team:bento_scroll" => {}
+            "ring0:toggle_inspector" => self.toggle_sidebar_right(),
+            "health_pop:toggle_healthy" => {
+                self.state.popover_healthy_expanded = !self.state.popover_healthy_expanded;
+            }
+            "health_pop:toggle_details" => {
+                if !self
+                    .state
+                    .popover_expanded_details
+                    .insert(payload.to_owned())
+                {
+                    self.state.popover_expanded_details.remove(payload);
+                }
+            }
+            "health_pop:toggle_overflow" => {
+                if self.state.popover_overflow_plugin.as_deref() == Some(payload) {
+                    self.state.popover_overflow_plugin = None;
+                } else {
+                    self.state.popover_overflow_plugin = Some(payload.to_owned());
+                }
+            }
+            "ring0:review_trust" => {
+                self.host_menu_open = false;
+                self.state.popover_overflow_plugin = None;
+                if let Some(req) = self.state.pending_trust_requests.get(payload).cloned() {
+                    self.dialogs
+                        .enqueue_trust(req, self.now_ms, self.focused_node_id);
+                }
+            }
+            "ring0:reload_plugin" => {
+                if let Ok(v) = serde_json::from_str::<Value>(payload)
+                    && let (Some(pid), Some(hash)) = (
+                        v.get("plugin_id").and_then(Value::as_str),
+                        v.get("content_hash").and_then(Value::as_str),
+                    )
+                {
+                    let op_id = self.state.next_op_id();
+                    self.state.reload_reloading.insert(pid.to_owned());
+                    self.state
+                        .pending_reload_ops
+                        .insert(op_id.clone(), (pid.to_owned(), hash.to_owned()));
+                    intents.push(ClientIntent::ReloadPlugin {
+                        plugin_id: pid.to_owned(),
+                        content_hash: hash.to_owned(),
+                        op_id,
+                    });
+                }
+            }
+            "ring0:disable_plugin" | "ring0:enable_plugin" => {
+                self.state.popover_overflow_plugin = None;
+                intents.push(ClientIntent::TogglePluginDisabled {
+                    plugin_id: payload.to_owned(),
+                    disabled: action == "ring0:disable_plugin",
+                });
+            }
+            "ring0:copy_plugin_diagnostics" => {
+                self.state.popover_overflow_plugin = None;
+                if let Some(rec) = self
+                    .state
+                    .boundary
+                    .records()
+                    .into_iter()
+                    .find(|r| r.plugin_id == payload)
+                {
+                    let theme_diagnostics: Vec<_> = self
+                        .theme
+                        .diagnostics
+                        .iter()
+                        .filter(|diag| diag.plugin_id == rec.plugin_id)
+                        .collect();
+                    let text = if !theme_diagnostics.is_empty() {
+                        serde_json::to_string_pretty(&json!({
+                            "theme": theme_diagnostics,
+                            "reload": rec.reload_report,
+                            "slot": rec.last_diagnostic,
+                        }))
+                        .unwrap_or_default()
+                    } else if let Some(rep) = &rec.reload_report {
+                        serde_json::to_string_pretty(rep).unwrap_or_default()
+                    } else if let Some(d) = &rec.last_diagnostic {
+                        serde_json::to_string_pretty(d).unwrap_or_default()
+                    } else {
+                        format!("{} ({})", rec.plugin_id, rec.short_hash())
+                    };
+                    self.state.toast = Some(ToastMessage {
+                        text: "Copied plugin diagnostics".to_owned(),
+                        tone: Tone::Default,
+                    });
+                    intents.push(ClientIntent::CopyText { text });
+                }
+            }
+            "ring0:copy_plugin_path" => {
+                self.state.popover_overflow_plugin = None;
+                if let Some(path) =
+                    self.state
+                        .boundary
+                        .records()
+                        .into_iter()
+                        .find(|r| r.plugin_id == payload)
+                        .and_then(|r| r.plugin_path.clone())
+                        .or_else(|| {
+                            self.state.plugin_registrations.get(payload).and_then(|r| {
+                                r.plugin_path.clone().or_else(|| r.manifest_path.clone())
+                            })
+                        })
+                {
+                    self.state.toast = Some(ToastMessage {
+                        text: "Copied plugin path".to_owned(),
+                        tone: Tone::Default,
+                    });
+                    intents.push(ClientIntent::CopyText { text: path });
+                }
+            }
+            "reload:toggle_details" => {
+                self.state.reload_details_open = !self.state.reload_details_open;
+            }
+            "reload:dismiss" => {
+                let to_dismiss: Vec<(String, String)> = self
+                    .state
+                    .boundary
+                    .records()
+                    .into_iter()
+                    .filter_map(|r| {
+                        r.reload_report
+                            .as_ref()
+                            .map(|rep| (r.plugin_id.clone(), rep.target_hash.clone()))
+                    })
+                    .collect();
+                for pair in to_dismiss {
+                    self.state.reload_dismissed_hashes.insert(pair);
+                }
+                self.state.reload_details_open = false;
+            }
+            "reload:rerun" => {
+                let failed: Vec<(String, String)> = self
+                    .state
+                    .boundary
+                    .records()
+                    .into_iter()
+                    .filter_map(|r| {
+                        r.reload_report
+                            .as_ref()
+                            .map(|rep| (r.plugin_id.clone(), rep.target_hash.clone()))
+                    })
+                    .collect();
+                for (pid, hash) in failed {
+                    let op_id = self.state.next_op_id();
+                    self.state.reload_reloading.insert(pid.clone());
+                    self.state
+                        .pending_reload_ops
+                        .insert(op_id.clone(), (pid.clone(), hash.clone()));
+                    intents.push(ClientIntent::ReloadPlugin {
+                        plugin_id: pid,
+                        content_hash: hash,
+                        op_id,
+                    });
+                }
+            }
+            "ring0:toggle_safe_mode" => {
+                let url = self.toggle_safe_mode_url();
+                intents.push(ClientIntent::NavigateUrl { url });
+            }
+            "ring0:open_recovery" => {
+                intents.push(ClientIntent::NavigateUrl {
+                    url: "/recovery".to_owned(),
+                });
+            }
+            "ring0:set_theme" => {
+                let pref = match payload {
+                    "light" => {
+                        self.mode = ThemeMode::Light;
+                        crate::state::ThemePreference::Light
+                    }
+                    "dark" => {
+                        self.mode = ThemeMode::Dark;
+                        crate::state::ThemePreference::Dark
+                    }
+                    _ => crate::state::ThemePreference::System,
+                };
+                self.state.theme_preference = pref;
+                intents.push(ClientIntent::SetTheme { preference: pref });
+            }
+            "ring0:toggle_notify_away" => {
+                let enabled = !self.state.notify_when_away;
+                self.state.notify_when_away = enabled;
+                intents.push(ClientIntent::SetNotifyAway { enabled });
+            }
+            "ring0:set_glass" => {
+                let mode = match payload {
+                    "solid" => crate::state::GlassPreference::Solid,
+                    _ => crate::state::GlassPreference::Auto,
+                };
+                self.state.glass_preference = mode;
+                intents.push(ClientIntent::SetGlass { mode });
+            }
+            "ring0:sign_out" => {
+                if self.state.can_sign_out {
+                    self.host_menu_open = false;
+                    self.state.fence_stream_for_sign_in(
+                        "Signed out. Sign in through Recovery; your draft is preserved.",
+                    );
+                    intents.push(ClientIntent::SignOut);
+                }
+            }
+            "ring0:reconnect" => {
+                self.host_menu_open = false;
+                intents.push(ClientIntent::ReconnectStream);
+            }
+            "ring0:jump_running_branch" => {
+                if let Some(intent) = self.state.checkout_branch(payload) {
+                    intents.push(intent);
+                }
+            }
+            "ring0:retry_plugin" => {
+                if let Ok(v) = serde_json::from_str::<Value>(payload)
+                    && let (Some(pid), Some(hash)) = (
+                        v.get("plugin_id").and_then(Value::as_str),
+                        v.get("content_hash").and_then(Value::as_str),
+                    )
+                {
+                    self.state.boundary.retry(pid, hash);
+                    intents.push(ClientIntent::RetryPlugin {
+                        plugin_id: pid.to_owned(),
+                        content_hash: hash.to_owned(),
+                    });
+                }
+            }
+            // Regions that only swallow a click so it does not reach what lies below.
+            "deck:bg" | "topbar:bg" | "rail:bg" | "inspector:bg" | "palette:scrim" | "palette:panel"
+            | "map:popover" | "composer:usage_popover" | "composer:menu_bg" | "host_menu:bg"
+            | "turn:hover" | "dialog:surface" | "member:copy_card" | "team:create_card" => {}
+            "composer:attach" => {
+                return self.handle_hit_action("composer:pick_attachments", payload, intents);
+            }
+            "composer:model_menu" | "error:switch_model" => {
+                self.permission_menu_open = false;
+                self.composer.model_menu_open =
+                    action == "error:switch_model" || !self.composer.model_menu_open;
+                // The menu shows what the server reports now, not what the snapshot read.
+                if self.composer.model_menu_open && !self.state.models.is_empty() {
+                    self.composer.usage_popover_open = false;
+                    intents.push(ClientIntent::RefreshModels);
+                }
+            }
+            "composer:usage_menu" => {
+                self.composer.usage_popover_open = !self.composer.usage_popover_open;
+                if self.composer.usage_popover_open {
+                    self.composer.model_menu_open = false;
+                    if let Some(intent) = self.probe_context_cache_intent(false) {
+                        intents.push(intent);
+                    }
+                }
+            }
+            "composer:handoff_now" => {
+                if let Some(intent) = self.state.request_handoff() {
+                    self.composer.usage_popover_open = false;
+                    intents.push(intent);
+                }
+            }
+            "composer:evict_model" | "launchpad:evict_model" => {
+                let blocked = self
+                    .state
+                    .models
+                    .iter()
+                    .any(|m| m.id == payload && crate::bridge::unload_blocked(&m.status).is_some());
+                if !blocked && !payload.is_empty() {
+                    intents.push(ClientIntent::EvictModel {
+                        model: payload.to_owned(),
+                    });
+                }
+            }
+            "composer:warm_model" => {
+                if !payload.is_empty() {
+                    intents.push(ClientIntent::WarmModel {
+                        model: payload.to_owned(),
+                    });
+                }
+            }
+            "composer:retry_attachment" => {
+                if !session_uid.is_empty() {
+                    self.composer.update_attachment_state(
+                        &session_uid,
+                        &branch_id,
+                        payload,
+                        AttachmentUploadState::Uploading { progress_pct: 0 },
+                    );
+                    intents.push(ClientIntent::RetryAttachment {
+                        id: payload.to_owned(),
+                    });
+                }
+            }
+            "composer:send_blocked" | "composer:send_waiting" | "composer:send_empty" | "composer:evict_blocked"
+            | "launchpad:evict_blocked" | "tray:attachments" | "viewer:closing"
+            | "turn:attachment" => {}
+            "turn:receipt" => {
+                return self.handle_hit_action("turn:toggle_work", payload, intents);
+            }
+            "viewer:open" | "viewer:open_draft" => {
+                self.open_viewer(action, payload);
+            }
+            "viewer:close" | "viewer:scrim" => {
+                self.viewer.close(self.now_ms);
+            }
+            "viewer:image" => {}
+            "composer:perm_menu" | "topbar:danger_badge" => {
+                if action == "topbar:danger_badge" && self.state.safe_mode {
+                    self.host_menu_open = true;
+                } else {
+                    self.composer.model_menu_open = false;
+                    self.permission_menu_open = !self.permission_menu_open;
+                }
+            }
+            "composer:permission_current" => {
+                self.permission_menu_open = false;
+            }
+            "composer:set_permission" => {
+                self.permission_menu_open = false;
+                let mode = match payload {
+                    "full-access" => crate::state::PermissionMode::FullAccess,
+                    _ => crate::state::PermissionMode::Ask,
+                };
+                if let (Some(session), Some(perms)) =
+                    (self.state.session.as_ref(), self.state.permissions.as_mut())
+                    && perms.mode != mode
+                {
+                    // The switch shows now. The broadcast or a failed request corrects it.
+                    perms.mode = mode;
+                    intents.push(ClientIntent::SetPermissionMode {
+                        session_uid: session.uid.clone(),
+                        mode,
+                    });
+                }
+            }
+            "prose:link" => {
+                intents.push(ClientIntent::OpenTarget {
+                    target_kind: "url".to_owned(),
+                    target: payload.to_owned(),
+                });
+            }
+            "prose:copy_code" => {
+                intents.push(ClientIntent::CopyText {
+                    text: payload.to_owned(),
+                });
+            }
+            "map:pin" => {
+                self.map_pinned = !self.map_pinned;
+            }
+            "team:recipient_menu" => {
+                self.recipient_menu_open = !self.recipient_menu_open;
+            }
+            "team:toggle_external" => {
+                let next = !self.team.as_ref().is_some_and(|t| t.snapshot.receive_external);
+                return self.handle_hit_action(
+                    "team:toggle_external_inbox",
+                    if next { "on" } else { "off" },
+                    intents,
+                );
+            }
+            "topbar:crumb" => {
+                self.command_palette_open = true;
+                self.command_palette_selected = 0;
+                self.palette_query.clear();
+                self.palette_anim.trigger(true, self.now_ms, self.reduced_motion);
+            }
+            "topbar:details" => {
+                // The inspector button opens the drawer on Details and closes it from any tab.
+                let opening = !self.right_stage.is_drawer();
+                self.right_stage = if opening {
+                    crate::inspector::RightStageMode::Details
+                } else {
+                    crate::inspector::RightStageMode::Closed
+                };
+                self.drawer_anim.trigger(opening, self.now_ms, self.reduced_motion);
+            }
+            "launchpad:warm_model" => {
+                if let Some(intent) = self.state.select_model(payload.to_owned(), None) {
+                    intents.push(intent);
+                }
+                intents.push(ClientIntent::WarmModel {
+                    model: payload.to_owned(),
+                });
+            }
+            "approval:allow_once" => {
+                self.fold.split_menu_for = None;
+                return self.handle_hit_action("exec:approve", payload, intents);
+            }
+            "approval:split_menu" => {
+                self.fold.split_menu_for = if self.fold.split_menu_for.as_deref() == Some(payload) {
+                    None
+                } else {
+                    Some(payload.to_owned())
+                };
+            }
+            "approval:split_menu_bg" => {}
+            "approval:allow_session" => {
+                self.fold.split_menu_for = None;
+                if let Some((call_id, fingerprint)) = payload.split_once(':')
+                    && let Ok(call_node_id) = call_id.parse::<i64>()
+                    && let Some(approval) = self.state.visible_approval(call_node_id)
+                    && approval.fingerprint == fingerprint
+                    && let Some(intent) =
+                        self.approval_intent(approval, ApprovalDecision::AllowSession)
+                {
+                    intents.push(intent);
+                }
+            }
+            "approval:deny" => {
+                self.fold.split_menu_for = None;
+                return self.handle_hit_action("exec:deny", payload, intents);
+            }
+            "approval:deny_and_steer" => {
+                self.sync_deny_and_steer_binding();
+                if self.deny_and_steer_binding.is_some() {
+                    self.composer.deny_and_steer_focused = true;
+                    self.composer.focused = true;
+                    intents.push(ClientIntent::FocusComposer);
+                }
+            }
+            "branch:next_sibling" => {
+                return self.handle_hit_action("transcript:fork_next", payload, intents);
+            }
+            "branch:prev_sibling" => {
+                return self.handle_hit_action("transcript:fork_prev", payload, intents);
+            }
+            "branch:checkout" => {
+                return self.handle_hit_action("tree:checkout", payload, intents);
+            }
+            "diff:revert_file" => {
+                let call = self
+                    .state
+                    .execs
+                    .iter()
+                    .rev()
+                    .find(|(_, exec)| {
+                        exec.ui_details
+                            .get("path")
+                            .or_else(|| exec.ui_details.get("file"))
+                            .and_then(Value::as_str)
+                            == Some(payload)
+                    })
+                    .map(|(id, _)| *id);
+                if let Some(call) = call {
+                    self.open_rollback_for_node(call, intents);
+                }
+            }
+            "turn:copy" => {
+                if let Ok(nid) = payload.parse::<i64>()
+                    && let Some(turn) = self.stream_turns().into_iter().find(|t| t.node_id == nid)
+                {
+                    intents.push(ClientIntent::CopyText {
+                        text: crate::stream::turn_markdown(&turn),
+                    });
+                    self.fold.copied = Some((nid, self.now_ms));
+                }
+            }
+            "turn:rewind" => {
+                if let Ok(nid) = payload.parse::<i64>() {
+                    self.rewind_turn(nid, intents);
+                }
+            }
+            "turn:undo_rewind" => {
+                self.undo_toast = None;
+                if let Some(intent) = self.state.undo_last_head_move() {
+                    intents.push(intent);
+                }
+                self.state.toast = None;
+                self.composer.clear_branch_draft(&session_uid, &branch_id);
+                // The undo review reads the record on the path of the head, so it waits until the
+                // head is back on it.
+                let rev = self.state.active_branch().map_or(0, |b| b.rev);
+                self.pending_undo_rewind = payload.parse::<i64>().ok().map(|record| (record, rev));
+            }
+            "sessions:copy_md" | "sessions:export_md" => {
+                self.sessions.menu = None;
+                self.export_markdown(payload, action == "sessions:copy_md", intents);
+            }
+            "turn:fork" => {
+                return self.handle_hit_action("tree:fork", payload, intents);
+            }
+            "turn:edit" | "error:edit_prompt" => {
+                if let Ok(nid) = payload.parse::<i64>() {
+                    self.begin_fork_edit_for_node(nid, intents);
+                }
+            }
+            "error:remove_image" | "error:remove_image_retry" => {
+                let nid = payload.parse::<i64>().ok().or_else(|| {
+                    self.state
+                        .active_branch_path()
+                        .into_iter()
+                        .rev()
+                        .find(|n| n.kind == NodeKind::User)
+                        .map(|n| n.id)
+                });
+                if let Some(nid) = nid
+                    && self.begin_fork_edit_for_node(nid, intents)
+                {
+                    self.composer.clear_attachments(&session_uid, &branch_id);
+                    if action == "error:remove_image_retry"
+                        && let Some(intent) = self.submit_composer(&session_uid, &branch_id)
+                    {
+                        intents.push(intent);
+                    }
+                }
+            }
+            "turn:more_menu" => {
+                let nid = payload.parse::<i64>().ok();
+                self.turn_menu = if self.turn_menu == nid { None } else { nid };
+            }
+            "turn:scroll_to" => {
+                if let Ok(nid) = payload.parse::<i64>()
+                    && let Some((_, top)) = self.turn_tops.iter().find(|(id, _)| *id == nid)
+                {
+                    let delta = *top - self.transcript_scroll.scroll_y;
+                    self.transcript_scroll.follow_tail = false;
+                    self.transcript_scroll.scroll_by(
+                        delta,
+                        &self.last_transcript_metrics,
+                        self.last_transcript_viewport_h,
+                    );
+                }
+            }
+            "turn:toggle_step" => {
+                if let Ok(nid) = payload.parse::<i64>() {
+                    self.pin_stream_for_toggle();
+                    if !self.fold.steps.insert(nid) {
+                        self.fold.steps.remove(&nid);
+                    }
+                }
+            }
+            "turn:toggle_work" => {
+                if let Some((turn, seg)) = payload.split_once(':')
+                    && let (Ok(turn), Ok(seg)) = (turn.parse::<i64>(), seg.parse::<usize>())
+                {
+                    self.pin_stream_for_toggle();
+                    if !self.fold.work.insert((turn, seg)) {
+                        self.fold.work.remove(&(turn, seg));
+                    }
+                }
+            }
+            "inspector:resize" => {
+                let x = self
+                    .last_frame
+                    .as_ref()
+                    .and_then(|f| f.hit_regions.iter().find(|r| r.action == "inspector:resize"))
+                    .map_or(0.0, |r| r.rect.x + r.rect.w * 0.5);
+                self.inspector_drag = Some((x, self.inspector_w));
+            }
+            "team:branch_member" => {
+                return self.handle_hit_action("team:open_member", payload, intents);
+            }
+            "team:copy_patch" => {
+                let loaded = self.team.as_ref().and_then(|team| {
+                    (team.selected_patch_member.as_deref() == Some(payload))
+                        .then(|| team.selected_patch_text.clone())
+                        .flatten()
+                });
+                match loaded {
+                    Some(text) => intents.push(ClientIntent::CopyText { text }),
+                    None => return self.handle_hit_action("team:load_patch", payload, intents),
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub(super) fn activate_view_action(&mut self, act: ViewButtonAction, intents: &mut Vec<ClientIntent>) {
+        let budget = EvalBudget::default();
+        let ctx = EvalContext {
+            doc: &act.doc,
+            local: &act.local,
+            item: act.item.as_ref(),
+        };
+        match act.action {
+            ViewAction::SetLocal { key, value_expr } => {
+                if let Ok(val) = eval_expr(&value_expr, &ctx, &budget) {
+                    self.state.set_local_value(&act.instance_id, &key, val);
+                }
+            }
+            ViewAction::ToggleLocal { key } => {
+                self.state.toggle_local_bool(&act.instance_id, &key, false);
+            }
+            ViewAction::Dispatch {
+                action_id,
+                input_expr,
+            } => {
+                let input = input_expr
+                    .as_deref()
+                    .and_then(|e| eval_expr(e, &ctx, &budget).ok())
+                    .unwrap_or(Value::Null);
+                let op_id = self.state.next_op_id();
+                intents.push(ClientIntent::DispatchAction(ActionRequest {
+                    instance: act.instance_id,
+                    view_revision: self.state.view_revision,
+                    action_id,
+                    op_id,
+                    input,
+                }));
+            }
+            ViewAction::Open {
+                target_kind,
+                target_expr,
+            } => {
+                if let Ok(val) = eval_expr(&target_expr, &ctx, &budget) {
+                    let target = val
+                        .as_str()
+                        .map_or_else(|| val.to_string(), ToOwned::to_owned);
+                    intents.push(ClientIntent::OpenTarget {
+                        target_kind: format!("{target_kind:?}").to_lowercase(),
+                        target,
+                    });
+                }
+            }
+            ViewAction::Copy { text_expr } => {
+                if let Ok(val) = eval_expr(&text_expr, &ctx, &budget) {
+                    let text = val
+                        .as_str()
+                        .map_or_else(|| val.to_string(), ToOwned::to_owned);
+                    self.state.toast = Some(ToastMessage {
+                        text: format!("Copied: {}", truncate_middle(&text, 36)),
+                        tone: Tone::Default,
+                    });
+                    intents.push(ClientIntent::CopyText { text });
+                }
+            }
+        }
+    }
+
+
+    /// Closes the branch map popover.
+    pub(super) fn close_map(&mut self) {
+        if !matches!(self.right_stage, crate::inspector::RightStageMode::Map) {
+            return;
+        }
+        self.right_stage = crate::inspector::RightStageMode::Closed;
+        self.map_pinned = false;
+        #[cfg(feature = "visual-fixture")]
+        if self.demo.active {
+            self.demo.right_stage = crate::inspector::RightStageMode::Closed;
+        }
+        self.map_anim.trigger(false, self.now_ms, self.reduced_motion);
+    }
+
+    pub(super) fn close_transient_menus(&mut self, action: &str) {
+        // A click outside an unpinned branch map closes it. Picking a branch in it does too.
+        if !self.map_pinned && !matches!(action, "topbar:branch" | "map:popover" | "map:pin" | "tree:fork") {
+            self.close_map();
+        }
+        if !matches!(action, "sessions:menu" | "sessions:noop") {
+            self.sessions.menu = None;
+        }
+        if !matches!(action, "sessions:new_menu" | "sessions:noop") {
+            self.sessions_new_menu_open = false;
+        }
+        if !matches!(action, "card:menu" | "rollback:open") {
+            self.state.card_menu_open = None;
+        }
+        if !matches!(
+            action,
+            "composer:toggle_model_menu"
+                | "composer:model_menu"
+                | "error:switch_model"
+                | "composer:select_model"
+                | "composer:select_effort"
+                | "composer:evict_model"
+                | "composer:warm_model"
+                | "composer:noop"
+                | "composer:menu_bg"
+        ) {
+            self.composer.model_menu_open = false;
+        }
+        if !matches!(
+            action,
+            "composer:toggle_usage_popover"
+                | "composer:usage_menu"
+                | "composer:usage_popover"
+                | "composer:set_handoff"
+                | "composer:set_context_ratio"
+                | "composer:handoff"
+                | "composer:noop"
+        ) {
+            self.composer.usage_popover_open = false;
+        }
+        if !matches!(action, "palette:run" | "composer:noop") {
+            self.command_palette_open = false;
+        }
+        if !matches!(
+            action,
+            "composer:perm_menu"
+                | "topbar:danger_badge"
+                | "composer:permission_current"
+                | "composer:set_permission"
+                | "composer:menu_bg"
+                | "perm:revoke"
+                | "composer:perm_menu_noop"
+        ) {
+            self.permission_menu_open = false;
+        }
+        if !matches!(
+            action,
+            "approval:split_menu" | "approval:split_menu_bg" | "approval:allow_session"
+        ) {
+            self.fold.split_menu_for = None;
+        }
+        if !matches!(
+            action,
+            "mention:select" | "composer:slash_menu" | "composer:input" | "composer:focus"
+        ) {
+            self.mention_open = false;
+        }
+        if !matches!(action, "team:recipient_menu" | "team:toggle_recipient" | "composer:menu_bg") {
+            self.recipient_menu_open = false;
+        }
+        if !matches!(action, "launchpad:workspace_menu" | "launchpad:set_workspace" | "composer:menu_bg") {
+            self.workspace_menu_open = false;
+        }
+        if action != "shortcuts:close" {
+            self.shortcuts_open = false;
+        }
+    }
+
+    /// Handles toast, card menu and rollback hit actions. Returns whether it did.
+    pub(super) fn handle_phase_two_hit(
+        &mut self,
+        action: &str,
+        payload: &str,
+        intents: &mut Vec<ClientIntent>,
+    ) -> bool {
+        match action {
+            "rollback:noop" | "card:menu_noop" | "tree:menu_noop" => {}
+            "toast:action" => {
+                if let Some(t) = self.undo_toast.take() {
+                    self.handle_hit_action(&t.action, &t.payload, intents);
+                }
+            }
+            "card:menu" => {
+                if let Ok(cid) = payload.parse::<i64>() {
+                    self.state.card_menu_open = if self.state.card_menu_open == Some(cid) {
+                        None
+                    } else {
+                        Some(cid)
+                    };
+                    self.set_focused_node(Some(cid));
+                }
+            }
+            "rollback:open" => {
+                if let Ok(nid) = payload.parse::<i64>() {
+                    self.open_rollback_for_node(nid, intents);
+                }
+            }
+            "rollback:open_range" => {
+                if let Some((a, t)) = payload.split_once(':')
+                    && let (Ok(anchor), Ok(tip)) = (a.parse::<i64>(), t.parse::<i64>())
+                {
+                    if self.state.run_blocks_rollback() {
+                        self.state.toast = Some(ToastMessage {
+                            text: "Stop the run first. A running tool can write the same files."
+                                .to_owned(),
+                            tone: Tone::Warning,
+                        });
+                    } else {
+                        self.request_rollback_preflight(
+                            RollbackRequest::Range {
+                                anchor: Some(anchor),
+                                tip,
+                            },
+                            None,
+                            intents,
+                        );
+                    }
+                }
+            }
+            "rollback:retry" => {
+                if let Some(p) = self.rollback_retry.take() {
+                    self.request_rollback_preflight(p.request, p.node_id, intents);
+                }
+            }
+            "rollback:undo" => {
+                if let Ok(record) = payload.parse::<i64>()
+                    && !self.state.is_archived_rollback(record)
+                {
+                    if self.state.run_blocks_rollback() {
+                        self.state.toast = Some(ToastMessage {
+                            text: "Stop the run first. A running tool can write the same files."
+                                .to_owned(),
+                            tone: Tone::Warning,
+                        });
+                    } else {
+                        self.request_rollback_preflight(
+                            RollbackRequest::Undo { record },
+                            Some(record),
+                            intents,
+                        );
+                    }
+                }
+            }
+            "rollback:focus_record" => {
+                if let Ok(record) = payload.parse::<i64>() {
+                    self.set_focused_node(Some(record));
+                    self.transcript_scroll.follow_tail = false;
+                    self.transcript_scroll.anchor_id = Some(format!("rb-{record}"));
+                    self.transcript_scroll.anchor_offset_in_item = 0.0;
+                }
+            }
+            "rollback:save_menu" => {
+                if let Ok(record) = payload.parse::<i64>()
+                    && !self.state.rollback_save_open.remove(&record)
+                {
+                    self.state.rollback_save_open.insert(record);
+                }
+            }
+            "rollback:save_blob" => {
+                if let Some((hash, path)) = payload.split_once('|') {
+                    let file_name = path.rsplit('/').next().unwrap_or(path).to_owned();
+                    intents.push(ClientIntent::DownloadBlob {
+                        hash: hash.to_owned(),
+                        file_name,
+                    });
+                }
+            }
+            "rollback:cancel" => {
+                if self.rollback.as_ref().is_some_and(|d| !d.is_applying()) {
+                    self.close_rollback();
+                }
+            }
+            "rollback:apply" => self.apply_rollback(intents),
+            "rollback:mode" => {
+                if let Some(d) = self.rollback.as_mut() {
+                    d.files_only = payload == "files";
+                }
+            }
+            "rollback:check_again" => {
+                if let Some(d) = self.rollback.take() {
+                    self.request_rollback_preflight(d.request, None, intents);
+                    if let Some(p) = self.rollback_pending.as_mut() {
+                        p.return_focus = d.return_focus;
+                    }
+                }
+            }
+            "rollback:toggle" => {
+                if let Some(d) = self.rollback.as_mut() {
+                    d.toggle_ready(payload);
+                }
+            }
+            "rollback:open_file" => {
+                let vw = self.last_viewport.0;
+                if let Some(d) = self.rollback.as_mut() {
+                    d.focus = RollbackFocus::FileList;
+                    d.open_file(payload, vw);
+                }
+            }
+            "rollback:toggle_already" => {
+                if let Some(d) = self.rollback.as_mut() {
+                    d.already_open = !d.already_open;
+                }
+            }
+            "rollback:toggle_details" => {
+                if let Some(d) = self.rollback.as_mut() {
+                    d.details_open = !d.details_open;
+                    d.focus = RollbackFocus::Details;
+                }
+            }
+            "rollback:back" => {
+                if let Some(d) = self.rollback.as_mut() {
+                    d.narrow_compare = false;
+                }
+            }
+            "rollback:tab" => {
+                if let Some(d) = self.rollback.as_mut() {
+                    d.tab = match payload {
+                        "since_agent" => DiffTab::SinceAgent,
+                        "agents_change" => DiffTab::AgentsChange,
+                        _ => DiffTab::IfRestored,
+                    };
+                    d.diff_scroll = 0.0;
+                    d.focus = RollbackFocus::DiffTabs;
+                }
+            }
+            "rollback:choose" => {
+                if let Some(d) = self.rollback.as_mut()
+                    && let Some((choice, path)) = payload.split_once('|')
+                {
+                    let c = if choice == "restore_before" {
+                        FileRollbackChoice::RestoreBefore
+                    } else {
+                        FileRollbackChoice::KeepCurrent
+                    };
+                    d.set_choice(path, c);
+                    d.focus = RollbackFocus::Choice;
+                }
+            }
+            "rollback:copy_hash" => {
+                intents.push(ClientIntent::CopyText {
+                    text: payload.to_owned(),
+                });
+            }
+            "rollback:diff_area" => {}
+            _ => return false,
+        }
+        true
+    }
+}

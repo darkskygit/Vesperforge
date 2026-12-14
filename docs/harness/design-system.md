@@ -248,7 +248,7 @@ The workbench is one column of work with its controls around it. Every part belo
 | Toasts | Top right, 12 px under the Topbar. A toast that offers an action (`Undo`, `Retry`, `View`) takes the slot over a plain one and stays for its own time, 6 s for `Undo`. |
 | Hidden page | While the page is hidden, a run that waits for the reader or ends marks the tab: the title gets a `● ` or `✓ ` prefix and the site icon a 6 px amber or green dot in its lower right. Coming back to the page clears both. Section 9.9. |
 
-Motion uses the tokens in `tokens.rs`: `M_PRESS` 80 ms, `M_HOVER` 120 ms, `M_EXIT` 100 ms smoothstep, `M_ENTER` 160 ms ease out cubic and `M_DRAWER` 240 ms. With `reduced_motion` every transition goes straight to its end. Once a transition ends the frame asks for no further frame: only a running spinner, the Pulse Bar speed line and streaming text keep repainting.
+Motion uses the tokens in `tokens.rs`: `M_PRESS` 80 ms, `M_HOVER` 120 ms, `M_EXIT` 100 ms smoothstep, `M_ENTER` 160 ms ease out cubic and `M_DRAWER` 240 ms. With `reduced_motion` every transition goes straight to its end. Once a transition ends the frame asks for no further frame: only a running spinner, the Pulse Bar speed line and streaming text keep repainting. `PathSnapshot.stage_layout` remains on the wire for compatibility.
 
 ### 6.2 Slot and primitive matrix
 
@@ -261,62 +261,14 @@ The table restates `validate_view_spec`. Y means legal, a dash means the validat
 | `text`, `badge`, `icon`, `button`, `toggle`, `progress` | Y | Y | Y | Y | Y |
 | `input`, `select` | Y | Y | Y | Y | - |
 | `markdown`, `code`, `diff`, `image` | Y | Y | Y | Y | - |
-| `host` Transcript, TreeNav, CompareTranscript | Y | - | - | - | - |
+| `host` Transcript, TreeNav | Y | - | - | - | - |
 | `host` Composer (at most one) | Y | - | - | - | - |
 | `host` ToolCardDefault, ToolCardRawOutput | Y | - | - | Y | - |
 | `surface` | Y | Y | - | Y | - |
 
-Within `stage.main`, each of Transcript, TreeNav, CompareTranscript, Composer and ToolCardDefault may appear at most once and may not appear inside a list.
+Within `stage.main`, each of Transcript, TreeNav, Composer and ToolCardDefault may appear at most once and may not appear inside a list.
 
 Inline bar slots are single row, 24 px high in the session sidebar footer and the tool card header, and 28 px inside the `topbar.items` island. The host truncates overflowing items from the end and shows a `+N` overflow menu.
-
-The default shell draws the tree view in `sidebar.right` as host chrome. A plugin can move the tree only by placing `Host(TreeNav)` in a `stage.main` layout, because the validator limits that handle to `stage.main`.
-
-### 6.3 Slot panels
-
-#### 6.3.1 Panel header and tabs
-
-`sidebar.left`, `sidebar.right` and `panel.bottom` hold host tabs and plugin tabs. Every slot uses the same header.
-
-```text
-+-- sidebar.right ------------------------------------------------+
-| [V] Tree | Lint (!) | Coverage | +2 v        repo.check  [...] [<] |
-+-----------------------------------------------------------------+
-| (content of the active tab)                                     |
-```
-
-| Part | Spec |
-|---|---|
-| Header | 32 px, `canvas` fill, bottom 1 px `sep`, padding 0 2u. Tab list on the left, owner label and actions on the right. |
-| Tab | 32 px high, padding 0 3u, label `sm` weight 500. Inactive label `ink-3` (4.76 Light, 5.90 Dark on `canvas`). Active label `ink` with a 2 px `accent` underline. Hover `ink`. Focus 2 px `accent`. Min width 64 px, max 160 px, label truncates at the end with the full title in a tooltip. |
-| Host tabs | First in the list, in fixed order (`sidebar.left`: Sessions. `sidebar.right`: Tree, unless the stage layout moved it). A host tab starts with the 12 px app mark. A plugin tab can never draw that mark. |
-| Plugin tabs | After the host tabs, ordered by plugin id, then by view id, so the order is stable across reloads. The manifest requires a nonempty `title` on every `[[view]]` entry. It reports `reserved_title` when the title equals Sessions, Tree, Chat, Compare, Inspector, Default, Focused transcript, Split compare or Workbench, regardless of case. |
-| Tab health | A degraded plugin tab shows a 12 px `(!)` icon in `warn` after the label (4.46 Light, 9.91 Dark on `canvas`, below 4.5 in Light, see 3.5). An isolated one shows `(x)` in `err` (4.78 Light, 7.65 Dark). Needs trust shows `(?)` in `ink-3`. The icon also carries the word in the tooltip and the accessible name ("Lint, degraded"). |
-| Owner label | Right of the tabs: the plugin id of the active tab in `xs` `ink-3`, max 120 px with middle truncation. Click opens the host menu at that plugin (8.3.2). Host tabs show no owner label. |
-| Actions | `[...]` 24 px ghost: "Hide this panel", "Show hidden panels (N)", "Plugin details", "Copy plugin path". Collapse `[<]` (sidebar.left), `[>]` (sidebar.right), `[v]` (panel.bottom), 24 px ghost, same as `Mod+B`, `Mod+Alt+B`, ``Ctrl+` ``. |
-| Hidden panels | "Hide this panel" removes the tab for this workspace. The plugin keeps running. "Show hidden panels" lists them with a check to show again. A slot whose tabs are all hidden collapses like a slot with no tabs. |
-| Empty slot | A slot with no visible tab and no host tab takes 0 px. Its toggle key opens it with "No panels here. Plugins can add panels to this slot." in `sm` `ink-3`. |
-| Content | Each tab keeps its own scroll and local state while inactive. An inactive tab stays mounted only when it holds a `surface`, so its iframe does not reload. Other inactive tabs are not evaluated. |
-
-#### 6.3.2 Overflow
-
-| Rule | Spec |
-|---|---|
-| Fit | Tabs keep their natural width while they fit. When they do not, plugin tabs shrink to 96 px before any tab leaves the strip. |
-| Overflow menu | Tabs that still do not fit move into a `+N` menu button, 32 px high, label `sm` weight 500 `ink-3` with a 12 px chevron. The active tab is never inside the menu. Host tabs never move into it. |
-| Menu | `card-raised`, rows 28 px, each row: health icon, title `sm` `ink`, plugin id `xs` `ink-3`. Max 8 visible rows then scroll. |
-| Pick from menu | The picked tab becomes active and takes the last visible position. The tab that was there moves into the menu. |
-| Health in the menu | When any tab inside the menu is degraded or isolated, the `+N` label carries the most severe icon of them. |
-
-#### 6.3.3 Narrow screens
-
-| Width | Behavior |
-|---|---|
-| Under 1180 px viewport | `sidebar.right` is a drawer (section 6.1). The drawer keeps the same header, with a close `[x]` in place of the collapse button. Width min(320, viewport width - 48). |
-| Under 860 px viewport | `sidebar.left` is a drawer too, same rules. |
-| Under 860 px viewport | `panel.bottom` becomes a bottom sheet: full width, 60 percent of the height below the bar, `radius-overlay` on the top corners, a 4 by 32 px drag handle in `sep-strong` centered in the header. Drag down 80 px or `Esc` closes it. |
-| Drawers and sheets | `scrim`, open over the stage, close with `Esc` or a scrim click. Focus moves into the header on open and returns on close. Only one drawer or sheet is open at a time. |
-| Tabs in a drawer | Same fit and overflow rules with the drawer width. |
 
 ## 7. Primitive specifications
 
@@ -418,24 +370,20 @@ When one contribution fails to validate, evaluate or render, only that contribut
 | Counting | Strikes count consecutive failed render passes for one `(plugin_id, content_hash)`. One pass that fails in many instances counts once. The count resets to 0 only when the state is not `breaker_open` and the pass evaluated at least one instance of the plugin and none failed (`evaluated > 0` and `failed == 0`). A pass that evaluated nothing (hidden tabs, `breaker_open`, `needs_trust`, `rolled_back`) leaves the count as it is. |
 | Details | Expands the strip downward (160 ms) to show the diagnostic: stage, code, JSON pointer and message in `code`, plus "First failed 12:03, last 12:04". |
 | Text width | The plugin title truncates first, then the second sentence. Icon, meter and buttons never truncate. |
-| Slot without a host default | `sidebar.*` and `panel.bottom` tabs of a plugin have no default view. Below the strip the body shows "This panel is off until the plugin renders again." in `sm` `ink-3`. |
-| `stage.main` | Same strip in the place of the reload strip (section 8.4), 32 px high, with `Reset layout` before `Plugin health`. The stage shows the `default` template (14.8). |
 
 Nested and repeated failures:
 
 | Case | Rule |
 |---|---|
 | Nested in one plugin | The boundary is the outermost failing node of a contribution. One strip per contribution instance. Strips never stack inside one another. |
-| Nested across plugins | A contribution inside another plugin's view (a `render.tool` card inside a plugin stage layout) falls back alone. If the outer contribution then fails, its fallback replaces the subtree and the inner strip disappears with it. |
 | One plugin failing in many instances | In list slots (`render.node`, `render.tool`, `render.blob`, `composer.dock`) the first visible instance shows the full strip with "and 12 more" after the first sentence. The other instances show only a 16 px `(!)` icon in their card header in the state color, with the same tooltip and click target. |
 | Inline bar slots | `statusbar.items`, `topbar.items` and `tool.card.actions` have no room for a strip. A failed item becomes a 16 px icon button in the state color with the tooltip "<plugin_id> failed. Open plugin health." |
-| Several plugins in one panel slot | Each tab has its own strip. The tab icons of 6.3.1 show which tabs failed. |
 
 #### 8.3.2 Jump to plugin health
 
 | Action | Result |
 |---|---|
-| `Plugin health`, the strike meter, a failed inline icon, the owner label (6.3.1) | Opens the host menu (section 8.2) under the right island, scrolls to the row of that `(plugin_id, content_hash)`, and highlights it with a `bubble` fill that fades out over 600 ms (none under reduced motion). Focus moves to the first action of the row: `Reset` for isolated, `Details` for rolled back, `Reload` for degraded. |
+| `Plugin health`, the strike meter, a failed inline icon | Opens the host menu (section 8.2) under the right island, scrolls to the row of that `(plugin_id, content_hash)`, and highlights it with a `bubble` fill that fades out over 600 ms (none under reduced motion). Focus moves to the first action of the row: `Reset` for isolated, `Details` for rolled back, `Reload` for degraded. |
 | Menu already open | It scrolls and highlights without closing. |
 | Row gone | When the plugin recovered before the click, the host menu opens at the top with the toast "repo.check is healthy again." |
 | Close | `Esc` closes the host menu and returns focus to the strip button that opened it. |
@@ -443,18 +391,8 @@ Nested and repeated failures:
 #### 8.3.3 Data contract
 
 ```json
-{"slot_panels": {
-  "sidebar.right": {
-    "open": true, "presentation": "docked", "size": 320, "active_tab": "repo.check/lint",
-    "tabs": [
-      {"tab_id": "host:tree", "owner": "host", "title": "Tree"},
-      {"tab_id": "repo.check/lint", "owner": "plugin", "plugin_id": "repo.check",
-       "content_hash": "3f9a1c2b...", "title": "Lint", "health": "degraded"},
-      {"tab_id": "cov.view/main", "owner": "plugin", "plugin_id": "cov.view",
-       "content_hash": "9d40e8a5...", "title": "Coverage", "health": "healthy"}],
-    "overflow": ["cov.view/main"], "hidden": []}},
- "slot_fallbacks": [
-   {"slot": "sidebar.right", "tab_id": "repo.check/lint", "plugin_id": "repo.check",
+{"slot_fallbacks": [
+   {"slot": "render.tool", "plugin_id": "repo.check",
     "content_hash": "3f9a1c2b...", "strikes": 2, "max_strikes": 3, "state": "degraded",
     "more_instances": 0,
     "diagnostic": {"stage": "eval", "code": "eval_limit", "message": "max_ops exceeded",
@@ -649,13 +587,11 @@ The model menu lists the models of the endpoint with the efforts of the selected
 
 Inspecting a team member session opens the read-only `MemberView`, reusing the work stream beneath a compact member header strip (back-to-team button, member name, optional Lead badge, status pill, a short linear context bar with the single effective-line tick, and a `Read-only` badge). In `MemberView`, the Command Deck and its DOM text input are omitted, prompt edit, fork and rewind actions, approval prompts, and stop actions are hidden, and keyboard shortcuts or hit actions that would mutate the member session or trigger writes emit no commands.
 
-### 9.8 Team main view and sidebar (`TeamView`)
+### 9.8 Team stream and Right Stage
 
-Opening a team loads the read-only `TeamSnapshot` (`GET /v1/teams/{id}`) and subscribes to `GET /v1/teams/{id}/events?after=…` under the same session authentication and `401`/sign-out stream fencing as branch streams. The main team pane renders only published human posts, posts explicitly addressed to the person, and stopped or failed run notices, never member-to-member messages, tool calls, reasoning, or handoff checkpoints. The right sidebar provides three tabs (`Members`, `Activity`, and `Changes`). `Members` lists each member with its Lead badge, status, short linear single-tick context bar, and cycle-checked explicit wait chain, opening the read-only `MemberView` on click. `Activity` surfaces inter-member posts and live team events. `Changes` summarizes workspace file changes.
+Opening a team loads `TeamSnapshot` (`GET /v1/teams/{id}`) and subscribes to `GET /v1/teams/{id}/events?after=…` under the same session authentication and `401`/sign-out stream fencing as branch streams. The single-axis work stream renders the Bento member strip above published human posts, posts addressed to the person, and stopped or failed run notices, never member-to-member messages, tool calls, reasoning, or handoff checkpoints. The Right Stage `Team` tab lists members with their Lead badge, status, context bar, individual `Stop` control, and wait chain, opening the read-only `MemberPeek` drawer on click, while `Changes` summarizes workspace diffs.
 
-The web client provides team creation and live control actions alongside the team feed. From the host menu, users can open the Create team dialog to choose a permission preset (`Read-only`, `Workspace write`, or `Full`), inspect read-only host budget limits, and review an explicit warning before requesting full host and network access. In the team main view, the right sidebar tab is titled `Team`, the header provides an independent external inbox toggle and a group `Stop all` control, each active member row offers an individual `Stop` control targeting only running or parked local runs, and the bottom composer posts or replies directly to the team without session queueing or steering controls.
-
-The team web interface supports cross-team multi-lead messaging and branching from a member's read-only history into an independent fine-grained session. Above the team composer, users can toggle local recipients (`Lead`, `Everyone`) alongside external team leads in the same harness, while each post displays separate per-target delivery receipts (such as `delivered`, `picked_up`, or `refused` with its reason) without exposing any remote stop action. Member handoff entries stay strictly in the sidebar activity feed and never appear in the team main stream. Inside the read-only member detail view, users can trigger a confirmation dialog to copy committed history up to the selected node into a new fine-grained session whose permission mode resets to `Ask`, leaving the source member running untouched on both success and failure.
+From the Run Rail or host menu, users can open the Create team dialog (`TeamView::render_create_dialog`) to choose a permission preset (`Read-only`, `Workspace write`, or `Full`), inspect read-only host budget limits, and review an explicit warning before requesting full host and network access. The Command Deck offers a recipient selector (`Lead`, `Everyone`, or external team leads in the same harness), an independent external inbox toggle, and a `Stop all` control. Inside `MemberPeek`, users can copy committed history up to the selected node into a new fine-grained session whose permission mode resets to `Ask`, leaving the source member running untouched on both success and failure.
 
 ### 9.9 Copy, export and away notices
 
@@ -837,19 +773,16 @@ For a container, SSH or VM backend, `runner_crashed` means the provider could no
 | `Esc` `Esc` | Rewind the last turn: within 400 ms, no run, empty draft, and not within 1000 ms of an `Esc` that stopped a run | No |
 | `↵`, `⌥↵` | In the composer: send, or steer a running turn. Queue the draft while a run works | No |
 | `Mod+Alt+S` | Toggle Safe mode | Yes |
-| `Mod+Enter` | Approve in an armed security dialog or focused approval card, send in the composer, or apply in the layout gallery or preview strip | Yes in security dialogs |
+| `Mod+Enter` | Approve in an armed security dialog or focused approval card, or send in the composer | Yes in security dialogs |
 | `Mod+K` | Command palette | No |
 | `Mod+P` | Session switcher | No |
 | `Mod+Shift+B` | Branch menu | No |
 | `Mod+Shift+T` | Focus the tree | No |
-| `Mod+B` | Toggle `sidebar.left` | No |
-| `Mod+Alt+B` | Toggle `sidebar.right` | No |
-| ``Ctrl+` `` | Toggle `panel.bottom` | No |
+| `Mod+B` | Toggle Run Rail | No |
+| `Mod+Alt+B` | Toggle Right Stage | No |
 | `Mod+Up`, `Mod+Down` | Previous or next user turn | No |
 | `End` | Jump to latest | No |
 | `Mod+Z` | Undo the last rewind or head move | No |
-| `Mod+Alt+G` | Open the stage layout gallery | No |
-| `Mod+Alt+0` | Reset the stage layout to Default | Yes |
 | `z` | Rewind to before the focused prompt, or roll back files to before the focused step | No |
 | `r` | Toggle Raw on the focused tool card | Yes, host owned |
 
@@ -857,9 +790,7 @@ Plugin bindings that collide with a reserved key are dropped at load with a `key
 
 ## 12. Surface index
 
-- [L4 slot panels](#63-slot-panels)
 - [Slot fallback strip](#83-slot-error-boundary)
-- [`stage.main` layout templates](#14-stagemain-layout-templates)
 - [Controlled file rollback and conflict dialog](#15-controlled-file-rollback-and-conflict-dialog)
 
 ## 13. Security dialogs and workspace plugin trust
@@ -976,196 +907,6 @@ Risk mapping (computed by the kernel from the manifest, the client only renders 
 | Click on the scrim | Ignored. A security dialog never closes from a stray click. |
 
 States: Default, Arming (approving button disabled with sweep), Armed, Applying (approving button shows a 12 px spinner and "Trusting", both buttons disabled, `Esc` still closes and cancels the reload), Error (reload stage error appears as an `err` line above the footer with the failed stage, no trust entry is written, the plugin stays in read-only preview, the footer offers "Close" and "Retry", and the capsule keeps Needs trust). `Esc` during Applying cancels the reload before stage 4, so it can never leave a persisted trust entry.
-
-## 14. `stage.main` layout templates
-
-### 14.1 Templates
-
-A template is a `ViewSpec` for `stage.main`. The host ships four built in templates. Plugins add more through `[[view]]` entries whose `spec.slot` is `{ slot = "stage_main" }`.
-
-| Template id | Title | Tree | Stage content |
-|---|---|---|---|
-| `default` | Default | `sidebar.right` (host tab) | One column: `Host(Transcript)` over `Host(Composer)`, content width at most 860 px. This is the shell of section 6.1. |
-| `focused` | Focused transcript | Hidden. `Mod+Shift+T` opens it as a drawer. | Same column as `default`. `sidebar.left`, `sidebar.right` and `panel.bottom` start closed. Their toggles still work. |
-| `split_compare` | Split compare | `sidebar.right` | Horizontal `split`, ratio 0.5. First pane: `Host(Transcript)` over `Host(Composer)`. Second pane: `Host(CompareTranscript)`, a read only transcript of another branch (14.6). |
-| `workbench` | Workbench | Moves into the stage | Three panes. `Host(TreeNav)` 280 px, then `Host(Transcript)` over `Host(Composer)`, then `Host(ToolCardDefault)` as an inspector 400 px wide that shows the focused tool call at full height (14.6). The host tree tab leaves `sidebar.right`. Plugin tabs stay there. |
-
-Eligibility. A template appears in the gallery only when `validate_view_spec` accepts it. It can be applied only when it passes the layout check, which the gallery, `SetStageLayout` and the renderer run with the same code:
-
-1. It holds exactly one `Host(Transcript)` and exactly one `Host(Composer)`.
-2. Neither of them nor any of their ancestors up to the root carries a `when`.
-3. Every ancestor of them is a `row`, `col` or `split`. They never sit inside `tabs`, `disclosure`, `list` or `scroll`, so no plugin state can hide the transcript or the composer.
-
-A template that fails the check stays in the gallery, disabled, with its reason (14.9 `ineligible_reason`). A plugin template is also disabled while its plugin is isolated, and hidden in Safe mode. Built in templates stay available in Safe mode because the host draws them.
-
-Scope. The saved choice is one value per workspace for the local user. Every session of that workspace uses it. Branch switches never change it.
-
-### 14.2 Entry points
-
-| Entry | Effect |
-|---|---|
-| `Mod+Alt+G` | Opens the gallery. Not reserved. |
-| Command palette | "Change stage layout" opens the gallery. "Reset stage layout" resets. |
-| `Mod+Alt+0` | Reset to default. Reserved (section 11): the host handles it before any plugin keymap and it works while a plugin layout is broken. No dialog. A toast reads "Stage layout reset to Default." with an `Undo` action for 6 s. |
-| Fallback strip (8.3.1) of a failed stage layout | `Reset layout` button, same effect as `Mod+Alt+0`. |
-| `/recovery` | Section "Stage layouts" lists every workspace with a saved layout (workspace root, template title, plugin id). Each row has a "Reset" form and the section ends with "Reset all". Each form is a `POST` to `/recovery/stage-layout/reset` with the row id (or `all`) and a page nonce. No Wasm. The server refuses the request with 403 unless the nonce matches one it issued for this page (single use, 10 minutes) and the request is same origin: `Sec-Fetch-Site` is `same-origin` when present, otherwise `Origin` equals the harness origin. It never takes a path from the form. Success answers 303 to `/recovery`. |
-
-### 14.3 Gallery
-
-```text
-   +-- Stage layout ------------------------------------------------------------+
-   |  BUILT IN                                                                  |
-   |  +--------------+  +--------------+  +--------------+                      |
-   |  | [   T    ]   |  | [ T  ][ C ]  |  |[t][ T  ][ i ]|                      |
-   |  | [   c    ]   |  | [ c  ][   ]  |  |[ ][ c  ][   ]|                      |
-   |  +--------------+  +--------------+  +--------------+                      |
-   |  Default  Current   Split compare      Workbench                           |
-   |  Built in           Built in           Built in                            |
-   |  +--------------+                                                          |
-   |  | [   T    ]   |                                                          |
-   |  +--------------+                                                          |
-   |  Focused transcript                                                        |
-   |                                                                            |
-   |  FROM PLUGINS                                                              |
-   |  +--------------+  +--------------+                                        |
-   |  | [ T ][ p  ]  |  | [  p     ]   |                                        |
-   |  +--------------+  +--------------+                                        |
-   |  Review           Board                                                    |
-   |  repo.layouts 3f9a1c2   kanban.view 9d40e8a                                |
-   |                     (i) Needs a composer                                   |
-   |                                                                            |
-   |                                  [ Close ]  [ Preview ]  [ Apply  Mod+Enter ]
-   +----------------------------------------------------------------------------+
-```
-
-| Part | Spec |
-|---|---|
-| Surface | Normal dialog, not a security dialog. `card-raised`, `radius-overlay`, width min(720, viewport width - 32), padding 6u, max height viewport height - 56 - 2 x 48 with the grid scrolling. Opens with the 200 ms dialog motion. `scrim` over the whole viewport, under the host islands. Scrim click closes it. |
-| Title | "Stage layout", `lg` weight 600 `ink`. |
-| Group label | "BUILT IN" and "FROM PLUGINS", `xs` weight 600 `ink-3` (5.31 Light, 4.67 Dark on `card-raised`), letter spacing 0.04em. The plugin group is absent when no plugin offers a template. |
-| Grid | Cards 208 px wide, gap 3u, 3 columns at the default width, fewer when the dialog is narrower. |
-| Card | Thumbnail 208 by 120, then 2u gap, then title `sm` weight 500 `ink`, then source line `xs` `ink-3`: "Built in", or plugin id and the first 7 hex of `content_hash` in mono. The saved template carries a "Current" badge (`badge`, tone `accent`) after its title. |
-| Thumbnail | `well` fill, `radius-block`, 1 px `sep`, padding 2u. The host draws a schematic from the template tree without evaluating any expression: each `split` keeps its ratio, host widgets are blocks in `bubble` fill with an `xs` label in `accent-ink` (6.77 Light, 7.43 Dark), plugin nodes are blocks in `card` fill with a 1 px `sep` and the `xs` label "Plugin view" in `ink-3`. A `surface` block shows "Canvas". Nothing from the plugin runs to draw a thumbnail. |
-| Selection | Selected card: 2 px `accent` outline with 2 px offset (5.99 Light, 7.42 Dark on `card-raised`). Hover: thumbnail fill 8 percent toward `ink`. |
-| Disabled card | Thumbnail at 50 percent opacity. A reason line sits under the source line: info icon and the reason in `xs` `ink-3` ("Needs a composer", "Needs a transcript", "Can hide the chat", "Plugin is isolated", "Layout is invalid"). The text stays at full opacity. Not selectable for Preview or Apply. Focus still lands on it so the reason is read. |
-| Footer | `Close` (`well` fill), `Preview` (`well` fill), `Apply` (`accent` fill with the key hint "Mod+Enter" at 70 percent alpha, `xs`). Preview and Apply are disabled while the selected card is the current one or disabled. |
-| Keys | Arrow keys move the selection in the grid. `Enter` previews. `Mod+Enter` applies. `Esc` closes. `Tab` leaves the grid for the footer. Initial focus is the current card. |
-
-### 14.4 Preview
-
-Preview runs the selected template on the real stage before it is saved. The host moves the live widgets as in 14.5, so the user judges the real layout with the real session.
-
-```text
-+ [layout] Previewing Workbench. Not saved yet.     [Back to gallery]  [Cancel]  [Apply  Mod+Enter] +
-```
-
-| Part | Spec |
-|---|---|
-| Strip | Top of `stage.main`, right below the host islands, above the reload strip of section 8.4 when both show. Height 32 px, padding 0 3u, `bubble` fill, 2 px left rule `accent`, bottom 1 px `sep`. Pushes the stage content down by its height. |
-| Text | Icon and "Previewing <title>." `sm` weight 500 `accent-ink` (6.77 Light, 7.43 Dark). "Not saved yet." `sm` `accent-ink`. Never `ink-3` on `bubble` (4.44 Light, 4.19 Dark, fails). |
-| Buttons | 24 px. `Back to gallery` and `Cancel` ghost with `accent-ink` label. `Apply` `accent`. |
-| Focus | On entry focus moves to `Apply`. `Esc` with focus in the strip cancels the preview. With focus elsewhere `Esc` keeps its reserved meaning (stop a run, close a popover). `Mod+Enter` with focus in the strip applies. |
-| Lifetime | Preview lives in the client only. No timer ends it. A page reload, a session switch or Safe mode ends it and shows the saved layout. Runs, sending and approvals keep working during preview. A security dialog opening during preview keeps the preview under the overlay. |
-| Cancel | Moves the widgets back to the saved layout with the same 14.5 contract. Focus returns to where it was before the gallery opened. |
-| Apply | Sends `set_stage_layout`. The strip shows a 12 px spinner and "Saving" until the harness confirms, then collapses (160 ms). On error the strip stays, turns to a 2 px `err` rule on `well` with "Could not save the layout. It is still previewed." (`err` 4.65 Light, 7.54 Dark on `well`) and `Retry`. |
-
-### 14.5 Moving host instances
-
-The host keeps one instance of each host widget per window: one transcript, one composer, one tree and one inspector. A layout change moves these instances to new frames. It never destroys or recreates them.
-
-| State | Rule |
-|---|---|
-| Composer DOM node | The `<textarea>` never leaves the document and is never reparented. Only its position and size change. So the draft, the caret, the selection, the undo stack and focus survive without copying. |
-| IME composition | While `isComposing` is true the host defers the move. It applies the layout on `compositionend`. `Mod+Alt+0` and Apply during composition wait the same way. |
-| Draft and attachments | The draft store of section 9.6 is keyed by session and branch, not by frame. Upload leases run in the background and are not tied to a frame, so an upload in flight keeps its progress ring and its lease. The "Queued" chip stays. |
-| Transcript scroll | Before the move the host records an anchor: the first node whose top is at or below the viewport top, and the offset in px from the viewport top to that node top. When the transcript follows the latest output it records "follow" instead. After the move it lays the transcript out at the new width and restores the anchor so that node top sits at the same offset. With "follow" it stays pinned to the end. Expanded cards, `[Raw]` toggles and reasoning folds keep their state because they live in the instance. |
-| Tree | The same anchor rule applies. Expanded turns and the selected row stay. |
-| Surfaces | `surface` iframes live in one fixed host layer and are never reparented, because moving an iframe in the DOM reloads it. A move only changes the iframe rect. While a security dialog is open the section 13 rules still hold: iframes stay `display: none` with the placeholder, and their `MessagePort` queue stays held and bounded at 64 messages. |
-| Popovers and menus | Close on move. Security dialogs and their queue are not affected. |
-| Focus | Focus inside a moved widget stays on the same element. Focus on a node that the new layout removes goes to the composer. |
-
-Transition:
-
-| Part | Spec |
-|---|---|
-| Host widgets | Each moved widget lays out at its final size on the first frame. Its clip rect then animates from the old frame to the new frame over 200 ms, ease out. Content is not relaid out per frame. |
-| New plugin panes | Show the skeleton, then fade in over 160 ms after their first successful evaluation. |
-| Removed panes | Fade out over 120 ms. |
-| Reduced motion | One frame swap, no animation. |
-| Skeleton | Only for plugin panes. Three bars of `sm` line height (18 px) in `well` fill, capsules, widths 70, 90 and 50 percent, gap 2u, padding 3u. After 300 ms without a result an `xs` `ink-3` label "Loading <plugin_id>" appears under the bars. The label sits on the pane fill: 5.22 Light, 5.55 Dark on `paper` and 4.94 Light, 5.13 Dark on `card`. A host widget never shows a skeleton because it moves live. |
-
-### 14.6 Host widgets used by the built in templates
-
-| Widget | Spec |
-|---|---|
-| `Host(CompareTranscript)` | Read only transcript of one other branch. Header 32 px: "Compare with" `sm` `ink-3`, then a `select` of branches from `PathSnapshot.branches` (active branch excluded). It reads the chosen branch with the existing read only `GET /v1/sessions/{session}/branches/{branch}` snapshot and never sends a command for it. After the select comes the divergence hint "3 ahead, 1 behind" in `xs` `ink-3`. Nodes shared with the active branch render folded as "12 shared steps" rows with the `ink-3` diamond. Tool cards are read only: no approval footer, no `Run here`, `[Raw]` works. `Enter` on a node checks out that branch (same as section 9.5). At most one per layout. Allowed only in `stage.main`. Default branch: the most recently active other branch. With no other branch it shows "No other branch to compare. Fork from the tree to create one." in `sm` `ink-3`. |
-| `Host(ToolCardDefault)` directly in `stage.main` | Inspector. It shows the tool card of the focused call (focused card in the transcript or selected call node in the tree) without the 16 line height cap of section 9.4. Header 32 px with the tool name and the `[Raw]` toggle. With no focused call it shows "Select a tool call to inspect it." in `sm` `ink-3`. Approval footers stay on the transcript card only, so there is one approving control per call. |
-
-### 14.7 Narrow stage
-
-The saved template never changes on a narrow screen. The host derives the effective layout from the stage width each frame.
-
-| Rule | Spec |
-|---|---|
-| Pane minimums | The pane that holds `Host(Composer)` needs 480 px. Every other pane needs 280 px. |
-| Folding | While the sum of pane minimums exceeds the stage width and more than one pane shows, the host folds the last pane in document order into a tab strip. Folded panes become tabs. The composer pane is never folded and is always the first tab, named "Chat". |
-| Tab strip | `tabs` primitive at the top of the stage, right below the host islands (y 56), 32 px. Tab names: "Chat", "Tree", "Compare", "Inspector", or the plugin view title. Selecting a folded tab shows that pane full width. The composer and its draft stay alive while hidden. |
-| Order of folding for `workbench` | Inspector folds first (stage under 1040 px), then the tree (stage under 760 px). |
-| `split_compare` | Compare folds under 760 px. |
-| Viewport under 640 px | Every template shows one pane at a time with the tab strip. |
-| Width changes | Folding and unfolding follow the 14.5 contract, so a window resize never loses scroll or draft. |
-
-### 14.8 Failure
-
-A plugin template that fails validation at load is disabled in the gallery. A plugin template that fails while it is the saved layout falls back to `default` for this window. A render pass that ends without a visible frame of at least 1 by 1 px for both the transcript and the composer counts as a failure too. The template shows the stage fallback strip (8.3.1) with `Reset layout` and `Plugin health`. The saved choice stays, so a fixed plugin hash brings the layout back after a successful reload. Each failure counts as one strike for that `(plugin_id, content_hash)`. At three strikes the template is isolated and disabled in the gallery.
-
-### 14.9 Data contract
-
-```json
-{"stage_layout": {
-  "saved": {"source": "plugin", "template_id": "review", "plugin_id": "repo.layouts",
-            "content_hash": "3f9a1c2b7e40d1aa..."},
-  "effective": {"source": "builtin", "template_id": "default", "folded_panes": [],
-                "fallback": {"plugin_id": "repo.layouts", "content_hash": "3f9a1c2b7e40d1aa...",
-                             "code": "eval_limit", "pointer": "/root/second"}},
-  "preview": null,
-  "templates": [
-    {"source": "builtin", "template_id": "default", "title": "Default", "eligible": true},
-    {"source": "builtin", "template_id": "workbench", "title": "Workbench", "eligible": true},
-    {"source": "plugin", "template_id": "board", "plugin_id": "kanban.view",
-     "content_hash": "9d40e8a5...", "title": "Board", "eligible": false,
-     "ineligible_reason": "missing_composer"}]}}
-```
-
-| Field | Values |
-|---|---|
-| `source` | `builtin` or `plugin`. |
-| `template_id` | Built in: `default`, `focused`, `split_compare`, `workbench`. Plugin: the `[[view]]` id. |
-| `saved` | The saved choice. `{"source": "builtin", "template_id": "default"}` after a reset. |
-| `effective` | What the stage shows now. `folded_panes` lists folded pane names in fold order: `tree`, `compare`, `inspector` or a plugin view id. `fallback` is null unless a plugin template failed. |
-| `preview` | Null, or the template reference being previewed. |
-| `ineligible_reason` | `missing_transcript`, `missing_composer`, `host_hidden` (a `when` or a forbidden container on the path to a host widget), `duplicate_host`, `plugin_isolated`, `invalid_view`. Present only when `eligible` is false. Safe mode hides plugin templates instead of disabling them. |
-
-| Client action | Input | Effect |
-|---|---|---|
-| `open_layout_gallery` | none | Opens 14.3. |
-| `preview_stage_layout` | template reference | Starts 14.4. |
-| `cancel_stage_layout_preview` | none | Ends 14.4 with the saved layout. |
-| `apply_stage_layout` | template reference | Sends `set_stage_layout`. |
-| `reset_stage_layout` | none | Sends `set_stage_layout` with the `default` reference. |
-
-| Kernel command | Input | Result |
-|---|---|---|
-| `KernelCommand::SetStageLayout` (`"type": "set_stage_layout"`) | `{"addr": {"session", "branch"}, "op", "layout": {"source", "template_id", "plugin_id", "content_hash"}}` | The kernel reads the workspace root of `addr.session`, normalizes it and stores the choice for that root. It never takes a path from the client. Returns the stored choice. `plugin_id` and `content_hash` are present only for `source: "plugin"`. A plugin reference whose hash is not loaded is refused with `layout_unknown`. A template that fails the layout check (14.1) is refused with `layout_ineligible`. The same `op` returns the first receipt. |
-
-`PathSnapshot` gains `stage_layout`, the saved choice of the session's workspace, so every session of that workspace reads the same value on load.
-
-| Size | Value |
-|---|---|
-| Gallery card | 208 by 120 thumbnail, 3 columns, gap 3u |
-| Preview strip | 32 px |
-| Folded tab strip | 32 px |
-| Workbench panes | Tree 280 px, inspector 400 px, both drag resizable with the `split` divider, min 160 px |
 
 ## 15. Controlled file rollback and conflict dialog
 

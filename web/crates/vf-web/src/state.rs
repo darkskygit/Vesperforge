@@ -948,16 +948,6 @@ pub enum ClientIntent {
         call_node_id: i64,
         op_id: String,
     },
-    SetStageLayout {
-        session_uid: String,
-        branch_id: String,
-        layout: StageLayoutRef,
-        op_id: String,
-    },
-    FetchCompareSnapshot {
-        session_uid: String,
-        branch_id: String,
-    },
     RollbackPreflight {
         session_uid: String,
         branch_id: String,
@@ -1505,8 +1495,6 @@ impl ClientIntent {
             | Self::RetryAttachment { .. }
             | Self::SetPermissionMode { .. }
             | Self::NavigateUrl { .. }
-            | Self::SetStageLayout { .. }
-            | Self::FetchCompareSnapshot { .. }
             | Self::RollbackPreflight { .. }
             | Self::RollbackUndoPreflight { .. }
             | Self::RollbackDiff { .. }

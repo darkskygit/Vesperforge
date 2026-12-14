@@ -10,10 +10,15 @@ use crate::bridge::{
     build_member_peek, build_palette_items, build_pulse_state, build_stream_turns,
 };
 use crate::composer::{ProjectSlashCommand, composer_placeholder};
-use crate::deck::{DeckViewModel, bottom_deck_rect, render_command_deck};
+#[cfg(feature = "visual-fixture")]
+use crate::deck::DeckViewModel;
+use crate::deck::{bottom_deck_rect, render_command_deck};
+use crate::deck_vm::build_deck_vm;
 use crate::dialogs::render_security_dialog;
 use crate::inspector::{RightStageMode, render_right_stage};
-use crate::launchpad::{ModelResidency, render_launchpad};
+#[cfg(feature = "visual-fixture")]
+use crate::launchpad::ModelResidency;
+use crate::launchpad::render_launchpad;
 use crate::palette::{filter_palette_items, render_omni_palette};
 use crate::pulse::PulseState;
 use crate::rail::{render_run_rail, short_session_title, should_auto_collapse_rail};
@@ -452,6 +457,8 @@ pub fn render_workbench_frame(
             crate::deck_tray::DeckTrayState::slot_rects(deck_rect, drawn.pulse_h, 0.0, attachments_h);
         if let Some(ar) = slots.attachments {
             crate::tray_attachments::render(app, &mut scene, &pal, &measurer, ar, app.now_ms);
+        } else if attachments_target_h > 0.0 {
+            crate::tray_attachments::sync(app, app.now_ms);
         }
         crate::deck::render_deck_overlays(&mut scene, &pal, &measurer, &vm, drawn.overlays);
         crate::stream::render_deferred_split_menu(&mut scene, &pal, &measurer, &app.fold);
@@ -624,6 +631,15 @@ pub fn render_workbench_frame(
             }
         }
 
+        // Stream text selection highlight sits on Content below the deck and all overlays/dialogs.
+        let sel_rects = app.selection.highlight_rects();
+        if !sel_rects.is_empty() {
+            let sel_bg = Color::rgba(pal.accent.r, pal.accent.g, pal.accent.b, 56);
+            for r in sel_rects {
+                scene.fill_rect(r, sel_bg, 2.0);
+            }
+        }
+
         let mut vm = build_deck_vm(app, draw_pulse, draft_text.clone(), composer_blocked, has_team, false);
         vm.input_extra_h = input_extra_h;
         active_deck_rect = Some(deck_rect);
@@ -652,6 +668,8 @@ pub fn render_workbench_frame(
         }
         if let Some(ar) = slots.attachments {
             crate::tray_attachments::render(app, &mut scene, &pal, &measurer, ar, app.now_ms);
+        } else if attachments_target_h > 0.0 {
+            crate::tray_attachments::sync(app, app.now_ms);
         }
         crate::deck::render_deck_overlays(&mut scene, &pal, &measurer, &vm, drawn.overlays);
         crate::stream::render_deferred_split_menu(&mut scene, &pal, &measurer, &app.fold);
@@ -752,16 +770,6 @@ pub fn render_workbench_frame(
                 "Search, or / @ :",
                 query,
             ));
-        }
-    }
-
-    // Canvas text selection highlight rects on Overlay layer
-    let sel_rects = app.selection.highlight_rects();
-    if !sel_rects.is_empty() {
-        scene.set_layer(vf_gpui::scene::LayerId::Overlay);
-        let sel_bg = Color::rgba(pal.accent.r, pal.accent.g, pal.accent.b, 56);
-        for r in sel_rects {
-            scene.fill_rect(r, sel_bg, 2.0);
         }
     }
 
@@ -1008,341 +1016,9 @@ pub fn render_workbench_frame(
         reduced_motion: app.reduced_motion,
         next_timer_ms: app.compute_next_timer_ms(),
         live_announcement: app.live_announcement.take(),
-        composer_clip: app.composer_clip,
+        composer_clip: None,
         intents: std::mem::take(&mut app.frame_intents),
     }
-}
-
-fn build_deck_vm(
-    app: &VfWebApp,
-    pulse: PulseState,
-    input_text: String,
-    disabled: bool,
-    is_team: bool,
-    is_launchpad: bool,
-) -> DeckViewModel {
-    let running = !matches!(pulse, PulseState::Idle)
-        || app
-            .state
-            .active_branch_id()
-            .and_then(|b| app.state.active_runs.get(b))
-            .is_some_and(|r| r.phase == RunPhase::Running);
-    let model_name = app
-        .state
-        .model_selection
-        .as_ref()
-        .map_or_else(|| "Qwen3.8-27B".to_owned(), |m| m.model.clone());
-    let model_effort = app
-        .state
-        .model_selection
-        .as_ref()
-        .map(|m| {
-            let named = app.state.models.iter().any(|o| o.id == m.model && !o.efforts.is_empty());
-            if !m.effort.is_empty() {
-                Some(m.effort.clone())
-            } else {
-                // An empty effort is `auto`, shown only for a model that has efforts to pick.
-                named.then(|| "auto".to_owned())
-            }
-        })
-        .unwrap_or_else(|| Some("High".to_owned()));
-    let ctx_frac = {
-        #[cfg(feature = "visual-fixture")]
-        if app.demo.active && app.demo.context.is_none() {
-            if app.demo.empty_state { 0.0 } else { 0.31 }
-        } else {
-            app.state.context.as_ref().map_or(0.0, |c| {
-                let win = c.window.unwrap_or(0);
-                let used = c.used.unwrap_or(0);
-                if win > 0 {
-                    (used as f32 / win as f32).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                }
-            })
-        }
-        #[cfg(not(feature = "visual-fixture"))]
-        app.state.context.as_ref().map_or(0.0, |c| {
-            let win = c.window.unwrap_or(0);
-            let used = c.used.unwrap_or(0);
-            if win > 0 {
-                (used as f32 / win as f32).clamp(0.0, 1.0)
-            } else {
-                0.0
-            }
-        })
-    };
-    let handoff_frac = app.state.context.as_ref().map_or(0.60, |c| {
-        let win = c.window.unwrap_or(0);
-        let eff = c.effective.unwrap_or((win * 60) / 100);
-        if win > 0 {
-            (eff as f32 / win as f32).clamp(0.1, 0.95)
-        } else {
-            0.60
-        }
-    });
-    let perm_label = if is_team {
-        "Workspace write".to_owned()
-    } else {
-        app.state.permissions.as_ref().map_or_else(
-            || "Ask".to_owned(),
-            |p| match p.mode {
-                crate::state::PermissionMode::Ask => "Ask".to_owned(),
-                crate::state::PermissionMode::FullAccess => "Full access".to_owned(),
-            },
-        )
-    };
-    let placeholder = if is_team {
-        "Direct the team".to_owned()
-    } else if running {
-        "Steer or queue".to_owned()
-    } else {
-        "Ask, or type / for commands".to_owned()
-    };
-
-    DeckViewModel {
-        pulse,
-        input_text,
-        placeholder,
-        running,
-        is_team,
-        recipient_label: is_team.then(|| {
-            let picked: Vec<String> = app
-                .team
-                .as_ref()
-                .map(|t| {
-                    t.recipient_chips()
-                        .into_iter()
-                        .filter(|c| c.selected)
-                        .map(|c| format!("@{}", c.label))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if picked.is_empty() { "@Lead".to_owned() } else { picked.join(" ") }
-        }),
-        model_name,
-        model_effort,
-        model_residency: deck_residency(app),
-        permission_label: perm_label,
-        has_session_rules: !app.state.session_rules.is_empty(),
-        external_enabled: {
-            #[cfg(feature = "visual-fixture")]
-            let demo_ext = app.demo.active;
-            #[cfg(not(feature = "visual-fixture"))]
-            let demo_ext = false;
-            demo_ext
-                || app
-                    .team
-                    .as_ref()
-                    .is_some_and(|t| t.snapshot.receive_external)
-        },
-        context_fraction: ctx_frac,
-        handoff_fraction: handoff_frac,
-        context_popover_open: app.composer.usage_popover_open,
-        context_popover: build_context_popover(app, ctx_frac, running),
-        menu: build_deck_menu(app, is_team, is_launchpad),
-        // The viewer covers the page, so the text field steps out from under it.
-        disabled: disabled || app.viewer.is_open(),
-        is_launchpad,
-        workspace_git: {
-            #[cfg(feature = "visual-fixture")]
-            let demo_git = app.demo.active && app.demo.workspace_git;
-            #[cfg(not(feature = "visual-fixture"))]
-            let demo_git = false;
-            demo_git || app.state.workspace_diff.as_ref().is_some_and(|d| d.git)
-        },
-        workspace_worktree: {
-            #[cfg(feature = "visual-fixture")]
-            let demo_wt = app.demo.active && app.demo.workspace_worktree;
-            #[cfg(not(feature = "visual-fixture"))]
-            let demo_wt = false;
-            demo_wt || app.launchpad_worktree
-        },
-        border_pulse: app.deck_border_pulse(),
-        queue_editing: app
-            .composer
-            .draft_for(app.state.session.as_ref().map_or("", |s| s.uid.as_str()), app.state.active_branch_id().unwrap_or("main"))
-            .editing_queue_id
-            .is_some(),
-        input_extra_h: 0.0,
-        model_menu: (app.composer.model_menu_open && !is_team).then(|| {
-            let draft_has_image = draft_attachments(app).iter().any(|a| a.mime.starts_with("image/"));
-            crate::bridge::build_model_menu(&app.state, draft_has_image)
-        }),
-        send: send_state(app),
-        drop_target: app.composer.drop_target_active,
-    }
-}
-
-fn draft_attachments(app: &VfWebApp) -> Vec<crate::composer::DraftAttachment> {
-    #[cfg(feature = "visual-fixture")]
-    if let Some(items) = &app.demo.draft_attachments {
-        return items.clone();
-    }
-    let (Some(session), Some(branch)) = (app.state.session.as_ref(), app.state.active_branch_id()) else {
-        return Vec::new();
-    };
-    app.composer.draft_for(&session.uid, branch).attachments
-}
-
-/// The chip's dot follows the selected model's reported state.
-fn deck_residency(app: &VfWebApp) -> Option<ModelResidency> {
-    #[cfg(feature = "visual-fixture")]
-    if app.demo.active && app.state.models.is_empty() {
-        return Some(app.demo.deck_residency.clone().unwrap_or(ModelResidency::Hot {
-            context_label: String::new(),
-        }));
-    }
-    let model = crate::bridge::selected_model(&app.state)?;
-    crate::bridge::model_residency(model, String::new)
-}
-
-/// The send key waits for uploads and refuses a draft the model cannot read.
-fn send_state(app: &VfWebApp) -> crate::deck::SendState {
-    use crate::composer::AttachmentUploadState;
-    let attachments = draft_attachments(app);
-    if attachments
-        .iter()
-        .any(|a| matches!(a.state, AttachmentUploadState::Uploading { .. }))
-    {
-        return crate::deck::SendState::Uploading;
-    }
-    if let Some(failed) = attachments
-        .iter()
-        .find(|a| matches!(a.state, AttachmentUploadState::Failed { .. }))
-    {
-        let message = match &failed.state {
-            AttachmentUploadState::Failed { message } => message.as_str(),
-            _ => "",
-        };
-        return crate::deck::SendState::Blocked {
-            reason: format!("{} · {message}", failed.name),
-        };
-    }
-    if crate::bridge::draft_blocked_by_modality(&app.state, &attachments) {
-        let model = crate::bridge::selected_model(&app.state).map_or("", |m| m.id.as_str());
-        return crate::deck::SendState::Blocked {
-            reason: format!("{model} · text only"),
-        };
-    }
-    let text_empty = match (app.state.session.as_ref(), app.state.active_branch_id()) {
-        (Some(session), Some(branch)) => app.composer.draft_for(&session.uid, branch).text.trim().is_empty(),
-        _ => true,
-    };
-    let has_ready = attachments
-        .iter()
-        .any(|a| matches!(a.state, AttachmentUploadState::Ready { .. }));
-    if text_empty && !has_ready {
-        return crate::deck::SendState::Empty;
-    }
-    crate::deck::SendState::Ready
-}
-
-/// The context popover reads the window, the line, a pending preset and the cache: a fresh
-/// probe first, then the last model call's usage.
-fn build_context_popover(app: &VfWebApp, fraction: f32, running: bool) -> crate::deck_popovers::ContextPopover {
-    use crate::state::CacheProbeStatus;
-    let ctx = app.state.context.as_ref();
-    let window = ctx.and_then(|c| c.window).filter(|&w| w > 0);
-    // The line and the solid preset show what is in effect. A preset picked during a run is
-    // drawn dashed until the run takes it.
-    let pending = ctx
-        .and_then(|c| c.pending.as_ref())
-        .and_then(|p| p.ratio)
-        .filter(|_| running);
-    let preset = ctx.map_or(60, |c| c.ratio);
-    let kv = app
-        .state
-        .context_probe
-        .as_ref()
-        .filter(|(_, p)| p.status == CacheProbeStatus::Estimated)
-        .and_then(|(_, p)| Some((p.reusable_tokens?, p.input_tokens.filter(|&t| t > 0)?)))
-        .or_else(|| {
-            let u = app.state.usage_detail.as_ref()?;
-            let read = u.cache_read_tokens?;
-            let prompt = read + u.input_tokens.unwrap_or(0) + u.cache_write_tokens.unwrap_or(0);
-            (prompt > 0).then_some((read, prompt))
-        })
-        .map(|(reused, prompt)| {
-            let pct = ((reused as f64 / prompt as f64) * 100.0).round().clamp(0.0, 100.0) as u8;
-            (pct, reused)
-        });
-    let handoff_fraction = app.handoff_tick.value(
-        window.map_or(0.6, |_| f32::from(preset) / 100.0),
-        app.now_ms,
-        app.reduced_motion,
-    );
-    crate::deck_popovers::ContextPopover {
-        fraction,
-        cached_fraction: window.zip(kv).map(|(w, (_, reused))| reused as f32 / w as f32),
-        handoff_fraction,
-        preset,
-        pending,
-        used: ctx.and_then(|c| c.used),
-        window,
-        kv,
-        running,
-    }
-}
-
-fn build_deck_menu(app: &VfWebApp, is_team: bool, is_launchpad: bool) -> Option<crate::deck::DeckMenu> {
-    use crate::deck::{DeckMenu, DeckMenuItem, DeckMenuKind};
-    let item = |label: &str, detail: Option<String>, checked: bool, action: Option<(&str, &str)>| DeckMenuItem {
-        label: label.to_owned(),
-        detail,
-        checked,
-        action: action.map(|(a, p)| (a.to_owned(), p.to_owned())),
-    };
-    if is_team && app.recipient_menu_open {
-        let chips = app.team.as_ref().map(|t| t.recipient_chips()).unwrap_or_default();
-        return Some(DeckMenu {
-            kind: DeckMenuKind::Recipient,
-            items: chips
-                .iter()
-                .map(|c| item(&format!("@{}", c.label), None, c.selected, Some(("team:toggle_recipient", &c.target))))
-                .collect(),
-            session_rules: Vec::new(),
-        });
-    }
-    if is_launchpad && app.workspace_menu_open && !is_team {
-        let wt = app.launchpad_worktree;
-        return Some(DeckMenu {
-            kind: DeckMenuKind::Workspace,
-            items: vec![
-                item("In place", None, !wt, Some(("launchpad:set_workspace", "in_place"))),
-                item("Worktree", None, wt, Some(("launchpad:set_workspace", "worktree"))),
-            ],
-            session_rules: Vec::new(),
-        });
-    }
-    if app.permission_menu_open {
-        let perms = app.state.permissions.as_ref();
-        let full = perms.is_some_and(|p| p.mode == crate::state::PermissionMode::FullAccess);
-        // A host without the approval guard reports no permissions and has nothing to switch.
-        let switch = |mode: &'static str, current: bool| {
-            Some(if current { ("composer:permission_current", "") } else { ("composer:set_permission", mode) })
-                .filter(|_| perms.is_some())
-        };
-        let mut items = vec![
-            item("Ask", None, !full, switch("ask", !full)),
-            item("Full access", None, full, switch("full-access", full)),
-        ];
-        if let Some(p) = perms {
-            let sandbox = match p.sandbox {
-                vf_harness_proto::ext::SandboxMode::ReadOnly => "read only",
-                vf_harness_proto::ext::SandboxMode::WorkspaceWrite => "workspace write",
-                vf_harness_proto::ext::SandboxMode::DangerFullAccess => "none",
-            };
-            let network = if p.allow_network { "network on" } else { "network off" };
-            items.push(item("Sandbox", Some(format!("{sandbox}, {network}")), false, None));
-        }
-        return Some(DeckMenu {
-            kind: DeckMenuKind::Permission,
-            items,
-            session_rules: app.state.session_rules.clone(),
-        });
-    }
-    None
 }
 
 #[cfg(feature = "visual-fixture")]
@@ -1734,5 +1410,201 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tray_attach_failed_at_390x844_draws_two_visible_thumbnails_and_retry_badge() {
+        use crate::tokens::RectExt;
+        use vf_gpui::scene::IconId;
+        let expected_hashes = [crate::demo::DEMO_IMAGES[0].0, crate::demo::DEMO_IMAGES[2].0];
+        for (mode, vw, vh) in [
+            (ThemeMode::Dark, 390.0, 844.0),
+            (ThemeMode::Light, 390.0, 844.0),
+            (ThemeMode::Dark, 1440.0, 900.0),
+        ] {
+            let mut app = VfWebApp::new(mode, false);
+            app.set_now_ms(1_000);
+            app.load_demo_state("tray-attach-failed");
+            let _ = app.render_frame(vw, vh, 2.0);
+            app.set_now_ms(5_000);
+            let frame = app.render_frame(vw, vh, 2.0);
+            assert!(
+                !app.deck_tray.is_animating(app.now_ms)
+                    && !app.tray_attachments.borrow().is_animating(app.now_ms),
+                "tray-attach-failed at {vw}x{vh} should settle tray and thumbnails in one entrance cycle"
+            );
+            let Some(tray_rect) = frame
+                .scene
+                .hit_regions
+                .iter()
+                .find(|r| r.action == "tray:attachments")
+                .map(|r| r.rect)
+            else {
+                panic!("missing tray:attachments hit region at {vw}x{vh}");
+            };
+            assert!(tray_rect.w > 100.0 && tray_rect.h >= 48.0, "bad tray rect {tray_rect:?}");
+
+            let mut alpha_stack = vec![1.0_f32];
+            let mut thumbs = Vec::new();
+            let mut retry_icons = Vec::new();
+            for cmd in &frame.scene.commands {
+                match cmd {
+                    DrawCommand::PushLayer { alpha, .. } => {
+                        let cur = *alpha_stack.last().unwrap_or(&1.0);
+                        alpha_stack.push(cur * alpha);
+                    }
+                    DrawCommand::PopLayer => {
+                        if alpha_stack.len() > 1 {
+                            alpha_stack.pop();
+                        }
+                    }
+                    DrawCommand::Image { hash, rect, .. } => {
+                        let cur_alpha = *alpha_stack.last().unwrap_or(&1.0);
+                        if rect.y >= tray_rect.y - 1.0 && rect.bottom() <= tray_rect.bottom() + 1.0 {
+                            thumbs.push((hash.clone(), *rect, cur_alpha));
+                        }
+                    }
+                    DrawCommand::Icon { id: IconId::Retry, rect, .. } => {
+                        let cur_alpha = *alpha_stack.last().unwrap_or(&1.0);
+                        if rect.y >= tray_rect.y - 1.0 && rect.bottom() <= tray_rect.bottom() + 1.0 {
+                            retry_icons.push((*rect, cur_alpha));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                thumbs.len(),
+                2,
+                "expected 2 attachment thumbnail images at {vw}x{vh}, got {thumbs:?}"
+            );
+            for (idx, (hash, rect, alpha)) in thumbs.iter().enumerate() {
+                assert_eq!(Some(hash.as_str()), expected_hashes.get(idx).copied(), "thumb {idx} hash mismatch");
+                assert_eq!(rect.w, crate::tray_attachments::THUMB);
+                assert_eq!(rect.h, crate::tray_attachments::THUMB);
+                assert!(
+                    rect.x >= 0.0 && rect.right() <= vw && rect.y >= 0.0 && rect.bottom() <= vh,
+                    "thumb {idx} outside viewport {vw}x{vh}: {rect:?}"
+                );
+                assert!(
+                    *alpha >= 0.99,
+                    "thumb {idx} at {vw}x{vh} rendered with alpha={alpha}"
+                );
+            }
+            let Some((_, failed_rect, _)) = thumbs.get(1) else {
+                panic!("missing second thumb at {vw}x{vh}");
+            };
+            assert!(
+                retry_icons.iter().any(|(r, alpha)| {
+                    *alpha >= 0.99
+                        && r.x >= failed_rect.x
+                        && r.right() <= failed_rect.right()
+                        && r.y >= failed_rect.y
+                        && r.bottom() <= failed_rect.bottom()
+                }),
+                "missing visible Retry icon inside failed thumb {failed_rect:?} at {vw}x{vh}: {retry_icons:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod selection_layer_tests {
+    use vf_gpui::scene::DrawCommand;
+    use vf_gpui::theme::{Color, ThemeMode};
+    use vf_harness_proto::rollback::FileRollbackPlan;
+
+    use crate::app::VfWebApp;
+    use crate::rollback::{RollbackDialog, RollbackRequest};
+    use crate::state::PathSnapshot;
+    use crate::tokens::Palette2026;
+
+    #[test]
+    fn selection_highlight_renders_on_content_below_rollback_dialog() {
+        let mut app = VfWebApp::new(ThemeMode::Dark, false);
+        let snap: PathSnapshot = serde_json::from_value(serde_json::json!({
+            "addr": { "session": "sel-1", "branch": "main" },
+            "head": 2,
+            "rev": 1,
+            "workspace": "/tmp/ws",
+            "branches": [{ "session_uid": "sel-1", "id": "main", "name": "main", "head_node_id": 2, "rev": 1, "updated_ms": 0 }],
+            "nodes": [
+                { "id": 1, "session_uid": "sel-1", "kind": "user", "body": "Check the retry timeout", "created_ms": 10 },
+                { "id": 2, "session_uid": "sel-1", "parent_id": 1, "kind": "assistant", "body": "The retry timeout is capped at 5s.", "created_ms": 20 }
+            ]
+        }))
+        .unwrap_or_else(|err| panic!("invalid snapshot fixture: {err}"));
+        app.load_path_snapshot(snap);
+        let _ = app.render_frame(1440.0, 900.0, 2.0);
+        let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
+        app.selection.set_spans(vec![vf_gpui::selection::TextSpanBox::measured(
+            vf_gpui::layout::Rect::new(420.0, 180.0, 240.0, 20.0),
+            "The retry timeout is capped at 5s.",
+            &measurer,
+            14.0,
+            false,
+            vf_gpui::scene::FontWeight::Regular,
+            vf_gpui::selection::SpanBreak::Line,
+        )]);
+        app.selection.select_all();
+        assert!(!app.selection.highlight_rects().is_empty(), "expected stream selection rects");
+
+        let plan: FileRollbackPlan = serde_json::from_value(serde_json::json!({
+            "kind": "file_rollback_plan",
+            "plan_id": "rb-sel",
+            "plan_fp": "fp-sel",
+            "range": { "anchor_node_id": 1, "tip_node_id": 2, "steps": 1, "first_step": 2 },
+            "files": [],
+            "untracked": [],
+            "blocked": "no_tracked_files"
+        }))
+        .unwrap_or_else(|err| panic!("invalid rollback plan: {err}"));
+        app.rollback = Some(RollbackDialog::open(
+            plan,
+            RollbackRequest::Range { anchor: Some(1), tip: 2 },
+            &app.state,
+            1_000,
+            None,
+        ));
+
+        let frame = app.render_frame(1440.0, 900.0, 2.0);
+        let pal = Palette2026::for_mode(ThemeMode::Dark);
+        let sel_css = Color::rgba(pal.accent.r, pal.accent.g, pal.accent.b, 56).to_css();
+
+        assert!(
+            !frame.scene.overlay.iter().any(|c| matches!(c, DrawCommand::FillRect { color, .. } if color == &sel_css)),
+            "selection highlight must stay off the Overlay layer"
+        );
+        let last_sel_idx = frame
+            .scene
+            .commands
+            .iter()
+            .rposition(|c| matches!(c, DrawCommand::FillRect { color, .. } if color == &sel_css));
+        let Some(last_sel_idx) = last_sel_idx else {
+            panic!("expected selection highlight FillRect on Content layer");
+        };
+        let dialog_rect = frame
+            .scene
+            .hit_regions
+            .iter()
+            .find(|h| h.action == "rollback:noop")
+            .map(|h| h.rect)
+            .unwrap_or_else(|| panic!("expected rollback dialog hit region"));
+        let dialog_fill_idx = frame.scene.commands.iter().rposition(|c| {
+            matches!(
+                c,
+                DrawCommand::FillRect { rect, .. }
+                    if (rect.x - dialog_rect.x).abs() < 2.0
+                        && (rect.y - dialog_rect.y).abs() < 2.0
+                        && (rect.w - dialog_rect.w).abs() < 2.0
+            )
+        });
+        let Some(dialog_fill_idx) = dialog_fill_idx else {
+            panic!("expected rollback dialog surface FillRect on Content layer");
+        };
+        assert!(
+            dialog_fill_idx > last_sel_idx,
+            "rollback dialog FillRect ({dialog_fill_idx}) must render after selection highlight ({last_sel_idx})"
+        );
     }
 }

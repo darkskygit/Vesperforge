@@ -2223,17 +2223,6 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       client.set_connection_error("This action needs a current view. Refresh and try again.");
       scheduleRender();
       break;
-    case "set_stage_layout":
-      await sendSettledCommand(
-        {
-          type: "set_stage_layout",
-          addr: { session: intent.session_uid, branch: intent.branch_id },
-          op: intent.op_id,
-          layout: intent.layout,
-        },
-        (ok, body) => client.handle_stage_layout_response_json(intent.op_id, ok, body),
-      );
-      break;
     case "file_rollback":
       await sendSettledCommand(
         {
@@ -2284,21 +2273,6 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
         client.handle_rollback_diff_json(intent.path, intent.from, intent.to, res.ok, res.text);
       } catch (err) {
         console.error("rollback diff failed", err);
-      }
-      if (res.status === 401) requireSignIn(intentGeneration);
-      scheduleRender();
-      break;
-    }
-    case "fetch_compare_snapshot": {
-      const res = await getText(branchPath(intent.session_uid, intent.branch_id));
-      try {
-        if (res.ok) {
-          client.load_compare_snapshot_json(res.text);
-        } else {
-          client.handle_compare_snapshot_error(intent.branch_id, errorMessage(res.text, res.status));
-        }
-      } catch (err) {
-        client.handle_compare_snapshot_error(intent.branch_id, String(err));
       }
       if (res.status === 401) requireSignIn(intentGeneration);
       scheduleRender();
@@ -2956,11 +2930,6 @@ function wireDomListeners() {
   textarea.addEventListener("keydown", async (ev) => {
     const modPrimary = macKeyboard ? ev.metaKey : ev.ctrlKey;
     if (ev.isComposing || ev.keyCode === 229 || imeComposing) {
-      // Mod+Alt+0 is a Ring 0 key: it must reach the host during a composition, which defers
-      // the reset to compositionend instead of dropping it.
-      if (modPrimary && ev.altKey && ev.code === "Digit0") {
-        await dispatchShortcutEvent(ev, modPrimary);
-      }
       return;
     }
     const lowerKey = ev.key.toLowerCase();

@@ -1,0 +1,339 @@
+use vf_harness_proto::events::RunPhase;
+
+use crate::app::VfWebApp;
+use crate::deck::DeckViewModel;
+use crate::launchpad::ModelResidency;
+use crate::pulse::PulseState;
+
+pub(crate) fn build_deck_vm(
+    app: &VfWebApp,
+    pulse: PulseState,
+    input_text: String,
+    disabled: bool,
+    is_team: bool,
+    is_launchpad: bool,
+) -> DeckViewModel {
+    let running = !matches!(pulse, PulseState::Idle)
+        || app
+            .state
+            .active_branch_id()
+            .and_then(|b| app.state.active_runs.get(b))
+            .is_some_and(|r| r.phase == RunPhase::Running);
+    let model_name = app
+        .state
+        .model_selection
+        .as_ref()
+        .map_or_else(|| "Qwen3.8-27B".to_owned(), |m| m.model.clone());
+    let model_effort = app
+        .state
+        .model_selection
+        .as_ref()
+        .map(|m| {
+            let named = app.state.models.iter().any(|o| o.id == m.model && !o.efforts.is_empty());
+            if !m.effort.is_empty() {
+                Some(m.effort.clone())
+            } else {
+                // An empty effort is `auto`, shown only for a model that has efforts to pick.
+                named.then(|| "auto".to_owned())
+            }
+        })
+        .unwrap_or_else(|| Some("High".to_owned()));
+    let ctx_frac = {
+        #[cfg(feature = "visual-fixture")]
+        if app.demo.active && app.demo.context.is_none() {
+            if app.demo.empty_state { 0.0 } else { 0.31 }
+        } else {
+            app.state.context.as_ref().map_or(0.0, |c| {
+                let win = c.window.unwrap_or(0);
+                let used = c.used.unwrap_or(0);
+                if win > 0 {
+                    (used as f32 / win as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
+        }
+        #[cfg(not(feature = "visual-fixture"))]
+        app.state.context.as_ref().map_or(0.0, |c| {
+            let win = c.window.unwrap_or(0);
+            let used = c.used.unwrap_or(0);
+            if win > 0 {
+                (used as f32 / win as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        })
+    };
+    let handoff_frac = app.state.context.as_ref().map_or(0.60, |c| {
+        let win = c.window.unwrap_or(0);
+        let eff = c.effective.unwrap_or((win * 60) / 100);
+        if win > 0 {
+            (eff as f32 / win as f32).clamp(0.1, 0.95)
+        } else {
+            0.60
+        }
+    });
+    let perm_label = if is_team {
+        "Workspace write".to_owned()
+    } else {
+        app.state.permissions.as_ref().map_or_else(
+            || "Ask".to_owned(),
+            |p| match p.mode {
+                crate::state::PermissionMode::Ask => "Ask".to_owned(),
+                crate::state::PermissionMode::FullAccess => "Full access".to_owned(),
+            },
+        )
+    };
+    let placeholder = if is_team {
+        "Direct the team".to_owned()
+    } else if running {
+        "Steer or queue".to_owned()
+    } else {
+        "Ask, or type / for commands".to_owned()
+    };
+
+    DeckViewModel {
+        pulse,
+        input_text,
+        placeholder,
+        running,
+        is_team,
+        recipient_label: is_team.then(|| {
+            let picked: Vec<String> = app
+                .team
+                .as_ref()
+                .map(|t| {
+                    t.recipient_chips()
+                        .into_iter()
+                        .filter(|c| c.selected)
+                        .map(|c| format!("@{}", c.label))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if picked.is_empty() { "@Lead".to_owned() } else { picked.join(" ") }
+        }),
+        model_name,
+        model_effort,
+        model_residency: deck_residency(app),
+        permission_label: perm_label,
+        has_session_rules: !app.state.session_rules.is_empty(),
+        external_enabled: {
+            #[cfg(feature = "visual-fixture")]
+            let demo_ext = app.demo.active;
+            #[cfg(not(feature = "visual-fixture"))]
+            let demo_ext = false;
+            demo_ext
+                || app
+                    .team
+                    .as_ref()
+                    .is_some_and(|t| t.snapshot.receive_external)
+        },
+        context_fraction: ctx_frac,
+        handoff_fraction: handoff_frac,
+        context_popover_open: app.composer.usage_popover_open,
+        context_popover: build_context_popover(app, ctx_frac, running),
+        menu: build_deck_menu(app, is_team, is_launchpad),
+        // The viewer covers the page, so the text field steps out from under it.
+        disabled: disabled || app.viewer.is_open(),
+        is_launchpad,
+        workspace_git: {
+            #[cfg(feature = "visual-fixture")]
+            let demo_git = app.demo.active && app.demo.workspace_git;
+            #[cfg(not(feature = "visual-fixture"))]
+            let demo_git = false;
+            demo_git || app.state.workspace_diff.as_ref().is_some_and(|d| d.git)
+        },
+        workspace_worktree: {
+            #[cfg(feature = "visual-fixture")]
+            let demo_wt = app.demo.active && app.demo.workspace_worktree;
+            #[cfg(not(feature = "visual-fixture"))]
+            let demo_wt = false;
+            demo_wt || app.launchpad_worktree
+        },
+        border_pulse: app.deck_border_pulse(),
+        queue_editing: app
+            .composer
+            .draft_for(app.state.session.as_ref().map_or("", |s| s.uid.as_str()), app.state.active_branch_id().unwrap_or("main"))
+            .editing_queue_id
+            .is_some(),
+        input_extra_h: 0.0,
+        model_menu: (app.composer.model_menu_open && !is_team).then(|| {
+            let draft_has_image = draft_attachments(app).iter().any(|a| a.mime.starts_with("image/"));
+            crate::bridge::build_model_menu(&app.state, draft_has_image)
+        }),
+        send: send_state(app),
+        drop_target: app.composer.drop_target_active,
+    }
+}
+
+fn draft_attachments(app: &VfWebApp) -> Vec<crate::composer::DraftAttachment> {
+    #[cfg(feature = "visual-fixture")]
+    if let Some(items) = &app.demo.draft_attachments {
+        return items.clone();
+    }
+    let (Some(session), Some(branch)) = (app.state.session.as_ref(), app.state.active_branch_id()) else {
+        return Vec::new();
+    };
+    app.composer.draft_for(&session.uid, branch).attachments
+}
+
+/// The chip's dot follows the selected model's reported state.
+fn deck_residency(app: &VfWebApp) -> Option<ModelResidency> {
+    #[cfg(feature = "visual-fixture")]
+    if app.demo.active && app.state.models.is_empty() {
+        return Some(app.demo.deck_residency.clone().unwrap_or(ModelResidency::Hot {
+            context_label: String::new(),
+        }));
+    }
+    let model = crate::bridge::selected_model(&app.state)?;
+    crate::bridge::model_residency(model, String::new)
+}
+
+/// The send key waits for uploads and refuses a draft the model cannot read.
+fn send_state(app: &VfWebApp) -> crate::deck::SendState {
+    use crate::composer::AttachmentUploadState;
+    let attachments = draft_attachments(app);
+    if attachments
+        .iter()
+        .any(|a| matches!(a.state, AttachmentUploadState::Uploading { .. }))
+    {
+        return crate::deck::SendState::Uploading;
+    }
+    if let Some(failed) = attachments
+        .iter()
+        .find(|a| matches!(a.state, AttachmentUploadState::Failed { .. }))
+    {
+        let message = match &failed.state {
+            AttachmentUploadState::Failed { message } => message.as_str(),
+            _ => "",
+        };
+        return crate::deck::SendState::Blocked {
+            reason: format!("{} · {message}", failed.name),
+        };
+    }
+    if crate::bridge::draft_blocked_by_modality(&app.state, &attachments) {
+        let model = crate::bridge::selected_model(&app.state).map_or("", |m| m.id.as_str());
+        return crate::deck::SendState::Blocked {
+            reason: format!("{model} · text only"),
+        };
+    }
+    let text_empty = match (app.state.session.as_ref(), app.state.active_branch_id()) {
+        (Some(session), Some(branch)) => app.composer.draft_for(&session.uid, branch).text.trim().is_empty(),
+        _ => true,
+    };
+    let has_ready = attachments
+        .iter()
+        .any(|a| matches!(a.state, AttachmentUploadState::Ready { .. }));
+    if text_empty && !has_ready {
+        return crate::deck::SendState::Empty;
+    }
+    crate::deck::SendState::Ready
+}
+
+/// The context popover reads the window, the line, a pending preset and the cache: a fresh
+/// probe first, then the last model call's usage.
+pub(crate) fn build_context_popover(app: &VfWebApp, fraction: f32, running: bool) -> crate::deck_popovers::ContextPopover {
+    use crate::state::CacheProbeStatus;
+    let ctx = app.state.context.as_ref();
+    let window = ctx.and_then(|c| c.window).filter(|&w| w > 0);
+    // The line and the solid preset show what is in effect. A preset picked during a run is
+    // drawn dashed until the run takes it.
+    let pending = ctx
+        .and_then(|c| c.pending.as_ref())
+        .and_then(|p| p.ratio)
+        .filter(|_| running);
+    let preset = ctx.map_or(60, |c| c.ratio);
+    let kv = app
+        .state
+        .context_probe
+        .as_ref()
+        .filter(|(_, p)| p.status == CacheProbeStatus::Estimated)
+        .and_then(|(_, p)| Some((p.reusable_tokens?, p.input_tokens.filter(|&t| t > 0)?)))
+        .or_else(|| {
+            let u = app.state.usage_detail.as_ref()?;
+            let read = u.cache_read_tokens?;
+            let prompt = read + u.input_tokens.unwrap_or(0) + u.cache_write_tokens.unwrap_or(0);
+            (prompt > 0).then_some((read, prompt))
+        })
+        .map(|(reused, prompt)| {
+            let pct = ((reused as f64 / prompt as f64) * 100.0).round().clamp(0.0, 100.0) as u8;
+            (pct, reused)
+        });
+    let handoff_fraction = app.handoff_tick.value(
+        window.map_or(0.6, |_| f32::from(preset) / 100.0),
+        app.now_ms,
+        app.reduced_motion,
+    );
+    crate::deck_popovers::ContextPopover {
+        fraction,
+        cached_fraction: window.zip(kv).map(|(w, (_, reused))| reused as f32 / w as f32),
+        handoff_fraction,
+        preset,
+        pending,
+        used: ctx.and_then(|c| c.used),
+        window,
+        kv,
+        running,
+    }
+}
+
+pub(crate) fn build_deck_menu(app: &VfWebApp, is_team: bool, is_launchpad: bool) -> Option<crate::deck::DeckMenu> {
+    use crate::deck::{DeckMenu, DeckMenuItem, DeckMenuKind};
+    let item = |label: &str, detail: Option<String>, checked: bool, action: Option<(&str, &str)>| DeckMenuItem {
+        label: label.to_owned(),
+        detail,
+        checked,
+        action: action.map(|(a, p)| (a.to_owned(), p.to_owned())),
+    };
+    if is_team && app.recipient_menu_open {
+        let chips = app.team.as_ref().map(|t| t.recipient_chips()).unwrap_or_default();
+        return Some(DeckMenu {
+            kind: DeckMenuKind::Recipient,
+            items: chips
+                .iter()
+                .map(|c| item(&format!("@{}", c.label), None, c.selected, Some(("team:toggle_recipient", &c.target))))
+                .collect(),
+            session_rules: Vec::new(),
+        });
+    }
+    if is_launchpad && app.workspace_menu_open && !is_team {
+        let wt = app.launchpad_worktree;
+        return Some(DeckMenu {
+            kind: DeckMenuKind::Workspace,
+            items: vec![
+                item("In place", None, !wt, Some(("launchpad:set_workspace", "in_place"))),
+                item("Worktree", None, wt, Some(("launchpad:set_workspace", "worktree"))),
+            ],
+            session_rules: Vec::new(),
+        });
+    }
+    if app.permission_menu_open {
+        let perms = app.state.permissions.as_ref();
+        let full = perms.is_some_and(|p| p.mode == crate::state::PermissionMode::FullAccess);
+        // A host without the approval guard reports no permissions and has nothing to switch.
+        let switch = |mode: &'static str, current: bool| {
+            Some(if current { ("composer:permission_current", "") } else { ("composer:set_permission", mode) })
+                .filter(|_| perms.is_some())
+        };
+        let mut items = vec![
+            item("Ask", None, !full, switch("ask", !full)),
+            item("Full access", None, full, switch("full-access", full)),
+        ];
+        if let Some(p) = perms {
+            let sandbox = match p.sandbox {
+                vf_harness_proto::ext::SandboxMode::ReadOnly => "read only",
+                vf_harness_proto::ext::SandboxMode::WorkspaceWrite => "workspace write",
+                vf_harness_proto::ext::SandboxMode::DangerFullAccess => "none",
+            };
+            let network = if p.allow_network { "network on" } else { "network off" };
+            items.push(item("Sandbox", Some(format!("{sandbox}, {network}")), false, None));
+        }
+        return Some(DeckMenu {
+            kind: DeckMenuKind::Permission,
+            items,
+            session_rules: app.state.session_rules.clone(),
+        });
+    }
+    None
+}
+
