@@ -217,6 +217,86 @@ pub struct SnapshotPlan {
 }
 
 /// A snapshot located in the store, ready to stream block by block into a session.
+const DEFAULT_FALLBACK_RESIDENT_CAP_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+static INFLIGHT_RESIDENT_RESTORE_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Debug)]
+struct ResidentRestoreGuard {
+    counter: &'static std::sync::atomic::AtomicU64,
+    bytes: u64,
+}
+
+impl Drop for ResidentRestoreGuard {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.counter.fetch_sub(self.bytes, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+
+/// Decide whether a QSA snapshot restore of `cold_kv_bytes` must fall back to paged mode.
+/// Returns `false` for direct Resident restore when `cold_kv_bytes` fits within 70% of the
+/// tighter of host available budget (after `host_reserve` and `reserved_inflight`) and MLX
+/// wired headroom (after `metal_reserve` and `reserved_inflight`).
+pub fn should_use_paged_restore(
+    cold_kv_bytes: u64,
+    host_available: Option<u64>,
+    metal_headroom: Option<u64>,
+    reserved_inflight: u64,
+    host_reserve: u64,
+    metal_reserve: u64,
+) -> bool {
+    let host_budget = host_available
+        .map(|avail| avail.saturating_sub(host_reserve).saturating_sub(reserved_inflight));
+    let metal_budget = metal_headroom
+        .map(|headroom| headroom.saturating_sub(metal_reserve).saturating_sub(reserved_inflight));
+    let tight_budget = match (host_budget, metal_budget) {
+        (Some(h), Some(m)) => h.min(m),
+        (Some(h), None) => h,
+        (None, Some(m)) => m,
+        (None, None) => return cold_kv_bytes > DEFAULT_FALLBACK_RESIDENT_CAP_BYTES,
+    };
+    let safe_limit = (tight_budget / 10)
+        .saturating_mul(7)
+        .saturating_add(((tight_budget % 10) * 7) / 10);
+    cold_kv_bytes > safe_limit
+}
+
+fn try_reserve_resident_bytes(
+    counter: &std::sync::atomic::AtomicU64,
+    cold_kv_bytes: u64,
+    host_available: Option<u64>,
+    metal_headroom: Option<u64>,
+    host_reserve: u64,
+    metal_reserve: u64,
+) -> bool {
+    let mut current = counter.load(std::sync::atomic::Ordering::Acquire);
+    loop {
+        if should_use_paged_restore(
+            cold_kv_bytes,
+            host_available,
+            metal_headroom,
+            current,
+            host_reserve,
+            metal_reserve,
+        ) {
+            return false;
+        }
+        let next = current.saturating_add(cold_kv_bytes);
+        match counter.compare_exchange_weak(
+            current,
+            next,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 pub struct Restored {
     pub end: usize,
     pub tip: BlockKey,
@@ -226,6 +306,7 @@ pub struct Restored {
     block_keys: Vec<BlockKey>,
     paging: Option<PagedFaultContext>,
     anchor: Vec<u8>,
+    _resident_guard: Option<ResidentRestoreGuard>,
 }
 
 impl Restored {
@@ -595,22 +676,43 @@ impl CacheScope {
 
     fn load_with_paging(&self, plan: &SnapshotPlan, paged: Option<bool>) -> Option<Restored> {
         let anchor = self.read_anchor(&plan.domain, plan.parent, plan.end)?;
+        let mut resident_guard = None;
         let paging = if paged != Some(false) {
             let leases = plan.blocks.iter().map(|&key| self.lease(key)).collect::<Option<Vec<_>>>()?;
             let cells_per_block = leases.first()?.cell_count().ok()?;
-            if cells_per_block > 0
+            let pageable = cells_per_block > 0
                 && cells_per_block.is_multiple_of(QSA_CELLS_PER_LAYER)
-                && leases.iter().all(|lease| lease.cell_count().ok() == Some(cells_per_block))
-                && paged.unwrap_or_else(|| {
-                    let cold_kv_bytes = plan.blocks.len() as u64 * cells_per_block as u64 * CELL_BYTES as u64;
-                    crate::bench_memory::live_memory_pressure().map_or(plan.end >= 65_536, |(available, _)| {
-                        cold_kv_bytes > available / 16 || cold_kv_bytes > 8 * 1024 * 1024 * 1024
-                    })
-                })
-            {
+                && leases.iter().all(|lease| lease.cell_count().ok() == Some(cells_per_block));
+            if !pageable {
+                None
+            } else if paged == Some(true) {
                 Some(PagedFaultContext { scope: self.clone(), leases, cells_per_block })
             } else {
-                None
+                let cold_kv_bytes =
+                    plan.blocks.len() as u64 * cells_per_block as u64 * CELL_BYTES as u64;
+                let host_available = crate::bench_memory::live_memory_pressure()
+                    .map(|(avail, pressure)| if pressure <= 1 { avail } else { 0 });
+                let metal = crate::bench_memory::live_metal_headroom();
+                let rec = metal.map_or(0, |(_, rec)| rec);
+                let watermark = crate::engram_stream::low_watermark_bytes(rec);
+                let host_reserve = crate::load_policy::scaled_host_reserve(rec).max(watermark);
+                let metal_headroom = metal.map(|(used, recommended)| recommended.saturating_sub(used));
+                if try_reserve_resident_bytes(
+                    &INFLIGHT_RESIDENT_RESTORE_BYTES,
+                    cold_kv_bytes,
+                    host_available,
+                    metal_headroom,
+                    host_reserve,
+                    watermark,
+                ) {
+                    resident_guard = Some(ResidentRestoreGuard {
+                        counter: &INFLIGHT_RESIDENT_RESTORE_BYTES,
+                        bytes: cold_kv_bytes,
+                    });
+                    None
+                } else {
+                    Some(PagedFaultContext { scope: self.clone(), leases, cells_per_block })
+                }
             }
         } else {
             None
@@ -626,6 +728,7 @@ impl CacheScope {
             block_keys: plan.blocks.clone(),
             paging,
             anchor,
+            _resident_guard: resident_guard,
         })
     }
 
@@ -2269,5 +2372,117 @@ mod tests {
         qwen_text[10] = 154854;
         assert!(!qwen_scope.has_vision_pad(&qwen_text));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn should_use_paged_restore_respects_host_metal_and_inflight_budgets() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        // 64 GiB host: Qwen4 1M (20 GiB) with 30 GiB available and 8 GiB reserve -> 22 GiB * 0.7 = 15.4 GiB -> Paged.
+        assert!(should_use_paged_restore(
+            20 * GIB,
+            Some(30 * GIB),
+            Some(28 * GIB),
+            0,
+            8 * GIB,
+            8 * GIB,
+        ));
+
+        // XNU memory pressure warning/critical (pressure > 1 mapped to Some(0)) forces Paged even with ample Metal headroom.
+        assert!(should_use_paged_restore(
+            4 * GIB,
+            Some(0),
+            Some(150 * GIB),
+            0,
+            20 * GIB,
+            20 * GIB,
+        ));
+
+        // 128 GiB host: 20 GiB snapshot with 56 GiB free and 12 GiB reserve -> 44 GiB * 0.7 = 30.8 GiB -> Resident.
+        assert!(!should_use_paged_restore(
+            20 * GIB,
+            Some(56 * GIB),
+            Some(48 * GIB),
+            0,
+            12 * GIB,
+            12 * GIB,
+        ));
+        // Metal headroom after watermark reserve falls below threshold: (40 - 16) * 0.7 = 16.8 GiB < 20 GiB -> Paged.
+        assert!(should_use_paged_restore(
+            20 * GIB,
+            Some(80 * GIB),
+            Some(40 * GIB),
+            0,
+            16 * GIB,
+            16 * GIB,
+        ));
+
+        // 256 GiB M5U host with 160 GiB free, 150 GiB Metal headroom, 20 GiB watermark:
+        // Qwen4 1M (20 GiB) and Flash-Next 1M (24 GiB) both fit within (150 - 20) * 0.7 = 91 GiB -> Resident.
+        assert!(!should_use_paged_restore(
+            20 * GIB,
+            Some(160 * GIB),
+            Some(150 * GIB),
+            0,
+            20 * GIB,
+            20 * GIB,
+        ));
+        assert!(!should_use_paged_restore(
+            24 * GIB,
+            Some(160 * GIB),
+            Some(150 * GIB),
+            0,
+            20 * GIB,
+            20 * GIB,
+        ));
+
+        // Both telemetry sources unavailable: conservative 8 GiB fallback.
+        assert!(!should_use_paged_restore(8 * GIB, None, None, 0, 0, 0));
+        assert!(should_use_paged_restore(8 * GIB + 1, None, None, 0, 0, 0));
+
+        // W=4 concurrent CAS reservation: 80 GiB tight budget (after 20 GiB reserve), 20 GiB per lane.
+        // Lane 0: 20 <= 80 * 0.7 (56) -> Resident (reserved=20)
+        // Lane 1: 20 <= 60 * 0.7 (42) -> Resident (reserved=40)
+        // Lane 2: 20 <= 40 * 0.7 (28) -> Resident (reserved=60)
+        // Lane 3: 20 >  20 * 0.7 (14) -> Paged!
+        let counter = std::sync::atomic::AtomicU64::new(0);
+        let mut acquired = 0usize;
+        for lane in 0..4 {
+            let ok = try_reserve_resident_bytes(
+                &counter,
+                20 * GIB,
+                Some(100 * GIB),
+                Some(100 * GIB),
+                20 * GIB,
+                20 * GIB,
+            );
+            if lane < 3 {
+                assert!(ok, "lane {lane} should reserve Resident");
+                acquired += 1;
+            } else {
+                assert!(!ok, "lane {lane} must fall back to Paged to prevent oversubscription");
+            }
+        }
+        assert_eq!(acquired, 3);
+        assert_eq!(counter.load(std::sync::atomic::Ordering::Acquire), 60 * GIB);
+
+        // RAII guard Drop releases reserved bytes cleanly back to zero.
+        static TEST_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        assert!(try_reserve_resident_bytes(
+            &TEST_COUNTER,
+            12 * GIB,
+            Some(100 * GIB),
+            Some(100 * GIB),
+            20 * GIB,
+            20 * GIB,
+        ));
+        assert_eq!(TEST_COUNTER.load(std::sync::atomic::Ordering::Acquire), 12 * GIB);
+        {
+            let _guard = ResidentRestoreGuard {
+                counter: &TEST_COUNTER,
+                bytes: 12 * GIB,
+            };
+        }
+        assert_eq!(TEST_COUNTER.load(std::sync::atomic::Ordering::Acquire), 0);
     }
 }

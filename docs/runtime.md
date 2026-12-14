@@ -188,9 +188,12 @@ and restores prompt prefixes from snapshots on disk (`docs/context-store.md`).
 
 Flash-Next and Qwen4 load only the hot region of paged snapshots at restore.
 Three shared reader threads fetch requested 64 KiB cells during inference.
-By default, restore uses paging when the cold K/V exceeds either one sixteenth
-of reclaimable memory or 8 GiB. Without a memory sample, paging starts at
-65,536 cached tokens. Set `VESPERFORGE_QSA_PAGED=0` to force resident restore
+By default, restore stays resident when the cold K/V fits within 70% of the
+tighter of reclaimable host memory and live Metal wired headroom after
+subtracting the OS reserve, low-watermark reserve, and in-flight resident
+restores (falling back to paging under elevated VM pressure or when headroom is
+tight, and above 8 GiB when no memory sample is available). Set
+`VESPERFORGE_QSA_PAGED=0` to force resident restore
 or `VESPERFORGE_QSA_PAGED=1` to force paging for snapshots with cold cells.
 Set `VESPERFORGE_QSA_PAGED_SLOTS` to compare initial page counts per QSA layer.
 The initial pools share one sixteenth of reclaimable memory by default,
