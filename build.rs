@@ -41,6 +41,7 @@ fn main() {
         .files([
             "native/text.cpp",
             "native/deepseek41.cpp",
+            "native/deepseek41_calib.cpp",
             "native/bailing.cpp",
             "native/inkling2.cpp",
             "native/ernie55.cpp",

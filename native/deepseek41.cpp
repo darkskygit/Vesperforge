@@ -212,7 +212,8 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                          bool split_attn = false,
                                          Array* tap_out = nullptr,
                                          bool nax_sparse_prefill = false,
-                                         bool shard_prefill = false) {
+                                         bool shard_prefill = false,
+                                         HessianTap* hessian_tap = nullptr) {
     const Config& cfg = model.config;
     const std::string lp = model.layer_key(layer);
     Array h = h_in;
@@ -355,7 +356,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     if (auto* profile = decode_profile) profile->roots(DecodePhase::ffn_prep, {h});
 
     return block_ffn_cohort(h, attn_mix.pre, lane_lengths, lane_image_masks,
-                            model.weights, lp, cfg, exact_lanes);
+                            model.weights, lp, cfg, exact_lanes, hessian_tap);
 }
 
 void append_state_roots(const Session& session, std::vector<Array>& roots) {
@@ -585,6 +586,36 @@ void flush_cone_tail(const Model& model, Session& session, vf::precision::Plan p
         replay_cone_decoder(model, *session.cone.active);
         adopt_cone(session);
     }
+}
+
+std::pair<Array, Array> forward_prefill_layer(const Model& model,
+                                              int layer,
+                                              const Array& h,
+                                              const Array& pre_mix,
+                                              Session& session,
+                                              LaneSharedAttn& shared,
+                                              const EngramBatchInput* engram_inputs,
+                                              vf::precision::Plan plan,
+                                              HessianTap* tap) {
+    vf::precision::check(plan);
+    if (layer < 0 || layer >= model.config.num_layers) {
+        throw std::out_of_range("DeepSeek prefill layer out of range");
+    }
+    // The arguments forward_prefill_cohort gives each layer of a one-lane prefill without DS_CONE.
+    std::vector<Session*> sessions{&session};
+    std::vector<int> starts{session.cursor};
+    std::vector<int> lengths{h.shape(0)};
+    std::vector<const std::vector<uint8_t>*> masks{nullptr};
+    std::vector<LaneSharedAttn> shared_attns{std::move(shared)};
+    auto out = run_layer_cohort(model, layer, h, pre_mix, sessions, starts, lengths, masks, shared_attns,
+                                engram_inputs, false, false, 0, false, {}, false, nullptr,
+                                (plan & vf::precision::c_ds41_prefill) != 0, !stock_indexer_control(), tap);
+    shared = std::move(shared_attns[0]);
+    return out;
+}
+
+Array forward_readout(const Model& model, const Array& h, const Array& pre_mix) {
+    return final_readout(model, h, pre_mix, false);
 }
 
 Array embed_tokens(const Model& model, std::span<const int32_t> tokens) {

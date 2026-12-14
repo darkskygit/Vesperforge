@@ -76,6 +76,25 @@ struct PrefillSegment {
     bool emit_logits = true;
 };
 
+// One layer of a one-lane text prefill without DS_CONE: the rows of `h` and `pre_mix`
+// start at `session.cursor`, which the caller advances. `shared` carries the indexer top-k
+// and candidate mask of this chunk from the layers before. This is what
+// forward_prefill_cohort runs per layer, so running the layers in another order over the
+// chunks of a window gives the same bytes when the cross-layer state matches. `tap`
+// captures the routed expert inputs (deepseek41_block.hpp).
+std::pair<Array, Array> forward_prefill_layer(const Model& model,
+                                              int layer,
+                                              const Array& h,
+                                              const Array& pre_mix,
+                                              Session& session,
+                                              LaneSharedAttn& shared,
+                                              const EngramBatchInput* engram_inputs,
+                                              vf::precision::Plan plan,
+                                              HessianTap* tap = nullptr);
+
+// Logits of the last layer's output: its learned pre_mix, the final norm and the head (FP32).
+Array forward_readout(const Model& model, const Array& h, const Array& pre_mix);
+
 // Token embedding lookup without norm (BF16 [tokens.size(), hidden_size]).
 Array embed_tokens(const Model& model, std::span<const int32_t> tokens);
 

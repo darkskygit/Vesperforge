@@ -695,6 +695,19 @@ inline Array swiglu_clamped_weighted_bf16_gpu(const Array& gate_raw,
                   std::nullopt, false, {})[0];
 }
 
+// Inputs of the routed experts captured for calibration Hessians. A forward that receives
+// one fills it and otherwise computes exactly what it computes without it. `pass_a_only`
+// stops the block after the weighted activations: the routed w2, the shared experts and
+// hc_post are skipped and the block returns its input. Taps need the sorted prefill path
+// (non-exact lanes of at least 64 rows), where the weighted activations exist as one array.
+struct HessianTap {
+    bool pass_a_only = false;
+    std::optional<Array> x_ffn;         // BF16 [N, hidden], the router and w1/w3 input
+    std::optional<Array> indices;       // [N, top_k] routed expert of each token
+    std::optional<Array> weighted_act;  // BF16 [N * top_k, inter], the w2 input in expert order
+    std::optional<Array> expert_ids;    // [N * top_k] expert of each weighted_act row, ascending
+};
+
 // Pure GPU MoE FFN across a packed cohort (shared weights across W lanes, zero mx::eval()).
 // Sort routed experts by ascending expert id, apply FP32 routing weights before BF16 cast and w2,
 // accumulate routed experts sequentially in FP32, then add shared_experts output last.
@@ -704,7 +717,8 @@ inline Array moe_forward_routed(const Array& x,
                                 const std::string& ffn_prefix,
                                 const Config& cfg,
                                 bool exact_lanes,
-                                int min_lane_len = -1) {
+                                int min_lane_len = -1,
+                                HessianTap* tap = nullptr) {
     const int n = x.shape(0);
     const int eff_min_lane = (min_lane_len >= 0) ? min_lane_len : n;
     const int topk = sel.indices.shape(1);
@@ -746,8 +760,17 @@ inline Array moe_forward_routed(const Array& x,
         auto u = decode_expert(weights, x_sorted_w3, ids, ep + ".w3", true);
         auto w_sorted = mx::take(mx::reshape(sorted_w, {-1}), order, 0);
         auto weighted_act = rotate_down(swiglu_clamped_weighted_bf16_gpu(g, u, w_sorted, cfg.swiglu_limit));
+        if (tap) {
+            tap->weighted_act = mx::reshape(weighted_act, {n * topk, weighted_act.shape(-1)});
+            tap->expert_ids = ids;
+            if (tap->pass_a_only) {
+                return x;
+            }
+        }
         auto down_sorted = decode_expert(weights, weighted_act, ids, ep + ".w2", true);
         down = mx::reshape(mx::take(mx::squeeze(down_sorted, 1), inv, 0), {n, topk, dim});
+    } else if (tap) {
+        throw std::invalid_argument("Hessian taps need the sorted prefill path");
     } else if (one_input && (fused = moe_fused::project_routed(x_w1, sorted_idx, sorted_w, weights, ep,
                                                                 cfg.swiglu_limit, down_rotation))) {
         down = std::move(*fused);
@@ -780,7 +803,8 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
                                                 const Weights& weights,
                                                 const std::string& lp,
                                                 const Config& cfg,
-                                                bool exact_lanes) {
+                                                bool exact_lanes,
+                                                HessianTap* tap = nullptr) {
     auto ffn_mix = hc_mixes(h, weights.get(lp + ".hc_ffn_fn"),
                             weights.get(lp + ".hc_ffn_scale"),
                             weights.get(lp + ".hc_ffn_base"), cfg, exact_lanes);
@@ -815,8 +839,15 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
         if (len > 0 && len < min_lane_len) min_lane_len = len;
     }
     if (min_lane_len == std::numeric_limits<int>::max()) min_lane_len = 0;
+    if (tap) {
+        tap->x_ffn = x_ffn;
+        tap->indices = combined.indices;
+    }
     auto ffn_out = moe_forward_routed(x_ffn, combined, weights, lp + ".ffn", cfg, exact_lanes,
-                                      min_lane_len);
+                                      min_lane_len, tap);
+    if (tap && tap->pass_a_only) {
+        return {h, ffn_mix.pre};
+    }
     auto h_next = hc_post(ffn_out, h, ffn_mix.post, ffn_mix.comb);
     if (auto* profile = decode_profile) profile->roots(DecodePhase::ffn_post, {h_next});
     return {h_next, ffn_mix.pre};
