@@ -19,45 +19,127 @@ pub(crate) use stream::{prompt_attachments, search_summary, turn_wall_ms, typed_
 pub(crate) use team::build_bento_agents;
 pub use team::build_member_peek;
 
+use serde_json::Value;
+
 use crate::state::ExecOverlay;
+use crate::stream::{ApprovalPreview, PreviewMark, PreviewRow};
 
 pub(crate) fn exec_command_str(exec: &ExecOverlay) -> Option<String> {
-    if exec.tool_name == "memory_write" {
-        let args = exec.record.final_args.as_ref().filter(|v| v.is_object()).unwrap_or(&exec.ui_details);
-        let file = args.get("file").and_then(|v| v.as_str()).unwrap_or("MEMORY.md");
-        if args.get("delete").and_then(|v| v.as_bool()).unwrap_or(false) {
-            return Some(format!("{file}\tdelete"));
-        }
-        if let Some(old) = args.get("old_text").and_then(|v| v.as_str()) {
-            let new = args.get("new_text").and_then(|v| v.as_str()).unwrap_or("");
-            let verb = if new.is_empty() { "remove" } else { "replace" };
-            let mut out = format!("{file}\t{verb}");
-            for line in old.split('\n') { out.push_str("\n\u{2212}"); out.push_str(line); }
-            if !new.is_empty() {
-                for line in new.split('\n') { out.push_str("\n+"); out.push_str(line); }
-            }
-            return Some(out);
-        }
-        if let Some(text) = args.get("content").and_then(|v| v.as_str()) {
-            if text.trim().is_empty() { return Some(format!("{file}\tclear")); }
-            let mut out = format!("{file}\trewrite");
-            for line in text.split('\n') { out.push_str("\n+"); out.push_str(line); }
-            return Some(out);
-        }
-        return Some(format!("{file}\trewrite"));
-    }
-    if let Some(cmd) = exec
-        .ui_details
-        .get("command")
-        .or_else(|| exec.ui_details.get("cmd"))
-        .and_then(|v| v.as_str())
-    {
+    if let Some(cmd) = exec.ui_details.get("command").or_else(|| exec.ui_details.get("cmd")).and_then(Value::as_str) {
         return Some(cmd.to_owned());
     }
-    if matches!(exec.tool_name.as_str(), "bash" | "shell" | "run_command") {
-        return Some(exec.tool_name.clone());
+    matches!(exec.tool_name.as_str(), "bash" | "shell" | "run_command").then(|| exec.tool_name.clone())
+}
+
+pub(crate) fn format_preview_path(raw: &str, workspace_root: Option<&str>) -> String {
+    if raw.is_empty() || raw.starts_with("~/") || raw == "~" {
+        return raw.to_owned();
     }
-    None
+    let ws = workspace_root.map(|w| w.trim_end_matches('/')).filter(|w| !w.is_empty());
+    if raw.starts_with('/') {
+        if let Some(rel) = ws.and_then(|w| raw.strip_prefix(w)).and_then(|r| r.strip_prefix('/')) {
+            return rel.to_owned();
+        }
+        return crate::state::abbreviate_home(raw, None);
+    }
+    if raw.starts_with("..") && let Some(ws) = ws.filter(|w| w.starts_with('/')) {
+        let mut parts: Vec<&str> = ws.split('/').filter(|p| !p.is_empty()).collect();
+        for seg in raw.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => { parts.pop(); }
+                other => parts.push(other),
+            }
+        }
+        return crate::state::abbreviate_home(&format!("/{}", parts.join("/")), None);
+    }
+    raw.strip_prefix("./").unwrap_or(raw).to_owned()
+}
+
+fn diff_rows(old: &str, new: &str) -> Vec<PreviewRow> {
+    let mut rows: Vec<PreviewRow> = old
+        .split('\n')
+        .map(|l| PreviewRow::Line { mark: Some(PreviewMark::Remove), text: l.to_owned() })
+        .collect();
+    if !new.is_empty() {
+        rows.extend(new.split('\n').map(|l| PreviewRow::Line { mark: Some(PreviewMark::Add), text: l.to_owned() }));
+    }
+    rows
+}
+
+fn add_rows(text: &str) -> Vec<PreviewRow> {
+    text.split('\n').map(|l| PreviewRow::Line { mark: Some(PreviewMark::Add), text: l.to_owned() }).collect()
+}
+
+pub(crate) fn build_approval_preview(tool: &str, args: &Value, workspace_root: Option<&str>) -> ApprovalPreview {
+    const CAP: usize = 24;
+    let get_str = |k1: &str, k2: &str| args.get(k1).or_else(|| args.get(k2)).and_then(Value::as_str);
+    match tool {
+        "bash" | "job_start" => {
+            let rows = match get_str("command", "cmd") {
+                Some(cmd) => cmd.split('\n').map(|l| PreviewRow::Line { mark: None, text: l.to_owned() }).collect(),
+                None => vec![PreviewRow::Note("no arguments".to_owned())],
+            };
+            ApprovalPreview { head: None, rows, cap: Some(CAP) }
+        }
+        "edit" => {
+            let path = format_preview_path(get_str("path", "file").unwrap_or(""), workspace_root);
+            let old = get_str("old", "old_text").unwrap_or("");
+            let new = get_str("new", "new_text").unwrap_or("");
+            let verb = if new.is_empty() { "remove" } else { "replace" };
+            ApprovalPreview { head: Some((path, verb.to_owned())), rows: diff_rows(old, new), cap: Some(CAP) }
+        }
+        "write" => {
+            let path = format_preview_path(get_str("path", "file").unwrap_or(""), workspace_root);
+            let content = args.get("content").and_then(Value::as_str).unwrap_or("");
+            let (verb, rows) = if content.is_empty() { ("clear", Vec::new()) } else { ("rewrite", add_rows(content)) };
+            ApprovalPreview { head: Some((path, verb.to_owned())), rows, cap: Some(CAP) }
+        }
+        "memory_write" => {
+            let file = args.get("file").and_then(Value::as_str).unwrap_or("MEMORY.md").to_owned();
+            if args.get("delete").and_then(Value::as_bool).unwrap_or(false) {
+                return ApprovalPreview { head: Some((file, "delete".to_owned())), rows: Vec::new(), cap: None };
+            }
+            if let Some(old) = args.get("old_text").and_then(Value::as_str) {
+                let new = args.get("new_text").and_then(Value::as_str).unwrap_or("");
+                let verb = if new.is_empty() { "remove" } else { "replace" };
+                return ApprovalPreview { head: Some((file, verb.to_owned())), rows: diff_rows(old, new), cap: None };
+            }
+            if let Some(text) = args.get("content").and_then(Value::as_str) {
+                if text.trim().is_empty() {
+                    return ApprovalPreview { head: Some((file, "clear".to_owned())), rows: Vec::new(), cap: None };
+                }
+                return ApprovalPreview { head: Some((file, "rewrite".to_owned())), rows: add_rows(text), cap: None };
+            }
+            ApprovalPreview { head: Some((file, "rewrite".to_owned())), rows: Vec::new(), cap: None }
+        }
+        _ => {
+            let rows = match args.as_object() {
+                Some(map) if !map.is_empty() => map.iter().map(|(k, v)| PreviewRow::Field {
+                    key: k.clone(),
+                    value: match v {
+                        Value::String(s) if s.is_empty() => "\"\"".to_owned(),
+                        Value::String(s) => s.clone(),
+                        Value::Null => "null".to_owned(),
+                        Value::Bool(b) => b.to_string(),
+                        Value::Number(n) => n.to_string(),
+                        Value::Array(_) | Value::Object(_) => serde_json::to_string(v).unwrap_or_default(),
+                    },
+                }).collect(),
+                _ => vec![PreviewRow::Note("no arguments".to_owned())],
+            };
+            ApprovalPreview { head: None, rows, cap: Some(CAP) }
+        }
+    }
+}
+
+pub(crate) fn show_step_request_preview(tool: &str) -> bool {
+    tool == "memory_write" || !matches!(
+        tool,
+        "bash" | "job_start" | "job_wait" | "job_stop" | "job_list" | "edit" | "write" | "read"
+            | "glob" | "grep" | "memory_read" | "ask_user" | "update_plan" | "history"
+            | "send" | "start_member" | "retire_member" | "member_diff" | "wait_for" | "set_title"
+    )
 }
 
 pub(super) fn exec_changed_path(exec: &ExecOverlay) -> Option<String> {

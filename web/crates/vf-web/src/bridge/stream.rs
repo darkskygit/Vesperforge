@@ -12,7 +12,7 @@ use crate::stream::{
 };
 
 use super::changes::edit_counts;
-use super::{exec_changed_path, exec_command_str};
+use super::{build_approval_preview, exec_changed_path, exec_command_str, show_step_request_preview};
 
 /// The `Implement` turn's prompt node, which the stream draws as the plan row instead.
 fn plan_implement(node: &vf_harness_proto::tree::Node) -> bool {
@@ -549,8 +549,17 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, wall_ms:
             changed: None,
             approved_by_rule: None,
             policy_blocked: false,
+            request_preview: None,
         });
     };
+    let workspace_root = state.session.as_ref().map(|s| s.workspace_root.as_str());
+    let effective_args = exec
+        .record
+        .final_args
+        .as_ref()
+        .filter(|v| !v.is_null())
+        .or(meta_args)
+        .unwrap_or(&exec.ui_details);
     if let Some(approval) = &exec.pending_approval {
         // A call of this branch is the agent's own. Only a call from another branch is a subtask's.
         let active = state.active_branch_id().unwrap_or("main");
@@ -562,19 +571,14 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, wall_ms:
                 || exec.tool_name.clone(),
                 |s| format!("subtask {}", s.addr.branch),
             );
-        let cmd = exec_command_str(exec).unwrap_or_else(|| {
-            exec.record
-                .final_args
-                .as_ref()
-                .map_or_else(|| exec.tool_name.clone(), ToString::to_string)
-        });
+        let preview = build_approval_preview(&exec.tool_name, effective_args, workspace_root);
         return TurnBlock::Card(StreamCard::Approval {
             approval_id: format!("{}:{}", approval.call_node_id, approval.fingerprint),
             who,
             scope_tags: std::iter::once(exec.tool_name.clone())
                 .chain(state.approval_scope_tags.get(&node.id).into_iter().flatten().cloned())
                 .collect(),
-            command: cmd,
+            preview,
             armed: true,
             session_rule: exec.session_rule.clone(),
         });
@@ -631,6 +635,8 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, wall_ms:
     } else {
         exec.duration_ms
     };
+    let request_preview = show_step_request_preview(&exec.tool_name)
+        .then(|| build_approval_preview(&exec.tool_name, effective_args, workspace_root));
     TurnBlock::Tool(ToolStep {
         node_id: node.id,
         tool: exec.tool_name.clone(),
@@ -647,6 +653,7 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, wall_ms:
         changed,
         approved_by_rule: exec.approved_by_rule.clone(),
         policy_blocked,
+        request_preview,
     })
 }
 

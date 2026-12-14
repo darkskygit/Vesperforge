@@ -351,6 +351,7 @@ fn tool(node_id: i64, tool: &str, summary: &str, ms: u64, changed: Option<(&str,
             added,
             removed,
         }),
+        request_preview: None,
     })
 }
 
@@ -1398,7 +1399,7 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                     approval_id: "appr-1".to_owned(),
                     who: "bash".to_owned(),
                     scope_tags: vec!["bash".to_owned()],
-                    command: "cargo test -p vf-web".to_owned(),
+                    preview: crate::stream::ApprovalPreview::command("cargo test -p vf-web"),
                     armed: true,
                     session_rule: split.then(|| vf_harness_proto::events::SessionRuleView {
                         id: "cmd:cargo test".to_owned(),
@@ -1461,6 +1462,7 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                         changed: None,
                         approved_by_rule: Some("cargo test".to_owned()),
                         policy_blocked: false,
+                        request_preview: None,
                     }),
                 );
             }
@@ -2255,6 +2257,7 @@ fn load_plan_and_ask_demo(name: &str) -> Option<DemoOverride> {
                 changed: None,
                 approved_by_rule: None,
                 policy_blocked: true,
+                request_preview: None,
             });
             let blocked_bash = TurnBlock::Tool(ToolStep {
                 node_id: 12,
@@ -2266,6 +2269,7 @@ fn load_plan_and_ask_demo(name: &str) -> Option<DemoOverride> {
                 changed: None,
                 approved_by_rule: None,
                 policy_blocked: true,
+                request_preview: None,
             });
             let t = mk_turn(
                 1,

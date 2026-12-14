@@ -1873,6 +1873,9 @@ impl VfWebApp {
                     model: payload.to_owned(),
                 });
             }
+            "approval:expand_preview" => {
+                self.fold.expanded_previews.insert(payload.to_owned());
+            }
             "approval:allow_once" => {
                 self.fold.split_menu_for = None;
                 return self.handle_hit_action("exec:approve", payload, intents);

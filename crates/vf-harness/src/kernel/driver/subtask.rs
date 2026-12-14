@@ -237,7 +237,7 @@ pub(in crate::kernel) fn approvals(
     let sql = format!("{LINKS}, waiting(id) AS (
         SELECT id FROM run WHERE session_id = ?1 AND branch_id = ?2 AND status IN ('running', 'parked')
         UNION ALL SELECT child FROM links JOIN waiting ON parent = id
-    ) SELECT e.call_node_id, e.approval_fp, e.run_id, n.meta_json, e.final_args_json, r.branch_id
+    ) SELECT e.call_node_id, e.approval_fp, e.run_id, n.meta_json, e.final_args_json, r.branch_id, e.class
       FROM waiting w JOIN exec e ON e.run_id = w.id JOIN node n ON n.id = e.call_node_id
       JOIN run r ON r.id = e.run_id
       WHERE e.state = 'awaiting' AND NOT {question} ORDER BY e.call_node_id",
@@ -255,12 +255,16 @@ pub(in crate::kernel) fn approvals(
             fingerprint: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
         };
         let tool = json(3)?["tool"].as_str().unwrap_or_default().to_owned();
-        Ok((approval, row.get(2)?, tool, json(4)?, row.get(5)?))
+        let class = row
+            .get::<_, Option<String>>(6)?
+            .as_deref()
+            .and_then(super::parse_exec_class);
+        Ok((approval, row.get(2)?, tool, json(4)?, row.get(5)?, class))
     })?;
     let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter()
         .map(
-            |(approval, run_id, tool, args, branch)| -> Result<_, KernelError> {
+            |(approval, run_id, tool, args, branch, class)| -> Result<_, KernelError> {
                 let scope_tags = if tool == crate::builtin::job_tools::JOB_START {
                     vec!["background".to_owned()]
                 } else {
@@ -280,6 +284,7 @@ pub(in crate::kernel) fn approvals(
                     },
                     session_rule: None,
                     scope_tags,
+                    class,
                 })
             },
         )

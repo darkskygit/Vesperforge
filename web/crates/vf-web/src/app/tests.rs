@@ -7852,16 +7852,24 @@ fn memory_slash_command_icons_approval_preview_and_changes_isolation() {
         },
     });
     assert_eq!(
-        crate::bridge::exec_command_str(app.state.execs.get(&11).unwrap()).as_deref(),
-        Some("MEMORY.md\trewrite\n+Prefer\n+  nextest\n+for tests.")
+        crate::bridge::build_approval_preview("memory_write", &json!({ "file": "MEMORY.md", "content": "Prefer\n  nextest\nfor tests." }), None),
+        crate::stream::ApprovalPreview {
+            head: Some(("MEMORY.md".to_owned(), "rewrite".to_owned())),
+            rows: vec![
+                crate::stream::PreviewRow::Line { mark: Some(crate::stream::PreviewMark::Add), text: "Prefer".to_owned() },
+                crate::stream::PreviewRow::Line { mark: Some(crate::stream::PreviewMark::Add), text: "  nextest".to_owned() },
+                crate::stream::PreviewRow::Line { mark: Some(crate::stream::PreviewMark::Add), text: "for tests.".to_owned() },
+            ],
+            cap: None,
+        }
     );
     assert_eq!(
-        crate::bridge::exec_command_str(app.state.execs.get(&12).unwrap()).as_deref(),
-        Some("build.md\tdelete")
+        crate::bridge::build_approval_preview("memory_write", &json!({ "file": "build.md", "delete": true }), None),
+        crate::stream::ApprovalPreview { head: Some(("build.md".to_owned(), "delete".to_owned())), rows: Vec::new(), cap: None }
     );
     assert_eq!(
-        crate::bridge::exec_command_str(app.state.execs.get(&13).unwrap()).as_deref(),
-        Some("MEMORY.md\tclear")
+        crate::bridge::build_approval_preview("memory_write", &json!({ "file": "MEMORY.md", "content": "   " }), None),
+        crate::stream::ApprovalPreview { head: Some(("MEMORY.md".to_owned(), "clear".to_owned())), rows: Vec::new(), cap: None }
     );
     assert!(crate::bridge::build_changes(&app.state).1.is_empty());
 }
@@ -7972,6 +7980,9 @@ fn memory_write_approval_card_renders_full_wrapped_text_without_truncation() {
     };
     assert!(find_text(&f_write, "rewrite").is_some() && find_text(&f_remove, "remove").is_some());
     assert!(find_text(&f_write, "- item").is_some() && find_text(&f_remove, "- item").is_some());
+    let pal = crate::tokens::Palette2026::for_mode(ThemeMode::Light);
+    assert_eq!(find_text(&f_write, "rewrite"), Some(pal.fg2.to_css()), "verb must use pal.fg2");
+    assert!(!f_write.scene.hit_regions.iter().any(|h| h.action == "approval:split_menu"), "memory_write must never show split menu");
     let add_color = find_text(&f_write, "+").expect("rewrite must draw + gutter marker");
     let del_color = find_text(&f_remove, "\u{2212}").expect("remove must draw Unicode minus gutter marker");
     assert_ne!(add_color, del_color, "add and delete gutter markers must use distinct colors");
@@ -8162,4 +8173,219 @@ fn file_edits_count_as_changes_only_after_they_finish() {
         let (summary, _) = crate::bridge::build_changes(&app.state);
         assert_eq!((summary.files, summary.added, summary.removed), expected, "{status:?}");
     }
+}
+
+#[test]
+fn universal_approval_card_renders_all_classes_expand_narrow_hits_and_step_request() {
+    let setup_app = |tool: &str, args: serde_json::Value, session_rule: Option<vf_harness_proto::events::SessionRuleView>, ws: Option<&str>| {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.set_reduced_motion(true);
+        app.load_path_snapshot(PathSnapshot {
+            archived: false,
+            title: String::new(),
+            addr: vf_harness_proto::tree::SessionAddr { session: "s1".to_owned(), branch: "main".to_owned() },
+            head: Some(20),
+            rev: 1,
+            view_revision: 1,
+            last_seq: 1,
+            nodes: vec![
+                vf_harness_proto::tree::Node {
+                    id: 1, session_uid: "s1".to_owned(), parent_id: None, kind: vf_harness_proto::tree::NodeKind::User,
+                    gen_id: None, call_node_id: None, call_id: None,
+                    body: "Run tool".to_owned(), body_bytes: Some(8), body_truncated: false, meta: None, blobs: Vec::new(), created_ms: 1,
+                },
+                vf_harness_proto::tree::Node {
+                    id: 20, session_uid: "s1".to_owned(), parent_id: Some(1), kind: vf_harness_proto::tree::NodeKind::ToolCall,
+                    gen_id: Some(1), call_node_id: None, call_id: Some("c1".to_owned()),
+                    body: String::new(), body_bytes: Some(0), body_truncated: false,
+                    meta: Some(json!({ "tool": tool, "args": args })),
+                    blobs: Vec::new(), created_ms: 2,
+                },
+            ],
+            run: None, failure: None, approvals: Vec::new(), session_rules: Vec::new(),
+            wait_for: Vec::new(), plan: None, questions: Vec::new(), plugins: Vec::new(),
+            branches: Vec::new(), stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
+            file_rollback_files: Vec::new(), usage: None, permissions: None, models: Vec::new(),
+            wired_limit_bytes: None, selection: None, context: None, can_sign_out: false,
+            workspace: ws.map(str::to_owned), member: None, jobs: Vec::new(), review: None, turn_summaries: Vec::new(),
+        });
+        app.state.apply_server_event(ServerEventEnvelope {
+            seq: 2,
+            event: vf_harness_proto::events::ServerEvent::ApprovalRequested {
+                session_uid: "s1".to_owned(), branch_id: "main".to_owned(), run_id: 1,
+                approval: ApprovalId { call_node_id: 20, fingerprint: "fp20".to_owned() },
+                tool: tool.to_owned(), args, principal: "root:1".to_owned(),
+                session_rule, scope_tags: Vec::new(),
+            },
+        });
+        app
+    };
+    fn mono_joined<'a>(frame: &'a crate::app::RenderedAppFrame, tool: &str) -> Vec<&'a str> {
+        frame.scene.commands.iter().filter_map(|cmd| match cmd {
+            vf_gpui::scene::DrawCommand::Text { text, mono: true, .. }
+                if text != tool && !text.contains("Enter") && !text.contains("↵") && !text.contains("Ctrl+") && !text.contains("⌘") => Some(text.as_str()),
+            _ => None,
+        }).collect()
+    }
+
+    // 1. Long bash single line (>300 chars) renders completely without ellipsis.
+    let long_cmd = format!("cargo test {}", (0..32).map(|i| format!("case{i:02}_check")).collect::<Vec<_>>().join(" "));
+    assert!(long_cmd.len() > 300);
+    let mut app = setup_app("bash", json!({ "command": long_cmd }), None, Some("/Users/lin/Source/app"));
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    let joined = mono_joined(&frame, "bash").join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(joined.contains(&long_cmd), "long bash command truncated: {joined}");
+    assert!(!joined.contains('\u{2026}'), "must not use ellipsis");
+
+    // 2. Edit outside workspace abbreviates home and draws replace verb in fg2.
+    let mut app = setup_app(
+        "edit",
+        json!({ "path": "/Users/lin/.config/app.toml", "old": "old_a\nold_b", "new": "new_a\nnew_b" }),
+        None,
+        Some("/Users/lin/Source/app"),
+    );
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    let texts = mono_joined(&frame, "edit");
+    assert!(texts.contains(&"~/.config/app.toml"), "{texts:?}");
+    assert!(texts.contains(&"replace"), "{texts:?}");
+    assert!(texts.contains(&"old_a") && texts.contains(&"new_b"), "{texts:?}");
+
+    // 3. Write with 40 lines caps at 24 + `16 more lines`, and clicking expand reveals all 40 lines.
+    let forty = (1..=40).map(|i| format!("line_{i:02}_payload")).collect::<Vec<_>>().join("\n");
+    let mut app = setup_app("write", json!({ "path": "src/out.txt", "content": forty }), None, Some("/Users/lin/Source/app"));
+    let collapsed = app.render_frame(1440.0, 900.0, 1.0);
+    let c_texts = mono_joined(&collapsed, "write");
+    assert!(c_texts.contains(&"16 more lines"), "expected 16 more lines in {c_texts:?}");
+    assert!(!c_texts.contains(&"line_40_payload"));
+    let expand_hit = collapsed.scene.hit_regions.iter().find(|h| h.action == "approval:expand_preview").expect("expand hit");
+    let mut intents = Vec::new();
+    app.handle_hit_action("approval:expand_preview", &expand_hit.payload, &mut intents);
+    let expanded = app.render_frame(1440.0, 900.0, 1.0);
+    let e_texts = mono_joined(&expanded, "write");
+    assert!(!e_texts.contains(&"16 more lines"));
+    assert!(e_texts.contains(&"line_40_payload"), "expanded write missing line 40: {e_texts:?}");
+
+    // 4. MCP tool with multi-field args + session rule dropdown + 390 narrow 44px button hit heights.
+    let mcp_rule = vf_harness_proto::events::SessionRuleView {
+        id: "mcp:mcp__docs__search".to_owned(),
+        kind: vf_harness_proto::events::SessionRuleKind::Command,
+        label: "mcp__docs__search".to_owned(),
+    };
+    let mut app = setup_app(
+        "mcp__docs__search",
+        json!({ "query": "line one\nline two", "limit": 10, "draft": false, "filter": {"tag": "api"} }),
+        Some(mcp_rule),
+        Some("/Users/lin/Source/app"),
+    );
+    app.composer.set_draft_text("s1", "main", "adjust filter".to_owned());
+    let narrow_frame = app.render_frame(390.0, 844.0, 1.0);
+    for act in ["approval:allow_once", "approval:split_menu", "approval:deny", "approval:deny_and_steer"] {
+        let hit = narrow_frame.scene.hit_regions.iter().find(|h| h.action == act).unwrap_or_else(|| panic!("missing {act}"));
+        assert!(hit.rect.h >= 44.0, "{act} narrow hit height {} < 44.0", hit.rect.h);
+    }
+    let m_texts = mono_joined(&narrow_frame, "mcp__docs__search");
+    assert!(m_texts.contains(&"query") && m_texts.contains(&"line one") && m_texts.contains(&"line two"), "{m_texts:?}");
+    assert!(m_texts.contains(&"10") && m_texts.contains(&"false"), "{m_texts:?}");
+    let mut intents = Vec::new();
+    app.handle_hit_action("approval:split_menu", "20:fp20", &mut intents);
+    let menu_frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(menu_frame.scene.commands.iter().any(|c| matches!(c, vf_gpui::scene::DrawCommand::Text { text, .. } if text == "mcp__docs__search")));
+
+    // 5. MCP tool with no arguments shows `no arguments`.
+    let mut app_empty = setup_app("mcp__docs__ping", json!({}), None, Some("/Users/lin/Source/app"));
+    let empty_frame = app_empty.render_frame(1440.0, 900.0, 1.0);
+    assert!(mono_joined(&empty_frame, "mcp__docs__ping").contains(&"no arguments"));
+
+    // 6. Approved MCP step expanded in stream shows structured request preview above result.
+    app.state.apply_server_event(ServerEventEnvelope {
+        seq: 3,
+        event: vf_harness_proto::events::ServerEvent::ToolCallUpdated {
+            session_uid: "s1".to_owned(), branch_id: "main".to_owned(), run_id: 1,
+            call_node_id: 20, tool: "mcp__docs__search".to_owned(), status: vf_harness_proto::tree::ExecStatus::Done,
+        },
+    });
+    if let Some(exec) = app.state.execs.get_mut(&20) {
+        exec.pending_approval = None;
+        exec.raw_output = "found 3 docs".to_owned();
+    }
+    app.fold.steps.insert(20);
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    app.now_ms += 1_000;
+    let step_frame = app.render_frame(1440.0, 900.0, 1.0);
+    let step_texts = mono_joined(&step_frame, "mcp__docs__search");
+    assert!(step_texts.contains(&"query") && step_texts.contains(&"line one"), "expanded step missing request preview: {step_texts:?}");
+    assert!(step_texts.iter().any(|t| t.contains("found 3 docs")), "expanded step missing result: {step_texts:?}");
+
+    // 7. Built-in core tools omit request_preview while memory_write and external tools keep it.
+    for core_tool in ["update_plan", "history", "send", "member_diff", "job_list", "wait_for", "start_member", "retire_member"] {
+        assert!(!crate::bridge::show_step_request_preview(core_tool), "{core_tool} must not show request_preview");
+    }
+    assert!(crate::bridge::show_step_request_preview("memory_write"));
+    assert!(crate::bridge::show_step_request_preview("mcp__docs__search"));
+
+    // 8. Canvas selection copy keeps single-line bash intact and inserts spaces between columns.
+    let mut app_sel_bash = setup_app("bash", json!({ "command": long_cmd }), None, Some("/Users/lin/Source/app"));
+    let _ = app_sel_bash.render_frame(1440.0, 900.0, 1.0);
+    app_sel_bash.selection.select_all();
+    let copied_bash = app_sel_bash.selection.selected_text();
+    assert!(copied_bash.contains(&long_cmd), "copied bash had spurious line breaks: {copied_bash:?}");
+
+    let mut app_sel_edit = setup_app("edit", json!({ "path": "/Users/lin/.config/app.toml", "old": "old_a", "new": "new_a" }), None, Some("/Users/lin/Source/app"));
+    let _ = app_sel_edit.render_frame(1440.0, 900.0, 1.0);
+    app_sel_edit.selection.select_all();
+    let copied_edit = app_sel_edit.selection.selected_text();
+    assert!(copied_edit.contains("~/.config/app.toml  replace"), "copied edit missing head/verb gap: {copied_edit:?}");
+    assert!(copied_edit.contains("\u{2212} old_a") && copied_edit.contains("+ new_a"), "copied edit missing marker gap: {copied_edit:?}");
+
+    let mut app_sel_mcp = setup_app("mcp__docs__search", json!({ "query": "line one" }), None, Some("/Users/lin/Source/app"));
+    let _ = app_sel_mcp.render_frame(1440.0, 900.0, 1.0);
+    app_sel_mcp.selection.select_all();
+    let copied_mcp = app_sel_mcp.selection.selected_text();
+    assert!(copied_mcp.contains("query  line one"), "copied mcp missing key/value gap: {copied_mcp:?}");
+
+    // 9. MCP split dropdown uses Plugins icon, stays inside 390 viewport, hides keycap and wraps full name.
+    let long_mcp = "mcp__enterprise_docs_server__search_indexed_knowledge_base";
+    let long_rule = vf_harness_proto::events::SessionRuleView {
+        id: format!("mcp:{long_mcp}"),
+        kind: vf_harness_proto::events::SessionRuleKind::Command,
+        label: long_mcp.to_owned(),
+    };
+    let mut app_narrow_mcp = setup_app(long_mcp, json!({ "q": "test" }), Some(long_rule), Some("/Users/lin/Source/app"));
+    let mut intents = Vec::new();
+    app_narrow_mcp.handle_hit_action("approval:split_menu", "20:fp20", &mut intents);
+    let f_narrow_menu = app_narrow_mcp.render_frame(390.0, 844.0, 1.0);
+    let bg_hit = f_narrow_menu.scene.hit_regions.iter().find(|h| h.action == "approval:split_menu_bg").expect("split menu bg");
+    assert!(bg_hit.rect.x >= 0.0 && bg_hit.rect.right() <= 390.0, "narrow split menu overflowed: {:?}", bg_hit.rect);
+    assert!(f_narrow_menu.scene.overlay.iter().any(|c| matches!(c, vf_gpui::scene::DrawCommand::Icon { id: vf_gpui::scene::IconId::Plugins, .. })), "MCP rule must use Plugins icon");
+    let overlay_mono: Vec<&str> = f_narrow_menu.scene.overlay.iter().filter_map(|c| match c {
+        vf_gpui::scene::DrawCommand::Text { text, mono: true, .. } => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    assert!(!overlay_mono.iter().any(|t| t.contains("Shift") || t.contains('\u{2026}')), "narrow menu must hide keycap and not truncate: {overlay_mono:?}");
+    assert_eq!(overlay_mono.join(""), long_mcp, "narrow menu must wrap full MCP tool name: {overlay_mono:?}");
+
+    // 10. Narrow `N more lines` hit height stays at least 44 px.
+    let mut app_narrow_write = setup_app("write", json!({ "path": "src/out.txt", "content": forty }), None, Some("/Users/lin/Source/app"));
+    let f_narrow_write = app_narrow_write.render_frame(390.0, 844.0, 1.0);
+    let more_hit = f_narrow_write.scene.hit_regions.iter().find(|h| h.action == "approval:expand_preview").expect("expand hit");
+    assert!(more_hit.rect.h >= 44.0, "narrow more-lines hit height {} < 44.0", more_hit.rect.h);
+
+    // 11. Empty write uses the `clear` verb.
+    let empty_write = crate::bridge::build_approval_preview("write", &json!({ "path": "src/empty.txt", "content": "" }), None);
+    assert_eq!(empty_write.head, Some(("src/empty.txt".to_owned(), "clear".to_owned())));
+
+    // 12. Narrow 40-char tool header wraps full name without ellipsis and hides the duplicate tool tag.
+    let medium_mcp = "mcp__github_enterprise__create_pull_item";
+    assert_eq!(medium_mcp.len(), 40);
+    let mut app_hdr = setup_app(medium_mcp, json!({ "title": "fix" }), None, Some("/Users/lin/Source/app"));
+    let f_hdr = app_hdr.render_frame(390.0, 844.0, 1.0);
+    let title_parts: Vec<&str> = f_hdr.scene.commands.iter().filter_map(|c| match c {
+        vf_gpui::scene::DrawCommand::Text { text, mono: false, weight: 500, .. }
+            if text != "Allow once" && text != "Send" && text != "Run tool" => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    assert!(!title_parts.iter().any(|t| t.contains('\u{2026}')), "header title must not use ellipsis: {title_parts:?}");
+    let title_joined = title_parts.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(title_joined, format!("{medium_mcp} wants to run"), "header title must show full tool name: {title_parts:?}");
+    assert!(!f_hdr.scene.commands.iter().any(|c| matches!(c, vf_gpui::scene::DrawCommand::Text { text, mono: true, .. } if text == medium_mcp)), "duplicate tool tag must be hidden when header wraps");
 }

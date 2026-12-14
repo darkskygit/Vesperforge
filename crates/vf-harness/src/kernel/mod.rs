@@ -310,6 +310,8 @@ pub struct ApprovalView {
     pub session_rule: Option<vf_harness_proto::events::SessionRuleView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scope_tags: Vec<String>,
+    #[serde(skip)]
+    pub(crate) class: Option<vf_harness_proto::tree::ExecClass>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

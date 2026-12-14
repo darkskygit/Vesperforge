@@ -159,6 +159,40 @@ pub enum ToolStatus {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewMark {
+    Add,
+    Remove,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreviewRow {
+    Line { mark: Option<PreviewMark>, text: String },
+    Field { key: String, value: String },
+    Note(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalPreview {
+    pub head: Option<(String, String)>,
+    pub rows: Vec<PreviewRow>,
+    pub cap: Option<usize>,
+}
+
+impl ApprovalPreview {
+    pub fn command(cmd: impl Into<String>) -> Self {
+        Self {
+            head: None,
+            rows: cmd
+                .into()
+                .split('\n')
+                .map(|line| PreviewRow::Line { mark: None, text: line.to_owned() })
+                .collect(),
+            cap: Some(24),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolStep {
     pub node_id: i64,
@@ -175,6 +209,8 @@ pub struct ToolStep {
     pub approved_by_rule: Option<String>,
     /// True when blocked by Plan mode (`ToolResult.meta["policy_blocked"] == "plan"`).
     pub policy_blocked: bool,
+    /// Structured request preview shown above the result when expanded (`memory_write` and MCP/plugins).
+    pub request_preview: Option<ApprovalPreview>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -236,7 +272,7 @@ pub enum StreamCard {
         approval_id: String,
         who: String,
         scope_tags: Vec<String>,
-        command: String,
+        preview: ApprovalPreview,
         armed: bool,
         session_rule: Option<vf_harness_proto::events::SessionRuleView>,
     },
@@ -266,6 +302,7 @@ pub struct DeferredSplitMenu {
     pub rect: Rect,
     pub approval_id: String,
     pub rule: vf_harness_proto::events::SessionRuleView,
+    pub narrow: bool,
 }
 
 /// Which rows of the stream the reader opened, and the motion of the stream. Kept in memory only.
@@ -306,6 +343,8 @@ pub struct StreamFold {
     current: BTreeMap<(i64, usize), (String, String, u64)>,
     /// Whether the Deck draft is currently non-empty (controls `Deny and steer`).
     pub has_draft: bool,
+    /// Expanded `N more lines` approval or step request previews, keyed by approval or step id.
+    pub expanded_previews: BTreeSet<String>,
     /// Currently open approval split-button dropdown (`approval_id`).
     pub split_menu_for: Option<String>,
     /// Top y of the Command Deck, used to flip the split menu upward when near the bottom.
@@ -357,6 +396,7 @@ impl Default for StreamFold {
             ask_card_bounds: BTreeMap::new(),
             current: BTreeMap::new(),
             has_draft: false,
+            expanded_previews: BTreeSet::new(),
             split_menu_for: None,
             split_menu_deck_top: 0.0,
             deferred_split_menu: None,
@@ -816,6 +856,7 @@ pub fn render_work_stream(
                             y = crate::prose::render(scene, pal, measurer, text, axis_x, y, prose_w, caret);
                         }
                         TurnBlock::Card(card) => {
+                            scene.set_selectable_owner(turn.node_id, (bi + 1) as u32);
                             if first_card_top.is_none()
                                 && !matches!(card, StreamCard::PlanRow(_) | StreamCard::AskRow(_))
                             {
@@ -1820,7 +1861,8 @@ fn render_step(
             } else {
                 0.0
             };
-            let expandable = step.changed.is_none() && (!step.output.is_empty() || !narration.is_empty());
+            let expandable = step.changed.is_none()
+                && (step.request_preview.is_some() || !step.output.is_empty() || !narration.is_empty());
             if collapse_t > 0.001 {
                 let h = 28.0 + (122.0 - 28.0) * collapse_t;
                 let _ = render_tool_row(scene, pal, measurer, step, x, y, w, opened, expandable, now_ms);
@@ -1839,11 +1881,22 @@ fn render_step(
                 };
                 if shown > 0.0 {
                     let top = y;
+                    let narrow = scene.viewport_width() < crate::tokens::NARROW_BREAKPOINT;
                     y = reveal_body(scene, stage, top, shown, opened, |scene| {
                         let mut y = render_narration(scene, pal, measurer, turn, narration, x, top, w);
-                        if !step.output.is_empty() {
+                        let has_body = step.request_preview.is_some() || !step.output.is_empty();
+                        if has_body {
                             scene.set_selectable_owner(turn.node_id, (idx + 1) as u32);
                             detail_key(scene, y, step.node_id);
+                        }
+                        if let Some(preview) = &step.request_preview {
+                            let expand_key = format!("step:{}", step.node_id);
+                            let expanded = fold.expanded_previews.contains(&expand_key);
+                            let box_w = w - 18.0 - key_size;
+                            let layout = layout_preview_box(pal, measurer, preview, box_w, narrow, expanded);
+                            y = render_preview_box(scene, pal, measurer, &layout, pal.well, x + 18.0, y + 2.0, box_w, &expand_key, narrow) + 6.0;
+                        }
+                        if !step.output.is_empty() {
                             let detail = format!("{}:{}", turn.node_id, step.node_id);
                             y = render_tool_output(scene, pal, measurer, &step.output, step.tool == "bash",
                                 x + 18.0, y, w - 18.0 - key_size, Some(&detail), key_size.max(20.0));
@@ -2591,55 +2644,58 @@ fn render_stream_card(
             approval_id,
             who,
             scope_tags,
-            command,
+            preview,
             armed,
             session_rule,
         } => {
             if let Some(cid) = approval_id.split(':').next() {
                 fold.approval_collapse.sync(&format!("approval:{cid}"), true, now_ms);
             }
-            let multiline = scope_tags.first().map(String::as_str) == Some("memory_write");
-            let gutter_w = if multiline { measurer.measure_width("+ ", mono_tm.size, true) } else { 0.0 };
-            let (hdr_file, hdr_verb, body_rows) = if multiline {
-                let mut lines = command.split('\n');
-                let first = lines.next().unwrap_or("");
-                let (f, v) = first.split_once('\t').unwrap_or((first, ""));
-                let body_w = (w - 48.0 - gutter_w).max(40.0);
-                let mut rows: Vec<(Option<(&'static str, vf_gpui::theme::Color)>, String)> = Vec::new();
-                for raw in lines {
-                    let (marker, body) = if let Some(rest) = raw.strip_prefix('+') {
-                        (Some(("+", pal.green)), rest)
-                    } else if let Some(rest) = raw.strip_prefix('\u{2212}') {
-                        (Some(("\u{2212}", pal.red)), rest)
-                    } else {
-                        (None, raw)
-                    };
-                    let wrapped = measurer.wrap_lines(body, body_w, mono_tm.size, true);
-                    if wrapped.is_empty() {
-                        rows.push((marker, String::new()));
-                    } else {
-                        for (i, seg) in wrapped.into_iter().enumerate() {
-                            rows.push((if i == 0 { marker } else { None }, seg));
-                        }
-                    }
-                }
-                (f, v, rows)
-            } else {
-                ("", "", Vec::new())
+            let expand_key = format!("approval:{approval_id}");
+            let expanded = fold.expanded_previews.contains(&expand_key);
+            let box_w = w - 26.0;
+            let layout = layout_preview_box(pal, measurer, preview, box_w, narrow, expanded);
+            let cmd_h = layout.height;
+            let title = format!("{who} wants to run");
+            let header_avail = (w - 48.0).max(60.0);
+            let tags_width = |tags: &[String]| -> f32 {
+                if tags.is_empty() { return 0.0; }
+                tags.iter().map(|t| measurer.measure_width(t, meta_tm.size, true) + 10.0).sum::<f32>()
+                    + (tags.len().saturating_sub(1) as f32) * 8.0
             };
-            let cmd_h = if multiline { ((1 + body_rows.len()) as f32 * mono_tm.line_height + 12.0).max(32.0) } else { 32.0 };
-            let card = Rect::new(x, y, w, 90.0 + cmd_h);
+            let title_single_w = measurer.measure_weighted(&title, ui_tm.size, false, FontWeight::Medium);
+            let all_tags_w = tags_width(scope_tags);
+            let fits_one_line = if all_tags_w == 0.0 {
+                title_single_w <= header_avail
+            } else {
+                title_single_w + 8.0 + all_tags_w <= header_avail
+            };
+            let visible_tags = if fits_one_line { scope_tags.as_slice() } else { scope_tags.get(1..).unwrap_or(&[]) };
+            let kept_tags_w = tags_width(visible_tags);
+            let title_lines = if fits_one_line {
+                vec![title]
+            } else {
+                let title_max_w = (header_avail - if kept_tags_w > 0.0 { kept_tags_w + 8.0 } else { 0.0 }).max(60.0);
+                let wrapped = measurer.wrap_lines(&title, title_max_w, ui_tm.size, false);
+                if wrapped.is_empty() { vec![title] } else { wrapped }
+            };
+            let header_h = (title_lines.len() as f32 * ui_tm.line_height + 10.0).max(30.0);
+            let btn_top_gap = if narrow { 14.0 } else { 10.0 };
+            let btn_bottom_pad = if narrow { 16.0 } else { 11.0 };
+            let card_h = 11.0 + header_h + cmd_h + btn_top_gap + 28.0 + btn_bottom_pad;
+            let card = Rect::new(x, y, w, card_h);
             scene.fill_rect(card, pal.amber_bg, R_CARD);
             scene.stroke_rect(card, pal.amber_line, 1.0, R_CARD, false);
 
             let hy = card.y + 11.0;
             scene.icon(IconId::Shield, Rect::new(card.x + 13.0, hy + 3.0, 16.0, 16.0), pal.amber, ICON_STROKE);
-            let title = format!("{who} wants to run");
-            scene.text(card.x + 37.0, hy + 2.0, &title, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
+            for (i, line) in title_lines.iter().enumerate() {
+                scene.text(card.x + 37.0, hy + 2.0 + i as f32 * ui_tm.line_height, line, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
+            }
 
-            // Scope tags on right
+            // Scope tags on right (first tag is hidden when single-line header overflows)
             let mut trx = card.right() - 11.0;
-            for tag in scope_tags.iter().rev() {
+            for tag in visible_tags.iter().rev() {
                 let tw = measurer.measure_width(tag, meta_tm.size, true) + 10.0;
                 let tr = Rect::new(trx - tw, hy + 2.0, tw, 18.0);
                 scene.fill_rect(tr, pal.sel, 4.0);
@@ -2647,30 +2703,14 @@ fn render_stream_card(
                 trx = tr.x - 8.0;
             }
 
-            // Command box
-            let cmd_box = Rect::new(card.x + 13.0, hy + 30.0, card.w - 26.0, cmd_h);
-            scene.fill_rect(cmd_box, pal.bg1, R_CHIP);
-            scene.stroke_rect(cmd_box, pal.line, 1.0, R_CHIP, false);
-            if multiline {
-                scene.text(cmd_box.x + 11.0, cmd_box.y + 6.0, hdr_file, pal.fg1, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
-                if !hdr_verb.is_empty() {
-                    let vx = cmd_box.x + 11.0 + measurer.measure_width(hdr_file, mono_tm.size, true) + measurer.measure_width("  ", mono_tm.size, true);
-                    scene.text(vx, cmd_box.y + 6.0, hdr_verb, pal.fg3, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
-                }
-                for (i, (marker, line)) in body_rows.iter().enumerate() {
-                    let ry = cmd_box.y + 6.0 + (i + 1) as f32 * mono_tm.line_height;
-                    if let Some((sym, col)) = marker {
-                        scene.text(cmd_box.x + 11.0, ry, *sym, *col, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
-                    }
-                    scene.text(cmd_box.x + 11.0 + gutter_w, ry, line, pal.fg1, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
-                }
-            } else {
-                let clipped_cmd = truncate_end(measurer, command, mono_tm.size, true, cmd_box.w - 22.0);
-                scene.text(cmd_box.x + 11.0, cmd_box.y + 6.0, clipped_cmd, pal.fg1, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, Some(cmd_box.w - 22.0));
-            }
+            // Structured preview box
+            let cmd_bottom = render_preview_box(
+                scene, pal, measurer, &layout, pal.bg1, card.x + 13.0, hy + header_h, box_w, &expand_key, narrow,
+            );
 
-            // Action buttons
-            let by = cmd_box.bottom() + 10.0;
+            // Action buttons (44 px vertical hit target on narrow screens, visual height stays 28 px)
+            let by = cmd_bottom + btn_top_gap;
+            let hit_btn = |r: Rect| if narrow { Rect::new(r.x, r.y - 8.0, r.w, 44.0) } else { r };
             let mut bx = card.x + 13.0;
             let allow_lbl = "Allow once";
             let allow_lbl_w = measurer.measure_weighted(allow_lbl, ui_tm.size, false, FontWeight::Medium);
@@ -2690,23 +2730,28 @@ fn render_stream_card(
                 scene.stroke_rect(kbd_r, white.faded(0.32), 1.0, 4.0, false);
                 scene.text(kbd_r.x + 5.0, by + 6.0, &allow_key, white.faded(0.85), meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
             }
-            hit_styled(scene, allow_r, "approval:allow_once", approval_id, HitHoverStyle::Solid { radius: R_CHIP });
+            hit_styled(scene, hit_btn(allow_r), "approval:allow_once", approval_id, HitHoverStyle::Solid { radius: R_CHIP });
 
             if let Some(rule) = session_rule {
                 let split_r = Rect::new(allow_r.right(), by, 24.0, 28.0);
                 scene.fill_rect(Rect::new(allow_r.right(), by, 1.0, 28.0), white.faded(0.32), 0.0);
                 scene.icon(IconId::ChevDown, Rect::new(split_r.x + 6.0, by + 8.0, 12.0, 12.0), white, ICON_STROKE);
-                hit_styled(scene, split_r, "approval:split_menu", approval_id, HitHoverStyle::Solid { radius: R_CHIP });
+                hit_styled(scene, hit_btn(split_r), "approval:split_menu", approval_id, HitHoverStyle::Solid { radius: R_CHIP });
 
                 if fold.split_menu_for.as_deref() == Some(approval_id.as_str()) {
                     let hdr_lbl = "Allow in this session";
                     let hdr_tm = TypeRole::Meta.metrics();
-                    let kbd2_w = measurer.measure_width(&keys.chord("Mod+Shift+Enter"), meta_tm.size, true) + 10.0;
+                    let vp_w = scene.viewport_width().max(240.0);
+                    let max_menu_w = (vp_w - 16.0).min(440.0).max(200.0);
+                    let kbd2_w = if narrow { 0.0 } else { measurer.measure_width(&keys.chord("Mod+Shift+Enter"), meta_tm.size, true) + 18.0 };
                     let hdr_w = measurer.measure_width(hdr_lbl, hdr_tm.size, false) + 24.0;
                     let rule_w = measurer.measure_width(&rule.label, mono_tm.size, true) + 52.0 + kbd2_w;
-                    let menu_w = hdr_w.max(rule_w).clamp(220.0, 380.0);
+                    let menu_w = hdr_w.max(rule_w).clamp(220.0_f32.min(max_menu_w), max_menu_w);
+                    let label_max_w = (menu_w - 46.0 - kbd2_w).max(60.0);
+                    let rule_lines = measurer.wrap_lines(&rule.label, label_max_w, mono_tm.size, true).len().max(1);
                     let row_h = 30.0;
-                    let menu_h = 8.0 + row_h * 2.0;
+                    let row1_h = (rule_lines as f32 * mono_tm.line_height + 10.0).max(row_h);
+                    let menu_h = 8.0 + row_h + row1_h;
                     let deck_top = if fold.split_menu_deck_top > 0.0 {
                         fold.split_menu_deck_top
                     } else {
@@ -2717,10 +2762,12 @@ fn render_stream_card(
                     } else {
                         by + 32.0
                     };
+                    let menu_x = allow_r.x.min((vp_w - 8.0 - menu_w).max(8.0));
                     fold.deferred_split_menu = Some(DeferredSplitMenu {
-                        rect: Rect::new(allow_r.x, menu_y, menu_w, menu_h),
+                        rect: Rect::new(menu_x, menu_y, menu_w, menu_h),
                         approval_id: approval_id.clone(),
                         rule: rule.clone(),
+                        narrow,
                     });
                 }
             }
@@ -2731,7 +2778,7 @@ fn render_stream_card(
             scene.fill_rect(deny_r, pal.raised, R_CHIP);
             scene.stroke_rect(deny_r, pal.line2, 1.0, R_CHIP, false);
             scene.text(deny_r.x + 11.0, by + 5.0, "Deny", pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-            hit(scene, deny_r, "approval:deny", approval_id);
+            hit(scene, hit_btn(deny_r), "approval:deny", approval_id);
             bx = deny_r.right() + 8.0;
 
             if fold.has_draft {
@@ -2741,7 +2788,7 @@ fn render_stream_card(
                 scene.fill_rect(ds_r, pal.raised, R_CHIP);
                 scene.stroke_rect(ds_r, pal.line2, 1.0, R_CHIP, false);
                 scene.text(ds_r.x + 11.0, by + 5.0, ds_lbl, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-                hit(scene, ds_r, "approval:deny_and_steer", approval_id);
+                hit(scene, hit_btn(ds_r), "approval:deny_and_steer", approval_id);
             }
 
             card.bottom()
@@ -2862,6 +2909,151 @@ fn render_stream_card(
     }
 }
 
+struct VisualPreviewRow {
+    left: Option<(String, vf_gpui::theme::Color, SpanBreak)>,
+    right: String,
+    right_offset: f32,
+    right_color: vf_gpui::theme::Color,
+    end_break: SpanBreak,
+}
+
+struct PreviewLayout {
+    head_lines: Vec<(String, SpanBreak)>,
+    head_verb: Option<(String, bool)>,
+    rows: Vec<VisualPreviewRow>,
+    hidden: usize,
+    height: f32,
+}
+
+fn wrap_segments(measurer: &dyn TextMeasurer, line: &str, first_w: f32, cont_w: f32, size: f32) -> Vec<(String, SpanBreak)> {
+    if line.is_empty() { return vec![(String::new(), SpanBreak::Line)]; }
+    let mut first_it = wrap_text_lines_with_breaks(measurer, line, first_w, size, true);
+    let Some((head, after)) = first_it.next() else { return vec![(String::new(), SpanBreak::Line)]; };
+    if first_it.next().is_none() {
+        return vec![(head.to_owned(), SpanBreak::Line)];
+    }
+    let mut out = vec![(head.to_owned(), SpanBreak::from_whitespace(after))];
+    let rest = &line[(head.len() + after.len()).min(line.len())..];
+    if !rest.is_empty() {
+        out.extend(wrap_text_lines_with_breaks(measurer, rest, cont_w, size, true)
+            .map(|(seg, ws)| (seg.to_owned(), SpanBreak::from_whitespace(ws))));
+    }
+    if let Some(last) = out.last_mut() { last.1 = SpanBreak::Line; }
+    out
+}
+
+fn layout_preview_box(pal: &Palette2026, measurer: &dyn TextMeasurer, preview: &ApprovalPreview, box_w: f32, narrow: bool, expanded: bool) -> PreviewLayout {
+    let mono_tm = TypeRole::Mono.metrics();
+    let inner_w = (box_w - 22.0).max(40.0);
+    let two_sp = measurer.measure_width("  ", mono_tm.size, true);
+    let gutter_w = measurer.measure_width("+ ", mono_tm.size, true);
+    let char_w = measurer.measure_width("M", mono_tm.size, true).max(1.0);
+    let (head_lines, head_verb) = if let Some((obj, verb)) = &preview.head {
+        let lines = wrap_segments(measurer, obj, inner_w, inner_w, mono_tm.size);
+        let v = (!verb.is_empty()).then(|| {
+            let last_w = measurer.measure_width(lines.last().map(|(s, _)| s.as_str()).unwrap_or(""), mono_tm.size, true);
+            (verb.clone(), last_w + two_sp + measurer.measure_width(verb, mono_tm.size, true) <= inner_w)
+        });
+        (lines, v)
+    } else {
+        (Vec::new(), None)
+    };
+    let max_key_chars = preview.rows.iter().filter_map(|r| match r { PreviewRow::Field { key, .. } => Some(key.chars().count()), _ => None }).max().unwrap_or(0).clamp(1, if narrow { 12 } else { 24 });
+    let key_col_w = (max_key_chars as f32 * char_w).min(inner_w * 0.45);
+    let val_offset = key_col_w + two_sp;
+    let (val_w, marked_w, cont_w) = ((inner_w - val_offset).max(40.0), (inner_w - gutter_w).max(40.0), (inner_w - two_sp).max(40.0));
+    let mut rows = Vec::new();
+    for row in &preview.rows {
+        match row {
+            PreviewRow::Line { mark: Some(m), text } => {
+                let (sym, col) = match m { PreviewMark::Add => ("+", pal.green), PreviewMark::Remove => ("\u{2212}", pal.red) };
+                for (i, (seg, brk)) in wrap_segments(measurer, text, marked_w, marked_w, mono_tm.size).into_iter().enumerate() {
+                    rows.push(VisualPreviewRow { left: (i == 0).then(|| (sym.to_owned(), col, SpanBreak::Space)), right: seg, right_offset: gutter_w, right_color: pal.fg1, end_break: brk });
+                }
+            }
+            PreviewRow::Line { mark: None, text } => {
+                for (i, (seg, brk)) in wrap_segments(measurer, text, inner_w, cont_w, mono_tm.size).into_iter().enumerate() {
+                    rows.push(VisualPreviewRow { left: None, right: seg, right_offset: if i == 0 { 0.0 } else { two_sp }, right_color: pal.fg1, end_break: brk });
+                }
+            }
+            PreviewRow::Field { key, value } => {
+                let k_lines = measurer.wrap_lines(key, key_col_w.max(char_w), mono_tm.size, true);
+                let k_lines = if k_lines.is_empty() { vec![String::new()] } else { k_lines };
+                let mut v_lines = Vec::new();
+                for raw in value.split('\n') {
+                    v_lines.extend(wrap_segments(measurer, raw, val_w, val_w, mono_tm.size));
+                }
+                for i in 0..k_lines.len().max(v_lines.len()) {
+                    let (v_seg, v_brk) = v_lines.get(i).cloned().unwrap_or_else(|| (String::new(), SpanBreak::Line));
+                    rows.push(VisualPreviewRow { left: k_lines.get(i).cloned().map(|k| (k, pal.fg2, SpanBreak::Whitespace("  ".to_owned()))), right: v_seg, right_offset: val_offset, right_color: pal.fg1, end_break: v_brk });
+                }
+            }
+            PreviewRow::Note(text) => {
+                for (seg, brk) in wrap_segments(measurer, text, inner_w, inner_w, mono_tm.size) {
+                    rows.push(VisualPreviewRow { left: None, right: seg, right_offset: 0.0, right_color: pal.fg2, end_break: brk });
+                }
+            }
+        }
+    }
+    let hidden = if expanded { 0 } else { preview.cap.map_or(0, |cap| rows.len().saturating_sub(cap)) };
+    let total = head_lines.len() + usize::from(matches!(head_verb, Some((_, false)))) + (rows.len() - hidden) + usize::from(hidden > 0);
+    PreviewLayout { head_lines, head_verb, rows, hidden, height: (total.max(1) as f32 * mono_tm.line_height + 12.0).max(32.0) }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_preview_box(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasurer, layout: &PreviewLayout, bg: vf_gpui::theme::Color, x: f32, y: f32, w: f32, expand_key: &str, narrow: bool) -> f32 {
+    let mono_tm = TypeRole::Mono.metrics();
+    let two_sp = measurer.measure_width("  ", mono_tm.size, true);
+    let box_r = Rect::new(x, y, w, layout.height);
+    scene.fill_rect(box_r, bg, R_CHIP);
+    scene.stroke_rect(box_r, pal.line, 1.0, R_CHIP, false);
+    let start = scene.selectable_len();
+    let mut ry = box_r.y + 6.0;
+    for (i, (line, brk)) in layout.head_lines.iter().enumerate() {
+        let ls = scene.selectable_len();
+        scene.selectable_text(Rect::new(box_r.x + 11.0, ry, 0.0, mono_tm.line_height), line, pal.fg1, measurer, mono_tm, FontWeight::Regular, false, None);
+        if i + 1 == layout.head_lines.len() && let Some((verb, true)) = &layout.head_verb {
+            scene.selectable_break(ls, SpanBreak::Whitespace("  ".to_owned()));
+            let vx = box_r.x + 11.0 + measurer.measure_width(line, mono_tm.size, true) + two_sp;
+            scene.selectable_text(Rect::new(vx, ry, 0.0, mono_tm.line_height), verb, pal.fg2, measurer, mono_tm, FontWeight::Regular, false, None);
+        }
+        scene.selectable_break(ls, brk.clone());
+        ry += mono_tm.line_height;
+    }
+    if let Some((verb, false)) = &layout.head_verb {
+        let ls = scene.selectable_len();
+        scene.selectable_text(Rect::new(box_r.x + 11.0, ry, 0.0, mono_tm.line_height), verb, pal.fg2, measurer, mono_tm, FontWeight::Regular, false, None);
+        scene.selectable_break(ls, SpanBreak::Line);
+        ry += mono_tm.line_height;
+    }
+    for row in &layout.rows[..layout.rows.len() - layout.hidden] {
+        let ls = scene.selectable_len();
+        if let Some((sym, col, sep)) = &row.left {
+            scene.selectable_text(Rect::new(box_r.x + 11.0, ry, 0.0, mono_tm.line_height), sym, *col, measurer, mono_tm, FontWeight::Regular, false, None);
+            if !row.right.is_empty() {
+                scene.selectable_break(ls, sep.clone());
+            }
+        }
+        if !row.right.is_empty() {
+            scene.selectable_text(Rect::new(box_r.x + 11.0 + row.right_offset, ry, 0.0, mono_tm.line_height), &row.right, row.right_color, measurer, mono_tm, FontWeight::Regular, false, None);
+        }
+        scene.selectable_break(ls, row.end_break.clone());
+        ry += mono_tm.line_height;
+    }
+    scene.selectable_break(start, SpanBreak::Block);
+    if layout.hidden > 0 {
+        let more_lbl = format!("{} more lines", layout.hidden);
+        scene.text(box_r.x + 11.0, ry, &more_lbl, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+        let more_r = if narrow {
+            Rect::new(box_r.x + 1.0, (ry + mono_tm.line_height - 44.0).max(box_r.y), box_r.w - 2.0, 44.0)
+        } else {
+            Rect::new(box_r.x + 1.0, ry, box_r.w - 2.0, mono_tm.line_height)
+        };
+        hit(scene, more_r, "approval:expand_preview", expand_key);
+    }
+    box_r.bottom()
+}
+
 /// Renders the deferred approval split-button dropdown on `LayerId::Overlay` after the Command Deck.
 pub fn render_deferred_split_menu(
     scene: &mut SceneBuilder,
@@ -2881,7 +3073,7 @@ pub fn render_deferred_split_menu(
     let hdr_tm = TypeRole::Meta.metrics();
     let hdr_lbl = "Allow in this session";
     let session_key = keys.chord("Mod+Shift+Enter");
-    let kbd2_w = measurer.measure_width(&session_key, meta_tm.size, true) + 10.0;
+    let kbd2_w = if menu.narrow { 0.0 } else { measurer.measure_width(&session_key, meta_tm.size, true) + 10.0 };
     let row_h = 30.0;
 
     let prev_layer = scene.layer();
@@ -2903,67 +3095,46 @@ pub fn render_deferred_split_menu(
         None,
     );
 
-    let row1 = Rect::new(menu_r.x + 4.0, row0.bottom(), menu_r.w - 8.0, row_h);
-    let r1_cy = row1.y + row_h * 0.5;
+    let row1_h = (menu_r.h - 8.0 - row_h).max(row_h);
+    let row1 = Rect::new(menu_r.x + 4.0, row0.bottom(), menu_r.w - 8.0, row1_h);
+    let r1_cy = row1.y + row1_h * 0.5;
     let row_hit_id = format!("approval:allow_session:{approval_id}");
     let motion = scene.motion(&row_hit_id);
     if motion.hover > 0.0 {
         scene.fill_rect(row1, pal.hover.faded(motion.hover), 6.0);
     }
     scene.mark_hit_styled(&row_hit_id);
-    let kind_icon = match rule.kind {
-        vf_harness_proto::events::SessionRuleKind::Command => IconId::Terminal,
-        vf_harness_proto::events::SessionRuleKind::Dir => IconId::Folder,
-        vf_harness_proto::events::SessionRuleKind::File => IconId::File,
+    let kind_icon = if rule.id.starts_with("mcp:") {
+        IconId::Plugins
+    } else {
+        match rule.kind {
+            vf_harness_proto::events::SessionRuleKind::Command => IconId::Terminal,
+            vf_harness_proto::events::SessionRuleKind::Dir => IconId::Folder,
+            vf_harness_proto::events::SessionRuleKind::File => IconId::File,
+        }
     };
     scene.icon(
         kind_icon,
-        Rect::new(row1.x + 8.0, r1_cy - 8.0, 16.0, 16.0),
+        Rect::new(row1.x + 8.0, row1.y + 7.0, 16.0, 16.0),
         pal.fg2,
         ICON_STROKE,
     );
-    let kbd2_r = Rect::new(row1.right() - 8.0 - kbd2_w, r1_cy - 9.0, kbd2_w, 18.0);
-    scene.stroke_rect(kbd2_r, pal.line, 1.0, 4.0, false);
-    scene.text(
-        kbd2_r.x + 5.0,
-        r1_cy - meta_tm.line_height * 0.5,
-        &session_key,
-        pal.fg3,
-        meta_tm.size,
-        meta_tm.line_height,
-        true,
-        FontWeight::Regular,
-        false,
-        None,
-    );
     let label_x = row1.x + 30.0;
-    let label_max_w = (kbd2_r.x - 8.0 - label_x).max(40.0);
-    let clipped_rule =
-        crate::perm_rules::truncate_middle(measurer, &rule.label, mono_tm.size, true, label_max_w);
-    scene.text(
-        label_x,
-        r1_cy - mono_tm.line_height * 0.5,
-        &clipped_rule,
-        pal.fg1,
-        mono_tm.size,
-        mono_tm.line_height,
-        true,
-        FontWeight::Regular,
-        false,
-        Some(label_max_w),
-    );
-    if clipped_rule != rule.label {
-        crate::ui::hit_with_tooltip(
-            scene,
-            row1,
-            "approval:allow_session",
-            approval_id,
-            rule.label.clone(),
-            None,
-        );
+    let label_max_w = if menu.narrow {
+        (row1.right() - 8.0 - label_x).max(40.0)
     } else {
-        hit(scene, row1, "approval:allow_session", approval_id);
+        let kbd2_r = Rect::new(row1.right() - 8.0 - kbd2_w, r1_cy - 9.0, kbd2_w, 18.0);
+        scene.stroke_rect(kbd2_r, pal.line, 1.0, 4.0, false);
+        scene.text(kbd2_r.x + 5.0, r1_cy - meta_tm.line_height * 0.5, &session_key, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+        (kbd2_r.x - 8.0 - label_x).max(40.0)
+    };
+    let wrapped = measurer.wrap_lines(&rule.label, label_max_w, mono_tm.size, true);
+    let lines = if wrapped.is_empty() { vec![rule.label.clone()] } else { wrapped };
+    let text_y0 = r1_cy - lines.len() as f32 * mono_tm.line_height * 0.5;
+    for (i, line) in lines.iter().enumerate() {
+        scene.text(label_x, text_y0 + i as f32 * mono_tm.line_height, line, pal.fg1, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
     }
+    hit(scene, row1, "approval:allow_session", approval_id);
     scene.set_layer(prev_layer);
 }
 
@@ -2999,12 +3170,13 @@ mod tests {
                         changed: edits.then(|| ChangedFile { path: format!("f{i}.rs"), added: 3, removed: 1 }),
                         approved_by_rule: None,
                         policy_blocked: false,
+                        request_preview: None,
                     }),
                     B::Approval => TurnBlock::Card(StreamCard::Approval {
                         approval_id: "a".to_owned(),
                         who: "bash".to_owned(),
                         scope_tags: Vec::new(),
-                        command: "rm".to_owned(),
+                        preview: ApprovalPreview::command("rm"),
                         armed: true,
                         session_rule: None,
                     }),

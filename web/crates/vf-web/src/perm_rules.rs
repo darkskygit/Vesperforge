@@ -90,10 +90,14 @@ pub(crate) fn render_session_rules_section(
             row_h,
         );
         let cy = row.y + row_h * 0.5;
-        let kind_icon = match rule.kind {
-            SessionRuleKind::Command => IconId::Terminal,
-            SessionRuleKind::Dir => IconId::Folder,
-            SessionRuleKind::File => IconId::File,
+        let kind_icon = if rule.id.starts_with("mcp:") {
+            IconId::Plugins
+        } else {
+            match rule.kind {
+                SessionRuleKind::Command => IconId::Terminal,
+                SessionRuleKind::Dir => IconId::Folder,
+                SessionRuleKind::File => IconId::File,
+            }
         };
         scene.icon(
             kind_icon,

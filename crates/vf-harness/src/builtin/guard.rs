@@ -265,6 +265,12 @@ pub enum SessionGrant {
     /// An `edit` or `write` of this one file directly in the workspace root. A root file never
     /// grants the whole workspace.
     File(PathBuf),
+    /// One MCP tool identified by its full `mcp__<server>__<tool>` name.
+    McpTool(String),
+}
+
+fn valid_mcp_part(part: &str) -> bool {
+    !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
 impl SessionGrant {
@@ -289,11 +295,27 @@ impl SessionGrant {
         }
     }
 
+    /// The grant an MCP tool call asks for, or `None` when the call is not a trusted MCP tool.
+    pub fn of_mcp_call(origin: Origin, class: ExecClass, plugin_id: Option<&str>, tool: &str) -> Option<Self> {
+        if class != ExecClass::Mcp || !matches!(origin, Origin::UserGlobal | Origin::Session) {
+            return None;
+        }
+        let (server, remote) = if let Some(pid) = plugin_id {
+            let server = pid.strip_prefix("mcp.")?;
+            let remote = tool.strip_prefix("mcp__")?.strip_prefix(server)?.strip_prefix("__")?;
+            (server, remote)
+        } else {
+            tool.strip_prefix("mcp__")?.split_once("__")?
+        };
+        (valid_mcp_part(server) && valid_mcp_part(remote)).then(|| Self::McpTool(tool.to_owned()))
+    }
+
     fn covers(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Command(a), Self::Command(b)) => a == b,
             (Self::Dir(a), Self::Dir(b)) => b.starts_with(a),
             (Self::File(a), Self::File(b)) => a == b,
+            (Self::McpTool(a), Self::McpTool(b)) => a == b,
             _ => false,
         }
     }
@@ -301,6 +323,13 @@ impl SessionGrant {
     /// How a person sees the grant. Paths are relative to `root` and a directory ends in `/`.
     /// The id is the kind and the label, so it names the same grant on every read.
     pub fn view(&self, root: &Path) -> SessionRuleView {
+        if let Self::McpTool(name) = self {
+            return SessionRuleView {
+                id: format!("mcp:{name}"),
+                kind: SessionRuleKind::Command,
+                label: name.clone(),
+            };
+        }
         let rel = |path: &Path| {
             path.strip_prefix(root)
                 .unwrap_or(path)
@@ -317,6 +346,7 @@ impl SessionGrant {
             ),
             Self::Dir(dir) => (SessionRuleKind::Dir, format!("{}/", rel(dir))),
             Self::File(file) => (SessionRuleKind::File, rel(file)),
+            Self::McpTool(_) => unreachable!(),
         };
         SessionRuleView {
             id: format!("{}:{label}", kind.as_str()),

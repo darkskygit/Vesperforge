@@ -1519,9 +1519,7 @@ async fn run_tool(
     if verdict.decision == ToolDecision::AskHuman
         && team.is_none()
         && !plan
-        && origin == Origin::Core
-        && let Some(rule) =
-            kernel.session_allows(&addr.session, &start.workspace, &call.name, &args)
+        && let Some(rule) = kernel.session_allows(&addr.session, &start.workspace, origin, class, Some(tool_id), &call.name, &args)
     {
         verdict.decision = ToolDecision::Allow;
         lock(&kernel.inner.rule_hits).insert(call_node, rule.label);
@@ -1559,7 +1557,7 @@ async fn run_tool(
             let (tx, rx) = oneshot::channel();
             let _slot = ApprovalSlot::register(&kernel, call_node, tx);
             if !kernel.request_approval(
-                &addr, &start, call_node, &call, class, &args, &fp, &principal,
+                &addr, &start, call_node, &call, origin, class, tool_id, &args, &fp, &principal,
             )? {
                 return Ok(true);
             }
@@ -3083,7 +3081,9 @@ impl SessionKernel {
         start: &RunStart,
         call_node: i64,
         call: &ToolCallReq,
+        origin: Origin,
         class: ExecClass,
+        plugin_id: &str,
         args: &Value,
         fp: &str,
         principal: &Principal,
@@ -3098,7 +3098,7 @@ impl SessionKernel {
                 params![call_node, start.run_id, class.as_str(), args.to_string(), fp, db::WRITE_LOCK_PROTOCOL],
             )?;
             let session_rule = self.approval_binding(&start.workspace).and_then(|binding| {
-                SessionGrant::of_call(&call.name, args, &binding.workspace)
+                call_session_grant(origin, class, Some(plugin_id), &call.name, args, &binding.workspace)
                     .map(|grant| grant.view(&binding.workspace))
             });
             let mut envs = subtask::approval(tx,start,addr,
@@ -3145,13 +3145,13 @@ impl SessionKernel {
         tx: &Transaction<'_>,
         call_node: i64,
     ) -> Result<(String, ApprovalBinding, SessionGrant), KernelError> {
-        let (session, workspace, meta, args): (String, String, Option<String>, Option<String>) = tx
+        let (session, workspace, meta, args, class): (String, String, Option<String>, Option<String>, Option<String>) = tx
             .query_row(
-                "SELECT s.uid, s.workspace_root, n.meta_json, e.final_args_json
+                "SELECT s.uid, s.workspace_root, n.meta_json, e.final_args_json, e.class
                  FROM node n JOIN session s ON s.id = n.session_id
                  JOIN exec e ON e.call_node_id = n.id WHERE n.id = ?1",
                 [call_node],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             )?;
         let parse = |text: Option<String>| {
             text.and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -3159,11 +3159,12 @@ impl SessionKernel {
         };
         let meta = parse(meta);
         let args = parse(args);
+        let class = class.as_deref().and_then(parse_exec_class);
         let grant = self
             .approval_binding(Path::new(&workspace))
             .and_then(|binding| {
                 let tool = meta.get("tool")?.as_str()?;
-                let grant = SessionGrant::of_call(tool, &args, &binding.workspace)?;
+                let grant = stored_session_grant(class, tool, &args, &binding.workspace)?;
                 Some((binding, grant))
             });
         let Some((binding, grant)) = grant else {
@@ -3192,16 +3193,20 @@ impl SessionKernel {
         approvals.add(grant);
     }
 
-    /// The approval a person gave for the rest of `session` that covers this core tool call.
+    /// The approval a person gave for the rest of `session` that covers this tool call.
+    #[allow(clippy::too_many_arguments)]
     fn session_allows(
         &self,
         session: &str,
         workspace: &Path,
+        origin: Origin,
+        class: ExecClass,
+        plugin_id: Option<&str>,
         tool: &str,
         args: &Value,
     ) -> Option<SessionRuleView> {
         let binding = self.approval_binding(workspace)?;
-        let grant = SessionGrant::of_call(tool, args, &binding.workspace)?;
+        let grant = call_session_grant(origin, class, plugin_id, tool, args, &binding.workspace)?;
         let all = lock(&self.inner.session_approvals);
         let covering = all.get(session)?.covering(&binding, &grant)?;
         Some(covering.view(&binding.workspace))
@@ -3213,8 +3218,9 @@ impl SessionKernel {
             return;
         };
         for approval in &mut snapshot.approvals {
-            approval.session_rule = SessionGrant::of_call(&approval.tool, &approval.args, &binding.workspace)
-                .map(|grant| grant.view(&binding.workspace));
+            approval.session_rule =
+                stored_session_grant(approval.class, &approval.tool, &approval.args, &binding.workspace)
+                    .map(|grant| grant.view(&binding.workspace));
         }
         snapshot.session_rules = lock(&self.inner.session_approvals)
             .get(&snapshot.addr.session)
@@ -3609,6 +3615,32 @@ pub(super) fn retain_session_tools(
         _ => tool.class != ExecClass::Mcp || mcp,
     });
     Ok(())
+}
+
+pub(super) fn parse_exec_class(name: &str) -> Option<ExecClass> {
+    match name {
+        "read" => Some(ExecClass::Read),
+        "fs_write" => Some(ExecClass::FsWrite),
+        "shell" => Some(ExecClass::Shell),
+        "plugin" => Some(ExecClass::Plugin),
+        "mcp" => Some(ExecClass::Mcp),
+        _ => None,
+    }
+}
+
+fn call_session_grant(origin: Origin, class: ExecClass, plugin_id: Option<&str>, tool: &str, args: &Value, workspace: &Path) -> Option<SessionGrant> {
+    match origin {
+        Origin::Core => SessionGrant::of_call(tool, args, workspace),
+        Origin::UserGlobal | Origin::Session => SessionGrant::of_mcp_call(origin, class, plugin_id, tool),
+        Origin::Project => None,
+    }
+}
+
+fn stored_session_grant(class: Option<ExecClass>, tool: &str, args: &Value, workspace: &Path) -> Option<SessionGrant> {
+    match class {
+        Some(ExecClass::Mcp) => SessionGrant::of_mcp_call(Origin::UserGlobal, ExecClass::Mcp, None, tool),
+        _ => SessionGrant::of_call(tool, args, workspace),
+    }
 }
 
 #[cfg(test)]

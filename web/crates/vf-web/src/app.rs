@@ -2016,6 +2016,8 @@ impl VfWebApp {
             self.selection.set_spans(Vec::new());
             self.selection_pointer = None;
             self.fold.commands.clear();
+            self.fold.expanded_previews.clear();
+            self.fold.split_menu_for = None;
         }
         self.sync_job_count();
         if let Some(row) = session.as_deref().and_then(|uid| self.sessions.row(uid)) {
