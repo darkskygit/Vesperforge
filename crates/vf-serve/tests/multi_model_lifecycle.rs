@@ -3180,3 +3180,135 @@ async fn readiness_waits_for_preloads_and_rejects_permanent_model_failure() {
         let _ = server.await;
     }
 }
+
+#[tokio::test]
+async fn models_api_exposes_load_progress_pct_while_loading_and_omits_when_loaded() {
+    struct ProgressLoader {
+        release: Arc<AtomicUsize>,
+    }
+    struct ProgressStep {
+        release: Arc<AtomicUsize>,
+        resident: u64,
+        reported: bool,
+    }
+    impl ShardLoader for ProgressStep {
+        fn advance(&mut self) -> Result<LoadStep> {
+            if !self.reported {
+                self.reported = true;
+                return Ok(LoadStep::Progress(42));
+            }
+            if self.release.load(Ordering::Acquire) == 0 {
+                return Ok(LoadStep::Progress(42));
+            }
+            let (mock, _) = Mock::new();
+            Ok(LoadStep::Ready {
+                device: Box::new(mock),
+                resident_wired: self.resident,
+                resident_peak: self.resident,
+            })
+        }
+    }
+    impl ModelLoader for ProgressLoader {
+        fn start_load(&self, spec: &ModelSpec) -> Result<Box<dyn ShardLoader>> {
+            Ok(Box::new(ProgressStep {
+                release: self.release.clone(),
+                resident: spec.full_wired_bytes,
+                reported: false,
+            }))
+        }
+    }
+
+    let mut model = spec("progress-model", 2);
+    model.preload = true;
+    let registry = ModelRegistry::new(vec![model]).unwrap();
+    let release = Arc::new(AtomicUsize::new(0));
+    let device = Coordinator::with_multi_model(
+        admission_cfg(budget_64g(4)),
+        Duration::from_secs(1),
+        || 128 * GIB,
+        TextOptions { stall_limit: Duration::from_secs(5) },
+        registry,
+        Arc::new(ProgressLoader { release: release.clone() }),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { database: dir.path().join("progress.db"), ..Config::default() };
+    let app = App::new(config, None, Arc::new(vf_serve::native::NoText), Arc::new(NoImages), device)
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = app.router();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = Client::new();
+
+    // Wait until loader reports 42% progress while still in Loading state.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if app.device.model_snapshots()[0].load_progress_pct == Some(42) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let list_loading: Value = client
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_loading["data"][0]["state"], "loading");
+    assert_eq!(list_loading["data"][0]["load_progress_pct"], 42);
+
+    let single_loading: Value = client
+        .get(format!("{base}/v1/models/progress-model"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(single_loading["state"], "loading");
+    assert_eq!(single_loading["load_progress_pct"], 42);
+
+    // Release loader and wait for Loaded state, then verify load_progress_pct is omitted.
+    release.store(1, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while app.device.model_snapshots()[0].state != "loaded" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let list_loaded: Value = client
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_loaded["data"][0]["state"], "loaded");
+    assert!(list_loaded["data"][0].get("load_progress_pct").is_none());
+
+    let single_loaded: Value = client
+        .get(format!("{base}/v1/models/progress-model"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(single_loaded["state"], "loaded");
+    assert!(single_loaded.get("load_progress_pct").is_none());
+
+    app.begin_shutdown();
+    server.abort();
+    let _ = server.await;
+}

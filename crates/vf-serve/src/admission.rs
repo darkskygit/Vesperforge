@@ -513,36 +513,40 @@ impl AdmissionEngine {
         self.slots
             .values()
             .map(|slot| {
-                let (resident_wired, resident_peak, draining, measurement) = match slot.state {
-                    SlotState::Loaded {
-                        resident_wired,
-                        resident_peak,
-                        draining_for_evict,
-                        measurement,
-                        ..
-                    } => (resident_wired, resident_peak, draining_for_evict, measurement),
-                    SlotState::Loading {
-                        reserved_wired,
-                        reserved_peak,
-                        ..
-                    } => (
-                        reserved_wired,
-                        reserved_peak,
-                        false,
-                        MeasurementKind::Estimated,
-                    ),
-                    SlotState::Evicting {
-                        releasing_wired,
-                        releasing_peak,
-                        ..
-                    } => (
-                        releasing_wired,
-                        releasing_peak,
-                        true,
-                        MeasurementKind::Measured,
-                    ),
-                    _ => (0, 0, false, MeasurementKind::Estimated),
-                };
+                let (resident_wired, resident_peak, draining, measurement, load_progress_pct) =
+                    match slot.state {
+                        SlotState::Loaded {
+                            resident_wired,
+                            resident_peak,
+                            draining_for_evict,
+                            measurement,
+                            ..
+                        } => (resident_wired, resident_peak, draining_for_evict, measurement, None),
+                        SlotState::Loading {
+                            reserved_wired,
+                            reserved_peak,
+                            progress_pct,
+                            ..
+                        } => (
+                            reserved_wired,
+                            reserved_peak,
+                            false,
+                            MeasurementKind::Estimated,
+                            Some(progress_pct),
+                        ),
+                        SlotState::Evicting {
+                            releasing_wired,
+                            releasing_peak,
+                            ..
+                        } => (
+                            releasing_wired,
+                            releasing_peak,
+                            true,
+                            MeasurementKind::Measured,
+                            None,
+                        ),
+                        _ => (0, 0, false, MeasurementKind::Estimated, None),
+                    };
                 let residency_tier = if slot.effective_residency == ResidencyMode::StagedStreaming
                     && matches!(slot.state, SlotState::Loaded { .. })
                 {
@@ -569,6 +573,7 @@ impl AdmissionEngine {
                     evict_count: slot.evict_count,
                     weights_digest: slot.spec.weights_digest.clone(),
                     max_position_embeddings: slot.spec.max_position_embeddings,
+                    load_progress_pct,
                 }
             })
             .collect()
@@ -2502,5 +2507,67 @@ mod tests {
             Action::Reject { code: "load_timeout", .. },
             Action::StartLoad { model_id: next, .. },
         ] if expired == "first" && next == "waiting"), "{actions:?}");
+    }
+
+    #[test]
+    fn snapshots_expose_load_progress_pct_only_while_loading() {
+        let config = crate::config::Config::parse_toml(
+            r#"
+            [models.alpha]
+            path = "/example/alpha"
+            kind = "text"
+            "#,
+        )
+        .unwrap();
+        let mut engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: DualGateBudget {
+                    metal_cap_bytes: 80 << 20,
+                    policy_cap_bytes: 80 << 20,
+                    os_reserve_bytes: 0,
+                    max_active_lanes: 2,
+                },
+                max_queued: 4,
+                max_queue_bytes: 1024,
+                max_stall_ms: 1000,
+            },
+            ModelRegistry::from_config(&config).unwrap(),
+        )
+        .unwrap();
+        let available = 1 << 30;
+        let cold = &engine.snapshots()[0];
+        assert_eq!(cold.load_progress_pct, None);
+        assert!(serde_json::to_value(cold).unwrap().get("load_progress_pct").is_none());
+
+        let (_, actions) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "alpha".into(),
+                    lane_memory: Memory::default(),
+                    payload_bytes: 1,
+                    enqueued_at_ms: 0,
+                },
+                0,
+                available,
+            )
+            .unwrap();
+        let (generation, op_id) = match actions.as_slice() {
+            [Action::StartLoad { generation, op_id, .. }] => (*generation, *op_id),
+            other => panic!("expected StartLoad, got {other:?}"),
+        };
+        let loading_init = &engine.snapshots()[0];
+        assert_eq!(loading_init.load_progress_pct, Some(0));
+        assert_eq!(serde_json::to_value(loading_init).unwrap()["load_progress_pct"], 0);
+
+        assert!(engine.on_load_progress("alpha", generation, op_id, 42));
+        let loading_mid = &engine.snapshots()[0];
+        assert_eq!(loading_mid.load_progress_pct, Some(42));
+        assert_eq!(serde_json::to_value(loading_mid).unwrap()["load_progress_pct"], 42);
+
+        let (ok, _) = engine.on_load_complete("alpha", generation, op_id, 1024, 1024, 10, 10, available);
+        assert!(ok);
+        let loaded = &engine.snapshots()[0];
+        assert_eq!(loaded.load_progress_pct, None);
+        assert!(serde_json::to_value(loaded).unwrap().get("load_progress_pct").is_none());
     }
 }

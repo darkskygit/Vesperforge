@@ -863,6 +863,8 @@ pub struct ModelSnapshot {
     pub evict_count: u64,
     pub weights_digest: String,
     pub max_position_embeddings: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_progress_pct: Option<u8>,
 }
 
 /// Server-wide immutable model catalog and in-process calibration table.

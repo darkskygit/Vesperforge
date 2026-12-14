@@ -451,7 +451,7 @@ fn model_objects(app: &App) -> Vec<serde_json::Value> {
             .model_snapshots()
             .into_iter()
             .map(|snap| {
-                json!({
+                let mut obj = json!({
                     "id": snap.id,
                     "object": "model",
                     "created": app.started_at,
@@ -482,7 +482,11 @@ fn model_objects(app: &App) -> Vec<serde_json::Value> {
                     "load_count": snap.load_count,
                     "evict_count": snap.evict_count,
                     "max_position_embeddings": snap.max_position_embeddings,
-                })
+                });
+                if let Some(pct) = snap.load_progress_pct {
+                    obj["load_progress_pct"] = json!(pct);
+                }
+                obj
             })
             .collect();
     }
