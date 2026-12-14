@@ -100,14 +100,14 @@ def rpc(child_args, calls, cwd, env):
     return [reply["result"] for reply in replies], result.stderr
 
 
-def check_process_modes(binary, version, cwd, env):
+def check_process_modes(binary, version, cwd, data, env):
     output = subprocess.run(
         [binary, "--version"], cwd=cwd, env=env, text=True,
         capture_output=True, timeout=TIMEOUT, check=True,
     )
     check(output.stdout == f"{BINARY} {version}\n" and not output.stderr, "wrong version output")
     (initialized, session), _ = rpc(
-        [binary, "acp", *ENDPOINT, "--data-dir", cwd / "acp-data"],
+        [binary, "acp", *ENDPOINT, "--data-dir", data / "acp-data"],
         [
             ("initialize", {"protocolVersion": 1}),
             ("session/new", {"cwd": str(cwd), "mcpServers": []}),
@@ -161,10 +161,10 @@ def listen_address(pipe):
 
 
 @contextmanager
-def serve(binary, cwd, env, mode, *options):
+def serve(binary, cwd, data, env, mode, *options):
     process = subprocess.Popen(
         [binary, "serve", *ENDPOINT, "--listen", "127.0.0.1:0",
-         "--data-dir", cwd / f"{mode}-data", *options],
+         "--data-dir", data / f"{mode}-data", *options],
         cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
     )
@@ -289,14 +289,15 @@ def main():
     with tempfile.TemporaryDirectory(prefix="vf-harness-smoke-") as temporary:
         root = Path(temporary).resolve()
         binary = unpack(args.archive, args.version, root)
-        home, cwd = root / "home", root / "cwd"
+        home, cwd, data = root / "home", root / "cwd", root / "data"
         home.mkdir()
         cwd.mkdir()
+        data.mkdir()
         env = {"HOME": str(home), "TMPDIR": str(root), "PATH": os.defpath}
-        check_process_modes(binary, args.version, cwd, env)
+        check_process_modes(binary, args.version, cwd, data, env)
         (cwd / "web").mkdir()
         (cwd / "web/index.html").write_text("untrusted cwd fixture", encoding="utf-8")
-        with serve(binary, cwd, env, "embedded") as address:
+        with serve(binary, cwd, data, env, "embedded") as address:
             check_assets(address, args.web_stage)
         print("PASS embedded shell ignores cwd/web and Recovery remains available")
 
@@ -304,11 +305,11 @@ def main():
         (directory / "assets/theme-tokens.json").mkdir(parents=True)
         (directory / "index.html").write_text("explicit fixture", encoding="utf-8")
         (cwd / "outside.txt").write_text("outside fixture", encoding="utf-8")
-        with serve(binary, cwd, env, "explicit", "--web-dir", directory) as address:
+        with serve(binary, cwd, data, env, "explicit", "--web-dir", directory) as address:
             check_directory(address, directory, cwd)
 
         token = "harness-release-fixture"
-        with serve(binary, cwd, dict(env, VF_HARNESS_TOKEN=token), "token") as address:
+        with serve(binary, cwd, data, dict(env, VF_HARNESS_TOKEN=token), "token") as address:
             check_token(address, token, args.web_stage)
 
 
