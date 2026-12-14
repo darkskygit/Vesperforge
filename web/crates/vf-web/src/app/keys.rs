@@ -170,20 +170,7 @@ impl VfWebApp {
         }
 
         if self.command_palette_open {
-            let project_cmds = self.composer.project_commands.clone();
-            let items = {
-                #[cfg(feature = "visual-fixture")]
-                if self.demo.active && !self.demo.palette_items.is_empty() {
-                    self.demo.palette_items.clone()
-                } else {
-                    crate::bridge::build_palette_items(&self.state, &self.sessions, &project_cmds, self.now_ms)
-                }
-                #[cfg(not(feature = "visual-fixture"))]
-                {
-                    crate::bridge::build_palette_items(&self.state, &self.sessions, &project_cmds, self.now_ms)
-                }
-            };
-            let matches = crate::palette::filter_palette_items(&items, &self.palette_query);
+            let rows = self.palette_list().rows;
             match key.as_str() {
                 "Escape" => {
                     self.command_palette_open = false;
@@ -199,9 +186,9 @@ impl VfWebApp {
                     return (true, intents);
                 }
                 "ArrowDown" => {
-                    if !matches.is_empty() {
+                    if !rows.is_empty() {
                         self.command_palette_selected =
-                            (self.command_palette_selected + 1).min(matches.len().saturating_sub(1));
+                            (self.command_palette_selected + 1).min(rows.len().saturating_sub(1));
                     }
                     return (true, intents);
                 }
@@ -211,9 +198,9 @@ impl VfWebApp {
                     return (true, intents);
                 }
                 "Enter" if !repeat => {
-                    if let Some(m) = matches.get(self.command_palette_selected.min(matches.len().saturating_sub(1))) {
-                        let act = m.item.action.clone();
-                        let pay = m.item.payload.clone();
+                    if let Some(row) = rows.get(self.command_palette_selected.min(rows.len().saturating_sub(1))) {
+                        let act = row.action().to_owned();
+                        let pay = row.payload();
                         self.command_palette_open = false;
                         #[cfg(feature = "visual-fixture")]
                         {
@@ -511,6 +498,7 @@ impl VfWebApp {
                     self.right_stage = crate::inspector::RightStageMode::Closed;
                     self.file_action_menu = None;
                     self.drawer_anim.trigger(false, self.now_ms, self.reduced_motion);
+                } else if self.dismiss_btw(&mut intents) {
                 } else if let Some(intent) = self.stop_active_run(session_uid, branch_id) {
                     self.escape_stopped_ms = Some(self.now_ms);
                     self.last_escape_ms = Some(self.now_ms);

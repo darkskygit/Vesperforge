@@ -20,6 +20,19 @@ pub(super) struct PendingForkEdit {
     pub(super) attachments: Vec<DraftAttachment>,
 }
 
+/// The kernel's answer to a `KeepBtw`, with what the request asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BtwKept {
+    pub req: u64,
+    pub session_uid: String,
+    pub ok: bool,
+    pub branch: Option<String>,
+    pub node: Option<i64>,
+    pub name: String,
+    pub anchor_head: Option<i64>,
+    pub question: String,
+    pub message: Option<String>,
+}
 
 impl VfWebApp {
     pub(super) fn begin_fork_edit_for_node(&mut self, node_id: i64, intents: &mut Vec<ClientIntent>) -> bool {
@@ -255,6 +268,21 @@ impl VfWebApp {
         branch_id: &str,
     ) -> Option<ClientIntent> {
         let draft = self.composer.draft_for(session_uid, branch_id);
+        if let Some((name, question)) = split_slash(&draft.text)
+            && name.eq_ignore_ascii_case("/btw")
+        {
+            let question = question.trim().to_owned();
+            if question.is_empty() || session_uid.is_empty() || self.is_offline() || self.composer.is_composing {
+                return None;
+            }
+            // The Deck clears in the same frame and keeps the focus, so the next steer can follow.
+            self.composer.clear_draft(session_uid, branch_id);
+            let mut intents = Vec::new();
+            self.start_btw(session_uid, branch_id, &question, &mut intents);
+            let ask = intents.pop();
+            self.frame_intents.extend(intents);
+            return ask;
+        }
         if !draft.expanded_slash
             && let Some((name, rest)) = split_slash(&draft.text)
         {
@@ -759,6 +787,14 @@ impl VfWebApp {
             }
             return;
         }
+        if cmd == "/btw" {
+            // The command takes a question, so it fills the Deck and waits for one.
+            self.composer.set_draft_text(session_uid, branch_id, "/btw ".to_owned());
+            self.composer.slash_completed();
+            self.composer.focused = true;
+            intents.push(ClientIntent::FocusComposer);
+            return;
+        }
         self.composer.clear_draft(session_uid, branch_id);
         match cmd {
             "/tree" => self.focus_tree(),
@@ -844,4 +880,131 @@ impl VfWebApp {
 
 
 
+
+    /// Opens a `/btw` card for `question` on the branch. A card already open gives way.
+    pub(super) fn start_btw(&mut self, session_uid: &str, branch_id: &str, question: &str, intents: &mut Vec<ClientIntent>) {
+        let head = self.state.branches.get(branch_id).and_then(|b| b.head_node_id);
+        let ask = self.btw.ask(session_uid, branch_id, question, head, self.now_ms);
+        if let Some(req) = ask.cancelled {
+            intents.push(ClientIntent::CancelBtw { req });
+        }
+        intents.push(ClientIntent::AskBtw {
+            req: ask.req,
+            session_uid: session_uid.to_owned(),
+            branch_id: branch_id.to_owned(),
+            question: question.to_owned(),
+            head,
+        });
+    }
+
+    /// Drops the `/btw` card of the view, leaving no trace. Returns whether there was one.
+    pub(super) fn dismiss_btw(&mut self, intents: &mut Vec<ClientIntent>) -> bool {
+        let sid = self.state.session.as_ref().map_or("", |s| s.uid.as_str());
+        let bid = self.state.active_branch_id().unwrap_or("main");
+        if self.btw.visible(sid, bid).is_none() {
+            return false;
+        }
+        if let Some(req) = self.btw.dismiss(self.now_ms) {
+            intents.push(ClientIntent::CancelBtw { req });
+        }
+        true
+    }
+
+    /// The keys of the `/btw` card. A click on the card never moves the focus away from the Deck.
+    pub(super) fn handle_btw_action(&mut self, action: &str, intents: &mut Vec<ClientIntent>) {
+        let refocus = self.composer.focused;
+        let done = self.btw.card.as_ref().is_some_and(|c| c.phase == crate::btw_card::BtwPhase::Done);
+        match action {
+            "btw:copy" if done => {
+                if let Some(card) = self.btw.card.as_mut() {
+                    card.copied_ms = Some(self.now_ms);
+                    intents.push(ClientIntent::CopyText { text: card.answer.clone() });
+                }
+            }
+            "btw:keep" if done => {
+                let req = self.btw.card.as_ref().map_or(0, |c| c.req);
+                if let Some(card) = self.btw.begin_keep(req) {
+                    intents.push(ClientIntent::KeepBtw {
+                        req,
+                        session_uid: card.session_uid.clone(),
+                        branch_id: card.branch_id.clone(),
+                        op_id: self.state.next_op_id(),
+                        anchor_head: card.anchor,
+                        name: card.branch_name(),
+                        question: card.question.clone(),
+                        answer: card.answer.clone(),
+                    });
+                }
+            }
+            "btw:close" => {
+                self.dismiss_btw(intents);
+            }
+            "btw:retry" => {
+                if let Some(card) = self.btw.card.clone() {
+                    self.start_btw(&card.session_uid, &card.branch_id, &card.question, intents);
+                }
+            }
+            _ => {}
+        }
+        if refocus {
+            intents.push(ClientIntent::FocusComposer);
+        }
+    }
+
+    /// A frame of side question `req` arrived.
+    pub(super) fn handle_btw_frame(&mut self, req: u64, frame: vf_harness_proto::events::BtwFrame) {
+        self.btw.apply_frame(req, frame);
+    }
+
+    /// The stream of side question `req` broke before it finished.
+    pub(super) fn handle_btw_failed(&mut self, req: u64, message: &str) {
+        self.btw.fail(req, message);
+    }
+
+    /// The kernel answered a `KeepBtw`. A kept answer becomes a branch of the session on screen
+    /// at once, so the branch count and `Open` work before the next snapshot. The view stays on its
+    /// branch. A refused keep leaves the card and says why.
+    pub(super) fn handle_btw_kept(&mut self, kept: BtwKept) {
+        let branch = kept.branch.clone().filter(|b| kept.ok && !b.is_empty());
+        self.btw.finish_keep(kept.req, branch.is_some(), self.now_ms);
+        // Another session is on screen now: its branches and toasts are not this answer's.
+        if !self.state.session.as_ref().is_some_and(|s| s.uid == kept.session_uid) {
+            return;
+        }
+        let Some(branch) = branch else {
+            self.state.toast = Some(ToastMessage {
+                text: kept.message.filter(|m| !m.trim().is_empty()).unwrap_or_else(|| "The answer could not be kept.".to_owned()),
+                tone: Tone::Danger,
+            });
+            return;
+        };
+        let name = if kept.name.is_empty() { branch.clone() } else { kept.name.clone() };
+        self.state.branches.entry(branch.clone()).or_insert_with(|| vf_harness_proto::tree::Branch {
+            session_uid: kept.session_uid.clone(),
+            id: branch.clone(),
+            name: name.clone(),
+            head_node_id: kept.node,
+            rev: 1,
+            updated_ms: 0,
+        });
+        if !self.state.branch_map.iter().any(|b| b.id == branch) {
+            self.state.branch_map.push(crate::state::BranchSummary {
+                id: branch.clone(),
+                name,
+                fork_node_id: kept.anchor_head,
+                turns: 1,
+                ahead: 1,
+                latest_prompt: Some(kept.question.clone()),
+                updated_ms: 0,
+            });
+        }
+        self.undo_toast = Some(UndoToast {
+            text: "Kept as branch".to_owned(),
+            action_label: "Open".to_owned(),
+            action: "branch:checkout".to_owned(),
+            payload: branch,
+            until_ms: self.now_ms.saturating_add(UNDO_TOAST_MS),
+            tone: Tone::Success,
+        });
+    }
 }

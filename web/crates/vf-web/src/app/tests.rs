@@ -1,5 +1,5 @@
 use super::*;
-use crate::tokens::TypeRole;
+use crate::tokens::{RectExt, TypeRole};
 
 /// A session with every kind of turn the work stream draws: forked prompts, reasoning,
 /// reads, a command, a file write, a denied call, a pending approval and a failed run.
@@ -3494,6 +3494,8 @@ fn approval_and_mention_scenes_keep_chrome_copy_to_the_whitelist() {
         "Toggle Plan mode or plan a prompt",
         "Rewind to before the last turn",
         "Compact context into a handoff checkpoint",
+        "Ask a side question that stays out of the history",
+        "/btw",
         "Run security audit",
     ];
     for scene_name in [
@@ -4889,4 +4891,463 @@ fn pause_card_wrap_lines_handles_cjk_and_repeated_words() {
         "line 3 must continue from exact byte offset instead of restarting at first word: {:?}",
         rep_lines
     );
+}
+
+fn composer_enter(app: &mut VfWebApp) -> Vec<ClientIntent> {
+    app.dispatch_ui_event(UiEvent::ComposerKeyDown {
+        key: "Enter".to_owned(),
+        shift: false,
+        key_code: 13,
+        is_composing: false,
+    })
+}
+
+fn btw_req(app: &VfWebApp) -> u64 {
+    app.btw.card.as_ref().map(|c| c.req).unwrap_or_else(|| panic!("btw card"))
+}
+
+#[test]
+fn btw_opens_a_card_clears_the_deck_and_keeps_the_focus() {
+    let mut app = rich_app(false);
+    app.composer.focused = true;
+    app.composer.set_draft_text("rich", "main", "/btw why retry?".to_owned());
+    let intents = composer_enter(&mut app);
+    assert!(
+        intents.iter().any(|i| matches!(i, ClientIntent::AskBtw { question, head: Some(9), session_uid, branch_id, .. }
+            if question == "why retry?" && session_uid == "rich" && branch_id == "main")),
+        "{intents:?}"
+    );
+    assert!(!intents.iter().any(|i| matches!(i, ClientIntent::Submit { .. })), "a side question is never sent as a prompt");
+    assert!(app.composer.draft_for("rich", "main").text.is_empty(), "the Deck clears in the same frame");
+    assert!(app.composer.focused, "the focus stays in the Deck");
+
+    let req = btw_req(&app);
+    app.dispatch_ui_event(UiEvent::BtwFrame { req, frame: vf_harness_proto::events::BtwFrame::Started { anchor_node_id: Some(8), model: "model-a".to_owned() } });
+    app.dispatch_ui_event(UiEvent::BtwFrame { req, frame: vf_harness_proto::events::BtwFrame::TokenDelta { delta: "Because".to_owned() } });
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    let card = app.btw.rect.unwrap_or_else(|| panic!("card drawn"));
+    let texts: Vec<&str> = frame.scene.commands.iter().filter_map(|c| match c {
+        vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    assert!(texts.contains(&"why retry?") && texts.contains(&"Because"), "{texts:?}");
+    assert!(!frame.scene.hit_regions.iter().any(|r| r.action == "btw:keep"), "keeping waits for the whole answer");
+    // The card sits on the Deck's x and width.
+    let deck = frame.scene.hit_regions.iter().find(|r| r.action == "deck:bg").map(|r| r.rect).unwrap_or_else(|| panic!("deck"));
+    assert_eq!((card.x, card.w), (deck.x, deck.w));
+    assert!(card.bottom() <= deck.y - 7.5);
+
+    app.dispatch_ui_event(UiEvent::BtwFrame { req, frame: vf_harness_proto::events::BtwFrame::Done { anchor_node_id: Some(8), text: "Because.".to_owned(), cached_tokens: None, output_tokens: None } });
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    for key in ["btw:copy", "btw:keep", "btw:close"] {
+        assert!(frame.scene.hit_regions.iter().any(|r| r.action == key), "{key}");
+    }
+    let mut intents = Vec::new();
+    app.handle_hit_action("btw:keep", "", &mut intents);
+    assert!(intents.iter().any(|i| matches!(i, ClientIntent::KeepBtw { req: r, anchor_head: Some(8), name, question, answer, .. }
+        if *r == req && name == "why retry?" && question == "why retry?" && answer == "Because.")), "{intents:?}");
+    assert!(intents.iter().any(|i| matches!(i, ClientIntent::FocusComposer)), "a click on the card gives the focus back");
+    assert!(app.btw.card.as_ref().is_some_and(|c| c.keeping), "the card waits for the kernel");
+    let mut again = Vec::new();
+    app.handle_hit_action("btw:keep", "", &mut again);
+    assert!(!again.iter().any(|i| matches!(i, ClientIntent::KeepBtw { .. })), "a second click sends nothing");
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(!frame.scene.hit_regions.iter().any(|r| r.action == "btw:keep"), "the keep key is a spinner while it waits");
+
+    let kept = |ok: bool, session: &str| UiEvent::BtwKept {
+        req,
+        session_uid: session.to_owned(),
+        ok,
+        branch: ok.then(|| "b-9".to_owned()),
+        node: ok.then_some(12),
+        name: "why retry?".to_owned(),
+        anchor_head: Some(8),
+        question: "why retry?".to_owned(),
+        message: (!ok).then(|| "branch name taken".to_owned()),
+    };
+    // A refused keep leaves the card and its answer.
+    app.dispatch_ui_event(kept(false, "rich"));
+    assert!(app.btw.card.as_ref().is_some_and(|c| !c.keeping && c.answer == "Because."));
+    assert_eq!(app.state.toast.as_ref().map(|t| t.text.as_str()), Some("branch name taken"));
+    let branches_before = app.state.branches.len();
+
+    let mut intents = Vec::new();
+    app.handle_hit_action("btw:keep", "", &mut intents);
+    app.dispatch_ui_event(kept(true, "rich"));
+    assert!(app.btw.card.is_none(), "a kept card leaves");
+    assert_eq!(app.state.branches.len(), branches_before + 1, "the branch count grows at once");
+    assert_eq!(app.state.branches.get("b-9").map(|b| (b.name.as_str(), b.head_node_id)), Some(("why retry?", Some(12))));
+    assert!(app.state.branch_map.iter().any(|b| b.id == "b-9" && b.fork_node_id == Some(8)));
+    assert_eq!(app.state.active_branch_id(), Some("main"), "the view stays on its branch");
+    let toast = app.undo_toast.clone().unwrap_or_else(|| panic!("toast"));
+    assert_eq!((toast.text.as_str(), toast.action_label.as_str()), ("Kept as branch", "Open"));
+    let mut intents = Vec::new();
+    app.handle_hit_action("toast:action", "", &mut intents);
+    assert!(intents.iter().any(|i| matches!(i, ClientIntent::CheckoutBranch { session_uid, branch_id } if session_uid == "rich" && branch_id == "b-9")), "{intents:?}");
+}
+
+#[test]
+fn a_keep_answer_for_another_session_changes_nothing_on_screen() {
+    let mut app = rich_app(false);
+    app.composer.set_draft_text("rich", "main", "/btw q".to_owned());
+    composer_enter(&mut app);
+    let req = btw_req(&app);
+    app.dispatch_ui_event(UiEvent::BtwKept {
+        req,
+        session_uid: "other".to_owned(),
+        ok: true,
+        branch: Some("b-x".to_owned()),
+        node: Some(3),
+        name: "q".to_owned(),
+        anchor_head: None,
+        question: "q".to_owned(),
+        message: None,
+    });
+    assert!(!app.state.branches.contains_key("b-x"));
+    assert!(app.undo_toast.is_none());
+}
+
+#[test]
+fn a_new_btw_replaces_the_streaming_one_and_escape_drops_it_before_the_run_stops() {
+    let mut app = rich_app(false);
+    start_running(&mut app);
+    app.composer.set_draft_text("rich", "main", "/btw first".to_owned());
+    composer_enter(&mut app);
+    let first = btw_req(&app);
+    app.composer.set_draft_text("rich", "main", "/btw second".to_owned());
+    let intents = composer_enter(&mut app);
+    let mut all = intents.clone();
+    all.extend(app.frame_intents.drain(..));
+    assert!(all.iter().any(|i| matches!(i, ClientIntent::CancelBtw { req } if *req == first)), "{all:?}");
+    assert!(all.iter().any(|i| matches!(i, ClientIntent::AskBtw { question, .. } if question == "second")));
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    let second = btw_req(&app);
+    let intents = esc(&mut app);
+    assert!(intents.iter().any(|i| matches!(i, ClientIntent::CancelBtw { req } if *req == second)), "{intents:?}");
+    assert!(!intents.iter().any(|i| matches!(i, ClientIntent::StopRun { .. })), "the first Escape only drops the card");
+    let intents = esc(&mut app);
+    assert!(intents.iter().any(|i| matches!(i, ClientIntent::StopRun { .. })), "the next Escape stops the run");
+}
+
+#[test]
+fn a_btw_card_waits_on_its_own_branch() {
+    let mut app = rich_app(false);
+    app.composer.set_draft_text("rich", "main", "/btw q".to_owned());
+    composer_enter(&mut app);
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(app.btw.rect.is_some());
+    app.state.checkout_branch("alt");
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(app.btw.rect.is_none() && !frame.scene.hit_regions.iter().any(|r| r.action.starts_with("btw:")));
+    app.state.checkout_branch("main");
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(app.btw.rect.is_some(), "the card is there again on the way back");
+}
+
+#[test]
+fn message_search_waits_for_the_query_and_a_hit_jumps_and_washes() {
+    use vf_harness_proto::search::{SearchHitKind, SearchHitView, SearchIndexStatus, SearchResponse};
+    let mut app = rich_app(false);
+    let mut intents = Vec::new();
+    app.handle_hit_action("topbar:cmdk", "", &mut intents);
+    app.now_ms = 1_000;
+    app.dispatch_ui_event(UiEvent::EphemeralInput { id: "vf-cmdk".to_owned(), purpose: "palette".to_owned(), text: "fn a".to_owned() });
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(!frame.intents.iter().any(|i| matches!(i, ClientIntent::SearchMessages { .. })), "the search waits 120 ms");
+    assert_eq!(app.compute_next_timer_ms(), Some(crate::palette::MESSAGE_SEARCH_DEBOUNCE_MS));
+    app.now_ms += crate::palette::MESSAGE_SEARCH_DEBOUNCE_MS;
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    let Some(ClientIntent::SearchMessages { seq, query }) = frame.intents.iter().find(|i| matches!(i, ClientIntent::SearchMessages { .. })).cloned() else {
+        panic!("search sent: {:?}", frame.intents);
+    };
+    assert_eq!(query, "fn a");
+    let hit = SearchHitView {
+        kind: SearchHitKind::Node,
+        session_uid: "rich".to_owned(),
+        session_title: "Rich".to_owned(),
+        workspace: "/work/demo".to_owned(),
+        archived: false,
+        branch_id: "main".to_owned(),
+        branch_name: "main".to_owned(),
+        node_id: Some(5),
+        node_kind: Some(NodeKind::Assistant),
+        updated_ms: 0,
+        score: 1.0,
+        snippet: "Done `x` here. fn a() {}".to_owned(),
+        highlights: vec![[15, 19]],
+        preview: "Done `x` here.\nfn a() {}".to_owned(),
+        preview_highlights: vec![[15, 19]],
+    };
+    app.dispatch_ui_event(UiEvent::MessageSearchLoaded {
+        seq,
+        query,
+        response: Some(SearchResponse { status: SearchIndexStatus::Ready, total: 1, hits: vec![hit] }),
+        now_ms: 1_797_422_400_000,
+    });
+    let rows = app.palette_list().rows;
+    let at = rows.iter().position(|r| matches!(r, crate::palette::PaletteRow::Message(_))).unwrap_or_else(|| panic!("message row"));
+    app.command_palette_selected = at;
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    let texts: Vec<&str> = frame.scene.commands.iter().chain(frame.scene.overlay.iter()).filter_map(|c| match c {
+        vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    assert!(texts.contains(&"Messages") && texts.contains(&"fn a"), "{texts:?}");
+
+    let intents = app.dispatch_ui_event(UiEvent::EphemeralKeyDown { id: "vf-cmdk".to_owned(), purpose: "palette".to_owned(), key: "Enter".to_owned(), shift: false, mod_primary: false });
+    assert!(!app.command_palette_open);
+    assert!(!intents.iter().any(|i| matches!(i, ClientIntent::CheckoutBranch { .. })), "the hit is on the branch on screen");
+    for _ in 0..3 {
+        let _ = app.render_frame(1440.0, 900.0, 1.0);
+    }
+    let Some(self::sessions::Locate { phase: self::sessions::LocatePhase::Wash { piece, .. }, .. }) = app.locate.clone() else {
+        panic!("wash: {:?}", app.locate);
+    };
+    assert_eq!(piece, (1, 1), "the reply after the work row of the first turn");
+    assert!(!app.transcript_scroll.follow_tail);
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    let sel = crate::tokens::Palette2026::for_mode(ThemeMode::Light).sel.faded(1.0).to_css();
+    assert!(frame.scene.commands.iter().any(|c| matches!(c, vf_gpui::scene::DrawCommand::FillRect { color, radius, rect } if *color == sel && *radius == 6.0 && rect.w > 700.0)));
+    // Once the palette finished closing, only the hold timer is left.
+    app.now_ms += 200;
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    assert_eq!(app.compute_next_timer_ms(), Some(self::sessions::LOCATE_HOLD_MS - 200), "the hold waits on one timer");
+    app.now_ms += self::sessions::LOCATE_HOLD_MS + self::sessions::LOCATE_FADE_MS;
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(app.locate.is_none(), "the wash ends after its fade");
+
+    // A hit in another session loads it first. A hit that is gone says so.
+    let mut intents = Vec::new();
+    app.open_message_hit("other\nmain\n3", &mut intents);
+    assert!(intents.iter().any(|i| matches!(i, ClientIntent::CheckoutBranch { session_uid, branch_id } if session_uid == "other" && branch_id == "main")));
+    app.open_message_hit("rich\nmain\n999", &mut Vec::new());
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    assert_eq!(app.state.toast.as_ref().map(|t| t.text.as_str()), Some(self::sessions::MESSAGE_GONE));
+    assert!(app.locate.is_none());
+}
+
+#[test]
+fn a_located_prompt_shows_its_wash_over_the_prompt_block() {
+    let mut app = rich_app(false);
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    app.open_message_hit("rich\nmain\n6", &mut Vec::new());
+    for _ in 0..3 {
+        let _ = app.render_frame(1440.0, 900.0, 1.0);
+    }
+    assert!(matches!(app.locate.as_ref().map(|l| l.phase), Some(self::sessions::LocatePhase::Wash { piece: (6, -1), .. })), "{:?}", app.locate);
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    let pal = crate::tokens::Palette2026::for_mode(ThemeMode::Light);
+    let (sel, bg2) = (pal.sel.faded(1.0).to_css(), pal.bg2.to_css());
+    let fills: Vec<(usize, Rect)> = frame.scene.commands.iter().enumerate().filter_map(|(i, c)| match c {
+        vf_gpui::scene::DrawCommand::FillRect { color, rect, .. } if *color == sel => Some((i, *rect)),
+        _ => None,
+    }).collect();
+    let (wash_ix, wash) = fills.iter().copied().find(|(_, r)| r.w > 700.0).unwrap_or_else(|| panic!("wash"));
+    let prompt = frame.scene.commands.iter().enumerate().find_map(|(i, c)| match c {
+        vf_gpui::scene::DrawCommand::FillRect { color, rect, .. } if *color == bg2 && rect.contains(wash.x + 20.0, wash.y + 20.0) => Some(i),
+        _ => None,
+    }).unwrap_or_else(|| panic!("prompt block under the wash"));
+    assert!(wash_ix > prompt, "the wash is drawn over the prompt block");
+    // Another branch on screen hides the wash.
+    app.state.checkout_branch("alt");
+    assert!(app.locate_wash(Rect::new(232.0, 40.0, 1208.0, 860.0), false).is_none());
+}
+
+#[test]
+fn the_selected_row_stays_put_when_an_answer_adds_rows_above_it() {
+    use vf_harness_proto::search::{SearchHitKind, SearchHitView, SearchIndexStatus, SearchResponse};
+    let hit = |kind: SearchHitKind, session: &str, node: Option<i64>| SearchHitView {
+        kind,
+        session_uid: session.to_owned(),
+        session_title: format!("{session} talk"),
+        workspace: "/w".to_owned(),
+        archived: false,
+        branch_id: "main".to_owned(),
+        branch_name: "main".to_owned(),
+        node_id: node,
+        node_kind: node.map(|_| NodeKind::User),
+        updated_ms: 0,
+        score: 1.0,
+        snippet: "zz top".to_owned(),
+        highlights: Vec::new(),
+        preview: String::new(),
+        preview_highlights: Vec::new(),
+    };
+    let mut app = rich_app(false);
+    app.handle_hit_action("topbar:cmdk", "", &mut Vec::new());
+    app.now_ms = 1_000;
+    app.dispatch_ui_event(UiEvent::EphemeralInput { id: "vf-cmdk".to_owned(), purpose: "palette".to_owned(), text: "al".to_owned() });
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    app.now_ms += 200;
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    let Some(ClientIntent::SearchMessages { seq, query }) = frame.intents.iter().find(|i| matches!(i, ClientIntent::SearchMessages { .. })).cloned() else {
+        panic!("search sent");
+    };
+    // While the answer is out the reader selects the `alt` branch row.
+    let rows = app.palette_list().rows;
+    let at = rows.iter().position(|r| r.action() == "branch:checkout" && r.payload() == "alt").unwrap_or_else(|| panic!("alt row"));
+    app.command_palette_selected = at;
+    // A session title hit joins `Sessions`, above `Branches`.
+    let hits = vec![hit(SearchHitKind::SessionTitle, "s9", None)];
+    app.dispatch_ui_event(UiEvent::MessageSearchLoaded {
+        seq,
+        query,
+        response: Some(SearchResponse { status: SearchIndexStatus::Ready, total: hits.len(), hits }),
+        now_ms: 0,
+    });
+    let rows = app.palette_list().rows;
+    let now = rows.get(app.command_palette_selected).map(|r| (r.action().to_owned(), r.payload()));
+    assert_eq!(now, Some(("branch:checkout".to_owned(), "alt".to_owned())));
+    assert_ne!(app.command_palette_selected, at, "the row moved and the selection followed it");
+}
+
+#[cfg(feature = "visual-fixture")]
+fn region_texts(frame: &vf_gpui::scene::SceneFrame, region: Rect) -> Vec<String> {
+    frame
+        .commands
+        .iter()
+        .chain(frame.overlay.iter())
+        .filter_map(|c| match c {
+            vf_gpui::scene::DrawCommand::Text { x, y, text, .. } if region.contains(*x, *y) => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every `/btw`, message search and jump fixture: the card and the palette show no chrome text
+/// beyond the whitelist, and a still scene asks for no frames.
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn btw_and_search_fixtures_keep_to_the_copy_whitelist_and_stay_still() {
+    let scenes = [
+        "btw-asking", "btw-streaming", "btw-done", "btw-long-scroll", "btw-error", "btw-with-queue-attach",
+        "btw-with-approval", "btw-over-mention", "btw-kept-toast", "cmdk-messages", "cmdk-messages-pinyin",
+        "cmdk-messages-preview", "cmdk-messages-only", "cmdk-messages-indexing", "cmdk-search-unavailable",
+        "locate-wash",
+    ];
+    // Scenes whose base runs a turn or turns a spinner may ask for frames.
+    let moving = ["btw-asking", "btw-streaming", "btw-with-queue-attach", "cmdk-messages-indexing"];
+    let palette_allowed = [
+        "Messages", "Sessions", "Commands", "Models", "Files", "Branches", "Members", "esc",
+        crate::palette::NO_MATCHES, crate::palette::SEARCH_UNAVAILABLE,
+    ];
+    for name in scenes {
+        assert!(crate::demo::DEMO_SCENES.contains(&name), "{name} is registered");
+        for (vw, vh) in [(1440.0, 900.0), (390.0, 844.0)] {
+            let mut app = VfWebApp::new(ThemeMode::Light, false);
+            app.load_demo_state(name);
+            app.now_ms = 10_000;
+            let _ = app.render_frame(vw, vh, 1.0);
+            let frame = app.render_frame(vw, vh, 1.0);
+            let fixture = crate::demo::btw_search_fixture(name).unwrap_or_else(|| panic!("{name}"));
+            if let Some(card) = &fixture.btw {
+                let rect = app.btw.rect.unwrap_or_else(|| panic!("{name}: card drawn"));
+                let reason = match &card.phase {
+                    crate::btw_card::BtwPhase::Failed(r) => r.clone(),
+                    _ => String::new(),
+                };
+                let source = format!("{} {} {}", card.question, card.answer.split_whitespace().collect::<Vec<_>>().join(" "), reason);
+                // Text drawn before the card panel is the stream under it, not the card's.
+                let panel_ix = frame.scene.commands.iter().position(|c| matches!(c,
+                    vf_gpui::scene::DrawCommand::FillRect { rect: r, .. } if (r.x - rect.x).abs() < 1.0 && (r.y - rect.y).abs() < 1.0 && (r.w - rect.w).abs() < 1.0))
+                    .unwrap_or_else(|| panic!("{name}: card panel"));
+                // Text on the overlay layer belongs to a surface that covers the card, such as the
+                // `@` popover.
+                let below: Vec<String> = frame.scene.commands[..panel_ix].iter().chain(frame.scene.overlay.iter()).filter_map(|c| match c {
+                    vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.clone()),
+                    _ => None,
+                }).collect();
+                let texts = region_texts(&frame.scene, rect);
+                let data: Vec<&str> = texts
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|t| {
+                        let core = t.trim().trim_end_matches('…');
+                        source.contains(core) || card.answer.contains(core) || below.iter().any(|b| b == *t)
+                    })
+                    .collect();
+                // The card adds no chrome words: its keys speak through tooltips only.
+                crate::ui::assert_chrome_copy_whitelist(&frame.scene, Some(rect), &data, &[]);
+            }
+            if let Some((_, resp)) = &fixture.search {
+                let panel = frame.scene.hit_regions.iter().rev().find(|r| r.action == "palette:panel").map(|r| r.rect)
+                    .unwrap_or_else(|| panic!("{name}: palette drawn"));
+                let mut sources: Vec<String> = app.palette_list().rows.iter().filter_map(|r| match r {
+                    crate::palette::PaletteRow::Local(m) => Some(m.item.title.clone()),
+                    crate::palette::PaletteRow::Message(_) => None,
+                }).collect();
+                for hit in &resp.hits {
+                    let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+                    sources.extend([flat(&hit.snippet), flat(&hit.preview), hit.session_title.clone(), hit.branch_name.clone(),
+                        crate::tokens::format_relative_time(hit.updated_ms, crate::demo::SEARCH_WALL_MS)]);
+                    sources.extend(hit.preview.lines().map(flat));
+                }
+                sources.push(fixture.search.as_ref().map(|(q, _)| q.clone()).unwrap_or_default());
+                // The palette draws on the overlay layer. Content text is the scene under its glass.
+                let under: Vec<String> = frame.scene.commands.iter().filter_map(|c| match c {
+                    vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.clone()),
+                    _ => None,
+                }).collect();
+                let texts = region_texts(&frame.scene, panel);
+                let data: Vec<&str> = texts
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|t| under.contains(&t.to_string()) || {
+                        t.split(" · ").all(|part| {
+                            let core = part.trim().trim_end_matches('…').trim_start_matches('…');
+                            !core.is_empty() && sources.iter().any(|s| s.contains(core))
+                        })
+                    })
+                    .collect();
+                crate::ui::assert_chrome_copy_whitelist(&frame.scene, Some(panel), &data, &palette_allowed);
+                let rows = app.palette_list();
+                assert!(rows.rows.len() <= 9, "{name}: nine rows at most");
+            }
+            if fixture.kept_toast {
+                let texts = region_texts(&frame.scene, Rect::new(0.0, 0.0, vw, vh));
+                assert!(texts.iter().any(|t| t == "Kept as branch") && texts.iter().any(|t| t == "Open"), "{name}");
+            }
+            if fixture.locate {
+                let sel = crate::tokens::Palette2026::for_mode(ThemeMode::Light).sel.faded(1.0).to_css();
+                assert!(frame.scene.commands.iter().any(|c| matches!(c, vf_gpui::scene::DrawCommand::FillRect { color, radius, .. } if *color == sel && *radius == 6.0)), "{name}: wash drawn");
+            }
+            if !moving.contains(&name) {
+                let next = app.compute_next_timer_ms();
+                assert!(next.is_none_or(|ms| ms >= 100), "{name} at {vw}: a still scene asks for frames ({next:?})");
+            }
+        }
+    }
+}
+
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn the_mention_popover_covers_the_btw_card_and_a_narrow_drawer_does_too() {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.load_demo_state("btw-over-mention");
+    app.now_ms = 10_000;
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    let card = app.btw.rect.unwrap_or_else(|| panic!("card"));
+    let regions = &frame.scene.hit_regions;
+    let surface_ix = regions.iter().rposition(|r| r.action == "composer:slash_menu").unwrap_or_else(|| panic!("mention popover"));
+    let surface = regions[surface_ix].rect;
+    assert!(surface.y < card.bottom() && surface.bottom() > card.y, "the popover overlaps the card: {surface:?} {card:?}");
+    let inside: Vec<&str> = regions[surface_ix + 1..]
+        .iter()
+        .filter(|r| r.rect.x >= surface.x - 0.5 && r.rect.right() <= surface.right() + 0.5 && r.rect.y >= surface.y - 0.5 && r.rect.bottom() <= surface.bottom() + 0.5)
+        .map(|r| r.action.as_str())
+        .collect();
+    assert!(inside.iter().all(|a| !a.starts_with("btw:")));
+    crate::ui::assert_overlay_wins_hit_and_restores_layer(&frame.scene, "composer:slash_menu", &inside, None);
+
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.load_demo_state("btw-done");
+    app.now_ms = 10_000;
+    let _ = app.render_frame(390.0, 844.0, 1.0);
+    let card = app.btw.rect.unwrap_or_else(|| panic!("card"));
+    app.panels.drawer_left_open = true;
+    let frame = app.render_frame(390.0, 844.0, 1.0);
+    let (cx, cy) = (card.x + 20.0, card.y + card.h * 0.5);
+    let top = hit_test(&frame.scene.hit_regions, cx, cy).map(|r| r.action.clone()).unwrap_or_default();
+    assert!(!top.starts_with("btw:"), "the narrow drawer takes the click, not the card ({top})");
 }

@@ -7,7 +7,7 @@ use vf_harness_proto::events::RunPhase;
 use crate::app::{ComposerDomTheme, RenderedAppFrame, VfWebApp};
 use crate::bridge::{
     build_bento_agents, build_changes, build_launchpad_models, build_launchpad_starters,
-    build_member_peek, build_palette_items, build_pulse_state, build_stream_turns,
+    build_member_peek, build_pulse_state, build_stream_turns,
 };
 use crate::composer::{ProjectSlashCommand, composer_placeholder};
 #[cfg(feature = "visual-fixture")]
@@ -19,7 +19,7 @@ use crate::inspector::{RightStageMode, render_right_stage};
 #[cfg(feature = "visual-fixture")]
 use crate::launchpad::ModelResidency;
 use crate::launchpad::render_launchpad;
-use crate::palette::{filter_palette_items, render_omni_palette};
+use crate::palette::render_omni_palette;
 use crate::pulse::PulseState;
 use crate::rail::{render_run_rail, short_session_title, should_auto_collapse_rail};
 use crate::ring0::render_host_menu;
@@ -674,7 +674,12 @@ pub fn render_workbench_frame(
             }
         };
 
-        let bottom_pad = (stage.bottom() - deck_rect.y) + 28.0;
+        // The `/btw` card sits 8 px above the Deck. The stream keeps room for it below its end.
+        let btw_layout = app.btw.visible(session_uid, &branch_id).map(|card| {
+            crate::btw_card::layout(&crate::browser_measure::LiveMeasurer::new(&app.measurer), card, stage, deck_rect)
+        });
+        let btw_room = app.btw.stream_room(session_uid, &branch_id, btw_layout.map(|l| l.rect.h), app.now_ms);
+        let bottom_pad = (stage.bottom() - deck_rect.y) + 28.0 + btw_room;
         let is_demo_active_scene = {
             #[cfg(feature = "visual-fixture")]
             {
@@ -696,7 +701,9 @@ pub fn render_workbench_frame(
             app.transcript_scroll.scroll_y
         };
         app.fold.has_draft = !draft_text.trim().is_empty();
-        app.fold.split_menu_deck_top = deck_rect.y;
+        // The approval split menu flips up from the card top while a card shows.
+        app.fold.split_menu_deck_top = btw_layout.map_or(deck_rect.y, |l| l.rect.y);
+        app.locate_before_stream();
         let anchoring = !demo_active && !app.transcript_scroll.follow_tail;
         let layout = render_work_stream(
             &mut scene,
@@ -720,6 +727,7 @@ pub fn render_workbench_frame(
             keys,
         );
         let total_h = layout.total_h;
+        app.locate_after_stream(stage, total_h, total_h - bottom_pad);
         // Content above the viewport changed height: keep what the reader sees in place.
         if layout.scroll_delta != 0.0 {
             let scroll = &mut app.transcript_scroll;
@@ -742,6 +750,14 @@ pub fn render_workbench_frame(
             if (app.transcript_scroll.scroll_y - before).abs() > 0.5 {
                 app.needs_rerender = true;
             }
+        }
+
+        // The wash of a located message lies over the drawn stream. `sel` is translucent, so a
+        // prompt block shows through it as well as reply text.
+        if let Some((wash, alpha)) = app.locate_wash(stage, narrow) {
+            scene.push_clip(stage);
+            scene.fill_rect(wash, pal.sel.faded(alpha), 6.0);
+            scene.pop_clip();
         }
 
         // Stream text selection highlight sits on Content below the deck and all overlays/dialogs.
@@ -784,6 +800,9 @@ pub fn render_workbench_frame(
         } else if attachments_target_h > 0.0 {
             crate::tray_attachments::sync(app, app.now_ms);
         }
+        // The card stays on the content layer: the Deck menus, the `@` and `/` popovers and the
+        // narrow drawers cover it, and the `⌘K` glass blurs it.
+        crate::btw_card::render(&mut app.btw, &mut scene, &pal, &measurer, session_uid, &branch_id, btw_layout, app.now_ms);
         crate::deck::render_deck_overlays(&mut scene, &pal, &measurer, &vm, drawn.overlays);
         crate::stream::render_deferred_split_menu(&mut scene, &pal, &measurer, &app.fold, keys);
     }
@@ -1011,24 +1030,8 @@ pub fn render_workbench_frame(
                 &app.palette_query
             }
         };
-        let items = {
-            #[cfg(feature = "visual-fixture")]
-            if app.demo.active && !app.demo.palette_items.is_empty() {
-                app.demo.palette_items.clone()
-            } else {
-                build_palette_items(&app.state, &app.sessions, &project_cmds, app.now_ms)
-            }
-            #[cfg(not(feature = "visual-fixture"))]
-            {
-                build_palette_items(&app.state, &app.sessions, &project_cmds, app.now_ms)
-            }
-        };
-        let matches = filter_palette_items(&items, query);
-        let sel = if matches.is_empty() {
-            0
-        } else {
-            app.palette_selected().min(matches.len() - 1)
-        };
+        let list = app.palette_list();
+        let sel = app.palette_selected().min(list.rows.len().saturating_sub(1));
         let pal_dy = (1.0 - pal_t) * -12.0;
         let (_, input_rect) = render_omni_palette(
             &mut scene,
@@ -1037,11 +1040,12 @@ pub fn render_workbench_frame(
             vw,
             vh,
             query,
-            &matches,
+            &list,
             sel,
             pal_dy,
             !demo_active,
             keys,
+            app.now_ms,
         );
         if !demo_active {
             scene.push_anchor(vf_gpui::anchor::DomAnchor::ephemeral_input(
@@ -1199,7 +1203,10 @@ pub fn render_workbench_frame(
         );
     }
 
-    // Unified `@` mention and `/` command+skill popover above Command Deck
+    // Unified `@` mention and `/` command+skill popover above Command Deck, on the overlay layer
+    // so it covers the `/btw` card. The layer goes back after it.
+    let layer_before_popover = scene.layer();
+    scene.set_layer(vf_gpui::scene::LayerId::Overlay);
     if !security_dialog_open
         && !palette_open
         && let Some(d_rect) = active_deck_rect
@@ -1243,6 +1250,7 @@ pub fn render_workbench_frame(
             }
         }
     }
+    scene.set_layer(layer_before_popover);
 
     app.viewer.settle(app.now_ms);
     {

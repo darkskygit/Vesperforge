@@ -167,6 +167,11 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandItem<'static>] = &[
         description: "Compact context into a handoff checkpoint",
         action: "/handoff",
     },
+    SlashCommandItem {
+        command: "/btw",
+        description: "Ask a side question that stays out of the history",
+        action: "/btw",
+    },
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1236,7 +1241,8 @@ mod tests {
             let frame = app.render_frame(1280.0, 900.0, 1.0);
             let mut clips: Vec<Rect> = Vec::new();
             let mut drawn = None;
-            for cmd in &frame.scene.commands {
+            // The slash menu draws on the overlay layer, above the `/btw` card.
+            for cmd in &frame.scene.overlay {
                 match cmd {
                     DrawCommand::PushClip { rect } => clips.push(*rect),
                     DrawCommand::PopClip => {

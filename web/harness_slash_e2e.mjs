@@ -198,7 +198,8 @@ paper = "${projectBackground}"
       const out = fixtureParse.apply(this, args);
       if (out?.scene?.hit_regions) slashFixture.frame = out;
       // The first frame that lists Recovery has only the startup width table, not its exact width.
-      if (out?.scene?.commands?.some(item => item.op === "text" && item.text === "/recovery")) {
+      // The slash menu draws on the overlay layer.
+      if ([...out?.scene?.commands ?? [], ...out?.scene?.overlay ?? []].some(item => item.op === "text" && item.text === "/recovery")) {
         slashFixture.firstRecoveryFrame ??= out;
         slashFixture.recoveryFrames = (slashFixture.recoveryFrames ?? 0) + 1;
       }
@@ -397,7 +398,7 @@ paper = "${projectBackground}"
 
   await type("/");
   await visible("built-in tree command", hit("/tree"));
-  assert.equal(await evaluate(`slashFixture.frame.scene.commands.some(item =>
+  assert.equal(await evaluate(`[...slashFixture.frame.scene.commands, ...(slashFixture.frame.scene.overlay ?? [])].some(item =>
     item.op === "text" && item.text.includes("Shadowed tree"))`), false);
   // Every command name keeps its drawn glyphs inside each enclosing clip, on the first frame that
   // lists Recovery and on the frame after its exact width came back.

@@ -1127,6 +1127,38 @@ pub enum ClientIntent {
         session_uid: String,
         undo_id: String,
     },
+    /// `POST /v1/sessions/{session_uid}/branches/{branch_id}/btw`: asks a side question that never
+    /// writes the branch. The shell hands each frame back with `UiEvent::BtwFrame` and a broken
+    /// stream with `UiEvent::BtwFailed`.
+    AskBtw {
+        req: u64,
+        session_uid: String,
+        branch_id: String,
+        question: String,
+        head: Option<i64>,
+    },
+    /// Closes the stream of side question `req`, which ends the model call.
+    CancelBtw {
+        req: u64,
+    },
+    /// Sends `KeepBtw`: keeps a side question and its answer as a new branch at `anchor_head`. The
+    /// branch of the view keeps its head. The shell answers with `UiEvent::BtwKept`.
+    KeepBtw {
+        req: u64,
+        session_uid: String,
+        branch_id: String,
+        op_id: String,
+        anchor_head: Option<i64>,
+        name: String,
+        question: String,
+        answer: String,
+    },
+    /// `GET /v1/search`: searches messages across sessions. The shell answers with
+    /// `UiEvent::MessageSearchLoaded` and the same `seq`.
+    SearchMessages {
+        seq: u64,
+        query: String,
+    },
 }
 
 /// Result status of a read-only context cache probe.
@@ -1556,7 +1588,11 @@ impl ClientIntent {
             | Self::SetNotifyAway { .. }
             | Self::NotifyAway { .. }
             | Self::RevertSessionDiff { .. }
-            | Self::UndoSessionDiffRevert { .. } => return serde_json::to_value(self),
+            | Self::UndoSessionDiffRevert { .. }
+            | Self::AskBtw { .. }
+            | Self::CancelBtw { .. }
+            | Self::KeepBtw { .. }
+            | Self::SearchMessages { .. } => return serde_json::to_value(self),
         };
         let Some(session) = state.session.as_ref().filter(|session| {
             !session.uid.is_empty()

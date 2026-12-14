@@ -1587,6 +1587,66 @@ async function loadBranchSnapshot(sessionUid, branchId) {
   return false;
 }
 
+// Open `/btw` streams by request number. Closing one ends the model call on the server.
+const btwStreams = new Map();
+
+// Reads the event stream of one side question and hands each frame to the client. A stream that
+// ends without its last frame, and one the server refused, report why.
+async function streamBtw(intent, generation) {
+  const controller = new AbortController();
+  btwStreams.set(intent.req, controller);
+  let failure = null;
+  let finished = false;
+  try {
+    const res = await fetch(`${branchPath(intent.session_uid, intent.branch_id)}/btw`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "text/event-stream" },
+      body: jsonBody({ question: intent.question, head: intent.head ?? null }),
+      credentials: "same-origin",
+      signal: controller.signal,
+    });
+    if (res.status === 401) {
+      requireSignIn(generation);
+      failure = "Sign in to ask.";
+    } else if (!res.ok || !res.body) {
+      failure = errorMessage(await res.text().catch(() => ""), res.status);
+    } else {
+      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+      let buffer = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer = (buffer + value).replace(/\r\n/g, "\n");
+        let cut;
+        while ((cut = buffer.indexOf("\n\n")) >= 0) {
+          const block = buffer.slice(0, cut);
+          buffer = buffer.slice(cut + 2);
+          const data = block.split("\n")
+            .filter((line) => line.startsWith("data:"))
+            .map((line) => line.slice(5).replace(/^ /, ""))
+            .join("\n");
+          if (!data) continue;
+          let frame;
+          try {
+            frame = JSON.parse(data);
+          } catch (_) {
+            continue;
+          }
+          if (frame.type === "done" || frame.type === "error") finished = true;
+          await dispatchAndExecute({ type: "btw_frame", req: intent.req, frame });
+        }
+      }
+    }
+  } catch (err) {
+    if (!controller.signal.aborted) failure = String(err?.message || err);
+  } finally {
+    btwStreams.delete(intent.req);
+  }
+  if (!controller.signal.aborted && !finished) {
+    await dispatchAndExecute({ type: "btw_failed", req: intent.req, message: failure || "" });
+  }
+}
+
 async function executeIntent(intent, intentGeneration = addressGeneration) {
   const activeSid = client ? client.active_session_uid() : "";
   const activeBid = client ? client.active_branch_id() : "main";
@@ -1979,6 +2039,59 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       } catch {
         // Non-fatal on-demand probe failure: omit cache reuse row.
       }
+      break;
+    }
+    case "ask_btw":
+      // The stream outlives this intent: later intents must not wait for the answer.
+      streamBtw(intent, intentGeneration);
+      break;
+    case "cancel_btw":
+      btwStreams.get(intent.req)?.abort();
+      btwStreams.delete(intent.req);
+      break;
+    case "keep_btw": {
+      const resp = await sendCommand({
+        type: "keep_btw",
+        addr: { session: intent.session_uid, branch: intent.branch_id },
+        op: intent.op_id,
+        anchor_head: intent.anchor_head ?? null,
+        name: intent.name || null,
+        question: intent.question,
+        answer: intent.answer,
+      });
+      const ok = Boolean(resp && !resp.code && resp.status !== "rejected" && typeof resp.branch === "string");
+      await dispatchAndExecute({
+        type: "btw_kept",
+        req: intent.req,
+        session_uid: intent.session_uid,
+        ok,
+        branch: ok ? resp.branch : null,
+        node: ok && typeof resp.node === "number" ? resp.node : null,
+        name: intent.name || "",
+        anchor_head: intent.anchor_head ?? null,
+        question: intent.question,
+        message: ok ? null : (resp?.message || null),
+      });
+      break;
+    }
+    case "search_messages": {
+      const query = new URLSearchParams({ q: intent.query, limit: "20" });
+      let res = null;
+      let data = null;
+      try {
+        res = await fetch(`/v1/search?${query}`, { credentials: "same-origin" });
+        const text = await res.text();
+        data = text ? JSON.parse(text) : null;
+      } catch (_) {}
+      // A refused search still ends, so the palette never waits on it.
+      if (res?.status === 401) requireSignIn(intentGeneration);
+      await dispatchAndExecute({
+        type: "message_search_loaded",
+        seq: intent.seq,
+        query: intent.query,
+        response: res?.ok && Array.isArray(data?.hits) ? data : null,
+        now_ms: Date.now(),
+      });
       break;
     }
     case "pick_attachments":

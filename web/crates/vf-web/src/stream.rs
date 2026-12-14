@@ -1771,6 +1771,15 @@ impl PieceKind {
 }
 
 impl StreamFold {
+    /// Where the piece `key` was drawn last frame: its top and the next piece's key and top, as
+    /// offsets from the start of the stream content. `key` is `(turn, -1)` for a prompt and
+    /// `(turn, index)` for a piece of its reply.
+    pub fn piece_span(&self, key: (i64, i64)) -> Option<(f32, Option<((i64, i64), f32)>)> {
+        let at = self.piece_tops.iter().position(|(k, _)| *k == key)?;
+        let top = self.piece_tops.get(at)?.1;
+        Some((top, self.piece_tops.get(at + 1).copied()))
+    }
+
     /// Opens or closes a work row and starts its reveal.
     pub fn toggle_work(&mut self, key: (i64, usize), now_ms: u64) {
         let opening = self.work.insert(key);

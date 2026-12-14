@@ -942,6 +942,15 @@ impl VfWebApp {
             "palette:close" => {
                 self.command_palette_open = false;
             }
+            "palette:message" => {
+                self.command_palette_open = false;
+                self.palette_query.clear();
+                self.palette_anim.trigger(false, self.now_ms, self.reduced_motion);
+                self.open_message_hit(payload, intents);
+            }
+            "btw:copy" | "btw:keep" | "btw:close" | "btw:retry" => {
+                self.handle_btw_action(action, intents);
+            }
             "palette:run" => {
                 self.command_palette_open = false;
                 self.run_palette_command(payload, &session_uid, &branch_id, intents);
@@ -1555,7 +1564,7 @@ impl VfWebApp {
             // Regions that only swallow a click so it does not reach what lies below.
             "deck:bg" | "topbar:bg" | "rail:bg" | "inspector:bg" | "palette:scrim" | "palette:panel"
             | "map:popover" | "composer:usage_popover" | "composer:menu_bg" | "host_menu:bg"
-            | "turn:hover" | "dialog:surface" | "member:copy_card" | "team:create_card" => {}
+            | "turn:hover" | "dialog:surface" | "member:copy_card" | "team:create_card" | "btw:card" => {}
             "composer:attach" => {
                 return self.handle_hit_action("composer:pick_attachments", payload, intents);
             }

@@ -231,23 +231,207 @@ fn work_turns() -> Vec<StreamTurn> {
     ]
 }
 
+/// Wall clock time of the message search fixtures: the anchor of the demo session list.
+pub const SEARCH_WALL_MS: u64 = 1_797_422_400_000;
+
+/// What a `/btw` card fixture shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BtwFixture {
+    pub question: String,
+    pub answer: String,
+    pub phase: crate::btw_card::BtwPhase,
+    /// The body is scrolled away from its end.
+    pub scrolled: bool,
+}
+
+/// A `/btw`, `⌘K` message search or jump fixture: the scene it builds on and what it adds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BtwSearchFixture {
+    pub base: &'static str,
+    pub btw: Option<BtwFixture>,
+    pub kept_toast: bool,
+    /// The palette query and the message search answer.
+    pub search: Option<(String, vf_harness_proto::search::SearchResponse)>,
+    /// The palette selects its first message row.
+    pub select_message: bool,
+    /// A jump to the reply of the first turn shows its wash.
+    pub locate: bool,
+}
+
+/// A message hit of the search fixtures. `words` are highlighted wherever they occur.
+#[allow(clippy::too_many_arguments)]
+fn search_hit(
+    kind: vf_harness_proto::search::SearchHitKind,
+    session: &str,
+    title: &str,
+    branch: &str,
+    node: Option<(i64, vf_harness_proto::tree::NodeKind)>,
+    snippet: &str,
+    preview: &str,
+    words: &[&str],
+    hours_ago: u64,
+    archived: bool,
+) -> vf_harness_proto::search::SearchHitView {
+    let spans = |text: &str| -> Vec<[u32; 2]> {
+        let mut out: Vec<[u32; 2]> = Vec::new();
+        for word in words {
+            for (at, _) in text.match_indices(word) {
+                out.push([at as u32, (at + word.len()) as u32]);
+            }
+        }
+        out.sort_unstable();
+        out
+    };
+    vf_harness_proto::search::SearchHitView {
+        kind,
+        session_uid: session.to_owned(),
+        session_title: title.to_owned(),
+        workspace: "~/Source/Vesperforge".to_owned(),
+        archived,
+        branch_id: if branch == "main" { "main".to_owned() } else { format!("b-{branch}") },
+        branch_name: branch.to_owned(),
+        node_id: node.map(|n| n.0),
+        node_kind: node.map(|n| n.1),
+        updated_ms: (SEARCH_WALL_MS - hours_ago * 3_600_000) as i64,
+        score: 1.0,
+        snippet: snippet.to_owned(),
+        highlights: spans(snippet),
+        preview: preview.to_owned(),
+        preview_highlights: spans(preview),
+    }
+}
+
+fn search_response(
+    status: vf_harness_proto::search::SearchIndexStatus,
+    hits: Vec<vf_harness_proto::search::SearchHitView>,
+) -> vf_harness_proto::search::SearchResponse {
+    vf_harness_proto::search::SearchResponse { status, total: hits.len(), hits }
+}
+
+/// Message hits about the fetch retry, in English.
+fn retry_hits() -> Vec<vf_harness_proto::search::SearchHitView> {
+    use vf_harness_proto::search::SearchHitKind::{Node, SessionTitle};
+    use vf_harness_proto::tree::NodeKind::{Assistant, Summary, User};
+    vec![
+        search_hit(SessionTitle, "demo-fetch", "fetch retry backoff", "main", None, "fetch retry backoff", "", &["retry"], 2, false),
+        search_hit(Node, "demo-fetch", "fetch retry backoff", "main", Some((7, Assistant)),
+            "…the retry backs off from 200 ms and only fires on timeouts, so other errors…",
+            "All 12 tests pass.\nThe retry backs off from 200 ms and only fires on timeouts,\nso other errors still surface immediately.",
+            &["retry"], 2, false),
+        search_hit(Node, "demo-fetch", "fetch retry backoff", "jitter", Some((3, User)),
+            "Add a retry with backoff to fetch() and keep the tests green.",
+            "Add a retry with backoff to fetch() and keep the tests green.",
+            &["retry"], 26, false),
+        search_hit(Node, "demo-cli", "CLI flag cleanup", "main", Some((41, Summary)),
+            "…dropped the --retries flag in favour of RETRY_LIMIT in the config file…",
+            "Handoff summary.\nDropped the --retries flag in favour of RETRY_LIMIT in the config file.\nThe CLI help still lists the old flag.",
+            &["retries", "RETRY"], 50, true),
+        search_hit(Node, "demo-index", "index export bench", "main", Some((12, Assistant)),
+            "Each failed chunk upload gets one retry before the export stops.",
+            "Each failed chunk upload gets one retry before the export stops.\nThe bench counts the retried bytes once.",
+            &["retry", "retried"], 180, false),
+    ]
+}
+
+/// A `/btw`, message search or jump fixture by name.
+pub fn btw_search_fixture(name: &str) -> Option<BtwSearchFixture> {
+    use crate::btw_card::BtwPhase;
+    use vf_harness_proto::search::SearchHitKind::Node;
+    use vf_harness_proto::search::SearchIndexStatus::{Indexing, Ready, Unavailable};
+    use vf_harness_proto::tree::NodeKind::{Assistant, User};
+    let question = "Why does fetch only retry on timeouts?";
+    let short = "Because a timeout is the only error that a second try can fix. A refused connection or a `4xx` answer fails the same way again, so `fetch()` returns it at once.";
+    let btw = |phase: BtwPhase, answer: &str| BtwFixture {
+        question: question.to_owned(),
+        answer: answer.to_owned(),
+        phase,
+        scrolled: false,
+    };
+    let fixture = |base: &'static str, card: Option<BtwFixture>| BtwSearchFixture {
+        base,
+        btw: card,
+        kept_toast: false,
+        search: None,
+        select_message: false,
+        locate: false,
+    };
+    let search = |query: &str, resp| BtwSearchFixture {
+        search: Some((query.to_owned(), resp)),
+        ..fixture("step-durations", None)
+    };
+    Some(match name {
+        "btw-asking" => fixture("step-durations", Some(btw(BtwPhase::Asking, ""))),
+        "btw-streaming" => fixture("deck-running-empty", Some(btw(BtwPhase::Streaming, "Because a timeout is the only error that a second try can fix. A refused"))),
+        "btw-done" => fixture("step-durations", Some(btw(BtwPhase::Done, short))),
+        "btw-long-scroll" => {
+            let mut answer = String::from("The retry path in `src/net.rs` reads like this:\n\n```rust\n");
+            for i in 0..24 {
+                answer.push_str(&format!("let delay_{i} = base.saturating_mul(1 << {i}).min(cap);\n"));
+            }
+            answer.push_str("```\n\n");
+            for i in 1..=40 {
+                answer.push_str(&format!("{i}. Attempt {i} waits for its delay, then sends the request again.\n"));
+            }
+            fixture("step-durations", Some(BtwFixture { scrolled: true, ..btw(BtwPhase::Done, &answer) }))
+        }
+        "btw-error" => fixture("step-durations", Some(btw(BtwPhase::Failed("The engine is busy with another side question.".to_owned()), ""))),
+        "btw-with-queue-attach" => fixture("tray-queue-and-attach", Some(btw(BtwPhase::Streaming, short))),
+        "btw-with-approval" => fixture("approval-plain", Some(btw(BtwPhase::Done, short))),
+        "btw-over-mention" => fixture("at-files", Some(btw(BtwPhase::Done, short))),
+        "btw-kept-toast" => BtwSearchFixture { kept_toast: true, ..fixture("step-durations", None) },
+        "cmdk-messages" => search("retry", search_response(Ready, retry_hits())),
+        "cmdk-messages-preview" => BtwSearchFixture { select_message: true, ..search("retry", search_response(Ready, retry_hits())) },
+        "cmdk-messages-pinyin" => search("chongshi", search_response(Ready, vec![
+            search_hit(Node, "demo-fetch", "fetch retry backoff", "main", Some((9, Assistant)),
+                "超时之后重试一次，退避从 200 ms 起，最长 5 s。",
+                "测试全部通过。\n超时之后重试一次，退避从 200 ms 起，最长 5 s。\n其他错误立即返回，不重试。",
+                &["重试"], 3, false),
+            search_hit(Node, "demo-cli", "CLI flag cleanup", "main", Some((44, User)),
+                "把 --retries 改成配置文件里的重试上限 😀",
+                "把 --retries 改成配置文件里的重试上限 😀",
+                &["重试"], 30, false),
+        ])),
+        "cmdk-messages-only" => search("jitter", search_response(Ready, (0..7).map(|i| {
+            search_hit(Node, "demo-fetch", "fetch retry backoff", "jitter", Some((20 + i, if i % 2 == 0 { Assistant } else { User })),
+                &format!("Add {} ms of jitter to retry {} so parallel clients do not line up.", 10 * (i + 1), i + 1),
+                "",
+                &["jitter"], (i as u64) * 5 + 1, false)
+        }).collect())),
+        "cmdk-messages-indexing" => search("timeout", search_response(Indexing, vec![
+            search_hit(Node, "demo-fetch", "fetch retry backoff", "main", Some((7, Assistant)),
+                "…only fires on timeouts, so other errors still surface immediately.",
+                "", &["timeout"], 2, false),
+            search_hit(Node, "demo-index", "index export bench", "main", Some((15, User)),
+                "Raise the export timeout to 30 s for the cold bench.",
+                "", &["timeout"], 190, false),
+        ])),
+        "cmdk-search-unavailable" => search("zq", search_response(Unavailable, Vec::new())),
+        "locate-wash" => BtwSearchFixture { locate: true, ..fixture("step-durations", None) },
+        _ => return None,
+    })
+}
+
 /// Every fixture scene by name. A name outside this list loads the active session.
 pub const DEMO_SCENES: &[&str] = &[
     "active", "apply-conflict", "apply-preflight", "approval-plain", "approval-split",
-    "approval-split-menu", "approval-split-menu-bottom", "archive-dirty-worktree", "ask-card-focused",
-    "ask-card-multi", "ask-card-other", "ask-card-single", "ask-row-answered", "ask-row-skipped",
-    "at-empty-query", "at-files", "at-folder-drill", "at-team-members", "bento-12", "bento-4",
-    "bento-6", "changes", "changes-3-open", "changes-8-collapsed", "changes-apply-header",
-    "changes-bash-file", "changes-binary", "changes-file-key-hover", "changes-hunk-hover",
-    "changes-hunk-key-hover", "changes-hunk-pending", "changes-line-hover", "changes-long-path",
-    "changes-maximized", "changes-revert-conflict", "changes-revert-running", "changes-revert-toast",
-    "cmdk-error", "cmdk-prefix-at", "cmdk-prefix-slash", "context", "ctx-popover-full",
+    "approval-split-menu", "approval-split-menu-bottom", "archive-dirty-worktree",
+    "ask-card-focused", "ask-card-multi", "ask-card-other", "ask-card-single", "ask-row-answered",
+    "ask-row-skipped", "at-empty-query", "at-files", "at-folder-drill", "at-team-members",
+    "bento-12", "bento-4", "bento-6", "btw-asking", "btw-done", "btw-error", "btw-kept-toast",
+    "btw-long-scroll", "btw-over-mention", "btw-streaming", "btw-with-approval",
+    "btw-with-queue-attach", "changes", "changes-3-open", "changes-8-collapsed",
+    "changes-apply-header", "changes-bash-file", "changes-binary", "changes-file-key-hover",
+    "changes-hunk-hover", "changes-hunk-key-hover", "changes-hunk-pending", "changes-line-hover",
+    "changes-long-path", "changes-maximized", "changes-revert-conflict", "changes-revert-running",
+    "changes-revert-toast", "cmdk-error", "cmdk-messages", "cmdk-messages-indexing",
+    "cmdk-messages-only", "cmdk-messages-pinyin", "cmdk-messages-preview", "cmdk-prefix-at",
+    "cmdk-prefix-slash", "cmdk-search-unavailable", "context", "ctx-popover-full",
     "ctx-popover-no-kv", "ctx-popover-no-window", "ctx-popover-pending", "danger",
     "deck-narrow-long-model", "deck-plan-idle", "deck-plan-narrow", "deck-running-empty",
     "deck-running-typing", "deck-states", "dialog-keycap", "drawer-narrow-apply-row",
     "drawer-narrow-changes", "drawer-narrow-details", "drawer-narrow-line-focused",
     "drawer-narrow-mid", "drawer-narrow-peek", "drawer-narrow-team", "empty", "hover-four-classes",
-    "launchpad-inplace", "launchpad-resident", "launchpad-worktree-chip", "map",
+    "launchpad-inplace", "launchpad-resident", "launchpad-worktree-chip", "locate-wash", "map",
     "model-menu-3-states", "model-menu-evict-busy", "model-menu-no-state", "narrow",
     "pause-out-of-view", "peek-running", "perm-menu-plan", "perm-menu-rules",
     "plan-card-collapse-mid", "plan-card-long", "plan-card-no-steps", "plan-card-pending",

@@ -263,6 +263,42 @@ pub enum UiEvent {
     NotifyAway {
         enabled: bool,
     },
+    /// One frame of the stream of side question `req`.
+    BtwFrame {
+        req: u64,
+        frame: vf_harness_proto::events::BtwFrame,
+    },
+    /// The stream of side question `req` failed or closed before its last frame.
+    BtwFailed {
+        req: u64,
+        message: String,
+    },
+    /// The answer to the `KeepBtw` of side question `req`: the new branch and its head, or why it
+    /// failed. The rest repeats what the request asked for.
+    BtwKept {
+        req: u64,
+        session_uid: String,
+        ok: bool,
+        #[serde(default)]
+        branch: Option<String>,
+        #[serde(default)]
+        node: Option<i64>,
+        name: String,
+        #[serde(default)]
+        anchor_head: Option<i64>,
+        question: String,
+        #[serde(default)]
+        message: Option<String>,
+    },
+    /// The answer to message search `seq`. `None` when the request failed.
+    MessageSearchLoaded {
+        seq: u64,
+        query: String,
+        #[serde(default)]
+        response: Option<vf_harness_proto::search::SearchResponse>,
+        /// Wall clock time the answer arrived.
+        now_ms: u64,
+    },
 }
 
 /// Sub-focus target inside a focused tool card for `Tab` navigation.
@@ -602,6 +638,12 @@ pub struct VfWebApp {
     pub plan_seen_at: Option<(i64, u64)>,
     /// First-seen timestamp `(call_node_id, now_ms)` for 500 ms arming of the pending Ask card.
     pub ask_seen_at: Option<(i64, u64)>,
+    /// The `/btw` card.
+    pub(crate) btw: crate::btw_card::BtwState,
+    /// The message search behind `⌘K`.
+    pub(crate) message_search: crate::palette::MessageSearch,
+    /// A jump from `⌘K` to a message.
+    pub(crate) locate: Option<self::sessions::Locate>,
 }
 
 /// In-flight diff revert request tracked so its hunk/file dims immediately and spins after 150ms.
@@ -794,6 +836,9 @@ impl VfWebApp {
             ask_other_active: false,
             plan_seen_at: None,
             ask_seen_at: None,
+            btw: crate::btw_card::BtwState::default(),
+            message_search: crate::palette::MessageSearch::default(),
+            locate: None,
         }
     }
 
@@ -1154,6 +1199,7 @@ impl VfWebApp {
             );
             self.composer.slash_menu_open = name == "slash-with-skills";
         }
+        self.load_btw_search_demo(name);
     }
 
     pub(crate) fn is_demo_team(&self) -> bool {
@@ -1211,6 +1257,9 @@ impl VfWebApp {
         }
         self.sync_health_cues();
         self.sync_rollback_diffs();
+        self.btw.reduced_motion = self.reduced_motion;
+        self.tick_message_search();
+        self.tick_locate();
     }
 
     pub(crate) fn sync_streaming_reveal(&mut self) {
@@ -1742,6 +1791,14 @@ impl VfWebApp {
         self.rollback_queued = None;
         self.state.rollback_checking = None;
         let session_changed = prev_session != session;
+        // A jump waits for its own branch. Another branch loading cancels it.
+        if self
+            .locate
+            .as_ref()
+            .is_some_and(|l| session.as_deref() != Some(l.session_uid.as_str()) || branch.as_deref() != Some(l.branch_id.as_str()))
+        {
+            self.locate = None;
+        }
         if session_changed || prev_branch != branch {
             self.set_focused_node(None);
             self.reconcile_external_approval(None);
@@ -2688,6 +2745,16 @@ impl VfWebApp {
         if let Some(d) = self.tooltip.next_timer_ms(self.now_ms, self.reduced_motion) {
             at(d);
         }
+        for d in [
+            self.message_search.next_timer_ms(self.now_ms),
+            self.locate_next_timer_ms(),
+            self.btw.next_timer_ms(self.now_ms),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            at(d);
+        }
         if self.needs_rerender
             || self.interaction.is_animating()
             || self.overlays.is_animating(self.now_ms)
@@ -2703,6 +2770,8 @@ impl VfWebApp {
             || self.streaming_reveal.is_animating()
             || (self.launchpad_transition.is_animating(self.now_ms) && !self.reduced_motion)
             || self.any_surface_anim_active()
+            || self.btw.is_animating(self.now_ms)
+            || (self.command_palette_open && self.message_search.indexing() && !self.reduced_motion)
         {
             at(16);
         }
@@ -2988,6 +3057,12 @@ impl VfWebApp {
                     let content_w = (slots as f32) * 160.0 + (slots.saturating_sub(1) as f32) * 8.0;
                     let max_bento = (content_w - (self.last_viewport.0 - 20.0)).max(0.0);
                     self.bento_scroll_x = (self.bento_scroll_x + dx).clamp(0.0, max_bento);
+                    return intents;
+                }
+                // The `/btw` card takes the wheel over its links and code keys too.
+                let over_card = self.btw.rect.is_some_and(|r| r.contains(x, y));
+                if over.starts_with("btw:") || (over_card && over.starts_with("prose:")) {
+                    self.btw.scroll_by(delta_y);
                     return intents;
                 }
                 if matches!(
@@ -3289,6 +3364,9 @@ impl VfWebApp {
                         intents.push(ClientIntent::BlurComposer);
                         return intents;
                     }
+                    if self.dismiss_btw(&mut intents) {
+                        return intents;
+                    }
                     if let Some(intent) = self.stop_active_run(&session_uid, &branch_id) {
                         self.escape_stopped_ms = Some(self.now_ms);
                         self.last_escape_ms = Some(self.now_ms);
@@ -3577,21 +3655,13 @@ impl VfWebApp {
                             self.palette_anim.trigger(false, self.now_ms, self.reduced_motion);
                         }
                         "Enter" => {
-                            let project_cmds = self.composer.project_commands.clone();
-                            let items = crate::bridge::build_palette_items(
-                                &self.state,
-                                &self.sessions,
-                                &project_cmds,
-                                self.now_ms,
-                            );
-                            let matches =
-                                crate::palette::filter_palette_items(&items, &self.palette_query);
-                            if let Some(m) = matches.get(
+                            let rows = self.palette_list().rows;
+                            if let Some(row) = rows.get(
                                 self.command_palette_selected
-                                    .min(matches.len().saturating_sub(1)),
+                                    .min(rows.len().saturating_sub(1)),
                             ) {
-                                let act = m.item.action.clone();
-                                let payload = m.item.payload.clone();
+                                let act = row.action().to_owned();
+                                let payload = row.payload();
                                 self.command_palette_open = false;
                                 self.palette_query.clear();
                                 self.palette_anim.trigger(false, self.now_ms, self.reduced_motion);
@@ -3744,6 +3814,14 @@ impl VfWebApp {
                     self.state.skills_loaded = true;
                     self.state.workspace_skills = skills;
                 }
+            }
+            UiEvent::BtwFrame { req, frame } => self.handle_btw_frame(req, frame),
+            UiEvent::BtwFailed { req, message } => self.handle_btw_failed(req, &message),
+            UiEvent::BtwKept { req, session_uid, ok, branch, node, name, anchor_head, question, message } => {
+                self.handle_btw_kept(crate::app::composer_flow::BtwKept { req, session_uid, ok, branch, node, name, anchor_head, question, message });
+            }
+            UiEvent::MessageSearchLoaded { seq, query, response, now_ms } => {
+                self.apply_message_search(seq, &query, response, now_ms);
             }
             UiEvent::SessionRuleOpFailed { message } => {
                 self.state.toast = Some(ToastMessage {

@@ -581,11 +581,26 @@ Input rules:
 - `↑` in an empty composer edits the last queued item, or with no queue the last prompt on this branch.
 - `Esc` leaves one layer at a time: the slash menu, then an edit of a queued item or a prompt, then the run, which it stops. With nothing left it blurs the composer, and a second `Esc` within 400 ms rewinds (section 9.5).
 - Queued follow-ups go strictly one at a time after the run ends with `Done` while connected. A cancelled or failed run, or a failed queued send, holds the queue and turns its first key into send now. Offline and snapshot reloads never guess that a run succeeded.
-- `/` at the start opens the command menu above the deck: up to 16 rows of 28 px, built-in commands first, then project commands from the active registration by name and plugin ID. Arrow keys move, `Tab` completes the name and `↵` runs a built-in command or expands a project command into the composer. The built-in commands are `/tree`, `/fork`, `/safe`, `/recovery`, `/clear`, `/new`, `/model`, `/plan`, `/rewind` and `/handoff`.
+- `/` at the start opens the command menu above the deck: up to 16 rows of 28 px, built-in commands first, then project commands from the active registration by name and plugin ID. Arrow keys move, `Tab` completes the name and `↵` runs a built-in command or expands a project command into the composer. The built-in commands are `/tree`, `/fork`, `/safe`, `/recovery`, `/clear`, `/new`, `/model`, `/plan`, `/rewind`, `/handoff` and `/btw`.
 - Paste or drop of an image creates an upload lease and shows its thumbnail in the tray at once. Send waits for pending uploads.
 - The draft and the queue live per session and branch and survive branch switches and layout changes.
 
 One submit path handles every message from the composer. The run and wait state of the branch pick the command: an idle branch starts a prompt with a fresh `turn_key`, a running branch or one parked on an approval steers with the run's known `turn_key`, and a branch parked for user input replies by steering with its `resume_turn_key`. When a running turn has no known `turn_key`, or a parent run waits on a subtask, the composer does not steer. Submitting never resolves a pending approval.
+
+`/btw question` asks a side question about the branch without writing it. It works while the branch is idle and while a run works, and the Deck clears in the same frame and keeps the focus.
+
+| Part | Spec |
+|---|---|
+| Card | The Deck's x and width, its bottom 8 px above the Deck top, so it sits above the Pulse Bar and the tray. `raised` fill, 1 px `line2`, `radius-card`, the popover shadow. It is drawn on the content layer after the Deck and the tray and before the Deck menus, so the menus, the `@` and `/` popovers and the narrow drawers cover it and the `Mod+K` glass blurs it. |
+| Height | Grows with the answer from 96 px up to `min(0.4 x stage height, stage height - Deck stack height - 200)`, then scrolls inside. While it streams the body follows the end until the reader scrolls up. |
+| Head | 32 px: a 14 px `Chat` icon in `fg3`, a spinner until the first token, the question in `Ui` 13 `fg2` cut at the end, and three 22 px keys at the right named by their tooltips: `Copy` once the answer is done, `Keep as branch` (active once the answer is done) and `Discard` with the `esc` keycap. |
+| Body | The answer in the stream's Markdown, 12 px padding, text only. A body scrolled away from its top shows a 1 px `line` under the head, and one with more text below fades into `raised` over its last 16 px. A refused or broken stream shows a 14 px `Warning` in `amber`, the reason and a `Retry` key. |
+| Room | The stream keeps the card height plus 8 px of room below its end, so the newest output and an approval card stay above the card. The approval split menu flips up from the card top. |
+| Keep | Makes the question and its answer a named branch at the complete turn boundary the answer read from, at once, whether the branch is idle or a run works. The keep key turns into a spinner until the kernel answers. Then the card leaves, the branch joins the branch count and the toast reads `Kept as branch` with `Open`. The view stays on its branch. A refused keep leaves the card and its answer in place with the reason in a toast. |
+| Discard | `X`, or `Esc` before it stops the run. Nothing stays. A new `/btw` replaces the card and cancels its stream. |
+| Motion | Enters with a fade and an 8 px rise over `M_ENTER`. Leaves with a fade over `M_EXIT` that takes no clicks, then the room closes over `M_EXIT`. Streaming text grows the card with no tween. |
+
+The card belongs to the session and branch it was asked on. It hides on another branch, shows again on the way back and does not survive a reload.
 
 The model menu lists the models of the endpoint with the efforts of the selected one and sends `SelectModel`. The permission menu switches between `Plan` (`Eye` in `accent`, read-only sandbox), `Ask` and `Full access` and shows the sandbox. The context ruler opens a 262 px popover with the used share, the hand off presets that send `SetConfig` under the `context` key and the `KV` row. A window size the model does not report hides the bar and the presets.
 
@@ -608,6 +623,23 @@ In `Changes`, reverting a file or a single hunk executes directly against the wo
 `Copy as Markdown` and `Export Markdown` sit in the Rail row menu between `Rename` and `Archive`, and in `Mod+K` for the open session. Both write the conversation of the branch as Markdown: the title as a heading, then each turn with its prompt as a quote and its reply text. Copy puts it on the clipboard. Export saves a `.md` file named after the title with no dialog. A session that is not open is read from its `main` branch snapshot first.
 
 The host menu has a `Notify when away` switch, off by default. Turning it on asks the browser for permission the first time, and a refusal turns it off again. While it is on and the page is hidden, the same events that mark the tab also show a system notification with the marked title. The choice is kept in the browser.
+
+### 9.10 Message search in `Mod+K`
+
+A query without a prefix of at least two ASCII characters, or one other character, also searches user messages, replies and summaries across sessions with `GET /v1/search`. Local groups still filter on every key. The search goes out 120 ms after the last key with a sequence number, and only the answer to the newest request is kept.
+
+| Part | Spec |
+|---|---|
+| Group | `Messages`, after every local group. A session title hit joins `Sessions` once per session. With message hits the local groups keep at most 5 rows and `Messages` takes the rest of the 9 rows, so it gets at least 4. Alone it takes all 9. |
+| Row | 36 px. A role icon (`User`, `Spark` for a reply, `Handoff` for a summary), the excerpt with line breaks folded and its matches in Semibold `fg1`, then the session title in `fg3` up to 140 px and the relative time in mono 11 `fg3`. A narrow palette keeps only the time. An archived session shows a 12 px `Box` before the time. |
+| Preview | While a message row is selected, a 96 px read-only strip under a 1 px `line`: the session title, a branch other than `main` and the date in `Meta` 11 `fg3`, then up to 3 lines of context in `Ui` 13/18 `fg2` with the matches in Semibold `fg1`, wrapped at the strip width around the first match. Rows keep their height, so moving the selection never shifts a row. |
+| Waiting | The previous message rows stay until the answer arrives. The empty line `No matching items` shows only after the search for the current query answered. |
+| Indexing | A 10 px spinner after the `Messages` label. Hits show as usual. |
+| Unavailable | No `Messages` group. With no other match the empty line reads `Message search is unavailable`. |
+
+Highlights arrive as UTF-8 byte spans. A span that does not start and end on a character boundary inside the text is dropped, so a cut excerpt never breaks drawing.
+
+`Enter` on a message row closes the palette, opens its session and the branch that holds it, opens the work row or step that folds it, scrolls it to the upper quarter of the viewport and lays a `sel` wash over it, 8 px past the axis on each side with radius 6. The wash is drawn over the stream, so a prompt block shows it too. The wash holds for 1200 ms on one timer and fades over 240 ms. A message that no longer exists shows the toast `Message no longer exists`.
 
 ## 10. Core OS sandbox denial, elevation modal and runner failure
 
@@ -779,7 +811,7 @@ For a container, SSH or VM backend, `runner_crashed` means the provider could no
 
 | Key | Action | Reserved |
 |---|---|---|
-| `Esc` | Close the top popover, drop an edit, exit `Other` back to the question card, skip a focused question card, stop the run on the active branch or choose the safe answer in a security dialog | Yes |
+| `Esc` | Close the top popover, drop an edit, exit `Other` back to the question card, skip a focused question card, drop the `/btw` card, stop the run on the active branch or choose the safe answer in a security dialog | Yes |
 | `Esc` `Esc` | Rewind the last turn: within 400 ms, no run, empty draft, and not within 1000 ms of an `Esc` that stopped a run | No |
 | `↵`, `⌥↵` | In the composer: send, or steer a running turn. Queue the draft while a run works. On a focused question card: confirm the cursor option or submit selected options | No |
 | `Tab` | Move focus between the composer and a pending Plan or Question card | No |
