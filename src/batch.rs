@@ -1651,7 +1651,9 @@ impl<'a, 'model, O: Observer> Run<'a, 'model, O> {
             // Grammar and parser follow every output token.
             match lane.core.observe(self.chat, token) {
                 Ok(Step::StopAfterFirstCall) => {
-                    stop.get_or_insert("tool_calls");
+                    if let Some(reason) = tool_call_stop_reason(lane.generation.ignore_eos) {
+                        stop.get_or_insert(reason);
+                    }
                 }
                 Ok(Step::Continue) => {}
                 Err((reason, detail)) => {
@@ -4184,6 +4186,12 @@ fn literal_stop_reason(ignore_eos: bool, hit_literal_stop: bool) -> Option<&'sta
     (!ignore_eos && hit_literal_stop).then_some("stop")
 }
 
+/// The parser ends a lane at a dialect stop or after its first tool call. `--ignore-eos`
+/// keeps generating to the token limit through both, like through EOS and literal stops.
+fn tool_call_stop_reason(ignore_eos: bool) -> Option<&'static str> {
+    (!ignore_eos).then_some("tool_calls")
+}
+
 fn checkpoint_max_context(path: &Path, gguf_config: Option<&Value>) -> Option<usize> {
     let from_json = |value: &Value| {
         value
@@ -5047,6 +5055,83 @@ mod tests {
         assert_eq!(lane.accept(2, &[2], None), None);
         assert_eq!(lane.accept(77, &[2], None), Some("stop"));
         assert_eq!(lane.ids, [5, 2]);
+    }
+
+    #[test]
+    fn parser_stops_respect_ignore_eos() {
+        let lookup = |token: &str| -> Option<u32> {
+            match token {
+                "<|begin_of_text|>" => Some(200000),
+                "<|message_system|>" => Some(200001),
+                "<|message_user|>" => Some(200002),
+                "<|message_model|>" => Some(200003),
+                "<|message_tool|>" => Some(200004),
+                "<|end_message|>" => Some(200005),
+                "<|content_model_end_sampling|>" => Some(vesperforge::inkling2_loader::EOS_TOKEN_ID),
+                "<|content_text|>" => Some(200010),
+                "<|content_thinking|>" => Some(200011),
+                "<|content_invoke_tool_json|>" => Some(200012),
+                "<|content_invoke_tool_text|>" => Some(200013),
+                "<|content_tool_error|>" => Some(200014),
+                "<|content_xml|>" => Some(200015),
+                "<|content_image|>" => Some(200016),
+                "<|unused_200054|>" => Some(200054),
+                _ => None,
+            }
+        };
+        let ids = ControlIds::resolve(DialectKind::Inkling2, lookup, &[vesperforge::inkling2_loader::EOS_TOKEN_ID]).unwrap();
+        let stops = ids.stop.clone();
+        assert!(!stops.is_empty());
+        for stop in stops {
+            // A dialect stop ends the parser: every later token reports `StopAfterFirstCall`.
+            let mut parser = StreamParser::new(ParserConfig {
+                dialect: Dialect::new(DialectKind::Inkling2, ids.clone()).unwrap(),
+                tools: vec![],
+                starts_in_reasoning: false,
+                reasoning_prefix: vec![],
+                parallel_tool_calls: false,
+                tools_enabled: false,
+                call_id_prefix: "call".into(),
+            });
+            parser.push(97, b"a");
+            parser.push(stop, b"");
+            assert_eq!(parser.push(98, b"b"), Step::StopAfterFirstCall);
+            // Only a lane that honors stops ends there. `--ignore-eos` runs to the token limit.
+            for (ignore_eos, expected) in [(false, Some("tool_calls")), (true, None)] {
+                assert_eq!(tool_call_stop_reason(ignore_eos), expected, "stop {stop} ignore_eos {ignore_eos}");
+            }
+        }
+
+        // The lane loop as `Run::accept` drives it: a natural turn end, then more tokens. The
+        // generation ignores the end token, and the parser stop it raises must not end the lane.
+        let eos = [vesperforge::inkling2_loader::EOS_TOKEN_ID];
+        let generate = |ignore_eos: bool, stop: u32| {
+            let mut parser = StreamParser::new(ParserConfig {
+                dialect: Dialect::new(DialectKind::Inkling2, ids.clone()).unwrap(),
+                tools: vec![],
+                starts_in_reasoning: false,
+                reasoning_prefix: vec![],
+                parallel_tool_calls: false,
+                tools_enabled: false,
+                call_id_prefix: "call".into(),
+            });
+            let mut lane = Generation { ids: vec![], margins: vec![], first_eos: None, limit: 16, ignore_eos, stops: vec![] };
+            let tokens = [97, stop].into_iter().chain(98..);
+            for token in tokens {
+                let mut stop = lane.accept(token, &eos, None);
+                if parser.push(token, b"") == Step::StopAfterFirstCall
+                    && let Some(reason) = tool_call_stop_reason(ignore_eos)
+                {
+                    stop.get_or_insert(reason);
+                }
+                if let Some(reason) = stop {
+                    return (lane.ids.len(), reason);
+                }
+            }
+            unreachable!()
+        };
+        assert_eq!(generate(false, eos[0]), (1, "eos"));
+        assert_eq!(generate(true, eos[0]), (16, "length"));
     }
 
     #[test]
