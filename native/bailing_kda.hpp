@@ -17,7 +17,12 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
 #include <stdexcept>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -450,9 +455,9 @@ inline KdaPreworkResult vf_bailing_kda_prework_metal(
 }
 
 // Single-launch 1R+1W register-resident KDA recurrence kernel in strict IEEE FP32.
-// Covers decode (T=1), verify (T=2..8, write_state=0), replay (write_y=0), and prefill (T=16..256+).
+// Covers decode (T=1), verify (T=2..8, write_state=0), replay (write_y=0), and short prefill (T<64).
 // Runtime dims buffer holds (T, H, d, write_state, write_y) for zero T-specialized JIT compiles.
-inline std::pair<Array, Array> vf_bailing_kda_recurrence_metal(
+inline std::pair<Array, Array> vf_bailing_kda_recurrence_stock_metal(
     const Array& q, const Array& k, const Array& v,
     const Array& g_log, const Array& beta, const Array& state_in,
     bool write_state = true, bool write_y = true) {
@@ -593,6 +598,282 @@ inline std::pair<Array, Array> vf_bailing_kda_recurrence_metal(
         {32, groups_v, num_heads}, {32, tg_y, 1},
         {{"E", elems}, {"R", rows_per_sg}}, std::nullopt, false, {});
     return {outs[0], outs[1]};
+}
+
+// Percore exact serial KDA recurrence kernel for D_k == D_v == 128 prefill (T >= 64).
+// Stages 12-token blocks in threadgroup memory and assigns 8 lanes x 16 keys per value row
+// with the exact same FP32 reduction tree as the 32-lane stock kernel for 0-ULP parity.
+inline std::pair<Array, Array> vf_bailing_kda_recurrence_percore_metal(
+    const Array& q, const Array& k, const Array& v,
+    const Array& g_log, const Array& beta, const Array& state_in,
+    bool write_state = true, bool write_y = true, int cb_rows = 32) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_kda_recurrence_percore_metal",
+        {"q", "k", "v", "g_log", "beta", "state_in", "dims"},
+        {"y", "state_out"},
+        R"metal(
+        constexpr uint DK = 128;
+        constexpr uint TB = 12;
+        constexpr uint NT = CB * 8;
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint lane = tid & 7u;
+        const uint c = tid >> 3;
+        const uint T_len = uint(dims[0]);
+        const uint H = uint(dims[1]);
+        const uint write_s = uint(dims[3]);
+        const uint emit_y = uint(dims[4]);
+        const uint tg_x = threadgroup_position_in_grid.x;
+        const uint h = tg_x % H;
+        const uint tile = tg_x / H;
+        const uint row = tile * CB + c;
+        const size_t s_base = (size_t(h) * DK + row) * DK;
+        const uint chunk = lane * 4u;
+
+        threadgroup float4 q_s[TB][DK / 4];
+        threadgroup float4 k_s[TB][DK / 4];
+        threadgroup float4 decay_s[TB][DK / 4];
+        threadgroup float v_s[TB][CB];
+        threadgroup float beta_s[TB];
+
+        float state[4][4];
+        for (uint j = 0; j < 4u; ++j) {
+            const float4 sv = *(const device float4*)(state_in + s_base + (chunk + j) * 4u);
+            state[j][0] = sv.x; state[j][1] = sv.y; state[j][2] = sv.z; state[j][3] = sv.w;
+        }
+
+        for (uint start = 0; start < T_len; start += TB) {
+            const uint count = min(T_len - start, TB);
+            for (uint j = tid; j < count * (DK / 4); j += NT) {
+                const uint t = j / (DK / 4);
+                const uint d = j % (DK / 4);
+                const size_t token_head = size_t(start + t) * H + h;
+                const size_t off = token_head * DK + size_t(d) * 4u;
+                if (emit_y != 0u) {
+                    q_s[t][d] = *(const device float4*)(q + off);
+                }
+                k_s[t][d] = *(const device float4*)(k + off);
+                const float4 g4 = *(const device float4*)(g_log + off);
+                decay_s[t][d] = float4(
+                    metal::precise::exp(g4.x),
+                    metal::precise::exp(g4.y),
+                    metal::precise::exp(g4.z),
+                    metal::precise::exp(g4.w)
+                );
+                if (d == 0u) {
+                    beta_s[t] = beta[token_head];
+                }
+            }
+            for (uint j = tid; j < count * CB; j += NT) {
+                const uint t = j / CB;
+                const uint r = j % CB;
+                const size_t off = (size_t(start + t) * H + h) * DK + tile * CB;
+                v_s[t][r] = v[off + r];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint t = 0; t < count; ++t) {
+                const size_t off = (size_t(start + t) * H + h) * DK;
+                float prediction[4];
+                float4 k4[4];
+                for (uint j = 0; j < 4u; ++j) {
+                    const uint pos = chunk + j;
+                    const float4 gate = decay_s[t][pos];
+                    k4[j] = k_s[t][pos];
+                    float acc = 0.0f;
+                    state[j][0] = state[j][0] * gate.x; acc += state[j][0] * k4[j].x;
+                    state[j][1] = state[j][1] * gate.y; acc += state[j][1] * k4[j].y;
+                    state[j][2] = state[j][2] * gate.z; acc += state[j][2] * k4[j].z;
+                    state[j][3] = state[j][3] * gate.w; acc += state[j][3] * k4[j].w;
+                    prediction[j] = acc;
+                }
+                const float v_err = beta_s[t] * (v_s[t][c] - vf_bailing_percore_sum(prediction));
+                if (emit_y != 0u) {
+                    float result[4];
+                    for (uint j = 0; j < 4u; ++j) {
+                        const float4 q4 = q_s[t][chunk + j];
+                        float acc = 0.0f;
+                        state[j][0] = state[j][0] + v_err * k4[j].x; acc += state[j][0] * q4.x;
+                        state[j][1] = state[j][1] + v_err * k4[j].y; acc += state[j][1] * q4.y;
+                        state[j][2] = state[j][2] + v_err * k4[j].z; acc += state[j][2] * q4.z;
+                        state[j][3] = state[j][3] + v_err * k4[j].w; acc += state[j][3] * q4.w;
+                        result[j] = acc;
+                    }
+                    const float out = vf_bailing_percore_sum(result);
+                    if (lane == 0u) {
+                        y[off + row] = out;
+                    }
+                } else {
+                    for (uint j = 0; j < 4u; ++j) {
+                        state[j][0] = state[j][0] + v_err * k4[j].x;
+                        state[j][1] = state[j][1] + v_err * k4[j].y;
+                        state[j][2] = state[j][2] + v_err * k4[j].z;
+                        state[j][3] = state[j][3] + v_err * k4[j].w;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (write_s != 0u) {
+            for (uint j = 0; j < 4u; ++j) {
+                *(device float4*)(state_out + s_base + (chunk + j) * 4u) =
+                    float4(state[j][0], state[j][1], state[j][2], state[j][3]);
+            }
+        }
+        )metal",
+        R"metal(
+        inline float vf_bailing_percore_sum(const thread float* partial) {
+            float out = (partial[0] + partial[1]) + (partial[2] + partial[3]);
+            out += simd_shuffle_xor(out, ushort(1));
+            out += simd_shuffle_xor(out, ushort(2));
+            out += simd_shuffle_xor(out, ushort(4));
+            return out;
+        }
+        )metal",
+        true);
+
+    const int seq_len = q.shape(0);
+    const int num_heads = q.shape(1);
+    const int head_dim = q.shape(2);
+    if (head_dim != 128 || cb_rows <= 0 || (head_dim % cb_rows) != 0) {
+        throw std::invalid_argument("bailing KDA percore requires head_dim == 128 and head_dim % cb_rows == 0");
+    }
+
+    auto to_f32 = [](const Array& a) {
+        return a.dtype() == mx::float32 ? a : mx::astype(a, mx::float32);
+    };
+
+    const std::array<int32_t, 5> dims_arr = {
+        seq_len, num_heads, head_dim, write_state ? 1 : 0, write_y ? 1 : 0};
+    Array dims(dims_arr.data(), {5}, mx::int32);
+
+    const mx::Shape y_shape = write_y ? mx::Shape{seq_len, num_heads, head_dim} : mx::Shape{1};
+    const mx::Shape s_shape = write_state ? mx::Shape{num_heads, head_dim, head_dim} : mx::Shape{1};
+    const int tiles_per_head = head_dim / cb_rows;
+    const int total_tgs = num_heads * tiles_per_head;
+    const int threads = cb_rows * 8;
+
+    auto outs = kernel(
+        {to_f32(q), to_f32(k), to_f32(v), to_f32(g_log), to_f32(beta), to_f32(state_in), dims},
+        {y_shape, s_shape}, {mx::float32, mx::float32},
+        {threads * total_tgs, 1, 1}, {threads, 1, 1},
+        {{"CB", cb_rows}}, std::nullopt, false, {});
+    return {outs[0], outs[1]};
+}
+
+inline bool kda_percore_env_enabled() {
+    const char* setting = std::getenv("VESPERFORGE_BAILING_KDA_PERCORE");
+    return !(setting && std::string_view(setting) == "0");
+}
+
+inline bool kda_percore_probe_once(int cb_rows) {
+    auto run_probe = [](int cb, int heads) -> bool {
+        try {
+            constexpr int seq_len = 29;
+            constexpr int head_dim = 128;
+            const size_t thd = static_cast<size_t>(seq_len) * heads * head_dim;
+            const size_t th = static_cast<size_t>(seq_len) * heads;
+            const size_t hdd = static_cast<size_t>(heads) * head_dim * head_dim;
+            std::vector<float> q_buf(thd), k_buf(thd), v_buf(thd), g_buf(thd), b_buf(th), s_buf(hdd);
+            uint64_t rng = 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(cb);
+            auto next_unit = [&]() -> float {
+                rng ^= rng >> 12;
+                rng ^= rng << 25;
+                rng ^= rng >> 27;
+                const uint32_t bits = static_cast<uint32_t>((rng * 0x2545F4914F6CDD1DULL) >> 40);
+                return static_cast<float>(bits) * (1.0f / 16777216.0f);
+            };
+            for (size_t i = 0; i < thd; ++i) {
+                q_buf[i] = (next_unit() - 0.5f) * 0.25f;
+                k_buf[i] = (next_unit() - 0.5f) * 0.25f;
+                v_buf[i] = (next_unit() - 0.5f) * 2.0f;
+                g_buf[i] = -5.0f * next_unit();
+            }
+            for (size_t i = 0; i < th; ++i) {
+                b_buf[i] = 0.05f + 0.9f * next_unit();
+            }
+            for (size_t i = 0; i < hdd; ++i) {
+                s_buf[i] = (next_unit() - 0.5f) * 0.2f;
+            }
+            Array q(q_buf.data(), {seq_len, heads, head_dim}, mx::float32);
+            Array k(k_buf.data(), {seq_len, heads, head_dim}, mx::float32);
+            Array v(v_buf.data(), {seq_len, heads, head_dim}, mx::float32);
+            Array g_log(g_buf.data(), {seq_len, heads, head_dim}, mx::float32);
+            Array beta(b_buf.data(), {seq_len, heads}, mx::float32);
+            Array state_in(s_buf.data(), {heads, head_dim, head_dim}, mx::float32);
+
+            auto [yp, sp] = vf_bailing_kda_recurrence_percore_metal(
+                q, k, v, g_log, beta, state_in, true, true, cb);
+            auto [yr, sr] = vf_bailing_kda_recurrence_stock_metal(
+                q, k, v, g_log, beta, state_in, true, true);
+            yp = mx::contiguous(yp);
+            sp = mx::contiguous(sp);
+            yr = mx::contiguous(yr);
+            sr = mx::contiguous(sr);
+            mx::eval({yp, sp, yr, sr});
+
+            const bool match =
+                yp.nbytes() == yr.nbytes() &&
+                sp.nbytes() == sr.nbytes() &&
+                std::memcmp(yp.data<float>(), yr.data<float>(), yp.nbytes()) == 0 &&
+                std::memcmp(sp.data<float>(), sr.data<float>(), sp.nbytes()) == 0;
+            if (!match) {
+                std::fprintf(stderr,
+                             "vesperforge: bailing KDA percore (CB=%d) disabled: parity mismatch, falling back to stock\n",
+                             cb);
+            }
+            return match;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr,
+                         "vesperforge: bailing KDA percore (CB=%d) disabled: %s, falling back to stock\n",
+                         cb, e.what());
+            return false;
+        } catch (...) {
+            std::fprintf(stderr,
+                         "vesperforge: bailing KDA percore (CB=%d) disabled: unknown error, falling back to stock\n",
+                         cb);
+            return false;
+        }
+    };
+
+    if (cb_rows == 32) {
+        static std::once_flag flag32;
+        static bool ok32 = false;
+        std::call_once(flag32, [&] { ok32 = run_probe(32, 32); });
+        return ok32;
+    }
+    if (cb_rows == 128) {
+        static std::once_flag flag128;
+        static bool ok128 = false;
+        std::call_once(flag128, [&] { ok128 = run_probe(128, 64); });
+        return ok128;
+    }
+    return false;
+}
+
+inline int kda_percore_cb_rows(int seq_len, int num_heads, int head_dim,
+                               const Array& k, const Array& v, const Array& state_in) {
+    if (seq_len < 64 || head_dim != 128 ||
+        k.ndim() != 3 || v.ndim() != 3 || state_in.ndim() != 3 ||
+        k.shape(2) != 128 || v.shape(2) != 128 ||
+        state_in.shape(1) != 128 || state_in.shape(2) != 128) {
+        return 0;
+    }
+    const int cb = (num_heads >= 64) ? 128 : 32;
+    return (v.shape(2) % cb == 0) ? cb : 0;
+}
+
+inline std::pair<Array, Array> vf_bailing_kda_recurrence_metal(
+    const Array& q, const Array& k, const Array& v,
+    const Array& g_log, const Array& beta, const Array& state_in,
+    bool write_state = true, bool write_y = true) {
+    const int cb = kda_percore_cb_rows(q.shape(0), q.shape(1), q.shape(2), k, v, state_in);
+    if (cb > 0 && kda_percore_env_enabled() && kda_percore_probe_once(cb)) {
+        return vf_bailing_kda_recurrence_percore_metal(
+            q, k, v, g_log, beta, state_in, write_state, write_y, cb);
+    }
+    return vf_bailing_kda_recurrence_stock_metal(
+        q, k, v, g_log, beta, state_in, write_state, write_y);
 }
 
 // Single-launch fused output gate: RMSNorm(o_f32, o_norm, eps) * sigmoid(g_raw) -> BF16 [T, H*d].

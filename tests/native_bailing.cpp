@@ -1559,6 +1559,133 @@ void test_want_readout_parity() {
     std::cout << "PASS test_want_readout_parity\n";
 }
 
+void test_kda_percore_prefill_parity() {
+    if (!kda_metal_dim_supported(128)) {
+        std::cout << "SKIP test_kda_percore_prefill_parity (no GPU)\n";
+        return;
+    }
+
+    std::mt19937 rng(20261214);
+    // 1. Direct kernel 0-ULP parity at T=64 (threshold), T=72 (multiple of 12),
+    // and T=253 (non-12-multiple) for H=32 (CB=32) and H=64 (CB=128).
+    for (int heads : {32, 64}) {
+        const int head_dim = 128;
+        const int expected_cb = (heads >= 64) ? 128 : 32;
+        for (int seq_len : {64, 72, 253}) {
+            Array q = kda_l2_norm(rand_f32({seq_len, heads, head_dim}, rng, 1.0f),
+                                  1.0f / std::sqrt(static_cast<float>(head_dim)), 1e-6f);
+            Array k = kda_l2_norm(rand_f32({seq_len, heads, head_dim}, rng, 1.0f), 1.0f, 1e-6f);
+            Array v = rand_f32({seq_len, heads, head_dim}, rng, 1.0f);
+            Array g_log = mx::clip(rand_f32({seq_len, heads, head_dim}, rng, 2.5f) - Array(2.5f),
+                                   Array(-5.0f), Array(0.0f));
+            Array beta = mx::sigmoid(rand_f32({seq_len, heads}, rng, 2.0f));
+            Array state_in = rand_f32({heads, head_dim, head_dim}, rng, 0.1f);
+
+            check(kda_percore_cb_rows(seq_len, heads, head_dim, k, v, state_in) == expected_cb,
+                  "kda_percore_cb_rows must select CB=32 for H=32 and CB=128 for H=64");
+            check(kda_percore_cb_rows(63, heads, head_dim, k, v, state_in) == 0,
+                  "kda_percore_cb_rows must stay on stock kernel for T < 64");
+
+            auto [y_got, s_got] = vf_bailing_kda_recurrence_metal(
+                q, k, v, g_log, beta, state_in, true, true);
+            auto [y_ref, s_ref] = vf_bailing_kda_recurrence_stock_metal(
+                q, k, v, g_log, beta, state_in, true, true);
+            check(bits_equal(y_got, y_ref),
+                  "KDA percore y must match stock 0-ULP for H=" + std::to_string(heads) +
+                      " T=" + std::to_string(seq_len));
+            check(bits_equal(s_got, s_ref),
+                  "KDA percore state must match stock 0-ULP for H=" + std::to_string(heads) +
+                      " T=" + std::to_string(seq_len));
+        }
+    }
+
+    check(kda_percore_probe_once(32), "KDA percore runtime parity probe must pass for CB=32");
+    check(kda_percore_probe_once(128), "KDA percore runtime parity probe must pass for CB=128");
+
+    // 2. Verify write_state=false and write_y=false modes at non-12-multiple T=73 (H=32, D=128).
+    {
+        const int seq_len = 73;
+        const int heads = 32;
+        const int head_dim = 128;
+        Array q = kda_l2_norm(rand_f32({seq_len, heads, head_dim}, rng, 1.0f),
+                              1.0f / std::sqrt(static_cast<float>(head_dim)), 1e-6f);
+        Array k = kda_l2_norm(rand_f32({seq_len, heads, head_dim}, rng, 1.0f), 1.0f, 1e-6f);
+        Array v = rand_f32({seq_len, heads, head_dim}, rng, 1.0f);
+        Array g_log = mx::clip(rand_f32({seq_len, heads, head_dim}, rng, 2.5f) - Array(2.5f),
+                               Array(-5.0f), Array(0.0f));
+        Array beta = mx::sigmoid(rand_f32({seq_len, heads}, rng, 2.0f));
+        Array state_in = rand_f32({heads, head_dim, head_dim}, rng, 0.1f);
+
+        auto [y_got, unused_s1] = vf_bailing_kda_recurrence_metal(
+            q, k, v, g_log, beta, state_in, false, true);
+        auto [y_ref, unused_s2] = vf_bailing_kda_recurrence_stock_metal(
+            q, k, v, g_log, beta, state_in, false, true);
+        (void)unused_s1;
+        (void)unused_s2;
+        check(bits_equal(y_got, y_ref), "KDA percore write_state=false must match stock 0-ULP");
+
+        auto [unused_y1, s_got] = vf_bailing_kda_recurrence_metal(
+            q, k, v, g_log, beta, state_in, true, false);
+        auto [unused_y2, s_ref] = vf_bailing_kda_recurrence_stock_metal(
+            q, k, v, g_log, beta, state_in, true, false);
+        (void)unused_y1;
+        (void)unused_y2;
+        check(bits_equal(s_got, s_ref), "KDA percore write_y=false must match stock 0-ULP");
+    }
+
+    // 3. Multi-lane cohort prefill (T=73 and T=67, D=128) in exact and auto modes.
+    {
+        auto cfg = BailingV3Config::mini_air();
+        cfg.num_heads = 4;
+        cfg.head_dim = 128;
+
+        BailingModel model = build_synth_model(cfg, 912, false);
+        std::vector<int32_t> p0(73), p1(67);
+        for (size_t i = 0; i < p0.size(); ++i) {
+            p0[i] = static_cast<int32_t>((3 * i + 7) % static_cast<size_t>(cfg.vocab_size));
+        }
+        for (size_t i = 0; i < p1.size(); ++i) {
+            p1[i] = static_cast<int32_t>((5 * i + 11) % static_cast<size_t>(cfg.vocab_size));
+        }
+
+        // Exact mode: cohort vs single-lane is strictly 0-ULP end-to-end.
+        {
+            BailingSession s0_single(cfg, LatentKvMode::bf16);
+            BailingSession s1_single(cfg, LatentKvMode::bf16);
+            Array l0 = forward_prefill(model, s0_single, p0, precision::exact, false, true);
+            Array l1 = forward_prefill(model, s1_single, p1, precision::exact, false, true);
+
+            BailingSession s0_cohort(cfg, LatentKvMode::bf16);
+            BailingSession s1_cohort(cfg, LatentKvMode::bf16);
+            std::array<PrefillLane, 2> lanes{{{&s0_cohort, p0, true}, {&s1_cohort, p1, true}}};
+            Array lc = forward_prefill_cohort(model, lanes, precision::exact, false);
+            check(bits_equal(mx::slice(lc, {0, 0}, {1, cfg.vocab_size}), l0),
+                  "D=128 KDA percore cohort lane 0 logits must match single-lane 0-ULP");
+            check(bits_equal(mx::slice(lc, {1, 0}, {2, cfg.vocab_size}), l1),
+                  "D=128 KDA percore cohort lane 1 logits must match single-lane 0-ULP");
+            check(bits_equal(s0_cohort.kda_state(0).recurrent, s0_single.kda_state(0).recurrent),
+                  "D=128 KDA percore cohort lane 0 state must match single-lane 0-ULP");
+            check(bits_equal(s1_cohort.kda_state(0).recurrent, s1_single.kda_state(0).recurrent),
+                  "D=128 KDA percore cohort lane 1 state must match single-lane 0-ULP");
+        }
+
+        // Auto mode (c_bailing_prefill): verify percore path executes cleanly on single and cohort.
+        {
+            BailingSession s0_auto(cfg, LatentKvMode::bf16);
+            BailingSession s1_auto(cfg, LatentKvMode::bf16);
+            std::array<PrefillLane, 2> lanes{{{&s0_auto, p0, true}, {&s1_auto, p1, true}}};
+            Array lc = forward_prefill_cohort(model, lanes, precision::c_bailing_prefill, false);
+            mx::eval(lc);
+            check(lc.shape(0) == 2 && lc.shape(1) == cfg.vocab_size,
+                  "D=128 KDA percore auto cohort shape mismatch");
+            check(mx::all(mx::isfinite(lc)).item<bool>(),
+                  "D=128 KDA percore auto cohort logits must be finite");
+        }
+    }
+
+    std::cout << "PASS test_kda_percore_prefill_parity\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1582,6 +1709,7 @@ int main() {
     test_mtp_draft_and_verify_batch_parity();
     test_multimodal_3d_mrope_and_rope_pos_decoupling();
     test_want_readout_parity();
+    test_kda_percore_prefill_parity();
     std::cout << "ALL native_bailing TESTS PASSED\n";
     return 0;
 }
