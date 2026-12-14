@@ -273,6 +273,30 @@ impl WasmClient {
             .map_err(|err| JsValue::from_str(&format!("serialize intents: {err}")))
     }
 
+    /// The answer of a review request: `kind` is `start`, `cancel`, `finding` or `fetch`,
+    /// `status` is `0` when the server could not be reached and `seq` is the number of the
+    /// finding change a `finding` answer settles.
+    pub fn handle_review_reply_json(
+        &mut self,
+        kind: &str,
+        session_uid: &str,
+        branch_id: &str,
+        ok: bool,
+        status: u16,
+        raw: &str,
+        seq: f64,
+    ) -> Result<String, JsValue> {
+        let reply = crate::app::ReviewReply::parse(kind)
+            .ok_or_else(|| JsValue::from_str(&format!("unknown review reply: {kind}")))?;
+        let mut intents = Vec::new();
+        // A finding change number reaches JS as a plain number.
+        let seq = if seq.is_finite() && seq >= 0.0 { seq as u64 } else { 0 };
+        self.app
+            .handle_review_reply(reply, session_uid, branch_id, ok, status, raw, seq, &mut intents);
+        serde_json::to_string(&self.project_intents(&intents)?)
+            .map_err(|err| JsValue::from_str(&format!("serialize intents: {err}")))
+    }
+
     pub fn handle_undo_diff_revert_result_json(
         &mut self,
         session_uid: &str,

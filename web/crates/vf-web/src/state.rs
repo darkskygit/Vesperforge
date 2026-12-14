@@ -412,6 +412,9 @@ pub struct PathSnapshot {
     pub member: Option<MemberDetailMeta>,
     #[serde(default)]
     pub jobs: Vec<vf_harness_proto::jobs::JobView>,
+    /// The latest review of the branch.
+    #[serde(default)]
+    pub review: Option<vf_harness_proto::review::ReviewView>,
 }
 
 /// Read-only metadata for inspecting a single team member session.
@@ -835,6 +838,8 @@ pub enum SubmitKind {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ClientIntent {
     FocusComposer,
+    /// Focuses the composer with the caret after the last character.
+    FocusComposerAtEnd,
     BlurComposer,
     /// One message from the Composer. `submit` picks the kernel command. Every send carries a
     /// nonempty `turn_key`: a new key starts a turn, the run's key steers it.
@@ -1192,6 +1197,32 @@ pub enum ClientIntent {
     UndoSessionDiffRevert {
         session_uid: String,
         undo_id: String,
+    },
+    /// `POST .../review`: starts a clean-context review of the branch's workspace changes.
+    StartReview {
+        session_uid: String,
+        branch_id: String,
+        focus: Option<String>,
+    },
+    /// `POST .../review/{review_id}/cancel`.
+    CancelReview {
+        session_uid: String,
+        branch_id: String,
+        review_id: String,
+    },
+    /// `PATCH .../review/findings/{finding_id}`. `seq` comes back with the answer, so the page
+    /// knows which of its changes the server settled.
+    SetReviewFinding {
+        session_uid: String,
+        branch_id: String,
+        finding_id: String,
+        status: vf_harness_proto::review::ReviewFindingStatus,
+        seq: u64,
+    },
+    /// `GET .../review`: reads the latest review after the event stream may have missed its end.
+    FetchReview {
+        session_uid: String,
+        branch_id: String,
     },
     /// `POST /v1/sessions/{session_uid}/branches/{branch_id}/btw`: asks a side question that never
     /// writes the branch. The shell hands each frame back with `UiEvent::BtwFrame` and a broken
@@ -1612,6 +1643,7 @@ impl ClientIntent {
             Self::CancelPluginTrust { .. } => (HostAction::CancelPluginTrust, None, None),
             Self::ReloadPlugin { op_id, .. } => (HostAction::ReloadPlugin, None, Some(op_id)),
             Self::FocusComposer
+            | Self::FocusComposerAtEnd
             | Self::BlurComposer
             | Self::PickAttachments
             | Self::StopRun { .. }
@@ -1659,6 +1691,10 @@ impl ClientIntent {
             | Self::NotifyAway { .. }
             | Self::RevertSessionDiff { .. }
             | Self::UndoSessionDiffRevert { .. }
+            | Self::StartReview { .. }
+            | Self::CancelReview { .. }
+            | Self::SetReviewFinding { .. }
+            | Self::FetchReview { .. }
             | Self::AskBtw { .. }
             | Self::CancelBtw { .. }
             | Self::KeepBtw { .. }
@@ -1783,6 +1819,8 @@ pub struct ClientState {
     /// at the end of the work stream reads it. A new run on the branch clears it.
     pub run_failures: BTreeMap<String, (i64, String)>,
     pub workspace_diff: Option<vf_harness_proto::workspace::GitDiffView>,
+    /// The latest review of the active branch, replaced whole by each `review_updated` event.
+    pub review: Option<vf_harness_proto::review::ReviewView>,
     pub worktree_info: Option<vf_harness_proto::workspace::WorktreeInfo>,
     /// True on Linux/Windows where `Control` is the primary shortcut modifier.
     pub control_is_mod: bool,
@@ -1898,6 +1936,7 @@ impl ClientState {
             terminal_runs: BTreeSet::new(),
             run_failures: BTreeMap::new(),
             workspace_diff: None,
+            review: None,
             worktree_info: None,
             control_is_mod: false,
             op_prefix: default_op_prefix(),
@@ -2290,6 +2329,7 @@ impl ClientState {
         let session_rules = snap.session_rules;
         let plan = snap.plan;
         let questions = snap.questions;
+        let review = snap.review;
         self.load_snapshot(SessionSnapshot {
             session: SessionMeta {
                 uid: session_uid.clone(),
@@ -2366,6 +2406,7 @@ impl ClientState {
             }
         }
         self.session_rules = session_rules;
+        self.review = review;
         self.plan = plan.or_else(|| self.derive_plan_from_path());
         self.pending_questions = questions
             .into_iter()
@@ -2828,8 +2869,17 @@ impl ClientState {
                 }
                 self.apply_rollback_outcomes(node_id, &outcomes);
             }
-            // The client shows no review yet.
-            ServerEvent::ReviewUpdated { .. } => {}
+            ServerEvent::ReviewUpdated {
+                session_uid,
+                branch_id,
+                review,
+            } => {
+                if self.matches_session(&session_uid)
+                    && self.active_branch_id() == Some(branch_id.as_str())
+                {
+                    self.review = Some(review);
+                }
+            }
             ServerEvent::PlanUpdated {
                 session_uid,
                 branch_id,
@@ -5122,6 +5172,7 @@ mod tests {
             workspace: None,
             member: None,
             jobs: Vec::new(),
+            review: None,
         });
         assert_eq!(
             st.active_runs.get("main").map(|r| r.phase),
@@ -5359,6 +5410,7 @@ mod tests {
             workspace: None,
             member: None,
             jobs: Vec::new(),
+            review: None,
         });
 
         st.apply_server_event(ServerEventEnvelope {
@@ -5548,6 +5600,7 @@ mod tests {
             workspace: None,
             member: None,
             jobs: Vec::new(),
+            review: None,
         });
 
         let view_json = json!({"id": "bar", "title": "Bar", "spec": {

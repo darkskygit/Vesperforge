@@ -52,11 +52,13 @@ use crate::view_renderer::ViewButtonAction;
 mod actions;
 mod composer_flow;
 mod keys;
+mod review;
 mod rewind;
 pub(crate) mod sessions;
 
 use self::composer_flow::{PendingForkEdit, PendingForkEditKind};
 pub use self::rewind::PendingPreflight;
+pub use self::review::ReviewReply;
 use self::rewind::PendingRewind;
 
 
@@ -265,6 +267,8 @@ pub enum UiEvent {
     Visibility {
         hidden: bool,
     },
+    /// The branch event stream opened, at load or after it broke.
+    EventStreamOpened,
     /// The branch snapshot a `FetchExportSnapshot` asked for.
     ExportSnapshotLoaded {
         snapshot: String,
@@ -661,6 +665,8 @@ pub struct VfWebApp {
     pub(crate) message_search: crate::palette::MessageSearch,
     /// A jump from `⌘K` to a message.
     pub(crate) locate: Option<self::sessions::Locate>,
+    /// The review on screen: its request, folds, focus and card motion.
+    pub(crate) review_ui: crate::review_card::ReviewUi,
 }
 
 /// In-flight diff revert request tracked so its hunk/file dims immediately and spins after 150ms.
@@ -859,6 +865,7 @@ impl VfWebApp {
             btw: crate::btw_card::BtwState::default(),
             message_search: crate::palette::MessageSearch::default(),
             locate: None,
+            review_ui: crate::review_card::ReviewUi::default(),
         }
     }
 
@@ -1041,6 +1048,12 @@ impl VfWebApp {
             (name == "changes-line-hover").then(|| "diff:line:src/net.rs:1".to_owned())
         });
         self.focused_diff_line = self.demo.focused_diff_line.clone();
+        self.state.review = self.demo.review.clone();
+        self.review_ui = crate::review_card::ReviewUi {
+            focus: self.demo.review_focus.clone(),
+            ..Default::default()
+        };
+        self.inspector_w = self.demo.inspector_w.unwrap_or(crate::tokens::INSPECTOR_DEFAULT_W);
         self.file_action_menu = None;
         self.pending_diff_revert = None;
         self.last_diff_undo = None;
@@ -1068,6 +1081,7 @@ impl VfWebApp {
                 | "changes-apply-header"
                 | "rail-worktree-row"
                 | "drawer-narrow-apply-row"
+                | "review-worktree-420"
         ) {
             Some(vf_harness_proto::workspace::WorktreeInfo {
                 kind: vf_harness_proto::workspace::IsolationKind::Worktree,
@@ -1835,6 +1849,7 @@ impl VfWebApp {
         self.copy_member_dialog.error = None;
         let before = self.snapshot_marks();
         let previous_approval = self.state.external_approval().map(|(call_id, _)| call_id);
+        let previous_review = self.state.review.as_ref().map(|r| r.review_id.clone());
         self.state.load_path_snapshot(snap);
         self.clear_stale_sent_steers();
         self.composer.slash_completed();
@@ -1845,7 +1860,14 @@ impl VfWebApp {
             .retain(|key| self.state.trusted_hashes.contains(key));
         self.last_health_severity = self.state.boundary.highest_state();
         self.enqueue_pending_trust_if_idle();
+        let same_branch = before == self.snapshot_marks();
         self.settle_after_load(before, previous_approval);
+        if !same_branch {
+            self.review_ui = crate::review_card::ReviewUi::default();
+        }
+        // A start whose answer this page will not read must not spin forever.
+        self.review_ui.starting = false;
+        self.after_review_change(previous_review.as_deref().filter(|_| same_branch), true);
     }
 
     /// Session and branch before a snapshot replaces them.
@@ -1948,6 +1970,8 @@ impl VfWebApp {
     }
 
     pub fn ingest_server_event(&mut self, env: ServerEventEnvelope) {
+        let review_event = matches!(env.event, vf_harness_proto::events::ServerEvent::ReviewUpdated { .. });
+        let previous_review = review_event.then(|| self.state.review.clone()).flatten();
         match &env.event {
             // The agent renamed the session: the row changes in place.
             vf_harness_proto::events::ServerEvent::DocPatch {
@@ -2128,6 +2152,9 @@ impl VfWebApp {
         if job_update {
             self.sync_job_count();
             self.sessions.stale = true;
+        }
+        if review_event {
+            self.settle_review_event(previous_review);
         }
         if let Some((sid, bid, body, node_id)) = injected_user_node
             && self.state.session.as_ref().is_some_and(|s| s.uid == sid)
@@ -3011,6 +3038,8 @@ impl VfWebApp {
             || self.any_surface_anim_active()
             || self.btw.is_animating(self.now_ms)
             || (!self.reduced_motion && self.has_live_spinner())
+            || (!self.reduced_motion && self.review_running())
+            || (!self.reduced_motion && crate::review_card::is_animating(&self.review_ui, self.now_ms))
             || (self.rail_is_visible() && self.sessions.groups_animating(self.now_ms))
             || (self.command_palette_open && self.message_search.indexing() && !self.reduced_motion)
         {
@@ -3824,7 +3853,11 @@ impl VfWebApp {
                 self.page_hidden = hidden;
                 self.away = None;
                 self.away_busy = self.run_busy();
+                if !hidden {
+                    self.resync_review(&mut intents);
+                }
             }
+            UiEvent::EventStreamOpened => self.resync_review(&mut intents),
             UiEvent::ExportSnapshotLoaded {
                 snapshot,
                 title,

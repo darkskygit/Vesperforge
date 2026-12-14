@@ -95,6 +95,143 @@ pub struct DemoOverride {
     pub toast: Option<(String, vf_harness_proto::view::Tone)>,
     /// Opens the 3-line Ring 0 irreversible revert confirmation dialog.
     pub irreversible_revert_dialog: bool,
+    /// The review of the branch and the finding the drawer keys act on.
+    pub review: Option<vf_harness_proto::review::ReviewView>,
+    pub review_focus: Option<String>,
+    /// A right drawer width other than the default.
+    pub inspector_w: Option<f32>,
+}
+
+/// One finding of the fixture review.
+fn demo_finding(
+    id: &str,
+    severity: vf_harness_proto::review::ReviewSeverity,
+    place: Option<(&str, Option<u32>)>,
+    body: &str,
+) -> vf_harness_proto::review::ReviewFinding {
+    vf_harness_proto::review::ReviewFinding {
+        id: id.to_owned(),
+        severity,
+        path: place.map(|(p, _)| p.to_owned()),
+        line: place.and_then(|(_, l)| l),
+        end_line: None,
+        body: body.to_owned(),
+        file_diff_hash: None,
+        status: vf_harness_proto::review::ReviewFindingStatus::Open,
+    }
+}
+
+/// Review scenes over the Changes drawer: the key in each state, findings on their lines, on a
+/// file and on no file, and what Steer and Dismiss leave.
+fn load_review_demo(name: &str, mode: ThemeMode) -> Option<DemoOverride> {
+    use vf_harness_proto::review::{ReviewFindingStatus, ReviewSeverity, ReviewStatus, ReviewView};
+    if !name.starts_with("review-") {
+        return None;
+    }
+    let mut d = load_demo("changes", mode);
+    d.state_name = name.to_owned();
+    d.pulse = None;
+    d.changed_files[0].preview_lines = vec![
+        DiffPreviewLine { line_no: Some(12), sign: ' ', text: "const MAX_RETRIES: usize = 5;".to_owned(), is_hunk_sep: false },
+        DiffPreviewLine { line_no: Some(13), sign: '-', text: "const BASE_MS: u64 = 100;".to_owned(), is_hunk_sep: false },
+        DiffPreviewLine { line_no: Some(13), sign: '+', text: "const BASE_MS: u64 = 200;".to_owned(), is_hunk_sep: false },
+        DiffPreviewLine { line_no: None, sign: ' ', text: String::new(), is_hunk_sep: true },
+        DiffPreviewLine { line_no: Some(41), sign: ' ', text: "pub async fn fetch(&self, req: Request) -> Result<Response> {".to_owned(), is_hunk_sep: false },
+        DiffPreviewLine { line_no: Some(42), sign: '-', text: "    self.send(req).await".to_owned(), is_hunk_sep: false },
+        DiffPreviewLine { line_no: Some(42), sign: '+', text: "    let mut delay = Duration::from_millis(BASE_MS);".to_owned(), is_hunk_sep: false },
+        DiffPreviewLine { line_no: Some(43), sign: '+', text: "    for _ in 0..MAX_RETRIES {".to_owned(), is_hunk_sep: false },
+        DiffPreviewLine { line_no: Some(44), sign: '+', text: "        match self.send(req.clone()).await {".to_owned(), is_hunk_sep: false },
+        DiffPreviewLine { line_no: Some(45), sign: '+', text: "            Ok(r) => return Ok(r),".to_owned(), is_hunk_sep: false },
+        DiffPreviewLine { line_no: Some(46), sign: '+', text: "            Err(_) => sleep(delay).await,".to_owned(), is_hunk_sep: false },
+        DiffPreviewLine { line_no: Some(47), sign: '+', text: "        }".to_owned(), is_hunk_sep: false },
+        DiffPreviewLine { line_no: Some(48), sign: '+', text: "        delay *= 2;".to_owned(), is_hunk_sep: false },
+        DiffPreviewLine { line_no: Some(49), sign: '+', text: "    }".to_owned(), is_hunk_sep: false },
+        DiffPreviewLine { line_no: Some(50), sign: '+', text: "    Err(Error::Timeout)".to_owned(), is_hunk_sep: false },
+        DiffPreviewLine { line_no: Some(51), sign: ' ', text: "}".to_owned(), is_hunk_sep: false },
+    ];
+    let net = "src/net.rs";
+    let findings = vec![
+        demo_finding("f-general", ReviewSeverity::Suggestion, None,
+            "The change has no entry in CHANGELOG.md, which the workspace rules ask for on each behavior change."),
+        demo_finding("f-cap", ReviewSeverity::Issue, Some((net, Some(48))),
+            "The delay doubles without a cap, so the fifth retry waits 3.2 s and the tenth waits 102 s. Clamp it to MAX_DELAY."),
+        demo_finding("f-base", ReviewSeverity::Suggestion, Some((net, Some(13))),
+            "BASE_MS doubled from 100 to 200 ms. Say why in the commit, or keep 100 and raise MAX_RETRIES."),
+        demo_finding("f-test", ReviewSeverity::Issue, Some(("tests/net_retry.rs", None)),
+            "No test covers a server that never answers. The loop gives up after MAX_RETRIES, but nothing checks that it returns Error::Timeout instead of the last send error."),
+        demo_finding("f-long", ReviewSeverity::Suggestion, Some((net, Some(46))),
+            "sleep(delay) holds the request for the whole delay even when the caller dropped the future.\n\nA select on the cancel token would let a dropped fetch stop at once. Today a cancelled request keeps a socket and a timer alive for up to the full backoff, and under load these pile up until the pool runs out. The pool then refuses new requests with a timeout that looks like a server fault, which makes the real cause hard to find from the logs alone."),
+    ];
+    let mut review = ReviewView {
+        review_id: "r-demo".to_owned(),
+        status: ReviewStatus::Completed,
+        model: "mock-1".to_owned(),
+        base: Some("dc737b5".to_owned()),
+        error: None,
+        started_ms: 1,
+        ended_ms: Some(2),
+        findings,
+        file_hashes: std::collections::BTreeMap::new(),
+        diff_truncated: false,
+    };
+    let set = |review: &mut ReviewView, id: &str, status: ReviewFindingStatus| {
+        if let Some(f) = review.findings.iter_mut().find(|f| f.id == id) {
+            f.status = status;
+        }
+    };
+    match name {
+        "review-findings" | "review-worktree-420" => {
+            if name == "review-worktree-420" {
+                d.inspector_w = Some(420.0);
+            }
+        }
+        "review-focused" => {
+            d.review_focus = Some("f-cap".to_owned());
+        }
+        "review-steered" => {
+            set(&mut review, "f-cap", ReviewFindingStatus::Steered);
+            d.draft = Some(BranchDraft {
+                text: "Keep the old timeout as the first delay\n\n@src/net.rs:L48 The delay doubles without a cap, so the fifth retry waits 3.2 s and the tenth waits 102 s. Clamp it to MAX_DELAY.".to_owned(),
+                ..BranchDraft::default()
+            });
+        }
+        "review-dismiss-undo" => {
+            set(&mut review, "f-base", ReviewFindingStatus::Dismissed);
+            d.undo_toast = Some(("Dismissed".to_owned(), "Undo".to_owned()));
+        }
+        "review-running" | "review-running-hover" | "review-running-closed" => {
+            review.status = ReviewStatus::Running;
+            review.ended_ms = None;
+            review.findings.retain(|f| f.id == "f-cap");
+            if name == "review-running-hover" {
+                d.hovered_hit = Some("review:cancel".to_owned());
+                d.hovered.push("review:cancel".to_owned());
+            }
+            if name == "review-running-closed" {
+                d.right_stage = RightStageMode::Closed;
+            }
+        }
+        "review-clean" | "review-partial" => {
+            review.findings.clear();
+            review.diff_truncated = name == "review-partial";
+            if name == "review-clean" {
+                d.toast = Some(("No findings".to_owned(), vf_harness_proto::view::Tone::Success));
+            } else {
+                d.hovered_hit = Some("review:start".to_owned());
+                d.hovered.push("review:start".to_owned());
+            }
+        }
+        "review-no-changes" => {
+            d.changed_files.clear();
+            d.changes = TopbarChanges::default();
+            d.toast = Some(("No changes to review".to_owned(), vf_harness_proto::view::Tone::Default));
+        }
+        _ => return None,
+    }
+    if name != "review-no-changes" {
+        d.review = Some(review);
+    }
+    Some(d)
 }
 
 fn queued(n: usize) -> Vec<QueuedMessage> {
@@ -468,6 +605,9 @@ pub const DEMO_SCENES: &[&str] = &[
     "prefill-unreported", "prompt-with-mentions", "rail-archive-collapsed", "rail-archive-loading",
     "rail-archive-menu", "rail-archive-open", "rail-archive-session", "rail-archive-undo",
     "rail-groups", "rail-groups-collapsed", "rail-menu-export", "rail-worktree-row", "revert-irreversible-dialog",
+    "review-clean", "review-dismiss-undo", "review-findings", "review-focused", "review-no-changes",
+    "review-partial", "review-running", "review-running-closed", "review-running-hover",
+    "review-steered", "review-worktree-420",
     "rewind-dialog-default", "rewind-dialog-files-only", "rewind-dialog-untracked",
     "rewind-no-files-toast", "slash-with-skills", "step-blocked-in-plan", "step-durations",
     "step-rule-marker", "sticky-plan-progress", "stream-thumbs", "team",
@@ -988,6 +1128,9 @@ pub fn load_demo(name: &str, mode: ThemeMode) -> DemoOverride {
     if let Some(demo) = load_engine_and_media_demo(name) {
         return demo;
     }
+    if let Some(demo) = load_review_demo(name, mode) {
+        return demo;
+    }
     let typing = || BranchDraft {
         text: "Keep the old timeout as the first delay".to_owned(),
         ..BranchDraft::default()
@@ -1275,6 +1418,7 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                     files: 2,
                     added: 38,
                     removed: 11,
+                    ..Default::default()
                 },
                 models: base_models,
                 turns,
@@ -1344,6 +1488,7 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                 files: 2,
                 added: 38,
                 removed: 11,
+                ..Default::default()
             },
             turns: demo_turns(vec![
                 DemoTurn {
@@ -1512,6 +1657,7 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                 files: 5,
                 added: 120,
                 removed: 31,
+                ..Default::default()
             },
             is_team: true,
             pulse: Some(PulseState::TeamRunning {
@@ -1995,6 +2141,7 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                 files: 2,
                 added: 39,
                 removed: 1,
+                ..Default::default()
             },
             pulse: Some(PulseState::Decoding {
                 tok_s: Some(47.3),
@@ -2251,6 +2398,7 @@ fn load_plan_and_ask_demo(name: &str) -> Option<DemoOverride> {
             added: 0,
             removed: 0,
             files: 0,
+            ..Default::default()
         },
         pulse,
         turns,

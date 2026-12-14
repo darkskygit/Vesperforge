@@ -260,6 +260,21 @@ pub fn render_workbench_frame(
         }
     };
 
+    let mut changes_summary = changes_summary;
+    if app.review_running() && !matches!(active_right, RightStageMode::Changes) {
+        changes_summary.reviewing = Some(if app.reduced_motion {
+            0
+        } else {
+            ((app.now_ms % 900) * 360 / 900) as u16
+        });
+    }
+    let review_key = app.review_key(!changed_files.is_empty());
+    let review_can_cancel = app
+        .state
+        .review
+        .as_ref()
+        .is_some_and(|r| r.status == vf_harness_proto::review::ReviewStatus::Running);
+
     // Anchor 2: Solid Ring 0 Topbar (`40px` / `44px` narrow)
     let active_branch_id_str = app.state.active_branch_id().unwrap_or("main");
     let process_opacity = app.processes.update_chip(process_count, app.now_ms, app.reduced_motion);
@@ -459,6 +474,14 @@ pub fn render_workbench_frame(
             .worktree_info
             .as_ref()
             .is_some_and(|w| w.kind == vf_harness_proto::workspace::IsolationKind::Worktree);
+        let review_overlay = crate::review_card::build_overlay(
+            app.state.review.as_ref(),
+            app.state.workspace_diff.as_ref().map(|d| &d.file_hashes),
+            &changed_files,
+            &app.review_ui,
+            app.now_ms,
+            app.reduced_motion,
+        );
         let diff_state = crate::inspector::InspectorDiffViewState {
             expanded_diffs: Some(&app.expanded_diffs),
             collapsed_diffs: Some(&app.collapsed_diffs),
@@ -477,6 +500,10 @@ pub fn render_workbench_frame(
                 .as_ref()
                 .map(|(p, h, s)| (p.as_str(), *h, *s)),
             file_action_menu: None,
+            review: Some(&review_overlay),
+            review_key: Some(review_key),
+            review_can_cancel,
+            reduced_motion: app.reduced_motion,
         };
         let right_metrics = render_right_stage(
             &mut scene,
@@ -494,6 +521,7 @@ pub fn render_workbench_frame(
             &diff_state,
         );
         app.right_stage_metrics = right_metrics;
+        app.settle_review_scroll();
     } else if !narrow {
         app.right_stage_metrics = crate::inspector::RightStageMetrics::default();
     }
@@ -952,6 +980,14 @@ pub fn render_workbench_frame(
             .worktree_info
             .as_ref()
             .is_some_and(|w| w.kind == vf_harness_proto::workspace::IsolationKind::Worktree);
+        let review_overlay = crate::review_card::build_overlay(
+            app.state.review.as_ref(),
+            app.state.workspace_diff.as_ref().map(|d| &d.file_hashes),
+            &changed_files,
+            &app.review_ui,
+            app.now_ms,
+            app.reduced_motion,
+        );
         let diff_state = crate::inspector::InspectorDiffViewState {
             expanded_diffs: Some(&app.expanded_diffs),
             collapsed_diffs: Some(&app.collapsed_diffs),
@@ -970,6 +1006,10 @@ pub fn render_workbench_frame(
                 .as_ref()
                 .map(|(p, h, s)| (p.as_str(), *h, *s)),
             file_action_menu: app.file_action_menu.as_deref(),
+            review: Some(&review_overlay),
+            review_key: Some(review_key),
+            review_can_cancel,
+            reduced_motion: app.reduced_motion,
         };
         if right_drawer_open {
             app.right_stage_metrics = render_right_stage(
@@ -987,6 +1027,7 @@ pub fn render_workbench_frame(
                 false,
                 &diff_state,
             );
+            app.settle_review_scroll();
         } else {
             scene.with_hits_inert(|scene| {
                 let _ = render_right_stage(

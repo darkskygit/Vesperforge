@@ -28,6 +28,7 @@ mod proc_popover;
 pub mod pulse;
 pub mod rail;
 pub mod recovery;
+pub mod review_card;
 pub mod ring0;
 pub mod rollback;
 pub mod state;

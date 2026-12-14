@@ -67,6 +67,10 @@ impl VfWebApp {
             }
             return true;
         }
+        if action.starts_with("review:") {
+            self.handle_review_action(action, payload, intents);
+            return true;
+        }
 
         if action == "toast:dismiss" {
             if self.undo_toast.as_ref().is_some_and(|toast| toast.action == "sessions:unarchive") {
@@ -269,7 +273,7 @@ impl VfWebApp {
         }
         if action == "diff:toggle_file" {
             let (_, files) = crate::bridge::build_changes(&self.state);
-            let default_open = files.len() <= 3;
+            let default_open = files.len() <= 3 || self.file_has_review(payload);
             if default_open {
                 if !self.collapsed_diffs.insert(payload.to_owned()) {
                     self.collapsed_diffs.remove(payload);
@@ -298,6 +302,7 @@ impl VfWebApp {
                 && let Ok(idx) = idx_s.parse::<usize>()
             {
                 self.focused_diff_line = Some((path.to_owned(), idx));
+                self.review_ui.focus = None;
             }
             return true;
         }

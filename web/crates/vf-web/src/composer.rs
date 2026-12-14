@@ -172,6 +172,11 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandItem<'static>] = &[
         description: "Ask a side question that stays out of the history",
         action: "/btw",
     },
+    SlashCommandItem {
+        command: "/review",
+        description: "Review the changes with a clean context",
+        action: "/review",
+    },
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

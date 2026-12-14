@@ -16,6 +16,9 @@ pub struct TopbarChanges {
     pub files: usize,
     pub added: usize,
     pub removed: usize,
+    /// A review of the changes runs while the Changes drawer is closed: the spinner phase in
+    /// degrees that takes the place of the chip icon.
+    pub reviewing: Option<u16>,
 }
 
 /// The topbar's `···` host menu button at the right end of a viewport `viewport_w` wide.
@@ -217,7 +220,11 @@ pub(crate) fn render_topbar(
         let c_rect = Rect::new(rx - cw, cy - CHIP_H * 0.5, cw, CHIP_H);
         draw_chip_bg(scene, pal, c_rect, "topbar:changes", changes_open);
         let mut cx = c_rect.x + 9.0;
-        draw_plus_minus_icon(scene, Rect::new(cx + 1.0, cy - 7.0, 14.0, 14.0), if changes_open { pal.fg1 } else { pal.fg2 });
+        if let Some(phase) = changes.reviewing {
+            scene.spinner(cx + 8.0, cy, 5.5, pal.accent, f32::from(phase));
+        } else {
+            draw_plus_minus_icon(scene, Rect::new(cx + 1.0, cy - 7.0, 14.0, 14.0), if changes_open { pal.fg1 } else { pal.fg2 });
+        }
         cx += ICON_BOX_16 + CHIP_GAP;
         if !icon_only {
             scene.text(

@@ -72,6 +72,7 @@ pub fn from_git_diff_view(diff: &GitDiffView) -> (TopbarChanges, Vec<ChangedFile
         files: files.len(),
         added: files.iter().map(|f| f.added).sum(),
         removed: files.iter().map(|f| f.removed).sum(),
+        ..Default::default()
     };
     (summary, files)
 }
@@ -181,6 +182,7 @@ pub fn build_changes(state: &ClientState) -> (TopbarChanges, Vec<ChangedFileSumm
         files: files.len(),
         added: files.iter().map(|f| f.added).sum(),
         removed: files.iter().map(|f| f.removed).sum(),
+        ..Default::default()
     };
     (summary, files)
 }

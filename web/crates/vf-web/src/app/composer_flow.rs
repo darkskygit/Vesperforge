@@ -283,6 +283,22 @@ impl VfWebApp {
             self.frame_intents.extend(intents);
             return ask;
         }
+        if let Some((name, focus)) = split_slash(&draft.text)
+            && name.eq_ignore_ascii_case("/review")
+        {
+            if self.composer.is_composing {
+                return None;
+            }
+            let focus = focus.trim().to_owned();
+            let mut intents = Vec::new();
+            self.start_review(Some(focus), &mut intents);
+            // A review that cannot start leaves the typed focus in the Deck.
+            if !intents.is_empty() {
+                self.composer.clear_draft(session_uid, branch_id);
+            }
+            self.frame_intents.extend(intents);
+            return None;
+        }
         if !draft.expanded_slash
             && let Some((name, rest)) = split_slash(&draft.text)
         {
@@ -849,6 +865,7 @@ impl VfWebApp {
                     self.rewind_turn(nid, intents);
                 }
             }
+            "/review" => self.start_review(None, intents),
             "/handoff" => {
                 if let Some(intent) = self.state.request_handoff() {
                     self.composer.usage_popover_open = false;

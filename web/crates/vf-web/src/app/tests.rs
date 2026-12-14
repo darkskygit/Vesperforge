@@ -1352,14 +1352,14 @@ fn project_slash_expands_once_and_preserves_attachments_and_ring_zero() {
     let registration = json!({
         "plugin_id": "repo.slash", "content_hash": "fixture", "origin": "project",
         "commands": [
-            {"name": "review", "description": "Review fixture", "template": "/review ${$doc.args}"},
+            {"name": "audit", "description": "Audit fixture", "template": "/audit ${$doc.args}"},
             {"name": "TREE", "description": "Project tree", "template": "Shadowed"}
         ],
         "theme": {"colors": {"err": "#000000", "missing-color": "#000000"}, "geometry": {"radius-card": 100}},
         "keybindings": [
-            {"chord": {"mod_primary": true, "alt": true, "key": "j"}, "command": "review"},
-            {"chord": {"ctrl": true, "alt": true, "key": "j"}, "command": "review"},
-            {"chord": {"key": "Escape"}, "command": "review"}
+            {"chord": {"mod_primary": true, "alt": true, "key": "j"}, "command": "audit"},
+            {"chord": {"ctrl": true, "alt": true, "key": "j"}, "command": "audit"},
+            {"chord": {"key": "Escape"}, "command": "audit"}
         ],
     });
     let snapshot = |session: &str, plugins: Vec<Value>| {
@@ -1423,7 +1423,7 @@ fn project_slash_expands_once_and_preserves_attachments_and_ring_zero() {
         },
     );
     app.dispatch_ui_event(UiEvent::ComposerInput {
-        text: "/review fixture".to_owned(),
+        text: "/audit fixture".to_owned(),
     });
     let enter = |key_code| UiEvent::ComposerKeyDown {
         key: "Enter".to_owned(),
@@ -1438,12 +1438,12 @@ fn project_slash_expands_once_and_preserves_attachments_and_ring_zero() {
     );
     assert!(app.composer.draft_for("s1", "main").expanded_slash);
     app.dispatch_ui_event(UiEvent::ComposerInput {
-        text: "/review edited".to_owned(),
+        text: "/audit edited".to_owned(),
     });
     let sent = app.dispatch_ui_event(enter(13));
     assert!(
         matches!(sent.first(), Some(ClientIntent::Submit { submit: SubmitKind::Prompt, text, attachment_blobs, turn_key, .. })
-        if text == "/review edited" && attachment_blobs.len() == 1 && !turn_key.is_empty())
+        if text == "/audit edited" && attachment_blobs.len() == 1 && !turn_key.is_empty())
     );
 
     assert!(app.composer.draft_for("s1", "main").text.is_empty());
@@ -1590,6 +1590,7 @@ fn failed_prompt_restores_draft_attachments_and_reuses_op_id_until_acked() {
         workspace: None,
         member: None,
         jobs: Vec::new(),
+        review: None,
     });
 
     app.dispatch_ui_event(UiEvent::ComposerInput {
@@ -1839,6 +1840,7 @@ fn plugin_trust_tombstone_closes_pending_trust_dialog_and_clears_capsule() {
         workspace: None,
         member: None,
         jobs: Vec::new(),
+        review: None,
     });
 
     assert!(app.dialogs.is_open());
@@ -1947,6 +1949,7 @@ fn load_path_snapshot_reprompts_untrusted_plugins_after_dialog_reset() {
         workspace: None,
         member: None,
         jobs: Vec::new(),
+        review: None,
     };
 
     let mut app = VfWebApp::new(ThemeMode::Dark, false);
@@ -3380,6 +3383,7 @@ fn approval_request_fills_the_session_rule_and_sends_allow_in_session() {
         workspace: None,
         member: None,
         jobs: Vec::new(),
+        review: None,
     });
     let rule = vf_harness_proto::events::SessionRuleView {
         id: "cmd:cargo test".to_owned(),
@@ -3913,6 +3917,7 @@ fn approval_and_mention_scenes_keep_chrome_copy_to_the_whitelist() {
         "/new",
         "/plan",
         "/recovery",
+        "/review",
         "/rewind",
         "/safe",
         "/tree",
@@ -3954,6 +3959,7 @@ fn approval_and_mention_scenes_keep_chrome_copy_to_the_whitelist() {
         "Choose model and reasoning effort",
         "Toggle Plan mode or plan a prompt",
         "Rewind to before the last turn",
+        "Review the changes with a clean context",
         "Compact context into a handoff checkpoint",
         "Ask a side question that stays out of the history",
         "/btw",
@@ -4913,6 +4919,7 @@ fn plan_card_projection_implement_and_rewind_restoration() {
         workspace: Some("/tmp/ws".to_owned()),
         member: None,
         jobs: Vec::new(),
+        review: None,
     });
     assert!(app.state.plan_is_pending());
 
@@ -5099,6 +5106,7 @@ fn ask_user_keyboard_and_slash_plan_flows() {
         workspace: Some("/tmp/ws".to_owned()),
         member: None,
         jobs: Vec::new(),
+        review: None,
     });
 
     // Pending `ask_user` triggers AwayMark::Waiting (`●`).
@@ -5218,6 +5226,7 @@ fn ask_user_escape_blur_no_stop_and_allow_custom_send_state() {
         workspace: Some("/tmp/ws".to_owned()),
         member: None,
         jobs: Vec::new(),
+        review: None,
     });
 
     // Directly shows "Answer" placeholder when allow_custom is true.
@@ -6016,4 +6025,424 @@ fn a_tool_step_restarts_the_live_rates_of_the_run() {
     assert_eq!(app.telemetry.prefill_tok_s, None, "the last call's prefill rate does not carry over");
     assert_eq!(app.telemetry.tok_per_sec(), None, "the first frame of the next call shows no collapsed rate");
     assert!(app.telemetry.sparkline.is_empty());
+}
+
+mod review_flow {
+    use super::*;
+    use vf_harness_proto::events::{ServerEvent, ServerEventEnvelope};
+    use vf_harness_proto::review::{
+        ReviewFinding, ReviewFindingStatus, ReviewSeverity, ReviewStarted, ReviewStatus, ReviewView,
+    };
+    use vf_harness_proto::workspace::{
+        GitDiffHunk, GitDiffLine, GitDiffView, GitFileDiff, GitFileStatus, GitLineKind,
+    };
+
+    fn diff(net_hash: &str) -> GitDiffView {
+        let line = |n: u64, text: &str| GitDiffLine {
+            kind: GitLineKind::Added,
+            old_line: None,
+            new_line: Some(n),
+            text: text.to_owned(),
+            no_newline: false,
+        };
+        GitDiffView {
+            git: true,
+            has_baseline: true,
+            workspace_busy: false,
+            base: Some("abc".to_owned()),
+            files: vec![GitFileDiff {
+                path: "src/net.rs".to_owned(),
+                status: GitFileStatus::Modified,
+                added: 3,
+                removed: 0,
+                binary: false,
+                truncated: false,
+                can_revert: true,
+                hunks: vec![GitDiffHunk {
+                    old_start: 41,
+                    old_lines: 0,
+                    new_start: 41,
+                    new_lines: 3,
+                    can_revert: true,
+                    lines: vec![line(41, "let a = 1;"), line(42, "let mut delay = 200;"), line(43, "delay *= 2;")],
+                }],
+            }],
+            truncated: false,
+            file_hashes: [("src/net.rs".to_owned(), net_hash.to_owned())].into_iter().collect(),
+        }
+    }
+
+    fn finding(id: &str, path: Option<&str>, line: Option<u32>, hash: &str) -> ReviewFinding {
+        ReviewFinding {
+            id: id.to_owned(),
+            severity: ReviewSeverity::Issue,
+            path: path.map(str::to_owned),
+            line,
+            end_line: line.map(|l| l + 1),
+            body: format!("Finding {id}."),
+            file_diff_hash: path.map(|_| hash.to_owned()),
+            status: ReviewFindingStatus::Open,
+        }
+    }
+
+    fn review(status: ReviewStatus, findings: Vec<ReviewFinding>) -> ReviewView {
+        ReviewView {
+            review_id: "r1".to_owned(),
+            status,
+            model: "model-a".to_owned(),
+            base: Some("abc".to_owned()),
+            error: None,
+            started_ms: 1,
+            ended_ms: None,
+            findings,
+            file_hashes: [("src/net.rs".to_owned(), "h1".to_owned())].into_iter().collect(),
+            diff_truncated: false,
+        }
+    }
+
+    fn event(app: &mut VfWebApp, review: ReviewView) {
+        app.ingest_server_event(ServerEventEnvelope {
+            seq: 0,
+            event: ServerEvent::ReviewUpdated {
+                session_uid: "rich".to_owned(),
+                branch_id: "main".to_owned(),
+                review,
+            },
+        });
+    }
+
+    fn reviewed_app() -> VfWebApp {
+        let mut app = rich_app(false);
+        app.state.workspace_diff = Some(diff("h1"));
+        app
+    }
+
+    fn key(app: &mut VfWebApp, key: &str) -> Vec<ClientIntent> {
+        app.dispatch_ui_event(UiEvent::KeyDown {
+            mod_primary: false,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: key.to_owned(),
+            repeat: false,
+        })
+    }
+
+    fn hit_actions(app: &mut VfWebApp) -> Vec<(String, String)> {
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        frame.scene.hit_regions.iter().map(|h| (h.action.clone(), h.payload.clone())).collect()
+    }
+
+    #[test]
+    fn slash_review_starts_with_its_focus_and_streamed_findings_land_on_their_lines() {
+        let mut app = reviewed_app();
+        let mut intents = Vec::new();
+        app.execute_slash_command("/review", "rich", "main", &mut intents);
+        assert!(matches!(intents.as_slice(), [ClientIntent::StartReview { focus: None, .. }]));
+        assert_eq!(app.review_key(true), crate::review_card::ReviewKey::Running);
+        // A second start waits for the first answer.
+        intents.clear();
+        app.execute_slash_command("/review", "rich", "main", &mut intents);
+        assert!(intents.is_empty());
+
+        let started = ReviewStarted {
+            review_id: Some("r1".to_owned()),
+            status: ReviewStatus::Running,
+            empty_diff: false,
+            review: Some(review(ReviewStatus::Running, Vec::new())),
+        };
+        let raw = serde_json::to_string(&started).unwrap_or_default();
+        // The first finding's event beats the start answer, which must not wipe it.
+        event(&mut app, review(ReviewStatus::Running, vec![finding("f1", Some("src/net.rs"), Some(42), "h1")]));
+        app.handle_review_reply(crate::app::ReviewReply::Start, "rich", "main", true, 200, &raw, 0, &mut intents);
+        assert!(!app.review_ui.starting && app.review_running());
+        assert_eq!(app.review_order(), ["f1"]);
+
+        app.right_stage = crate::inspector::RightStageMode::Changes;
+        let hits = hit_actions(&mut app);
+        assert!(!hits.iter().any(|(a, _)| a == "review:focus"), "a streamed card opens from zero height");
+        app.now_ms += crate::tokens::M_ENTER;
+        let hits = hit_actions(&mut app);
+        assert!(hits.iter().any(|(a, p)| a == "review:toggle" && p == "f1"), "the gutter dot of line 42");
+        assert!(hits.iter().any(|(a, p)| a == "review:focus" && p == "f1"), "the card under line 42");
+        assert!(hits.iter().any(|(a, _)| a == "review:cancel"), "the running key stops the review");
+
+        // Typed focus goes with the request.
+        event(&mut app, review(ReviewStatus::Completed, vec![finding("f1", Some("src/net.rs"), Some(42), "h1")]));
+        app.composer.set_draft_text("rich", "main", "/review retries".to_owned());
+        assert!(app.submit_or_expand_slash("rich", "main").is_none());
+        assert!(app.frame_intents.iter().any(|i| matches!(i,
+            ClientIntent::StartReview { focus: Some(f), .. } if f == "retries")));
+        assert!(app.composer.draft_for("rich", "main").text.is_empty());
+    }
+
+    #[test]
+    fn findings_drop_once_their_file_diff_changes_and_the_key_returns_to_ready() {
+        let mut app = reviewed_app();
+        app.right_stage = crate::inspector::RightStageMode::Changes;
+        event(&mut app, review(ReviewStatus::Running, Vec::new()));
+        event(
+            &mut app,
+            review(
+                ReviewStatus::Completed,
+                vec![finding("f1", Some("src/net.rs"), Some(42), "h1"), finding("g1", None, None, "")],
+            ),
+        );
+        assert_eq!(app.review_order(), ["g1", "f1"]);
+        assert_eq!(app.review_ui.scroll, Some(crate::review_card::ReviewScroll::First));
+        let hits = hit_actions(&mut app);
+        assert!(hits.iter().any(|(a, p)| a == "review:focus" && p == "f1"));
+        assert_eq!(app.review_ui.scroll, None, "the frame placed the first finding and scrolled to it");
+
+        app.state.workspace_diff = Some(diff("h2"));
+        assert_eq!(app.review_order(), ["g1"]);
+        let hits = hit_actions(&mut app);
+        assert!(!hits.iter().any(|(a, p)| a == "review:focus" && p == "f1"));
+        assert!(!hits.iter().any(|(a, _)| a == "review:toggle"));
+        assert_eq!(app.review_key(true), crate::review_card::ReviewKey::Ready);
+    }
+
+    #[test]
+    fn steer_appends_a_line_reference_and_dismiss_offers_undo() {
+        let mut app = reviewed_app();
+        event(&mut app, review(ReviewStatus::Completed, vec![finding("f1", Some("src/net.rs"), Some(42), "h1")]));
+        app.composer.set_draft_text("rich", "main", "Keep the old timeout".to_owned());
+        let mut intents = Vec::new();
+        app.handle_hit_action("review:steer", "f1", &mut intents);
+        assert_eq!(
+            app.composer.draft_for("rich", "main").text,
+            "Keep the old timeout\n\n@src/net.rs:L42-43 Finding f1."
+        );
+        assert!(intents.iter().any(|i| matches!(i,
+            ClientIntent::SetReviewFinding { finding_id, status: ReviewFindingStatus::Steered, .. } if finding_id == "f1")));
+        assert!(intents.iter().any(|i| matches!(i, ClientIntent::FocusComposerAtEnd)));
+        assert!(app.composer.focused);
+
+        intents.clear();
+        app.handle_hit_action("review:dismiss", "f1", &mut intents);
+        assert!(intents.iter().any(|i| matches!(i,
+            ClientIntent::SetReviewFinding { status: ReviewFindingStatus::Dismissed, .. })));
+        assert_eq!(app.undo_toast.as_ref().map(|t| (t.text.as_str(), t.action.as_str())), Some(("Dismissed", "review:undo")));
+        assert!(app.review_order().is_empty());
+        intents.clear();
+        app.handle_hit_action("toast:action", "", &mut intents);
+        assert!(intents.iter().any(|i| matches!(i,
+            ClientIntent::SetReviewFinding { status: ReviewFindingStatus::Open, .. })));
+        assert_eq!(app.review_order(), ["f1"]);
+    }
+
+    #[test]
+    fn changes_drawer_keys_start_move_steer_and_dismiss() {
+        let mut app = reviewed_app();
+        app.right_stage = crate::inspector::RightStageMode::Changes;
+        app.composer.focused = false;
+        assert!(matches!(key(&mut app, "r").as_slice(), [ClientIntent::StartReview { .. }]));
+        app.review_ui.starting = false;
+        event(
+            &mut app,
+            review(
+                ReviewStatus::Completed,
+                vec![finding("f1", Some("src/net.rs"), Some(41), "h1"), finding("f2", Some("src/net.rs"), Some(43), "h1")],
+            ),
+        );
+        key(&mut app, "n");
+        assert_eq!(app.review_ui.focus.as_deref(), Some("f1"));
+        key(&mut app, "n");
+        assert_eq!(app.review_ui.focus.as_deref(), Some("f2"));
+        key(&mut app, "p");
+        assert_eq!(app.review_ui.focus.as_deref(), Some("f1"));
+        let dismissed = key(&mut app, "Backspace");
+        assert!(dismissed.iter().any(|i| matches!(i,
+            ClientIntent::SetReviewFinding { finding_id, status: ReviewFindingStatus::Dismissed, .. } if finding_id == "f1")));
+        assert_eq!(app.review_ui.focus.as_deref(), Some("f2"), "the focus moves on to the next finding");
+        app.composer.focused = false;
+        let steered = key(&mut app, "Enter");
+        assert!(steered.iter().any(|i| matches!(i,
+            ClientIntent::SetReviewFinding { finding_id, status: ReviewFindingStatus::Steered, .. } if finding_id == "f2")));
+    }
+
+    #[test]
+    fn a_review_end_shows_its_result_once_and_a_return_reads_a_running_review_again() {
+        let cases = [
+            (ReviewStatus::Completed, false, None, Some("No findings"), crate::review_card::ReviewKey::Clean),
+            (ReviewStatus::Completed, true, None, None, crate::review_card::ReviewKey::Partial),
+            (ReviewStatus::Failed, false, Some("model refused"), Some("model refused"), crate::review_card::ReviewKey::Ready),
+            (ReviewStatus::Cancelled, false, None, None, crate::review_card::ReviewKey::Ready),
+        ];
+        for (status, truncated, error, toast, key_state) in cases {
+            let mut app = reviewed_app();
+            event(&mut app, review(ReviewStatus::Running, Vec::new()));
+            let mut end = review(status, Vec::new());
+            end.diff_truncated = truncated;
+            end.error = error.map(str::to_owned);
+            event(&mut app, end.clone());
+            assert_eq!(app.state.toast.as_ref().map(|t| t.text.as_str()), toast, "{status:?} {truncated}");
+            assert_eq!(app.review_key(true), key_state, "{status:?} {truncated}");
+            app.state.toast = None;
+            event(&mut app, end);
+            assert!(app.state.toast.is_none(), "{status:?} announces once");
+        }
+
+        let mut app = reviewed_app();
+        assert!(!app.dispatch_ui_event(UiEvent::EventStreamOpened).iter().any(|i| matches!(i, ClientIntent::FetchReview { .. })));
+        event(&mut app, review(ReviewStatus::Running, Vec::new()));
+        for ev in [UiEvent::EventStreamOpened, UiEvent::Visibility { hidden: false }] {
+            let intents = app.dispatch_ui_event(ev);
+            assert!(intents.iter().any(|i| matches!(i, ClientIntent::FetchReview { session_uid, .. } if session_uid == "rich")));
+            // Each read answers before the next return here.
+            app.review_ui.fetching = false;
+        }
+        let latest = serde_json::json!({"review": review(ReviewStatus::Completed, Vec::new())}).to_string();
+        let mut intents = Vec::new();
+        app.handle_review_reply(crate::app::ReviewReply::Fetch, "rich", "main", true, 200, &latest, 0, &mut intents);
+        assert_eq!(app.state.toast.as_ref().map(|t| t.text.as_str()), Some("No findings"));
+        assert!(!app.review_running());
+    }
+
+    #[test]
+    fn late_answers_never_step_the_review_back() {
+        let mut app = reviewed_app();
+        let f1 = finding("f1", Some("src/net.rs"), Some(42), "h1");
+        event(&mut app, review(ReviewStatus::Running, vec![f1.clone()]));
+        let mut done = review(ReviewStatus::Completed, vec![f1.clone()]);
+        done.ended_ms = Some(9);
+        event(&mut app, done);
+        let mut intents = Vec::new();
+        let late = serde_json::json!({"review": review(ReviewStatus::Running, vec![f1.clone()])}).to_string();
+        app.handle_review_reply(crate::app::ReviewReply::Fetch, "rich", "main", true, 200, &late, 0, &mut intents);
+        assert!(!app.review_running(), "a late running read must not bring the spinner back");
+        assert_eq!(app.state.review.as_ref().map(|r| r.status), Some(ReviewStatus::Completed));
+
+        // An event that left before a later read is behind it too.
+        let mut older = review(ReviewStatus::Running, Vec::new());
+        older.started_ms = 0;
+        older.review_id = "r0".to_owned();
+        event(&mut app, older);
+        assert_eq!(app.state.review.as_ref().map(|r| r.review_id.as_str()), Some("r1"));
+    }
+
+    #[test]
+    fn a_settled_finding_change_keeps_the_ones_still_in_flight() {
+        let mut app = reviewed_app();
+        let both = vec![finding("f1", Some("src/net.rs"), Some(41), "h1"), finding("f2", Some("src/net.rs"), Some(43), "h1")];
+        event(&mut app, review(ReviewStatus::Completed, both.clone()));
+        let mut intents = Vec::new();
+        app.handle_hit_action("review:steer", "f1", &mut intents);
+        app.handle_hit_action("review:dismiss", "f2", &mut intents);
+        let seqs: Vec<u64> = intents
+            .iter()
+            .filter_map(|i| match i {
+                ClientIntent::SetReviewFinding { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seqs.len(), 2);
+        // The answer to the first change knows nothing of the second one.
+        let mut first = review(ReviewStatus::Completed, both.clone());
+        first.findings[0].status = ReviewFindingStatus::Steered;
+        let raw = serde_json::to_string(&first).unwrap_or_default();
+        app.handle_review_reply(crate::app::ReviewReply::Finding, "rich", "main", true, 200, &raw, seqs[0], &mut intents);
+        let status = |app: &VfWebApp, id: &str| {
+            app.state.review.as_ref().and_then(|r| r.findings.iter().find(|f| f.id == id)).map(|f| f.status)
+        };
+        assert_eq!(status(&app, "f2"), Some(ReviewFindingStatus::Dismissed));
+        // An event from before the second change does not undo it either.
+        event(&mut app, first);
+        assert_eq!(status(&app, "f2"), Some(ReviewFindingStatus::Dismissed));
+        let mut second = review(ReviewStatus::Completed, both);
+        second.findings[0].status = ReviewFindingStatus::Steered;
+        second.findings[1].status = ReviewFindingStatus::Dismissed;
+        let raw = serde_json::to_string(&second).unwrap_or_default();
+        app.handle_review_reply(crate::app::ReviewReply::Finding, "rich", "main", true, 200, &raw, seqs[1], &mut intents);
+        assert!(app.review_ui.pending_findings.is_empty());
+        assert_eq!(status(&app, "f1"), Some(ReviewFindingStatus::Steered));
+    }
+
+    #[test]
+    fn drawer_keys_stay_with_a_palette_or_menu_above_the_changes() {
+        let mut app = reviewed_app();
+        app.right_stage = crate::inspector::RightStageMode::Changes;
+        app.composer.focused = false;
+        event(&mut app, review(ReviewStatus::Completed, vec![finding("f1", Some("src/net.rs"), Some(42), "h1")]));
+        app.review_ui.focus = Some("f1".to_owned());
+        for k in ["r", "n", "Enter", "Backspace"] {
+            // `Enter` runs a palette row and closes the palette, so open it before each key.
+            app.command_palette_open = true;
+            let intents = key(&mut app, k);
+            assert!(
+                !intents.iter().any(|i| matches!(i, ClientIntent::StartReview { .. } | ClientIntent::SetReviewFinding { .. })),
+                "{k} reached the drawer under the palette"
+            );
+        }
+        assert_eq!(app.review_ui.focus.as_deref(), Some("f1"));
+    }
+
+    #[test]
+    fn a_running_session_keeps_the_typed_review_focus_and_one_read_answers_both_returns() {
+        let mut app = reviewed_app();
+        app.state.active_runs.insert(
+            "main".to_owned(),
+            crate::state::ActiveRunState {
+                run_id: 1,
+                epoch: 1,
+                phase: RunPhase::Running,
+                turn_key: None,
+                resume_turn_key: None,
+                started_ms: 0,
+                elapsed_s: 0,
+                streaming_text: String::new(),
+                streaming_reasoning: String::new(),
+                reasoning_collapsed: false,
+                active_tool_count: 0,
+                progress: None,
+            },
+        );
+        app.composer.set_draft_text("rich", "main", "/review retries".to_owned());
+        assert!(app.submit_or_expand_slash("rich", "main").is_none());
+        assert_eq!(app.composer.draft_for("rich", "main").text, "/review retries");
+        assert_eq!(app.state.toast.as_ref().map(|t| t.text.as_str()), Some("Wait for the run to finish"));
+
+        let mut app = reviewed_app();
+        event(&mut app, review(ReviewStatus::Running, Vec::new()));
+        let reads = |intents: &[ClientIntent]| intents.iter().filter(|i| matches!(i, ClientIntent::FetchReview { .. })).count();
+        let first = app.dispatch_ui_event(UiEvent::Visibility { hidden: false });
+        let second = app.dispatch_ui_event(UiEvent::EventStreamOpened);
+        assert_eq!(reads(&first) + reads(&second), 1);
+    }
+
+    #[test]
+    fn failed_or_foreign_review_answers_clear_the_pending_start() {
+        let mut app = reviewed_app();
+        let mut intents = Vec::new();
+        app.start_review(None, &mut intents);
+        app.handle_review_reply(crate::app::ReviewReply::Start, "other", "main", false, 0, "{}", 0, &mut intents);
+        assert!(app.review_ui.starting, "an answer for another session changes nothing");
+        app.handle_review_reply(crate::app::ReviewReply::Start, "rich", "main", false, 401, "{}", 0, &mut intents);
+        assert!(!app.review_ui.starting && app.state.toast.is_none());
+        app.start_review(None, &mut intents);
+        app.handle_review_reply(
+            crate::app::ReviewReply::Start,
+            "rich",
+            "main",
+            false,
+            0,
+            r#"{"message":"Could not reach the server."}"#,
+            0,
+            &mut intents,
+        );
+        assert!(!app.review_ui.starting);
+        assert_eq!(app.state.toast.as_ref().map(|t| t.text.as_str()), Some("Could not reach the server."));
+        intents.clear();
+        let empty = serde_json::json!({"status": "completed", "empty_diff": true}).to_string();
+        app.start_review(None, &mut intents);
+        app.handle_review_reply(crate::app::ReviewReply::Start, "rich", "main", true, 200, &empty, 0, &mut intents);
+        assert_eq!(app.state.toast.as_ref().map(|t| t.text.as_str()), Some("No changes to review"));
+
+        app.state.workspace_diff = Some(GitDiffView { git: true, has_baseline: true, ..Default::default() });
+        app.state.toast = None;
+        intents.clear();
+        app.start_review(None, &mut intents);
+        assert!(intents.is_empty());
+        assert_eq!(app.state.toast.as_ref().map(|t| t.text.as_str()), Some("No changes to review"));
+    }
 }

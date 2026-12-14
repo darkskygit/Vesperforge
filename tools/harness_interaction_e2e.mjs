@@ -170,6 +170,9 @@ function modelServer(state) {
       state.requests.push(input);
       const last = JSON.stringify(input.messages?.at(-1)?.content ?? "");
       const lastUser = JSON.stringify(input.messages?.filter(m => m.role === "user").at(-1)?.content ?? "");
+      // A review request carries the fixed review prompt. Its steps come from the test.
+      const reviewing = input.messages?.some(m => m.role === "system" &&
+        JSON.stringify(m.content ?? "").includes("You review a code change"));
       const processTurn = lastUser.includes("START_PROCESSES") || lastUser.includes("MORE_PROCESSES")
         || lastUser.includes("APPROVE_PROCESS") || lastUser.includes("SUCCESS_PROCESS");
       const userAt = input.messages.findLastIndex(m => m.role === "user");
@@ -201,7 +204,7 @@ function modelServer(state) {
         { text: "APPROVAL_DONE" },
       ]);
       // Scripted turns: each step streams optional reasoning and text, then one call or the end.
-      const script = fixtures || (lastUser.includes("EDITS") ? [
+      const script = reviewing ? state.reviewScript : fixtures || (lastUser.includes("EDITS") ? [
         { think: "Write the notes, then run the check.", call: ["write", { path: "notes.txt", content: "one\ntwo\n" }] },
         { call: ["bash", { command: "echo checking; exit 3" }] },
         { text: "EDITS_DONE 写好了 `notes.txt`，检查命令失败了一次。" },
@@ -214,6 +217,8 @@ function modelServer(state) {
       ] : null);
       if (script) {
         const step = script[toolReplies.length] ?? script.at(-1);
+        // A step can wait for the test, or for the client to drop the request.
+        if (step.wait && await Promise.race([step.wait.then(() => false), once(res, "close").then(() => true)])) return;
         res.writeHead(200, { "content-type": "text/event-stream" });
         let first = true;
         const chunk = (delta, finish_reason) => {
@@ -308,7 +313,7 @@ async function main() {
   const tmp = await mkdtemp(join(tmpdir(), "vf-interaction-"));
   const slowGate = join(tmp, "slow.gate");
   await execFile("mkfifo", [slowGate]);
-  const state = { requests: [], mockErrors: [], consoleErrors: [], pageErrors: [], slowGate };
+  const state = { requests: [], mockErrors: [], consoleErrors: [], pageErrors: [], slowGate, reviewScript: [] };
   const report = [];
   const failures = [];
   const log = line => { report.push(line); console.log(line); };
@@ -1216,6 +1221,9 @@ async function main() {
 
     // A handoff preset reaches the kernel and survives a reload.
     await click("composer:usage_menu");
+    // The cache probe answer adds the `Cached` line and grows the popover upward, so the presets
+    // hold still only after it lands.
+    await until("cache line in the context popover", () => hasText("Cached"));
     await click("composer:set_handoff", "40");
     const saved = await until("preset saved", async () =>
       (await api(`/v1/sessions/${imageSession.session}/branches/${imageSession.branch}`)).context?.ratio === 40, 5000).catch(() => false);
@@ -1609,6 +1617,133 @@ async function main() {
     await key("Backspace", "Backspace", 8);
     await until("archive fixture process stopped", async () => (await running()).length === 0);
     log("PASS live foreground and background tails, wait, wake, single stop, stop all and rewind recheck");
+
+    // Review: findings stream onto their lines, Steer and Dismiss act on them, Stop keeps what
+    // came, a changed file drops its findings, and a partial review never reads as a full pass.
+    const gitCommit = (dir, message) => execFile("git", ["-C", dir, "-c", "user.name=Fixture",
+      "-c", "user.email=lin@example.com", "commit", "-q", "--allow-empty", "-m", message]);
+    const reviewWs = join(tmp, "review");
+    await mkdir(join(reviewWs, "src"), { recursive: true });
+    await execFile("git", ["init", "-q", reviewWs]);
+    await writeFile(join(reviewWs, "src", "net.rs"), "fn fetch() {\n    send()\n}\n");
+    await execFile("git", ["-C", reviewWs, "add", "."]);
+    await gitCommit(reviewWs, "Create review fixture");
+    await writeFile(join(reviewWs, "src", "net.rs"),
+      "fn fetch() {\n    let mut delay = 200;\n    for _ in 0..5 {\n        send();\n        delay *= 2;\n    }\n}\n");
+    const reviewSession = await api("/v1/sessions", { cwd: reviewWs });
+    const reviewOf = async addr => (await api(`/v1/sessions/${addr.session}/branches/${addr.branch}/review`)).review;
+    const isReview = r => r.messages?.some(m => m.role === "system" && JSON.stringify(m.content ?? "").includes("You review a code change"));
+    const openChanges = async () => {
+      if (!(await hit("inspector:close"))) await click("topbar:changes");
+      await until("Changes drawer", () => hit("inspector:close"));
+    };
+    let releaseSecond = () => {};
+    state.reviewScript = [
+      { call: ["report_finding", { severity: "issue", path: "src/net.rs", line: 5,
+        body: "REVIEW_CAP The delay doubles without a cap, so the tenth retry waits 102 s. Clamp it." }] },
+      { wait: new Promise(done => { releaseSecond = done; }),
+        call: ["report_finding", { severity: "suggestion", path: "src/net.rs", line: 2, body: "REVIEW_NAME Name the first delay." }] },
+      { text: "Two findings." },
+    ];
+    await open(reviewSession);
+    await openChanges();
+    await until("review key", () => hit("review:start"));
+    await shot("review-key-ready");
+    await click("review:start");
+    await until("first finding streams while the review runs", async () =>
+      (await hit("review:cancel")) && (await hasText("REVIEW_CAP")), 15_000);
+    check(!(await hasText("REVIEW_NAME")), "the second finding waits for its own step");
+    const capId = (await reviewOf(reviewSession)).findings.find(f => f.body.startsWith("REVIEW_CAP")).id;
+    check(Boolean(await hit("review:toggle", capId)), "the streamed finding has a gutter dot on its line");
+    await shot("review-running");
+    const stopKey = await hit("review:cancel");
+    await move(...center(stopKey));
+    await waitFrames(2);
+    await shot("review-key-stop-hover");
+    await move(700, 400);
+    releaseSecond();
+    await until("review completed", async () => (await reviewOf(reviewSession)).status === "completed" &&
+      (await hit("review:start")) && (await hasText("REVIEW_NAME")), 15_000);
+    check(!(await hasText("No findings")), "a review with findings shows no No findings");
+    await shot("review-findings");
+
+    const nameId = (await reviewOf(reviewSession)).findings.find(f => f.body.startsWith("REVIEW_NAME")).id;
+    const sentBeforeSteer = state.requests.length;
+    await move(...center(await hit("review:focus", nameId)));
+    await click("review:steer", nameId);
+    await until("Steer puts a line reference and the finding in the Deck", () => evaluate(
+      `document.getElementById("vf-composer").value.includes("@src/net.rs:L2 REVIEW_NAME Name the first delay.")`));
+    await until("steered status stored", async () =>
+      (await reviewOf(reviewSession)).findings.find(f => f.id === nameId).status === "steered");
+    check(state.requests.length === sentBeforeSteer, "Steer sends nothing");
+    await shot("review-steered");
+
+    await move(...center(await hit("review:focus", capId)));
+    await click("review:dismiss", capId);
+    await until("Dismiss hides the card and offers Undo", async () => (await hit("toast:action")) &&
+      !(await hit("review:focus", capId)) &&
+      (await reviewOf(reviewSession)).findings.find(f => f.id === capId).status === "dismissed");
+    await shot("review-dismiss-undo");
+    await click("toast:action");
+    await until("Undo opens the finding again", async () => (await hit("review:focus", capId)) &&
+      (await reviewOf(reviewSession)).findings.find(f => f.id === capId).status === "open");
+
+    state.reviewScript = [
+      { call: ["report_finding", { severity: "issue", path: "src/net.rs", line: 3,
+        body: "REVIEW_HOLD The loop retries a send that already failed." }] },
+      { wait: new Promise(() => {}), text: "unreached" },
+    ];
+    await click("review:start");
+    await until("the held review shows its finding", async () =>
+      (await hit("review:cancel")) && (await hasText("REVIEW_HOLD")), 15_000);
+    await click("topbar:changes");
+    await until("Topbar spinner while the drawer is closed", async () => !(await hit("inspector:close")));
+    await waitFrames(2);
+    await shot("review-topbar-spinner");
+    await openChanges();
+    await click("review:cancel");
+    await until("Stop keeps the findings that came", async () =>
+      (await reviewOf(reviewSession)).status === "cancelled" && (await hit("review:start")) && (await hasText("REVIEW_HOLD")));
+
+    await writeFile(join(reviewWs, "src", "net.rs"), "fn fetch() {\n    send_with_retry()\n}\n");
+    await open(reviewSession);
+    await openChanges();
+    await until("a changed file drops its findings", async () =>
+      (await hit("review:start")) && !(await hasText("REVIEW_HOLD")) && !(await hit("review:toggle")));
+
+    state.reviewScript = [{ text: "NO_FINDINGS" }];
+    await evaluate('(() => { const c = document.getElementById("vf-composer"); c.focus(); c.select(); })()');
+    await cdp.send("Input.insertText", { text: "/review naming" });
+    await until("slash draft synced", () => evaluate(`document.getElementById("vf-composer").value === "/review naming"`));
+    await key("Enter", "Enter", 13);
+    await until("No findings after a full review", () => hasText("No findings"), 15_000);
+    check(state.requests.some(r => isReview(r) && JSON.stringify(r.messages).includes("naming")),
+      "/review sends its focus with the review");
+    await shot("review-no-findings");
+
+    const bigWs = join(tmp, "review-big");
+    await mkdir(bigWs, { recursive: true });
+    await execFile("git", ["init", "-q", bigWs]);
+    await gitCommit(bigWs, "Create large fixture");
+    await writeFile(join(bigWs, "big.txt"),
+      Array.from({ length: 6000 }, (_, i) => `line ${i} ${"x".repeat(40)}`).join("\n") + "\n");
+    const bigSession = await api("/v1/sessions", { cwd: bigWs });
+    state.reviewScript = [{ text: "NO_FINDINGS" }];
+    await open(bigSession);
+    await openChanges();
+    await click("review:start");
+    await until("partial review done", async () => (await reviewOf(bigSession))?.status === "completed" &&
+      (await hit("review:start")), 15_000);
+    check((await reviewOf(bigSession)).diff_truncated === true, "the large diff was cut for the review");
+    check(!(await hasText("No findings")), "a partial review shows no No findings");
+    // The click left the pointer on the key, and a press hides its tooltip until the pointer moves.
+    await move(700, 400);
+    await waitFrames(2);
+    await move(...center(await hit("review:start")));
+    await until("partial tooltip", () => evaluate(
+      `vfObserved.frame?.scene.overlay.some(c => c.op === "text" && c.text === "Review covered part of the diff")`));
+    await shot("review-partial-tooltip");
+    await move(700, 400);
 
     check(state.consoleErrors.length === 0, `console.error ${state.consoleErrors.length}: ${JSON.stringify(state.consoleErrors.slice(0, 5))}`);
     check(state.pageErrors.length === 0, `pageerror ${state.pageErrors.length}: ${JSON.stringify(state.pageErrors.slice(0, 5))}`);

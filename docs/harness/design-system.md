@@ -644,6 +644,25 @@ Highlights arrive as UTF-8 byte spans. A span that does not start and end on a c
 
 `Enter` on a message row closes the palette, opens its session and the branch that holds it, opens the work row or step that folds it, scrolls it to the upper quarter of the viewport and lays a `sel` wash over it, 8 px past the axis on each side with radius 6. The wash is drawn over the stream, so a prompt block shows it too. The wash holds for 1200 ms on one timer and fades over 240 ms. A message that no longer exists shows the toast `Message no longer exists`.
 
+### 9.11 Review of the changes
+
+`/review`, the review key in the `Changes` head and `r` in `Changes` start one clean-context review of the diff (`POST .../review`, an optional focus after `/review`). The findings sit on the lines they name, never in a separate list.
+
+| Part | Spec |
+|---|---|
+| Key | 28 by 28 left of the maximize key, only in `Changes` and only with changes. `CheckCircle` in `fg2` with the tooltip `Review changes` and keycap `r`. A running session dims it to 40 percent with `Running`, and `r` or `/review` then shows `Wait for the run to finish` and keeps a typed focus in the Deck. A running review shows a 12 px `accent` spinner that turns into `Stop` on hover (`Stop review`). A completed review without findings turns it `green` until the diff or the review changes. When `diff_truncated` is set it stays `fg2` with `Review covered part of the diff`, with or without findings, and no `No findings`. |
+| Narrow head | Under 480 px in a worktree, `Apply` and the copy key move to the 40 px sub-bar, so the head keeps only the review key, maximize and close. On a narrow viewport the key sits left of the copy key in the sub-bar, or left of close without one. |
+| Topbar | While a review runs and `Changes` is not open, the spinner takes the place of the `±` icon in the changes chip. |
+| Gutter dot | 6 px at the left of the line number gutter: `amber_dot` for an issue, `fg3` for a suggestion. A steered finding draws it hollow. A click folds or opens the cards of that line. |
+| File head | A dot of the same color and the count of findings not dismissed, left of `+A −D`. Any issue makes it amber. |
+| Card | Under its line in the new file, the full code width, not scrolled with the code. `raised` with 1 px `line` above and below and a 2 px bar in the dot color. `Ui` 13/18 `fg1` (`fg2` once steered) with 8 px above and below, 14 px left. At most 6 lines, 4 on a narrow viewport, then `+N lines` opens the rest. Hover or focus shows the 24 px `Steer` (`ArrowUp`) and `Dismiss` (`X`) keys at the bottom right. A narrow viewport always shows them. Cards open over `M_ENTER` and close over `M_EXIT`. |
+| Placement | A finding on a line the card does not show sits under the file head. A finding without a file of the changes sits above the first file card with its place in mono 11 `fg3`. A file with findings opens in full. When a review ends with the drawer at its top, the drawer scrolls to the first finding. |
+| Steer | Appends a line reference and the finding text to the Deck draft as a new paragraph, moves the focus and the caret to the end of the Deck and sends nothing. The finding stays as steered. |
+| Dismiss | Hides the card and its dot and shows `Dismissed` with `Undo` for 6 s. Undo opens it again. |
+| End | `No findings` when nothing was found on a full diff. A failed review shows its error as a red toast. A cancelled one shows nothing and keeps its findings. |
+
+A finding whose file diff hash no longer matches `file_hashes` of the current diff, or whose file has no changes left, drops at once, and so does its count. When no finding is left the key looks as before any review. While a review runs, the page reads `GET .../review` again when the event stream reopens or the page becomes visible, so a missed end event never leaves a spinner. An answer or event never steps the review back: an older review, fewer findings or a running state after an end are ignored, and a finding change still in flight keeps its status over every review the page takes in until the server answers it. The drawer keys do nothing while a palette, menu or dialog is open above it.
+
 ## 10. Core OS sandbox denial, elevation modal and runner failure
 
 ### 10.1 The two classes
@@ -831,7 +850,9 @@ For a container, SSH or VM backend, `runner_crashed` means the provider could no
 | `End` | Jump to latest | No |
 | `Mod+Z` | Undo the visible `Reverted` or rewind `Undo` toast, or the last head move | No |
 | `z` | Rewind to before the focused prompt, roll back files to before the focused step, or in `Changes` revert the focused hunk or file | No |
-| `r` | Toggle Raw on the focused tool card | Yes, host owned |
+| `r` | Toggle Raw on the focused tool card, or in `Changes` review the changes | Yes, host owned |
+| `n`, `p` | In `Changes`: focus the next or previous review finding | No |
+| `↵`, `⌫` | In `Changes` on a focused finding: steer it into the Deck, or dismiss it | No |
 
 The Deck menus and completion popovers take pointer input where they cover the composer. While completion is open, the composer keeps keyboard focus and accepts text and IME input.
 

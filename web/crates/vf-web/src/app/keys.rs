@@ -924,24 +924,59 @@ impl VfWebApp {
         if self.processes.open {
             return None;
         }
+        // A palette, menu or dialog above the drawer owns the keys.
+        let overlay_open = self.command_palette_open
+            || self.shortcuts_open
+            || self.host_menu_open
+            || self.create_team_dialog.open
+            || self.copy_member_dialog.open
+            || self.composer.model_menu_open
+            || self.composer.usage_popover_open
+            || self.mention_open
+            || self.processes.open;
         if !self.composer.focused
+            && !overlay_open
             && matches!(self.right_stage, crate::inspector::RightStageMode::Changes)
             && (plain || key == "@")
             && !repeat
         {
+            if plain {
+                let focus = self.review_ui.focus.clone();
+                match (lower.as_str(), focus) {
+                    ("r", _) => {
+                        self.start_review(None, &mut intents);
+                        return Some(intents);
+                    }
+                    ("n" | "p", _) => {
+                        if self.step_review_focus(lower == "n") {
+                            return Some(intents);
+                        }
+                    }
+                    ("enter", Some(id)) => {
+                        self.steer_finding(&id, &mut intents);
+                        return Some(intents);
+                    }
+                    ("backspace", Some(id)) => {
+                        self.dismiss_finding(&id, &mut intents);
+                        return Some(intents);
+                    }
+                    _ => {}
+                }
+            }
             let (_, files) = crate::bridge::build_changes(&self.state);
             if !files.is_empty() {
                 let default_open = files.len() <= 3;
                 let mut rows: Vec<(String, Option<usize>, Option<usize>)> = Vec::new();
                 for f in &files {
                     rows.push((f.path.clone(), None, None));
-                    let expanded = if default_open {
+                    let reviewed = self.file_has_review(&f.path);
+                    let expanded = if default_open || reviewed {
                         !self.collapsed_diffs.contains(&f.path)
                     } else {
                         self.expanded_diffs.contains(&f.path)
                     };
                     if expanded {
-                        let limit = if self.full_diffs.contains(&f.path) {
+                        let limit = if reviewed || self.full_diffs.contains(&f.path) {
                             usize::MAX
                         } else {
                             12
@@ -960,12 +995,14 @@ impl VfWebApp {
                 });
                 match lower.as_str() {
                     "j" | "arrowdown" => {
+                        self.review_ui.focus = None;
                         let next = cur_pos.map_or(0, |p| (p + 1).min(rows.len() - 1));
                         let (p, idx, _) = &rows[next];
                         self.focused_diff_line = Some((p.clone(), idx.unwrap_or(usize::MAX)));
                         return Some(intents);
                     }
                     "k" | "arrowup" => {
+                        self.review_ui.focus = None;
                         let prev = cur_pos.map_or(0, |p| p.saturating_sub(1));
                         let (p, idx, _) = &rows[prev];
                         self.focused_diff_line = Some((p.clone(), idx.unwrap_or(usize::MAX)));

@@ -140,6 +140,12 @@ pub struct InspectorDiffViewState<'a> {
     pub pending_revert: Option<(&'a str, Option<usize>, u64)>,
     /// File whose narrow `···` header action menu is expanded.
     pub file_action_menu: Option<&'a str>,
+    /// Review findings placed over the changes.
+    pub review: Option<&'a crate::review_card::ReviewOverlay<'a>>,
+    pub review_key: Option<crate::review_card::ReviewKey>,
+    /// The running review has an id the key can stop.
+    pub review_can_cancel: bool,
+    pub reduced_motion: bool,
 }
 
 /// Options controlling `render_diff_file_card` across Changes drawer, Member Peek, and Work Stream.
@@ -159,6 +165,10 @@ pub struct DiffCardRenderOpts<'a> {
     pub pending_revert: Option<(&'a str, Option<usize>, u64)>,
     pub file_action_menu_open: bool,
     pub now_ms: u64,
+    /// Review findings of the Changes drawer. Their cards show only on an open card.
+    pub review: Option<&'a crate::review_card::ReviewOverlay<'a>>,
+    /// Top of the drawer content, to report where each finding sits.
+    pub review_origin_y: f32,
 }
 
 /// Measured scroll bounds emitted by `render_right_stage` for `Changes` and `MemberPeek`.
@@ -166,6 +176,10 @@ pub struct DiffCardRenderOpts<'a> {
 pub struct RightStageMetrics {
     pub max_scroll_y: f32,
     pub diff_max_scroll_x: BTreeMap<String, f32>,
+    /// Where each review finding sits below the top of the Changes content, in drawing order.
+    pub review_tops: Vec<(String, f32)>,
+    /// Height of the scrolling Changes content area.
+    pub viewport_h: f32,
 }
 
 /// Renders the Right Stage (`Changes` / `Map` / `MemberPeek`) matching `2026-team-light.png`.
@@ -219,6 +233,24 @@ pub fn render_right_stage(
     let cy = head.y + head.h * 0.5 - 0.5;
     let lx = head.x + 17.0;
     let mut rx = head.right() - 6.0;
+    let changes_tab = matches!(mode, RightStageMode::Changes);
+    let review_key = diff_state
+        .review_key
+        .filter(|k| changes_tab && *k != crate::review_card::ReviewKey::Hidden);
+    // A drawer under 480 px moves `Apply` and the copy key of a worktree into a 40 px sub-bar.
+    let changes_subbar = changes_tab && diff_state.worktree_active && (diff_state.narrow || rect.w < 480.0);
+    let draw_key = |scene: &mut SceneBuilder, r: Rect, key: crate::review_card::ReviewKey| {
+        crate::review_card::draw_review_key(
+            scene,
+            pal,
+            r,
+            key,
+            diff_state.review_can_cancel,
+            diff_state.hovered_hit_id,
+            now_ms,
+            diff_state.reduced_motion,
+        );
+    };
 
     // Close button `[×]` (`44×44` hit target on narrow, `28×28` on desktop)
     if diff_state.narrow {
@@ -232,6 +264,11 @@ pub fn render_right_stage(
         scene.icon(IconId::X, Rect::new(close_vis.x + 6.0, close_vis.y + 6.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
         hit(scene, close_hit, "inspector:close", "");
         rx = close_hit.x - 4.0;
+        if let Some(key) = review_key.filter(|_| !changes_subbar) {
+            let key_r = Rect::new(rx - 28.0, cy - 14.0, 28.0, 28.0);
+            draw_key(scene, key_r, key);
+            rx = key_r.x - 4.0;
+        }
     } else {
         let close_rect = Rect::new(rx - 28.0, cy - 14.0, 28.0, 28.0);
         draw_icon_btn(scene, pal, close_rect, IconId::X, "inspector:close");
@@ -248,8 +285,15 @@ pub fn render_right_stage(
         );
         rx = max_rect.x - 8.0;
 
-        // Worktree header actions: 28x28 Copy patch icon + 24px Apply primary button (desktop Changes only; narrow puts them in 40px sub-bar)
-        if matches!(mode, RightStageMode::Changes) && diff_state.worktree_active {
+        if let Some(key) = review_key {
+            let key_r = Rect::new(rx - 28.0, cy - 14.0, 28.0, 28.0);
+            draw_key(scene, key_r, key);
+            rx = key_r.x - 8.0;
+        }
+
+        // Worktree header actions: 28x28 Copy patch icon + 24px Apply primary button (a drawer
+        // under 480 px puts them in the 40px sub-bar)
+        if changes_tab && diff_state.worktree_active && !changes_subbar {
             rx = draw_apply_header_actions(
                 scene,
                 pal,
@@ -344,7 +388,7 @@ pub fn render_right_stage(
             return metrics;
         }
         RightStageMode::Changes => {
-            let changes_body = if diff_state.narrow && diff_state.worktree_active {
+            let changes_body = if changes_subbar {
                 let sub = Rect::new(body.x, body.y, body.w, 40.0);
                 let sy = sub.y + 20.0;
                 let total_add: usize = changes.iter().map(|f| f.added).sum();
@@ -378,7 +422,7 @@ pub fn render_right_stage(
                     false,
                     None,
                 );
-                let _ = draw_apply_header_actions(
+                let actions_x = draw_apply_header_actions(
                     scene,
                     pal,
                     measurer,
@@ -388,6 +432,9 @@ pub fn render_right_stage(
                     "worktree:copy_patch",
                     "",
                 );
+                if let Some(key) = review_key.filter(|_| diff_state.narrow) {
+                    draw_key(scene, Rect::new(actions_x + 2.0 - 28.0, sy - 14.0, 28.0, 28.0), key);
+                }
                 scene.line(sub.x, sub.bottom() - 0.5, sub.right(), sub.bottom() - 0.5, pal.line, 1.0);
                 Rect::new(body.x, sub.bottom(), body.w, (body.h - sub.h).max(0.0))
             } else {
@@ -398,13 +445,19 @@ pub fn render_right_stage(
             let card_w = (changes_body.w - 32.0).max(160.0);
             let default_open = changes.len() <= 3;
             let mut diff_max_scroll_x = BTreeMap::new();
+            let mut review_tops = Vec::new();
+            if let Some(overlay) = diff_state.review.filter(|_| !changes.is_empty()) {
+                y = render_general_findings(scene, pal, measurer, overlay, changes_body.x + 16.0, y, card_w, start_y, diff_state, &mut review_tops);
+            }
             for file in changes {
-                let expanded = if default_open {
+                // A file with findings opens in full, so no finding sits on a hidden line.
+                let reviewed = diff_state.review.is_some_and(|r| r.file_has_findings(&file.path));
+                let expanded = if default_open || reviewed {
                     !diff_state.collapsed_diffs.is_some_and(|s| s.contains(&file.path))
                 } else {
                     diff_state.expanded_diffs.is_some_and(|s| s.contains(&file.path))
                 };
-                let full_expanded = diff_state.full_diffs.is_some_and(|s| s.contains(&file.path));
+                let full_expanded = reviewed || diff_state.full_diffs.is_some_and(|s| s.contains(&file.path));
                 let scroll_x = diff_state
                     .diff_scroll_x
                     .and_then(|m| m.get(&file.path).copied())
@@ -424,8 +477,10 @@ pub fn render_right_stage(
                     pending_revert: diff_state.pending_revert,
                     file_action_menu_open: diff_state.file_action_menu == Some(file.path.as_str()),
                     now_ms,
+                    review: diff_state.review,
+                    review_origin_y: start_y,
                 };
-                let (next_y, max_x) = render_diff_file_card_measured(scene, pal, measurer, file, changes_body.x + 16.0, y, card_w, &opts);
+                let (next_y, max_x) = render_diff_file_card_measured(scene, pal, measurer, file, changes_body.x + 16.0, y, card_w, &opts, &mut review_tops);
                 diff_max_scroll_x.insert(file.path.clone(), max_x);
                 y = next_y + 10.0;
             }
@@ -443,6 +498,8 @@ pub fn render_right_stage(
             return RightStageMetrics {
                 max_scroll_y,
                 diff_max_scroll_x,
+                review_tops,
+                viewport_h: changes_body.h,
             };
         }
         RightStageMode::PluginPanel { .. } => {}
@@ -845,8 +902,10 @@ fn render_member_peek_body(
             pending_revert: None,
             file_action_menu_open: false,
             now_ms,
+            review: None,
+            review_origin_y: 0.0,
         };
-        let (next_y, max_x) = render_diff_file_card_measured(scene, pal, measurer, f, px, y, pw, &opts);
+        let (next_y, max_x) = render_diff_file_card_measured(scene, pal, measurer, f, px, y, pw, &opts, &mut Vec::new());
         diff_max_scroll_x.insert(f.path.clone(), max_x);
         y = next_y + 10.0;
     }
@@ -854,6 +913,7 @@ fn render_member_peek_body(
     RightStageMetrics {
         max_scroll_y: (content_h - body.h).max(0.0),
         diff_max_scroll_x,
+        ..Default::default()
     }
 }
 
@@ -902,7 +962,50 @@ pub fn render_diff_file_card(
     w: f32,
     opts: &DiffCardRenderOpts<'_>,
 ) -> f32 {
-    render_diff_file_card_measured(scene, pal, measurer, file, x, y, w, opts).0
+    render_diff_file_card_measured(scene, pal, measurer, file, x, y, w, opts, &mut Vec::new()).0
+}
+
+/// Cards of the findings that name no file of the changes, above the first file card. Gives the
+/// top of the first file card.
+#[allow(clippy::too_many_arguments)]
+fn render_general_findings(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    overlay: &crate::review_card::ReviewOverlay<'_>,
+    x: f32,
+    mut y: f32,
+    w: f32,
+    origin_y: f32,
+    diff_state: &InspectorDiffViewState<'_>,
+    tops: &mut Vec<(String, f32)>,
+) -> f32 {
+    for item in &overlay.general {
+        let f = item.finding;
+        let label = f.path.as_ref().map(|p| match f.line {
+            Some(line) => format!("{p}:{line}"),
+            None => p.clone(),
+        });
+        let expanded = overlay.expanded.is_some_and(|e| e.contains(&f.id));
+        let layout = crate::review_card::card_layout(measurer, f, w, diff_state.narrow, expanded, label);
+        let h = layout.h * item.open;
+        tops.push((f.id.clone(), y - origin_y));
+        if h >= 1.0 {
+            crate::review_card::draw_card(
+                scene,
+                pal,
+                Rect::new(x, y, w, h),
+                f,
+                &layout,
+                overlay.focus == Some(f.id.as_str()),
+                diff_state.narrow,
+                diff_state.hovered_hit_id,
+                true,
+            );
+        }
+        y += (h + 10.0 * item.open).round();
+    }
+    y
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -915,6 +1018,7 @@ fn render_diff_file_card_measured(
     y: f32,
     w: f32,
     opts: &DiffCardRenderOpts<'_>,
+    review_tops: &mut Vec<(String, f32)>,
 ) -> (f32, f32) {
     let head_h = if opts.is_stream { 36.0 } else { 34.0 };
     let preview_limit = if !opts.expanded {
@@ -932,14 +1036,40 @@ fn render_diff_file_card_measured(
         file.preview_lines.len().min(preview_limit)
     };
     let visible_lines = &file.preview_lines[..shown_count];
-    let body_h = if visible_lines.is_empty() {
+    // Review findings of an open card: file level cards under the head, line cards under their
+    // line in the new file. A finding whose line the card does not show is a file level card.
+    let review_items: &[crate::review_card::ReviewItem<'_>] = match opts.review {
+        Some(r) if !opts.is_stream && opts.expanded => r.file(&file.path),
+        _ => &[],
+    };
+    type PlacedCard = (usize, crate::review_card::CardLayout, f32);
+    let mut file_cards: Vec<PlacedCard> = Vec::new();
+    let mut line_cards: BTreeMap<usize, Vec<PlacedCard>> = BTreeMap::new();
+    for (k, item) in review_items.iter().enumerate() {
+        let f = item.finding;
+        let row = f.line.and_then(|l| {
+            visible_lines
+                .iter()
+                .position(|v| !v.is_hunk_sep && v.sign != '-' && v.line_no == Some(l as usize))
+        });
+        let folded = opts.review.and_then(|r| r.collapsed).is_some_and(|c| c.contains(&f.id));
+        let full_text = opts.review.and_then(|r| r.expanded).is_some_and(|e| e.contains(&f.id));
+        let layout = crate::review_card::card_layout(measurer, f, (w - 2.0).max(0.0), opts.narrow, full_text, None);
+        let h = if folded && row.is_some() { 0.0 } else { (layout.h * item.open).round() };
+        match row {
+            Some(r) => line_cards.entry(r).or_default().push((k, layout, h)),
+            None => file_cards.push((k, layout, h)),
+        }
+    }
+    let cards_h: f32 = file_cards.iter().chain(line_cards.values().flatten()).map(|c| c.2).sum();
+    let body_h = if visible_lines.is_empty() && file_cards.is_empty() {
         0.0
     } else {
         let rows_h: f32 = visible_lines
             .iter()
             .map(|l| if l.is_hunk_sep { 12.0 } else { 20.0 })
             .sum();
-        8.0 + rows_h
+        8.0 + rows_h + cards_h
     };
     let remaining_lines = if !file.binary && opts.expanded {
         file.preview_lines.len().saturating_sub(shown_count)
@@ -1054,6 +1184,10 @@ fn render_diff_file_card_measured(
             );
             rx -= aw + 8.0;
         }
+    }
+
+    if let Some(r) = opts.review.filter(|_| !opts.is_stream) {
+        rx = crate::review_card::draw_file_count(scene, pal, measurer, r.file(&file.path), rx, cy);
     }
 
     let path_x = card.x + 42.0;
@@ -1228,6 +1362,17 @@ fn render_diff_file_card_measured(
         );
 
         let mut ly = card.y + head_h + 4.0;
+        // Finding cards draw after the rows, over the fade at the right edge of the code.
+        let mut pending_cards: Vec<(Rect, usize, &crate::review_card::CardLayout, bool)> = Vec::new();
+        for (k, layout, h) in &file_cards {
+            if let Some(item) = review_items.get(*k) {
+                review_tops.push((item.finding.id.clone(), ly - opts.review_origin_y));
+                if *h >= 1.0 {
+                    pending_cards.push((Rect::new(code_rect.x, ly, code_rect.w, *h), *k, layout, false));
+                }
+            }
+            ly += h;
+        }
         let mut cur_hunk_idx = 0usize;
         // `(hunk_idx, first_y, last_bottom, any_line_hovered_or_focused)`
         let mut hunk_spans: Vec<(usize, f32, f32, bool)> = Vec::new();
@@ -1378,7 +1523,26 @@ fn render_diff_file_card_measured(
                     });
                 }
             }
+            let row_top = ly;
             ly += 20.0;
+            if let Some(cards) = line_cards.get(&idx) {
+                let dots: Vec<&vf_harness_proto::review::ReviewFinding> = cards
+                    .iter()
+                    .filter_map(|c| review_items.get(c.0))
+                    .map(|i| i.finding)
+                    .filter(|f| f.status != vf_harness_proto::review::ReviewFindingStatus::Dismissed)
+                    .collect();
+                crate::review_card::draw_gutter_dot(scene, pal, code_rect.x, row_top, row_h, &dots);
+                for (k, layout, h) in cards {
+                    if let Some(item) = review_items.get(*k) {
+                        review_tops.push((item.finding.id.clone(), row_top - opts.review_origin_y));
+                        if *h >= 1.0 {
+                            pending_cards.push((Rect::new(code_rect.x, ly, code_rect.w, *h), *k, layout, is_focused));
+                        }
+                    }
+                    ly += h;
+                }
+            }
         }
         scene.gradient_fill(
             Rect::new(code_rect.right() - 28.0, code_rect.y, 28.0, code_rect.h),
@@ -1492,6 +1656,22 @@ fn render_diff_file_card_measured(
                         );
                     }
                 }
+            }
+        }
+        for (rect, k, layout, line_focused) in pending_cards {
+            if let Some(item) = review_items.get(k) {
+                let focused = opts.review.and_then(|r| r.focus) == Some(item.finding.id.as_str());
+                crate::review_card::draw_card(
+                    scene,
+                    pal,
+                    rect,
+                    item.finding,
+                    layout,
+                    focused || (opts.narrow && line_focused),
+                    opts.narrow,
+                    opts.hovered_hit_id,
+                    false,
+                );
             }
         }
         scene.pop_clip();

@@ -1445,6 +1445,63 @@ async function dispatchAndExecute(uiEvent, immediate = false) {
   }
 }
 
+// Sends one review request and hands its answer to the client, which drops an answer for a
+// branch no longer on screen. A network failure answers with status 0.
+async function executeReviewIntent(intent, intentGeneration) {
+  if (!intent.session_uid) return;
+  const base = `${branchPath(intent.session_uid, intent.branch_id)}/review`;
+  let kind = "fetch";
+  let method = "GET";
+  let url = base;
+  let body;
+  if (intent.kind === "start_review") {
+    kind = "start";
+    method = "POST";
+    body = intent.focus ? { focus: intent.focus } : {};
+  } else if (intent.kind === "cancel_review") {
+    kind = "cancel";
+    method = "POST";
+    url = `${base}/${encodeURIComponent(intent.review_id)}/cancel`;
+  } else if (intent.kind === "set_review_finding") {
+    kind = "finding";
+    method = "PATCH";
+    url = `${base}/findings/${encodeURIComponent(intent.finding_id)}`;
+    body = { status: intent.status };
+  }
+  let status = 0;
+  let text = "";
+  try {
+    const res = await fetch(url, {
+      method,
+      credentials: "same-origin",
+      cache: "no-store",
+      headers: body ? { "content-type": "application/json" } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    status = res.status;
+    text = await res.text();
+  } catch {
+    text = JSON.stringify({ message: "Could not reach the server." });
+  }
+  if (intentGeneration !== addressGeneration || !client) return;
+  const ok = status >= 200 && status < 300;
+  const nextIntents = JSON.parse(client.handle_review_reply_json(
+    kind,
+    intent.session_uid,
+    intent.branch_id,
+    ok,
+    status,
+    text || JSON.stringify({ message: `HTTP ${status}` }),
+    Number(intent.seq) || 0,
+  ));
+  scheduleRender();
+  if (status === 401) {
+    requireSignIn(intentGeneration);
+    return;
+  }
+  for (const next of nextIntents) await executeIntent(next, intentGeneration);
+}
+
 function branchPath(sessionUid, branchId) {
   return `/v1/sessions/${encodeURIComponent(sessionUid)}/branches/${encodeURIComponent(branchId || "main")}`;
 }
@@ -1674,8 +1731,14 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
 
   switch (intent.kind) {
     case "focus_composer":
+    case "focus_composer_at_end":
       requestAnimationFrame(() => {
-        if (!InputAnchorPool.composerParked && !securityDialogOpen) textarea.focus({ preventScroll: true });
+        if (InputAnchorPool.composerParked || securityDialogOpen) return;
+        textarea.focus({ preventScroll: true });
+        if (intent.kind === "focus_composer_at_end") {
+          const end = textarea.value.length;
+          textarea.setSelectionRange(end, end);
+        }
       });
       break;
     case "blur_composer":
@@ -2200,6 +2263,12 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
     }
     case "fetch_session_diff":
       await fetchSessionDiffAndWorktree(intent.session_uid);
+      break;
+    case "start_review":
+    case "cancel_review":
+    case "set_review_finding":
+    case "fetch_review":
+      await executeReviewIntent(intent, intentGeneration);
       break;
     case "revert_session_diff": {
       if (!intent.session_uid || !intent.request) break;
@@ -2971,7 +3040,7 @@ function connectEventStream(sessionUid, branchId, minAfter = 0) {
     reconnectSeconds = 1;
     if (client) {
       client.set_connection_connected();
-      scheduleRender();
+      dispatchAndExecute({ type: "event_stream_opened" });
     }
   };
   source.onmessage = (ev) => {
