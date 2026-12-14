@@ -64,13 +64,17 @@ impl SessionKernel {
         selection: Option<&ModelSelection>,
         session_uid: Option<&str>,
     ) -> Result<Ack, KernelError> {
-        let root = Path::new(workspace);
-        if !root.is_absolute() || !root.is_dir() {
-            return Err(KernelError::Invalid(format!(
-                "workspace {workspace} is not an absolute directory"
-            )));
+        let invalid = || {
+            KernelError::Invalid(format!("workspace {workspace} is not an absolute directory"))
+        };
+        let raw = Path::new(workspace);
+        if !raw.is_absolute() || !raw.is_dir() {
+            return Err(invalid());
         }
-        if preset == TeamPreset::Full && !self.allows_full_team(root) {
+        // Store the canonical path so the lead matches sessions that `open` and `PATCH cwd` wrote.
+        let root = std::fs::canonicalize(raw).map_err(|_| invalid())?;
+        let workspace = root.to_str().ok_or_else(invalid)?;
+        if preset == TeamPreset::Full && !self.allows_full_team(&root) {
             return Err(KernelError::Rejected {
                 code: "preset_unavailable",
                 message: "the host does not open full access",

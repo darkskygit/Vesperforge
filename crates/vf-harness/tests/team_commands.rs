@@ -165,6 +165,54 @@ fn stop(team: i64, session: &str, (run, epoch): (i64, i64)) -> KernelCommand {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn create_team_through_symlink_reuses_the_opened_session() {
+    use vf_harness::kernel::HostInjection;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (kernel, workspace) = kernel(dir.path(), Arc::new(Gated(Arc::new(Semaphore::new(1)))));
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&workspace, &link).unwrap();
+    let link = link.to_string_lossy().into_owned();
+    let launchpad = kernel
+        .open(workspace.clone().into(), HostInjection::default())
+        .await
+        .unwrap();
+    let start = |workspace: &str| KernelCommand::CreateTeam {
+        op: op("start"),
+        workspace: workspace.to_owned(),
+        preset: TeamPreset::WorkspaceWrite,
+        brief: "plan the release".to_owned(),
+        selection: None,
+        session_uid: Some(launchpad.session.clone()),
+    };
+    let ack = kernel.dispatch(start(&link)).await.unwrap();
+    let (_, lead) = team_of(&ack);
+    assert_eq!(lead, launchpad.session);
+    let mut events = kernel
+        .subscribe(&main_branch(&lead), Cursor::After(0))
+        .unwrap();
+    said_then_ended(&mut events, "done").await;
+
+    // The lead keeps the canonical root, and a replay through the real path is the same team.
+    let conn = db::open(&dir.path().join("data/harness.sqlite")).unwrap();
+    let root: String = conn
+        .query_row(
+            "SELECT workspace_root FROM session WHERE uid = ?1",
+            [&lead],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        root,
+        std::fs::canonicalize(&workspace).unwrap().to_string_lossy()
+    );
+    let replay = kernel.dispatch(start(&workspace)).await.unwrap();
+    assert!(replay.duplicate);
+    assert_eq!(replay.result, ack.result);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn stop_snapshot_skips_new_turn() {
     let dir = tempfile::tempdir().unwrap();
