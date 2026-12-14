@@ -978,7 +978,7 @@ void test_inkling2() {
     wrong_magic.anchor[1] = 'F';
     wrong_magic.anchor[2] = 'A';
     wrong_magic.anchor[3] = '3';
-    require(restore(tfresh, wrong_magic) != 0, "inkling2 must reject non-VFA4 anchor magic");
+    require(restore(tfresh, wrong_magic) != 0, "inkling2 must reject non-VFA5 anchor magic");
 
     vf_text_session_free(tfresh);
     vf_text_session_free(tref);

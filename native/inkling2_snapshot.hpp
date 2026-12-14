@@ -4,11 +4,12 @@
 // SConv history, DSpark MTP KV rings, and last target hiddens) snapshot
 // serialization for Inkling-2 sessions.
 //
-// Global KV slots store rows [0, L) in 256-token prefix-shared blocks (VFB4).
+// Global KV slots store rows [0, L) in 256-token prefix-shared blocks (VFB5).
 // All O(1) recurrent/window states (40 SWA rings, 48 SConv histories, 3 DSpark
 // MTP rings, 4 last target hiddens, and optional non-256 tail global rows) live
-// in the anchor (VFA4). SnapshotImporter assembles each 4096-row global page
-// once directly into PagedKvPool with zero slice_update copies.
+// in the anchor (VFA5). Payload integrity is verified by ContextStore SHA-256.
+// SnapshotImporter assembles each 4096-row global page once directly into
+// PagedKvPool with zero slice_update copies.
 
 #include "inkling2.hpp"
 
@@ -24,8 +25,8 @@
 namespace vf::inkling2 {
 
 inline constexpr int kSnapshotBlockTokens = 256;
-inline constexpr uint32_t kBlockMagic = 0x34424656u;   // "VFB4"
-inline constexpr uint32_t kAnchorMagic = 0x34414656u;  // "VFA4"
+inline constexpr uint32_t kBlockMagic = 0x35424656u;   // "VFB5"
+inline constexpr uint32_t kAnchorMagic = 0x35414656u;  // "VFA5"
 inline constexpr uint32_t kSnapshotVersion = 1;
 
 struct SnapshotIdentity {
@@ -50,6 +51,7 @@ inline uint64_t fnv1a_64(const uint8_t* data, size_t len, uint64_t seed = 146959
 
 class Writer {
 public:
+    void reserve(size_t n) { buf_.reserve(n); }
     void u8(uint8_t v) { buf_.push_back(v); }
     void u32(uint32_t v) { append_pod(v); }
     void i32(int32_t v) { append_pod(v); }
@@ -58,9 +60,7 @@ public:
 
     void bytes(const uint8_t* p, size_t n) {
         if (n > 0) {
-            const size_t off = buf_.size();
-            buf_.resize(off + n);
-            std::memcpy(buf_.data() + off, p, n);
+            buf_.insert(buf_.end(), p, p + n);
         }
     }
 
@@ -71,18 +71,13 @@ public:
         u32(id.format_version);
     }
 
-    std::vector<uint8_t> finish_with_checksum() {
-        const uint64_t csum = fnv1a_64(buf_.data(), buf_.size());
-        u64(csum);
-        return std::move(buf_);
-    }
+    std::vector<uint8_t> finish() { return std::move(buf_); }
 
 private:
     template <typename T>
     void append_pod(T v) {
-        const size_t off = buf_.size();
-        buf_.resize(off + sizeof(T));
-        std::memcpy(buf_.data() + off, &v, sizeof(T));
+        const auto* raw = reinterpret_cast<const uint8_t*>(&v);
+        buf_.insert(buf_.end(), raw, raw + sizeof(T));
     }
 
     std::vector<uint8_t> buf_;
@@ -90,19 +85,7 @@ private:
 
 class Reader {
 public:
-    explicit Reader(std::span<const uint8_t> data) : data_(data) {
-        if (data_.size() < sizeof(uint64_t)) {
-            throw std::invalid_argument("inkling2 snapshot: truncated record");
-        }
-        const size_t payload_len = data_.size() - sizeof(uint64_t);
-        uint64_t stored = 0;
-        std::memcpy(&stored, data_.data() + payload_len, sizeof(uint64_t));
-        const uint64_t computed = fnv1a_64(data_.data(), payload_len);
-        if (stored != computed) {
-            throw std::invalid_argument("inkling2 snapshot: checksum mismatch");
-        }
-        payload_end_ = payload_len;
-    }
+    explicit Reader(std::span<const uint8_t> data) : data_(data), payload_end_(data.size()) {}
 
     uint8_t u8() { return read_pod<uint8_t>(); }
     uint32_t u32() { return read_pod<uint32_t>(); }
@@ -287,7 +270,7 @@ inline uint64_t config_digest(const Inkling2Config& cfg) {
     w.i32(cfg.mtp_block_size);
     w.i32(cfg.mtp_markov_rank);
     for (int id : cfg.mtp_target_layer_ids) w.i32(id);
-    auto bytes = w.finish_with_checksum();
+    auto bytes = w.finish();
     return snap_detail::fnv1a_64(bytes.data(), bytes.size());
 }
 
@@ -334,6 +317,9 @@ inline std::vector<uint8_t> export_block(const Inkling2Session& session,
     const size_t slot_bytes = static_cast<size_t>(kSnapshotBlockTokens) * static_cast<size_t>(row_bytes);
 
     snap_detail::Writer w;
+    constexpr size_t kBlockHeaderBytes = 4u + 4u + 21u + 4u + 4u + 4u;
+    const size_t exact_bytes = kBlockHeaderBytes + global_ids.size() * (12u + 2u * slot_bytes);
+    w.reserve(exact_bytes);
     w.u32(kBlockMagic);
     w.u32(kSnapshotVersion);
     w.write_identity(identity);
@@ -343,17 +329,12 @@ inline std::vector<uint8_t> export_block(const Inkling2Session& session,
 
     for (int cid : global_ids) {
         const auto& pool = session.kv_slot(cid).global_pool;
-        auto [k_arr, v_arr] = pool.read_raw_rows_eval(tok_start, kSnapshotBlockTokens);
-        if (k_arr.nbytes() != slot_bytes || v_arr.nbytes() != slot_bytes) {
-            throw std::logic_error("inkling2 snapshot: global KV block byte mismatch");
-        }
         w.i32(cid);
         w.i32(kSnapshotBlockTokens);
         w.i32(row_bytes);
-        w.bytes(static_cast<const uint8_t*>(k_arr.data<void>()), slot_bytes);
-        w.bytes(static_cast<const uint8_t*>(v_arr.data<void>()), slot_bytes);
+        pool.copy_raw_rows_into(tok_start, kSnapshotBlockTokens, w);
     }
-    return w.finish_with_checksum();
+    return w.finish();
 }
 
 inline std::vector<uint8_t> export_anchor(const Inkling2Session& session,
@@ -388,27 +369,6 @@ inline std::vector<uint8_t> export_anchor(const Inkling2Session& session,
             if (session.mtp_kv(ml).length() != pos) {
                 throw std::invalid_argument("inkling2 snapshot: MTP KV length does not match position");
             }
-        }
-    }
-
-    snap_detail::Writer w;
-    w.u32(kAnchorMagic);
-    w.u32(kSnapshotVersion);
-    w.write_identity(identity);
-    w.i32(pos);
-    w.u8(session.dspark_disabled() ? 1 : 0);
-
-    // 1. Optional non-256 tail rows for the 8 global KV slots.
-    w.u32(static_cast<uint32_t>(global_ids.size()));
-    for (int cid : global_ids) {
-        w.i32(cid);
-        w.i32(tail_rows);
-        w.i32(row_bytes);
-        if (tail_rows > 0) {
-            auto [k_arr, v_arr] = session.kv_slot(cid).global_pool.read_raw_rows_eval(block_end, tail_rows);
-            const size_t total = static_cast<size_t>(tail_rows) * static_cast<size_t>(row_bytes);
-            w.bytes(static_cast<const uint8_t*>(k_arr.data<void>()), total);
-            w.bytes(static_cast<const uint8_t*>(v_arr.data<void>()), total);
         }
     }
 
@@ -491,6 +451,57 @@ inline std::vector<uint8_t> export_anchor(const Inkling2Session& session,
         mx::eval(eval_list);
     }
 
+    // Precompute exact serialized byte length so Writer allocates once.
+    const size_t tail_bytes = static_cast<size_t>(tail_rows) * static_cast<size_t>(row_bytes);
+    size_t exact_bytes = (4u + 4u + 21u + 4u + 1u)
+        + 4u + global_ids.size() * (12u + 2u * tail_bytes)
+        + 4u;
+    for (const auto& re : swa_evals) {
+        const auto& ring = session.kv_slot(re.cid).swa_ring;
+        exact_bytes += 4u + 13u;
+        if (ring.allocated() && re.stored_rows > 0) {
+            exact_bytes += re.k.nbytes() + re.v.nbytes();
+        }
+    }
+    exact_bytes += 4u;
+    for (const auto& se : sconv_evals) {
+        exact_bytes += se.kc.nbytes() + se.vc.nbytes() + se.ac.nbytes() + se.mc.nbytes();
+    }
+    exact_bytes += 1u;
+    if (has_mtp_state) {
+        exact_bytes += 4u;
+        for (const auto& re : mtp_evals) {
+            const auto& ring = session.mtp_kv(re.cid).swa_ring;
+            exact_bytes += 13u;
+            if (ring.allocated() && re.stored_rows > 0) {
+                exact_bytes += re.k.nbytes() + re.v.nbytes();
+            }
+        }
+        exact_bytes += 4u;
+        for (const auto& h : last_h_evals) {
+            exact_bytes += 4u + h.nbytes();
+        }
+    }
+
+    snap_detail::Writer w;
+    w.reserve(exact_bytes);
+    w.u32(kAnchorMagic);
+    w.u32(kSnapshotVersion);
+    w.write_identity(identity);
+    w.i32(pos);
+    w.u8(session.dspark_disabled() ? 1 : 0);
+
+    // 1. Optional non-256 tail rows for the global KV slots.
+    w.u32(static_cast<uint32_t>(global_ids.size()));
+    for (int cid : global_ids) {
+        w.i32(cid);
+        w.i32(tail_rows);
+        w.i32(row_bytes);
+        if (tail_rows > 0) {
+            session.kv_slot(cid).global_pool.copy_raw_rows_into(block_end, tail_rows, w);
+        }
+    }
+
     // 2. 40 SWA rings.
     w.u32(static_cast<uint32_t>(swa_evals.size()));
     for (const auto& re : swa_evals) {
@@ -521,7 +532,7 @@ inline std::vector<uint8_t> export_anchor(const Inkling2Session& session,
         }
     }
 
-    return w.finish_with_checksum();
+    return w.finish();
 }
 
 // Streaming per-block importer that assembles each 4096-row global KV page once

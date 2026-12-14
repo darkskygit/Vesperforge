@@ -189,6 +189,7 @@ const DEEPSEEK_PREFILL_CHUNK: usize = 1024;
 /// shared `exact` chunks under the canonical keys. Raise it when equal keys would mix state
 /// from different prefill arithmetic or chunk geometry.
 const DEEPSEEK_PREFILL_VERSION: u8 = 3;
+const INKLING2_SNAPSHOT_VERSION: u8 = 5;
 
 pub(crate) fn deepseek41_prefill_rows(config: &crate::deepseek41_loader::DeepSeek41Config) -> usize {
     if config.num_hidden_layers == 4 { SNAPSHOT_BLOCK } else { DEEPSEEK_PREFILL_CHUNK }
@@ -4459,6 +4460,8 @@ impl TextLayout {
         bytes.extend_from_slice(&self.effective_weights);
         if self.kind == ModelKind::DeepSeek41 {
             bytes.push(DEEPSEEK_PREFILL_VERSION);
+        } else if self.kind == ModelKind::Inkling2 {
+            bytes.push(INKLING2_SNAPSHOT_VERSION);
         }
         if ragged {
             bytes.push(1);
@@ -14094,6 +14097,24 @@ mod tests {
             layout_1024.session_cache_domain(weights, Plan::EXACT, true, false),
             layout_2048.session_cache_domain(weights, Plan::EXACT, true, false),
         );
+    }
+
+    #[test]
+    fn inkling2_snapshot_identity_includes_format_version_byte() {
+        let weights = [0x33_u8; 32];
+        let base = TextLayout {
+            kind: ModelKind::Ernie55,
+            mtp: true,
+            schedule: PrefillChunks::Full(1024),
+            source_weights: Some(weights),
+            effective_weights: weights,
+        };
+        let inkling = TextLayout { kind: ModelKind::Inkling2, ..base };
+        let base_id = base.snapshot_identity_with_qsa_override(Plan::EXACT, true, false, None);
+        let inkling_id = inkling.snapshot_identity_with_qsa_override(Plan::EXACT, true, false, None);
+        assert_eq!(inkling_id.len(), base_id.len() + 1);
+        assert_eq!(&inkling_id[..base_id.len()], base_id.as_slice());
+        assert_eq!(inkling_id[base_id.len()], INKLING2_SNAPSHOT_VERSION);
     }
 
     #[test]

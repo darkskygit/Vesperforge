@@ -196,10 +196,10 @@ active streams together within the 16-row exact unsorted MoE ceiling (up to 8,
 tokens or more. Decode keeps the prefill decision as the sequence grows. Memory
 savepoints retain ring handles, and speculative rejection truncates KV and
 rebuilds convolution state from the accepted prefix. Disk prompt snapshots
-stream 256-token global KV blocks (`VFB4`) directly into target pages and store
+stream 256-token global KV blocks (`VFB5`) directly into target pages and store
 the 40 SWA rings, 48 SConv states, DSpark MTP KV rings, target hiddens, and
-prefill DSpark state in the anchor (`VFA4`) with `0-ULP` parity across
-`W=1..4` and `vesperforge-serve`.
+prefill DSpark state in the anchor (`VFA5`), relying on outer `ContextStore`
+SHA-256 verification with `0-ULP` parity across `W=1..4` and `vesperforge-serve`.
 
 ## 5. Image Generation Subsystems
 

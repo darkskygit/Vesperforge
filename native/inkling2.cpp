@@ -900,7 +900,7 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
         std::vector<size_t> emit_lanes;
         emit_lanes.reserve(lanes.size());
         for (size_t i = 0; i < lanes.size(); ++i) {
-            if (lanes[i].remaining_after <= 0) emit_lanes.push_back(i);
+            if (lanes[i].want_readout && lanes[i].remaining_after <= 0) emit_lanes.push_back(i);
         }
         if (emit_lanes.empty()) {
             logits = mx::zeros({0, cfg.unpadded_vocab_size}, mx::float32);
@@ -1022,8 +1022,9 @@ Array forward_prefill(const Inkling2Model& model,
                       std::span<const int32_t> tokens,
                       vf::precision::Plan plan,
                       bool full_logits,
-                      int remaining_after) {
-    PrefillLane lane{&session, tokens, remaining_after};
+                      int remaining_after,
+                      bool want_readout) {
+    PrefillLane lane{&session, tokens, remaining_after, want_readout};
     return forward_prefill_cohort(model, std::span<const PrefillLane>(&lane, 1), plan, full_logits);
 }
 
@@ -1033,7 +1034,8 @@ Array forward_prefill_multimodal(const Inkling2Model& model,
                                  const Array& embeddings,
                                  vf::precision::Plan plan,
                                  bool full_logits,
-                                 int remaining_after) {
+                                 int remaining_after,
+                                 bool want_readout) {
     vf::precision::check(plan);
     if (plan != vf::precision::exact) {
         throw std::invalid_argument("Inkling2 multimodal prefill requires exact precision plan");
@@ -1054,7 +1056,7 @@ Array forward_prefill_multimodal(const Inkling2Model& model,
     try {
         session.disable_dspark();
         session.mark_multimodal();
-        PrefillLane lane{&session, tokens, remaining_after};
+        PrefillLane lane{&session, tokens, remaining_after, want_readout};
         return run_trunk_cohort(model, std::span<const PrefillLane>(&lane, 1),
                                 /*exact_lanes=*/true, full_logits,
                                 /*update_positions_and_mtp=*/true,

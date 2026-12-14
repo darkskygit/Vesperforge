@@ -380,34 +380,83 @@ public:
         length_ = 0;
     }
 
-    // Read contiguous evaluated [count, num_kv_heads, head_dim] BF16 K and V
-    // across [row_start, row_start + count).
-    std::pair<Array, Array> read_raw_rows_eval(int row_start, int count) const {
+    // Copy raw BF16 K rows followed by V rows for [row_start, row_start + count)
+    // synchronously into `writer` across arbitrary `page_rows_` boundaries without
+    // allocating intermediate MLX slice/concat arrays.
+    template <typename WriterT>
+    void copy_raw_rows_into(int row_start, int count, WriterT& writer) const {
         if (row_start < 0 || count < 0 || row_start + count > length_) {
             throw std::out_of_range("global KV raw read out of range");
         }
         if (count == 0) {
-            return {mx::zeros({0, num_kv_heads_, head_dim_}, mx::bfloat16),
-                    mx::zeros({0, num_kv_heads_, head_dim_}, mx::bfloat16)};
+            return;
         }
-        std::vector<Array> ks;
-        std::vector<Array> vs;
+        struct SliceSpan {
+            const KvPage* page;
+            int page_off;
+            int take;
+        };
+        std::vector<SliceSpan> spans;
+        std::vector<Array> pending_eval;
         int pos = row_start;
         int remaining = count;
         while (remaining > 0) {
             const size_t page_idx = static_cast<size_t>(pos / page_rows_);
             const int page_off = pos % page_rows_;
-            const auto& page = *pages_.at(page_idx);
+            const KvPage& page = *pages_.at(page_idx);
             const int take = std::min(remaining, page.capacity_rows - page_off);
-            ks.push_back(mx::slice(page.k, {page_off, 0, 0}, {page_off + take, num_kv_heads_, head_dim_}));
-            vs.push_back(mx::slice(page.v, {page_off, 0, 0}, {page_off + take, num_kv_heads_, head_dim_}));
+            if (!page.k.is_available()) {
+                pending_eval.push_back(page.k);
+            }
+            if (!page.v.is_available()) {
+                pending_eval.push_back(page.v);
+            }
+            spans.push_back({&page, page_off, take});
             pos += take;
             remaining -= take;
         }
-        Array k_out = mx::contiguous(ks.size() == 1 ? std::move(ks[0]) : mx::concatenate(ks, 0));
-        Array v_out = mx::contiguous(vs.size() == 1 ? std::move(vs[0]) : mx::concatenate(vs, 0));
-        mx::eval({k_out, v_out});
-        return {std::move(k_out), std::move(v_out)};
+        if (!pending_eval.empty()) {
+            mx::eval(pending_eval);
+        }
+
+        const size_t row_bytes =
+            static_cast<size_t>(num_kv_heads_) * static_cast<size_t>(head_dim_) * 2u;
+        for (const auto& s : spans) {
+            const KvPage& page = *s.page;
+            const size_t expected_bytes = static_cast<size_t>(page.capacity_rows) * row_bytes;
+            auto validate = [&](const Array& arr, const char* which) {
+                if (!arr.is_available()) {
+                    throw std::runtime_error(std::string("global KV page ") + which + " not evaluated");
+                }
+                if (arr.dtype() != mx::bfloat16) {
+                    throw std::runtime_error(std::string("global KV page ") + which + " dtype must be bfloat16");
+                }
+                if (!arr.flags().row_contiguous) {
+                    throw std::runtime_error(std::string("global KV page ") + which + " must be row-contiguous");
+                }
+                if (arr.ndim() != 3 || arr.shape(0) != page.capacity_rows ||
+                    arr.shape(1) != num_kv_heads_ || arr.shape(2) != head_dim_ ||
+                    arr.nbytes() != expected_bytes) {
+                    throw std::runtime_error(std::string("global KV page ") + which + " geometry mismatch");
+                }
+                if (arr.data<void>() == nullptr) {
+                    throw std::runtime_error(std::string("global KV page ") + which + " data pointer is null");
+                }
+            };
+            validate(page.k, "K");
+            validate(page.v, "V");
+        }
+
+        for (const auto& s : spans) {
+            const auto* base = static_cast<const uint8_t*>(s.page->k.template data<void>());
+            writer.bytes(base + static_cast<size_t>(s.page_off) * row_bytes,
+                         static_cast<size_t>(s.take) * row_bytes);
+        }
+        for (const auto& s : spans) {
+            const auto* base = static_cast<const uint8_t*>(s.page->v.template data<void>());
+            writer.bytes(base + static_cast<size_t>(s.page_off) * row_bytes,
+                         static_cast<size_t>(s.take) * row_bytes);
+        }
     }
 
     void install_page(size_t page_idx, std::shared_ptr<KvPage> page) {

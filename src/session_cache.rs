@@ -1982,6 +1982,57 @@ mod tests {
     }
 
     #[test]
+    fn inkling2_tampered_persisted_block_fails_sha256_before_native_import() {
+        let dir = std::env::temp_dir().join(format!("vf-inkling-sha256-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cache = Arc::new(SessionCache::open(&dir).unwrap());
+        let scope = CacheScope::durable(cache.clone());
+        let domain = Domain::new([77; 32], vec![5]);
+        let tokens = vec![11; 256];
+        let mut block = b"VFB5".to_vec();
+        block.extend_from_slice(&vec![0x5Au8; 4092]);
+        let mut anchor = b"VFA5".to_vec();
+        anchor.extend_from_slice(&vec![0x3Cu8; 124]);
+        scope
+            .store(&domain, &tokens, 256, |ends, sink| {
+                ends == [256]
+                    && sink(SnapshotRecord::Block { end: 256, bytes: &block, cells: 0 })
+                    && sink(SnapshotRecord::Anchor { end: 256, bytes: &anchor })
+            })
+            .unwrap();
+        drop(scope);
+        Arc::into_inner(cache).unwrap().finish().unwrap();
+
+        // Flip a byte inside the persisted VFB5 payload on disk.
+        let segment = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "seg"))
+            .unwrap();
+        let len = fs::metadata(&segment).unwrap().len();
+        let file = fs::OpenOptions::new().read(true).write(true).open(&segment).unwrap();
+        let mut buf = vec![0u8; len as usize];
+        file.read_exact_at(&mut buf, 0).unwrap();
+        let pos = buf
+            .windows(block.len())
+            .position(|window| window == block.as_slice())
+            .expect("VFB5 block payload in segment");
+        file.write_all_at(&[0xA5], (pos + 64) as u64).unwrap();
+
+        // ContextStore SHA-256 verification must reject the tampered block before native import runs.
+        let cache = Arc::new(SessionCache::open(&dir).unwrap());
+        let scope = CacheScope::durable(cache.clone());
+        let plan = scope.probe(&domain, &tokens, &[256]).unwrap();
+        let restored = scope.load(&plan).unwrap();
+        assert!(restored.read_block(0).is_none());
+
+        drop(restored);
+        drop(scope);
+        Arc::into_inner(cache).unwrap().finish().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn read_only_probe_keeps_files_collection_and_damaged_records() {
         use crate::context_store::gc::Watermarks;
         use crate::context_store::segment::PAGE_BYTES;

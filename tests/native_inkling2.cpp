@@ -1977,6 +1977,118 @@ void test_multimodal_prefill_chunked_zero_ulp() {
     std::cout << "PASS: multimodal_prefill_chunked_zero_ulp\n";
 }
 
+void test_snapshot_zerocopy_and_want_readout() {
+    // 1. Unevaluated page fallback + cross-page (kv_page_rows = 16) raw copy parity.
+    {
+        PagedKvPool eval_pool(2, 32, 16, 512);
+        PagedKvPool lazy_pool(2, 32, 16, 512);
+        std::mt19937 rng(20261214u);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        const int rows = 53;
+        std::vector<float> k_vals(static_cast<size_t>(rows) * 2 * 32);
+        std::vector<float> v_vals(static_cast<size_t>(rows) * 2 * 32);
+        for (float& x : k_vals) x = dist(rng);
+        for (float& x : v_vals) x = dist(rng);
+        Array k_base = mx::astype(mx::array(k_vals.data(), {rows, 2, 32}, mx::float32), mx::bfloat16);
+        Array v_base = mx::astype(mx::array(v_vals.data(), {rows, 2, 32}, mx::float32), mx::bfloat16);
+        mx::eval({k_base, v_base});
+        eval_pool.append(k_base, v_base);
+        std::vector<Array> eval_roots;
+        eval_pool.retain_append_roots(0, eval_roots);
+        mx::eval(eval_roots);
+
+        // Append unevaluated lazy expressions into lazy_pool without calling mx::eval.
+        Array k_lazy = k_base + Array(0.0f, mx::bfloat16);
+        Array v_lazy = v_base + Array(0.0f, mx::bfloat16);
+        lazy_pool.append(k_lazy, v_lazy);
+        check(!lazy_pool.raw_page(0).k.is_available(), "lazy_pool page 0 K should start unevaluated");
+
+        snap_detail::Writer w_eval;
+        snap_detail::Writer w_lazy;
+        eval_pool.copy_raw_rows_into(7, 37, w_eval);
+        lazy_pool.copy_raw_rows_into(7, 37, w_lazy);
+        check(w_eval.finish() == w_lazy.finish(),
+              "unevaluated cross-page copy_raw_rows_into must match evaluated bytes");
+    }
+
+    // 2. kv_page_rows = 16 cross-page export/restore with non-zero tail + want_readout = false
+    // stop-point export + continuation lengths {1, 3, 6, 7} (no MTP) and short continuation (MTP).
+    auto run_case = [&](bool with_mtp, const std::vector<int>& cont_lens, uint32_t seed) {
+        Inkling2Config cfg = Inkling2Config::mini_synthetic();
+        cfg.has_mtp = with_mtp;
+        cfg.kv_page_rows = 16;
+        const Inkling2Model model = build_synthetic_model(cfg, seed);
+        const SnapshotIdentity id = compute_identity(model);
+
+        const int stop_pos = 275;  // 1 full 256-token block (16 pages) + 19 tail rows (2 pages).
+        const int max_cont = *std::max_element(cont_lens.begin(), cont_lens.end());
+        std::vector<int32_t> prompt(static_cast<size_t>(stop_pos + max_cont));
+        for (size_t i = 0; i < prompt.size(); ++i) {
+            prompt[i] = static_cast<int32_t>((i * 17 + 3) % static_cast<size_t>(cfg.unpadded_vocab_size));
+        }
+
+        // Prefill to stop_pos with want_readout = false (skipping unembed GEMV, remaining_after = 0).
+        Inkling2Session src(cfg);
+        Array skipped = forward_prefill(
+            model, src, std::span<const int32_t>(prompt.data(), static_cast<size_t>(stop_pos)),
+            vf::precision::exact, /*full_logits=*/false, /*remaining_after=*/0, /*want_readout=*/false);
+        check(skipped.shape(0) == 0, "want_readout = false must skip unembed and return 0 rows");
+
+        const auto blk0 = export_block(src, id, kSnapshotBlockTokens);
+        const auto anchor = export_anchor(src, id);
+        check(blk0.size() >= 4 && blk0[0] == 'V' && blk0[1] == 'F' && blk0[2] == 'B' && blk0[3] == '5',
+              "export_block must emit VFB5 magic");
+        check(anchor.size() >= 4 && anchor[0] == 'V' && anchor[1] == 'F' && anchor[2] == 'A' && anchor[3] == '5',
+              "export_anchor must emit VFA5 magic");
+
+        for (int cont : cont_lens) {
+            Inkling2Session restored(cfg);
+            SnapshotImporter imp(restored, anchor, id, stop_pos);
+            imp.stage_block(0, blk0);
+            imp.finish();
+
+            // Re-export must match byte-for-byte.
+            check(export_block(restored, id, kSnapshotBlockTokens) == blk0,
+                  "re-exported VFB5 block must match original");
+            check(export_anchor(restored, id) == anchor,
+                  "re-exported VFA5 anchor must match original");
+
+            Array got_logits = forward_prefill(
+                model, restored,
+                std::span<const int32_t>(prompt.data() + stop_pos, static_cast<size_t>(cont)),
+                vf::precision::exact);
+
+            // Live reference session prefilled with want_readout = true on the same chunk boundary.
+            Inkling2Session ref_sess(cfg);
+            (void)forward_prefill(
+                model, ref_sess,
+                std::span<const int32_t>(prompt.data(), static_cast<size_t>(stop_pos)),
+                vf::precision::exact, /*full_logits=*/false, /*remaining_after=*/0, /*want_readout=*/true);
+            Array ref_logits = forward_prefill(
+                model, ref_sess,
+                std::span<const int32_t>(prompt.data() + stop_pos, static_cast<size_t>(cont)),
+                vf::precision::exact);
+
+            mx::eval({got_logits, ref_logits});
+            check(mx::array_equal(mx::view(got_logits, mx::uint32),
+                                  mx::view(ref_logits, mx::uint32)).item<bool>(),
+                  "restored continuation logits must match reference prefill 0-ULP");
+
+            if (with_mtp) {
+                const int32_t tok = mx::argmax(ref_logits, -1).item<int32_t>();
+                auto p_got = forward_mtp_propose(model, restored, tok, vf::precision::exact);
+                auto p_ref = forward_mtp_propose(model, ref_sess, tok, vf::precision::exact);
+                check(p_got.draft_tokens == p_ref.draft_tokens,
+                      "restored DSpark draft tokens must match reference prefill");
+            }
+        }
+    };
+
+    run_case(/*with_mtp=*/false, {1, 3, 6, 7}, 20261215u);
+    run_case(/*with_mtp=*/true, {3}, 20261216u);
+    std::cout << "PASS: snapshot_zerocopy_and_want_readout\n";
+}
+
 }  // namespace
 
 int main() {
@@ -2000,6 +2112,7 @@ int main() {
     test_dense_linear_exact_9_to_32_zero_ulp();
     test_mtp_propose_batch_zero_ulp();
     test_multimodal_prefill_chunked_zero_ulp();
+    test_snapshot_zerocopy_and_want_readout();
     std::cout << "ALL INKLING2 NATIVE PARITY TESTS PASSED\n";
     return 0;
 }

@@ -1417,16 +1417,18 @@ void inkling2_forward(Session& state, std::span<const uint32_t> ids, const int32
     std::vector<int32_t> tokens(ids.begin(), ids.end());
     const auto& model = *state.model.inkling2;
     auto& session = *state.inkling2;
+    const bool want_readout = seed != nullptr;
     if (!decoding && (!vision.empty() || session.is_multimodal())) {
         Array emb = embed_vision(inkling2::embed_tokens_norm(model, tokens), vision);
-        const auto scores = inkling2::forward_prefill_multimodal(model, session, tokens, emb, plan);
+        const auto scores = inkling2::forward_prefill_multimodal(
+            model, session, tokens, emb, plan, false, 0, want_readout);
         if (seed) *seed = read_scores(scores, logits);
         return;
     }
     std::vector<inkling2::Inkling2Session*> sessions{&session};
     const auto scores = decoding
         ? inkling2::forward_decode_batch(model, sessions, tokens, plan)
-        : inkling2::forward_prefill(model, session, tokens, plan);
+        : inkling2::forward_prefill(model, session, tokens, plan, false, 0, want_readout);
     if (seed) *seed = read_scores(scores, logits);
 }
 
@@ -2527,7 +2529,8 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
             const std::span<const uint32_t> ids{segment.tokens, segment.rows};
             inkling2_validate(*state, ids, segment.positions, 3);
             tokens.emplace_back(ids.begin(), ids.end());
-            lanes.push_back({&*state->inkling2, tokens.back()});
+            const bool want_readout = (segment.flags & vf_cohort_emit_seed) != 0;
+            lanes.push_back({&*state->inkling2, tokens.back(), 0, want_readout});
         }
         const auto logits = inkling2::forward_prefill_cohort(*model.inkling2, lanes, plan);
         for (size_t i = 0; i < seeds.size(); ++i) {
