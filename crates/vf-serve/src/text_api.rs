@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{Path, State, rejection::JsonRejection};
+use axum::http::HeaderMap;
 use axum::response::{
     IntoResponse, Response, Sse,
     sse::{Event, KeepAlive},
@@ -60,6 +61,19 @@ pub(crate) struct Create {
     logprobs: Option<bool>,
     #[serde(default)]
     reasoning: Value,
+    /// Stream `response.vf.progress` events. Set from the `X-Vesperforge-Progress` header.
+    #[serde(skip)]
+    progress: bool,
+}
+
+/// Name and `type` of the stream event that reports prefill progress.
+const PROGRESS_EVENT: &str = "response.vf.progress";
+
+/// Whether the request asks for progress events with `X-Vesperforge-Progress: 1` or `true`.
+fn wants_progress(headers: &HeaderMap) -> bool {
+    headers.get("x-vesperforge-progress")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
 }
 
 #[derive(Deserialize)]
@@ -251,6 +265,33 @@ type Credited = (SemanticEvent, OwnedSemaphorePermit);
 struct Terminal {
     event: SemanticEvent,
     reasoning_tokens: u64,
+    timings: Option<Timings>,
+}
+
+/// Wall-clock spans of one completed response on the device thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Timings {
+    /// From the lane's entry into the device queue to its first prefill tick.
+    queue: Duration,
+    /// From the first prefill tick to the first token.
+    prefill: Duration,
+    /// From the first token to the end of the response.
+    decode: Duration,
+}
+
+impl Timings {
+    fn usage(self, prefill_tokens: u64, output_tokens: u64) -> Value {
+        let rate = |tokens: u64, span: Duration| {
+            let secs = span.as_secs_f64();
+            if tokens == 0 || secs <= 0.0 { 0.0 } else { tokens as f64 / secs }
+        };
+        let ms = |span: Duration| span.as_secs_f64() * 1000.0;
+        json!({
+            "queue_ms":ms(self.queue),"prefill_ms":ms(self.prefill),"decode_ms":ms(self.decode),
+            "prefill_tokens":prefill_tokens,"prefill_tok_s":rate(prefill_tokens, self.prefill),
+            "decode_tok_s":rate(output_tokens.saturating_sub(1), self.decode),
+        })
+    }
 }
 
 /// The transport side of one text response: its event queue under byte credit, its
@@ -266,6 +307,10 @@ struct Link {
     output_bytes: usize,
     output_cap: usize,
     stop: Option<StopSequences>,
+    /// Forward prefill progress to the client.
+    progress: bool,
+    /// When the lane entered the device queue.
+    queued_at: Instant,
     _scope: Option<Arc<crate::EphemeralScope>>,
 }
 
@@ -294,9 +339,9 @@ impl Link {
         }
     }
 
-    fn finish(&mut self, event: SemanticEvent, reasoning_tokens: u64) {
+    fn finish(&mut self, event: SemanticEvent, reasoning_tokens: u64, timings: Option<Timings>) {
         if let Some(tx) = self.terminal.take() {
-            let _ = tx.send(Terminal { event, reasoning_tokens });
+            let _ = tx.send(Terminal { event, reasoning_tokens, timings });
         }
     }
 
@@ -347,7 +392,7 @@ pub(crate) struct TextLane {
 
 impl TextLane {
     pub(crate) fn reject(mut self, fault: Fault) {
-        self.link.finish(failed(fault), 0);
+        self.link.finish(failed(fault), 0, None);
     }
 }
 
@@ -366,6 +411,24 @@ struct Host {
     retired_state: bool,
     stalled_since: Option<Instant>,
     generated: u64,
+    /// Start of the first tick that prefilled this lane.
+    prefill_at: Option<Instant>,
+    first_token_at: Option<Instant>,
+    /// When the lane produced its terminal event.
+    finished_at: Option<Instant>,
+}
+
+impl Host {
+    fn timings(&self) -> Option<Timings> {
+        let end = self.finished_at.unwrap_or_else(Instant::now);
+        let first_token = self.first_token_at?;
+        let prefill = self.prefill_at.unwrap_or(first_token);
+        Some(Timings {
+            queue: prefill.saturating_duration_since(self.link.queued_at),
+            prefill: first_token.saturating_duration_since(prefill),
+            decode: end.saturating_duration_since(first_token),
+        })
+    }
 }
 
 /// Every text lane of the device thread. One step is one engine tick with the boundary work
@@ -441,10 +504,13 @@ impl TextBatch {
                     retired_state: false,
                     stalled_since: None,
                     generated: 0,
+                    prefill_at: None,
+                    first_token_at: None,
+                    finished_at: None,
                 };
                 self.hosts.insert(id, host);
             }
-            Err(error) => link.finish(failed(text_fault(error)), 0),
+            Err(error) => link.finish(failed(text_fault(error)), 0, None),
         }
         evicted
     }
@@ -472,14 +538,28 @@ impl TextBatch {
         for id in ids {
             self.boundary(id, &mut on_event);
         }
+        let tick_at = Instant::now();
         let events = self.engine.tick();
         let _ = on_event(BatchEvent::ReleaseResident(
             self.engine.take_evicted_table_bytes(),
         ));
         for event in events {
             match event {
+                text_engine::Event::Prefilled { lane, completed, total } => {
+                    let Some(host) = self.hosts.get_mut(&lane).filter(|host| !host.closed) else { continue };
+                    host.prefill_at.get_or_insert(tick_at);
+                    if host.link.progress {
+                        let pushed = host.link.push(vec![SemanticEvent::PrefillProgress { completed, total }]);
+                        if let Err(fault) = pushed {
+                            host.run.interrupt();
+                            self.end(lane, failed(fault));
+                        }
+                    }
+                }
                 text_engine::Event::Started { lane, token } => {
                     let Some(host) = self.hosts.get_mut(&lane) else { continue };
+                    host.prefill_at.get_or_insert(tick_at);
+                    host.first_token_at = Some(Instant::now());
                     host.generated += 1;
                     let step = host.run.start(host.opened, token);
                     self.apply(lane, step);
@@ -507,7 +587,7 @@ impl TextBatch {
                     eprintln!("vesperforge-serve: text lane failed: {error}");
                     if let Some(mut host) = self.hosts.remove(&lane) {
                         host.run.interrupt();
-                        host.link.finish(failed(text_fault(error)), 0);
+                        host.link.finish(failed(text_fault(error)), 0, None);
                         if let Some(cohort) = self.engine.take_retained_cohort(lane).or(host.retained_cohort) {
                             self.retained_leases.entry(cohort).or_default().push(host.lease);
                         } else if self.engine.take_retired(lane) || host.retired_state {
@@ -668,6 +748,9 @@ impl TextBatch {
         if !host.link.pending.is_empty() {
             host.stalled_since.get_or_insert_with(Instant::now);
         }
+        if terminal.is_some() {
+            host.finished_at.get_or_insert_with(Instant::now);
+        }
         match terminal {
             Some(terminal) if host.link.pending.is_empty() => self.end(id, terminal),
             Some(terminal) => {
@@ -691,11 +774,13 @@ impl TextBatch {
         let retained = self.engine.release(id);
         let retired = self.engine.take_retired(id);
         if let Some(mut host) = self.hosts.remove(&id) {
-            let reasoning_tokens = match &terminal {
-                SemanticEvent::Completed { replay_segments, .. } => host.run.reasoning_tokens(replay_segments),
-                _ => 0,
+            let (reasoning_tokens, timings) = match &terminal {
+                SemanticEvent::Completed { replay_segments, .. } => {
+                    (host.run.reasoning_tokens(replay_segments), host.timings())
+                }
+                _ => (0, None),
             };
-            host.link.finish(terminal, reasoning_tokens);
+            host.link.finish(terminal, reasoning_tokens, timings);
             if let Some(cohort) = retained.or(host.retained_cohort) {
                 self.retained_leases.entry(cohort).or_default().push(host.lease);
             } else if retired || host.retired_state {
@@ -745,6 +830,7 @@ fn event_bytes(event: &SemanticEvent) -> usize {
             .saturating_add(name.capacity())
             .saturating_add(arguments_json.capacity()),
         SemanticEvent::SentinelRewind { reason, .. } => reason.capacity(),
+        SemanticEvent::PrefillProgress { .. } => 0,
         // Terminal events use the dedicated slot, never the delta queue.
         _ => usize::MAX,
     };
@@ -1139,6 +1225,8 @@ pub(crate) async fn start(
                 output_bytes: 0,
                 stop: stops,
                 output_cap: app.config.max_history_bytes,
+                progress: request.progress,
+                queued_at: Instant::now(),
                 _scope: scope.clone(),
             },
         },
@@ -1181,9 +1269,10 @@ impl Execution {
                 }
                 drop(credit);
             }
-            let Terminal { event: mut terminal, reasoning_tokens } = terminal.await.unwrap_or_else(|_| Terminal {
+            let Terminal { event: mut terminal, reasoning_tokens, timings } = terminal.await.unwrap_or_else(|_| Terminal {
                 event: failed(Fault::internal()),
                 reasoning_tokens: 0,
+                timings: None,
             });
             let mut ephemeral = None;
             let mut saved_frames = None;
@@ -1199,7 +1288,7 @@ impl Execution {
                     Err(history_limit())
                 } else if request.store {
                     let mut completed = output.clone();
-                    let frames = completed.finish(terminal.clone(), reasoning_tokens);
+                    let frames = completed.finish(terminal.clone(), reasoning_tokens, timings);
                     let response = frames.last().expect("terminal frame")["response"].clone();
                     let result = app.store.put_turn(id.clone(), StoredTurn {
                         model: request.model.clone().expect("resolved text model"),
@@ -1235,7 +1324,7 @@ impl Execution {
                 SemanticEvent::Completed { stop_reason, .. } => Some(*stop_reason),
                 _ => None,
             };
-            for wire in saved_frames.unwrap_or_else(|| output.finish(terminal, reasoning_tokens)) {
+            for wire in saved_frames.unwrap_or_else(|| output.finish(terminal, reasoning_tokens, timings)) {
                 let is_terminal = wire.get("response").is_some();
                 yield Frame {
                     wire,
@@ -1284,7 +1373,7 @@ pub(crate) async fn stream_test_response(events: Vec<SemanticEvent>, terminal: S
     drop(send);
     let stored = matches!(terminal, SemanticEvent::Completed { .. });
     let (send_terminal, terminal_rx) = oneshot::channel();
-    assert!(send_terminal.send(Terminal { event: terminal, reasoning_tokens: 0 }).is_ok());
+    assert!(send_terminal.send(Terminal { event: terminal, reasoning_tokens: 0, timings: None }).is_ok());
     let response = responses_sse(Execution {
         app: app.clone(),
         request,
@@ -1374,6 +1463,9 @@ impl Projection {
             } => {
                 self.input_tokens = input_tokens;
                 self.cached_tokens = cached_tokens;
+            }
+            SemanticEvent::PrefillProgress { completed, total } => {
+                frames.push(json!({"type":PROGRESS_EVENT,"stage":"prefilling","completed":completed,"total":total}));
             }
             SemanticEvent::ReasoningDelta { item_index, text } => {
                 self.delta(item_index, text, true, &mut frames);
@@ -1537,7 +1629,7 @@ impl Projection {
             .collect()
     }
 
-    fn finish(&mut self, terminal: SemanticEvent, reasoning_tokens: u64) -> Vec<Value> {
+    fn finish(&mut self, terminal: SemanticEvent, reasoning_tokens: u64, timings: Option<Timings>) -> Vec<Value> {
         let mut frames = Vec::new();
         let (status, item_status, output, discard) = match terminal {
             SemanticEvent::Completed {
@@ -1588,6 +1680,10 @@ impl Projection {
             "output_tokens":output,"output_tokens_details":{"reasoning_tokens":if discard { 0 } else { reasoning_tokens }},
             "total_tokens":self.input_tokens.saturating_add(output)
         });
+        if let Some(timings) = timings.filter(|_| !discard) {
+            let prefill_tokens = self.input_tokens.saturating_sub(self.cached_tokens);
+            self.response["usage"]["vf_timings"] = timings.usage(prefill_tokens, output);
+        }
         let response = self.response.clone();
         frames.push(self.event(&format!("response.{status}"), json!({"response":response})));
         frames
@@ -1605,9 +1701,11 @@ pub(crate) async fn delete(State(app): State<Arc<App>>, Path(id): Path<String>) 
 
 pub(crate) async fn responses(
     State(app): State<Arc<App>>,
+    headers: HeaderMap,
     request: std::result::Result<Json<Create>, JsonRejection>,
 ) -> Result<Response> {
-    let Json(request) = request.map_err(crate::json_rejection)?;
+    let Json(mut request) = request.map_err(crate::json_rejection)?;
+    request.progress = wants_progress(&headers);
     if !request.generate {
         return Err(invalid("generate:false requires WebSocket transport"));
     }
@@ -1966,16 +2064,19 @@ fn chat_request(app: &App, chat: Chat) -> Result<Create> {
         stop_token_ids: chat.stop_token_ids,
         logprobs: chat.logprobs,
         reasoning,
+        progress: false,
     })
 }
 
 pub(crate) async fn chat(
     State(app): State<Arc<App>>,
+    headers: HeaderMap,
     request: std::result::Result<Json<Chat>, JsonRejection>,
 ) -> Result<Response> {
     let Json(chat) = request.map_err(crate::json_rejection)?;
     let include_usage = chat.stream_options["include_usage"] == true;
-    let request = chat_request(&app, chat)?;
+    let mut request = chat_request(&app, chat)?;
+    request.progress = wants_progress(&headers);
     let stream = request.stream;
     let model = request.model.clone().expect("resolved text model");
     let execution = start(app.clone(), request, None, app.abort_inflight.child_token(), None).await?;
@@ -2008,6 +2109,10 @@ pub(crate) async fn chat(
                         *seen = true;
                         let args = if kind.ends_with(".done") { &wire["arguments"] } else { &wire["delta"] };
                         json!({"tool_calls":[{"index":index,"function":{"arguments":args}}]})
+                    }
+                    PROGRESS_EVENT => {
+                        yield Ok(Event::default().event(PROGRESS_EVENT).data(wire.to_string()));
+                        continue;
                     }
                     "response.failed" => {
                         yield Ok(Event::default().data(json!({"error":wire["response"]["error"]}).to_string()));
@@ -2090,9 +2195,13 @@ fn chat_reason(response: &Value, tools: bool, stop_reason: Option<StopReason>) -
 }
 
 fn chat_usage(usage: &Value) -> Value {
-    json!({"prompt_tokens":usage["input_tokens"],"completion_tokens":usage["output_tokens"],
+    let mut chat = json!({"prompt_tokens":usage["input_tokens"],"completion_tokens":usage["output_tokens"],
         "total_tokens":usage["total_tokens"],"prompt_tokens_details":usage["input_tokens_details"],
-        "completion_tokens_details":usage["output_tokens_details"]})
+        "completion_tokens_details":usage["output_tokens_details"]});
+    if let Some(timings) = usage.get("vf_timings") {
+        chat["vf_timings"] = timings.clone();
+    }
+    chat
 }
 
 fn chat_chunk(id: &str, model: &str, created: i64, delta: Value, reason: Option<&str>) -> Value {
@@ -2109,6 +2218,65 @@ mod tests {
     use vesperforge::protocol::SamplingSpec;
     use vesperforge::text::{CohortPrefill, CopyStep, MtpStep, TextError};
     use vesperforge::text_engine::{Facts, LaneSpec, Readout, SessionOpen};
+
+    #[test]
+    fn timings_usage_derives_rates_from_wall_clock_spans() {
+        let timings = Timings {
+            queue: Duration::from_millis(2),
+            prefill: Duration::from_millis(500),
+            decode: Duration::from_secs(1),
+        };
+        assert_eq!(timings.usage(400, 41), json!({
+            "queue_ms":2.0,"prefill_ms":500.0,"decode_ms":1000.0,
+            "prefill_tokens":400,"prefill_tok_s":800.0,"decode_tok_s":40.0,
+        }));
+        let empty = Timings::default().usage(0, 1);
+        assert_eq!(empty["prefill_tok_s"], 0.0);
+        assert_eq!(empty["decode_tok_s"], 0.0);
+        assert_eq!(Timings::default().usage(64, 9)["prefill_tok_s"], 0.0);
+        assert_eq!(timings.usage(0, 1)["prefill_tok_s"], 0.0);
+        assert_eq!(timings.usage(0, 1)["decode_tok_s"], 0.0);
+
+        let request: Create = serde_json::from_value(json!({"model":"test"})).unwrap();
+        let mut projection = Projection::new("resp".into(), &request);
+        projection.apply(SemanticEvent::ResponseStarted { response_id: "resp".into(), input_tokens: 500, cached_tokens: 100 });
+        let completed = SemanticEvent::Completed {
+            output_tokens: 41,
+            stop_reason: StopReason::EndTurn,
+            replay_segments: Vec::new(),
+            tip_block_key: None,
+        };
+        let usage = projection.clone().finish(completed.clone(), 0, Some(timings)).pop().unwrap()["response"]["usage"].clone();
+        assert_eq!(usage["input_tokens"], 500);
+        assert_eq!(usage["vf_timings"], timings.usage(400, 41));
+        assert_eq!(chat_usage(&usage)["vf_timings"], usage["vf_timings"]);
+        assert_eq!(chat_usage(&usage)["prompt_tokens"], 500);
+        let plain = projection.finish(completed, 0, None).pop().unwrap()["response"]["usage"].clone();
+        assert!(plain.get("vf_timings").is_none());
+        assert!(chat_usage(&plain).get("vf_timings").is_none());
+    }
+
+    #[test]
+    fn progress_header_accepts_one_or_true() {
+        for (value, wanted) in [(Some("1"), true), (Some("true"), true), (Some("True"), true), (Some("0"), false),
+            (Some("false"), false), (Some("yes"), false), (None, false)]
+        {
+            let mut headers = HeaderMap::new();
+            if let Some(value) = value {
+                headers.insert("X-Vesperforge-Progress", value.parse().unwrap());
+            }
+            assert_eq!(wants_progress(&headers), wanted, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn projection_turns_prefill_progress_into_an_unsequenced_frame() {
+        let request: Create = serde_json::from_value(json!({"model":"test"})).unwrap();
+        let mut projection = Projection::new("resp".into(), &request);
+        let frames = projection.apply(SemanticEvent::PrefillProgress { completed: 100, total: 350 });
+        assert_eq!(frames, [json!({"type":"response.vf.progress","stage":"prefilling","completed":100,"total":350})]);
+        assert_eq!(projection.sequence, 0);
+    }
 
     struct SingleShotDevice;
 
@@ -2288,6 +2456,8 @@ mod tests {
                 output_bytes: 0,
                 output_cap: 4096,
                 stop: None,
+                progress: false,
+                queued_at: Instant::now(),
                 _scope: None,
             },
         };

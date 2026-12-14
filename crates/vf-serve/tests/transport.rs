@@ -130,6 +130,11 @@ impl TextEngineBackend for Backend {
             }
             _ => false,
         };
+        let prompt = match input.as_str() {
+            "over context" => 1_048_577,
+            "long prompt" => LONG_PROMPT,
+            _ => 10,
+        };
         let calls = if request.parallel_tool_calls {
             request.tools.len().min(2)
         } else {
@@ -138,7 +143,7 @@ impl TextEngineBackend for Backend {
         Ok(PreparedText {
             lane: LaneSpec {
                 open: SessionOpen {
-                    prompt: vec![1; if input == "over context" { 1_048_577 } else { 10 }],
+                    prompt: vec![1; prompt],
                     context: None,
                     stop_ids: Vec::new(),
                     mode: PrecisionMode::Auto,
@@ -160,6 +165,7 @@ impl TextEngineBackend for Backend {
                 generate: request.generate,
                 calls,
                 limit: request.sampling.max_output_tokens,
+                prompt: prompt as u64,
             }),
         })
     }
@@ -176,7 +182,11 @@ struct TextFixture {
     schema: bool,
     has_image: bool,
     limit: Option<u64>,
+    prompt: u64,
 }
+
+/// A prompt that the device prefills in four chunks.
+const LONG_PROMPT: usize = 3 * support::CHUNK + 50;
 
 fn end(output_tokens: u64) -> E {
     E::Completed {
@@ -230,7 +240,7 @@ impl TextFixture {
             self.mock.trace.lock().unwrap().push("prefill");
             let event = E::ResponseStarted {
                 response_id: self.id.clone(),
-                input_tokens: 10,
+                input_tokens: self.prompt,
                 cached_tokens: (self.history * 5) as u64,
             };
             if !self.generate {
@@ -537,6 +547,118 @@ fn data_events(body: &str) -> Vec<Value> {
         .filter(|line| *line != "[DONE]")
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+/// Check the `vf_timings` usage object of a response that prefilled `prefill_tokens` tokens.
+fn assert_timings(usage: &Value, prefill_tokens: u64) {
+    let timings = usage["vf_timings"].as_object().unwrap_or_else(|| panic!("no vf_timings in {usage}"));
+    let mut keys: Vec<_> = timings.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["decode_ms", "decode_tok_s", "prefill_ms", "prefill_tok_s", "prefill_tokens", "queue_ms"]);
+    let ms = |key: &str| {
+        let value = &timings[key];
+        assert!(value.is_f64(), "{key} must be a float: {value}");
+        let value = value.as_f64().unwrap();
+        assert!(value.is_finite() && value >= 0.0, "{key}: {value}");
+        value
+    };
+    assert_eq!(timings["prefill_tokens"].as_u64(), Some(prefill_tokens));
+    let rate = |tokens: u64, span: f64, key: &str| {
+        let value = ms(key);
+        let expected = if tokens == 0 || span <= 0.0 { 0.0 } else { tokens as f64 * 1000.0 / span };
+        assert!((value - expected).abs() <= expected * 1e-9, "{key}: {value} != {expected}");
+    };
+    ms("queue_ms");
+    rate(prefill_tokens, ms("prefill_ms"), "prefill_tok_s");
+    let output = usage["output_tokens"].as_u64().or(usage["completion_tokens"].as_u64()).unwrap();
+    rate(output.saturating_sub(1), ms("decode_ms"), "decode_tok_s");
+}
+
+/// The `(event, data)` pairs of an SSE body.
+fn sse_frames(body: &str) -> Vec<(Option<String>, String)> {
+    body.split("\n\n").filter_map(|frame| {
+        let mut event = None;
+        let mut data = None;
+        for line in frame.lines() {
+            if let Some(name) = line.strip_prefix("event: ") {
+                event = Some(name.to_owned());
+            } else if let Some(text) = line.strip_prefix("data: ") {
+                data = Some(text.to_owned());
+            }
+        }
+        Some((event, data?))
+    }).collect()
+}
+
+#[tokio::test]
+async fn usage_reports_timings_and_progress_streams_only_on_request() {
+    let h = Harness::start(true, 1000).await;
+    let prompt = LONG_PROMPT as u64;
+    let response = h.value("/v1/responses", json!({"model":"fixture","input":"long prompt","store":false})).await;
+    assert_eq!(response["usage"]["input_tokens"], prompt);
+    assert_eq!(response["usage"]["input_tokens_details"]["cached_tokens"], 0);
+    assert_eq!(response["usage"]["output_tokens"], 2);
+    assert_timings(&response["usage"], prompt);
+    let messages = json!([{"role":"user","content":"long prompt"}]);
+    let chat = h.value("/v1/chat/completions", json!({"model":"fixture","messages":messages})).await;
+    assert_eq!(chat["usage"]["prompt_tokens"], prompt);
+    assert_eq!(chat["usage"]["completion_tokens"], 2);
+    assert_timings(&chat["usage"], prompt);
+    // A cached prefix leaves the prefill count.
+    let chained = h.value("/v1/responses", json!({
+        "model":"fixture","input":"long prompt","previous_response_id":h.value(
+            "/v1/responses", json!({"model":"fixture","input":"first"})).await["id"],
+    })).await;
+    assert_eq!(chained["usage"]["input_tokens_details"]["cached_tokens"], 5);
+    assert_timings(&chained["usage"], prompt - 5);
+
+    let streams = [
+        ("/v1/responses", json!({"model":"fixture","input":"long prompt","stream":true,"store":false})),
+        ("/v1/chat/completions", json!({"model":"fixture","messages":messages,"stream":true,
+            "stream_options":{"include_usage":true}})),
+    ];
+    for (path, body) in streams {
+        for header in [None, Some(("X-Vesperforge-Progress", "1")), Some(("x-vesperforge-progress", "TRUE")),
+            Some(("X-Vesperforge-Progress", "0"))]
+        {
+            let mut request = h.post(path).json(&body);
+            if let Some((name, value)) = header {
+                request = request.header(name, value);
+            }
+            let text = request.send().await.unwrap().error_for_status().unwrap().text().await.unwrap();
+            let frames = sse_frames(&text);
+            let progress: Vec<Value> = frames.iter()
+                .filter(|(event, _)| event.as_deref() == Some("response.vf.progress"))
+                .map(|(_, data)| serde_json::from_str(data).unwrap())
+                .collect();
+            let enabled = header.is_some_and(|(_, value)| value != "0");
+            assert_eq!(text.contains("response.vf.progress"), enabled, "{path} {header:?}");
+            let completed: Vec<u64> = progress.iter().map(|data| {
+                assert_eq!(data["type"], "response.vf.progress");
+                assert_eq!(data["stage"], "prefilling");
+                assert_eq!(data["total"], prompt);
+                data["completed"].as_u64().unwrap()
+            }).collect();
+            let expected: Vec<u64> = if enabled { vec![100, 200, 300, prompt] } else { Vec::new() };
+            assert_eq!(completed, expected, "{path} {header:?}");
+            // Progress precedes all output.
+            if enabled {
+                let last = frames.iter().rposition(|(event, _)| event.as_deref() == Some("response.vf.progress"));
+                let first_delta = frames.iter().position(|(_, data)| data.contains("history=0"));
+                assert!(last < first_delta, "{path}: {text}");
+            }
+            let usage = frames.iter().rev().find_map(|(_, data)| {
+                let value: Value = serde_json::from_str(data).ok()?;
+                let usage = if value["response"]["usage"].is_object() {
+                    value["response"]["usage"].clone()
+                } else {
+                    value["usage"].clone()
+                };
+                usage.is_object().then_some(usage)
+            }).unwrap_or_else(|| panic!("{path}: no usage in {text}"));
+            assert_timings(&usage, prompt);
+        }
+    }
 }
 
 #[tokio::test]

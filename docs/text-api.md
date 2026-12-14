@@ -66,6 +66,41 @@ as truncated (`incomplete_details.reason: "max_output_tokens"`, or
 `finish_reason: "length"` on Chat Completions) instead of `output_parse_error`.
 The server emits argument completion only for validated calls.
 
+### Timings and prefill progress
+
+The usage of a completed or incomplete response carries `usage.vf_timings`
+beside the standard fields. Chat Completions passes it through in its usage
+object. All spans are wall clock on the device thread, not exclusive device
+time:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `queue_ms` | float | From the lane's entry into the device queue, after admission grants its memory, to its first prefill tick. |
+| `prefill_ms` | float | From the first prefill tick to the first token. |
+| `decode_ms` | float | From the first token to the end of the response. |
+| `prefill_tokens` | integer | `input_tokens` minus `cached_tokens`, never below zero. |
+| `prefill_tok_s` | float | `prefill_tokens` per second of `prefill_ms`. |
+| `decode_tok_s` | float | Output tokens after the first, per second of `decode_ms`. |
+
+A rate whose token count or span is zero is `0.0`. A shared cohort tick counts
+in full for every lane in it. Failed and cancelled responses carry no
+`vf_timings`.
+
+A streaming request with the header `X-Vesperforge-Progress: 1` (or `true`)
+also gets an SSE event after each finished prefill chunk:
+
+```text
+event: response.vf.progress
+data: {"type":"response.vf.progress","stage":"prefilling","completed":4096,"total":10000}
+```
+
+`total` is the prompt length and `completed` counts the prompt tokens in the
+lane state, cached prefix included. `completed` only grows, never exceeds
+`total` and reaches it before the first output. After a snapshot miss restarts
+prefill, the next event comes once the lane passes the last reported count.
+These events carry no `sequence_number`. Responses and Chat Completions streams
+both send them. Without the header the server sends none.
+
 Concurrent requests share batched device steps. Greedy unconstrained requests
 prefill in shared cohorts and decode or verify MTP pairs together. Sampled and
 constrained requests read one row each. Multimodal image and video requests (inline `data:` URLs for images on Qwen,

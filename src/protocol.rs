@@ -126,6 +126,11 @@ pub enum SemanticEvent {
         input_tokens: u64,
         cached_tokens: u64,
     },
+    /// A prefill chunk finished: `completed` of `total` prompt tokens are in the lane state.
+    PrefillProgress {
+        completed: u64,
+        total: u64,
+    },
     ReasoningDelta {
         item_index: u32,
         text: String,

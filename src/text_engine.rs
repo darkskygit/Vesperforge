@@ -370,6 +370,10 @@ pub struct LaneSpec {
 /// What a tick produced for one lane, in order.
 #[derive(Debug)]
 pub enum Event {
+    /// A prefill chunk finished. `completed` counts the prompt tokens in the lane state, out of
+    /// `total`. It only grows: after a snapshot miss restarts prefill, the lane reports again once
+    /// it passes the last reported count.
+    Prefilled { lane: LaneId, completed: u64, total: u64 },
     /// The prompt is prefilled and its first token drawn.
     Started { lane: LaneId, token: u32 },
     /// Tokens committed after the first: one, or two from a verified MTP pair.
@@ -395,6 +399,8 @@ struct Lane {
     prompt: u64,
     limit: u64,
     produced: u64,
+    /// The last prompt count a [`Event::Prefilled`] reported.
+    prefilled: u64,
     draft: Option<u32>,
     stalled: bool,
     /// A multi-lane cohort shaped some chunk of this lane's state.
@@ -468,6 +474,7 @@ impl TextEngine {
             prompt,
             limit: spec.limit,
             produced: 0,
+            prefilled: 0,
             draft: None,
             stalled: false,
             ragged: opened.ragged,
@@ -716,6 +723,17 @@ impl TextEngine {
         }
     }
 
+    fn report_prefill(&mut self, slot: usize, events: &mut Vec<Event>) {
+        let remaining = self.device.facts(slot).prefill_remaining as u64;
+        let id = self.id(slot);
+        let lane = self.slot(slot);
+        let completed = lane.prompt.saturating_sub(remaining);
+        if completed > lane.prefilled {
+            lane.prefilled = completed;
+            events.push(Event::Prefilled { lane: id, completed, total: lane.prompt });
+        }
+    }
+
     fn start(&mut self, slot: usize, token: u32, events: &mut Vec<Event>) {
         let lane = self.slot(slot);
         lane.phase = Phase::Decode(token);
@@ -812,8 +830,11 @@ impl TextEngine {
             }
             let readout = self.slot(slot).readout.clone();
             match self.device.prefill(slot, &readout) {
-                Ok(Some(token)) => self.start(slot, token, events),
-                Ok(None) => {}
+                Ok(Some(token)) => {
+                    self.report_prefill(slot, events);
+                    self.start(slot, token, events);
+                }
+                Ok(None) => self.report_prefill(slot, events),
                 Err(error) => self.prefill_error(slot, error, events),
             }
         } else {
@@ -830,6 +851,9 @@ impl TextEngine {
                 match outcome {
                     Ok(CohortPrefill { chunks, seed }) => {
                         self.slot(slot).ragged |= !chunks.is_empty();
+                        if seed.is_some() || !chunks.is_empty() {
+                            self.report_prefill(slot, events);
+                        }
                         if let Some(token) = seed {
                             self.start(slot, token, events);
                         }
@@ -2193,12 +2217,34 @@ mod tests {
         events
     }
 
+    /// The events of a tick other than prefill progress.
+    fn without_progress(events: Vec<Event>) -> Vec<Event> {
+        events.into_iter().filter(|event| !matches!(event, Event::Prefilled { .. })).collect()
+    }
+
     fn tokens_of(events: &[Event], lane: LaneId) -> Vec<u32> {
         events.iter().flat_map(|event| match event {
             Event::Started { lane: id, token } if *id == lane => vec![*token],
             Event::Tokens { lane: id, tokens } if *id == lane => tokens.clone(),
             _ => Vec::new(),
         }).collect()
+    }
+
+    #[test]
+    fn prefill_reports_each_chunk_before_the_first_token() {
+        for (mode, greedy, lanes) in [(PrecisionMode::Exact, true, 1), (PrecisionMode::Auto, true, 3)] {
+            let (mut engine, _) = engine_with(Fake { chunk_rows: Some(1024), ..Fake::default() });
+            let ids: Vec<_> = (0..lanes).map(|_| engine.admit(spec(3000, 2, mode, greedy, false)).unwrap().0).collect();
+            let events = run(&mut engine);
+            for id in ids {
+                let lane: Vec<_> = events.iter().filter_map(|event| match event {
+                    Event::Prefilled { lane, completed, total } if *lane == id => Some((*completed, *total)),
+                    Event::Started { lane, .. } if *lane == id => Some((u64::MAX, u64::MAX)),
+                    _ => None,
+                }).collect();
+                assert_eq!(lane, [(1024, 3000), (2048, 3000), (3000, 3000), (u64::MAX, u64::MAX)], "{mode:?} x{lanes}");
+            }
+        }
     }
 
     #[test]
@@ -2339,7 +2385,7 @@ mod tests {
             calls.borrow_mut().clear();
             let events = engine.tick();
             assert_eq!(calls.borrow()[0], Call::Cohort(vec![lead, 1 - lead]));
-            assert!(events.is_empty());
+            assert!(without_progress(events).is_empty());
             remaining[lead] -= 1024;
             for (slot, &rows) in remaining.iter().enumerate() {
                 assert_eq!(engine.device.facts(slot).prefill_remaining, rows);
@@ -2375,7 +2421,7 @@ mod tests {
                     short = admit_short(&mut engine);
                 }
                 calls.borrow_mut().clear();
-                assert!(engine.tick().is_empty());
+                assert!(without_progress(engine.tick()).is_empty());
                 assert_eq!(calls.borrow()[0], Call::Prefill(0));
                 remaining[0] -= 1024;
                 assert_eq!(engine.device.facts(0).prefill_remaining, remaining[0]);
@@ -2516,7 +2562,7 @@ mod tests {
         let mut open = spec(300, 1, PrecisionMode::Exact, true, false);
         open.open.context = Some(400);
         let lane = engine.admit(open).unwrap().0;
-        let events = run(&mut engine);
+        let events = without_progress(run(&mut engine));
         assert!(matches!(&events[..], [Event::Failed { lane: id, error }]
             if *id == lane && error.to_string() == "changed weights"));
     }
@@ -2614,7 +2660,7 @@ mod tests {
         let lanes: Vec<LaneId> =
             (0..3).map(|_| engine.admit(spec(300, 1, PrecisionMode::Auto, true, false)).unwrap().0).collect();
         engine.tick();
-        let events = engine.tick();
+        let events = without_progress(engine.tick());
         assert!(matches!(events[..], [Event::Failed { lane, .. }] if lane == lanes[2]));
         assert_eq!(engine.take_retained_cohort(lanes[2]), Some(1));
         assert_eq!(engine.take_retained_cohort(lanes[2]), None);
