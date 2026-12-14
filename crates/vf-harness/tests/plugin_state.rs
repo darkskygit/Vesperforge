@@ -52,9 +52,7 @@ mod rpc {
             origin: Origin::Core,
             plugin_id: "core.guard".to_owned(),
             order: 0,
-            item: Item::Guard(Arc::new(CoreGuard {
-                mode: PermissionMode::FullAccess,
-            })),
+            item: Item::Guard(Arc::new(CoreGuard::new(PermissionMode::FullAccess))),
         }]);
         let host = PluginHost::new(trust, SandboxPolicy::read_only())
             .with_js_worker(env!("CARGO_BIN_EXE_vesperforge-harness"));

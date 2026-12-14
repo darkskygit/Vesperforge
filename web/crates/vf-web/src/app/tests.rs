@@ -3944,6 +3944,11 @@ fn approval_and_mention_scenes_keep_chrome_copy_to_the_whitelist() {
         "Deny",
         "Ask",
         "Full access",
+        "Sandbox auto",
+        "Plans without changing files",
+        "Asks before commands and edits",
+        "Asks only to leave the sandbox",
+        "Runs without asking",
         "Plan",
         "Sandbox",
         "Workspace write",
@@ -4763,6 +4768,11 @@ fn plan_and_ask_fixtures_honor_copy_whitelist_and_zero_repaint_at_rest() {
         "Plan",
         "Ask",
         "Full access",
+        "Sandbox auto",
+        "Plans without changing files",
+        "Asks before commands and edits",
+        "Asks only to leave the sandbox",
+        "Runs without asking",
         "Sandbox",
         "read only, network off",
         "workspace write, network off",
@@ -4924,6 +4934,7 @@ fn plan_card_projection_implement_and_rewind_restoration() {
             allow_full_access: false,
             has_wider_project_guards: false,
             pre_plan_mode: Some(crate::state::PermissionMode::FullAccess),
+            sandbox_available: true,
         }),
         models: Vec::new(),
         wired_limit_bytes: None,
@@ -5114,6 +5125,7 @@ fn ask_user_keyboard_and_slash_plan_flows() {
             allow_full_access: false,
             has_wider_project_guards: false,
             pre_plan_mode: None,
+            sandbox_available: true,
         }),
         models: Vec::new(),
         wired_limit_bytes: None,
@@ -5235,6 +5247,7 @@ fn ask_user_escape_blur_no_stop_and_allow_custom_send_state() {
             allow_full_access: false,
             has_wider_project_guards: false,
             pre_plan_mode: None,
+            sandbox_available: true,
         }),
         models: Vec::new(),
         wired_limit_bytes: None,
@@ -7549,4 +7562,194 @@ fn copying_historical_diff_lines_preserves_an_empty_line() {
     selection.set_spans(spans);
     selection.select_all();
     assert_eq!(selection.selected_text(), "before\n\nafter");
+}
+
+/// A session whose kernel snapshot reports `permissions`.
+fn permission_session(permissions: serde_json::Value) -> VfWebApp {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    let snap = serde_json::from_value(json!({
+        "addr": {"session": "auto", "branch": "main"}, "head": 1, "rev": 1,
+        "permissions": permissions,
+        "branches": [{"session_uid": "auto", "id": "main", "name": "main", "head_node_id": 1, "rev": 1, "updated_ms": 0}],
+        "nodes": [{"id": 1, "session_uid": "auto", "kind": "user", "body": "hello", "created_ms": 0}]
+    }))
+    .unwrap_or_else(|err| panic!("fixture snapshot: {err}"));
+    app.load_path_snapshot(snap);
+    app.set_reduced_motion(true);
+    app
+}
+
+/// Every text the frame draws, with its color, in both layers.
+fn drawn_texts(frame: &crate::app::RenderedAppFrame) -> Vec<(String, String)> {
+    frame.scene.commands.iter().chain(&frame.scene.overlay)
+        .filter_map(|c| match c {
+            vf_gpui::scene::DrawCommand::Text { text, color, .. } => Some((text.clone(), color.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn menu_rows(app: &VfWebApp, is_team: bool) -> Vec<(String, Option<String>, bool, Option<(String, String)>, bool)> {
+    crate::deck_vm::build_deck_menu(app, is_team, false)
+        .expect("the permission menu is open")
+        .items
+        .into_iter()
+        .map(|item| (item.label, item.detail, item.checked, item.action, item.disabled))
+        .collect()
+}
+
+#[test]
+fn the_permission_menu_offers_four_modes_with_one_sentence_each_and_one_name_everywhere() {
+    use crate::state::{PermissionMode, permission_label};
+    assert_eq!(
+        [PermissionMode::Plan, PermissionMode::Ask, PermissionMode::SandboxAuto, PermissionMode::FullAccess].map(permission_label),
+        ["Plan", "Ask", "Sandbox auto", "Full access"]
+    );
+    let mut app = permission_session(json!({"mode": "sandbox-auto", "sandbox": "workspace-write", "allow_network": false}));
+    assert!(app.state.permissions.is_some_and(|p| p.sandbox_available), "an older host has a sandbox");
+    let mut intents = Vec::new();
+    app.handle_hit_action("composer:perm_menu", "", &mut intents);
+    let action = |name: &str, payload: &str| Some((name.to_owned(), payload.to_owned()));
+    let row = |label: &str, detail: &str, checked, act| (label.to_owned(), Some(detail.to_owned()), checked, act, false);
+    assert_eq!(menu_rows(&app, false), vec![
+        row("Plan", "Plans without changing files", false, action("composer:set_permission", "plan")),
+        row("Ask", "Asks before commands and edits", false, action("composer:set_permission", "ask")),
+        row("Sandbox auto", "Asks only to leave the sandbox", true, action("composer:permission_current", "")),
+        row("Full access", "Runs without asking", false, action("composer:set_permission", "full-access")),
+        row("Sandbox", "workspace write, network off", false, None),
+    ]);
+
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    let texts = drawn_texts(&frame);
+    let pal = crate::tokens::Palette2026::for_mode(ThemeMode::Light);
+    for sentence in ["Plans without changing files", "Asks before commands and edits", "Asks only to leave the sandbox", "Runs without asking"] {
+        assert!(texts.iter().any(|(text, color)| text == sentence && *color == pal.fg2.to_css()), "{sentence} reads in fg2: {texts:?}");
+    }
+    assert!(texts.iter().any(|(text, color)| text == "workspace write, network off" && *color == pal.fg3.to_css()));
+    assert_sentences_fit(&app, &frame, &["Plans without changing files", "Asks before commands and edits", "Asks only to leave the sandbox", "Runs without asking"]);
+    assert!(texts.iter().any(|(text, _)| text == "Sandbox auto"), "the capsule names the mode");
+    assert!(frame.scene.commands.iter().any(|c| matches!(c,
+        vf_gpui::scene::DrawCommand::Icon { id: vf_gpui::scene::IconId::Box, color, .. } if *color == pal.fg2.to_css()
+    )), "the capsule draws the Box icon in fg2");
+    assert!(!frame.scene.hit_regions.iter().any(|h| h.action == "topbar:danger_badge"), "sandbox auto lights no danger pill");
+    assert!(!frame.scene.hit_regions.iter().any(|h| h.action == "launchpad:team_preset"), "a session menu has no team preset");
+    assert!(app.handle_hit_action("composer:set_permission", "ask", &mut intents));
+    app.handle_hit_action("composer:perm_menu", "", &mut intents);
+    assert!(app.handle_hit_action("composer:set_permission", "sandbox-auto", &mut intents));
+    assert_eq!(intents.last(), Some(&ClientIntent::SetPermissionMode {
+        session_uid: "auto".to_owned(),
+        mode: PermissionMode::SandboxAuto,
+    }));
+
+    let details = crate::bridge::build_session_details(&app.state, "/work/demo");
+    let rows: Vec<_> = details.iter().flat_map(|section| section.rows.clone()).collect();
+    assert!(rows.contains(&("Approval".to_owned(), "Sandbox auto".to_owned())), "{rows:?}");
+    assert!(rows.contains(&("Sandbox".to_owned(), "Workspace write".to_owned())), "{rows:?}");
+
+    app.handle_hit_action("composer:perm_menu", "", &mut intents);
+    assert!(app.handle_hit_action("composer:set_permission", "plan", &mut intents));
+    app.render_frame(1440.0, 900.0, 1.0);
+    assert_eq!(app.fold.plan_implement_tooltip.as_deref(), Some("Switches to Sandbox auto"));
+}
+
+#[test]
+fn a_host_without_a_sandbox_shows_the_ask_that_runs_and_greys_out_sandbox_auto() {
+    let mut app = permission_session(json!({
+        "mode": "ask", "sandbox": "workspace-write", "allow_network": false, "sandbox_available": false
+    }));
+    let mut intents = Vec::new();
+    app.handle_hit_action("composer:perm_menu", "", &mut intents);
+    let rows = menu_rows(&app, false);
+    assert_eq!(rows[1].2, true, "the check sits on Ask");
+    assert_eq!(rows[2], ("Sandbox auto".to_owned(), Some("No sandbox on this platform".to_owned()), false, None, true));
+    assert_eq!(rows[4], ("Sandbox".to_owned(), Some("unavailable".to_owned()), false, None, false), "the fact agrees with Details");
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(!frame.scene.hit_regions.iter().any(|h| h.payload == "sandbox-auto"), "the row takes no click");
+    let texts = drawn_texts(&frame);
+    let pal = crate::tokens::Palette2026::for_mode(ThemeMode::Light);
+    assert!(texts.iter().any(|(text, color)| text == "Sandbox auto" && *color == pal.fg3.to_css()));
+    assert!(texts.iter().any(|(text, color)| text == "No sandbox on this platform" && *color == pal.fg2.to_css()));
+    assert!(texts.iter().any(|(text, color)| text == "Ask" && *color == pal.fg1.to_css()), "the capsule says Ask");
+    assert!(!frame.scene.hit_regions.iter().any(|h| h.action == "topbar:danger_badge"));
+    let details = crate::bridge::build_session_details(&app.state, "/work/demo");
+    let rows: Vec<_> = details.iter().flat_map(|section| section.rows.clone()).collect();
+    assert!(rows.contains(&("Approval".to_owned(), "Ask".to_owned())), "{rows:?}");
+    assert!(rows.contains(&("Sandbox".to_owned(), "Unavailable".to_owned())), "{rows:?}");
+}
+
+#[test]
+fn deck_menu_rows_are_a_finger_tall_on_a_narrow_screen() {
+    let mut app = permission_session(json!({"mode": "sandbox-auto", "sandbox": "workspace-write", "allow_network": false}));
+    let mut intents = Vec::new();
+    app.handle_hit_action("composer:perm_menu", "", &mut intents);
+    for (width, height, row_h) in [(390.0, 844.0, 44.0), (1440.0, 900.0, 30.0)] {
+        let frame = app.render_frame(width, height, 1.0);
+        let rows: Vec<_> = frame.scene.hit_regions.iter()
+            .filter(|h| matches!(h.action.as_str(), "composer:set_permission" | "composer:permission_current"))
+            .collect();
+        assert_eq!(rows.len(), 4, "{width}");
+        for hit in rows {
+            assert_eq!(hit.rect.h, row_h, "{} {} at {width}", hit.action, hit.payload);
+            assert!(hit.rect.x >= 8.0 && hit.rect.right() <= width - 8.0, "{width}: {:?}", hit.rect);
+        }
+        assert_sentences_fit(&app, &frame, &["Plans without changing files", "Asks before commands and edits", "Asks only to leave the sandbox", "Runs without asking"]);
+    }
+}
+
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn team_permission_menus_keep_their_presets_apart_from_session_modes() {
+    for scene in ["team-permissions", "team-launchpad-permissions"] {
+        let mut app = VfWebApp::new(ThemeMode::Light, false);
+        app.set_reduced_motion(true);
+        app.load_demo_state(scene);
+        app.permission_menu_open = true;
+        for (width, height) in [(1440.0, 900.0), (390.0, 844.0)] {
+            let frame = app.render_frame(width, height, 1.0);
+            assert!(!frame.scene.hit_regions.iter().any(|h| h.action == "composer:set_permission"), "{scene} {width}");
+            let texts = drawn_texts(&frame);
+            for word in ["Sandbox auto", "Asks only to leave the sandbox", "Runs without asking"] {
+                assert!(!texts.iter().any(|(text, _)| text == word), "{scene} {width} shows {word}");
+            }
+        }
+    }
+}
+
+/// Each sentence is drawn once with room for its whole measured width, so it never truncates.
+fn assert_sentences_fit(app: &VfWebApp, frame: &crate::app::RenderedAppFrame, sentences: &[&str]) {
+    use vf_gpui::text::TextMeasurer;
+    let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
+    for sentence in sentences {
+        let fits: Vec<bool> = frame.scene.commands.iter().chain(&frame.scene.overlay)
+            .filter_map(|c| match c {
+                vf_gpui::scene::DrawCommand::Text { text, size, max_width, mono, .. } if text == sentence => {
+                    Some(max_width.is_none_or(|room| room >= measurer.measure_width(text, *size, *mono)))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fits, [true], "{sentence} is drawn once and fits");
+    }
+}
+
+#[test]
+fn sandbox_auto_on_a_wide_host_shows_the_narrower_boundary_it_runs_under() {
+    let mut app = permission_session(json!({"mode": "sandbox-auto", "sandbox": "danger-full-access", "allow_network": true}));
+    let rows = |app: &VfWebApp| crate::bridge::build_session_details(&app.state, "/work/demo")
+        .into_iter().flat_map(|section| section.rows).collect::<Vec<_>>();
+    let detail = rows(&app);
+    assert!(detail.contains(&("Sandbox".to_owned(), "Workspace write".to_owned())), "{detail:?}");
+    assert!(detail.contains(&("Network".to_owned(), "Blocked".to_owned())), "{detail:?}");
+    let mut intents = Vec::new();
+    app.handle_hit_action("composer:perm_menu", "", &mut intents);
+    assert_eq!(menu_rows(&app, false)[4].1.as_deref(), Some("workspace write, network off"));
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(!frame.scene.hit_regions.iter().any(|h| h.action == "topbar:danger_badge"));
+
+    assert!(app.handle_hit_action("composer:set_permission", "full-access", &mut intents));
+    app.handle_hit_action("composer:perm_menu", "", &mut intents);
+    assert_eq!(menu_rows(&app, false)[4].1.as_deref(), Some("none, network on"), "full access keeps the host ceiling");
+    assert!(rows(&app).contains(&("Network".to_owned(), "Allowed".to_owned())));
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(frame.scene.hit_regions.iter().any(|h| h.action == "topbar:danger_badge"));
 }

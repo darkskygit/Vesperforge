@@ -114,12 +114,19 @@ fn profile_and_temp_dir(
 }
 
 #[cfg(target_os = "macos")]
+const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+#[cfg(target_os = "macos")]
 pub struct SeatbeltBackend;
 
 #[cfg(target_os = "macos")]
 impl SandboxBackend for SeatbeltBackend {
     fn kind(&self) -> SandboxKind {
         SandboxKind::Seatbelt
+    }
+
+    fn is_available(&self) -> bool {
+        Path::new(SANDBOX_EXEC).is_file()
     }
 
     fn prepare(
@@ -147,7 +154,7 @@ pub(super) fn prepare(
     let policy = with_default_denials(policy)?;
     let mut command = SandboxedCommand::new(program, args, cwd, env_clear_keys);
     if let Some((profile, temp_dir)) = profile_and_temp_dir(&policy, exact_read)? {
-        let runner = Path::new("/usr/bin/sandbox-exec");
+        let runner = Path::new(SANDBOX_EXEC);
         if !runner.is_file() {
             return Err(SandboxError::Unavailable("sandbox-exec is missing".into()));
         }

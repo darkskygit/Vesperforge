@@ -69,7 +69,7 @@ Report concrete facts, file paths, and observed outputs rather than assumptions.
 
 /// The built-in tools, guard and loop driver.
 pub fn core_contributions(mode: guard::PermissionMode) -> Vec<Contribution> {
-    contributions(Arc::new(guard::CoreGuard { mode }))
+    contributions(Arc::new(guard::CoreGuard::new(mode)))
 }
 
 /// Starts the built-in host and reports the installed core guard in its snapshots.
@@ -80,7 +80,7 @@ pub fn start_kernel(
     mode: guard::PermissionMode,
     streams: Option<NonZeroUsize>,
 ) -> Result<SessionKernel, KernelError> {
-    let guard = Arc::new(guard::CoreGuard { mode });
+    let guard = Arc::new(guard::CoreGuard::new(mode));
     let permission_mode = guard.mode;
     let registry = Arc::new(Registry::new(contributions(guard)));
     SessionKernel::start_with_permission_mode(

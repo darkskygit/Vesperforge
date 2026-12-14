@@ -36,6 +36,8 @@ pub struct DeckViewModel {
     /// capsule and context ruler.
     pub show_model_controls: bool,
     pub permission_label: String,
+    /// The session's approval mode. `None` for a team preset or a host without modes.
+    pub permission_mode: Option<crate::state::PermissionMode>,
     pub has_session_rules: bool,
     pub context_fraction: f32,
     pub handoff_fraction: f32,
@@ -87,6 +89,8 @@ pub struct DeckMenuItem {
     pub checked: bool,
     /// `None` draws the row dimmed and without a click target.
     pub action: Option<(String, String)>,
+    /// A choice the host cannot take. It draws dimmed in the list of choices, not under a rule.
+    pub disabled: bool,
 }
 
 /// A menu opened from a deck control. It opens above the control.
@@ -329,7 +333,7 @@ pub fn render_command_deck(
         lx = mr.right() + 4.0;
     }
 
-    // Permission selector (`👁 Plan ▾`, `🛡 Ask ▾`, `🛡 Full access ▾` or `🛡 Workspace write ▾`)
+    // Permission selector (`👁 Plan ▾`, `🛡 Ask ▾`, `📦 Sandbox auto ▾`, `🛡 Full access ▾` or `🛡 Workspace write ▾`)
     let perm_text = if narrow { "" } else { vm.permission_label.as_str() };
     let perm_chevron = !vm.is_team && !(vm.team_launchpad && narrow);
     let warning_w = if vm.wider_project_guards && !narrow { 16.0 } else { 0.0 };
@@ -337,14 +341,14 @@ pub fn render_command_deck(
         + if perm_chevron { 24.0 } else { 8.0 } + warning_w;
     let pr = Rect::new(lx, cy - 14.0, pw, 28.0);
     draw_pb_hover(scene, pal, pr, "composer:perm_menu");
-    let (shield_icon, shield_col) = if vm.permission_label == "Plan" {
-        (IconId::Eye, pal.accent)
-    } else if matches!(vm.permission_label.as_str(), "Full access" | "Full") {
-        (IconId::Shield, pal.amber)
-    } else if vm.has_session_rules {
-        (IconId::ShieldCheck, pal.fg2)
-    } else {
-        (IconId::Shield, pal.fg2)
+    use crate::state::PermissionMode;
+    let (shield_icon, shield_col) = match vm.permission_mode {
+        Some(PermissionMode::Plan) => (IconId::Eye, pal.accent),
+        Some(PermissionMode::SandboxAuto) => (IconId::Box, pal.fg2),
+        Some(PermissionMode::FullAccess) => (IconId::Shield, pal.amber),
+        None if vm.permission_label == "Full" => (IconId::Shield, pal.amber),
+        _ if vm.has_session_rules => (IconId::ShieldCheck, pal.fg2),
+        _ => (IconId::Shield, pal.fg2),
     };
     scene.icon(shield_icon, Rect::new(pr.x + 8.0, cy - 8.0, 16.0, 16.0), shield_col, ICON_STROKE);
     if !perm_text.is_empty() {
@@ -611,6 +615,7 @@ mod tests {
             }),
             show_model_controls: true,
             permission_label: "Ask".to_owned(),
+            permission_mode: Some(crate::state::PermissionMode::Ask),
             has_session_rules: false,
             context_fraction: 0.25,
             handoff_fraction: 0.6,
@@ -683,6 +688,7 @@ mod tests {
             model_residency: Some(ModelResidency::Cold),
             show_model_controls: true,
             permission_label: "Ask".to_owned(),
+            permission_mode: Some(crate::state::PermissionMode::Ask),
             context_fraction: 0.2,
             handoff_fraction: 0.6,
             context_popover_open: false,

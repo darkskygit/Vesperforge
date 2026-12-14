@@ -92,9 +92,9 @@ CREATE TABLE IF NOT EXISTS session (
     -- Set once the session claimed its one generated title, so a title is never made twice.
     title_attempted INTEGER NOT NULL DEFAULT 0,
     -- Approval mode a person chose for the session. NULL keeps the launch mode.
-    permission_mode TEXT CHECK (permission_mode IN ('plan', 'ask', 'full-access')),
+    permission_mode TEXT CHECK (permission_mode IN ('plan', 'ask', 'sandbox-auto', 'full-access')),
     -- The mode the session had before it entered plan mode, so it can go back to it.
-    pre_plan_mode   TEXT CHECK (pre_plan_mode IN ('ask', 'full-access'))
+    pre_plan_mode   TEXT CHECK (pre_plan_mode IN ('ask', 'sandbox-auto', 'full-access'))
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS session_plugin_disabled (
@@ -643,8 +643,15 @@ pub fn ensure_schema(conn: &mut Connection, lock: &ProcLock) -> Result<(), Kerne
                      CHECK (permission_mode IN ('ask', 'full-access'));",
                 )?;
             }
+            for column in ["source_workspace", "pre_plan_mode"] {
+                if !has_column(tx, "session", column)? {
+                    tx.execute_batch(&format!("ALTER TABLE session ADD COLUMN {column} TEXT"))?;
+                }
+            }
             // A column check cannot change in place, so an older session table moves to a new
-            // one that also takes plan mode. Its member triggers go with it and come back below.
+            // one that takes every mode. Its member triggers go with it and come back below.
+            // Older builds launched in ask mode, so a session that kept the launch mode keeps
+            // ask. A team member keeps none, as its team preset decides its calls.
             let session_sql: Option<String> = tx
                 .query_row(
                     "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'session'",
@@ -652,20 +659,22 @@ pub fn ensure_schema(conn: &mut Connection, lock: &ProcLock) -> Result<(), Kerne
                     |row| row.get(0),
                 )
                 .optional()?;
-            if session_sql.is_some_and(|sql| !sql.contains("'plan'")) {
+            if session_sql.is_some_and(|sql| !sql.contains("'sandbox-auto'")) {
                 tx.execute_batch("ALTER TABLE session RENAME TO old_session")?;
                 tx.execute_batch(SCHEMA)?;
                 tx.execute_batch(
-                    "INSERT INTO session (id, uid, workspace_root, title, active_branch, created_ms,
-                         archived, meta_rev, title_source, title_attempted, permission_mode)
-                     SELECT id, uid, workspace_root, title, active_branch, created_ms, archived,
-                         meta_rev, title_source, title_attempted, permission_mode
+                    "INSERT INTO session (id, uid, workspace_root, source_workspace, title,
+                         active_branch, created_ms, archived, meta_rev, title_source,
+                         title_attempted, permission_mode, pre_plan_mode)
+                     SELECT id, uid, workspace_root, source_workspace, title, active_branch,
+                         created_ms, archived, meta_rev, title_source, title_attempted,
+                         CASE WHEN permission_mode IS NULL
+                             AND id NOT IN (SELECT session_id FROM member)
+                             THEN 'ask' ELSE permission_mode END,
+                         pre_plan_mode
                      FROM old_session;
                      DROP TABLE old_session;",
                 )?;
-            }
-            if !has_column(tx, "session", "source_workspace")? {
-                tx.execute_batch("ALTER TABLE session ADD COLUMN source_workspace TEXT")?;
             }
             if !has_column(tx, "run", "started_ms")? {
                 tx.execute_batch("ALTER TABLE run ADD COLUMN started_ms INTEGER")?;

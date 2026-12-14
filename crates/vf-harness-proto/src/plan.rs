@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Session approval and confinement mode. Wire and stored names: `"plan"`, `"ask"`,
-/// `"full-access"`.
+/// `"sandbox-auto"`, `"full-access"`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PermissionMode {
@@ -12,6 +12,10 @@ pub enum PermissionMode {
     Plan,
     /// Reads run. Every side effect asks a human or matches an in-memory session rule.
     Ask,
+    /// Core calls the OS sandbox confines run without asking, in a workspace write boundary
+    /// without network. A write under a control directory, a path outside the workspace and
+    /// every tool outside the core ask a human. A host without an OS sandbox runs it as `Ask`.
+    SandboxAuto,
     /// Side effects run within the workspace sandbox ceiling without asking.
     FullAccess,
 }
@@ -22,6 +26,7 @@ impl PermissionMode {
         match self {
             Self::Plan => "plan",
             Self::Ask => "ask",
+            Self::SandboxAuto => "sandbox-auto",
             Self::FullAccess => "full-access",
         }
     }
@@ -31,6 +36,7 @@ impl PermissionMode {
         match name {
             "plan" => Some(Self::Plan),
             "ask" => Some(Self::Ask),
+            "sandbox-auto" => Some(Self::SandboxAuto),
             "full-access" => Some(Self::FullAccess),
             _ => None,
         }
@@ -125,6 +131,7 @@ mod tests {
         for (mode, name) in [
             (PermissionMode::Plan, "plan"),
             (PermissionMode::Ask, "ask"),
+            (PermissionMode::SandboxAuto, "sandbox-auto"),
             (PermissionMode::FullAccess, "full-access"),
         ] {
             assert_eq!(mode.as_str(), name);

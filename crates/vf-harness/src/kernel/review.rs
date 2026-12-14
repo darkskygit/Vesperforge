@@ -911,10 +911,13 @@ impl SessionKernel {
         let verdict = job.snap.decide(&GuardInput {
             principal: &principal,
             tool: &call.name,
+            origin: crate::ext::Origin::Core,
             class: tool.spec().class,
             args: &args,
             preset: None,
             approval: Some(PermissionMode::Plan),
+            workspace: &job.root,
+            sandbox_available: job.snap.core_sandbox_available(),
         });
         if verdict.decision != ToolDecision::Allow {
             return ToolOutput::error(format!("Denied by policy ({})", verdict.reason));

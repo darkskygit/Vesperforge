@@ -156,9 +156,7 @@ async fn a_session_approval_skips_the_question_but_never_the_read_only_sandbox()
         origin: Origin::Core,
         plugin_id: "core.guard".to_owned(),
         order: 0,
-        item: Item::Guard(Arc::new(CoreGuard {
-            mode: PermissionMode::Ask,
-        })),
+        item: Item::Guard(Arc::new(CoreGuard::new(PermissionMode::Ask))),
     });
     let kernel = SessionKernel::start(KernelConfig {
         data_dir: dir.path().join("data"),

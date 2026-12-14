@@ -113,6 +113,10 @@ impl SandboxedCommand {
 pub trait SandboxBackend: Send + Sync {
     fn kind(&self) -> SandboxKind;
 
+    /// Whether the backend can confine a command on this host. Sandbox auto runs only when it
+    /// can.
+    fn is_available(&self) -> bool;
+
     fn prepare(
         &self,
         program: &Path,
@@ -201,6 +205,10 @@ struct UnsupportedBackend;
 impl SandboxBackend for UnsupportedBackend {
     fn kind(&self) -> SandboxKind {
         SandboxKind::Unavailable
+    }
+
+    fn is_available(&self) -> bool {
+        false
     }
 
     fn prepare(

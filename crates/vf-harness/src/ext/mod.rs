@@ -181,6 +181,8 @@ impl Principal {
 pub struct GuardInput<'a> {
     pub principal: &'a Principal,
     pub tool: &'a str,
+    /// Tier of the provider that registered the tool.
+    pub origin: Origin,
     pub class: ExecClass,
     pub args: &'a Value,
     /// Team preset of the run, read from its immutable membership. `None` for a fine-grained
@@ -188,6 +190,10 @@ pub struct GuardInput<'a> {
     pub preset: Option<RunPolicy>,
     /// Approval mode a person chose for the session. `None` keeps the mode the host started with.
     pub approval: Option<crate::builtin::guard::PermissionMode>,
+    /// Workspace of the run, which relative tool paths resolve against.
+    pub workspace: &'a Path,
+    /// Whether the core shell's OS sandbox confines commands on this host now.
+    pub sandbox_available: bool,
 }
 
 /// Final value approval guard. Votes merge as `Deny > AskHuman > Allow`. An error counts as `Deny`.
@@ -214,10 +220,13 @@ pub trait ToolGuard: Send + Sync {
             let check = GuardInput {
                 principal,
                 tool: input.tool,
+                origin: input.origin,
                 class: input.class,
                 args: input.args,
                 preset: input.preset,
                 approval: input.approval,
+                workspace: input.workspace,
+                sandbox_available: input.sandbox_available,
             };
             let Some(vote) = self.verdict(&check)? else {
                 continue;
@@ -350,6 +359,12 @@ impl RegistrySnapshot {
             };
             (tool.spec().name == "bash").then(|| tool.sandbox_config()).flatten()
         })
+    }
+
+    /// Whether the core shell's backend can confine a command on this host.
+    pub(crate) fn core_sandbox_available(&self) -> bool {
+        self.core_shell_sandbox()
+            .is_some_and(|(_, backend)| backend.is_available())
     }
 
     pub fn alternate_driver(&self) -> Option<(String, Arc<dyn LoopDriver>)> {
@@ -691,6 +706,20 @@ impl Registry {
             plugins: global.plugins.clone(),
         });
         Ok(rev)
+    }
+
+    /// Whether the backend of the core shell can confine a command on this host.
+    pub(crate) fn core_sandbox_available(&self) -> bool {
+        self.global_layer().items.iter().any(|contribution| {
+            let Item::Tool(tool) = &contribution.item else {
+                return false;
+            };
+            contribution.origin == Origin::Core
+                && tool.spec().name == "bash"
+                && tool
+                    .sandbox_config()
+                    .is_some_and(|(_, backend)| backend.is_available())
+        })
     }
 
     fn global_layer(&self) -> Arc<Layer> {
@@ -1205,10 +1234,13 @@ mod tests {
         let input = GuardInput {
             principal: &principal,
             tool: "bash",
+            origin: Origin::Core,
             class: ExecClass::Shell,
             args: &args,
             preset: None,
             approval: None,
+            workspace: Path::new("/"),
+            sandbox_available: true,
         };
         let cases = [
             (vec![], ToolDecision::AskHuman),
@@ -1264,10 +1296,13 @@ mod tests {
         let input = GuardInput {
             principal: &child,
             tool: "bash",
+            origin: Origin::Core,
             class: ExecClass::Shell,
             args: &args,
             preset: None,
             approval: None,
+            workspace: Path::new("/"),
+            sandbox_available: true,
         };
         for (subjects, expected) in [
             (&[7][..], ToolDecision::AskHuman),
@@ -1334,10 +1369,13 @@ reason = "project restriction"
             snapshot.decide(&GuardInput {
                 principal: &principal,
                 tool: "write",
+                origin: Origin::Core,
                 class: ExecClass::FsWrite,
                 args: &args,
                 preset: None,
                 approval: None,
+                workspace: Path::new("/"),
+                sandbox_available: true,
             })
         };
         assert_eq!(
@@ -1451,10 +1489,13 @@ decision = "allow"
             snapshot.decide(&GuardInput {
                 principal: &principal,
                 tool: "write",
+                origin: Origin::Core,
                 class: ExecClass::FsWrite,
                 args: &args,
                 preset: None,
                 approval: None,
+                workspace: Path::new("/"),
+                sandbox_available: true,
             })
         };
         let mut networked = write.clone();
@@ -1555,10 +1596,13 @@ esac
             snapshot.decide(&GuardInput {
                 principal: &principal,
                 tool: "write",
+                origin: Origin::Core,
                 class: ExecClass::FsWrite,
                 args: &args,
                 preset: None,
                 approval: None,
+                workspace: Path::new("/"),
+                sandbox_available: true,
             })
         };
         assert_eq!(decide(json!({})).decision, ToolDecision::Allow);
@@ -1581,10 +1625,13 @@ esac
             snapshot.decide(&GuardInput {
                 principal: &child,
                 tool: "write",
+                origin: Origin::Core,
                 class: ExecClass::FsWrite,
                 args: &args,
                 preset: None,
                 approval: None,
+                workspace: Path::new("/"),
+                sandbox_available: true,
             })
         };
         assert_eq!(

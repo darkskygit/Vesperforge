@@ -253,19 +253,11 @@ pub fn build_session_details(state: &ClientState, workspace: &str) -> Vec<Detail
         ws.push(row("Workspace", workspace.to_owned()));
     }
     if let Some(p) = &state.permissions {
-        ws.push(row(
-            "Approval",
-            match p.mode {
-                crate::state::PermissionMode::Plan => "Plan".to_owned(),
-                crate::state::PermissionMode::Ask => "Ask".to_owned(),
-                crate::state::PermissionMode::FullAccess => "Full access".to_owned(),
-            },
-        ));
-        ws.push(row("Sandbox", sandbox_label(p.sandbox).to_owned()));
-        ws.push(row(
-            "Network",
-            if p.allow_network { "Allowed" } else { "Blocked" }.to_owned(),
-        ));
+        ws.push(row("Approval", crate::state::permission_label(p.mode).to_owned()));
+        let (sandbox, network) = p.effective_boundary();
+        let sandbox = if p.sandbox_available { sandbox_label(sandbox) } else { "Unavailable" };
+        ws.push(row("Sandbox", sandbox.to_owned()));
+        ws.push(row("Network", if network { "Allowed" } else { "Blocked" }.to_owned()));
     }
     if state.safe_mode {
         ws.push(row("Mode", "Safe mode".to_owned()));

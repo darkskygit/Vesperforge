@@ -1529,6 +1529,7 @@ fn render_deck_states_showcase(
             }),
             show_model_controls: true,
             permission_label: "Ask".to_owned(),
+            permission_mode: Some(crate::state::PermissionMode::Ask),
             has_session_rules: false,
             context_fraction: if is_loading { 0.0 } else { 0.31 },
             handoff_fraction: 0.60,

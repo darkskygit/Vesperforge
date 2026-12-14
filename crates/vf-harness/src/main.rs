@@ -23,7 +23,7 @@ serve and acp options:
   --base-url URL            model endpoint (default http://127.0.0.1:8080/v1)
   --model NAME              model ID (optional, repeat for pinned selectable IDs)
   --protocol NAME           responses, chat, anthropic or gemini (default responses)
-  --permission-mode MODE    plan, ask or full-access (default ask)
+  --permission-mode MODE    plan, ask, sandbox-auto or full-access (default sandbox-auto)
   --streams N               model steps of team runs that run at once, shared fairly between
                             teams (default unbounded, for a backend that batches concurrent
                             streams)
@@ -168,7 +168,7 @@ impl Args {
         let mut base_url = None;
         let mut models = Vec::new();
         let mut protocol = "responses".to_owned();
-        let mut permission = PermissionMode::Ask;
+        let mut permission = PermissionMode::SandboxAuto;
         let mut streams = None;
         let mut iter = args.into_iter();
         while let Some(flag) = iter.next() {

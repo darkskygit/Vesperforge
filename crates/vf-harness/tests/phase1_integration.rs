@@ -101,9 +101,7 @@ impl Harness {
             origin: Origin::Core,
             plugin_id: "core.guard".into(),
             order: 0,
-            item: Item::Guard(Arc::new(CoreGuard {
-                mode: PermissionMode::FullAccess,
-            })),
+            item: Item::Guard(Arc::new(CoreGuard::new(PermissionMode::FullAccess))),
         });
         let registry = Arc::new(Registry::new(items));
         let trust = Arc::new(TrustStore::json_file(data.path().join("trust.json")).unwrap());

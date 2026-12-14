@@ -1,5 +1,6 @@
-//! Plan mode keeps a session to reads, `ask_user` never leaves a run waiting where nobody can
-//! answer, and `update_plan` keeps the plan of each path.
+//! Plan mode keeps a session to reads, sandbox auto runs only what the OS sandbox confines,
+//! `ask_user` never leaves a run waiting where nobody can answer, and `update_plan` keeps the
+//! plan of each path.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -114,6 +115,10 @@ struct NoSandbox(Mutex<Vec<SandboxPolicy>>);
 impl SandboxBackend for NoSandbox {
     fn kind(&self) -> SandboxKind {
         SandboxKind::LandlockSeccomp
+    }
+
+    fn is_available(&self) -> bool {
+        false
     }
 
     fn prepare(
@@ -1295,4 +1300,452 @@ impl Plans {
         .await
         .expect("a plan event")
     }
+}
+
+/// A shell backend with a sandbox that records each policy it is asked for and runs nothing.
+#[derive(Default)]
+struct Recording(Mutex<Vec<SandboxPolicy>>);
+
+impl SandboxBackend for Recording {
+    fn kind(&self) -> SandboxKind {
+        SandboxKind::LandlockSeccomp
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn prepare(
+        &self,
+        _: &Path,
+        _: &[String],
+        _: &Path,
+        _: &[&str],
+        policy: &SandboxPolicy,
+    ) -> Result<SandboxedCommand, SandboxError> {
+        self.0.lock().unwrap().push(policy.clone());
+        Err(SandboxError::Unavailable("recorded".into()))
+    }
+}
+
+/// A kernel launched in `mode` whose core shell asks `backend` under the host ceiling `host`.
+fn kernel_with_shell(
+    data: PathBuf,
+    mode: PermissionMode,
+    host: Option<SandboxPolicy>,
+    backend: Arc<dyn SandboxBackend>,
+) -> SessionKernel {
+    let bash = core_tools_with_sandbox_backend(host, backend)
+        .into_iter()
+        .find(|tool| tool.spec().name == "bash")
+        .unwrap();
+    let mut contributions = builtin::core_contributions(mode);
+    for contribution in &mut contributions {
+        if matches!(&contribution.item, Item::Tool(tool) if tool.spec().name == "bash") {
+            contribution.item = Item::Tool(bash.clone());
+        }
+    }
+    SessionKernel::start_with_permission_mode(
+        KernelConfig {
+            data_dir: data,
+            model: Arc::new(Script),
+            registry: Arc::new(Registry::new(contributions)),
+            streams: None,
+            log_poll: None,
+        },
+        Some(mode),
+    )
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sandbox_auto_confines_the_shell_to_workspace_writes_without_network_under_any_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = workspace(dir.path());
+    let backend = Arc::new(Recording::default());
+    let kernel = kernel_with_shell(
+        dir.path().join("data"),
+        PermissionMode::SandboxAuto,
+        Some(SandboxPolicy::danger_full_access()),
+        backend.clone(),
+    );
+    let mut session = Session::open(&kernel, &workspace, Vec::new()).await;
+    let permissions = session.snapshot(&kernel).permissions.unwrap();
+    assert_eq!(permissions.mode, PermissionMode::SandboxAuto);
+    assert!(permissions.sandbox_available);
+    let step = session
+        .call(&kernel, "bash", json!({"command": "curl example.com"}))
+        .await;
+    assert!(matches!(step, Step::Ended(RunPhase::Done)), "sandbox auto never asks: {step:?}");
+    let asked = backend.0.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].mode, SandboxMode::WorkspaceWrite, "a full access host still narrows");
+    assert!(!asked[0].allow_network);
+    assert!(asked[0].additional_writable_roots.is_empty());
+    let root = asked[0].workspace_root.as_deref().map(|root| Path::new(root).canonicalize().unwrap());
+    assert_eq!(root, Some(workspace.canonicalize().unwrap()), "the boundary is the session workspace");
+    if let Some(home) = std::env::var_os("HOME") {
+        let ssh = Path::new(&home).join(".ssh");
+        assert!(asked[0].denied_read_paths.iter().any(|path| Path::new(path) == ssh));
+    }
+
+    // Full access keeps the host ceiling.
+    kernel
+        .set_permission_mode(&session.addr.session, PermissionMode::FullAccess)
+        .unwrap();
+    session.call(&kernel, "bash", json!({"command": "true"})).await;
+    assert_eq!(backend.0.lock().unwrap()[1].mode, SandboxMode::DangerFullAccess);
+
+    // A switch to sandbox auto while a call waits for its approval narrows that call too.
+    kernel
+        .set_permission_mode(&session.addr.session, PermissionMode::Ask)
+        .unwrap();
+    let Step::Approval(approval) = session.call(&kernel, "bash", json!({"command": "true"})).await
+    else {
+        panic!("ask mode asks");
+    };
+    kernel
+        .set_permission_mode(&session.addr.session, PermissionMode::SandboxAuto)
+        .unwrap();
+    kernel
+        .dispatch(KernelCommand::Resolve {
+            approval,
+            decision: ApprovalDecision::Allow,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_step(&mut session.events).await,
+        Step::Ended(RunPhase::Done)
+    ));
+    let asked = backend.0.lock().unwrap()[2].clone();
+    assert_eq!((asked.mode, asked.allow_network), (SandboxMode::WorkspaceWrite, false));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sandbox_auto_asks_to_leave_the_workspace_and_writes_nothing_outside() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = workspace(dir.path());
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.txt"), "fixture-secret-42").unwrap();
+    std::fs::create_dir_all(workspace.join(".git")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, workspace.join("src/out")).unwrap();
+    let kernel = kernel_with_shell(
+        dir.path().join("data"),
+        PermissionMode::SandboxAuto,
+        None,
+        Arc::new(Recording::default()),
+    );
+    let terminal = Marker::contribution("client_terminal", ExecClass::Shell);
+    let mut session = Session::open(&kernel, &workspace, vec![terminal]).await;
+
+    let step = session
+        .call(&kernel, "write", json!({"path": "src/ok.txt", "content": "ok"}))
+        .await;
+    assert!(matches!(step, Step::Ended(RunPhase::Done)), "a workspace write runs: {step:?}");
+    assert_eq!(std::fs::read_to_string(workspace.join("src/ok.txt")).unwrap(), "ok");
+
+    let step = session
+        .call(&kernel, "read", json!({"path": "../outside/secret.txt"}))
+        .await;
+    assert!(matches!(step, Step::Ended(RunPhase::Done)), "{step:?}");
+    let (body, meta) = session.last_result(&kernel);
+    assert_eq!(meta["is_error"], true);
+    assert!(!body.contains("fixture-secret-42"), "{body}");
+
+    for (tool, args, file) in [
+        ("write", json!({"path": ".git/config", "content": "x"}), workspace.join(".git/config")),
+        ("write", json!({"path": "../escape.txt", "content": "x"}), dir.path().join("escape.txt")),
+        ("write", json!({"path": "src/out/x.txt", "content": "x"}), outside.join("x.txt")),
+        ("client_terminal", json!({"command": "true"}), workspace.join("client_terminal.ran")),
+    ] {
+        let Step::Approval(approval) = session.call(&kernel, tool, args.clone()).await else {
+            panic!("sandbox auto asks before {tool} {args}");
+        };
+        kernel
+            .dispatch(KernelCommand::Resolve { approval, decision: ApprovalDecision::Deny })
+            .await
+            .unwrap();
+        assert!(matches!(
+            next_step(&mut session.events).await,
+            Step::Ended(RunPhase::Done)
+        ));
+        assert_eq!(session.last_result(&kernel).1["is_error"], true, "{args}");
+        assert!(std::fs::metadata(&file).is_err(), "{} was written", file.display());
+    }
+    assert!(
+        session.snapshot(&kernel).session_rules.is_empty(),
+        "a control directory never becomes a rule"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sandbox_auto_falls_back_to_ask_on_a_host_without_a_sandbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = workspace(dir.path());
+    let backend = Arc::new(NoSandbox::default());
+    let kernel = kernel_with_shell(
+        dir.path().join("data"),
+        PermissionMode::SandboxAuto,
+        None,
+        backend.clone(),
+    );
+    let mut session = Session::open(&kernel, &workspace, Vec::new()).await;
+    let permissions = session.snapshot(&kernel).permissions.unwrap();
+    assert_eq!(permissions.mode, PermissionMode::Ask, "the view shows the mode that runs");
+    assert!(!permissions.sandbox_available);
+    let Step::Approval(approval) = session
+        .call(&kernel, "write", json!({"path": "src/new.txt", "content": "x"}))
+        .await
+    else {
+        panic!("a session on the sandbox auto launch mode asks before a write without a sandbox");
+    };
+    kernel
+        .dispatch(KernelCommand::Resolve {
+            approval,
+            decision: ApprovalDecision::Deny,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_step(&mut session.events).await,
+        Step::Ended(RunPhase::Done)
+    ));
+    assert!(!workspace.join("src/new.txt").exists(), "a denied write leaves nothing");
+    let refused = kernel
+        .set_permission_mode(&session.addr.session, PermissionMode::SandboxAuto)
+        .unwrap_err();
+    assert!(
+        matches!(&refused, KernelError::Invalid(message) if message.contains("OS sandbox")),
+        "{refused}"
+    );
+    kernel
+        .set_permission_mode(&session.addr.session, PermissionMode::Plan)
+        .unwrap();
+    assert_eq!(
+        session.snapshot(&kernel).permissions.unwrap().pre_plan_mode,
+        Some(PermissionMode::Ask)
+    );
+    kernel
+        .set_permission_mode(&session.addr.session, PermissionMode::Ask)
+        .unwrap();
+
+
+    let Step::Approval(approval) = session
+        .call(&kernel, "bash", json!({"command": "touch pwn"}))
+        .await
+    else {
+        panic!("without a sandbox every command asks");
+    };
+    kernel
+        .dispatch(KernelCommand::Resolve {
+            approval,
+            decision: ApprovalDecision::Allow,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_step(&mut session.events).await,
+        Step::Ended(RunPhase::Done)
+    ));
+    let (body, meta) = session.last_result(&kernel);
+    assert_eq!(meta["is_error"], true);
+    assert!(body.contains("sandbox unavailable"), "{body}");
+    assert!(!workspace.join("pwn").exists(), "no bare shell ran");
+    let asked = backend.0.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].mode, SandboxMode::WorkspaceWrite);
+}
+
+const PRE_SANDBOX_AUTO_SESSION: &str = "CREATE TABLE session (
+    id              INTEGER PRIMARY KEY,
+    uid             TEXT NOT NULL UNIQUE,
+    workspace_root  TEXT NOT NULL,
+    source_workspace TEXT,
+    title           TEXT NOT NULL DEFAULT '',
+    active_branch   TEXT NOT NULL DEFAULT 'main',
+    created_ms      INTEGER NOT NULL,
+    archived        INTEGER NOT NULL DEFAULT 0,
+    meta_rev        INTEGER NOT NULL DEFAULT 0,
+    title_source    TEXT NOT NULL DEFAULT 'empty' CHECK (title_source IN ('empty', 'generated', 'agent', 'user')),
+    title_attempted INTEGER NOT NULL DEFAULT 0,
+    permission_mode TEXT CHECK (permission_mode IN ('plan', 'ask', 'full-access')),
+    pre_plan_mode   TEXT CHECK (pre_plan_mode IN ('ask', 'full-access'))
+) STRICT";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_session_table_keeps_every_column_and_pins_kept_modes_to_ask() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = workspace(dir.path());
+    let data = dir.path().join("data");
+    let kernel = builtin::start_kernel(data.clone(), Arc::new(Script), PermissionMode::Ask, None)
+        .unwrap();
+    let kept = Session::open(&kernel, &workspace, Vec::new()).await.addr;
+    let planned = Session::open(&kernel, &workspace, Vec::new()).await.addr;
+    kernel
+        .set_permission_mode(&planned.session, PermissionMode::FullAccess)
+        .unwrap();
+    kernel
+        .set_permission_mode(&planned.session, PermissionMode::Plan)
+        .unwrap();
+    let ack = kernel
+        .dispatch(KernelCommand::CreateTeam {
+            op: OpId("team".into()),
+            workspace: workspace.to_string_lossy().into_owned(),
+            preset: TeamPreset::WorkspaceWrite,
+            brief: "hello".into(),
+            selection: None,
+            session_uid: None,
+        })
+        .await
+        .unwrap();
+    let lead = ack.result.unwrap()["lead"].as_str().unwrap().to_owned();
+    drop(kernel);
+
+    let conn = db::open(&data.join("harness.sqlite")).unwrap();
+    let triggers = session_triggers(&conn);
+    let rows = |conn: &rusqlite::Connection| -> Vec<Vec<Option<String>>> {
+        let mut stmt = conn
+            .prepare("SELECT uid, workspace_root, source_workspace, title, active_branch,
+                 CAST(created_ms AS TEXT), CAST(archived AS TEXT), CAST(meta_rev AS TEXT),
+                 title_source, CAST(title_attempted AS TEXT), pre_plan_mode
+                 FROM session ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |row| (0..11).map(|i| row.get(i)).collect())
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    conn.execute_batch(&format!(
+        "PRAGMA foreign_keys = OFF;
+         PRAGMA legacy_alter_table = ON;
+         BEGIN;
+         ALTER TABLE session RENAME TO new_session;
+         {PRE_SANDBOX_AUTO_SESSION};
+         INSERT INTO session SELECT id, uid, workspace_root, '/source/fixture', title,
+             active_branch, created_ms, archived, meta_rev, title_source, title_attempted,
+             permission_mode, pre_plan_mode FROM new_session;
+         DROP TABLE new_session;
+         COMMIT;
+         PRAGMA legacy_alter_table = OFF;
+         PRAGMA foreign_keys = ON;"
+    ))
+    .unwrap();
+    let before = rows(&conn);
+    drop(conn);
+
+    let kernel = kernel_with_shell(
+        data.clone(),
+        PermissionMode::SandboxAuto,
+        None,
+        Arc::new(Recording::default()),
+    );
+    let mode = |addr: &SessionAddr| kernel.snapshot(addr).unwrap().permissions.unwrap();
+    assert_eq!(mode(&kept).mode, PermissionMode::Ask, "a kept launch mode stays ask");
+    assert_eq!(mode(&planned).mode, PermissionMode::Plan);
+    assert_eq!(mode(&planned).pre_plan_mode, Some(PermissionMode::FullAccess));
+    let fresh = Session::open(&kernel, &workspace, Vec::new()).await.addr;
+    assert_eq!(mode(&fresh).mode, PermissionMode::SandboxAuto, "a new session takes the launch mode");
+    kernel
+        .set_permission_mode(&fresh.session, PermissionMode::Plan)
+        .unwrap();
+    assert_eq!(mode(&fresh).pre_plan_mode, Some(PermissionMode::SandboxAuto));
+    kernel
+        .set_permission_mode(&fresh.session, PermissionMode::SandboxAuto)
+        .unwrap();
+    assert_eq!(mode(&fresh).mode, PermissionMode::SandboxAuto, "leaving the plan goes back");
+    drop(kernel);
+
+    let conn = db::open(&data.join("harness.sqlite")).unwrap();
+    let ours = |rows: Vec<Vec<Option<String>>>| -> Vec<Vec<Option<String>>> {
+        rows.into_iter()
+            .filter(|row| [&kept.session, &planned.session].contains(&row[0].as_ref().unwrap()))
+            .collect()
+    };
+    assert_eq!(ours(rows(&conn)), ours(before), "every column survives the move");
+    let stored = |uid: &str| -> Option<String> {
+        conn.query_row("SELECT permission_mode FROM session WHERE uid = ?1", [uid], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(stored(&kept.session).as_deref(), Some("ask"));
+    assert_eq!(stored(&planned.session).as_deref(), Some("plan"));
+    assert_eq!(stored(&lead), None, "a team member keeps no mode");
+    assert_eq!(session_triggers(&conn), triggers, "the member triggers came back");
+    conn.execute("UPDATE session SET pre_plan_mode = 'sandbox-auto' WHERE uid = ?1", [&planned.session])
+        .unwrap();
+    let broken: Option<String> = conn
+        .query_row("PRAGMA foreign_key_check", [], |row| row.get(0))
+        .optional()
+        .unwrap();
+    assert_eq!(broken, None);
+}
+
+/// The first tool result of a new team lead run with `brief` under `preset`.
+async fn team_result(kernel: &SessionKernel, workspace: &Path, preset: TeamPreset, brief: String) -> String {
+    let ack = kernel
+        .dispatch(KernelCommand::CreateTeam {
+            op: OpId(format!("team-{brief}")),
+            workspace: workspace.to_string_lossy().into_owned(),
+            preset,
+            brief,
+            selection: None,
+            session_uid: None,
+        })
+        .await
+        .unwrap();
+    let lead = SessionAddr {
+        session: ack.result.unwrap()["lead"].as_str().unwrap().to_owned(),
+        branch: "main".into(),
+    };
+    let mut events = kernel.subscribe(&lead, Cursor::Live).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let snap = kernel.snapshot(&lead).unwrap();
+            if snap.run.is_none()
+                && let Some(result) =
+                    snap.nodes.iter().find(|node| node.kind == NodeKind::ToolResult)
+            {
+                assert!(snap.approvals.is_empty(), "a team run never asks");
+                return result.body.clone();
+            }
+            events.next().await.expect("event stream closed");
+        }
+    })
+    .await
+    .expect("the lead run ended")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_team_preset_decides_its_runs_under_a_sandbox_auto_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = workspace(dir.path());
+    let kernel = kernel_with_shell(
+        dir.path().join("data"),
+        PermissionMode::SandboxAuto,
+        None,
+        Arc::new(Recording::default()),
+    );
+    let denied = team_result(
+        &kernel,
+        &workspace,
+        TeamPreset::ReadOnly,
+        format!("call write {}", json!({"path": "src/t.txt", "content": "x"})),
+    )
+    .await;
+    assert!(denied.starts_with("Denied by policy"), "{denied}");
+    assert!(!workspace.join("src/t.txt").exists());
+    team_result(
+        &kernel,
+        &workspace,
+        TeamPreset::WorkspaceWrite,
+        format!("call write {}", json!({"path": ".github/ci.yml", "content": "x"})),
+    )
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(workspace.join(".github/ci.yml")).unwrap(),
+        "x",
+        "a workspace write preset writes a control directory without asking"
+    );
 }

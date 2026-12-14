@@ -669,6 +669,10 @@ esac
             SandboxKind::Container
         }
 
+        fn is_available(&self) -> bool {
+            true
+        }
+
         fn prepare(
             &self,
             program: &Path,
@@ -713,6 +717,10 @@ esac
     impl SandboxBackend for MismatchedPolicy {
         fn kind(&self) -> SandboxKind {
             self.0.kind()
+        }
+
+        fn is_available(&self) -> bool {
+            self.0.is_available()
         }
 
         fn prepare(

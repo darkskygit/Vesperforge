@@ -381,6 +381,13 @@ pub struct PermissionsView {
     /// The mode the session had before it entered plan mode, which leaving the plan restores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_plan_mode: Option<PermissionMode>,
+    /// Whether an OS sandbox confines commands on this host, which sandbox auto needs.
+    #[serde(default = "sandbox_available_default")]
+    pub sandbox_available: bool,
+}
+
+fn sandbox_available_default() -> bool {
+    true
 }
 
 /// Read-only team membership metadata attached when a session belongs to a team.
@@ -3876,6 +3883,7 @@ impl SessionKernel {
                 allow_full_access: self.allows_full_team(workspace_path),
                 has_wider_project_guards,
                 pre_plan_mode: pre_plan_mode.filter(|_| mode == PermissionMode::Plan),
+                sandbox_available: self.inner.registry.core_sandbox_available(),
             });
         }
         for node in &mut snapshot.nodes {

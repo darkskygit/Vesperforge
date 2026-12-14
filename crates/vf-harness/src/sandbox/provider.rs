@@ -62,6 +62,11 @@ impl SandboxBackend for ProviderBackend {
         self.kind
     }
 
+    /// A configured runner confines each command it launches.
+    fn is_available(&self) -> bool {
+        true
+    }
+
     fn prepare(
         &self,
         program: &Path,

@@ -90,6 +90,13 @@ impl super::SandboxBackend for LandlockBackend {
         super::SandboxKind::LandlockSeccomp
     }
 
+    /// Landlock ABI 3 is the first that stops truncation outside writable roots. The kernel
+    /// does not change under a running process, so one probe answers for its life.
+    fn is_available(&self) -> bool {
+        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *AVAILABLE.get_or_init(|| probe_landlock_abi().is_ok_and(|abi| abi >= 3))
+    }
+
     fn prepare(
         &self,
         program: &std::path::Path,

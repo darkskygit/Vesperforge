@@ -77,17 +77,10 @@ pub(crate) fn build_deck_vm(
             0.60
         }
     });
-    let perm_label = if let Some(preset) = preset {
-        preset.label().to_owned()
-    } else {
-        app.state.permissions.as_ref().map_or_else(
-            || "Ask".to_owned(),
-            |p| match p.mode {
-                crate::state::PermissionMode::Plan => "Plan".to_owned(),
-                crate::state::PermissionMode::Ask => "Ask".to_owned(),
-                crate::state::PermissionMode::FullAccess => "Full access".to_owned(),
-            },
-        )
+    let permission_mode = preset.is_none().then(|| app.state.permissions.as_ref().map(|p| p.mode)).flatten();
+    let perm_label = match preset {
+        Some(preset) => preset.label().to_owned(),
+        None => crate::state::permission_label(permission_mode.unwrap_or(crate::state::PermissionMode::Ask)).to_owned(),
     };
     let in_plan = !is_team
         && app
@@ -170,6 +163,7 @@ pub(crate) fn build_deck_vm(
         model_residency: deck_residency(app),
         show_model_controls,
         permission_label: perm_label,
+        permission_mode,
         has_session_rules: !app.state.session_rules.is_empty(),
         context_fraction: ctx_frac,
         handoff_fraction: handoff_frac,
@@ -358,6 +352,7 @@ pub(crate) fn build_deck_menu(app: &VfWebApp, is_team: bool, is_launchpad: bool)
         detail,
         checked,
         action: action.map(|(a, p)| (a.to_owned(), p.to_owned())),
+        disabled: false,
     };
     if is_team && app.recipient_menu_open {
         let chips = app.team.as_ref().map(|t| t.recipient_chips()).unwrap_or_default();
@@ -397,34 +392,42 @@ pub(crate) fn build_deck_menu(app: &VfWebApp, is_team: bool, is_launchpad: bool)
             }
             return Some(DeckMenu { kind: DeckMenuKind::Permission, items, session_rules: Vec::new() });
         }
+        use crate::state::PermissionMode;
         let perms = app.state.permissions.as_ref();
-        let mode = perms.map_or(crate::state::PermissionMode::Ask, |p| p.mode);
-        let is_plan = !is_team && mode == crate::state::PermissionMode::Plan;
-        let is_ask = mode == crate::state::PermissionMode::Ask;
-        let is_full = mode == crate::state::PermissionMode::FullAccess;
-        // A host without the approval guard reports no permissions and has nothing to switch.
-        let switch = |target: &'static str, current: bool| {
-            Some(if current { ("composer:permission_current", "") } else { ("composer:set_permission", target) })
-                .filter(|_| perms.is_some())
-        };
-        let mut items = Vec::with_capacity(4);
-        if !is_team {
-            items.push(item("Plan", None, is_plan, switch("plan", is_plan)));
+        let mode = perms.map_or(PermissionMode::Ask, |p| p.mode);
+        let mut items = Vec::with_capacity(6);
+        for (choice, detail) in [
+            (PermissionMode::Plan, "Plans without changing files"),
+            (PermissionMode::Ask, "Asks before commands and edits"),
+            (PermissionMode::SandboxAuto, "Asks only to leave the sandbox"),
+            (PermissionMode::FullAccess, "Runs without asking"),
+        ] {
+            if is_team && matches!(choice, PermissionMode::Plan | PermissionMode::SandboxAuto) {
+                continue;
+            }
+            let current = mode == choice;
+            // A host without the approval guard reports no permissions and has nothing to switch.
+            let action = Some(if current { ("composer:permission_current", "") } else { ("composer:set_permission", choice.as_str()) })
+                .filter(|_| perms.is_some());
+            let mut row = item(crate::state::permission_label(choice), Some(detail.to_owned()), current, action);
+            // Sandbox auto needs an OS sandbox, which this host lacks.
+            if choice == PermissionMode::SandboxAuto && perms.is_some_and(|p| !p.sandbox_available) {
+                row.detail = Some("No sandbox on this platform".to_owned());
+                row.action = None;
+                row.disabled = true;
+            }
+            items.push(row);
         }
-        items.push(item("Ask", None, is_ask, switch("ask", is_ask)));
-        items.push(item("Full access", None, is_full, switch("full-access", is_full)));
         if let Some(p) = perms {
-            let sandbox = if is_plan {
-                "read only"
-            } else {
-                match p.sandbox {
-                    vf_harness_proto::ext::SandboxMode::ReadOnly => "read only",
-                    vf_harness_proto::ext::SandboxMode::WorkspaceWrite => "workspace write",
-                    vf_harness_proto::ext::SandboxMode::DangerFullAccess => "none",
-                }
+            let (sandbox, network) = p.effective_boundary();
+            let sandbox = match sandbox {
+                vf_harness_proto::ext::SandboxMode::ReadOnly => "read only",
+                vf_harness_proto::ext::SandboxMode::WorkspaceWrite => "workspace write",
+                vf_harness_proto::ext::SandboxMode::DangerFullAccess => "none",
             };
-            let network = if is_plan || !p.allow_network { "network off" } else { "network on" };
-            items.push(item("Sandbox", Some(format!("{sandbox}, {network}")), false, None));
+            let network = if network { "network on" } else { "network off" };
+            let fact = if p.sandbox_available { format!("{sandbox}, {network}") } else { "unavailable".to_owned() };
+            items.push(item("Sandbox", Some(fact), false, None));
         }
         return Some(DeckMenu {
             kind: DeckMenuKind::Permission,

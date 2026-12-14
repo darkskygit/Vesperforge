@@ -232,9 +232,7 @@ async fn approved_print(host: PluginHost) -> Node {
         origin: Origin::Core,
         plugin_id: "core.guard".into(),
         order: 0,
-        item: Item::Guard(Arc::new(CoreGuard {
-            mode: PermissionMode::Ask,
-        })),
+        item: Item::Guard(Arc::new(CoreGuard::new(PermissionMode::Ask))),
     }]));
     let kernel = SessionKernel::start_with_plugin_host(
         KernelConfig {

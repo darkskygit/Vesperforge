@@ -1709,11 +1709,7 @@ impl VfWebApp {
             }
             "composer:set_permission" => {
                 self.permission_menu_open = false;
-                let mode = match payload {
-                    "plan" => crate::state::PermissionMode::Plan,
-                    "full-access" => crate::state::PermissionMode::FullAccess,
-                    _ => crate::state::PermissionMode::Ask,
-                };
+                let mode = crate::state::PermissionMode::parse(payload).unwrap_or(crate::state::PermissionMode::Ask);
                 self.set_permission_mode_optimistic(mode, intents);
             }
             "plan:implement" => {

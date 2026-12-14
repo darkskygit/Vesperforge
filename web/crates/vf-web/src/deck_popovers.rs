@@ -242,7 +242,8 @@ pub(crate) fn render_deck_menu(
 ) {
     let ui_tm = TypeRole::Ui.metrics();
     let meta_tm = TypeRole::Meta.metrics();
-    let row_h = 30.0;
+    // A narrow screen is a touch screen, so each row is a finger tall.
+    let row_h = if scene.viewport_width() < crate::tokens::NARROW_BREAKPOINT { 44.0 } else { 30.0 };
     let widest = menu
         .items
         .iter()
@@ -284,7 +285,7 @@ pub(crate) fn render_deck_menu(
                 scene.fill_rect(row, pal.hover.faded(motion.hover), 6.0);
             }
             scene.mark_hit_styled(&id);
-        } else if i > 0 {
+        } else if i > 0 && !item.disabled {
             // A read-only fact sits under a rule, apart from the choices above it.
             scene.fill_rect(Rect::new(row.x + 8.0, row.y, row.w - 16.0, 1.0), pal.line, 0.0);
         }
@@ -304,7 +305,9 @@ pub(crate) fn render_deck_menu(
         scene.text(label_x, cy - ui_tm.line_height * 0.5, &item.label, fg, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, label_w);
         if let Some(detail) = &item.detail {
             let dx = row.x + 32.0 + measurer.measure_width(&item.label, ui_tm.size, false) + 12.0;
-            scene.text(dx, cy - meta_tm.line_height * 0.5, detail, pal.fg3, meta_tm.size, meta_tm.line_height, false, FontWeight::Regular, false, Some((row.right() - 8.0 - dx).max(20.0)));
+            // A choice explains itself in a sentence to read. A fact under the rule stays quiet.
+            let detail_fg = if item.action.is_some() || item.disabled { pal.fg2 } else { pal.fg3 };
+            scene.text(dx, cy - meta_tm.line_height * 0.5, detail, detail_fg, meta_tm.size, meta_tm.line_height, false, FontWeight::Regular, false, Some((row.right() - 8.0 - dx).max(20.0)));
         }
         if let Some((action, payload)) = &item.action {
             hit(scene, row, action, payload.clone());

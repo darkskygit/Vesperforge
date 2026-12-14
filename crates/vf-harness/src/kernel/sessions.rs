@@ -1200,13 +1200,26 @@ impl SessionKernel {
         Ok(summary)
     }
 
-    /// The approval mode a person chose for a session. `None` keeps the launch mode.
+    /// The approval mode that decides the calls of a session: the one a person chose, else the
+    /// launch mode, with sandbox auto read as ask on a host without an OS sandbox. `None` on a
+    /// host without approval modes.
     pub(crate) fn approval_mode(&self, session: i64) -> Result<Option<PermissionMode>, KernelError> {
         Ok(self.approval_modes(session)?.0)
     }
 
-    /// The approval mode a person chose for a session and the mode it had before it entered
-    /// plan mode.
+    /// `mode` as this host runs it. Without an OS sandbox nothing confines a call that sandbox
+    /// auto would let run, so it asks as `Ask` does.
+    pub(crate) fn honest_mode(&self, mode: PermissionMode) -> PermissionMode {
+        match mode {
+            PermissionMode::SandboxAuto if !self.inner.registry.core_sandbox_available() => {
+                PermissionMode::Ask
+            }
+            mode => mode,
+        }
+    }
+
+    /// The approval mode that decides the calls of a session, as `approval_mode`, and the mode
+    /// it had before it entered plan mode.
     pub(crate) fn approval_modes(
         &self,
         session: i64,
@@ -1218,9 +1231,14 @@ impl SessionKernel {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?)
         })?;
+        let honest = |mode: Option<PermissionMode>| mode.map(|mode| self.honest_mode(mode));
         Ok((
-            mode.as_deref().and_then(PermissionMode::parse),
-            before.as_deref().and_then(PermissionMode::parse),
+            honest(
+                mode.as_deref()
+                    .and_then(PermissionMode::parse)
+                    .or(self.inner.permission_mode),
+            ),
+            honest(before.as_deref().and_then(PermissionMode::parse)),
         ))
     }
 
@@ -1239,6 +1257,11 @@ impl SessionKernel {
                 "this host has no approval modes to switch".into(),
             ));
         };
+        if self.honest_mode(mode) != mode {
+            return Err(KernelError::Invalid(
+                "sandbox auto needs an OS sandbox and this host has none".into(),
+            ));
+        }
         let envs = self.write(|tx| {
             let session = super::tree::session(tx, uid)?;
             let (stored, before): (Option<String>, Option<String>) = tx.query_row(
@@ -1246,10 +1269,12 @@ impl SessionKernel {
                 [session.id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            let current = stored
-                .as_deref()
-                .and_then(PermissionMode::parse)
-                .unwrap_or(launch);
+            let current = self.honest_mode(
+                stored
+                    .as_deref()
+                    .and_then(PermissionMode::parse)
+                    .unwrap_or(launch),
+            );
             let pre_plan = match (mode, current) {
                 (PermissionMode::Plan, PermissionMode::Plan) => {
                     before.as_deref().and_then(PermissionMode::parse)

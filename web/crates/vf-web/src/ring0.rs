@@ -156,10 +156,8 @@ fn pill_width(measurer: &dyn TextMeasurer, text: &str, icon: bool) -> f32 {
 
 fn permission_label(mode: PermissionMode, sandbox: SandboxMode) -> &'static str {
     match (mode, sandbox) {
-        (PermissionMode::Plan, _) => "Plan",
-        (PermissionMode::FullAccess, _) => "Full access",
-        (PermissionMode::Ask, SandboxMode::ReadOnly) => "Read only",
-        (PermissionMode::Ask, _) => "Ask",
+        (PermissionMode::Ask | PermissionMode::SandboxAuto, SandboxMode::ReadOnly) => "Read only",
+        (mode, _) => crate::state::permission_label(mode),
     }
 }
 
@@ -179,10 +177,11 @@ pub fn layout_host_islands(
     if state.safe_mode {
         right_items.push(IslandItem::SafeMode);
     } else if let Some(perm) = state.permissions {
+        let (sandbox, network) = perm.effective_boundary();
         right_items.push(IslandItem::Permissions {
             mode: perm.mode,
-            sandbox: perm.sandbox,
-            network: perm.allow_network,
+            sandbox,
+            network,
         });
     }
     right_items.push(IslandItem::Inspector {

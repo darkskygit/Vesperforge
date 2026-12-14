@@ -86,7 +86,7 @@ impl Harness {
             origin: Origin::Core,
             plugin_id: "core.guard".into(),
             order: 0,
-            item: Item::Guard(Arc::new(CoreGuard { mode })),
+            item: Item::Guard(Arc::new(CoreGuard::new(mode))),
         });
         let kernel = SessionKernel::start(KernelConfig {
             data_dir: data.path().into(),

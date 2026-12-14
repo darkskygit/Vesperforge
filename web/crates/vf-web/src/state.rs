@@ -578,6 +578,31 @@ pub struct PermissionsView {
     pub has_wider_project_guards: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_plan_mode: Option<PermissionMode>,
+    /// Whether the host has an OS sandbox, which `Sandbox auto` needs.
+    #[serde(default = "default_true")]
+    pub sandbox_available: bool,
+}
+
+impl PermissionsView {
+    /// The sandbox and network a call runs under in this mode. Plan reads only, and sandbox auto
+    /// writes the workspace at most, both without network, whatever the host allows.
+    pub fn effective_boundary(&self) -> (SandboxMode, bool) {
+        match self.mode {
+            PermissionMode::Plan => (SandboxMode::ReadOnly, false),
+            PermissionMode::SandboxAuto => (self.sandbox.min(SandboxMode::WorkspaceWrite), false),
+            PermissionMode::Ask | PermissionMode::FullAccess => (self.sandbox, self.allow_network),
+        }
+    }
+}
+
+/// The name a person sees for an approval mode, everywhere it shows.
+pub fn permission_label(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Plan => "Plan",
+        PermissionMode::Ask => "Ask",
+        PermissionMode::SandboxAuto => "Sandbox auto",
+        PermissionMode::FullAccess => "Full access",
+    }
 }
 
 /// Context usage carried by a path snapshot so a reload shows the same figure.

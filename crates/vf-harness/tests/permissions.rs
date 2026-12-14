@@ -52,6 +52,7 @@ async fn snapshot_reports_effective_policy() {
                 "allow_network": false,
                 "allow_full_access": false,
                 "has_wider_project_guards": false,
+                "sandbox_available": vf_harness::sandbox::default_backend().is_available(),
             })
         );
         let permissions: PermissionsView =

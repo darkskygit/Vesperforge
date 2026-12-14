@@ -54,6 +54,13 @@ const PLAN_RUN: RunPolicy = RunPolicy {
     network: false,
 };
 
+/// The boundary of a call in sandbox auto: workspace writes, no network, whatever the host
+/// allows.
+const SANDBOX_AUTO_RUN: RunPolicy = RunPolicy {
+    access: SandboxMode::WorkspaceWrite,
+    network: false,
+};
+
 /// How often a streaming draft is written to `run.draft_json` for crash recovery.
 const DRAFT_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -1390,6 +1397,7 @@ async fn run_tool(
         run: match &team {
             Some(team) => team.preset,
             None if plan => PLAN_RUN,
+            None if approval == Some(PermissionMode::SandboxAuto) => SANDBOX_AUTO_RUN,
             None => RunPolicy::HOST,
         },
     };
@@ -1486,10 +1494,13 @@ async fn run_tool(
     let mut verdict = snap.decide(&GuardInput {
         principal: &principal,
         tool: &call.name,
+        origin,
         class,
         args: &args,
         preset: team.as_ref().map(|team| team.preset),
         approval,
+        workspace: &start.workspace,
+        sandbox_available: snap.core_sandbox_available(),
     });
     // An approval a person gave for the rest of this session answers the same question again.
     // Every guard has voted already, so a deny still stands, and the sandbox still confines it.
@@ -1548,16 +1559,18 @@ async fn run_tool(
                 decision = rx => decision.unwrap_or(ApprovalDecision::Deny),
             };
             kernel.unpark(&addr, &start)?;
-            // A person may switch the session to plan mode while the call waits. Then only a
-            // core read or the core shell goes on, and the shell runs read-only.
-            if !plan
-                && team.is_none()
-                && decision != ApprovalDecision::Deny
-                && kernel
-                    .approval_mode(start.session_id)?
-                    .or(kernel.inner.permission_mode)
-                    == Some(PermissionMode::Plan)
-            {
+            // A person may switch the session while the call waits. In plan mode only a core
+            // read or the core shell goes on, and the shell runs read-only. In sandbox auto the
+            // call runs in the sandbox auto boundary like every later call.
+            let now = if !plan && team.is_none() && decision != ApprovalDecision::Deny {
+                kernel.approval_mode(start.session_id)?
+            } else {
+                None
+            };
+            if now == Some(PermissionMode::SandboxAuto) {
+                ctx.run = SANDBOX_AUTO_RUN;
+            }
+            if now == Some(PermissionMode::Plan) {
                 if origin != Origin::Core || !(class == ExecClass::Read || call.name == "bash") {
                     lock(&kernel.inner.plan_blocks).insert(call_node);
                     return kernel.commit_result(
@@ -2006,10 +2019,13 @@ async fn run_tool(
     let guard = current.decide(&GuardInput {
         principal: &principal,
         tool: &call.name,
+        origin,
         class,
         args: &args,
         preset: None,
         approval: kernel.approval_mode(start.session_id)?,
+        workspace: &start.workspace,
+        sandbox_available: current.core_sandbox_available(),
     });
     let Some(valid) = valid.filter(|_| {
         guard.decision == ToolDecision::Allow

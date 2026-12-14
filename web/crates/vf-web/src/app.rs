@@ -1077,6 +1077,7 @@ impl VfWebApp {
                 allow_full_access: true,
                 has_wider_project_guards: false,
                 pre_plan_mode: None,
+                sandbox_available: true,
             });
         }
         self.composer.usage_popover_open = self.demo.context_popover_open;
@@ -1308,6 +1309,7 @@ impl VfWebApp {
                 allow_full_access: false,
                 has_wider_project_guards: false,
                 pre_plan_mode: Some(crate::state::PermissionMode::Ask),
+                sandbox_available: true,
             });
         }
         self.ask_other_active = name == "ask-card-other";
@@ -1349,6 +1351,7 @@ impl VfWebApp {
                 allow_full_access: false,
                 has_wider_project_guards: false,
                 pre_plan_mode: None,
+                sandbox_available: true,
             });
             self.state.session_rules = vec![
                 vf_harness_proto::events::SessionRuleView {
@@ -2892,10 +2895,7 @@ impl VfWebApp {
             && perms.mode == crate::state::PermissionMode::Plan
         {
             let target = perms.pre_plan_mode.unwrap_or(crate::state::PermissionMode::Ask);
-            self.fold.plan_implement_tooltip = Some(match target {
-                crate::state::PermissionMode::FullAccess => "Switches to Full access".to_owned(),
-                _ => "Switches to Ask".to_owned(),
-            });
+            self.fold.plan_implement_tooltip = Some(format!("Switches to {}", crate::state::permission_label(target)));
         } else {
             self.fold.plan_implement_tooltip = None;
         }

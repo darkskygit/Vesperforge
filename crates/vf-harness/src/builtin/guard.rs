@@ -5,7 +5,8 @@ use vf_harness_proto::events::{SessionRuleKind, SessionRuleView};
 use vf_harness_proto::ext::{SandboxMode, SandboxPolicy};
 use vf_harness_proto::tree::ExecClass;
 
-use crate::ext::{GuardInput, ToolDecision, ToolGuard};
+use super::job_tools::{JOB_START, JOB_STOP, JOB_WAIT};
+use crate::ext::{GuardInput, Origin, ToolDecision, ToolGuard};
 
 /// Approval mode of a fine-grained session. The launch flag sets the default. A person can switch
 /// one session through the host API. A model or tool payload never can.
@@ -15,11 +16,18 @@ pub use vf_harness_proto::plan::PermissionMode;
 ///
 /// A fine-grained session votes by its own approval mode, or the launch `mode` when a person never
 /// switched it. Plan mode allows reads and the core shell, which then runs under a read-only
-/// sandbox, and denies every other side effect. A team run votes by its preset instead:
+/// sandbox, and denies every other side effect. Sandbox auto allows the core calls the OS
+/// sandbox confines and asks for the rest, and asks for every side effect without a sandbox. A team run votes by its preset instead:
 /// the run never waits for a person, so every call its sandbox can confine runs, and a file
 /// write in a read-only preset is denied as its sandbox would refuse it.
 pub struct CoreGuard {
     pub mode: PermissionMode,
+}
+
+impl CoreGuard {
+    pub fn new(mode: PermissionMode) -> Self {
+        Self { mode }
+    }
 }
 
 impl ToolGuard for CoreGuard {
@@ -34,14 +42,46 @@ impl ToolGuard for CoreGuard {
                 ToolDecision::Allow
             }
             (_, None, PermissionMode::Plan) => ToolDecision::Deny,
-            (ExecClass::Shell, None, PermissionMode::Ask)
-                if matches!(input.tool, "job_wait" | "job_stop") =>
+            (_, None, PermissionMode::SandboxAuto)
+                if input.sandbox_available && sandbox_confines(input) =>
             {
                 ToolDecision::Allow
             }
-            (_, None, PermissionMode::Ask) => ToolDecision::AskHuman,
+            (ExecClass::Shell, None, PermissionMode::Ask | PermissionMode::SandboxAuto)
+                if input.origin == Origin::Core && matches!(input.tool, JOB_WAIT | JOB_STOP) =>
+            {
+                ToolDecision::Allow
+            }
+            (_, None, PermissionMode::Ask | PermissionMode::SandboxAuto) => ToolDecision::AskHuman,
         })
     }
+}
+
+/// Whether sandbox auto runs `input` without asking: the core shell and its jobs, which the
+/// OS sandbox confines, and a core edit or write of a workspace file outside every control
+/// directory.
+fn sandbox_confines(input: &GuardInput<'_>) -> bool {
+    input.origin == Origin::Core
+        && match (input.class, input.tool) {
+            (ExecClass::Shell, "bash" | JOB_START | JOB_WAIT | JOB_STOP) => true,
+            (ExecClass::FsWrite, "edit" | "write") => {
+                let path = input.args.get("path").and_then(Value::as_str);
+                let root = input.workspace.canonicalize().ok();
+                root.zip(path)
+                    .is_some_and(|(root, path)| workspace_file(&root, path).is_some())
+            }
+            _ => false,
+        }
+}
+
+/// The real path of `raw` when it names a file under `root`, a canonical workspace, outside
+/// every control directory both as written and as resolved.
+fn workspace_file(root: &Path, raw: &str) -> Option<PathBuf> {
+    let lexical = super::tools::resolve(root, raw).ok()?;
+    let target = real_path(&lexical)?;
+    let rel = target.strip_prefix(root).ok()?;
+    (!has_control_dir(rel) && !has_control_dir(lexical.strip_prefix(root).ok()?))
+        .then_some(target)
 }
 
 /// Program and subcommand of a plain shell command, the unit a person can allow for the rest of
@@ -227,12 +267,7 @@ impl SessionGrant {
             }
             "edit" | "write" => {
                 let root = workspace.canonicalize().ok()?;
-                let lexical = super::tools::resolve(&root, args.get("path")?.as_str()?).ok()?;
-                let target = real_path(&lexical)?;
-                let rel = target.strip_prefix(&root).ok()?;
-                if has_control_dir(rel) || has_control_dir(lexical.strip_prefix(&root).ok()?) {
-                    return None;
-                }
+                let target = workspace_file(&root, args.get("path")?.as_str()?)?;
                 let dir = target.parent()?;
                 if dir == root {
                     Some(Self::File(target))
@@ -649,18 +684,21 @@ mod tests {
         let principal = Principal::root(1);
         let args = json!({});
         let vote = |launch, approval, class| {
-            CoreGuard { mode: launch }
+            CoreGuard::new(launch)
                 .decide(&GuardInput {
                     principal: &principal,
                     tool: "bash",
+                    origin: Origin::Core,
                     class,
                     args: &args,
                     preset: None,
                     approval,
+                    workspace: Path::new("/"),
+                    sandbox_available: true,
                 })
                 .unwrap()
         };
-        use PermissionMode::{Ask, FullAccess, Plan};
+        use PermissionMode::{Ask, FullAccess, Plan, SandboxAuto};
         let cases = [
             (Ask, None, ExecClass::Shell, ToolDecision::AskHuman),
             (Ask, Some(FullAccess), ExecClass::Shell, ToolDecision::Allow),
@@ -677,22 +715,98 @@ mod tests {
         for (launch, approval, class, expected) in cases {
             assert_eq!(vote(launch, approval, class), expected, "{launch:?} {approval:?} {class:?}");
         }
-        for mode in [Plan, Ask, FullAccess] {
+        for mode in [Plan, Ask, SandboxAuto, FullAccess] {
             assert_eq!(PermissionMode::parse(mode.as_str()), Some(mode));
         }
         let plan_vote = |tool| {
-            CoreGuard { mode: Plan }
+            CoreGuard::new(Plan)
                 .decide(&GuardInput {
                     principal: &principal,
                     tool,
+                    origin: Origin::Core,
                     class: ExecClass::Shell,
                     args: &args,
                     preset: None,
                     approval: None,
+                    workspace: Path::new("/"),
+                    sandbox_available: true,
                 })
                 .unwrap()
         };
         assert_eq!(plan_vote("bash"), ToolDecision::Allow);
         assert_eq!(plan_vote("shell_helper"), ToolDecision::Deny, "only the core shell runs");
+    }
+
+    #[test]
+    fn guard_sandbox_auto_allows_only_what_the_sandbox_confines() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        for dir in [".git", ".github", "src"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join(".git"), root.join("src/meta")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), root.join("src/out")).unwrap();
+        }
+        let principal = Principal::root(1);
+        let vote = |sandbox_available, origin, tool: &str, class, args: &Value| {
+            CoreGuard::new(PermissionMode::SandboxAuto)
+                .decide(&GuardInput {
+                    principal: &principal,
+                    tool,
+                    origin,
+                    class,
+                    args,
+                    preset: None,
+                    approval: None,
+                    workspace: &root,
+                    sandbox_available,
+                })
+                .unwrap()
+        };
+        use ExecClass::{FsWrite, Mcp, Plugin, Read, Shell};
+        use Origin::{Core, Project, Session, UserGlobal};
+        use ToolDecision::{Allow, AskHuman};
+        let path = |path: &str| json!({ "path": path, "content": "x" });
+        let command = json!({ "command": "cargo test" });
+        let cases = [
+            (Core, "read", Read, path("../x"), Allow),
+            (Core, "write", FsWrite, path("src/a.rs"), Allow),
+            (Core, "edit", FsWrite, path("README.md"), Allow),
+            (Core, "write", FsWrite, path("src/new_mod/b.rs"), Allow),
+            (Core, "bash", Shell, command.clone(), Allow),
+            (Core, "job_start", Shell, command.clone(), Allow),
+            (Core, "job_wait", Shell, json!({}), Allow),
+            (Core, "job_stop", Shell, json!({}), Allow),
+            (Core, "write", FsWrite, path(".git/config"), AskHuman),
+            (Core, "write", FsWrite, path(".GIT/hooks/pre-commit"), AskHuman),
+            (Core, "edit", FsWrite, path(".github/workflows/ci.yml"), AskHuman),
+            (Core, "write", FsWrite, path(".vf/plugin.toml"), AskHuman),
+            (Core, "write", FsWrite, path("src/meta/config"), AskHuman),
+            (Core, "write", FsWrite, path("../x.rs"), AskHuman),
+            (Core, "write", FsWrite, path("/etc/passwd"), AskHuman),
+            (Core, "write", FsWrite, path("src/out/x.rs"), AskHuman),
+            (Core, "write", FsWrite, json!({}), AskHuman),
+            (Core, "start_member", Plugin, json!({}), AskHuman),
+            (Project, "lint", Plugin, json!({}), AskHuman),
+            (UserGlobal, "search", Mcp, json!({}), AskHuman),
+            (Session, "client_terminal", Shell, command.clone(), AskHuman),
+            (Session, "client_write_text_file", FsWrite, path("src/a.rs"), AskHuman),
+            (Project, "bash", Shell, command.clone(), AskHuman),
+            (Project, "write", FsWrite, path("src/a.rs"), AskHuman),
+            (Project, "job_wait", Shell, json!({}), AskHuman),
+        ];
+        for (origin, tool, class, args, expected) in &cases {
+            assert_eq!(vote(true, *origin, tool, *class, args), *expected, "{origin:?} {tool} {args}");
+            // Without an OS sandbox nothing confines the call, so every side effect asks as in
+            // ask mode.
+            let ask = match (origin, *class, *tool) {
+                (_, Read, _) | (Core, Shell, "job_wait" | "job_stop") => Allow,
+                _ => AskHuman,
+            };
+            assert_eq!(vote(false, *origin, tool, *class, args), ask, "{origin:?} {tool} {args}");
+        }
     }
 }
