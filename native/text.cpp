@@ -5292,15 +5292,20 @@ void check_oqh_banks(const Weights& w, const std::unordered_set<std::string>& ba
         if (!banks.contains(bank)) {
             throw std::runtime_error("rotated bank " + bank + " is not a routed expert bank of this model");
         }
-        for (const auto& [projection, mask] : {std::pair{".gate_proj", rotation.gate},
-                                               std::pair{".up_proj", rotation.up},
-                                               std::pair{".down_proj", rotation.down}}) {
+        // DeepSeek banks name gate, up and down w1, w3 and w2.
+        const bool experts = bank.ends_with(".ffn.experts");
+        for (const auto& [projection, mask] : {std::pair{experts ? ".w1" : ".gate_proj", rotation.gate},
+                                               std::pair{experts ? ".w3" : ".up_proj", rotation.up},
+                                               std::pair{experts ? ".w2" : ".down_proj", rotation.down}}) {
             if (!mask) {
                 continue;
             }
             const auto name = bank + projection;
             if (!w.has(name + ".weight") || !w.has(name + ".scales")) {
                 throw std::runtime_error("rotated projection " + name + " is not loaded");
+            }
+            if (!w.affine(name)) {
+                throw std::runtime_error("rotated projection " + name + " is not affine");
             }
             if (w.has(name + ".fast.weight")) {
                 throw std::runtime_error("rotated projection " + name + " has a hot weight overlay");
@@ -5343,6 +5348,21 @@ void check_glm_oqh(const Model& model) {
         banks.insert(glm53::layer_name(glm53::layers) + ".mlp.switch_mlp");
     }
     check_oqh_banks(model.weights, banks);
+}
+
+// The routed banks of the DeepSeek trunk layers, and of the DSpark stages when they load.
+void check_deepseek_oqh(const dsv41::Model& deepseek) {
+    const auto& cfg = deepseek.config;
+    std::unordered_set<std::string> banks;
+    for (int layer = 0; layer < cfg.num_layers; ++layer) {
+        banks.insert(deepseek.layer_key(layer) + ".ffn.experts");
+    }
+    if (cfg.has_dspark()) {
+        for (int stage = 0; stage < cfg.dspark_num_stages; ++stage) {
+            banks.insert(deepseek.key("mtp." + std::to_string(stage)) + ".ffn.experts");
+        }
+    }
+    check_oqh_banks(deepseek.weights, banks);
 }
 
 void check_flash_mtp(Model& model) {
@@ -6468,13 +6488,14 @@ int vf_text_oqh_mask(void* model, const char* prefix, int block, int cols, const
                      size_t count, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         auto& state = *static_cast<vf::Model*>(model);
-        if (state.deepseek || state.dense_27b) {
-            throw std::runtime_error("rotated expert banks need a Flash-Next, Qwen4 MoE or GLM checkpoint");
+        if (state.dense_27b) {
+            throw std::runtime_error("rotated expert banks need a Flash-Next, Qwen4 MoE, GLM or DeepSeek checkpoint");
         }
-        if (!state.weights.oqh) {
-            state.weights.oqh = std::make_unique<vf::oqh::Topology>();
+        auto& weights = state.deepseek ? state.deepseek->weights : state.weights;
+        if (!weights.oqh) {
+            weights.oqh = std::make_unique<vf::oqh::Topology>();
         }
-        state.weights.oqh->add(prefix, block, cols, words, count);
+        weights.oqh->add(prefix, block, cols, words, count);
     });
 }
 
@@ -6816,10 +6837,13 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
                                          cfg.hidden_size + cfg.dspark_markov_rank, 1);
                 }
             }
+            if (weights.oqh) {
+                vf::check_deepseek_oqh(deepseek);
+            }
             return;
         }
         if (model.weights.oqh && model.dense_27b) {
-            throw std::runtime_error("rotated expert banks need a Flash-Next, Qwen4 MoE or GLM checkpoint");
+            throw std::runtime_error("rotated expert banks need a Flash-Next, Qwen4 MoE, GLM or DeepSeek checkpoint");
         }
         auto& weights = model.weights;
         weights.has_fast_hot_weights = std::any_of(weights.tensors.begin(), weights.tensors.end(),

@@ -360,13 +360,15 @@ inline bool moe_lut_enabled() {
 
 // Compute routed expert down outputs [W, topk, hidden] in BF16 for W = 1..6 by default
 // (set VESPERFORGE_DSV41_MOE_FUSED_BATCH=0 to restrict to W = 1), matching stock
-// gather_qmm + swiglu_clamped * sorted_w + gather_qmm bit for bit.
+// gather_qmm + swiglu_clamped * sorted_w + gather_qmm bit for bit. `x` feeds both w1 and w3
+// (rotated when the bank is), and `down` rotates the weighted activations before w2.
 inline std::optional<Array> project_routed(const Array& x,
                                            const Array& sorted_idx,
                                            const Array& sorted_w,
                                            const Weights& weights,
                                            const std::string& ep,
-                                           float swiglu_limit) {
+                                           float swiglu_limit,
+                                           const oqh::Mask* down = nullptr) {
     const auto w13_bits = check_layout(x, sorted_idx, sorted_w, weights, ep);
     if (!w13_bits) {
         return std::nullopt;
@@ -389,6 +391,9 @@ inline std::optional<Array> project_routed(const Array& x,
     auto wact = project_w13_swiglu_single(x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b,
                                           sorted_idx, sorted_w, *w13_bits, swiglu_limit,
                                           moe_lut_enabled());
+    if (down) {
+        wact = oqh::fwht(wact, *down);
+    }
     return mx::squeeze(decode_expert(weights, wact, sorted_idx, k2), 2);
 }
 

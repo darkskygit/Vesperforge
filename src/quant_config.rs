@@ -137,9 +137,9 @@ pub struct OqhConfig {
 
 impl OqhConfig {
     /// Parse `"omlx_oqh"` version 1. Only routed expert banks
-    /// (`<mlp>.switch_mlp.{gate,up,down}_proj`) with affine groups load. Any other key,
-    /// version, tensor kind or layout is an error.
-    fn parse(value: &Value) -> Result<Self, String> {
+    /// (`<mlp>.switch_mlp.{gate,up,down}_proj` or DeepSeek `<ffn>.experts.{w1,w3,w2}`) with
+    /// affine groups load. Any other key, version, tensor kind or layout is an error.
+    pub(crate) fn parse(value: &Value) -> Result<Self, String> {
         let object = value.as_object().ok_or("\"omlx_oqh\" must be an object")?;
         if let Some(key) = object.keys().find(|key| !matches!(key.as_str(), "version" | "tensors")) {
             return Err(format!("unknown \"omlx_oqh\" field {key:?}"));
@@ -192,14 +192,18 @@ impl OqhConfig {
     }
 }
 
-/// `<mlp>.switch_mlp.gate_proj`, `up_proj` or `down_proj`.
+/// `<mlp>.switch_mlp.gate_proj`, `up_proj` or `down_proj`, or DeepSeek
+/// `<ffn>.experts.w1`, `w3` or `w2` (gate, up and down).
 fn is_routed_bank_projection(prefix: &str) -> bool {
-    ["gate_proj", "up_proj", "down_proj"].iter().any(|projection| {
-        prefix
-            .strip_suffix(projection)
-            .and_then(|head| head.strip_suffix(".switch_mlp."))
-            .is_some_and(|head| !head.is_empty())
-    })
+    let bank = |bank: &str, projections: &[&str]| {
+        projections.iter().any(|projection| {
+            prefix
+                .strip_suffix(projection)
+                .and_then(|head| head.strip_suffix(bank))
+                .is_some_and(|head| !head.is_empty())
+        })
+    };
+    bank(".switch_mlp.", &["gate_proj", "up_proj", "down_proj"]) || bank(".ffn.experts.", &["w1", "w3", "w2"])
 }
 
 /// Quantization settings of one checkpoint.
@@ -775,6 +779,23 @@ mod tests {
             "quantization": {"group_size": 64, "bits": 4, gate.clone(): {"group_size": 128, "bits": 4}},
             "omlx_oqh": {"version": 1, "tensors": {gate.clone(): good}}});
         assert!(Quantization::from_config(&same).is_ok());
+    }
+
+    #[test]
+    fn oqh_accepts_deepseek_expert_banks_only() {
+        let spec = json!({"bits": 3, "block": 256, "group_size": 64});
+        for prefix in ["language_model.layers.0.ffn.experts.w1", "layers.7.ffn.experts.w3", "mtp.0.ffn.experts.w2",
+                       "language_model.mtp.1.ffn.experts.w1"] {
+            let parsed = OqhConfig::parse(&json!({"version": 1, "tensors": {prefix: spec.clone()}})).unwrap();
+            assert_eq!(parsed.tensors[prefix], OqhTensor { bits: 3, block: 256, group_size: 64 }, "{prefix}");
+        }
+        for prefix in ["layers.0.ffn.shared_experts.w1", "layers.0.ffn.experts.w4", "layers.0.attn.wq_a",
+                       ".ffn.experts.w1", "layers.0.ffn.experts.0.w1", "layers.0.ffn.engram.w1"] {
+            assert!(OqhConfig::parse(&json!({"version": 1, "tensors": {prefix: spec.clone()}})).is_err(), "{prefix}");
+        }
+        // Per-row scales (no group size, as in oQ3h) stay refused.
+        let rows = json!({"version": 1, "tensors": {"language_model.layers.0.ffn.experts.w1": {"bits": 3, "block": 256}}});
+        assert!(OqhConfig::parse(&rows).unwrap_err().contains("per-row"));
     }
 
     #[test]

@@ -715,7 +715,22 @@ inline Array moe_forward_routed(const Array& x,
     auto sorted_w = mx::take_along_axis(sel.weights, ord, -1);  // [N, topk] f32
 
     const std::string ep = ffn_prefix + ".experts";
+    // A rotated bank (`omlx_oqh`) reads its inputs in the rotated basis: w1 and w3 rotate x
+    // once before the gather, and w2 rotates the weighted BF16 activations at the same point
+    // on every path. The router and the shared experts read x.
+    const auto* rotation = weights.rotation(ep);
+    const auto rotate = [&](const std::shared_ptr<const oqh::Mask>& mask) {
+        return mask ? oqh::fwht(x, *mask) : x;
+    };
+    const Array x_w1 = rotation ? rotate(rotation->gate) : x;
+    const bool one_input = !rotation || rotation->gate == rotation->up;
+    const Array x_w3 = one_input ? x_w1 : rotate(rotation->up);
+    const oqh::Mask* down_rotation = rotation ? rotation->down.get() : nullptr;
+    const auto rotate_down = [&](const Array& weighted) {
+        return down_rotation ? oqh::fwht(weighted, *down_rotation) : weighted;
+    };
     Array down(0.0f);
+    std::optional<Array> fused;
     if (!exact_lanes && eff_min_lane >= 64) {
         // Group tokens by expert id for sorted NAX gather_qmm during prefill. Gating on
         // min_lane_len >= 64 keeps equal-length cohorts and exact cohorts (>= 128 rows/lane) on
@@ -725,23 +740,26 @@ inline Array moe_forward_routed(const Array& x,
         auto order = mx::argsort(flat_idx);
         auto ids = mx::take(flat_idx, order, 0);
         auto [row_map, inv] = moe_route_maps_gpu(order, topk);
-        auto x_sorted = mx::expand_dims(mx::take(x, row_map, 0), 1);
+        auto x_sorted = mx::expand_dims(mx::take(x_w1, row_map, 0), 1);
+        auto x_sorted_w3 = one_input ? x_sorted : mx::expand_dims(mx::take(x_w3, row_map, 0), 1);
         auto g = decode_expert(weights, x_sorted, ids, ep + ".w1", true);
-        auto u = decode_expert(weights, x_sorted, ids, ep + ".w3", true);
+        auto u = decode_expert(weights, x_sorted_w3, ids, ep + ".w3", true);
         auto w_sorted = mx::take(mx::reshape(sorted_w, {-1}), order, 0);
-        auto weighted_act = swiglu_clamped_weighted_bf16_gpu(g, u, w_sorted, cfg.swiglu_limit);
+        auto weighted_act = rotate_down(swiglu_clamped_weighted_bf16_gpu(g, u, w_sorted, cfg.swiglu_limit));
         auto down_sorted = decode_expert(weights, weighted_act, ids, ep + ".w2", true);
         down = mx::reshape(mx::take(mx::squeeze(down_sorted, 1), inv, 0), {n, topk, dim});
-    } else if (auto fused = moe_fused::project_routed(x, sorted_idx, sorted_w, weights, ep,
-                                                      cfg.swiglu_limit)) {
+    } else if (one_input && (fused = moe_fused::project_routed(x_w1, sorted_idx, sorted_w, weights, ep,
+                                                                cfg.swiglu_limit, down_rotation))) {
         down = std::move(*fused);
     } else {
-        auto x_exp = mx::expand_dims(mx::expand_dims(x, 1), 2);
+        auto x_exp = mx::expand_dims(mx::expand_dims(x_w1, 1), 2);
+        auto x_exp_w3 = one_input ? x_exp : mx::expand_dims(mx::expand_dims(x_w3, 1), 2);
         auto g = decode_expert(weights, x_exp, sorted_idx, ep + ".w1");
-        auto u = decode_expert(weights, x_exp, sorted_idx, ep + ".w3");
+        auto u = decode_expert(weights, x_exp_w3, sorted_idx, ep + ".w3");
         auto act = swiglu_clamped(g, u, cfg.swiglu_limit);
         auto weighted_act = mx::multiply(act, mx::expand_dims(mx::expand_dims(sorted_w, -1), -1));
-        down = mx::squeeze(decode_expert(weights, mx::astype(weighted_act, x.dtype()), sorted_idx, ep + ".w2"), 2);
+        auto weighted = rotate_down(mx::astype(weighted_act, x.dtype()));
+        down = mx::squeeze(decode_expert(weights, weighted, sorted_idx, ep + ".w2"), 2);
     }
 
     if (auto* profile = decode_profile) profile->roots(DecodePhase::routed, {down});

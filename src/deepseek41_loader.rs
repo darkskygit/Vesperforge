@@ -14,7 +14,8 @@ use serde::Deserialize;
 use crate::{
     deepseek41_engram::{COMPRESSED_VOCAB_SIZE, LAYER_IDS, PAD_ID, TABLE_ROWS, VOCAB_SIZE},
     mapped_safetensors::{Entry, Header},
-    quant_config::{Mode, QuantSpec},
+    oqh,
+    quant_config::{Mode, OqhConfig, QuantSpec},
 };
 
 pub use crate::engram_stream::{RowExtent, RowTableReader, RowTableSpec, StreamableTableBytes};
@@ -544,6 +545,10 @@ pub struct DeepSeek41Manifest {
     table_bytes: StreamableTableBytes,
     woa8: BTreeMap<usize, u64>,
     woa8_savings: BTreeMap<usize, u64>,
+    /// Rotated routed expert banks (`"omlx_oqh"`), keyed like `tensors`.
+    oqh: Option<OqhConfig>,
+    /// The signs of each rotated projection that loads.
+    oqh_masks: Vec<oqh::Mask>,
 }
 
 impl DeepSeek41Manifest {
@@ -560,9 +565,7 @@ impl DeepSeek41Manifest {
         let config_bytes = read_pinned_bytes(&config_path)?;
         let config = DeepSeek41Config::parse(&config_bytes)?;
         let raw: serde_json::Value = serde_json::from_slice(&config_bytes).map_err(|err| err.to_string())?;
-        if raw.get("omlx_oqh").is_some() {
-            return Err("rotated expert banks need a Flash-Next or Qwen4 MoE checkpoint".into());
-        }
+        let oqh = raw.get("omlx_oqh").map(|value| rotated_banks(value, &raw)).transpose()?;
         let (index, index_bytes) = read_index_pinned(&root)?;
         let files = indexed_shards(index.as_ref()).with_engram(&root)?;
 
@@ -572,6 +575,9 @@ impl DeepSeek41Manifest {
         let mut external = BTreeMap::new();
         let mut found = BTreeSet::new();
         let mut vision_bytes = 0u64;
+        // Rotation signs stay out of the model: the loader packs them into masks.
+        let mut signs = BTreeMap::new();
+        let mut loaded = Vec::new();
         for relative in files {
             let Some(path) = resolve_checkpoint_shard(&root, &relative)? else {
                 continue;
@@ -625,7 +631,19 @@ impl DeepSeek41Manifest {
                     shape: entry.shape,
                     range: range.start as u64..range.end as u64,
                 };
-                let selected = if sidecar { &mut external } else { &mut tensors };
+                if !sidecar {
+                    loaded.push(key.to_owned());
+                }
+                // Rotated groups load under their model names and keep their stored names.
+                let model_key = if sidecar { None } else { oqh::model_name(key) };
+                let selected = if sidecar {
+                    &mut external
+                } else if oqh::is_signs(key) {
+                    &mut signs
+                } else {
+                    &mut tensors
+                };
+                let key = model_key.as_deref().unwrap_or(key);
                 if selected.insert(key.to_owned(), tensor).is_some() {
                     return Err(format!("duplicate checkpoint tensor {key}"));
                 }
@@ -644,8 +662,28 @@ impl DeepSeek41Manifest {
             return Err(format!("missing checkpoint tensor {name}"));
         }
 
+        let accepts = |name: &str| include_mtp || !name.starts_with("mtp.");
+        oqh::check_names(oqh.as_ref(), loaded.iter().map(String::as_str), &accepts, &[])?;
+        let mut oqh_masks = Vec::new();
+        if let Some(config) = &oqh {
+            for (prefix, spec) in &config.tensors {
+                if !oqh::loads(prefix, &accepts, &[])? {
+                    continue;
+                }
+                let weight = &tensors[&format!("{prefix}.weight")];
+                let cols = oqh::input_width(prefix, *spec, &weight.dtype, &weight.shape)?;
+                let sign: &DeepSeek41Tensor = &signs[&format!("{prefix}.oqh_signs")];
+                let file = pinned_files
+                    .get(&sign.path)
+                    .ok_or_else(|| format!("unpinned shard for {prefix}.oqh_signs"))?;
+                let mut bytes = vec![0; sign.bytes() as usize];
+                crate::weight_digest::read_exact_aligned_at(&file.file, sign.range.start, &mut bytes)
+                    .map_err(|err| format!("{prefix}.oqh_signs: {err}"))?;
+                oqh_masks.push(oqh::pack_signs(prefix, *spec, cols, &sign.dtype, &sign.shape, &bytes)?);
+            }
+        }
         let (tables, table_bytes) = engram_specs(&config, &tensors, &external)?;
-        let quant = packed_projections(&tensors)?;
+        let quant = packed_projections(&tensors, oqh.as_ref())?;
         let mut base_bytes = 0u64;
         let mut woa8_savings = BTreeMap::new();
         for (key, tensor) in &tensors {
@@ -675,6 +713,8 @@ impl DeepSeek41Manifest {
             table_bytes,
             woa8: BTreeMap::new(),
             woa8_savings,
+            oqh,
+            oqh_masks,
         };
         Ok(PinnedDeepSeek41 {
             root,
@@ -715,8 +755,19 @@ impl DeepSeek41Manifest {
         self.vision_bytes
     }
 
+    /// The rotated routed expert banks of an `"omlx_oqh"` checkpoint.
+    pub(crate) fn oqh(&self) -> Option<&OqhConfig> {
+        self.oqh.as_ref()
+    }
+
+    /// The signs of each rotated projection that loads.
+    pub(crate) fn oqh_masks(&self) -> &[oqh::Mask] {
+        &self.oqh_masks
+    }
+
     /// Drop `mtp.*` tensors from the in-memory manifest without re-opening shards.
     pub fn drop_mtp(&mut self) {
+        self.oqh_masks.retain(|mask| !mask.prefix.starts_with("mtp."));
         let mut removed = 0u64;
         self.tensors.retain(|k, t| {
             if k.starts_with("mtp.") {
@@ -1068,8 +1119,44 @@ fn require_tensor<'a>(
         .ok_or_else(|| format!("expected {key} with {dtype} shape {shape:?}"))
 }
 
+/// The rotated banks of `"omlx_oqh"` keyed like the manifest tensors (without
+/// `language_model.`). A `"quantization"` or `"quantization_config"` entry that covers a
+/// rotated projection (its own name or the nearest module above it, with or without
+/// `language_model.`) with another layout is an error.
+fn rotated_banks(value: &serde_json::Value, raw: &serde_json::Value) -> Result<OqhConfig, String> {
+    let parsed = OqhConfig::parse(value)?;
+    let mut tensors = BTreeMap::new();
+    for (prefix, spec) in parsed.tensors {
+        let stripped = prefix.strip_prefix("language_model.").unwrap_or(&prefix);
+        for table in ["quantization", "quantization_config"].iter().filter_map(|key| raw.get(*key)) {
+            let entry = std::iter::successors(Some(stripped), |name| name.rsplit_once('.').map(|(head, _)| head))
+                .find_map(|name| {
+                    table.get(name).or_else(|| table.get(format!("language_model.{name}")))
+                        .filter(|entry| entry.is_object())
+                });
+            if let Some(entry) = entry
+                && (entry.get("bits").and_then(serde_json::Value::as_i64) != Some(i64::from(spec.bits))
+                    || entry.get("group_size").and_then(serde_json::Value::as_i64)
+                        != Some(i64::from(spec.group_size)))
+            {
+                return Err(format!("{prefix} has two quantization entries"));
+            }
+        }
+        let key = prefix.strip_prefix("language_model.").unwrap_or(&prefix).to_owned();
+        if tensors.insert(key.clone(), spec).is_some() {
+            return Err(format!("duplicate rotated tensor {key}"));
+        }
+    }
+    Ok(OqhConfig { tensors })
+}
+
+/// The layout of each packed projection. MX scales (`U8`) give `mxfp4` or `mxfp8` in groups
+/// of 32, and BF16 scales give MLX affine 2 or 3 bits in groups of 64. A rotated projection
+/// takes the layout of its `"omlx_oqh"` entry: BF16 or F16 scales, 2, 3, 4, 5, 6 or 8 bits in
+/// groups of 32, 64 or 128. Affine biases match their scales.
 fn packed_projections(
     tensors: &BTreeMap<String, DeepSeek41Tensor>,
+    oqh: Option<&OqhConfig>,
 ) -> Result<BTreeMap<String, QuantSpec>, String> {
     let mut result = BTreeMap::new();
     for (key, scale) in tensors {
@@ -1086,9 +1173,11 @@ fn packed_projections(
             return Err(invalid());
         }
         let packed_bits = words.checked_mul(32).ok_or_else(invalid)?;
-        let group_size = match scale.dtype.as_str() {
-            "U8" => MX_GROUP,
-            "BF16" => 64,
+        let rotated = oqh.and_then(|config| config.tensors.get(projection));
+        let group_size = match (scale.dtype.as_str(), rotated) {
+            ("U8", None) => MX_GROUP,
+            ("BF16" | "F16", Some(spec)) => spec.group_size as usize,
+            ("BF16", None) => 64,
             _ => return Err(invalid()),
         };
         let input_cols = groups.checked_mul(group_size).ok_or_else(invalid)?;
@@ -1099,17 +1188,22 @@ fn packed_projections(
         let mode = match (scale.dtype.as_str(), bits) {
             ("U8", 8) => Mode::Mxfp8,
             ("U8", 4) => Mode::Mxfp4,
-            ("BF16", 2 | 3) => {
+            ("BF16" | "F16", 2 | 3 | 4 | 5 | 6 | 8) if rotated.is_some() || matches!(bits, 2 | 3) => {
                 require_tensor(
                     tensors,
                     &format!("{projection}.biases"),
-                    "BF16",
+                    &scale.dtype,
                     &scale.shape,
                 )?;
                 Mode::Affine
             }
             _ => return Err(invalid()),
         };
+        if let Some(spec) = rotated
+            && spec.bits as usize != bits
+        {
+            return Err(format!("{projection} does not match its omlx_oqh entry"));
+        }
         let spec = QuantSpec {
             group_size: group_size as i32,
             bits: bits as i32,
@@ -1239,6 +1333,214 @@ fn decode_e4m3(code: u8) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A DeepSeek checkpoint directory: the Engram layout the manifest needs, plus `extra`
+    /// main tensors (name, dtype, shape, bytes or zeros) and `config.json` with `extra_config`.
+    struct OqhFixture(PathBuf);
+
+    impl Drop for OqhFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_tensors(path: &Path, tensors: &[(String, &str, Vec<usize>, Option<Vec<u8>>)]) {
+        use std::io::Write;
+        let mut offset = 0usize;
+        let mut entries = serde_json::Map::new();
+        let mut sizes = Vec::new();
+        for (name, dtype, shape, data) in tensors {
+            let item = match *dtype {
+                "U8" | "F8_E4M3" | "F8_E8M0" => 1,
+                "BF16" | "F16" => 2,
+                _ => 4,
+            };
+            let bytes = shape.iter().product::<usize>() * item;
+            assert!(data.as_ref().is_none_or(|data| data.len() == bytes), "{name}");
+            entries.insert(name.clone(), serde_json::json!({"dtype": dtype, "shape": shape,
+                                                           "data_offsets": [offset, offset + bytes]}));
+            sizes.push(bytes);
+            offset += bytes;
+        }
+        let header = serde_json::to_vec(&entries).unwrap();
+        let mut file = File::create(path).unwrap();
+        file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(&header).unwrap();
+        let start = 8 + header.len() as u64;
+        file.set_len(start + offset as u64).unwrap();
+        let mut cursor = start;
+        for ((_, _, _, data), bytes) in tensors.iter().zip(sizes) {
+            if let Some(data) = data {
+                file.write_all_at(data, cursor).unwrap();
+            }
+            cursor += bytes as u64;
+        }
+    }
+
+    fn oqh_fixture(extra: Vec<(String, &str, Vec<usize>, Option<Vec<u8>>)>, extra_config: serde_json::Value) -> OqhFixture {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "vf-dsv41-oqh-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("engram")).unwrap();
+        let mut config = serde_json::json!({"text_config": {
+            "engram_vocab_size": 16_000_000, "engram_compressed_vocab_size": 99_092,
+            "engram_num_embeddings": TABLE_ROWS, "engram_layer_ids": LAYER_IDS, "engram_head_dim": 256,
+            "engram_n_heads": 8, "engram_max_ngram_size": 4, "engram_pad_token_id": PAD_ID,
+            "vocab_size": VOCAB_SIZE, "index_n_heads": 32, "num_hidden_layers": 40,
+            "max_position_embeddings": 1_048_576, "compress_ratios": vec![0; 43],
+            "rope_scaling": {"rope_type": "yarn", "factor": 16, "original_max_position_embeddings": 65_536}
+        }});
+        for (key, value) in extra_config.as_object().unwrap() {
+            config[key] = value.clone();
+        }
+        fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        let mut tensors = Vec::new();
+        for layer in LAYER_IDS {
+            tensors.push((format!("language_model.layers.{layer}.engram.wkv.weight"), "U32", vec![25_600, 1_536], None));
+            tensors.push((format!("language_model.layers.{layer}.engram.wkv.scales"), "U8", vec![25_600, 192], None));
+        }
+        tensors.extend(extra);
+        write_tensors(&dir.join("model.safetensors"), &tensors);
+        let index: serde_json::Map<_, _> =
+            tensors.iter().map(|(name, ..)| (name.clone(), serde_json::json!("model.safetensors"))).collect();
+        fs::write(dir.join("model.safetensors.index.json"), serde_json::json!({"weight_map": index}).to_string()).unwrap();
+        for (layer, rows) in LAYER_IDS.into_iter().zip(TABLE_ROWS) {
+            let rows = rows as usize;
+            write_tensors(&dir.join(format!("engram/{layer}.safetensors")), &[
+                (format!("layers.{layer}.engram.embed.weight"), "F8_E4M3", vec![rows, 256], None),
+                (format!("layers.{layer}.engram.embed.scale"), "F8_E8M0", vec![rows, 8], None),
+                (format!("layers.{layer}.engram.wkv.weight"), "F8_E4M3", vec![25_600, 6_144], None),
+                (format!("layers.{layer}.engram.wkv.scale"), "F8_E8M0", vec![800, 192], None),
+            ]);
+        }
+        OqhFixture(dir)
+    }
+
+    /// A rotated affine projection `[2 experts, rows, cols]` with its signs.
+    fn rotated(prefix: &str, rows: usize, cols: usize, bits: usize, group: usize, scale: &str)
+        -> Vec<(String, &'static str, Vec<usize>, Option<Vec<u8>>)> {
+        let signs: Vec<u8> = (0..cols).flat_map(|c| (if c % 7 == 0 { 0xbc00u16 } else { 0x3c00 }).to_le_bytes()).collect();
+        let block = if cols % 256 == 0 { 256 } else { 128 };
+        let dtype: &'static str = if scale == "F16" { "F16" } else { "BF16" };
+        vec![
+            (format!("{prefix}.weight"), "U32", vec![2, rows, cols * bits / 32], None),
+            (format!("{prefix}.oqh_scales"), dtype, vec![2, rows, cols / group], None),
+            (format!("{prefix}.oqh_biases"), dtype, vec![2, rows, cols / group], None),
+            (format!("{prefix}.oqh_signs"), "F16", vec![cols / block, block], Some(signs)),
+        ]
+    }
+
+    fn spec(bits: usize, block: usize, group: usize) -> serde_json::Value {
+        serde_json::json!({"bits": bits, "block": block, "group_size": group})
+    }
+
+    #[test]
+    fn oqh_rotated_experts_load_with_masks_and_layouts() {
+        let l2 = "language_model.layers.2.ffn.experts";
+        let mtp = "language_model.mtp.0.ffn.experts";
+        let mut extra = Vec::new();
+        extra.extend(rotated(&format!("{l2}.w1"), 4, 256, 4, 64, "BF16"));
+        extra.extend(rotated(&format!("{l2}.w3"), 4, 256, 4, 64, "BF16"));
+        extra.extend(rotated(&format!("{l2}.w2"), 4, 128, 5, 128, "F16"));
+        extra.extend(rotated(&format!("{mtp}.w1"), 4, 256, 3, 32, "BF16"));
+        let tensors = serde_json::json!({
+            format!("{l2}.w1"): spec(4, 256, 64), format!("{l2}.w3"): spec(4, 256, 64),
+            format!("{l2}.w2"): spec(5, 128, 128), format!("{mtp}.w1"): spec(3, 256, 32)});
+        let fixture = oqh_fixture(extra.clone(), serde_json::json!({"omlx_oqh": {"version": 1, "tensors": tensors}}));
+        let trunk = DeepSeek41Manifest::inspect(&fixture.0, false).unwrap();
+        let prefixes = |m: &DeepSeek41Manifest| m.oqh_masks().iter().map(|mask| mask.prefix.clone()).collect::<Vec<_>>();
+        assert_eq!(prefixes(&trunk), ["layers.2.ffn.experts.w1", "layers.2.ffn.experts.w2", "layers.2.ffn.experts.w3"]);
+        assert!(trunk.oqh().unwrap().tensors.contains_key("mtp.0.ffn.experts.w1"));
+        assert_eq!(trunk.quantization("layers.2.ffn.experts.w1"), Some(QuantSpec::affine(64, 4)));
+        assert_eq!(trunk.quantization("layers.2.ffn.experts.w2"), Some(QuantSpec::affine(128, 5)));
+        let scales = &trunk.tensors()["layers.2.ffn.experts.w1.scales"];
+        assert_eq!(scales.name, format!("{l2}.w1.oqh_scales"));
+        assert!(trunk.tensors().keys().all(|key| !key.contains("oqh_")));
+        let w1 = &trunk.oqh_masks()[0];
+        assert_eq!((w1.block, w1.cols), (256, 256));
+        for column in 0..256 {
+            assert_eq!(w1.words[column / 32] >> (column % 32) & 1 == 1, column % 7 == 0, "column {column}");
+        }
+        // The signs neither load nor count toward resident bytes.
+        let payload: u64 = trunk.tensors().values().map(DeepSeek41Tensor::bytes).sum();
+        assert_eq!(trunk.resident_bytes(false), payload);
+        assert!(trunk.tensors().values().all(|tensor| !tensor.name.ends_with(".oqh_signs")));
+        let mut with_draft = DeepSeek41Manifest::inspect(&fixture.0, true).unwrap();
+        assert_eq!(prefixes(&with_draft).len(), 4);
+        assert_eq!(with_draft.quantization("mtp.0.ffn.experts.w1"), Some(QuantSpec::affine(32, 3)));
+        let base = [3u8; 32];
+        let config = with_draft.oqh().unwrap().clone();
+        let full = oqh::fingerprint(base, &config, with_draft.oqh_masks());
+        with_draft.drop_mtp();
+        assert_eq!(prefixes(&with_draft), prefixes(&trunk));
+        let dropped = oqh::fingerprint(base, &config, with_draft.oqh_masks());
+        assert_eq!(dropped, oqh::fingerprint(base, trunk.oqh().unwrap(), trunk.oqh_masks()));
+        assert_ne!(full, dropped);
+        assert_ne!(dropped, base);
+        let mut flipped = trunk.oqh_masks().to_vec();
+        flipped[0].words[0] ^= 1;
+        assert_ne!(oqh::fingerprint(base, &config, &flipped), dropped);
+    }
+
+    #[test]
+    fn oqh_refuses_shared_experts_row_scales_and_mismatched_layouts() {
+        let l2 = "language_model.layers.2.ffn.experts";
+        let good = rotated(&format!("{l2}.w1"), 4, 256, 4, 64, "BF16");
+        let config = |tensors: serde_json::Value| serde_json::json!({"omlx_oqh": {"version": 1, "tensors": tensors}});
+        let cases = [
+            ("shared experts", good.clone(), config(serde_json::json!({
+                "language_model.layers.2.ffn.shared_experts.w1": spec(4, 256, 64)}))),
+            ("row scales", good.clone(), config(serde_json::json!({
+                format!("{l2}.w1"): {"bits": 4, "block": 256}}))),
+            ("bits differ from the packing", good.clone(), config(serde_json::json!({
+                format!("{l2}.w1"): spec(8, 256, 32)}))),
+            ("conflicting quantization entry", good.clone(), serde_json::json!({
+                "quantization": {format!("{l2}.w1"): {"bits": 4, "group_size": 32}},
+                "omlx_oqh": {"version": 1, "tensors": {format!("{l2}.w1"): spec(4, 256, 64)}}})),
+            ("signs without a config", good.clone(), serde_json::json!({})),
+            ("missing signs", good[..3].to_vec(), config(serde_json::json!({format!("{l2}.w1"): spec(4, 256, 64)}))),
+            ("per-row scale tensor", {
+                let mut tensors = good.clone();
+                tensors.push((format!("{l2}.w3.rscale"), "BF16", vec![2, 4], None));
+                tensors
+            }, config(serde_json::json!({format!("{l2}.w1"): spec(4, 256, 64)}))),
+        ];
+        for (label, extra, raw) in cases {
+            let fixture = oqh_fixture(extra, raw);
+            assert!(DeepSeek41Manifest::inspect(&fixture.0, false).is_err(), "{label}");
+        }
+        // An entry for the module above a rotated projection also conflicts, under either name.
+        for (table, module) in [("quantization", "language_model.layers.2.ffn.experts"),
+                                ("quantization", "layers.2.ffn"),
+                                ("quantization_config", "language_model.layers.2")] {
+            let raw = serde_json::json!({
+                table: {module: {"bits": 4, "group_size": 32}},
+                "omlx_oqh": {"version": 1, "tensors": {format!("{l2}.w1"): spec(4, 256, 64)}}});
+            let fixture = oqh_fixture(good.clone(), raw);
+            assert!(DeepSeek41Manifest::inspect(&fixture.0, false).unwrap_err().contains("two quantization entries"),
+                    "{table} {module}");
+        }
+        let raw = serde_json::json!({
+            "quantization": {"language_model.layers.2.ffn.experts": {"bits": 4, "group_size": 64}},
+            "omlx_oqh": {"version": 1, "tensors": {format!("{l2}.w1"): spec(4, 256, 64)}}});
+        assert!(DeepSeek41Manifest::inspect(&oqh_fixture(good.clone(), raw).0, false).is_ok());
+        // Unrotated affine projections keep MLX 2 or 3 bits in groups of 64, whatever group
+        // size the config names for its other layers.
+        let plain = |bits: usize| vec![
+            (format!("{l2}.w1.weight"), "U32", vec![2, 4, 256 * bits / 32], None),
+            (format!("{l2}.w1.scales"), "BF16", vec![2, 4, 4], None),
+            (format!("{l2}.w1.biases"), "BF16", vec![2, 4, 4], None),
+        ];
+        let config = serde_json::json!({"quantization": {"group_size": 32}});
+        let fixture = oqh_fixture(plain(2), config.clone());
+        let manifest = DeepSeek41Manifest::inspect(&fixture.0, false).unwrap();
+        assert_eq!(manifest.quantization("layers.2.ffn.experts.w1"), Some(QuantSpec::affine(64, 2)));
+        assert!(manifest.oqh().is_none() && manifest.oqh_masks().is_empty());
+        for bits in [4, 8] {
+            assert!(DeepSeek41Manifest::inspect(&oqh_fixture(plain(bits), config.clone()).0, false).is_err(), "{bits}");
+        }
+    }
 
     #[test]
     fn woa8_preserves_bf16_subnormals_and_signed_zero() {

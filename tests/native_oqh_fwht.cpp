@@ -25,6 +25,15 @@
 //       matches the unrotated FP32 product of the unfolded weights within 1e-2 relative L2
 //       (Tier B), and fails it without the rotation. Unrotated banks keep the fused shared
 //       expert and match the same reference.
+//   R9  DeepSeek-V4.1 rotated banks (`<ffn>.experts.{w1,w3,w2}`, H 512, I 256, 8 experts,
+//       top-4): the fused 2/3-bit g64 decode at widths 1, 2 and 6, the stock decode (4-bit g128
+//       w1/w3 with 5-bit g128 w2, split w1/w3 signs, w1/w3 only, w2 only, unrotated) at widths
+//       1 and 4 and prefill of 16 rows, and the sorted prefill of 64 rows, against stock MLX
+//       operations and the host transform bit for bit (Tier A). A DSpark `mtp.0` stage reads
+//       its own rotations. The routed output also matches the unrotated FP32 product of the
+//       unfolded weights within 1e-2 relative L2 and fails it without the rotation (Tier B).
+//       The load check reads w1, w3 and w2, accepts trunk layers and loaded DSpark stages,
+//       and refuses other banks and rotated projections that are not affine.
 //   R8  GLM bank table: NextN aliases take the canonical prefix with their rotations, the
 //       load check accepts trunk banks 3 to 44 and the NextN bank only when NextN loads, and
 //       refuses a dense layer bank, a hot weight overlay and the shared expert in a rotated
@@ -38,11 +47,13 @@
 
 #include "text.cpp"
 
+#include <algorithm>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <string>
 #include <vector>
@@ -949,6 +960,281 @@ void r8_glm_bank_table() {
     CHECK(!check(glm::layer_name(3), false, true), "a rotated bank with a hot weight overlay was accepted");
 }
 
+// ---------------------------------------------------------------------------------------
+// DeepSeek-V4.1.
+
+namespace ds = vf::dsv41;
+constexpr int ds_hidden = 512, ds_inner = 256, ds_experts = 8, ds_top = 4;
+
+struct DsBank {
+    const char* tag;
+    int gu_bits, gu_group, down_bits, down_group;
+    bool rotate_gate_up, split, rotate_down;
+};
+
+ds::Config ds_config() {
+    ds::Config cfg;
+    cfg.hidden_size = ds_hidden;
+    cfg.moe_inter_dim = ds_inner;
+    return cfg;
+}
+
+// A routed bank `<ffn>.experts` and zero BF16 shared experts, so the layer output is the
+// routed sum alone.
+void ds_layer(Weights& w, const std::string& ffn, const DsBank& b, uint64_t seed) {
+    const auto ep = ffn + ".experts";
+    affine(w, ep + ".w1", {ds_experts, ds_inner, ds_hidden}, b.gu_group, b.gu_bits, seed + 1);
+    affine(w, ep + ".w3", {ds_experts, ds_inner, ds_hidden}, b.gu_group, b.gu_bits, seed + 2);
+    affine(w, ep + ".w2", {ds_experts, ds_hidden, ds_inner}, b.down_group, b.down_bits, seed + 3);
+    const auto sp = ffn + ".shared_experts";
+    w.tensors.insert_or_assign(sp + ".w1.weight", mx::zeros({ds_inner, ds_hidden}, mx::bfloat16));
+    w.tensors.insert_or_assign(sp + ".w3.weight", mx::zeros({ds_inner, ds_hidden}, mx::bfloat16));
+    w.tensors.insert_or_assign(sp + ".w2.weight", mx::zeros({ds_hidden, ds_inner}, mx::bfloat16));
+    if (!b.rotate_gate_up && !b.rotate_down) {
+        return;
+    }
+    if (!w.oqh) {
+        w.oqh = std::make_unique<oqh::Topology>();
+    }
+    if (b.rotate_gate_up) {
+        const auto gate = mask(ds_hidden, 256, static_cast<uint32_t>(seed + 8));
+        const auto up = b.split ? mask(ds_hidden, 256, static_cast<uint32_t>(seed + 9)) : gate;
+        w.oqh->add(ep + ".w1", 256, ds_hidden, gate->words.data(), gate->words.size());
+        w.oqh->add(ep + ".w3", 256, ds_hidden, up->words.data(), up->words.size());
+    }
+    if (b.rotate_down) {
+        const auto down = mask(ds_inner, 128, static_cast<uint32_t>(seed + 10));
+        w.oqh->add(ep + ".w2", 128, ds_inner, down->words.data(), down->words.size());
+    }
+}
+
+// Routes of `rows` tokens over the 8 experts with FP32 weights, as the router hands them over.
+ds::GateSelection ds_routes(int rows, uint64_t seed) {
+    std::mt19937 rng(static_cast<uint32_t>(seed));
+    std::vector<uint32_t> ids;
+    std::vector<float> weights;
+    std::uniform_real_distribution<float> unit(0.1f, 1.0f);
+    for (int r = 0; r < rows; ++r) {
+        std::vector<uint32_t> all(ds_experts);
+        std::iota(all.begin(), all.end(), 0u);
+        std::shuffle(all.begin(), all.end(), rng);
+        for (int k = 0; k < ds_top; ++k) {
+            ids.push_back(all[k]);
+            weights.push_back(unit(rng));
+        }
+    }
+    Array idx(ids.data(), {rows, ds_top}, mx::uint32);
+    Array wt(weights.data(), {rows, ds_top}, mx::float32);
+    mx::eval(idx, wt);
+    return {idx, wt};
+}
+
+// The layer from stock MLX operations and the host transform. `sorted` mirrors the sorted
+// prefill, which weighs the activations in its fused SwiGLU kernel. `skip` leaves out one
+// rotation ('g' w1 and w3, 'd' w2).
+Array ds_reference(const Weights& w, const std::string& ffn, const Array& x, const ds::GateSelection& sel,
+                   bool sorted, char skip = 0) {
+    const auto cfg = ds_config();
+    const auto ep = ffn + ".experts";
+    const auto* bank = w.rotation(ep);
+    const auto rotate = [&](const Array& v, const std::shared_ptr<const oqh::Mask>& m) {
+        return m ? host_fwht(v, *m) : v;
+    };
+    const bool input = bank && skip != 'g';
+    const auto x1 = input ? rotate(x, bank->gate) : x;
+    const auto x3 = input ? rotate(x, bank->up) : x;
+    const auto down_rotate = [&](const Array& v) { return bank && skip != 'd' ? rotate(v, bank->down) : v; };
+    const int n = x.shape(0);
+    auto ord = mx::argsort(sel.indices, -1);
+    auto idx = mx::take_along_axis(sel.indices, ord, -1);
+    auto wt = mx::take_along_axis(sel.weights, ord, -1);
+    Array down = x;
+    if (sorted) {
+        auto flat = mx::reshape(idx, {-1});
+        auto order = mx::argsort(flat);
+        auto ids = mx::take(flat, order, 0);
+        auto row_map = mx::floor_divide(order, Array(ds_top, mx::uint32));
+        auto inverse = mx::argsort(order);
+        auto g = w.expert(mx::expand_dims(mx::take(x1, row_map, 0), 1), ids, ep + ".w1", true);
+        auto u = w.expert(mx::expand_dims(mx::take(x3, row_map, 0), 1), ids, ep + ".w3", true);
+        auto weighted = ds::swiglu_clamped_weighted_bf16_gpu(g, u, mx::take(mx::reshape(wt, {-1}), order, 0),
+                                                            cfg.swiglu_limit);
+        auto out = w.expert(down_rotate(weighted), ids, ep + ".w2", true);
+        down = mx::reshape(mx::take(mx::squeeze(out, 1), inverse, 0), {n, ds_top, ds_hidden});
+    } else {
+        auto g = w.expert(mx::expand_dims(mx::expand_dims(x1, 1), 2), idx, ep + ".w1");
+        auto u = w.expert(mx::expand_dims(mx::expand_dims(x3, 1), 2), idx, ep + ".w3");
+        auto act = ds::swiglu_clamped(g, u, cfg.swiglu_limit);
+        auto weighted = mx::astype(mx::multiply(act, mx::expand_dims(mx::expand_dims(wt, -1), -1)), x.dtype());
+        down = mx::squeeze(w.expert(down_rotate(weighted), idx, ep + ".w2"), 2);
+    }
+    return ds::moe_sum_routed_shared(down, mx::zeros({n, ds_hidden}, mx::bfloat16));
+}
+
+// Relative L2 distance of `actual` from the FP32 routed sum of the unfolded weights.
+double ds_unfolded_error(const Weights& w, const oqh::Bank* bank, const std::string& ffn, const Array& x,
+                         const ds::GateSelection& sel, const Array& actual) {
+    const auto cfg = ds_config();
+    const auto ep = ffn + ".experts";
+    const auto unfold = [](Array dense, const oqh::Mask* m) {
+        if (!m) {
+            return dense;
+        }
+        const int n = dense.shape(0), k = dense.shape(1), block = m->block;
+        std::vector<float> h(static_cast<size_t>(block) * block);
+        for (int i = 0; i < block; ++i) {
+            for (int j = 0; j < block; ++j) {
+                h[static_cast<size_t>(i) * block + j] = ((__builtin_popcount(static_cast<unsigned>(i & j)) & 1) ? -1.0f : 1.0f) /
+                                                        std::sqrt(static_cast<float>(block));
+            }
+        }
+        std::vector<float> signs(k);
+        for (int c = 0; c < k; ++c) {
+            const int s = c % m->cols;
+            signs[c] = ((m->words[s / 32] >> (s % 32)) & 1u) ? -1.0f : 1.0f;
+        }
+        auto blocks = mx::matmul(mx::reshape(dense, {n, k / block, block}), Array(h.data(), {block, block}));
+        return mx::multiply(mx::reshape(blocks, {n, k}), Array(signs.data(), {k}));
+    };
+    const auto dense = [&](const char* proj, int e, const oqh::Mask* m) {
+        const auto base = ep + proj;
+        const auto q = w.quant(base);
+        const auto pick = [&](const Array& a) { return mx::take(a, Array(e), 0); };
+        return unfold(mx::dequantize(pick(w.get(base + ".weight")), pick(w.get(base + ".scales")),
+                                     pick(w.get(base + ".biases")), q.group_size, q.bits, "affine", std::nullopt,
+                                     mx::float32), m);
+    };
+    const auto ids = mx::astype(sel.indices, mx::int32);
+    mx::eval(ids);
+    const auto xf = mx::astype(x, mx::float32);
+    std::vector<Array> rows;
+    for (int r = 0; r < x.shape(0); ++r) {
+        const auto xr = mx::reshape(mx::slice(xf, {r, 0}, {r + 1, ds_hidden}), {ds_hidden, 1});
+        Array sum = mx::zeros({ds_hidden, 1}, mx::float32);
+        for (int k = 0; k < ds_top; ++k) {
+            const int e = ids.data<int32_t>()[r * ds_top + k];
+            const auto g = mx::minimum(mx::matmul(dense(".w1", e, bank ? bank->gate.get() : nullptr), xr),
+                                       Array(cfg.swiglu_limit));
+            const auto u = mx::clip(mx::matmul(dense(".w3", e, bank ? bank->up.get() : nullptr), xr),
+                                    Array(-cfg.swiglu_limit), Array(cfg.swiglu_limit));
+            const auto a = g * mx::sigmoid(g) * u * mx::slice(sel.weights, {r, k}, {r + 1, k + 1});
+            sum = sum + mx::matmul(dense(".w2", e, bank ? bank->down.get() : nullptr), a);
+            mx::eval(sum);
+        }
+        rows.push_back(mx::reshape(sum, {1, ds_hidden}));
+    }
+    const auto expected = mx::concatenate(rows, 0);
+    const auto error = mx::sqrt(mx::sum(mx::square(mx::astype(actual, mx::float32) - expected))) /
+                       mx::sqrt(mx::sum(mx::square(expected)));
+    mx::eval(error);
+    return error.item<float>();
+}
+
+void ds_case(const DsBank& b, const std::string& ffn, uint64_t seed) {
+    Weights w;
+    ds_layer(w, ffn, b, seed);
+    const auto cfg = ds_config();
+    const bool rotated = b.rotate_gate_up || b.rotate_down;
+    const bool fusable = (b.gu_bits == 2 || b.gu_bits == 3) && b.gu_group == 64 && !b.split;
+    uint64_t seen[2] = {};
+    struct Run { int rows; bool exact; };
+    for (const auto [rows, exact] : {Run{1, true}, Run{2, true}, Run{4, true}, Run{6, true}, Run{16, true},
+                                     Run{64, false}}) {
+        const auto x = activations(rows, ds_hidden, seed + 100 + rows);
+        const auto sel = ds_routes(rows, seed + 200 + rows);
+        const auto before = ds::moe_fused::calls;
+        const auto out = ds::moe_forward_routed(x, sel, w, ffn, cfg, exact);
+        mx::eval(out);
+        const bool sorted = !exact && rows >= 64;
+        const bool fused = ds::moe_fused::calls != before;
+        CHECK(fused == (fusable && rows <= 6), "%s %s rows %d: fused kernels %s", b.tag, ffn.c_str(), rows,
+              fused ? "ran" : "did not run");
+        const auto miss = mismatches(out, ds_reference(w, ffn, x, sel, sorted));
+        CHECK(miss == 0, "%s %s rows %d: %" PRIu64 " elements differ", b.tag, ffn.c_str(), rows, miss);
+        if (rows == 4 && rotated) {
+            for (int i = 0; i < 2; ++i) {
+                seen[i] += mismatches(out, ds_reference(w, ffn, x, sel, sorted, "gd"[i]));
+            }
+        }
+    }
+    CHECK(!b.rotate_gate_up || seen[0] != 0, "%s: the comparison does not see the w1/w3 rotation", b.tag);
+    CHECK(!b.rotate_down || seen[1] != 0, "%s: the comparison does not see the w2 rotation", b.tag);
+    if (rotated) {
+        const auto x = activations(2, ds_hidden, seed + 900);
+        const auto sel = ds_routes(2, seed + 901);
+        const auto out = ds::moe_forward_routed(x, sel, w, ffn, cfg, true);
+        const auto* bank = w.rotation(ffn + ".experts");
+        const double error = ds_unfolded_error(w, bank, ffn, x, sel, out);
+        auto rotations = std::move(w.oqh);
+        const auto plain = ds::moe_forward_routed(x, sel, w, ffn, cfg, true);
+        const double without = ds_unfolded_error(w, rotations->find(ffn + ".experts"), ffn, x, sel, plain);
+        w.oqh = std::move(rotations);
+        std::printf("   %s Tier B: relative L2 %.3g, without rotation %.3g\n", b.tag, error, without);
+        CHECK(error < 1e-2, "%s: rotated output differs from the unfolded product by %g", b.tag, error);
+        CHECK(without > 0.5, "%s: dropping the rotation kept the output close (%g)", b.tag, without);
+    }
+    mx::clear_cache();
+}
+
+void r9_deepseek() {
+    std::printf("== R9 DeepSeek rotated banks\n");
+    ds_case({"fused-q2g64", 2, 64, 2, 64, true, false, true}, "layers.0.ffn", 21000);
+    ds_case({"fused-q3g64", 3, 64, 3, 64, true, false, true}, "layers.1.ffn", 22000);
+    ds_case({"q4g128-q5g128", 4, 128, 5, 128, true, false, true}, "layers.2.ffn", 23000);
+    ds_case({"split-q3g64", 3, 64, 3, 64, true, true, true}, "layers.3.ffn", 24000);
+    ds_case({"input-only-q3g64", 3, 64, 3, 64, true, false, false}, "layers.4.ffn", 25000);
+    ds_case({"down-only-q3g64", 3, 64, 3, 64, false, false, true}, "layers.5.ffn", 26000);
+    ds_case({"plain-q3g64", 3, 64, 3, 64, false, false, false}, "layers.6.ffn", 27000);
+    ds_case({"dspark-q3g64", 3, 64, 3, 64, true, false, true}, "mtp.0.ffn", 28000);
+    // The bank table names DeepSeek projections w1, w3 and w2.
+    oqh::Topology t;
+    const auto a = mask(ds_hidden, 256, 1);
+    t.add("layers.9.ffn.experts.w3", 256, ds_hidden, a->words.data(), a->words.size());
+    t.add("layers.9.ffn.experts.w1", 256, ds_hidden, a->words.data(), a->words.size());
+    const auto* bank = t.find("layers.9.ffn.experts");
+    CHECK(bank && bank->gate && bank->gate == bank->up && !bank->down, "w1 and w3 with equal signs share a mask");
+    bool refused = false;
+    try {
+        t.add("layers.9.ffn.shared_experts.w1", 256, ds_hidden, a->words.data(), a->words.size());
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    CHECK(refused, "a shared expert projection was accepted");
+    refused = false;
+    try {
+        t.add("layers.9.ffn.experts.gate_proj", 256, ds_hidden, a->words.data(), a->words.size());
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    CHECK(refused, "a switch_mlp projection name was accepted on a DeepSeek bank");
+
+    // The load check reads w1, w3 and w2 and accepts trunk layers, and DSpark stages only
+    // when they load.
+    const auto check = [&](const std::string& ffn, int stages, const char* non_affine = nullptr) {
+        ds::Model model;
+        model.prefix = "";
+        model.config.num_layers = 2;
+        model.config.dspark_num_stages = stages;
+        model.config.dspark_target_layer_ids = stages > 0 ? std::vector<int>{1} : std::vector<int>{};
+        ds_layer(model.weights, ffn, {"check", 3, 64, 3, 64, true, false, true}, 29000);
+        if (non_affine) {
+            model.weights.modes.insert_or_assign(ffn + ".experts." + non_affine, vf::QuantMode::mxfp4);
+        }
+        try {
+            vf::check_deepseek_oqh(model);
+        } catch (const std::runtime_error& error) {
+            std::printf("   refused %s: %s\n", ffn.c_str(), error.what());
+            return false;
+        }
+        return true;
+    };
+    CHECK(check("layers.0.ffn", 0) && check("layers.1.ffn", 0), "a trunk bank was refused");
+    CHECK(check("mtp.0.ffn", 1), "the DSpark bank was refused with DSpark loaded");
+    CHECK(!check("mtp.0.ffn", 0), "the DSpark bank was accepted without DSpark");
+    CHECK(!check("layers.2.ffn", 0), "a bank past the last layer was accepted");
+    CHECK(!check("layers.0.ffn", 0, "w2") && !check("layers.0.ffn", 0, "w1"), "a rotated mxfp4 projection was accepted");
+}
+
 }  // namespace
 
 int main() {
@@ -962,6 +1248,7 @@ int main() {
         r6_moe();
         r7_glm();
         r8_glm_bank_table();
+        r9_deepseek();
     } catch (const std::exception& e) {
         CHECK(false, "exception: %s", e.what());
     }

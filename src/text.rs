@@ -2372,6 +2372,13 @@ impl TextModel {
                 })?;
             }
         }
+        for mask in manifest.oqh_masks() {
+            let prefix = cstring(mask.prefix.as_bytes())?;
+            native_call(|err, cap| unsafe {
+                vf_text_oqh_mask(native, prefix.as_ptr(), mask.block, mask.cols as i32, mask.words.as_ptr(),
+                                 mask.words.len(), err, cap)
+            })?;
+        }
         // Set VESPERFORGE_DSV41_WOA8=0 to keep the original BF16 attention output projections.
         // Re-encode each layer's wo_a right after its shard loads so BF16 buffers do not stack up.
         let woa8_enabled = env::var_os("VESPERFORGE_DSV41_WOA8").is_none_or(|v| v != "0");
@@ -2453,6 +2460,11 @@ impl TextModel {
         effective.update(&[u8::from(cone)]);
         effective.update(&adopted);
         model.effective_weight_fingerprint = effective.finalize();
+        // The native snapshot identity reads this digest, so the rotations join it first.
+        if let Some(config) = manifest.oqh() {
+            model.effective_weight_fingerprint =
+                oqh::fingerprint(model.effective_weight_fingerprint, config, manifest.oqh_masks());
+        }
         let digest = |bytes: &[u8]| u64::from_le_bytes(bytes[..8].try_into().unwrap());
         let engram = model.deepseek_engram.as_deref().expect("DeepSeek Engram reader");
         unsafe {

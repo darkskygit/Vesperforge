@@ -91,11 +91,12 @@ Each format loads every variant except these:
   `bitsandbytes`, fail at load.
 - MLX checkpoints with block Hadamard rotated routed experts (`"omlx_oqh"`
   version 1, rotation block 128 or 256, 2/3/4/5/6/8-bit affine groups with
-  `group_size` 32, 64 or 128) load on Qwen4-35B-A3B, Qwen3.8-Flash-Next and
-  GLM-5.3-Flash (trunk and NextN layers) when every rotated tensor is a
-  `switch_mlp` projection. Rotated dense projections, per-row scales
-  (`.rscale`), rotated GGUF checkpoints, and DeepSeek-V4.1-Flash rotated
-  checkpoints fail at load.
+  `group_size` 32, 64 or 128) load on Qwen4-35B-A3B, Qwen3.8-Flash-Next,
+  GLM-5.3-Flash (trunk and NextN layers) and DeepSeek-V4.1-Flash (trunk and
+  DSpark stages) when every rotated tensor is a routed expert projection
+  (`switch_mlp.{gate,up,down}_proj`, or DeepSeek `ffn.experts.{w1,w3,w2}`).
+  Rotated dense or shared expert projections, per-row scales (`.rscale`, as in
+  `oQ3h`) and rotated GGUF checkpoints fail at load.
 - A GLM-5.3-Flash SafeTensors checkpoint needs `model.safetensors.index.json`.
   It loads in the canonical layout or the mlx-vlm layout (`language_model.model.*`,
   `language_model.lm_head`, NextN under `language_model.mtp.0.*`, joined KDA
@@ -104,7 +105,8 @@ Each format loads every variant except these:
   Official `FP8` snapshots convert during load, while headline benchmarks run
   the 4-bit quantized MLX SafeTensors checkpoint.
 - DeepSeek-V4.1-Flash loads MLX `affine` 2-bit and 3-bit (`g64`), `mxfp8` and
-  `mxfp4` (`g32`), and `BF16` SafeTensors only (without
+  `mxfp4` (`g32`), and `BF16` SafeTensors only, plus the `"omlx_oqh"` rotated
+  routed experts above (without
   `model.safetensors.index.json`, it reads `model.safetensors`). Every
   checkpoint, including a `BF16` one, needs packed Engram tensors: main shards
   hold the `mxfp8` projection `engram.wkv.weight` (`U32`) with

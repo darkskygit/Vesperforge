@@ -17,6 +17,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -32,7 +33,8 @@ struct Mask {
     std::vector<uint32_t> words;
 };
 
-// The rotated projections of one routed expert bank (`<mlp>.switch_mlp`). A projection
+// The rotated projections of one routed expert bank (`<mlp>.switch_mlp` with gate_proj,
+// up_proj and down_proj, or DeepSeek `<ffn>.experts` with w1, w3 and w2). A projection
 // without rotation has no mask. Gate and up share one mask when their signs are equal.
 struct Bank {
     std::shared_ptr<const Mask> gate;
@@ -62,11 +64,20 @@ struct Topology {
         }
         const auto bank_name = prefix.substr(0, dot);
         const auto projection = prefix.substr(dot + 1);
+        const auto ends_with = [&](std::string_view suffix) {
+            return bank_name.size() > suffix.size() &&
+                   std::string_view(bank_name).substr(bank_name.size() - suffix.size()) == suffix;
+        };
+        const bool switch_mlp = ends_with(".switch_mlp");
+        const bool experts = ends_with(".ffn.experts");
+        if (!switch_mlp && !experts) {
+            throw std::invalid_argument("rotated tensor " + prefix + " is not a routed expert projection");
+        }
         auto& bank = banks[bank_name];
-        auto* slot = projection == "gate_proj" ? &bank.gate
-                   : projection == "up_proj" ? &bank.up
-                   : projection == "down_proj" ? &bank.down : nullptr;
-        if (!slot || bank_name.size() < 11 || bank_name.substr(bank_name.size() - 11) != ".switch_mlp") {
+        auto* slot = projection == (switch_mlp ? "gate_proj" : "w1") ? &bank.gate
+                   : projection == (switch_mlp ? "up_proj" : "w3") ? &bank.up
+                   : projection == (switch_mlp ? "down_proj" : "w2") ? &bank.down : nullptr;
+        if (!slot) {
             throw std::invalid_argument("rotated tensor " + prefix + " is not a routed expert projection");
         }
         if (*slot) {
