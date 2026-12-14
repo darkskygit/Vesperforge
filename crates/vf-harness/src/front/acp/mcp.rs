@@ -16,6 +16,9 @@ pub(super) async fn discover(
     owner: watch::Receiver<()>,
     mut input_closed: watch::Receiver<()>,
 ) -> Result<Vec<Contribution>, RpcError> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
     tokio::select! {
         biased;
         _ = input_closed.changed() => Err(rpc_error(SERVER_ERROR, "the client disconnected", None)),

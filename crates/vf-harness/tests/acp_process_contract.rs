@@ -133,6 +133,54 @@ fn options(model: &str) -> Value {
 }
 
 #[tokio::test]
+async fn batch_session_new_with_empty_mcp_servers_succeeds_at_eof() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut child = Acp::command(dir, &["fixture"], "http://127.0.0.1:1/v1", "chat", "acp")
+        .current_dir(workspace.path())
+        .env("VESPERFORGE_HOME", dir.join("home"))
+        .spawn()
+        .unwrap();
+    let initialize = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": 1 },
+    });
+    let session_new = json!({
+        "jsonrpc": "2.0", "id": 2, "method": "session/new",
+        "params": { "cwd": workspace.path(), "mcpServers": [] },
+    });
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(format!("{initialize}\n{session_new}\n").as_bytes())
+        .await
+        .unwrap();
+    drop(stdin);
+
+    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .expect("ACP did not exit at EOF")
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let replies: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 2, "{stdout}");
+    for (reply, id) in replies.iter().zip([1, 2]) {
+        assert_eq!(reply["jsonrpc"], "2.0");
+        assert_eq!(reply["id"], id);
+        assert!(reply.get("result").is_some(), "{reply}");
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+}
+
+#[tokio::test]
 async fn launch_model_is_consistent_read_only_and_absent_for_paths() {
     let dir = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();
