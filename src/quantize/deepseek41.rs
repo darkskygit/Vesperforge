@@ -93,6 +93,10 @@ impl Layout {
 /// The packing of each packed projection by output prefix.
 pub(crate) type Layouts = BTreeMap<String, Layout>;
 
+/// Rotated projections (`"omlx_oqh"`) by output prefix: their bits and rotation block, in
+/// affine groups of 64.
+pub(crate) type Rotations = BTreeMap<String, (u32, u32)>;
+
 fn bytes_of(dtype: &str, shape: &[usize]) -> u64 {
     let size = match dtype {
         "BF16" | "F16" | "I16" | "U16" => 2,
@@ -120,7 +124,7 @@ fn check_config(raw: &[u8]) -> Result<(), String> {
     if config.get("quantization").is_some() || config.get("omlx_oqh").is_some() {
         return Err("config.json describes an MLX layout: this checkpoint is already converted".into());
     }
-    output_config(raw, &Layouts::new()).map(|_| ())
+    output_config(raw, &Layouts::new(), &Rotations::new()).map(|_| ())
 }
 
 /// Refuse sources without any official FP8 or FP4 weight, such as a converted checkpoint.
@@ -374,7 +378,7 @@ pub(crate) fn write_step(step: &Step, source: &Path, path: &Path) -> Result<Writ
 
 /// The output `config.json`: the source config with the FP8 quantization entry replaced by
 /// the MLX layout of every packed projection.
-pub(crate) fn output_config(raw: &[u8], layouts: &Layouts) -> Result<Vec<u8>, String> {
+pub(crate) fn output_config(raw: &[u8], layouts: &Layouts, rotations: &Rotations) -> Result<Vec<u8>, String> {
     let mut config: serde_json::Value = serde_json::from_slice(raw).map_err(|err| format!("config.json: {err}"))?;
     let object = config.as_object_mut().ok_or("config.json is not an object")?;
     object.remove("quantization_config");
@@ -389,6 +393,15 @@ pub(crate) fn output_config(raw: &[u8], layouts: &Layouts) -> Result<Vec<u8>, St
         );
     }
     object.insert("quantization".into(), serde_json::Value::Object(quantization));
+    if !rotations.is_empty() {
+        let tensors: serde_json::Map<String, serde_json::Value> = rotations
+            .iter()
+            .map(|(prefix, (bits, block))| {
+                (prefix.clone(), serde_json::json!({"bits": bits, "block": block, "group_size": 64}))
+            })
+            .collect();
+        object.insert("omlx_oqh".into(), serde_json::json!({"version": 1, "tensors": tensors}));
+    }
     serde_json::to_vec_pretty(&config).map_err(|err| err.to_string())
 }
 

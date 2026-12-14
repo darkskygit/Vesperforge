@@ -715,6 +715,38 @@ void add(LayerQuant& out, const std::string& name, const gq::Part& part, int fir
 
 }  // namespace
 
+void set_layer_oqh(const Model& model, int layer, LayerQuant& out, int gu_block, std::span<const uint32_t> gu_words,
+                   int down_block, std::span<const uint32_t> down_words) {
+    const std::string ep = model.layer_key(layer) + ".ffn.experts";
+    auto topology = std::make_shared<oqh::Topology>();
+    topology->add(ep + ".w1", gu_block, model.config.hidden_size, gu_words.data(), gu_words.size());
+    topology->add(ep + ".w3", gu_block, model.config.hidden_size, gu_words.data(), gu_words.size());
+    topology->add(ep + ".w2", down_block, model.config.moe_inter_dim, down_words.data(), down_words.size());
+    const auto* bank = topology->find(ep);
+    if (!bank || bank->gate != bank->up || !bank->down) {
+        throw std::logic_error("gate and up of a rotated layer must share one mask");
+    }
+    // The rotation kernel of each block size must match the host transform, as the load of
+    // the result checks, before hours of calibration depend on it.
+    static std::array<bool, 3> checked{};
+    for (const auto* mask : {bank->gate.get(), bank->down.get()}) {
+        auto& done = checked[mask->block == 256 ? 2 : mask->block == 128 ? 1 : 0];
+        if (!done) {
+            if (!oqh::self_check(*mask)) {
+                throw std::runtime_error("the rotation kernel differs from the host transform");
+            }
+            done = true;
+        }
+    }
+    out.oqh = std::move(topology);
+}
+
+Array rotate_gram(const Array& h, const oqh::Mask& mask) {
+    auto r = oqh::fwht(mx::transpose(oqh::fwht(h, mask), {0, 2, 1}), mask);
+    // The two rotations round differently on each side: average the halves.
+    return mx::multiply(mx::add(r, mx::transpose(r, {0, 2, 1})), Array(0.5f));
+}
+
 void solve_group(const Model& model, int layer, const GramGroup& group, LayerQuant& out, int batch) {
     const Config& cfg = model.config;
     const int inter = cfg.moe_inter_dim;
@@ -726,6 +758,7 @@ void solve_group(const Model& model, int layer, const GramGroup& group, LayerQua
         throw std::invalid_argument("rotated expert banks cannot be calibrated");
     }
     const std::string ep = model.layer_key(layer) + ".ffn.experts";
+    const oqh::Bank* rotation = out.oqh ? out.oqh->find(ep) : nullptr;
     const int batches = (group.count + batch - 1) / batch;
     // The worker thread reads host memory only: a thread that calls MLX gets a stream of its
     // own, so all MLX work stays on this thread.
@@ -734,25 +767,49 @@ void solve_group(const Model& model, int layer, const GramGroup& group, LayerQua
     mx::eval(h_in, h_mid);
     const float* in = h_in.data<float>();
     const float* mid = h_mid.data<float>();
-    const auto prepare = [&](int k) {
+    // The Gram matrices of batch k in the solve basis, on the host. A rotated layer rotates
+    // one batch at a time on this thread, so the group never holds a second rotated copy.
+    const auto host_batch = [&](int k) {
+        const int first = k * batch;
+        const int count = std::min(batch, group.count - first);
+        if (!rotation) {
+            return std::pair{matrices(in, hidden, first, count), matrices(mid, inter, first, count)};
+        }
+        const auto rotated = [&](const Array& h, int d, const oqh::Mask& mask) {
+            auto r = mx::contiguous(rotate_gram(mx::slice(h, {first, 0, 0}, {first + count, d, d}), mask));
+            mx::eval(r);
+            return std::vector<float>(r.data<float>(), r.data<float>() + r.size());
+        };
+        return std::pair{rotated(h_in, hidden, *rotation->gate), rotated(h_mid, inter, *rotation->down)};
+    };
+    const auto prepare = [&](int k, std::vector<float> h1, std::vector<float> h2) {
         const int first = k * batch;
         const int count = std::min(batch, group.count - first);
         const std::vector<int64_t> samples(group.samples.begin() + first, group.samples.begin() + first + count);
-        return BatchFactors{gq::prepare(matrices(in, hidden, first, count), count, hidden, samples, false),
-                            gq::prepare(matrices(mid, inter, first, count), count, inter, samples, true)};
+        return BatchFactors{gq::prepare(h1, count, hidden, samples, false), gq::prepare(h2, count, inter, samples, true)};
+    };
+    const auto launch = [&](int k) {
+        auto [h1, h2] = host_batch(k);
+        return std::async(std::launch::async, prepare, k, std::move(h1), std::move(h2));
     };
     // Factors of batch k + 1 run on a CPU thread while the GPU sweeps batch k.
-    std::future<BatchFactors> next = std::async(std::launch::async, prepare, 0);
+    std::future<BatchFactors> next = launch(0);
     for (int k = 0; k < batches; ++k) {
         BatchFactors factors = next.get();
         if (k + 1 < batches) {
-            next = std::async(std::launch::async, prepare, k + 1);
+            next = launch(k + 1);
         }
         const int first = group.first + k * batch;
         const int count = std::min(batch, group.count - k * batch);
         auto w1 = dequantize_bank(model.weights, ep + ".w1", first, count);
         auto w3 = dequantize_bank(model.weights, ep + ".w3", first, count);
         auto w2 = dequantize_bank(model.weights, ep + ".w2", first, count);
+        if (rotation) {
+            // The rotated weights W R meet the rotated inputs x R of the forward.
+            w1 = oqh::fwht(w1, *rotation->gate);
+            w3 = oqh::fwht(w3, *rotation->up);
+            w2 = oqh::fwht(w2, *rotation->down);
+        }
         // Gate and up in one sweep: w1 and w3 at 2 bits, then w1 and w3 at 3 bits.
         auto gate_up = mx::concatenate({w1, w3, w1, w3}, 1);
         const auto gu = gq::solve(gate_up, factors.gate_up, gq::Options{2 * inter, 2, 3, false, true, false});
@@ -801,6 +858,9 @@ Weights candidate(const Model& model, int layer, const LayerQuant& quant, const 
     weights.modes = model.weights.modes;
     weights.defaults = model.weights.defaults;
     weights.default_mode = model.weights.default_mode;
+    if (quant.oqh) {
+        weights.oqh = std::make_unique<oqh::Topology>(*quant.oqh);
+    }
     for (const auto& [projection, from, bits] :
          {std::tuple{"w1", variant, variant == "gu2" ? 2 : 3}, std::tuple{"w3", variant, variant == "gu2" ? 2 : 3},
           std::tuple{"w2", std::string("base"), 3}}) {

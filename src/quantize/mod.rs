@@ -33,7 +33,7 @@ use crate::moss_lora::{hex_sha256, sha256_bytes};
 
 const HELP: &str = "Usage: vesperforge quantize (--model PATH | --repo OWNER/NAME[@REV]) (--out DIR | --in-place)
                            [--reuse-engram DIR] [--dry-run] [--fresh]
-                           [--recipe lossless|oqe] [--calib PATH] [--calib-tokens N]
+                           [--recipe lossless|oqe|oqh] [--calib PATH] [--calib-tokens N]
                            [--bpw FLOAT] [--verify]
 
 Converts the official DeepSeek-V4.1-Flash checkpoint into the layout Vesperforge loads.
@@ -44,6 +44,8 @@ a copy. A rerun of the same command after an interruption continues where it sto
 --recipe oqe then calibrates the routed experts to MLX affine 2 and 3 bits with GPTQ on a
 text corpus, one layer at a time. Every down projection takes 3 bits. Gate and up take 3
 bits in the layers where that lowers the MoE output error most, and 2 bits elsewhere.
+--recipe oqh does the same on routed experts whose inputs turn by a block Hadamard rotation
+with fixed signs (\"omlx_oqh\"), which spreads outlier weights and channels.
 
 Options:
       --model PATH         Read a local checkpoint directory
@@ -56,9 +58,10 @@ Options:
       --reuse-engram DIR   Take Engram shards from DIR instead of fetching or copying them
       --dry-run            Print the plan, disk and memory budget, and write nothing
       --fresh              Discard an unfinished run of this target and start over
-      --recipe lossless|oqe
-                           The lossless repack (default), or calibrated 2/3-bit experts
-      --calib PATH         Calibration corpus for oqe: JSON lines with a \"text\" field
+      --recipe lossless|oqe|oqh
+                           The lossless repack (default), or calibrated 2/3-bit experts,
+                           plain (oqe) or rotated (oqh)
+      --calib PATH         Calibration corpus for oqe and oqh: JSON lines with a \"text\" field
                            (.jsonl) or plain text
       --calib-tokens N     Calibration tokens to use (default 1048576). The last
                            windows only score the candidates.
@@ -89,6 +92,18 @@ pub enum Recipe {
     Lossless,
     /// Calibrated MLX affine 2/3-bit routed experts.
     Oqe,
+    /// [`Recipe::Oqe`] on block Hadamard rotated routed experts (`"omlx_oqh"`).
+    Oqh,
+}
+
+impl Recipe {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lossless => "lossless",
+            Self::Oqe => "oqe",
+            Self::Oqh => "oqh",
+        }
+    }
 }
 
 /// Settings of the calibrated recipe.
@@ -225,7 +240,8 @@ pub fn parse_args(
                 calibration.recipe = match text(value(&mut args, &flag)?, &flag)?.as_str() {
                     "lossless" => Recipe::Lossless,
                     "oqe" => Recipe::Oqe,
-                    other => return Err(format!("--recipe must be lossless or oqe, not {other}")),
+                    "oqh" => Recipe::Oqh,
+                    other => return Err(format!("--recipe must be lossless, oqe or oqh, not {other}")),
                 };
             }
             "--bpw" => {
@@ -259,9 +275,11 @@ pub fn parse_args(
     }
     match calibration.recipe {
         Recipe::Lossless if !calibrated.is_empty() => {
-            return Err(format!("{} needs --recipe oqe", calibrated.join(", ")));
+            return Err(format!("{} needs --recipe oqe or oqh", calibrated.join(", ")));
         }
-        Recipe::Oqe if calibration.calib.is_none() => return Err("--recipe oqe needs --calib PATH".into()),
+        Recipe::Oqe | Recipe::Oqh if calibration.calib.is_none() => {
+            return Err(format!("--recipe {} needs --calib PATH", calibration.recipe.as_str()));
+        }
         _ => {}
     }
     let source = match (model, repo) {
@@ -477,13 +495,16 @@ pub fn run(options: &Options, log: &mut dyn Write) -> Result<Report, String> {
     fs::create_dir_all(out.join("engram")).map_err(|err| format!("{}: {err}", out.display()))?;
     let calibration = &options.calibration;
     let settings = match (calibration.recipe, calibration.calib.as_deref()) {
-        (Recipe::Oqe, Some(calib)) => Some(calibrate::Settings {
+        (recipe @ (Recipe::Oqe | Recipe::Oqh), Some(calib)) => Some(calibrate::Settings {
+            recipe,
             calib,
             tokens: calibration.calib_tokens,
             bpw: calibration.bpw,
             verify: calibration.verify,
         }),
-        (Recipe::Oqe, None) => return Err("--recipe oqe needs --calib PATH".into()),
+        (recipe @ (Recipe::Oqe | Recipe::Oqh), None) => {
+            return Err(format!("--recipe {} needs --calib PATH", recipe.as_str()));
+        }
         (Recipe::Lossless, _) => None,
     };
     // A corpus that cannot calibrate stops the run before any source shard is let go.
@@ -612,6 +633,7 @@ fn write_index(source: &ShardSource, out: &Path, names: &[String]) -> Result<(),
     }
     let mut weight_map = BTreeMap::new();
     let mut layouts = deepseek41::Layouts::new();
+    let mut rotations = deepseek41::Rotations::new();
     let mut total = 0u64;
     for name in names {
         let path = out.join(name);
@@ -633,12 +655,20 @@ fn write_index(source: &ShardSource, out: &Path, names: &[String]) -> Result<(),
                 };
                 layouts.insert(stem.to_owned(), layout);
             }
+            // A rotated projection keeps its groups and signs beside its weight.
+            if let Some(stem) = tensor.strip_suffix(".oqh_signs")
+                && let (Some(weight), Some(scales)) =
+                    (header.tensors.get(&format!("{stem}.weight")), header.tensors.get(&format!("{stem}.oqh_scales")))
+                && let (Some(&words), Some(&groups), &[_, block]) = (weight.shape.last(), scales.shape.last(), info.shape.as_slice())
+            {
+                rotations.insert(stem.to_owned(), ((words * 32 / (groups * 64)) as u32, block as u32));
+            }
         }
     }
     let index = serde_json::json!({"metadata": {"total_size": total}, "weight_map": weight_map});
     writer::write_atomic(&out.join("model.safetensors.index.json"), &serde_json::to_vec_pretty(&index).map_err(|err| err.to_string())?)
         .map_err(|err| err.to_string())?;
-    writer::write_atomic(&out.join("config.json"), &deepseek41::output_config(source.config(), &layouts)?)
+    writer::write_atomic(&out.join("config.json"), &deepseek41::output_config(source.config(), &layouts, &rotations)?)
         .map_err(|err| err.to_string())?;
     for include_mtp in [true, false] {
         crate::deepseek41_loader::DeepSeek41Manifest::inspect(out, include_mtp)
@@ -757,18 +787,18 @@ fn dry_run(options: &Options, target: &Path, work: &Path, log: &mut dyn Write) -
     writeln!(log, "recipe: lossless repack ({} MXFP8 and {} MXFP4 projections)",
         layouts.values().filter(|layout| layout.bits == 8).count(),
         layouts.values().filter(|layout| layout.bits == 4).count()).ok();
-    if options.calibration.recipe == Recipe::Oqe {
+    if options.calibration.recipe != Recipe::Lossless {
         let layers = serde_json::from_slice::<serde_json::Value>(source.config())
             .ok()
             .and_then(|config| {
                 config["text_config"]["num_hidden_layers"].as_u64().or_else(|| config["num_hidden_layers"].as_u64())
             })
             .unwrap_or(0) as usize;
-        writeln!(log, "then oqe: up to {} calibration tokens, {} bits per routed expert weight, 3-bit gate and up in {} of {layers} layers{}",
-            options.calibration.calib_tokens, options.calibration.bpw,
+        writeln!(log, "then {}: up to {} calibration tokens, {} bits per routed expert weight, 3-bit gate and up in {} of {layers} layers{}",
+            options.calibration.recipe.as_str(), options.calibration.calib_tokens, options.calibration.bpw,
             calibrate::kept_layers(options.calibration.bpw, layers),
             if options.calibration.verify { ", verified" } else { "" }).ok();
-        writeln!(log, "oqe disk: the lossless repack stays in the work directory until the calibrated layers replace it").ok();
+        writeln!(log, "calibration disk: the lossless repack stays in the work directory until the calibrated layers replace it").ok();
     }
     writeln!(log, "output: {} ({} in engram/)", gib(output_bytes),
         gib(steps.iter().filter(|step| step.kind == StepKind::Engram).map(|step| step.bytes).sum())).ok();

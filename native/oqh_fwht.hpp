@@ -3,7 +3,7 @@
 // Block Walsh-Hadamard rotation of routed expert inputs (`omlx_oqh` checkpoints).
 //
 // A rotated projection stores W_rot = W diag(s) (I (x) H_B) / sqrt(B), with H_B the natural
-// order Sylvester Hadamard matrix of a block of B in {128, 256} input columns and s a vector
+// order Sylvester Hadamard matrix of a block of B in {64, 128, 256} input columns and s a vector
 // of +1 and -1 signs. Its input becomes x'_m = H_B (s_m * x_m) / sqrt(B) for every block m,
 // so W_rot x' = W x. Each block runs the butterfly (a, b) -> (a + b, a - b) at strides
 // 1, 2, ..., B / 2 in FP32 and rounds once to the activation type, so every row matches a
@@ -54,7 +54,7 @@ struct Topology {
 
     // Record the mask of `<bank>.<proj>_proj` with `cols` input columns in blocks of `block`.
     void add(const std::string& prefix, int block, int cols, const uint32_t* words, size_t count) {
-        if ((block != 128 && block != 256) || cols <= 0 || cols % block != 0 ||
+        if ((block != 64 && block != 128 && block != 256) || cols <= 0 || cols % block != 0 ||
             count != static_cast<size_t>(cols / 32)) {
             throw std::invalid_argument("invalid rotation mask for " + prefix);
         }
@@ -106,7 +106,7 @@ inline Array fwht(const Array& x, const Mask& mask, int out_cols = 0) {
         #pragma clang fp contract(off)
         #pragma clang fp reassociate(off)
         constexpr uint SG = B / 32;
-        constexpr float NORM = B == 256 ? 0.0625f : 0.08838834764831845f;
+        constexpr float NORM = B == 256 ? 0.0625f : (B == 128 ? 0.08838834764831845f : 0.125f);
         const uint lane = thread_index_in_simdgroup;
         const uint simd = simdgroup_index_in_threadgroup;
         const uint tid = simd * 32u + lane;
@@ -155,7 +155,7 @@ inline Array fwht(const Array& x, const Mask& mask, int out_cols = 0) {
     if (rows == 0) {
         return mx::zeros({0, cols}, x.dtype());
     }
-    const int log_sg = mask.block == 256 ? 3 : 2;
+    const int log_sg = mask.block == 256 ? 3 : (mask.block == 128 ? 2 : 1);
     return kernel({x, mask.bits}, {{rows, cols}}, {x.dtype()}, {cols, rows, 1}, {mask.block, 1, 1},
                   {{"T", x.dtype()}, {"B", mask.block}, {"LOG_SG", log_sg}},
                   std::nullopt, false, {})[0];
@@ -163,7 +163,7 @@ inline Array fwht(const Array& x, const Mask& mask, int out_cols = 0) {
 
 // The rotation of one row on the host: the sequential FP32 transform, then one rounding.
 inline std::vector<float> host_rotation(const std::vector<float>& x, const Mask& mask) {
-    const float norm = mask.block == 256 ? 0.0625f : 0.08838834764831845f;
+    const float norm = mask.block == 256 ? 0.0625f : (mask.block == 128 ? 0.08838834764831845f : 0.125f);
     std::vector<float> out(x.size());
     for (size_t start = 0; start < x.size(); start += mask.block) {
         float* v = out.data() + start;

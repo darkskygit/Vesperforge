@@ -90,7 +90,7 @@ Each format loads every variant except these:
   `group_size` 32, 64 or 128. Other `quant_method` values, such as
   `bitsandbytes`, fail at load.
 - MLX checkpoints with block Hadamard rotated routed experts (`"omlx_oqh"`
-  version 1, rotation block 128 or 256, 2/3/4/5/6/8-bit affine groups with
+  version 1, rotation block 64, 128 or 256, 2/3/4/5/6/8-bit affine groups with
   `group_size` 32, 64 or 128) load on Qwen4-35B-A3B, Qwen3.8-Flash-Next,
   GLM-5.3-Flash (trunk and NextN layers) and DeepSeek-V4.1-Flash (trunk and
   DSpark stages) when every rotated tensor is a routed expert projection
@@ -695,6 +695,15 @@ divergence to the teacher over its top 128 tokens and one bucket for the rest
 divergence (`kld_strict_upper_bound`), top 1 agreement, top 5 recall and the
 gain of each layer. The lossless repack stays in the work directory until the
 calibrated layers replace it, so the run needs room for both.
+
+`--recipe oqh` runs the same calibration on rotated routed experts
+(`"omlx_oqh"`). The input of every routed projection turns by fixed signs and
+a normalized block Hadamard transform, in blocks of 256 columns (128 or 64
+when the width calls for it), which spreads outlier weights and channels
+before GPTQ. The signs follow from the layer and the projection role, gate and
+up share theirs, and each rotated projection stores `.oqh_scales`,
+`.oqh_biases` and `.oqh_signs` beside its weight. The DSpark draft stage keeps
+its unrotated MXFP4 experts.
 
 The run stages its output in `<target>.vf-quantize.work/` on the same volume
 and commits each finished shard to a journal there. Run the same command again

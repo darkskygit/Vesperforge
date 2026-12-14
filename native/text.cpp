@@ -5289,7 +5289,7 @@ void check_flash_moe(const Weights& w, const std::string& prefix, int expert_cou
 // projection has no hot weight overlay, which would read the unrotated input. The rotation
 // kernel of each block size runs once at load on a fixed input and must equal the host transform.
 void check_oqh_banks(const Weights& w, const std::unordered_set<std::string>& banks) {
-    std::array<bool, 2> checked{};
+    std::array<bool, 3> checked{};
     for (const auto& [bank, rotation] : w.oqh->banks) {
         if (!banks.contains(bank)) {
             throw std::runtime_error("rotated bank " + bank + " is not a routed expert bank of this model");
@@ -5317,7 +5317,7 @@ void check_oqh_banks(const Weights& w, const std::unordered_set<std::string>& ba
             if (packed.ndim() != 3 || packed.dtype() != mx::uint32 || packed.shape(2) * 32 / bits != mask->cols) {
                 throw std::runtime_error("rotation signs of " + name + " do not match its input width");
             }
-            auto& done = checked[mask->block == 256];
+            auto& done = checked[mask->block == 256 ? 2 : mask->block == 128 ? 1 : 0];
             if (!done && mx::default_device() == mx::Device::gpu) {
                 done = true;
                 if (!oqh::self_check(*mask)) {
@@ -6577,6 +6577,18 @@ void* vf_dsv41_calib_quant_new() noexcept {
 
 void vf_dsv41_calib_quant_free(void* quant) noexcept {
     delete static_cast<vf::dsv41::calib::LayerQuant*>(quant);
+}
+
+// Rotate the routed experts of `layer` in `quant` (`--recipe oqh`): gate and up share
+// `gu_words` (`hidden / 32` words) in blocks of `gu_block`, down takes `down_words`.
+int vf_dsv41_calib_quant_set_oqh(void* handle, int layer, void* quant, int gu_block, const uint32_t* gu_words,
+                                 size_t gu_count, int down_block, const uint32_t* down_words, size_t down_count,
+                                 char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        vf::dsv41::calib::set_layer_oqh(vf::calib_model(handle), layer,
+                                        *static_cast<vf::dsv41::calib::LayerQuant*>(quant), gu_block,
+                                        {gu_words, gu_count}, down_block, {down_words, down_count});
+    });
 }
 
 int vf_dsv41_calib_solve(void* handle, int layer, void* group, void* quant, int batch, char* error,

@@ -29,6 +29,13 @@
 //       gate and up banks and a 3-bit down bank of the teacher shapes, and the 3-bit gate and
 //       up candidate is closer to the teacher's MoE output than the 2-bit one. The compared pass B advances the window as run_layer does,
 //       bit for bit.
+//   Q2  rotated experts at a width of 256 (block 256). The rotated Gram R^T H R equals the
+//       Gram of the rotated inputs and differs from H R R by far. Rotated unquantized weights
+//       with their masks through moe_forward_routed match the unrotated teacher. The rotated
+//       layer solve opens no MLX stream, dequantizes to the values its sweep used bit for
+//       bit, and its 3-bit gate and up candidate is closer to the teacher than its 2-bit one.
+//       On heavy tailed weights and outlier input channels the rotated 2-bit solve has less
+//       than half the output error of the unrotated one.
 //   K1  teacher top 128 records hold 1,032 bytes per row. The teacher scored against itself
 //       has zero divergence and full top 1 and top 5 agreement, and against another
 //       window's records 0 <= bucket <= upper. A student tail far below the FP32 range of
@@ -36,6 +43,7 @@
 
 #include "deepseek41.hpp"
 #include "deepseek41_calib.hpp"
+#include "deepseek41_gptq.hpp"
 
 #include <array>
 #include <cmath>
@@ -273,6 +281,220 @@ std::vector<int32_t> window_tokens(const Config& cfg, int w) {
         tokens[size_t(i)] = int32_t((i * (17 + 6 * w) + 3 + 11 * w + (i * i) % 7) % cfg.vocab_size);
     }
     return tokens;
+}
+
+namespace gq = vf::dsv41_gptq;
+
+std::vector<uint32_t> signs(int cols, uint32_t seed) {
+    std::vector<uint32_t> words(size_t(cols) / 32);
+    uint32_t x = seed;
+    for (auto& w : words) {
+        x = x * 1664525u + 1013904223u;
+        w = x;
+    }
+    return words;
+}
+
+double max_relative(const Array& got, const Array& want) {
+    const float scale = std::max(1e-30f, mx::max(mx::abs(want)).item<float>());
+    return double(mx::max(mx::abs(got - want)).item<float>() / scale);
+}
+
+double relative_l2(const Array& got, const Array& want) {
+    auto g = mx::astype(got, mx::float32);
+    auto w = mx::astype(want, mx::float32);
+    return double(mx::sqrt(mx::sum(mx::square(g - w))).item<float>() / mx::sqrt(mx::sum(mx::square(w))).item<float>());
+}
+
+// Grams of `count` sample sets [rows, d]: X^T X each, FP32.
+std::pair<Array, std::vector<float>> grams(const Array& x) {
+    auto g = mx::matmul(mx::transpose(x, {0, 2, 1}), x);
+    g = mx::contiguous(g);
+    mx::eval(g);
+    return {g, std::vector<float>(g.data<float>(), g.data<float>() + g.size())};
+}
+
+void rotation_checks() {
+    std::printf("== Q2 rotated experts at width 256\n");
+    constexpr int kWidth = 256;
+    Config cfg = Config::mini_4();
+    cfg.hidden_size = kWidth;
+    cfg.moe_inter_dim = kWidth;
+    const int experts = cfg.moe_experts;
+    // Inputs with a few loud channels, so the rotation changes the Grams visibly.
+    const auto inputs = [&](int sets, int rows, uint32_t seed) {
+        auto x = synth({sets, rows, kWidth}, mx::float32, seed, 1.0f);
+        std::vector<float> loud(kWidth, 1.0f);
+        for (int c : {3, 70, 141, 222}) {
+            loud[size_t(c)] = 12.0f;
+        }
+        x = mx::multiply(x, Array(loud.data(), {kWidth}, mx::float32));
+        mx::eval(x);
+        return x;
+    };
+
+    // Direction: R^T H R from the Gram equals the Gram of the rotated inputs.
+    const auto gu_words = signs(kWidth, 7);
+    const auto down_words = signs(kWidth, 9);
+    oqh::Topology probe;
+    probe.add("p.ffn.experts.w1", 256, kWidth, gu_words.data(), gu_words.size());
+    const auto& mask = *probe.find("p.ffn.experts")->gate;
+    {
+        const auto x = inputs(2, 512, 11);
+        const auto [h, unused] = grams(x);
+        const auto [h_rot, unused2] = grams(oqh::fwht(x, mask));
+        const double right = max_relative(cal::rotate_gram(h, mask), h_rot);
+        const double wrong = max_relative(oqh::fwht(oqh::fwht(h, mask), mask), h_rot);
+        std::printf("   R^T H R vs Gram(X R): %.2e, H R R vs Gram(X R): %.2e\n", right, wrong);
+        // FP32 matmul rounding of the Grams differs by GPU (about 1e-4 on some), far below the
+        // error of the wrong order.
+        CHECK(right < 1e-3, "R^T H R misses the rotated Gram by %g", right);
+        CHECK(wrong > 0.5, "H R R comes too close to the rotated Gram (%g)", wrong);
+    }
+
+    // A layer of unquantized experts and its rotated copy.
+    Weights w;
+    const std::string fp = "language_model.layers.0.ffn";
+    const std::string ep = fp + ".experts";
+    const auto put = [&](Weights& into, const std::string& name, const Array& a) { insert_tensor(into, name, a); };
+    auto w1 = synth({experts, kWidth, kWidth}, mx::float32, 21, 0.06f);
+    auto w3 = synth({experts, kWidth, kWidth}, mx::float32, 22, 0.06f);
+    auto w2 = synth({experts, kWidth, kWidth}, mx::float32, 23, 0.06f);
+    mx::eval(w1, w3, w2);
+    put(w, ep + ".w1.weight", mx::astype(w1, mx::bfloat16));
+    put(w, ep + ".w3.weight", mx::astype(w3, mx::bfloat16));
+    put(w, ep + ".w2.weight", mx::astype(w2, mx::bfloat16));
+    for (const char* name : {"w1", "w3"}) {
+        put(w, fp + ".shared_experts." + name + ".weight", synth({kWidth, kWidth}, mx::bfloat16, 30, 0.06f));
+    }
+    put(w, fp + ".shared_experts.w2.weight", synth({kWidth, kWidth}, mx::bfloat16, 31, 0.06f));
+    Model model(cfg, std::move(w));
+
+    cal::LayerQuant quant;
+    cal::set_layer_oqh(model, 0, quant, 256, gu_words, 256, down_words);
+    const auto* bank = quant.oqh->find(ep);
+    CHECK(bank && bank->gate == bank->up, "gate and up do not share their mask");
+
+    const int rows = 256;
+    auto x = mx::astype(inputs(1, rows, 41), mx::bfloat16);
+    x = mx::reshape(x, {rows, kWidth});
+    std::vector<uint32_t> routed(size_t(rows) * 2);
+    std::vector<float> route_weights(routed.size());
+    for (int r = 0; r < rows; ++r) {
+        routed[size_t(r) * 2] = uint32_t((r * 5) % experts);
+        routed[size_t(r) * 2 + 1] = uint32_t((r * 5 + 3) % experts);
+        route_weights[size_t(r) * 2] = 0.6f;
+        route_weights[size_t(r) * 2 + 1] = 0.4f;
+    }
+    GateSelection sel{Array(routed.data(), {rows, 2}, mx::uint32), Array(route_weights.data(), {rows, 2}, mx::float32)};
+    const auto teacher = moe_forward_routed(x, sel, model.weights, fp, cfg, false, rows);
+    {
+        Weights r;
+        for (const auto& [name, tensor] : model.weights.tensors) {
+            if (!name.starts_with(ep + ".")) {
+                insert_tensor(r, name, tensor);
+            }
+        }
+        insert_tensor(r, ep + ".w1.weight", mx::astype(oqh::fwht(w1, *bank->gate), mx::bfloat16));
+        insert_tensor(r, ep + ".w3.weight", mx::astype(oqh::fwht(w3, *bank->up), mx::bfloat16));
+        insert_tensor(r, ep + ".w2.weight", mx::astype(oqh::fwht(w2, *bank->down), mx::bfloat16));
+        r.oqh = std::make_unique<oqh::Topology>(*quant.oqh);
+        const auto rotated = moe_forward_routed(x, sel, r, fp, cfg, false, rows);
+        const double error = relative_l2(rotated, teacher);
+        std::printf("   rotated unquantized forward vs teacher: relative L2 %.2e\n", error);
+        CHECK(error < 2e-2, "the rotated forward misses the teacher by %g", error);
+    }
+
+    // The rotated layer solve from Grams of routed inputs.
+    auto group = cal::gram_group(cfg, 0, experts);
+    {
+        const auto sets = inputs(experts, 96, 51);
+        const auto [h_in, unused] = grams(sets);
+        const auto [h_mid, unused2] = grams(mx::multiply(inputs(experts, 96, 52), Array(0.3f)));
+        group.h_in = h_in;
+        group.h_mid = h_mid;
+        group.samples.assign(size_t(experts), 96);
+    }
+    const size_t streams_before = mx::get_streams().size();
+    cal::solve_group(model, 0, group, quant, 3);
+    cal::finish(quant);
+    const size_t streams_after = mx::get_streams().size();
+    std::printf("   MLX streams before the rotated solve %zu, after %zu\n", streams_before, streams_after);
+    CHECK(streams_after == streams_before, "the rotated solve opened MLX streams");
+    {
+        std::vector<double> mse;
+        for (const auto& [variant, bits] : {std::pair{std::string("gu2"), 2}, std::pair{std::string("gu3"), 3}}) {
+            Weights c;
+            for (const auto& [name, tensor] : model.weights.tensors) {
+                if (!name.starts_with(ep + ".")) {
+                    insert_tensor(c, name, tensor);
+                }
+            }
+            for (const auto& [projection, from, b] :
+                 {std::tuple{"w1", variant, bits}, std::tuple{"w3", variant, bits}, std::tuple{"w2", std::string("base"), 3}}) {
+                const std::string prefix = ep + "." + projection;
+                for (const char* part : {"weight", "scales", "biases"}) {
+                    c.tensors.insert_or_assign(prefix + "." + part, quant.tensors.at(from + "/" + projection + "." + part));
+                }
+                c.overrides.insert_or_assign(prefix, Quant{64, b});
+                c.modes.insert_or_assign(prefix, QuantMode::affine);
+            }
+            c.oqh = std::make_unique<oqh::Topology>(*quant.oqh);
+            const auto y = moe_forward_routed(x, sel, c, fp, cfg, false, rows);
+            auto d = mx::astype(y, mx::float32) - mx::astype(teacher, mx::float32);
+            mse.push_back(double(mx::mean(mx::square(d)).item<float>()));
+        }
+        std::printf("   rotated candidates: MoE output MSE 2-bit %.3e, 3-bit %.3e\n", mse[0], mse[1]);
+        CHECK(mse[1] < mse[0] && mse[1] > 0, "the rotated 3-bit candidate is not closer to the teacher");
+    }
+    {
+        // The rotated sweep dequantizes to the values it used.
+        const auto [h, host] = grams(inputs(2, 96, 61));
+        auto h_rot = mx::contiguous(cal::rotate_gram(h, *bank->gate));
+        mx::eval(h_rot);
+        std::vector<float> rotated(h_rot.data<float>(), h_rot.data<float>() + h_rot.size());
+        const auto prepared = gq::prepare(rotated, 2, kWidth, {96, 96}, false);
+        auto weights = oqh::fwht(mx::slice(w1, {0, 0, 0}, {2, kWidth, kWidth}), *bank->gate);
+        const auto result = gq::solve(weights, prepared, gq::Options{kWidth / 2, 2, 3, false, true, true});
+        uint64_t miss = 0;
+        for (const auto& part : result.parts) {
+            auto recorded = mx::slice(result.recorded[0], {0, part.first_row, 0}, {2, part.first_row + part.rows, kWidth});
+            miss += bit_mismatches(gq::dequantize(part), mx::contiguous(recorded));
+        }
+        std::printf("   rotated sweep: mx::dequantize vs sweep values, %llu bit mismatches\n", (unsigned long long)miss);
+        CHECK(miss == 0, "the rotated sweep differs from mx::dequantize");
+    }
+    {
+        // Heavy tailed weights and loud input channels: the rotation spreads both.
+        auto heavy = synth({4, 64, kWidth}, mx::float32, 71, 1.0f);
+        heavy = mx::multiply(mx::multiply(heavy, mx::multiply(heavy, heavy)), Array(0.05f));
+        std::vector<float> spikes(size_t(kWidth), 1.0f);
+        for (int c : {9, 100, 177}) {
+            spikes[size_t(c)] = 25.0f;
+        }
+        heavy = mx::multiply(heavy, Array(spikes.data(), {kWidth}, mx::float32));
+        mx::eval(heavy);
+        const auto [h, host] = grams(inputs(4, 512, 81));
+        auto h_rot = mx::contiguous(cal::rotate_gram(h, *bank->gate));
+        mx::eval(h_rot);
+        const std::vector<float> rotated(h_rot.data<float>(), h_rot.data<float>() + h_rot.size());
+        const std::vector<int64_t> samples(4, 512);
+        const gq::Options two{0, 2, 2, false, true, false};
+        const auto plain = gq::solve(heavy, gq::prepare(host, 4, kWidth, samples, false), two);
+        auto heavy_rot = oqh::fwht(heavy, *bank->gate);
+        mx::eval(heavy_rot);
+        const auto turned = gq::solve(heavy_rot, gq::prepare(rotated, 4, kWidth, samples, false), two);
+        const auto e_plain = gq::output_error(heavy, gq::dequantize(plain.parts[0]), host);
+        const auto e_turned = gq::output_error(heavy_rot, gq::dequantize(turned.parts[0]), rotated);
+        double plain_sum = 0, turned_sum = 0;
+        for (int e = 0; e < 4; ++e) {
+            plain_sum += e_plain[size_t(e)];
+            turned_sum += e_turned[size_t(e)];
+        }
+        std::printf("   heavy tails, 2 bits: output error unrotated %.4e, rotated %.4e (ratio %.3f)\n", plain_sum,
+                    turned_sum, turned_sum / plain_sum);
+        CHECK(turned_sum < 0.5 * plain_sum, "the rotation does not halve the error (%g of %g)", turned_sum, plain_sum);
+    }
 }
 
 bool throws_invalid(const std::function<void()>& f) {
@@ -669,6 +891,7 @@ int main() {
         }
         calibration_checks(model, tokens, engram, plan, dir);
         std::filesystem::remove_all(dir);
+        rotation_checks();
     } catch (const std::exception& error) {
         CHECK(false, "exception: %s", error.what());
     }

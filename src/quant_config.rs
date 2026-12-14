@@ -171,7 +171,7 @@ impl OqhConfig {
             };
             let bits = field("bits")?.ok_or_else(|| format!("rotated tensor {prefix} needs bits"))?;
             let block = field("block")?.ok_or_else(|| format!("rotated tensor {prefix} needs block"))?;
-            if !matches!(block, 128 | 256) {
+            if !matches!(block, 64 | 128 | 256) {
                 return Err(format!("unsupported rotation block {block} in {prefix}"));
             }
             if !matches!(bits, 2 | 3 | 4 | 5 | 6 | 8) {
@@ -752,7 +752,7 @@ mod tests {
                 "omlx_oqh": {"version": 1, "tensors": {}, "order": 0}})),
             ("no tensors", json!({"quantization": {"group_size": 64, "bits": 4},
                 "omlx_oqh": {"version": 1}})),
-            ("block 64", entry(json!({"bits": 4, "block": 64, "group_size": 128}))),
+            ("block 32", entry(json!({"bits": 4, "block": 32, "group_size": 128}))),
             ("block 512", entry(json!({"bits": 4, "block": 512, "group_size": 128}))),
             ("bits 7", entry(json!({"bits": 7, "block": 256, "group_size": 128}))),
             ("row scales", entry(json!({"bits": 3, "block": 256}))),

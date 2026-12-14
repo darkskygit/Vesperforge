@@ -20,6 +20,13 @@
 //! `--verify` scores the student on the evaluation windows against the teacher's top 128
 //! log probabilities. A rerun continues from the first layer the journal does not hold and
 //! writes the same bytes.
+//!
+//! `--recipe oqh` runs the same steps on rotated experts: the inputs of every routed
+//! projection turn by `R = D H` per block (`D` fixed signs, `H` the normalized Sylvester
+//! Hadamard matrix, blocks of 256, 128 or 64 columns), GPTQ quantizes `W R` against
+//! `R^T H R`, and each projection stores its groups as `.oqh_scales` and `.oqh_biases` with
+//! its signs `.oqh_signs` (`"omlx_oqh"`). The signs come from SHA-256 of the layer and the
+//! role (gate and up share theirs), so a rerun writes the same bytes.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -33,13 +40,13 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Options, Point, deepseek41,
+    Options, Point, Recipe, deepseek41,
     journal::{self, Journal, OutputFile},
     source, writer,
     writer::{SafeTensorsWriter, TensorSpec},
 };
 use crate::{
-    moss_lora::{hex_sha256, sha256_bytes},
+    moss_lora::{Sha256, hex_sha256, sha256_bytes},
     text::{DeepSeekLayerHost, native_call},
 };
 
@@ -68,6 +75,10 @@ unsafe extern "C" {
     ) -> i32;
     fn vf_dsv41_calib_quant_new() -> *mut c_void;
     fn vf_dsv41_calib_quant_free(quant: *mut c_void);
+    fn vf_dsv41_calib_quant_set_oqh(
+        model: *mut c_void, layer: c_int, quant: *mut c_void, gu_block: c_int, gu_words: *const u32, gu_count: usize,
+        down_block: c_int, down_words: *const u32, down_count: usize, error: *mut c_char, capacity: usize,
+    ) -> i32;
     fn vf_dsv41_calib_solve(
         model: *mut c_void, layer: c_int, group: *mut c_void, quant: *mut c_void, batch: c_int, error: *mut c_char,
         capacity: usize,
@@ -224,6 +235,8 @@ impl CalibJournal {
 
 /// Settings of an `oqe` run.
 pub(crate) struct Settings<'a> {
+    /// [`Recipe::Oqe`] or [`Recipe::Oqh`].
+    pub recipe: Recipe,
     pub calib: &'a Path,
     pub tokens: u64,
     pub bpw: f64,
@@ -326,17 +339,106 @@ fn copy_tensors(path: &Path, tensors: &[(String, &'static str, Vec<usize>, PathB
     out.finish().map_err(io)
 }
 
+/// The rotation block of `cols` input columns: the largest of 256, 128 and 64 that divides it.
+pub(crate) fn oqh_block(cols: usize) -> Result<usize, String> {
+    [256, 128, 64]
+        .into_iter()
+        .find(|block| cols % block == 0)
+        .ok_or_else(|| format!("a rotated projection needs a multiple of 64 input columns, not {cols}"))
+}
+
+/// The sign words of `role` (`gate_up` or `down`) in `layer`: bit `c` set means column `c`
+/// takes -1. SHA-256 of the layer, the role and a counter gives 8 words per block of output.
+pub(crate) fn sign_words(layer: usize, role: &str, cols: usize) -> Vec<u32> {
+    let mut words = Vec::with_capacity(cols / 32);
+    let mut counter = 0u64;
+    while words.len() < cols / 32 {
+        let mut hasher = Sha256::new();
+        hasher.update(b"vesperforge/oqh-signs/v1\0");
+        hasher.update(&(layer as u32).to_le_bytes());
+        hasher.update(role.as_bytes());
+        hasher.update(&[0u8]);
+        hasher.update(&counter.to_le_bytes());
+        for chunk in hasher.finalize().chunks_exact(4) {
+            words.push(u32::from_le_bytes(chunk.try_into().expect("four bytes")));
+        }
+        counter += 1;
+    }
+    words.truncate(cols / 32);
+    words
+}
+
+/// The signs of one rotated input as the `[cols / block, block]` BF16 tensor of +1 and -1.
+fn sign_tensor(words: &[u32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(words.len() * 64);
+    for column in 0..words.len() * 32 {
+        let minus = (words[column / 32] >> (column % 32)) & 1 == 1;
+        bytes.extend_from_slice(&(if minus { 0xbf80u16 } else { 0x3f80 }).to_le_bytes());
+    }
+    bytes
+}
+
+/// The rotation of one layer: blocks and sign words of gate and up (hidden columns) and of
+/// down (intermediate columns).
+struct LayerSigns {
+    gu_block: usize,
+    gu: Vec<u32>,
+    down_block: usize,
+    down: Vec<u32>,
+}
+
+impl LayerSigns {
+    fn new(layer: usize, hidden: usize, inter: usize) -> Result<Self, String> {
+        Ok(Self {
+            gu_block: oqh_block(hidden)?,
+            gu: sign_words(layer, "gate_up", hidden),
+            down_block: oqh_block(inter)?,
+            down: sign_words(layer, "down", inter),
+        })
+    }
+
+    /// Block and signs of the projection `w1`, `w3` or `w2`.
+    fn of(&self, projection: &str) -> (usize, &[u32]) {
+        if projection == "w2" { (self.down_block, &self.down) } else { (self.gu_block, &self.gu) }
+    }
+}
+
 fn write_codes(path: &Path, prefix: &str, codes: &[CodeTensor<'_>], variant: &str,
-               extra: Vec<(String, &'static str, Vec<usize>, PathBuf, u64, u64)>) -> Result<writer::Written, String> {
-    // The layer's own tensors first, then the codes, each set in name order.
+               extra: Vec<(String, &'static str, Vec<usize>, PathBuf, u64, u64)>,
+               signs: Option<&LayerSigns>) -> Result<writer::Written, String> {
+    // The layer's own tensors first, then the codes, each set in name order, then the signs
+    // of rotated projections. A rotated projection names its groups `.oqh_scales` and
+    // `.oqh_biases`.
     let chosen: Vec<&CodeTensor<'_>> = codes.iter().filter(|code| code.name.starts_with(&format!("{variant}/"))).collect();
     let mut specs: Vec<TensorSpec> = extra
         .iter()
         .map(|(name, dtype, shape, _, start, end)| TensorSpec { name: name.clone(), dtype, shape: shape.clone(), bytes: end - start })
         .collect();
+    let mut rotated = BTreeMap::new();
     for code in &chosen {
-        let name = format!("{prefix}.{}", &code.name[variant.len() + 1..]);
+        let local = &code.name[variant.len() + 1..];
+        let (projection, part) = local.split_once('.').ok_or_else(|| format!("unnamed layer code {}", code.name))?;
+        let part = match (signs, part) {
+            (Some(signs), "scales" | "biases") => {
+                rotated.insert(projection.to_owned(), signs.of(projection));
+                format!("oqh_{part}")
+            }
+            _ => part.to_owned(),
+        };
+        let name = format!("{prefix}.{projection}.{part}");
         specs.push(TensorSpec { name, dtype: code.dtype, shape: code.shape.clone(), bytes: code.data.len() as u64 });
+    }
+    let sign_bytes: Vec<(String, Vec<u8>)> = rotated
+        .iter()
+        .map(|(projection, (_, words))| (projection.clone(), sign_tensor(words)))
+        .collect();
+    for ((projection, bytes), (block, words)) in sign_bytes.iter().zip(rotated.values()) {
+        specs.push(TensorSpec {
+            name: format!("{prefix}.{projection}.oqh_signs"),
+            dtype: "BF16",
+            shape: vec![words.len() * 32 / block, *block],
+            bytes: bytes.len() as u64,
+        });
     }
     let io = |err: std::io::Error| format!("{}: {err}", path.display());
     let mut out = SafeTensorsWriter::create(path, specs).map_err(io)?;
@@ -351,6 +453,10 @@ fn write_codes(path: &Path, prefix: &str, codes: &[CodeTensor<'_>], variant: &st
     for code in &chosen {
         out.next_tensor().map_err(io)?;
         out.write(code.data).map_err(io)?;
+    }
+    for (_, bytes) in &sign_bytes {
+        out.next_tensor().map_err(io)?;
+        out.write(bytes).map_err(io)?;
     }
     out.finish().map_err(io)
 }
@@ -386,13 +492,21 @@ fn finishing(work: &Path, settings: &Settings<'_>) -> Result<Option<CalibState>,
     if state.stage < Stage::Cleaning {
         return Ok(None);
     }
-    if state.recipe != "oqe" || state.bpw != settings.bpw || state.calib_tokens != settings.tokens {
+    if state.recipe != settings.recipe.as_str() || state.bpw != settings.bpw || state.calib_tokens != settings.tokens {
         return Err(format!(
-            "{} holds a calibration with --bpw {} and --calib-tokens {} that already deletes the lossless layers. \
-             Rerun with those settings, or pass --fresh to start over from the source.",
+            "{} holds a calibration with --recipe {} --bpw {} and --calib-tokens {} that already deletes the lossless \
+             layers. Rerun with those settings, or pass --fresh to start over from the source.",
             work.display(),
+            state.recipe,
             state.bpw,
             state.calib_tokens
+        ));
+    }
+    if settings.verify && !work.join("out").join("quantize_report.json").exists() {
+        return Err(format!(
+            "{} holds a calibration that began without --verify and already deletes the lossless layers, so the \
+             teacher is gone. Rerun without --verify, or pass --fresh to start over from the source.",
+            work.display()
         ));
     }
     Ok(Some(state))
@@ -406,7 +520,7 @@ pub(crate) fn preflight(source: &source::ShardSource, work: &Path, out: &Path, s
         return Ok(());
     }
     if !source.extra_files().iter().any(|name| name == "tokenizer.json") {
-        return Err("--recipe oqe needs the checkpoint's tokenizer.json".into());
+        return Err(format!("--recipe {} needs the checkpoint's tokenizer.json", settings.recipe.as_str()));
     }
     source.copy_extra("tokenizer.json", &out.join("tokenizer.json"))?;
     let tokens = corpus_tokens(&out.join("tokenizer.json"), settings.calib, settings.tokens as usize)?;
@@ -436,8 +550,9 @@ pub(crate) fn abandon(work: &Path, out: &Path, log: &mut dyn Write) -> Result<()
     };
     if state.stage >= Stage::Cleaning {
         return Err(format!(
-            "{} holds a calibrated run that already deletes the lossless layers, so it can only resume with --recipe oqe",
-            work.display()
+            "{} holds a calibrated run that already deletes the lossless layers, so it can only resume with --recipe {}",
+            work.display(),
+            state.recipe
         ));
     }
     writeln!(log, "dropping an unfinished calibration of {} layers", state.layers.len()).ok();
@@ -487,21 +602,22 @@ fn calibrate_and_index(
     for token in used {
         ids.extend_from_slice(&token.to_le_bytes());
     }
-    let plan = hex_sha256(&sha256_bytes(
-        serde_json::json!({
-            "recipe": "oqe",
-            "bpw": settings.bpw,
-            "window": window,
-            "tokens": hex_sha256(&sha256_bytes(&ids)),
-        })
-        .to_string()
-        .as_bytes(),
-    ));
+    let mut plan = serde_json::json!({
+        "recipe": settings.recipe.as_str(),
+        "bpw": settings.bpw,
+        "window": window,
+        "tokens": hex_sha256(&sha256_bytes(&ids)),
+    });
+    // Only a rotated plan names its signs, so an oqe plan keeps its identity.
+    if settings.recipe == Recipe::Oqh {
+        plan["oqh_signs"] = "vesperforge/oqh-signs/v1".into();
+    }
+    let plan = hex_sha256(&sha256_bytes(plan.to_string().as_bytes()));
     let path = dir.join(JOURNAL);
     let fresh = CalibState {
         version: 1,
         plan: plan.clone(),
-        recipe: "oqe".into(),
+        recipe: settings.recipe.as_str().into(),
         bpw: settings.bpw,
         calib_tokens: settings.tokens,
         windows,
@@ -591,7 +707,7 @@ fn write_report(out: &Path, settings: &Settings<'_>, cj: &CalibJournal, tokens: 
     let mut kept = cj.state.kept.clone();
     kept.sort_unstable();
     let report = serde_json::json!({
-        "recipe": "oqe",
+        "recipe": settings.recipe.as_str(),
         "bpw": settings.bpw,
         "calib_tokens": tokens,
         "window_tokens": cj.state.window_tokens,
@@ -671,6 +787,18 @@ fn calibrate(
         if codes.0.is_null() {
             return Err("out of memory for the layer codes".into());
         }
+        let signs = match settings.recipe {
+            Recipe::Oqh => Some(LayerSigns::new(layer, hidden, inter)?),
+            _ => None,
+        };
+        if let Some(signs) = &signs {
+            call(|err, cap| unsafe {
+                vf_dsv41_calib_quant_set_oqh(
+                    host.native(), layer as c_int, codes.0, signs.gu_block as c_int, signs.gu.as_ptr(), signs.gu.len(),
+                    signs.down_block as c_int, signs.down.as_ptr(), signs.down.len(), err, cap,
+                )
+            })?;
+        }
         let mut first = 0;
         while first < experts {
             let count = group.min(experts - first);
@@ -747,7 +875,7 @@ fn calibrate(
         }
         for (variant, extra) in variants {
             let name = layer_file(layer, variant);
-            let written = write_codes(&staged.join(&name), &bank, &tensors, variant, extra)?;
+            let written = write_codes(&staged.join(&name), &bank, &tensors, variant, extra, signs.as_ref())?;
             done.files.insert(name.clone(), output_file(&name, &written));
         }
         drop(tensors);
@@ -979,6 +1107,23 @@ fn verify(out: &Path, dir: &Path, cj: &CalibJournal, tokens: &[u32], log: &mut d
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotation_blocks_and_signs_are_fixed_by_layer_and_role() {
+        assert_eq!((oqh_block(5120), oqh_block(2304), oqh_block(640), oqh_block(64)), (Ok(256), Ok(256), Ok(128), Ok(64)));
+        assert!(oqh_block(96).is_err());
+        let words = sign_words(3, "gate_up", 5120);
+        assert_eq!(words.len(), 160);
+        assert_eq!(words, sign_words(3, "gate_up", 5120));
+        assert_eq!(sign_words(3, "gate_up", 64), words[..2]);
+        assert_ne!(words, sign_words(4, "gate_up", 5120));
+        assert_ne!(words[..72], sign_words(3, "down", 2304)[..]);
+        let ones: u32 = words.iter().map(|word| word.count_ones()).sum();
+        assert!((2300..2820).contains(&ones), "{ones} of 5120 signs are -1");
+        let tensor = sign_tensor(&[0b101]);
+        assert_eq!(&tensor[..6], &[0x80, 0xbf, 0x80, 0x3f, 0x80, 0xbf]);
+        assert_eq!(tensor.len(), 64);
+    }
 
     #[test]
     fn bits_per_weight_sets_the_kept_layers() {

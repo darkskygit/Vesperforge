@@ -654,7 +654,12 @@ fn command_line_checks() {
         (Recipe::Oqe, 2.5, 1 << 20, true)
     );
     assert_eq!(options(&["--model", "m", "--out", "x", "--recipe", "lossless"]).calibration.recipe, Recipe::Lossless);
-    assert!(error(&["--model", "m", "--out", "x", "--recipe", "q4"]).contains("lossless or oqe"));
+    assert!(error(&["--model", "m", "--out", "x", "--recipe", "q4"]).contains("lossless, oqe or oqh"));
+    assert_eq!(
+        options(&["--model", "m", "--out", "x", "--recipe", "oqh", "--calib", "c.jsonl"]).calibration.recipe,
+        Recipe::Oqh
+    );
+    assert!(error(&["--model", "m", "--out", "x", "--recipe", "oqh"]).contains("--recipe oqh needs --calib"));
     let with_env = quantize::parse_args(
         ["--repo", "a/b", "--out", "x"].map(Into::into),
         |name| (name == "HF_ENDPOINT").then(|| "http://mirror.example".to_owned()).or_else(|| (name == "HF_TOKEN").then(|| "hf_fictional".to_owned())),

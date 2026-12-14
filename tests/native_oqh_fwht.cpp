@@ -1,6 +1,6 @@
 // Block Walsh-Hadamard rotation of routed expert inputs (`omlx_oqh`), on the GPU.
 //
-//   R1  vf::oqh::fwht at blocks 128 and 256 against a sequential FP32 Sylvester transform on
+//   R1  vf::oqh::fwht at blocks 64, 128 and 256 against a sequential FP32 Sylvester transform on
 //       the host, bit for bit, at several widths and row counts
 //   R2  rotated weights times rotated inputs equal the original product (BF16 precision)
 //   R3  eight expert rows laid end to end in one row (512 and 640 columns each) and a
@@ -140,7 +140,7 @@ Array host_fwht(const Array& x, const oqh::Mask& m, int out_cols = 0) {
     auto values = mx::astype(mx::reshape(x, {rows, width}), mx::float32);
     mx::eval(values);
     const float* in = values.data<float>();
-    const float norm = m.block == 256 ? 0.0625f : 0.08838834764831845f;
+    const float norm = m.block == 256 ? 0.0625f : (m.block == 128 ? 0.08838834764831845f : 0.125f);
     std::vector<float> out(static_cast<size_t>(rows) * cols);
     std::vector<float> v(m.block);
     for (int r = 0; r < rows; ++r) {
@@ -177,7 +177,7 @@ Array host_fwht(const Array& x, const oqh::Mask& m, int out_cols = 0) {
 void r1_against_host() {
     std::printf("== R1 FWHT against the host transform\n");
     struct Case { int block, cols, rows; };
-    for (const auto& c : {Case{128, 128, 1}, Case{128, 640, 3}, Case{128, 2048, 17}, Case{256, 256, 1},
+    for (const auto& c : {Case{64, 64, 1}, Case{64, 192, 7}, Case{64, 2048, 33}, Case{128, 128, 1}, Case{128, 640, 3}, Case{128, 2048, 17}, Case{256, 256, 1},
                           Case{256, 512, 5}, Case{256, 2048, 33}, Case{256, 2048, 1024}}) {
         const auto m = mask(c.cols, c.block, 11 + c.cols + c.rows);
         const auto x = activations(c.rows, c.cols, 100 + c.cols + c.rows);
@@ -189,7 +189,7 @@ void r1_against_host() {
 
 void r2_orthogonal() {
     std::printf("== R2 rotated weights times rotated inputs\n");
-    for (const auto [block, cols] : {std::pair{256, 2048}, std::pair{128, 640}}) {
+    for (const auto [block, cols] : {std::pair{256, 2048}, std::pair{128, 640}, std::pair{64, 192}}) {
         constexpr int out = 64;
         constexpr int rows = 4;
         const auto m = mask(cols, block, 7 + cols);
@@ -297,14 +297,15 @@ void r5_bank_table() {
         return false;
     };
     CHECK(refused("l0.mlp.switch_mlp.gate_proj", 256, 2048, 64), "a duplicate mask was accepted");
-    CHECK(refused("l2.mlp.switch_mlp.gate_proj", 64, 2048, 64), "block 64 was accepted");
+    CHECK(refused("l2.mlp.switch_mlp.gate_proj", 32, 2048, 64), "block 32 was accepted");
     CHECK(refused("l2.mlp.switch_mlp.gate_proj", 256, 640, 20), "640 columns in blocks of 256 were accepted");
     CHECK(refused("l2.mlp.switch_mlp.gate_proj", 256, 2048, 63), "a short mask was accepted");
     CHECK(refused("l2.self_attn.q_proj", 256, 2048, 64), "a dense projection was accepted");
     CHECK(refused("l2.mlp.shared_expert.gate_proj", 256, 2048, 64), "the shared expert was accepted");
 
     // The load-time kernel check passes on this GPU, and a bank outside the model is refused.
-    CHECK(oqh::self_check(*a) && oqh::self_check(*mask(640, 128, 4)), "the load-time kernel check failed");
+    CHECK(oqh::self_check(*a) && oqh::self_check(*mask(640, 128, 4)) && oqh::self_check(*mask(192, 64, 5)),
+          "the load-time kernel check failed");
     vf::Model model(false, false);
     model.layers.push_back({"language_model.model.layers.0", true, false});
     model.weights.oqh = std::make_unique<oqh::Topology>();

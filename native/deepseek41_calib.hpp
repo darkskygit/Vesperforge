@@ -39,6 +39,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -129,7 +130,17 @@ struct LayerQuant {
     std::map<std::string, Array> tensors;  // after `finish`
     // Experts by solver path (GPTQ, damped, round to nearest), gate/up then down.
     std::array<int64_t, 6> paths{};
+    // The input rotation of the layer's routed experts, or null. Rotated codes quantize
+    // W R against R^T H R, and the candidates run the rotated forward.
+    std::shared_ptr<const oqh::Topology> oqh;
 };
+// Rotate the routed experts of `layer` in `out`: gate and up share `gu_words` in blocks of
+// `gu_block`, down takes `down_words` in blocks of `down_block`.
+void set_layer_oqh(const Model& model, int layer, LayerQuant& out, int gu_block, std::span<const uint32_t> gu_words,
+                   int down_block, std::span<const uint32_t> down_words);
+// R^T H R of row-major [n, d, d] Gram matrices H for the input rotation R of `mask`: the
+// rotation acts on rows (H R), the transpose gives R^T H, and the rotation again gives R^T H R.
+Array rotate_gram(const Array& h, const oqh::Mask& mask);
 // Quantize the experts of `group` from the teacher bank of `layer`. The CPU factors batch
 // k + 1 while the GPU sweeps batch k.
 void solve_group(const Model& model, int layer, const GramGroup& group, LayerQuant& out, int batch);

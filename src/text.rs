@@ -973,6 +973,14 @@ impl DeepSeekLayerHost {
                 })?;
             }
         }
+        // Rotated banks (`"omlx_oqh"`) read their input rotation from these signs.
+        for mask in host.manifest.oqh_masks() {
+            let prefix = cstring(mask.prefix.as_bytes())?;
+            native_call(|err, cap| unsafe {
+                vf_text_oqh_mask(host.native.as_ptr(), prefix.as_ptr(), mask.block, mask.cols as i32,
+                                 mask.words.as_ptr(), mask.words.len(), err, cap)
+            })?;
+        }
         unsafe {
             vf_dsv41_finish(host.native.as_ptr(), (&*host._engram as *const DeepSeekEngram).cast(),
                             deepseek_engram_read, deepseek_engram_start_deferred, 0, 0);
