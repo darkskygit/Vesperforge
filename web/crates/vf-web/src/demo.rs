@@ -191,6 +191,27 @@ fn work_turns() -> Vec<StreamTurn> {
     ]
 }
 
+/// Every fixture scene by name. A name outside this list loads the active session.
+pub const DEMO_SCENES: &[&str] = &[
+    "active", "apply-conflict", "apply-preflight", "approval-plain", "approval-split",
+    "approval-split-menu", "approval-split-menu-bottom", "archive-dirty-worktree", "at-empty-query",
+    "at-files", "at-folder-drill", "at-team-members", "bento-12", "bento-4", "bento-6", "changes",
+    "changes-3-open", "changes-8-collapsed", "changes-apply-header", "changes-bash-file",
+    "changes-binary", "changes-line-hover", "changes-long-path", "changes-maximized", "cmdk-error",
+    "cmdk-prefix-at", "cmdk-prefix-slash", "context", "ctx-popover-full", "ctx-popover-no-kv",
+    "ctx-popover-no-window", "ctx-popover-pending", "danger", "deck-running-empty",
+    "deck-running-typing", "deck-states", "empty", "launchpad-inplace", "launchpad-resident",
+    "launchpad-worktree-chip", "map", "model-menu-3-states", "model-menu-evict-busy",
+    "model-menu-no-state", "narrow", "peek-running", "perm-menu-rules", "prompt-with-mentions",
+    "rail-menu-export", "rail-worktree-row", "rewind-dialog-default", "rewind-dialog-files-only",
+    "rewind-dialog-untracked", "rewind-no-files-toast", "slash-with-skills", "step-durations",
+    "step-rule-marker", "stream-thumbs", "team", "topbar-worktree-crumb", "tray-attach-1",
+    "tray-attach-5-scroll", "tray-attach-failed", "tray-attach-unsupported",
+    "tray-attach-uploading", "tray-queue-1", "tray-queue-3", "tray-queue-6-fold",
+    "tray-queue-6-open", "tray-queue-and-attach", "tray-queue-editing", "tray-queue-paused",
+    "viewer-100", "viewer-fit", "work-row-open",
+];
+
 /// Fixed content handles of the fixture images. The screenshot host registers a picture for
 /// each before it draws.
 pub const DEMO_IMAGES: [(&str, [u32; 2]); 5] = [
@@ -316,7 +337,7 @@ fn unreachable_context() -> PathContext {
 }
 
 /// The deterministic scenes of the engine, cache and image slice.
-fn load_w1a(name: &str) -> Option<DemoOverride> {
+fn load_engine_and_media_demo(name: &str) -> Option<DemoOverride> {
     let active = || load_demo("active", ThemeMode::Light);
     let idle = || DemoOverride {
         pulse: None,
@@ -503,7 +524,7 @@ pub fn build_demo_sessions() -> SessionListView {
         },
         SessionSummary {
             uid: "demo-mob".to_owned(),
-            workspace: "affine-native".to_owned(),
+            workspace: "northstar".to_owned(),
             title: "Mobile table selection".to_owned(),
             archived: false,
             meta_rev: 1,
@@ -515,9 +536,9 @@ pub fn build_demo_sessions() -> SessionListView {
             isolation: None,
         },
         SessionSummary {
-            uid: "demo-yocto".to_owned(),
-            workspace: "affine-native".to_owned(),
-            title: "y-octo export bench".to_owned(),
+            uid: "demo-index".to_owned(),
+            workspace: "northstar".to_owned(),
+            title: "index export bench".to_owned(),
             archived: false,
             meta_rev: 1,
             branch_count: 1,
@@ -536,7 +557,7 @@ pub fn build_demo_sessions() -> SessionListView {
 
 /// Loads a fixture by name. The queue, rewind, stream and export fixtures build on `active`.
 pub fn load_demo(name: &str, mode: ThemeMode) -> DemoOverride {
-    if let Some(demo) = load_w1a(name) {
+    if let Some(demo) = load_engine_and_media_demo(name) {
         return demo;
     }
     let typing = || BranchDraft {
@@ -1657,4 +1678,55 @@ fn demo_turns(turns: Vec<DemoTurn>) -> Vec<StreamTurn> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DEMO_SCENES;
+
+    fn quoted(text: &str) -> Vec<&str> {
+        text.split('"').skip(1).step_by(2).collect()
+    }
+
+    /// Scene names the loaders branch on: string match arms, equality checks on the name,
+    /// base scenes loaded by name and `matches!` on the name in the app's loader.
+    fn branched_names(source: &str) -> Vec<&str> {
+        let mut names = Vec::new();
+        for line in source.lines() {
+            let t = line.trim_start();
+            if t.starts_with('"') && let Some((arm, _)) = t.split_once("=>") {
+                names.extend(quoted(arm));
+            }
+        }
+        for marker in ["name == \"", "load_base_demo(\""] {
+            for (at, _) in source.match_indices(marker) {
+                let rest = &source[at + marker.len()..];
+                names.extend(rest.split('"').next());
+            }
+        }
+        for (at, _) in source.match_indices("matches!(") {
+            let rest = &source[at + "matches!(".len()..];
+            let inner = rest.split(')').next().unwrap_or_default();
+            if inner.trim_start().starts_with("name,") {
+                names.extend(quoted(inner));
+            }
+        }
+        names
+    }
+
+    #[test]
+    fn demo_scenes_list_every_scene_the_loaders_branch_on() {
+        let app = include_str!("app.rs");
+        let start = app.find("pub fn load_demo_state").unwrap_or_else(|| panic!("load_demo_state in app.rs"));
+        let end = start + app[start..].find("\n    }\n").unwrap_or_else(|| panic!("end of load_demo_state"));
+        let mut names = branched_names(include_str!("demo.rs"));
+        names.extend(branched_names(&app[start..end]));
+        // `none` clears the fixture and is not a scene.
+        let missing: Vec<&str> = names.into_iter().filter(|n| *n != "none" && !DEMO_SCENES.contains(n)).collect();
+        assert!(missing.is_empty(), "add these scenes to DEMO_SCENES: {missing:?}");
+        let mut sorted = DEMO_SCENES.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted, DEMO_SCENES, "DEMO_SCENES stays sorted without duplicates");
+    }
 }

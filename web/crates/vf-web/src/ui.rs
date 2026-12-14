@@ -532,6 +532,77 @@ impl KeyedPresenceAnimator {
     }
 }
 
+/// Verifies that the overlay surface whose hit region has `overlay_action` owns every point it
+/// covers. Each region drawn after the surface that touches it must carry one of
+/// `allowed_actions` and stay inside it, and on a 5 by 5 grid the topmost hit is the surface or
+/// one of those regions, so nothing underneath or drawn later takes a click through it. The
+/// overlay canvas must paint a fill or glass panel on the surface's bounds. `layer_after` is the
+/// builder's layer once the overlay is drawn, when the caller drew it on its own builder, and it
+/// must be back on the content layer.
+#[cfg(test)]
+pub fn assert_overlay_wins_hit_and_restores_layer(
+    frame: &vf_gpui::scene::SceneFrame,
+    overlay_action: &str,
+    allowed_actions: &[&str],
+    layer_after: Option<vf_gpui::scene::LayerId>,
+) {
+    use vf_gpui::scene::DrawCommand;
+    let regions = &frame.hit_regions;
+    let Some(surface_ix) = regions.iter().rposition(|r| r.action == overlay_action) else {
+        panic!("{overlay_action}: no hit region");
+    };
+    let surface = regions[surface_ix].rect;
+    let near = |a: f32, b: f32| (a - b).abs() <= 1.0;
+    let panel = frame.overlay.iter().any(|c| match c {
+        DrawCommand::FillRect { rect, .. } | DrawCommand::Glass { rect, .. } => {
+            near(rect.x, surface.x) && near(rect.y, surface.y) && near(rect.w, surface.w) && near(rect.h, surface.h)
+        }
+        _ => false,
+    });
+    assert!(panel, "{overlay_action}: the overlay canvas paints no panel on {surface:?}");
+    let inside = |r: Rect| {
+        r.x >= surface.x - 0.5
+            && r.y >= surface.y - 0.5
+            && r.x + r.w <= surface.x + surface.w + 0.5
+            && r.y + r.h <= surface.y + surface.h + 0.5
+    };
+    let touch = surface.inset(0.5, 0.5);
+    for r in &regions[surface_ix + 1..] {
+        let meets = r.rect.x < touch.x + touch.w
+            && touch.x < r.rect.x + r.rect.w
+            && r.rect.y < touch.y + touch.h
+            && touch.y < r.rect.y + r.rect.h;
+        if meets {
+            assert!(
+                allowed_actions.contains(&r.action.as_str()) && inside(r.rect),
+                "{overlay_action}: {} at {:?} is drawn over the surface",
+                r.action,
+                r.rect
+            );
+        }
+    }
+    let inner = surface.inset(1.0, 1.0);
+    for i in 0..5 {
+        for j in 0..5 {
+            let x = inner.x + inner.w * i as f32 / 4.0;
+            let y = inner.y + inner.h * j as f32 / 4.0;
+            let top = regions
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, r)| r.rect.contains(x, y));
+            let Some((ix, top)) = top else {
+                panic!("{overlay_action}: ({x}, {y}) hits nothing");
+            };
+            let owned = ix == surface_ix || (ix > surface_ix && allowed_actions.contains(&top.action.as_str()));
+            assert!(owned, "{overlay_action}: ({x}, {y}) goes through to {}", top.action);
+        }
+    }
+    if let Some(layer) = layer_after {
+        assert_eq!(layer, vf_gpui::scene::LayerId::Content, "{overlay_action}: the caller's layer is not given back");
+    }
+}
+
 /// Verifies that all deduplicated chrome text in `frame` (optionally scoped to `region`,
 /// skipping monospaced text, non-alphabetic tokens, and `fixture_data`) belongs to `allowed_labels`.
 #[cfg(test)]

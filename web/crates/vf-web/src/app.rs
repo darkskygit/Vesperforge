@@ -6498,12 +6498,12 @@ impl VfWebApp {
         if self.composer.is_composing || self.is_offline() {
             return false;
         }
-        let editing = self
-            .composer
-            .draft_for(session_uid, branch_id)
-            .editing_queue_id
-            .is_some();
-        if !editing && !can_queue(&self.state, branch_id) {
+        let draft = self.composer.draft_for(session_uid, branch_id);
+        if draft.editing_queue_id.is_none() && !can_queue(&self.state, branch_id) {
+            return false;
+        }
+        // A queued item keeps the send rules: no image the selected model cannot read.
+        if crate::bridge::draft_blocked_by_modality(&self.state, &draft.attachments) {
             return false;
         }
         self.composer
@@ -6516,6 +6516,12 @@ impl VfWebApp {
             || self.composer.has_pending_send_for(session_uid, branch_id)
             || composer_route(&self.state, branch_id) != ComposerRoute::Prompt
         {
+            return None;
+        }
+        // An image the selected model cannot read holds the queue until the model or the item changes.
+        let front = self.composer.front_queued(session_uid, branch_id)?;
+        if crate::bridge::draft_blocked_by_modality(&self.state, &front.attachments) {
+            self.composer.set_queue_paused(session_uid, branch_id, true);
             return None;
         }
         let item = self.composer.take_front_queued(session_uid, branch_id)?;
@@ -6548,6 +6554,9 @@ impl VfWebApp {
         id: &str,
     ) -> Option<ClientIntent> {
         if self.is_offline() || !can_queue(&self.state, branch_id) {
+            return None;
+        }
+        if self.queued_blocked_by_modality(session_uid, branch_id, id) {
             return None;
         }
         let turn_key = self.state.run_turn_key(branch_id)?.to_owned();
@@ -6587,6 +6596,7 @@ impl VfWebApp {
         if self.is_offline()
             || self.composer.has_pending_send_for(session_uid, branch_id)
             || composer_route(&self.state, branch_id) != ComposerRoute::Prompt
+            || self.queued_blocked_by_modality(session_uid, branch_id, id)
         {
             return None;
         }
@@ -6615,6 +6625,12 @@ impl VfWebApp {
         self.composer
             .begin_pending_queued_send(session_uid, branch_id, target, item);
         Some(intent)
+    }
+
+    fn queued_blocked_by_modality(&self, session_uid: &str, branch_id: &str, id: &str) -> bool {
+        self.composer
+            .queued_by_id(session_uid, branch_id, id)
+            .is_some_and(|q| crate::bridge::draft_blocked_by_modality(&self.state, &q.attachments))
     }
 
     fn submit_composer(&mut self, session_uid: &str, branch_id: &str) -> Option<ClientIntent> {
@@ -9415,6 +9431,11 @@ mod tests {
 
     #[test]
     fn deck_popovers_sit_above_the_tray_and_give_back_the_layer() {
+        const MODEL_KEYS: &[&str] = &[
+            "composer:select_model", "composer:select_effort", "composer:warm_model",
+            "composer:evict_model", "composer:evict_blocked",
+        ];
+        const USAGE_KEYS: &[&str] = &["composer:set_handoff", "composer:handoff_now"];
         let mut app = rich_app(true);
         app.set_reduced_motion(true);
         for i in 0..6 {
@@ -9434,7 +9455,12 @@ mod tests {
             app.composer.usage_popover_open = false;
             app.handle_hit_action(opener, "", &mut intents);
             let frame = app.render_frame(390.0, 844.0, 1.0);
-            let surface = if opener == "composer:model_menu" { "composer:menu_bg" } else { "composer:usage_popover" };
+            let (surface, keys) = if opener == "composer:model_menu" {
+                ("composer:menu_bg", MODEL_KEYS)
+            } else {
+                ("composer:usage_popover", USAGE_KEYS)
+            };
+            crate::ui::assert_overlay_wins_hit_and_restores_layer(&frame.scene, surface, keys, None);
             let pop = frame.scene.hit_regions.iter().find(|r| r.action == surface).map(|r| r.rect);
             let Some(pop) = pop else { panic!("{opener} opens its surface") };
             // Every thumbnail point the popover covers answers to the popover.
@@ -9448,6 +9474,7 @@ mod tests {
         }
         let pal = crate::tokens::Palette2026::light();
         let mut scene = vf_gpui::scene::SceneBuilder::new(800.0, 600.0, 1.0);
+        crate::ui::hit(&mut scene, vf_gpui::layout::Rect::new(0.0, 0.0, 800.0, 600.0), "page:bg", "");
         crate::deck_popovers::render_context_popover(
             &mut scene,
             &pal,
@@ -9455,7 +9482,8 @@ mod tests {
             vf_gpui::layout::Rect::new(300.0, 500.0, 50.0, 28.0),
             &crate::deck_popovers::ContextPopover { window: Some(1000), ..Default::default() },
         );
-        assert_eq!(scene.layer(), vf_gpui::scene::LayerId::Content, "the popover gives back the caller's layer");
+        let layer = scene.layer();
+        crate::ui::assert_overlay_wins_hit_and_restores_layer(&scene.finish(), "composer:usage_popover", USAGE_KEYS, Some(layer));
     }
 
     #[test]
@@ -9486,6 +9514,135 @@ mod tests {
         app.composer.set_draft_text("rich", "main", String::new());
         let frame = app.render_frame(1440.0, 900.0, 1.0);
         assert!(frame.scene.hit_regions.iter().any(|r| r.action == "composer:send_empty"));
+    }
+
+    fn start_running(app: &mut VfWebApp) {
+        app.state.active_runs.insert("main".to_owned(), crate::state::ActiveRunState {
+            run_id: 4,
+            epoch: 1,
+            phase: RunPhase::Running,
+            turn_key: Some("t-run".to_owned()),
+            resume_turn_key: None,
+            started_ms: 0,
+            elapsed_s: 0,
+            streaming_text: String::new(),
+            streaming_reasoning: String::new(),
+            reasoning_collapsed: false,
+            active_tool_count: 0,
+            progress: None,
+        });
+    }
+
+    fn set_reads_images(app: &mut VfWebApp, reads: bool) {
+        let modalities = if reads { vec!["text", "image"] } else { vec!["text"] };
+        if let Some(m) = app.state.models.first_mut() {
+            m.status.input_modalities = Some(modalities.into_iter().map(str::to_owned).collect());
+        }
+    }
+
+    fn image_draft(app: &mut VfWebApp, state: AttachmentUploadState) {
+        app.composer.set_draft_text("rich", "main", "look".to_owned());
+        app.composer.add_attachment("rich", "main", DraftAttachment {
+            id: "img".to_owned(),
+            name: "img.png".to_owned(),
+            mime: "image/png".to_owned(),
+            byte_len: 10,
+            state,
+            size: Some([10, 10]),
+            preview: None,
+        });
+    }
+
+    fn ready() -> AttachmentUploadState {
+        AttachmentUploadState::Ready { recipe_hash: "ef".repeat(32) }
+    }
+
+    fn alt_enter(app: &mut VfWebApp) -> bool {
+        app.route_key_down(false, false, true, false, "Enter".to_owned(), "rich", "main").0
+    }
+
+    fn queued_ids(app: &VfWebApp) -> Vec<String> {
+        app.composer.draft_for("rich", "main").queued.iter().map(|q| q.id.clone()).collect()
+    }
+
+    #[test]
+    fn alt_enter_never_queues_an_image_a_text_only_model_cannot_read() {
+        let mut app = rich_app(false);
+        start_running(&mut app);
+        app.composer.focused = true;
+        image_draft(&mut app, ready());
+        alt_enter(&mut app);
+        let mut intents = Vec::new();
+        app.handle_hit_action("composer:queue", "", &mut intents);
+        let draft = app.composer.draft_for("rich", "main");
+        assert!(draft.queued.is_empty(), "model-a reads text only");
+        assert_eq!((draft.text.as_str(), draft.attachments.len()), ("look", 1), "the draft stays in the composer");
+        set_reads_images(&mut app, true);
+        assert!(alt_enter(&mut app), "a model that reads images queues it");
+        assert_eq!(queued_ids(&app).len(), 1);
+    }
+
+    #[test]
+    fn alt_enter_never_queues_a_failed_upload() {
+        let mut app = rich_app(false);
+        start_running(&mut app);
+        set_reads_images(&mut app, true);
+        app.composer.focused = true;
+        image_draft(&mut app, AttachmentUploadState::Failed { message: "HTTP 500".to_owned() });
+        alt_enter(&mut app);
+        assert!(app.composer.enqueue_draft("rich", "main").is_none());
+        let draft = app.composer.draft_for("rich", "main");
+        assert!(draft.queued.is_empty(), "a failed upload holds the queue like the send");
+        assert_eq!(draft.attachments.len(), 1, "the failed file stays to retry or remove");
+        app.composer.update_attachment_state("rich", "main", "img", ready());
+        assert!(alt_enter(&mut app));
+        assert_eq!(queued_ids(&app).len(), 1);
+    }
+
+    #[test]
+    fn a_queued_image_pauses_the_queue_after_a_switch_to_a_text_only_model() {
+        let mut app = rich_app(false);
+        start_running(&mut app);
+        set_reads_images(&mut app, true);
+        app.composer.focused = true;
+        image_draft(&mut app, ready());
+        assert!(alt_enter(&mut app));
+        // The run ends after the switch to a model that reads text only.
+        set_reads_images(&mut app, false);
+        app.state.active_runs.remove("main");
+        assert!(app.dispatch_next_queued("rich", "main").is_none());
+        let draft = app.composer.draft_for("rich", "main");
+        assert!(draft.queue_paused, "the queue waits for the user");
+        assert_eq!(queued_ids(&app), ["q-1"], "the item stays queued");
+        assert!(!app.composer.has_pending_send_for("rich", "main"), "nothing goes out");
+        // Back on a model that reads images, the item sends with its image.
+        set_reads_images(&mut app, true);
+        let intent = app.send_queued_now("rich", "main", "q-1");
+        assert!(
+            matches!(intent, Some(ClientIntent::Submit { ref attachment_blobs, .. }) if attachment_blobs.len() == 1),
+            "{intent:?}"
+        );
+        assert!(queued_ids(&app).is_empty());
+    }
+
+    #[test]
+    fn steer_and_send_now_keep_a_queued_image_a_text_only_model_cannot_read() {
+        let mut app = rich_app(false);
+        start_running(&mut app);
+        set_reads_images(&mut app, true);
+        app.composer.focused = true;
+        image_draft(&mut app, ready());
+        assert!(alt_enter(&mut app));
+        set_reads_images(&mut app, false);
+        let mut intents = Vec::new();
+        app.handle_hit_action("composer:queue_steer", "q-1", &mut intents);
+        assert!(intents.is_empty(), "steer holds an image the model cannot read");
+        assert_eq!(queued_ids(&app), ["q-1"]);
+        app.state.active_runs.remove("main");
+        app.handle_hit_action("composer:queue_send_now", "q-1", &mut intents);
+        assert!(intents.is_empty(), "send now holds an image the model cannot read");
+        assert_eq!(queued_ids(&app), ["q-1"]);
+        assert!(!app.composer.has_pending_send_for("rich", "main"));
     }
 
     #[test]
@@ -11073,7 +11230,7 @@ mod tests {
     }
 
     #[test]
-    fn w1_c_real_git_diff_line_mention_and_zero_repaint() {
+    fn diff_line_mention_reads_the_real_git_diff_and_settles_without_repaint() {
         use vf_harness_proto::workspace::{
             GitDiffHunk, GitDiffLine, GitDiffView, GitFileDiff, GitFileStatus, GitLineKind,
         };
@@ -11162,7 +11319,7 @@ mod tests {
     }
 
     #[test]
-    fn w1_c_worktree_launchpad_apply_and_archive() {
+    fn worktree_launchpad_applies_the_patch_and_archives() {
         use vf_harness_proto::workspace::{ApplyPatchResult, GitDiffView, IsolationKind};
 
         let mut app = VfWebApp::new(ThemeMode::Light, false);
@@ -11275,7 +11432,7 @@ mod tests {
     }
 
     #[test]
-    fn w1d_approval_collapse_stops_redrawing_after_duration() {
+    fn approval_collapse_stops_redrawing_after_its_duration() {
         let mut fold = crate::stream::StreamFold::default();
         fold.approval_collapse.begin_frame();
         assert_eq!(fold.approval_collapse.sync("approval:42", true, 1_000), 1.0);
@@ -11297,7 +11454,7 @@ mod tests {
     }
 
     #[test]
-    fn w1d_approval_requested_populates_session_rule_and_dispatches_allow_session() {
+    fn approval_request_fills_the_session_rule_and_sends_allow_in_session() {
         let mut app = VfWebApp::new(ThemeMode::Dark, false);
         app.load_path_snapshot(PathSnapshot {
             addr: vf_harness_proto::tree::SessionAddr {
@@ -11369,7 +11526,7 @@ mod tests {
     }
 
     #[test]
-    fn w1d_mention_at_ignores_email_and_drills_dirs() {
+    fn at_mention_ignores_emails_and_drills_into_directories() {
         assert_eq!(crate::mention_menu::active_at_token("lin@example.com"), None);
         assert_eq!(
             crate::mention_menu::active_at_token("inspect @crates/vf"),
@@ -11391,9 +11548,9 @@ mod tests {
 
     #[cfg(feature = "visual-fixture")]
     #[test]
-    fn w1_c_bento_and_chrome_copy_whitelist() {
+    fn bento_and_changes_scenes_keep_chrome_copy_to_the_whitelist() {
         let allowed_chrome: &[&str] = &[
-            "New session", "Active", "vesperforge", "affine-native",
+            "New session", "Active", "vesperforge", "northstar",
             "Details", "Trail", "Changes", "Team", "Apply",
             "Send", "Stop", "Stop all", "Ask", "Full access",
             "In place", "Worktree", "Warm", "Start a team", "External",
@@ -11408,7 +11565,7 @@ mod tests {
             "Read 4 files", "Lead", "Coordinating 2 tasks",
             "fetch retry backoff", "Port CLI flags to derive", "Release 0.9 checklist",
             "Explain scheduler admission", "Glass alignment check", "Profile cold start",
-            "Mobile table selection", "y-octo export bench",
+            "Mobile table selection", "index export bench",
             "Freeze main and list what blocks 0.9.",
             "Verify liquid glass and hover feedback on every clickable control.",
             "report ready, 3 findings", "patch ready, 2 files",
@@ -11469,7 +11626,7 @@ mod tests {
     }
 
     #[test]
-    fn w1_c_changes_three_long_files_with_footers_scroll_to_bottom() {
+    fn changes_drawer_scrolls_three_long_files_with_footers_to_the_bottom() {
         use crate::tokens::RectExt;
         use vf_harness_proto::workspace::{
             GitDiffHunk, GitDiffLine, GitDiffView, GitFileDiff, GitFileStatus, GitLineKind,
@@ -11548,7 +11705,7 @@ mod tests {
     }
 
     #[test]
-    fn w1_c_member_peek_scrolls_when_lead_has_no_changes_and_apply_timer_arms() {
+    fn member_peek_scrolls_without_lead_changes_and_arms_the_apply_timer() {
         use crate::tokens::RectExt;
         use vf_harness_proto::workspace::{
             ApplyPatchResult, GitDiffHunk, GitDiffLine, GitDiffView, GitFileDiff, GitFileStatus,
@@ -11704,7 +11861,7 @@ mod tests {
 
     #[cfg(feature = "visual-fixture")]
     #[test]
-    fn w1d_bottom_approval_split_menu_flips_upward_and_wins_hit_test() {
+    fn bottom_approval_split_menu_flips_upward_and_wins_the_hit_test() {
         let mut app = VfWebApp::new(ThemeMode::Dark, false);
         app.load_demo_state("approval-split-menu-bottom");
         let _ = app.render_frame(1440.0, 900.0, 1.0);
@@ -11752,10 +11909,11 @@ mod tests {
             panic!("hit_test must find a region");
         };
         assert_eq!(hit.action, "approval:allow_session");
+        crate::ui::assert_overlay_wins_hit_and_restores_layer(&frame.scene, "approval:split_menu_bg", &["approval:allow_session"], None);
     }
 
     #[test]
-    fn w1d_select_skill_preserves_existing_draft_and_uses_team_draft() {
+    fn selecting_a_skill_keeps_the_draft_and_uses_the_team_draft() {
         let mut app = VfWebApp::new(ThemeMode::Dark, false);
         app.state.session = Some(vf_harness_proto::tree::SessionMeta {
             uid: "s-1".to_owned(),
@@ -11801,7 +11959,7 @@ mod tests {
 
     #[cfg(feature = "visual-fixture")]
     #[test]
-    fn w1d_chrome_copy_whitelist_holds() {
+    fn approval_and_mention_scenes_keep_chrome_copy_to_the_whitelist() {
         let fixture_data = [
             "vesperforge",
             "main",
@@ -11819,13 +11977,8 @@ mod tests {
             "Ready to run the test command.",
             "Thought 3.0s",
             "Checked the layout and rule markers.",
-            "workspace write, network off",
-            "bash wants to run",
             "Qwen3.8-27B",
             "High",
-            "New session",
-            "Search",
-            "Filter",
             "Glass alignment check",
             "Release 0.9 checklist",
             "fetch retry backoff",
@@ -11834,8 +11987,8 @@ mod tests {
             "Mobile table selection",
             "Port CLI flags to derive",
             "Profile cold start",
-            "affine-native",
-            "y-octo export bench",
+            "northstar",
+            "index export bench",
             "Lead",
             "worker-1",
             "worker-2",
@@ -11857,6 +12010,11 @@ mod tests {
             "/tree",
         ];
         let allowed = [
+            "New session",
+            "Search",
+            "Filter",
+            "bash wants to run",
+            "workspace write, network off",
             "Allow once",
             "Allow in this session",
             "Deny",

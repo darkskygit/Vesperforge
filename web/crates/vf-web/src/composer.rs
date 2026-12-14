@@ -562,10 +562,14 @@ impl ComposerState {
                 .iter()
                 .any(|a| matches!(a.state, AttachmentUploadState::Ready { .. }))
         });
+        // A queued item holds what `can_send` holds: an upload in flight or a failed one.
         let has_pending = self.drafts.get(&key).is_some_and(|d| {
-            d.attachments
-                .iter()
-                .any(|a| matches!(a.state, AttachmentUploadState::Uploading { .. }))
+            d.attachments.iter().any(|a| {
+                matches!(
+                    a.state,
+                    AttachmentUploadState::Uploading { .. } | AttachmentUploadState::Failed { .. }
+                )
+            })
         });
         let has_text = self
             .drafts
@@ -601,6 +605,15 @@ impl ComposerState {
         Some(id)
     }
 
+    /// The item `take_front_queued` takes next, left in place.
+    pub fn front_queued(&self, session_uid: &str, branch_id: &str) -> Option<&QueuedMessage> {
+        let entry = self
+            .drafts
+            .get(&(session_uid.to_owned(), branch_id.to_owned()))?;
+        let pos = Self::front_queued_pos(entry)?;
+        entry.queued.get(pos)
+    }
+
     pub fn take_front_queued(
         &mut self,
         session_uid: &str,
@@ -609,13 +622,25 @@ impl ComposerState {
         let entry = self
             .drafts
             .get_mut(&(session_uid.to_owned(), branch_id.to_owned()))?;
+        let pos = Self::front_queued_pos(entry)?;
+        Some(entry.queued.remove(pos))
+    }
+
+    fn front_queued_pos(entry: &BranchDraft) -> Option<usize> {
         if entry.queue_paused {
             return None;
         }
         // The item open in the composer stays until the edit is saved or dropped.
         let editing = entry.editing_queue_id.as_deref();
-        let pos = entry.queued.iter().position(|q| Some(q.id.as_str()) != editing)?;
-        Some(entry.queued.remove(pos))
+        entry.queued.iter().position(|q| Some(q.id.as_str()) != editing)
+    }
+
+    pub fn queued_by_id(&self, session_uid: &str, branch_id: &str, id: &str) -> Option<&QueuedMessage> {
+        self.drafts
+            .get(&(session_uid.to_owned(), branch_id.to_owned()))?
+            .queued
+            .iter()
+            .find(|q| q.id == id)
     }
 
     pub fn take_queued_by_id(

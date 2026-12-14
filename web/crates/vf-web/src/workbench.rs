@@ -1648,7 +1648,7 @@ mod tests {
     /// Every scene of the engine, cache and image slice renders in both themes and at phone
     /// width, keeps its standing copy within the budget and stops asking for frames once still.
     #[test]
-    fn w1a_scenes_keep_the_copy_budget_and_settle() {
+    fn engine_cache_and_image_scenes_keep_the_copy_budget_and_settle() {
         use crate::ui::assert_chrome_copy_whitelist;
         use vf_gpui::layout::Rect;
         // (scene, hit region whose rect bounds the checked copy, allowed labels, settles)

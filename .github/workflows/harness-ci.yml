@@ -65,6 +65,9 @@ jobs:
       - name: Test the Web workspace
         run: cargo test --manifest-path web/Cargo.toml --workspace --locked
 
+      - name: Test the Web visual fixtures
+        run: cargo test --manifest-path web/Cargo.toml -p vf-web --features visual-fixture --locked
+
       - name: Install wasm-bindgen from the Web lockfile version
         run: |
           version=$(python3 - <<'PY'

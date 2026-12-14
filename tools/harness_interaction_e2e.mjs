@@ -188,7 +188,7 @@ function modelServer(state) {
         { call: ["read", { path: "fixture.txt" }] },
         { text: "ONE_DONE 里面只有一行 `before`。" },
       ] : lastUser.includes("SLOW") ? [
-        { think: "Run the slow check.", text: "SLOW_NOTE 我先跑一下慢命令。", call: ["bash", { command: "sleep 3; echo slow-done" }] },
+        { think: "Run the slow check.", text: "SLOW_NOTE 我先跑一下慢命令。", call: ["bash", { command: "sleep 2; echo slow-done" }] },
         { text: "SLOW_DONE 跑完了。" },
       ] : null;
       if (script) {
@@ -825,7 +825,7 @@ async function main() {
     const slowSession = await api("/v1/sessions", { cwd: workspace });
     await open(slowSession);
     await sendPrompt("SLOW 跑一个慢命令");
-    const liveSeen = await until("live work row", async () => (await texts()).some(t => t.startsWith("sleep 3")), 8000).catch(() => false);
+    const liveSeen = await until("live work row", async () => (await texts()).some(t => t.startsWith("sleep 2")), 8000).catch(() => false);
     const liveTexts = await texts();
     const liveRow = await hit("turn:toggle_work");
     check(Boolean(liveSeen) && liveTexts.includes("steps") && liveTexts.some(t => t.includes("SLOW_NOTE")) && liveRow?.rect.h === 28,
@@ -1031,7 +1031,7 @@ async function main() {
     await until("interactive composer for the image", async () => {
       const state = await evaluate(`JSON.stringify({ ready: Boolean(vfObserved.frame && !vfObserved.frame.composer_disabled), search: location.search })`);
       return JSON.parse(state).ready;
-    }, 30_000).catch(async error => {
+    }, 15_000).catch(async error => {
       log(`NOTE image session: ${await evaluate("JSON.stringify({ frame: Boolean(vfObserved.frame), disabled: vfObserved.frame?.composer_disabled, search: location.search, ready: document.readyState })")}`);
       throw error;
     });

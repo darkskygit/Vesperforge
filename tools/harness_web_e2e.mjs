@@ -693,7 +693,7 @@ export async function closeChrome(chrome, cdp) {
   }
 }
 
-async function connectCdp(url, onEvent) {
+export async function connectCdp(url, onEvent) {
   const ws = new WebSocket(url);
   const pending = new Map();
   let next = 0;
