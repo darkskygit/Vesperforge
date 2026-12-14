@@ -113,6 +113,142 @@ impl VfWebApp {
     }
 
 
+    pub(super) fn set_permission_mode_optimistic(
+        &mut self,
+        mode: crate::state::PermissionMode,
+        intents: &mut Vec<ClientIntent>,
+    ) {
+        if let (Some(session), Some(perms)) =
+            (self.state.session.as_ref(), self.state.permissions.as_mut())
+            && perms.mode != mode
+        {
+            if mode == crate::state::PermissionMode::Plan
+                && perms.mode != crate::state::PermissionMode::Plan
+            {
+                perms.pre_plan_mode = Some(perms.mode);
+            }
+            perms.mode = mode;
+            intents.push(ClientIntent::SetPermissionMode {
+                session_uid: session.uid.clone(),
+                mode,
+            });
+        }
+    }
+
+    pub(super) fn implement_pending_plan(&mut self, intents: &mut Vec<ClientIntent>) -> bool {
+        if !self.state.plan_is_pending() || !self.plan_armed_now() {
+            return false;
+        }
+        let (Some(session_uid), Some(branch_id)) = (
+            self.state.session.as_ref().map(|s| s.uid.clone()),
+            self.state.active_branch_id().map(ToOwned::to_owned),
+        ) else {
+            return false;
+        };
+        if let Some(perms) = self.state.permissions.as_ref()
+            && perms.mode == crate::state::PermissionMode::Plan
+        {
+            let target = perms
+                .pre_plan_mode
+                .filter(|m| *m != crate::state::PermissionMode::Plan)
+                .unwrap_or(crate::state::PermissionMode::Ask);
+            self.set_permission_mode_optimistic(target, intents);
+        }
+        self.plan_revising = false;
+        self.fold.pause_focus = None;
+        let head_node_id = self
+            .state
+            .branches
+            .get(&branch_id)
+            .and_then(|b| b.head_node_id);
+        let turn_key = self.state.next_turn_key();
+        let op_id = self.state.next_op_id();
+        intents.push(ClientIntent::Submit {
+            session_uid,
+            branch_id,
+            submit: SubmitKind::PlanImplement,
+            turn_key,
+            head_node_id,
+            text: "Implement the plan.".to_owned(),
+            attachment_blobs: Vec::new(),
+            op_id,
+        });
+        true
+    }
+
+    pub(super) fn send_ask_user_answer(
+        &mut self,
+        call_node_id: i64,
+        fingerprint: &str,
+        answer: vf_harness_proto::plan::AskUserAnswer,
+        skipped: bool,
+        intents: &mut Vec<ClientIntent>,
+    ) -> bool {
+        if !self.ask_armed_now() {
+            return false;
+        }
+        let (Some(session_uid), Some(branch_id)) = (
+            self.state.session.as_ref().map(|s| s.uid.clone()),
+            self.state.active_branch_id().map(ToOwned::to_owned),
+        ) else {
+            return false;
+        };
+        let op_id = self.state.next_op_id();
+        self.state.pending_questions.remove(&call_node_id);
+        self.fold.ask_selected.remove(&call_node_id);
+        self.fold.ask_cursor.remove(&call_node_id);
+        self.ask_other_active = false;
+        if self.fold.pause_focus == Some(crate::stream::PauseFocus::Ask(call_node_id)) {
+            self.fold.pause_focus = None;
+        }
+        intents.push(ClientIntent::AnswerUser {
+            session_uid,
+            branch_id,
+            op_id,
+            call_node_id,
+            fingerprint: fingerprint.to_owned(),
+            answer,
+            skipped,
+        });
+        true
+    }
+
+    pub(super) fn submit_multi_ask_user(
+        &mut self,
+        call_node_id: i64,
+        fingerprint: &str,
+        intents: &mut Vec<ClientIntent>,
+    ) -> bool {
+        let sid = self.state.session.as_ref().map(|s| s.uid.clone());
+        let bid = self.state.active_branch_id().map(ToOwned::to_owned);
+        let custom_text = match (&sid, &bid) {
+            (Some(s), Some(b)) => {
+                let txt = self.composer.draft_for(s, b).text.trim().to_owned();
+                (!txt.is_empty()).then_some(txt)
+            }
+            _ => None,
+        };
+        let selected: Vec<String> = self
+            .fold
+            .ask_selected
+            .get(&call_node_id)
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default();
+        if selected.is_empty() && custom_text.is_none() {
+            return false;
+        }
+        if custom_text.is_some()
+            && let (Some(s), Some(b)) = (sid, bid)
+        {
+            self.composer.clear_draft(&s, &b);
+        }
+        let ans = vf_harness_proto::plan::AskUserAnswer {
+            selected,
+            custom_text,
+        };
+        self.send_ask_user_answer(call_node_id, fingerprint, ans, false, intents)
+    }
+
     pub(super) fn submit_or_expand_slash(
         &mut self,
         session_uid: &str,
@@ -120,15 +256,33 @@ impl VfWebApp {
     ) -> Option<ClientIntent> {
         let draft = self.composer.draft_for(session_uid, branch_id);
         if !draft.expanded_slash
-            && let Some((name, _)) = split_slash(&draft.text)
-            && let Some(command) = self
+            && let Some((name, rest)) = split_slash(&draft.text)
+        {
+            if name.eq_ignore_ascii_case("/plan") {
+                let mut intents = Vec::new();
+                let prompt = rest.trim().to_owned();
+                if prompt.is_empty() {
+                    self.execute_slash_command("/plan", session_uid, branch_id, &mut intents);
+                    self.frame_intents.extend(intents);
+                    return None;
+                }
+                self.set_permission_mode_optimistic(
+                    crate::state::PermissionMode::Plan,
+                    &mut intents,
+                );
+                self.frame_intents.extend(intents);
+                self.composer.set_draft_text(session_uid, branch_id, prompt);
+                return self.submit_composer(session_uid, branch_id);
+            }
+            if let Some(command) = self
                 .composer
                 .project_commands
                 .iter()
                 .find(|cmd| cmd.label.eq_ignore_ascii_case(name))
-        {
-            let action = command.action.clone();
-            return self.expand_project_slash(&action, session_uid, branch_id);
+            {
+                let action = command.action.clone();
+                return self.expand_project_slash(&action, session_uid, branch_id);
+            }
         }
         self.submit_composer(session_uid, branch_id)
     }
@@ -444,6 +598,33 @@ impl VfWebApp {
             return None;
         }
         let draft = self.composer.draft_for(session_uid, branch_id);
+        // While an `ask_user` question is pending, submitting text from the Deck answers it
+        // directly instead of creating a steer turn.
+        if let Some(req) = self.state.active_question().cloned() {
+            let txt = draft.text.trim().to_owned();
+            let selected: Vec<String> = if req.question.multiple {
+                self.fold
+                    .ask_selected
+                    .get(&req.call_node_id)
+                    .map(|set| set.iter().cloned().collect())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if (!txt.is_empty() && req.question.allow_custom) || !selected.is_empty() {
+                self.composer.clear_draft(session_uid, branch_id);
+                let mut intents = Vec::new();
+                let ans = vf_harness_proto::plan::AskUserAnswer {
+                    selected,
+                    custom_text: (!txt.is_empty()).then_some(txt),
+                };
+                if self.send_ask_user_answer(req.call_node_id, &req.fingerprint, ans, false, &mut intents) {
+                    return intents.into_iter().next();
+                }
+            }
+            return None;
+        }
+        self.plan_revising = false;
         // An image the selected model cannot read never leaves, whether by key or by button.
         if crate::bridge::draft_blocked_by_modality(&self.state, &draft.attachments) {
             return None;
@@ -613,6 +794,19 @@ impl VfWebApp {
             "/model" => {
                 self.composer.model_menu_open = true;
                 self.composer.usage_popover_open = false;
+            }
+            "/plan" => {
+                let next = match self.state.permissions.as_ref().map(|p| p.mode) {
+                    Some(crate::state::PermissionMode::Plan) => self
+                        .state
+                        .permissions
+                        .as_ref()
+                        .and_then(|p| p.pre_plan_mode)
+                        .filter(|m| *m != crate::state::PermissionMode::Plan)
+                        .unwrap_or(crate::state::PermissionMode::Ask),
+                    _ => crate::state::PermissionMode::Plan,
+                };
+                self.set_permission_mode_optimistic(next, intents);
             }
             "/rewind" => {
                 if let Some(nid) = self.last_user_turn() {

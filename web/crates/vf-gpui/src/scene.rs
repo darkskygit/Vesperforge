@@ -72,6 +72,7 @@ pub enum IconId {
     ArrowUp,
     At,
     Folder,
+    Checklist,
 }
 
 impl IconId {
@@ -128,6 +129,7 @@ impl IconId {
         Self::ArrowUp,
         Self::At,
         Self::Folder,
+        Self::Checklist,
     ];
 
     /// Serialized `snake_case` name matching `ICON_PATHS` in `web/boot.js`.
@@ -184,6 +186,7 @@ impl IconId {
             Self::ArrowUp => "arrow_up",
             Self::At => "at",
             Self::Folder => "folder",
+            Self::Checklist => "checklist",
         }
     }
 }

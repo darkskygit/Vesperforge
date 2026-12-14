@@ -384,13 +384,13 @@ where
                 }));
                 let op = OpId(op_id.clone());
                 let command = match submit {
-                    SubmitKind::Prompt => KernelCommand::Prompt {
+                    SubmitKind::Prompt | SubmitKind::PlanImplement => KernelCommand::Prompt {
                         addr,
                         op,
                         content,
                         expected_head: *head_node_id,
                         turn_key: Some(turn_key.clone()),
-                        plan_implement: false,
+                        plan_implement: *submit == SubmitKind::PlanImplement,
                     },
                     SubmitKind::Steer => KernelCommand::Steer {
                         addr,
@@ -400,6 +400,28 @@ where
                     },
                 };
                 seq.serialize_element(&json!({ "kind": "submit", "command": command }))?;
+            }
+            ClientIntent::AnswerUser {
+                session_uid,
+                branch_id,
+                op_id,
+                call_node_id,
+                fingerprint,
+                answer,
+                skipped,
+            } => {
+                let command = KernelCommand::AnswerUser {
+                    addr: SessionAddr {
+                        session: session_uid.clone(),
+                        branch: branch_id.clone(),
+                    },
+                    op: OpId(op_id.clone()),
+                    call_node_id: *call_node_id,
+                    fingerprint: fingerprint.clone(),
+                    answer: answer.clone(),
+                    skipped: *skipped,
+                };
+                seq.serialize_element(&json!({ "kind": "answer_user", "command": command }))?;
             }
             other => seq.serialize_element(other)?,
         }
@@ -572,6 +594,14 @@ pub struct VfWebApp {
     away: Option<AwayMark>,
     /// Whether a run was active at the last check while the page was hidden.
     away_busy: bool,
+    /// True after clicking `Revise` on a pending Plan card while drafting revisions.
+    pub plan_revising: bool,
+    /// True after clicking `Other` on a pending `ask_user` card while drafting a free answer.
+    pub ask_other_active: bool,
+    /// First-seen timestamp `(node_id, now_ms)` for 500 ms arming of the pending Plan card.
+    pub plan_seen_at: Option<(i64, u64)>,
+    /// First-seen timestamp `(call_node_id, now_ms)` for 500 ms arming of the pending Ask card.
+    pub ask_seen_at: Option<(i64, u64)>,
 }
 
 /// In-flight diff revert request tracked so its hunk/file dims immediately and spins after 150ms.
@@ -612,6 +642,36 @@ impl VfWebApp {
                 .composer
                 .filtered_slash_commands(&draft.text)
                 .is_empty()
+    }
+
+    /// True when a pending Plan or Ask card can receive `Tab` focus from the Deck.
+    pub fn has_pending_pause_card(&self) -> bool {
+        !self.mention_open
+            && !self.composer.slash_menu_open
+            && !self.permission_menu_open
+            && !self.composer.model_menu_open
+            && !self.composer.usage_popover_open
+            && (self.state.plan_is_pending() || self.state.has_pending_question())
+    }
+
+    /// Live arming check for the pending Plan card (500 ms delay from first sight).
+    pub(crate) fn plan_armed_now(&self) -> bool {
+        #[cfg(feature = "visual-fixture")]
+        if self.demo.active {
+            return true;
+        }
+        self.plan_seen_at
+            .is_some_and(|(_, seen_ms)| self.now_ms.saturating_sub(seen_ms) >= 500)
+    }
+
+    /// Live arming check for the pending `ask_user` card (500 ms delay from first sight).
+    pub(crate) fn ask_armed_now(&self) -> bool {
+        #[cfg(feature = "visual-fixture")]
+        if self.demo.active {
+            return true;
+        }
+        self.ask_seen_at
+            .is_some_and(|(_, seen_ms)| self.now_ms.saturating_sub(seen_ms) >= 500)
     }
     pub fn new(mode: ThemeMode, safe_mode: bool) -> Self {
         Self {
@@ -730,6 +790,10 @@ impl VfWebApp {
             page_hidden: false,
             away: None,
             away_busy: false,
+            plan_revising: false,
+            ask_other_active: false,
+            plan_seen_at: None,
+            ask_seen_at: None,
         }
     }
 
@@ -790,6 +854,7 @@ impl VfWebApp {
                 sandbox: vf_harness_proto::ext::SandboxMode::DangerFullAccess,
                 allow_network: true,
                 has_wider_project_guards: false,
+                pre_plan_mode: None,
             });
         }
         self.composer.usage_popover_open = self.demo.context_popover_open;
@@ -944,7 +1009,34 @@ impl VfWebApp {
         self.fold.split_menu_for =
             matches!(name, "approval-split-menu" | "approval-split-menu-bottom")
                 .then(|| "appr-1".to_owned());
-        self.permission_menu_open = name == "perm-menu-rules";
+        self.permission_menu_open = matches!(name, "perm-menu-rules" | "perm-menu-plan");
+        if matches!(
+            name,
+            "perm-menu-plan"
+                | "deck-plan-idle"
+                | "deck-plan-narrow"
+                | "step-blocked-in-plan"
+                | "plan-card-pending"
+                | "plan-card-long"
+                | "plan-card-no-steps"
+                | "plan-card-collapse-mid"
+                | "plan-card-superseded"
+        ) {
+            self.state.permissions = Some(crate::state::PermissionsView {
+                mode: crate::state::PermissionMode::Plan,
+                sandbox: vf_harness_proto::ext::SandboxMode::ReadOnly,
+                allow_network: false,
+                has_wider_project_guards: false,
+                pre_plan_mode: Some(crate::state::PermissionMode::Ask),
+            });
+        }
+        self.ask_other_active = name == "ask-card-other";
+        if name == "plan-row-open" {
+            self.fold.plan_open.insert(25);
+        }
+        if name == "sticky-plan-progress" {
+            self.transcript_scroll.scroll_y = 260.0;
+        }
         self.mention_open = matches!(
             name,
             "at-empty-query" | "at-files" | "at-folder-drill" | "at-team-members"
@@ -975,6 +1067,7 @@ impl VfWebApp {
                 sandbox: vf_harness_proto::ext::SandboxMode::WorkspaceWrite,
                 allow_network: false,
                 has_wider_project_guards: false,
+                pre_plan_mode: None,
             });
             self.state.session_rules = vec![
                 vf_harness_proto::events::SessionRuleView {
@@ -1197,6 +1290,7 @@ impl VfWebApp {
         self.viewer.set_reduced_motion(reduced);
         self.streaming_reveal.set_reduced_motion(reduced);
         self.fold.reduced_motion = reduced;
+        self.fold.pause_collapse.set_reduced_motion(reduced);
     }
 
     pub fn focus_node(&mut self, node_id: Option<i64>) {
@@ -1656,6 +1750,11 @@ impl VfWebApp {
             self.composer.usage_popover_open = false;
             self.command_palette_open = false;
             self.shortcuts_open = false;
+            self.plan_revising = false;
+            self.ask_other_active = false;
+            self.plan_seen_at = None;
+            self.ask_seen_at = None;
+            self.fold.pause_focus = None;
         } else {
             self.reconcile_external_approval(previous_approval);
         }
@@ -1713,6 +1812,11 @@ impl VfWebApp {
                     && self.state.session.as_ref().is_some_and(|s| &s.uid == session_uid)
                     && let Some(perms) = self.state.permissions.as_mut()
                 {
+                    if mode == crate::state::PermissionMode::Plan
+                        && perms.mode != crate::state::PermissionMode::Plan
+                    {
+                        perms.pre_plan_mode = Some(perms.mode);
+                    }
                     perms.mode = mode;
                 }
             }
@@ -2386,7 +2490,122 @@ impl VfWebApp {
 
     /// Renders a full frame at `(viewport_w, viewport_h, dpr)` and retains hit regions.
     pub fn render_frame(&mut self, viewport_w: f32, viewport_h: f32, dpr: f32) -> RenderedAppFrame {
-        crate::workbench::render_workbench_frame(self, viewport_w, viewport_h, dpr)
+        self.sync_pause_cards_before_render();
+        let frame = crate::workbench::render_workbench_frame(self, viewport_w, viewport_h, dpr);
+        self.sync_pause_cards_after_render(viewport_h);
+        frame
+    }
+
+    fn sync_pause_cards_before_render(&mut self) {
+        let in_demo = {
+            #[cfg(feature = "visual-fixture")]
+            {
+                self.demo.active
+            }
+            #[cfg(not(feature = "visual-fixture"))]
+            {
+                false
+            }
+        };
+        if let Some(perms) = self.state.permissions.as_ref()
+            && perms.mode == crate::state::PermissionMode::Plan
+        {
+            let target = perms.pre_plan_mode.unwrap_or(crate::state::PermissionMode::Ask);
+            self.fold.plan_implement_tooltip = Some(match target {
+                crate::state::PermissionMode::FullAccess => "Switches to Full access".to_owned(),
+                _ => "Switches to Ask".to_owned(),
+            });
+        } else {
+            self.fold.plan_implement_tooltip = None;
+        }
+
+        if in_demo {
+            self.fold.plan_armed = true;
+            self.fold.ask_armed = true;
+            return;
+        }
+
+        let sid = self.state.session.as_ref().map_or("", |s| s.uid.as_str());
+        let bid = self.state.active_branch_id().unwrap_or("main");
+        let draft_empty = self.composer.draft_for(sid, bid).text.trim().is_empty();
+        let overlay_open = self.command_palette_open
+            || self.permission_menu_open
+            || self.composer.model_menu_open
+            || self.composer.slash_menu_open
+            || self.mention_open
+            || self.dialogs.is_open()
+            || self.rollback.is_some();
+
+        if self.state.plan_is_pending()
+            && let Some(plan) = self.state.plan.as_ref()
+        {
+            let nid = plan.updated_node_id;
+            let seen_ms = match self.plan_seen_at {
+                Some((id, ms)) if id == nid => ms,
+                _ => {
+                    self.plan_seen_at = Some((nid, self.now_ms));
+                    if draft_empty && !overlay_open && self.fold.pause_focus.is_none() {
+                        self.fold.pause_focus = Some(crate::stream::PauseFocus::Plan(nid));
+                        if self.composer.focused {
+                            self.composer.focused = false;
+                            self.frame_intents.push(ClientIntent::BlurComposer);
+                        }
+                    }
+                    self.now_ms
+                }
+            };
+            self.fold.plan_armed = self.now_ms.saturating_sub(seen_ms) >= 500;
+        } else {
+            self.plan_seen_at = None;
+            self.plan_revising = false;
+            self.fold.plan_armed = true;
+            if matches!(self.fold.pause_focus, Some(crate::stream::PauseFocus::Plan(_))) {
+                self.fold.pause_focus = None;
+            }
+        }
+
+        if let Some(req) = self.state.active_question() {
+            let cid = req.call_node_id;
+            let seen_ms = match self.ask_seen_at {
+                Some((id, ms)) if id == cid => ms,
+                _ => {
+                    self.ask_seen_at = Some((cid, self.now_ms));
+                    if draft_empty && !overlay_open {
+                        self.fold.pause_focus = Some(crate::stream::PauseFocus::Ask(cid));
+                        if self.composer.focused {
+                            self.composer.focused = false;
+                            self.frame_intents.push(ClientIntent::BlurComposer);
+                        }
+                    }
+                    self.now_ms
+                }
+            };
+            self.fold.ask_armed = self.now_ms.saturating_sub(seen_ms) >= 500;
+        } else {
+            self.ask_seen_at = None;
+            self.ask_other_active = false;
+            self.fold.ask_armed = true;
+            if matches!(self.fold.pause_focus, Some(crate::stream::PauseFocus::Ask(_))) {
+                self.fold.pause_focus = None;
+            }
+        }
+    }
+
+    fn sync_pause_cards_after_render(&mut self, viewport_h: f32) {
+        let Some(req) = self.state.active_question() else {
+            self.state.question_out_of_view = None;
+            return;
+        };
+        let cid = req.call_node_id;
+        let q = req.question.question.clone();
+        if let Some(&(top, bottom)) = self.fold.ask_card_bounds.get(&cid) {
+            let view_top = self.transcript_scroll.scroll_y;
+            let view_bottom = view_top + (viewport_h - 160.0).max(120.0);
+            let out = bottom < view_top || top > view_bottom;
+            self.state.question_out_of_view = out.then_some((cid, q));
+        } else {
+            self.state.question_out_of_view = None;
+        }
     }
 
     /// Title of the open session or team, from the session list when it has the row.
@@ -2474,6 +2693,7 @@ impl VfWebApp {
             || self.overlays.is_animating(self.now_ms)
             || self.deck_tray.is_animating(self.now_ms)
             || self.fold.approval_collapse.is_animating(self.now_ms)
+            || self.fold.pause_collapse.is_animating(self.now_ms)
             || self.queue_tray.is_animating(self.now_ms)
             || self.fold.is_animating(self.now_ms)
             || self.tray_attachments.borrow().is_animating(self.now_ms)
@@ -2514,6 +2734,18 @@ impl VfWebApp {
             && self.now_ms < t.until_ms
         {
             at(t.until_ms.saturating_sub(self.now_ms));
+        }
+        if let Some((_, seen_ms)) = self.plan_seen_at {
+            let arm_at = seen_ms.saturating_add(500);
+            if self.now_ms < arm_at {
+                at(arm_at.saturating_sub(self.now_ms).max(1));
+            }
+        }
+        if let Some((_, seen_ms)) = self.ask_seen_at {
+            let arm_at = seen_ms.saturating_add(500);
+            if self.now_ms < arm_at {
+                at(arm_at.saturating_sub(self.now_ms).max(1));
+            }
         }
         if let Some(d) = &self.apply_dialog {
             let arm_at = d.opened_at_ms.saturating_add(500);
@@ -3047,6 +3279,16 @@ impl VfWebApp {
                         self.composer.focused = true;
                         return intents;
                     }
+                    if self.ask_other_active {
+                        self.ask_other_active = false;
+                        self.composer.focused = false;
+                        if let Some(req) = self.state.active_question() {
+                            self.fold.pause_focus =
+                                Some(crate::stream::PauseFocus::Ask(req.call_node_id));
+                        }
+                        intents.push(ClientIntent::BlurComposer);
+                        return intents;
+                    }
                     if let Some(intent) = self.stop_active_run(&session_uid, &branch_id) {
                         self.escape_stopped_ms = Some(self.now_ms);
                         self.last_escape_ms = Some(self.now_ms);
@@ -3175,8 +3417,17 @@ impl VfWebApp {
                         self.execute_slash_command(&cmd, &session_uid, &branch_id, &mut intents);
                     }
                     ComposerKeyOutcome::InterruptOrBlur => {
-                        if !self.escape_twice(&mut intents) {
+                        if self.ask_other_active {
+                            self.ask_other_active = false;
+                            if let Some(req) = self.state.active_question() {
+                                self.fold.pause_focus =
+                                    Some(crate::stream::PauseFocus::Ask(req.call_node_id));
+                            }
                             self.composer.focused = false;
+                            intents.push(ClientIntent::BlurComposer);
+                        } else if !self.escape_twice(&mut intents) {
+                            self.composer.focused = false;
+                            intents.push(ClientIntent::BlurComposer);
                         }
                     }
                     ComposerKeyOutcome::EditLastUserMessage => {
@@ -3896,6 +4147,7 @@ impl VfWebApp {
         }
         let branch = self.state.active_branch_id().unwrap_or("main").to_owned();
         let waiting = self.state.has_pending_approval()
+            || self.state.has_pending_question()
             || matches!(composer_route(&self.state, &branch), ComposerRoute::Reply { .. });
         let busy = self.run_busy();
         let next = if waiting {

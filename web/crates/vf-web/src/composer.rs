@@ -153,6 +153,11 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandItem<'static>] = &[
         action: "/model",
     },
     SlashCommandItem {
+        command: "/plan",
+        description: "Toggle Plan mode or plan a prompt",
+        action: "/plan",
+    },
+    SlashCommandItem {
         command: "/rewind",
         description: "Rewind to before the last turn",
         action: "/rewind",
@@ -227,12 +232,28 @@ pub fn can_queue(state: &ClientState, branch_id: &str) -> bool {
 
 /// Placeholder text shown in the Composer textarea for the current branch state.
 pub fn composer_placeholder(state: &ClientState, branch_id: &str) -> &'static str {
+    if state
+        .active_question()
+        .is_some_and(|q| q.question.allow_custom)
+    {
+        return "Answer";
+    }
     match composer_route(state, branch_id) {
         ComposerRoute::Steer { .. } => "Steer or queue",
         ComposerRoute::Prompt
         | ComposerRoute::Reply { .. }
         | ComposerRoute::Inspect { .. }
-        | ComposerRoute::StopOnly => "Ask, or type / for commands",
+        | ComposerRoute::StopOnly => {
+            if state
+                .permissions
+                .as_ref()
+                .is_some_and(|p| p.mode == crate::state::PermissionMode::Plan)
+            {
+                "Plan, or type / for commands"
+            } else {
+                "Ask, or type / for commands"
+            }
+        }
     }
 }
 

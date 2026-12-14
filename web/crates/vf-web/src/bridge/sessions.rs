@@ -258,6 +258,7 @@ pub fn build_session_details(state: &ClientState, workspace: &str) -> Vec<Detail
         ws.push(row(
             "Approval",
             match p.mode {
+                crate::state::PermissionMode::Plan => "Plan".to_owned(),
                 crate::state::PermissionMode::Ask => "Ask".to_owned(),
                 crate::state::PermissionMode::FullAccess => "Full access".to_owned(),
             },

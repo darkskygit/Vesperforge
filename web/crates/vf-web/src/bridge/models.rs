@@ -54,6 +54,18 @@ pub fn build_pulse_state(
         return PulseState::Idle;
     };
 
+    if run.phase == RunPhase::Parked {
+        if let Some((call_node_id, question)) = &state.question_out_of_view
+            && state.pending_questions.contains_key(call_node_id)
+        {
+            return PulseState::QuestionOutOfView {
+                question: question.clone(),
+                call_node_id: *call_node_id,
+            };
+        }
+        return PulseState::Idle;
+    }
+
     if run.phase != RunPhase::Running {
         return PulseState::Idle;
     }

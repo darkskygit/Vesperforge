@@ -11,6 +11,8 @@ use vf_harness_proto::events::{
 };
 use vf_harness_proto::ext::{Origin, SandboxMode, SandboxPolicy};
 use vf_harness_proto::layout::StageLayoutRef;
+pub use vf_harness_proto::plan::PermissionMode;
+use vf_harness_proto::plan::{AskUserAnswer, AskUserRequest, PlanSnapshot};
 use vf_harness_proto::rollback::{
     FileRollbackFileRow, FileRollbackFileState, FileRollbackMeta, FileRollbackOutcome,
     FileRollbackOutcomeEntry, FileRollbackSelection, FileRollbackVersion,
@@ -74,6 +76,8 @@ pub enum RunWait {
     User { resume_turn_key: String },
     /// A tool call waits for a human decision.
     Approval,
+    /// An `ask_user` call waits for a person's answer.
+    Question,
     /// The run waits for the subtask on `branch`.
     Join { branch: String },
 }
@@ -297,6 +301,7 @@ pub struct ExecOverlay {
     pub approval_source: Option<ApprovalSource>,
     pub session_rule: Option<SessionRuleView>,
     pub approved_by_rule: Option<String>,
+    pub policy_blocked: Option<String>,
 }
 
 /// Status of an unsettled parallel tool call relative to other branches.
@@ -369,6 +374,10 @@ pub struct PathSnapshot {
     /// What the active run waits for while it is parked.
     #[serde(default)]
     pub wait_for: Vec<WaitFor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlanSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<AskUserRequest>,
     #[serde(default)]
     pub plugins: Vec<PluginRegistration>,
     #[serde(default)]
@@ -510,14 +519,6 @@ pub struct PathModelSelection {
     pub effort: String,
 }
 
-/// Approval mode of the session.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum PermissionMode {
-    Ask,
-    FullAccess,
-}
-
 /// The session's approval mode and the workspace sandbox.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionsView {
@@ -526,6 +527,8 @@ pub struct PermissionsView {
     pub allow_network: bool,
     #[serde(default)]
     pub has_wider_project_guards: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_plan_mode: Option<PermissionMode>,
 }
 
 /// Where one branch stands against the loaded path (`GET` path snapshot `branch_map`).
@@ -770,6 +773,7 @@ pub struct SessionPage {
 #[serde(rename_all = "snake_case")]
 pub enum SubmitKind {
     Prompt,
+    PlanImplement,
     Steer,
 }
 
@@ -778,6 +782,7 @@ pub enum SubmitKind {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ClientIntent {
     FocusComposer,
+    BlurComposer,
     /// One message from the Composer. `submit` picks the kernel command. Every send carries a
     /// nonempty `turn_key`: a new key starts a turn, the run's key steers it.
     Submit {
@@ -797,6 +802,16 @@ pub enum ClientIntent {
         session_uid: String,
         branch_id: String,
         run_id: i64,
+    },
+    /// Answers a pending `ask_user` question (or skips it).
+    AnswerUser {
+        session_uid: String,
+        branch_id: String,
+        op_id: String,
+        call_node_id: i64,
+        fingerprint: String,
+        answer: AskUserAnswer,
+        skipped: bool,
     },
     CheckoutBranch {
         session_uid: String,
@@ -1181,13 +1196,13 @@ impl ClientIntent {
                 }));
                 let op = OpId(op_id.clone());
                 let command = match submit {
-                    SubmitKind::Prompt => KernelCommand::Prompt {
+                    SubmitKind::Prompt | SubmitKind::PlanImplement => KernelCommand::Prompt {
                         addr,
                         op,
                         content,
                         expected_head: *head_node_id,
                         turn_key: Some(turn_key.clone()),
-                        plan_implement: false,
+                        plan_implement: *submit == SubmitKind::PlanImplement,
                     },
                     SubmitKind::Steer => KernelCommand::Steer {
                         addr,
@@ -1197,6 +1212,28 @@ impl ClientIntent {
                     },
                 };
                 return Ok(json!({ "kind": "submit", "command": command }));
+            }
+            Self::AnswerUser {
+                session_uid,
+                branch_id,
+                op_id,
+                call_node_id,
+                fingerprint,
+                answer,
+                skipped,
+            } => {
+                let command = KernelCommand::AnswerUser {
+                    addr: SessionAddr {
+                        session: session_uid.clone(),
+                        branch: branch_id.clone(),
+                    },
+                    op: OpId(op_id.clone()),
+                    call_node_id: *call_node_id,
+                    fingerprint: fingerprint.clone(),
+                    answer: answer.clone(),
+                    skipped: *skipped,
+                };
+                return Ok(json!({ "kind": "answer_user", "command": command }));
             }
             Self::SelectModel {
                 session_uid,
@@ -1477,6 +1514,7 @@ impl ClientIntent {
             Self::CancelPluginTrust { .. } => (HostAction::CancelPluginTrust, None, None),
             Self::ReloadPlugin { op_id, .. } => (HostAction::ReloadPlugin, None, Some(op_id)),
             Self::FocusComposer
+            | Self::BlurComposer
             | Self::PickAttachments
             | Self::StopRun { .. }
             | Self::CheckoutBranch { .. }
@@ -1578,6 +1616,9 @@ pub struct ClientState {
     pub model_selection: Option<PathModelSelection>,
     pub permissions: Option<PermissionsView>,
     pub session_rules: Vec<SessionRuleView>,
+    pub plan: Option<PlanSnapshot>,
+    pub pending_questions: BTreeMap<i64, AskUserRequest>,
+    pub question_out_of_view: Option<(i64, String)>,
     pub workspace_skills: Vec<SkillEntry>,
     pub skills_loaded: bool,
     pub workspace_files: Vec<String>,
@@ -1692,6 +1733,9 @@ impl ClientState {
             model_selection: None,
             permissions: None,
             session_rules: Vec::new(),
+            plan: None,
+            pending_questions: BTreeMap::new(),
+            question_out_of_view: None,
             workspace_skills: Vec::new(),
             skills_loaded: false,
             workspace_files: Vec::new(),
@@ -1790,6 +1834,67 @@ impl ClientState {
             .any(|ov| ov.needs_approval && ov.pending_approval.is_some())
     }
 
+    pub fn has_pending_question(&self) -> bool {
+        !self.pending_questions.is_empty()
+    }
+
+    pub fn active_question(&self) -> Option<&AskUserRequest> {
+        self.pending_questions.values().next()
+    }
+
+    /// Recomputes the branch plan from the latest successful `update_plan` receipt on the active
+    /// branch path (matching kernel `branch_plan` projection).
+    pub fn derive_plan_from_path(&self) -> Option<PlanSnapshot> {
+        let path = self.active_branch_path();
+        let plan_val = path.iter().rev().find_map(|node| {
+            let meta = node.meta.as_ref()?;
+            (node.kind == NodeKind::ToolResult
+                && meta.get("tool").and_then(Value::as_str) == Some("update_plan")
+                && meta.get("is_error").and_then(Value::as_bool) != Some(true))
+                .then(|| meta.get("plan"))
+                .flatten()
+        })?;
+        let plan: PlanSnapshot = serde_json::from_value(plan_val.clone()).ok()?;
+        (!plan.items.is_empty() || plan.title.is_some() || plan.summary.is_some()).then_some(plan)
+    }
+
+    /// Pending Plan card projection rule:
+    /// `plan.ready_to_implement && plan.branch_id == current_branch && active_run == Idle
+    ///  && no newer User turn after plan.updated_node_id && !is_read_only_member`.
+    pub fn plan_is_pending(&self) -> bool {
+        if self.is_read_only_member() {
+            return false;
+        }
+        let Some(plan) = self.plan.as_ref() else {
+            return false;
+        };
+        if !plan.ready_to_implement {
+            return false;
+        }
+        let Some(bid) = self.active_branch_id() else {
+            return false;
+        };
+        if plan.branch_id != bid {
+            return false;
+        }
+        if self
+            .active_runs
+            .get(bid)
+            .is_some_and(|r| matches!(r.phase, RunPhase::Running | RunPhase::Parked))
+        {
+            return false;
+        }
+        let path = self.active_branch_path();
+        let Some(pos) = path.iter().position(|n| n.id == plan.updated_node_id) else {
+            return false;
+        };
+        !path
+            .get(pos + 1..)
+            .unwrap_or_default()
+            .iter()
+            .any(|n| n.kind == NodeKind::User)
+    }
+
     /// Loads a full session snapshot (resets tree & branch views cleanly).
     pub fn load_snapshot(&mut self, snap: SessionSnapshot) {
         let switching_session = self
@@ -1809,6 +1914,9 @@ impl ClientState {
             .collect();
         self.nodes.clear();
         self.wait_for = None;
+        self.plan = None;
+        self.pending_questions.clear();
+        self.question_out_of_view = None;
         self.execs.clear();
         self.external_approval_call = None;
         self.active_runs.clear();
@@ -2009,7 +2117,13 @@ impl ClientState {
     pub fn load_path_snapshot(&mut self, snap: PathSnapshot) {
         let session_uid = snap.addr.session.clone();
         let branch_id = snap.addr.branch.clone();
-        if self.session.as_ref().is_none_or(|s| s.uid != session_uid) {
+        let same_session = self.session.as_ref().is_some_and(|s| s.uid == session_uid);
+        let prev_pre_plan = if same_session {
+            self.permissions.as_ref().and_then(|p| p.pre_plan_mode)
+        } else {
+            None
+        };
+        if !same_session {
             self.run_failures.clear();
         }
         match &snap.failure {
@@ -2041,7 +2155,13 @@ impl ClientState {
         let rollback_files = snap.file_rollback_files;
         let usage = snap.usage;
         let context = snap.context;
-        let permissions = snap.permissions;
+        let mut permissions = snap.permissions;
+        if let Some(perms) = permissions.as_mut()
+            && perms.mode == PermissionMode::Plan
+            && perms.pre_plan_mode.is_none()
+        {
+            perms.pre_plan_mode = prev_pre_plan;
+        }
         let branch_map = snap.branch_map;
         let can_sign_out = snap.can_sign_out;
         let workspace_root = snap.workspace.unwrap_or_default();
@@ -2050,6 +2170,8 @@ impl ClientState {
         let wired_limit_bytes = snap.wired_limit_bytes;
         let selection = snap.selection;
         let session_rules = snap.session_rules;
+        let plan = snap.plan;
+        let questions = snap.questions;
         self.load_snapshot(SessionSnapshot {
             session: SessionMeta {
                 uid: session_uid.clone(),
@@ -2125,6 +2247,11 @@ impl ClientState {
             }
         }
         self.session_rules = session_rules;
+        self.plan = plan.or_else(|| self.derive_plan_from_path());
+        self.pending_questions = questions
+            .into_iter()
+            .map(|q| (q.call_node_id, q))
+            .collect();
         for av in snap.approvals {
             self.register_approval(av.source, av.approval, av.tool, av.args, av.session_rule);
         }
@@ -2189,7 +2316,13 @@ impl ClientState {
                 let node_id = node.id;
                 let parent_id = node.parent_id;
                 let kind = node.kind;
+                let call_node_id = node.call_node_id;
                 self.nodes.insert(node_id, node);
+                if matches!(kind, NodeKind::ToolResult | NodeKind::SkippedToolResult)
+                    && let Some(cid) = call_node_id
+                {
+                    self.pending_questions.remove(&cid);
+                }
                 if let Some(branch) = self.branches.get_mut(&branch_id) {
                     let should_advance =
                         branch.head_node_id.is_none() || parent_id == branch.head_node_id;
@@ -2223,6 +2356,9 @@ impl ClientState {
                 {
                     branch.head_node_id = head_node_id;
                     branch.rev = rev;
+                }
+                if self.active_branch_id() == Some(branch_id.as_str()) {
+                    self.plan = self.derive_plan_from_path();
                 }
                 if matches!(&self.head_state, HeadState::Switching { target_branch } if target_branch == &branch_id)
                 {
@@ -2346,6 +2482,7 @@ impl ClientState {
                         | RunPhase::Failed
                         | RunPhase::Fenced
                 ) {
+                    self.pending_questions.retain(|_, q| q.run_id != run_id);
                     for overlay in self.execs.values_mut() {
                         if overlay.record.run_id == run_id
                             && (overlay.needs_approval
@@ -2420,6 +2557,7 @@ impl ClientState {
                         approval_source: None,
                         session_rule: None,
                         approved_by_rule: None,
+                        policy_blocked: None,
                     });
                 overlay.tool_name = tool;
                 overlay.record.run_id = run_id;
@@ -2527,8 +2665,33 @@ impl ClientState {
                 }
                 self.apply_rollback_outcomes(node_id, &outcomes);
             }
-            // The client shows no plan or question yet.
-            ServerEvent::PlanUpdated { .. } | ServerEvent::UserQuestionRequested { .. } => {}
+            ServerEvent::PlanUpdated {
+                session_uid,
+                branch_id,
+                run_id: _,
+                plan,
+            } => {
+                if !self.matches_session(&session_uid)
+                    || self.active_branch_id() != Some(branch_id.as_str())
+                {
+                    return;
+                }
+                self.plan = (!plan.items.is_empty() || plan.title.is_some() || plan.summary.is_some())
+                    .then_some(plan);
+            }
+            ServerEvent::UserQuestionRequested {
+                session_uid,
+                branch_id,
+                run_id: _,
+                request,
+            } => {
+                if !self.matches_session(&session_uid)
+                    || self.active_branch_id() != Some(branch_id.as_str())
+                {
+                    return;
+                }
+                self.pending_questions.insert(request.call_node_id, request);
+            }
             ServerEvent::Error {
                 code,
                 message,
@@ -3643,6 +3806,9 @@ impl ClientState {
         {
             return Some(RunWait::Join { branch: target });
         }
+        if edges.iter().any(|edge| edge.kind == WaitKind::Question) || self.has_pending_question() {
+            return Some(RunWait::Question);
+        }
         if edges.iter().any(|edge| edge.kind == WaitKind::Approval) || self.has_pending_approval() {
             return Some(RunWait::Approval);
         }
@@ -3742,6 +3908,7 @@ impl ClientState {
             approval_source: None,
             session_rule: None,
             approved_by_rule: None,
+            policy_blocked: None,
         });
         entry.record = rec;
     }
@@ -3844,6 +4011,7 @@ impl ClientState {
                     approval_source: None,
                     session_rule: None,
                     approved_by_rule: None,
+                    policy_blocked: None,
                 });
                 entry.tool_name = tool_name;
                 entry.record.status = status;
@@ -3902,6 +4070,7 @@ impl ClientState {
                     approval_source: None,
                     session_rule: None,
                     approved_by_rule: None,
+                    policy_blocked: None,
                 });
                 if overlay.tool_name == "tool"
                     && let Some(t) = meta_tool
@@ -3938,6 +4107,9 @@ impl ClientState {
                 }
                 if let Some(rule) = meta.get("approved_by_rule").and_then(Value::as_str) {
                     overlay.approved_by_rule = Some(rule.to_owned());
+                }
+                if let Some(blocked) = meta.get("policy_blocked").and_then(Value::as_str) {
+                    overlay.policy_blocked = Some(blocked.to_owned());
                 }
                 if let Some(args) = meta.get("final_args") {
                     overlay.record.final_args = Some(args.clone());
@@ -4720,6 +4892,8 @@ mod tests {
             approvals: Vec::new(),
             session_rules: Vec::new(),
             wait_for: Vec::new(),
+            plan: None,
+            questions: Vec::new(),
             plugins: Vec::new(),
             branches: Vec::new(),
             branch_map: Vec::new(),
@@ -4946,6 +5120,8 @@ mod tests {
             approvals: Vec::new(),
             session_rules: Vec::new(),
             wait_for: Vec::new(),
+            plan: None,
+            questions: Vec::new(),
             plugins: Vec::new(),
             branches: Vec::new(),
             branch_map: Vec::new(),
@@ -5129,6 +5305,8 @@ mod tests {
             approvals: Vec::new(),
             session_rules: Vec::new(),
             wait_for: Vec::new(),
+            plan: None,
+            questions: Vec::new(),
             plugins: Vec::new(),
             branches: Vec::new(),
             branch_map: Vec::new(),

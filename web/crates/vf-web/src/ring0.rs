@@ -156,6 +156,7 @@ fn pill_width(measurer: &dyn TextMeasurer, text: &str, icon: bool) -> f32 {
 
 fn permission_label(mode: PermissionMode, sandbox: SandboxMode) -> &'static str {
     match (mode, sandbox) {
+        (PermissionMode::Plan, _) => "Plan",
         (PermissionMode::FullAccess, _) => "Full access",
         (PermissionMode::Ask, SandboxMode::ReadOnly) => "Read only",
         (PermissionMode::Ask, _) => "Ask",
@@ -1208,6 +1209,7 @@ fn render_menu_rows(
 
     if let Some(perms) = &state.permissions {
         let mode_lbl = match perms.mode {
+            PermissionMode::Plan => "Plan",
             PermissionMode::Ask => "Ask",
             PermissionMode::FullAccess => "Full access",
         };

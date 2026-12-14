@@ -312,13 +312,20 @@ pub fn render_command_deck(
         lx = mr.right() + 4.0;
     }
 
-    // Permission selector (`🛡 Ask ▾` or `🛡 Workspace write ▾`)
+    // Permission selector (`👁 Plan ▾`, `🛡 Ask ▾`, `🛡 Full access ▾` or `🛡 Workspace write ▾`)
     let perm_text = if narrow && !vm.is_team { "" } else { vm.permission_label.as_str() };
     let pw = 8.0 + 16.0 + if perm_text.is_empty() { 0.0 } else { 6.0 + measurer.measure_width(perm_text, ui_tm.size, false) } + 24.0;
     let pr = Rect::new(lx, cy - 14.0, pw, 28.0);
     draw_pb_hover(scene, pal, pr, "composer:perm_menu");
-    let shield_col = if vm.permission_label == "Full access" { pal.amber } else { pal.fg2 };
-    let shield_icon = if vm.has_session_rules { IconId::ShieldCheck } else { IconId::Shield };
+    let (shield_icon, shield_col) = if vm.permission_label == "Plan" {
+        (IconId::Eye, pal.accent)
+    } else if vm.permission_label == "Full access" {
+        (IconId::Shield, pal.amber)
+    } else if vm.has_session_rules {
+        (IconId::ShieldCheck, pal.fg2)
+    } else {
+        (IconId::Shield, pal.fg2)
+    };
     scene.icon(shield_icon, Rect::new(pr.x + 8.0, cy - 8.0, 16.0, 16.0), shield_col, ICON_STROKE);
     if !perm_text.is_empty() {
         scene.text(pr.x + 30.0, cy - ui_tm.line_height * 0.5, perm_text, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);

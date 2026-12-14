@@ -1643,21 +1643,124 @@ impl VfWebApp {
             "composer:set_permission" => {
                 self.permission_menu_open = false;
                 let mode = match payload {
+                    "plan" => crate::state::PermissionMode::Plan,
                     "full-access" => crate::state::PermissionMode::FullAccess,
                     _ => crate::state::PermissionMode::Ask,
                 };
-                if let (Some(session), Some(perms)) =
-                    (self.state.session.as_ref(), self.state.permissions.as_mut())
-                    && perms.mode != mode
-                {
-                    // The switch shows now. The broadcast or a failed request corrects it.
-                    perms.mode = mode;
-                    intents.push(ClientIntent::SetPermissionMode {
-                        session_uid: session.uid.clone(),
-                        mode,
-                    });
+                self.set_permission_mode_optimistic(mode, intents);
+            }
+            "plan:implement" => {
+                self.implement_pending_plan(intents);
+            }
+            "plan:revise" => {
+                let sid = self.state.session.as_ref().map(|s| s.uid.clone());
+                let bid = self.state.active_branch_id().map(ToOwned::to_owned);
+                if let (Some(sid), Some(bid)) = (sid, bid) {
+                    let has_text = !self.composer.draft_for(&sid, &bid).text.trim().is_empty();
+                    if has_text {
+                        self.plan_revising = false;
+                        if let Some(intent) = self.submit_or_expand_slash(&sid, &bid) {
+                            intents.push(intent);
+                        }
+                    } else {
+                        self.plan_revising = true;
+                        self.fold.pause_focus = None;
+                        self.composer.focused = true;
+                        self.deck_pulse_started_ms = Some(self.now_ms);
+                        intents.push(ClientIntent::FocusComposer);
+                    }
                 }
             }
+            "plan:toggle" => {
+                if let Ok(nid) = payload.parse::<i64>() {
+                    self.fold.toggle_plan(nid, self.now_ms);
+                    self.transcript_scroll.follow_tail = false;
+                }
+            }
+            "plan:toggle_body" => {
+                if let Ok(nid) = payload.parse::<i64>() {
+                    if !self.fold.plan_body_open.insert(nid) {
+                        self.fold.plan_body_open.remove(&nid);
+                    }
+                    self.transcript_scroll.follow_tail = false;
+                }
+            }
+            "plan:jump" => {
+                if let Ok(nid) = payload.parse::<i64>() {
+                    if !self.fold.plan_open.contains(&nid) {
+                        self.fold.toggle_plan(nid, self.now_ms);
+                    }
+                    if let Some(&top) = self.fold.plan_row_tops.get(&nid) {
+                        self.transcript_scroll.scroll_y = (top - 48.0).max(0.0);
+                        self.transcript_scroll.follow_tail = false;
+                    }
+                }
+            }
+            "ask:pick" => {
+                let mut parts = payload.splitn(3, ':');
+                if let (Some(cid_s), Some(fp), Some(opt_id)) = (parts.next(), parts.next(), parts.next())
+                    && let Ok(cid) = cid_s.parse::<i64>()
+                {
+                    let ans = vf_harness_proto::plan::AskUserAnswer {
+                        selected: vec![opt_id.to_owned()],
+                        custom_text: None,
+                    };
+                    self.send_ask_user_answer(cid, fp, ans, false, intents);
+                }
+            }
+            "ask:toggle" => {
+                let mut parts = payload.splitn(3, ':');
+                if let (Some(cid_s), Some(_fp), Some(opt_id)) = (parts.next(), parts.next(), parts.next())
+                    && let Ok(cid) = cid_s.parse::<i64>()
+                {
+                    let set = self.fold.ask_selected.entry(cid).or_default();
+                    if !set.insert(opt_id.to_owned()) {
+                        set.remove(opt_id);
+                    }
+                }
+            }
+            "ask:submit" => {
+                if let Some((cid_s, fp)) = payload.split_once(':')
+                    && let Ok(cid) = cid_s.parse::<i64>()
+                {
+                    self.submit_multi_ask_user(cid, fp, intents);
+                }
+            }
+            "ask:skip" => {
+                if let Some((cid_s, fp)) = payload.split_once(':')
+                    && let Ok(cid) = cid_s.parse::<i64>()
+                {
+                    self.send_ask_user_answer(
+                        cid,
+                        fp,
+                        vf_harness_proto::plan::AskUserAnswer::default(),
+                        true,
+                        intents,
+                    );
+                }
+            }
+            "ask:other" => {
+                self.ask_other_active = true;
+                self.fold.pause_focus = None;
+                self.composer.focused = true;
+                self.deck_pulse_started_ms = Some(self.now_ms);
+                intents.push(ClientIntent::FocusComposer);
+            }
+            "ask:toggle_row" => {
+                if let Ok(cid) = payload.parse::<i64>() {
+                    self.fold.toggle_ask(cid, self.now_ms);
+                    self.transcript_scroll.follow_tail = false;
+                }
+            }
+            "pulse:jump_question" => {
+                if let Ok(cid) = payload.parse::<i64>()
+                    && let Some(&(top, _)) = self.fold.ask_card_bounds.get(&cid)
+                {
+                    self.transcript_scroll.scroll_y = (top - 48.0).max(0.0);
+                    self.transcript_scroll.follow_tail = false;
+                }
+            }
+            "step:plan_blocked" => {}
             "prose:link" => {
                 intents.push(ClientIntent::OpenTarget {
                     target_kind: "url".to_owned(),

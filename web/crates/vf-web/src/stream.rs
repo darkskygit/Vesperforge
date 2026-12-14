@@ -91,6 +91,8 @@ pub struct StreamTurn {
     pub is_live: bool,
     pub is_error: bool,
     pub is_approval: bool,
+    /// When `true`, the user prompt bubble is hidden and the turn's Plan row acts as its proxy.
+    pub hide_prompt: bool,
     pub recipient: Option<String>,
     pub picked_up: bool,
     pub prompt: String,
@@ -150,6 +152,8 @@ pub struct ToolStep {
     pub changed: Option<ChangedFile>,
     /// Session rule label that auto-approved this step, if any.
     pub approved_by_rule: Option<String>,
+    /// True when blocked by Plan mode (`ToolResult.meta["policy_blocked"] == "plan"`).
+    pub policy_blocked: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -175,6 +179,23 @@ impl StreamTurn {
     pub fn cards(&self) -> impl Iterator<Item = &StreamCard> {
         self.blocks.iter().filter_map(|b| match b {
             TurnBlock::Card(card) => Some(card),
+            _ => None,
+        })
+    }
+
+    /// Returns `(node_id, title, done_or_skipped, total)` for the plan row/card in this turn.
+    pub fn plan_progress(&self) -> Option<(i64, String, usize, usize)> {
+        self.blocks.iter().rev().find_map(|b| match b {
+            TurnBlock::Card(StreamCard::PlanRow(row)) => {
+                let (done, total) = crate::plan_row::plan_progress_counts(&row.items);
+                let title = crate::plan_row::plan_display_title(row.title.as_deref()).to_owned();
+                Some((row.node_id, title, done, total))
+            }
+            TurnBlock::Card(StreamCard::PlanCard(card)) => {
+                let (done, total) = crate::plan_row::plan_progress_counts(&card.items);
+                let title = crate::plan_row::plan_display_title(card.title.as_deref()).to_owned();
+                Some((card.node_id, title, done, total))
+            }
             _ => None,
         })
     }
@@ -207,6 +228,17 @@ pub enum StreamCard {
         armed: bool,
         session_rule: Option<vf_harness_proto::events::SessionRuleView>,
     },
+    PlanCard(crate::pause_card::PlanCardData),
+    PlanRow(crate::plan_row::PlanRowData),
+    AskCard(crate::pause_card::AskCardData),
+    AskRow(crate::pause_card::AskRowData),
+}
+
+/// Which inline pause card currently holds keyboard focus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PauseFocus {
+    Plan(i64),
+    Ask(i64),
 }
 
 /// Pending split-button dropdown menu deferred until after Command Deck so it sits on `Overlay`.
@@ -224,6 +256,30 @@ pub struct StreamFold {
     pub steps: BTreeSet<i64>,
     /// Open work rows, by prompt node id and segment index in the turn.
     pub work: BTreeSet<(i64, usize)>,
+    /// Open Plan rows, by plan node id.
+    pub plan_open: BTreeSet<i64>,
+    /// Plan rows whose `+N lines` summary body is expanded.
+    pub plan_body_open: BTreeSet<i64>,
+    /// Open settled `ask_user` rows, by call node id.
+    pub ask_open: BTreeSet<i64>,
+    /// Selected option ids for multi-select `ask_user` cards, by call node id.
+    pub ask_selected: BTreeMap<i64, BTreeSet<String>>,
+    /// Keyboard cursor index on `ask_user` cards, by call node id.
+    pub ask_cursor: BTreeMap<i64, usize>,
+    /// Pause card that currently holds keyboard focus.
+    pub pause_focus: Option<PauseFocus>,
+    /// Tooltip for `Implement` when currently in Plan mode.
+    pub plan_implement_tooltip: Option<String>,
+    /// Whether the pending Plan / Ask card has passed the 500 ms arming delay.
+    pub plan_armed: bool,
+    pub ask_armed: bool,
+    /// Last rendered hovered turn, open narrow turn menu & read-only flag.
+    pub frame_hovered_turn: Option<i64>,
+    pub frame_turn_menu: Option<i64>,
+    pub frame_read_only: bool,
+    /// Last rendered content-space Y of plan rows and ask cards for jump-to scrolling.
+    pub plan_row_tops: BTreeMap<i64, f32>,
+    pub ask_card_bounds: BTreeMap<i64, (f32, f32)>,
     /// The step a live work row names, and when that name last changed.
     current: BTreeMap<(i64, usize), (String, String, u64)>,
     /// Whether the Deck draft is currently non-empty (controls `Deny and steer`).
@@ -236,6 +292,8 @@ pub struct StreamFold {
     pub deferred_split_menu: Option<DeferredSplitMenu>,
     /// Collapsing approval cards (`approval:<call_node_id>`), 122px -> 28px over `M_ENTER`.
     pub approval_collapse: crate::ui::KeyedPresenceAnimator,
+    /// Collapsing Plan/Ask pause cards (`plan:<node_id>` / `ask:<call_node_id>`), 220ms.
+    pub pause_collapse: crate::ui::KeyedPresenceAnimator,
     /// Rows that are opening or closing.
     anims: BTreeMap<FoldKey, FoldAnim>,
     /// The turn whose copy key shows a check, and when the copy happened.
@@ -254,12 +312,27 @@ impl Default for StreamFold {
         Self {
             steps: BTreeSet::new(),
             work: BTreeSet::new(),
+            plan_open: BTreeSet::new(),
+            plan_body_open: BTreeSet::new(),
+            ask_open: BTreeSet::new(),
+            ask_selected: BTreeMap::new(),
+            ask_cursor: BTreeMap::new(),
+            pause_focus: None,
+            plan_implement_tooltip: None,
+            plan_armed: true,
+            ask_armed: true,
+            frame_hovered_turn: None,
+            frame_turn_menu: None,
+            frame_read_only: false,
+            plan_row_tops: BTreeMap::new(),
+            ask_card_bounds: BTreeMap::new(),
             current: BTreeMap::new(),
             has_draft: false,
             split_menu_for: None,
             split_menu_deck_top: 0.0,
             deferred_split_menu: None,
             approval_collapse: crate::ui::KeyedPresenceAnimator::new(0, crate::tokens::M_ENTER),
+            pause_collapse: crate::ui::KeyedPresenceAnimator::new(0, 220),
             anims: BTreeMap::new(),
             copied: None,
             relay_in: BTreeMap::new(),
@@ -275,6 +348,8 @@ impl Default for StreamFold {
 pub enum FoldKey {
     Work(i64, usize),
     Step(i64),
+    Plan(i64),
+    Ask(i64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -335,7 +410,15 @@ fn is_step(block: &TurnBlock) -> bool {
 }
 
 fn is_pinned(block: &TurnBlock) -> bool {
-    matches!(block, TurnBlock::Card(StreamCard::Approval { .. } | StreamCard::ErrorRecovery { .. }))
+    matches!(
+        block,
+        TurnBlock::Card(
+            StreamCard::Approval { .. }
+                | StreamCard::ErrorRecovery { .. }
+                | StreamCard::PlanCard(_)
+                | StreamCard::AskCard(_)
+        )
+    )
 }
 
 /// Short text is one paragraph with no block Markdown and at most `NARRATION_MAX_CHARS`
@@ -851,6 +934,8 @@ pub fn render_work_stream(
     turn_tops.clear();
     fold.deferred_split_menu = None;
     fold.approval_collapse.begin_frame();
+    fold.pause_collapse.set_reduced_motion(fold.reduced_motion);
+    fold.pause_collapse.begin_frame();
     let (axis_x, axis_w) = single_axis_bounds(stage.x, stage.w, narrow);
     scene.push_clip(stage);
 
@@ -877,6 +962,11 @@ pub fn render_work_stream(
         is_approval: bool,
     }
     let mut spine_infos: Vec<TurnSpineInfo> = Vec::with_capacity(turns.len());
+    fold.frame_hovered_turn = hovered_turn;
+    fold.frame_turn_menu = turn_menu;
+    fold.frame_read_only = read_only;
+    fold.plan_row_tops.clear();
+    fold.ask_card_bounds.clear();
 
     // At the anchor piece, compares its offset with last frame and shifts the rest of the frame
     // so the piece stays where the reader saw it.
@@ -914,29 +1004,34 @@ pub fn render_work_stream(
         let mut turn_top = y;
         turn_tops.push((turn.node_id, turn_top - start_y));
 
-        // 1. Prompt block. A prompt the tray hands over fades in.
-        let relay = fold.relay_alpha(turn.node_id, now_ms);
-        if relay < 0.999 {
-            scene.push_layer(relay, 1.0, (axis_x, turn_top), (0.0, 0.0));
-        }
-        let prompt_bottom = render_prompt_block(
-            scene,
-            pal,
-            measurer,
-            turn,
-            axis_x,
-            turn_top,
-            axis_w,
-            hovered_turn == Some(turn.node_id),
-            turn_menu == Some(turn.node_id),
-            narrow,
-            fold.copy_check(turn.node_id, now_ms),
-            read_only,
-        );
-        if relay < 0.999 {
-            scene.pop_layer();
-        }
-        y = prompt_bottom + 4.0;
+        // 1. Prompt block. Hidden for `Implement` turns where the Plan row stands in as proxy.
+        let prompt_bottom = if turn.hide_prompt {
+            turn_top
+        } else {
+            let relay = fold.relay_alpha(turn.node_id, now_ms);
+            if relay < 0.999 {
+                scene.push_layer(relay, 1.0, (axis_x, turn_top), (0.0, 0.0));
+            }
+            let pb = render_prompt_block(
+                scene,
+                pal,
+                measurer,
+                turn,
+                axis_x,
+                turn_top,
+                axis_w,
+                hovered_turn == Some(turn.node_id),
+                turn_menu == Some(turn.node_id),
+                narrow,
+                fold.copy_check(turn.node_id, now_ms),
+                read_only,
+            );
+            if relay < 0.999 {
+                scene.pop_layer();
+            }
+            pb + 4.0
+        };
+        y = prompt_bottom;
 
         // 2. Reply pieces in the order the run produced them. Steps fold into work rows.
         let mut first_card_top: Option<f32> = None;
@@ -974,10 +1069,25 @@ pub fn render_work_stream(
                             y = render_milestone_row(scene, pal, measurer, m, axis_x, y, axis_w);
                         }
                         TurnBlock::Card(card) => {
-                            if first_card_top.is_none() {
+                            if first_card_top.is_none()
+                                && !matches!(card, StreamCard::PlanRow(_) | StreamCard::AskRow(_))
+                            {
                                 first_card_top = Some(y);
                             }
+                            let card_start_y = y;
                             y = render_stream_card(scene, pal, measurer, card, turn.node_id, axis_x, y, axis_w, fold, now_ms, narrow, keys);
+                            match card {
+                                StreamCard::PlanRow(row) => {
+                                    fold.plan_row_tops.insert(row.node_id, card_start_y - start_y);
+                                }
+                                StreamCard::AskCard(ask) => {
+                                    fold.ask_card_bounds.insert(
+                                        ask.call_node_id,
+                                        (card_start_y - start_y, y - start_y),
+                                    );
+                                }
+                                _ => {}
+                            }
                         }
                         TurnBlock::Thought { .. } | TurnBlock::Tool(_) => {
                             y = render_step(scene, pal, measurer, turn, bi, &[], axis_x, y, axis_w, fold, now_ms);
@@ -1037,7 +1147,7 @@ pub fn render_work_stream(
             t_idx,
             top: turn_top,
             bottom: turn_bottom,
-            node_cy: turn_top + 22.0,
+            node_cy: turn_top + if turn.hide_prompt { 16.0 } else { 22.0 },
             first_card_top,
             is_fork: turn.is_fork,
             is_live: turn.is_live,
@@ -1136,6 +1246,7 @@ pub fn render_work_stream(
 
     scene.pop_clip();
     fold.approval_collapse.end_frame(now_ms);
+    fold.pause_collapse.end_frame(now_ms);
     let total_h = (y - start_y) + bottom_pad;
     // The new anchor is the last piece that starts at or above the viewport top.
     let view_top = scroll_y + scroll_delta - 16.0;
@@ -1490,7 +1601,21 @@ fn render_sticky_prompt_bar(
     }
 
     let ui_tm = TypeRole::Ui.metrics();
-    let clipped = truncate_end(measurer, &turn.prompt, ui_tm.size, false, (axis_w - 80.0).max(80.0));
+    let meta_tm = TypeRole::mono_meta();
+    let plan_prog = turn.plan_progress();
+    let show_plan_right = turn.is_live
+        && plan_prog
+            .as_ref()
+            .is_some_and(|(_, _, _, total)| *total > 0);
+    let title_src = if turn.hide_prompt {
+        plan_prog
+            .as_ref()
+            .map_or(turn.prompt.as_str(), |(_, title, _, _)| title.as_str())
+    } else {
+        turn.prompt.as_str()
+    };
+    let right_reserve = if show_plan_right { 92.0 } else { 80.0 };
+    let clipped = truncate_end(measurer, title_src, ui_tm.size, false, (axis_w - right_reserve).max(80.0));
     scene.text(
         axis_x,
         cy - ui_tm.line_height * 0.5,
@@ -1501,10 +1626,44 @@ fn render_sticky_prompt_bar(
         false,
         FontWeight::Medium,
         false,
-        Some((axis_w - 80.0).max(80.0)),
+        Some((axis_w - right_reserve).max(80.0)),
     );
     // The bar spans the stage edge to edge, so its hover is square.
     hit_styled(scene, bar, "turn:scroll_to", turn.node_id.to_string(), HitHoverStyle::Neutral { radius: 0.0 });
+    if show_plan_right
+        && let Some((plan_node_id, _, done, total)) = plan_prog
+    {
+        let ratio = format!("{done}/{total}");
+        let rw = measurer.measure_width(&ratio, meta_tm.size, true);
+        let rx = axis_x + axis_w;
+        let btn_w = 12.0 + 5.0 + rw + 10.0;
+        let btn_r = Rect::new(rx - btn_w, cy - 11.0, btn_w, 22.0);
+        scene.icon(
+            IconId::Checklist,
+            Rect::new(btn_r.x + 5.0, cy - 6.0, 12.0, 12.0),
+            pal.fg2,
+            ICON_STROKE,
+        );
+        scene.text(
+            btn_r.x + 22.0,
+            cy - meta_tm.line_height * 0.5,
+            &ratio,
+            pal.fg2,
+            meta_tm.size,
+            meta_tm.line_height,
+            true,
+            FontWeight::Regular,
+            false,
+            None,
+        );
+        hit_styled(
+            scene,
+            btn_r,
+            "plan:jump",
+            plan_node_id.to_string(),
+            HitHoverStyle::Neutral { radius: R_CHIP },
+        );
+    }
 }
 
 /// One turn as Markdown: the prompt as a quote, then the reply text. Steps and cards are left out.
@@ -1604,6 +1763,7 @@ impl PieceKind {
     fn of(block: &TurnBlock) -> Self {
         match block {
             TurnBlock::Prose(_) => Self::Prose,
+            TurnBlock::Card(StreamCard::PlanRow(_) | StreamCard::AskRow(_)) => Self::Row,
             TurnBlock::Card(_) => Self::Card,
             _ => Self::Row,
         }
@@ -1627,6 +1787,24 @@ impl StreamFold {
             self.steps.remove(&node_id);
         }
         self.start_fold(FoldKey::Step(node_id), opening, now_ms);
+    }
+
+    /// Opens or closes a Plan row and starts its reveal.
+    pub fn toggle_plan(&mut self, node_id: i64, now_ms: u64) {
+        let opening = self.plan_open.insert(node_id);
+        if !opening {
+            self.plan_open.remove(&node_id);
+        }
+        self.start_fold(FoldKey::Plan(node_id), opening, now_ms);
+    }
+
+    /// Opens or closes a settled `ask_user` row and starts its reveal.
+    pub fn toggle_ask(&mut self, call_node_id: i64, now_ms: u64) {
+        let opening = self.ask_open.insert(call_node_id);
+        if !opening {
+            self.ask_open.remove(&call_node_id);
+        }
+        self.start_fold(FoldKey::Ask(call_node_id), opening, now_ms);
     }
 
     fn start_fold(&mut self, key: FoldKey, opening: bool, now_ms: u64) {
@@ -2098,6 +2276,12 @@ fn render_tool_row(
         scene.text(rx - ew, cy - meta_tm.line_height * 0.5, &elapsed, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
         rx -= ew + 8.0;
     }
+    let plan_blocked_rect = step.policy_blocked.then(|| {
+        let r = Rect::new(rx - 12.0, cy - 6.0, 12.0, 12.0);
+        scene.icon(IconId::Eye, r, pal.fg3, ICON_STROKE);
+        rx -= 20.0;
+        r
+    });
     let rule_shield_rect = step.approved_by_rule.as_ref().map(|_| {
         let r = Rect::new(rx - 12.0, cy - 6.0, 12.0, 12.0);
         scene.icon(IconId::ShieldCheck, r, pal.fg3, ICON_STROKE);
@@ -2132,6 +2316,15 @@ fn render_tool_row(
         hit(scene, row, "topbar:changes", &change.path);
     } else if expandable {
         hit(scene, row, "turn:toggle_step", step.node_id.to_string());
+    }
+    if let Some(eye_r) = plan_blocked_rect {
+        crate::ui::inert_with_tooltip(
+            scene,
+            eye_r,
+            &format!("step:plan_blocked:{}", step.node_id),
+            "step:plan_blocked",
+            "Blocked in Plan",
+        );
     }
     if let (Some(shield_r), Some(rule)) = (rule_shield_rect, &step.approved_by_rule) {
         crate::ui::hit_with_tooltip(scene, shield_r, "composer:perm_menu", "", rule.clone(), None);
@@ -2489,6 +2682,119 @@ fn render_stream_card(
 
             card.bottom()
         }
+        StreamCard::PlanCard(data) => {
+            fold.pause_collapse.sync(&format!("plan:{}", data.node_id), true, now_ms);
+            let mut card_data = data.clone();
+            if fold.pause_focus == Some(PauseFocus::Plan(card_data.node_id)) {
+                card_data.focused = true;
+            }
+            if card_data.implement_tooltip.is_none() {
+                card_data.implement_tooltip = fold.plan_implement_tooltip.clone();
+            }
+            card_data.armed = card_data.armed && fold.plan_armed;
+            crate::pause_card::render_plan_card(scene, pal, measurer, &card_data, x, y, w, keys, narrow)
+        }
+        StreamCard::PlanRow(data) => {
+            let collapse_key = format!("plan:{}", data.node_id);
+            let collapse_t = if fold.pause_collapse.contains(&collapse_key) {
+                fold.pause_collapse.sync(&collapse_key, false, now_ms)
+            } else {
+                0.0
+            };
+            if collapse_t > 0.001 {
+                let collapsing = crate::pause_card::PlanCardData {
+                    node_id: data.node_id,
+                    title: data.title.clone(),
+                    summary: data.summary.clone(),
+                    items: data.items.clone(),
+                    armed: false,
+                    focused: false,
+                    implement_tooltip: None,
+                    collapse_t,
+                };
+                crate::pause_card::render_plan_card(
+                    scene,
+                    pal,
+                    measurer,
+                    &collapsing,
+                    x,
+                    y,
+                    w,
+                    keys,
+                    narrow,
+                )
+            } else {
+                let opened = fold.plan_open.contains(&data.node_id);
+                let body_open = fold.plan_body_open.contains(&data.node_id);
+                let fkey = FoldKey::Plan(data.node_id);
+                let reveal = fold.revealed(fkey, opened, now_ms);
+                let copied_turn = data
+                    .proxy_turn_node
+                    .filter(|&tid| fold.copy_check(tid, now_ms).is_some());
+                crate::plan_row::render_plan_row(
+                    scene,
+                    pal,
+                    measurer,
+                    data,
+                    x,
+                    y,
+                    w,
+                    opened,
+                    body_open,
+                    reveal,
+                    fold.frame_hovered_turn,
+                    fold.frame_turn_menu,
+                    copied_turn,
+                    fold.frame_read_only,
+                    now_ms,
+                    narrow,
+                )
+            }
+        }
+        StreamCard::AskCard(data) => {
+            fold.pause_collapse.sync(&format!("ask:{}", data.call_node_id), true, now_ms);
+            let mut card_data = data.clone();
+            if fold.pause_focus == Some(PauseFocus::Ask(card_data.call_node_id)) {
+                card_data.focused = true;
+            }
+            if let Some(&cur) = fold.ask_cursor.get(&card_data.call_node_id) {
+                card_data.cursor = cur;
+            }
+            if let Some(sel) = fold.ask_selected.get(&card_data.call_node_id) {
+                card_data.selected = sel.clone();
+            }
+            card_data.has_draft = card_data.has_draft || fold.has_draft;
+            card_data.armed = card_data.armed && fold.ask_armed;
+            crate::pause_card::render_ask_card(scene, pal, measurer, &card_data, x, y, w, narrow)
+        }
+        StreamCard::AskRow(data) => {
+            let collapse_key = format!("ask:{}", data.call_node_id);
+            let collapse_t = if fold.pause_collapse.contains(&collapse_key) {
+                fold.pause_collapse.sync(&collapse_key, false, now_ms)
+            } else {
+                0.0
+            };
+            if collapse_t > 0.001 {
+                let h = 28.0 + (120.0 - 28.0) * collapse_t;
+                let radius = R_CHIP + (R_CARD - R_CHIP) * collapse_t;
+                let card = Rect::new(x, y, w, h);
+                scene.with_hits_inert(|scene| {
+                    scene.fill_rect(card, pal.bg1.faded(collapse_t), radius);
+                    scene.push_clip(card);
+                    let _ = crate::pause_card::render_ask_row(
+                        scene, pal, measurer, data, x, y, w, false, 0.0,
+                    );
+                    scene.pop_clip();
+                    scene.stroke_rect(card, pal.amber_line.faded(collapse_t), 1.0, radius, false);
+                });
+                card.bottom()
+            } else {
+                let opened = fold.ask_open.contains(&data.call_node_id);
+                let fkey = FoldKey::Ask(data.call_node_id);
+                let reveal = fold.revealed(fkey, opened, now_ms);
+                crate::pause_card::render_ask_row(scene, pal, measurer, data, x, y, w, opened, reveal)
+            }
+        }
     }
 }
 
@@ -2629,6 +2935,7 @@ mod tests {
                         output: "out".to_owned(),
                         changed: edits.then(|| ChangedFile { path: format!("f{i}.rs"), added: 3, removed: 1 }),
                         approved_by_rule: None,
+                        policy_blocked: false,
                     }),
                     B::Approval => TurnBlock::Card(StreamCard::Approval {
                         approval_id: "a".to_owned(),
@@ -2648,6 +2955,7 @@ mod tests {
             is_live,
             is_error: false,
             is_approval: spec.iter().any(|b| matches!(b, B::Approval)),
+            hide_prompt: false,
             recipient: None,
             picked_up: false,
             prompt: "p".to_owned(),

@@ -530,9 +530,13 @@ Assistant replies lay out Markdown on the stream column. Headings, lists, inline
 | Diff | The file of an `edit` or `write` that ended a turn: status letter, path, `+A −D` and a preview of the changed lines. The card head opens Changes at that file. |
 | Command | A `bash` call that ended a turn: the command, its time and the last 5 lines of output. |
 | Approval | 122 px, `amber` edge. The tool, the frozen arguments and `Deny`, `Allow once` and, while the draft is not empty, `Deny and steer`. `Allow once` arms after 500 ms. `Mod+Enter` allows the focused card. Ordinary `Enter`, IME composition and key repeat never resolve an approval. |
+| Plan | Static `amber` edge on `bg1` surface. Shows the `Checklist` icon, title (or `Plan`), optional Markdown summary, pending step list, and `Implement` (with platform keycap on desktop, hidden on narrow screens, armed after 500 ms, restoring the prior permission mode) beside `Revise`. Collapses over 220 ms into a 28 px Plan row with `n/m` progress once handled. |
+| Question | Static `amber` edge on `bg1` surface for `ask_user`. Shows the `Chat` icon, question, `X` skip key, 2 to 4 options (single-select number keycaps or multi-select checkboxes with `Submit`, armed after 500 ms), and optional `Other` row. Collapses over 220 ms into a 28 px record row once answered or skipped. |
 | Error | The reason in full, the status code at its right and the recovery keys (`Switch model`, `Edit prompt`, `Remove image and retry`). |
 
 `Deny and steer` binds to the session, branch, run, turn key and approval fingerprint, re-arms for 500 ms when it appears or rebinds, sends `ResolveApproval(Deny)` and steers only after the denial succeeds on the same run.
+
+A settled Plan row sits on the stream axis at 28 px with the `Checklist` icon, plan title, and `n/m` progress. Expanding it lists every step with its glyph (pending hollow ring, in-progress spinner while live or hollow ring while idle, completed check, skipped dash) and reveals a `+N lines` summary toggle whenever a summary is present. When a turn starts from `Implement` (`meta["plan_action"] == "implement"`), its prompt bubble is hidden and the Plan row at the top of that turn acts as its proxy with Copy, Rewind and Fork (and a `···` menu on narrow screens, with no Edit). While that turn scrolls past the viewport top, the sticky header shows the `Checklist` icon, plan title and `n/m` at its right edge. A tool step blocked by Plan mode (`ToolResult.meta["policy_blocked"] == "plan"`) renders a 12 px `Eye` marker in `fg3` instead of a red cross, does not increment the work row failure count, and omits `+A -D` change counts.
 
 ### 9.5 Branches, rewind and the Trail
 
@@ -555,10 +559,10 @@ The composer is a native DOM `<textarea>` that GPUI positions and sizes every fr
 
 | Part | Spec |
 |---|---|
-| Pulse Bar | Shown while a run works: the phase (`Loading weights`, `Prefilling`, `Decoding`), `tok/s` with a speed line, `KV` and `prefill`. It opens over `M_ENTER` and pushes the deck top up. |
+| Pulse Bar | Shown while a run works: the phase (`Loading weights`, `Prefilling`, `Decoding`), `tok/s` with a speed line, `KV` and `prefill`. When a pending `ask_user` card scrolls out of view, the whole Pulse Bar shows its question and scrolls back to the card on click (never shown for Plan cards). It opens over `M_ENTER` and pushes the deck top up. |
 | Tray | Between the Pulse Bar and the text area. The queue rows come first, then the attachment thumbnails. Its height tweens over `M_ENTER` when it grows and `M_EXIT` when it shrinks. |
-| Text area | `Prompt` text. Placeholder `Ask, or type / for commands`, or `Steer or queue` while a run works. A draft that wraps grows the deck upward a line at a time, up to 40 percent of the stage height, then scrolls with no visible scroll bar. |
-| Control row | 40 px. Left: `+` attachment picker, model and effort, permission, the 34 by 4 context ruler. Right: `Send ↵` in `accent_bg`, or `Stop esc` in `fg1` while a run works. While a run works and the draft is not empty, `↵ steer` and `⌥↵ queue` show left of `Stop` in 12 px `fg3` with key caps. Narrow screens drop the hints, keep priority primary button > permission > model (min 48 px name) > context ruler (hiding the ruler if needed), and collapse the Topbar `Full access` / `Safe mode` danger pill to its icon with a tooltip. |
+| Text area | `Prompt` text. Placeholder is `Ask, or type / for commands` by default, `Plan, or type / for commands` in Plan mode, `Revise the plan` while revising a pending Plan card, `Answer` when a pending `ask_user` allows custom text, or `Steer or queue` while a run works. When a pending `ask_user` disallows custom text, the `Send` button is disabled. A draft that wraps grows the deck upward a line at a time, up to 40 percent of the stage height, then scrolls with no visible scroll bar. |
+| Control row | 40 px. Left: `+` attachment picker, model and effort, permission, the 34 by 4 context ruler. Right: `Send ↵` in `accent_bg`, or `Stop esc` in `fg1` while a run works. While a run works and the draft is not empty, `↵ steer` and `⌥↵ queue` show left of `Stop` in 12 px `fg3` with key caps. Narrow screens drop the hints and button keycaps, keep priority primary button > permission > model (min 48 px name) > context ruler (hiding the ruler if needed), and collapse the Topbar `Full access` / `Safe mode` danger pill to its icon with a tooltip. |
 
 The queue tray holds two kinds of rows for the active session and branch: steers sent to the running turn that the kernel has not picked up yet, and follow-ups that wait for the run to end.
 
@@ -577,13 +581,13 @@ Input rules:
 - `↑` in an empty composer edits the last queued item, or with no queue the last prompt on this branch.
 - `Esc` leaves one layer at a time: the slash menu, then an edit of a queued item or a prompt, then the run, which it stops. With nothing left it blurs the composer, and a second `Esc` within 400 ms rewinds (section 9.5).
 - Queued follow-ups go strictly one at a time after the run ends with `Done` while connected. A cancelled or failed run, or a failed queued send, holds the queue and turns its first key into send now. Offline and snapshot reloads never guess that a run succeeded.
-- `/` at the start opens the command menu above the deck: up to 16 rows of 28 px, built-in commands first, then project commands from the active registration by name and plugin ID. Arrow keys move, `Tab` completes the name and `↵` runs a built-in command or expands a project command into the composer. The built-in commands are `/tree`, `/fork`, `/safe`, `/recovery`, `/clear`, `/new`, `/model`, `/rewind` and `/handoff`.
+- `/` at the start opens the command menu above the deck: up to 16 rows of 28 px, built-in commands first, then project commands from the active registration by name and plugin ID. Arrow keys move, `Tab` completes the name and `↵` runs a built-in command or expands a project command into the composer. The built-in commands are `/tree`, `/fork`, `/safe`, `/recovery`, `/clear`, `/new`, `/model`, `/plan`, `/rewind` and `/handoff`.
 - Paste or drop of an image creates an upload lease and shows its thumbnail in the tray at once. Send waits for pending uploads.
 - The draft and the queue live per session and branch and survive branch switches and layout changes.
 
 One submit path handles every message from the composer. The run and wait state of the branch pick the command: an idle branch starts a prompt with a fresh `turn_key`, a running branch or one parked on an approval steers with the run's known `turn_key`, and a branch parked for user input replies by steering with its `resume_turn_key`. When a running turn has no known `turn_key`, or a parent run waits on a subtask, the composer does not steer. Submitting never resolves a pending approval.
 
-The model menu lists the models of the endpoint with the efforts of the selected one and sends `SelectModel`. The permission menu switches between `Ask` and `Full access` and shows the sandbox. The context ruler opens a 262 px popover with the used share, the hand off presets that send `SetConfig` under the `context` key and the `KV` row. A window size the model does not report hides the bar and the presets.
+The model menu lists the models of the endpoint with the efforts of the selected one and sends `SelectModel`. The permission menu switches between `Plan` (`Eye` in `accent`, read-only sandbox), `Ask` and `Full access` and shows the sandbox. The context ruler opens a 262 px popover with the used share, the hand off presets that send `SetConfig` under the `context` key and the `KV` row. A window size the model does not report hides the bar and the presets.
 
 ### 9.7 Read-only member view (`MemberView`)
 
@@ -775,11 +779,13 @@ For a container, SSH or VM backend, `runner_crashed` means the provider could no
 
 | Key | Action | Reserved |
 |---|---|---|
-| `Esc` | Close the top popover, drop an edit, stop the run on the active branch or choose the safe answer in a security dialog | Yes |
+| `Esc` | Close the top popover, drop an edit, exit `Other` back to the question card, skip a focused question card, stop the run on the active branch or choose the safe answer in a security dialog | Yes |
 | `Esc` `Esc` | Rewind the last turn: within 400 ms, no run, empty draft, and not within 1000 ms of an `Esc` that stopped a run | No |
-| `↵`, `⌥↵` | In the composer: send, or steer a running turn. Queue the draft while a run works | No |
+| `↵`, `⌥↵` | In the composer: send, or steer a running turn. Queue the draft while a run works. On a focused question card: confirm the cursor option or submit selected options | No |
+| `Tab` | Move focus between the composer and a pending Plan or Question card | No |
+| `Up`, `Down`, `1` to `4`, `Space` | On a focused Question card: move the option cursor, pick or toggle options 1 to 4, or toggle the focused multi-select option | No |
 | `Mod+Alt+S` | Toggle Safe mode | Yes |
-| `Mod+Enter` | Approve in an armed security dialog or focused approval card, or send in the composer | Yes in security dialogs |
+| `Mod+Enter` | Approve in an armed security dialog or focused approval card, implement an armed pending Plan card, or send in the composer | Yes in security dialogs |
 | `Mod+K` | Command palette | No |
 | `Mod+P` | Session switcher | No |
 | `Mod+Shift+B` | Branch menu | No |

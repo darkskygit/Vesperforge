@@ -1568,6 +1568,8 @@ fn failed_prompt_restores_draft_attachments_and_reuses_op_id_until_acked() {
         approvals: Vec::new(),
         session_rules: Vec::new(),
         wait_for: Vec::new(),
+        plan: None,
+        questions: Vec::new(),
         plugins: Vec::new(),
         branches: Vec::new(),
         branch_map: Vec::new(),
@@ -1801,6 +1803,8 @@ fn plugin_trust_tombstone_closes_pending_trust_dialog_and_clears_capsule() {
         approvals: Vec::new(),
         session_rules: Vec::new(),
         wait_for: Vec::new(),
+        plan: None,
+        questions: Vec::new(),
         plugins: vec![PluginRegistration {
             plugin_id: "ws.gone".to_owned(),
             content_hash: "aaaa1111bbbb2222".to_owned(),
@@ -1908,6 +1912,8 @@ fn load_path_snapshot_reprompts_untrusted_plugins_after_dialog_reset() {
         approvals: Vec::new(),
         session_rules: Vec::new(),
         wait_for: Vec::new(),
+        plan: None,
+        questions: Vec::new(),
         plugins: vec![PluginRegistration {
             plugin_id: "ws.untrusted".to_owned(),
             content_hash: "deadbeef1234".to_owned(),
@@ -2898,6 +2904,8 @@ fn approval_request_fills_the_session_rule_and_sends_allow_in_session() {
         approvals: Vec::new(),
         session_rules: Vec::new(),
         wait_for: Vec::new(),
+        plan: None,
+        questions: Vec::new(),
         plugins: Vec::new(),
         branches: Vec::new(),
         branch_map: Vec::new(),
@@ -3442,6 +3450,7 @@ fn approval_and_mention_scenes_keep_chrome_copy_to_the_whitelist() {
         "/handoff",
         "/model",
         "/new",
+        "/plan",
         "/recovery",
         "/rewind",
         "/safe",
@@ -3458,6 +3467,7 @@ fn approval_and_mention_scenes_keep_chrome_copy_to_the_whitelist() {
         "Deny",
         "Ask",
         "Full access",
+        "Plan",
         "Sandbox",
         "Workspace write",
         "External",
@@ -3481,6 +3491,7 @@ fn approval_and_mention_scenes_keep_chrome_copy_to_the_whitelist() {
         "Clear the current composer draft",
         "Start a new session",
         "Choose model and reasoning effort",
+        "Toggle Plan mode or plan a prompt",
         "Rewind to before the last turn",
         "Compact context into a handoff checkpoint",
         "Run security audit",
@@ -4115,4 +4126,767 @@ fn narrow_drawer_and_revert_fixtures_pass_copy_whitelist_and_layout() {
             crate::ui::assert_chrome_copy_whitelist(&frame.scene, Some(*region), &fixture_data, allowed);
         }
     }
+}
+
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn plan_and_ask_fixtures_honor_copy_whitelist_and_zero_repaint_at_rest() {
+    let fixture_data = [
+        "vesperforge",
+        "Plan before editing",
+        "main",
+        "Qwen3.8-27B",
+        "High",
+        "Inspect the permission guard before making changes.",
+        "Inspect the permission guard before",
+        "making changes.",
+        "Ready to outline a read-only plan before editing.",
+        "Ready to outline a read-only plan before",
+        "editing.",
+        "Check which files need edits and verify the guard.",
+        "Read-only inspection finished. Writes were held back by Plan mode.",
+        "Plan how to add Plan mode to the web client.",
+        "Write a detailed implementation plan.",
+        "Keep the change minimal without a checklist.",
+        "Draft the Plan mode changes.",
+        "Drop the split button and keep it to one Implement action.",
+        "Prepare the Plan mode transition behavior.",
+        "Audit keycap rendering across cards.",
+        "Decide icon placement for the Plan row.",
+        "Check narrow layout constraints.",
+        "Add read-only Plan mode and inline cards",
+        "Full Plan mode rollout across protocol, state, and stream",
+        "Add read-only Plan mode",
+        "Initial draft plan",
+        "Revised Plan mode implementation",
+        "Introduce a read-only planning tier before editing files.",
+        "Enforce read-only OS sandbox in",
+        "CoreGuard",
+        "Surface a single amber-bordered Plan card with",
+        "and",
+        "Architecture",
+        "Rollout",
+        "Keep the plan state branch-local by projecting from the latest",
+        "receipt on the active path.",
+        "receipt on the active",
+        "path.",
+        "Add",
+        "vector icon and",
+        "Checklist",
+        "PermissionMode::Plan",
+        "Render pending cards on",
+        "with static",
+        "border.",
+        "Collapse resolved cards into 28 px rows that match work row geometry.",
+        "Collapse resolved cards into 28 px rows that match work row",
+        "geometry.",
+        "Switch the permission pill to",
+        "in",
+        "and show",
+        "in the sandbox row.",
+        "row.",
+        "Drop the split button and restore the prior mode automatically.",
+        "Implementing step 3 now.",
+        "All five plan items are settled and verified.",
+        "Restoring the previous mode on Implement.",
+        "Proceeding with the default narrow layout without keycaps.",
+        "Audit existing permission guard and sandbox policy",
+        "Add Plan mode wire type and SQLite migration",
+        "Implement update_plan and ask_user kernel tools",
+        "Render Plan card, Ask card, and collapsible Plan row",
+        "Add visual fixtures and end-to-end verification",
+        "Update design system specification",
+        "Run full workspace test suite",
+        "Which permission mode should Implement restore when leaving Plan?",
+        "Which permission mode should Implement restore?",
+        "Which surfaces should render the platform keycap?",
+        "Where should the Plan checklist icon be placed?",
+        "Should narrow screens keep the keycap label?",
+        "Restore previous mode",
+        "Return to Ask or Full access automatically",
+        "Stay in Plan mode",
+        "Keep read-only confinement until switched manually",
+        "Switch to Full access",
+        "Plan card primary button",
+        "Hidden automatically on narrow screens",
+        "Approval card",
+        "Ring 0 dialogs",
+        "crates/vf-harness/src/builtin/guard.rs",
+        "touch /tmp/test-write",
+        "web/crates/vf-web/src/pause_card.rs",
+        "cargo test -p vf-web",
+        "read",
+        "edit",
+        "bash",
+        "3 steps",
+        "12ms",
+        "9ms",
+        "4ms",
+        "18ms",
+        "25ms",
+        "2/5",
+        "5/5",
+        "3/7",
+        "+4 lines",
+        "Decoding",
+        "Running",
+        "44.2",
+        "tok/s",
+        "KV 92%",
+        "14.2k",
+        "8.4s",
+        "2.4s",
+        "1",
+        "2",
+        "3",
+        "4",
+        "·",
+        "Progress update 1: verified step alignment and checked stream layout across viewport",
+        "Progress update 2: verified step alignment and checked stream layout across viewport",
+        "Progress update 3: verified step alignment and checked stream layout across viewport",
+        "Progress update 4: verified step alignment and checked stream layout across viewport",
+        "Progress update 5: verified step alignment and checked stream layout across viewport",
+        "Progress update 6: verified step alignment and checked stream layout across viewport",
+        "Progress update 7: verified step alignment and checked stream layout across viewport",
+        "Progress update 8: verified step alignment and checked stream layout across viewport",
+        "Progress update 9: verified step alignment and checked stream layout across viewport",
+        "Progress update 10: verified step alignment and checked stream layout across viewport",
+        "Progress update 11: verified step alignment and checked stream layout across viewport",
+        "Progress update 12: verified step alignment and checked stream layout across viewport",
+        "Progress update 13: verified step alignment and checked stream layout across viewport",
+        "Progress update 14: verified step alignment and checked stream layout across viewport",
+        "Progress update 15: verified step alignment and checked stream layout across viewport",
+        "Progress update 16: verified step alignment and checked stream layout across viewport",
+        "widths.",
+        "Left of the plan title",
+        "Matches work row and step row alignment",
+        "Right of the progress count",
+        "Inside the sticky bar only",
+        "Inspect the layout history before deciding.",
+        "fn is_pending",
+        "plan.ready_to_implement",
+        "Retry backoff on fetch",
+        "Image tiling bench",
+        "Explain scheduler admission",
+        "Mobile table selection",
+        "Port CLI flags to derive",
+        "Profile cold start",
+        "northstar",
+        "index export bench",
+        "Glass alignment check",
+        "Release 0.9 checklist",
+        "fetch retry backoff",
+        "Active",
+        "Ready",
+    ];
+    let allowed = [
+        "New session",
+        "Search",
+        "Filter",
+        "Plan",
+        "Ask",
+        "Full access",
+        "Sandbox",
+        "read only, network off",
+        "workspace write, network off",
+        "Plan, or type / for commands",
+        "Ask, or type / for commands",
+        "Steer or queue",
+        "Answer",
+        "Implement",
+        "Revise",
+        "Submit",
+        "Other",
+        "Skipped",
+        "Send",
+        "Stop",
+        "esc",
+        "steps",
+        "KV",
+        "prefill",
+    ];
+    let static_scenes = [
+        "perm-menu-plan",
+        "deck-plan-idle",
+        "deck-plan-narrow",
+        "step-blocked-in-plan",
+        "plan-card-pending",
+        "plan-card-long",
+        "plan-card-no-steps",
+        "plan-card-collapse-mid",
+        "plan-row-open",
+        "plan-row-done",
+        "plan-card-superseded",
+        "ask-card-single",
+        "ask-card-multi",
+        "ask-card-other",
+        "ask-card-focused",
+        "ask-row-answered",
+        "ask-row-skipped",
+        "pause-out-of-view",
+    ];
+    let live_scenes = ["plan-row-live", "sticky-plan-progress"];
+
+    for scene_name in static_scenes.iter().chain(live_scenes.iter()) {
+        let (w, h) = if *scene_name == "deck-plan-narrow" {
+            (390.0, 844.0)
+        } else {
+            (1440.0, 900.0)
+        };
+        let mut app = VfWebApp::new(ThemeMode::Dark, false);
+        app.load_demo_state(scene_name);
+        let frame = app.render_frame(w, h, 1.0);
+        crate::ui::assert_chrome_copy_whitelist(&frame.scene, None, &fixture_data, &allowed);
+        if static_scenes.contains(scene_name) {
+            assert_eq!(
+                app.compute_next_timer_ms(),
+                None,
+                "static scene `{scene_name}` must request zero repaints at rest"
+            );
+        }
+    }
+}
+
+#[test]
+fn plan_card_projection_implement_and_rewind_restoration() {
+    use vf_harness_proto::plan::{PlanItem, PlanSnapshot, PlanStatus};
+    use vf_harness_proto::tree::SessionAddr;
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    let plan = PlanSnapshot {
+        title: Some("Add Plan mode".to_owned()),
+        summary: Some("Read-only first.".to_owned()),
+        items: vec![PlanItem {
+            id: "s1".to_owned(),
+            title: "Update guard".to_owned(),
+            status: PlanStatus::Pending,
+        }],
+        branch_id: "main".to_owned(),
+        updated_node_id: 3,
+        ready_to_implement: true,
+    };
+    let plan_meta = serde_json::json!({
+        "tool": "update_plan",
+        "is_error": false,
+        "status": "done",
+        "plan": plan,
+    });
+    app.load_path_snapshot(PathSnapshot {
+        addr: SessionAddr {
+            session: "s-plan".to_owned(),
+            branch: "main".to_owned(),
+        },
+        head: Some(3),
+        rev: 1,
+        view_revision: 1,
+        last_seq: 3,
+        nodes: vec![
+            Node {
+                id: 1,
+                session_uid: "s-plan".to_owned(),
+                parent_id: None,
+                gen_id: None,
+                kind: NodeKind::User,
+                call_node_id: None,
+                call_id: None,
+                body: "Plan the change".to_owned(),
+                meta: None,
+                created_ms: 100,
+                blobs: Vec::new(),
+            },
+            Node {
+                id: 2,
+                session_uid: "s-plan".to_owned(),
+                parent_id: Some(1),
+                gen_id: Some(1),
+                kind: NodeKind::ToolCall,
+                call_node_id: None,
+                call_id: Some("c-plan".to_owned()),
+                body: "{}".to_owned(),
+                meta: Some(serde_json::json!({ "tool": "update_plan" })),
+                created_ms: 110,
+                blobs: Vec::new(),
+            },
+            Node {
+                id: 3,
+                session_uid: "s-plan".to_owned(),
+                parent_id: Some(2),
+                gen_id: Some(1),
+                kind: NodeKind::ToolResult,
+                call_node_id: Some(2),
+                call_id: Some("c-plan".to_owned()),
+                body: "ok".to_owned(),
+                meta: Some(plan_meta),
+                created_ms: 120,
+                blobs: Vec::new(),
+            },
+        ],
+        run: None,
+        failure: None,
+        approvals: Vec::new(),
+        session_rules: Vec::new(),
+        wait_for: Vec::new(),
+        plan: Some(plan),
+        questions: Vec::new(),
+        plugins: Vec::new(),
+        branches: Vec::new(),
+        branch_map: Vec::new(),
+        stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
+        file_rollback_files: Vec::new(),
+        usage: None,
+        permissions: Some(crate::state::PermissionsView {
+            mode: crate::state::PermissionMode::Plan,
+            sandbox: vf_harness_proto::ext::SandboxMode::ReadOnly,
+            allow_network: false,
+            has_wider_project_guards: false,
+            pre_plan_mode: Some(crate::state::PermissionMode::FullAccess),
+        }),
+        models: Vec::new(),
+        wired_limit_bytes: None,
+        selection: None,
+        context: None,
+        can_sign_out: false,
+        workspace: Some("/tmp/ws".to_owned()),
+        member: None,
+    });
+    assert!(app.state.plan_is_pending());
+
+    // Pending Plan card while idle must NOT set AwayMark::Waiting; a completed run while hidden
+    // shows AwayMark::Done (`✓`).
+    app.page_hidden = true;
+    app.away_busy = true;
+    app.sync_away();
+    assert_eq!(app.away_mark(), Some(AwayMark::Done));
+    app.page_hidden = false;
+
+    // Advance clock past 500 ms arming delay: before 500 ms the timer wakes up and Implement is
+    // blocked; after 500 ms the timer clears and Implement succeeds.
+    app.now_ms = 0;
+    app.composer.focused = true;
+    let frame = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(!app.composer.focused, "auto-focusing Plan card must blur composer");
+    assert!(
+        frame
+            .intents
+            .iter()
+            .any(|i| matches!(i, ClientIntent::BlurComposer))
+    );
+    assert_eq!(app.compute_next_timer_ms(), Some(500));
+    let mut early_intents = Vec::new();
+    let _ = app.handle_hit_action("plan:implement", "3", &mut early_intents);
+    assert!(early_intents.is_empty(), "Implement before 500 ms arming must emit no intents");
+
+    app.now_ms = 600;
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    assert_eq!(app.compute_next_timer_ms(), None);
+    let mut intents = Vec::new();
+    assert!(app.handle_hit_action("plan:implement", "3", &mut intents));
+    assert!(matches!(
+        intents.first(),
+        Some(ClientIntent::SetPermissionMode {
+            mode: crate::state::PermissionMode::FullAccess,
+            ..
+        })
+    ));
+    assert!(matches!(
+        intents.get(1),
+        Some(ClientIntent::Submit {
+            submit: SubmitKind::PlanImplement,
+            ..
+        })
+    ));
+
+    // Once the implement user node commits with meta.plan_action == "implement", Plan card is no
+    // longer pending, the turn hides its prompt bubble, and only ONE PlanRow exists across the
+    // two-turn stream (the planning turn's superseded row is stripped).
+    app.state.apply_server_event(ServerEventEnvelope {
+        seq: 4,
+        event: vf_harness_proto::events::ServerEvent::NodeCommitted {
+            session_uid: "s-plan".to_owned(),
+            branch_id: "main".to_owned(),
+            node: Node {
+                id: 4,
+                session_uid: "s-plan".to_owned(),
+                parent_id: Some(3),
+                gen_id: None,
+                kind: NodeKind::User,
+                call_node_id: None,
+                call_id: None,
+                body: "Implement the plan.".to_owned(),
+                meta: Some(serde_json::json!({ "plan_action": "implement" })),
+                created_ms: 200,
+                blobs: Vec::new(),
+            },
+        },
+    });
+    assert!(!app.state.plan_is_pending());
+    let turns = crate::bridge::build_stream_turns(&app.state, 600);
+    assert_eq!(turns.len(), 2);
+    assert!(turns.get(1).is_some_and(|t| t.hide_prompt));
+    let plan_row_count: usize = turns
+        .iter()
+        .flat_map(|t| t.blocks.iter())
+        .filter(|b| matches!(b, crate::stream::TurnBlock::Card(crate::stream::StreamCard::PlanRow(_))))
+        .count();
+    assert_eq!(plan_row_count, 1, "Implement must leave exactly one PlanRow in the stream");
+
+    // Live-path 220 ms collapse transition: animating mid-frame, zero repaints once settled.
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    app.now_ms = 710;
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(app.fold.pause_collapse.is_animating(710));
+    assert_eq!(app.compute_next_timer_ms(), Some(16));
+    app.now_ms = 900;
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    assert!(!app.fold.pause_collapse.is_animating(900));
+    assert_eq!(app.compute_next_timer_ms(), None);
+
+    // Rewinding back to node 3 restores the Plan card to pending automatically.
+    app.state.apply_server_event(ServerEventEnvelope {
+        seq: 5,
+        event: vf_harness_proto::events::ServerEvent::BranchMoved {
+            session_uid: "s-plan".to_owned(),
+            branch_id: "main".to_owned(),
+            head_node_id: Some(3),
+            rev: 2,
+        },
+    });
+    assert!(app.state.plan_is_pending());
+}
+
+#[test]
+fn ask_user_keyboard_and_slash_plan_flows() {
+    use crate::state::PathRunView;
+    use vf_harness_proto::plan::{AskUserOption, AskUserQuestion, AskUserRequest};
+    use vf_harness_proto::tree::SessionAddr;
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.load_path_snapshot(PathSnapshot {
+        addr: SessionAddr {
+            session: "s-ask".to_owned(),
+            branch: "main".to_owned(),
+        },
+        head: None,
+        rev: 1,
+        view_revision: 1,
+        last_seq: 1,
+        nodes: Vec::new(),
+        run: Some(PathRunView {
+            id: 10,
+            epoch: 1,
+            status: "parked".to_owned(),
+            turn_key: Some("tk-1".to_owned()),
+            resume_turn_key: None,
+        }),
+        failure: None,
+        approvals: Vec::new(),
+        session_rules: Vec::new(),
+        wait_for: vec![vf_harness_proto::events::WaitFor {
+            kind: vf_harness_proto::events::WaitKind::Question,
+            target: None,
+            request_id: Some(99),
+        }],
+        plan: None,
+        questions: vec![AskUserRequest {
+            call_node_id: 99,
+            fingerprint: "fp-99".to_owned(),
+            run_id: 10,
+            question: AskUserQuestion {
+                question: "Pick a target".to_owned(),
+                options: vec![
+                    AskUserOption {
+                        id: "a".to_owned(),
+                        label: "Option A".to_owned(),
+                        detail: None,
+                        recommended: false,
+                    },
+                    AskUserOption {
+                        id: "b".to_owned(),
+                        label: "Option B".to_owned(),
+                        detail: None,
+                        recommended: false,
+                    },
+                ],
+                multiple: false,
+                allow_custom: true,
+                placeholder: None,
+            },
+        }],
+        plugins: Vec::new(),
+        branches: Vec::new(),
+        branch_map: Vec::new(),
+        stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
+        file_rollback_files: Vec::new(),
+        usage: None,
+        permissions: Some(crate::state::PermissionsView {
+            mode: crate::state::PermissionMode::Ask,
+            sandbox: vf_harness_proto::ext::SandboxMode::WorkspaceWrite,
+            allow_network: false,
+            has_wider_project_guards: false,
+            pre_plan_mode: None,
+        }),
+        models: Vec::new(),
+        wired_limit_bytes: None,
+        selection: None,
+        context: None,
+        can_sign_out: false,
+        workspace: Some("/tmp/ws".to_owned()),
+        member: None,
+    });
+
+    // Pending `ask_user` triggers AwayMark::Waiting (`●`).
+    app.page_hidden = true;
+    app.sync_away();
+    assert_eq!(app.away_mark(), Some(AwayMark::Waiting));
+    app.page_hidden = false;
+
+    // Arm and press `2` while Ask card is focused to answer immediately.
+    app.now_ms = 0;
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    app.now_ms = 600;
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    let (handled, intents) = app.route_key_down(false, false, false, false, "2".to_owned(), "s-ask", "main");
+    assert!(handled);
+    assert!(matches!(
+        intents.first(),
+        Some(ClientIntent::AnswerUser {
+            call_node_id: 99,
+            skipped: false,
+            answer,
+            ..
+        }) if answer.selected == vec!["b".to_owned()]
+    ));
+
+    // `/plan` toggles into Plan mode and back to Ask.
+    let mut slash_intents = Vec::new();
+    app.execute_slash_command("/plan", "s-ask", "main", &mut slash_intents);
+    assert_eq!(
+        app.state.permissions.as_ref().map(|p| p.mode),
+        Some(crate::state::PermissionMode::Plan)
+    );
+    app.execute_slash_command("/plan", "s-ask", "main", &mut slash_intents);
+    assert_eq!(
+        app.state.permissions.as_ref().map(|p| p.mode),
+        Some(crate::state::PermissionMode::Ask)
+    );
+}
+
+#[test]
+fn ask_user_escape_blur_no_stop_and_allow_custom_send_state() {
+    use crate::state::PathRunView;
+    use vf_harness_proto::plan::{AskUserOption, AskUserQuestion, AskUserRequest};
+    use vf_harness_proto::tree::SessionAddr;
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.load_path_snapshot(PathSnapshot {
+        addr: SessionAddr {
+            session: "s-esc".to_owned(),
+            branch: "main".to_owned(),
+        },
+        head: None,
+        rev: 1,
+        view_revision: 1,
+        last_seq: 1,
+        nodes: Vec::new(),
+        run: Some(PathRunView {
+            id: 20,
+            epoch: 1,
+            status: "parked".to_owned(),
+            turn_key: Some("tk-esc".to_owned()),
+            resume_turn_key: None,
+        }),
+        failure: None,
+        approvals: Vec::new(),
+        session_rules: Vec::new(),
+        wait_for: vec![vf_harness_proto::events::WaitFor {
+            kind: vf_harness_proto::events::WaitKind::Question,
+            target: None,
+            request_id: Some(77),
+        }],
+        plan: None,
+        questions: vec![AskUserRequest {
+            call_node_id: 77,
+            fingerprint: "fp-77".to_owned(),
+            run_id: 20,
+            question: AskUserQuestion {
+                question: "Pick a mode".to_owned(),
+                options: vec![
+                    AskUserOption {
+                        id: "a".to_owned(),
+                        label: "Ask".to_owned(),
+                        detail: None,
+                        recommended: false,
+                    },
+                    AskUserOption {
+                        id: "b".to_owned(),
+                        label: "Full".to_owned(),
+                        detail: None,
+                        recommended: false,
+                    },
+                ],
+                multiple: false,
+                allow_custom: true,
+                placeholder: None,
+            },
+        }],
+        plugins: Vec::new(),
+        branches: Vec::new(),
+        branch_map: Vec::new(),
+        stage_layout: vf_harness_proto::layout::StageLayoutRef::default(),
+        file_rollback_files: Vec::new(),
+        usage: None,
+        permissions: Some(crate::state::PermissionsView {
+            mode: crate::state::PermissionMode::Ask,
+            sandbox: vf_harness_proto::ext::SandboxMode::WorkspaceWrite,
+            allow_network: false,
+            has_wider_project_guards: false,
+            pre_plan_mode: None,
+        }),
+        models: Vec::new(),
+        wired_limit_bytes: None,
+        selection: None,
+        context: None,
+        can_sign_out: false,
+        workspace: Some("/tmp/ws".to_owned()),
+        member: None,
+    });
+
+    // Directly shows "Answer" placeholder when allow_custom is true.
+    let vm_allow = crate::deck_vm::build_deck_vm(
+        &app,
+        crate::pulse::PulseState::Idle,
+        String::new(),
+        false,
+        false,
+        false,
+    );
+    assert_eq!(vm_allow.placeholder, "Answer");
+
+    // Arm past 500 ms.
+    app.now_ms = 0;
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    app.now_ms = 600;
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+
+    // 1. Escape while ask_other_active exits Other mode and blurs composer without StopRun.
+    app.ask_other_active = true;
+    app.composer.focused = true;
+    let intents = app.dispatch_ui_event(UiEvent::ComposerKeyDown {
+        key: "Escape".to_owned(),
+        shift: false,
+        key_code: 27,
+        is_composing: false,
+    });
+    assert!(!app.ask_other_active);
+    assert!(!app.composer.focused);
+    assert!(intents.iter().any(|i| matches!(i, ClientIntent::BlurComposer)));
+    assert!(!intents.iter().any(|i| matches!(i, ClientIntent::StopRun { .. })));
+
+    // 2. Escape when the Ask card is focused skips the active question without StopRun.
+    let (handled, skip_intents) = app.route_key_down(
+        false,
+        false,
+        false,
+        false,
+        "Escape".to_owned(),
+        "s-esc",
+        "main",
+    );
+    assert!(handled);
+    assert!(skip_intents.iter().any(|i| matches!(
+        i,
+        ClientIntent::AnswerUser {
+            call_node_id: 77,
+            skipped: true,
+            ..
+        }
+    )));
+    assert!(!skip_intents.iter().any(|i| matches!(i, ClientIntent::StopRun { .. })));
+
+    // 3. Re-insert a pending question and focus the Deck normally: Escape stops the active run.
+    app.state.pending_questions.insert(
+        78,
+        AskUserRequest {
+            call_node_id: 78,
+            fingerprint: "fp-78".to_owned(),
+            run_id: 20,
+            question: AskUserQuestion {
+                question: "Confirm?".to_owned(),
+                options: vec![
+                    AskUserOption {
+                        id: "yes".to_owned(),
+                        label: "Yes".to_owned(),
+                        detail: None,
+                        recommended: true,
+                    },
+                    AskUserOption {
+                        id: "no".to_owned(),
+                        label: "No".to_owned(),
+                        detail: None,
+                        recommended: false,
+                    },
+                ],
+                multiple: false,
+                allow_custom: false,
+                placeholder: None,
+            },
+        },
+    );
+    app.ask_other_active = false;
+    app.composer.focused = true;
+    let stop_intents = app.dispatch_ui_event(UiEvent::ComposerKeyDown {
+        key: "Escape".to_owned(),
+        shift: false,
+        key_code: 27,
+        is_composing: false,
+    });
+    assert!(
+        stop_intents
+            .iter()
+            .any(|i| matches!(i, ClientIntent::StopRun { .. })),
+        "Escape in normally focused Deck must still stop the active run"
+    );
+
+    // 4. When allow_custom == false, Send is disabled (SendState::Empty) even with a draft.
+    app.composer.set_draft_text("s-esc", "main", "free text".to_owned());
+    let vm_disallow = crate::deck_vm::build_deck_vm(
+        &app,
+        crate::pulse::PulseState::Idle,
+        "free text".to_owned(),
+        false,
+        false,
+        false,
+    );
+    assert_eq!(vm_disallow.send, crate::deck::SendState::Empty);
+}
+
+#[test]
+fn pause_card_wrap_lines_handles_cjk_and_repeated_words() {
+    let measurer = vf_gpui::text::CachedTextMeasurer::new();
+    let cjk = "这是一个没有空格的超长中文问题标题用来验证在窄屏和桌面宽度下是否能够按字符宽度正确折行并在最多三行处截断";
+    let cjk_lines = crate::pause_card::wrap_lines(
+        &measurer,
+        cjk,
+        13.0,
+        vf_gpui::scene::FontWeight::Medium,
+        180.0,
+        3,
+    );
+    assert!(
+        (2..=3).contains(&cjk_lines.len()),
+        "CJK title should wrap across multiple lines, got {:?}",
+        cjk_lines
+    );
+    let repeated = "the the the alpha beta the the the gamma delta the the the epsilon zeta eta theta iota kappa";
+    let rep_lines = crate::pause_card::wrap_lines(
+        &measurer,
+        repeated,
+        13.0,
+        vf_gpui::scene::FontWeight::Medium,
+        160.0,
+        3,
+    );
+    assert_eq!(rep_lines.len(), 3);
+    assert!(
+        rep_lines.get(2).is_some_and(|l| l.contains("gamma") || l.contains("delta") || l.contains("epsilon")),
+        "line 3 must continue from exact byte offset instead of restarting at first word: {:?}",
+        rep_lines
+    );
 }

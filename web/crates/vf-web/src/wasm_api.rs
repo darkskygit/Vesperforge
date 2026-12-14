@@ -426,6 +426,10 @@ impl WasmClient {
         self.app.composer_has_slash_matches()
     }
 
+    pub fn has_pending_pause_card(&self) -> bool {
+        self.app.has_pending_pause_card()
+    }
+
     /// Local wall clock in ms (UTC plus the browser time zone offset) and that offset.
     pub fn set_local_clock_ms(&mut self, local_ms: f64, offset_ms: f64) {
         let clamp = |v: f64| if v.is_finite() { v } else { 0.0 };

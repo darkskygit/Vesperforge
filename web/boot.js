@@ -190,6 +190,7 @@ const ICON_PATHS = {
   arrow_up: ["M8 12.75v-9.5M4 7.25l4-4 4 4", ""],
   at: ["M10.25 8a2.25 2.25 0 1 1-4.5 0a2.25 2.25 0 1 1 4.5 0zM10.25 8v1.25a1.5 1.5 0 0 0 3 0V8a5.25 5.25 0 1 0-2.1 4.2", ""],
   folder: ["M2.5 4.5A1.25 1.25 0 0 1 3.75 3.25h2.6l1.4 1.5h4.5A1.25 1.25 0 0 1 13.5 6v5.75A1.25 1.25 0 0 1 12.25 13h-8.5A1.25 1.25 0 0 1 2.5 11.75z", ""],
+  checklist: ["M2.75 4.75l1.25 1.25 2.25-2.25M8.5 5h4.75M2.75 10.75l1.25 1.25 2.25-2.25M8.5 11h4.75", ""],
 };
 const icons = new Map(Object.entries(ICON_PATHS).map(([id, [stroke, fill]]) =>
   [id, { stroke: stroke && new Path2D(stroke), fill: fill && new Path2D(fill) }]));
@@ -1596,6 +1597,9 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
         if (!InputAnchorPool.composerParked && !securityDialogOpen) textarea.focus({ preventScroll: true });
       });
       break;
+    case "blur_composer":
+      textarea.blur();
+      break;
     case "navigate_url":
       if (typeof intent.url === "string" && /^\/(?![\/\\])/.test(intent.url)) {
         const target = new URL(intent.url, window.location.origin);
@@ -2003,6 +2007,10 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
         ok,
         message: message || null,
       });
+      break;
+    }
+    case "answer_user": {
+      await sendCommand(intent.command);
       break;
     }
     case "checkout_branch":
@@ -3043,6 +3051,19 @@ function wireDomListeners() {
       if (await dispatchShortcutEvent(ev, modPrimary)) {
         return;
       }
+    }
+    if (
+      ev.key === "Tab" &&
+      !modPrimary &&
+      !ev.ctrlKey &&
+      !ev.altKey &&
+      !ev.shiftKey &&
+      !client?.composer_has_slash_matches() &&
+      client?.has_pending_pause_card?.()
+    ) {
+      ev.preventDefault();
+      await dispatchShortcutEvent(ev, modPrimary);
+      return;
     }
 
     if ((ev.key === "Enter" && !ev.shiftKey) ||

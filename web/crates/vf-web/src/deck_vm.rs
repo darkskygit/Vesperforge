@@ -79,15 +79,32 @@ pub(crate) fn build_deck_vm(
         app.state.permissions.as_ref().map_or_else(
             || "Ask".to_owned(),
             |p| match p.mode {
+                crate::state::PermissionMode::Plan => "Plan".to_owned(),
                 crate::state::PermissionMode::Ask => "Ask".to_owned(),
                 crate::state::PermissionMode::FullAccess => "Full access".to_owned(),
             },
         )
     };
+    let in_plan = !is_team
+        && app
+            .state
+            .permissions
+            .as_ref()
+            .is_some_and(|p| p.mode == crate::state::PermissionMode::Plan);
+    let ask_allows_custom = app
+        .state
+        .active_question()
+        .is_some_and(|q| q.question.allow_custom);
     let placeholder = if is_team {
         "Direct the team".to_owned()
+    } else if app.ask_other_active || ask_allows_custom {
+        "Answer".to_owned()
+    } else if app.plan_revising {
+        "Revise the plan".to_owned()
     } else if running {
         "Steer or queue".to_owned()
+    } else if in_plan {
+        "Plan, or type / for commands".to_owned()
     } else {
         "Ask, or type / for commands".to_owned()
     };
@@ -218,6 +235,13 @@ fn send_state(app: &VfWebApp) -> crate::deck::SendState {
             reason: format!("{model} · text only"),
         };
     }
+    if app
+        .state
+        .active_question()
+        .is_some_and(|q| !q.question.allow_custom)
+    {
+        return crate::deck::SendState::Empty;
+    }
     let text_empty = match (app.state.session.as_ref(), app.state.active_branch_id()) {
         (Some(session), Some(branch)) => app.composer.draft_for(&session.uid, branch).text.trim().is_empty(),
         _ => true,
@@ -310,23 +334,32 @@ pub(crate) fn build_deck_menu(app: &VfWebApp, is_team: bool, is_launchpad: bool)
     }
     if app.permission_menu_open {
         let perms = app.state.permissions.as_ref();
-        let full = perms.is_some_and(|p| p.mode == crate::state::PermissionMode::FullAccess);
+        let mode = perms.map_or(crate::state::PermissionMode::Ask, |p| p.mode);
+        let is_plan = !is_team && mode == crate::state::PermissionMode::Plan;
+        let is_ask = mode == crate::state::PermissionMode::Ask;
+        let is_full = mode == crate::state::PermissionMode::FullAccess;
         // A host without the approval guard reports no permissions and has nothing to switch.
-        let switch = |mode: &'static str, current: bool| {
-            Some(if current { ("composer:permission_current", "") } else { ("composer:set_permission", mode) })
+        let switch = |target: &'static str, current: bool| {
+            Some(if current { ("composer:permission_current", "") } else { ("composer:set_permission", target) })
                 .filter(|_| perms.is_some())
         };
-        let mut items = vec![
-            item("Ask", None, !full, switch("ask", !full)),
-            item("Full access", None, full, switch("full-access", full)),
-        ];
+        let mut items = Vec::with_capacity(4);
+        if !is_team {
+            items.push(item("Plan", None, is_plan, switch("plan", is_plan)));
+        }
+        items.push(item("Ask", None, is_ask, switch("ask", is_ask)));
+        items.push(item("Full access", None, is_full, switch("full-access", is_full)));
         if let Some(p) = perms {
-            let sandbox = match p.sandbox {
-                vf_harness_proto::ext::SandboxMode::ReadOnly => "read only",
-                vf_harness_proto::ext::SandboxMode::WorkspaceWrite => "workspace write",
-                vf_harness_proto::ext::SandboxMode::DangerFullAccess => "none",
+            let sandbox = if is_plan {
+                "read only"
+            } else {
+                match p.sandbox {
+                    vf_harness_proto::ext::SandboxMode::ReadOnly => "read only",
+                    vf_harness_proto::ext::SandboxMode::WorkspaceWrite => "workspace write",
+                    vf_harness_proto::ext::SandboxMode::DangerFullAccess => "none",
+                }
             };
-            let network = if p.allow_network { "network on" } else { "network off" };
+            let network = if is_plan || !p.allow_network { "network off" } else { "network on" };
             items.push(item("Sandbox", Some(format!("{sandbox}, {network}")), false, None));
         }
         return Some(DeckMenu {

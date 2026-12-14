@@ -38,6 +38,11 @@ pub enum PulseState {
         command: String,
         approval_id: String,
     },
+    /// Out-of-view pending `ask_user` question card: icon, question text, click jumps to card.
+    QuestionOutOfView {
+        question: String,
+        call_node_id: i64,
+    },
     TeamRunning {
         running_count: usize,
         tok_s: f32,
@@ -330,6 +335,41 @@ pub fn render_pulse_bar(
                 FontWeight::Regular,
                 false,
                 Some(cmd_max),
+            );
+        }
+        PulseState::QuestionOutOfView {
+            question,
+            call_node_id,
+        } => {
+            row.left_dot_box(scene, 7.0, 7.0, pal.amber_dot, None);
+            let icon_x = row.alloc_left(16.0, Some(6.0));
+            scene.icon(
+                vf_gpui::scene::IconId::Chat,
+                Rect::new(icon_x, cy - 8.0, 16.0, 16.0),
+                pal.amber,
+                vf_gpui::scene::ICON_STROKE,
+            );
+            let q_max = (row.remaining_w() - PULSE_GAP).max(40.0);
+            let shown = truncate_end(measurer, question, ui_tm.size, false, q_max);
+            let qx = row.alloc_left(q_max, Some(6.0));
+            scene.text(
+                qx,
+                cy - ui_tm.line_height * 0.5,
+                shown,
+                pal.fg1,
+                ui_tm.size,
+                ui_tm.line_height,
+                false,
+                FontWeight::Medium,
+                false,
+                Some(q_max),
+            );
+            hit_styled(
+                scene,
+                rect,
+                "pulse:jump_question",
+                call_node_id.to_string(),
+                HitHoverStyle::Neutral { radius: 6.0 },
             );
         }
         PulseState::TeamRunning {

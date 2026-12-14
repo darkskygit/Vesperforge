@@ -174,6 +174,7 @@ fn tool(node_id: i64, tool: &str, summary: &str, ms: u64, changed: Option<(&str,
         status: ToolStatus::Done,
         duration_ms: Some(ms),
         approved_by_rule: None,
+        policy_blocked: false,
         output: String::new(),
         changed: changed.map(|(path, added, removed)| ChangedFile {
             path: path.to_owned(),
@@ -191,6 +192,7 @@ fn work_turns() -> Vec<StreamTurn> {
         is_live: false,
         is_error: false,
         is_approval: false,
+        hide_prompt: false,
         recipient: None,
         picked_up: false,
         prompt: prompt.to_owned(),
@@ -232,23 +234,28 @@ fn work_turns() -> Vec<StreamTurn> {
 /// Every fixture scene by name. A name outside this list loads the active session.
 pub const DEMO_SCENES: &[&str] = &[
     "active", "apply-conflict", "apply-preflight", "approval-plain", "approval-split",
-    "approval-split-menu", "approval-split-menu-bottom", "archive-dirty-worktree", "at-empty-query",
-    "at-files", "at-folder-drill", "at-team-members", "bento-12", "bento-4", "bento-6", "changes",
-    "changes-3-open", "changes-8-collapsed", "changes-apply-header", "changes-bash-file",
-    "changes-binary", "changes-file-key-hover", "changes-hunk-hover", "changes-hunk-key-hover",
-    "changes-hunk-pending", "changes-line-hover", "changes-long-path", "changes-maximized",
-    "changes-revert-conflict", "changes-revert-running", "changes-revert-toast", "cmdk-error",
-    "cmdk-prefix-at", "cmdk-prefix-slash", "context", "ctx-popover-full", "ctx-popover-no-kv",
-    "ctx-popover-no-window", "ctx-popover-pending", "danger", "deck-narrow-long-model",
-    "deck-running-empty", "deck-running-typing", "deck-states", "dialog-keycap",
-    "drawer-narrow-apply-row", "drawer-narrow-changes", "drawer-narrow-details",
-    "drawer-narrow-line-focused", "drawer-narrow-mid", "drawer-narrow-peek", "drawer-narrow-team",
-    "empty", "hover-four-classes", "launchpad-inplace", "launchpad-resident",
-    "launchpad-worktree-chip", "map", "model-menu-3-states", "model-menu-evict-busy",
-    "model-menu-no-state", "narrow", "peek-running", "perm-menu-rules", "prompt-with-mentions",
-    "rail-menu-export", "rail-worktree-row", "revert-irreversible-dialog", "rewind-dialog-default",
-    "rewind-dialog-files-only", "rewind-dialog-untracked", "rewind-no-files-toast",
-    "slash-with-skills", "step-durations", "step-rule-marker", "stream-thumbs", "team",
+    "approval-split-menu", "approval-split-menu-bottom", "archive-dirty-worktree", "ask-card-focused",
+    "ask-card-multi", "ask-card-other", "ask-card-single", "ask-row-answered", "ask-row-skipped",
+    "at-empty-query", "at-files", "at-folder-drill", "at-team-members", "bento-12", "bento-4",
+    "bento-6", "changes", "changes-3-open", "changes-8-collapsed", "changes-apply-header",
+    "changes-bash-file", "changes-binary", "changes-file-key-hover", "changes-hunk-hover",
+    "changes-hunk-key-hover", "changes-hunk-pending", "changes-line-hover", "changes-long-path",
+    "changes-maximized", "changes-revert-conflict", "changes-revert-running", "changes-revert-toast",
+    "cmdk-error", "cmdk-prefix-at", "cmdk-prefix-slash", "context", "ctx-popover-full",
+    "ctx-popover-no-kv", "ctx-popover-no-window", "ctx-popover-pending", "danger",
+    "deck-narrow-long-model", "deck-plan-idle", "deck-plan-narrow", "deck-running-empty",
+    "deck-running-typing", "deck-states", "dialog-keycap", "drawer-narrow-apply-row",
+    "drawer-narrow-changes", "drawer-narrow-details", "drawer-narrow-line-focused",
+    "drawer-narrow-mid", "drawer-narrow-peek", "drawer-narrow-team", "empty", "hover-four-classes",
+    "launchpad-inplace", "launchpad-resident", "launchpad-worktree-chip", "map",
+    "model-menu-3-states", "model-menu-evict-busy", "model-menu-no-state", "narrow",
+    "pause-out-of-view", "peek-running", "perm-menu-plan", "perm-menu-rules",
+    "plan-card-collapse-mid", "plan-card-long", "plan-card-no-steps", "plan-card-pending",
+    "plan-card-superseded", "plan-row-done", "plan-row-live", "plan-row-open",
+    "prompt-with-mentions", "rail-menu-export", "rail-worktree-row", "revert-irreversible-dialog",
+    "rewind-dialog-default", "rewind-dialog-files-only", "rewind-dialog-untracked",
+    "rewind-no-files-toast", "slash-with-skills", "step-blocked-in-plan", "step-durations",
+    "step-rule-marker", "sticky-plan-progress", "stream-thumbs", "team",
     "topbar-narrow-full-access", "topbar-worktree-crumb", "tray-attach-1", "tray-attach-5-scroll",
     "tray-attach-failed", "tray-attach-unsupported", "tray-attach-uploading", "tray-queue-1",
     "tray-queue-3", "tray-queue-6-fold", "tray-queue-6-open", "tray-queue-and-attach",
@@ -600,6 +607,9 @@ pub fn build_demo_sessions() -> SessionListView {
 
 /// Loads a fixture by name. The queue, rewind, stream and export fixtures build on `active`.
 pub fn load_demo(name: &str, mode: ThemeMode) -> DemoOverride {
+    if let Some(demo) = load_plan_and_ask_demo(name) {
+        return demo;
+    }
     if let Some(demo) = load_engine_and_media_demo(name) {
         return demo;
     }
@@ -852,6 +862,7 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                         output: "ok".to_owned(),
                         changed: None,
                         approved_by_rule: Some("cargo test".to_owned()),
+                        policy_blocked: false,
                     }),
                 );
             }
@@ -1757,6 +1768,650 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
     }
 }
 
+fn load_plan_and_ask_demo(name: &str) -> Option<DemoOverride> {
+    use std::collections::BTreeSet;
+    use vf_harness_proto::plan::{AskUserOption, PlanItem, PlanStatus};
+    use crate::pause_card::{AskCardData, AskRowData, PlanCardData};
+    use crate::plan_row::PlanRowData;
+
+    let sample_steps = |statuses: &[PlanStatus]| -> Vec<PlanItem> {
+        let titles = [
+            "Audit existing permission guard and sandbox policy",
+            "Add Plan mode wire type and SQLite migration",
+            "Implement update_plan and ask_user kernel tools",
+            "Render Plan card, Ask card, and collapsible Plan row",
+            "Add visual fixtures and end-to-end verification",
+            "Update design system specification",
+            "Run full workspace test suite",
+        ];
+        statuses
+            .iter()
+            .enumerate()
+            .map(|(i, &st)| PlanItem {
+                id: format!("s{}", i + 1),
+                title: titles.get(i % titles.len()).copied().unwrap_or("Step").to_owned(),
+                status: st,
+            })
+            .collect()
+    };
+
+    let sample_opts = || -> Vec<AskUserOption> {
+        vec![
+            AskUserOption {
+                id: "ask".to_owned(),
+                label: "Restore previous mode".to_owned(),
+                detail: Some("Return to Ask or Full access automatically".to_owned()),
+                recommended: true,
+            },
+            AskUserOption {
+                id: "stay".to_owned(),
+                label: "Stay in Plan mode".to_owned(),
+                detail: Some("Keep read-only confinement until switched manually".to_owned()),
+                recommended: false,
+            },
+            AskUserOption {
+                id: "full".to_owned(),
+                label: "Switch to Full access".to_owned(),
+                detail: None,
+                recommended: false,
+            },
+        ]
+    };
+
+    let mk_turn = |node_id: i64, prompt: &str, is_live: bool, is_approval: bool, hide_prompt: bool, blocks: Vec<TurnBlock>| StreamTurn {
+        node_id,
+        is_fork: false,
+        is_live,
+        is_error: false,
+        is_approval,
+        hide_prompt,
+        recipient: None,
+        picked_up: false,
+        prompt: prompt.to_owned(),
+        attachments: Vec::new(),
+        sibling_idx: 1,
+        sibling_total: 1,
+        ends_ms: vec![0; blocks.len()],
+        start_ms: 0,
+        blocks,
+        show_caret: false,
+        caret_alpha: 0.0,
+        receipt: None,
+    };
+
+    let base_shell = |turns: Vec<StreamTurn>, pulse: Option<PulseState>| DemoOverride {
+        active: true,
+        state_name: name.to_owned(),
+        workspace_name: "vesperforge".to_owned(),
+        workspace_path: "~/Source/Vesperforge".to_owned(),
+        session_title: "Plan before editing".to_owned(),
+        branch_name: "main".to_owned(),
+        branch_count: 1,
+        changes: TopbarChanges {
+            added: 0,
+            removed: 0,
+            files: 0,
+        },
+        pulse,
+        turns,
+        ..DemoOverride::default()
+    };
+
+    match name {
+        "perm-menu-plan" | "deck-plan-idle" | "deck-plan-narrow" => {
+            let t = mk_turn(
+                1,
+                "Inspect the permission guard before making changes.",
+                false,
+                false,
+                false,
+                vec![
+                    tool(10, "read", "crates/vf-harness/src/builtin/guard.rs", 12, None),
+                    TurnBlock::Prose("Ready to outline a read-only plan before editing.".to_owned()),
+                ],
+            );
+            Some(base_shell(vec![t], None))
+        }
+        "step-blocked-in-plan" => {
+            let blocked_edit = TurnBlock::Tool(ToolStep {
+                node_id: 11,
+                tool: "edit".to_owned(),
+                summary: "crates/vf-harness/src/builtin/guard.rs".to_owned(),
+                status: ToolStatus::Done,
+                duration_ms: Some(4),
+                output: "Blocked in Plan mode".to_owned(),
+                changed: None,
+                approved_by_rule: None,
+                policy_blocked: true,
+            });
+            let blocked_bash = TurnBlock::Tool(ToolStep {
+                node_id: 12,
+                tool: "bash".to_owned(),
+                summary: "touch /tmp/test-write".to_owned(),
+                status: ToolStatus::Done,
+                duration_ms: Some(18),
+                output: "Read-only file system".to_owned(),
+                changed: None,
+                approved_by_rule: None,
+                policy_blocked: true,
+            });
+            let t = mk_turn(
+                1,
+                "Check which files need edits and verify the guard.",
+                false,
+                false,
+                false,
+                vec![
+                    tool(10, "read", "crates/vf-harness/src/builtin/guard.rs", 9, None),
+                    blocked_edit,
+                    blocked_bash,
+                    TurnBlock::Prose("Read-only inspection finished. Writes were held back by Plan mode.".to_owned()),
+                ],
+            );
+            let mut d = base_shell(vec![t], None);
+            d.open_work = vec![(1, 0)];
+            Some(d)
+        }
+        "plan-card-pending" => {
+            let card = PlanCardData {
+                node_id: 20,
+                title: Some("Add read-only Plan mode and inline cards".to_owned()),
+                summary: Some("Introduce a read-only planning tier before editing files.\n\n- Enforce read-only OS sandbox in `CoreGuard`\n- Surface a single amber-bordered Plan card with `Implement` and `Revise`".to_owned()),
+                items: sample_steps(&[
+                    PlanStatus::Pending,
+                    PlanStatus::Pending,
+                    PlanStatus::Pending,
+                    PlanStatus::Pending,
+                ]),
+                armed: true,
+                focused: false,
+                implement_tooltip: Some("Switches to Ask".to_owned()),
+                collapse_t: 1.0,
+            };
+            let t = mk_turn(
+                1,
+                "Plan how to add Plan mode to the web client.",
+                false,
+                false,
+                false,
+                vec![TurnBlock::Card(StreamCard::PlanCard(card))],
+            );
+            Some(base_shell(vec![t], None))
+        }
+        "plan-card-long" => {
+            let long_summary = "### Architecture\n\nKeep the plan state branch-local by projecting from the latest `update_plan` receipt on the active path.\n\n```rust\nfn is_pending(plan: &PlanSnapshot) -> bool {\n    plan.ready_to_implement\n}\n```\n\n### Rollout\n\n1. Add `Checklist` vector icon and `PermissionMode::Plan`.\n2. Render pending cards on `bg1` with static `amber_line` border.\n3. Collapse resolved cards into 28 px rows that match work row geometry.";
+            let card = PlanCardData {
+                node_id: 21,
+                title: Some("Full Plan mode rollout across protocol, state, and stream".to_owned()),
+                summary: Some(long_summary.to_owned()),
+                items: sample_steps(&[
+                    PlanStatus::Pending,
+                    PlanStatus::Pending,
+                    PlanStatus::Pending,
+                    PlanStatus::Pending,
+                    PlanStatus::Pending,
+                    PlanStatus::Pending,
+                    PlanStatus::Pending,
+                ]),
+                armed: true,
+                focused: false,
+                implement_tooltip: Some("Switches to Ask".to_owned()),
+                collapse_t: 1.0,
+            };
+            let t = mk_turn(
+                1,
+                "Write a detailed implementation plan.",
+                false,
+                false,
+                false,
+                vec![TurnBlock::Card(StreamCard::PlanCard(card))],
+            );
+            Some(base_shell(vec![t], None))
+        }
+        "plan-card-no-steps" => {
+            let card = PlanCardData {
+                node_id: 22,
+                title: None,
+                summary: Some("Switch the permission pill to `Eye` in `accent` and show `read only` in the sandbox row.".to_owned()),
+                items: Vec::new(),
+                armed: true,
+                focused: false,
+                implement_tooltip: Some("Switches to Ask".to_owned()),
+                collapse_t: 1.0,
+            };
+            let t = mk_turn(
+                1,
+                "Keep the change minimal without a checklist.",
+                false,
+                false,
+                false,
+                vec![TurnBlock::Card(StreamCard::PlanCard(card))],
+            );
+            Some(base_shell(vec![t], None))
+        }
+        "plan-card-collapse-mid" => {
+            let card = PlanCardData {
+                node_id: 23,
+                title: Some("Add read-only Plan mode and inline cards".to_owned()),
+                summary: Some("Introduce a read-only planning tier before editing files.".to_owned()),
+                items: sample_steps(&[PlanStatus::Pending, PlanStatus::Pending, PlanStatus::Pending]),
+                armed: false,
+                focused: false,
+                implement_tooltip: None,
+                collapse_t: 0.45,
+            };
+            let t = mk_turn(
+                1,
+                "Plan how to add Plan mode to the web client.",
+                false,
+                false,
+                false,
+                vec![TurnBlock::Card(StreamCard::PlanCard(card))],
+            );
+            Some(base_shell(vec![t], None))
+        }
+        "plan-row-live" => {
+            let row = PlanRowData {
+                node_id: 24,
+                title: Some("Add read-only Plan mode".to_owned()),
+                summary: Some("Four-step implementation plan.".to_owned()),
+                items: sample_steps(&[
+                    PlanStatus::Completed,
+                    PlanStatus::Completed,
+                    PlanStatus::InProgress,
+                    PlanStatus::Pending,
+                    PlanStatus::Pending,
+                ]),
+                dimmed: false,
+                is_live: true,
+                proxy_turn_node: Some(2),
+            };
+            let t = mk_turn(
+                2,
+                "Implement the plan.",
+                true,
+                false,
+                true,
+                vec![
+                    TurnBlock::Card(StreamCard::PlanRow(row)),
+                    tool(30, "edit", "web/crates/vf-web/src/pause_card.rs", 25, None),
+                ],
+            );
+            Some(base_shell(
+                vec![t],
+                Some(PulseState::RunningTool {
+                    command: "cargo test -p vf-web".to_owned(),
+                    elapsed_s: 2.4,
+                }),
+            ))
+        }
+        "plan-row-open" => {
+            let row = PlanRowData {
+                node_id: 25,
+                title: Some("Add read-only Plan mode".to_owned()),
+                summary: Some("Line 1 of the plan summary.\nLine 2 covers sandbox enforcement.\nLine 3 covers visual fixtures.\nLine 4 covers final tests.".to_owned()),
+                items: sample_steps(&[
+                    PlanStatus::Completed,
+                    PlanStatus::Completed,
+                    PlanStatus::InProgress,
+                    PlanStatus::Pending,
+                    PlanStatus::Skipped,
+                ]),
+                dimmed: false,
+                is_live: false,
+                proxy_turn_node: Some(2),
+            };
+            let t = mk_turn(
+                2,
+                "Implement the plan.",
+                false,
+                false,
+                true,
+                vec![
+                    TurnBlock::Card(StreamCard::PlanRow(row)),
+                    TurnBlock::Prose("Implementing step 3 now.".to_owned()),
+                ],
+            );
+            Some(base_shell(vec![t], None))
+        }
+        "plan-row-done" => {
+            let row = PlanRowData {
+                node_id: 26,
+                title: Some("Add read-only Plan mode".to_owned()),
+                summary: Some("Completed all steps cleanly.".to_owned()),
+                items: sample_steps(&[
+                    PlanStatus::Completed,
+                    PlanStatus::Completed,
+                    PlanStatus::Completed,
+                    PlanStatus::Skipped,
+                    PlanStatus::Completed,
+                ]),
+                dimmed: false,
+                is_live: false,
+                proxy_turn_node: Some(2),
+            };
+            let t = mk_turn(
+                2,
+                "Implement the plan.",
+                false,
+                false,
+                true,
+                vec![
+                    TurnBlock::Card(StreamCard::PlanRow(row)),
+                    TurnBlock::Prose("All five plan items are settled and verified.".to_owned()),
+                ],
+            );
+            Some(base_shell(vec![t], None))
+        }
+        "plan-card-superseded" => {
+            let old_row = PlanRowData {
+                node_id: 27,
+                title: Some("Initial draft plan".to_owned()),
+                summary: Some("Earlier revision before scope tightening.".to_owned()),
+                items: sample_steps(&[PlanStatus::Pending, PlanStatus::Pending]),
+                dimmed: true,
+                is_live: false,
+                proxy_turn_node: None,
+            };
+            let new_card = PlanCardData {
+                node_id: 28,
+                title: Some("Revised Plan mode implementation".to_owned()),
+                summary: Some("Drop the split button and restore the prior mode automatically.".to_owned()),
+                items: sample_steps(&[
+                    PlanStatus::Pending,
+                    PlanStatus::Pending,
+                    PlanStatus::Pending,
+                ]),
+                armed: true,
+                focused: false,
+                implement_tooltip: Some("Switches to Ask".to_owned()),
+                collapse_t: 1.0,
+            };
+            let t1 = mk_turn(
+                1,
+                "Draft the Plan mode changes.",
+                false,
+                false,
+                false,
+                vec![TurnBlock::Card(StreamCard::PlanRow(old_row))],
+            );
+            let t2 = mk_turn(
+                2,
+                "Drop the split button and keep it to one Implement action.",
+                false,
+                false,
+                false,
+                vec![TurnBlock::Card(StreamCard::PlanCard(new_card))],
+            );
+            Some(base_shell(vec![t1, t2], None))
+        }
+        "sticky-plan-progress" => {
+            let row = PlanRowData {
+                node_id: 29,
+                title: Some("Add read-only Plan mode".to_owned()),
+                summary: None,
+                items: sample_steps(&[
+                    PlanStatus::Completed,
+                    PlanStatus::Completed,
+                    PlanStatus::Completed,
+                    PlanStatus::InProgress,
+                    PlanStatus::Pending,
+                    PlanStatus::Pending,
+                    PlanStatus::Pending,
+                ]),
+                dimmed: false,
+                is_live: true,
+                proxy_turn_node: Some(2),
+            };
+            let mut blocks = vec![TurnBlock::Card(StreamCard::PlanRow(row))];
+            for i in 0..14 {
+                blocks.push(TurnBlock::Prose(format!(
+                    "Progress update {}: verified step alignment and checked stream layout across viewport widths.",
+                    i + 1
+                )));
+            }
+            let t = mk_turn(2, "Implement the plan.", true, false, true, blocks);
+            Some(base_shell(
+                vec![t],
+                Some(PulseState::Decoding {
+                    tok_s: 44.2,
+                    sparkline: vec![39.0, 42.0, 44.0, 43.0, 45.0, 44.2],
+                    kv_percent: Some(92),
+                    prefill_k: Some(14.2),
+                    elapsed_s: 8.4,
+                }),
+            ))
+        }
+        "ask-card-single" => {
+            let card = AskCardData {
+                call_node_id: 40,
+                fingerprint: "fp-40".to_owned(),
+                question: "Which permission mode should Implement restore when leaving Plan?".to_owned(),
+                options: sample_opts(),
+                multiple: false,
+                allow_custom: false,
+                armed: true,
+                focused: false,
+                cursor: 0,
+                selected: BTreeSet::new(),
+                has_draft: false,
+            };
+            let t = mk_turn(
+                1,
+                "Prepare the Plan mode transition behavior.",
+                false,
+                true,
+                false,
+                vec![TurnBlock::Card(StreamCard::AskCard(card))],
+            );
+            Some(base_shell(vec![t], None))
+        }
+        "ask-card-multi" => {
+            let mut selected = BTreeSet::new();
+            selected.insert("ask".to_owned());
+            selected.insert("stay".to_owned());
+            let card = AskCardData {
+                call_node_id: 41,
+                fingerprint: "fp-41".to_owned(),
+                question: "Which surfaces should render the platform keycap?".to_owned(),
+                options: vec![
+                    AskUserOption {
+                        id: "ask".to_owned(),
+                        label: "Plan card primary button".to_owned(),
+                        detail: Some("Hidden automatically on narrow screens".to_owned()),
+                        recommended: true,
+                    },
+                    AskUserOption {
+                        id: "stay".to_owned(),
+                        label: "Approval card".to_owned(),
+                        detail: None,
+                        recommended: false,
+                    },
+                    AskUserOption {
+                        id: "full".to_owned(),
+                        label: "Ring 0 dialogs".to_owned(),
+                        detail: None,
+                        recommended: false,
+                    },
+                ],
+                multiple: true,
+                allow_custom: false,
+                armed: true,
+                focused: false,
+                cursor: 0,
+                selected,
+                has_draft: false,
+            };
+            let t = mk_turn(
+                1,
+                "Audit keycap rendering across cards.",
+                false,
+                true,
+                false,
+                vec![TurnBlock::Card(StreamCard::AskCard(card))],
+            );
+            Some(base_shell(vec![t], None))
+        }
+        "ask-card-other" => {
+            let card = AskCardData {
+                call_node_id: 42,
+                fingerprint: "fp-42".to_owned(),
+                question: "Where should the Plan checklist icon be placed?".to_owned(),
+                options: vec![
+                    AskUserOption {
+                        id: "left".to_owned(),
+                        label: "Left of the plan title".to_owned(),
+                        detail: Some("Matches work row and step row alignment".to_owned()),
+                        recommended: true,
+                    },
+                    AskUserOption {
+                        id: "right".to_owned(),
+                        label: "Right of the progress count".to_owned(),
+                        detail: None,
+                        recommended: false,
+                    },
+                    AskUserOption {
+                        id: "sticky".to_owned(),
+                        label: "Inside the sticky bar only".to_owned(),
+                        detail: None,
+                        recommended: false,
+                    },
+                ],
+                multiple: false,
+                allow_custom: true,
+                armed: true,
+                focused: false,
+                cursor: 0,
+                selected: BTreeSet::new(),
+                has_draft: false,
+            };
+            let t = mk_turn(
+                1,
+                "Decide icon placement for the Plan row.",
+                false,
+                true,
+                false,
+                vec![TurnBlock::Card(StreamCard::AskCard(card))],
+            );
+            Some(base_shell(vec![t], None))
+        }
+        "ask-card-focused" => {
+            let card = AskCardData {
+                call_node_id: 43,
+                fingerprint: "fp-43".to_owned(),
+                question: "Which permission mode should Implement restore when leaving Plan?".to_owned(),
+                options: sample_opts(),
+                multiple: false,
+                allow_custom: true,
+                armed: true,
+                focused: true,
+                cursor: 1,
+                selected: BTreeSet::new(),
+                has_draft: false,
+            };
+            let t = mk_turn(
+                1,
+                "Prepare the Plan mode transition behavior.",
+                false,
+                true,
+                false,
+                vec![TurnBlock::Card(StreamCard::AskCard(card))],
+            );
+            Some(base_shell(vec![t], None))
+        }
+        "ask-row-answered" => {
+            let row = AskRowData {
+                call_node_id: 44,
+                question: "Which permission mode should Implement restore?".to_owned(),
+                options: sample_opts(),
+                selected: vec!["ask".to_owned()],
+                custom_text: None,
+                skipped: false,
+            };
+            let t = mk_turn(
+                1,
+                "Prepare the Plan mode transition behavior.",
+                false,
+                false,
+                false,
+                vec![
+                    TurnBlock::Card(StreamCard::AskRow(row)),
+                    TurnBlock::Prose("Restoring the previous mode on Implement.".to_owned()),
+                ],
+            );
+            Some(base_shell(vec![t], None))
+        }
+        "ask-row-skipped" => {
+            let row = AskRowData {
+                call_node_id: 45,
+                question: "Should narrow screens keep the keycap label?".to_owned(),
+                options: sample_opts(),
+                selected: Vec::new(),
+                custom_text: None,
+                skipped: true,
+            };
+            let t = mk_turn(
+                1,
+                "Check narrow layout constraints.",
+                false,
+                false,
+                false,
+                vec![
+                    TurnBlock::Card(StreamCard::AskRow(row)),
+                    TurnBlock::Prose("Proceeding with the default narrow layout without keycaps.".to_owned()),
+                ],
+            );
+            Some(base_shell(vec![t], None))
+        }
+        "pause-out-of-view" => {
+            let mut history_blocks = Vec::new();
+            for i in 0..16 {
+                history_blocks.push(TurnBlock::Prose(format!(
+                    "Progress update {}: verified step alignment and checked stream layout across viewport widths.",
+                    i + 1
+                )));
+            }
+            let t1 = mk_turn(
+                1,
+                "Inspect the layout history before deciding.",
+                false,
+                false,
+                false,
+                history_blocks,
+            );
+            let card = AskCardData {
+                call_node_id: 46,
+                fingerprint: "fp-46".to_owned(),
+                question: "Which permission mode should Implement restore when leaving Plan?".to_owned(),
+                options: sample_opts(),
+                multiple: false,
+                allow_custom: false,
+                armed: true,
+                focused: false,
+                cursor: 0,
+                selected: BTreeSet::new(),
+                has_draft: false,
+            };
+            let t2 = mk_turn(
+                2,
+                "Prepare the Plan mode transition behavior.",
+                false,
+                true,
+                false,
+                vec![TurnBlock::Card(StreamCard::AskCard(card))],
+            );
+            Some(base_shell(
+                vec![t1, t2],
+                Some(PulseState::QuestionOutOfView {
+                    question: "Which permission mode should Implement restore when leaving Plan?".to_owned(),
+                    call_node_id: 46,
+                }),
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// Fixture turn written in the order the fixture reads best: steps, text, cards, closing text.
 struct DemoTurn {
     node_id: i64,
@@ -1831,6 +2486,7 @@ fn demo_turns(turns: Vec<DemoTurn>) -> Vec<StreamTurn> {
                 is_live: t.is_live,
                 is_error: t.is_error,
                 is_approval: t.is_approval,
+                hide_prompt: false,
                 recipient: t.recipient,
                 picked_up: t.picked_up,
                 prompt: t.prompt,

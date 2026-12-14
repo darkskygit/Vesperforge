@@ -282,6 +282,149 @@ impl VfWebApp {
             return (true, intents);
         }
 
+        // Inline pause cards (Plan card & `ask_user` question card) keyboard navigation.
+        let overlay_open = self.composer.slash_menu_open
+            || self.mention_open
+            || self.permission_menu_open
+            || self.composer.model_menu_open
+            || self.composer.usage_popover_open;
+
+        // `Mod+Enter` implements a pending armed Plan card when the card is focused or the Deck
+        // draft is empty.
+        if mod_primary
+            && !ctrl
+            && !alt
+            && !shift
+            && key == "Enter"
+            && !repeat
+            && !overlay_open
+            && self.state.plan_is_pending()
+            && self.plan_armed_now()
+        {
+            let draft_empty = self
+                .composer
+                .draft_for(session_uid, branch_id)
+                .text
+                .trim()
+                .is_empty();
+            let on_plan = matches!(self.fold.pause_focus, Some(crate::stream::PauseFocus::Plan(_)));
+            if on_plan || (self.composer.focused && draft_empty) {
+                self.implement_pending_plan(&mut intents);
+                return (true, intents);
+            }
+        }
+
+        // `Tab` toggles focus between the Deck and a pending Plan or Ask card when no popover is open.
+        if key == "Tab" && !mod_primary && !ctrl && !alt && !overlay_open {
+            if self.fold.pause_focus.is_some() {
+                self.fold.pause_focus = None;
+                self.composer.focused = true;
+                intents.push(ClientIntent::FocusComposer);
+                return (true, intents);
+            } else if self.composer.focused {
+                if let Some(req) = self.state.active_question() {
+                    self.fold.pause_focus = Some(crate::stream::PauseFocus::Ask(req.call_node_id));
+                    self.composer.focused = false;
+                    intents.push(ClientIntent::BlurComposer);
+                    return (true, intents);
+                }
+                if self.state.plan_is_pending()
+                    && let Some(plan) = self.state.plan.as_ref()
+                {
+                    self.fold.pause_focus = Some(crate::stream::PauseFocus::Plan(plan.updated_node_id));
+                    self.composer.focused = false;
+                    intents.push(ClientIntent::BlurComposer);
+                    return (true, intents);
+                }
+            }
+        }
+
+        // Focused `ask_user` card shortcuts: Up/Down, 1-4, Space, Enter, Esc, or printable char.
+        if let Some(crate::stream::PauseFocus::Ask(cid)) = self.fold.pause_focus
+            && let Some(req) = self.state.pending_questions.get(&cid).cloned()
+        {
+            let total_rows = req.question.options.len() + usize::from(req.question.allow_custom);
+            if total_rows > 0 && !mod_primary && !ctrl && !alt {
+                match key.as_str() {
+                    "ArrowUp" => {
+                        let cur = self.fold.ask_cursor.get(&cid).copied().unwrap_or(0);
+                        let next = cur.checked_sub(1).unwrap_or(total_rows.saturating_sub(1));
+                        self.fold.ask_cursor.insert(cid, next);
+                        return (true, intents);
+                    }
+                    "ArrowDown" => {
+                        let cur = self.fold.ask_cursor.get(&cid).copied().unwrap_or(0);
+                        let next = (cur + 1) % total_rows;
+                        self.fold.ask_cursor.insert(cid, next);
+                        return (true, intents);
+                    }
+                    "1" | "2" | "3" | "4" => {
+                        let idx = key.parse::<usize>().unwrap_or(1).saturating_sub(1);
+                        if let Some(opt) = req.question.options.get(idx) {
+                            if req.question.multiple {
+                                let set = self.fold.ask_selected.entry(cid).or_default();
+                                if !set.insert(opt.id.clone()) {
+                                    set.remove(&opt.id);
+                                }
+                            } else {
+                                let ans = vf_harness_proto::plan::AskUserAnswer {
+                                    selected: vec![opt.id.clone()],
+                                    custom_text: None,
+                                };
+                                self.send_ask_user_answer(cid, &req.fingerprint, ans, false, &mut intents);
+                            }
+                            return (true, intents);
+                        }
+                    }
+                    " " if req.question.multiple => {
+                        let cur = self.fold.ask_cursor.get(&cid).copied().unwrap_or(0);
+                        if let Some(opt) = req.question.options.get(cur) {
+                            let set = self.fold.ask_selected.entry(cid).or_default();
+                            if !set.insert(opt.id.clone()) {
+                                set.remove(&opt.id);
+                            }
+                            return (true, intents);
+                        }
+                    }
+                    "Enter" if !repeat => {
+                        let cur = self.fold.ask_cursor.get(&cid).copied().unwrap_or(0);
+                        if req.question.allow_custom && cur == req.question.options.len() {
+                            self.ask_other_active = true;
+                            self.fold.pause_focus = None;
+                            self.composer.focused = true;
+                            intents.push(ClientIntent::FocusComposer);
+                        } else if req.question.multiple {
+                            self.submit_multi_ask_user(cid, &req.fingerprint, &mut intents);
+                        } else if let Some(opt) = req.question.options.get(cur) {
+                            let ans = vf_harness_proto::plan::AskUserAnswer {
+                                selected: vec![opt.id.clone()],
+                                custom_text: None,
+                            };
+                            self.send_ask_user_answer(cid, &req.fingerprint, ans, false, &mut intents);
+                        }
+                        return (true, intents);
+                    }
+                    "Escape" => {
+                        self.send_ask_user_answer(
+                            cid,
+                            &req.fingerprint,
+                            vf_harness_proto::plan::AskUserAnswer::default(),
+                            true,
+                            &mut intents,
+                        );
+                        return (true, intents);
+                    }
+                    _ if key.chars().count() == 1 && key != " " => {
+                        self.fold.pause_focus = None;
+                        self.composer.focused = true;
+                        intents.push(ClientIntent::FocusComposer);
+                        return (false, intents);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         if !self.composer.focused
             && let Some(cid) = self.focused_node_id
             && self.state.execs.contains_key(&cid)
