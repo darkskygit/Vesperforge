@@ -129,16 +129,13 @@ pub fn build_changes(state: &ClientState) -> (TopbarChanges, Vec<ChangedFileSumm
     }
 
     let mut fallback: BTreeMap<String, ChangedFileSummary> = BTreeMap::new();
-    // Only calls that wrote a file change it. A read names a path too.
+    // Only finished calls that wrote a file change it. A read names a path too, and a held or
+    // running call has not touched the file yet.
     for exec in state.execs.values().filter(|e| {
         matches!(e.tool_name.as_str(), "edit" | "write")
             && !e.is_error
             && e.denial_reason.is_none()
-            && !matches!(
-                e.record.status,
-                vf_harness_proto::tree::ExecStatus::Failed
-                    | vf_harness_proto::tree::ExecStatus::Denied
-            )
+            && e.record.status == vf_harness_proto::tree::ExecStatus::Done
     }) {
         if let Some(path) = exec_changed_path(exec) {
             let (added, removed) = edit_counts(exec);

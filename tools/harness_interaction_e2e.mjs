@@ -489,6 +489,20 @@ async function main() {
       await evaluate("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))");
       return region;
     };
+    // Live events can move a rail row after the hover lands, so hover the row where it is now
+    // until it holds still and shows its menu button, then open the menu.
+    const openRowMenu = async session => {
+      const r = await until("rail row menu", async () => {
+        const before = await hit("sessions:open", session);
+        if (!before) return null;
+        await move(before.rect.x + 30, before.rect.y + before.rect.h / 2);
+        await waitFrames(2);
+        const after = await hit("sessions:open", session);
+        return JSON.stringify(after?.rect) === JSON.stringify(before.rect) && (await hit("sessions:menu", session)) ? after : null;
+      }, 5000);
+      await click("sessions:menu", session);
+      return r;
+    };
     // Records each dispatched event and the intents it returned, to check what a click asked for.
     const installTrace = () => evaluate(`(async () => {
       const { WasmClient } = await import("/pkg/vf_web.js");
@@ -1610,14 +1624,12 @@ async function main() {
     await waitFrames(2);
     const toolRow = await hit("sessions:open", toolSession.session);
     if (toolRow) {
-      await move(toolRow.rect.x + 40, toolRow.rect.y + toolRow.rect.h / 2);
-      await until("tool row menu", () => hit("sessions:menu", toolSession.session), 3000).catch(() => null);
-      await click("sessions:menu", toolSession.session);
+      const menuRow = await openRowMenu(toolSession.session);
       await click("sessions:rename", toolSession.session);
       await until("rename field", () => evaluate("Boolean(document.querySelector('.vf-title-field'))"), 3000);
       await cdp.send("Input.insertText", { text: " renamed" });
       await waitFrames(2);
-      const rowBox = toolRow.rect;
+      const rowBox = menuRow.rect;
       const under = (await textBoxes()).filter(b => b.y >= rowBox.y - 2 && b.y <= rowBox.y + rowBox.h && b.x < rowBox.x + rowBox.w);
       check(under.length === 0, `no canvas text under the rename field (${JSON.stringify(under.map(b => b.text))})`);
       await shot("rename-active");
@@ -1739,11 +1751,6 @@ async function main() {
 
     const group = path => hit("sessions:toggle_group", path);
     const row = addr => hit("sessions:open", addr.session);
-    const openRailMenu = async addr => {
-      const r = await until("rail row", () => row(addr));
-      await move(r.rect.x + 30, r.rect.y + r.rect.h / 2);
-      await click("sessions:menu", addr.session);
-    };
     const rowMark = async (addr, size) => {
       const r = await row(addr);
       if (!r) return false;
@@ -1797,7 +1804,7 @@ async function main() {
     const archiveReads = () => evaluate(`performance.getEntriesByType("resource").filter(
       e => new URL(e.name).search === "?archived=true&limit=50").length`);
     const archiveFromRow = async addr => {
-      await openRailMenu(addr);
+      await openRowMenu(addr.session);
       await click("sessions:archive", addr.session);
       await until("Archived Undo toast and collapsed group", async () => (await archiveHeader()) && (await hit("toast:action")));
       check(await archiveReads() === 0 && !(await row(addr)), "archiving exposes a collapsed group without fetching it");
@@ -1813,7 +1820,7 @@ async function main() {
     await click("sessions:toggle_archived");
     await until("archived worktree row loaded", () => row(isolated));
     check(await archiveReads() === 1, "the first expansion reads the archive once");
-    await openRailMenu(isolated);
+    await openRowMenu(isolated.session);
     const archiveMenu = (await hits()).filter(h => h.payload === isolated.session && [
       "sessions:unarchive", "sessions:copy_md", "sessions:export_md", "sessions:rename", "sessions:archive",
     ].includes(h.action)).map(h => h.action);
@@ -2035,7 +2042,7 @@ async function main() {
     await click("approval:allow_once");
     await waitIdle(processSession, "approved process is running");
     await until("rail has current process session", () => row(processSession));
-    await openRailMenu(processSession);
+    await openRowMenu(processSession.session);
     await click("sessions:archive", processSession.session);
     await until("archive warns of the process", () => hasText("Archiving stops 1 process."));
     await shot("process-archive");

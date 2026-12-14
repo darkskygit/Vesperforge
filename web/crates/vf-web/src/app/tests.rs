@@ -8129,3 +8129,37 @@ fn stored_drafts_come_back_and_leave_only_after_a_confirmed_send() {
     app.composer.set_draft_text("rich", "main", "after sign in".to_owned());
     assert_eq!(app.take_draft_writes(true).set.len(), 1);
 }
+
+#[test]
+fn file_edits_count_as_changes_only_after_they_finish() {
+    use vf_harness_proto::tree::ExecStatus;
+
+    let mut app = VfWebApp::new(ThemeMode::Dark, false);
+    let snap = serde_json::from_value(json!({
+        "addr": {"session": "held", "branch": "main"}, "head": 2, "rev": 1,
+        "nodes": [
+            {"id": 1, "session_uid": "held", "kind": "tool_call", "gen_id": 1, "created_ms": 0,
+                "meta": {"tool": "edit", "args": {"path": "a.txt", "old": "a\nb", "new": "c\nd"}}},
+            {"id": 2, "session_uid": "held", "parent_id": 1, "kind": "tool_call", "gen_id": 1,
+                "created_ms": 1, "meta": {"tool": "write", "args": {"path": "b.txt", "content": "e\nf"}}}
+        ],
+    })).unwrap_or_else(|err| panic!("fixture snapshot: {err}"));
+    app.load_path_snapshot(snap);
+    for (status, expected) in [
+        (ExecStatus::Awaiting, (0, 0, 0)),
+        (ExecStatus::Approved, (0, 0, 0)),
+        (ExecStatus::Intent, (0, 0, 0)),
+        (ExecStatus::Done, (2, 4, 2)),
+    ] {
+        for id in [1, 2] {
+            app.state
+                .execs
+                .get_mut(&id)
+                .unwrap_or_else(|| panic!("missing call {id}"))
+                .record
+                .status = status;
+        }
+        let (summary, _) = crate::bridge::build_changes(&app.state);
+        assert_eq!((summary.files, summary.added, summary.removed), expected, "{status:?}");
+    }
+}
