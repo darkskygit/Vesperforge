@@ -157,6 +157,9 @@ pub fn kernel_entry(
     if outcome.group_aborted {
         entry.insert("group_aborted".into(), json!(true));
     }
+    if !outcome.metrics.is_empty() {
+        entry.insert("metrics".into(), json!(outcome.metrics));
+    }
     if outcome.worker_mlx_peak_bytes > 0 {
         entry.insert(
             "worker_mlx_peak_bytes".into(),
@@ -708,6 +711,7 @@ mod tests {
             worker_mlx_peak_bytes: 0,
             group_aborted: false,
             explicit: false,
+            metrics: Default::default(),
         };
         let mut roofs = Map::new();
         roofs.insert("read_bytes_per_s".into(), json!(4e12));

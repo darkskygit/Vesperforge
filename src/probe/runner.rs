@@ -84,6 +84,8 @@ pub struct Outcome {
     pub group_aborted: bool,
     /// The worker reported this case's end itself with a skip or fail line.
     pub explicit: bool,
+    /// Named values a case reports beside its timing, such as stage times.
+    pub metrics: BTreeMap<String, f64>,
 }
 
 impl Outcome {
@@ -97,6 +99,7 @@ impl Outcome {
             worker_mlx_peak_bytes: 0,
             group_aborted: false,
             explicit: false,
+            metrics: BTreeMap::new(),
         }
     }
 }
@@ -126,6 +129,7 @@ pub fn parse_worker(lines: &[String], variants: usize) -> GroupReport {
         end: Option<Status>,
         detail: String,
         malformed: bool,
+        metrics: BTreeMap<String, f64>,
     }
     let mut parts: Vec<Partial> = (0..variants).map(|_| Partial::default()).collect();
     let mut report = GroupReport::default();
@@ -167,6 +171,12 @@ pub fn parse_worker(lines: &[String], variants: usize) -> GroupReport {
                         ));
                         part.detail = detail.to_owned();
                     }
+                    "metric" => match rest.split_once(' ').map(|(name, value)| (name, value.parse::<f64>())) {
+                        Some((name, Ok(value))) if value.is_finite() => {
+                            part.metrics.insert(name.to_owned(), value);
+                        }
+                        _ => part.malformed = true,
+                    },
                     "check" => {
                         let v: Vec<&str> = rest.split(' ').collect();
                         let counts = (v.len() == 7)
@@ -220,6 +230,7 @@ pub fn parse_worker(lines: &[String], variants: usize) -> GroupReport {
                 worker_mlx_peak_bytes: report.mlx_peak_bytes,
                 group_aborted: false,
                 explicit,
+                metrics: part.metrics,
             }
         })
         .collect();
@@ -634,7 +645,13 @@ mod tests {
         text.push_str("fail 4 kernel_error /private/path in an error\n");
         text.push_str("skip 5 made_up_reason text\n");
         text.push_str("mlx_peak_bytes 4096\nphys_peak_bytes 8192\n");
+        text.push_str("metric 0 panel_ms 12.5\nmetric 0 layer_gptq_s 3\n");
         let report = parse_worker(&lines(&text), 6);
+        assert_eq!(
+            report.outcomes[0].metrics,
+            BTreeMap::from([("layer_gptq_s".to_owned(), 3.0), ("panel_ms".to_owned(), 12.5)])
+        );
+        assert!(parse_worker(&lines("metric 0 panel_ms nan\n"), 1).outcomes[0].status != Status::Ok);
         let statuses: Vec<Status> = report.outcomes.iter().map(|o| o.status.clone()).collect();
         assert_eq!(
             statuses,

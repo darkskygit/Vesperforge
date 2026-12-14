@@ -8,6 +8,7 @@
 // global MLX settings other than the memory limit of the calling process.
 
 #include "attention.hpp"
+#include "deepseek41_gptq.hpp"
 #include "flash_decode_moe.hpp"
 #include "flash_hc_bulk.hpp"
 #include "flash_prefill_moe.hpp"
@@ -27,6 +28,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <optional>
@@ -925,6 +927,122 @@ void run_prefill_moe(Out& out, const Spec& group, const std::vector<Spec>& specs
     trial(out, variants, hot);
 }
 
+// Calibrated quantization of one batch of DeepSeek-V4.1 routed experts: gate and up as
+// 2-bit and 3-bit candidates in one sweep, then the down projection at 3 bits in act order.
+// Weights are MXFP4 like the official layer and each expert has a full-rank Hessian with
+// correlated features. The first call checks that the packed weights dequantize to the
+// values the sweep used and that GPTQ lowers the output error below 0.65 of round to
+// nearest. Stage times are means over the timed rounds, and `layer_gptq_s` scales one
+// batch to the 384 experts of a layer.
+void run_gptq(Out& out, const Spec& group, const std::vector<Spec>&, int hot) {
+    namespace gq = vf::dsv41_gptq;
+    const int batch = int(group.at(0));
+    constexpr int hidden = 5120, intermediate = 2304, layer_experts = 384, rank = 64;
+    auto mxfp4 = [&](int rows, int cols, int seed) {
+        auto codes = mx::random::bits({batch, rows, cols / 8}, 4, mx::random::key(seed));
+        auto scales = mx::astype(mx::random::randint(118, 124, {batch, rows, cols / 32}, mx::int32,
+                                                     mx::random::key(seed + 1)),
+                                 mx::uint8);
+        auto w = mx::dequantize(codes, scales, std::nullopt, 32, 4, "mxfp4", std::nullopt, mx::float32);
+        mx::eval(w);
+        return w;
+    };
+    auto gate_up = [&] {
+        auto w1 = mxfp4(intermediate, hidden, 301);
+        auto w3 = mxfp4(intermediate, hidden, 303);
+        auto w = mx::concatenate({w1, w3, w1, w3}, 1);
+        mx::eval(w);
+        return w;
+    }();
+    auto down = mxfp4(hidden, intermediate, 305);
+    // H = V V^T + diag(d), one expert at a time on the GPU.
+    auto hessians = [&](int d, int seed) {
+        std::vector<float> h(size_t(batch) * d * d);
+        for (int e = 0; e < batch; ++e) {
+            auto v = mx::random::normal({d, rank}, mx::float32, 0.0f, 1.0f, mx::random::key(seed + e));
+            auto diag = mx::random::uniform(0.01f, 1.0f, {d}, mx::float32, mx::random::key(seed + 7919 + e));
+            auto he = mx::matmul(v, mx::transpose(v)) + mx::diag(diag);
+            mx::eval(he);
+            std::memcpy(h.data() + size_t(e) * d * d, he.data<float>(), sizeof(float) * size_t(d) * d);
+        }
+        return h;
+    };
+    const auto h_in = hessians(hidden, 311);
+    const auto h_mid = hessians(intermediate, 313);
+    const std::vector<int64_t> samples(batch, 4096);
+    const int split = 2 * intermediate;
+    gq::Options gate_up_options{split, 2, 3, false, true, false};
+    gq::Options down_options{0, 3, 3, true, true, false};
+
+    gq::Timings hot_time;
+    int rounds = 0;
+    bool first = true;
+    uint64_t peak = 0;
+    std::vector<std::pair<std::string, double>> ratios;
+    Variant variant;
+    variant.run = [&] {
+        if (!first) {
+            gq::solve(gate_up, h_in, samples, gate_up_options, &hot_time);
+            gq::solve(down, h_mid, samples, down_options, &hot_time);
+            ++rounds;
+            return Arrays{};
+        }
+        first = false;
+        mx::reset_peak_memory();
+        auto checked = [&](const mx::array& w, const std::vector<float>& h, gq::Options options, const char* name) {
+            options.record = true;
+            const auto gptq = gq::solve(w, h, samples, options);
+            peak = std::max<uint64_t>(peak, mx::get_peak_memory());
+            options.record = false;
+            options.feedback = false;
+            const auto rtn = gq::solve(w, h, samples, options);
+            uint64_t mismatches = 0;
+            for (size_t p = 0; p < gptq.parts.size(); ++p) {
+                const auto& part = gptq.parts[p];
+                auto rows = mx::slice(w, {0, part.first_row, 0}, {batch, part.first_row + part.rows, w.shape(2)});
+                auto deq = gq::dequantize(part);
+                auto used = mx::slice(gptq.recorded[0], {0, part.first_row, 0},
+                                      {batch, part.first_row + part.rows, w.shape(2)});
+                mismatches += differing(deq, mx::contiguous(used));
+                double ours = 0, base = 0;
+                for (double v : gq::output_error(rows, deq, h)) {
+                    ours += v;
+                }
+                for (double v : gq::output_error(rows, gq::dequantize(rtn.parts[p]), h)) {
+                    base += v;
+                }
+                const double ratio = ours / base;
+                ratios.emplace_back(std::string("mse_ratio_") + name + "_" + std::to_string(part.bits) + "bit", ratio);
+                if (!(ratio < 0.65)) {
+                    throw std::runtime_error(std::string(name) + " GPTQ output error is " + std::to_string(ratio) +
+                                             " of round to nearest, not below 0.65");
+                }
+            }
+            return mismatches;
+        };
+        const uint64_t mismatches = checked(gate_up, h_in, gate_up_options, "w13") +
+                                    checked(down, h_mid, down_options, "w2_act_order");
+        return Arrays{Array(uint32_t(mismatches))};
+    };
+    variant.reference = [] { return Arrays{Array(uint32_t(0))}; };
+    std::vector<Variant> variants{variant};
+    trial(out, variants, hot);
+    for (const auto& [name, value] : ratios) {
+        out.line("metric", 0, name, value);
+    }
+    if (peak > 0) {
+        out.line("metric", 0, "peak_metal_mib", double(peak) / (1 << 20));
+    }
+    if (rounds > 0) {
+        const double total = hot_time.factor_ms + hot_time.panel_ms + hot_time.trail_ms + hot_time.pack_ms;
+        out.line("metric", 0, "amx_chol_ms", hot_time.factor_ms / rounds);
+        out.line("metric", 0, "panel_ms", hot_time.panel_ms / rounds);
+        out.line("metric", 0, "trail_gemm_ms", hot_time.trail_ms / rounds);
+        out.line("metric", 0, "pack_ms", hot_time.pack_ms / rounds);
+        out.line("metric", 0, "layer_gptq_s", total / rounds / 1000.0 * layer_experts / batch);
+    }
+}
+
 using Runner = void (*)(Out&, const Spec&, const std::vector<Spec>&, int);
 
 Runner runner(std::string_view kind) {
@@ -932,7 +1050,7 @@ Runner runner(std::string_view kind) {
         {"mem", run_mem}, {"gemm", run_gemm}, {"qmm", run_qmm}, {"gather", run_gather},
         {"sdpa", run_sdpa}, {"gdn", run_gdn}, {"sched", run_sched}, {"qsa_attention", run_qsa_attention},
         {"qsa_rows", run_qsa_rows}, {"hc", run_hc}, {"pipeline", run_pipeline}, {"row", run_row},
-        {"moe", run_moe}, {"prefill_moe", run_prefill_moe},
+        {"moe", run_moe}, {"prefill_moe", run_prefill_moe}, {"gptq", run_gptq},
     };
     for (const auto& [name, run] : table) {
         if (name == kind) {

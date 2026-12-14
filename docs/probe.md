@@ -43,6 +43,7 @@ is reported as `skipped` with a reason, so every result holds every id of the ru
 | `qmv.row`, `qmv.row_gguf` | row-exact decode projections, MLX and NAX verify projections, with direct and GGUF-repacked weights |
 | `moe.decode`, `moe.decode_gguf` | fused decode MoE against the MLX gather path |
 | `moe.prefill_gate_up` | NAX prefill gate and up projection against the MLX reference |
+| `quantize.dsv41_gptq` | GPTQ of 8, 16 or 32 DeepSeek-V4.1 routed experts per timed round: Accelerate factors each Hessian, Metal sweeps gate and up as 2-bit and 3-bit rows together and the down projection at 3 bits in act order |
 
 These are kernel shapes, not end-to-end model shapes. QSA cases use contiguous K/V
 without the paged pool. Decode MoE cases use a slice of 24 experts of the 80B
@@ -148,6 +149,15 @@ A case that passed has `first_ns`, the main operand `bytes` or
 `flops`, its rate `rate_bytes_per_s` or `rate_flops_per_s` at the median, and
 `roof_ratio` against the same Mac's ruler. `bytes` counts the main operands once
 and is not a hardware counter.
+
+A case may add `metrics`, named values beside its timing. `quantize.dsv41_gptq`
+reports the mean stage times of a timed round (`amx_chol_ms`, `panel_ms`,
+`trail_gemm_ms`, `pack_ms`), `layer_gptq_s` (one round scaled to the 384 experts of
+a layer), `peak_metal_mib` of the checked first call and `mse_ratio_*`, the output
+error of GPTQ over round to nearest for each projection and width. Its check
+requires the packed weights to dequantize through `mx::dequantize` to the exact
+values the solver used and every `mse_ratio_*` to stay below 0.65. Its groups need
+9 to 33 GiB, so a Mac runs only the batches its memory budget admits.
 
 Each `summary` entry has `unit` (`ns`), every timed sample in `samples`, and
 `median`, `mad`, `range` (slowest minus fastest) and `unstable`. A set is

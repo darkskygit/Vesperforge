@@ -740,6 +740,48 @@ fn prefill_moe(groups: &mut Vec<Group>) {
     }
 }
 
+/// Experts of one DeepSeek-V4.1 layer, which the GPTQ cases scale one batch up to.
+const GPTQ_LAYER_EXPERTS: u64 = 384;
+
+/// Calibrated 2/3-bit quantization of a batch of DeepSeek-V4.1 routed experts: the CPU
+/// factors each Hessian and the GPU sweeps gate and up (both widths in one pass) and the
+/// down projection in act order. One timed round is one batch.
+fn gptq(groups: &mut Vec<Group>) {
+    const HIDDEN: u64 = 5120;
+    const INTERMEDIATE: u64 = 2304;
+    const GIB: u64 = 1 << 30;
+    for batch in [8_u64, 16, 32] {
+        // Factor and triangular inverse (2/3 d^3 each pair), the panel error sweeps and
+        // trailing updates (rows x d^2), for gate/up (four candidate row sets) and down.
+        let factor = 2 * (HIDDEN.pow(3) + INTERMEDIATE.pow(3)) / 3;
+        let sweep = 4 * INTERMEDIATE * HIDDEN * HIDDEN + HIDDEN * INTERMEDIATE * INTERMEDIATE;
+        groups.push(Group {
+            kind: "gptq",
+            args: vec![batch as i64],
+            // Per expert: Hessian, factor, its host copy, gate/up weights twice, codes, down.
+            memory_bytes: batch * GIB + GIB,
+            cases: vec![Case {
+                id: format!("quantize.dsv41_gptq.e{batch}.v1"),
+                route: "amx_metal",
+                variant: [0, 0, 0, 0],
+                shape: shape(&[
+                    ("experts", json!(batch)),
+                    ("layer_experts", json!(GPTQ_LAYER_EXPERTS)),
+                    ("hidden", json!(HIDDEN)),
+                    ("intermediate", json!(INTERMEDIATE)),
+                    ("group", json!(64)),
+                    ("gate_up_bits", json!([2, 3])),
+                    ("down_bits", json!(3)),
+                    ("down_order", json!("act")),
+                ]),
+                bytes: 0,
+                flops: batch * (factor + 2 * sweep),
+                metric: Metric::Compute,
+            }],
+        });
+    }
+}
+
 /// Every group in run order: hardware rulers first, then engine kernels.
 pub fn groups() -> Vec<Group> {
     let mut groups = Vec::new();
@@ -754,6 +796,7 @@ pub fn groups() -> Vec<Group> {
     hc(&mut groups);
     decode(&mut groups);
     prefill_moe(&mut groups);
+    gptq(&mut groups);
     groups
 }
 
@@ -782,7 +825,7 @@ mod tests {
             }
         }
         // A new case is a deliberate change: update the count with it.
-        assert_eq!(seen.len(), 757);
+        assert_eq!(seen.len(), 760);
     }
 
     #[test]
@@ -806,11 +849,13 @@ mod tests {
     #[test]
     fn default_groups_fit_a_16_gib_host_budget() {
         // The budget of a 16 GiB host with a 12 GiB Metal working set. Only the 4 GiB
-        // memory passes and 24-head prefill attention over 32K keys need a larger host.
+        // memory passes, 24-head prefill attention over 32K keys and GPTQ of a batch of
+        // full-size experts need a larger host.
         let budget = (16_u64 << 30) / 4;
         for group in groups() {
             let large = (group.kind == "mem" && group.args[0] == 4096)
-                || (group.kind == "sdpa" && group.args[..3] == [24, 2048, 32768]);
+                || (group.kind == "sdpa" && group.args[..3] == [24, 2048, 32768])
+                || group.kind == "gptq";
             assert_eq!(
                 group.memory_bytes > budget,
                 large,
