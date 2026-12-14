@@ -33,7 +33,10 @@ IMAGE_FLAGS = ("--seed", "42")
 IMAGE_SCHEDULE_FLAGS = ("--sampler", "euler")
 OFFICIAL_OUTPUT_TOKENS = 128
 WARMUP_TOKENS = {1: 16, 4: 4}
-WARMUP_PROMPT = "Reply with a short greeting."
+WARMUP_PROMPT = (
+    "Reply with a short greeting. "
+    + "Warm up the prefill and decode kernels with a steady block of plain English words. " * 12
+).strip()
 TEXT_TIMEOUT = 7200
 IMAGE_TIMEOUT = 1200
 

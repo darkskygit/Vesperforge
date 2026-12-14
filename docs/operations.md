@@ -11,9 +11,11 @@ To serve one checkpoint, run:
 vesperforge-serve --model /models/checkpoint
 ```
 
-The daemon listens on `127.0.0.1:8080` and detects the model kind from the
-checkpoint. Use `--kind` to override detection and `--model-id` to override
-the name derived from the path. Quickstart stores its SQLite database in
+The daemon listens on `127.0.0.1:8080`, detects the model kind from the
+checkpoint, and preloads it at startup so `/readyz` waits until loading
+finishes. Pass `--no-preload` to defer loading until the first request. Use
+`--kind` to override detection and `--model-id` to override the name derived
+from the path. Quickstart stores its SQLite database in
 `$VESPERFORGE_STATE_DIR/serve.sqlite`, then
 `$XDG_STATE_HOME/vesperforge/serve.sqlite` if the first variable is unset, or
 `~/Library/Application Support/vesperforge/serve.sqlite` on macOS when both
@@ -255,8 +257,9 @@ the [official model card](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image)).
 
 - `GET /healthz` and its alias `GET /health` report HTTP process liveness (no
   bearer auth required).
-- `GET /readyz` checks configured backends, the device worker, metadata and
-  shutdown state (no bearer auth required).
+- `GET /readyz` checks configured backends, the device worker, metadata,
+  shutdown state, and preloaded models (returning `503` until every preloaded
+  model finishes loading, no bearer auth required).
 - `GET /metrics` reports Prometheus execution-lane, fence, arbiter
   (`vf_arbiter_*`), handoff (`vf_handoff_*`) and model lifecycle (`vf_model_*`)
   counters behind bearer auth when configured.

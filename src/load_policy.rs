@@ -1168,11 +1168,13 @@ pub fn inkling2_lane_memory(manifest: &Inkling2Manifest, mtp: bool) -> Result<(u
     Ok((base, per_token))
 }
 
-/// Bound scratch for up to four 1024-row prefill chunks. The routed activations,
-/// expanded readout weights and retained sliding windows can overlap during evaluation.
+/// Bound scratch for up to 4096 total prefill rows (`min(chunk * streams, 4096)` for up to four
+/// streams). The routed activations, expanded readout weights and retained sliding windows can
+/// overlap during evaluation.
 fn inkling2_scratch(manifest: &Inkling2Manifest, streams: usize, mtp: bool) -> Result<Inkling2Scratch, TextError> {
     let cfg = &manifest.config.text_config;
-    let rows = 1024 * streams.min(4) as u64;
+    let chunk = crate::text::inkling2_prefill_chunk() as u64;
+    let rows = (chunk * streams.min(4) as u64).min(4096);
     let expanded_experts = rows * cfg.num_experts_per_tok as u64 * cfg.hidden_size as u64 * 4;
     let readout_cast = (cfg.unpadded_vocab_size * cfg.hidden_size * 4) as u64;
     let empty = manifest.memory_budget(0, 1, mtp, Inkling2Scratch::default()).map_err(TextError::other)?;

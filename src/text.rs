@@ -359,7 +359,8 @@ fn prefill_schedule_for_cores(kind: ModelKind, gpu_cores: usize) -> PrefillChunk
         ModelKind::Qwen4Moe35B | ModelKind::FlashNext => {
             flash_prefill_chunk_for_cores(kind, None, host_memory_bytes(), 1, gpu_cores)
         }
-        ModelKind::Qwen27 | ModelKind::Inkling2 | ModelKind::Ernie55 => PrefillChunks::Full(1024),
+        ModelKind::Qwen27 | ModelKind::Ernie55 => PrefillChunks::Full(1024),
+        ModelKind::Inkling2 => PrefillChunks::Full(inkling2_prefill_chunk()),
         ModelKind::Bailing => PrefillChunks::Full(bailing_prefill_chunk(host_memory_bytes())),
         _ => PrefillChunks::Full(PREFILL_CHUNK),
     }
@@ -424,6 +425,20 @@ fn qwen27_prefill_chunk(setting: Option<&OsStr>) -> PrefillChunks {
     } else {
         PrefillChunks::Full(PREFILL_CHUNK)
     }
+}
+
+fn inkling2_prefill_chunk_from_env(setting: Option<&OsStr>) -> usize {
+    match setting.and_then(OsStr::to_str) {
+        Some("1024") => 1024,
+        Some("2048") => 2048,
+        _ => 2048,
+    }
+}
+
+/// Default Inkling 2 prefill chunk width (2048), overridable to 1024 or 2048 via
+/// `VESPERFORGE_INKLING_PREFILL_CHUNK`.
+pub fn inkling2_prefill_chunk() -> usize {
+    inkling2_prefill_chunk_from_env(env::var_os("VESPERFORGE_INKLING_PREFILL_CHUNK").as_deref())
 }
 
 fn bailing_prefill_chunk(host_memory: Option<u64>) -> usize {
@@ -1263,7 +1278,7 @@ impl TextModel {
         let plan = sessions.first().ok_or_else(|| TextError::other("empty prefill cohort".into()))?.plan;
         let (rounds, rows, max_segment) = match self.kind() {
             ModelKind::DeepSeek41 => (1, 4096, DEEPSEEK_PREFILL_CHUNK),
-            ModelKind::Inkling2 => (1, 4096, 1024),
+            ModelKind::Inkling2 => (1, 4096, inkling2_prefill_chunk()),
             ModelKind::Ernie55 => (1, 1024, 1024),
             ModelKind::Bailing => {
                 let seg = if sessions.len() == 1 {
@@ -4240,7 +4255,9 @@ impl TextModel {
             PrefillChunks::Full(engram.prefill_rows)
         } else if let Some(width) = self.glm_prefill_width {
             PrefillChunks::Full(width)
-        } else if matches!(self.kind, ModelKind::Inkling2 | ModelKind::Ernie55) {
+        } else if self.kind == ModelKind::Inkling2 {
+            PrefillChunks::Full(inkling2_prefill_chunk())
+        } else if self.kind == ModelKind::Ernie55 {
             PrefillChunks::Full(1024)
         } else if self.kind == ModelKind::Bailing {
             PrefillChunks::Full(bailing_prefill_chunk(host_memory_bytes()))
@@ -9148,7 +9165,7 @@ mod tests {
             (ModelKind::Ernie55, 1, 1024, 1024, false),
             (ModelKind::Glm53, 4, 4096, 1024, false),
             (ModelKind::Bailing, 1, 4096, 1024, false),
-            (ModelKind::Inkling2, 1, 4096, 1024, false),
+            (ModelKind::Inkling2, 1, 4096, 2048, false),
             (ModelKind::DeepSeek41, 1, 4096, 1024, false),
         ] {
             for (lengths, short_count) in [
@@ -9175,7 +9192,7 @@ mod tests {
                 if kind == ModelKind::DeepSeek41 {
                     assert_eq!(offline, lengths.into_iter().enumerate()
                         .map(|(lane, len)| (lane, 0..len.min(segment))).collect::<Vec<_>>());
-                } else if lengths[0] == 1024 && matches!(kind, ModelKind::Bailing | ModelKind::Inkling2) {
+                } else if lengths[0] == 1024 && kind == ModelKind::Bailing {
                     assert_eq!(offline, [(0, 0..1024), (1, 0..1024), (2, 0..1024), (3, 0..1024)]);
                 } else {
                     assert!(offline.iter().all(|(lane, _)| *lane >= short_count), "{kind:?}: {offline:?}");
@@ -14051,6 +14068,32 @@ mod tests {
             assert_eq!(stats.nll_exact.to_bits(), stats.nll_cand.to_bits());
             ctok = r;
         }
+    }
+
+    #[test]
+    fn inkling2_prefill_chunk_defaults_to_2048_and_distinguishes_cache_domains() {
+        assert_eq!(inkling2_prefill_chunk_from_env(None), 2048);
+        assert_eq!(inkling2_prefill_chunk_from_env(Some(OsStr::new("1024"))), 1024);
+        assert_eq!(inkling2_prefill_chunk_from_env(Some(OsStr::new("2048"))), 2048);
+        assert_eq!(inkling2_prefill_chunk_from_env(Some(OsStr::new("512"))), 2048);
+        assert_eq!(prefill_schedule_for_cores(ModelKind::Ernie55, 80), PrefillChunks::Full(1024));
+
+        let weights = [0x42_u8; 32];
+        let layout_1024 = TextLayout {
+            kind: ModelKind::Inkling2,
+            mtp: true,
+            schedule: PrefillChunks::Full(1024),
+            source_weights: Some(weights),
+            effective_weights: weights,
+        };
+        let layout_2048 = TextLayout {
+            schedule: PrefillChunks::Full(2048),
+            ..layout_1024
+        };
+        assert_ne!(
+            layout_1024.session_cache_domain(weights, Plan::EXACT, true, false),
+            layout_2048.session_cache_domain(weights, Plan::EXACT, true, false),
+        );
     }
 
     #[test]

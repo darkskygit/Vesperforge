@@ -34,6 +34,7 @@ const USAGE: &str = "Usage: vesperforge-serve [--config PATH | --model PATH] [OP
       --port PORT                      Override the listening port
       --bearer-token-env ENV           Read the token from ENV
       --precision MODE                 auto or exact
+      --no-preload                     Defer model loading until the first request in model mode
       --database PATH                  Set the SQLite path in model mode
       --context-cache DIR              Set the cache directory
       --context-cache-max-gib N        Enable cache collection above N GiB
@@ -48,6 +49,7 @@ struct Options {
     model: Option<PathBuf>,
     model_id: Option<String>,
     model_entry: ModelEntryConfig,
+    no_preload: bool,
     listen: Option<SocketAddr>,
     host: Option<IpAddr>,
     port: Option<u16>,
@@ -134,6 +136,10 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Command, Strin
                 }
                 opts.model_entry.precision = precision.parse()?;
             }
+            "--no-preload" if inline.is_none() => {
+                opts.model_only_option = Some(flag.into());
+                opts.no_preload = true;
+            }
             "--database" => {
                 opts.model_only_option = Some(flag.into());
                 opts.database = Some(value()?.into());
@@ -178,6 +184,7 @@ impl Options {
             };
             let mut entry = self.model_entry;
             entry.path = Some(path);
+            entry.preload = Some(!self.no_preload);
             Config { database, models: BTreeMap::from([(id, entry)]), ..Config::default() }
         } else {
             Config::load(self.config.as_deref().unwrap_or_else(|| Path::new("vesperforge.toml")))?
@@ -513,5 +520,23 @@ mod tests {
             finish_drain(Duration::ZERO, pending::<()>(), pending()).await,
             Drain::Deadline
         ));
+    }
+
+    #[test]
+    fn single_model_mode_preloads_by_default_and_honors_no_preload() {
+        let Command::Serve(opts) = parse_args(["--model", "/tmp/inkling2"].map(OsString::from)).unwrap() else {
+            panic!("expected serve command");
+        };
+        let (config, _) = opts.into_config().unwrap();
+        assert_eq!(config.models["inkling2"].preload, Some(true));
+
+        let Command::Serve(opts) = parse_args(["--model", "/tmp/inkling2", "--no-preload"].map(OsString::from)).unwrap() else {
+            panic!("expected serve command");
+        };
+        let (config, _) = opts.into_config().unwrap();
+        assert_eq!(config.models["inkling2"].preload, Some(false));
+
+        let err = parse_args(["--no-preload"].map(OsString::from)).err().unwrap();
+        assert_eq!(err, "--no-preload requires --model");
     }
 }
