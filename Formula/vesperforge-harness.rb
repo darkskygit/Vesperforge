@@ -1,8 +1,8 @@
 class VesperforgeHarness < Formula
   desc "Local agent harness and web UI for Vesperforge"
   homepage "https://vesperforge.dev"
-  url "https://github.com/darkskygit/Vesperforge/releases/download/v0.0.52/vesperforge-harness-0.0.52-aarch64-apple-darwin.tar.gz"
-  sha256 "2b8417746f6fcb1c95c16cebe241628e0e8d314ef01ce2dbe8654c850ab7398c"
+  url "https://github.com/darkskygit/Vesperforge/releases/download/v0.0.54/vesperforge-harness-0.0.54-aarch64-apple-darwin.tar.gz"
+  sha256 "84bd595058a6898b18a004804d4e2cee0ad7b0bf5a59086d6f40251a4481f82b"
   license "AGPL-3.0-only"
 
   depends_on arch: :arm64
