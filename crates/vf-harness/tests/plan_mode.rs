@@ -30,6 +30,8 @@ use vf_harness_proto::events::{
 use vf_harness_proto::plan::{AskUserAnswer, PlanStatus};
 use vf_harness_proto::tree::{ExecClass, NodeKind, OpId, SessionAddr};
 
+mod support;
+
 const UNAVAILABLE: &str =
     "ask_user is unavailable in team or non-interactive runs. State your assumptions and continue.";
 
@@ -652,6 +654,8 @@ async fn ask_user_fails_at_once_in_a_team_and_over_acp() {
         session: ack.result.unwrap()["lead"].as_str().unwrap().to_owned(),
         branch: "main".into(),
     };
+    // Each change of the lead's run sends an event, so the snapshot is read again after each.
+    let mut events = kernel.subscribe(&lead, Cursor::Live).unwrap();
     let result = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let snap = kernel.snapshot(&lead).unwrap();
@@ -661,7 +665,7 @@ async fn ask_user_fails_at_once_in_a_team_and_over_acp() {
             {
                 return (result.clone(), snap);
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            events.next().await.expect("event stream closed");
         }
     })
     .await
@@ -1073,7 +1077,6 @@ async fn plan_mode_keeps_plugins_with_a_wider_boundary_out_of_the_run() {
     if !require_native() {
         return;
     }
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let workspace = workspace(dir.path()).canonicalize().unwrap();
     // A command hook published with workspace write. Each request it sees gets a note.
@@ -1087,14 +1090,13 @@ async fn plan_mode_keeps_plugins_with_a_wider_boundary_out_of_the_run() {
         "tools": [],
     }});
     let note = json!({"jsonrpc": "2.0", "id": 1, "result": {"inject": "hook note"}});
-    std::fs::write(
-        hook.join("worker"),
-        format!(
+    support::write_executable(
+        &hook.join("worker"),
+        &format!(
             "#!/bin/sh\nIFS= read -r frame || exit 2\ncase \"$frame\" in\n    *'\"method\":\"initialize\"'*) printf '%s\\n' '{handshake}' ;;\n    *'\"method\":\"hook.invoke\"'*) printf '%s\\n' '{note}' ;;\n    *) exit 3 ;;\nesac\n"
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(hook.join("worker"), std::fs::Permissions::from_mode(0o500)).unwrap();
+        0o500,
+    );
     // A command line tool published with the workspace write ceiling of the host.
     let tool = project_plugin(
         &workspace,

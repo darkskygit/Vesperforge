@@ -184,22 +184,18 @@ impl Fixture {
         .unwrap()
     }
 
-    /// Waits until the background query has published the model windows.
+    /// Reads the model list now, so the windows are published before the next step.
     async fn windows(&self) {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while self
-                .kernel
+        self.kernel.refresh_models().await;
+        assert!(
+            self.kernel
                 .snapshot(&self.addr)
                 .unwrap()
                 .context
                 .and_then(|context| context.window)
-                .is_none()
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("model windows were never published");
+                .is_some(),
+            "model windows were never published"
+        );
     }
 
     /// Scripts a step that reads `notes.txt` and reports `input` tokens.

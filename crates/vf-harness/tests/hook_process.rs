@@ -28,6 +28,8 @@ use vf_harness::sandbox::{
 use vf_harness_proto::events::{ContentPart, KernelCommand, RunPhase, ServerEvent};
 use vf_harness_proto::tree::{OpId, SessionAddr};
 
+mod support;
+
 const BIN: &str = env!("CARGO_BIN_EXE_vesperforge-harness");
 
 fn sandbox_available() -> bool {
@@ -119,9 +121,9 @@ impl Fixture {
                 "tools": [],
             },
         });
-        fs::write(
+        support::write_executable(
             &worker,
-            format!(
+            &format!(
                 r#"#!/bin/sh
 IFS= read -r frame || exit 2
 case "$frame" in
@@ -131,9 +133,8 @@ case "$frame" in
 esac
 "#
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&worker, fs::Permissions::from_mode(0o500)).unwrap();
+            0o500,
+        );
         directory
     }
 

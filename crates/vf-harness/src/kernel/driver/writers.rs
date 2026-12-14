@@ -33,10 +33,11 @@ pub(in crate::kernel) struct WriterLease {
 
 impl Drop for WriterLease {
     /// Releases the root before its ancestors, so an enclosing root never gets in while this one
-    /// is still held.
+    /// is still held. Each lock is released explicitly, since a child forked meanwhile holds a
+    /// copy of the open file until it execs.
     fn drop(&mut self) {
         while let Some(file) = self.locks.pop() {
-            drop(file);
+            let _ = file.unlock();
         }
     }
 }
@@ -47,21 +48,47 @@ impl SessionKernel {
         &self,
         workspace: &Path,
     ) -> Result<WriterLease, KernelError> {
+        let chain = self.lease_chain(workspace)?;
+        let mut lease = WriterLease {
+            locks: Vec::with_capacity(chain.len()),
+        };
+        for (path, shared) in chain {
+            lease.locks.push(lock::wait_for_lock(path, shared).await?);
+        }
+        Ok(lease)
+    }
+
+    /// The lock files of a lease on `workspace`, from the top down, and whether each is shared.
+    fn lease_chain(&self, workspace: &Path) -> Result<Vec<(PathBuf, bool)>, KernelError> {
         let root = layout::normalized_workspace(workspace)?;
         let dir = self.inner.file_locks_dir.with_file_name("writer-locks");
         let mut chain: Vec<&Path> = root.ancestors().collect();
         chain.reverse();
+        let last = chain.len() - 1;
+        Ok(chain
+            .iter()
+            .enumerate()
+            .map(|(depth, path)| {
+                let key = assetpack::Hash32::sha3_256(path.as_os_str().as_encoded_bytes()).to_hex();
+                (dir.join(format!("{key}.lock")), depth < last)
+            })
+            .collect())
+    }
+
+    /// Takes the lease on `workspace` only when no other run holds an overlapping one now.
+    #[cfg(test)]
+    fn try_writer_lease(&self, workspace: &Path) -> Result<Option<WriterLease>, KernelError> {
+        let chain = self.lease_chain(workspace)?;
         let mut lease = WriterLease {
             locks: Vec::with_capacity(chain.len()),
         };
-        for (depth, path) in chain.iter().enumerate() {
-            let key = assetpack::Hash32::sha3_256(path.as_os_str().as_encoded_bytes()).to_hex();
-            let shared = depth + 1 < chain.len();
-            lease
-                .locks
-                .push(lock::wait_for_lock(dir.join(format!("{key}.lock")), shared).await?);
+        for (path, shared) in chain {
+            match lock::try_lock_file(&path, shared)? {
+                Some(file) => lease.locks.push(file),
+                None => return Ok(None),
+            }
         }
-        Ok(lease)
+        Ok(Some(lease))
     }
 }
 
@@ -196,6 +223,8 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use futures_util::FutureExt;
+
     use super::*;
     use crate::ext::{BoxFuture, Registry};
     use crate::kernel::KernelConfig;
@@ -227,13 +256,9 @@ mod tests {
         .unwrap()
     }
 
-    /// Whether a lease on `root` is granted. A held lease can never be granted, so the short
-    /// bound only decides how long a refusal takes to show.
-    async fn granted(kernel: &SessionKernel, root: &Path) -> Option<WriterLease> {
-        tokio::time::timeout(Duration::from_millis(200), kernel.writer_lease(root))
-            .await
-            .ok()
-            .map(Result::unwrap)
+    /// Whether a lease on `root` is granted now.
+    fn granted(kernel: &SessionKernel, root: &Path) -> Option<WriterLease> {
+        kernel.try_writer_lease(root).unwrap()
     }
 
     async fn take(kernel: &SessionKernel, root: &Path) -> WriterLease {
@@ -258,13 +283,10 @@ mod tests {
         let b = start(data.path());
         let held = take(&a, &outer).await;
         for root in [&outer, &inner] {
-            assert!(granted(&b, root).await.is_none(), "{root:?} overlaps");
+            assert!(granted(&b, root).is_none(), "{root:?} overlaps");
         }
         drop(take(&b, &sibling).await);
-        assert!(
-            granted(&b, &base).await.is_none(),
-            "an enclosing root waits"
-        );
+        assert!(granted(&b, &base).is_none(), "an enclosing root waits");
         let waiting = tokio::spawn({
             let b = b.clone();
             let inner = inner.clone();
@@ -276,7 +298,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(granted(&a, &outer).await.is_none());
+        assert!(granted(&a, &outer).is_none());
         drop(nested);
         drop(take(&a, &outer).await);
     }
@@ -302,7 +324,7 @@ mod tests {
         );
         first.write(&kernel).await.unwrap();
         assert!(batch.leased());
-        assert!(granted(&kernel, &root).await.is_none());
+        assert!(granted(&kernel, &root).is_none());
 
         // The second call still waits for a person, so the lease goes when the first call ends.
         drop(first);
@@ -322,7 +344,7 @@ mod tests {
         third.pause();
         assert!(!batch.leased());
         let other = take(&kernel, &root).await;
-        let mut again = tokio::spawn({
+        let mut again = Box::pin({
             let kernel = kernel.clone();
             async move {
                 third.write(&kernel).await.unwrap();
@@ -330,15 +352,12 @@ mod tests {
             }
         });
         assert!(
-            tokio::time::timeout(Duration::from_millis(200), &mut again)
-                .await
-                .is_err(),
+            (&mut again).now_or_never().is_none(),
             "the call waits while another run holds the root"
         );
         drop(other);
         let third = tokio::time::timeout(Duration::from_secs(5), again)
             .await
-            .unwrap()
             .unwrap();
         assert!(batch.leased());
         drop(third);

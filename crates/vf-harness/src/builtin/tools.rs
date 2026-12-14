@@ -944,31 +944,36 @@ mod tests {
     #[tokio::test]
     async fn bash_kills_background_grandchildren_when_the_call_ends() {
         let dir = tempfile::tempdir().unwrap();
+        for fifo in ["hold", "done"] {
+            let made = std::process::Command::new("mkfifo")
+                .arg(dir.path().join(fifo))
+                .status()
+                .unwrap();
+            assert!(made.success());
+        }
+        // The background process blocks on `hold`, which never gets a writer, and is the only
+        // writer of `done` once the shell lets go of it. So `done` reads to its end exactly when
+        // that process has exited.
+        let mut done = tokio::net::unix::pipe::OpenOptions::new()
+            .open_receiver(dir.path().join("done"))
+            .unwrap();
         let ctx = ToolCtx {
             workspace: dir.path().to_path_buf(),
             run: RunPolicy::HOST,
         };
         let out = tool("bash")
             .call(
-                json!({ "command": "sleep 300 >/dev/null 2>&1 & echo $!" }),
+                json!({ "command": "exec 3>done; cat hold >/dev/null 2>&1 & exec 3>&-; echo $!" }),
                 &ctx,
             )
             .await;
         assert!(!out.is_error, "{}", out.content);
         let pid = out.content.lines().next().unwrap().trim().to_owned();
-        // The signal is delivered asynchronously. Wait for the process to leave the run queue.
-        let gone = (0..200).any(|_| {
-            let state = std::process::Command::new("ps")
-                .args(["-o", "stat=", "-p", &pid])
-                .output()
-                .unwrap();
-            let state = String::from_utf8_lossy(&state.stdout).trim().to_owned();
-            if state.is_empty() || state.starts_with('Z') {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-            false
-        });
-        assert!(gone, "background process {pid} survived the call");
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(30), done.read_to_end(&mut rest))
+            .await
+            .unwrap_or_else(|_| panic!("background process {pid} survived the call"))
+            .unwrap();
+        assert!(rest.is_empty());
     }
 }

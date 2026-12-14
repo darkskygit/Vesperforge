@@ -142,6 +142,8 @@ python3 -B -m unittest discover -s tests -p 'test_*.py'
   goes into the `-Wl,-u` list in `build.rs`.
 - Keep tests deterministic with fixed seeds and synthetic weights. Never add sleeps, retries or longer timeouts to hide
   a flaky result. Find the uncontrolled input and remove it.
+- A test waits on an event, a channel, a pipe or the paused tokio clock, never on the wall clock.
+  `crates/vf-harness/tests/architecture.rs` rejects thread sleeps, unpaused tokio timers and shell `sleep` in harness tests.
 - Give each test a name that matches what it asserts. Put similar cases in one table-driven test.
 
 ### Tiered verification and benchmark discipline

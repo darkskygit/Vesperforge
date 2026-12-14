@@ -24,6 +24,16 @@ pub struct ProcLock {
     file: Option<File>,
 }
 
+/// Releases the lock explicitly. A child that another thread forks keeps a copy of the open file
+/// until it execs, and closing this handle alone would leave the lock held through that copy.
+impl Drop for ProcLock {
+    fn drop(&mut self) {
+        if let Some(file) = &self.file {
+            let _ = file.unlock();
+        }
+    }
+}
+
 impl ProcLock {
     /// Takes the lock for this process. Fails if another holder has it, or if a live process of
     /// an older build holds a lock in `locks_dir`.
@@ -144,28 +154,13 @@ pub(crate) async fn wait_for_lock(path: PathBuf, shared: bool) -> io::Result<Fil
         .name("vf-file-lock".to_owned())
         .spawn(move || {
             let result = (|| {
-                if let Some(dir) = path.parent() {
-                    fs::create_dir_all(dir)?;
-                }
-                let file = OpenOptions::new()
-                    .create(true)
-                    .truncate(false)
-                    .write(true)
-                    .open(&path)?;
+                let file = open_lock_file(&path)?;
                 while !send.is_closed() {
-                    let taken = if shared {
-                        file.try_lock_shared()
-                    } else {
-                        file.try_lock()
-                    };
-                    match taken {
-                        Ok(()) => return Ok(file),
-                        Err(TryLockError::WouldBlock) => {
-                            std::thread::park_timeout(Duration::from_millis(10));
-                        }
-                        Err(TryLockError::Error(err))
-                            if err.kind() == io::ErrorKind::Interrupted => {}
-                        Err(TryLockError::Error(err)) => return Err(err),
+                    match take_lock(&file, shared) {
+                        Ok(true) => return Ok(file),
+                        Ok(false) => std::thread::park_timeout(Duration::from_millis(10)),
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                        Err(err) => return Err(err),
                     }
                 }
                 Err(io::Error::new(
@@ -178,8 +173,54 @@ pub(crate) async fn wait_for_lock(path: PathBuf, shared: bool) -> io::Result<Fil
     receive.await.map_err(io::Error::other)?
 }
 
-/// Holds the handoff lock until the returned file is dropped.
-fn handoff(locks_dir: &Path) -> io::Result<File> {
+/// Takes an OS lock on `path` without waiting. Returns `None` while another holder keeps it.
+#[cfg(test)]
+pub(crate) fn try_lock_file(path: &Path, shared: bool) -> io::Result<Option<File>> {
+    let file = open_lock_file(path)?;
+    loop {
+        match take_lock(&file, shared) {
+            Ok(taken) => return Ok(taken.then_some(file)),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn open_lock_file(path: &Path) -> io::Result<File> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+}
+
+/// Tries once to lock `file`. Returns `false` while another holder keeps it.
+fn take_lock(file: &File, shared: bool) -> io::Result<bool> {
+    let taken = if shared {
+        file.try_lock_shared()
+    } else {
+        file.try_lock()
+    };
+    match taken {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(err)) => Err(err),
+    }
+}
+
+/// The handoff lock, held until it is dropped.
+struct Handoff(File);
+
+impl Drop for Handoff {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn handoff(locks_dir: &Path) -> io::Result<Handoff> {
     fs::create_dir_all(locks_dir)?;
     let file = OpenOptions::new()
         .create(true)
@@ -187,7 +228,7 @@ fn handoff(locks_dir: &Path) -> io::Result<File> {
         .write(true)
         .open(locks_dir.join(HANDOFF))?;
     file.lock()?;
-    Ok(file)
+    Ok(Handoff(file))
 }
 
 /// Fails when a live process holds a `proc-*.lock` without the current protocol mark.
@@ -207,8 +248,11 @@ fn reject_legacy_holders(locks_dir: &Path, own: &Path) -> io::Result<()> {
             Err(err) => return Err(err),
         };
         match file.try_lock_shared() {
-            // Nobody holds it. The shared lock is released when `file` drops.
-            Ok(()) => continue,
+            // Nobody holds it.
+            Ok(()) => {
+                let _ = file.unlock();
+                continue;
+            }
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(err)) => return Err(err),
         }
@@ -274,6 +318,11 @@ mod tests {
             let refused = ProcLock::acquire(dir.path(), "current-1").err();
             assert!(refused.is_some_and(|err| err.to_string().contains("older build")));
             assert!(!dir.path().join("proc-current-1.lock").exists());
+            // The older process exits. A child forked meanwhile keeps the open file, so only an
+            // explicit unlock stands for that exit here.
+            legacy
+                .unlock()
+                .unwrap_or_else(|err| panic!("unlock: {err}"));
         }
         let first =
             ProcLock::acquire(dir.path(), "current-1").unwrap_or_else(|err| panic!("{err}"));

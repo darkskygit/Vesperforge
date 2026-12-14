@@ -27,6 +27,8 @@ use vf_harness::sandbox::{
 use vf_harness_proto::events::KernelCommand;
 use vf_harness_proto::tree::{OpId, SessionAddr};
 
+mod support;
+
 const BEARER: &str = "fictional-host-only";
 const MANIFEST: &str = r#"
 id = "charts"
@@ -654,14 +656,13 @@ fn delete_prevents_late_start_and_reaps_in_flight_peers_before_replying() {
 
 async fn check_delete() {
     use std::io::Read;
-    use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Stdio};
     use tokio::net::unix::pipe;
 
     for in_flight in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("probe");
-        fs::write(
+        support::write_executable(
             &program,
             r#"#!/bin/sh
 exec 3>"$1"
@@ -670,9 +671,8 @@ IFS= read -r frame || exit 1
 printf R >&3
 IFS= read -r frame
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+            0o700,
+        );
         #[cfg(target_os = "linux")]
         let mut launches = watch_launch(&program);
         let pipe = dir.path().join("events");

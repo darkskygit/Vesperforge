@@ -8,6 +8,8 @@ use vf_harness::sandbox::{
     DenialEvidence, RunPolicy, SandboxError, SandboxKind, SandboxMode, SandboxPolicy,
 };
 
+mod support;
+
 #[test]
 fn seatbelt_profiles_scope_writes_and_network() {
     let dir = tempfile::tempdir().unwrap();
@@ -328,7 +330,6 @@ async fn built_in_read_and_write_share_additional_roots() {
 
 #[cfg(unix)]
 mod provider {
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -421,8 +422,7 @@ esac
             let dir = tempfile::tempdir().unwrap();
             let workspace = dir.path().canonicalize().unwrap();
             let runner = workspace.join("runner");
-            std::fs::write(&runner, RUNNER).unwrap();
-            std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o700)).unwrap();
+            crate::support::write_executable(&runner, RUNNER, 0o700);
             let base = SandboxPolicy::workspace_write("/workspace");
             let mut overlay = SandboxPolicy::workspace_write("/other");
             overlay.denied_read_paths.push("/guest/blocked".into());

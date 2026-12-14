@@ -171,6 +171,8 @@ impl Teams {
                         turns: VecDeque::new(),
                         waiting: HashMap::new(),
                     }),
+                    #[cfg(test)]
+                    queued: tokio::sync::watch::Sender::new(0),
                 })
             }),
         }
@@ -193,6 +195,16 @@ impl Teams {
         }
     }
 
+    /// The number of steps that wait for a stream, so a test can wait until a request queued.
+    #[cfg(test)]
+    pub(crate) fn queued_streams(&self) -> tokio::sync::watch::Receiver<usize> {
+        self.streams
+            .as_ref()
+            .expect("a bounded stream")
+            .queued
+            .subscribe()
+    }
+
     fn lanes(&self, team: i64, lanes: usize) -> Arc<Semaphore> {
         let mut teams = lock(&self.teams);
         let state = teams.entry(team).or_default();
@@ -213,6 +225,8 @@ impl Teams {
 /// starves another.
 struct Streams {
     state: Mutex<StreamState>,
+    #[cfg(test)]
+    queued: tokio::sync::watch::Sender<usize>,
 }
 
 struct StreamState {
@@ -245,6 +259,8 @@ impl Drop for StreamPermit {
                     }
                     waiter
                 });
+                #[cfg(test)]
+                streams.count_queued(&state);
                 if next.is_none() && state.turns.is_empty() {
                     state.free += 1;
                     return;
@@ -266,6 +282,12 @@ impl Drop for StreamPermit {
 }
 
 impl Streams {
+    #[cfg(test)]
+    fn count_queued(&self, state: &StreamState) {
+        self.queued
+            .send_replace(state.waiting.values().map(VecDeque::len).sum());
+    }
+
     fn try_acquire(self: &Arc<Self>) -> Option<StreamPermit> {
         let mut state = lock(&self.state);
         (state.free > 0 && state.turns.is_empty()).then(|| {
@@ -288,6 +310,8 @@ impl Streams {
                     state.turns.push_back(team);
                 }
                 state.waiting.entry(team).or_default().push_back(tx);
+                #[cfg(test)]
+                self.count_queued(&state);
                 Some(rx)
             }
         };

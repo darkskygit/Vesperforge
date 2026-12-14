@@ -5,7 +5,6 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -17,6 +16,8 @@ use vf_harness::ext::trust::TrustStore;
 use vf_harness::ext::{Registry, ToolCtx, ToolOutput};
 use vf_harness::sandbox::{RunPolicy, SandboxKind, SandboxPolicy, default_backend};
 use vf_harness_proto::tree::SessionAddr;
+
+mod support;
 
 const BIN: &str = env!("CARGO_BIN_EXE_vesperforge-harness");
 const MANIFEST: &str = r#"
@@ -244,9 +245,9 @@ async fn js_worker_inherits_the_core_os_sandbox_and_workspace_scope() {
     let output_path = workspace.join("write-probe.txt");
     let wrapper = root.path().join("check-sandbox");
     // Check the OS policy in the same process group before replacing the wrapper with the VM.
-    fs::write(
+    support::write_executable(
         &wrapper,
-        format!(
+        &format!(
             "#!/bin/sh\nif (IFS= read -r line < {}) 2>/dev/null; then exit 41; fi\n\
              if (printf '%s' fixture > {}) 2>/dev/null; then exit 42; fi\n\
              test \"$1\" = js-worker && test -r \"$5\" && test ! -x \"$5\" || exit 43\n\
@@ -255,9 +256,8 @@ async fn js_worker_inherits_the_core_os_sandbox_and_workspace_scope() {
             shell_path(&output_path),
             shell_path(Path::new(BIN)),
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+        0o700,
+    );
 
     let trust = Arc::new(TrustStore::default());
     let mut policy = SandboxPolicy::workspace_write(workspace.to_str().unwrap());

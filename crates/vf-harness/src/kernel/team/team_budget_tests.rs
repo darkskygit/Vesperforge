@@ -613,7 +613,12 @@ async fn side_requests_charge_the_team_and_wait_for_a_stream() {
             kernel.side_request(session, 0, 0, None, call).await
         }
     });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    kernel
+        .teams()
+        .queued_streams()
+        .wait_for(|queued| *queued == 1)
+        .await
+        .unwrap();
     assert!(!waiting.is_finished(), "the request waits for the stream");
     assert_eq!(model.0.load(Ordering::SeqCst), 0);
     // A caller that holds the stream passes it and does not wait.
@@ -1020,7 +1025,12 @@ async fn a_handoff_and_the_step_after_it_share_one_stream() {
             .await
             .unwrap();
         opens["b"].send_replace(true);
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        kernel
+            .teams()
+            .queued_streams()
+            .wait_for(|queued| *queued == 1)
+            .await
+            .unwrap();
         assert!(
             !model
                 .log

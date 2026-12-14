@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::io::AsyncReadExt;
 use vf_harness::ext::breaker::{CircuitBreaker, Health};
 use vf_harness::ext::manifest::Manifest;
 use vf_harness::ext::reload::{PluginHost, PluginPreview, ReloadStage};
@@ -484,9 +485,9 @@ case "$request" in
     printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"content":"confined"}}'
     ;;
   *timeout*)
-    /bin/sleep 30 &
+    /bin/sh -c 'kill -STOP $$' 3>child-exit &
     printf '%s\n' "$!" > child-pid
-    wait
+    kill -STOP $$
     ;;
   *broken*)
     printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"content":"wrong id"}}'
@@ -614,18 +615,30 @@ async fn process_contract() {
     assert!(!workspace.path().join("probe-write").exists());
     assert!(workspace.path().join("tool-write").exists());
 
+    // The stopped child is the only writer of `child-exit`, which reads to its end once the
+    // child has exited.
+    let exit = workspace.path().join("child-exit");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&exit)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let mut exited = tokio::net::unix::pipe::OpenOptions::new()
+        .open_receiver(&exit)
+        .unwrap();
     let timeout = tool.call(json!({"mode": "timeout"}), &ctx).await;
     assert!(
         timeout.is_error && timeout.content.contains("timed out"),
         "{}",
         timeout.content
     );
-    let pid: u32 = fs::read_to_string(workspace.path().join("child-pid"))
-        .unwrap()
-        .trim()
-        .parse()
+    let pid = fs::read_to_string(workspace.path().join("child-pid")).unwrap();
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), exited.read_to_end(&mut rest))
+        .await
+        .unwrap_or_else(|_| panic!("timed-out plugin left the running child {}", pid.trim()))
         .unwrap();
-    assert_child_stopped(pid).await;
+    assert!(rest.is_empty());
 
     for _ in 0..2 {
         let error = tool.call(json!({"mode": "broken"}), &ctx).await;
@@ -726,22 +739,6 @@ async fn command_tool_writes_only_under_the_effective_workspace_policy() {
         assert_eq!(workspace.path().join("tool-write").exists(), should_write);
         assert!(!workspace.path().join("probe-write").exists());
     }
-}
-
-async fn assert_child_stopped(pid: u32) {
-    let pid = pid.to_string();
-    for _ in 0..30 {
-        let report = std::process::Command::new("/bin/ps")
-            .args(["-o", "stat=", "-p", &pid])
-            .output()
-            .unwrap();
-        let stat = String::from_utf8_lossy(&report.stdout);
-        if stat.trim().is_empty() || stat.trim_start().starts_with('Z') {
-            return;
-        }
-        tokio::task::yield_now().await;
-    }
-    panic!("timed-out plugin left a running child");
 }
 
 #[tokio::test]

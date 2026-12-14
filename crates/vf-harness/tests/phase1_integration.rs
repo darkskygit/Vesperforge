@@ -891,7 +891,8 @@ async fn a_failed_or_cancelled_trust_does_not_persist_an_entry() {
     assert!(h.registry.plugin_doc(h.workspace.path(), id).is_none());
 
     fs::write(&manifest, MANIFEST).unwrap();
-    fs::write(&worker, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+    // The worker stops itself, so the reload waits until it is cancelled.
+    fs::write(&worker, "#!/bin/sh\nkill -STOP $$\n").unwrap();
     let pending = PluginPreview::read(h.workspace.path(), &directory).unwrap();
     let op = h.op();
     let command = |name: &str| KernelCommand::Action {
