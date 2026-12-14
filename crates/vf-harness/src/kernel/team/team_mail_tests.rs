@@ -418,8 +418,8 @@ async fn send_receipt_and_delivery_are_atomic() {
     };
     let (again, changed) = db::write_tx(&mut conn, |tx| {
         let mut envs = Vec::new();
-        let again = post_in_tx(tx, ids["lead"], node, &args("ping"), &mut envs)?;
-        let changed = post_in_tx(tx, ids["lead"], node, &args("pong"), &mut envs)?;
+        let again = post_in_tx(tx, ids["lead"], node, None, &args("ping"), &mut envs)?;
+        let changed = post_in_tx(tx, ids["lead"], node, None, &args("pong"), &mut envs)?;
         assert!(envs.is_empty());
         Ok((again, changed))
     })
@@ -429,7 +429,7 @@ async fn send_receipt_and_delivery_are_atomic() {
     assert_eq!((count(&conn), seq(&conn, 1)), before);
     // A call of another session can never post as this one.
     let err = db::write_tx(&mut conn, |tx| {
-        post_in_tx(tx, ids["alice"], node, &args("ping"), &mut Vec::new())
+        post_in_tx(tx, ids["alice"], node, None, &args("ping"), &mut Vec::new())
     })
     .unwrap_err();
     assert!(

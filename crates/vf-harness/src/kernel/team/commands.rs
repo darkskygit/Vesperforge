@@ -462,6 +462,87 @@ impl SessionKernel {
     }
 }
 
+impl SessionKernel {
+    /// Retires `member` for the lead's `retire_member` call. Without `apply_first` the member's
+    /// run in this process stops first and its waiting posts are refused. With `apply_first` a
+    /// working member is never stopped: a run that has no waiting post gets a short time to end
+    /// on its own, and the call fails with what the lead can do instead.
+    pub(in crate::kernel) async fn retire_team_member_from_lead(
+        &self,
+        team: i64,
+        member: &str,
+        apply_first: bool,
+        cancel: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Ack, KernelError> {
+        let (id, uid) = self.with_db(|conn| {
+            let id = member_id(conn, team, member)?;
+            let uid: String =
+                conn.query_row("SELECT uid FROM session WHERE id = ?1", [id], |row| row.get(0))?;
+            Ok((id, uid))
+        })?;
+        let still_running = || {
+            KernelError::Busy(format!(
+                "member {member} is still running. Call wait_for to wait for its report, or call \
+                 retire_member with apply_first: false to stop and discard its run"
+            ))
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut stopped = false;
+        loop {
+            // Listen before reading the run, so an end between the read and the wait still wakes.
+            let closed = self.inner.run_closed.notified();
+            tokio::pin!(closed);
+            closed.as_mut().enable();
+            let run: Option<(i64, String)> = self.with_db(|conn| {
+                Ok(conn
+                    .query_row(
+                        &format!(
+                            "SELECT id, owner FROM run WHERE session_id = ?1 AND {LIVE}
+                             ORDER BY id DESC LIMIT 1"
+                        ),
+                        [id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?)
+            })?;
+            let Some((run, owner)) = run else {
+                break;
+            };
+            if apply_first {
+                if self.with_db(|conn| mail::waiting(conn, id))? {
+                    return Err(still_running());
+                }
+            } else if !stopped && owner == self.inner.owner {
+                let addr = SessionAddr {
+                    session: uid.clone(),
+                    branch: "main".to_owned(),
+                };
+                let envs = self.write(|tx| {
+                    let mut envs = Vec::new();
+                    mail::refuse_in_tx(tx, team, id, &addr, "the member retired", &mut envs)?;
+                    mail::stopped_in_tx(tx, team, id, &addr, run, &mut envs)?;
+                    Ok(envs)
+                })?;
+                self.emit(envs);
+                // The driver may end on its own first. Then there is nothing left to stop.
+                let _ = self.cancel_run(run);
+                stopped = true;
+            }
+            tokio::select! {
+                biased;
+                () = async {
+                    if cancel.wait_for(|stop| *stop).await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                } => return Err(KernelError::Busy("the retire_member call was cancelled".into())),
+                () = &mut closed => {}
+                () = tokio::time::sleep_until(deadline) => return Err(still_running()),
+            }
+        }
+        self.retire_team_member(team, member, apply_first).await
+    }
+}
+
 fn check_retirement(conn: &rusqlite::Connection, session: i64) -> Result<(), KernelError> {
     let allowed: bool = conn.query_row(
         "SELECT m.started_by IS NOT NULL AND NOT s.archived FROM member m

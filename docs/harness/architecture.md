@@ -644,7 +644,7 @@ fine-grained sessions take no lane, hold or stream.
 
 **Wakes.** `team.wakes` counts the runs that posts of members opened since a person last wrote to the team, and `team.budget` may set a `wakes` limit. The count moves in the transaction that opens the run, so a restart keeps it. At the limit no run opens, the posts stay `delivered` and the member's log records a `team_wake` event. A run that adopts a post from a person counts nothing and resets the count. System replies and posts adopted at a step boundary count nothing.
 
-**Members.** Only a lead calls `start_member`. The transaction of the call's receipt creates the member's session and `main` branch, its member row with the lead and the call that started it, and the brief as the member's first post. The member then wakes like any recipient and starts with the brief alone, with nothing of the lead's history. A replay of the call returns its first receipt. A member that asked something with `needs_reply` may call `wait_for(message)`: its run ends after that tool batch unless a post already waits, and adopting a reply to that message clears the wait. `history` with `message` lists the posts a session adopted and the `send` calls that went out.
+**Members.** Only a lead calls `start_member`. The transaction of the call's receipt creates the member's session and `main` branch, its member row with the lead and the call that started it, and the brief as the member's first post. The member then wakes like any recipient and starts with the brief alone, with nothing of the lead's history. A replay of the call returns its first receipt. A member that asked something with `needs_reply` may call `wait_for(message)`: its run ends after that tool batch unless a post already waits, and adopting a reply to that message clears the wait. The lead may wait the same way on the brief that `start_member` returned. When the awaited member ends its run without a reply, the waiter gets a system reply. A `send` whose `reply_to` names no post of the sender fails with the posts it still has to answer. Since its last incoming message, a team run cannot send the same post to the same target twice, and cannot send a second report without `needs_reply` to the user when no other call ran in between. A team run that already sent a post and then has two tool batches in a row of `send` calls that failed without writing a post ends as `done` unless a post waits. `history` with `message` lists the posts a session adopted and the `send` calls that went out.
 
 **Team view.** `GET /v1/teams/{team}` returns the preset, host full-access capability, archive
 state, members, waits, the main feed, member activity and file changes. The main feed shows posts
@@ -687,8 +687,11 @@ check runs when the wait is recorded, so it also handles recipients that finishe
 `StopMembers {team, targets: [{session, run, epoch}]}` cancels the selected live runs after the
 commit. A replaced run or one owned by another process is skipped with its reason. Writable
 team runs can start, list, wait for and stop background jobs in their own sandbox. Jobs are
-collected after their owning run closes. An idle member can be retired by the lead or with
-`POST /v1/teams/{team}/members/{member}/retire`. An optional `apply_first` merges the member's
+collected after their owning run closes. An idle member can be retired with
+`POST /v1/teams/{team}/members/{member}/retire`. The lead's `retire_member` call without
+`apply_first` first refuses the member's waiting posts and stops its run in this process. With
+`apply_first` it never stops a working member: it waits up to 5 s for a run with no waiting post
+to end, and otherwise fails with what the lead can do instead. An optional `apply_first` merges the member's
 patch before retirement, and a conflict leaves the member and copy in place. The ledger keeps
 the applied patch hash and affected paths, and the retirement record keeps the final diff counts
 and whether the patch was applied. Retired sessions keep their history and reject new posts.

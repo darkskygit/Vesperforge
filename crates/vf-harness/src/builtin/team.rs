@@ -314,7 +314,9 @@ impl RetireMember {
     pub(crate) fn new() -> Self {
         Self(ToolSpec {
             name: RETIRE_MEMBER.to_owned(),
-            description: "Retire an idle member by name or session id. Apply its patch first with apply_first. Its history stays available."
+            description: "Retire a member by name or session id. With apply_first its patch is applied first and \
+                a member that still works is not stopped. Without apply_first its run stops and its work \
+                is discarded. Its history stays available."
                 .to_owned(),
             parameters: json!({
                 "type": "object",
@@ -370,7 +372,8 @@ impl WaitFor {
         Self(ToolSpec {
             name: WAIT_FOR.to_owned(),
             description: "End your turn until a reply comes to `message`, a message you sent \
-                with `needs_reply`. Your next turn starts when a message reaches you."
+                with `needs_reply` or the brief `start_member` returned. Your next turn starts when \
+                a message reaches you."
                 .to_owned(),
             parameters: json!({
                 "type": "object",

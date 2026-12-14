@@ -34,13 +34,15 @@ struct Recipient {
 const NO_EXTERNAL: &str = "the team does not take posts from other teams";
 const WAKES_USED: &str = "the team used its wakes";
 
-/// Commits the post of call `call_node` in the member session `sender`. It returns the receipt
-/// of the call. A post that cannot go out returns an error receipt and writes nothing. A call
-/// that already posted returns its first receipt, and fails when its arguments changed.
+/// Commits the post of call `call_node` of run `run` in the member session `sender`. It returns
+/// the receipt of the call. A post that cannot go out returns an error receipt and writes
+/// nothing. A call that already posted returns its first receipt, and fails when its arguments
+/// changed.
 pub(in crate::kernel) fn post_in_tx(
     tx: &Transaction<'_>,
     sender: i64,
     call_node: i64,
+    run: Option<i64>,
     args: &SendArgs,
     envs: &mut Vec<Envelope>,
 ) -> Result<ToolOutput, KernelError> {
@@ -114,14 +116,115 @@ pub(in crate::kernel) fn post_in_tx(
             |row| row.get(0),
         )?;
         if !seen {
-            return Ok(ToolOutput::error(format!(
-                "there is no message {reply_to} to reply to"
-            )));
+            return Ok(ToolOutput::error(no_reply_target(tx, sender, reply_to)?));
         }
+    }
+    if let Some(run) = run
+        && let Some(refusal) = repeated_post(tx, sender, call_node, run, &args)?
+    {
+        return Ok(ToolOutput::error(refusal));
     }
 
     let message = commit_post(tx, team, Author::Call(call_node), &args, &recipients, envs)?;
     receipt(tx, message, &args.to)
+}
+
+/// Why `reply_to` names no post of `sender`, with the recent posts it received and which of them
+/// still wait for its reply, so the model can pick a real one or stop.
+fn no_reply_target(tx: &Transaction<'_>, sender: i64, reply_to: i64) -> Result<String, KernelError> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT m.id, (m.needs_reply OR m.sender_scope = 'brief') AND NOT EXISTS (
+             SELECT 1 FROM message r JOIN node rn ON rn.id = r.source_node
+             WHERE r.reply_to = m.id AND rn.session_id = ?1)
+         FROM delivery d JOIN message m ON m.id = d.message_id
+         WHERE d.recipient = ?1 AND d.status <> 'refused' ORDER BY m.id DESC LIMIT 8",
+    )?;
+    let mut recent = stmt
+        .query_map([sender], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    recent.reverse();
+    let list = |ids: Vec<i64>| ids.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(", ");
+    let awaiting: Vec<i64> = recent.iter().filter(|(_, open)| *open).map(|(id, _)| *id).collect();
+    let head = format!("there is no message {reply_to} to reply to");
+    if !awaiting.is_empty() {
+        let all = list(recent.iter().map(|(id, _)| *id).collect());
+        return Ok(format!(
+            "{head}. Messages awaiting your reply: {}. Recent received messages: {all}",
+            list(awaiting)
+        ));
+    }
+    let mut replied = tx.prepare_cached(
+        "SELECT DISTINCT r.reply_to FROM message r JOIN node rn ON rn.id = r.source_node
+         JOIN delivery d ON d.message_id = r.reply_to AND d.recipient = ?1
+         WHERE rn.session_id = ?1 ORDER BY r.reply_to DESC LIMIT 8",
+    )?;
+    let mut replied = replied
+        .query_map([sender], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    replied.reverse();
+    let replied = if replied.is_empty() {
+        String::new()
+    } else {
+        format!(" (already replied to: {})", list(replied))
+    };
+    Ok(format!(
+        "{head}. You have no unanswered messages{replied}. Do not call send again. \
+         Reply with no tool calls to end your turn"
+    ))
+}
+
+/// Why run `run` may not post `args` again: it already sent the same post to the same target
+/// since its last incoming message, or it already reported to the user and did no other work
+/// since. `None` lets the post go out.
+fn repeated_post(
+    tx: &Transaction<'_>,
+    sender: i64,
+    call_node: i64,
+    run: i64,
+    args: &SendArgs,
+) -> Result<Option<String>, KernelError> {
+    let inbound: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(id), 0) FROM node
+         WHERE session_id = ?1 AND id < ?2 AND kind IN ('user', 'inject')",
+        params![sender, call_node],
+        |row| row.get(0),
+    )?;
+    let prev: Option<(i64, i64, String, Option<i64>, bool)> = tx
+        .query_row(
+            "SELECT m.id, m.source_node, m.body, m.reply_to, m.needs_reply FROM message m
+             JOIN node n ON n.id = m.source_node JOIN exec e ON e.call_node_id = m.source_node
+             WHERE m.sender_scope = ?1 AND n.session_id = ?2 AND m.source_node > ?3
+               AND m.source_node < ?4 AND e.run_id = ?5 AND e.state = 'done' AND m.target = ?6
+             ORDER BY m.id DESC LIMIT 1",
+            params![CALL_SCOPE, sender, inbound, call_node, run, args.to],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )
+        .optional()?;
+    let Some((prev, source, body, reply_to, needs_reply)) = prev else {
+        return Ok(None);
+    };
+    if body.trim() == args.body.trim() && reply_to == args.reply_to {
+        return Ok(Some(format!(
+            "message #{prev} with the same text was already delivered in this turn. \
+             Do not send it again. Reply with no tool calls to end your turn"
+        )));
+    }
+    if args.to != "user" || args.needs_reply || needs_reply {
+        return Ok(None);
+    }
+    let worked: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM node n JOIN exec e ON e.call_node_id = n.id
+         WHERE n.session_id = ?1 AND n.id > ?2 AND n.id < ?3 AND n.kind = 'tool_call'
+           AND e.state = 'done' AND COALESCE(json_extract(n.meta_json, '$.tool'), '') <> ?4)",
+        params![sender, source, call_node, crate::builtin::team::SEND],
+        |row| row.get(0),
+    )?;
+    Ok((!worked).then(|| {
+        format!(
+            "message #{prev} was already delivered to user in this turn and no new work ran \
+             since. Do not resend it. Reply with no tool calls to end your turn"
+        )
+    }))
 }
 
 /// Who wrote a post: a call of a member, or a person with the idempotency key of the command.
@@ -475,8 +578,8 @@ pub(in crate::kernel) fn wait_in_tx(
     };
     let post: Option<(String, bool)> = tx
         .query_row(
-            "SELECT m.target, m.needs_reply FROM message m JOIN node n ON n.id = m.source_node
-             WHERE m.id = ?1 AND n.session_id = ?2",
+            "SELECT m.target, m.needs_reply OR m.sender_scope = 'brief' FROM message m
+             JOIN node n ON n.id = m.source_node WHERE m.id = ?1 AND n.session_id = ?2",
             params![message, session],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -970,7 +1073,8 @@ pub(super) fn acknowledge_closed_recipients(
          LEFT JOIN run r ON r.id = (SELECT x.id FROM run x WHERE x.session_id = recipient.session_id
              ORDER BY x.id DESC LIMIT 1)
          WHERE (?1 IS NULL OR waiter.session_id = ?1) AND (?2 IS NULL OR recipient.session_id = ?2)
-           AND waiter.status = 'active' AND NOT ws.archived AND request.needs_reply
+           AND waiter.status = 'active' AND NOT ws.archived
+           AND (request.needs_reply OR request.sender_scope = 'brief')
            AND (recipient.status = 'exited' OR (r.status IN ('done', 'failed', 'aborted')
                 AND d.status = 'picked_up' AND d.adopted_node <= r.tail_node_id))
            AND NOT EXISTS (SELECT 1 FROM run WHERE session_id = recipient.session_id

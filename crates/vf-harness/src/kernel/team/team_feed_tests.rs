@@ -79,7 +79,7 @@ fn post(conn: &mut Connection, sender: i64, call: i64, to: &str, body: &str) -> 
         details: Default::default(),
     };
     let out = db::write_tx(conn, |tx| {
-        post_in_tx(tx, sender, call, &args, &mut Vec::new())
+        post_in_tx(tx, sender, call, None, &args, &mut Vec::new())
     })
     .unwrap();
     assert!(!out.is_error, "{}", out.content);
@@ -438,6 +438,7 @@ async fn team_snapshot_projects_handoffs_changes_external_leads_and_wait_events(
             tx,
             member,
             ask_call,
+            None,
             &SendArgs {
                 to: "lead".to_owned(),
                 body: "need review".to_owned(),

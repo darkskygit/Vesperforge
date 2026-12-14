@@ -532,6 +532,8 @@ struct Inner {
     model: Arc<dyn Model>,
     bus: broadcast::Sender<BusEvent>,
     live: Mutex<HashMap<i64, watch::Sender<bool>>>,
+    /// Wakes the tasks that wait for a run of this process to leave `live` with its end stored.
+    run_closed: tokio::sync::Notify,
     approvals: Mutex<HashMap<i64, oneshot::Sender<ApprovalDecision>>>,
     /// Waiting `ask_user` calls by call node. Each receives the result its call commits.
     questions: Mutex<HashMap<i64, oneshot::Sender<String>>>,
@@ -955,6 +957,7 @@ impl SessionKernel {
                 model: cfg.model,
                 bus,
                 live: Mutex::new(HashMap::new()),
+                run_closed: tokio::sync::Notify::new(),
                 approvals: Mutex::new(HashMap::new()),
                 questions: Mutex::new(HashMap::new()),
                 session_approvals: Mutex::new(HashMap::new()),

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use writers::{WriterBatch, WriterTurn};
 
-use rusqlite::{Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
@@ -309,6 +309,7 @@ async fn finish_drive(
         kernel.member_idle(addr, start, stats);
         kernel.wake_team(start.session_id);
     }
+    kernel.inner.run_closed.notify_waiters();
     // A listener that sees the run end may act on the team at once, so the end is broadcast
     // only after the run left the live set and woke its team.
     kernel.emit(closed_envs);
@@ -647,6 +648,9 @@ async fn step_loop(
     let mut estimate = 0_u64;
     // Only the root run hands off. A subtask works on its own branch inside the parent's turn.
     let mut handoffs = principal.is_root().then(Handoffs::default);
+    // A team run that already reported since its last incoming message and then only fails to
+    // send again ends instead of looping. The marks reset when a new message comes.
+    let (mut inbound, mut reported, mut failed_sends) = (0_i64, false, 0_u8);
     let mut snap = kernel.confine(
         start,
         kernel
@@ -954,6 +958,11 @@ async fn step_loop(
                     .filter(|(_, _, name)| name == WAIT_FOR)
                     .map(|(call_node, _, _)| *call_node)
                     .collect();
+                let outcomes = if root_main && kernel.is_member(start.session_id)? {
+                    Some(kernel.send_outcomes(start.session_id, &batch)?)
+                } else {
+                    None
+                };
                 if snap.hooks(HookPoint::AfterTools).next().is_some() {
                     let results = kernel.batch_results(addr, start, batch)?;
                     tokio::select! {
@@ -968,6 +977,24 @@ async fn step_loop(
                         .finish_if_idle(addr, start, None, principal.is_root())?
                 {
                     return Ok(End::Done(claim, envs));
+                }
+                if let Some((last, sent, failed, other)) = outcomes {
+                    if last != inbound {
+                        (inbound, reported, failed_sends) = (last, false, 0);
+                    }
+                    if sent || other {
+                        failed_sends = 0;
+                    } else if failed {
+                        failed_sends = failed_sends.saturating_add(1);
+                    }
+                    reported |= sent;
+                    if reported
+                        && failed_sends >= 2
+                        && let IdleFinish::Done(claim, envs) =
+                            kernel.finish_if_idle(addr, start, None, true)?
+                    {
+                        return Ok(End::Done(claim, envs));
+                    }
                 }
             }
             CheckedDirective::Park => {
@@ -1741,7 +1768,10 @@ async fn run_tool(
         } else {
             let team = kernel.with_db(|conn| team::member_for(conn, start.session_id))?
                 .ok_or_else(|| KernelError::Invalid("lead has no team".into()))?;
-            match kernel.retire_team_member(team, &args.member, args.apply_first).await {
+            let retired = kernel
+                .retire_team_member_from_lead(team, &args.member, args.apply_first, &mut cancel)
+                .await;
+            match retired {
                 Ok(ack) => ToolOutput::ok(ack.result.unwrap_or_default().to_string()),
                 Err(err) => ToolOutput::error(err.to_string()),
             }
@@ -2584,6 +2614,39 @@ impl SessionKernel {
         })
     }
 
+    /// What a finished batch of `session` did: the last message it took in, whether a `send`
+    /// went out, whether a `send` failed without writing a post and whether any other call ran.
+    fn send_outcomes(
+        &self,
+        session: i64,
+        batch: &[(i64, String, String)],
+    ) -> Result<(i64, bool, bool, bool), KernelError> {
+        self.with_db(|conn| {
+            let inbound = conn.query_row(
+                "SELECT COALESCE(MAX(id), 0) FROM node WHERE session_id = ?1 AND kind IN ('user', 'inject')",
+                [session],
+                |row| row.get(0),
+            )?;
+            // A refused `send` still records its post. Only a `send` that wrote nothing failed.
+            let mut stmt = conn.prepare_cached(
+                "SELECT e.state, EXISTS (SELECT 1 FROM message WHERE sender_scope = 'call'
+                     AND op = CAST(e.call_node_id AS TEXT))
+                 FROM exec e WHERE e.call_node_id = ?1",
+            )?;
+            let (mut sent, mut failed, mut other) = (false, false, false);
+            for (call, _, name) in batch {
+                let state: Option<(String, bool)> =
+                    stmt.query_row([call], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+                match (name == SEND, state) {
+                    (true, Some((state, _))) if state == "done" => sent = true,
+                    (true, Some((_, false)) | None) => failed = true,
+                    _ => other = true,
+                }
+            }
+            Ok((inbound, sent, failed, other))
+        })
+    }
+
     /// Adopts the posts that wait for the session of a team run into it.
     fn adopt_posts(&self, addr: &SessionAddr, start: &RunStart) -> Result<Vec<i64>, KernelError> {
         if !self.with_db(|conn| team::mail::waiting(conn, start.session_id))? {
@@ -3287,7 +3350,7 @@ impl SessionKernel {
                     out
                 }
                 Outcome::Commit(KernelCall::Send(args), ..) => {
-                    committed = team::mail::post_in_tx(tx, start.session_id, call_node, args, &mut envs)?;
+                    committed = team::mail::post_in_tx(tx, start.session_id, call_node, Some(start.run_id), args, &mut envs)?;
                     &committed
                 }
                 Outcome::Commit(KernelCall::StartMember(args), _, _, prepared) => {

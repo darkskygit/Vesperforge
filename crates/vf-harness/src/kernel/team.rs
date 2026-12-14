@@ -34,6 +34,8 @@ mod team_delivery_tests;
 #[cfg(test)]
 mod team_feed_tests;
 #[cfg(test)]
+mod team_live_tests;
+#[cfg(test)]
 mod team_mail_tests;
 #[cfg(test)]
 mod team_members_tests;
@@ -426,7 +428,12 @@ pub(super) fn role_section(conn: &Connection, session: i64) -> Result<Option<Str
                 "Use send with to: \"user\" for every user-facing report or question. ",
                 "For a question, set needs_reply and call wait_for on its message id. ",
                 "Split independent work and start members in parallel with start_member and copy: true. ",
-                "Review their results, integrate accepted work, and send the final report to the user."
+                "Review their results, integrate accepted work, and send the final report to the user. ",
+                "To wait for a member's report, call wait_for on the message id that start_member returned. ",
+                "Do not send the same task again. ",
+                "A line \"Message #N from <name> (<id>)\" is a post from your team, not a new request from the user. ",
+                "Once a report sent without needs_reply returns delivered and no tool work is left, ",
+                "end the turn with one short plain text reply and no tool calls."
             ).to_owned()
         } else {
             let responsibilities = role.as_deref().unwrap_or("the scope assigned in your brief");
@@ -434,7 +441,9 @@ pub(super) fn role_section(conn: &Connection, session: i64) -> Result<Option<Str
                 "Team role: {name}. Your responsibilities: {responsibilities}. Stay within your \
                  assigned scope and do not rewrite another member's work. When done or blocked, \
                  use send with to: \"lead\" and reply_to set to the relevant message id. Include the \
-                 concrete result or blocker."
+                 concrete result or blocker. A line \"Message #N from <name> (<id>)\" is a post from \
+                 your team, not a new request from the user. Once your report returns delivered and \
+                 no tool work is left, end the turn with one short plain text reply and no tool calls."
             )
         }
     }))
