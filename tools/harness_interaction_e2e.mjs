@@ -350,6 +350,11 @@ async function main() {
       const step = () => { if (--left <= 0) done(true); else requestAnimationFrame(step); };
       requestAnimationFrame(step);
     })`);
+    const key = async (keyName, code, vk) => {
+      await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: keyName, code, windowsVirtualKeyCode: vk });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: keyName, code, windowsVirtualKeyCode: vk });
+      await waitFrames();
+    };
     const waitIdleFrames = async label => {
       await until(`${label} settled`, async () => {
         const before = await evaluate("vfObserved.frame && vfObserved.frame.next_timer_ms == null ? vfObserved.renders : -1");
@@ -368,7 +373,7 @@ async function main() {
     const hasText = async needle => (await texts()).some(t => t.includes(needle));
     const move = async (x, y) => cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
     const center = r => [r.rect.x + r.rect.w / 2, r.rect.y + r.rect.h / 2];
-    const click = async (action, payload) => {
+    const click = async (action, payload, overlapsComposer = false) => {
       // Waits until the control holds still for two frames, so a click never lands where the
       // control was before a layout change.
       const region = await until(`settled ${action}`, async () => {
@@ -380,8 +385,19 @@ async function main() {
       }, 5000);
       const [x, y] = center(region);
       await move(x, y);
-      const top = await evaluate(`(() => { const e = document.elementFromPoint(${x}, ${y}); return e ? (e.id || e.tagName) : null; })()`);
-      if (top !== "vf-layer-content") log(`NOTE ${action} at ${x},${y} is covered by ${top}`);
+      const dom = await evaluate(`(() => {
+        const e = document.elementFromPoint(${x}, ${y});
+        const r = document.getElementById("vf-composer").getBoundingClientRect();
+        return { top: e ? (e.id || e.tagName) : null,
+          overlaps: ${x} >= r.left && ${x} < r.right && ${y} >= r.top && ${y} < r.bottom };
+      })()`);
+      if (overlapsComposer) {
+        assert(dom.overlaps, `${action} ${payload ?? ""} must overlap the composer at ${x},${y}`);
+        assert.equal(dom.top, "vf-layer-content", `${action} ${payload ?? ""} DOM hit at ${x},${y}`);
+        log(`PASS ${action} ${payload ?? ""} hits vf-layer-content inside the composer`);
+      } else if (dom.top !== "vf-layer-content") {
+        log(`NOTE ${action} at ${x},${y} is covered by ${dom.top}`);
+      }
       const topHit = await evaluate(`(vfObserved.frame?.scene.hit_regions ?? []).findLast(h => ${x} >= h.rect.x && ${x} <= h.rect.x + h.rect.w && ${y} >= h.rect.y && ${y} <= h.rect.y + h.rect.h)?.action ?? null`);
       if (topHit !== action) log(`NOTE ${action} at ${x},${y} is under hit ${topHit}`);
       await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, x, y });
@@ -590,27 +606,75 @@ async function main() {
     await installTrace();
     const attachTrace = await intentsAfter(() => click("composer:attach"));
     check(attachTrace.includes("pick_attachments"), "+ opens the file picker");
+    const replaceDraft = async text => {
+      await evaluate('(() => { const c = document.getElementById("vf-composer"); c.focus(); c.select(); })()');
+      if (text) {
+        await cdp.send("Input.insertText", { text });
+      } else {
+        await key("Backspace", "Backspace", 8);
+      }
+      await until("draft rendered", () => evaluate(`vfObserved.frame?.composer_text === ${JSON.stringify(text)}`));
+    };
+    const draft = Array.from({ length: 9 }, (_, i) => `Draft line ${i + 1}`).join("\n");
+    await replaceDraft(draft);
+    check(await evaluate('document.getElementById("vf-composer").getBoundingClientRect().height > 120'),
+      "the draft grows the native textarea to multiple lines");
+    const codeBranch = `/v1/sessions/${codeSession.session}/branches/${codeSession.branch}`;
+    await click("composer:perm_menu");
+    await shot("permission-menu");
+    await click("composer:set_permission", "ask", true);
+    await until("permission switched", async () => (await api(codeBranch)).permissions?.mode === "ask");
+    check(!(await hit("composer:set_permission", "ask")), "clicking Ask saves the permission and closes the menu");
+    await click("composer:perm_menu");
+    await click("composer:set_permission", "full-access", true);
+    await until("permission restored", async () => (await api(codeBranch)).permissions?.mode === "full-access");
     await click("composer:model_menu");
     check(Boolean(await hit("composer:select_model", "mock-1")) && Boolean(await hit("composer:select_effort", "high")),
       "model menu lists the model and its efforts");
     await shot("model-menu");
-    const pick = await intentsAfter(() => click("composer:select_effort", "high"));
+    const pick = await intentsAfter(() => click("composer:select_effort", "high", true));
     check(pick.includes("select_model"), "picking an effort sends the selection");
     await until("effort switched", async () => (await texts()).some(t => t === "high"), 5000).catch(() => null);
     check((await texts()).some(t => t === "high"), "deck shows the picked effort");
     check(!(await hit("composer:select_effort", "low")), "the model menu closes after a pick");
-    await click("composer:perm_menu");
-    check(Boolean(await hit("composer:permission_current")), "permission menu opens with the current mode");
-    await shot("permission-menu");
-    await click("composer:permission_current");
-    check(!(await hit("composer:permission_current")), "permission menu closes");
     await click("composer:usage_menu");
     check(Boolean(await hit("composer:set_handoff", "80")), "context ruler opens its popover");
     await shot("context-popover");
-    await click("composer:set_handoff", "80");
+    await click("composer:set_handoff", "80", true);
+    await until("context preset saved", async () => (await api(codeBranch)).context?.ratio === 80);
     check(Boolean(await hit("composer:set_handoff", "80")), "picking a hand off point keeps the popover open while the line moves");
     await click("composer:usage_menu");
     check(!(await hit("composer:set_handoff", "80")), "the ruler closes its popover");
+    await replaceDraft("/");
+    const slashPopover = await until("slash completion above the composer", () => hit("composer:slash_menu"));
+    check(await evaluate(`(() => {
+      const composer = document.getElementById("vf-composer");
+      return ${slashPopover.rect.y + slashPopover.rect.h} <= composer.getBoundingClientRect().top &&
+        composer.style.pointerEvents === "auto";
+    })()`), "slash completion above the composer keeps textarea pointer input");
+    // A short viewport forces the unfiltered slash list down over the composer.
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 424, deviceScaleFactor: 2, mobile: false });
+    await until("slash completion in the short viewport", () => evaluate(
+      'vfObserved.frame?.scene.height === 424 && document.getElementById("vf-composer").style.pointerEvents === "none"'));
+    check(Boolean(await hit("composer:run_slash", "/btw")), "slash completion stays open after resizing");
+    check(await evaluate('document.activeElement?.id === "vf-composer"'), "slash completion keeps the composer focused");
+    await cdp.send("Input.imeSetComposition", { text: "b", selectionStart: 1, selectionEnd: 1 });
+    await until("composing slash query", () => evaluate(`document.activeElement?.id === "vf-composer" &&
+      document.activeElement.value === "/b" && vfTrace.some(([type]) => type === "composer_composition")`));
+    await cdp.send("Input.insertText", { text: "b" });
+    await until("committed slash query", () => evaluate(`vfObserved.frame?.composer_text === "/b" &&
+      document.activeElement?.id === "vf-composer"`));
+    check(Boolean(await hit("composer:run_slash", "/btw")) && !(await hit("composer:run_slash", "/tree")),
+      "IME input filters slash completion without leaving the composer");
+    await key("Backspace", "Backspace", 8);
+    await until("unfiltered slash completion", () => hit("composer:run_slash", "/tree"));
+    await shot("slash-completion-over-composer");
+    await click("composer:run_slash", "/btw", true);
+    check(await evaluate(`document.activeElement?.id === "vf-composer" &&
+      document.activeElement.value === "/btw " && getComputedStyle(document.activeElement).pointerEvents === "auto"`),
+      "clicking slash completion inserts the command and restores composer pointer input");
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
+    await replaceDraft("");
     const railBefore = Boolean(await hit("sessions:new"));
     await click("topbar:sidebar");
     const railAfter = Boolean(await hit("sessions:new"));
@@ -650,11 +714,6 @@ async function main() {
     await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
     await until("palette closed", async () => !(await hit("palette:close")), 3000).catch(() => null);
     check(!(await hit("palette:close")), "Escape closes the palette");
-    const key = async (keyName, code, vk) => {
-      await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: keyName, code, windowsVirtualKeyCode: vk });
-      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: keyName, code, windowsVirtualKeyCode: vk });
-      await evaluate("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))");
-    };
     const clickAt = async (x, y) => {
       await move(x, y);
       await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, x, y });

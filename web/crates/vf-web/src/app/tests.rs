@@ -1971,6 +1971,146 @@ fn phase_two_app() -> VfWebApp {
 }
 
 #[test]
+fn the_run_spinner_requests_frames_only_while_running() {
+    use vf_harness_proto::events::ServerEvent;
+    let mut app = phase_two_app();
+    let event = |seq, phase| ServerEventEnvelope {
+        seq,
+        event: ServerEvent::RunState {
+            session_uid: "s2".to_owned(),
+            branch_id: "main".to_owned(),
+            run_id: 7,
+            epoch: 1,
+            phase,
+            resume_turn_key: None,
+        },
+    };
+    assert_eq!(app.compute_next_timer_ms(), None);
+    app.ingest_server_event(event(10, RunPhase::Running));
+    assert_eq!(app.compute_next_timer_ms(), Some(16));
+    app.reduced_motion = true;
+    assert_eq!(app.compute_next_timer_ms(), None);
+    app.reduced_motion = false;
+    app.ingest_server_event(event(11, RunPhase::Parked));
+    assert_eq!(app.compute_next_timer_ms(), None);
+    app.ingest_server_event(event(12, RunPhase::Running));
+    assert_eq!(app.compute_next_timer_ms(), Some(16));
+    app.ingest_server_event(event(13, RunPhase::Done));
+    assert_eq!(app.compute_next_timer_ms(), None);
+}
+
+#[test]
+fn prefill_counts_require_positive_reported_total_and_completed_tokens() {
+    use vf_gpui::scene::DrawCommand;
+    use vf_harness_proto::events::{RunProgressStage, ServerEvent};
+
+    let mut app = phase_two_app();
+    app.ingest_server_event(ServerEventEnvelope {
+        seq: 10,
+        event: ServerEvent::RunState {
+            session_uid: "s2".to_owned(),
+            branch_id: "main".to_owned(),
+            run_id: 7,
+            epoch: 1,
+            phase: RunPhase::Running,
+            resume_turn_key: None,
+        },
+    });
+    for (progress, shown) in [
+        (None, None),
+        (Some((None, Some(140_000))), None),
+        (Some((Some(0), Some(0))), None),
+        (Some((Some(200), Some(400))), Some(("200", "of 400"))),
+        (Some((Some(64_000), Some(140_000))), Some(("64k", "of 140k"))),
+    ] {
+        app.state.active_runs.get_mut("main").unwrap().progress =
+            progress.map(|(completed, total)| crate::state::RunProgressState {
+                stage: RunProgressStage::Prefilling,
+                completed,
+                total,
+                percent: None,
+                detail: None,
+            });
+        let frame = app.render_frame(1440.0, 900.0, 1.0);
+        let text = |label: &str| frame.scene.commands.iter().any(|cmd| {
+            matches!(cmd, DrawCommand::Text { text, .. } if text == label)
+        });
+        assert!(text("Prefilling"));
+        assert!(!text("0k") && !text("of 0k"), "{progress:?}");
+        for (completed, total) in [("200", "of 400"), ("64k", "of 140k")] {
+            let expected = shown == Some((completed, total));
+            assert_eq!(text(completed), expected, "{progress:?}");
+            assert_eq!(text(total), expected, "{progress:?}");
+        }
+    }
+}
+
+#[test]
+fn usage_counts_cache_reads_and_writes_in_the_prompt_total() {
+    use vf_harness_proto::events::ServerEvent;
+    let mut app = phase_two_app();
+    for (seq, input, cached, written, percent, prefill) in [
+        (10, Some(1000), Some(9000), None, Some(90), Some(10.0)),
+        (11, Some(1000), Some(3000), Some(2000), Some(50), Some(6.0)),
+        (12, Some(0), Some(9000), None, Some(100), Some(9.0)),
+        (13, Some(0), Some(0), None, None, None),
+        (14, None, None, None, None, None),
+    ] {
+        app.ingest_server_event(ServerEventEnvelope {
+            seq,
+            event: ServerEvent::UsageUpdated {
+                session_uid: "s2".to_owned(),
+                branch_id: "main".to_owned(),
+                used: 0,
+                size: None,
+                input_tokens: input,
+                output_tokens: None,
+                cache_read_tokens: cached,
+                cache_write_tokens: written,
+            },
+        });
+        assert_eq!(app.telemetry.kv_percent, percent);
+        assert_eq!(app.telemetry.prefill_k, prefill);
+        assert_eq!(crate::deck_vm::build_context_popover(&app, 0.0, false).kv, percent.zip(cached));
+    }
+}
+
+#[test]
+fn a_disabled_cache_probe_hides_kv_even_when_usage_has_counts() {
+    use crate::state::{CacheProbeStatus, ContextProbeFence, ContextProbeResult, PathUsage};
+    let mut app = phase_two_app();
+    app.state.usage_detail = Some(PathUsage {
+        used: 1000,
+        size: Some(8000),
+        window_source: None,
+        input_tokens: Some(1000),
+        output_tokens: None,
+        cache_read_tokens: Some(0),
+        cache_write_tokens: None,
+    });
+    app.state.context_probe = Some((
+        ContextProbeFence {
+            session_uid: "s2".to_owned(),
+            branch_id: "main".to_owned(),
+            head_node_id: Some(3),
+            branch_rev: 4,
+            model: None,
+        },
+        ContextProbeResult {
+            status: CacheProbeStatus::Disabled,
+            input_tokens: None,
+            reusable_tokens: None,
+            head_node_id: Some(3),
+            branch_rev: 4,
+            model: None,
+        },
+    ));
+    assert_eq!(crate::deck_vm::build_context_popover(&app, 0.0, false).kv, None);
+    app.state.context_probe.as_mut().unwrap().1.status = CacheProbeStatus::Unknown;
+    assert_eq!(crate::deck_vm::build_context_popover(&app, 0.0, false).kv, Some((0, 0)));
+}
+
+#[test]
 fn session_list_freezes_hover_order() {
     use crate::state::SessionSummary;
     use vf_gpui::scene::DrawCommand;

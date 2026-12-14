@@ -436,7 +436,7 @@ pub const DEMO_SCENES: &[&str] = &[
     "pause-out-of-view", "peek-running", "perm-menu-plan", "perm-menu-rules",
     "plan-card-collapse-mid", "plan-card-long", "plan-card-no-steps", "plan-card-pending",
     "plan-card-superseded", "plan-row-done", "plan-row-live", "plan-row-open",
-    "prompt-with-mentions", "rail-menu-export", "rail-worktree-row", "revert-irreversible-dialog",
+    "prefill-unreported", "prompt-with-mentions", "rail-menu-export", "rail-worktree-row", "revert-irreversible-dialog",
     "rewind-dialog-default", "rewind-dialog-files-only", "rewind-dialog-untracked",
     "rewind-no-files-toast", "slash-with-skills", "step-blocked-in-plan", "step-durations",
     "step-rule-marker", "sticky-plan-progress", "stream-thumbs", "team",
@@ -833,6 +833,14 @@ pub fn load_demo(name: &str, mode: ThemeMode) -> DemoOverride {
         },
         "deck-running-typing" => DemoOverride { draft: Some(typing()), ..base(mode) },
         "deck-running-empty" => base(mode),
+        "prefill-unreported" => DemoOverride {
+            pulse: Some(PulseState::Prefilling {
+                progress: None,
+                kv_percent: Some(90),
+                elapsed_s: 1.2,
+            }),
+            ..base(mode)
+        },
         "rewind-no-files-toast" => DemoOverride {
             pulse: None,
             draft: Some(BranchDraft {

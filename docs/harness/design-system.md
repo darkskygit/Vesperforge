@@ -830,6 +830,8 @@ For a container, SSH or VM backend, `runner_crashed` means the provider could no
 | `z` | Rewind to before the focused prompt, roll back files to before the focused step, or in `Changes` revert the focused hunk or file | No |
 | `r` | Toggle Raw on the focused tool card | Yes, host owned |
 
+The Deck menus and completion popovers take pointer input where they cover the composer. While completion is open, the composer keeps keyboard focus and accepts text and IME input.
+
 Plugin bindings that collide with a reserved key are dropped at load with a `keybinding_conflict` diagnostic naming both sources.
 
 ## 12. Surface index

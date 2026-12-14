@@ -18,8 +18,7 @@ pub enum PulseState {
         elapsed_s: f32,
     },
     Prefilling {
-        completed_k: f32,
-        total_k: f32,
+        progress: Option<(u64, u64)>,
         kv_percent: Option<u8>,
         elapsed_s: f32,
     },
@@ -171,26 +170,22 @@ pub fn render_pulse_bar(
             scene.fill_rect(Rect::new(rect.x, rect.bottom() - 2.0, prog_w, 2.0), pal.accent, 1.0);
         }
         PulseState::Prefilling {
-            completed_k,
-            total_k,
+            progress,
             kv_percent,
             elapsed_s,
         } => {
-            let frac = if *total_k > 0.0 {
-                (completed_k / total_k).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
+            let frac = progress.map_or(0.0, |(completed, total)| (completed as f32 / total as f32).clamp(0.0, 1.0));
             let tx = row.alloc_left(STAGE_TRACK_W, None);
             draw_stage_track(scene, pal, tx, cy, 1, frac * 100.0);
             row.left_text(scene, measurer, "Prefilling", pal.fg1, 12.0, ui_tm.line_height, false, FontWeight::Medium, None);
-            let cur_s = format!("{completed_k:.0}k");
-            row.left_text(scene, measurer, &cur_s, pal.fg1, 13.0, mono_tm.line_height, true, FontWeight::Semibold, None);
-            let of_s = format!("of {total_k:.0}k");
-            row.left_text(scene, measurer, &of_s, pal.fg3, 12.0, mono_tm.line_height, false, FontWeight::Regular, Some(4.0));
+            if let Some((completed, total)) = progress {
+                let cur_s = crate::composer::format_tokens(*completed);
+                row.left_text(scene, measurer, &cur_s, pal.fg1, 13.0, mono_tm.line_height, true, FontWeight::Semibold, None);
+                let of_s = format!("of {}", crate::composer::format_tokens(*total));
+                row.left_text(scene, measurer, &of_s, pal.fg3, 12.0, mono_tm.line_height, false, FontWeight::Regular, Some(4.0));
+                scene.fill_rect(Rect::new(rect.x, rect.bottom() - 2.0, rect.w * frac, 2.0), pal.accent, 1.0);
+            }
             draw_right_kv_elapsed(scene, pal, measurer, rx, cy, *kv_percent, None, *elapsed_s);
-            let prog_w = (rect.w * frac).clamp(0.0, rect.w);
-            scene.fill_rect(Rect::new(rect.x, rect.bottom() - 2.0, prog_w, 2.0), pal.accent, 1.0);
         }
         PulseState::Decoding {
             tok_s,

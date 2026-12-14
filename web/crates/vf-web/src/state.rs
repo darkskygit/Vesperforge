@@ -566,6 +566,13 @@ pub struct PathUsage {
     pub cache_write_tokens: Option<u64>,
 }
 
+/// Prompt usage includes uncached input and both cache counts.
+pub(crate) fn prompt_token_total(input: Option<u64>, read: Option<u64>, write: Option<u64>) -> u64 {
+    input.unwrap_or(0)
+        .saturating_add(read.unwrap_or(0))
+        .saturating_add(write.unwrap_or(0))
+}
+
 /// Run ids kept after a terminal state so a late delta cannot revive the run.
 const TERMINAL_RUNS_KEPT: usize = 64;
 

@@ -1332,6 +1332,7 @@ const InputAnchorPool = {
       this.place(textarea, anchor);
       this.composerParked = false;
       this.composerBlurPending = false;
+      textarea.style.pointerEvents = anchor.inert ? "none" : "auto";
       textarea.style.color = frame.composer_theme.foreground;
       textarea.style.fontFamily = frame.composer_theme.font_sans;
       textarea.style.fontSize = `${frame.composer_theme.font_size_px}px`;
@@ -1356,6 +1357,7 @@ const InputAnchorPool = {
       }
       return;
     }
+    textarea.style.pointerEvents = "";
     this.park(textarea);
     this.composerParked = true;
     if (document.activeElement === textarea) {
@@ -3065,7 +3067,13 @@ function wireDomListeners() {
   canvas.addEventListener("pointerdown", (ev) => {
     // Capture keeps a text selection drag on the canvas when the pointer crosses an input,
     // a plugin frame or the window edge.
-    if (ev.button === 0) canvas.setPointerCapture(ev.pointerId);
+    if (ev.button === 0) {
+      canvas.setPointerCapture(ev.pointerId);
+      // A press on a canvas popover keeps the resident composer focused.
+      if (document.activeElement === textarea && textarea.style.pointerEvents === "none") {
+        ev.preventDefault();
+      }
+    }
     dispatchAndExecute({ type: "pointer_down", ...pointerFields(ev), button: ev.button, clicks: clickCount(ev) });
   });
   window.addEventListener("pointerup", (ev) => {

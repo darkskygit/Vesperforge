@@ -507,6 +507,10 @@ pub fn render_workbench_frame(
     let draft_text = app.composer.draft_for(session_uid, &branch_id).text;
     let project_cmds: Vec<ProjectSlashCommand> = app.composer.project_commands.clone();
     let mut active_deck_rect: Option<Rect> = None;
+    let mut composer_pointer_inert = overlay_obscuring
+        || app.sessions_new_menu_open
+        || app.sessions.menu.is_some()
+        || app.viewer.is_open();
 
     if demo_deck_showcase {
         #[cfg(feature = "visual-fixture")]
@@ -572,6 +576,9 @@ pub fn render_workbench_frame(
         } else if attachments_target_h > 0.0 {
             crate::tray_attachments::sync(app, app.now_ms);
         }
+        composer_pointer_inert |= drawn.overlays.context.is_some()
+            || drawn.overlays.menu.is_some()
+            || app.fold.deferred_split_menu.is_some();
         crate::deck::render_deck_overlays(&mut scene, &pal, &measurer, &vm, drawn.overlays);
         crate::stream::render_deferred_split_menu(&mut scene, &pal, &measurer, &app.fold, keys);
     } else {
@@ -803,6 +810,9 @@ pub fn render_workbench_frame(
         // The card stays on the content layer: the Deck menus, the `@` and `/` popovers and the
         // narrow drawers cover it, and the `⌘K` glass blurs it.
         crate::btw_card::render(&mut app.btw, &mut scene, &pal, &measurer, session_uid, &branch_id, btw_layout, app.now_ms);
+        composer_pointer_inert |= drawn.overlays.context.is_some()
+            || drawn.overlays.menu.is_some()
+            || app.fold.deferred_split_menu.is_some();
         crate::deck::render_deck_overlays(&mut scene, &pal, &measurer, &vm, drawn.overlays);
         crate::stream::render_deferred_split_menu(&mut scene, &pal, &measurer, &app.fold, keys);
     }
@@ -1273,7 +1283,19 @@ pub fn render_workbench_frame(
     }
 
     app.state.boundary.end_pass(app.local_clock_ms);
-    let frame = scene.finish();
+    let mut frame = scene.finish();
+    for anchor in &mut frame.dom_anchors {
+        if matches!(anchor.kind, vf_gpui::anchor::DomAnchorKind::ComposerTextarea) {
+            // Completion and the branch map can stay open while editing outside their bounds.
+            anchor.inert = composer_pointer_inert || frame.hit_regions.iter().any(|hit| {
+                if !matches!(hit.action.as_str(), "map:popover" | "composer:slash_menu") {
+                    return false;
+                }
+                let overlap = anchor.rect.intersect(hit.rect);
+                overlap.w > 0.0 && overlap.h > 0.0
+            });
+        }
+    }
     app.last_frame = Some(frame.clone());
 
     let geom = app.theme.geometry();
@@ -1359,8 +1381,7 @@ fn render_deck_states_showcase(
         (
             "Prefill, determinate",
             PulseState::Prefilling {
-                completed_k: 64.0,
-                total_k: 140.0,
+                progress: Some((64_000, 140_000)),
                 kv_percent: Some(54),
                 elapsed_s: 3.2,
             },

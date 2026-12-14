@@ -88,11 +88,9 @@ pub fn build_pulse_state(
                 };
             }
             vf_harness_proto::events::RunProgressStage::Prefilling => {
-                let completed_k = prog.completed.map_or(0.0, |c| c as f32 / 1000.0);
-                let total_k = prog.total.map_or(0.0, |t| t as f32 / 1000.0);
+                let progress = prog.completed.zip(prog.total).filter(|&(_, total)| total > 0);
                 return PulseState::Prefilling {
-                    completed_k,
-                    total_k,
+                    progress,
                     kv_percent: telemetry.kv_percent,
                     elapsed_s,
                 };
@@ -147,8 +145,7 @@ pub fn build_pulse_state(
     }
 
     PulseState::Prefilling {
-        completed_k: 0.0,
-        total_k: 0.0,
+        progress: None,
         kv_percent: telemetry.kv_percent,
         elapsed_s,
     }

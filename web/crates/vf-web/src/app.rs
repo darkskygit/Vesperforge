@@ -1892,13 +1892,14 @@ impl VfWebApp {
             vf_harness_proto::events::ServerEvent::UsageUpdated {
                 input_tokens,
                 cache_read_tokens,
+                cache_write_tokens,
                 ..
             } => {
-                let inp = input_tokens.unwrap_or(0).max(1) as f32;
-                let cached = cache_read_tokens.unwrap_or(0) as f32;
-                let pct = ((cached / inp) * 100.0).clamp(0.0, 100.0).round() as u8;
-                self.telemetry.kv_percent = Some(pct);
-                self.telemetry.prefill_k = Some(inp / 1000.0);
+                let cached = cache_read_tokens.unwrap_or(0);
+                let total = crate::state::prompt_token_total(*input_tokens, *cache_read_tokens, *cache_write_tokens);
+                self.telemetry.kv_percent = (total > 0)
+                    .then(|| ((cached as f64 / total as f64) * 100.0).round() as u8);
+                self.telemetry.prefill_k = (total > 0).then_some(total as f32 / 1000.0);
             }
             _ => {}
         }
@@ -2723,6 +2724,39 @@ impl VfWebApp {
         }
     }
 
+    fn has_live_spinner(&self) -> bool {
+        use vf_harness_proto::tree::ExecStatus;
+
+        if self.team.as_ref().is_some_and(|team| {
+            team.snapshot.members.iter().any(|m| {
+                m.run.as_ref().is_some_and(|r| r.status == "running")
+            })
+        }) {
+            return true;
+        }
+        let Some(branch) = self.state.active_branch_id() else {
+            return false;
+        };
+        let Some(run) = self.state.active_runs.get(branch) else {
+            return false;
+        };
+        if !matches!(run.phase, RunPhase::Running | RunPhase::Parked) {
+            return false;
+        }
+        let blocked = self.state.active_approval().is_some()
+            || self.state.active_question().is_some()
+            || self.state.plan_is_pending()
+            || self.state.run_failures.get(branch).is_some_and(|(id, _)| *id == run.run_id);
+        (run.phase == RunPhase::Running && !blocked)
+            || self.state.execs.values().any(|exec| {
+                exec.record.run_id == run.run_id
+                    && matches!(exec.record.status, ExecStatus::Approved | ExecStatus::Intent)
+                    && exec.pending_approval.is_none()
+                    && !exec.is_error
+                    && exec.policy_blocked.is_none()
+            })
+    }
+
     pub(crate) fn compute_next_timer_ms(&self) -> Option<u64> {
         let mut next = self.dialogs.next_timer_ms(self.now_ms, self.reduced_motion);
         let mut at = |d: u64| {
@@ -2771,6 +2805,7 @@ impl VfWebApp {
             || (self.launchpad_transition.is_animating(self.now_ms) && !self.reduced_motion)
             || self.any_surface_anim_active()
             || self.btw.is_animating(self.now_ms)
+            || (!self.reduced_motion && self.has_live_spinner())
             || (self.command_palette_open && self.message_search.indexing() && !self.reduced_motion)
         {
             at(16);

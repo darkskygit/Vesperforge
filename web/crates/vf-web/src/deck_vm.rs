@@ -268,22 +268,23 @@ pub(crate) fn build_context_popover(app: &VfWebApp, fraction: f32, running: bool
         .and_then(|p| p.ratio)
         .filter(|_| running);
     let preset = ctx.map_or(60, |c| c.ratio);
-    let kv = app
-        .state
-        .context_probe
-        .as_ref()
-        .filter(|(_, p)| p.status == CacheProbeStatus::Estimated)
-        .and_then(|(_, p)| Some((p.reusable_tokens?, p.input_tokens.filter(|&t| t > 0)?)))
-        .or_else(|| {
-            let u = app.state.usage_detail.as_ref()?;
-            let read = u.cache_read_tokens?;
-            let prompt = read + u.input_tokens.unwrap_or(0) + u.cache_write_tokens.unwrap_or(0);
-            (prompt > 0).then_some((read, prompt))
-        })
-        .map(|(reused, prompt)| {
-            let pct = ((reused as f64 / prompt as f64) * 100.0).round().clamp(0.0, 100.0) as u8;
-            (pct, reused)
-        });
+    let probe = app.state.context_probe.as_ref().map(|(_, p)| p);
+    let usage = match probe.map(|p| p.status) {
+        Some(CacheProbeStatus::Disabled) => None,
+        _ => probe
+            .filter(|p| p.status == CacheProbeStatus::Estimated)
+            .and_then(|p| Some((p.reusable_tokens?, p.input_tokens.filter(|&t| t > 0)?)))
+            .or_else(|| {
+                let u = app.state.usage_detail.as_ref()?;
+                let read = u.cache_read_tokens?;
+                let prompt = crate::state::prompt_token_total(u.input_tokens, u.cache_read_tokens, u.cache_write_tokens);
+                (prompt > 0).then_some((read, prompt))
+            }),
+    };
+    let kv = usage.map(|(reused, prompt)| {
+        let pct = ((reused as f64 / prompt as f64) * 100.0).round().clamp(0.0, 100.0) as u8;
+        (pct, reused)
+    });
     let handoff_fraction = app.handoff_tick.value(
         window.map_or(0.6, |_| f32::from(preset) / 100.0),
         app.now_ms,

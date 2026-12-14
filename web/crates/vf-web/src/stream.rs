@@ -2829,6 +2829,7 @@ pub fn render_deferred_split_menu(
     let kbd2_w = measurer.measure_width(&session_key, meta_tm.size, true) + 10.0;
     let row_h = 30.0;
 
+    let prev_layer = scene.layer();
     scene.set_layer(vf_gpui::scene::LayerId::Overlay);
     scene.shadow(menu_r, R_CARD, 8.0, 24.0, pal.shadow_float);
     scene.fill_rect(menu_r, pal.raised, R_CARD);
@@ -2910,7 +2911,7 @@ pub fn render_deferred_split_menu(
     } else {
         hit(scene, row1, "approval:allow_session", approval_id);
     }
-    scene.set_layer(vf_gpui::scene::LayerId::Content);
+    scene.set_layer(prev_layer);
 }
 
 #[cfg(test)]

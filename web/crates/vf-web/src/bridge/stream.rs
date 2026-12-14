@@ -271,7 +271,7 @@ pub fn build_stream_turns(state: &ClientState, now_ms: u64) -> Vec<StreamTurn> {
     // Cache reuse is known for the latest model call only, so only the last turn shows it.
     let kv = state.usage_detail.as_ref().and_then(|u| {
         let read = u.cache_read_tokens?;
-        let prompt = read + u.input_tokens.unwrap_or(0) + u.cache_write_tokens.unwrap_or(0);
+        let prompt = crate::state::prompt_token_total(u.input_tokens, u.cache_read_tokens, u.cache_write_tokens);
         (prompt > 0).then(|| ((read as f64 / prompt as f64) * 100.0).round() as u8)
     });
     let last_id = turns.last().map(|t| t.node_id);
