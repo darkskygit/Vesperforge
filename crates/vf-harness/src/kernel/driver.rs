@@ -2493,21 +2493,7 @@ impl SessionKernel {
         let identity = self.inner.model.identity(start.selection.as_ref());
         let sections = snap.sections();
         let mut tools = snap.tools();
-        // Only a team member sends and waits, only a lead starts members, and only a session
-        // outside a team or a lead names itself, so a run never sees a tool it cannot use.
-        let (member, leads, names) = self.with_db(|conn| {
-            Ok((
-                team::member_for(conn, start.session_id)?.is_some(),
-                team::leads(conn, start.session_id)?,
-                super::sessions::names_itself(conn, start.session_id)?,
-            ))
-        })?;
-        tools.retain(|tool| match tool.name.as_str() {
-            SEND | WAIT_FOR => member,
-            START_MEMBER | RETIRE_MEMBER => leads,
-            SET_TITLE => names,
-            _ => true,
-        });
+        self.with_db(|conn| retain_session_tools(conn, start.session_id, &mut tools))?;
         self.with_db(|conn| {
             let step_base_seq = tree::last_seq(conn, start.session_id, &addr.branch)?;
             let tail: Option<i64> = conn.query_row(
@@ -3489,6 +3475,26 @@ fn tool_event(
         tool: tool.to_owned(),
         status,
     }
+}
+
+/// Keeps the tools `session` can use: only a team member sends and waits, only a lead starts and
+/// retires members, and only a session outside a team or a lead names itself. Runs and context
+/// probes both call this, so a probe sends the same tools as the run it previews.
+pub(super) fn retain_session_tools(
+    conn: &rusqlite::Connection,
+    session: i64,
+    tools: &mut Vec<crate::ext::ToolSpec>,
+) -> Result<(), KernelError> {
+    let member = team::member_for(conn, session)?.is_some();
+    let leads = team::leads(conn, session)?;
+    let names = super::sessions::names_itself(conn, session)?;
+    tools.retain(|tool| match tool.name.as_str() {
+        SEND | WAIT_FOR => member,
+        START_MEMBER | RETIRE_MEMBER => leads,
+        SET_TITLE => names,
+        _ => true,
+    });
+    Ok(())
 }
 
 #[cfg(test)]

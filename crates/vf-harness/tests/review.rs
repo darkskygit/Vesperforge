@@ -15,22 +15,25 @@ use vf_harness::builtin::{self, guard::PermissionMode};
 use vf_harness::ext::{BoxFuture, Registry};
 use vf_harness::front::web::router;
 use vf_harness::kernel::model::{
-    Delta, Message, Model, ModelError, ModelRequest, ModelTurn, ToolCallReq,
+    CacheProbe, ContextProbeQuery, Delta, Message, Model, ModelError, ModelRequest, ModelTurn,
+    ToolCallReq,
 };
 use vf_harness::kernel::sessions::SessionUpdate;
 use vf_harness::kernel::{
     Cursor, EventStream, HostInjection, KernelConfig, KernelError, SessionKernel,
 };
-use vf_harness_proto::events::{ContentPart, KernelCommand, RunPhase, ServerEvent};
+use vf_harness_proto::events::{BtwRequest, ContentPart, KernelCommand, RunPhase, ServerEvent};
 use vf_harness_proto::review::{
     ReviewFindingStatus, ReviewRequest, ReviewSeverity, ReviewStatus, ReviewView,
 };
 use vf_harness_proto::tree::{OpId, SessionAddr};
 
-/// One scripted model answer. A step with a gate answers once the test releases it, and tells
-/// `dropped` when the kernel drops the call first.
+/// One scripted model answer. A step with a gate answers once the test releases it, tells
+/// `started` when the kernel makes the call, and tells `dropped` when the kernel drops the call
+/// first.
 struct Step {
     gate: Option<oneshot::Receiver<()>>,
+    started: Option<oneshot::Sender<()>>,
     dropped: Option<oneshot::Sender<()>>,
     turn: ModelTurn,
 }
@@ -39,12 +42,14 @@ struct Step {
 struct Script {
     steps: Mutex<VecDeque<Step>>,
     requests: Mutex<Vec<ModelRequest>>,
+    probes: Mutex<Vec<ModelRequest>>,
 }
 
 impl Script {
     fn push(&self, turn: ModelTurn) {
         self.steps.lock().unwrap().push_back(Step {
             gate: None,
+            started: None,
             dropped: None,
             turn,
         });
@@ -55,22 +60,32 @@ impl Script {
         let (open, gate) = oneshot::channel();
         self.steps.lock().unwrap().push_back(Step {
             gate: Some(gate),
+            started: None,
             dropped: None,
             turn,
         });
         open
     }
 
-    /// Queues a step that never answers and reports when its call is dropped.
-    fn push_stuck(&self) -> (oneshot::Sender<()>, oneshot::Receiver<()>) {
+    /// Queues a step that waits while the test holds the returned sender, and reports when its call
+    /// starts and when it is dropped.
+    fn push_stuck(
+        &self,
+    ) -> (
+        oneshot::Sender<()>,
+        oneshot::Receiver<()>,
+        oneshot::Receiver<()>,
+    ) {
         let (open, gate) = oneshot::channel();
+        let (started, called) = oneshot::channel();
         let (dropped, seen) = oneshot::channel();
         self.steps.lock().unwrap().push_back(Step {
             gate: Some(gate),
+            started: Some(started),
             dropped: Some(dropped),
             turn: text("never"),
         });
-        (open, seen)
+        (open, called, seen)
     }
 
     fn requests(&self) -> Vec<ModelRequest> {
@@ -108,6 +123,9 @@ impl Model for ScriptModel {
                 return Ok(text("NO_FINDINGS"));
             };
             let mut signal = DropSignal(step.dropped);
+            if let Some(started) = step.started {
+                let _ = started.send(());
+            }
             if let Some(gate) = step.gate {
                 let _ = gate.await;
             }
@@ -115,6 +133,15 @@ impl Model for ScriptModel {
             Ok(step.turn)
         })
     }
+
+    fn probe_context<'a>(&'a self, req: ModelRequest) -> BoxFuture<'a, CacheProbe> {
+        self.0.probes.lock().unwrap().push(req);
+        Box::pin(async { CacheProbe::unknown() })
+    }
+}
+
+fn tool_names(req: &ModelRequest) -> Vec<String> {
+    req.tools.iter().map(|tool| tool.name.clone()).collect()
 }
 
 fn text(text: &str) -> ModelTurn {
@@ -519,7 +546,7 @@ async fn cancel_stops_a_running_review_at_once_and_keeps_its_findings() {
         "report_finding",
         json!({"severity": "issue", "path": "src/lib.rs", "body": "two"}),
     )]));
-    let (_open, dropped) = script.push_stuck();
+    let (_open, started, dropped) = script.push_stuck();
     let review = start(&kernel, &addr).unwrap();
     assert!(matches!(
         kernel.start_review(&addr, ReviewRequest::default()),
@@ -529,6 +556,11 @@ async fn cancel_stops_a_running_review_at_once_and_keeps_its_findings() {
         })
     ));
     review_until(&mut stream, |review| review.findings.len() == 1).await;
+    // Cancel only once the second call runs, so the kernel has a call to drop.
+    tokio::time::timeout(Duration::from_secs(30), started)
+        .await
+        .unwrap()
+        .unwrap();
 
     let cancelled = kernel.cancel_review(&addr, &review.review_id).unwrap();
     assert_eq!(cancelled.status, ReviewStatus::Cancelled);
@@ -852,8 +884,13 @@ async fn archiving_a_session_or_removing_its_worktree_cancels_its_review() {
         );
         change(&root, "2");
         let mut stream = kernel.subscribe(&addr, Cursor::Live).unwrap();
-        let (_open, dropped) = script.push_stuck();
+        let (_open, started, dropped) = script.push_stuck();
         let review = start(&kernel, &addr).unwrap();
+        // Archive or remove only once the review calls the model, so the kernel has a call to drop.
+        tokio::time::timeout(Duration::from_secs(30), started)
+            .await
+            .unwrap()
+            .unwrap();
         if archive {
             kernel
                 .update_session(
@@ -946,4 +983,70 @@ async fn a_fenced_run_or_a_rollback_intent_refuses_a_review() {
     start(&kernel, &addr).unwrap();
     let done = review_until(&mut stream, |review| review.status != ReviewStatus::Running).await;
     assert_eq!(done.status, ReviewStatus::Completed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_context_probe_and_a_side_question_send_the_tools_of_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let script = Arc::new(Script::default());
+    let kernel = start_kernel(&dir.path().join("data"), &script);
+    let addr = kernel
+        .open(repo.clone(), HostInjection::default())
+        .await
+        .unwrap();
+    let mut stream = kernel.subscribe(&addr, Cursor::Live).unwrap();
+    script.push(text("answer"));
+    kernel
+        .dispatch(KernelCommand::Prompt {
+            addr: addr.clone(),
+            op: OpId("p1".to_owned()),
+            content: vec![ContentPart::Text {
+                text: "hello".to_owned(),
+            }],
+            expected_head: None,
+            turn_key: None,
+            plan_implement: false,
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let env = stream.next().await.unwrap();
+            if matches!(
+                env.ev,
+                ServerEvent::RunState {
+                    phase: RunPhase::Done,
+                    ..
+                }
+            ) {
+                return;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    kernel
+        .probe_context(&addr, ContextProbeQuery::default())
+        .await
+        .unwrap();
+    let call = kernel
+        .prepare_btw(
+            &addr,
+            &BtwRequest {
+                question: "what did I ask?".to_owned(),
+                head: None,
+            },
+        )
+        .unwrap();
+    kernel.run_btw(call, &|_| {}).await.unwrap();
+    let requests = script.requests();
+    let run = tool_names(&requests[0]);
+    let probe = tool_names(&script.probes.lock().unwrap()[0]);
+    assert_eq!(probe, run);
+    assert_eq!(tool_names(&requests[1]), run);
+    for team_tool in ["send", "wait_for", "start_member", "retire_member"] {
+        assert!(!run.iter().any(|name| name == team_tool), "{team_tool}");
+    }
 }

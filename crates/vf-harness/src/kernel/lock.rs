@@ -146,9 +146,9 @@ impl ProcLock {
 }
 
 /// Waits on a helper thread for an OS lock on `path`, shared or exclusive, and returns the open
-/// file that holds it. Dropping the future stops the wait. The lock file keeps its inode across
+/// lock. Dropping the future stops the wait. The lock file keeps its inode across
 /// holders, and the OS releases the lock when its holder exits.
-pub(crate) async fn wait_for_lock(path: PathBuf, shared: bool) -> io::Result<File> {
+pub(crate) async fn wait_for_lock(path: PathBuf, shared: bool) -> io::Result<FileLock> {
     let (send, receive) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("vf-file-lock".to_owned())
@@ -157,7 +157,7 @@ pub(crate) async fn wait_for_lock(path: PathBuf, shared: bool) -> io::Result<Fil
                 let file = open_lock_file(&path)?;
                 while !send.is_closed() {
                     match take_lock(&file, shared) {
-                        Ok(true) => return Ok(file),
+                        Ok(true) => return Ok(FileLock(file)),
                         Ok(false) => std::thread::park_timeout(Duration::from_millis(10)),
                         Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                         Err(err) => return Err(err),
@@ -174,11 +174,11 @@ pub(crate) async fn wait_for_lock(path: PathBuf, shared: bool) -> io::Result<Fil
 }
 
 /// Takes an OS lock on `path` without waiting. Returns `None` while another holder keeps it.
-pub(crate) fn try_lock_file(path: &Path, shared: bool) -> io::Result<Option<File>> {
+pub(crate) fn try_lock_file(path: &Path, shared: bool) -> io::Result<Option<FileLock>> {
     let file = open_lock_file(path)?;
     loop {
         match take_lock(&file, shared) {
-            Ok(taken) => return Ok(taken.then_some(file)),
+            Ok(taken) => return Ok(taken.then(|| FileLock(file))),
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(err) => return Err(err),
         }
@@ -210,16 +210,18 @@ fn take_lock(file: &File, shared: bool) -> io::Result<bool> {
     }
 }
 
-/// The handoff lock, held until it is dropped.
-struct Handoff(File);
+/// An OS file lock, held until it is dropped. Dropping releases it explicitly, since a child that
+/// another thread forks keeps a copy of the open file until it execs, and closing this handle
+/// alone would leave the lock held through that copy.
+pub(crate) struct FileLock(File);
 
-impl Drop for Handoff {
+impl Drop for FileLock {
     fn drop(&mut self) {
         let _ = self.0.unlock();
     }
 }
 
-fn handoff(locks_dir: &Path) -> io::Result<Handoff> {
+fn handoff(locks_dir: &Path) -> io::Result<FileLock> {
     fs::create_dir_all(locks_dir)?;
     let file = OpenOptions::new()
         .create(true)
@@ -227,7 +229,7 @@ fn handoff(locks_dir: &Path) -> io::Result<Handoff> {
         .write(true)
         .open(locks_dir.join(HANDOFF))?;
     file.lock()?;
-    Ok(Handoff(file))
+    Ok(FileLock(file))
 }
 
 /// Fails when a live process holds a `proc-*.lock` without the current protocol mark.

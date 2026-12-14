@@ -15,8 +15,6 @@ use vf_harness_proto::tree::{BlobRef, Node, NodeKind};
 
 use super::{KernelError, SessionKernel};
 use crate::builtin::rules_skills;
-use crate::builtin::session::SET_TITLE;
-use crate::builtin::team::{SEND, START_MEMBER, WAIT_FOR};
 use crate::ext::{BoxFuture, ToolSpec};
 
 /// One projected conversation message.
@@ -915,43 +913,29 @@ impl SessionKernel {
         query: ContextProbeQuery,
     ) -> Result<ContextProbe, KernelError> {
         let family = self.inner.model.family().to_owned();
-        let (session_id, target_head, branch_rev, selection, snap, member, leads, names) =
-            self.with_db(|conn| {
-                let session = super::tree::session(conn, &addr.session)?;
-                let branch = super::tree::branch(conn, session.id, addr)?;
-                let mut full = super::tree::path(conn, &addr.session, branch.head)?;
-                let target_head = match query.head {
-                    Some(at) => {
-                        let pos = full
-                            .iter()
-                            .position(|node| node.id == at)
-                            .ok_or_else(|| {
-                                KernelError::NotFound(format!(
-                                    "node {at} is not on branch {}",
-                                    addr.branch
-                                ))
-                            })?;
-                        full.truncate(pos + 1);
-                        Some(at)
-                    }
-                    None => branch.head,
-                };
-                let selection = self.model_selection(&full).ok().flatten();
-                let snap = self.pin_workspace_in(conn, addr)?;
-                let member = super::team::member_for(conn, session.id)?.is_some();
-                let leads = super::team::leads(conn, session.id)?;
-                let names = super::sessions::names_itself(conn, session.id)?;
-                Ok((
-                    session.id,
-                    target_head,
-                    branch.rev,
-                    selection,
-                    snap,
-                    member,
-                    leads,
-                    names,
-                ))
-            })?;
+        let (session_id, target_head, branch_rev, selection, tools, snap) = self.with_db(|conn| {
+            let session = super::tree::session(conn, &addr.session)?;
+            let branch = super::tree::branch(conn, session.id, addr)?;
+            let mut full = super::tree::path(conn, &addr.session, branch.head)?;
+            let target_head = match query.head {
+                Some(at) => {
+                    let pos = full.iter().position(|node| node.id == at).ok_or_else(|| {
+                        KernelError::NotFound(format!(
+                            "node {at} is not on branch {}",
+                            addr.branch
+                        ))
+                    })?;
+                    full.truncate(pos + 1);
+                    Some(at)
+                }
+                None => branch.head,
+            };
+            let selection = self.model_selection(&full).ok().flatten();
+            let snap = self.pin_workspace_in(conn, addr)?;
+            let mut tools = snap.tools();
+            super::driver::retain_session_tools(conn, session.id, &mut tools)?;
+            Ok((session.id, target_head, branch.rev, selection, tools, snap))
+        })?;
         let model = selection.as_ref().map(|selected| selected.model.clone());
         if self.model_catalog().is_some() && selection.is_none() {
             return Ok(ContextProbe {
@@ -965,13 +949,6 @@ impl SessionKernel {
         }
         let identity = self.inner.model.identity(selection.as_ref());
         let sections = snap.sections();
-        let mut tools = snap.tools();
-        tools.retain(|tool| match tool.name.as_str() {
-            SEND | WAIT_FOR => member,
-            START_MEMBER => leads,
-            SET_TITLE => names,
-            _ => true,
-        });
         let messages = self.with_db(|conn| {
             Self::project_path(
                 conn,

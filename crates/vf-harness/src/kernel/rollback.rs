@@ -1,7 +1,7 @@
 //! Plans reversible file writes from a single branch path and records their settlement.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -816,16 +816,8 @@ fn write_keys(identities: &[FileIdentity]) -> BTreeSet<Vec<u8>> {
 
 pub(super) struct FileWriteGuard {
     identities: Vec<FileIdentity>,
-    // Field drop order closes the OS lock before waking a local waiter.
-    _locks: Vec<(File, tokio::sync::OwnedMutexGuard<()>)>,
-}
-
-impl Drop for FileWriteGuard {
-    fn drop(&mut self) {
-        for (file, _) in &self._locks {
-            let _ = file.unlock();
-        }
-    }
+    // Field drop order releases the OS lock before waking a local waiter.
+    _locks: Vec<(super::lock::FileLock, tokio::sync::OwnedMutexGuard<()>)>,
 }
 
 impl SessionKernel {

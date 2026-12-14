@@ -8,7 +8,6 @@
 //! the model or the next batch. A lease covers only harness tools. Other processes and full access
 //! commands can still write the same roots.
 
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -28,17 +27,14 @@ pub(in crate::kernel) fn writes(class: ExecClass) -> bool {
 /// siblings do not. Every holder takes its locks from the top down, so no two holders wait on
 /// each other.
 pub(in crate::kernel) struct WriterLease {
-    locks: Vec<File>,
+    locks: Vec<lock::FileLock>,
 }
 
 impl Drop for WriterLease {
     /// Releases the root before its ancestors, so an enclosing root never gets in while this one
-    /// is still held. Each lock is released explicitly, since a child forked meanwhile holds a
-    /// copy of the open file until it execs.
+    /// is still held.
     fn drop(&mut self) {
-        while let Some(file) = self.locks.pop() {
-            let _ = file.unlock();
-        }
+        while self.locks.pop().is_some() {}
     }
 }
 

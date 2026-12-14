@@ -17,8 +17,6 @@ use super::{
     Ack, KernelError, SessionKernel, branch_moved, db, duplicate_ack, new_branch_id,
     op_fingerprint, team, tree,
 };
-use crate::builtin::session::SET_TITLE;
-use crate::builtin::team::{SEND, START_MEMBER, WAIT_FOR};
 
 /// Text put before the question of a side question.
 pub const BTW_REMINDER: &str = "<system-reminder>Ephemeral side question (/btw). Answer directly \
@@ -89,7 +87,7 @@ impl SessionKernel {
             return Err(KernelError::Invalid("the question is empty".to_owned()));
         }
         let family = self.inner.model.family().to_owned();
-        let (session_id, anchor, selection, snap, member, leads, names) = self.with_db(|conn| {
+        let (session_id, anchor, selection, tools, snap) = self.with_db(|conn| {
             let session = tree::session(conn, &addr.session)?;
             let branch = tree::branch(conn, session.id, addr)?;
             let mut path = tree::path(conn, &addr.session, branch.head)?;
@@ -109,26 +107,13 @@ impl SessionKernel {
             let anchor = path.last().map(|node| node.id);
             let selection = self.model_selection(&path)?;
             let snap = self.pin_workspace_in(conn, addr)?;
-            Ok((
-                session.id,
-                anchor,
-                selection,
-                snap,
-                team::member_for(conn, session.id)?.is_some(),
-                team::leads(conn, session.id)?,
-                super::sessions::names_itself(conn, session.id)?,
-            ))
+            // The same tools as a run step of this session, so the prompt prefix is the same.
+            let mut tools = snap.tools();
+            super::driver::retain_session_tools(conn, session.id, &mut tools)?;
+            Ok((session.id, anchor, selection, tools, snap))
         })?;
         let identity = self.inner.model.identity(selection.as_ref());
         let sections = snap.sections();
-        // The same tools as a run step of this session, so the prompt prefix is the same.
-        let mut tools = snap.tools();
-        tools.retain(|tool| match tool.name.as_str() {
-            SEND | WAIT_FOR => member,
-            START_MEMBER => leads,
-            SET_TITLE => names,
-            _ => true,
-        });
         let mut messages = self.with_db(|conn| {
             Self::project_path(
                 conn,

@@ -462,7 +462,7 @@ impl SessionKernel {
     /// covers admission across kernel processes and the OS releases it if an owner exits.
     pub(in crate::kernel) fn try_member_admission(
         &self, uid: &str,
-    ) -> Result<Option<std::fs::File>, KernelError> {
+    ) -> Result<Option<super::lock::FileLock>, KernelError> {
         let key = assetpack::Hash32::sha3_256(uid.as_bytes()).to_hex();
         let path = self.inner.file_locks_dir.join("team-admission").join(key);
         Ok(super::lock::try_lock_file(&path, false)?)
