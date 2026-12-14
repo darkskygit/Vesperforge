@@ -4,6 +4,7 @@
 pub(crate) mod fs_write;
 pub mod guard;
 pub(crate) mod history;
+pub(crate) mod job_tools;
 pub(crate) mod plan_tools;
 pub mod llm;
 pub mod rules_skills;
@@ -145,6 +146,24 @@ fn contributions(guard: Arc<guard::CoreGuard>) -> Vec<Contribution> {
         plugin_id: history::HISTORY_TOOLS.to_owned(),
         order: 0,
         item: Item::Tool(Arc::new(history::History::new())),
+    });
+    out.push(Contribution {
+        origin: Origin::Core,
+        plugin_id: job_tools::JOB_TOOLS.to_owned(),
+        order: 0,
+        item: Item::Tool(Arc::new(job_tools::JobStart::new())),
+    });
+    out.push(Contribution {
+        origin: Origin::Core,
+        plugin_id: job_tools::JOB_TOOLS.to_owned(),
+        order: 0,
+        item: Item::Tool(Arc::new(job_tools::JobWait::new())),
+    });
+    out.push(Contribution {
+        origin: Origin::Core,
+        plugin_id: job_tools::JOB_TOOLS.to_owned(),
+        order: 0,
+        item: Item::Tool(Arc::new(job_tools::JobStop::new())),
     });
     out.push(Contribution {
         origin: Origin::Core,

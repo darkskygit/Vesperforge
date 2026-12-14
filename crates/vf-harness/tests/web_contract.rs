@@ -187,6 +187,22 @@ const ROUTES: &[ExpectedRoute] = routes![
     (
         "mod",
         "POST",
+        "/v1/sessions/{session}/jobs/{job_id}/stop",
+        "stop_session_job",
+        "/v1/sessions/s/jobs/j/stop",
+        Always
+    ),
+    (
+        "mod",
+        "POST",
+        "/v1/sessions/{session}/jobs/stop",
+        "stop_all_session_jobs",
+        "/v1/sessions/s/jobs/stop",
+        Always
+    ),
+    (
+        "mod",
+        "POST",
         "/v1/commands",
         "command",
         "/v1/commands",

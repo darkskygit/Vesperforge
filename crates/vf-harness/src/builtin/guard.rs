@@ -34,6 +34,11 @@ impl ToolGuard for CoreGuard {
                 ToolDecision::Allow
             }
             (_, None, PermissionMode::Plan) => ToolDecision::Deny,
+            (ExecClass::Shell, None, PermissionMode::Ask)
+                if matches!(input.tool, "job_wait" | "job_stop") =>
+            {
+                ToolDecision::Allow
+            }
             (_, None, PermissionMode::Ask) => ToolDecision::AskHuman,
         })
     }
@@ -217,7 +222,9 @@ impl SessionGrant {
     /// remembered. A file under a control directory is never remembered.
     pub fn of_call(tool: &str, args: &Value, workspace: &Path) -> Option<Self> {
         match tool {
-            "bash" => parse_safe_simple_argv(args.get("command")?.as_str()?).map(Self::Command),
+            "bash" | "job_start" => {
+                parse_safe_simple_argv(args.get("command")?.as_str()?).map(Self::Command)
+            }
             "edit" | "write" => {
                 let root = workspace.canonicalize().ok()?;
                 let lexical = super::tools::resolve(&root, args.get("path")?.as_str()?).ok()?;

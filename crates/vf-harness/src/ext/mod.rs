@@ -107,6 +107,16 @@ pub trait Tool: Send + Sync {
         None
     }
 
+    /// Host sandbox policy and backend attached to a core shell tool, if any.
+    fn sandbox_config(
+        &self,
+    ) -> Option<(
+        Option<SandboxPolicy>,
+        Arc<dyn crate::sandbox::SandboxBackend>,
+    )> {
+        None
+    }
+
     fn call<'a>(&'a self, args: Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput>;
 
     fn call_with_state<'a>(
@@ -321,6 +331,24 @@ impl RegistrySnapshot {
                 return None;
             };
             (contribution.origin == Origin::Core).then(|| driver.clone())
+        })
+    }
+
+    /// Host sandbox policy and backend configured on the core `bash` tool, if registered.
+    pub(crate) fn core_shell_sandbox(
+        &self,
+    ) -> Option<(
+        Option<SandboxPolicy>,
+        Arc<dyn crate::sandbox::SandboxBackend>,
+    )> {
+        self.visible_items().find_map(|contribution| {
+            if contribution.origin != Origin::Core {
+                return None;
+            }
+            let Item::Tool(tool) = &contribution.item else {
+                return None;
+            };
+            (tool.spec().name == "bash").then(|| tool.sandbox_config()).flatten()
         })
     }
 

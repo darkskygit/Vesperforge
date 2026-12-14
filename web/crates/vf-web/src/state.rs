@@ -406,6 +406,8 @@ pub struct PathSnapshot {
     pub workspace: Option<String>,
     #[serde(default)]
     pub member: Option<MemberDetailMeta>,
+    #[serde(default)]
+    pub jobs: Vec<vf_harness_proto::jobs::JobView>,
 }
 
 /// Read-only metadata for inspecting a single team member session.
@@ -2670,6 +2672,7 @@ impl ClientState {
                 args,
                 principal,
                 session_rule,
+                scope_tags: _,
             } => {
                 if !self.matches_session(&session_uid) {
                     return;
@@ -2748,6 +2751,7 @@ impl ClientState {
                 }
                 self.pending_questions.insert(request.call_node_id, request);
             }
+            ServerEvent::JobUpdated { .. } | ServerEvent::ExecOutputDelta { .. } => {}
             ServerEvent::Error {
                 code,
                 message,
@@ -4982,6 +4986,7 @@ mod tests {
             can_sign_out: false,
             workspace: None,
             member: None,
+            jobs: Vec::new(),
         });
         assert_eq!(
             st.active_runs.get("main").map(|r| r.phase),
@@ -5002,6 +5007,7 @@ mod tests {
                 args: json!({"command": "rm -rf /tmp/x"}),
                 principal: "agent".to_owned(),
                 session_rule: None,
+                scope_tags: Vec::new(),
             },
         });
         assert_eq!(
@@ -5215,6 +5221,7 @@ mod tests {
             can_sign_out: false,
             workspace: None,
             member: None,
+            jobs: Vec::new(),
         });
 
         st.apply_server_event(ServerEventEnvelope {
@@ -5251,6 +5258,7 @@ mod tests {
                 args: json!({ "command": "false" }),
                 principal: "root:7".to_owned(),
                 session_rule: None,
+                scope_tags: Vec::new(),
             },
         });
         assert!(st.has_pending_approval());
@@ -5400,6 +5408,7 @@ mod tests {
             can_sign_out: false,
             workspace: None,
             member: None,
+            jobs: Vec::new(),
         });
 
         let view_json = json!({"id": "bar", "title": "Bar", "spec": {

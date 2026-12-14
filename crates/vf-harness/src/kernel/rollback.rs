@@ -1114,7 +1114,16 @@ impl SessionKernel {
         addr: &SessionAddr,
         query: FileRollbackPreflight,
     ) -> Result<FileRollbackPlan, KernelError> {
-        let (root, head, range, originals, untracked, blockers) = self.with_db(|conn| {
+        let (
+            root,
+            head,
+            range,
+            originals,
+            untracked,
+            blockers,
+            running_jobs,
+            other_session_running_jobs,
+        ) = self.with_db(|conn| {
             let tx = conn.transaction()?;
             let session = tree::session(&tx, &addr.session)?;
             super::team::admit_write(&tx, session.id)?;
@@ -1139,13 +1148,34 @@ impl SessionKernel {
             };
             let (mut originals, mut untracked) = tracked_range(&tx, &root, &path[start..])?;
             let blockers = workspace_runs(&tx, &root, &rollback_targets(&root, originals.keys()))?;
-            if !blockers.is_empty() {
+            let (running_jobs, other_session_running_jobs) =
+                self.running_jobs_in_workspace(&tx, session.id, &root)?;
+            if !blockers.is_empty() || running_jobs > 0 || other_session_running_jobs > 0 {
                 originals.clear();
                 untracked.clear();
             }
-            Ok((root, branch.head, range, originals, untracked, blockers))
+            Ok((
+                root,
+                branch.head,
+                range,
+                originals,
+                untracked,
+                blockers,
+                running_jobs,
+                other_session_running_jobs,
+            ))
         })?;
-        self.cache_plan(addr, root, head, range, originals, untracked, blockers)
+        self.cache_plan(
+            addr,
+            root,
+            head,
+            range,
+            originals,
+            untracked,
+            blockers,
+            running_jobs,
+            other_session_running_jobs,
+        )
     }
 
     pub fn rollback_undo_preflight(
@@ -1153,7 +1183,8 @@ impl SessionKernel {
         addr: &SessionAddr,
         query: FileRollbackUndoPreflight,
     ) -> Result<FileRollbackPlan, KernelError> {
-        let (root, head, range, originals, blockers) = self.with_db(|conn| {
+        let (root, head, range, originals, blockers, running_jobs, other_session_running_jobs) =
+            self.with_db(|conn| {
             let tx = conn.transaction()?;
             let session = tree::session(&tx, &addr.session)?;
             super::team::admit_write(&tx, session.id)?;
@@ -1195,12 +1226,32 @@ impl SessionKernel {
                 }
             }
             let blockers = workspace_runs(&tx, &root, &rollback_targets(&root, originals.keys()))?;
-            if !blockers.is_empty() {
+            let (running_jobs, other_session_running_jobs) =
+                self.running_jobs_in_workspace(&tx, session.id, &root)?;
+            if !blockers.is_empty() || running_jobs > 0 || other_session_running_jobs > 0 {
                 originals.clear();
             }
-            Ok((root, branch.head, range, originals, blockers))
+            Ok((
+                root,
+                branch.head,
+                range,
+                originals,
+                blockers,
+                running_jobs,
+                other_session_running_jobs,
+            ))
         })?;
-        self.cache_plan(addr, root, head, range, originals, Vec::new(), blockers)
+        self.cache_plan(
+            addr,
+            root,
+            head,
+            range,
+            originals,
+            Vec::new(),
+            blockers,
+            running_jobs,
+            other_session_running_jobs,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1213,9 +1264,13 @@ impl SessionKernel {
         originals: BTreeMap<String, FileRange>,
         untracked: Vec<FileRollbackUntrackedCall>,
         blockers: Vec<FileRollbackBlocker>,
+        running_jobs: u32,
+        other_session_running_jobs: u32,
     ) -> Result<FileRollbackPlan, KernelError> {
         let blocked = if !blockers.is_empty() {
             Some(FileRollbackBlocked::RunActive)
+        } else if running_jobs > 0 || other_session_running_jobs > 0 {
+            Some(FileRollbackBlocked::BackgroundJobRunning)
         } else if originals.is_empty() {
             Some(FileRollbackBlocked::NoTrackedFiles)
         } else {
@@ -1255,6 +1310,8 @@ impl SessionKernel {
             untracked,
             blocked,
             blockers,
+            running_jobs,
+            other_session_running_jobs,
         };
         if blocked != Some(FileRollbackBlocked::NoTrackedFiles) {
             let mut plans = lock(&self.inner.rollback_plans);
@@ -1404,6 +1461,20 @@ impl SessionKernel {
         let cached = plans.remove(plan_id).ok_or_else(plan_expired)?;
         if cached.plan.blocked == Some(FileRollbackBlocked::RunActive) {
             return Err(run_active());
+        }
+        let has_running_jobs = cached.plan.blocked
+            == Some(FileRollbackBlocked::BackgroundJobRunning)
+            || self.with_db(|conn| {
+                let session = tree::session(conn, &addr.session)?;
+                let (own, other) =
+                    self.running_jobs_in_workspace(conn, session.id, &cached.workspace)?;
+                Ok(own > 0 || other > 0)
+            })?;
+        if has_running_jobs {
+            return Err(KernelError::Rejected {
+                code: "background_job_running",
+                message: "stop running background jobs before rolling back files",
+            });
         }
         let selected: HashMap<_, _> = choices
             .iter()

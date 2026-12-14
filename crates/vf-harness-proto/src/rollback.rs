@@ -87,6 +87,7 @@ pub struct FileRollbackUntrackedCall {
 #[serde(rename_all = "snake_case")]
 pub enum FileRollbackBlocked {
     RunActive,
+    BackgroundJobRunning,
     NoTrackedFiles,
 }
 
@@ -122,6 +123,16 @@ pub struct FileRollbackPlan {
     /// The runs behind `RunActive`. The apply step checks again and cancels none of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blockers: Vec<FileRollbackBlocker>,
+    /// Managed background jobs currently running in this session.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub running_jobs: u32,
+    /// Managed background jobs currently running in other sessions with an overlapping workspace.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub other_session_running_jobs: u32,
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

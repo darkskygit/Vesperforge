@@ -14,6 +14,7 @@ mod driver;
 pub mod handoff;
 pub(crate) mod history;
 mod hooks;
+mod jobs;
 mod plugin_state;
 mod review;
 pub use driver::loop_driver;
@@ -300,6 +301,8 @@ pub struct ApprovalView {
     /// can only be allowed once.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_rule: Option<vf_harness_proto::events::SessionRuleView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scope_tags: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -438,6 +441,9 @@ pub struct PathSnapshot {
     /// The latest review of the branch, kept apart from its nodes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review: Option<vf_harness_proto::review::ReviewView>,
+    /// Managed background jobs of this session.
+    #[serde(default)]
+    pub jobs: Vec<vf_harness_proto::jobs::JobView>,
     /// Sequence of the latest durable event of the branch, read with the state above.
     /// `Cursor::After(last_seq)` continues from this snapshot without replaying it.
     pub last_seq: u64,
@@ -505,6 +511,7 @@ struct Inner {
     /// Call nodes whose receipt records a plan mode block, until the receipt commits.
     plan_blocks: Mutex<std::collections::HashSet<i64>>,
     teams: team::budget::Teams,
+    jobs: jobs::JobManager,
     log_poll: Duration,
     search: Arc<search::SearchStore>,
     /// Wakes the thread that brings the search index up to committed rows.
@@ -914,6 +921,7 @@ impl SessionKernel {
                 rule_hits: Mutex::new(HashMap::new()),
                 plan_blocks: Mutex::new(std::collections::HashSet::new()),
                 teams: team::budget::Teams::new(cfg.streams),
+                jobs: jobs::JobManager::default(),
                 log_poll: cfg
                     .log_poll
                     .map_or(LOG_POLL, |interval| interval.max(Duration::from_millis(1))),
@@ -936,6 +944,7 @@ impl SessionKernel {
             kernel.sync_search();
         }
         kernel.recover_dead_runs()?;
+        kernel.recover_lost_jobs()?;
         drop(kernel.cached_model_windows());
         Ok(kernel)
     }
@@ -2725,6 +2734,7 @@ impl SessionKernel {
                     context: None,
                     member,
                     review,
+                    jobs: self.session_jobs(conn, s.id)?,
                     last_seq,
                 },
                 s.workspace_root,

@@ -261,6 +261,11 @@ pub(in crate::kernel) fn approvals(
     rows.into_iter()
         .map(
             |(approval, run_id, tool, args, branch)| -> Result<_, KernelError> {
+                let scope_tags = if tool == crate::builtin::job_tools::JOB_START {
+                    vec!["background".to_owned()]
+                } else {
+                    Vec::new()
+                };
                 Ok(ApprovalView {
                     approval,
                     tool,
@@ -274,6 +279,7 @@ pub(in crate::kernel) fn approvals(
                         principal: principal(conn, session, run_id)?,
                     },
                     session_rule: None,
+                    scope_tags,
                 })
             },
         )

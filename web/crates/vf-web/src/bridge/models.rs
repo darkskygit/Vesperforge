@@ -120,6 +120,12 @@ pub fn build_pulse_state(
                     elapsed_s,
                 };
             }
+            vf_harness_proto::events::RunProgressStage::WaitingJob { .. } => {
+                return PulseState::RunningTool {
+                    command: "waiting for background job".to_owned(),
+                    elapsed_s,
+                };
+            }
         }
     }
 

@@ -174,7 +174,9 @@ fn summary_sql(filter: &str) -> String {
                  (SELECT COUNT(*) FROM member m WHERE m.team_id = t.id AND m.status = 'active'
                      AND EXISTS (SELECT 1 FROM run r WHERE r.session_id = m.session_id
                          AND r.status = 'running')),
-                 s.active_branch
+                 s.active_branch,
+                 (SELECT COUNT(*) FROM background_job j WHERE j.session_id = s.id
+                     AND j.status = 'running')
              FROM session s LEFT JOIN team t ON t.lead_session_id = s.id WHERE {LISTED}
          ) {filter}",
         active = super::ACTIVE,
@@ -239,14 +241,19 @@ fn preview(conn: &Connection, head: Option<i64>) -> Result<String, KernelError> 
     };
     let body: Option<String> = conn
         .query_row(
-            "WITH RECURSIVE up(id, parent_id, kind, body, depth) AS (
-                 SELECT id, parent_id, kind, body, 0 FROM node WHERE id = ?1
+            "WITH RECURSIVE up(id, parent_id, kind, body, meta_json, depth) AS (
+                 SELECT id, parent_id, kind, body, meta_json, 0 FROM node WHERE id = ?1
                  UNION ALL
-                 SELECT n.id, n.parent_id, n.kind, n.body, up.depth + 1 FROM node n
+                 SELECT n.id, n.parent_id, n.kind, n.body, n.meta_json, up.depth + 1 FROM node n
                  JOIN up ON n.id = up.parent_id
-                 WHERE up.kind NOT IN ('user', 'assistant') OR TRIM(up.body) = ''
+                 WHERE up.kind NOT IN ('user', 'assistant')
+                    OR TRIM(up.body) = ''
+                    OR json_extract(up.meta_json, '$.job_wake') IS NOT NULL
              )
-             SELECT body FROM up WHERE kind IN ('user', 'assistant') AND TRIM(body) <> ''
+             SELECT body FROM up
+             WHERE kind IN ('user', 'assistant')
+               AND TRIM(body) <> ''
+               AND json_extract(meta_json, '$.job_wake') IS NULL
              ORDER BY depth LIMIT 1",
             [head],
             |row| row.get(0),
@@ -258,7 +265,9 @@ fn preview(conn: &Connection, head: Option<i64>) -> Result<String, KernelError> 
 fn first_user_text(conn: &Connection, session: i64) -> Result<String, KernelError> {
     let body: Option<String> = conn
         .query_row(
-            "SELECT body FROM node WHERE session_id = ?1 AND kind = 'user' AND TRIM(body) <> ''
+            "SELECT body FROM node
+             WHERE session_id = ?1 AND kind = 'user' AND TRIM(body) <> ''
+               AND json_extract(meta_json, '$.job_wake') IS NULL
              ORDER BY id LIMIT 1",
             [session],
             |row| row.get(0),
@@ -294,6 +303,7 @@ fn summaries(
                 row.get::<_, Option<i64>>(13)?,
                 row.get::<_, u32>(14)?,
                 row.get::<_, String>(15)?,
+                row.get::<_, u32>(16)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -316,6 +326,7 @@ fn summaries(
                 run_started_ms,
                 running_members,
                 active_branch,
+                running_jobs,
             )| {
                 let title = match team {
                     _ if !title.is_empty() => title,
@@ -360,7 +371,7 @@ fn summaries(
                         branch_count: branches.max(0) as u64,
                         preview,
                         status,
-                        running_jobs: 0,
+                        running_jobs,
                         run_started_ms,
                         updated_ms,
                         team,
@@ -489,7 +500,7 @@ fn starts_turn(node: &Node) -> bool {
         && !node
             .meta
             .as_ref()
-            .is_some_and(|meta| meta["steered"] == true)
+            .is_some_and(|meta| meta["steered"] == true || meta.get("job_wake").is_some())
 }
 
 fn clip(text: &str, chars: usize) -> String {
@@ -894,12 +905,14 @@ impl SessionKernel {
             )?;
             Ok((summary, vec![env]))
         })?;
-        if update.archived == Some(true)
+        if update.archived == Some(true) {
+            self.stop_all_jobs_sync(uid);
+            summary.running_jobs = 0;
             // The archive has committed. A worktree that stays only costs disk and the person
             // can still remove it.
-            && let Ok(Some(workspace)) = self.reclaim_clean_worktree(uid)
-        {
-            summary.workspace = workspace;
+            if let Ok(Some(workspace)) = self.reclaim_clean_worktree(uid) {
+                summary.workspace = workspace;
+            }
         }
         self.emit(envs);
         if update.archived == Some(true) {
@@ -1140,6 +1153,23 @@ impl SessionKernel {
     /// the repository. It fails while a run is active in the session. A team copy leaves with
     /// its member instead.
     pub fn remove_session_worktree(&self, uid: &str) -> Result<(), KernelError> {
+        let dir = self.with_db(|conn| {
+            let (_, busy) = worktree_removal_state(conn, uid)?;
+            if busy {
+                return Err(KernelError::Rejected {
+                    code: "run_active",
+                    message: "a run is active in this session",
+                });
+            }
+            let dir = self.worktree_dir(uid)?;
+            if workspace_git::record(&dir)?.is_none() {
+                return Err(KernelError::NotFound(format!(
+                    "session {uid} has no worktree"
+                )));
+            }
+            Ok(dir)
+        })?;
+        self.stop_all_jobs_sync(uid);
         self.write(|tx| {
             let (_, busy) = worktree_removal_state(tx, uid)?;
             if busy {
@@ -1148,7 +1178,6 @@ impl SessionKernel {
                     message: "a run is active in this session",
                 });
             }
-            let dir = self.worktree_dir(uid)?;
             if workspace_git::record(&dir)?.is_none() {
                 return Err(KernelError::NotFound(format!(
                     "session {uid} has no worktree"
@@ -1609,6 +1638,25 @@ impl SessionKernel {
         let Ok(dir) = self.worktree_dir(uid) else {
             return Ok(None);
         };
+        let eligible = self.with_db(|conn| {
+            let (archived, busy) = worktree_removal_state(conn, uid)?;
+            if !archived || busy {
+                return Ok(false);
+            }
+            let Some(record) = workspace_git::record(&dir)? else {
+                return Ok(false);
+            };
+            if record.kind != IsolationKind::Worktree {
+                return Ok(false);
+            }
+            let clean = workspace_git::changed_files(&record.root, record.base.as_deref())?
+                .is_some_and(|files| files.is_empty());
+            Ok(clean)
+        })?;
+        if !eligible {
+            return Ok(None);
+        }
+        self.stop_all_jobs_sync(uid);
         self.write(|tx| {
             let (archived, busy) = worktree_removal_state(tx, uid)?;
             if !archived || busy {

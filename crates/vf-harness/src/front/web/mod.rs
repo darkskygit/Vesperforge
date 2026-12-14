@@ -404,6 +404,11 @@ fn router_with_assets(kernel: SessionKernel, web_assets: assets::Source) -> Rout
             post(apply_session_worktree),
         )
         .route("/v1/sessions/{session}/permissions", post(set_permissions))
+        .route(
+            "/v1/sessions/{session}/jobs/{job_id}/stop",
+            post(stop_session_job),
+        )
+        .route("/v1/sessions/{session}/jobs/stop", post(stop_all_session_jobs))
         .route("/v1/sessions/{session}/files", get(session_files))
         .route("/v1/sessions/{session}/skills", get(session_skills))
         .route(
@@ -1151,6 +1156,29 @@ async fn remove_session_worktree(
             .map(|()| json!({ "removed": true }))
     })
     .await
+}
+
+/// Stops one managed background job of `session` (idempotent).
+async fn stop_session_job(
+    State(state): State<AppState>,
+    Path((session, job_id)): Path<(String, String)>,
+) -> Response {
+    match state.kernel.stop_job(&session, &job_id).await {
+        Ok(job) => ([(header::CACHE_CONTROL, "no-store")], Json(job)).into_response(),
+        Err(err) => error(err),
+    }
+}
+
+/// Stops all live managed background jobs of `session` (idempotent).
+async fn stop_all_session_jobs(
+    State(state): State<AppState>,
+    Path(session): Path<String>,
+) -> Response {
+    match state.kernel.stop_all_jobs(&session).await {
+        Ok(jobs) => ([(header::CACHE_CONTROL, "no-store")], Json(json!({ "jobs": jobs })))
+            .into_response(),
+        Err(err) => error(err),
+    }
 }
 
 /// Reads an optional `ApplyPatchRequest`. An empty body applies.

@@ -37,8 +37,10 @@ use crate::builtin::guard::{ApprovalBinding, PermissionMode, SessionApprovals, S
 use crate::builtin::plan_tools::{ASK_USER, ASK_USER_UNAVAILABLE};
 use vf_harness_proto::events::SessionRuleView;
 use crate::builtin::history::HISTORY_TOOLS;
+use crate::builtin::job_tools::{JOB_START, JOB_STOP, JOB_TOOLS, JOB_WAIT};
 use crate::builtin::session::SET_TITLE;
 use crate::builtin::team::{SEND, START_MEMBER, WAIT_FOR};
+use crate::builtin::tools::{CoalescingSink, OUTPUT_SINK, OutputSink};
 use crate::ext::state::StatePatch;
 use crate::ext::{
     GuardInput, Origin, Principal, RegistrySnapshot, ToolCtx, ToolDecision, ToolOutput,
@@ -230,6 +232,7 @@ async fn finish_drive(
     start: &RunStart,
     outcome: Result<End, KernelError>,
 ) {
+    let done = matches!(outcome, Ok(End::Done(_)));
     let (title_claim, status, reason, error) = match outcome {
         Ok(End::Done(claim)) => (claim, None, None, None),
         Ok(End::Fenced) => (None, Some("interrupted"), Some("forked"), None),
@@ -262,6 +265,11 @@ async fn finish_drive(
         }
     }
     lock(&kernel.inner.live).remove(&start.run_id);
+    if done {
+        kernel.drain_pending_job_wake(addr);
+    } else {
+        kernel.clear_pending_job_wakes(addr);
+    }
     // A finished turn may be the one that earns the session its generated title.
     if let Some(claim) = title_claim {
         kernel.spawn_title(addr, start.session_id, start.selection.as_ref(), claim);
@@ -1202,6 +1210,15 @@ async fn run_tool(
         {
             Some(ASK_USER_UNAVAILABLE)
         }
+        _ if origin == Origin::Core
+            && tool_id == JOB_TOOLS
+            && (team.is_some()
+                || !start.interactive
+                || !principal.is_root()
+                || kernel.is_member(start.session_id)?) =>
+        {
+            Some("background jobs are only available in interactive root sessions")
+        }
         _ => None,
     };
     if let Some(reason) = refused {
@@ -1230,6 +1247,22 @@ async fn run_tool(
             None => RunPolicy::HOST,
         },
     };
+    let shell_sandbox = snap.core_shell_sandbox();
+    if !plan
+        && origin == Origin::Core
+        && tool_id == JOB_TOOLS
+        && call.name == JOB_START
+        && kernel.job_start_readonly(&start.workspace, &ctx, shell_sandbox.as_ref())
+    {
+        return kernel.commit_result(
+            &addr,
+            &start,
+            call_node,
+            &call,
+            ToolOutput::error("background jobs require a writable workspace sandbox"),
+            None,
+        );
+    }
     let mut effects = Effects::default();
     let tool_grant = if origin == Origin::Project {
         let Ok(grant) = kernel.plugin_grant_revision(&addr, tool_id) else {
@@ -1562,6 +1595,57 @@ async fn run_tool(
         // Only the kernel knows the path of the call, so it reads the page itself.
         let out = kernel.history(&addr.session, call_node, &args)?;
         (out, StatePatch::default())
+    } else if origin == Origin::Core && tool_id == JOB_TOOLS {
+        let out = match call.name.as_str() {
+            JOB_START => {
+                kernel
+                    .tool_job_start(&addr, &start, call_node, &args, &ctx, shell_sandbox)
+                    .await?
+            }
+            JOB_WAIT => {
+                match kernel
+                    .tool_job_wait(&addr, &start, &args, &mut cancel)
+                    .await?
+                {
+                    Some(out) => out,
+                    None => return Ok(false),
+                }
+            }
+            JOB_STOP => kernel.tool_job_stop(&addr, &args).await?,
+            _ => ToolOutput::error(format!("unknown job tool {}", call.name)),
+        };
+        (out, StatePatch::default())
+    } else if origin == Origin::Core && call.name == "bash" {
+        let sink_kernel = kernel.clone();
+        let sink_addr = addr.clone();
+        let sink_run_id = start.run_id;
+        let coalesced = CoalescingSink::new(Arc::new(move |chunk: String| {
+            sink_kernel.emit_volatile(
+                &sink_addr,
+                Some(sink_run_id),
+                ServerEvent::ExecOutputDelta {
+                    session_uid: sink_addr.session.clone(),
+                    branch_id: sink_addr.branch.clone(),
+                    call_node_id: call_node,
+                    job_id: None,
+                    chunk,
+                },
+            );
+        }));
+        let sink_ref = coalesced.clone();
+        let sink: OutputSink = Arc::new(move |chunk: String| {
+            sink_ref.push(&chunk);
+        });
+        let result = tokio::select! {
+            biased;
+            result = OUTPUT_SINK.scope(sink, tool.call_with_state(args.clone(), &ctx, state.as_ref())) => result,
+            () = cancelled(&mut cancel) => {
+                coalesced.flush();
+                return Ok(false);
+            }
+        };
+        coalesced.flush();
+        result
     } else {
         tokio::select! {
             biased;
@@ -2210,7 +2294,7 @@ impl SessionKernel {
     }
 
     /// Broadcasts one stage of a running step. It is volatile like a delta.
-    fn send_progress(
+    pub(super) fn send_progress(
         &self,
         addr: &SessionAddr,
         start: &RunStart,
@@ -2698,6 +2782,11 @@ impl SessionKernel {
                     args: args.clone(),
                     principal: principal.label(),
                     session_rule,
+                    scope_tags: if call.name == JOB_START {
+                        vec!["background".to_owned()]
+                    } else {
+                        Vec::new()
+                    },
                 },
             )?;
             let parked = tx.execute("UPDATE run SET status = 'parked' WHERE id = ?1 AND status = 'running'", [start.run_id])?;

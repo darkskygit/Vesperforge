@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::jobs::JobView;
 use crate::layout::StageLayoutRef;
 use crate::plan::{AskUserAnswer, AskUserRequest, PlanSnapshot};
 use crate::review::ReviewView;
@@ -22,13 +23,18 @@ pub enum RunPhase {
 
 /// What a running step is doing now. A stage comes from an event the harness saw, never from
 /// elapsed time.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunProgressStage {
     LoadingWeights,
     Prefilling,
     Decoding,
     RunningTool,
+    WaitingJob {
+        job_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pattern: Option<String>,
+    },
 }
 
 /// Incremental server-sent event payload for browser and headless clients.
@@ -146,6 +152,23 @@ pub enum ServerEvent {
         principal: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_rule: Option<SessionRuleView>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        scope_tags: Vec<String>,
+    },
+    /// Durable state update for a managed background job.
+    JobUpdated {
+        session_uid: String,
+        branch_id: String,
+        job: JobView,
+    },
+    /// Volatile live output chunk from a foreground shell command or managed background job.
+    ExecOutputDelta {
+        session_uid: String,
+        branch_id: String,
+        call_node_id: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        job_id: Option<String>,
+        chunk: String,
     },
     /// A committed `update_plan` call changed the plan of the branch.
     PlanUpdated {
@@ -772,6 +795,28 @@ mod tests {
                     kind: SessionRuleKind::Command,
                     label: "ls".to_owned(),
                 }),
+                scope_tags: vec!["background".to_owned()],
+            },
+            ServerEvent::JobUpdated {
+                session_uid: "s1".to_owned(),
+                branch_id: "main".to_owned(),
+                job: JobView {
+                    job_id: "job_1".to_owned(),
+                    branch_id: "main".to_owned(),
+                    call_node_id: 12,
+                    command: "cargo watch".to_owned(),
+                    status: crate::jobs::JobStatus::Running,
+                    started_ms: 100,
+                    ended_ms: None,
+                    tail_lines: vec!["ready".to_owned()],
+                },
+            },
+            ServerEvent::ExecOutputDelta {
+                session_uid: "s1".to_owned(),
+                branch_id: "main".to_owned(),
+                call_node_id: 12,
+                job_id: Some("job_1".to_owned()),
+                chunk: "ready\n".to_owned(),
             },
             ServerEvent::Error {
                 code: "stale_view".to_owned(),

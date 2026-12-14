@@ -1587,6 +1587,7 @@ fn failed_prompt_restores_draft_attachments_and_reuses_op_id_until_acked() {
         can_sign_out: false,
         workspace: None,
         member: None,
+        jobs: Vec::new(),
     });
 
     app.dispatch_ui_event(UiEvent::ComposerInput {
@@ -1833,6 +1834,7 @@ fn plugin_trust_tombstone_closes_pending_trust_dialog_and_clears_capsule() {
         can_sign_out: false,
         workspace: None,
         member: None,
+        jobs: Vec::new(),
     });
 
     assert!(app.dialogs.is_open());
@@ -1938,6 +1940,7 @@ fn load_path_snapshot_reprompts_untrusted_plugins_after_dialog_reset() {
         can_sign_out: false,
         workspace: None,
         member: None,
+        jobs: Vec::new(),
     };
 
     let mut app = VfWebApp::new(ThemeMode::Dark, false);
@@ -3128,6 +3131,7 @@ fn approval_request_fills_the_session_rule_and_sends_allow_in_session() {
         can_sign_out: false,
         workspace: None,
         member: None,
+        jobs: Vec::new(),
     });
     let rule = vf_harness_proto::events::SessionRuleView {
         id: "cmd:cargo test".to_owned(),
@@ -3148,6 +3152,7 @@ fn approval_request_fills_the_session_rule_and_sends_allow_in_session() {
             args: json!({ "command": "cargo test -p vf-web" }),
             principal: "root:1".to_owned(),
             session_rule: Some(rule.clone()),
+            scope_tags: Vec::new(),
         },
     });
     assert_eq!(
@@ -4657,6 +4662,7 @@ fn plan_card_projection_implement_and_rewind_restoration() {
         can_sign_out: false,
         workspace: Some("/tmp/ws".to_owned()),
         member: None,
+        jobs: Vec::new(),
     });
     assert!(app.state.plan_is_pending());
 
@@ -4840,6 +4846,7 @@ fn ask_user_keyboard_and_slash_plan_flows() {
         can_sign_out: false,
         workspace: Some("/tmp/ws".to_owned()),
         member: None,
+        jobs: Vec::new(),
     });
 
     // Pending `ask_user` triggers AwayMark::Waiting (`●`).
@@ -4956,6 +4963,7 @@ fn ask_user_escape_blur_no_stop_and_allow_custom_send_state() {
         can_sign_out: false,
         workspace: Some("/tmp/ws".to_owned()),
         member: None,
+        jobs: Vec::new(),
     });
 
     // Directly shows "Answer" placeholder when allow_custom is true.

@@ -31,6 +31,7 @@ const MEMBER_ROWS: &[(&str, &str)] = &[
     ("host_action_pending", "{row}.session_id"),
     ("session_kv", "{row}.session_id"),
     ("session_plugin_disabled", "{row}.session_id"),
+    ("background_job", "{row}.session_id"),
 ];
 
 /// Triggers that depend on the write protocol, as `(name, sql)`. The SQL matches the text SQLite
@@ -298,6 +299,24 @@ CREATE INDEX IF NOT EXISTS idx_change_log_branch
 CREATE INDEX IF NOT EXISTS idx_change_log_usage
     ON change_log(session_id, json_extract(payload_json, '$.addr.branch'), seq)
     WHERE json_extract(payload_json, '$.ev.type') = 'usage_updated';
+
+CREATE TABLE IF NOT EXISTS background_job (
+    job_id          TEXT PRIMARY KEY,
+    session_id      INTEGER NOT NULL REFERENCES session(id) ON DELETE CASCADE,
+    branch_id       TEXT NOT NULL,
+    call_node_id    INTEGER NOT NULL,
+    owner           TEXT NOT NULL DEFAULT '',
+    command         TEXT NOT NULL,
+    status          TEXT NOT NULL CHECK (status IN ('running', 'exited', 'stopped', 'lost')),
+    exit_code       INTEGER,
+    started_ms      INTEGER NOT NULL,
+    ended_ms        INTEGER,
+    tail_json       TEXT NOT NULL DEFAULT '[]'
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_background_job_session
+    ON background_job(session_id, started_ms);
+CREATE INDEX IF NOT EXISTS idx_background_job_running
+    ON background_job(session_id) WHERE status = 'running';
 -- Team events by member and team sequence number. A query uses it only when its scope filter is
 -- this predicate word for word.
 CREATE INDEX IF NOT EXISTS idx_change_log_team

@@ -35,7 +35,7 @@ const STREAM_LIMIT: usize = 256 * 1024;
 const FILE_LIMIT: usize = 16 * 1024 * 1024;
 
 /// Output of one child stream, bounded to `limit` bytes.
-struct Capture {
+pub(crate) struct Capture {
     head: Vec<u8>,
     tail: VecDeque<u8>,
     total: u64,
@@ -74,8 +74,176 @@ impl Capture {
     }
 }
 
-/// Reads `stream` to its end and keeps at most `limit` bytes of it.
-async fn drain(stream: Option<impl AsyncRead + Unpin>, limit: usize) -> std::io::Result<Capture> {
+/// Callback for live command output chunks (`ExecOutputDelta`).
+pub(crate) type OutputSink = Arc<dyn Fn(String) + Send + Sync>;
+
+/// Time window for coalescing live output bursts.
+const COALESCE_WINDOW: Duration = Duration::from_millis(80);
+/// Byte threshold that triggers an early coalesced flush.
+const COALESCE_FLUSH_BYTES: usize = 4 * 1024;
+/// Line threshold that triggers an early coalesced flush.
+const COALESCE_FLUSH_LINES: usize = 32;
+/// Hard ceiling for one emitted `ExecOutputDelta` chunk.
+const COALESCE_MAX_CHUNK_BYTES: usize = 8 * 1024;
+
+struct CoalesceState {
+    buf: String,
+    lines: usize,
+    last_emit: Option<std::time::Instant>,
+    timer_armed: bool,
+}
+
+/// Coalesces high-frequency live output into bounded chunks so chatty commands cannot flood the
+/// shared broadcast channel. Emits the leading chunk after an idle period immediately, then
+/// batches bursts by 80ms / 4 KiB / 32 lines (capped at 8 KiB per chunk) and flushes on EOF.
+pub(crate) struct CoalescingSink {
+    state: std::sync::Mutex<CoalesceState>,
+    emit: OutputSink,
+}
+
+impl CoalescingSink {
+    pub(crate) fn new(emit: OutputSink) -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new(CoalesceState {
+                buf: String::new(),
+                lines: 0,
+                last_emit: None,
+                timer_armed: false,
+            }),
+            emit,
+        })
+    }
+
+    pub(crate) fn push(self: &Arc<Self>, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        let mut to_emit = Vec::new();
+        let mut arm_timer = false;
+        {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.buf.push_str(chunk);
+            st.lines += chunk.matches('\n').count();
+            let leading_edge = st
+                .last_emit
+                .is_none_or(|at| at.elapsed() >= COALESCE_WINDOW);
+            if leading_edge
+                || st.buf.len() >= COALESCE_FLUSH_BYTES
+                || st.lines >= COALESCE_FLUSH_LINES
+            {
+                drain_bounded(&mut st.buf, &mut to_emit);
+                st.lines = 0;
+                st.last_emit = Some(std::time::Instant::now());
+            } else if !st.timer_armed {
+                st.timer_armed = true;
+                arm_timer = true;
+            }
+        }
+        for piece in to_emit {
+            (self.emit)(piece);
+        }
+        if arm_timer {
+            let weak = Arc::downgrade(self);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    tokio::time::sleep(COALESCE_WINDOW).await;
+                    if let Some(sink) = weak.upgrade() {
+                        sink.flush_timer();
+                    }
+                });
+            }
+        }
+    }
+
+    fn flush_timer(&self) {
+        let mut to_emit = Vec::new();
+        {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.timer_armed = false;
+            if !st.buf.is_empty() {
+                drain_bounded(&mut st.buf, &mut to_emit);
+                st.lines = 0;
+                st.last_emit = Some(std::time::Instant::now());
+            }
+        }
+        for piece in to_emit {
+            (self.emit)(piece);
+        }
+    }
+
+    pub(crate) fn flush(&self) {
+        let mut to_emit = Vec::new();
+        {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !st.buf.is_empty() {
+                drain_bounded(&mut st.buf, &mut to_emit);
+                st.lines = 0;
+                st.last_emit = Some(std::time::Instant::now());
+            }
+        }
+        for piece in to_emit {
+            (self.emit)(piece);
+        }
+    }
+}
+
+fn drain_bounded(buf: &mut String, out: &mut Vec<String>) {
+    let text = std::mem::take(buf);
+    let mut rest = text.as_str();
+    while !rest.is_empty() {
+        if rest.len() <= COALESCE_MAX_CHUNK_BYTES {
+            out.push(rest.to_owned());
+            break;
+        }
+        let mut split = COALESCE_MAX_CHUNK_BYTES;
+        while split > 0 && !rest.is_char_boundary(split) {
+            split -= 1;
+        }
+        if split == 0 {
+            split = rest.chars().next().map_or(rest.len(), char::len_utf8);
+        }
+        if let Some(head) = rest.get(..split) {
+            out.push(head.to_owned());
+        }
+        rest = rest.get(split..).unwrap_or("");
+    }
+}
+
+tokio::task_local! {
+    pub(crate) static OUTPUT_SINK: OutputSink;
+}
+
+/// Sends `SIGKILL` to process group `pgid` only after verifying `pgid > 1`.
+pub(crate) fn kill_process_group(pgid: u32) {
+    #[cfg(unix)]
+    if let Some(pgid) = i32::try_from(pgid).ok().filter(|&id| id > 1) {
+        const SIGKILL: i32 = 9;
+        // SAFETY: `kill` only sends a signal. The group id came from a child spawned as a group
+        // leader (`process_group(0)`). An empty group returns ESRCH, which is harmless.
+        unsafe {
+            kill(-pgid, SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pgid;
+}
+
+/// Reads `stream` to its end, keeps at most `limit` bytes in `Capture`, and pushes line-buffered
+/// UTF-8 chunks to `on_chunk` as soon as bytes arrive.
+pub(crate) async fn stream_pipe(
+    stream: Option<impl AsyncRead + Unpin>,
+    limit: usize,
+    on_chunk: Option<&OutputSink>,
+) -> std::io::Result<Capture> {
     let mut capture = Capture {
         head: Vec::new(),
         tail: VecDeque::new(),
@@ -86,12 +254,67 @@ async fn drain(stream: Option<impl AsyncRead + Unpin>, limit: usize) -> std::io:
         return Ok(capture);
     };
     let mut buf = vec![0u8; 16 * 1024];
+    let mut pending_utf8: Vec<u8> = Vec::new();
+    let emit_text = |text: &str, sink: &OutputSink| {
+        if text.is_empty() {
+            return;
+        }
+        let mut start = 0usize;
+        for (idx, _) in text.match_indices('\n') {
+            let end = idx + 1;
+            if let Some(line) = text.get(start..end) {
+                sink(line.to_owned());
+            }
+            start = end;
+        }
+        if let Some(rest) = text.get(start..)
+            && !rest.is_empty()
+        {
+            sink(rest.to_owned());
+        }
+    };
     loop {
         let n = stream.read(&mut buf).await?;
         if n == 0 {
+            if let Some(sink) = on_chunk
+                && !pending_utf8.is_empty()
+            {
+                let text = String::from_utf8_lossy(&pending_utf8);
+                emit_text(&text, sink);
+                pending_utf8.clear();
+            }
             return Ok(capture);
         }
-        capture.push(&buf[..n]);
+        let chunk = &buf[..n];
+        capture.push(chunk);
+        if let Some(sink) = on_chunk {
+            pending_utf8.extend_from_slice(chunk);
+            loop {
+                match std::str::from_utf8(&pending_utf8) {
+                    Ok(valid) => {
+                        emit_text(valid, sink);
+                        pending_utf8.clear();
+                        break;
+                    }
+                    Err(err) => {
+                        let valid_len = err.valid_up_to();
+                        if valid_len > 0
+                            && let Ok(valid) = std::str::from_utf8(&pending_utf8[..valid_len])
+                        {
+                            emit_text(valid, sink);
+                        }
+                        if let Some(bad_len) = err.error_len() {
+                            sink("\u{FFFD}".to_owned());
+                            pending_utf8.drain(..valid_len + bad_len);
+                        } else {
+                            // Incomplete multi-byte UTF-8 sequence at end of read. Wait for next read.
+                            pending_utf8.drain(..valid_len);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -107,6 +330,7 @@ async fn finish(
     child: &mut tokio::process::Child,
     stdout_limit: usize,
     provider_group: Option<&mut ProcessGroup>,
+    on_chunk: Option<&OutputSink>,
 ) -> std::io::Result<Finished> {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -119,8 +343,8 @@ async fn finish(
         Ok::<_, std::io::Error>(status)
     };
     let (stdout, stderr, status) = tokio::join!(
-        drain(stdout, stdout_limit),
-        drain(stderr, STREAM_LIMIT),
+        stream_pipe(stdout, stdout_limit, on_chunk),
+        stream_pipe(stderr, STREAM_LIMIT, on_chunk),
         wait,
     );
     Ok(Finished {
@@ -602,7 +826,7 @@ async fn confined_file(
         Ok::<(), std::io::Error>(())
     };
     // One byte over the limit is enough to tell an oversized file apart.
-    let (sent, output) = tokio::join!(send, finish(&mut child, FILE_LIMIT + 1, None));
+    let (sent, output) = tokio::join!(send, finish(&mut child, FILE_LIMIT + 1, None, None));
     let output =
         output.map_err(|err| runner_failure(format!("wait for confined file tool: {err}")))?;
     if !output.status.success() {
@@ -639,18 +863,8 @@ unsafe extern "C" {
 
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Some(pgid) = self
-            .0
-            .and_then(|id| i32::try_from(id).ok())
-            .filter(|&id| id > 1)
-        {
-            const SIGKILL: i32 = 9;
-            // SAFETY: `kill` only sends a signal. The group id came from the child we spawned as
-            // a group leader. An empty group makes it return ESRCH, which is fine.
-            unsafe {
-                kill(-pgid, SIGKILL);
-            }
+        if let Some(pgid) = self.0 {
+            kill_process_group(pgid);
         }
     }
 }
@@ -666,7 +880,8 @@ pub(crate) async fn collect_command(
     // own helpers, so Core releases their group ID as soon as it reaps the runner.
     let mut group = ProcessGroup(child.id());
     let provider_group = kind.is_provider().then_some(&mut group);
-    let output = finish(&mut child, STREAM_LIMIT, provider_group);
+    let sink = OUTPUT_SINK.try_with(Clone::clone).ok();
+    let output = finish(&mut child, STREAM_LIMIT, provider_group, sink.as_ref());
     let waited = match timeout_ms {
         Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), output).await {
             Ok(waited) => waited,
@@ -716,6 +931,12 @@ pub(crate) async fn collect_command(
 impl Tool for BashTool {
     fn spec(&self) -> &ToolSpec {
         &self.spec
+    }
+
+    fn sandbox_config(
+        &self,
+    ) -> Option<(Option<SandboxPolicy>, Arc<dyn SandboxBackend>)> {
+        Some((self.policy.clone(), self.backend.clone()))
     }
 
     fn call<'a>(&'a self, args: Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
@@ -797,7 +1018,7 @@ mod tests {
             let original_group = group.0;
             assert!(original_group.is_some());
             let provider_group = disarm.then_some(&mut *group);
-            let output = finish(&mut child, STREAM_LIMIT, provider_group)
+            let output = finish(&mut child, STREAM_LIMIT, provider_group, None)
                 .await
                 .unwrap();
             assert!(output.status.success());
