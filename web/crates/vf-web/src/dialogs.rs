@@ -627,7 +627,7 @@ pub fn render_security_dialog(
         title_tm.size,
         title_tm.line_height,
         false,
-        FontWeight::Semibold,
+        FontWeight::Medium,
         false,
         Some((inner_w - if total_count > 1 { 64.0 } else { 0.0 }).max(80.0)),
     );
@@ -1291,7 +1291,7 @@ fn render_elevation_body(
                 sm.size,
                 sm.line_height,
                 false,
-                FontWeight::Semibold,
+                FontWeight::Medium,
                 false,
                 Some((w - 6.0 * u).max(40.0)),
             );
@@ -1502,7 +1502,7 @@ fn render_elevation_body(
                 xs.size,
                 xs.line_height,
                 true,
-                FontWeight::Semibold,
+                FontWeight::Medium,
                 false,
                 None,
             );

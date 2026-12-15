@@ -265,7 +265,7 @@ pub fn render_pulse_bar(
             draw_stage_track(scene, pal, tx, cy, 0, pct);
             row.left_text(scene, measurer, "Loading weights", pal.fg1, 12.0, ui_tm.line_height, false, FontWeight::Medium, None);
             let pct_s = format!("{:.0}%", pct);
-            row.left_text(scene, measurer, &pct_s, pal.fg1, 13.0, mono_tm.line_height, true, FontWeight::Semibold, None);
+            row.left_text(scene, measurer, &pct_s, pal.fg1, 13.0, mono_tm.line_height, true, FontWeight::Medium, None);
             let el_s = format!("{elapsed_s:.1}s");
             row.right_text(scene, measurer, &el_s, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, None);
             // Determinate 2px progress line on bottom divider
@@ -288,7 +288,7 @@ pub fn render_pulse_bar(
             if let Some((completed, total)) = progress {
                 if let Some(rate) = tok_s {
                     let num = format_prefill_rate(*rate);
-                    row.left_text(scene, measurer, &num, pal.fg1, 13.0, mono_tm.line_height, true, FontWeight::Semibold, if narrow { Some(9.0) } else { None });
+                    row.left_text(scene, measurer, &num, pal.fg1, 13.0, mono_tm.line_height, true, FontWeight::Medium, if narrow { Some(9.0) } else { None });
                     row.left_text(scene, measurer, "tok/s", pal.fg3, 12.0, mono_tm.line_height, false, FontWeight::Regular, Some(3.5));
                 }
                 let sx = row.alloc_left(SPARK_W, if narrow { Some(9.0) } else { None });
@@ -334,7 +334,7 @@ pub fn render_pulse_bar(
             row.left_text(scene, measurer, "Decoding", pal.fg1, 12.0, ui_tm.line_height, false, FontWeight::Medium, None);
             if let Some(rate) = tok_s {
                 let tps_num = format!("{rate:.1}");
-                row.left_text(scene, measurer, &tps_num, pal.fg1, 13.0, mono_tm.line_height, true, FontWeight::Semibold, if narrow { Some(9.0) } else { None });
+                row.left_text(scene, measurer, &tps_num, pal.fg1, 13.0, mono_tm.line_height, true, FontWeight::Medium, if narrow { Some(9.0) } else { None });
                 row.left_text(scene, measurer, "tok/s", pal.fg3, 12.0, mono_tm.line_height, false, FontWeight::Regular, Some(3.5));
             }
             let sx = row.alloc_left(SPARK_W, if narrow { Some(9.0) } else { None });

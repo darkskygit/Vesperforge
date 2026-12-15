@@ -13,7 +13,7 @@ use crate::bridge::turn_detail::{self, Detail, OutputLines, TurnInspector};
 use crate::inspector::{ChangedFileSummary, DiffCardRenderOpts, RightStageMetrics};
 use crate::stream::{format_duration_ms, format_receipt_duration, tool_icon};
 use crate::tokens::{Palette2026, R_CHIP, RectExt, TypeRole, truncate_end};
-use crate::ui::{format_clock, hit, hit_with_tooltip};
+use crate::ui::{MetaOverflow, format_clock, hit, hit_with_tooltip, meta_row};
 
 enum Content<'a> {
     Thought(&'a str),
@@ -39,7 +39,7 @@ fn steps(view: &TurnDetailView) -> Vec<Step<'_>> {
 }
 
 fn pieces(parts: impl IntoIterator<Item = Option<String>>) -> String {
-    parts.into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
+    parts.into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("  ")
 }
 
 fn count(n: u64, suffix: &str) -> Option<String> {
@@ -67,12 +67,12 @@ fn prefill_rate(rate: Option<f64>) -> Option<String> {
     rate.filter(|v| v.is_finite() && *v > 0.0).map(|v| format!("{} tok/s", crate::pulse::format_prefill_rate(v as f32)))
 }
 
-fn cache(prompt: u64, read: u64, write: u64) -> String {
-    pieces([
+fn cache(prompt: u64, read: u64, write: u64) -> [Option<String>; 3] {
+    [
         (prompt > 0 && read > 0).then(|| format!("{:.0}%", read as f64 * 100.0 / prompt as f64)),
         count(read, "").map(|s| format!("read {s}")),
         count(write, "").map(|s| format!("write {s}")),
-    ])
+    ]
 }
 
 fn step_arg(args: &serde_json::Value) -> Option<std::borrow::Cow<'_, str>> {
@@ -332,25 +332,30 @@ impl Draw<'_> {
                         let mb = |n: u64| n as f64 / 1_048_576.0;
                         let loading = self.ui.raw_pending(node) || (self.detail.is_none() && self.ui.loading());
                         let raw_loaded = self.ui.raw(node).is_some();
-                        let label = if self.ui.raw_failures.contains(&node) {
-                            "Could not load output · Retry".to_owned()
+                        let failed = self.ui.raw_failures.contains(&node);
+                        let (label, action) = if failed {
+                            ("Could not load output".to_owned(), "Retry")
                         } else if loading {
-                            "Loading full output".to_owned()
+                            ("Loading full output".to_owned(), "")
                         } else {
-                            format!(
-                                "Showing {:.2} of {:.2} MiB{}",
-                                mb(output.len() as u64),
-                                mb(tool.output_total_bytes),
-                                if raw_loaded { "" } else { " · Show all" }
-                            )
+                            let label = format!("Showing {:.2} of {:.2} MiB", mb(output.len() as u64), mb(tool.output_total_bytes));
+                            (label, if raw_loaded { "" } else { "Show all" })
                         };
+                        let rect = Rect::new(x, y, w, self.row_h);
+                        let tm = TypeRole::Ui.metrics();
+                        let top = y + (self.row_h - tm.line_height) / 2.0;
                         if loading {
                             self.scene.spinner(x + 8.0, y + self.row_h / 2.0, 5.0, self.pal.fg3, self.spinner_phase);
-                            self.text(x + 22.0, y + (self.row_h - 18.0) / 2.0, &label, self.pal.fg3, TypeRole::Ui, w - 22.0);
+                            self.text(x + 22.0, top, &label, self.pal.fg3, TypeRole::Ui, w - 22.0);
                         } else if raw_loaded {
-                            self.text(x, y + (self.row_h - 18.0) / 2.0, &label, self.pal.fg3, TypeRole::Ui, w);
+                            self.text(x, top, &label, self.pal.fg3, TypeRole::Ui, w);
                         } else if self.detail.is_some() {
-                            self.action(Rect::new(x, y, w, self.row_h), &label, "detail:raw", &node.to_string());
+                            meta_row(
+                                self.scene, self.measure, Rect::new(x + 8.0, top, w - 16.0, tm.line_height), tm,
+                                [(label.as_str(), self.pal.fg2), (action, self.pal.fg2)],
+                                MetaOverflow::Ellipsis, true, FontWeight::Regular,
+                            );
+                            hit(self.scene, rect, "detail:raw", node.to_string());
                         }
                         y += self.row_h;
                     }
@@ -364,35 +369,17 @@ impl Draw<'_> {
                 };
                 if tool.exit_code.is_some() || approval.is_some() {
                     let tm = TypeRole::mono_meta();
-                    let mut rx = x;
-                    let line_start = self.scene.selectable_len();
-                    for (part, red) in [
-                        (tool.exit_code.map(|code| format!("exit {code}")), tool.exit_code.is_some_and(|code| code != 0)),
-                        (ms(tool.duration_ms, ""), false),
-                        (approval, false),
-                    ]
-                    .into_iter()
-                    .filter_map(|(part, red)| part.map(|p| (p, red)))
-                    {
-                        let part = if rx == x { part } else { format!(" · {part}") };
-                        let shown = truncate_end(self.measure, &part, tm.size, true, (x + w - rx).max(0.0));
-                        let start = self.scene.selectable_len();
-                        self.scene.selectable_text(
-                            Rect::new(rx, y, 0.0, tm.line_height),
-                            &shown,
-                            if red { self.pal.red } else { self.pal.fg3 },
-                            self.measure,
-                            tm,
-                            FontWeight::Regular,
-                            false,
-                            None,
-                        );
-                        rx += self.measure.measure_width(&shown, tm.size, true);
-                        if start == self.scene.selectable_len() {
-                            break;
-                        }
-                    }
-                    self.scene.selectable_break(line_start, SpanBreak::Line);
+                    let exit_ink = if tool.exit_code.is_some_and(|code| code != 0) { self.pal.red } else { self.pal.fg3 };
+                    let parts = [
+                        (tool.exit_code.map(|code| format!("exit {code}")), exit_ink),
+                        (ms(tool.duration_ms, ""), self.pal.fg3),
+                        (approval, self.pal.fg3),
+                    ];
+                    meta_row(
+                        self.scene, self.measure, Rect::new(x, y, w, tm.line_height), tm,
+                        parts.into_iter().filter_map(|(part, color)| part.map(|part| (part, color))),
+                        MetaOverflow::Ellipsis, true, FontWeight::Regular,
+                    );
                     y += tm.line_height;
                 }
             }
@@ -527,18 +514,23 @@ pub(crate) fn render(
     );
     let clock = (view.created_ms > 0).then(|| format_clock(view.created_ms.saturating_add(app.state.clock_offset_ms).max(0) as u64));
     for (label, value) in [
-        ("Model", pieces([s.model.clone(), s.effort.clone()])),
-        ("Time", pieces([clock, wall.map(format_receipt_duration), ms(s.ttft_ms, "TTFT ")])),
-        ("Prefill", pieces([count(s.prompt_tokens, " tok"), prefill_rate(s.prefill_tok_s)])),
-        ("Decode", pieces([count(s.tokens_out, " tok"), rate(s.decode_tok_s)])),
+        ("Model", [s.model.clone(), s.effort.clone(), None]),
+        ("Time", [clock, wall.map(format_receipt_duration), ms(s.ttft_ms, "TTFT ")]),
+        ("Prefill", [count(s.prompt_tokens, " tok"), prefill_rate(s.prefill_tok_s), None]),
+        ("Decode", [count(s.tokens_out, " tok"), rate(s.decode_tok_s), None]),
         ("Cached", cache(s.prompt_tokens, s.cache_read, s.cache_write)),
     ] {
-        if value.is_empty() {
+        if value.iter().flatten().all(String::is_empty) {
             continue;
         }
         let label_w = if narrow { 64.0 } else { 76.0 };
         d.text(x, y, label, pal.fg2, TypeRole::Ui, label_w);
-        d.text(x + label_w, y, &value, pal.fg1, TypeRole::Mono, w - label_w);
+        let tm = TypeRole::Mono.metrics();
+        meta_row(
+            d.scene, measure, Rect::new(x + label_w, y, w - label_w, tm.line_height), tm,
+            value.into_iter().flatten().map(|part| (part, pal.fg1)),
+            MetaOverflow::Ellipsis, true, FontWeight::Regular,
+        );
         y += 22.0;
     }
     y += 8.0;

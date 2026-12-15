@@ -13,7 +13,7 @@ use crate::tokens::{
     NARROW_BREAKPOINT, PALETTE_TOP, PALETTE_W, Palette2026, R_DECK, R_DECK_BTN, RectExt, TypeRole,
     format_relative_time, truncate_end,
 };
-use crate::ui::{Keycaps, block_hits, hit, hit_styled};
+use crate::ui::{Keycaps, MetaOverflow, block_hits, hit, hit_styled, match_label, match_spans, meta_row};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PaletteGroup {
@@ -75,10 +75,9 @@ impl PrefixScope {
     }
 }
 
-/// Fuzzy-matches `items` against `query` (supporting prefix filters `/`, `@`, `:`).
-pub fn filter_palette_items(items: &[PaletteItem], raw_query: &str) -> Vec<PaletteMatch> {
+fn query_parts(raw_query: &str) -> (Option<PrefixScope>, &str) {
     let trimmed = raw_query.trim();
-    let (group_filter, needle) = if let Some(rest) = trimmed.strip_prefix('/') {
+    if let Some(rest) = trimmed.strip_prefix('/') {
         (Some(PrefixScope::Commands), rest.trim())
     } else if let Some(rest) = trimmed.strip_prefix(':') {
         (Some(PrefixScope::Models), rest.trim())
@@ -86,8 +85,12 @@ pub fn filter_palette_items(items: &[PaletteItem], raw_query: &str) -> Vec<Palet
         (Some(PrefixScope::Mentions), rest.trim())
     } else {
         (None, trimmed)
-    };
+    }
+}
 
+/// Fuzzy-matches `items` against `query` (supporting prefix filters `/`, `@`, `:`).
+pub fn filter_palette_items(items: &[PaletteItem], raw_query: &str) -> Vec<PaletteMatch> {
+    let (group_filter, needle) = query_parts(raw_query);
     let mut out = Vec::new();
     for item in items {
         if let Some(gf) = group_filter
@@ -469,55 +472,6 @@ pub fn collapse_white_space(text: &str, spans: &[(usize, usize)]) -> (String, Ve
     (out, moved)
 }
 
-/// Draws `text` from `x` with the `spans` in Semibold `strong` and the rest in Regular `color`,
-/// cut with an ellipsis at `max_w`. Returns the right edge.
-#[allow(clippy::too_many_arguments)]
-fn draw_spans(
-    scene: &mut SceneBuilder,
-    measurer: &dyn TextMeasurer,
-    x: f32,
-    y: f32,
-    text: &str,
-    spans: &[(usize, usize)],
-    max_w: f32,
-    color: vf_gpui::theme::Color,
-    strong: vf_gpui::theme::Color,
-    size: f32,
-    line_h: f32,
-) -> f32 {
-    let mut pieces: Vec<(&str, bool)> = Vec::new();
-    let mut at = 0;
-    for &(a, b) in spans {
-        if a > at {
-            pieces.push((text.get(at..a).unwrap_or(""), false));
-        }
-        pieces.push((text.get(a..b).unwrap_or(""), true));
-        at = b;
-    }
-    if at < text.len() {
-        pieces.push((text.get(at..).unwrap_or(""), false));
-    }
-    let mut cx = x;
-    let right = x + max_w;
-    for (piece, bold) in pieces {
-        let weight = if bold { FontWeight::Semibold } else { FontWeight::Regular };
-        let w = measurer.measure_weighted(piece, size, false, weight);
-        let col = if bold { strong } else { color };
-        if cx + w <= right {
-            scene.text(cx, y, piece, col, size, line_h, false, weight, false, None);
-            cx += w;
-            continue;
-        }
-        let cut = truncate_end(measurer, piece, size, false, (right - cx).max(0.0));
-        if !cut.is_empty() {
-            scene.text(cx, y, &cut, col, size, line_h, false, weight, false, None);
-            cx += measurer.measure_weighted(&cut, size, false, weight);
-        }
-        break;
-    }
-    cx
-}
-
 fn role_icon(kind: Option<NodeKind>) -> IconId {
     match kind {
         Some(NodeKind::User) => IconId::User,
@@ -565,7 +519,10 @@ fn draw_message_row(
     let spans = valid_spans(&hit.snippet, &hit.highlights);
     let (text, spans) = collapse_white_space(&hit.snippet, &spans);
     let x = row.x + 36.0;
-    draw_spans(scene, measurer, x, rcy - ui_tm.line_height * 0.5, &text, &spans, (right - x).max(0.0), pal.fg2, pal.fg1, ui_tm.size, ui_tm.line_height);
+    match_label(
+        scene, measurer, Rect::new(x, rcy - ui_tm.line_height * 0.5, right - x, ui_tm.line_height),
+        &text, ui_tm, &spans, (pal.fg2, pal.fg1),
+    );
 }
 
 /// Draws the read-only strip under the list for the selected message hit: the session title,
@@ -594,8 +551,10 @@ fn draw_preview(
     if !date.is_empty() {
         meta.push(date);
     }
-    let meta = truncate_end(measurer, &meta.join(" · "), lbl_tm.size, false, max_w);
-    scene.text(x, strip.y + 8.0, &meta, pal.fg3, lbl_tm.size, lbl_tm.line_height, false, FontWeight::Regular, false, None);
+    meta_row(
+        scene, measurer, Rect::new(x, strip.y + 8.0, max_w, lbl_tm.line_height), lbl_tm,
+        meta.iter().map(|item| (item, pal.fg3)), MetaOverflow::Ellipsis, false, FontWeight::Regular,
+    );
 
     let text = if hit.preview.is_empty() { &hit.snippet } else { &hit.preview };
     let spans = if hit.preview.is_empty() {
@@ -605,7 +564,9 @@ fn draw_preview(
     };
     let mut y = strip.y + 8.0 + lbl_tm.line_height + 4.0;
     for (line, local) in wrap_preview(measurer, text, &spans, max_w, ui_tm.size, 3) {
-        draw_spans(scene, measurer, x, y, &line, &local, max_w, pal.fg2, pal.fg1, ui_tm.size, ui_tm.line_height);
+        match_label(
+            scene, measurer, Rect::new(x, y, max_w, ui_tm.line_height), &line, ui_tm, &local, (pal.fg2, pal.fg1),
+        );
         y += ui_tm.line_height;
     }
 }
@@ -904,17 +865,12 @@ fn draw_local_row(
     scene.icon(icon, Rect::new(rx_text, rcy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
     rx_text += 26.0;
 
-    // Draw title with matched characters bolded
-    rx_text = draw_highlighted_title(
-        scene,
-        measurer,
-        rx_text,
-        rcy - ui_tm.line_height * 0.5,
-        &m.item.title,
-        &m.match_indices,
-        pal.fg1,
-        ui_tm.size,
-        ui_tm.line_height,
+    let (_, needle) = query_parts(query);
+    let title = &m.item.title;
+    let ink = if needle.is_empty() { pal.fg1 } else { pal.fg2 };
+    rx_text = match_label(
+        scene, measurer, Rect::new(rx_text, rcy - ui_tm.line_height * 0.5, f32::INFINITY, ui_tm.line_height),
+        title, ui_tm, &match_spans(title, &m.match_indices), (ink, pal.fg1),
     );
 
     // Optional capability tag (`image`)
@@ -923,18 +879,10 @@ fn draw_local_row(
         let tw = measurer.measure_width(tag, meta_tm.size, true) + 10.0;
         let tag_rect = Rect::new(rx_text, rcy - 9.0, tw, 18.0);
         scene.fill_rect(tag_rect, pal.sel, 4.0);
-        let tag_hit = !query.trim().is_empty() && tag.to_lowercase().contains(&query.trim().to_lowercase());
-        scene.text(
-            tag_rect.x + 5.0,
-            rcy - meta_tm.line_height * 0.5,
-            tag,
-            pal.fg2,
-            meta_tm.size,
-            meta_tm.line_height,
-            true,
-            if tag_hit { FontWeight::Semibold } else { FontWeight::Regular },
-            false,
-            None,
+        let indices = fuzzy_score(tag, needle).map_or_else(Vec::new, |(_, indices)| indices);
+        match_label(
+            scene, measurer, Rect::new(tag_rect.x + 5.0, rcy - meta_tm.line_height * 0.5, tw - 10.0, meta_tm.line_height),
+            tag, meta_tm, &match_spans(tag, &indices), (pal.fg2, pal.fg1),
         );
     }
 
@@ -1048,43 +996,6 @@ fn draw_local_row(
             None,
         );
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_highlighted_title(
-    scene: &mut SceneBuilder,
-    measurer: &dyn TextMeasurer,
-    mut x: f32,
-    y: f32,
-    title: &str,
-    match_indices: &[usize],
-    color: vf_gpui::theme::Color,
-    size: f32,
-    line_h: f32,
-) -> f32 {
-    if match_indices.is_empty() {
-        scene.text(x, y, title, color, size, line_h, false, FontWeight::Regular, false, None);
-        return x + measurer.measure_width(title, size, false);
-    }
-    let mut run = String::new();
-    let mut run_bold = false;
-    for (idx, ch) in title.chars().enumerate() {
-        let is_bold = match_indices.contains(&idx);
-        if !run.is_empty() && is_bold != run_bold {
-            let weight = if run_bold { FontWeight::Semibold } else { FontWeight::Regular };
-            scene.text(x, y, &run, color, size, line_h, false, weight, false, None);
-            x += measurer.measure_weighted(&run, size, false, weight);
-            run.clear();
-        }
-        run_bold = is_bold;
-        run.push(ch);
-    }
-    if !run.is_empty() {
-        let weight = if run_bold { FontWeight::Semibold } else { FontWeight::Regular };
-        scene.text(x, y, &run, color, size, line_h, false, weight, false, None);
-        x += measurer.measure_weighted(&run, size, false, weight);
-    }
-    x
 }
 
 pub(crate) fn draw_search_icon(scene: &mut SceneBuilder, rect: Rect, color: vf_gpui::theme::Color) {

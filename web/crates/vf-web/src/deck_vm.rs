@@ -245,13 +245,13 @@ fn send_state(app: &VfWebApp) -> crate::deck::SendState {
             _ => "",
         };
         return crate::deck::SendState::Blocked {
-            reason: format!("{} · {message}", failed.name),
+            reason: format!("{}  {message}", failed.name),
         };
     }
     if crate::bridge::draft_blocked_by_modality(&app.state, &attachments) {
         let model = crate::bridge::selected_model(&app.state).map_or("", |m| m.id.as_str());
         return crate::deck::SendState::Blocked {
-            reason: format!("{model} · text only"),
+            reason: format!("{model}  text only"),
         };
     }
     if app

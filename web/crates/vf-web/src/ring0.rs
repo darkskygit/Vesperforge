@@ -1053,17 +1053,11 @@ fn render_popover_row(
             "alpha_clamped" => "Theme transparency adjusted",
             _ => "Theme override rejected",
         };
-        scene.text(
-            x + pad_x + 24.0,
-            cy + 1.0,
-            format!("{label} · {}", diag.token),
-            theme.default_color(mode, "ink-3"),
-            sm.size,
-            sm.line_height,
-            false,
-            FontWeight::Regular,
-            false,
-            Some((w - 2.0 * pad_x - 24.0).max(60.0)),
+        let color = theme.default_color(mode, "ink-3");
+        crate::ui::meta_row(
+            scene, measurer,
+            Rect::new(x + pad_x + 24.0, cy + 1.0, (w - 2.0 * pad_x - 24.0).max(60.0), sm.line_height),
+            sm, [(label, color), (diag.token.as_str(), color)], crate::ui::MetaOverflow::Ellipsis, false, FontWeight::Regular,
         );
         cy += THEME_DIAGNOSTIC_ROW_H;
     }

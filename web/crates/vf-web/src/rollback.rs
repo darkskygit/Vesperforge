@@ -20,8 +20,8 @@ use vf_harness_proto::tree::NodeKind;
 use crate::state::ClientState;
 use crate::tokens::{Palette2026, RectExt, TypeRole};
 use crate::ui::{
-    ButtonHit, ButtonKind, ButtonStyle, Keycaps, block_hits, button_face, button_width, focus_ring, format_bytes,
-    hit, hit_styled, label, mono_label, short_hash,
+    ButtonHit, ButtonKind, ButtonStyle, Keycaps, MetaOverflow, block_hits, button_face, button_width, focus_ring, format_bytes,
+    hit, hit_styled, label, meta_row, mono_label, short_hash,
 };
 
 pub const ARM_DELAY_MS: u64 = 500;
@@ -1078,7 +1078,7 @@ fn render_blocked(
             let lines = ctx
                 .measurer
                 .wrap_lines(&address, inner, ctx.code.size, true);
-            (format!("Run {} · epoch {}", run.run_id, run.epoch), lines)
+            ([format!("Run {}", run.run_id), format!("epoch {}", run.epoch)], lines)
         })
         .collect();
     let body_h = lead.len() as f32 * ctx.sm.line_height
@@ -1107,7 +1107,7 @@ fn render_blocked(
         "Rollback blocked",
         ctx.c("ink"),
         ctx.title,
-        FontWeight::Semibold,
+        FontWeight::Medium,
         inner,
     );
     let body = Rect::new(x, rect.y + pad + title_h, inner, visible_h);
@@ -1133,15 +1133,9 @@ fn render_blocked(
         y += 2.0 * u;
         scene.line(x, y, x + inner, y, ctx.c("sep"), 1.0);
         y += u;
-        label(
-            scene,
-            x,
-            y,
-            title,
-            ctx.c("warn"),
-            ctx.sm,
-            FontWeight::Medium,
-            inner,
+        meta_row(
+            scene, ctx.measurer, Rect::new(x, y, inner, ctx.sm.line_height), ctx.sm,
+            title.into_iter().map(|part| (part, ctx.c("warn"))), MetaOverflow::Ellipsis, false, FontWeight::Medium,
         );
         y += ctx.sm.line_height;
         for line in lines {
@@ -1187,7 +1181,7 @@ fn title_row(
         title,
         ctx.c("ink"),
         ctx.title,
-        FontWeight::Semibold,
+        FontWeight::Medium,
         w,
     );
     let conflicts = dialog.conflict_count();
@@ -1686,7 +1680,7 @@ fn file_row(
                 "(!)",
                 ctx.c("warn"),
                 ctx.sm,
-                FontWeight::Semibold,
+                FontWeight::Medium,
                 18.0,
             );
         }
@@ -1714,7 +1708,7 @@ fn file_row(
         change_letter(file.change),
         muted_fg,
         ctx.xs,
-        FontWeight::Semibold,
+        FontWeight::Medium,
         16.0,
     );
     x += 16.0 + u;
@@ -2084,7 +2078,7 @@ fn render_drawer_list(
                     *name,
                     ctx.c("ink-3"),
                     ctx.xs,
-                    FontWeight::Semibold,
+                    FontWeight::Medium,
                     rect.w,
                 ),
                 ListEntry::File(path) => {
@@ -2899,7 +2893,7 @@ pub fn render_record_card(
             change_letter(r.change),
             c("ink-3"),
             xs,
-            FontWeight::Semibold,
+            FontWeight::Medium,
             12.0,
         );
         fitted_label(
@@ -3388,9 +3382,9 @@ mod tests {
             let text = scene_text(&frame);
             for visible in [
                 "Rollback blocked",
-                "Run 17 · epoch 3",
+                "Run 17 epoch 3",
                 "another-session / main",
-                "Run 21 · epoch 2",
+                "Run 21 epoch 2",
                 "second-session / review",
                 "Close",
                 "Check again",

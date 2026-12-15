@@ -139,7 +139,7 @@ pub(crate) fn build_agent(
     let context_label = m
         .model
         .as_ref()
-        .map_or_else(|| context.clone(), |model| format!("{model} · {context}"));
+        .map_or_else(|| context.clone(), |model| format!("{model}  {context}"));
     Some(BentoAgentCard {
         session_uid: m.session.clone(),
         name: team.member_name(uid).to_owned(),

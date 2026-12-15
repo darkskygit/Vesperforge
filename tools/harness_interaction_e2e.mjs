@@ -1069,9 +1069,8 @@ async function main() {
     const stepsLabel = detailBoxes.find(box => box.text === "Steps");
     assert(stepsLabel && detailBoxes.some(box => box.text === "3" && box.x > stepsLabel.x && box.y === stepsLabel.y));
     const timeLabel = detailBoxes.find(box => box.text === "Time");
-    const timeValue = timeLabel && detailBoxes.find(box => box.x > timeLabel.x &&
-      Math.abs(box.y - timeLabel.y) < 1);
-    const wall = timeValue?.text.split(" · ").find(part => /^\d+\.\ds$/.test(part));
+    const wall = timeLabel && detailBoxes.find(box => box.x > timeLabel.x &&
+      Math.abs(box.y - timeLabel.y) < 1 && /^\d+\.\ds$/.test(box.text))?.text;
     assert(wall && detailBoxes.some(box => box.text === wall && box.x < timeLabel.x),
       "Time repeats the wall duration from the flow receipt");
     await click("detail:file", "detail-notes.txt");
@@ -1690,7 +1689,7 @@ async function main() {
     }, 5000).catch(() => null);
     check(trayThumb?.rect.w === 48 && trayThumb?.rect.h === 48, `the pasted image shows as a 48 px tray thumbnail (${JSON.stringify(trayThumb?.rect)})`);
     const tip = await evaluate(`vfObserved.frame?.scene.tooltips?.[${JSON.stringify(trayThumb?.id ?? "")}]?.label ?? ""`);
-    check(tip.startsWith("fixture-shot.png · 640×400 · "), `the thumbnail's tooltip names the file and size (${tip})`);
+    check(tip.startsWith("fixture-shot.png  640×400  "), `the thumbnail's tooltip names the file and size (${tip})`);
     await until("upload done", () => hit("composer:send"), 10_000);
     await shot("image-tray");
     await sendPrompt("Fixture image prompt");
@@ -1711,8 +1710,11 @@ async function main() {
       return v && v.rect.w === 640 && v.rect.h === 400 ? v : null;
     }, 3000).catch(() => hit("viewer:image"));
     check(viewerImage?.rect.w === 640 && viewerImage?.rect.h === 400, `the viewer fits a small image at its own size (${JSON.stringify(viewerImage?.rect)})`);
-    const viewerCaption = (await texts()).find(t => t.includes("640×400"));
-    check(Boolean(viewerCaption?.endsWith("KB")), `the viewer shows the image's size and bytes (${viewerCaption})`);
+    const captionBoxes = await textBoxes();
+    const dimensions = captionBoxes.find(box => box.text === "640×400");
+    const bytes = dimensions && captionBoxes.find(box => box.y === dimensions.y && box.x > dimensions.x &&
+      /^\d+(?:\.\d+)? KB$/.test(box.text));
+    check(Boolean(dimensions && bytes), `the viewer shows the image's size and bytes (${dimensions?.text}, ${bytes?.text})`);
     await shot("image-viewer");
     await key("Escape", "Escape", 27);
     await until(

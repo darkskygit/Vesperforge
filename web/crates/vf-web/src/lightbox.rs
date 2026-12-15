@@ -7,7 +7,7 @@ use vf_gpui::text::TextMeasurer;
 use vf_gpui::theme::Color;
 
 use crate::tokens::{M_MOVE, Palette2026, RectExt, TypeRole, VIEWER_SCRIM, truncate_end};
-use crate::ui::{block_hits, hit_styled, hit_with_tooltip, lerp_rect};
+use crate::ui::{META_GAP, MetaOverflow, block_hits, hit_styled, hit_with_tooltip, lerp_rect, meta_row};
 
 /// How long the image takes to return to its thumbnail.
 pub const VIEWER_CLOSE_MS: u64 = 140;
@@ -294,20 +294,27 @@ impl ViewerState {
             scene.mark_hit_styled_with_radius("viewer:close", 14.0);
             scene.icon(IconId::X, Rect::new(close.x + 7.0, close.y + 7.0, 14.0, 14.0), white.faded(0.85), ICON_STROKE);
             hit_with_tooltip(scene, close, "viewer:close", "", "Close", Some("esc"));
-            let caption = caption(&item);
             let tm = TypeRole::mono_meta();
             let inset = if narrow { 12.0 } else { 16.0 };
             let max_w = (viewport.w - inset * 2.0).max(40.0);
-            let shown = truncate_middle(measurer, &caption, tm.size, max_w);
-            scene.text(viewport.x + inset, viewport.bottom() - inset - tm.line_height, &shown, white.faded(0.7 * t), tm.size, tm.line_height, true, FontWeight::Regular, false, None);
+            let mut parts = caption_parts(&item);
+            if !item.name.is_empty() {
+                let suffix_w = parts[1..].iter().map(|part| measurer.measure_width(part, tm.size, true) + META_GAP).sum::<f32>();
+                let room = (max_w - suffix_w).max(24.0);
+                parts[0] = truncate_middle(measurer, &item.name, tm.size, room);
+            }
+            meta_row(
+                scene, measurer, Rect::new(viewport.x + inset, viewport.bottom() - inset - tm.line_height, max_w, tm.line_height), tm,
+                parts.iter().map(|part| (part, white.faded(0.7 * t))), MetaOverflow::Ellipsis, false, FontWeight::Regular,
+            );
         }
         let _ = pal;
         scene.set_layer(layer);
     }
 }
 
-/// `name · width×height · size`, leaving out what is unknown.
-pub fn caption(item: &ViewerItem) -> String {
+/// The file name, dimensions and size, leaving out what is unknown.
+fn caption_parts(item: &ViewerItem) -> Vec<String> {
     let mut parts: Vec<String> = Some(item.name.clone()).filter(|n| !n.is_empty()).into_iter().collect();
     if let Some([w, h]) = item.size {
         parts.push(format!("{w}×{h}"));
@@ -315,7 +322,11 @@ pub fn caption(item: &ViewerItem) -> String {
     if item.byte_len > 0 {
         parts.push(crate::ui::format_bytes(item.byte_len));
     }
-    parts.join(" · ")
+    parts
+}
+
+fn caption(item: &ViewerItem) -> String {
+    caption_parts(item).join("  ")
 }
 
 /// The caption as a tooltip line: the size and bytes stay whole, and only the file name is
@@ -465,13 +476,13 @@ mod tests {
             ..item("x")
         };
         let tip = tooltip_caption(&FixedMeasurer, &long);
-        assert!(tip.ends_with(".png · 2880×1800 · 184.0 KB") && tip.contains('…'), "{tip}");
-        assert_eq!(tooltip_caption(&FixedMeasurer, &item("a.png")), "a.png · 2880×1800 · 184.0 KB");
+        assert!(tip.ends_with(".png  2880×1800  184.0 KB") && tip.contains('…'), "{tip}");
+        assert_eq!(tooltip_caption(&FixedMeasurer, &item("a.png")), "a.png  2880×1800  184.0 KB");
     }
 
     #[test]
     fn caption_keeps_the_extension_when_shortened() {
-        assert_eq!(caption(&item("a.png")), "a.png · 2880×1800 · 184.0 KB");
+        assert_eq!(caption(&item("a.png")), "a.png  2880×1800  184.0 KB");
         let long = "截图-一个非常非常非常长的文件名称-2026-12-14-final.png";
         let shown = truncate_middle(&FixedMeasurer, long, 11.0, 160.0);
         assert!(shown.contains('…') && shown.ends_with(".png"), "{shown}");

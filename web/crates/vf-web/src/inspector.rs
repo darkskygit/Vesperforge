@@ -1513,7 +1513,7 @@ pub fn render_apply_preflight_dialog(
         format!("Apply to {}", dlg.target_label)
     };
     let title_tm = TypeRole::Title.metrics();
-    scene.text(r.x + 20.0, y, &title, pal.fg1, title_tm.size, title_tm.line_height, false, FontWeight::Semibold, false, Some(w - 40.0));
+    scene.text(r.x + 20.0, y, &title, pal.fg1, title_tm.size, title_tm.line_height, false, FontWeight::Medium, false, Some(w - 40.0));
     y += 30.0;
 
     for f in dlg.result.files.iter().take(8) {
@@ -1583,7 +1583,7 @@ pub fn render_archive_worktree_dialog(
     let title = if shown > 0 { "Unapplied worktree changes" }
         else if dlg.remove_worktree { "Remove worktree and archive?" } else { "Archive session?" };
     let title_tm = TypeRole::Title.metrics();
-    scene.text(r.x + 20.0, y, title, pal.fg1, title_tm.size, title_tm.line_height, false, FontWeight::Semibold, false, None);
+    scene.text(r.x + 20.0, y, title, pal.fg1, title_tm.size, title_tm.line_height, false, FontWeight::Medium, false, None);
     y += 30.0;
     for f in dlg.files.iter().take(6) {
         let clipped = truncate_end(measurer, f, mono_tm.size, true, w - 40.0);
@@ -1649,7 +1649,7 @@ pub fn render_irreversible_revert_dialog(
         | vf_harness_proto::workspace::RevertDiffRequest::Hunk { path, .. } => path.as_str(),
     };
     let title_tm = TypeRole::Title.metrics();
-    let prefix_w = measurer.measure_weighted("Revert ?", title_tm.size, false, FontWeight::Semibold);
+    let prefix_w = measurer.measure_weighted("Revert ?", title_tm.size, false, FontWeight::Medium);
     let path_max_w = (w - 40.0 - prefix_w).max(60.0);
     let (dir, name) = truncate_diff_path(measurer, raw_path, title_tm.size, path_max_w);
     let title = format!("Revert {dir}{name}?");
@@ -1661,7 +1661,7 @@ pub fn render_irreversible_revert_dialog(
         title_tm.size,
         title_tm.line_height,
         false,
-        FontWeight::Semibold,
+        FontWeight::Medium,
         false,
         Some(w - 40.0),
     );

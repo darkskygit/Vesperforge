@@ -1,7 +1,10 @@
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
-use vf_gpui::text::TypeMetrics;
+use vf_gpui::selection::SpanBreak;
+use vf_gpui::text::{TextMeasurer, TypeMetrics};
 use vf_gpui::theme::Color;
+
+use crate::tokens::truncate_end;
 
 /// Content selected by the host. Text always remains literal.
 pub enum ControlLabel {
@@ -114,6 +117,131 @@ pub fn mono_label(
     }
 }
 
+pub(crate) const META_GAP: f32 = 12.0;
+
+#[derive(Clone, Copy)]
+pub(crate) enum MetaOverflow {
+    Ellipsis,
+    Omit,
+}
+
+/// Draws short metadata items and returns the right edge of the last item drawn.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn meta_row(
+    scene: &mut SceneBuilder,
+    measure: &dyn TextMeasurer,
+    rect: Rect,
+    tm: TypeMetrics,
+    items: impl IntoIterator<Item = (impl AsRef<str>, Color)>,
+    overflow: MetaOverflow,
+    selectable: bool,
+    weight: FontWeight,
+) -> f32 {
+    let mut end = None;
+    let start = scene.selectable_len();
+    let measure_width = |text: &str| measure.measure_weighted(text, tm.size, tm.mono, weight);
+    for (item, color) in items {
+        let text = item.as_ref();
+        if text.is_empty() {
+            continue;
+        }
+        let x = end.map_or(rect.x, |end| end + META_GAP);
+        let room = rect.x + rect.w - x;
+        let width = measure_width(text);
+        let shown;
+        let (text, clipped) = if width <= room {
+            (text, false)
+        } else if matches!(overflow, MetaOverflow::Ellipsis)
+            && room >= measure_width("…")
+        {
+            shown = truncate_end(measure, text, tm.size, tm.mono, room);
+            (shown.as_str(), true)
+        } else {
+            break;
+        };
+        if selectable {
+            scene.selectable_break(start, SpanBreak::from_whitespace("  "));
+            scene.selectable_text(
+                Rect::new(x, rect.y, 0.0, tm.line_height),
+                text, color, measure, tm, weight, false, Some(room),
+            );
+        } else {
+            label(scene, x, rect.y, text, color, tm, weight, room);
+        }
+        end = Some(x + if clipped { measure_width(text).min(room) } else { width });
+        if clipped {
+            break;
+        }
+    }
+    if selectable {
+        scene.selectable_break(start, SpanBreak::Line);
+    }
+    end.unwrap_or(rect.x)
+}
+
+/// Converts character indices into adjacent UTF-8 byte ranges.
+pub(crate) fn match_spans(text: &str, indices: &[usize]) -> Vec<(usize, usize)> {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    if indices.is_empty() {
+        return spans;
+    }
+    for (i, (start, ch)) in text.char_indices().enumerate() {
+        if indices.contains(&i) {
+            let end = start + ch.len_utf8();
+            match spans.last_mut() {
+                Some((_, last_end)) if *last_end == start => *last_end = end,
+                _ => spans.push((start, end)),
+            }
+        }
+    }
+    spans
+}
+
+/// Repaints the same line inside each match so shaping and advance stay stable.
+pub(crate) fn match_label(
+    scene: &mut SceneBuilder,
+    measure: &dyn TextMeasurer,
+    rect: Rect,
+    text: &str,
+    tm: TypeMetrics,
+    spans: &[(usize, usize)],
+    (ink, matched_ink): (Color, Color),
+) -> f32 {
+    let shown = truncate_end(measure, text, tm.size, tm.mono, rect.w);
+    if shown.is_empty() {
+        return rect.x;
+    }
+    let width = |text: &str| measure.measure_width(text, tm.size, tm.mono);
+    let visible = if shown == text { shown.len() } else { shown.len() - '…'.len_utf8() };
+    let paint = |scene: &mut SceneBuilder, color| {
+        scene.text(rect.x, rect.y, &shown, color, tm.size, tm.line_height, tm.mono, FontWeight::Regular, false, None);
+    };
+    paint(scene, ink);
+    let right_edge = rect.x + width(&shown);
+    if ink == matched_ink {
+        return right_edge;
+    }
+    for &(start, end) in spans {
+        let (Some(before), Some(through)) = (
+            text.get(..start.min(visible)),
+            text.get(..end.min(visible)),
+        ) else {
+            continue;
+        };
+        if before.len() >= through.len() {
+            continue;
+        }
+        let left = if before.is_empty() { -2.0 } else { width(before) };
+        let right = if through == shown { width(&shown) + 2.0 } else { width(through) };
+        if right > left {
+            scene.push_clip(Rect::new(rect.x + left, rect.y, right - left, tm.line_height));
+            paint(scene, matched_ink);
+            scene.pop_clip();
+        }
+    }
+    right_edge
+}
+
 /// Formats a byte count as `B`, `KB` or `MB` with one decimal.
 pub fn format_bytes(bytes: u64) -> String {
     if bytes < 1024 {
@@ -139,6 +267,55 @@ pub fn short_hash(hash: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vf_gpui::scene::DrawCommand;
+
+    struct FixedWidth;
+
+    impl TextMeasurer for FixedWidth {
+        fn measure_weighted(&self, text: &str, _: f32, _: bool, weight: FontWeight) -> f32 {
+            assert_eq!(weight, FontWeight::Regular);
+            text.chars().count() as f32 * 8.0
+        }
+    }
+
+    #[test]
+    fn matching_repaints_the_whole_label_at_the_same_origin_and_weight() {
+        let mut scene = SceneBuilder::new(200.0, 100.0, 2.0);
+        let rect = Rect::new(10.0, 20.0, 180.0, 18.0);
+        let title = "AV重试";
+        let tm = crate::tokens::TypeRole::Ui.metrics();
+        let ink = Color::rgb(90, 90, 90);
+        let matched_ink = Color::rgb(20, 20, 20);
+        let spans = match_spans(title, &[1, 2]);
+        assert_eq!(spans, [(1, 5)]);
+        let unfiltered = match_label(&mut scene, &FixedWidth, rect, title, tm, &[], (ink, matched_ink));
+        let filtered = match_label(&mut scene, &FixedWidth, rect, title, tm, &spans, (ink, matched_ink));
+        assert_eq!(unfiltered, filtered);
+        let frame = scene.finish();
+        let lines: Vec<_> = frame.commands.iter().filter_map(|command| match command {
+            DrawCommand::Text { text, x, weight, color, .. } => Some((text.as_str(), *x, *weight, color.clone())),
+            _ => None,
+        }).collect();
+        assert_eq!(lines, [(title, 10.0, 400, ink.to_css()), (title, 10.0, 400, ink.to_css()), (title, 10.0, 400, matched_ink.to_css())]);
+    }
+
+    #[test]
+    fn meta_row_gaps_ignore_empty_items_and_copy_as_two_spaces() {
+        let mut scene = SceneBuilder::new(200.0, 100.0, 2.0);
+        scene.begin_selectable_text();
+        let tm = crate::tokens::TypeRole::mono_meta();
+        let ink = Color::rgb(90, 90, 90);
+        let end = meta_row(
+            &mut scene, &FixedWidth, Rect::new(10.0, 20.0, 100.0, tm.line_height), tm,
+            [("9.8s", ink), ("", ink), ("cached", ink)], MetaOverflow::Omit, true, FontWeight::Regular,
+        );
+        let spans = scene.take_selectable_text();
+        assert_eq!(end, 102.0);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[1].rect.x, 54.0);
+        assert_eq!(spans[0].break_after, SpanBreak::Whitespace("  ".to_owned()));
+        assert_eq!(spans[1].break_after, SpanBreak::Line);
+    }
 
     #[test]
     fn formatters_cover_sizes_clock_and_hash_prefix() {

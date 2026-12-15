@@ -11,7 +11,7 @@ use crate::tokens::{
     PROSE_MAX_W, Palette2026, R_CARD, R_CHIP, RectExt, SPINE_OFFSET_X, SPINE_W,
     STICKY_HEADER_H, TypeRole, single_axis_bounds, truncate_end,
 };
-use crate::ui::{ButtonHit, ButtonIcon, ButtonKind, ButtonStyle, Keycaps, button, button_face, hit, hit_styled, hit_with_tooltip, icon_button, split_button};
+use crate::ui::{ButtonHit, ButtonIcon, ButtonKind, ButtonStyle, Keycaps, MetaOverflow, button, button_face, hit, hit_styled, hit_with_tooltip, icon_button, meta_row, split_button};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct StreamAttachment {
@@ -131,8 +131,6 @@ pub(crate) fn format_receipt_duration(ms: u64) -> String {
 
 /// Space between a turn's last block and its receipt line.
 const RECEIPT_GAP: f32 = 6.0;
-/// Space between receipt items.
-const RECEIPT_ITEM_GAP: f32 = 14.0;
 
 /// One piece of a reply.
 #[derive(Clone, Debug, PartialEq)]
@@ -2163,17 +2161,12 @@ fn render_receipt(
     let tm = TypeRole::mono_meta();
     let id = format!("turn:details:{turn_node}");
     let color = if scene.motion(&id).hover > 0.0 { pal.fg2 } else { pal.fg3 };
-    let mut x = axis_x;
-    for item in &items {
-        let w = measurer.measure_width(item, tm.size, true);
-        if x + w > axis_x + axis_w {
-            break;
-        }
-        scene.text(x, y, item, color.faded(alpha), tm.size, tm.line_height, true, FontWeight::Regular, false, None);
-        x += w + RECEIPT_ITEM_GAP;
-    }
+    let right = meta_row(
+        scene, measurer, Rect::new(axis_x, y, axis_w, tm.line_height), tm,
+        items.iter().map(|item| (item, color.faded(alpha))), MetaOverflow::Omit, false, FontWeight::Regular,
+    );
     let h = if narrow { 44.0 } else { tm.line_height };
-    let line = Rect::new(axis_x, y - if narrow { RECEIPT_GAP } else { 0.0 }, (x - RECEIPT_ITEM_GAP - axis_x).max(44.0), h);
+    let line = Rect::new(axis_x, y - if narrow { RECEIPT_GAP } else { 0.0 }, (right - axis_x).max(44.0), h);
     crate::ui::hit_with_tooltip(scene, line, "turn:details", turn_node.to_string(), "Details", Some("i"));
     y + tm.line_height
 }

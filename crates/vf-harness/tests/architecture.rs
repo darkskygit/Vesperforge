@@ -1094,18 +1094,7 @@ fn craft_ratchet_type_scale() {
 fn craft_ratchet_semibold_whitelist() {
     assert_craft_ceiling(
         "Semibold usages outside prose",
-        BTreeMap::from([
-            ("dialogs.rs", 3),
-            ("inspector.rs", 4),
-            ("launchpad.rs", 4),
-            ("member.rs", 1),
-            ("mention_menu.rs", 2),
-            ("palette.rs", 4),
-            ("pulse.rs", 3),
-            ("rollback.rs", 6),
-            ("tokens.rs", 1),
-            ("view_renderer.rs", 1),
-        ]),
+        BTreeMap::from([("tokens.rs", 1), ("view_renderer.rs", 1)]),
         |file, c| {
             if file == "prose.rs" { 0 } else { c.semibold }
         },
@@ -1152,16 +1141,7 @@ fn craft_ratchet_corner_radii() {
 fn craft_ratchet_no_middledot() {
     assert_craft_ceiling(
         "middle dots in literals",
-        BTreeMap::from([
-            ("bridge/team.rs", 1),
-            ("deck_vm.rs", 2),
-            ("lightbox.rs", 1),
-            ("palette.rs", 1),
-            ("pause_card.rs", 1),
-            ("ring0.rs", 1),
-            ("rollback.rs", 1),
-            ("turn_detail.rs", 4),
-        ]),
+        BTreeMap::new(),
         |_, c| c.middledot,
     );
 }

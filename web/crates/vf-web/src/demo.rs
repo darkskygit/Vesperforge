@@ -605,7 +605,7 @@ pub const DEMO_SCENES: &[&str] = &[
     "host-menu-rollback", "host-menu-sign-in", "host-menu-sign-out", "hover-four-classes",
     "launchpad-empty-config", "launchpad-inplace", "launchpad-resident", "launchpad-unreachable",
     "launchpad-worktree-chip", "launchpad-ws-edit", "launchpad-ws-error", "launchpad-ws-hover",
-    "locate-wash", "map",
+    "locate-wash", "map", "markdown-heading-code",
     "model-menu-3-states", "model-menu-evict-busy", "model-menu-no-state", "narrow",
     "pause-out-of-view", "peek-running", "perm-menu-plan", "perm-menu-rules",
     "plan-card-collapse-mid", "plan-card-long", "plan-card-no-steps", "plan-card-pending",
@@ -1208,6 +1208,25 @@ pub fn load_demo(name: &str, mode: ThemeMode) -> DemoOverride {
         return demo;
     }
     if let Some(demo) = load_review_demo(name, mode) {
+        return demo;
+    }
+    if name == "markdown-heading-code" {
+        let mut demo = base(mode);
+        demo.state_name = name.to_owned();
+        demo.pulse = None;
+        demo.turns.truncate(1);
+        let turn = &mut demo.turns[0];
+        turn.prompt = "Summarize the retry policy.".to_owned();
+        turn.blocks = vec![TurnBlock::Prose(
+            "# Retry with `fetch()`\n\n\
+             | Result | Retry |\n\
+             | --- | --- |\n\
+             | Timeout | Yes |\n\
+             | Invalid request | No |\n\n\
+             - Wait 200 ms before the first retry.\n\
+             - Stop after three attempts.".to_owned(),
+        )];
+        turn.ends_ms.clear();
         return demo;
     }
     let typing = || BranchDraft {

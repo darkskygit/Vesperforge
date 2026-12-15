@@ -9,7 +9,7 @@ use crate::app::VfWebApp;
 use crate::bridge::tree;
 use crate::ui::{SWITCH_W, segmented, segmented_width, switch};
 use crate::tokens::{NARROW_BREAKPOINT, PALETTE_TOP, Palette2026, R_DECK, RectExt, TypeRole, truncate_end};
-use crate::ui::{Keycaps, block_hits, format_clock, hit, hit_styled, hit_with_tooltip};
+use crate::ui::{Keycaps, block_hits, format_clock, hit, hit_styled, hit_with_tooltip, match_label, match_spans};
 
 #[derive(Clone)]
 pub(crate) struct TreeSnapshot {
@@ -251,8 +251,12 @@ pub(crate) fn render(
             }
         }
         scene.push_clip(Rect::new(tx, r.y, width, r.h));
-        crate::palette::draw_highlighted_title(scene, &measurer, tx, cy - 9.0, &title, &indices,
-            if row.active && row.kind == NodeKind::User { pal.fg1 } else { pal.fg2 }, 13.0, 18.0);
+        let tm = TypeRole::Ui.metrics();
+        let ink = if indices.is_empty() && row.active && row.kind == NodeKind::User { pal.fg1 } else { pal.fg2 };
+        match_label(
+            scene, &measurer, Rect::new(tx, cy - 9.0, width, tm.line_height), &title, tm,
+            &match_spans(&title, &indices), (ink, pal.fg1),
+        );
         scene.pop_clip();
     }
     scene.pop_clip();

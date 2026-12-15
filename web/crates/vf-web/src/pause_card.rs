@@ -10,7 +10,7 @@ use crate::plan_row::{draw_plan_step_status, plan_display_title};
 use crate::prose;
 use crate::tokens::{Palette2026, R_CARD, R_CHIP, RectExt, TypeRole, truncate_end};
 use crate::ui::{ButtonHit, ButtonKind, button_face, icon_button};
-use crate::ui::{Keycaps, hit, hit_styled};
+use crate::ui::{Keycaps, MetaOverflow, hit, hit_styled, meta_row};
 
 /// Pending Plan card data rendered inline in the stream.
 #[derive(Clone, Debug, PartialEq)]
@@ -678,38 +678,6 @@ pub fn render_ask_row(
     let total_avail = (axis_x + axis_w - lx).max(60.0);
     let q_max = (total_avail * 0.55).max(40.0);
     let shown_q = truncate_end(measurer, &data.question, ui_tm.size, false, q_max);
-    let q_w = measurer.measure_width(&shown_q, ui_tm.size, false);
-    scene.text(
-        lx,
-        cy - ui_tm.line_height * 0.5,
-        shown_q,
-        pal.fg2,
-        ui_tm.size,
-        ui_tm.line_height,
-        false,
-        FontWeight::Regular,
-        false,
-        Some(q_max),
-    );
-
-    let dot = " · ";
-    let dot_x = lx + q_w;
-    let dot_w = measurer.measure_width(dot, ui_tm.size, false);
-    scene.text(
-        dot_x,
-        cy - ui_tm.line_height * 0.5,
-        dot,
-        pal.fg3,
-        ui_tm.size,
-        ui_tm.line_height,
-        false,
-        FontWeight::Regular,
-        false,
-        None,
-    );
-
-    let ans_x = dot_x + dot_w;
-    let ans_avail = (axis_x + axis_w - ans_x).max(24.0);
     let (ans_text, ans_col) = if data.skipped {
         ("Skipped".to_owned(), pal.fg3)
     } else {
@@ -732,18 +700,9 @@ pub fn render_ask_row(
             (parts.join(", "), pal.fg1)
         }
     };
-    let shown_ans = truncate_end(measurer, &ans_text, ui_tm.size, false, ans_avail);
-    scene.text(
-        ans_x,
-        cy - ui_tm.line_height * 0.5,
-        shown_ans,
-        ans_col,
-        ui_tm.size,
-        ui_tm.line_height,
-        false,
-        FontWeight::Regular,
-        false,
-        Some(ans_avail),
+    meta_row(
+        scene, measurer, Rect::new(lx, cy - ui_tm.line_height * 0.5, total_avail, ui_tm.line_height), ui_tm,
+        [(shown_q, pal.fg2), (ans_text, ans_col)], MetaOverflow::Ellipsis, false, FontWeight::Regular,
     );
 
     if expandable {

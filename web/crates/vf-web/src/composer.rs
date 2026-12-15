@@ -1266,7 +1266,7 @@ mod tests {
                         size,
                         max_width,
                         ..
-                    } if text == name => {
+                    } if text == name && drawn.is_none() => {
                         let width = app.measurer.measure_width(name, *size, false);
                         assert!(max_width.is_none(), "{name} must not be squeezed");
                         for clip in &clips {

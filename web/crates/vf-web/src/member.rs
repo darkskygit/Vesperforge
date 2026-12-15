@@ -195,7 +195,7 @@ impl MemberView {
             sm.size,
             sm.line_height,
             false,
-            FontWeight::Semibold,
+            FontWeight::Medium,
             false,
             Some(name_w + 4.0),
         );

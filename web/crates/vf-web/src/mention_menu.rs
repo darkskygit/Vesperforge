@@ -9,7 +9,7 @@ use crate::composer::{BUILTIN_SLASH_COMMANDS, ComposerState};
 use crate::state::ClientState;
 use crate::app::team::TeamState;
 use crate::tokens::{Palette2026, R_CARD, RectExt, TypeRole, truncate_end};
-use crate::ui::{block_hits, hit};
+use crate::ui::{block_hits, hit, match_label, match_spans};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum MentionCategory {
@@ -320,7 +320,7 @@ pub fn build_slash_items(
                 diff_added: 0,
                 diff_removed: 0,
                 member_status: None,
-                match_indices: Vec::new(),
+                match_indices: (1..query.chars().count()).collect(),
                 is_dir: false,
             });
         }
@@ -339,7 +339,7 @@ pub fn build_slash_items(
                 diff_added: 0,
                 diff_removed: 0,
                 member_status: None,
-                match_indices: Vec::new(),
+                match_indices: (1..query.chars().count()).collect(),
                 is_dir: false,
             });
         }
@@ -360,7 +360,7 @@ pub fn build_slash_items(
                 diff_added: 0,
                 diff_removed: 0,
                 member_status: None,
-                match_indices: Vec::new(),
+                match_indices: (1..query.chars().count()).collect(),
                 is_dir: false,
             });
         }
@@ -507,18 +507,12 @@ pub fn render_mention_popup(
             right_edge -= 14.0;
         }
 
-        let mut lx = rr.x + 30.0;
+        let lx = rr.x + 30.0;
         let name_y = rcy - ui_tm.line_height * 0.5;
-        lx = draw_matched_name(
-            scene,
-            measurer,
-            lx,
-            name_y,
-            &item.label,
-            &item.match_indices,
-            pal.fg1,
-            ui_tm.size,
-            ui_tm.line_height,
+        let ink = if item.match_indices.is_empty() { pal.fg1 } else { pal.fg2 };
+        let lx = match_label(
+            scene, measurer, Rect::new(lx, name_y, f32::INFINITY, ui_tm.line_height), &item.label,
+            ui_tm, &match_spans(&item.label, &item.match_indices), (ink, pal.fg1),
         );
 
         let avail = (right_edge - lx - 16.0).max(0.0);
@@ -556,41 +550,4 @@ pub fn render_mention_popup(
         hit(scene, rr, item.action, item.payload.clone());
         y += row_h;
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_matched_name(
-    scene: &mut SceneBuilder,
-    measurer: &dyn TextMeasurer,
-    mut x: f32,
-    y: f32,
-    title: &str,
-    match_indices: &[usize],
-    color: vf_gpui::theme::Color,
-    size: f32,
-    line_h: f32,
-) -> f32 {
-    if match_indices.is_empty() {
-        scene.text(x, y, title, color, size, line_h, false, FontWeight::Regular, false, None);
-        return x + measurer.measure_width(title, size, false);
-    }
-    let mut run = String::new();
-    let mut run_bold = false;
-    for (idx, ch) in title.chars().enumerate() {
-        let is_bold = match_indices.contains(&idx);
-        if !run.is_empty() && is_bold != run_bold {
-            let weight = if run_bold { FontWeight::Semibold } else { FontWeight::Regular };
-            scene.text(x, y, &run, color, size, line_h, false, weight, false, None);
-            x += measurer.measure_weighted(&run, size, false, weight);
-            run.clear();
-        }
-        run_bold = is_bold;
-        run.push(ch);
-    }
-    if !run.is_empty() {
-        let weight = if run_bold { FontWeight::Semibold } else { FontWeight::Regular };
-        scene.text(x, y, &run, color, size, line_h, false, weight, false, None);
-        x += measurer.measure_weighted(&run, size, false, weight);
-    }
-    x
 }

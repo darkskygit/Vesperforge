@@ -8,7 +8,7 @@ use crate::tokens::{
     Palette2026, R_CARD, R_CHIP, R_DECK, RectExt, TypeRole,
     single_axis_bounds, truncate_end,
 };
-use crate::ui::{ButtonHit, ButtonKind, block_hits, button_face, hit, icon_button, inert_with_tooltip};
+use crate::ui::{ButtonHit, ButtonKind, block_hits, button_face, hit, icon_button, inert_with_tooltip, match_label};
 
 /// Model residency state shown in the Launchpad model bar and Omni-Palette.
 #[derive(Clone, Debug, PartialEq)]
@@ -118,7 +118,9 @@ pub fn render_launchpad(
 
     // 1. Workspace identity (`vesperforge` 20/28 semibold + `~/Source/Vesperforge` 12/20 mono fg3)
     //    or inline workspace path editor when active.
-    let title_tm = TypeRole::WorkspaceTitle.metrics();
+    let title_role = TypeRole::WorkspaceTitle;
+    let title_tm = title_role.metrics();
+    let title_weight = title_role.default_weight();
     let mono_tm = TypeRole::Mono.metrics();
     let mut workspace_input_rect = None;
     let mut workspace_field_rect = None;
@@ -142,7 +144,7 @@ pub fn render_launchpad(
         };
         let clipped_name = truncate_end(measurer, workspace_name, title_tm.size, false, name_max);
         let name_w = measurer
-            .measure_weighted(&clipped_name, title_tm.size, false, FontWeight::Semibold)
+            .measure_weighted(&clipped_name, title_tm.size, false, title_weight)
             .min(name_max);
         let mut end_x = axis_x + 2.0 + name_w;
         let clipped_path = if !narrow && !workspace_path.is_empty() {
@@ -184,7 +186,7 @@ pub fn render_launchpad(
             title_tm.size,
             title_tm.line_height,
             false,
-            FontWeight::Semibold,
+            title_weight,
             false,
             Some(name_max),
         );
@@ -615,62 +617,21 @@ pub fn render_workspace_editor_overlay(
         let (parent, name) = split_workspace_display(&item.display);
         let text_x = row_rect.x + 28.0;
         let max_row_w = (row_rect.right() - 8.0 - text_x).max(40.0);
-        let name_col = if item.selectable { pal.fg1 } else { pal.fg3 };
         let name_y = cy - ui_tm.line_height * 0.5;
-
         let prefix_len = matching_prefix_len(name, typed_seg);
-        let name_w = if prefix_len > 0 && prefix_len <= name.len() {
-            let (head, tail) = name.split_at(prefix_len);
-            let head_w = measurer.measure_weighted(head, ui_tm.size, false, FontWeight::Semibold);
-            scene.text(
-                text_x,
-                name_y,
-                head,
-                name_col,
-                ui_tm.size,
-                ui_tm.line_height,
-                false,
-                FontWeight::Semibold,
-                false,
-                Some(max_row_w),
-            );
-            if !tail.is_empty() && head_w < max_row_w {
-                let rem = max_row_w - head_w;
-                let clipped_tail = truncate_end(measurer, tail, ui_tm.size, false, rem);
-                let tail_w = measurer.measure_width(&clipped_tail, ui_tm.size, false).min(rem);
-                scene.text(
-                    text_x + head_w,
-                    name_y,
-                    &clipped_tail,
-                    name_col,
-                    ui_tm.size,
-                    ui_tm.line_height,
-                    false,
-                    FontWeight::Regular,
-                    false,
-                    Some(rem),
-                );
-                head_w + tail_w
-            } else {
-                head_w.min(max_row_w)
-            }
+        let spans = [(0, prefix_len)];
+        let (ink, matched_ink) = if !item.selectable {
+            (pal.fg3, pal.fg3)
+        } else if prefix_len == 0 {
+            (pal.fg1, pal.fg1)
         } else {
-            let clipped_name = truncate_end(measurer, name, ui_tm.size, false, max_row_w);
-            let w = measurer.measure_width(&clipped_name, ui_tm.size, false).min(max_row_w);
-            scene.text(
-                text_x,
-                name_y,
-                &clipped_name,
-                name_col,
-                ui_tm.size,
-                ui_tm.line_height,
-                false,
-                FontWeight::Regular,
-                false,
-                Some(max_row_w),
-            );
-            w
+            (pal.fg2, pal.fg1)
         };
+        let name_end = match_label(
+            scene, measurer, Rect::new(text_x, name_y, max_row_w, ui_tm.line_height), name, ui_tm,
+            &spans, (ink, matched_ink),
+        );
+        let name_w = (name_end - text_x).min(max_row_w);
 
         if !parent.is_empty() {
             let parent_x = text_x + name_w + 8.0;

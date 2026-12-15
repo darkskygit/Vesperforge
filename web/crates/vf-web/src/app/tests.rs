@@ -1572,9 +1572,12 @@ fn project_slash_expands_once_and_preserves_attachments_and_ring_zero() {
     app.host_menu_open = true;
     let frame = app.render_frame(1280.0, 900.0, 1.0);
     for expected in [
-        "Unknown theme token · missing-color",
-        "Theme token is locked · err",
-        "Theme geometry adjusted · radius-card",
+        "Unknown theme token",
+        "missing-color",
+        "Theme token is locked",
+        "err",
+        "Theme geometry adjusted",
+        "radius-card",
     ] {
         assert!(frame.scene.all_commands().any(|cmd| {
             matches!(cmd, vf_gpui::scene::DrawCommand::Text { text, .. } if text == expected)
@@ -5072,7 +5075,6 @@ fn plan_and_ask_fixtures_honor_copy_whitelist_and_zero_repaint_at_rest() {
         "2",
         "3",
         "4",
-        "·",
         "Progress update 1: verified step alignment and checked stream layout across viewport",
         "Progress update 2: verified step alignment and checked stream layout across viewport",
         "Progress update 3: verified step alignment and checked stream layout across viewport",
@@ -5954,7 +5956,7 @@ fn message_search_waits_for_the_query_and_a_hit_jumps_and_washes() {
         vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.as_str()),
         _ => None,
     }).collect();
-    assert!(texts.contains(&"Messages") && texts.contains(&"fn a"), "{texts:?}");
+    assert!(texts.contains(&"Messages") && texts.contains(&"Done `x` here. fn a() {}"), "{texts:?}");
 
     let intents = app.dispatch_ui_event(UiEvent::EphemeralKeyDown { id: "vf-cmdk".to_owned(), purpose: "palette".to_owned(), key: "Enter".to_owned(), shift: false, mod_primary: false });
     assert!(!app.command_palette_open);
@@ -6154,10 +6156,8 @@ fn btw_and_search_fixtures_keep_to_the_copy_whitelist_and_stay_still() {
                     .iter()
                     .map(String::as_str)
                     .filter(|t| under.contains(&t.to_string()) || {
-                        t.split(" · ").all(|part| {
-                            let core = part.trim().trim_end_matches('…').trim_start_matches('…');
-                            !core.is_empty() && sources.iter().any(|s| s.contains(core))
-                        })
+                        let core = t.trim().trim_matches('…');
+                        !core.is_empty() && sources.iter().any(|s| s.contains(core))
                     })
                     .collect();
                 crate::ui::assert_chrome_copy_whitelist(&frame.scene, Some(panel), &data, &palette_allowed);
