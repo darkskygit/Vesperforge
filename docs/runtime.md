@@ -2,8 +2,8 @@
 
 Vesperforge separates checkpoint execution from transport. The root package owns
 synchronous MLX and Metal execution. The `vf-serve` package owns HTTP, WebSocket,
-metadata and request lifetimes. The root dependency graph excludes Tokio, Axum
-and SQLite.
+metadata and request lifetimes. The root package has no direct dependency on Tokio,
+axum or rusqlite.
 
 ## Ownership and fences
 
@@ -30,7 +30,7 @@ operations.
 
 ## Text scheduler
 
-In `vesperforge-serve` (`src/text_engine.rs`), a tick exports due prompt
+In `vesperforge serve` (`src/text_engine.rs`), a tick exports due prompt
 snapshots and then runs one decode step or one prefill step. A prefill tick
 exports every due snapshot first, so lanes that reach a snapshot boundary
 together keep prefilling as one cohort. A decode tick exports at most one. Wall-clock
@@ -42,9 +42,9 @@ run ahead of long prompts for at most `3` consecutive short-priority steps
 (`PREFILL_SHORT_BURST_LIMIT`) before a long prompt gets a turn, and ragged
 cohorts pack under `CohortOrder::Fair` so short tails finish without waiting on
 a long lead while long prompts still advance in fair rotation. There is no hold
-that keeps ready lanes waiting for a sibling in `vesperforge-serve`.
+that keeps ready lanes waiting for a sibling in `vesperforge serve`.
 
-In offline CLI `--streams` batch mode (`src/batch.rs`), prefill keeps
+In offline CLI `--streams` batch mode (`crates/vf-cli/src/batch.rs`), prefill keeps
 `CohortOrder::LongestRemaining` with a bounded `sibling_converge` window to
 align prefill completion of nearly matched lanes so concurrent generation
 shares full-width batched decode steps instead of stranding one lane alone:

@@ -2422,6 +2422,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "vf-cli"
+version = "0.0.55"
+dependencies = [
+ "libc",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokenizers",
+ "tokio",
+ "vesperforge",
+ "vf-serve",
+]
+
+[[package]]
 name = "vf-harness"
 version = "0.0.55"
 dependencies = [

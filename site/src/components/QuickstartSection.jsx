@@ -18,7 +18,7 @@ export function QuickstartSection() {
             <div className="step-text">
               <span className="step-num">01</span>
               <h3 className="title">Install</h3>
-              <p className="body">Puts <code className="inline">vesperforge</code> and <code className="inline">vesperforge-serve</code> on your PATH.</p>
+              <p className="body">Puts <code className="inline">vesperforge</code> on your PATH.</p>
             </div>
             <CodeBlock id="cmd-install" label="Copy the install commands" gutter={"$\n$"} command={quickstartCommands["cmd-install"]} />
           </li>
@@ -34,7 +34,7 @@ export function QuickstartSection() {
             <div className="step-text">
               <span className="step-num">03</span>
               <h3 className="title">Start the server</h3>
-              <p className="body">Listens on <code className="inline">127.0.0.1:8080</code> with the models set in its config. The example config sizes lanes for Qwen4-35B-A3B. See the <a href="https://github.com/darkskygit/Vesperforge/blob/main/docs/operations.md" className="text-link">operations guide</a>.</p>
+              <p className="body">Listens on <code className="inline">127.0.0.1:8080</code> with the models set in its config. The example uses v0.0.56 or later and sizes lanes for Qwen4-35B-A3B. See the <a href="https://github.com/darkskygit/Vesperforge/blob/main/docs/operations.md" className="text-link">operations guide</a>.</p>
             </div>
             <CodeBlock id="cmd-serve" label="Copy the server command" gutter={"$\n\n$"} command={quickstartCommands["cmd-serve"]} />
           </li>

@@ -9,8 +9,9 @@ use std::{
 use vesperforge::upscale::{Arch, pth, synthetic_checkpoint};
 
 fn command(dir: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_vesperforge-serve"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_vesperforge"));
     command
+        .arg("serve")
         .current_dir(dir)
         .env("VESPERFORGE_HOME", dir.join("home"))
         .env_remove("VESPERFORGE_STATE_DIR")
@@ -55,7 +56,7 @@ fn startup_errors_report_usage_config_and_token_failures() {
         let output = command(dir.path()).args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(status), "{args:?}");
         let stderr = std::str::from_utf8(&output.stderr).unwrap();
-        assert!(stderr.starts_with("vesperforge-serve: "), "{stderr}");
+        assert!(stderr.starts_with("vesperforge serve: "), "{stderr}");
         assert!(stderr.contains(message), "{stderr}");
         assert!(!stderr.contains("Error: Custom"), "{stderr}");
     }
@@ -196,4 +197,18 @@ async fn first_start_without_flags_creates_the_home_and_serves_no_models() {
     let catalog = models(command(dir.path()).arg("--port=0")).await;
     assert_eq!(catalog["data"], serde_json::json!([]));
     assert_eq!(std::fs::read(home.join("vesperforge.toml")).unwrap(), config);
+}
+
+#[test]
+fn serve_version_flags_exit_without_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    for flag in ["-V", "--version"] {
+        let output = command(dir.path()).arg(flag).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            output.stdout,
+            concat!("vesperforge serve ", env!("CARGO_PKG_VERSION"), "\n").as_bytes()
+        );
+        assert!(!dir.path().join("home").exists());
+    }
 }

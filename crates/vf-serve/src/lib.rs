@@ -10,9 +10,12 @@ pub mod native;
 pub mod registry;
 pub mod store;
 
+mod cli;
 mod images;
 mod socket;
 mod text_api;
+
+pub use cli::run_cli;
 
 use axum::{
     Json, Router,
@@ -211,8 +214,8 @@ impl App {
                         let store = Arc::clone(&self.context_store);
                         match tokio::task::spawn_blocking(move || store.collect_gc(max_bytes)).await {
                             Ok(Ok(())) => {}
-                            Ok(Err(err)) => eprintln!("vesperforge-serve: {}", err.message),
-                            Err(err) => eprintln!("vesperforge-serve: Context store maintenance failed: {err}"),
+                            Ok(Err(err)) => eprintln!("vesperforge serve: {}", err.message),
+                            Err(err) => eprintln!("vesperforge serve: Context store maintenance failed: {err}"),
                         }
                     }
                 }

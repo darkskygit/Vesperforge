@@ -95,7 +95,7 @@ when Anima (`512` tokens) or Krea 2 (`473` user tokens) truncates a prompt or
 when `--negative` is paired with `cfg <= 1.0`, and automatically scans unique
 `DiffusionModels/`, `TextEncoders/`, `VAE/` and `tokenizer.json` files under a
 MOSS-Image root. The standalone daemon builds its native image
-backends directly from `vesperforge.toml`. In `vesperforge-serve`, `MOSS-Image`
+backends directly from `vesperforge.toml`. In `vesperforge serve`, `MOSS-Image`
 accepts up to `8` LoRA adapters and dimensions from `256` to `2048` pixels
 (multiples of `16`), while staged families follow the per-family limits in
 `docs/operations.md`.

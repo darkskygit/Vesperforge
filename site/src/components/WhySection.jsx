@@ -13,7 +13,7 @@ export function WhySection() {
         <div className="why-grid">
           <div className="panel serve">
             <div className="serve-head">
-              <span className="mono-label">vesperforge-serve</span>
+              <span className="mono-label">vesperforge serve</span>
               <h3 className="title">A production server that speaks the OpenAI API.</h3>
               <p className="body">Point your SDK, agent or editor at it. Streams, tools and structured output work as they do in the cloud, on your machine.</p>
             </div>

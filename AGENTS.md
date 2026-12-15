@@ -5,16 +5,17 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
 
 ## The parts
 
-- `src/`: the `vesperforge` crate (root `Cargo.toml`). It owns the CLI (`src/main.rs`), admission, tokenization, chat
-  templates and dialects, grammar masks, the streaming tool-call parser, the scheduler (`src/scheduler.rs`,
-  `src/batch.rs`, `src/text_engine.rs`), precision plans (`src/precision.rs`), the sentinel (`src/sentinel.rs`), the checkpoint load policy
-  (`src/load_policy.rs`), the `F_NOCACHE` context store (`src/context_store/`), `vesperforge probe`
-  (`src/probe.rs`, `native/probe.cpp`, `docs/probe.md`) and `vesperforge quantize` (`src/quantize/`). It also owns
-  `vesperforge image` (`src/image_cli.rs`) and `vesperforge upscale` (`src/upscale/cli.rs`).
-  `src/bin/` holds `vesperforge-lossy-gate`.
-- `crates/vf-serve/`: the `vf-serve` crate. It builds `vesperforge-serve`, the HTTP/SSE and WebSocket Responses API,
-  Chat Completions and image-job daemon. Its wire contract is `docs/text-api.md`, `docs/runtime.md` and
-  `docs/operations.md`.
+- `src/`: the `vesperforge` engine library. It owns admission, tokenization, chat templates and dialects,
+  grammar masks, the streaming tool-call parser, the scheduler (`src/scheduler.rs`, `src/text_engine.rs`),
+  precision plans (`src/precision.rs`), the sentinel (`src/sentinel.rs`), checkpoint load policy
+  (`src/load_policy.rs`), the context store (`src/context_store/`), checkpoint conversion (`src/quantize/`)
+  and upscaling (`src/upscale/`). `src/bin/` holds the internal `vesperforge-lossy-gate` probe.
+- `crates/vf-cli/`: builds the `vesperforge` binary. It owns the single-prompt and offline batch entry points
+  and the `serve`, `image`, `upscale`, `probe` and `quantize` subcommands. The default `serve` feature
+  enables the `vf-serve` dependency.
+- `crates/vf-serve/`: the daemon library. It exposes server startup and the HTTP/SSE and WebSocket
+  Responses API, Chat Completions and image jobs. Its wire contract is `docs/text-api.md`, `docs/runtime.md`
+  and `docs/operations.md`.
 - `crates/vf-harness-proto/`: zero IO data types shared by the harness and its web client: commands, events,
   JSON-RPC frames, view specs and the bounded expression evaluator. It also provides shared declarative theme
   evaluation and embeds `web/assets/theme-tokens.json` at compile time.
@@ -28,7 +29,7 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
   `build.rs` compiles the translation units it lists and links MLX from `MLX_ROOT`.
 - `native/vendor/`: adapted third-party Metal kernels. Each file keeps its upstream license.
 - `tests/`: `native_*.cpp` operator parity suites, Rust integration tests and Python harness tests.
-  `crates/vf-serve/tests/` holds the daemon tests.
+  `crates/vf-serve/tests/` holds daemon library tests. `crates/vf-cli/tests/` holds CLI integration tests.
 - `tools/`: validation, benchmark and lossy-gate harnesses, and `tools/release.sh`.
 - `site/`: the `vesperforge.dev` page and its Cloudflare Worker. `site/README.md` holds its rules.
 - `Formula/vesperforge.rb` and `.github/workflows/release.yml`: the Homebrew formula and the tagged release build.
@@ -156,8 +157,11 @@ python3 -B -m unittest discover -s tests -p 'test_*.py'
 
 Run the narrowest check that proves or falsifies a change before escalating to full builds or long-context benchmarks:
 
-1. **Tier 0 (local iteration, under 90s):** Build only the touched binary (`cargo build --release --bin vesperforge`)
-   and run filtered unit tests (`cargo test --release <filter>`). Compile and run only the `tests/native_*.cpp` suites
+1. **Tier 0 (local iteration, under 90s):** Build only the touched binary (`cargo build --release -p vf-cli --no-default-features --locked`)
+   and run filtered unit tests (`cargo test --release <filter>`). For changes to `vf-serve` or the `serve`
+   subcommand, run `cargo test --release --locked -p vf-serve` or `cargo test --release --locked -p vf-cli`
+   for the affected package. Keep default features enabled so the CLI includes `serve`.
+   Compile and run only the `tests/native_*.cpp` suites
    whose `#include` graph touches the edited headers. Keep correctness suites free of millisecond wall-clock assertions
    that flake on shared hosts; measure speed in dedicated benchmark probes.
 2. **Tier 1 (short-window signal gate, 1 to 3 min):** Never test a decode, MTP, sampling or MoE dispatch change by
@@ -212,9 +216,9 @@ Run the narrowest check that proves or falsifies a change before escalating to f
 
 ## Releases
 
-- `Cargo.toml`, `crates/vf-serve/Cargo.toml`, `crates/vf-harness-proto/Cargo.toml`, `crates/vf-harness/Cargo.toml`,
-  `web/Cargo.toml` and `web/Cargo.lock` carry the same version. `.github/workflows/release.yml` fails when they differ
-  or when the tag is not `v<version>`.
+- The root `[workspace.package]` version covers the engine, CLI, serve and harness crates. Keep it
+  in sync with the independent web workspace version in `web/Cargo.toml` and both lockfiles.
+  The release tag uses `v<version>`.
 - Push the tag `v<version>` to build, test, package and publish the archive. After the release, set the new URL and
   `sha256` in `Formula/vesperforge.rb` in a separate `chore(release)` commit.
 - The MLX pin lives in `tools/release.sh` (`MLX_VERSION`, `MLX_WHEEL_SHA256`). Change `README.md`, `THIRD_PARTY.md`

@@ -327,7 +327,7 @@ impl Default for Config {
     }
 }
 
-/// The configuration that `vesperforge-serve` writes on its first start without flags.
+/// The configuration that `vesperforge serve` writes on its first start without flags.
 pub const INITIAL_CONFIG: &str = r#"# Put checkpoints in the models directory next to this file and add a table
 # for each one. Relative paths resolve against this file's directory.
 #
@@ -616,7 +616,7 @@ mod tests {
         let site: serde_json::Value =
             serde_json::from_str(include_str!("../../../site/src/data/quickstart.json")).unwrap();
         let snippet = site["cmd-serve"].as_str().unwrap();
-        let (write_config, launch) = snippet.split_once("\nvesperforge-serve ").unwrap();
+        let (write_config, launch) = snippet.split_once("\nvesperforge serve ").unwrap();
         assert_eq!(launch, "--config serve.toml");
         let temp = tempfile::tempdir().unwrap();
         let command = std::process::Command::new("sh")

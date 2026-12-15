@@ -1,6 +1,6 @@
 [package]
 name = "vf-serve"
-version = "0.0.55"
+version.workspace = true
 edition = "2024"
 rust-version = "1.92"
 description = "HTTP/SSE, WebSocket Responses API, and SQLite state daemon for Vesperforge"
@@ -30,7 +30,3 @@ uuid = { version = "1", features = ["v4"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream"] }
 tempfile = "3"
 tokio-tungstenite = "0.29"
-
-[[bin]]
-name = "vesperforge-serve"
-path = "src/main.rs"

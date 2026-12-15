@@ -22,11 +22,12 @@ keeps its build profile and lockfile separate from server builds.
 
 ```text
 Vesperforge/
-├── Cargo.toml                  # members = [".", "crates/vf-serve", "crates/vf-harness-proto", "crates/vf-harness"]
-│                               # default-members = ["."]
+├── Cargo.toml                  # members = [".", "crates/vf-cli", "crates/vf-serve", "crates/vf-harness-proto", "crates/vf-harness"]
+│                               # default-members = [".", "crates/vf-cli"]
 │                               # exclude = ["web"]
 ├── crates/
-│   ├── vf-serve/               # Inference daemon (uses rusqlite 0.39 bundled)
+│   ├── vf-cli/                 # Inference binary `vesperforge` (includes serve by default)
+│   ├── vf-serve/               # Inference daemon library (uses bundled rusqlite 0.39)
 │   ├── vf-harness-proto/       # Zero-IO shared DTOs, commands, JSON-RPC frames, ViewSpec validator, bounded evaluator, declarative theme evaluation with web/assets/theme-tokens.json embedded at compile time
 │   └── vf-harness/             # One binary `vesperforge-harness` (serve, acp, run, js-worker), zero dependency on root `vesperforge`
 │       └── src/
@@ -40,7 +41,7 @@ Vesperforge/
 └── web/                        # Excluded Wasm sub-workspace (`vf-gpui`, `vf-web`)
 ```
 
-The harness can use a running `vesperforge-serve` over loopback HTTP `/v1/responses`, keeping
+The harness can use a running `vesperforge serve` over loopback HTTP `/v1/responses`, keeping
 model weights and inference scheduling in the daemon. A host fixes the endpoint, credentials and
 protocol (`responses`, `chat`, `anthropic` or `gemini`) at startup. `--base-url` defaults to
 `http://127.0.0.1:8080/v1`, `--data-dir` defaults to `$VESPERFORGE_HOME/state/harness` (or

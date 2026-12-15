@@ -588,7 +588,7 @@ impl TextBatch {
                     }
                 }
                 text_engine::Event::Failed { lane, error } => {
-                    eprintln!("vesperforge-serve: text lane failed: {error}");
+                    eprintln!("vesperforge serve: text lane failed: {error}");
                     if let Some(mut host) = self.hosts.remove(&lane) {
                         host.run.interrupt();
                         host.link.finish(failed(text_fault(error)), 0, None);

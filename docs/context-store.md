@@ -9,7 +9,7 @@ tip block key. A missing cache tip permits reconstruction from history.
 
 A block key covers the parent identity and committed model state. Execution
 cohort boundaries do not participate in the key. When `context_store_dir` is
-configured (unset by default in `vesperforge-serve`), cache rows and recurrent
+configured (unset by default in `vesperforge serve`), cache rows and recurrent
 anchors use self-describing append-only 256 MiB segments. The segment
 commits with a tail marker. Startup rebuilds the index from committed
 directories and tails. The store removes segments from older format versions
@@ -52,7 +52,7 @@ a record. A failed disk write still fails its records in both cases.
 
 ## Memory store
 
-Without `context_store_dir`, `vesperforge-serve` keeps snapshot records in a
+Without `context_store_dir`, `vesperforge serve` keeps snapshot records in a
 bounded memory store. `context_memory_max_bytes` sets its limit
 (`--context-cache-memory-gib N` in the CLI). Unset, the limit is one eighth of
 host memory, at most 16 GiB, and zero on hosts below 24 GiB. Zero turns the

@@ -143,7 +143,7 @@ default `8K W=1` run recorded `+0.50 MiB` host swap delta.
   headline text tables below measure **Offline CLI Microbench** runs via
   `vesperforge --streams W`, which closes over bounded `sibling_converge`
   alignment (`docs/runtime.md`). Multi-turn continuous-batch HTTP serving via
-  `vesperforge-serve` (no sibling hold window) is documented in the
+  `vesperforge serve` (no sibling hold window) is documented in the
   [daemon batching results in the benchmark history](benchmark-history.md#daemon-batching-and-exact-width-invariance-004).
   The "Historical runtime versions and settings" table below records the versions
   and settings for the historical competitor HTTP servers and image pipelines.
@@ -799,7 +799,7 @@ Create a JSONL file with four distinct sessions (`id`, `prompt` or `prompt_ids`,
   --streams 4
 ```
 
-The final JSONL summary object (`src/batch.rs`) reports `completed`, `failed`,
+The final JSONL summary object (`crates/vf-cli/src/batch.rs`) reports `completed`, `failed`,
 `decode_steps`, `decode_seconds` / `tg_active_seconds`, `native_tg_active`,
 `timed_decode_steps`, `timed_native_tg_active`, `wall_seconds`,
 `physical_peak_bytes`, `mlx_peak_bytes`, `swap_increase_bytes` and sentinel

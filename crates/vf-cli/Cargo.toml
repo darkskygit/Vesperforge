@@ -1,0 +1,33 @@
+[package]
+name = "vf-cli"
+version.workspace = true
+edition = "2024"
+rust-version = "1.92"
+description = "Command-line interface for Vesperforge"
+license = "AGPL-3.0-only"
+publish = false
+
+[features]
+default = ["serve"]
+serve = ["dep:vf-serve"]
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
+vesperforge = { path = "../.." }
+vf-serve = { path = "../vf-serve", optional = true }
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[[bin]]
+name = "vesperforge"
+path = "src/main.rs"
+
+[[test]]
+name = "cli_quickstart"
+required-features = ["serve"]

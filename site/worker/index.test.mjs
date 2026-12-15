@@ -151,7 +151,7 @@ test("the page installs with Homebrew only", () => {
   assert.deepEqual(install[1].split("\n"), ["brew tap darkskygit/vesperforge https://github.com/darkskygit/Vesperforge", "brew install vesperforge"]);
   for (const term of ["cargo build", "target/release", "git clone", "MLX_ROOT"]) assert.ok(!html.includes(term), term);
   assert.match(html, /<code id="cmd-run">vesperforge --model/);
-  assert.match(html, /<code id="cmd-serve">[\s\S]*vesperforge-serve --config serve\.toml<\/code>/);
+  assert.match(html, /<code id="cmd-serve">[\s\S]*vesperforge serve --config serve\.toml<\/code>/);
 });
 
 test("the link preview and icons are linked and shipped", () => {

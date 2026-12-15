@@ -196,7 +196,7 @@ allows. Ask for them by name when a report needs them.
 writes a single `vesperforge.measure/1` JSON report with `scope` set to
 `cli-batch-w1-greedy-auto`. The report describes only the single-stream greedy
 CLI batch path with `auto` precision and the checkpoint's default speculative
-head. Single-prompt runs and `vesperforge-serve` can pick different speculative
+head. Single-prompt runs and `vesperforge serve` can pick different speculative
 heads, caches or wired pool policies, so this report does not speak for them.
 
 The model probe reuses the batch scheduler with a read-only observer at batch

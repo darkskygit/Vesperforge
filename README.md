@@ -3,10 +3,10 @@
 Native long-context, multimodal and multi-stream inference for Apple silicon.
 
 Vesperforge runs frontier MoE and dense language models, diffusion image
-generation and super-resolution natively on Apple unified memory. One
-`brew install` puts self-contained Rust and Metal binaries plus the
-`vesperforge-serve` OpenAI-compatible daemon on your `PATH`, with no Python
-interpreter or virtual environment.
+generation and super-resolution natively on Apple unified memory. Install the
+prebuilt CLI with Homebrew. Start its OpenAI-compatible server with
+`vesperforge-serve --config serve.toml` in Homebrew v0.0.55, or
+`vesperforge serve --config serve.toml` from source and in v0.0.56 or later.
 
 <!-- benchmarks:hero -->
 On a single 256 GB Mac Studio, Vesperforge runs Qwen4-35B-A3B at 1M context.
@@ -32,7 +32,7 @@ canonical reference arithmetic everywhere.
   allocating multi-gigabyte FP32 index mirrors, and keep linear-attention
   recurrent state in GPU registers across steps. Four 1M-token sessions run in
   `131.7 GiB` instead of aborting past `218 GiB`.
-- **Zero-padding interleaved prefill.** In `vesperforge-serve`, prompts of
+- **Zero-padding interleaved prefill.** In `vesperforge serve`, prompts of
   different lengths pack into ragged cohorts without padding using fair
   short-priority scheduling (`CohortOrder::Fair`, prioritizing prompts with
   `<= 2048` remaining tokens for at most `3` consecutive steps before forcing
@@ -70,7 +70,7 @@ canonical reference arithmetic everywhere.
 | Krea 2 (Raw, Turbo) | Image generation | 1024 × 1024 | Text to image | SafeTensors, LoRA |
 | Real-ESRGAN, Real-CUGAN | Super-resolution | 2×, 3×, 4× upscale | Image to image | SafeTensors, PyTorch |
 
-Image input (`--image`) requires SafeTensors checkpoints. GGUF checkpoints are text-only. Image generation models default to `1024 × 1024` and accept custom dimensions (`16` to `4096` in multiples of `16` for MOSS-Image, Anima and Krea 2, `32` to `4096` in multiples of `32` for MiniMax-H3-Image, and `256` to `2048` for MOSS-Image in `vesperforge-serve`).
+Image input (`--image`) requires SafeTensors checkpoints. GGUF checkpoints are text-only. Image generation models default to `1024 × 1024` and accept custom dimensions (`16` to `4096` in multiples of `16` for MOSS-Image, Anima and Krea 2, `32` to `4096` in multiples of `32` for MiniMax-H3-Image, and `256` to `2048` for MOSS-Image in `vesperforge serve`).
 
 Official `MiniMax-H3-Image` weights are governed by the MiniMax Model License (including regional and commercial or hosted-service restrictions), and Vesperforge does not distribute model weights (see the [official model card](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image)).
 
@@ -567,7 +567,7 @@ loading DiT weights to lower peak memory). `--noise` injects a
 float32 initial noise tensor for reference parity comparisons,
 `--dump-stages DIR` exports per-stage tensors for `MiniMax-H3-Image`, `Anima`
 and `Krea 2`, and `--dry-run` prints token IDs and the sigma schedule.
-`vesperforge-serve` image jobs serve `MOSS-Image` (resident with bounded
+`vesperforge serve` image jobs serve `MOSS-Image` (resident with bounded
 conditioning reuse), `Anima`, `Krea 2` and `MiniMax-H3-Image` (staged streaming
 residency), with optional upscaler chaining.
 
@@ -585,14 +585,18 @@ checkpoints directly in Rust without Python (`Real-ESRGAN` `x4plus` / `x2plus`
 standard plus `2x` / `3x` `pro`), defaulting to FP16 (`--fp32` for FP32) and
 preserving exact receptive-field halos and global SE statistics across tiles.
 
-### Production serving daemon (`vesperforge-serve`)
+### Production serving daemon (`vesperforge serve`)
+
+With Homebrew v0.0.55, run `vesperforge-serve --config serve.toml`.
+With a source build or v0.0.56 or later, run `vesperforge serve --config serve.toml`.
+For a local source build, use the binary under `target/release`.
 
 ```sh
-./target/release/vesperforge-serve --config serve.toml
+./target/release/vesperforge serve --config serve.toml
 # Or launch a single model without a config file:
-./target/release/vesperforge-serve --model /path/to/models/Qwen4-35B-A3B --port 8080
+./target/release/vesperforge serve --model /path/to/models/Qwen4-35B-A3B --port 8080
 # Or read ~/.vesperforge/vesperforge.toml, which the first start creates:
-./target/release/vesperforge-serve
+./target/release/vesperforge serve
 ```
 
 `VESPERFORGE_HOME` (default `~/.vesperforge`) holds `vesperforge.toml`, the
@@ -732,10 +736,10 @@ longer read the corpus.
 
 | Path | Contents |
 | --- | --- |
-| `src/` | Rust runtime: CLI, dialects, streaming tool-call parser, grammar masks, `F_NOCACHE` context store, MOSS LoRA, upscaler, `ImageFrame` pipeline, `quantize` checkpoint conversion |
-| `src/image_cli.rs`, `src/upscale/cli.rs` | Image generation and upscaling subcommands |
+| `src/` | Rust runtime: dialects, streaming tool-call parser, grammar masks, `F_NOCACHE` context store, MOSS LoRA, upscaler, `ImageFrame` pipeline, `quantize` checkpoint conversion |
 | `src/bin/` | `vesperforge-lossy-gate` |
-| `crates/vf-serve/` | `vesperforge-serve` HTTP/SSE + WebSocket `Responses API` and image-job daemon |
+| `crates/vf-cli/` | `vesperforge` command-line entry point, subcommands and CLI integration tests |
+| `crates/vf-serve/` | HTTP/SSE and WebSocket Responses API, image jobs and server startup |
 | `native/` | C++20 model graphs and Metal kernels behind a small C ABI |
 | `native/vendor/` | Adapted third-party Metal kernels (Apache-2.0) |
 | `docs/` | Subsystem architecture, benchmark methodology and protocol specifications (`architecture.md`, `benchmarks.md`, `probe.md`, `text-api.md`, `context-store.md`, `images.md`, `runtime.md`, `operations.md`) |

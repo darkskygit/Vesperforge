@@ -1721,17 +1721,6 @@ async fn configured_text_default_and_image_base_apply_to_http_requests() {
     assert_eq!(images.post("/v1/responses").json(&json!({"input":"test"})).send().await.unwrap().status(), StatusCode::BAD_REQUEST);
 }
 
-#[test]
-fn serve_version_flags_exit_without_configuration() {
-    for flag in ["-V","--version"] {
-        let dir = tempfile::tempdir().unwrap();
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_vesperforge-serve")).arg(flag)
-            .current_dir(dir.path()).output().unwrap();
-        assert!(output.status.success());
-        assert_eq!(output.stdout, concat!("vesperforge-serve ", env!("CARGO_PKG_VERSION"), "\n").as_bytes());
-    }
-}
-
 #[tokio::test]
 async fn api_accepts_padded_bearer_tokens_and_api_keys() {
     let h = Harness::start(true, 1000).await;

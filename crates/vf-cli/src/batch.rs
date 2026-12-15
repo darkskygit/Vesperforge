@@ -4295,7 +4295,7 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
 
 #[cfg(test)]
 #[allow(dead_code)]
-#[path = "../tests/support/bailing.rs"]
+#[path = "../../../tests/support/bailing.rs"]
 mod bailing_fixture;
 
 fn literal_stop_reason(ignore_eos: bool, hit_literal_stop: bool) -> Option<&'static str> {
@@ -5567,7 +5567,7 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "../tests/support/ernie55.rs"]
+#[path = "../../../tests/support/ernie55.rs"]
 mod ernie55_fixture;
 
 #[cfg(test)]

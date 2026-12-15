@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use vf_serve::{
+use crate::{
     App,
     admission::AdmissionConfig,
     backend::{Fault, ImageEngineBackend, TextEngineBackend},
@@ -24,7 +24,7 @@ use vf_serve::{
     registry::{ModelKind, ModelRegistry},
 };
 
-const USAGE: &str = "Usage: vesperforge-serve [--config PATH | --model PATH] [OPTIONS]
+const USAGE: &str = "Usage: vesperforge serve [--config PATH | --model PATH] [OPTIONS]
 
 Without --config or --model, reads $VESPERFORGE_HOME/vesperforge.toml
 (default ~/.vesperforge/vesperforge.toml) and creates it on first use.
@@ -223,7 +223,7 @@ fn default_config() -> StartupResult<PathBuf> {
     let home = vesperforge::paths::vesperforge_home()?;
     if Config::init_home(&home)? {
         eprintln!(
-            "vesperforge-serve: created {}. Put checkpoints in {} and add them to it.",
+            "vesperforge serve: created {}. Put checkpoints in {} and add them to it.",
             home.join(vesperforge::paths::CONFIG_FILE).display(),
             home.join("models").display(),
         );
@@ -232,7 +232,7 @@ fn default_config() -> StartupResult<PathBuf> {
             .filter(|old| old.is_dir())
         {
             eprintln!(
-                "vesperforge-serve: to keep stored responses, move {} to {}.",
+                "vesperforge serve: to keep stored responses, move {} to {}.",
                 old.join("serve.sqlite").display(),
                 default_database()?.display(),
             );
@@ -245,7 +245,7 @@ fn default_database() -> StartupResult<PathBuf> {
     Ok(vesperforge::paths::default_state_dir()?.join("serve.sqlite"))
 }
 
-fn should_auto_preload(spec: &vf_serve::registry::ModelSpec, budget: &DualGateBudget) -> bool {
+fn should_auto_preload(spec: &crate::registry::ModelSpec, budget: &DualGateBudget) -> bool {
     if spec.kind != ModelKind::Text {
         return false;
     }
@@ -253,12 +253,14 @@ fn should_auto_preload(spec: &vf_serve::registry::ModelSpec, budget: &DualGateBu
     wired <= budget.metal_cap_bytes && peak <= budget.policy_cap_bytes
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    let command = match parse_args(std::env::args_os().skip(1)) {
+/// Run the server command with the arguments following `vesperforge serve`.
+///
+/// Serving owns a Tokio runtime and blocks the calling thread until shutdown.
+pub fn run_cli(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    let command = match parse_args(args) {
         Ok(command) => command,
         Err(err) => {
-            eprintln!("vesperforge-serve: {err}");
+            eprintln!("vesperforge serve: {err}");
             return ExitCode::from(2);
         }
     };
@@ -268,15 +270,19 @@ async fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Command::Version => {
-            println!("vesperforge-serve {}", env!("CARGO_PKG_VERSION"));
+            println!("vesperforge serve {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
-        Command::Serve(opts) => serve(*opts).await,
+        Command::Serve(opts) => tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(Box::<dyn std::error::Error>::from)
+            .and_then(|runtime| runtime.block_on(serve(*opts))),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("vesperforge-serve: {err}");
+            eprintln!("vesperforge serve: {err}");
             ExitCode::FAILURE
         }
     }
@@ -337,7 +343,7 @@ async fn serve(opts: Options) -> StartupResult<()> {
             }
             ModelKind::Image => image_models.push(spec),
             ModelKind::Upscale => {
-                let lane_memory = spec.image_lane_memory(vf_serve::registry::ResidencyMode::ResidentDit);
+                let lane_memory = spec.image_lane_memory(crate::registry::ResidencyMode::ResidentDit);
                 upscale_models.insert(spec.id.clone(), (spec.path.clone(), lane_memory));
             }
         }
@@ -351,7 +357,7 @@ async fn serve(opts: Options) -> StartupResult<()> {
         } else if spec.kind == ModelKind::Text {
             let (wired, peak) = spec.static_preload_memory();
             eprintln!(
-                "vesperforge-serve: skipping auto-preload for `{}` (needs wired {} / peak {}, budget wired {} / peak {})",
+                "vesperforge serve: skipping auto-preload for `{}` (needs wired {} / peak {}, budget wired {} / peak {})",
                 spec.id, wired, peak, budget.metal_cap_bytes, budget.policy_cap_bytes,
             );
         }
@@ -489,7 +495,7 @@ async fn serve(opts: Options) -> StartupResult<()> {
         Drain::Finished(result) => result,
         Drain::Deadline => {
             abort.cancel();
-            eprintln!("vesperforge-serve: Graceful shutdown timed out");
+            eprintln!("vesperforge serve: Graceful shutdown timed out");
             std::process::exit(1);
         }
         Drain::SecondSignal(signal) => {
@@ -611,7 +617,7 @@ mod tests {
                 },
                 ..Default::default()
             };
-            let mut spec = vf_serve::registry::ModelSpec::from_config_entry("m", &entry, &Config::default()).unwrap();
+            let mut spec = crate::registry::ModelSpec::from_config_entry("m", &entry, &Config::default()).unwrap();
             spec.kind = kind;
             spec.full_wired_bytes = wired;
             spec.full_peak_bytes = peak;

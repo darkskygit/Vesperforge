@@ -16,7 +16,7 @@ use vesperforge::{
     stream_parser::{ParserConfig, Step, StreamParser},
 };
 
-#[path = "support/ernie55.rs"]
+#[path = "../../../tests/support/ernie55.rs"]
 mod fixture;
 
 #[test]

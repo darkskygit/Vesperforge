@@ -1,6 +1,6 @@
 # Operations
 
-Build on Apple silicon with `cargo build --release -p vf-serve`. The build
+Build on Apple silicon with `cargo build --release -p vf-cli --locked`. The build
 uses the MLX bundled with an installed oMLX app unless you set `MLX_ROOT`
 to another MLX distribution. It adds the MLX library directory to the
 daemon's loader search path.
@@ -8,7 +8,7 @@ daemon's loader search path.
 To serve one checkpoint, run:
 
 ```sh
-vesperforge-serve --model /models/checkpoint
+vesperforge serve --model /models/checkpoint
 ```
 
 The daemon listens on `127.0.0.1:8080`, detects the model kind from the
@@ -34,7 +34,7 @@ state/             serve.sqlite, mode 0700
 Time Machine skips `models/` and `cache/` because their data can be
 downloaded or rebuilt, and it backs up `state/`.
 
-Run `vesperforge-serve` without `--config` or `--model` to read
+Run `vesperforge serve` without `--config` or `--model` to read
 `$VESPERFORGE_HOME/vesperforge.toml`. When that file is missing, the daemon
 creates the directories and a configuration that listens on `127.0.0.1:8080`
 with no models, then starts. Add a `[models.<id>]` table and restart to serve
@@ -57,8 +57,10 @@ Earlier releases kept the database in
 `~/.vesperforge/state/serve.sqlite` to keep stored responses. The daemon only
 prints a hint when it finds the old directory.
 
-With Homebrew, `brew services start vesperforge` runs `vesperforge-serve`
-without flags under launchd and logs to `$(brew --prefix)/var/log/vesperforge.log`.
+With Homebrew, `brew services start vesperforge` starts the daemon without
+flags under launchd and logs to `$(brew --prefix)/var/log/vesperforge.log`.
+Starting with v0.0.56, the service runs `vesperforge serve`. For v0.0.55,
+the command is `vesperforge-serve` with the same flags.
 
 ## Configuration
 
@@ -266,7 +268,7 @@ Evicting the Clock cache releases the host reservation.
 
 ## Image generation
 
-`vesperforge image` and `vesperforge-serve` support MOSS-Image, Anima, Krea 2
+`vesperforge image` and `vesperforge serve` support MOSS-Image, Anima, Krea 2
 and MiniMax-H3-Image. Configure the latter three with `kind = "anima"`,
 `"krea2"` or `"h3-image"` under `[models.<id>]`. Set `path` to the
 checkpoint root or use `transformer`, `text_encoder`, `vae` and `tokenizer`

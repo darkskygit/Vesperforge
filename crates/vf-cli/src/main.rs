@@ -33,9 +33,15 @@ const DEFAULT_MODEL: &str = "Qwen3.8-Flash-Next-oQ4e-mtp";
 const DEFAULT_MAX_TOKENS: usize = 128;
 const MAX_STOP_SEQUENCES: usize = 4;
 const MAX_STOP_BYTES: usize = 4096;
-const HELP: &str = "Usage: vesperforge (--prompt TEXT | --prompt-file PATH) [OPTIONS]
+const USAGE: &str = "Usage: vesperforge (--prompt TEXT | --prompt-file PATH) [OPTIONS]
        vesperforge --requests PATH [--streams 1|2|4] [OPTIONS]
-       vesperforge image [--help]    Generate an image from a prompt
+";
+const SERVE_HELP: &str = if cfg!(feature = "serve") {
+    "       vesperforge serve [--help]    Start the HTTP and WebSocket server\n"
+} else {
+    ""
+};
+const HELP: &str = "       vesperforge image [--help]    Generate an image from a prompt
        vesperforge upscale [--help]  Enlarge an image
        vesperforge probe [--help]    Measure this Mac's kernels or a local model
        vesperforge quantize [--help]
@@ -2050,8 +2056,18 @@ fn cached_prefill(
 }
 
 fn main() -> ExitCode {
-    let mut args: Vec<OsString> = env::args_os().skip(1).collect();
+    run_cli(env::args_os().skip(1).collect())
+}
+
+fn run_cli(mut args: Vec<OsString>) -> ExitCode {
     match args.first().and_then(|arg| arg.to_str()) {
+        #[cfg(feature = "serve")]
+        Some("serve") => return vf_serve::run_cli(args.into_iter().skip(1)),
+        #[cfg(not(feature = "serve"))]
+        Some("serve") => {
+            eprintln!("vesperforge: serve is unavailable. Rebuild with the serve feature.");
+            return ExitCode::from(2);
+        }
         Some("image") => return image_cli::main(args.split_off(1)),
         Some("upscale") => return vesperforge::upscale::cli::main(args.split_off(1)),
         Some("probe") => return probe::main(args.split_off(1)),
@@ -2064,7 +2080,7 @@ fn main() -> ExitCode {
         match command {
             Command::Run(options) => run(options, &mut output)?,
             Command::Batch(options) => batch::run(options, &mut output)?,
-            Command::Help => output.write_all(HELP.as_bytes())?,
+            Command::Help => write!(output, "{USAGE}{SERVE_HELP}{HELP}")?,
             Command::Version => writeln!(output, "vesperforge {}", env!("CARGO_PKG_VERSION"))?,
         }
         output.flush()?;
@@ -2093,6 +2109,13 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(all(test, not(feature = "serve")))]
+#[test]
+fn disabled_serve_is_hidden_and_exits_with_usage_error() {
+    assert!(SERVE_HELP.is_empty());
+    assert_eq!(run_cli(vec!["serve".into(), "--help".into()]), ExitCode::from(2));
 }
 
 #[cfg(test)]
@@ -2692,7 +2715,7 @@ mod batch_cli_tests {
 }
 
 #[cfg(test)]
-#[path = "../tests/support/ernie55.rs"]
+#[path = "../../../tests/support/ernie55.rs"]
 mod ernie55_support;
 
 #[cfg(test)]

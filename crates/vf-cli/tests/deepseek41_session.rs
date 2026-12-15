@@ -15,7 +15,7 @@ use vesperforge::{
     text::{SnapshotRecord, TextModel, TextSession},
 };
 
-#[path = "support/deepseek41.rs"]
+#[path = "../../../tests/support/deepseek41.rs"]
 mod fixture;
 use fixture::Fixture;
 

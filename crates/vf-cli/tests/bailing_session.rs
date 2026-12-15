@@ -1,5 +1,5 @@
 #[allow(dead_code)]
-#[path = "support/bailing.rs"]
+#[path = "../../../tests/support/bailing.rs"]
 mod support;
 
 use serde_json::{Value, json};

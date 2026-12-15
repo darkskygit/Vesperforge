@@ -1,6 +1,6 @@
 #![recursion_limit = "256"]
 
-#[path = "support/inkling2.rs"]
+#[path = "../../../tests/support/inkling2.rs"]
 mod fixture;
 
 use vesperforge::{
