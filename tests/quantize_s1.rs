@@ -1058,6 +1058,178 @@ fn in_place_refuses_other_checkpoints_and_recovers_a_half_swapped_target() {
     assert!(!journal_dir(&model).exists());
 }
 
+#[test]
+fn cross_mode_fresh_preserves_in_place_recovery_and_checks_dirty_state() {
+    let dir = TempDir::new("cross-mode");
+    let pristine = dir.0.join("pristine");
+    fs::create_dir_all(&pristine).unwrap();
+    official_checkpoint(&pristine);
+    let cache = dir.0.join("cache");
+    let reference_dir = dir.0.join("reference");
+    quantize::run(&local_options(&pristine, &reference_dir, &cache), &mut std::io::sink()).unwrap();
+    let reference = tree(&reference_dir);
+
+    let model = dir.0.join("model");
+    let other_source = dir.0.join("other-source");
+    copy_dir(&pristine, &model);
+    copy_dir(&pristine, &other_source);
+
+    // 1. Stop an in-place run after source shards have been released.
+    let mut in_place = Options::new(Source::Model(model.clone()), Target::InPlace);
+    in_place.digest_cache = Some(cache.clone());
+    in_place.stop = Stop::at(|point| *point == Point::Committed { output: "model-00004-of-00010.safetensors" });
+    assert!(quantize::run(&in_place, &mut std::io::sink()).unwrap_err().starts_with("stopped at"));
+    assert!(!model.join(shard_name(1)).exists(), "source shard 1 was already released");
+    let work = journal_dir(&model);
+    assert!(work.join("journal.json").exists());
+
+    // A cross-mode `--out <model> --fresh` from another source must be refused without
+    // deleting the staged recovery copy in `work/out` or `work/journal.json`.
+    let mut cross_fresh = local_options(&other_source, &model, &cache);
+    cross_fresh.fresh = true;
+    let err = quantize::run(&cross_fresh, &mut std::io::sink()).unwrap_err();
+    assert!(err.contains("in-place") && err.contains("--out --fresh"), "{err}");
+    assert!(work.join("journal.json").exists(), "journal must remain intact");
+    assert!(work.join("out").join("model-00004-of-00010.safetensors").exists(), "recovery copy must remain intact");
+
+    // Corrupting a committed output in `work/out` must be caught on resume.
+    let committed = work.join("out").join("model-00004-of-00010.safetensors");
+    let original_committed = fs::read(&committed).unwrap();
+    let mut tampered = original_committed.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0xff;
+    fs::write(&committed, &tampered).unwrap();
+    in_place.stop = Stop::default();
+    let err = quantize::run(&in_place, &mut std::io::sink()).unwrap_err();
+    assert!(err.contains("digest does not match"), "{err}");
+    fs::write(&committed, &original_committed).unwrap();
+
+    // Resuming the in-place run finishes cleanly and matches the reference output.
+    quantize::run(&in_place, &mut std::io::sink()).unwrap();
+    assert_eq!(tree(&model), reference);
+    assert!(!work.exists());
+
+    // 2. Stop an in-place run during Swapping (after `model` moved to `work/old`).
+    fs::remove_dir_all(&model).unwrap();
+    copy_dir(&pristine, &model);
+    in_place.stop = Stop::at(|point| *point == Point::Swapping);
+    assert!(quantize::run(&in_place, &mut std::io::sink()).unwrap_err().starts_with("stopped at"));
+    assert!(!model.exists());
+    assert!(work.join("old").exists());
+
+    // Both `--out --fresh` and `--out` against the swapping target must be refused.
+    let err = quantize::run(&cross_fresh, &mut std::io::sink()).unwrap_err();
+    assert!(err.contains("in-place") && err.contains("--out --fresh"), "{err}");
+    let cross_resume = local_options(&other_source, &model, &cache);
+    let err = quantize::run(&cross_resume, &mut std::io::sink()).unwrap_err();
+    assert!(err.contains("--in-place"), "{err}");
+
+    // Resuming in-place completes the swap.
+    in_place.stop = Stop::default();
+    quantize::run(&in_place, &mut std::io::sink()).unwrap();
+    assert_eq!(tree(&model), reference);
+    assert!(!work.exists());
+
+    // 3. Legacy v1 journal without `target_mode`/`target_path`/`config_sha256` still
+    // protects in-place recovery against `--out --fresh` and resumes cleanly.
+    fs::remove_dir_all(&model).unwrap();
+    copy_dir(&pristine, &model);
+    in_place.stop = Stop::at(|point| *point == Point::Committed { output: "model-00004-of-00010.safetensors" });
+    assert!(quantize::run(&in_place, &mut std::io::sink()).unwrap_err().starts_with("stopped at"));
+    let journal_path = work.join("journal.json");
+    let mut legacy: Value = serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+    let obj = legacy.as_object_mut().unwrap();
+    obj.remove("target_mode");
+    obj.remove("target_path");
+    obj.remove("config_sha256");
+    assert!(!obj["released"].as_array().unwrap().is_empty());
+    fs::write(&journal_path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+
+    let err = quantize::run(&cross_fresh, &mut std::io::sink()).unwrap_err();
+    assert!(err.contains("in-place") && err.contains("--out --fresh"), "{err}");
+    in_place.stop = Stop::default();
+    quantize::run(&in_place, &mut std::io::sink()).unwrap();
+    assert_eq!(tree(&model), reference);
+    assert!(!work.exists());
+}
+
+#[test]
+fn hf_resume_self_heals_corrupt_staged_and_partial_files() {
+    let dir = TempDir::new("hf-heal");
+    let source = dir.0.join("src");
+    fs::create_dir_all(&source).unwrap();
+    official_checkpoint(&source);
+    let cache = dir.0.join("cache");
+    let reference_dir = dir.0.join("reference");
+    quantize::run(&local_options(&source, &reference_dir, &cache), &mut std::io::sink()).unwrap();
+    let reference = tree(&reference_dir);
+    let hub = Hub::serve(&source, 1000);
+    let out = dir.0.join("out");
+    let work = journal_dir(&out);
+    let options = hub_options(&hub, &out, &cache);
+
+    // 1. Corrupt a staged shard in `.src/` (wrong bytes) and ensure resume self-heals.
+    let mut stop_mid = options.clone();
+    stop_mid.stop = Stop::at(|point| matches!(point, Point::Committed { output } if output.starts_with("model-00004")));
+    assert!(quantize::run(&stop_mid, &mut std::io::sink()).unwrap_err().starts_with("stopped at"));
+    let src_dir = work.join(".src");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(src_dir.join(shard_name(5)), b"corrupt staged shard").unwrap();
+    // 2. Write an oversized `.part` file for shard 6.
+    let shard6_size = fs::metadata(source.join(shard_name(6))).unwrap().len();
+    fs::write(src_dir.join(format!("{}.part", shard_name(6))), vec![0xabu8; shard6_size as usize + 64]).unwrap();
+    // 3. Write a wrong-header `.part` file for shard 7 (including max u64 length to check no overflow).
+    let mut bad_header = u64::MAX.to_le_bytes().to_vec();
+    bad_header.resize(4096, 0x55);
+    fs::write(src_dir.join(format!("{}.part", shard_name(7))), bad_header).unwrap();
+
+    quantize::run(&options, &mut std::io::sink()).unwrap();
+    assert_eq!(tree(&out), reference);
+    assert!(!work.exists());
+}
+
+#[test]
+fn dry_run_reuse_engram_excludes_reused_bytes_and_labels_reuse() {
+    let dir = TempDir::new("dry-reuse");
+    let source = dir.0.join("src");
+    fs::create_dir_all(&source).unwrap();
+    official_checkpoint(&source);
+    let cache = dir.0.join("cache");
+    let out = dir.0.join("out");
+    let hub = Hub::serve(&source, 1000);
+
+    let mut plain = hub_options(&hub, &out, &cache);
+    plain.dry_run = true;
+    let mut plain_log = Vec::new();
+    quantize::run(&plain, &mut plain_log).unwrap();
+    let plain_log = String::from_utf8(plain_log).unwrap();
+    assert!(plain_log.contains("[engram (fetch),"), "{plain_log}");
+
+    let reuse = dir.0.join("reuse");
+    fs::create_dir_all(&reuse).unwrap();
+    for index in [9, 10] {
+        fs::copy(source.join(shard_name(index)), reuse.join(shard_name(index))).unwrap();
+    }
+    let mut reused = hub_options(&hub, &out, &cache);
+    reused.dry_run = true;
+    reused.reuse_engram = Some(reuse);
+    let mut reused_log = Vec::new();
+    quantize::run(&reused, &mut reused_log).unwrap();
+    let reused_log = String::from_utf8(reused_log).unwrap();
+    assert!(!reused_log.contains("[engram (fetch),"), "reused engram must not be labeled fetch:\n{reused_log}");
+    assert!(reused_log.contains("[engram (reuse),"), "reused engram must be labeled reuse:\n{reused_log}");
+    assert!(reused_log.contains("reusing "), "fetch summary must mention reused engram bytes:\n{reused_log}");
+
+    let parse_ranges = |log: &str| -> u64 {
+        let line = log.lines().find(|line| line.starts_with("fetch: ")).unwrap_or_else(|| panic!("missing fetch line in:\n{log}"));
+        let after_in = line.split("in ").nth(1).unwrap();
+        after_in.split_whitespace().next().unwrap().parse::<u64>().unwrap()
+    };
+    let plain_ranges = parse_ranges(&plain_log);
+    let reused_ranges = parse_ranges(&reused_log);
+    assert!(reused_ranges < plain_ranges, "reused range requests {reused_ranges} should be less than plain {plain_ranges}");
+}
+
 fn journal_dir(target: &Path) -> PathBuf {
     let mut name = target.file_name().unwrap().to_os_string();
     name.push(".vf-quantize.work");

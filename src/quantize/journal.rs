@@ -61,6 +61,13 @@ pub(crate) struct OutputFile {
     pub payload: Option<(u64, String)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TargetMode {
+    Out,
+    InPlace,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Phase {
@@ -75,6 +82,15 @@ pub(crate) struct JournalState {
     pub version: u32,
     /// `hf:<repo>@<commit>` or `dir:<canonical path>`.
     pub source: String,
+    /// Whether the run writes to a new directory (`out`) or replaces `--model` (`in_place`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_mode: Option<TargetMode>,
+    /// Canonical target path recorded when the run started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
+    /// SHA-256 of the source `config.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_sha256: Option<String>,
     /// SHA-256 of the plan: tool version, options, source identity and shard identities.
     pub plan: String,
     /// The identity of each source shard: its LFS SHA-256, or its size and header digest.
@@ -87,6 +103,24 @@ pub(crate) struct JournalState {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub replaced: BTreeSet<String>,
     pub phase: Phase,
+}
+
+impl JournalState {
+    /// Whether the recorded run targets `target` in place. Legacy journals without
+    /// `target_mode` fall back to comparing `source` against `dir:<target>`.
+    pub(crate) fn is_in_place(&self, target: &Path) -> bool {
+        match self.target_mode {
+            Some(TargetMode::InPlace) => true,
+            Some(TargetMode::Out) => false,
+            None => self.source == format!("dir:{}", target.display()),
+        }
+    }
+
+    /// Whether the recorded run already deleted or moved in-place source files.
+    pub(crate) fn has_irreversible_in_place_state(&self, target: &Path) -> bool {
+        self.is_in_place(target)
+            && (!self.released.is_empty() || !self.replaced.is_empty() || self.phase == Phase::Swapping)
+    }
 }
 
 pub(crate) struct Journal {

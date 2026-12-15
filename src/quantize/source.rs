@@ -24,6 +24,8 @@ pub(crate) struct ShardInfo {
     pub sha256: Option<[u8; 32]>,
     /// Byte offset of the payload, `8 +` the header length.
     pub data_start: u64,
+    /// SHA-256 of the raw JSON header bytes.
+    pub header_sha256: [u8; 32],
     /// What a resumed run checks the shard against: the LFS SHA-256, or the size and the
     /// header SHA-256 of a local shard.
     pub identity: String,
@@ -65,8 +67,9 @@ pub(crate) fn parse_header(name: &str, json: &[u8], size: u64) -> Result<ShardIn
             SourceTensor { dtype: entry.dtype, shape: entry.shape, start: data_start + start, end: data_start + end },
         );
     }
-    let identity = format!("{size}:{}", hex_sha256(&crate::moss_lora::sha256_bytes(json)));
-    Ok(ShardInfo { name: name.to_owned(), size, sha256: None, data_start, identity, tensors })
+    let header_sha256 = crate::moss_lora::sha256_bytes(json);
+    let identity = format!("{size}:{}", hex_sha256(&header_sha256));
+    Ok(ShardInfo { name: name.to_owned(), size, sha256: None, data_start, header_sha256, identity, tensors })
 }
 
 fn read_local_header(name: &str, path: &Path) -> Result<ShardInfo, String> {
@@ -139,11 +142,19 @@ impl ShardSource {
         }
     }
 
+    /// Whether `shard` is supplied by `--reuse-engram` instead of fetched or copied from the source.
+    pub(crate) fn is_reused(&self, shard: &str) -> bool {
+        match self {
+            Self::Local(local) => local.reuse.contains_key(shard),
+            Self::Hf(hf) => hf.reuse.contains_key(shard),
+        }
+    }
+
     /// Whether `shard` still has to be fetched before it can be read.
     pub(crate) fn needs_fetch(&self, shard: &str, dest: Option<&Path>) -> bool {
         match self {
             Self::Local(_) => false,
-            Self::Hf(hf) => !hf.local_path(shard, dest).exists(),
+            Self::Hf(hf) => !hf.reuse.contains_key(shard) && !hf.local_path(shard, dest).exists(),
         }
     }
 
@@ -590,7 +601,41 @@ impl HfRepo {
         let info = self.shards.iter().find(|info| info.name == shard).cloned()
             .ok_or_else(|| format!("unknown shard {shard}"))?;
         if path.exists() {
-            return Ok(path);
+            let mut valid = false;
+            if let Ok(file) = File::open(&path)
+                && let Ok(meta) = file.metadata()
+                && meta.len() == info.size
+            {
+                if self.payload.contains_key(shard) {
+                    return Ok(path);
+                }
+                let (mut whole, mut payload) = (StreamHasher::new(), StreamHasher::new());
+                let mut ok = hash_file(&file, 0, info.data_start.min(info.size), &mut whole).is_ok();
+                if ok {
+                    let mut buf = vec![0u8; 8 * 1024 * 1024];
+                    let mut offset = info.data_start;
+                    while offset < info.size {
+                        let take = ((info.size - offset) as usize).min(buf.len());
+                        if crate::weight_digest::read_exact_aligned_at(&file, offset, &mut buf[..take]).is_err() {
+                            ok = false;
+                            break;
+                        }
+                        whole.update(&buf[..take]);
+                        payload.update(&buf[..take]);
+                        offset += take as u64;
+                    }
+                }
+                if ok && Some(whole.finalize()) == info.sha256 {
+                    self.payload.insert(shard.to_owned(), payload.finalize());
+                    valid = true;
+                }
+            }
+            if valid {
+                return Ok(path);
+            }
+            // Remove a corrupt or truncated staged copy instead of leaving a sticky failure.
+            self.payload.remove(shard);
+            let _ = fs::remove_file(&path);
         }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|err| err.to_string())?;
@@ -624,9 +669,29 @@ impl HfRepo {
             .open(&part)
             .map_err(|err| format!("{}: {err}", part.display()))?;
         writer::nocache(&file).map_err(|err| err.to_string())?;
-        let mut done = file.metadata().map_err(|err| err.to_string())?.len().min(info.size);
-        // Resume at a chunk boundary and rehash what is already on disk.
-        done -= done % writer::ALIGN as u64;
+        let actual_len = file.metadata().map_err(|err| err.to_string())?.len();
+        let mut done = if actual_len > info.size {
+            0
+        } else {
+            // Resume at a chunk boundary and rehash what is already on disk.
+            actual_len - (actual_len % writer::ALIGN as u64)
+        };
+        if done >= 8 {
+            let mut len_bytes = [0u8; 8];
+            let expected_header_len = info.data_start.saturating_sub(8);
+            if file.read_exact_at(&mut len_bytes, 0).is_err()
+                || u64::from_le_bytes(len_bytes) != expected_header_len
+            {
+                done = 0;
+            } else if done >= info.data_start {
+                let mut header_json = vec![0u8; expected_header_len as usize];
+                if file.read_exact_at(&mut header_json, 8).is_err()
+                    || crate::moss_lora::sha256_bytes(&header_json) != info.header_sha256
+                {
+                    done = 0;
+                }
+            }
+        }
         file.set_len(done).map_err(|err| err.to_string())?;
         let mut whole = StreamHasher::new();
         let mut payload = StreamHasher::new();

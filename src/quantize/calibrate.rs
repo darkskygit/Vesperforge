@@ -682,7 +682,7 @@ fn calibrate_and_index(settings: &Settings<'_>, repack: &mut Repack<'_>, log: &m
 /// Delete the lossless layers and the unused 2-bit files, then record the end.
 fn finish(repack: &mut Repack<'_>, cj: &mut CalibJournal) -> Result<(), String> {
     if cj.state.stage == Stage::Cleaning {
-        clean(repack.out, repack.journal, cj)?;
+        clean(repack.out, repack.journal, cj, &repack.options.stop)?;
         cj.state.stage = Stage::Cleaned;
         cj.save()?;
         repack.options.stop.check(&Point::Calibration { stage: "cleaned" })?;
@@ -777,6 +777,7 @@ pub(crate) fn streamed_disk(
     steps: &[deepseek41::Step],
     sizes: &BTreeMap<&str, u64>,
     engram: &BTreeSet<&str>,
+    reused: &BTreeSet<&str>,
     baseline: u64,
     fetched: bool,
     consume: bool,
@@ -822,7 +823,7 @@ pub(crate) fn streamed_disk(
                 continue;
             }
             done[index] = true;
-            if fetched && started.insert(step.shard.as_str()) {
+            if fetched && !reused.contains(step.shard.as_str()) && started.insert(step.shard.as_str()) {
                 *live += sizes[step.shard.as_str()];
             }
             if step.kind != deepseek41::StepKind::Engram {
@@ -831,7 +832,11 @@ pub(crate) fn streamed_disk(
             *peak = (*peak).max(*live);
             let count = left.get_mut(step.shard.as_str()).expect("planned shard");
             *count -= 1;
-            if *count == 0 && !engram.contains(step.shard.as_str()) && (fetched || consume) {
+            if *count == 0
+                && !engram.contains(step.shard.as_str())
+                && !reused.contains(step.shard.as_str())
+                && (fetched || consume)
+            {
                 *live -= sizes[step.shard.as_str()];
             }
         }
@@ -1308,7 +1313,7 @@ fn index(source: &source::ShardSource, out: &Path, main_journal: &Journal, stage
 /// Delete what the index does not name: the lossless layer shards, the mixed shards whose
 /// rest files replace them and the 2-bit files of kept layers. The main journal then lists
 /// the files of the calibrated checkpoint.
-fn clean(out: &Path, main_journal: &mut Journal, cj: &CalibJournal) -> Result<(), String> {
+fn clean(out: &Path, main_journal: &mut Journal, cj: &CalibJournal, stop: &super::Stop) -> Result<(), String> {
     let index_path = out.join("model.safetensors.index.json");
     let index: serde_json::Value = serde_json::from_slice(&fs::read(&index_path).map_err(|err| err.to_string())?)
         .map_err(|err| format!("{}: {err}", index_path.display()))?;
@@ -1326,21 +1331,27 @@ fn clean(out: &Path, main_journal: &mut Journal, cj: &CalibJournal) -> Result<()
         .cloned()
         .collect();
     for name in lossless {
-        remove_if_present(&out.join(&name))?;
         main_journal.state.done.remove(&name);
         main_journal.state.replaced.insert(name);
     }
+    let mut unreferenced = Vec::new();
     let calibrated = cj.state.layers.values().flat_map(|done| &done.files).chain(&cj.state.rest);
     for (name, file) in calibrated {
         if named.contains(name) {
             main_journal.state.done.insert(name.clone(), file.clone());
         } else {
-            remove_if_present(&out.join(name))?;
+            unreferenced.push(name.clone());
         }
     }
-    remove_replaced(out, main_journal)?;
-    writer::sync_dir(out).map_err(|err| err.to_string())?;
+    // Commit the updated journal before unlinking any file so a crash mid-clean never
+    // leaves a missing committed output in `done`.
     main_journal.save()?;
+    stop.check(&super::Point::Calibration { stage: "cleaning_saved" })?;
+    remove_replaced(out, main_journal)?;
+    for name in unreferenced {
+        remove_if_present(&out.join(name))?;
+    }
+    writer::sync_dir(out).map_err(|err| err.to_string())?;
     for include_mtp in [true, false] {
         crate::deepseek41_loader::DeepSeek41Manifest::inspect(out, include_mtp)
             .map_err(|err| format!("the calibrated checkpoint fails the loader check: {err}"))?;

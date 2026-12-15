@@ -26,10 +26,13 @@ use std::{
 };
 
 use deepseek41::StepKind;
-use journal::{Journal, JournalState, OutputFile, Phase, WorkLock};
+use journal::{Journal, JournalState, OutputFile, Phase, TargetMode, WorkLock};
 use source::{HfRepo, LocalDir, ShardSource};
 
-use crate::moss_lora::{hex_sha256, sha256_bytes};
+use crate::{
+    moss_lora::{hex_sha256, sha256_bytes},
+    weight_digest::StreamHasher,
+};
 
 const HELP: &str = "Usage: vesperforge quantize (--model PATH | --repo OWNER/NAME[@REV]) (--out DIR | --in-place)
                            [--reuse-engram DIR] [--dry-run] [--fresh]
@@ -505,6 +508,54 @@ fn plan_fingerprint(options: &Options, source: &str) -> String {
     hex_sha256(&sha256_bytes(plan.to_string().as_bytes()))
 }
 
+fn verify_committed_outputs(
+    out: &Path,
+    done: &BTreeMap<String, OutputFile>,
+    source_shards: &BTreeMap<String, String>,
+    log: &mut dyn Write,
+) -> Result<(), String> {
+    if done.is_empty() {
+        return Ok(());
+    }
+    writeln!(log, "checking {} committed outputs", done.len()).ok();
+    let mut buf = vec![0u8; 8 * 1024 * 1024];
+    for file in done.values() {
+        let path = out.join(&file.path);
+        let handle = File::open(&path).map_err(|err| format!("committed output {} is missing or unreadable: {err}", file.path))?;
+        let actual_size = handle.metadata().map_err(|err| err.to_string())?.len();
+        if actual_size != file.size {
+            return Err(format!(
+                "committed output {} has size {}, expected {}",
+                file.path, actual_size, file.size
+            ));
+        }
+        if !file.sha256.is_empty() {
+            let mut hasher = StreamHasher::new();
+            let mut offset = 0u64;
+            while offset < actual_size {
+                let take = ((actual_size - offset) as usize).min(buf.len());
+                crate::weight_digest::read_exact_aligned_at(&handle, offset, &mut buf[..take])
+                    .map_err(|err| format!("committed output {}: {err}", file.path))?;
+                hasher.update(&buf[..take]);
+                offset += take as u64;
+            }
+            if hex_sha256(&hasher.finalize()) != file.sha256 {
+                return Err(format!("committed output {} digest does not match the journal", file.path));
+            }
+        } else {
+            let header = read_header(&path)?;
+            let parsed = source::parse_header(&file.path, &header, actual_size)?;
+            let shard_name = file.path.strip_prefix("engram/").unwrap_or(&file.path);
+            if let Some(expected_identity) = source_shards.get(shard_name)
+                && parsed.identity != *expected_identity
+            {
+                return Err(format!("committed output {} header identity does not match the journal", file.path));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn open_source(options: &Options, work: &Path, gone: &BTreeSet<String>) -> Result<ShardSource, String> {
     let reuse = options.reuse_engram.as_deref();
     Ok(match &options.source {
@@ -547,12 +598,16 @@ pub fn run(options: &Options, log: &mut dyn Write) -> Result<Report, String> {
     let _lock = WorkLock::acquire(&work)?;
     let mut journal = Journal::load(&work)?;
     if options.fresh {
-        if options.target == Target::InPlace
-            && (journal.as_ref().is_some_and(|journal| {
-                !journal.state.released.is_empty() || journal.state.phase == Phase::Swapping
-            }) || work.join("old").exists())
-        {
-            return Err("this in-place run already deleted or moved source files, so it can only resume (drop --fresh)".into());
+        let irreversible = work.join("old").exists()
+            || journal.as_ref().is_some_and(|journal| journal.state.has_irreversible_in_place_state(&target));
+        if irreversible {
+            if options.target == Target::InPlace {
+                return Err("this in-place run already deleted or moved source files, so it can only resume (drop --fresh)".into());
+            }
+            return Err(format!(
+                "{} holds an unfinished in-place run that already deleted or moved source files, so --out --fresh cannot discard it (resume it with --in-place instead)",
+                work.display()
+            ));
         }
         for entry in ["out", ".src", "oqe", journal::JOURNAL] {
             let path = work.join(entry);
@@ -563,9 +618,58 @@ pub fn run(options: &Options, log: &mut dyn Write) -> Result<Report, String> {
     if let Some(journal) = &journal
         && journal.state.phase == Phase::Swapping
     {
+        let was_in_place = journal.state.is_in_place(&target);
+        if was_in_place != (options.target == Target::InPlace) {
+            let mode = if was_in_place { "--in-place" } else { "--out" };
+            return Err(format!(
+                "{} holds an unfinished {mode} run ready to finish swapping. Resume it with {mode}.",
+                work.display()
+            ));
+        }
+        if let Some(recorded) = journal.state.target_path.as_deref()
+            && Path::new(recorded) != target
+        {
+            return Err(format!(
+                "{} holds an unfinished run for {recorded}, not {}.",
+                work.display(),
+                target.display()
+            ));
+        }
+        if !was_in_place {
+            let source_matches = match &options.source {
+                Source::Model(dir) => fs::canonicalize(dir)
+                    .is_ok_and(|canon| journal.state.source == format!("dir:{}", canon.display())),
+                Source::Repo { repo, .. } => journal.state.source.starts_with(&format!("hf:{repo}@")),
+            };
+            if !source_matches {
+                return Err(format!(
+                    "{} holds an unfinished run of another source ({}). Resume that command or pass --fresh.",
+                    work.display(),
+                    journal.state.source
+                ));
+            }
+        }
         let report = swap(options, &target, &work, journal)?;
         writeln!(log, "finished {}", target.display()).ok();
         return Ok(report);
+    }
+    if let Some(journal) = &journal {
+        let was_in_place = journal.state.is_in_place(&target);
+        if was_in_place != (options.target == Target::InPlace) {
+            if journal.state.has_irreversible_in_place_state(&target) {
+                return Err(format!(
+                    "{} holds an unfinished in-place run ({}) that already deleted source files. Resume it with --in-place.",
+                    work.display(),
+                    journal.state.source
+                ));
+            }
+            let mode = if was_in_place { "--in-place" } else { "--out" };
+            return Err(format!(
+                "{} holds an unfinished {mode} run ({}). Resume it with {mode} or pass --fresh.",
+                work.display(),
+                journal.state.source
+            ));
+        }
     }
     if options.target != Target::InPlace && target.exists() {
         return Err(format!("{} already exists", target.display()));
@@ -594,27 +698,53 @@ pub fn run(options: &Options, log: &mut dyn Write) -> Result<Report, String> {
         }
     };
     let identity = source.identity();
+    let config_sha256 = hex_sha256(&sha256_bytes(source.config()));
     let plan = plan_fingerprint(options, &identity);
+    let target_mode = if options.target == Target::InPlace { TargetMode::InPlace } else { TargetMode::Out };
+    let target_path = target.display().to_string();
+    let out = work.join("out");
     let mut journal = match journal {
         Some(journal) => {
+            if let Some(recorded) = journal.state.target_path.as_deref()
+                && recorded != target_path
+            {
+                return Err(format!(
+                    "{} holds an unfinished run for {recorded}, not {target_path}.",
+                    work.display()
+                ));
+            }
             if journal.state.plan != plan || journal.state.source != identity {
+                if journal.state.has_irreversible_in_place_state(&target) {
+                    return Err(format!(
+                        "{} holds an unfinished in-place run ({}) that already deleted source files. Resume that in-place command instead.",
+                        work.display(),
+                        journal.state.source
+                    ));
+                }
                 return Err(format!(
                     "{} holds an unfinished run of another plan ({}). Rerun that command or pass --fresh.",
                     work.display(),
                     journal.state.source
                 ));
             }
+            if journal.state.config_sha256.as_deref().is_some_and(|sha| sha != config_sha256) {
+                return Err("source config.json changed since the run started. Pass --fresh.".into());
+            }
             for shard in source.shards() {
                 if journal.state.source_shards.get(&shard.name) != Some(&shard.identity) {
                     return Err(format!("source shard {} changed since the run started. Pass --fresh.", shard.name));
                 }
             }
+            verify_committed_outputs(&out, &journal.state.done, &journal.state.source_shards, log)?;
             journal
         }
         None => {
             let state = JournalState {
                 version: 1,
                 source: identity.clone(),
+                target_mode: Some(target_mode),
+                target_path: Some(target_path),
+                config_sha256: Some(config_sha256),
                 plan,
                 source_shards: source.shards().iter().map(|shard| (shard.name.clone(), shard.identity.clone())).collect(),
                 ..JournalState::default()
@@ -624,7 +754,6 @@ pub fn run(options: &Options, log: &mut dyn Write) -> Result<Report, String> {
             journal
         }
     };
-    let out = work.join("out");
     fs::create_dir_all(out.join("engram")).map_err(|err| format!("{}: {err}", out.display()))?;
     let calibration = &options.calibration;
     let settings = match (calibration.recipe, calibration.calib.as_deref()) {
@@ -765,9 +894,14 @@ fn write_index(source: &ShardSource, out: &Path, names: &[String]) -> Result<(),
 fn read_header(path: &Path) -> Result<Vec<u8>, String> {
     use std::os::unix::fs::FileExt;
     let file = File::open(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    let size = file.metadata().map_err(|err| err.to_string())?.len();
     let mut len = [0u8; 8];
     file.read_exact_at(&mut len, 0).map_err(|err| err.to_string())?;
-    let mut json = vec![0u8; u64::from_le_bytes(len) as usize];
+    let len = u64::from_le_bytes(len);
+    if len == 0 || 8u64.saturating_add(len) > size || len > 100_000_000 {
+        return Err(format!("{}: invalid SafeTensors header length", path.display()));
+    }
+    let mut json = vec![0u8; len as usize];
     file.read_exact_at(&mut json, 8).map_err(|err| err.to_string())?;
     Ok(json)
 }
@@ -782,7 +916,7 @@ fn swap(options: &Options, target: &Path, work: &Path, journal: &Journal) -> Res
     if out.exists() {
         let _ = fs::remove_file(out.join(journal::INCOMPLETE));
         writer::sync_dir(&out).map_err(io)?;
-        if options.target == Target::InPlace && target.exists() {
+        if journal.state.is_in_place(target) && target.exists() {
             fs::rename(target, &old).map_err(io)?;
             writer::sync_dir(parent).map_err(io)?;
             options.stop.check(&Point::Swapping)?;
@@ -837,37 +971,32 @@ fn dry_run(options: &Options, target: &Path, work: &Path, log: &mut dyn Write) -
         .filter(|shard| deepseek41::is_engram_shard(shard))
         .map(|shard| shard.name.as_str())
         .collect();
-    // Simulate the disk use: live source copies plus outputs, against what is there now.
+    let reused: BTreeSet<&str> = source
+        .shards()
+        .iter()
+        .filter(|shard| source.is_reused(&shard.name))
+        .map(|shard| shard.name.as_str())
+        .collect();
     let baseline = if fetched { 0 } else { source_bytes };
-    let mut live = baseline;
-    let mut peak = live;
-    let mut started = BTreeSet::new();
-    let mut last = BTreeMap::new();
-    for (index, step) in steps.iter().enumerate() {
-        last.insert(step.shard.as_str(), index);
-    }
-    let mut output_bytes = 0;
-    for (index, step) in steps.iter().enumerate() {
-        if fetched && started.insert(step.shard.as_str()) {
-            live += sizes[step.shard.as_str()];
-        }
-        if step.kind != StepKind::Engram {
-            live += step.bytes;
-            output_bytes += step.bytes;
-        } else {
-            output_bytes += step.bytes;
-        }
-        peak = peak.max(live);
-        let engram_shard = engram.contains(step.shard.as_str());
-        if last[step.shard.as_str()] == index && !engram_shard && (fetched || consume) {
-            live -= sizes[step.shard.as_str()];
-        }
-    }
+    let (peak, output_bytes) = simulate_lossless_disk(&steps, &sizes, &engram, &reused, baseline, fetched, consume);
     writeln!(log, "source: {} ({} shards, {})", source.identity(), sizes.len(), gib(source_bytes)).ok();
     writeln!(log, "target: {}", target.display()).ok();
     writeln!(log, "work directory: {}", work.display()).ok();
     if fetched {
-        writeln!(log, "fetch: {} once, in {} range requests", gib(source_bytes), source_bytes.div_ceil(options.chunk_bytes)).ok();
+        let reused_bytes: u64 = reused.iter().map(|shard| sizes[shard]).sum();
+        let fetch_bytes = source_bytes.saturating_sub(reused_bytes);
+        if reused_bytes > 0 {
+            writeln!(
+                log,
+                "fetch: {} once, in {} range requests (reusing {} of engram/)",
+                gib(fetch_bytes),
+                fetch_bytes.div_ceil(options.chunk_bytes),
+                gib(reused_bytes)
+            )
+            .ok();
+        } else {
+            writeln!(log, "fetch: {} once, in {} range requests", gib(fetch_bytes), fetch_bytes.div_ceil(options.chunk_bytes)).ok();
+        }
     }
     writeln!(log, "recipe: lossless repack ({} MXFP8 and {} MXFP4 projections)",
         layouts.values().filter(|layout| layout.bits == 8).count(),
@@ -883,7 +1012,7 @@ fn dry_run(options: &Options, target: &Path, work: &Path, log: &mut dyn Write) -
             options.calibration.recipe.as_str(), options.calibration.calib_tokens, options.calibration.bpw,
             calibrate::kept_layers(options.calibration.bpw, layers),
             if options.calibration.verify { ", verified" } else { "" }).ok();
-        let disk = calibrate::streamed_disk(&steps, &sizes, &engram, baseline, fetched, consume,
+        let disk = calibrate::streamed_disk(&steps, &sizes, &engram, &reused, baseline, fetched, consume,
             options.calibration.calib_tokens, options.calibration.bpw);
         writeln!(log, "calibration disk: the lossless shards of each layer arrive when the layer needs them and go once it is done").ok();
         writeln!(log, "calibration windows: {} of {} tokens, states about {} (one layer at a time)",
@@ -903,9 +1032,89 @@ fn dry_run(options: &Options, target: &Path, work: &Path, log: &mut dyn Write) -
         let kind = match step.kind {
             StepKind::Text => "text",
             StepKind::Vision => "vision",
-            StepKind::Engram => if consume { "engram (move)" } else if fetched { "engram (fetch)" } else { "engram (clone)" },
+            StepKind::Engram => {
+                if reused.contains(step.shard.as_str()) {
+                    "engram (reuse)"
+                } else if consume {
+                    "engram (move)"
+                } else if fetched {
+                    "engram (fetch)"
+                } else {
+                    "engram (clone)"
+                }
+            }
         };
         writeln!(log, "  {:>3}. {} <- {} [{kind}, {}]", index + 1, step.output, step.shard, gib(step.bytes)).ok();
     }
     Ok(Report { target: target.to_path_buf(), ..Report::default() })
+}
+
+fn simulate_lossless_disk(
+    steps: &[deepseek41::Step],
+    sizes: &BTreeMap<&str, u64>,
+    engram: &BTreeSet<&str>,
+    reused: &BTreeSet<&str>,
+    baseline: u64,
+    fetched: bool,
+    consume: bool,
+) -> (u64, u64) {
+    // Simulate the disk use: live source copies plus outputs, against what is there now.
+    let mut live = baseline;
+    let mut peak = live;
+    let mut started = BTreeSet::new();
+    let mut last = BTreeMap::new();
+    for (index, step) in steps.iter().enumerate() {
+        last.insert(step.shard.as_str(), index);
+    }
+    let mut output_bytes = 0;
+    for (index, step) in steps.iter().enumerate() {
+        let is_reused = reused.contains(step.shard.as_str());
+        if fetched && !is_reused && started.insert(step.shard.as_str()) {
+            live += sizes[step.shard.as_str()];
+        }
+        if step.kind != StepKind::Engram {
+            live += step.bytes;
+            output_bytes += step.bytes;
+        } else {
+            output_bytes += step.bytes;
+        }
+        peak = peak.max(live);
+        let engram_shard = engram.contains(step.shard.as_str());
+        if last[step.shard.as_str()] == index && !engram_shard && !is_reused && (fetched || consume) {
+            live -= sizes[step.shard.as_str()];
+        }
+    }
+    (peak, output_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simulate_lossless_disk_excludes_reused_engram_from_hf_peak() {
+        const GIB: u64 = 1 << 30;
+        let step = |shard: &str, output: &str, kind: StepKind, bytes: u64| deepseek41::Step {
+            shard: shard.into(),
+            output: output.into(),
+            kind,
+            bytes,
+            tensors: Vec::new(),
+        };
+        let steps = vec![
+            step("text.safetensors", "text.safetensors", StepKind::Text, 20 * GIB),
+            step("engram-0.safetensors", "engram/engram-0.safetensors", StepKind::Engram, 189 * GIB),
+        ];
+        let sizes = BTreeMap::from([("text.safetensors", 20 * GIB), ("engram-0.safetensors", 189 * GIB)]);
+        let engram = BTreeSet::from(["engram-0.safetensors"]);
+        let empty = BTreeSet::new();
+        let reused = BTreeSet::from(["engram-0.safetensors"]);
+
+        let (plain_peak, plain_out) = simulate_lossless_disk(&steps, &sizes, &engram, &empty, 0, true, false);
+        let (reused_peak, reused_out) = simulate_lossless_disk(&steps, &sizes, &engram, &reused, 0, true, false);
+        assert_eq!(plain_out, 209 * GIB);
+        assert_eq!(reused_out, 209 * GIB);
+        assert_eq!(plain_peak, 209 * GIB);
+        assert_eq!(reused_peak, 40 * GIB);
+    }
 }

@@ -339,6 +339,17 @@ fn calibration_stages_decide_what_a_rerun_may_change() {
     }
     assert!(out.join("quantize_report.json").exists());
 
+    // Stopped after `clean()` saved the main journal and before it unlinked replaced
+    // lossless shards: resuming must not deadlock on `verify_committed_outputs`.
+    let out = dir.0.join("cleaning-saved");
+    stopped(options(&source, &out, &calib, &cache), "cleaning_saved");
+    quantize::run(&options(&source, &out, &calib, &cache), &mut std::io::sink()).unwrap();
+    for include_mtp in [true, false] {
+        DeepSeek41Manifest::inspect(&out, include_mtp).unwrap();
+    }
+    assert!(out.join("quantize_report.json").exists());
+    assert!(!work(&out).exists());
+
     // Stopped after the cleaning: the corpus may be gone, the swap still finishes.
     let out = dir.0.join("cleaned");
     let moved = dir.0.join("moved.jsonl");
