@@ -1,5 +1,5 @@
 use super::*;
-use crate::tokens::{RectExt, TypeRole};
+use crate::tokens::{Palette2026, RectExt, TypeRole};
 
 /// A session with every kind of turn the work stream draws: forked prompts, reasoning,
 /// reads, a command, a file write, a denied call, a pending approval and a failed run.
@@ -153,6 +153,63 @@ fn escape_clears_canvas_selection_without_counting_as_a_tree_shortcut() {
     assert!(!requests_tree(&esc(&mut app)));
     app.now_ms += 50;
     assert!(requests_tree(&esc(&mut app)));
+}
+
+#[test]
+fn disabled_buttons_dismiss_menus_according_to_the_hit_below() {
+    use crate::ui::{ButtonHit, ButtonKind, button, hit};
+    use vf_gpui::scene::SceneBuilder;
+
+    let rect = Rect::new(50.0, 50.0, 80.0, 28.0);
+    for (owner, menu_stays_open) in [
+        (Some("composer:menu_bg"), true),
+        (Some("turn:hover"), false),
+        (None, false),
+    ] {
+        let mut app = rich_app(false);
+        app.render_frame(1440.0, 900.0, 1.0);
+        app.composer.model_menu_open = true;
+        let mut scene = SceneBuilder::new(1440.0, 900.0, 1.0);
+        if let Some(action) = owner {
+            hit(&mut scene, rect, action, "");
+        }
+        button(&mut scene, &Palette2026::light(), rect, ButtonKind::Primary.style().disabled(true),
+            "Send", ButtonHit::new("composer:send", ""));
+        app.last_frame.as_mut().unwrap().hit_regions = scene.finish().hit_regions;
+        let intents = app.dispatch_ui_event(UiEvent::PointerDown {
+            x: 60.0, y: 60.0, clicks: 1, shift: false, button: 0, touch: false,
+        });
+        assert!(intents.is_empty());
+        assert_eq!(app.composer.model_menu_open, menu_stays_open, "{owner:?}");
+    }
+}
+
+#[test]
+fn disabled_buttons_without_tooltips_block_selection_and_are_not_touch_press_targets() {
+    use crate::ui::{ButtonHit, ButtonKind, button, hit};
+    use vf_gpui::scene::SceneBuilder;
+
+    let mut app = rich_app(false);
+    app.render_frame(1440.0, 900.0, 1.0);
+    app.selection.select_all();
+    assert!(app.selection.has_selection());
+    let rect = Rect::new(app.selection_bounds.x + 8.0, app.selection_bounds.y + 8.0, 80.0, 28.0);
+    let (x, y) = (rect.x + 5.0, rect.y + 5.0);
+    let mut scene = SceneBuilder::new(1440.0, 900.0, 1.0);
+    hit(&mut scene, rect, "turn:hover", "");
+    button(&mut scene, &Palette2026::light(), rect, ButtonKind::Primary.style().disabled(true),
+        "Send", ButtonHit::new("composer:send", ""));
+    let frame = scene.finish();
+    assert!(app.can_start_selection_at(x, y, frame.hit_regions.first()));
+    assert!(frame.tooltips.is_empty());
+    app.last_frame.as_mut().unwrap().hit_regions = frame.hit_regions;
+
+    let intents = app.dispatch_ui_event(UiEvent::PointerDown { x, y, clicks: 1, shift: false, button: 0, touch: false });
+    assert!(intents.is_empty());
+    assert!(app.selection.has_selection());
+    assert!(app.selection_pointer.is_none());
+    app.touch_start(x, y, 1);
+    assert!(app.touch_scroll.as_ref().unwrap().pressed.is_none());
 }
 
 #[test]
@@ -871,6 +928,9 @@ fn every_rendered_hit_action_has_a_handler() {
         let _ = app.render_frame(w, h, 1.0);
         let frame = app.render_frame(w, h, 1.0);
         for region in &frame.scene.hit_regions {
+            if region.action.is_empty() && region.cursor == CursorKind::Default {
+                continue;
+            }
             if !seen.insert((region.action.clone(), region.payload.clone())) {
                 continue;
             }
@@ -954,7 +1014,7 @@ fn the_model_menu_shows_server_residency_and_its_slot_keys_send_lifecycle_intent
 fn deck_popovers_sit_above_the_tray_and_give_back_the_layer() {
     const MODEL_KEYS: &[&str] = &[
         "composer:select_model", "composer:select_effort", "composer:warm_model",
-        "composer:evict_model", "composer:evict_blocked",
+        "composer:evict_model",
     ];
     const USAGE_KEYS: &[&str] = &["composer:set_handoff", "composer:handoff_now"];
     let mut app = rich_app(true);

@@ -653,7 +653,8 @@ fn render_menu_rows(
     measurer: &dyn TextMeasurer,
     scene: &mut SceneBuilder,
 ) {
-    use crate::menu::{MENU_PAD, MENU_ROW_H, MENU_TEXT_X, draw_segmented, draw_switch, menu_row_hover, menu_separator, row_right};
+    use crate::menu::{MENU_PAD, MENU_ROW_H, MENU_TEXT_X, menu_row_hover, menu_separator, row_right};
+    use crate::ui::{segmented, switch};
     use crate::state::{GlassPreference, ThemePreference};
 
     let ui = crate::tokens::TypeRole::Ui.metrics();
@@ -694,7 +695,7 @@ fn render_menu_rows(
         ThemePreference::Dark => 2,
     };
     let theme_pos = motion.theme.value(theme_idx as f32, now_ms, reduced_motion);
-    draw_segmented(
+    segmented(
         scene,
         pal,
         mode,
@@ -712,7 +713,7 @@ fn render_menu_rows(
     label(scene, row, "Glass", pal.fg1);
     let glass_idx = usize::from(state.glass_preference == GlassPreference::Solid);
     let glass_pos = motion.glass.value(glass_idx as f32, now_ms, reduced_motion);
-    draw_segmented(
+    segmented(
         scene,
         pal,
         mode,
@@ -731,7 +732,7 @@ fn render_menu_rows(
     pressable(scene, row, "host_menu:notify_away", "ring0:toggle_notify_away");
     label(scene, row, "Notify when away", pal.fg1);
     let on = motion.notify.value(f32::from(u8::from(state.notify_when_away)), now_ms, reduced_motion);
-    draw_switch(scene, pal, mode, row_right(row), row.y + row.h * 0.5, on);
+    switch(scene, pal, mode, row_right(row), row.y + row.h * 0.5, on);
     y += MENU_ROW_H;
 
     y = menu_separator(scene, pal, rect, y);
@@ -740,7 +741,7 @@ fn render_menu_rows(
     pressable(scene, row, "host_menu:safe_mode", "ring0:toggle_safe_mode");
     label(scene, row, "Safe mode", pal.fg1);
     let on = motion.safe.value(f32::from(u8::from(state.safe_mode)), now_ms, reduced_motion);
-    draw_switch(scene, pal, mode, row_right(row), row.y + row.h * 0.5, on);
+    switch(scene, pal, mode, row_right(row), row.y + row.h * 0.5, on);
     y += MENU_ROW_H;
 
     let row = row_at(y);

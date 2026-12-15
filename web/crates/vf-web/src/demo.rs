@@ -598,7 +598,7 @@ pub const DEMO_SCENES: &[&str] = &[
     "cmdk-prefix-slash", "cmdk-search-unavailable", "context", "ctx-popover-full",
     "ctx-popover-no-kv", "ctx-popover-no-window", "ctx-popover-off", "ctx-popover-pending",
     "ctx-popover-zero", "danger",
-    "deck-narrow-long-model", "deck-plan-idle", "deck-plan-narrow", "deck-running-empty",
+    "deck-button-pressed", "deck-narrow-long-model", "deck-plan-idle", "deck-plan-narrow", "deck-running-empty",
     "deck-running-typing", "deck-states", "dialog-keycap", "drawer-narrow-apply-row",
     "drawer-narrow-changes", "drawer-narrow-details", "drawer-narrow-line-focused",
     "drawer-narrow-mid", "drawer-narrow-peek", "drawer-narrow-team", "empty", "host-menu", "host-menu-plugins", "host-menu-reconnecting",
@@ -616,7 +616,7 @@ pub const DEMO_SCENES: &[&str] = &[
     "review-clean", "review-dismiss-undo", "review-findings", "review-focused", "review-no-changes",
     "review-partial", "review-running", "review-running-closed", "review-running-hover",
     "review-steered", "review-worktree-420",
-    "rewind-no-files-toast", "slash-with-skills", "step-blocked-in-plan", "step-durations",
+    "rewind-no-files-toast", "rollback-button-focused", "slash-with-skills", "step-blocked-in-plan", "step-durations",
     "step-rule-marker", "sticky-plan-progress", "stream-thumbs", "team",
     "team-activity", "team-archive-confirm", "team-archived", "team-conflict", "team-drafting", "team-eight",
     "team-five", "team-launchpad", "team-launchpad-full", "team-launchpad-no-model",
@@ -1191,6 +1191,16 @@ fn rail_fixture_session(uid: &str, workspace_root: &str, archived: bool) -> vf_h
 
 /// Loads a fixture by name. The queue, rewind, stream and export fixtures build on `active`.
 pub fn load_demo(name: &str, mode: ThemeMode) -> DemoOverride {
+    let base_scene = match name {
+        "deck-button-pressed" => Some("empty"),
+        "rollback-button-focused" => Some("hover-four-classes"),
+        _ => None,
+    };
+    if let Some(base_scene) = base_scene {
+        let mut demo = load_demo(base_scene, mode);
+        demo.state_name = name.to_owned();
+        return demo;
+    }
     if let Some(demo) = load_plan_and_ask_demo(name) {
         return demo;
     }

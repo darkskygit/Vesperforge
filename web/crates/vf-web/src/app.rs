@@ -900,6 +900,17 @@ impl VfWebApp {
         self.close_surfaces(|s| s.spec().dismiss == Dismiss::OtherAction && !s.keep_open_for_action(action));
     }
 
+    fn dismiss_host_menu_for_action(&mut self, action: &str) -> bool {
+        if self.host_menu_open && !self.dialogs.is_open()
+            && !action.starts_with("health_pop:") && !action.starts_with("ring0:")
+        {
+            self.host_menu_open = false;
+            self.state.popover_overflow_plugin = None;
+            return true;
+        }
+        false
+    }
+
     /// Closes every menu and popover below a modal surface.
     pub(crate) fn close_transient_overlays(&mut self) {
         self.close_surfaces(|s| matches!(s.spec().dismiss, Dismiss::OtherAction | Dismiss::OutsidePress));
@@ -1272,13 +1283,16 @@ impl VfWebApp {
         });
         self.rollback = self.demo.rollback_plan.clone().and_then(|plan| {
             let plan: FileRollbackPlan = serde_json::from_value(plan).ok()?;
-            let dialog = RollbackDialog::open(
+            let mut dialog = RollbackDialog::open(
                 plan,
                 RollbackRequest::Range { anchor: Some(1), tip: 9 },
                 &self.state,
                 0,
                 None,
             );
+            if self.demo.state_name == "rollback-button-focused" {
+                dialog.handle_key("Tab", false, false, false, self.now_ms, self.last_viewport.0);
+            }
             Some(dialog)
         });
         self.dialogs = SecurityDialogQueue::new();
@@ -3799,7 +3813,8 @@ impl VfWebApp {
         let hit = self.last_frame.as_ref().and_then(|frame| hit_test(&frame.hit_regions, x, y));
         self.touch_scroll = Some(TouchScroll {
             origin: (x, y), last: (x, y), clicks,
-            pressed: hit.map(|hit| hit.id.clone()), axis: None, region: None,
+            pressed: hit.filter(|h| h.cursor == CursorKind::Pointer && !h.action.is_empty()).map(|h| h.id.clone()),
+            axis: None, region: None,
             samples: [(self.now_ms, x, y)].into(),
             hold_at: hit.filter(|hit| hit.action == "nav:row").map(|_| self.now_ms + 500),
         });
@@ -3997,6 +4012,18 @@ impl VfWebApp {
                     .as_ref()
                     .and_then(|f| hit_test(&f.hit_regions, x, y))
                     .cloned();
+                if hit.as_ref().is_some_and(|region| region.action.is_empty()) {
+                    let owner = self.last_frame.as_ref().and_then(|f| f.hit_regions.iter().rev()
+                        .find(|r| !r.action.is_empty() && r.rect.contains(x, y)))
+                        .map(|r| r.action.clone());
+                    if let Some(action) = owner {
+                        self.close_transient_menus(&action);
+                        self.dismiss_host_menu_for_action(&action);
+                    } else if !self.dialogs.is_open() {
+                        self.close_transient_overlays();
+                    }
+                    return intents;
+                }
                 if button == 0 && !touch && self.can_start_selection_at(x, y, hit.as_ref()) {
                     let measurer = crate::browser_measure::LiveMeasurer::new(&self.measurer);
                     let selection = if self.detail_selection_bounds.contains(x, y) {
@@ -4021,14 +4048,7 @@ impl VfWebApp {
                             .set_pressed(Some(region.id.clone()), self.now_ms);
                     }
                     self.close_transient_menus(&region.action);
-                    if self.host_menu_open
-                        && !self.dialogs.is_open()
-                        && !region.action.starts_with("health_pop:")
-                        && !region.action.starts_with("ring0:")
-                    {
-                        self.host_menu_open = false;
-                        self.state.popover_overflow_plugin = None;
-                    } else {
+                    if !self.dismiss_host_menu_for_action(&region.action) {
                         let action = if region.action == "nav:row" && button == 2 { "nav:touch_menu" } else { region.action.as_str() };
                         self.handle_hit_action(action, &region.payload, &mut intents);
                         if action == "nav:row" && clicks == 2 { self.tree_key("Enter", false, false, &mut intents); }

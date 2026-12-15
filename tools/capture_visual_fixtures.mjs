@@ -69,6 +69,11 @@ function serveStatic(root, missing) {
       res.writeHead(403).end();
       return;
     }
+    // The error scene intentionally renders the response to an unavailable search path.
+    if (path === "/v1/search") {
+      res.writeHead(404).end();
+      return;
+    }
     const cacheControl = path.startsWith("/pkg/")
       ? "public, max-age=31536000, immutable"
       : "no-store";

@@ -8,7 +8,7 @@ use vf_gpui::text::TextMeasurer;
 use crate::app::VfWebApp;
 use crate::composer::{BranchDraft, can_queue};
 use crate::tokens::{M_ENTER, M_EXIT, Palette2026, R_CHIP, RectExt, TypeRole, truncate_end};
-use crate::ui::hit_with_tooltip;
+use crate::ui::{ButtonHit, ButtonKind, ButtonStyle, icon_button};
 
 /// Height of one queue row.
 pub const ROW_H: f32 = 26.0;
@@ -460,15 +460,8 @@ fn draw_row(
     let mut kx = slot_left;
     for (icon, action, label) in keys {
         let key = Rect::new(kx, cy - 11.0, 22.0, 22.0);
-        let id = format!("{action}:{}", row.id);
-        let m = scene.motion(&id);
-        scene.fill_rect(key, pal.hover, 5.0);
-        if m.hover > 0.0 {
-            scene.fill_rect(key, pal.sel.faded(m.hover), 5.0);
-        }
-        scene.mark_hit_styled(&id);
-        scene.icon(icon, Rect::new(key.x + 4.0, key.y + 4.0, 14.0, 14.0), pal.fg2, ICON_STROKE);
-        hit_with_tooltip(scene, key, action, row.id.clone(), label, None);
+        icon_button(scene, pal, key, ButtonStyle { tinted: true, ..ButtonKind::Ghost.style().compact() },
+            icon, ButtonHit::new(action, &row.id), (label, None));
         kx += 24.0;
     }
 }

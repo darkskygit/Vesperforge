@@ -11,7 +11,7 @@ use crate::tokens::{
     PROSE_MAX_W, Palette2026, R_CARD, R_CHIP, RectExt, SPINE_OFFSET_X, SPINE_W,
     STICKY_HEADER_H, TypeRole, single_axis_bounds, truncate_end,
 };
-use crate::ui::{Keycaps, hit, hit_styled, hit_with_tooltip};
+use crate::ui::{ButtonHit, ButtonIcon, ButtonKind, ButtonStyle, Keycaps, button, button_face, hit, hit_styled, hit_with_tooltip, icon_button, split_button};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct StreamAttachment {
@@ -1302,27 +1302,15 @@ fn render_prompt_block(
             let ar = if narrow {
                 Rect::new(card.right() - 44.0 * (i + 1) as f32 + 11.0, card.bottom() - 33.0, 22.0, 22.0)
             } else { Rect::new(rx - 22.0, ty, 22.0, 22.0) };
-            let act_id = format!("{act}:{}", turn.node_id);
-            let motion = scene.motion(&act_id);
-            scene.fill_rect(ar, pal.hover, 5.0);
-            if motion.hover > 0.0 {
-                scene.fill_rect(ar, pal.sel.faded(motion.hover), 5.0);
-            }
-            scene.mark_hit_styled(&act_id);
-            let icon_r = Rect::new(ar.x + 4.0, ar.y + 4.0, 14.0, 14.0);
-            match copied.filter(|_| act == "turn:copy") {
-                // A copy shows a check in place of the key for a moment, with no toast.
-                Some(a) => {
-                    if a < 1.0 {
-                        scene.icon(ic, icon_r, pal.fg2.faded(1.0 - a), ICON_STROKE);
-                    }
-                    scene.icon(IconId::Check, icon_r, pal.fg2.faded(a), ICON_STROKE);
-                }
-                None => scene.icon(ic, icon_r, pal.fg2, ICON_STROKE),
-            }
             let keycap = match act { "turn:rewind" => Some("z"), "turn:details" => Some("i"), _ => None };
             let target = if narrow { Rect::new(ar.x - 11.0, ar.y - 11.0, 44.0, 44.0) } else { ar };
-            crate::ui::hit_with_tooltip(scene, target, act, turn.node_id.to_string(), name, keycap);
+            let key = ButtonHit { target: Some(target), ..ButtonHit::new(act, turn.node_id.to_string()) };
+            let style = ButtonStyle { tinted: true, ..ButtonKind::Ghost.style().compact() };
+            let icon = match copied.filter(|_| act == "turn:copy") {
+                Some(progress) => ButtonIcon::Crossfade { from: ic, to: IconId::Check, progress },
+                None => ic.into(),
+            };
+            icon_button(scene, pal, ar, style, icon, key, (name, keycap));
             rx = ar.x - 2.0;
         }
     }
@@ -1373,9 +1361,8 @@ fn render_wake_row(
             (IconId::Branch, "nav:show", "Show in tree"),
         ].into_iter().enumerate() {
             let rect = Rect::new(row.right() - 50.0 + 24.0 * idx as f32, y + 2.0, 24.0, 24.0);
-            scene.icon(icon, Rect::new(rect.x + 5.0, rect.y + 5.0, 14.0, 14.0), pal.fg2, ICON_STROKE);
-            crate::ui::hit_with_tooltip(scene, rect, action, node_id.to_string(), label, None);
-            scene.set_hit_hover(&format!("{action}:{node_id}"), HitHoverStyle::Solid { radius: 6.0 });
+            icon_button(scene, pal, rect, ButtonKind::Ghost.style().compact(), icon,
+                ButtonHit::new(action, node_id.to_string()), (label, None));
         }
     }
     row.bottom()
@@ -2651,33 +2638,28 @@ fn render_stream_card(
             let sw_label = "Switch model";
             let sw_w = 11.0 + 22.0 + measurer.measure_width(sw_label, ui_tm.size, false) + 28.0;
             let sw_r = Rect::new(bx, by, sw_w, 28.0);
-            scene.fill_rect(sw_r, pal.fg1, R_CHIP);
+            button_face(scene, pal, sw_r, ButtonKind::Reversed.style(), Some(ButtonHit::new("error:switch_model", "")));
             scene.icon(IconId::Chip, Rect::new(sw_r.x + 11.0, by + 6.0, 16.0, 16.0), pal.bg1, ICON_STROKE);
             scene.text(sw_r.x + 33.0, by + 5.0, sw_label, pal.bg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
             scene.icon(IconId::ChevDown, Rect::new(sw_r.right() - 22.0, by + 8.0, 12.0, 12.0), pal.bg1, ICON_STROKE);
-            hit_styled(scene, sw_r, "error:switch_model", "", HitHoverStyle::Solid { radius: R_CHIP });
             bx = sw_r.right() + 8.0;
 
             if *has_image {
                 let rm_label = "Remove image and retry";
                 let rm_w = 11.0 + 22.0 + measurer.measure_width(rm_label, ui_tm.size, false) + 11.0;
                 let rm_r = Rect::new(bx, by, rm_w, 28.0);
-                scene.fill_rect(rm_r, pal.raised, R_CHIP);
-                scene.stroke_rect(rm_r, pal.line2, 1.0, R_CHIP, false);
+                button_face(scene, pal, rm_r, ButtonKind::Secondary.style(), Some(ButtonHit::new("error:remove_image_retry", turn_node.to_string())));
                 scene.icon(IconId::Retry, Rect::new(rm_r.x + 11.0, by + 6.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
                 scene.text(rm_r.x + 33.0, by + 5.0, rm_label, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-                hit(scene, rm_r, "error:remove_image_retry", turn_node.to_string());
                 bx = rm_r.right() + 8.0;
             }
 
             let ed_label = "Edit prompt";
             let ed_w = 11.0 + 22.0 + measurer.measure_width(ed_label, ui_tm.size, false) + 11.0;
             let ed_r = Rect::new(bx, by, ed_w, 28.0);
-            scene.fill_rect(ed_r, pal.raised, R_CHIP);
-            scene.stroke_rect(ed_r, pal.line2, 1.0, R_CHIP, false);
+            button_face(scene, pal, ed_r, ButtonKind::Secondary.style(), Some(ButtonHit::new("error:edit_prompt", turn_node.to_string())));
             scene.icon(IconId::Pencil, Rect::new(ed_r.x + 11.0, by + 6.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
             scene.text(ed_r.x + 33.0, by + 5.0, ed_label, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-            hit(scene, ed_r, "error:edit_prompt", turn_node.to_string());
 
             card.bottom()
         }
@@ -2760,25 +2742,24 @@ fn render_stream_card(
             let kbd_w = if narrow { 0.0 } else { measurer.measure_width(&allow_key, meta_tm.size, true) + 10.0 };
             let allow_w = 11.0 + allow_lbl_w + if narrow { 0.0 } else { 6.0 + kbd_w } + 11.0;
             let allow_r = Rect::new(bx, by, allow_w, 28.0);
-            let allow_col = if *armed { pal.accent_bg } else { pal.accent_bg.faded(0.55) };
-            let white = vf_gpui::theme::Color::rgb(255, 255, 255);
+            let style = ButtonKind::Primary.style().disabled(!armed);
             let split_w = if session_rule.is_some() { 24.0 } else { 0.0 };
             let full_allow_r = Rect::new(bx, by, allow_w + split_w, 28.0);
-            scene.fill_rect(full_allow_r, allow_col, R_CHIP);
+            let main = ButtonHit { target: Some(hit_btn(allow_r)), ..ButtonHit::new("approval:allow_once", approval_id) };
+            let (_, white) = if session_rule.is_some() {
+                let split = Rect::new(allow_r.right(), by, split_w, 28.0);
+                let tail = ButtonHit { target: Some(hit_btn(split)), ..ButtonHit::new("approval:split_menu", approval_id) };
+                split_button(scene, pal, full_allow_r, style, main, tail)
+            } else {
+                button_face(scene, pal, allow_r, style, Some(main))
+            };
             scene.text(allow_r.x + 11.0, by + 5.0, allow_lbl, white, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
             if !narrow {
                 let kbd_r = Rect::new(allow_r.right() - 11.0 - kbd_w, by + 5.0, kbd_w, 18.0);
                 scene.stroke_rect(kbd_r, white.faded(0.32), 1.0, 4.0, false);
                 scene.text(kbd_r.x + 5.0, by + 6.0, &allow_key, white.faded(0.85), meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
             }
-            hit_styled(scene, hit_btn(allow_r), "approval:allow_once", approval_id, HitHoverStyle::Solid { radius: R_CHIP });
-
             if let Some(rule) = session_rule {
-                let split_r = Rect::new(allow_r.right(), by, 24.0, 28.0);
-                scene.fill_rect(Rect::new(allow_r.right(), by, 1.0, 28.0), white.faded(0.32), 0.0);
-                scene.icon(IconId::ChevDown, Rect::new(split_r.x + 6.0, by + 8.0, 12.0, 12.0), white, ICON_STROKE);
-                hit_styled(scene, hit_btn(split_r), "approval:split_menu", approval_id, HitHoverStyle::Solid { radius: R_CHIP });
-
                 if fold.split_menu_for.as_deref() == Some(approval_id.as_str()) {
                     let hdr_lbl = "Allow in this session";
                     let hdr_tm = TypeRole::Meta.metrics();
@@ -2816,20 +2797,16 @@ fn render_stream_card(
 
             let deny_w = 22.0 + measurer.measure_width("Deny", ui_tm.size, false);
             let deny_r = Rect::new(bx, by, deny_w, 28.0);
-            scene.fill_rect(deny_r, pal.raised, R_CHIP);
-            scene.stroke_rect(deny_r, pal.line2, 1.0, R_CHIP, false);
-            scene.text(deny_r.x + 11.0, by + 5.0, "Deny", pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-            hit(scene, hit_btn(deny_r), "approval:deny", approval_id);
+            button(scene, pal, deny_r, ButtonKind::Secondary.style(), "Deny",
+                ButtonHit { target: Some(hit_btn(deny_r)), ..ButtonHit::new("approval:deny", approval_id) });
             bx = deny_r.right() + 8.0;
 
             if fold.has_draft {
                 let ds_lbl = "Deny and steer";
                 let ds_w = 22.0 + measurer.measure_width(ds_lbl, ui_tm.size, false);
                 let ds_r = Rect::new(bx, by, ds_w, 28.0);
-                scene.fill_rect(ds_r, pal.raised, R_CHIP);
-                scene.stroke_rect(ds_r, pal.line2, 1.0, R_CHIP, false);
-                scene.text(ds_r.x + 11.0, by + 5.0, ds_lbl, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-                hit(scene, hit_btn(ds_r), "approval:deny_and_steer", approval_id);
+                button(scene, pal, ds_r, ButtonKind::Secondary.style(), ds_lbl,
+                    ButtonHit { target: Some(hit_btn(ds_r)), ..ButtonHit::new("approval:deny_and_steer", approval_id) });
             }
 
             card.bottom()

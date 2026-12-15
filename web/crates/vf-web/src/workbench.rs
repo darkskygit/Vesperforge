@@ -282,6 +282,9 @@ pub fn render_workbench_frame(
             for id in &app.demo.hovered {
                 motion.insert(id.clone(), vf_gpui::input::ControlMotion { hover: 1.0, press: 0.0 });
             }
+            if app.demo.state_name == "deck-button-pressed" {
+                motion.insert("composer:attach".to_owned(), vf_gpui::input::ControlMotion { hover: 1.0, press: 1.0 });
+            }
         }
         motion
     };

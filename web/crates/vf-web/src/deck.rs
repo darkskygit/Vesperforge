@@ -1,6 +1,6 @@
 use vf_gpui::anchor::DomAnchor;
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, HitHoverStyle, ICON_STROKE, IconId, SceneBuilder};
+use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 use vf_gpui::theme::Color;
 
@@ -13,7 +13,8 @@ use crate::tokens::{
     DECK_BOTTOM_GAP, DECK_BOTTOM_GAP_NARROW, DECK_FADE_H, Palette2026, R_DECK, R_DECK_BTN,
     RectExt, TypeRole, single_axis_bounds, truncate_end,
 };
-use crate::ui::{Keycaps, block_hits, hit, hit_styled, hit_with_tooltip};
+use crate::ui::{ButtonHit, ButtonKind, ButtonStyle, button_face, icon_button};
+use crate::ui::{Keycaps, block_hits};
 
 /// Inputs needed to render the unified 2026 Command Deck.
 #[derive(Clone, Debug)]
@@ -217,9 +218,8 @@ pub fn render_command_deck(
     let plus_r = Rect::new(lx, cy - 14.0, 28.0, 28.0);
     let mut menu_anchor: Option<(DeckMenuKind, Rect)> = None;
     if !vm.is_team && !vm.team_launchpad {
-        draw_pb_hover(scene, pal, plus_r, "composer:attach");
-        scene.icon(IconId::Plus, Rect::new(plus_r.x + 6.0, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-        hit(scene, plus_r, "composer:attach", "");
+        icon_button(scene, pal, plus_r, ButtonKind::Ghost.style(), IconId::Plus,
+            ButtonHit::new("composer:attach", ""), ("Attach files", None));
         lx = plus_r.right() + 2.0;
     }
 
@@ -230,14 +230,13 @@ pub fn render_command_deck(
         let rw = 34.0 + icon_w + measurer.measure_weighted(&label, ui_tm.size, false, FontWeight::Medium);
         let rr = Rect::new(lx, cy - 14.0, rw, 28.0);
         if vm.reply_bound {
-            scene.fill_rect(rr, pal.sel, R_DECK_BTN);
+            button_face(scene, pal, rr, ButtonStyle { selected: true, ..ButtonKind::Ghost.style() },
+                Some(ButtonHit::new("team:cancel_reply", "").tip("Cancel reply", None)));
             scene.icon(IconId::Reply, Rect::new(rr.x + 8.0, cy - 6.0, 12.0, 12.0), pal.accent, ICON_STROKE);
             scene.icon(IconId::X, Rect::new(rr.right() - 18.0, cy - 6.0, 12.0, 12.0), pal.fg2, ICON_STROKE);
-            hit_with_tooltip(scene, rr, "team:cancel_reply", "", "Cancel reply", None);
         } else {
-            draw_pb_hover(scene, pal, rr, "team:recipient_menu");
+            button_face(scene, pal, rr, ButtonKind::Ghost.style(), Some(ButtonHit::new("team:recipient_menu", "")));
             scene.icon(IconId::ChevDown, Rect::new(rr.right() - 18.0, cy - 6.0, 12.0, 12.0), pal.fg2, ICON_STROKE);
-            hit(scene, rr, "team:recipient_menu", "");
             menu_anchor = Some((DeckMenuKind::Recipient, rr));
         }
         scene.text(rr.x + 8.0 + icon_w, cy - ui_tm.line_height * 0.5, &label, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
@@ -312,7 +311,7 @@ pub fn render_command_deck(
         };
         let mw = model_overhead + nm_w;
         let mr = Rect::new(lx, cy - 14.0, mw, 28.0);
-        draw_pb_hover(scene, pal, mr, "composer:model_menu");
+        button_face(scene, pal, mr, ButtonKind::Ghost.style(), Some(ButtonHit::new("composer:model_menu", "")));
         let dot_r = Rect::new(mr.x + 8.0, cy - 3.5, 7.0, 7.0);
         match vm.model_residency {
             Some(ModelResidency::Hot { .. }) => scene.fill_rect(dot_r, pal.green, 3.5),
@@ -329,7 +328,6 @@ pub fn render_command_deck(
             scene.text(tx + 6.0, cy - ui_tm.line_height * 0.5, eff_text, pal.fg3, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
         }
         scene.icon(IconId::ChevDown, Rect::new(mr.right() - 18.0, cy - 6.0, 12.0, 12.0), pal.fg2, ICON_STROKE);
-        hit(scene, mr, "composer:model_menu", "");
         if vm.model_menu.is_some() {
             menu_anchor = Some((DeckMenuKind::Model, mr));
         }
@@ -343,7 +341,7 @@ pub fn render_command_deck(
     let pw = 8.0 + 16.0 + if perm_text.is_empty() { 0.0 } else { 6.0 + measurer.measure_width(perm_text, ui_tm.size, false) }
         + if perm_chevron { 24.0 } else { 8.0 } + warning_w;
     let pr = Rect::new(lx, cy - 14.0, pw, 28.0);
-    draw_pb_hover(scene, pal, pr, "composer:perm_menu");
+    button_face(scene, pal, pr, ButtonKind::Ghost.style(), Some(ButtonHit::new("composer:perm_menu", "")));
     use crate::state::PermissionMode;
     let (shield_icon, shield_col) = match vm.permission_mode {
         Some(PermissionMode::Plan) => (IconId::Eye, pal.accent),
@@ -363,7 +361,6 @@ pub fn render_command_deck(
     if warning_w > 0.0 {
         scene.icon(IconId::Warning, Rect::new(pr.right() - 36.0, cy - 6.0, 12.0, 12.0), pal.amber, ICON_STROKE);
     }
-    hit(scene, pr, "composer:perm_menu", "");
     if vm.menu.as_ref().is_some_and(|m| m.kind == DeckMenuKind::Permission) {
         menu_anchor = Some((DeckMenuKind::Permission, pr));
     }
@@ -382,7 +379,7 @@ pub fn render_command_deck(
             }
             + 24.0;
         let wr = Rect::new(lx, cy - 14.0, ww, 28.0);
-        draw_pb_hover(scene, pal, wr, "launchpad:workspace_menu");
+        button_face(scene, pal, wr, ButtonKind::Ghost.style(), Some(ButtonHit::new("launchpad:workspace_menu", "").tip(ws_label, None)));
         scene.icon(
             IconId::Branch,
             Rect::new(wr.x + 8.0, cy - 8.0, 16.0, 16.0),
@@ -409,7 +406,6 @@ pub fn render_command_deck(
             pal.fg2,
             ICON_STROKE,
         );
-        hit_with_tooltip(scene, wr, "launchpad:workspace_menu", "", ws_label, None);
         if vm.menu.as_ref().is_some_and(|m| m.kind == DeckMenuKind::Workspace) {
             menu_anchor = Some((DeckMenuKind::Workspace, wr));
         }
@@ -419,7 +415,7 @@ pub fn render_command_deck(
     if show_context_ruler {
         // `34×4` Context Ruler (hidden when narrow Launchpad shows workspace chip or long model name overflows)
         let ruler_btn = Rect::new(lx, cy - 14.0, 50.0, 28.0);
-        draw_pb_hover(scene, pal, ruler_btn, "composer:usage_menu");
+        button_face(scene, pal, ruler_btn, ButtonKind::Ghost.style(), Some(ButtonHit::new("composer:usage_menu", "")));
         let r_rect = Rect::new(ruler_btn.x + 8.0, cy - 2.0, 34.0, 4.0);
         scene.fill_rect(r_rect, pal.line2, 2.0);
         if vm.context_fraction > 0.001 {
@@ -429,7 +425,6 @@ pub fn render_command_deck(
         }
         let tick_x = r_rect.x + 34.0 * vm.handoff_fraction.clamp(0.1, 0.95);
         scene.fill_rect(Rect::new(tick_x, r_rect.y - 3.0, 1.5, 10.0), pal.fg1, 0.5);
-        hit(scene, ruler_btn, "composer:usage_menu", "");
 
         if vm.context_popover_open {
             overlays.context = Some(ruler_btn);
@@ -438,26 +433,24 @@ pub fn render_command_deck(
 
     // Right primary button: `Stop esc` / `Stop all` (inverted) OR `Send ↵` (accent)
     let rx = ctl.right() - 6.0;
-    let white = vf_gpui::theme::Color::rgb(255, 255, 255);
     if vm.running && (!vm.is_team || vm.input_text.trim().is_empty()) {
         let stop_lbl = if vm.is_team { "Stop all" } else { "Stop" };
         let stop_lbl_w = measurer.measure_weighted(stop_lbl, ui_tm.size, false, FontWeight::Medium);
         let esc_w = 30.0;
         let sw = 31.0 + stop_lbl_w + if narrow || vm.is_team { 10.0 } else { 6.0 + esc_w + 8.0 };
         let sr = Rect::new(rx - sw, cy - 14.0, sw, 28.0);
-        scene.fill_rect(sr, pal.fg1, R_DECK_BTN);
+        let stop_action = if vm.is_team { "team:stop_all" } else { "composer:stop" };
+        let (_, fg) = button_face(scene, pal, sr, ButtonKind::Reversed.style(), Some(ButtonHit::new(stop_action, "")));
         let sq_x = if narrow { sr.x + 14.0 } else { sr.x + 12.5 };
-        scene.fill_rect(Rect::new(sq_x, cy - 3.5, 7.0, 7.0), pal.bg1, 1.5);
+        scene.fill_rect(Rect::new(sq_x, cy - 3.5, 7.0, 7.0), fg, 1.5);
         let tx = sr.x + 31.0;
-        scene.text(tx, cy - ui_tm.line_height * 0.5, stop_lbl, pal.bg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
+        scene.text(tx, cy - ui_tm.line_height * 0.5, stop_lbl, fg, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
         if !narrow && !vm.is_team {
             let kx = tx + stop_lbl_w + 6.0;
             let kr = Rect::new(kx, cy - 9.0, esc_w, 18.0);
-            scene.stroke_rect(kr, pal.bg1.faded(0.35), 1.0, 4.0, false);
-            scene.text(kr.x + 5.0, cy - meta_tm.line_height * 0.5, "esc", pal.bg1.faded(0.75), meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+            scene.stroke_rect(kr, fg.faded(0.35), 1.0, 4.0, false);
+            scene.text(kr.x + 5.0, cy - meta_tm.line_height * 0.5, "esc", fg.faded(0.75), meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
         }
-        let stop_action = if vm.is_team { "team:stop_all" } else { "composer:stop" };
-        hit_styled(scene, sr, stop_action, "", HitHoverStyle::Solid { radius: R_DECK_BTN });
 
         // `↵` hands the draft to the run now, `⌥↵` holds it until the run ends. While a queued
         // item is open, `↵` saves it back and `esc` drops the edit.
@@ -490,13 +483,12 @@ pub fn render_command_deck(
         let sr = Rect::new(rx - sw, cy - 14.0, sw, 28.0);
         if vm.is_team && vm.running {
             let stop = Rect::new(sr.x - 34.0, cy - 14.0, 28.0, 28.0);
-            draw_pb_hover(scene, pal, stop, "team:stop_all");
-            scene.icon(IconId::Stop, Rect::new(stop.x + 7.0, cy - 7.0, 14.0, 14.0), pal.fg2, ICON_STROKE);
-            hit_with_tooltip(scene, stop, "team:stop_all", "", "Stop all", None);
+            icon_button(scene, pal, stop, ButtonKind::Ghost.style(), IconId::Stop,
+                ButtonHit::new("team:stop_all", ""), ("Stop all", None));
         }
         let armed = vm.send == SendState::Ready;
-        // A send that has to wait looks like the unarmed approval key.
-        scene.fill_rect(sr, if armed { pal.accent_bg } else { pal.accent_bg.faded(0.55) }, R_DECK_BTN);
+        let (_, white) = button_face(scene, pal, sr, ButtonKind::Primary.style().disabled(!armed),
+            armed.then(|| ButtonHit::new("composer:send", "")));
         if vm.team_launchpad {
             scene.icon(IconId::Team, Rect::new(sr.x + 10.0, cy - 7.0, 14.0, 14.0), white, ICON_STROKE);
         }
@@ -512,7 +504,7 @@ pub fn render_command_deck(
             }
         }
         match &vm.send {
-            SendState::Ready => hit_styled(scene, sr, "composer:send", "", HitHoverStyle::Solid { radius: R_DECK_BTN }),
+            SendState::Ready => {}
             SendState::Uploading => block_hits(scene, sr, "composer:send_waiting"),
             SendState::Empty => block_hits(scene, sr, "composer:send_empty"),
             SendState::Blocked { reason } => {
@@ -597,14 +589,6 @@ pub(crate) fn render_deck_overlays(
         }
     }
     scene.set_layer(previous);
-}
-
-fn draw_pb_hover(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, id: &str) {
-    let m = scene.motion(id);
-    if m.hover > 0.0 {
-        scene.fill_rect(rect, pal.hover.faded(m.hover), R_DECK_BTN);
-    }
-    scene.mark_hit_styled_with_radius(id, R_DECK_BTN);
 }
 
 #[cfg(test)]

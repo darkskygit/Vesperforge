@@ -9,7 +9,7 @@ use crate::syntax::{highlight_line, lang_from_path, syntax_color};
 use crate::tokens::{
     INSPECTOR_MAX_W, Palette2026, R_CARD, R_CHIP, RectExt, TOPBAR_H, TypeRole, truncate_end,
 };
-use crate::ui::{Keycaps, block_hits, hit, hit_styled, hit_with_tooltip};
+use crate::ui::{ButtonHit, ButtonKind, Keycaps, button, button_face, icon_button, block_hits, hit, hit_with_tooltip};
 
 /// On-demand Right Stage mode (`0px` closed by default; `420-560px` when open).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -231,13 +231,9 @@ pub fn render_right_stage(
     if diff_state.narrow {
         let close_hit = Rect::new(head.right() - 44.0, head.y, 44.0, 44.0);
         let close_vis = Rect::new(close_hit.x + 8.0, close_hit.y + 8.0, 28.0, 28.0);
-        let motion = scene.motion("inspector:close");
-        if motion.hover > 0.0 {
-            scene.fill_rect(close_vis, pal.hover.faded(motion.hover), R_CHIP);
-        }
-        scene.mark_hit_styled("inspector:close");
-        scene.icon(IconId::X, Rect::new(close_vis.x + 6.0, close_vis.y + 6.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-        hit(scene, close_hit, "inspector:close", "");
+        icon_button(scene, pal, close_vis, ButtonKind::Ghost.style(), IconId::X,
+            ButtonHit { target: Some(close_hit), ..ButtonHit::new("inspector:close", "") },
+            ("Close inspector", None));
         rx = close_hit.x - 4.0;
         if let Some(key) = review_key.filter(|_| !changes_subbar) {
             let key_r = Rect::new(rx - 28.0, cy - 14.0, 28.0, 28.0);
@@ -246,18 +242,15 @@ pub fn render_right_stage(
         }
     } else {
         let close_rect = Rect::new(rx - 28.0, cy - 14.0, 28.0, 28.0);
-        draw_icon_btn(scene, pal, close_rect, IconId::X, "inspector:close");
+        icon_button(scene, pal, close_rect, ButtonKind::Ghost.style(), IconId::X,
+            ButtonHit::new("inspector:close", ""), ("Close inspector", None));
         rx = close_rect.x - 8.0;
 
         // Maximize button (desktop only)
         let max_rect = Rect::new(rx - 28.0, cy - 14.0, 28.0, 28.0);
-        draw_icon_btn(
-            scene,
-            pal,
-            max_rect,
-            if maximized { IconId::ChevRight } else { IconId::Maximize },
-            "inspector:maximize",
-        );
+        let (icon, tip) = if maximized { (IconId::ChevRight, "Restore inspector") } else { (IconId::Maximize, "Maximize inspector") };
+        icon_button(scene, pal, max_rect, ButtonKind::Ghost.style(), icon,
+            ButtonHit::new("inspector:maximize", ""), (tip, None));
         rx = max_rect.x - 8.0;
 
         if let Some(key) = review_key {
@@ -469,10 +462,10 @@ fn draw_apply_header_actions(
     payload: &str,
 ) -> f32 {
     let ui_tm = TypeRole::Ui.metrics();
-    let white = vf_gpui::theme::Color::rgb(255, 255, 255);
     let apply_w = 10.0 + measurer.measure_weighted("Apply", ui_tm.size, false, FontWeight::Medium) + 10.0;
-    let apply_r = Rect::new(rx - apply_w, cy - 12.0, apply_w, 24.0);
-    scene.fill_rect(apply_r, pal.accent_bg, R_CHIP);
+    let apply_r = Rect::new(rx - apply_w, cy - 11.0, apply_w, 22.0);
+    let (_, white) = button_face(scene, pal, apply_r, ButtonKind::Primary.style().compact(),
+        Some(ButtonHit::new(apply_action, payload)));
     scene.text(
         apply_r.x + 10.0,
         cy - ui_tm.line_height * 0.5,
@@ -485,21 +478,9 @@ fn draw_apply_header_actions(
         false,
         None,
     );
-    hit_styled(scene, apply_r, apply_action, payload, HitHoverStyle::Solid { radius: R_CHIP });
-
     let cp_r = Rect::new(apply_r.x - 6.0 - 28.0, cy - 14.0, 28.0, 28.0);
-    let cp_motion = scene.motion(copy_action);
-    if cp_motion.hover > 0.0 {
-        scene.fill_rect(cp_r, pal.hover.faded(cp_motion.hover), R_CHIP);
-    }
-    scene.mark_hit_styled(copy_action);
-    scene.icon(
-        IconId::Copy,
-        Rect::new(cp_r.x + 6.0, cp_r.y + 6.0, 16.0, 16.0),
-        pal.fg2,
-        ICON_STROKE,
-    );
-    hit_with_tooltip(scene, cp_r, copy_action, payload, "Copy patch", None);
+    icon_button(scene, pal, cp_r, ButtonKind::Ghost.style(), IconId::Copy,
+        ButtonHit::new(copy_action, payload), ("Copy patch", None));
     cp_r.x - 8.0
 }
 
@@ -924,18 +905,8 @@ pub(crate) fn render_diff_file_card_measured(
 
     if opts.narrow && !opts.is_stream && can_revert_file && !opts.file_action_menu_open {
         let menu_r = Rect::new(slot_rx - 22.0, cy - 11.0, 22.0, 22.0);
-        let mm = scene.motion(&menu_id);
-        if mm.hover > 0.0 {
-            scene.fill_rect(menu_r, pal.hover.faded(mm.hover), R_CHIP);
-        }
-        scene.icon(
-            IconId::More,
-            Rect::new(menu_r.x + 4.0, cy - 7.0, 14.0, 14.0),
-            pal.fg2,
-            ICON_STROKE,
-        );
-        scene.mark_hit_styled(&menu_id);
-        hit(scene, menu_r, "diff:file_menu", &file.path);
+        icon_button(scene, pal, menu_r, ButtonKind::Ghost.style().compact(), IconId::More,
+            ButtonHit::new("diff:file_menu", &file.path), ("File actions", None));
     } else if !opts.historical && !(opts.is_stream && opts.narrow) {
         // On narrow viewports, a non-revertable file has only `@`, so show it directly without a 1-item `···` menu.
         let show_actions = header_hovered
@@ -950,19 +921,12 @@ pub(crate) fn render_diff_file_card_measured(
         };
         let mention_r = Rect::new(mention_x, cy - 11.0, 22.0, 22.0);
         if show_actions {
-            let mm = scene.motion(&mention_id);
-            if mm.hover > 0.0 {
-                scene.fill_rect(mention_r, pal.hover.faded(mm.hover), R_CHIP);
-            }
-            scene.icon(
-                IconId::At,
-                Rect::new(mention_r.x + 4.0, cy - 7.0, 14.0, 14.0),
-                pal.fg2,
-                ICON_STROKE,
-            );
+            icon_button(scene, pal, mention_r, ButtonKind::Ghost.style().compact(), IconId::At,
+                ButtonHit::new("diff:mention_file", &file.path), ("Mention file", Some("@")));
+        } else {
+            scene.set_hit_hover(&mention_id, HitHoverStyle::None);
+            hit_with_tooltip(scene, mention_r, "diff:mention_file", &file.path, "Mention file", Some("@"));
         }
-        scene.mark_hit_styled(&mention_id);
-        hit_with_tooltip(scene, mention_r, "diff:mention_file", &file.path, "Mention file", Some("@"));
 
         if can_revert_file {
             if let Some(started_ms) = file_pending_started {
@@ -977,30 +941,14 @@ pub(crate) fn render_diff_file_card_measured(
                         ICON_STROKE,
                     );
                 }
+            } else if show_actions {
+                icon_button(scene, pal, revert_r, ButtonKind::Ghost.style().compact().disabled(opts.workspace_busy),
+                    IconId::Undo, ButtonHit::new("diff:revert_file", &file.path),
+                    if opts.workspace_busy { ("Running", None) } else { ("Revert file", Some("z")) });
             } else if opts.workspace_busy {
-                if show_actions {
-                    scene.icon(
-                        IconId::Undo,
-                        Rect::new(revert_r.x + 4.0, cy - 7.0, 14.0, 14.0),
-                        pal.fg2.faded(0.4),
-                        ICON_STROKE,
-                    );
-                }
                 crate::ui::inert_with_tooltip(scene, revert_r, &revert_id, &revert_id, "Running");
             } else {
-                if show_actions {
-                    let rm = scene.motion(&revert_id);
-                    if rm.hover > 0.0 || file_revert_hovered {
-                        scene.fill_rect(revert_r, pal.hover.faded(rm.hover.max(if file_revert_hovered { 1.0 } else { 0.0 })), R_CHIP);
-                    }
-                    scene.icon(
-                        IconId::Undo,
-                        Rect::new(revert_r.x + 4.0, cy - 7.0, 14.0, 14.0),
-                        if file_revert_hovered { pal.fg1 } else { pal.fg2 },
-                        ICON_STROKE,
-                    );
-                }
-                scene.mark_hit_styled(&revert_id);
+                scene.set_hit_hover(&revert_id, HitHoverStyle::None);
                 hit_with_tooltip(scene, revert_r, "diff:revert_file", &file.path, "Revert file", Some("z"));
             }
         }
@@ -1274,7 +1222,7 @@ pub(crate) fn render_diff_file_card_measured(
                     continue;
                 }
                 let hunk_btn_id = format!("diff:revert_hunk:{}:{hunk_idx}", file.path);
-                let hunk_btn_r = Rect::new(code_rect.right() - 8.0 - 20.0, first_y, 20.0, 20.0);
+                let hunk_btn_r = Rect::new(code_rect.right() - 8.0 - 22.0, first_y, 22.0, 22.0);
                 let hunk_pending_started = opts.pending_revert.and_then(|(p, h, started)| {
                     (p == file.path && h == Some(hunk_idx)).then_some(started)
                 });
@@ -1301,56 +1249,18 @@ pub(crate) fn render_diff_file_card_measured(
                 }
 
                 if show_btn {
-                    if let Some(started_ms) = hunk_pending_started {
-                        scene.fill_rect(hunk_btn_r, pal.raised, 5.0);
-                        scene.stroke_rect(hunk_btn_r, pal.line2, 1.0, 5.0, false);
-                        if opts.now_ms.saturating_sub(started_ms) >= 150 {
-                            let phase = ((opts.now_ms as f32 / 900.0) * 360.0) % 360.0;
-                            scene.spinner(hunk_btn_r.x + 10.0, hunk_btn_r.y + 10.0, 4.5, pal.accent, phase);
-                        } else {
-                            scene.icon(
-                                IconId::Undo,
-                                Rect::new(hunk_btn_r.x + 4.0, hunk_btn_r.y + 4.0, 12.0, 12.0),
-                                pal.fg2.faded(0.4),
-                                ICON_STROKE,
-                            );
-                        }
-                    } else if opts.workspace_busy {
-                        scene.fill_rect(hunk_btn_r, pal.raised.faded(0.4), 5.0);
-                        scene.stroke_rect(hunk_btn_r, pal.line2.faded(0.4), 1.0, 5.0, false);
-                        scene.icon(
-                            IconId::Undo,
-                            Rect::new(hunk_btn_r.x + 4.0, hunk_btn_r.y + 4.0, 12.0, 12.0),
-                            pal.fg2.faded(0.4),
-                            ICON_STROKE,
-                        );
-                        crate::ui::inert_with_tooltip(scene, hunk_btn_r, &hunk_btn_id, &hunk_btn_id, "Running");
+                    let style = ButtonKind::Secondary.style().compact()
+                        .disabled(hunk_pending_started.is_some() || opts.workspace_busy);
+                    if let Some(started_ms) = hunk_pending_started
+                        && opts.now_ms.saturating_sub(started_ms) >= 150
+                    {
+                        let (r, fg) = button_face(scene, pal, hunk_btn_r, style, None);
+                        let phase = ((opts.now_ms as f32 / 900.0) * 360.0) % 360.0;
+                        scene.spinner(r.x + r.w * 0.5, r.y + r.h * 0.5, 4.5, fg, phase);
                     } else {
-                        scene.fill_rect(hunk_btn_r, pal.raised, 5.0);
-                        let bm = scene.motion(&hunk_btn_id);
-                        if bm.hover > 0.0 || btn_hovered {
-                            scene.fill_rect(
-                                hunk_btn_r,
-                                pal.hover.faded(bm.hover.max(if btn_hovered { 1.0 } else { 0.0 })),
-                                5.0,
-                            );
-                        }
-                        scene.stroke_rect(hunk_btn_r, pal.line2, 1.0, 5.0, false);
-                        scene.icon(
-                            IconId::Undo,
-                            Rect::new(hunk_btn_r.x + 4.0, hunk_btn_r.y + 4.0, 12.0, 12.0),
-                            if btn_hovered { pal.fg1 } else { pal.fg2 },
-                            ICON_STROKE,
-                        );
-                        scene.mark_hit_styled(&hunk_btn_id);
-                        hit_with_tooltip(
-                            scene,
-                            hunk_btn_r,
-                            "diff:revert_hunk",
-                            format!("{}:{hunk_idx}", file.path),
-                            "Revert hunk",
-                            Some("z"),
-                        );
+                        icon_button(scene, pal, hunk_btn_r, style, IconId::Undo,
+                            ButtonHit::new("diff:revert_hunk", format!("{}:{hunk_idx}", file.path)),
+                            if style.disabled { ("Running", None) } else { ("Revert hunk", Some("z")) });
                     }
                 }
             }
@@ -1498,16 +1408,6 @@ fn render_tabs(
     }
 }
 
-fn draw_icon_btn(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, icon: IconId, action: &str) {
-    let motion = scene.motion(action);
-    if motion.hover > 0.0 {
-        scene.fill_rect(rect, pal.hover.faded(motion.hover), R_CHIP);
-    }
-    scene.mark_hit_styled(action);
-    scene.icon(icon, Rect::new(rect.x + 6.0, rect.y + 6.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
-    hit(scene, rect, action, "");
-}
-
 fn render_details_body(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
@@ -1634,7 +1534,6 @@ pub fn render_apply_preflight_dialog(
     }
 
     let by = r.bottom() - 44.0;
-    let white = vf_gpui::theme::Color::rgb(255, 255, 255);
     let armed = now_ms.saturating_sub(dlg.opened_at_ms) >= 500;
     let can_apply = !has_err && !dlg.applying && armed;
     let apply_key = keys.chord("Mod+Enter");
@@ -1642,20 +1541,16 @@ pub fn render_apply_preflight_dialog(
     let apply_lbl_w = measurer.measure_weighted("Apply", ui_tm.size, false, FontWeight::Medium);
     let apply_w = 14.0 + apply_lbl_w + 8.0 + kbd_w + 10.0;
     let apply_r = Rect::new(r.right() - 20.0 - apply_w, by, apply_w, 28.0);
-    scene.fill_rect(apply_r, if can_apply { pal.accent_bg } else { pal.accent_bg.faded(0.55) }, R_CHIP);
+    let (_, white) = button_face(scene, pal, apply_r, ButtonKind::Primary.style().disabled(!can_apply),
+        Some(ButtonHit::new("worktree:apply_confirm", "")));
     scene.text(apply_r.x + 14.0, by + 5.0, "Apply", white, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
     let kr = Rect::new(apply_r.x + 14.0 + apply_lbl_w + 8.0, by + 5.5, kbd_w, 17.0);
     scene.stroke_rect(kr, white.faded(0.32), 1.0, 4.0, false);
     scene.text(kr.x + 4.0, by + 6.0, &apply_key, white.faded(0.85), meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
-    if can_apply {
-        hit_styled(scene, apply_r, "worktree:apply_confirm", "", HitHoverStyle::Solid { radius: R_CHIP });
-    }
 
     let cancel_w = 14.0 + measurer.measure_width("Cancel", ui_tm.size, false) + 14.0;
     let cancel_r = Rect::new(apply_r.x - 8.0 - cancel_w, by, cancel_w, 28.0);
-    scene.stroke_rect(cancel_r, pal.line2, 1.0, R_CHIP, false);
-    scene.text(cancel_r.x + 14.0, by + 5.0, "Cancel", pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-    hit(scene, cancel_r, "worktree:apply_cancel", "");
+    button(scene, pal, cancel_r, ButtonKind::Secondary.style(), "Cancel", ButtonHit::new("worktree:apply_cancel", ""));
     scene.set_layer(vf_gpui::scene::LayerId::Content);
 }
 
@@ -1701,19 +1596,14 @@ pub fn render_archive_worktree_dialog(
     }
 
     let by = r.bottom() - 44.0;
-    let white = vf_gpui::theme::Color::rgb(255, 255, 255);
     let cancel_w = 16.0 + measurer.measure_weighted("Cancel", ui_tm.size, false, FontWeight::Medium) + 16.0;
     let cancel_r = Rect::new(r.right() - 20.0 - cancel_w, by, cancel_w, 28.0);
-    scene.fill_rect(cancel_r, pal.accent_bg, R_CHIP);
-    scene.text(cancel_r.x + 16.0, by + 5.0, "Cancel", white, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
-    hit_styled(scene, cancel_r, "worktree:archive_cancel", "", HitHoverStyle::Solid { radius: R_CHIP });
+    button(scene, pal, cancel_r, ButtonKind::Secondary.style(), "Cancel", ButtonHit::new("worktree:archive_cancel", ""));
 
     let disc_lbl = if shown > 0 { "Discard and archive" } else { "Archive" };
     let disc_w = 14.0 + measurer.measure_width(disc_lbl, ui_tm.size, false) + 14.0;
     let disc_r = Rect::new(cancel_r.x - 8.0 - disc_w, by, disc_w, 28.0);
-    scene.stroke_rect(disc_r, pal.red, 1.0, R_CHIP, false);
-    scene.text(disc_r.x + 14.0, by + 5.0, disc_lbl, pal.red, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
-    hit(scene, disc_r, "worktree:archive_discard", "");
+    button(scene, pal, disc_r, ButtonKind::Reversed.style(), disc_lbl, ButtonHit::new("worktree:archive_discard", ""));
     scene.set_layer(vf_gpui::scene::LayerId::Content);
 }
 
@@ -1788,18 +1678,14 @@ pub fn render_irreversible_revert_dialog(
     );
 
     let by = r.bottom() - if show_hint { 62.0 } else { 44.0 };
-    let white = vf_gpui::theme::Color::rgb(255, 255, 255);
     let armed = now_ms.saturating_sub(dlg.opened_at_ms) >= 500;
     let confirm_key = keys.chord("Mod+Enter");
     let kbd_w = measurer.measure_width(&confirm_key, meta_tm.size, true) + 8.0;
     let rev_lbl_w = measurer.measure_weighted("Revert", ui_tm.size, false, FontWeight::Medium);
     let rev_w = 14.0 + rev_lbl_w + 8.0 + kbd_w + 10.0;
     let rev_r = Rect::new(r.right() - 20.0 - rev_w, by, rev_w, 28.0);
-    scene.fill_rect(
-        rev_r,
-        if armed { pal.accent_bg } else { pal.accent_bg.faded(0.55) },
-        R_CHIP,
-    );
+    let (_, white) = button_face(scene, pal, rev_r, ButtonKind::Reversed.style().disabled(!armed),
+        Some(ButtonHit::new("diff:revert_confirm_apply", "")));
     scene.text(
         rev_r.x + 14.0,
         by + 5.0,
@@ -1826,24 +1712,16 @@ pub fn render_irreversible_revert_dialog(
         false,
         None,
     );
-    if armed {
-        hit_styled(
-            scene,
-            rev_r,
-            "diff:revert_confirm_apply",
-            "",
-            HitHoverStyle::Solid { radius: R_CHIP },
-        );
-    }
 
     let cancel_w = 14.0 + measurer.measure_width("Cancel", ui_tm.size, false) + 14.0;
     let cancel_r = Rect::new(rev_r.x - 8.0 - cancel_w, by, cancel_w, 28.0);
-    scene.stroke_rect(cancel_r, pal.line2, 1.0, R_CHIP, false);
+    let (_, fg) = button_face(scene, pal, cancel_r, ButtonKind::Secondary.style(),
+        Some(ButtonHit::new("diff:revert_confirm_cancel", "")));
     scene.text(
         cancel_r.x + 14.0,
         by + 5.0,
         "Cancel",
-        pal.fg1,
+        fg,
         ui_tm.size,
         ui_tm.line_height,
         false,
@@ -1851,7 +1729,6 @@ pub fn render_irreversible_revert_dialog(
         false,
         None,
     );
-    hit(scene, cancel_r, "diff:revert_confirm_cancel", "");
 
     if show_hint {
         let hint = format!("Press {confirm_key} to confirm");

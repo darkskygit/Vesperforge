@@ -4,7 +4,8 @@ use vf_gpui::text::TextMeasurer;
 use vf_harness_proto::events::{SessionRuleKind, SessionRuleView};
 
 use crate::tokens::{Palette2026, RectExt, TypeRole};
-use crate::ui::{hit_with_tooltip, inert_with_tooltip};
+use crate::ui::{ButtonHit, ButtonKind, icon_button};
+use crate::ui::inert_with_tooltip;
 
 /// Truncates `text` in the middle with an ellipsis so both ends remain legible.
 pub(crate) fn truncate_middle(
@@ -125,18 +126,7 @@ pub(crate) fn render_session_rules_section(
             let text_r = Rect::new(text_x, row.y + 2.0, text_max_w, row_h - 4.0);
             inert_with_tooltip(scene, text_r, "composer:perm_menu_noop", "composer:perm_menu_noop", &rule.label);
         }
-        let revoke_id = format!("perm:revoke:{}", rule.id);
-        let motion = scene.motion(&revoke_id);
-        if motion.hover > 0.0 {
-            scene.fill_rect(slot_r, pal.hover.faded(motion.hover), 5.0);
-        }
-        scene.mark_hit_styled(&revoke_id);
-        scene.icon(
-            IconId::X,
-            Rect::new(slot_r.x + 4.0, slot_r.y + 4.0, 14.0, 14.0),
-            pal.fg2,
-            ICON_STROKE,
-        );
-        hit_with_tooltip(scene, slot_r, "perm:revoke", rule.id.clone(), "Revoke", None);
+        icon_button(scene, pal, slot_r, ButtonKind::Ghost.style().compact(), IconId::X,
+            ButtonHit::new("perm:revoke", &rule.id), ("Revoke", None));
     }
 }

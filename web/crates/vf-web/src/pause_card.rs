@@ -9,7 +9,8 @@ use vf_harness_proto::plan::{AskUserOption, PlanItem, PlanStatus};
 use crate::plan_row::{draw_plan_step_status, plan_display_title};
 use crate::prose;
 use crate::tokens::{Palette2026, R_CARD, R_CHIP, RectExt, TypeRole, truncate_end};
-use crate::ui::{Keycaps, hit, hit_styled, hit_with_tooltip};
+use crate::ui::{ButtonHit, ButtonKind, button_face, icon_button};
+use crate::ui::{Keycaps, hit, hit_styled};
 
 /// Pending Plan card data rendered inline in the stream.
 #[derive(Clone, Debug, PartialEq)]
@@ -267,13 +268,12 @@ pub fn render_plan_card(
         };
         let impl_w = 11.0 + impl_lbl_w + if narrow { 0.0 } else { 6.0 + kbd_w } + 11.0;
         let impl_r = Rect::new(bx, by, impl_w, 28.0);
-        let white = Color::rgb(255, 255, 255);
-        let fill_col = if data.armed {
-            pal.accent_bg
-        } else {
-            pal.accent_bg.faded(0.55)
-        };
-        scene.fill_rect(impl_r, fill_col, R_CHIP);
+        let mut action = ButtonHit::new("plan:implement", data.node_id.to_string());
+        if let Some(tip) = &data.implement_tooltip {
+            action = action.tip(tip, None);
+        }
+        let (_, white) = button_face(scene, pal, impl_r, ButtonKind::Primary.style().disabled(!data.armed),
+            Some(action));
         scene.text(
             impl_r.x + 11.0,
             by + (28.0 - ui_tm.line_height) * 0.5,
@@ -302,41 +302,24 @@ pub fn render_plan_card(
                 None,
             );
         }
-        if data.armed {
-            let impl_payload = data.node_id.to_string();
-            let impl_id = format!("plan:implement:{impl_payload}");
-            scene.set_hit_hover(&impl_id, HitHoverStyle::Solid { radius: R_CHIP });
-            if let Some(tip) = &data.implement_tooltip {
-                hit_with_tooltip(scene, impl_r, "plan:implement", impl_payload, tip.clone(), None);
-            } else {
-                hit(scene, impl_r, "plan:implement", impl_payload);
-            }
-        }
         bx = impl_r.right() + 8.0;
 
         let rev_lbl = "Revise";
         let rev_w = 22.0 + measurer.measure_width(rev_lbl, ui_tm.size, false);
         let rev_r = Rect::new(bx, by, rev_w, 28.0);
-        scene.fill_rect(rev_r, pal.raised, R_CHIP);
-        scene.stroke_rect(rev_r, pal.line2, 1.0, R_CHIP, false);
+        let (_, fg) = button_face(scene, pal, rev_r, ButtonKind::Secondary.style(),
+            Some(ButtonHit::new("plan:revise", data.node_id.to_string())));
         scene.text(
             rev_r.x + 11.0,
             by + (28.0 - ui_tm.line_height) * 0.5,
             rev_lbl,
-            pal.fg1,
+            fg,
             ui_tm.size,
             ui_tm.line_height,
             false,
             FontWeight::Regular,
             false,
             None,
-        );
-        hit_styled(
-            scene,
-            rev_r,
-            "plan:revise",
-            data.node_id.to_string(),
-            HitHoverStyle::Neutral { radius: R_CHIP },
         );
 
         if t < 0.999 {
@@ -439,18 +422,9 @@ pub fn render_ask_card(
         );
     }
     let skip_r = Rect::new(card.right() - 11.0 - 22.0, card.y + 9.0, 22.0, 22.0);
-    scene.icon(
-        IconId::X,
-        Rect::new(skip_r.x + 4.0, skip_r.y + 4.0, 14.0, 14.0),
-        pal.fg2,
-        ICON_STROKE,
-    );
     let base_payload = format!("{}:{}", data.call_node_id, data.fingerprint);
-    scene.set_hit_hover(
-        &format!("ask:skip:{base_payload}"),
-        HitHoverStyle::Neutral { radius: R_CHIP },
-    );
-    hit_with_tooltip(scene, skip_r, "ask:skip", base_payload.clone(), "Skip", Some("esc"));
+    icon_button(scene, pal, skip_r, ButtonKind::Ghost.style().compact(), IconId::X,
+        ButtonHit::new("ask:skip", &base_payload), ("Skip", Some("esc")));
 
     // Options
     let mut oy = card.y + header_h + 2.0;
@@ -633,17 +607,13 @@ pub fn render_ask_card(
         let sub_w = 22.0 + measurer.measure_weighted(sub_lbl, ui_tm.size, false, FontWeight::Medium);
         let sub_r = Rect::new(inner_x, by, sub_w, 28.0);
         let can_submit = data.armed && (!data.selected.is_empty() || data.has_draft);
-        let fill_col = if can_submit {
-            pal.accent_bg
-        } else {
-            pal.accent_bg.faded(0.45)
-        };
-        scene.fill_rect(sub_r, fill_col, R_CHIP);
+        let (_, fg) = button_face(scene, pal, sub_r, ButtonKind::Primary.style().disabled(!can_submit),
+            Some(ButtonHit::new("ask:submit", base_payload)));
         scene.text(
             sub_r.x + 11.0,
             by + (28.0 - ui_tm.line_height) * 0.5,
             sub_lbl,
-            if can_submit { white } else { white.faded(0.7) },
+            fg,
             ui_tm.size,
             ui_tm.line_height,
             false,
@@ -651,15 +621,6 @@ pub fn render_ask_card(
             false,
             None,
         );
-        if can_submit {
-            hit_styled(
-                scene,
-                sub_r,
-                "ask:submit",
-                base_payload,
-                HitHoverStyle::Solid { radius: R_CHIP },
-            );
-        }
     }
 
     card.bottom()

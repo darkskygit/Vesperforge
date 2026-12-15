@@ -8,6 +8,7 @@ use crate::tokens::{
     NARROW_BREAKPOINT, Palette2026, R_CHIP, RectExt, TOPBAR_H, TOPBAR_H_NARROW, TypeRole,
     truncate_end,
 };
+use crate::ui::{ButtonHit, ButtonKind, ButtonStyle, icon_button};
 use crate::ui::{Keycaps, block_hits, hit, hit_with_tooltip};
 
 /// Summary of uncommitted/branch changes shown in the topbar Changes chip.
@@ -32,24 +33,9 @@ pub fn host_menu_button(viewport_w: f32) -> Rect {
 /// Draws the `···` host menu button with its hit region. A security dialog's scrim lies under
 /// a second copy, so Safe mode and Recovery stay one click away.
 pub fn draw_host_menu_button(scene: &mut SceneBuilder, pal: &Palette2026, menu_rect: Rect) {
-    let menu_m = scene.motion("ring0:menu");
-    if menu_m.hover > 0.0 {
-        scene.fill_rect(menu_rect, pal.hover.faded(menu_m.hover), R_CHIP);
-    }
-    scene.mark_hit_styled("ring0:menu");
-    scene.icon(
-        IconId::More,
-        Rect::new(menu_rect.x + 6.0, menu_rect.y + 6.0, 16.0, 16.0),
-        pal.fg2,
-        ICON_STROKE,
-    );
-    scene.push_hit(vf_gpui::input::HitRegion {
-        id: "ring0:menu".to_owned(),
-        rect: menu_rect,
-        cursor: vf_gpui::input::CursorKind::Pointer,
-        action: "ring0:toggle_host_menu".to_owned(),
-        payload: String::new(),
-    });
+    icon_button(scene, pal, menu_rect, ButtonKind::Ghost.style(), IconId::More,
+        ButtonHit { id: Some("ring0:menu"), ..ButtonHit::new("ring0:toggle_host_menu", "") },
+        ("Host menu", None));
 }
 
 /// Renders the solid `40px` (`44px` narrow) Ring 0 Topbar matching `r2-fable-unified.md` §1.3 & §4.1.
@@ -93,7 +79,8 @@ pub(crate) fn render_topbar(
 
     // 1. Sidebar toggle `[◧]` (never filled when open; hover only)
     let sb_rect = Rect::new(lx, cy - 14.0, 28.0, 28.0);
-    draw_icon_btn(scene, pal, sb_rect, IconId::Sidebar, "topbar:sidebar", false);
+    icon_button(scene, pal, sb_rect, ButtonKind::Ghost.style(), IconId::Sidebar,
+        ButtonHit::new("topbar:sidebar", ""), ("Toggle sidebar", None));
     let _ = sidebar_open;
     lx = sb_rect.right() + 4.0;
 
@@ -107,7 +94,8 @@ pub(crate) fn render_topbar(
 
     // Session details drawer toggle, on every session.
     let details_rect = Rect::new(rx - 28.0, cy - 14.0, 28.0, 28.0);
-    draw_icon_btn(scene, pal, details_rect, IconId::Inspector, "topbar:details", details_open);
+    icon_button(scene, pal, details_rect, ButtonStyle { selected: details_open, ..ButtonKind::Ghost.style() },
+        IconId::Inspector, ButtonHit::new("topbar:details", ""), ("Session details", None));
     rx = details_rect.x - 4.0;
 
     // `⌘K` Omni-Palette chip
@@ -518,35 +506,6 @@ pub(crate) fn render_topbar(
     }
 
     (bar, process_anchor)
-}
-
-fn draw_icon_btn(
-    scene: &mut SceneBuilder,
-    pal: &Palette2026,
-    rect: Rect,
-    icon: IconId,
-    action: &str,
-    active: bool,
-) {
-    let motion = scene.motion(action);
-    if active {
-        scene.fill_rect(rect, pal.sel, R_CHIP);
-    } else if motion.hover > 0.0 {
-        scene.fill_rect(rect, pal.hover.faded(motion.hover), R_CHIP);
-    }
-    scene.mark_hit_styled(action);
-    let fg = if motion.hover > 0.0 || active {
-        pal.fg1
-    } else {
-        pal.fg2
-    };
-    scene.icon(
-        icon,
-        Rect::new(rect.x + 6.0, rect.y + 6.0, 16.0, 16.0),
-        fg,
-        ICON_STROKE,
-    );
-    hit(scene, rect, action, "");
 }
 
 fn draw_chip_bg(

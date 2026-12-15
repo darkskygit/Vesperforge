@@ -1,46 +1,14 @@
-//! The solid floating menu shared by the host menu, the session row menu and the Deck menus,
-//! with its neutral segmented control and switch.
-
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, SceneBuilder};
+use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
-use vf_gpui::theme::{Color, ThemeMode};
+use vf_gpui::theme::{Color, ThemeMode, ThemeTokenStore};
 
-use crate::tokens::{Palette2026, R_CARD, R_CHIP, RectExt, TypeRole};
-use crate::ui::hit;
+use crate::tokens::{Palette2026, R_CHIP, TypeRole};
 
-/// Inset of the rows from the menu edge.
-pub const MENU_PAD: f32 = 4.0;
-pub const MENU_ROW_H: f32 = 30.0;
-/// A separator takes 4 px above, 1 px of line and 4 px below.
-pub const MENU_SEP_H: f32 = 9.0;
-/// Text starts 12 px inside the menu, 8 px inside a row.
-pub const MENU_TEXT_X: f32 = 8.0;
-
-/// Draws the menu body: a float shadow, a solid `raised` fill and a 1 px `line2` border.
-pub fn draw_menu_surface(scene: &mut SceneBuilder, pal: &Palette2026, r: Rect) {
-    scene.shadow(r, R_CARD, 8.0, 24.0, pal.shadow_float);
-    scene.fill_rect(r, pal.raised, R_CARD);
-    scene.stroke_rect(r, pal.line2, 1.0, R_CARD, false);
-}
-
-/// Paints the hover fill of a menu row whose hit id is `id`.
-pub fn menu_row_hover(scene: &mut SceneBuilder, pal: &Palette2026, row: Rect, id: &str) {
-    let hover = scene.motion(id).hover;
-    if hover > 0.0 {
-        scene.fill_rect(row, pal.hover.faded(hover), R_CHIP);
-    }
-    scene.mark_hit_styled(id);
-}
-
-/// Draws a separator in the menu `r` at `y` and returns the y below it.
-pub fn menu_separator(scene: &mut SceneBuilder, pal: &Palette2026, r: Rect, y: f32) -> f32 {
-    scene.fill_rect(Rect::new(r.x + 8.0, y + 4.0, r.w - 16.0, 1.0), pal.line, 0.0);
-    y + MENU_SEP_H
-}
+use super::hit;
 
 /// The well a segmented control or a switch sits in. It is darker than the menu face.
-pub fn groove(pal: &Palette2026, mode: ThemeMode) -> Color {
+fn groove(pal: &Palette2026, mode: ThemeMode) -> Color {
     match mode {
         ThemeMode::Light => pal.bg2,
         ThemeMode::Dark => pal.well,
@@ -55,6 +23,7 @@ pub fn segmented_width(measurer: &dyn TextMeasurer, labels: &[&str]) -> f32 {
     let tm = TypeRole::Meta.metrics();
     4.0 + labels
         .iter()
+        .take(4)
         .map(|l| measurer.measure_weighted(l, tm.size, false, FontWeight::Medium) + 2.0 * SEG_PAD_X)
         .sum::<f32>()
 }
@@ -63,7 +32,7 @@ pub fn segmented_width(measurer: &dyn TextMeasurer, labels: &[&str]) -> f32 {
 /// the index of the chosen segment, fractional while the thumb slides. Each segment is a hit
 /// region with `action` and its payload.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_segmented(
+pub fn segmented(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     mode: ThemeMode,
@@ -76,6 +45,7 @@ pub fn draw_segmented(
     action: &str,
 ) {
     let tm = TypeRole::Meta.metrics();
+    let segments = &segments[..segments.len().min(4)];
     let labels: Vec<&str> = segments.iter().map(|(l, _)| *l).collect();
     let w = segmented_width(measurer, &labels);
     let track = Rect::new(right - w, cy - SEG_H * 0.5, w, SEG_H);
@@ -93,8 +63,8 @@ pub fn draw_segmented(
     let t = (selected - lo as f32).clamp(0.0, 1.0);
     if let (Some(a), Some(b)) = (cells.get(lo), cells.get(hi)) {
         let thumb = Rect::new(a.x + (b.x - a.x) * t, track.y + 2.0, a.w + (b.w - a.w) * t, SEG_H - 4.0);
-        scene.fill_rect(thumb, pal.raised, 4.0);
-        scene.stroke_rect(thumb, pal.line2, 1.0, 4.0, false);
+        scene.fill_rect(thumb, pal.raised, R_CHIP - 2.0);
+        scene.stroke_rect(thumb, pal.line2, 1.0, R_CHIP - 2.0, false);
     }
     for (i, ((label, payload), cell)) in segments.iter().zip(&cells).enumerate() {
         let id = format!("{action}:{payload}");
@@ -127,7 +97,7 @@ pub const SWITCH_H: f32 = 16.0;
 
 /// A neutral switch whose right edge is `right` and center is `cy`. `on` runs from `0.0` (off)
 /// to `1.0` (on) while the knob slides.
-pub fn draw_switch(scene: &mut SceneBuilder, pal: &Palette2026, mode: ThemeMode, right: f32, cy: f32, on: f32) {
+pub fn switch(scene: &mut SceneBuilder, pal: &Palette2026, mode: ThemeMode, right: f32, cy: f32, on: f32) {
     let on = on.clamp(0.0, 1.0);
     let track = Rect::new(right - SWITCH_W, cy - SWITCH_H * 0.5, SWITCH_W, SWITCH_H);
     scene.fill_rect(track, pal.fg1.mix(groove(pal, mode), on), SWITCH_H * 0.5);
@@ -136,13 +106,28 @@ pub fn draw_switch(scene: &mut SceneBuilder, pal: &Palette2026, mode: ThemeMode,
     }
     let knob_x = track.x + 2.0 + (SWITCH_W - 16.0) * on;
     let knob = Rect::new(knob_x, track.y + 2.0, 12.0, 12.0);
-    scene.fill_rect(knob, pal.bg1.mix(pal.raised, on), 6.0);
+    scene.fill_rect(knob, pal.bg1.mix(pal.raised, on), R_CHIP);
     if on < 1.0 {
-        scene.stroke_rect(knob, pal.line2.faded(1.0 - on), 1.0, 6.0, false);
+        scene.stroke_rect(knob, pal.line2.faded(1.0 - on), 1.0, R_CHIP, false);
     }
 }
 
-/// The right edge of a row's trailing control.
-pub fn row_right(row: Rect) -> f32 {
-    row.right() - MENU_TEXT_X
+pub fn checkbox(scene: &mut SceneBuilder, theme: &ThemeTokenStore, mode: ThemeMode, rect: Rect, checked: bool, disabled: bool) {
+    let outline = if mode == ThemeMode::Dark {
+        theme.color(mode, "ink").faded(0.6)
+    } else {
+        theme.color(mode, "ink-3")
+    };
+    let a = if disabled { 0.5 } else { 1.0 };
+    if checked {
+        scene.fill_rect(rect, theme.color(mode, "accent").faded(a), R_CHIP - 2.0);
+        scene.icon(
+            IconId::Check,
+            Rect::new(rect.x + 2.0, rect.y + 2.0, rect.w - 4.0, rect.h - 4.0),
+            theme.color(mode, "on-accent").faded(a),
+            ICON_STROKE,
+        );
+    } else {
+        scene.stroke_rect(rect, outline.faded(a), 1.0, R_CHIP - 2.0, false);
+    }
 }

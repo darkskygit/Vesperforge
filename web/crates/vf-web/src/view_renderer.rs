@@ -17,7 +17,7 @@ use vf_harness_proto::view::{
     Align, HostWidget, SplitDirection, Tone, ViewAction, ViewNode, ViewSpec, validate_view_spec,
 };
 
-use crate::ui::{ButtonKind, CONTROL_ICON_SIZE, button, mono_label};
+use crate::ui::{CONTROL_ICON_SIZE, mono_label};
 
 /// Action emitted when a `ViewSpec` interactive control activates.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1050,16 +1050,15 @@ fn render_node(
                 false,
                 Some((indicator.x - label_x - 2.0).max(0.0)),
             );
-            button(
+            mono_label(
                 scene,
-                env.theme,
-                mode,
-                indicator,
+                indicator.x + (indicator.w - CONTROL_ICON_SIZE) * 0.5,
+                indicator.y,
                 IconId::ChevDown,
-                base_tm,
-                ButtonKind::Ghost,
-                false,
-                false,
+                env.theme.color(mode, "ink-3"),
+                vf_gpui::text::TypeMetrics { line_height: indicator.h, ..base_tm },
+                FontWeight::Medium,
+                indicator.w,
             );
             let action_idx = on_change.as_ref().map(|act| {
                 let idx = env.action_sink.len();

@@ -12,7 +12,8 @@ use crate::app::VfWebApp;
 use crate::composer::{AttachmentUploadState, DraftAttachment};
 use crate::lightbox::ViewerItem;
 use crate::tokens::{M_EXIT, Palette2026, R_CHIP, RectExt, TypeRole};
-use crate::ui::{KeyedPresenceAnimator, block_hits, hit, hit_with_tooltip};
+use crate::ui::{ButtonHit, ButtonKind, icon_button};
+use crate::ui::{KeyedPresenceAnimator, block_hits, hit_with_tooltip};
 
 pub const TRAY_ATTACH_H: f32 = 56.0;
 pub const THUMB: f32 = 48.0;
@@ -323,7 +324,7 @@ fn draw_thumb(
     }
     let thumb_id = format!("viewer:open_draft:{}", a.id);
     let remove_id = format!("composer:remove_attachment:{}", a.id);
-    let badge = Rect::new(r.right() - 12.0, r.y - 4.0, 16.0, 16.0);
+    let badge = Rect::new(r.right() - 18.0, r.y - 4.0, 22.0, 22.0);
     let hovered = scene.motion(&thumb_id).hover.max(scene.motion(&remove_id).hover)
         .max(scene.motion(&format!("composer:retry_attachment:{}", a.id)).hover);
     if failed {
@@ -334,11 +335,9 @@ fn draw_thumb(
         hit_with_tooltip(scene, r, "viewer:open_draft", a.id.clone(), crate::lightbox::tooltip_caption(measurer, &viewer_item(a)), None);
     }
     if hovered > 0.0 {
-        scene.fill_rect(badge, pal.raised, 8.0);
-        scene.stroke_rect(badge, pal.line2, 1.0, 8.0, false);
-        scene.icon(IconId::X, Rect::new(badge.x + 3.0, badge.y + 3.0, 10.0, 10.0), pal.fg2, ICON_STROKE);
-        scene.mark_hit_styled(&remove_id);
-        hit(scene, badge, "composer:remove_attachment", a.id.clone());
+        icon_button(scene, pal, badge, ButtonKind::Secondary.style().compact(), IconId::X,
+            ButtonHit::new("composer:remove_attachment", &a.id),
+            ("Remove attachment", None));
     }
 }
 

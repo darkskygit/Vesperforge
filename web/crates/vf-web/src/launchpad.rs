@@ -8,7 +8,7 @@ use crate::tokens::{
     Palette2026, R_CARD, R_CHIP, R_DECK, RectExt, TypeRole,
     single_axis_bounds, truncate_end,
 };
-use crate::ui::{block_hits, hit, hit_with_tooltip, inert_with_tooltip};
+use crate::ui::{ButtonHit, ButtonKind, block_hits, button_face, hit, icon_button, inert_with_tooltip};
 
 /// Model residency state shown in the Launchpad model bar and Omni-Palette.
 #[derive(Clone, Debug, PartialEq)]
@@ -377,12 +377,6 @@ pub fn render_launchpad(
                     let right;
                     if hovered && model.resident_gb.is_some() {
                         // The unload key takes the place of the Warm chip.
-                        let alpha = if model.unload_blocked.is_some() { 0.4 } else { 1.0 };
-                        let um = scene.motion(&unload_id);
-                        if um.hover > 0.0 && model.unload_blocked.is_none() {
-                            scene.fill_rect(slot, pal.hover.faded(um.hover), R_CHIP);
-                        }
-                        scene.icon(IconId::Unload, Rect::new(slot.x + 4.0, slot.y + 4.0, 14.0, 14.0), pal.fg2.faded(alpha), ICON_STROKE);
                         right = slot.x;
                     } else {
                         let label = match (&model.resident_gb, context_label.is_empty()) {
@@ -402,16 +396,12 @@ pub fn render_launchpad(
                     draw_name(scene, lx, right);
                     hit(scene, cell, "composer:select_model", &model.id);
                     if hovered && model.resident_gb.is_some() {
-                        match model.unload_blocked {
-                            None => {
-                                scene.mark_hit_styled(&unload_id);
-                                crate::ui::hit_with_tooltip(scene, slot, "launchpad:evict_model", &model.id, "Unload", None);
-                            }
-                            Some(reason) => {
-                                scene.mark_hit_styled(&blocked_id);
-                                crate::ui::inert_with_tooltip(scene, slot, &blocked_id, "launchpad:evict_blocked", reason);
-                            }
-                        }
+                        let key = match model.unload_blocked {
+                            None => ButtonHit::new("launchpad:evict_model", &model.id),
+                            Some(_) => ButtonHit { id: Some(&blocked_id), ..ButtonHit::new("launchpad:evict_blocked", "") },
+                        };
+                        icon_button(scene, pal, slot, ButtonKind::Ghost.style().compact().disabled(model.unload_blocked.is_some()),
+                            IconId::Unload, key, (model.unload_blocked.unwrap_or("Unload"), None));
                     }
                 }
                 Some(ModelResidency::Loading { percent }) => {
@@ -434,9 +424,9 @@ pub fn render_launchpad(
                     lx += 14.0;
                     let warm_w = 14.0 + measurer.measure_width("Warm", 12.0, false);
                     let warm_rect = Rect::new(rx - warm_w, cy - 11.0, warm_w, 22.0);
-                    scene.stroke_rect(warm_rect, pal.line, 1.0, R_CHIP, false);
+                    button_face(scene, pal, warm_rect, ButtonKind::Secondary.style().compact(),
+                        Some(ButtonHit::new("launchpad:warm_model", &model.id)));
                     scene.text(warm_rect.x + 7.0, cy - 9.0, "Warm", pal.fg2, 12.0, 18.0, false, FontWeight::Regular, false, None);
-                    hit(scene, warm_rect, "launchpad:warm_model", &model.id);
                     draw_name(scene, lx, warm_rect.x);
                     hit(
                         scene,
@@ -892,26 +882,9 @@ fn render_empty_catalog_notice(
         } else {
             visual_rect
         };
-        let hit_id = format!("launchpad:copy_model_path:{full_path}");
-        let hover = scene.motion(&hit_id).hover;
-        if hover > 0.0 {
-            scene.fill_rect(visual_rect, pal.hover.faded(hover), R_CHIP);
-        }
-        scene.mark_hit_styled(&hit_id);
-        scene.icon(
-            IconId::Copy,
-            Rect::new(btn_x, icon_y, icon_sz, icon_sz),
-            pal.fg2,
-            ICON_STROKE,
-        );
-        hit_with_tooltip(
-            scene,
-            hit_rect,
-            "launchpad:copy_model_path",
-            full_path,
-            "Copy path",
-            None,
-        );
+        icon_button(scene, pal, visual_rect, ButtonKind::Ghost.style().compact(), IconId::Copy,
+            ButtonHit { target: Some(hit_rect), ..ButtonHit::new("launchpad:copy_model_path", full_path) },
+            ("Copy path", None));
     }
 
     if let Some(reason) = unreachable_tooltip {

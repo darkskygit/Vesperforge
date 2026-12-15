@@ -1,13 +1,18 @@
 use std::collections::BTreeMap;
 
 pub(crate) mod button;
+pub(crate) mod hit;
 pub(crate) mod keycap;
+pub mod menu;
 pub(crate) mod plates;
 pub(crate) mod text;
+pub(crate) mod toggle;
 
 pub use button::*;
+pub use hit::*;
 pub use keycap::*;
 pub use text::*;
+pub use toggle::*;
 
 use vf_gpui::layout::Rect;
 
@@ -254,6 +259,8 @@ pub(crate) fn assert_overlay_panel_and_hits(
             && r.x + r.w <= surface.x + surface.w + 0.5
             && r.y + r.h <= surface.y + surface.h + 0.5
     };
+    let allowed = |r: &vf_gpui::input::HitRegion| allowed_actions.contains(&r.action.as_str())
+        || (r.action.is_empty() && r.cursor == vf_gpui::input::CursorKind::Default);
     let touch = surface.inset(0.5, 0.5);
     for r in &regions[surface_ix + 1..] {
         let meets = r.rect.x < touch.x + touch.w
@@ -262,7 +269,7 @@ pub(crate) fn assert_overlay_panel_and_hits(
             && touch.y < r.rect.y + r.rect.h;
         if meets {
             assert!(
-                allowed_actions.contains(&r.action.as_str()) && inside(r.rect),
+                allowed(r) && inside(r.rect),
                 "{overlay_action}: {} at {:?} is drawn over the surface",
                 r.action,
                 r.rect
@@ -282,7 +289,7 @@ pub(crate) fn assert_overlay_panel_and_hits(
             let Some((ix, top)) = top else {
                 panic!("{overlay_action}: ({x}, {y}) hits nothing");
             };
-            let owned = ix == surface_ix || (ix > surface_ix && allowed_actions.contains(&top.action.as_str()));
+            let owned = ix == surface_ix || (ix > surface_ix && allowed(top));
             assert!(owned, "{overlay_action}: ({x}, {y}) goes through to {}", top.action);
         }
     }

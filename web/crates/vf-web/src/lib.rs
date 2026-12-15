@@ -18,7 +18,7 @@ pub mod launchpad;
 pub mod lightbox;
 pub mod layout_row;
 pub mod mention_menu;
-pub mod menu;
+pub use ui::menu;
 pub mod palette;
 pub mod pause_card;
 pub mod perm_rules;

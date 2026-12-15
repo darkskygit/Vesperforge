@@ -18,9 +18,9 @@ use vf_harness_proto::rollback::{
 use vf_harness_proto::tree::NodeKind;
 
 use crate::state::ClientState;
-use crate::tokens::RectExt;
+use crate::tokens::{Palette2026, RectExt};
 use crate::ui::{
-    ButtonKind, Keycaps, block_hits, button, button_hover, button_width, focus_ring, format_bytes,
+    ButtonHit, ButtonKind, ButtonStyle, Keycaps, block_hits, button_face, button_width, focus_ring, format_bytes,
     hit, hit_styled, label, mono_label, short_hash,
 };
 
@@ -1038,10 +1038,8 @@ fn render_process_blocked(
     if dialog.plan.running_jobs > 0 {
         let text = if dialog.stopping_jobs { "Stopping…" } else { "Stop them" };
         let stop = Rect::new(rect.x + 20.0, y + 8.0, button_width(ctx.measurer, text, ctx.base, ctx.u), 30.0);
-        button(scene, ctx.theme, ctx.mode, stop, text, ctx.base, ButtonKind::Secondary, false, dialog.stopping_jobs);
-        if !dialog.stopping_jobs {
-            hit_styled(scene, stop, "proc:stop_for_rollback", "", button_hover(ctx.theme, stop, ButtonKind::Secondary));
-        }
+        rollback_button(scene, ctx.mode, stop, text, ctx.base, ctx.u, ButtonKind::Secondary.style().disabled(dialog.stopping_jobs),
+            ButtonHit::new("proc:stop_for_rollback", ""));
     }
     footer_buttons(dialog, rect.right() - 20.0, rect.bottom() - 48.0, now_ms, reduced_motion, ctx, scene);
 }
@@ -1245,26 +1243,6 @@ fn field_row(
     );
 }
 
-fn checkbox(scene: &mut SceneBuilder, ctx: &Ctx<'_>, rect: Rect, checked: bool, disabled: bool) {
-    let outline = if ctx.mode == ThemeMode::Dark {
-        ctx.c("ink").faded(0.6)
-    } else {
-        ctx.c("ink-3")
-    };
-    let a = if disabled { 0.5 } else { 1.0 };
-    if checked {
-        scene.fill_rect(rect, ctx.c("accent").faded(a), 4.0);
-        scene.icon(
-            IconId::Check,
-            rect.inset(2.0, 2.0),
-            ctx.c("on-accent").faded(a),
-            ICON_STROKE,
-        );
-    } else {
-        scene.stroke_rect(rect, outline.faded(a), 1.0, 4.0, false);
-    }
-}
-
 fn radio(scene: &mut SceneBuilder, ctx: &Ctx<'_>, rect: Rect, on: bool) {
     let outline = if ctx.mode == ThemeMode::Dark {
         ctx.c("ink").faded(0.6)
@@ -1278,6 +1256,12 @@ fn radio(scene: &mut SceneBuilder, ctx: &Ctx<'_>, rect: Rect, on: bool) {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn rollback_button(scene: &mut SceneBuilder, mode: ThemeMode, rect: Rect, text: &str, tm: TypeMetrics, u: f32, style: ButtonStyle, hit: ButtonHit<'_>) {
+    let (r, fg) = button_face(scene, &Palette2026::for_mode(mode), rect, style, Some(hit));
+    label(scene, r.x + 2.5 * u, r.y + (r.h - tm.line_height) * 0.5, text, fg, tm, FontWeight::Medium, r.w - 4.0 * u);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn footer_buttons(
     dialog: &RollbackDialog,
     right: f32,
@@ -1287,7 +1271,7 @@ fn footer_buttons(
     ctx: &Ctx<'_>,
     scene: &mut SceneBuilder,
 ) -> Rect {
-    let geom = ctx.theme.geometry();
+    let pal = Palette2026::for_mode(ctx.mode);
     let u = ctx.u;
     let applying = dialog.is_applying();
     let process_blocked = dialog.plan.running_jobs > 0 || dialog.plan.other_session_running_jobs > 0;
@@ -1321,58 +1305,34 @@ fn footer_buttons(
     };
     let cancel_w = button_width(ctx.measurer, cancel_label, ctx.base, u).max(88.0);
     let cancel = Rect::new(approve.x - 2.0 * u - cancel_w, y, cancel_w, 32.0);
-    button(
+    rollback_button(
         scene,
-        ctx.theme,
         ctx.mode,
         cancel,
         cancel_label,
         ctx.base,
-        ButtonKind::Secondary,
-        dialog.focus == RollbackFocus::Cancel,
-        applying,
+        u,
+        ButtonKind::Secondary.style().focused(dialog.focus == RollbackFocus::Cancel).disabled(applying),
+        ButtonHit::new("rollback:cancel", ""),
     );
-    if !applying {
-        hit_styled(scene, cancel, "rollback:cancel", "", button_hover(ctx.theme, cancel, ButtonKind::Secondary));
-    }
     let enabled = if refused {
         true
     } else {
         dialog.can_apply(now_ms)
     };
-    let kind = if refused {
-        ButtonKind::Secondary
-    } else {
-        ButtonKind::Primary
-    };
-    let fill = if refused || process_blocked { "well" } else { "accent-fill" };
-    let fg = if process_blocked {
-        ctx.c("ink-3")
-    } else if refused {
-        ctx.c("ink")
-    } else {
-        ctx.c("on-accent")
-    };
+    let kind = if refused { ButtonKind::Secondary } else { ButtonKind::Reversed };
     let gate = enabled && !applying;
-    scene.fill_rect(
-        approve,
-        ctx.c(fill).faded(if gate || refused || process_blocked { 1.0 } else { 0.45 }),
-        geom.capsule(approve.h),
-    );
-    if kind == ButtonKind::Secondary {
-        scene.stroke_rect(approve, ctx.c("sep"), 1.0, geom.capsule(approve.h), false);
-    }
+    let action = if refused { "rollback:check_again" } else { "rollback:apply" };
+    let style = kind.style().disabled(!gate).focused(dialog.focus == RollbackFocus::Approve);
+    let (approve, fg) = button_face(scene, &pal, approve, style, Some(ButtonHit::new(action, "")));
     if !process_blocked && !armed && !reduced_motion && !applying && !refused {
         let p = (now_ms.saturating_sub(dialog.opened_at_ms) as f32 / ARM_DELAY_MS as f32)
             .clamp(0.0, 1.0);
         scene.fill_rect(
             Rect::new(approve.x, approve.y, approve.w * p, approve.h),
-            ctx.c("accent").faded(0.24),
-            geom.capsule(approve.h),
+            pal.sel,
+            crate::tokens::R_DECK_BTN,
         );
-    }
-    if dialog.focus == RollbackFocus::Approve && !applying {
-        focus_ring(scene, ctx.theme, ctx.mode, approve);
     }
     let mut tx = approve.x + 2.5 * u;
     if applying {
@@ -1381,19 +1341,15 @@ fn footer_buttons(
         } else {
             (now_ms % 1000) as f32 * 0.36
         };
-        scene.spinner(tx + 6.0, approve.y + 16.0, 6.0, fg, phase);
+        scene.spinner(tx + 6.0, approve.y + approve.h * 0.5, 6.0, fg, phase);
         tx += spin_w;
     }
     label(
         scene,
         tx,
-        approve.y + (32.0 - ctx.base.line_height) * 0.5,
+        approve.y + (approve.h - ctx.base.line_height) * 0.5,
         text,
-        fg.faded(if gate || refused || applying {
-            1.0
-        } else {
-            0.65
-        }),
+        fg,
         ctx.base,
         FontWeight::Medium,
         approve.w - hint_w - 4.0 * u - spin_w,
@@ -1402,19 +1358,13 @@ fn footer_buttons(
         label(
             scene,
             approve.x + approve.w - hint_w,
-            approve.y + (32.0 - ctx.xs.line_height) * 0.5,
+            approve.y + (approve.h - ctx.xs.line_height) * 0.5,
             hint.as_str(),
             fg.faded(0.7),
             ctx.xs,
             FontWeight::Regular,
             hint_w,
         );
-    }
-    let approve_hover = button_hover(ctx.theme, approve, kind);
-    if refused {
-        hit_styled(scene, approve, "rollback:check_again", "", approve_hover);
-    } else if gate {
-        hit_styled(scene, approve, "rollback:apply", "", approve_hover);
     }
     if dialog.hint_until_ms.is_some_and(|t| now_ms < t) {
         label(
@@ -1732,9 +1682,10 @@ fn file_row(
         FileRollbackStatus::AlreadyRestored => {}
         FileRollbackStatus::Clean | FileRollbackStatus::NoSavedCopy => {
             let cb = Rect::new(x, row.y + 6.0, 16.0, 16.0);
-            checkbox(
+            crate::ui::checkbox(
                 scene,
-                ctx,
+                ctx.theme,
+                ctx.mode,
                 cb,
                 choice == Some(FileRollbackChoice::RestoreBefore),
                 file.status == FileRollbackStatus::NoSavedCopy,
@@ -2009,18 +1960,16 @@ fn render_drawer(
         64.0,
         24.0,
     );
-    button(
+    rollback_button(
         scene,
-        ctx.theme,
         ctx.mode,
         det,
         "Details",
         ctx.sm,
-        ButtonKind::Ghost,
-        dialog.focus == RollbackFocus::Details,
-        false,
+        ctx.u,
+        ButtonKind::Ghost.style().compact().focused(dialog.focus == RollbackFocus::Details),
+        ButtonHit::new("rollback:toggle_details", ""),
     );
-    hit_styled(scene, det, "rollback:toggle_details", "", button_hover(ctx.theme, det, ButtonKind::Ghost));
     fy += ctx.sm.line_height + u;
     if let Some(line) = refused {
         label(
@@ -2180,18 +2129,16 @@ fn render_compare_pane(
     let mut x = inner.x;
     if narrow {
         let back = Rect::new(x, y, 56.0, 24.0);
-        button(
+        rollback_button(
             scene,
-            ctx.theme,
             ctx.mode,
             back,
             "Back",
             ctx.sm,
-            ButtonKind::Ghost,
-            false,
-            false,
+            ctx.u,
+            ButtonKind::Ghost.style().compact(),
+            ButtonHit::new("rollback:back", ""),
         );
-        hit_styled(scene, back, "rollback:back", "", button_hover(ctx.theme, back, ButtonKind::Ghost));
         x += 64.0;
     }
     let kind = dialog.conflict_text(&file);
@@ -2987,18 +2934,16 @@ pub fn render_record_card(
 
     if let Some(w) = layout.undo_width {
         let r = Rect::new(body_x, y, w, 24.0);
-        button(
+        rollback_button(
             scene,
-            theme,
             mode,
             r,
             RECORD_UNDO,
             sm,
-            ButtonKind::Secondary,
-            false,
-            false,
+            u,
+            ButtonKind::Secondary.style().compact(),
+            ButtonHit::new("rollback:undo", node_id.to_string()),
         );
-        hit_styled(scene, r, "rollback:undo", node_id.to_string(), button_hover(theme, r, ButtonKind::Secondary));
     }
     if let Some(w) = layout.save_width {
         let (x, y) = if layout.wrap_actions {
@@ -3010,18 +2955,16 @@ pub fn render_record_card(
             )
         };
         let r = Rect::new(x, y, w, 24.0);
-        button(
+        rollback_button(
             scene,
-            theme,
             mode,
             r,
             RECORD_SAVE,
             sm,
-            ButtonKind::Ghost,
-            false,
-            false,
+            u,
+            ButtonKind::Ghost.style().compact(),
+            ButtonHit::new("rollback:save_menu", node_id.to_string()),
         );
-        hit_styled(scene, r, "rollback:save_menu", node_id.to_string(), button_hover(theme, r, ButtonKind::Ghost));
     }
     y += layout.actions_height();
     if save_open {

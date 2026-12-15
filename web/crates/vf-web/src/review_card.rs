@@ -5,15 +5,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
+use vf_gpui::scene::{FontWeight, IconId, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 use vf_harness_proto::review::{
     ReviewFinding, ReviewFindingStatus, ReviewSeverity, ReviewStatus, ReviewView,
 };
 
 use crate::inspector::ChangedFileSummary;
-use crate::tokens::{M_ENTER, M_EXIT, Palette2026, R_CARD, R_CHIP, RectExt, TypeRole};
-use crate::ui::{hit, hit_with_tooltip, inert_with_tooltip};
+use crate::tokens::{M_ENTER, M_EXIT, Palette2026, R_CARD, RectExt, TypeRole};
+use crate::ui::{ButtonHit, ButtonIcon, ButtonKind, button_face, icon_button};
+use crate::ui::{hit, inert_with_tooltip};
 
 /// Text lines a finding card shows before `+N lines`, on a wide and a narrow drawer.
 const CARD_LINES: usize = 6;
@@ -265,23 +266,13 @@ pub fn draw_review_key(
     now_ms: u64,
     reduced_motion: bool,
 ) {
-    let icon_r = Rect::new(rect.x + 6.0, rect.y + 6.0, 16.0, 16.0);
-    let hover_bg = |scene: &mut SceneBuilder, id: &str| {
-        let motion = scene.motion(id);
-        if motion.hover > 0.0 {
-            scene.fill_rect(rect, pal.hover.faded(motion.hover), R_CHIP);
-        }
-        scene.mark_hit_styled(id);
-    };
     match key {
         ReviewKey::Hidden => {}
         ReviewKey::Running => {
             let over = hovered == Some("review:cancel") || scene.motion("review:cancel").hover > 0.0;
-            if can_cancel {
-                hover_bg(scene, "review:cancel");
-            }
             if can_cancel && over {
-                scene.icon(IconId::Stop, icon_r, pal.fg2, ICON_STROKE);
+                icon_button(scene, pal, rect, ButtonKind::Ghost.style(), IconId::Stop,
+                    ButtonHit::new("review:cancel", ""), ("Stop review", None));
             } else {
                 let phase = if reduced_motion {
                     0.0
@@ -289,27 +280,31 @@ pub fn draw_review_key(
                     ((now_ms as f32 / 900.0) * 360.0) % 360.0
                 };
                 scene.spinner(rect.x + 14.0, rect.y + 14.0, 5.5, pal.accent, phase);
-            }
-            if can_cancel {
-                hit_with_tooltip(scene, rect, "review:cancel", "", "Stop review", None);
-            } else {
-                inert_with_tooltip(scene, rect, "review:starting", "review:starting", "Review changes");
+                if can_cancel {
+                    button_face(scene, pal, rect, ButtonKind::Ghost.style(),
+                        Some(ButtonHit::new("review:cancel", "").tip("Stop review", None)));
+                } else {
+                    inert_with_tooltip(scene, rect, "review:starting", "review:starting", "Review changes");
+                }
             }
         }
         ReviewKey::Busy => {
-            scene.icon(IconId::CheckCircle, icon_r, pal.fg2.faded(0.4), ICON_STROKE);
-            inert_with_tooltip(scene, rect, "review:busy", "review:busy", "Running");
+            icon_button(scene, pal, rect, ButtonKind::Ghost.style().disabled(true), IconId::CheckCircle,
+                ButtonHit::new("review:busy", ""), ("Running", None));
         }
         ReviewKey::Ready | ReviewKey::Clean | ReviewKey::Partial => {
-            hover_bg(scene, "review:start");
-            let color = if key == ReviewKey::Clean { pal.green } else { pal.fg2 };
-            scene.icon(IconId::CheckCircle, icon_r, color, ICON_STROKE);
             let label = if key == ReviewKey::Partial {
                 "Review covered part of the diff"
             } else {
                 "Review changes"
             };
-            hit_with_tooltip(scene, rect, "review:start", "", label, Some("r"));
+            let icon = if key == ReviewKey::Clean {
+                ButtonIcon::Success(IconId::CheckCircle)
+            } else {
+                IconId::CheckCircle.into()
+            };
+            icon_button(scene, pal, rect, ButtonKind::Ghost.style(), icon,
+                ButtonHit::new("review:start", ""), (label, Some("r")));
         }
     }
 }
@@ -482,17 +477,12 @@ pub fn draw_card(
         let by = rect.y + layout.h - 4.0 - 24.0;
         let dismiss = Rect::new(rect.right() - 8.0 - 24.0, by, 24.0, 24.0);
         let steer = Rect::new(dismiss.x - 4.0 - 24.0, by, 24.0, 24.0);
-        for (r, icon, action, id, label, keycap) in [
-            (steer, IconId::ArrowUp, "review:steer", &steer_id, "Steer", "↵"),
-            (dismiss, IconId::X, "review:dismiss", &dismiss_id, "Dismiss", "⌫"),
+        for (r, icon, action, label, keycap) in [
+            (steer, IconId::ArrowUp, "review:steer", "Steer", "↵"),
+            (dismiss, IconId::X, "review:dismiss", "Dismiss", "⌫"),
         ] {
-            let motion = scene.motion(id);
-            if motion.hover > 0.0 {
-                scene.fill_rect(r, pal.hover.faded(motion.hover), R_CHIP);
-            }
-            scene.mark_hit_styled(id);
-            scene.icon(icon, Rect::new(r.x + 5.0, r.y + 5.0, 14.0, 14.0), pal.fg2, ICON_STROKE);
-            hit_with_tooltip(scene, r, action, finding.id.clone(), label, Some(keycap));
+            icon_button(scene, pal, r, ButtonKind::Ghost.style().compact(), icon,
+                ButtonHit::new(action, &finding.id), (label, Some(keycap)));
         }
     }
     scene.pop_clip();

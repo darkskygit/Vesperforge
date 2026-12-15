@@ -5,7 +5,8 @@ use vf_gpui::text::TextMeasurer;
 use crate::deck::DeckMenu;
 use crate::launchpad::{ModelResidency, draw_half_dot};
 use crate::tokens::{Palette2026, R_CHIP, RectExt, TypeRole, truncate_end};
-use crate::ui::{block_hits, hit, hit_with_tooltip};
+use crate::ui::{ButtonHit, ButtonKind, icon_button};
+use crate::ui::{block_hits, hit};
 
 /// The model menu: catalog models with their residency, the selected model's efforts and the
 /// server's wired memory.
@@ -188,21 +189,12 @@ pub(crate) fn render_model_menu(
                 ModelSlot::Unload { blocked } => blocked,
                 ModelSlot::Preload => None,
             };
-            let alpha = if blocked.is_some() { 0.4 } else { 1.0 };
-            if slot_hover > 0.0 && blocked.is_none() {
-                scene.fill_rect(slot_r, pal.sel.faded(slot_hover), 5.0);
-            }
-            scene.icon(slot_icon, Rect::new(slot_r.x + 4.0, slot_r.y + 4.0, 14.0, 14.0), pal.fg2.faded(alpha), ICON_STROKE);
-            match blocked {
-                None => {
-                    scene.mark_hit_styled(&slot_id);
-                    hit_with_tooltip(scene, slot_r, slot_action, row.id.clone(), slot_label, None);
-                }
-                Some(reason) => {
-                    scene.mark_hit_styled(&blocked_id);
-                    crate::ui::inert_with_tooltip(scene, slot_r, &blocked_id, "composer:evict_blocked", reason);
-                }
-            }
+            let key = match blocked {
+                None => ButtonHit::new(slot_action, &row.id),
+                Some(_) => ButtonHit { id: Some(&blocked_id), ..ButtonHit::new("composer:evict_blocked", "") },
+            };
+            icon_button(scene, pal, slot_r, ButtonKind::Ghost.style().compact().disabled(blocked.is_some()),
+                slot_icon, key, (blocked.unwrap_or(slot_label), None));
         }
         y += MODEL_ROW_H;
     }
@@ -428,16 +420,8 @@ fn draw_context_popover(
         px += pw + 6.0;
     }
     let hr = Rect::new(pop.right() - 12.0 - 22.0, py, 22.0, 22.0);
-    let hover = scene.motion("composer:handoff_now").hover;
-    if hover > 0.0 && !ctx.running {
-        scene.fill_rect(hr, pal.hover.faded(hover), R_CHIP);
-    }
-    let alpha = if ctx.running { 0.4 } else { 1.0 };
-    scene.icon(IconId::Handoff, Rect::new(hr.x + 4.0, hr.y + 4.0, 14.0, 14.0), pal.fg2.faded(alpha), ICON_STROKE);
-    if !ctx.running {
-        scene.mark_hit_styled("composer:handoff_now");
-        hit_with_tooltip(scene, hr, "composer:handoff_now", "", "Hand off now", None);
-    }
+    icon_button(scene, pal, hr, ButtonKind::Ghost.style().compact().disabled(ctx.running), IconId::Handoff,
+        ButtonHit::new("composer:handoff_now", ""), ("Hand off now", None));
 
     if let Some(line) = ctx.cache {
         draw_cache_line(scene, pal, measurer, pop, line);

@@ -7,7 +7,7 @@ use vf_harness_proto::tree::NodeKind;
 
 use crate::app::VfWebApp;
 use crate::bridge::tree;
-use crate::menu::{draw_segmented, draw_switch, segmented_width, SWITCH_W};
+use crate::ui::{SWITCH_W, segmented, segmented_width, switch};
 use crate::tokens::{NARROW_BREAKPOINT, PALETTE_TOP, Palette2026, R_DECK, RectExt, truncate_end};
 use crate::ui::{Keycaps, block_hits, format_clock, hit, hit_styled, hit_with_tooltip};
 
@@ -113,7 +113,7 @@ pub(crate) fn render(
     let tabs_w = segmented_width(&measurer, &tabs.map(|(label, _)| label));
     let tabs_right = if stacked { x + 12.0 + tabs_w } else { close.x - 10.0 };
     let first_tab = scene.hit_count();
-    draw_segmented(scene, pal, app.mode, &measurer, tabs_right, top + if stacked { 66.0 } else { 24.0 },
+    segmented(scene, pal, app.mode, &measurer, tabs_right, top + if stacked { 66.0 } else { 24.0 },
         &tabs, panel.filter, panel.filter as f32, "nav:filter");
     if narrow {
         scene.retain_hits_from(first_tab, |hit| { hit.rect.y = top + 44.0; hit.rect.h = 44.0; true });
@@ -321,7 +321,7 @@ pub(crate) fn render(
 #[allow(clippy::too_many_arguments)]
 fn toggle(scene: &mut SceneBuilder, pal: &Palette2026, mode: ThemeMode, r: Rect, action: &str, label: &str, on: bool, conflict: bool, alpha: f32) {
     let cy = r.y + r.h * 0.5;
-    draw_switch(scene, pal, mode, r.x + SWITCH_W, cy, if on { 1.0 } else { 0.0 });
+    switch(scene, pal, mode, r.x + SWITCH_W, cy, if on { 1.0 } else { 0.0 });
     if alpha < 1.0 {
         scene.fill_rect(Rect::new(r.x, cy - 8.0, SWITCH_W, 16.0), pal.bg1.faded(1.0 - alpha), 8.0);
     }
