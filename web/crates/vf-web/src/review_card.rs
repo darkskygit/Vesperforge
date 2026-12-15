@@ -330,7 +330,7 @@ pub fn draw_file_count(
     let tx = rx - nw;
     scene.text(tx, cy - tm.line_height * 0.5, &n, pal.fg2, tm.size, tm.line_height, true, FontWeight::Regular, false, None);
     let dot_cx = tx - 4.0 - 3.0;
-    scene.fill_rect(Rect::new(dot_cx - 3.0, cy - 3.0, 6.0, 6.0), color, 3.0);
+    scene.fill_rect(Rect::new(dot_cx - 3.0, cy - 3.0, 6.0, 6.0), color, crate::tokens::capsule_radius(6.0));
     dot_cx - 3.0 - 10.0
 }
 
@@ -352,9 +352,9 @@ pub fn draw_gutter_dot(
     let cy = row_y + row_h * 0.5;
     let dot = Rect::new(gutter_x + 3.0, cy - 3.0, 6.0, 6.0);
     if steered {
-        scene.stroke_rect(dot, color, 1.0, 3.0, false);
+        scene.stroke_rect(dot, color, 1.0, crate::tokens::capsule_radius(6.0), false);
     } else {
-        scene.fill_rect(dot, color, 3.0);
+        scene.fill_rect(dot, color, crate::tokens::capsule_radius(6.0));
     }
     let ids: Vec<&str> = findings.iter().map(|f| f.id.as_str()).collect();
     hit(scene, Rect::new(gutter_x, row_y, 14.0, row_h), "review:toggle", ids.join(","));

@@ -13,7 +13,6 @@ pub const TOOLTIP_GAP_PX: f32 = 8.0;
 pub const TOOLTIP_MAX_W: f32 = 240.0;
 pub const TOOLTIP_PAD_X: f32 = 8.0;
 pub const TOOLTIP_PAD_Y: f32 = 4.0;
-const KEYCAP_RADIUS: f32 = 4.0;
 const KEYCAP_PAD_X: f32 = 4.0;
 const KEYCAP_GAP: f32 = 6.0;
 
@@ -314,20 +313,7 @@ pub(crate) fn render_tooltip(
         let badge_w = kbd_text_w + KEYCAP_PAD_X * 2.0;
         let badge_x = box_rect.right() - TOOLTIP_PAD_X - badge_w;
         let badge_rect = Rect::new(badge_x, box_rect.y + 3.0, badge_w, box_rect.h - 6.0);
-        scene.fill_rect(badge_rect, pal.well, KEYCAP_RADIUS);
-        scene.stroke_rect(badge_rect, pal.line, 1.0, KEYCAP_RADIUS, false);
-        scene.text(
-            badge_rect.x + KEYCAP_PAD_X,
-            text_y,
-            kbd,
-            pal.fg2,
-            kbd_tm.size,
-            kbd_tm.line_height,
-            true,
-            FontWeight::Regular,
-            false,
-            None,
-        );
+        crate::ui::keycap(scene, pal, badge_rect, kbd, crate::ui::KeycapStyle::Tooltip);
     }
 
     if pushed_layer {

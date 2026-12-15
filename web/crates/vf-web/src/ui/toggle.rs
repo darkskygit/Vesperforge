@@ -143,3 +143,22 @@ pub fn checkbox(scene: &mut SceneBuilder, theme: &ThemeTokenStore, mode: ThemeMo
         scene.stroke_rect(rect, outline.faded(a), 1.0, R_CHIP - 2.0, false);
     }
 }
+
+pub(crate) fn radio(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, checked: bool) {
+    scene.stroke_rect(rect, pal.fg3, 1.0, rect.w * 0.5, false);
+    if checked {
+        let center = rect.inset(4.0, 4.0);
+        scene.fill_rect(center, pal.accent, center.w * 0.5);
+    }
+}
+
+pub(crate) fn option_checkbox(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, checked: bool) {
+    let radius = R_CHIP - 3.0;
+    if checked {
+        scene.fill_rect(rect, pal.accent_bg, radius);
+        scene.icon(IconId::Check, Rect::new(rect.x + 2.0, rect.y + 2.0, rect.w - 4.0, rect.h - 4.0),
+            Color::rgb(255, 255, 255), ICON_STROKE);
+    } else {
+        scene.stroke_rect(rect, pal.line2, 1.0, radius, false);
+    }
+}

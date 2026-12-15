@@ -86,7 +86,6 @@ impl ContextPopover {
     }
 }
 
-const MODEL_ROW_H: f32 = 30.0;
 const MODEL_SLOT_W: f32 = 26.0;
 
 /// Renders the model menu above `anchor`.
@@ -128,11 +127,12 @@ pub(crate) fn render_model_menu(
     let footer_w = footer.as_deref().map_or(0.0, |f| 8.0 + 36.0 + 8.0 + measurer.measure_width(f, mono_tm.size, true) + 8.0);
     let w = (44.0 + widest_name + 12.0 + right_cols + 8.0).max(footer_w + 8.0).clamp(180.0, 360.0);
     let n = menu.rows.len() + menu.efforts.len() + usize::from(footer.is_some());
-    let h = 8.0 + MODEL_ROW_H * n.max(1) as f32;
+    let row_h = crate::menu::menu_row_height(scene.viewport_width() < crate::tokens::NARROW_BREAKPOINT);
+    let h = 8.0 + row_h * n.max(1) as f32;
     // The menu stays inside the window, so on a phone it shifts left of its chip.
     let w = w.min(scene.viewport_width() - 16.0);
     let x = anchor.x.min(scene.viewport_width() - 8.0 - w).max(8.0);
-    let visible_h = h.min((anchor.y - 14.0).max(MODEL_ROW_H));
+    let visible_h = h.min((anchor.y - 14.0).max(row_h));
     let r = Rect::new(x, anchor.y - visible_h - 6.0, w, visible_h);
     let max_scroll = h - visible_h;
     float(scene, pal, r, FloatKind::Menu, FloatDepth::Base, plates);
@@ -141,8 +141,8 @@ pub(crate) fn render_model_menu(
     if max_scroll > 0.0 { scene.push_clip(r); }
     let mut y = r.y + 4.0 - scroll.clamp(0.0, max_scroll);
     for row in &menu.rows {
-        let rr = Rect::new(r.x + 4.0, y, r.w - 8.0, MODEL_ROW_H);
-        let cy = rr.y + MODEL_ROW_H * 0.5;
+        let rr = Rect::new(r.x + 4.0, y, r.w - 8.0, row_h);
+        let cy = rr.y + row_h * 0.5;
         let row_id = format!("composer:select_model:{}", row.id);
         let slot_r = Rect::new(rr.right() - 4.0 - 22.0, cy - 11.0, 22.0, 22.0);
         let (slot_action, slot_icon, slot_label) = match row.slot {
@@ -154,18 +154,15 @@ pub(crate) fn render_model_menu(
         let blocked_id = format!("composer:evict_blocked:{}", row.id);
         let slot_hover = scene.motion(&slot_id).hover.max(scene.motion(&blocked_id).hover);
         let hover = row_hover.max(slot_hover);
-        if hover > 0.0 {
-            scene.fill_rect(rr, pal.hover.faded(hover), 6.0);
-        }
-        scene.mark_hit_styled(&row_id);
+        crate::menu::menu_row(scene, pal, rr, &row_id, false, hover);
         if row.checked {
             scene.icon(IconId::Check, Rect::new(rr.x + 8.0, cy - 7.0, 14.0, 14.0), pal.fg1, ICON_STROKE);
         }
         let dot_cx = rr.x + 30.0 + 3.5;
         match &row.residency {
-            Some(ModelResidency::Hot { .. }) => scene.fill_rect(Rect::new(rr.x + 30.0, cy - 3.5, 7.0, 7.0), pal.green, 3.5),
+            Some(ModelResidency::Hot { .. }) => scene.fill_rect(Rect::new(rr.x + 30.0, cy - 3.5, 7.0, 7.0), pal.green, crate::tokens::capsule_radius(7.0)),
             Some(ModelResidency::Loading { .. }) => draw_half_dot(scene, dot_cx, cy, 3.5, pal.accent),
-            Some(ModelResidency::Cold) => scene.stroke_rect(Rect::new(rr.x + 30.0, cy - 3.5, 7.0, 7.0), pal.fg3, 1.3, 3.5, false),
+            Some(ModelResidency::Cold) => scene.stroke_rect(Rect::new(rr.x + 30.0, cy - 3.5, 7.0, 7.0), pal.fg3, 1.3, crate::tokens::capsule_radius(7.0), false),
             None => {}
         }
         let name_x = rr.x + 44.0;
@@ -198,35 +195,27 @@ pub(crate) fn render_model_menu(
             icon_button(scene, pal, slot_r, ButtonKind::Ghost.style().compact().disabled(blocked.is_some()),
                 slot_icon, key, (blocked.unwrap_or(slot_label), None));
         }
-        y += MODEL_ROW_H;
+        y += row_h;
     }
     for (effort, chosen) in &menu.efforts {
-        let rr = Rect::new(r.x + 4.0, y, r.w - 8.0, MODEL_ROW_H);
-        let cy = rr.y + MODEL_ROW_H * 0.5;
+        let rr = Rect::new(r.x + 4.0, y, r.w - 8.0, row_h);
+        let cy = rr.y + row_h * 0.5;
         let id = format!("composer:select_effort:{effort}");
-        let hover = scene.motion(&id).hover;
-        if hover > 0.0 {
-            scene.fill_rect(rr, pal.hover.faded(hover), 6.0);
-        }
-        scene.mark_hit_styled(&id);
+        crate::menu::menu_row_hover(scene, pal, rr, &id);
         if *chosen {
             scene.icon(IconId::Check, Rect::new(rr.x + 8.0, cy - 7.0, 14.0, 14.0), pal.fg1, ICON_STROKE);
         }
         scene.text(rr.x + 44.0, cy - ui_tm.line_height * 0.5, effort, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
         hit(scene, rr, "composer:select_effort", effort.clone());
-        y += MODEL_ROW_H;
+        y += row_h;
     }
     if let (Some(text), Some((used, limit))) = (footer, menu.wired) {
-        let rr = Rect::new(r.x + 4.0, y, r.w - 8.0, MODEL_ROW_H);
-        let cy = rr.y + MODEL_ROW_H * 0.5;
+        let rr = Rect::new(r.x + 4.0, y, r.w - 8.0, row_h);
+        let cy = rr.y + row_h * 0.5;
         scene.fill_rect(Rect::new(rr.x + 8.0, rr.y, rr.w - 16.0, 1.0), pal.line, 0.0);
         let bar = Rect::new(rr.x + 8.0, cy - 2.0, 36.0, 4.0);
-        scene.fill_rect(bar, pal.line2, 2.0);
         let frac = (used as f32 / limit.max(1) as f32).clamp(0.0, 1.0);
-        if frac > 0.0 {
-            scene.fill_rect(Rect::new(bar.x, bar.y, (bar.w * frac).max(2.0), 4.0), pal.fg2, 2.0);
-        }
-        scene.text(bar.right() + 8.0, cy - mono_tm.line_height * 0.5, &text, pal.fg3, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, false, None);
+        crate::ui::input::number_field(scene, pal, bar, frac, &text);
     }
     if max_scroll > 0.0 { scene.pop_clip(); }
     (r, max_scroll)
@@ -244,7 +233,7 @@ pub(crate) fn render_deck_menu(
     let ui_tm = TypeRole::Ui.metrics();
     let meta_tm = TypeRole::Meta.metrics();
     // A narrow screen is a touch screen, so each row is a finger tall.
-    let row_h = if scene.viewport_width() < crate::tokens::NARROW_BREAKPOINT { 44.0 } else { 30.0 };
+    let row_h = crate::menu::menu_row_height(scene.viewport_width() < crate::tokens::NARROW_BREAKPOINT);
     let widest = menu
         .items
         .iter()
@@ -281,11 +270,7 @@ pub(crate) fn render_deck_menu(
         let cy = row.y + row_h * 0.5;
         if let Some((action, payload)) = &item.action {
             let id = if payload.is_empty() { action.clone() } else { format!("{action}:{payload}") };
-            let motion = scene.motion(&id);
-            if motion.hover > 0.0 {
-                scene.fill_rect(row, pal.hover.faded(motion.hover), 6.0);
-            }
-            scene.mark_hit_styled(&id);
+            crate::menu::menu_row_hover(scene, pal, row, &id);
         } else if i > 0 && !item.disabled {
             // A read-only fact sits under a rule, apart from the choices above it.
             scene.fill_rect(Rect::new(row.x + 8.0, row.y, row.w - 16.0, 1.0), pal.line, 0.0);
@@ -382,17 +367,17 @@ fn draw_context_popover(
 
     // The cached prefix is the darker part of the fill.
     let bar = Rect::new(pop.x + 12.0, pop.y + 34.5, pop.w - 24.0, 6.0);
-    scene.fill_rect(bar, pal.line2, 3.0);
+    scene.fill_rect(bar, pal.line2, crate::tokens::capsule_radius(6.0));
     if ctx.fraction > 0.001 {
         let fill_w = (bar.w * ctx.fraction.clamp(0.0, 1.0)).max(3.0);
-        scene.fill_rect(Rect::new(bar.x, bar.y, fill_w, 6.0), pal.fg2.faded(0.45), 3.0);
+        scene.fill_rect(Rect::new(bar.x, bar.y, fill_w, 6.0), pal.fg2.faded(0.45), crate::tokens::capsule_radius(6.0));
         let cached = ctx.cached_fraction.unwrap_or(0.0).clamp(0.0, ctx.fraction);
         if cached > 0.001 {
-            scene.fill_rect(Rect::new(bar.x, bar.y, (bar.w * cached).max(3.0), 6.0), pal.fg2, 3.0);
+            scene.fill_rect(Rect::new(bar.x, bar.y, (bar.w * cached).max(3.0), 6.0), pal.fg2, crate::tokens::capsule_radius(6.0));
         }
     }
     let tick_x = bar.x + bar.w * ctx.handoff_fraction.clamp(0.1, 0.95);
-    scene.fill_rect(Rect::new(tick_x, bar.y - 3.0, 1.5, 12.0), pal.fg1, 0.5);
+    scene.fill_rect(Rect::new(tick_x, bar.y - 3.0, 1.5, 12.0), pal.fg1, crate::tokens::MARKER_RADIUS);
 
     let py = pop.y + 50.5;
     let mut px = pop.x + 12.0;
@@ -448,7 +433,7 @@ fn draw_cache_line(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn T
         CacheLine::Off => (pal.line2, "off".to_owned(), pal.fg3, None, "The engine runs without --context-cache"),
     };
     let mut kx = pop.x + 12.0;
-    scene.fill_rect(Rect::new(kx, ky + (label_tm.line_height - 6.0) * 0.5, 6.0, 6.0), swatch, 1.5);
+    scene.fill_rect(Rect::new(kx, ky + (label_tm.line_height - 6.0) * 0.5, 6.0, 6.0), swatch, crate::tokens::R_CHIP * 0.25);
     kx += 6.0 + 6.0;
     scene.text(kx, ky, "Cached", pal.fg3, label_tm.size, label_tm.line_height, false, FontWeight::Regular, false, None);
     kx += measurer.measure_width("Cached", label_tm.size, false) + 5.0;

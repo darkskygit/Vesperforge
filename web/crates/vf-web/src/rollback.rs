@@ -1213,51 +1213,6 @@ fn title_row(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn field_row(
-    scene: &mut SceneBuilder,
-    ctx: &Ctx<'_>,
-    x: f32,
-    y: f32,
-    w: f32,
-    name: &str,
-    value: &str,
-    color: Color,
-) {
-    label(
-        scene,
-        x,
-        y + 3.0,
-        name,
-        ctx.c("ink-3"),
-        ctx.sm,
-        FontWeight::Regular,
-        96.0,
-    );
-    mono_label(
-        scene,
-        x + 96.0,
-        y + 3.0,
-        truncate_middle(value, 72),
-        color,
-        ctx.sm,
-        FontWeight::Regular,
-        (w - 96.0).max(0.0),
-    );
-}
-
-fn radio(scene: &mut SceneBuilder, ctx: &Ctx<'_>, rect: Rect, on: bool) {
-    let outline = if ctx.mode == ThemeMode::Dark {
-        ctx.c("ink").faded(0.6)
-    } else {
-        ctx.c("ink-3")
-    };
-    scene.stroke_rect(rect, outline, 1.0, rect.w * 0.5, false);
-    if on {
-        scene.fill_rect(rect.inset(4.0, 4.0), ctx.c("accent"), rect.w * 0.5);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 fn rollback_button(scene: &mut SceneBuilder, mode: ThemeMode, rect: Rect, text: &str, tm: TypeMetrics, u: f32, style: ButtonStyle, hit: ButtonHit<'_>) {
     let (r, fg) = button_face(scene, &Palette2026::for_mode(mode), rect, style, Some(hit));
     label(scene, r.x + 2.5 * u, r.y + (r.h - tm.line_height) * 0.5, text, fg, tm, FontWeight::Medium, r.w - 4.0 * u);
@@ -1414,6 +1369,14 @@ fn render_small(
     let w = 560.0_f32.min((viewport_w - 32.0).max(260.0));
     let inner = (w - 2.0 * pad).max(120.0);
     let sentences = what_happens(&dialog.plan, &dialog.choices, false);
+    let confirmation_lines: Vec<_> = sentences.iter()
+        .flat_map(|sentence| ctx.measurer.wrap_lines(sentence, inner, ctx.sm.size, false))
+        .collect();
+    let restore = restore_counts_text(dialog);
+    let fields = [("Range", dialog.range_summary.clone()), ("Restore", restore), ("Conflicts", "none".to_owned())];
+    let field_height = 24.0 + u;
+    let stacked = fields.iter().any(|(_, value)| crate::ui::row::field_row_stacks(ctx.measurer, inner, value));
+    let fields_height = fields.len() as f32 * (field_height + if stacked { TypeRole::Ui.metrics().line_height } else { 0.0 });
     let rows = dialog.row_order();
     let already = dialog
         .plan
@@ -1422,8 +1385,7 @@ fn render_small(
         .filter(|f| f.status == FileRollbackStatus::AlreadyRestored)
         .count();
     let untracked = untracked_warning(&dialog.plan);
-    let field_rows = 3;
-    let mut content_h = ctx.base.line_height + 3.0 * u + field_rows as f32 * (24.0 + u) + 2.0 * u;
+    let mut content_h = ctx.base.line_height + 3.0 * u + fields_height + 2.0 * u;
     content_h += rows.len() as f32 * ROW_H;
     if untracked.is_some() {
         content_h += u + ctx.sm.line_height.max(14.0);
@@ -1434,7 +1396,7 @@ fn render_small(
     if already > 0 {
         content_h += ROW_H;
     }
-    content_h += 3.0 * u + ctx.sm.line_height + sentences.len() as f32 * ctx.sm.line_height;
+    content_h += 3.0 * u + ctx.sm.line_height + confirmation_lines.len() as f32 * ctx.sm.line_height;
     let title_h = ctx.title.line_height + 3.0 * u;
     let refused = refused_line(dialog);
     let err_h = if refused.is_some() {
@@ -1489,22 +1451,10 @@ fn render_small(
         inner,
     );
     y += ctx.base.line_height + 3.0 * u;
-    let fg = ctx.c("ink");
-    field_row(scene, ctx, x, y, inner, "Range", &dialog.range_summary, fg);
-    y += 24.0 + u;
-    field_row(
-        scene,
-        ctx,
-        x,
-        y,
-        inner,
-        "Restore",
-        &restore_counts_text(dialog),
-        fg,
-    );
-    y += 24.0 + u;
-    field_row(scene, ctx, x, y, inner, "Conflicts", "none", fg);
-    y += 24.0 + u;
+    let pal = Palette2026::for_mode(ctx.mode);
+    for (name, value) in &fields {
+        y += crate::ui::row::field_row(scene, &pal, ctx.measurer, Rect::new(x, y, inner, field_height), name, value, stacked);
+    }
     y += 2.0 * u;
     dialog.view_h = body.h;
     dialog.row_tops.clear();
@@ -1588,12 +1538,12 @@ fn render_small(
         inner,
     );
     y += ctx.sm.line_height;
-    for s in &sentences {
+    for s in confirmation_lines {
         label(
             scene,
             x,
             y,
-            s.clone(),
+            s,
             ctx.c("ink"),
             ctx.sm,
             FontWeight::Regular,
@@ -1859,9 +1809,15 @@ fn render_drawer(
         );
     }
     let header_h = pad + ctx.title.line_height + u + ctx.base.line_height + 2.0 * u;
-    let sentences = what_happens(&dialog.plan, &dialog.choices, true);
+    let details = if dialog.details_open {
+        what_happens(&dialog.plan, &dialog.choices, true).iter()
+            .flat_map(|sentence| ctx.measurer.wrap_lines(sentence, inner, ctx.sm.size, false))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let details_h = if dialog.details_open {
-        sentences.len() as f32 * ctx.sm.line_height + 2.0 * u
+        details.len() as f32 * ctx.sm.line_height + 2.0 * u
     } else {
         0.0
     };
@@ -1914,12 +1870,12 @@ fn render_drawer(
 
     let mut fy = body.y + body.h + 2.0 * u;
     if dialog.details_open {
-        for s in &sentences {
+        for s in details {
             label(
                 scene,
                 rect.x + pad,
                 fy,
-                s.clone(),
+                s,
                 ctx.c("ink"),
                 ctx.sm,
                 FontWeight::Regular,
@@ -2285,9 +2241,9 @@ fn render_compare_pane(
         ];
         for (choice, name, what, extra) in options {
             let row = Rect::new(inner.x, ry, inner.w, ROW_H);
-            radio(
+            crate::ui::radio(
                 scene,
-                ctx,
+                &Palette2026::for_mode(ctx.mode),
                 Rect::new(row.x, row.y + 6.0, 16.0, 16.0),
                 current == Some(choice),
             );
@@ -3097,6 +3053,30 @@ mod tests {
             Some(false)
         );
         assert_eq!(d.file("src/net.rs").map(text_compare_allowed), Some(true));
+    }
+
+    #[test]
+    fn narrow_confirmation_wraps_the_conversation_explanation() {
+        let mut plan = sample_plan();
+        plan.files.retain(|file| file.status == FileRollbackStatus::Clean);
+        plan.untracked.clear();
+        let mut dialog = open(plan);
+        let theme = ThemeTokenStore::from_embedded();
+        let measure = vf_gpui::text::CachedTextMeasurer::new();
+        let mut scene = SceneBuilder::new(390.0, 844.0, 2.0);
+        render_rollback(&mut dialog, 1, 390.0, 844.0, 2000, true, &theme,
+            ThemeMode::Light, &measure, Keycaps::default(), &mut scene,
+            &mut crate::ui::surface::Plates::default());
+        let frame = scene.finish();
+        let lines: Vec<_> = frame.commands.iter().filter_map(|cmd| match cmd {
+            vf_gpui::scene::DrawCommand::Text { text, y, .. } => Some((text.as_str(), *y)),
+            _ => None,
+        }).collect();
+        let first = lines.iter().position(|(text, _)| text.starts_with("The conversation stays.")).unwrap();
+        let last = lines.iter().position(|(text, _)| text.ends_with("rolled back.")).unwrap();
+        assert!(last > first && lines[last].1 > lines[first].1);
+        assert_eq!(lines[first..=last].iter().map(|(text, _)| *text).collect::<Vec<_>>().join(" "),
+            "The conversation stays. The 6 steps are marked Files rolled back.");
     }
 
     #[test]

@@ -981,8 +981,12 @@ pub fn render_workbench_frame(
         app.fold.split_menu_deck_top = btw_layout.map_or(deck_rect.y, |l| l.rect.y);
         app.locate_before_stream();
         let anchoring = !demo_active && !app.transcript_scroll.follow_tail;
-        let align_moving_tail = !demo_active && app.transcript_scroll.follow_tail
-            && (app.pulse_progress.is_animating() || app.launchpad_deck_y.is_animating());
+        #[cfg(feature = "visual-fixture")]
+        let split_at_tail = app.demo.state_name == "approval-split-menu-bottom";
+        #[cfg(not(feature = "visual-fixture"))]
+        let split_at_tail = false;
+        let align_moving_tail = split_at_tail || (!demo_active && app.transcript_scroll.follow_tail
+            && (app.pulse_progress.is_animating() || app.launchpad_deck_y.is_animating()));
         let tail_offset = |layout: StreamLayout, drawn_y: f32| {
             let target = (layout.total_h - stage.h).max(0.0);
             (align_moving_tail && (target - drawn_y).abs() * dpr > 0.5).then_some(target)
@@ -1108,7 +1112,7 @@ pub fn render_workbench_frame(
         // prompt block shows through it as well as reply text.
         if let Some((wash, alpha)) = app.locate_wash(stage, narrow) {
             scene.push_clip(stage);
-            scene.fill_rect(wash, pal.sel.faded(alpha), 6.0);
+            scene.fill_rect(wash, pal.sel.faded(alpha), crate::tokens::R_CHIP);
             scene.pop_clip();
         }
 

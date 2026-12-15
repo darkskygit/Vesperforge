@@ -46,10 +46,7 @@ pub fn thumb_h(narrow: bool) -> f32 {
 
 /// Width of a thumbnail: the image's aspect at `h`, kept within 48 to 112.
 pub fn thumb_w(att: &StreamAttachment, h: f32) -> f32 {
-    match att.size {
-        Some([w, ih]) if att.is_image() && w > 0 && ih > 0 => (h * w as f32 / ih as f32).clamp(48.0, 112.0),
-        _ => h,
-    }
+    crate::ui::media::thumb_width(att.size.filter(|_| att.is_image()), h)
 }
 
 /// Thumbnail rectangles of a prompt, relative to the row origin, wrapped to `max_w`.
@@ -987,7 +984,7 @@ pub fn render_work_stream(
             scene.fill_rect(
                 Rect::new(spine_x, spine_start, SPINE_W, spine_h),
                 spine_col,
-                1.0,
+                crate::tokens::capsule_radius(2.0),
             );
         }
 
@@ -1003,22 +1000,22 @@ pub fn render_work_stream(
                 .close();
             scene.path(&d, pal.fg1, None);
         } else {
-            scene.fill_rect(Rect::new(node_cx - 6.0, node_cy - 6.0, 12.0, 12.0), pal.bg1, 6.0);
-            scene.fill_rect(Rect::new(node_cx - 4.5, node_cy - 4.5, 9.0, 9.0), pal.fg1, 4.5);
+            scene.fill_rect(Rect::new(node_cx - 6.0, node_cy - 6.0, 12.0, 12.0), pal.bg1, R_CHIP);
+            scene.fill_rect(Rect::new(node_cx - 4.5, node_cy - 4.5, 9.0, 9.0), pal.fg1, crate::tokens::capsule_radius(9.0));
         }
 
         // End mark (priority: error > approval > live spinner)
         if info.is_error {
             let ey = info.first_card_top.unwrap_or(info.top + 52.0) + 18.0;
-            scene.fill_rect(Rect::new(node_cx - 8.0, ey - 8.0, 16.0, 16.0), pal.bg1, 8.0);
+            scene.fill_rect(Rect::new(node_cx - 8.0, ey - 8.0, 16.0, 16.0), pal.bg1, crate::tokens::R_DECK_BTN);
             scene.icon(IconId::X, Rect::new(node_cx - 7.0, ey - 7.0, 14.0, 14.0), pal.red, ICON_STROKE);
         } else if info.is_approval {
             let ey = info.first_card_top.unwrap_or(info.top + 52.0) + 22.0;
-            scene.fill_rect(Rect::new(node_cx - 6.0, ey - 6.0, 12.0, 12.0), pal.bg1, 6.0);
-            scene.fill_rect(Rect::new(node_cx - 3.5, ey - 3.5, 7.0, 7.0), pal.amber_dot, 3.5);
+            scene.fill_rect(Rect::new(node_cx - 6.0, ey - 6.0, 12.0, 12.0), pal.bg1, R_CHIP);
+            scene.fill_rect(Rect::new(node_cx - 3.5, ey - 3.5, 7.0, 7.0), pal.amber_dot, crate::tokens::capsule_radius(7.0));
         } else if info.is_live && !fold.waiting_job {
             let ey = info.bottom - 10.5;
-            scene.fill_rect(Rect::new(node_cx - 8.0, ey - 8.0, 16.0, 16.0), pal.bg1, 8.0);
+            scene.fill_rect(Rect::new(node_cx - 8.0, ey - 8.0, 16.0, 16.0), pal.bg1, crate::tokens::R_DECK_BTN);
             let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
             scene.spinner(node_cx, ey, 5.5, pal.accent, phase);
         }
@@ -1127,7 +1124,7 @@ fn render_prompt_line_with_mentions(
                 }
                 let pw = measurer.measure_width(tok, mono_tm.size, true) + 8.0;
                 let pill_r = Rect::new(x, y + 1.0, pw, 20.0);
-                scene.fill_rect(pill_r, pal.sel, 4.0);
+                scene.fill_rect(pill_r, pal.sel, R_CHIP - 2.0);
                 scene.text(
                     pill_r.x + 4.0,
                     pill_r.y + 0.5,
@@ -1246,18 +1243,13 @@ fn render_prompt_block(
     let ay = ty + text_h + 8.0;
     for (idx, (att, tr)) in turn.attachments.iter().zip(&thumbs).enumerate() {
         let r = Rect::new(card.x + pad_l + tr.x, ay + tr.y, tr.w, tr.h);
-        scene.fill_rect(r, pal.well, R_CHIP);
         if att.is_image() {
-            scene.image_cover(&att.content_hash, r, R_CHIP);
             let id_payload = format!("{}:{idx}", turn.node_id);
-            let id = format!("viewer:open:{id_payload}");
-            let m = scene.motion(&id);
-            scene.mark_hit_styled(&id);
-            if m.hover > 0.0 {
-                scene.fill_rect(r, pal.hover.faded(m.hover), R_CHIP);
-            }
-            crate::ui::hit_with_tooltip(scene, r, "viewer:open", id_payload, crate::lightbox::tooltip_caption(measurer, &att.viewer_item()), None);
+            let tip = crate::lightbox::tooltip_caption(measurer, &att.viewer_item());
+            crate::ui::media::thumb(scene, pal, r, &att.content_hash,
+                Some(ButtonHit::new("viewer:open", id_payload).tip(&tip, None)));
         } else {
+            scene.fill_rect(r, pal.well, R_CHIP);
             let icon = 16.0;
             scene.icon(IconId::File, Rect::new(r.x + (r.w - icon) * 0.5, r.y + (r.h - icon) * 0.5 - 6.0, icon, icon), pal.fg2, ICON_STROKE);
             let ext = att
@@ -1419,7 +1411,7 @@ fn render_sticky_prompt_bar(
             .close();
         scene.path(&d, pal.fg1, None);
     } else {
-        scene.fill_rect(Rect::new(spine_x - 4.5, cy - 4.5, 9.0, 9.0), pal.fg1, 4.5);
+        scene.fill_rect(Rect::new(spine_x - 4.5, cy - 4.5, 9.0, 9.0), pal.fg1, crate::tokens::capsule_radius(9.0));
     }
 
     let ui_tm = TypeRole::Ui.metrics();
@@ -2512,7 +2504,7 @@ fn render_job_card(
     right -= elapsed_w + 8.0;
     let (status_icon, status_text, status_color) = match job.status {
         JobStatus::Running => {
-            scene.fill_rect(Rect::new(right - 6.0, cy - 3.0, 6.0, 6.0), pal.accent, 3.0);
+            scene.fill_rect(Rect::new(right - 6.0, cy - 3.0, 6.0, 6.0), pal.accent, crate::tokens::capsule_radius(6.0));
             right -= 6.0;
             (None, String::new(), pal.accent)
         }
@@ -2750,7 +2742,7 @@ fn render_stream_card(
             for tag in visible_tags.iter().rev() {
                 let tw = measurer.measure_width(tag, meta_tm.size, true) + 10.0;
                 let tr = Rect::new(trx - tw, hy + 5.0, tw, 18.0);
-                scene.fill_rect(tr, pal.sel, 4.0);
+                scene.fill_rect(tr, pal.sel, R_CHIP - 2.0);
                 scene.text(tr.x + 5.0, hy + 6.0, tag, pal.fg2, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
                 trx = tr.x - 8.0;
             }
@@ -2789,8 +2781,7 @@ fn render_stream_card(
             scene.text(allow_r.x + 11.0, by + 5.0, allow_lbl, white, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
             if !narrow {
                 let kbd_r = Rect::new(allow_r.right() - 11.0 - kbd_w, by + 5.0, kbd_w, 18.0);
-                scene.stroke_rect(kbd_r, white.faded(0.32), 1.0, 4.0, false);
-                scene.text(kbd_r.x + 5.0, by + 6.0, &allow_key, white.faded(0.85), meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+                crate::ui::keycap(scene, pal, kbd_r, &allow_key, crate::ui::KeycapStyle::OnAccent { enabled: *armed });
             }
             if let Some(rule) = session_rule {
                 if fold.split_menu_for.as_deref() == Some(approval_id.as_str()) {
@@ -2804,18 +2795,20 @@ fn render_stream_card(
                     let menu_w = hdr_w.max(rule_w).clamp(220.0_f32.min(max_menu_w), max_menu_w);
                     let label_max_w = (menu_w - 46.0 - kbd2_w).max(60.0);
                     let rule_lines = measurer.wrap_lines(&rule.label, label_max_w, mono_tm.size, true).len().max(1);
-                    let row_h = 30.0;
+                    let row_h = crate::menu::menu_row_height(narrow);
                     let row1_h = (rule_lines as f32 * mono_tm.line_height + 10.0).max(row_h);
                     let menu_h = 8.0 + row_h + row1_h;
-                    let deck_top = if fold.split_menu_deck_top > 0.0 {
-                        fold.split_menu_deck_top
+                    let bottom = scene.viewport_height() - 8.0;
+                    let limit = if fold.split_menu_deck_top > 0.0 {
+                        fold.split_menu_deck_top.min(bottom)
                     } else {
-                        f32::INFINITY
+                        bottom
                     };
-                    let menu_y = if by + 32.0 + menu_h > deck_top {
-                        (by - 4.0 - menu_h).max(48.0)
+                    let below = by + 32.0;
+                    let menu_y = if below + menu_h <= limit {
+                        below
                     } else {
-                        by + 32.0
+                        ((by - 4.0).min(limit) - menu_h).max(48.0)
                     };
                     let menu_x = card.x.min((vp_w - 8.0 - menu_w).max(8.0));
                     fold.deferred_split_menu = Some(DeferredSplitMenu {
@@ -3119,11 +3112,10 @@ pub(crate) fn render_deferred_split_menu(
     let rule = &menu.rule;
     let mono_tm = TypeRole::Mono.metrics();
     let meta_tm = TypeRole::mono_meta();
-    let hdr_tm = TypeRole::Meta.metrics();
     let hdr_lbl = "Allow in this session";
     let session_key = keys.chord("Mod+Shift+Enter");
     let kbd2_w = if menu.narrow { 0.0 } else { measurer.measure_width(&session_key, meta_tm.size, true) + 10.0 };
-    let row_h = 30.0;
+    let row_h = crate::menu::menu_row_height(menu.narrow);
 
     let prev_layer = scene.layer();
     scene.set_layer(vf_gpui::scene::LayerId::Overlay);
@@ -3131,28 +3123,13 @@ pub(crate) fn render_deferred_split_menu(
     crate::ui::block_hits(scene, menu_r, "approval:split_menu_bg");
 
     let row0 = Rect::new(menu_r.x + 4.0, menu_r.y + 4.0, menu_r.w - 8.0, row_h);
-    scene.text(
-        row0.x + 8.0,
-        row0.y + row_h * 0.5 - hdr_tm.line_height * 0.5,
-        hdr_lbl,
-        pal.fg3,
-        hdr_tm.size,
-        hdr_tm.line_height,
-        false,
-        FontWeight::Regular,
-        false,
-        None,
-    );
+    crate::menu::menu_header(scene, pal, row0, hdr_lbl);
 
     let row1_h = (menu_r.h - 8.0 - row_h).max(row_h);
     let row1 = Rect::new(menu_r.x + 4.0, row0.bottom(), menu_r.w - 8.0, row1_h);
     let r1_cy = row1.y + row1_h * 0.5;
     let row_hit_id = format!("approval:allow_session:{approval_id}");
-    let motion = scene.motion(&row_hit_id);
-    if motion.hover > 0.0 {
-        scene.fill_rect(row1, pal.hover.faded(motion.hover), 6.0);
-    }
-    scene.mark_hit_styled(&row_hit_id);
+    crate::menu::menu_row_hover(scene, pal, row1, &row_hit_id);
     let kind_icon = if rule.id.starts_with("mcp:") {
         IconId::Plugins
     } else {
@@ -3164,7 +3141,7 @@ pub(crate) fn render_deferred_split_menu(
     };
     scene.icon(
         kind_icon,
-        Rect::new(row1.x + 8.0, row1.y + 7.0, 16.0, 16.0),
+        Rect::new(row1.x + 8.0, r1_cy - 8.0, 16.0, 16.0),
         pal.fg2,
         ICON_STROKE,
     );
@@ -3173,8 +3150,7 @@ pub(crate) fn render_deferred_split_menu(
         (row1.right() - 8.0 - label_x).max(40.0)
     } else {
         let kbd2_r = Rect::new(row1.right() - 8.0 - kbd2_w, r1_cy - 9.0, kbd2_w, 18.0);
-        scene.stroke_rect(kbd2_r, pal.line, 1.0, 4.0, false);
-        scene.text(kbd2_r.x + 5.0, r1_cy - meta_tm.line_height * 0.5, &session_key, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+        crate::ui::keycap(scene, pal, kbd2_r, &session_key, crate::ui::KeycapStyle::Default);
         (kbd2_r.x - 8.0 - label_x).max(40.0)
     };
     let wrapped = measurer.wrap_lines(&rule.label, label_max_w, mono_tm.size, true);

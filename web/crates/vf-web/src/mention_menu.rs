@@ -386,16 +386,21 @@ pub(crate) fn render_mention_popup(
         return;
     }
     let max_rows = if is_at_mode { 8 } else { 16 };
-    let visible = &items[..items.len().min(max_rows)];
+    let entries = &items[..items.len().min(max_rows)];
     let mut categories = Vec::new();
-    for item in visible {
+    for item in entries {
         if item.category != MentionCategory::Diff && !categories.contains(&item.category) {
             categories.push(item.category);
         }
     }
     let show_headers = is_at_mode && categories.len() > 1;
-    let row_h = 28.0;
+    let row_h = crate::menu::menu_row_height(scene.viewport_width() < crate::tokens::NARROW_BREAKPOINT);
     let header_h = 22.0;
+    let available = scene.viewport_height() - topbar_h - 8.0;
+    let header_room = if show_headers { categories.len() as f32 * header_h } else { 0.0 };
+    let capacity = (((available - 8.0 - header_room) / row_h) as usize).clamp(1, entries.len());
+    let start = selected.saturating_add(1).min(entries.len()).saturating_sub(capacity);
+    let visible = &entries[start..(start + capacity).min(entries.len())];
     let mut header_count = 0_usize;
     if show_headers {
         let mut last_cat = None;
@@ -421,7 +426,6 @@ pub(crate) fn render_mention_popup(
 
     let ui_tm = TypeRole::Ui.metrics();
     let meta_tm = TypeRole::mono_meta();
-    let lbl_tm = TypeRole::Meta.metrics();
     let mut y = mr.y + 4.0;
     let mut last_cat = None;
 
@@ -430,26 +434,14 @@ pub(crate) fn render_mention_popup(
             && item.category != MentionCategory::Diff
             && last_cat != Some(item.category)
         {
-            scene.text(
-                mr.x + 12.0,
-                y + 4.0,
-                item.category.label(),
-                pal.fg3,
-                lbl_tm.size,
-                lbl_tm.line_height,
-                false,
-                FontWeight::Regular,
-                false,
-                None,
-            );
+            crate::menu::menu_header(scene, pal, Rect::new(mr.x + 4.0, y, mr.w - 8.0, header_h), item.category.label());
             y += header_h;
             last_cat = Some(item.category);
         }
         let rr = Rect::new(mr.x + 4.0, y, mr.w - 8.0, row_h);
         let rcy = rr.y + row_h * 0.5;
-        if idx == selected {
-            scene.fill_rect(rr, pal.sel, 6.0);
-        }
+        let id = format!("{}:{}", item.action, item.payload);
+        crate::menu::menu_row(scene, pal, rr, &id, idx + start == selected, scene.motion(&id).hover);
         let icon = match item.kind {
             MentionKind::Diff => IconId::Diff,
             MentionKind::Dir => IconId::Folder,
@@ -498,12 +490,13 @@ pub(crate) fn render_mention_popup(
             );
             right_edge -= add_w + 8.0;
         } else if let Some(status) = &item.member_status {
-            let dot_col = match status.as_str() {
-                "running" => pal.green,
-                "parked" => pal.amber,
-                _ => pal.fg3,
+            use crate::ui::status::{StatusDot, status_dot};
+            let status = match status.as_str() {
+                "running" => StatusDot::Ready,
+                "parked" => StatusDot::Attention,
+                _ => StatusDot::Inactive,
             };
-            scene.fill_rect(Rect::new(right_edge - 7.0, rcy - 3.5, 7.0, 7.0), dot_col, 3.5);
+            status_dot(scene, pal, right_edge - 7.0, rcy, status);
             right_edge -= 14.0;
         }
 

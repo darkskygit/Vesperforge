@@ -1133,7 +1133,7 @@ pub(crate) fn render(
         let (cx, cy, h) = layout
             .caret
             .unwrap_or((0.0, layout.height.max(1.0) - line_height, line_height));
-        scene.fill_rect(Rect::new(x + cx + 1.0, y + cy + (h - 17.0) * 0.5, 2.0, 17.0), pal.accent.faded(alpha), 1.0);
+        scene.fill_rect(Rect::new(x + cx + 1.0, y + cy + (h - 17.0) * 0.5, 2.0, 17.0), pal.accent.faded(alpha), crate::tokens::capsule_radius(2.0));
     }
     y + layout.height
 }
@@ -1151,10 +1151,10 @@ fn paint(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasure
             Item::Check { rect, checked } => {
                 let r = Rect::new(rect.x + ox, rect.y + oy, rect.w, rect.h);
                 if *checked {
-                    scene.fill_rect(r, pal.accent, 3.0);
+                    scene.fill_rect(r, pal.accent, crate::tokens::R_CHIP - 3.0);
                     scene.icon(IconId::Check, Rect::new(r.x + 1.5, r.y + 1.5, r.w - 3.0, r.h - 3.0), pal.bg1, 1.8);
                 } else {
-                    scene.stroke_rect(r, pal.line3, 1.2, 3.0, false);
+                    scene.stroke_rect(r, pal.line3, 1.2, crate::tokens::R_CHIP - 3.0, false);
                 }
             }
             Item::Text { x, y, h, spans, after } => {
@@ -1171,7 +1171,7 @@ fn paint(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasure
                     let color = span.role.color(pal);
                     let (offset, ink, weight) = if span.style.code {
                         let bh = (span.size + 6.0).min(*h);
-                        scene.fill_rect(Rect::new(sx, ly + (h - bh) * 0.5, span.width, bh), pal.bg2, 4.0);
+                        scene.fill_rect(Rect::new(sx, ly + (h - bh) * 0.5, span.width, bh), pal.bg2, R_CHIP - 2.0);
                         (CODE_INSET, pal.fg1, FontWeight::Regular)
                     } else {
                         (0.0, color, span.weight)

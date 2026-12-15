@@ -699,7 +699,7 @@ pub(crate) fn render_security_dialog(
         scene.fill_rect(
             Rect::new(dlg_rect.x + dlg_rect.w - 8.0, thumb_y, 4.0, thumb_h),
             theme.color(mode, "sep"),
-            2.0,
+            crate::tokens::capsule_radius(4.0),
         );
     }
 

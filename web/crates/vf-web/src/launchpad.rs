@@ -374,7 +374,7 @@ pub fn render_launchpad(
             let mono_w = |text: &str| measurer.measure_width(text, meta_tm.size, true);
             match &model.residency {
                 Some(ModelResidency::Hot { context_label }) => {
-                    scene.fill_rect(Rect::new(lx, cy - 3.5, 7.0, 7.0), pal.green, 3.5);
+                    scene.fill_rect(Rect::new(lx, cy - 3.5, 7.0, 7.0), pal.green, crate::tokens::capsule_radius(7.0));
                     lx += 14.0;
                     let slot = Rect::new(rx - 22.0, cy - 11.0, 22.0, 22.0);
                     let right;
@@ -423,7 +423,7 @@ pub fn render_launchpad(
                     hit(scene, cell, "composer:select_model", &model.id);
                 }
                 Some(ModelResidency::Cold) => {
-                    scene.stroke_rect(Rect::new(lx, cy - 3.5, 7.0, 7.0), pal.fg3, 1.4, 3.5, false);
+                    scene.stroke_rect(Rect::new(lx, cy - 3.5, 7.0, 7.0), pal.fg3, 1.4, crate::tokens::capsule_radius(7.0), false);
                     lx += 14.0;
                     let warm_w = 14.0 + measurer.measure_width("Warm", TypeRole::Ui.metrics().size, false);
                     let warm_rect = Rect::new(rx - warm_w, cy - 11.0, warm_w, 22.0);
@@ -465,16 +465,7 @@ fn render_workspace_editor_field(
     now_ms: u64,
 ) -> Rect {
     let field = Rect::new(x, y, w, 32.0);
-    let border = if editor.error.is_some() { pal.red } else { pal.accent };
-    scene.fill_rect(field, pal.bg1, R_CHIP);
-    scene.stroke_rect(field, border, 1.0, R_CHIP, false);
-    scene.stroke_rect(
-        field.inset(-2.0, -2.0),
-        border.faded(0.22),
-        2.0,
-        R_CHIP + 2.0,
-        false,
-    );
+    crate::ui::input::text_field(scene, pal, field, editor.error.is_some());
     block_hits(scene, field, "launchpad:ws_input_bg");
 
     let right_pad = if editor.show_spinner { 28.0 } else { 8.0 };
@@ -500,7 +491,7 @@ fn render_workspace_editor_field(
             scene.fill_rect(
                 Rect::new(input_rect.x, input_rect.y + 2.0, tw, input_rect.h - 4.0),
                 pal.accent.faded(0.18),
-                2.0,
+                crate::tokens::R_CHIP - 4.0,
             );
         }
         scene.text(

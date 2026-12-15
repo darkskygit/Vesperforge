@@ -53,3 +53,39 @@ mod tests {
         assert_eq!(Keycaps::default(), mac, "a host that reports nothing gets the macOS form");
     }
 }
+
+use vf_gpui::layout::Rect;
+use vf_gpui::scene::{FontWeight, SceneBuilder, TextAlign};
+use vf_gpui::theme::Color;
+
+use crate::tokens::{Palette2026, R_CHIP, TypeRole};
+
+#[derive(Clone, Copy)]
+pub(crate) enum KeycapStyle {
+    Default,
+    OnAccent { enabled: bool },
+    Reversed,
+    Tooltip,
+    Action,
+}
+
+pub(crate) fn keycap(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, text: &str, style: KeycapStyle) {
+    let (ink, line) = match style {
+        KeycapStyle::Default => (pal.fg3, pal.line),
+        KeycapStyle::OnAccent { enabled } => {
+            let ink = if enabled { Color::rgb(255, 255, 255) } else { pal.fg3 };
+            (ink.faded(0.85), ink.faded(0.32))
+        }
+        KeycapStyle::Reversed => (pal.bg1, pal.bg1.faded(0.32)),
+        KeycapStyle::Tooltip => (pal.fg2, pal.line),
+        KeycapStyle::Action => (pal.fg1, pal.line2),
+    };
+    let action = matches!(style, KeycapStyle::Action);
+    let radius = if action { R_CHIP } else { R_CHIP - 2.0 };
+    if matches!(style, KeycapStyle::Tooltip) {
+        scene.fill_rect(rect, pal.well, radius);
+    }
+    scene.stroke_rect(rect, line, 1.0, radius, false);
+    let tm = if action { TypeRole::Meta.metrics() } else { TypeRole::mono_meta() };
+    scene.label(rect, text, ink, tm.size, !action, FontWeight::Regular, TextAlign::Center);
+}

@@ -353,7 +353,7 @@ pub fn draw_plan_step_status(
                 Rect::new(cx - 4.5, cy - 4.5, 9.0, 9.0),
                 pal.fg3,
                 1.2,
-                4.5,
+                crate::tokens::capsule_radius(9.0),
                 false,
             );
         }

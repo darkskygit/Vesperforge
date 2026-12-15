@@ -91,14 +91,14 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, HitHoverStyle, ICON_STROKE, IconId, LayerId, SceneBuilder};
+use vf_gpui::scene::{FontWeight, HitHoverStyle, IconId, LayerId, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 use vf_harness_proto::jobs::JobStatus;
 
-use crate::menu::{MENU_PAD, MENU_ROW_H, MENU_SEP_H, menu_separator};
+use crate::menu::{MENU_PAD, MENU_SEP_H, menu_row_height, menu_separator};
 use crate::state::ClientState;
 use crate::tokens::{Palette2026, R_CHIP, RectExt, TypeRole};
-use crate::ui::{KeyedPresenceAnimator, block_hits, hit, hit_styled, hit_with_tooltip};
+use crate::ui::{KeyedPresenceAnimator, block_hits, hit, hit_styled};
 
 pub(crate) fn wait_target(state: &ClientState, args: Option<&Value>) -> String {
     let id = args.and_then(|v| v.get("job_id")).and_then(Value::as_str);
@@ -126,21 +126,9 @@ pub(crate) fn stop_button(
     action: &str,
     id: &str,
 ) {
-    let hit_id = format!("{action}:{id}");
-    let hover = scene.motion(&hit_id).hover;
-    if hover > 0.0 {
-        scene.fill_rect(rect, pal.hover.faded(hover), 6.0);
-    }
-    scene.mark_hit_styled(&hit_id);
-    let cx = rect.x + rect.w * 0.5;
-    let cy = rect.y + rect.h * 0.5;
-    scene.icon(
-        IconId::Stop,
-        Rect::new(cx - 8.0, cy - 8.0, 16.0, 16.0),
-        pal.fg2,
-        ICON_STROKE,
-    );
-    hit_with_tooltip(scene, rect, action, id, "Stop", None);
+    use crate::ui::{ButtonHit, ButtonKind, icon_button};
+    icon_button(scene, pal, rect, ButtonKind::Ghost.style().compact(), IconId::Stop,
+        ButtonHit { target: Some(rect), ..ButtonHit::new(action, id) }, ("Stop", None));
 }
 
 #[derive(Clone, Debug, Default)]
@@ -211,7 +199,7 @@ pub(crate) fn render(
     } else {
         ((anchor.right() - 320.0).max(8.0), 320.0)
     };
-    let row_h = if narrow { 44.0 } else { MENU_ROW_H };
+    let row_h = menu_row_height(narrow);
     let all = rows.len() > 1;
     let footer = if all { MENU_SEP_H + row_h } else { 0.0 };
     let y = if narrow {
@@ -235,11 +223,10 @@ pub(crate) fn render(
             id.strip_prefix("proc:locate:")
                 .or_else(|| id.strip_prefix("proc:stop:"))
         }) == Some(job.job_id.as_str());
-        if selected == Some(idx) || hovered {
-            scene.fill_rect(row, pal.hover, R_CHIP);
-        }
+        let id = format!("proc:locate:{}", job.job_id);
+        crate::menu::menu_row(scene, pal, row, &id, false, if selected == Some(idx) || hovered { 1.0 } else { 0.0 });
         hit(scene, row, "proc:locate", &job.job_id);
-        scene.fill_rect(Rect::new(row.x + 8.0, cy - 3.0, 6.0, 6.0), pal.accent, 3.0);
+        crate::ui::status::status_dot(scene, pal, row.x + 8.0, cy, crate::ui::status::StatusDot::Active);
         let mut right = row.right() - 8.0;
         if narrow || hovered {
             let size = if narrow { row_h } else { 24.0 };

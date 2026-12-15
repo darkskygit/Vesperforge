@@ -1552,7 +1552,7 @@ pub(crate) fn render_apply_preflight_dialog(
         Some(ButtonHit::new("worktree:apply_confirm", "")));
     scene.text(apply_r.x + 14.0, by + 5.0, "Apply", white, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
     let kr = Rect::new(apply_r.x + 14.0 + apply_lbl_w + 8.0, by + 5.5, kbd_w, 17.0);
-    scene.stroke_rect(kr, white.faded(0.32), 1.0, 4.0, false);
+    scene.stroke_rect(kr, white.faded(0.32), 1.0, R_CHIP - 2.0, false);
     scene.text(kr.x + 4.0, by + 6.0, &apply_key, white.faded(0.85), meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
 
     let cancel_w = 14.0 + measurer.measure_width("Cancel", ui_tm.size, false) + 14.0;
@@ -1699,7 +1699,7 @@ pub(crate) fn render_irreversible_revert_dialog(
         None,
     );
     let kr = Rect::new(rev_r.x + 14.0 + rev_lbl_w + 8.0, by + 5.5, kbd_w, 17.0);
-    scene.stroke_rect(kr, white.faded(0.32), 1.0, 4.0, false);
+    scene.stroke_rect(kr, white.faded(0.32), 1.0, R_CHIP - 2.0, false);
     scene.text(
         kr.x + 4.0,
         by + 6.0,

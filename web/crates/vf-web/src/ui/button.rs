@@ -1,12 +1,12 @@
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, HitHoverStyle, ICON_STROKE, IconId, SceneBuilder};
+use vf_gpui::scene::{FontWeight, HitHoverStyle, ICON_STROKE, IconId, SceneBuilder, TextAlign};
 use vf_gpui::text::{TextMeasurer, TypeMetrics};
 use vf_gpui::theme::{Color, ThemeMode, ThemeTokenStore};
 
 use crate::tokens::{Palette2026, R_CHIP, R_DECK_BTN, RectExt, TypeRole};
 
-use super::label;
+use super::hit::hit_id;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ButtonKind {
@@ -138,11 +138,7 @@ fn button_fill(scene: &mut SceneBuilder, pal: &Palette2026, r: Rect, style: Butt
 
 /// Paint feedback on the visible face and register the independent pointer/touch target.
 fn activate(scene: &mut SceneBuilder, pal: &Palette2026, r: Rect, style: ButtonStyle, hit: ButtonHit<'_>, solid: bool) {
-    let id = match hit.id {
-        Some(id) => id.to_owned(),
-        None if hit.payload.is_empty() => hit.action.to_owned(),
-        None => format!("{}:{}", hit.action, hit.payload),
-    };
+    let id = hit_id(&hit);
     if let Some((text, keycap)) = hit.tooltip {
         scene.tooltip(&id, text, keycap);
     }
@@ -195,12 +191,14 @@ pub fn button(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, style: Bu
     let (r, fg) = button_face(scene, pal, rect, style, Some(hit));
     let tm = TypeRole::Ui.metrics();
     let weight = if matches!(style.kind, ButtonKind::Primary | ButtonKind::Reversed) { FontWeight::Medium } else { FontWeight::Regular };
-    label(scene, r.x + pad, r.y + (r.h - tm.line_height) * 0.5, text, fg, tm, weight, r.w - pad);
+    let label_rect = r.inset(pad, (r.h - tm.line_height) * 0.5);
+    scene.label(label_rect, text, fg, tm.size, tm.mono, weight, TextAlign::Center);
 }
 
 pub enum ButtonIcon {
     Glyph(IconId),
     Success(IconId),
+    Warning(IconId),
     Crossfade { from: IconId, to: IconId, progress: f32 },
 }
 
@@ -221,6 +219,7 @@ pub fn icon_button(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, styl
     match icon.into() {
         ButtonIcon::Glyph(icon) => scene.icon(icon, r, fg, ICON_STROKE),
         ButtonIcon::Success(icon) => scene.icon(icon, r, if style.disabled { fg } else { pal.green }, ICON_STROKE),
+        ButtonIcon::Warning(icon) => scene.icon(icon, r, if style.disabled { fg } else { pal.amber }, ICON_STROKE),
         ButtonIcon::Crossfade { from, to, progress } => {
             if progress < 1.0 {
                 scene.icon(from, r, fg.faded(1.0 - progress), ICON_STROKE);

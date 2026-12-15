@@ -734,8 +734,8 @@ fn render_menu_rows(
         y = menu_separator(scene, pal, rect, y);
         let row = row_at(y);
         let cy = row.y + row.h * 0.5;
-        let dot = if signed_out { pal.red } else { pal.amber_dot };
-        scene.fill_rect(Rect::new(row.x + MENU_TEXT_X, cy - 3.0, 6.0, 6.0), dot, 3.0);
+        use crate::ui::status::{StatusDot, status_dot};
+        status_dot(scene, pal, row.x + MENU_TEXT_X, cy, if signed_out { StatusDot::Failed } else { StatusDot::Attention });
         let key = if signed_out { "Sign in" } else { "Reconnect" };
         let kw = measurer.measure_width(key, meta.size, false) + 16.0;
         let key_rect = Rect::new(row_right(row) - kw, cy - 11.0, kw, 22.0);
@@ -752,19 +752,7 @@ fn render_menu_rows(
             Some((key_rect.x - row.x - MENU_TEXT_X - 18.0).max(0.0)),
         );
         menu_row_hover(scene, pal, key_rect, "host_menu:reconnect");
-        scene.stroke_rect(key_rect, pal.line2, 1.0, 6.0, false);
-        scene.text(
-            key_rect.x + 8.0,
-            cy - meta.line_height * 0.5,
-            key,
-            pal.fg1,
-            meta.size,
-            meta.line_height,
-            false,
-            FontWeight::Regular,
-            false,
-            None,
-        );
+        crate::ui::keycap(scene, pal, key_rect, key, crate::ui::KeycapStyle::Action);
         scene.push_hit(HitRegion {
             id: "host_menu:reconnect".to_owned(),
             rect: key_rect,

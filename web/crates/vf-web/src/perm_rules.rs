@@ -77,12 +77,7 @@ pub(crate) fn render_session_rules_section(
     }
     let mono_tm = TypeRole::Mono.metrics();
     let row_h = 30.0;
-    scene.fill_rect(
-        Rect::new(menu_rect.x + 12.0, start_y + 4.0, menu_rect.w - 24.0, 1.0),
-        pal.line,
-        0.0,
-    );
-    let list_y = start_y + 9.0;
+    let list_y = crate::menu::menu_separator(scene, pal, menu_rect.inset(4.0, 0.0), start_y);
     for (idx, rule) in rules.iter().enumerate() {
         let row = Rect::new(
             menu_rect.x + 4.0,

@@ -10,7 +10,7 @@ use crate::app::VfWebApp;
 use crate::bridge::tree;
 use crate::ui::{ControlSurface, SWITCH_W, segmented, segmented_width, switch};
 use crate::tokens::{NARROW_BREAKPOINT, PALETTE_TOP, Palette2026, RectExt, TypeRole, truncate_end};
-use crate::ui::{Keycaps, block_hits, format_clock, hit, hit_styled, hit_with_tooltip, match_label, match_spans};
+use crate::ui::{Keycaps, block_hits, format_clock, hit, hit_styled, match_label, match_spans};
 
 #[derive(Clone)]
 pub(crate) struct TreeSnapshot {
@@ -105,8 +105,7 @@ pub(crate) fn render(
     crate::palette::draw_search_icon(scene, Rect::new(x + 16.0, top + 18.0, 12.0, 12.0), pal.fg3);
     let close = Rect::new(rect.right() - 52.0, top + 2.0, 44.0, 44.0);
     let cap = Rect::new(close.x + 8.0, top + 15.0, 28.0, 18.0);
-    scene.stroke_rect(cap, pal.line, 1.0, 4.0, false);
-    text(scene, cap.x + 4.0, cap.y, "esc", pal.fg3, 20.0, true);
+    crate::ui::keycap(scene, pal, cap, "esc", crate::ui::KeycapStyle::Default);
     hit(scene, close, "nav:close", "button");
     let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
     let tabs = [("Prompts", "0"), ("All", "1"), ("Labeled", "2")];
@@ -159,7 +158,7 @@ pub(crate) fn render(
         let r = Rect::new(x + 8.0, body.y + i as f32 * row_h - scroll, width - 16.0, row_h);
         let cy = r.y + row_h / 2.0;
         let selected = selection == Some(i);
-        if selected { scene.fill_rect(r, pal.sel, 6.0); }
+        if selected { scene.fill_rect(r, pal.sel, crate::tokens::R_CHIP); }
         let hittable = !narrow || (r.y >= body.y && r.bottom() <= body.bottom());
         if hittable {
             hit_styled(scene, r, "nav:row", row.id.to_string(), HitHoverStyle::Neutral { radius: 6.0 });
@@ -183,8 +182,8 @@ pub(crate) fn render(
                     .line_to(nx, cy + 4.5).line_to(nx - 4.5, cy).close(), color, None);
             } else {
                 let dot = Rect::new(nx - 3.5, cy - 3.5, 7.0, 7.0);
-                if row.active { scene.fill_rect(dot, color, 3.5); }
-                else { scene.stroke_rect(dot, color, 1.0, 3.5, false); }
+                if row.active { scene.fill_rect(dot, color, crate::tokens::capsule_radius(7.0)); }
+                else { scene.stroke_rect(dot, color, 1.0, crate::tokens::capsule_radius(7.0), false); }
             }
         } else {
             scene.icon(if matches!(row.kind, NodeKind::Summary | NodeKind::Compaction) { IconId::Handoff }
@@ -205,7 +204,7 @@ pub(crate) fn render(
         if let Some(label) = panel.label.as_ref().filter(|_| selected) {
             let w = 160.0_f32.min((right - tx - 30.0).max(44.0));
             let input = Rect::new(right - w, cy - 12.0, w, 24.0);
-            scene.stroke_rect(input, if panel.error.is_some() { pal.red } else { pal.line3 }, 1.0, 4.0, false);
+            crate::ui::input::text_field(scene, pal, input, panel.error.is_some());
             let mut field = input.inset(3.0, 3.0);
             if narrow {
                 field.y = r.y;
@@ -228,8 +227,7 @@ pub(crate) fn render(
                 if max_w < 20.0 { continue; }
                 let (value, w) = chip_text(&measurer, value, max_w);
                 right -= w;
-                scene.fill_rect(Rect::new(right, cy - 9.0, w, 18.0), if accent { pal.accent.faded(0.10) } else { pal.sel }, 4.0);
-                text(scene, right + 4.0, cy - 9.0, &value, if accent { pal.accent } else { pal.fg2 }, w - 8.0, true);
+                crate::ui::chip::chip(scene, pal, Rect::new(right, cy - 11.0, w, 22.0), &value, None, false, accent);
                 right -= 5.0;
             }
         }
@@ -314,12 +312,13 @@ pub(crate) fn render(
             text(scene, x + 12.0, if stacked { button.y - 21.0 } else { top + 38.0 },
                 "Files from the other line are not reapplied.", pal.fg3.faded(alpha), width - 24.0, false);
         }
-        scene.fill_rect(button, pal.accent_bg.faded(if running || saving { 0.4 } else { alpha }), 6.0);
-        let label_w = measurer.measure_width(&action, TypeRole::Ui.metrics().size, false);
-        text(scene, button.x + (button.w - label_w) * 0.5, button.y + (button.h - 18.0) * 0.5, &action,
-            Color::rgba(255, 255, 255, 255).faded(alpha), button.w, false);
         let hint = format!("{} keeps this line as a new branch", keys.chord("Mod+Enter"));
-        hit_with_tooltip(scene, button, "nav:commit", "", if running { "Running" } else if saving { "Saving…" } else { &hint }, None);
+        let tip = if running { "Running" } else if saving { "Saving…" } else { &hint };
+        let style = crate::ui::ButtonKind::Primary.style().disabled(running || saving);
+        if stale { scene.push_layer(alpha, 1.0, (button.x, button.y), (0.0, 0.0)); }
+        crate::ui::button(scene, pal, button, style, &action,
+            crate::ui::ButtonHit { target: Some(button), ..crate::ui::ButtonHit::new("nav:commit", "").tip(tip, None) });
+        if stale { scene.pop_layer(); }
     }
     scene.pop_clip();
     (body, scroll, max_scroll)

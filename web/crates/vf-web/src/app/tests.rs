@@ -3971,54 +3971,54 @@ fn member_peek_scrolls_without_lead_changes_and_arms_the_apply_timer() {
 #[cfg(feature = "visual-fixture")]
 #[test]
 fn bottom_approval_split_menu_flips_upward_and_wins_the_hit_test() {
-    let mut app = VfWebApp::new(ThemeMode::Dark, false);
-    app.load_demo_state("approval-split-menu-bottom");
-    let _ = app.render_frame(1440.0, 900.0, 1.0);
-    let total_h = app.last_transcript_metrics.first().map_or(0.0, |m| m.height);
-    let max_scroll = (total_h - app.last_transcript_viewport_h).max(0.0);
-    app.transcript_scroll.scroll_y = max_scroll;
-    let frame = app.render_frame(1440.0, 900.0, 1.0);
-    let Some(allow_session) = frame
-        .scene
-        .hit_regions
-        .iter()
-        .find(|r| r.action == "approval:allow_session")
-    else {
-        panic!("approval:allow_session hit region must exist");
-    };
-    let Some(allow_once) = frame
-        .scene
-        .hit_regions
-        .iter()
-        .find(|r| r.action == "approval:allow_once")
-    else {
-        panic!("approval:allow_once hit region must exist");
-    };
-    let Some(deck_bg) = frame
-        .scene
-        .hit_regions
-        .iter()
-        .find(|r| r.action == "deck:bg")
-    else {
-        panic!("deck:bg hit region must exist");
-    };
-    assert!(
-        allow_session.rect.y + allow_session.rect.h <= allow_once.rect.y,
-        "split menu ({}) must flip upward above the Allow once button ({})",
-        allow_session.rect.y + allow_session.rect.h,
-        allow_once.rect.y
-    );
-    assert!(
-        allow_session.rect.y + allow_session.rect.h <= deck_bg.rect.y,
-        "split menu must sit above the deck when at the bottom of a long stream"
-    );
-    let cx = allow_session.rect.x + allow_session.rect.w * 0.5;
-    let cy = allow_session.rect.y + allow_session.rect.h * 0.5;
-    let Some(hit) = vf_gpui::input::hit_test(&frame.scene.hit_regions, cx, cy) else {
-        panic!("hit_test must find a region");
-    };
-    assert_eq!(hit.action, "approval:allow_session");
-    crate::ui::assert_overlay_wins_hit_and_restores_layer(&frame.scene, "approval:split_menu_bg", &["approval:allow_session"], None);
+    for (w, h) in [(1440.0, 900.0), (390.0, 844.0)] {
+        let mut app = VfWebApp::new(ThemeMode::Dark, false);
+        app.load_demo_state("approval-split-menu-bottom");
+        let frame = app.render_frame(w, h, 2.0);
+        let Some(allow_session) = frame
+            .scene
+            .hit_regions
+            .iter()
+            .find(|r| r.action == "approval:allow_session")
+        else {
+            panic!("approval:allow_session hit region must exist");
+        };
+        let Some(allow_once) = frame
+            .scene
+            .hit_regions
+            .iter()
+            .find(|r| r.action == "approval:allow_once")
+        else {
+            panic!("approval:allow_once hit region must exist");
+        };
+        let Some(deck_bg) = frame
+            .scene
+            .hit_regions
+            .iter()
+            .find(|r| r.action == "deck:bg")
+        else {
+            panic!("deck:bg hit region must exist");
+        };
+        assert!(
+            allow_session.rect.y + allow_session.rect.h <= allow_once.rect.y,
+            "split menu ({}) must flip upward above the Allow once button ({})",
+            allow_session.rect.y + allow_session.rect.h,
+            allow_once.rect.y
+        );
+        assert!(
+            allow_session.rect.y + allow_session.rect.h <= deck_bg.rect.y,
+            "split menu must sit above the deck when at the bottom of a long stream"
+        );
+        let cx = allow_session.rect.x + allow_session.rect.w * 0.5;
+        let cy = allow_session.rect.y + allow_session.rect.h * 0.5;
+        let Some(hit) = vf_gpui::input::hit_test(&frame.scene.hit_regions, cx, cy) else {
+            panic!("hit_test must find a region");
+        };
+        assert_eq!(hit.action, "approval:allow_session");
+        crate::ui::assert_overlay_wins_hit_and_restores_layer(&frame.scene, "approval:split_menu_bg", &["approval:allow_session"], None);
+        assert!(allow_session.rect.y >= 0.0 && allow_session.rect.right() <= w);
+        assert!(allow_session.rect.bottom() <= h);
+    }
 }
 
 #[test]

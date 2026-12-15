@@ -1489,9 +1489,6 @@ impl VfWebApp {
             "at-empty-query" | "at-files" | "at-folder-drill" | "at-team-members"
         );
         self.composer.slash_menu_open = name == "slash-with-skills";
-        if name == "approval-split-menu-bottom" {
-            self.transcript_scroll.scroll_y = 420.0;
-        }
         if matches!(
             name,
             "perm-menu-rules"

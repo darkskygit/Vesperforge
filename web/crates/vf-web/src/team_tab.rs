@@ -1,7 +1,6 @@
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, LayerId, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
-use vf_gpui::theme::Color;
 use vf_harness_proto::team::TeamPatchState;
 
 use crate::app::team::TeamState;
@@ -10,7 +9,7 @@ use crate::inspector::RightStageMetrics;
 use crate::team_feed::label;
 use crate::team_strip::{CONFLICT, activity, gauge, shape, stats};
 use crate::tokens::{Palette2026, RectExt, TypeRole, truncate_end};
-use crate::ui::{block_hits, format_clock, hit, hit_with_tooltip, inert_with_tooltip};
+use crate::ui::{block_hits, format_clock, hit, inert_with_tooltip};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render(
@@ -45,7 +44,7 @@ pub(crate) fn render(
                 .hover
                 > 0.0;
         if show_buttons && !narrow {
-            scene.fill_rect(row, pal.hover, 6.0);
+            scene.fill_rect(row, pal.hover, crate::tokens::R_CHIP);
         }
         scene.mark_hit_styled(&id);
         hit(scene, row, "team:peek", &card.session_uid);
@@ -65,7 +64,7 @@ pub(crate) fn render(
         if card.is_lead {
             let tag_x =
                 title_x + measure.measure_weighted(&name, TypeRole::Ui.metrics().size, false, FontWeight::Medium) + 6.0;
-            scene.fill_rect(Rect::new(tag_x, y + 7.0, 33.0, 18.0), pal.sel, 4.0);
+            scene.fill_rect(Rect::new(tag_x, y + 7.0, 33.0, 18.0), pal.sel, crate::tokens::R_CHIP - 2.0);
             label(
                 scene,
                 Rect::new(tag_x + 4.0, y + 7.0, 29.0, 18.0),
@@ -88,7 +87,7 @@ pub(crate) fn render(
                 "team:message",
                 &card.session_uid,
                 "Message",
-                pal.fg2,
+                ActionTone::Neutral,
             );
             if card.running {
                 action_icon(
@@ -99,7 +98,7 @@ pub(crate) fn render(
                     "team:stop_member",
                     &card.session_uid,
                     "Stop",
-                    pal.fg2,
+                    ActionTone::Neutral,
                 );
             }
         } else {
@@ -342,9 +341,15 @@ fn group(
     );
     if unread {
         let dot_x = count_x + measure.measure_width(&count, TypeRole::Meta.metrics().size, true) + 7.0;
-        scene.fill_rect(Rect::new(dot_x, row.y + 11.0, 6.0, 6.0), pal.fg2, 3.0);
+        scene.fill_rect(Rect::new(dot_x, row.y + 11.0, 6.0, 6.0), pal.fg2, crate::tokens::capsule_radius(6.0));
     }
     hit(scene, row, "team:group", id);
+}
+
+#[derive(Clone, Copy)]
+enum ActionTone {
+    Neutral,
+    Warning,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -356,26 +361,11 @@ fn action_icon(
     action: &str,
     uid: &str,
     text: &str,
-    color: Color,
+    tone: ActionTone,
 ) {
-    let id = format!("{action}:{uid}");
-    let hovered = scene.motion(&id).hover;
-    if hovered > 0.0 {
-        scene.fill_rect(rect, pal.hover.faded(hovered), 6.0);
-    }
-    scene.mark_hit_styled(&id);
-    scene.icon(
-        icon,
-        Rect::new(
-            rect.x + (rect.w - 16.0) * 0.5,
-            rect.y + (rect.h - 16.0) * 0.5,
-            16.0,
-            16.0,
-        ),
-        color,
-        ICON_STROKE,
-    );
-    hit_with_tooltip(scene, rect, action, uid, text, None);
+    let icon = if matches!(tone, ActionTone::Warning) { crate::ui::ButtonIcon::Warning(icon) } else { icon.into() };
+    crate::ui::icon_button(scene, pal, rect, crate::ui::ButtonKind::Ghost.style(), icon,
+        crate::ui::ButtonHit { target: Some(rect), ..crate::ui::ButtonHit::new(action, uid) }, (text, None));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -403,7 +393,7 @@ pub(crate) fn preview_header(
         "inspector:tab",
         "team",
         "Team",
-        pal.fg2,
+        ActionTone::Neutral,
     );
     let mut rx = title.right() - 8.0;
     let has_patch = card.has_copy && card.diff_stats.files > 0;
@@ -425,7 +415,7 @@ pub(crate) fn preview_header(
                 "team:apply_patch",
                 uid,
                 CONFLICT,
-                pal.amber,
+                ActionTone::Warning,
             );
         } else if card.patch_state == TeamPatchState::Pending {
             patch_right -= 57.0;
@@ -451,7 +441,7 @@ pub(crate) fn preview_header(
             "team:copy_patch",
             uid,
             "Copy patch",
-            pal.fg2,
+            ActionTone::Neutral,
         );
     }
     if !subbar {
@@ -489,7 +479,7 @@ pub(crate) fn preview_header(
                     "team:retire",
                     uid,
                     "Retire",
-                    pal.fg2,
+                    ActionTone::Neutral,
                 );
             }
         }
@@ -502,7 +492,7 @@ pub(crate) fn preview_header(
             "team:message",
             uid,
             "Message",
-            pal.fg2,
+            ActionTone::Neutral,
         );
     }
     let name_x = title.x + 42.0;
@@ -614,31 +604,13 @@ fn button(
     primary: bool,
     enabled: bool,
 ) {
-    let fg = if !enabled {
-        pal.fg3
-    } else if primary {
-        Color::rgb(255, 255, 255)
-    } else {
-        pal.fg1
-    };
-    let bg = if primary && enabled {
-        pal.accent_bg
-    } else {
-        pal.bg2
-    };
-    scene.fill_rect(rect, bg, 6.0);
-    scene.label(
-        rect,
-        text,
-        fg,
-        13.0,
-        false,
-        FontWeight::Medium,
-        vf_gpui::scene::TextAlign::Center,
-    );
-    if enabled {
-        hit(scene, rect, action, payload);
-    }
+    use crate::ui::{ButtonHit, ButtonKind, button_face};
+    let kind = if primary { ButtonKind::Primary } else { ButtonKind::Secondary };
+    let mut style = kind.style().disabled(!enabled);
+    if rect.h < 28.0 { style = style.compact(); }
+    let (face, fg) = button_face(scene, pal, rect, style,
+        Some(ButtonHit { target: Some(rect), ..ButtonHit::new(action, payload) }));
+    scene.label(face, text, fg, TypeRole::Ui.metrics().size, false, FontWeight::Medium, vf_gpui::scene::TextAlign::Center);
 }
 
 pub(crate) fn confirmation(
@@ -778,6 +750,5 @@ pub(crate) fn confirmation(
         false,
         true,
     );
-    scene.stroke_rect(cancel, pal.line3, 1.0, 6.0, false);
     scene.set_layer(previous);
 }

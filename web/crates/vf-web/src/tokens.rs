@@ -25,6 +25,11 @@ pub const R_DECK_BTN: f32 = 8.0;
 pub const R_CARD: f32 = 10.0;
 pub const R_DECK: f32 = 14.0;
 pub const R_PILL: f32 = 999.0;
+pub(crate) const MARKER_RADIUS: f32 = 0.5;
+
+pub(crate) const fn capsule_radius(thickness: f32) -> f32 {
+    thickness * 0.5
+}
 
 /// Layout constants for the 2026 single-axis workbench (1440x900 baseline).
 pub const RAIL_WIDTH: f32 = 232.0;

@@ -29,7 +29,7 @@ pub(crate) fn shape(
     let rect = Rect::new(x, y, 12.0, 12.0);
     match shape {
         MemberShape::Asking => {
-            scene.fill_rect(Rect::new(x + 2.5, y + 2.5, 7.0, 7.0), pal.amber_dot, 3.5)
+            scene.fill_rect(Rect::new(x + 2.5, y + 2.5, 7.0, 7.0), pal.amber_dot, crate::tokens::capsule_radius(7.0))
         }
         MemberShape::Failed => scene.icon(IconId::X, rect, pal.red, ICON_STROKE),
         MemberShape::Running => scene.spinner(
@@ -43,7 +43,7 @@ pub(crate) fn shape(
             Rect::new(x + 3.0, y + 3.0, 6.0, 6.0),
             pal.fg3,
             1.2,
-            3.0,
+            crate::tokens::capsule_radius(6.0),
             false,
         ),
         MemberShape::Retired => scene.icon(IconId::Check, rect, pal.fg3, ICON_STROKE),
@@ -55,16 +55,16 @@ pub(crate) fn gauge(scene: &mut SceneBuilder, pal: &Palette2026, card: &BentoAge
     if !card.has_context_window {
         return;
     }
-    scene.fill_rect(bar, pal.line2, 1.5);
+    scene.fill_rect(bar, pal.line2, crate::tokens::capsule_radius(3.0));
     scene.fill_rect(
         Rect::new(bar.x, bar.y, bar.w * card.context_fraction, bar.h),
         pal.fg2,
-        1.5,
+        crate::tokens::capsule_radius(3.0),
     );
     scene.fill_rect(
         Rect::new(bar.x + bar.w * card.handoff_fraction, bar.y - 2.0, 1.0, 7.0),
         pal.fg3,
-        0.5,
+        crate::tokens::MARKER_RADIUS,
     );
 }
 
@@ -454,7 +454,7 @@ pub(crate) fn render_sticky(
         let rect = Rect::new(left, pill_y, pill_w, pill_h);
         let id = format!("team:peek:{}", card.session_uid);
         if card.selected || scene.motion(&id).hover > 0.0 {
-            scene.fill_rect(rect, if card.selected { pal.sel } else { pal.hover }, 6.0);
+            scene.fill_rect(rect, if card.selected { pal.sel } else { pal.hover }, crate::tokens::R_CHIP);
         }
         let mut tx = left + 8.0;
         if card.shape != MemberShape::Idle {

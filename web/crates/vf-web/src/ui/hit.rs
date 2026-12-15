@@ -2,6 +2,14 @@ use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{HitHoverStyle, SceneBuilder};
 
+pub(crate) fn hit_id(hit: &super::ButtonHit<'_>) -> String {
+    match hit.id {
+        Some(id) => id.to_owned(),
+        None if hit.payload.is_empty() => hit.action.to_owned(),
+        None => format!("{}:{}", hit.action, hit.payload),
+    }
+}
+
 /// Registers a clickable region.
 pub fn hit(scene: &mut SceneBuilder, rect: Rect, action: &str, payload: impl Into<String>) {
     let payload = payload.into();

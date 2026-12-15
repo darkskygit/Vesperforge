@@ -3,7 +3,6 @@ use std::collections::BTreeSet;
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, HitHoverStyle, ICON_STROKE, IconId, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
-use vf_gpui::theme::Color;
 use vf_harness_proto::plan::{AskUserOption, PlanItem, PlanStatus};
 
 use crate::plan_row::{draw_plan_step_status, plan_display_title};
@@ -289,19 +288,7 @@ pub fn render_plan_card(
         );
         if !narrow {
             let kbd_r = Rect::new(impl_r.right() - 11.0 - kbd_w, by + 5.0, kbd_w, 18.0);
-            scene.stroke_rect(kbd_r, white.faded(0.32), 1.0, 4.0, false);
-            scene.text(
-                kbd_r.x + 5.0,
-                by + 6.0,
-                &impl_key,
-                white.faded(0.85),
-                meta_tm.size,
-                meta_tm.line_height,
-                true,
-                FontWeight::Regular,
-                false,
-                None,
-            );
+            crate::ui::keycap(scene, pal, kbd_r, &impl_key, crate::ui::KeycapStyle::OnAccent { enabled: data.armed });
         }
         bx = impl_r.right() + 8.0;
 
@@ -350,7 +337,6 @@ pub fn render_ask_card(
     narrow: bool,
 ) -> f32 {
     let ui_tm = TypeRole::Ui.metrics();
-    let meta_tm = TypeRole::mono_meta();
     let base_row_h = if narrow { 44.0 } else { 32.0 };
     let two_line_row_h = if narrow { 56.0 } else { 50.0 };
 
@@ -430,7 +416,6 @@ pub fn render_ask_card(
 
     // Options
     let mut oy = card.y + header_h + 2.0;
-    let white = Color::rgb(255, 255, 255);
     for (idx, opt) in data.options.iter().enumerate() {
         let (rh, wrap_detail) = row_heights.get(idx).copied().unwrap_or((base_row_h, false));
         let row_r = Rect::new(inner_x, oy, inner_w, rh);
@@ -449,56 +434,18 @@ pub fn render_ask_card(
         if data.multiple {
             let checked = data.selected.contains(&opt.id);
             let cb = Rect::new(tx, rcy - 7.0, 14.0, 14.0);
-            if checked {
-                scene.fill_rect(cb, pal.accent_bg, 3.0);
-                scene.icon(
-                    IconId::Check,
-                    Rect::new(cb.x + 2.0, cb.y + 2.0, 10.0, 10.0),
-                    white,
-                    ICON_STROKE,
-                );
-            } else {
-                scene.stroke_rect(cb, pal.line2, 1.0, 3.0, false);
-            }
+            crate::ui::toggle::option_checkbox(scene, pal, cb, checked);
             tx += 22.0;
         } else if !narrow {
             let kb = Rect::new(tx, rcy - 9.0, 18.0, 18.0);
-            scene.stroke_rect(kb, pal.line, 1.0, 4.0, false);
-            let num = (idx + 1).to_string();
-            let nw = measurer.measure_width(&num, meta_tm.size, true);
-            scene.text(
-                kb.x + (18.0 - nw) * 0.5,
-                kb.y + (18.0 - meta_tm.line_height) * 0.5,
-                &num,
-                pal.fg2,
-                meta_tm.size,
-                meta_tm.line_height,
-                true,
-                FontWeight::Regular,
-                false,
-                None,
-            );
+            crate::ui::keycap(scene, pal, kb, &(idx + 1).to_string(), crate::ui::KeycapStyle::Default);
             tx += 26.0;
         }
 
         let mut right_limit = row_r.right() - 8.0;
         if data.multiple && !narrow {
             let kb = Rect::new(row_r.right() - 8.0 - 18.0, rcy - 9.0, 18.0, 18.0);
-            scene.stroke_rect(kb, pal.line, 1.0, 4.0, false);
-            let num = (idx + 1).to_string();
-            let nw = measurer.measure_width(&num, meta_tm.size, true);
-            scene.text(
-                kb.x + (18.0 - nw) * 0.5,
-                kb.y + (18.0 - meta_tm.line_height) * 0.5,
-                &num,
-                pal.fg3,
-                meta_tm.size,
-                meta_tm.line_height,
-                true,
-                FontWeight::Regular,
-                false,
-                None,
-            );
+            crate::ui::keycap(scene, pal, kb, &(idx + 1).to_string(), crate::ui::KeycapStyle::Default);
             right_limit = kb.x - 8.0;
         }
 

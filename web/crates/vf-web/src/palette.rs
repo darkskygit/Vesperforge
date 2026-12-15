@@ -695,61 +695,16 @@ pub(crate) fn render_omni_palette(
     let head = Rect::new(rect.x, rect.y, rect.w, 48.0);
     scene.line(head.x, head.bottom() - 0.5, head.right(), head.bottom() - 0.5, pal.line, 1.0);
     let cy = head.y + head.h * 0.5;
-    draw_search_icon(scene, Rect::new(head.x + 16.0, cy - 6.0, 12.0, 12.0), pal.fg3);
 
     let meta_tm = TypeRole::mono_meta();
     let esc_w = measurer.measure_width("esc", meta_tm.size, true) + 10.0;
     let esc_rect = Rect::new(head.right() - 12.0 - esc_w, cy - 9.0, esc_w, 18.0);
-    scene.stroke_rect(esc_rect, pal.line, 1.0, 4.0, false);
-    scene.text(
-        esc_rect.x + 5.0,
-        cy - meta_tm.line_height * 0.5,
-        "esc",
-        pal.fg3,
-        meta_tm.size,
-        meta_tm.line_height,
-        true,
-        FontWeight::Regular,
-        false,
-        None,
-    );
+    crate::ui::keycap(scene, pal, esc_rect, "esc", crate::ui::KeycapStyle::Default);
     hit(scene, esc_rect, "palette:close", "");
 
-    let input_tm = TypeRole::Prompt.metrics();
     let input_x = head.x + 41.0;
-    let input_max_w = (esc_rect.x - 10.0 - input_x).max(60.0);
-    let input_rect = Rect::new(input_x, cy - 16.0, input_max_w, 32.0);
-    // A mounted DOM input draws the query, its placeholder and its caret itself.
-    if dom_input {
-    } else if query.is_empty() {
-        scene.text(
-            input_x,
-            cy - input_tm.line_height * 0.5,
-            "Search, or / @ :",
-            pal.fg3,
-            input_tm.size,
-            input_tm.line_height,
-            false,
-            FontWeight::Regular,
-            false,
-            Some(input_max_w),
-        );
-    } else {
-        scene.text(
-            input_x,
-            cy - input_tm.line_height * 0.5,
-            query,
-            pal.fg1,
-            input_tm.size,
-            input_tm.line_height,
-            false,
-            FontWeight::Regular,
-            false,
-            Some(input_max_w),
-        );
-        let qw = measurer.measure_width(query, input_tm.size, false).min(input_max_w);
-        scene.fill_rect(Rect::new(input_x + qw + 1.0, cy - 8.5, 1.5, 17.0), pal.accent, 0.5);
-    }
+    let input_rect = Rect::new(input_x, cy - 16.0, (esc_rect.x - 10.0 - input_x).max(60.0), 32.0);
+    crate::ui::input::search_field(scene, pal, measurer, input_rect, query, dom_input);
 
     // Results list
     let list_top = head.bottom() + 1.0;
@@ -879,7 +834,7 @@ fn draw_local_row(
         rx_text += 10.0;
         let tw = measurer.measure_width(tag, meta_tm.size, true) + 10.0;
         let tag_rect = Rect::new(rx_text, rcy - 9.0, tw, 18.0);
-        scene.fill_rect(tag_rect, pal.sel, 4.0);
+        scene.fill_rect(tag_rect, pal.sel, crate::tokens::R_CHIP - 2.0);
         let indices = fuzzy_score(tag, needle).map_or_else(Vec::new, |(_, indices)| indices);
         match_label(
             scene, measurer, Rect::new(tag_rect.x + 5.0, rcy - meta_tm.line_height * 0.5, tw - 10.0, meta_tm.line_height),
@@ -895,7 +850,7 @@ fn draw_local_row(
                 if is_sel {
                     let kw = measurer.measure_width("↵", meta_tm.size, true) + 10.0;
                     let kr = Rect::new(right_cursor - kw, rcy - 8.5, kw, 17.0);
-                    scene.stroke_rect(kr, pal.line, 1.0, 4.0, false);
+                    scene.stroke_rect(kr, pal.line, 1.0, crate::tokens::R_CHIP - 2.0, false);
                     scene.text(
                         kr.x + 5.0,
                         rcy - meta_tm.line_height * 0.5,
@@ -924,7 +879,7 @@ fn draw_local_row(
                     None,
                 );
                 let dot_x = right_cursor - hot_w - 11.0;
-                scene.fill_rect(Rect::new(dot_x, rcy - 3.0, 6.0, 6.0), pal.green, 3.0);
+                scene.fill_rect(Rect::new(dot_x, rcy - 3.0, 6.0, 6.0), pal.green, crate::tokens::capsule_radius(6.0));
             }
             ModelResidency::Cold => {
                 let cold_w = measurer.measure_width("cold", meta_tm.size, true);
@@ -945,12 +900,12 @@ fn draw_local_row(
                     Rect::new(dot_x, rcy - 3.0, 6.0, 6.0),
                     pal.fg3,
                     1.2,
-                    3.0,
+                    crate::tokens::capsule_radius(6.0),
                     false,
                 );
                 let warm_w = measurer.measure_width(warm_label, meta_tm.size, true) + 10.0;
                 let wr = Rect::new(dot_x - 10.0 - warm_w, rcy - 8.5, warm_w, 17.0);
-                scene.stroke_rect(wr, pal.line, 1.0, 4.0, false);
+                scene.stroke_rect(wr, pal.line, 1.0, crate::tokens::R_CHIP - 2.0, false);
                 scene.text(
                     wr.x + 5.0,
                     rcy - meta_tm.line_height * 0.5,

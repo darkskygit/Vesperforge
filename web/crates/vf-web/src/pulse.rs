@@ -6,7 +6,7 @@ use vf_gpui::scene::{FontWeight, HitHoverStyle, PathData, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 
 use crate::layout_row::{HRow, PULSE_GAP, PULSE_PAD_X, PULSE_PH_GAP, SPINNER_BOX, SPINNER_R, STAGE_TRACK_W};
-use crate::tokens::{PULSE_BAR_H, Palette2026, RectExt, TypeRole, truncate_end};
+use crate::tokens::{PULSE_BAR_H, Palette2026, R_CHIP, RectExt, TypeRole, truncate_end};
 use crate::ui::{Keycaps, hit_styled};
 
 /// 6 Pulse Bar states (`r2-fable-unified.md` §1.2 & `2026-deck-states-light.png`) plus Team pulse.
@@ -270,7 +270,7 @@ pub fn render_pulse_bar(
             row.right_text(scene, measurer, &el_s, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, None);
             // Determinate 2px progress line on bottom divider
             let prog_w = (rect.w * (pct / 100.0)).clamp(0.0, rect.w);
-            scene.fill_rect(Rect::new(rect.x, rect.bottom() - 2.0, prog_w, 2.0), pal.accent, 1.0);
+            scene.fill_rect(Rect::new(rect.x, rect.bottom() - 2.0, prog_w, 2.0), pal.accent, crate::tokens::capsule_radius(2.0));
         }
         PulseState::Prefilling {
             progress,
@@ -293,7 +293,7 @@ pub fn render_pulse_bar(
                 }
                 let sx = row.alloc_left(SPARK_W, if narrow { Some(9.0) } else { None });
                 draw_speed_line(scene, pal, Rect::new(sx, cy - 7.0, SPARK_W, 14.0), sparkline);
-                scene.fill_rect(Rect::new(rect.x, rect.bottom() - 2.0, rect.w * frac, 2.0), pal.accent, 1.0);
+                scene.fill_rect(Rect::new(rect.x, rect.bottom() - 2.0, rect.w * frac, 2.0), pal.accent, crate::tokens::capsule_radius(2.0));
                 if narrow {
                     row.right_text(scene, measurer, &el_s, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, None);
                 } else {
@@ -409,7 +409,7 @@ pub fn render_pulse_bar(
                     + 7.0;
             let ax0 = row.alloc_right(allow_w, None);
             let allow_rect = Rect::new(ax0, cy - 10.0, allow_w, 20.0);
-            scene.fill_rect(allow_rect, pal.accent_bg, 5.0);
+            scene.fill_rect(allow_rect, pal.accent_bg, R_CHIP);
             let mut ax = allow_rect.x + 7.0;
             let white = vf_gpui::theme::Color::rgb(255, 255, 255);
             scene.text(
@@ -437,13 +437,13 @@ pub fn render_pulse_bar(
                 false,
                 None,
             );
-            hit_styled(scene, allow_rect, "approval:allow_once", approval_id, HitHoverStyle::Solid { radius: 5.0 });
+            hit_styled(scene, allow_rect, "approval:allow_once", approval_id, HitHoverStyle::Solid { radius: R_CHIP });
 
             let jump_w = 14.0 + measurer.measure_width("Jump", meta_tm.size, false);
             let jx0 = row.alloc_right(jump_w, Some(14.0));
             let jump_rect = Rect::new(jx0, cy - 10.0, jump_w, 20.0);
-            scene.fill_rect(jump_rect, pal.raised, 5.0);
-            scene.stroke_rect(jump_rect, pal.line2, 1.0, 5.0, false);
+            scene.fill_rect(jump_rect, pal.raised, R_CHIP);
+            scene.stroke_rect(jump_rect, pal.line2, 1.0, R_CHIP, false);
             scene.text(
                 jump_rect.x + 7.0,
                 cy - meta_tm.line_height * 0.5,
@@ -457,7 +457,7 @@ pub fn render_pulse_bar(
                 None,
             );
             let jump_id = format!("pulse:jump:{approval_id}");
-            scene.set_hit_hover(&jump_id, HitHoverStyle::Neutral { radius: 5.0 });
+            scene.set_hit_hover(&jump_id, HitHoverStyle::Neutral { radius: R_CHIP });
             scene.push_hit(HitRegion {
                 id: jump_id,
                 rect: jump_rect,
@@ -514,7 +514,7 @@ pub fn render_pulse_bar(
                 rect,
                 "pulse:jump_question",
                 call_node_id.to_string(),
-                HitHoverStyle::Neutral { radius: 6.0 },
+                HitHoverStyle::Neutral { radius: R_CHIP },
             );
         }
         PulseState::Summarizing { elapsed_s } => {
@@ -555,13 +555,13 @@ fn draw_stage_track(
         let sx = x + (i as f32) * (seg_w + gap);
         let seg = Rect::new(sx, cy - seg_h * 0.5, seg_w, seg_h);
         if i < active_idx {
-            scene.fill_rect(seg, pal.accent.faded(0.38), 1.5);
+            scene.fill_rect(seg, pal.accent.faded(0.38), crate::tokens::capsule_radius(3.0));
         } else if i == active_idx {
-            scene.fill_rect(seg, pal.line2, 1.5);
+            scene.fill_rect(seg, pal.line2, crate::tokens::capsule_radius(3.0));
             let fill_w = (seg_w * (active_pct.clamp(0.0, 100.0) / 100.0)).max(2.0);
-            scene.fill_rect(Rect::new(seg.x, seg.y, fill_w, seg_h), pal.accent, 1.5);
+            scene.fill_rect(Rect::new(seg.x, seg.y, fill_w, seg_h), pal.accent, crate::tokens::capsule_radius(3.0));
         } else {
-            scene.fill_rect(seg, pal.line2, 1.5);
+            scene.fill_rect(seg, pal.line2, crate::tokens::capsule_radius(3.0));
         }
     }
 }
@@ -611,7 +611,7 @@ const SPARK_W: f32 = 64.0;
 /// The speed line, or a muted baseline until it has two samples.
 fn draw_speed_line(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, samples: &[f32]) {
     if samples.len() < 2 {
-        scene.fill_rect(Rect::new(rect.x, rect.y + rect.h * 0.5 - 0.75, rect.w, 1.5), pal.line2, 0.75);
+        scene.fill_rect(Rect::new(rect.x, rect.y + rect.h * 0.5 - 0.75, rect.w, 1.5), pal.line2, crate::tokens::capsule_radius(1.5));
     } else {
         draw_sparkline(scene, rect, samples, pal.accent);
     }

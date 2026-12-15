@@ -276,10 +276,7 @@ fn draw_thumb(
         scene.push_layer(alpha, 1.0, (r.x, r.y), (0.0, 0.0));
     }
     match image_handle(a) {
-        Some(handle) => {
-            scene.fill_rect(r, pal.well, R_CHIP);
-            scene.image_cover(handle, r, R_CHIP);
-        }
+        Some(handle) => crate::ui::media::thumb(scene, pal, r, handle, None),
         None => {
             scene.fill_rect(r, pal.well, R_CHIP);
             scene.icon(IconId::File, Rect::new(r.x + 16.0, r.y + 9.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
@@ -303,7 +300,7 @@ fn draw_thumb(
         scene.fill_rect(r, pal.red_bg, R_CHIP);
         scene.stroke_rect(r, pal.red_line, 1.0, R_CHIP, false);
         // A disc under the retry mark keeps it readable on any picture.
-        scene.fill_rect(Rect::new(r.x + 12.0, r.y + 12.0, 24.0, 24.0), pal.raised, 12.0);
+        scene.fill_rect(Rect::new(r.x + 12.0, r.y + 12.0, 24.0, 24.0), pal.raised, crate::tokens::capsule_radius(24.0));
         scene.icon(IconId::Retry, Rect::new(r.x + 16.0, r.y + 16.0, 16.0, 16.0), pal.red, ICON_STROKE);
     } else {
         scene.stroke_rect(r, pal.line, 1.0, R_CHIP, false);
@@ -313,7 +310,7 @@ fn draw_thumb(
         let track = r.w - 8.0;
         let w = track * f32::from(progress_pct.min(100)) / 100.0;
         if w > 0.0 {
-            scene.fill_rect(Rect::new(r.x + 4.0, r.bottom() - 4.0 - 2.0, w, 2.0), pal.accent, 1.0);
+            scene.fill_rect(Rect::new(r.x + 4.0, r.bottom() - 4.0 - 2.0, w, 2.0), pal.accent, crate::tokens::capsule_radius(2.0));
         }
     }
     if unreadable {

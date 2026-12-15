@@ -355,7 +355,7 @@ fn render_post(
             scene.fill_rect(
                 Rect::new(x - 4.0, y - 3.0, width + 8.0, 28.0),
                 pal.sel.faded(1.0 - elapsed as f32 / 400.0),
-                6.0,
+                crate::tokens::R_CHIP,
             );
         }
     }
@@ -599,11 +599,11 @@ fn human_post(
     }
     let text_offset = if single_line { 0.0 } else { 25.0 };
     let h = 22.0 + text_offset + metrics.line_height * lines.len().max(1) as f32;
-    scene.fill_rect(Rect::new(x, y, width, h), pal.bg2, 10.0);
+    scene.fill_rect(Rect::new(x, y, width, h), pal.bg2, crate::tokens::R_CARD);
     let mut tx = x + 14.0;
     for (tag, icon, w) in tags {
         let pill = Rect::new(tx, y + 12.0, w, 20.0);
-        scene.fill_rect(pill, pal.sel, 5.0);
+        scene.fill_rect(pill, pal.sel, crate::tokens::R_CHIP);
         let reply = icon == Some(IconId::Reply);
         if let Some(icon) = icon {
             let icon_x = if reply { tx + 5.0 } else { pill.right() - 17.0 };
@@ -699,12 +699,12 @@ fn question(
     let h = h - (h - 24.0 - prose_h) * progress;
     let card = Rect::new(x, y, width, h);
     scene.push_clip(card);
-    scene.fill_rect(card, pal.bg1.faded(1.0 - progress), 10.0);
+    scene.fill_rect(card, pal.bg1.faded(1.0 - progress), crate::tokens::R_CARD);
     scene.stroke_rect(
         card,
         if focused { pal.amber } else { pal.amber_line }.faded(1.0 - progress),
         1.0,
-        10.0,
+        crate::tokens::R_CARD,
         false,
     );
     if collapse.is_none() {
@@ -787,21 +787,21 @@ fn question(
                 .is_some_and(|o| chosen.is_some_and(|ids| ids.contains(&o.id)));
             let hovered = scene.motion(&format!("{action}:{payload}")).hover > 0.0;
             if picked || (focused && team.question_cursor == i) || hovered {
-                scene.fill_rect(row, if picked { pal.sel } else { pal.hover }, 6.0);
+                scene.fill_rect(row, if picked { pal.sel } else { pal.hover }, crate::tokens::R_CHIP);
             }
             let center_y = row.y + (row_h - 18.0) * 0.5;
             let icon = Rect::new(row.x + 7.0, center_y + 2.0, 14.0, 14.0);
             if post.multiple && i < post.options.len() {
                 if picked {
-                    scene.fill_rect(icon, pal.accent, 3.0);
+                    scene.fill_rect(icon, pal.accent, crate::tokens::R_CHIP - 3.0);
                 } else {
-                    scene.stroke_rect(icon, pal.line3, 1.0, 3.0, false);
+                    scene.stroke_rect(icon, pal.line3, 1.0, crate::tokens::R_CHIP - 3.0, false);
                 }
                 if picked {
                     scene.icon(IconId::Check, icon, pal.bg1, ICON_STROKE);
                 }
             } else if i < 4 && i < post.options.len() {
-                scene.fill_rect(icon, pal.bg2, 3.0);
+                scene.fill_rect(icon, pal.bg2, crate::tokens::R_CHIP - 3.0);
                 label(
                     scene,
                     Rect::new(icon.x + 4.0, icon.y - 1.0, 10.0, 16.0),
@@ -890,7 +890,7 @@ fn question_button(
     key: &str,
     enabled: bool,
 ) {
-    scene.fill_rect(rect, if enabled { pal.accent_bg } else { pal.bg2 }, 6.0);
+    scene.fill_rect(rect, if enabled { pal.accent_bg } else { pal.bg2 }, crate::tokens::R_CHIP);
     label(
         scene,
         Rect::new(rect.x + 10.0, rect.y + (rect.h - 18.0) * 0.5, rect.w - 14.0, 18.0),

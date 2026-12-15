@@ -9,8 +9,8 @@ use vf_gpui::text::TextMeasurer;
 use crate::app::sessions::{RowEnd, SessionListView};
 use crate::state::{ClientState, SessionStatus, SessionSummary, abbreviate_home};
 use crate::tokens::{
-    NARROW_BREAKPOINT, Palette2026, R_CHIP, RAIL_ROW_H, RectExt, TOPBAR_H, TypeRole,
-    format_relative_time, truncate_end,
+    NARROW_BREAKPOINT, Palette2026, RAIL_ROW_H, RectExt, TOPBAR_H, TypeRole,
+    format_relative_time,
 };
 use crate::ui::{Keycaps, block_hits};
 
@@ -80,14 +80,9 @@ pub fn render_run_rail(
         head_rect.w - 12.0,
         28.0,
     );
-    let new_id = "rail:new_session";
-    let new_motion = scene.motion(new_id);
-    if in_empty_state {
-        scene.fill_rect(new_btn, pal.sel, R_CHIP);
-    } else if new_motion.hover > 0.0 {
-        scene.fill_rect(new_btn, pal.hover.faded(new_motion.hover), R_CHIP);
-    }
-    scene.mark_hit_styled(new_id);
+    let style = crate::ui::ButtonStyle { selected: in_empty_state, ..crate::ui::ButtonKind::Ghost.style() };
+    crate::ui::button_face(scene, pal, new_btn, style,
+        Some(crate::ui::ButtonHit { id: Some("rail:new_session"), ..crate::ui::ButtonHit::new("sessions:new", "") }));
 
     let ui_tm = TypeRole::Ui.metrics();
     let meta_tm = TypeRole::mono_meta();
@@ -114,26 +109,7 @@ pub fn render_run_rail(
         kbd_w,
         16.0,
     );
-    scene.stroke_rect(kbd_rect, pal.line, 1.0, 4.0, false);
-    scene.text(
-        kbd_rect.x + 4.0,
-        kbd_rect.y,
-        &new_key,
-        pal.fg3,
-        meta_tm.size,
-        meta_tm.line_height,
-        true,
-        FontWeight::Regular,
-        false,
-        None,
-    );
-    scene.push_hit(HitRegion {
-        id: new_id.to_owned(),
-        rect: new_btn,
-        cursor: CursorKind::Pointer,
-        action: "sessions:new".to_owned(),
-        payload: String::new(),
-    });
+    crate::ui::keycap(scene, pal, kbd_rect, &new_key, crate::ui::KeycapStyle::Default);
 
     // Scrollable session list body
     let list_rect = Rect::new(
@@ -326,7 +302,7 @@ pub(crate) fn render_row_menu(
     plates: &mut crate::ui::surface::Plates,
 ) {
     let ui_tm = TypeRole::Ui.metrics();
-    let item_h = 30.0;
+    let item_h = crate::menu::menu_row_height(scene.viewport_width() < crate::tokens::NARROW_BREAKPOINT);
     let w = 184.0_f32.min(bounds.w - 12.0);
     let items: &[_] = if archived {
         &[
@@ -362,14 +338,10 @@ pub(crate) fn render_row_menu(
     for (i, &(icon, label, action)) in items.iter().enumerate() {
         let item = Rect::new(r.x + 4.0, r.y + 4.0 + item_h * i as f32, r.w - 8.0, item_h);
         let id = format!("{action}:{uid}");
-        let motion = scene.motion(&id);
-        if motion.hover > 0.0 {
-            scene.fill_rect(item, pal.hover.faded(motion.hover), R_CHIP);
-        }
-        scene.mark_hit_styled(&id);
+        crate::menu::menu_row_hover(scene, pal, item, &id);
         scene.icon(
             icon,
-            Rect::new(item.x + 8.0, item.y + 7.0, 16.0, 16.0),
+            Rect::new(item.x + 8.0, item.y + (item_h - 16.0) * 0.5, 16.0, 16.0),
             pal.fg2,
             ICON_STROKE,
         );
@@ -433,19 +405,7 @@ fn draw_group_label(
             *loading && *open,
         ),
     };
-    let tm = TypeRole::Meta.metrics();
-    scene.text(
-        rect.x + 14.0,
-        rect.y + 14.0,
-        label,
-        pal.fg3,
-        tm.size,
-        tm.line_height,
-        false,
-        FontWeight::Regular,
-        false,
-        Some(rect.w - 52.0),
-    );
+    crate::ui::row::section_header(scene, pal, Rect::new(rect.x + 14.0, rect.y + 14.0, rect.w - 52.0, TypeRole::Meta.metrics().line_height), label);
     let Some((id, action, payload, open)) = control else {
         return;
     };
@@ -461,11 +421,7 @@ fn draw_group_label(
         scene.icon(glyph, icon, pal.fg3, ICON_STROKE);
     }
     if unread {
-        scene.fill_rect(
-            Rect::new(icon.x - 13.0, icon.y + 3.0, 6.0, 6.0),
-            pal.fg1,
-            3.0,
-        );
+        crate::ui::status::status_dot(scene, pal, icon.x - 13.0, icon.y + 6.0, crate::ui::status::StatusDot::Unread);
     }
     if let GroupHeading::Workspace { key, .. } = heading {
         scene.tooltip(id.clone(), abbreviate_home(key, None), None);
@@ -479,9 +435,6 @@ fn draw_group_label(
         payload: payload.to_owned(),
     });
 }
-
-/// Side of the square `···` row menu button.
-const RAIL_MORE_W: f32 = 20.0;
 
 #[allow(clippy::too_many_arguments)]
 fn draw_rail_row(
@@ -505,212 +458,62 @@ fn draw_rail_row(
             row_rect.w - 8.0,
             row_rect.h - 8.0,
         );
-        scene.fill_rect(field, pal.bg1, R_CHIP);
-        scene.stroke_rect(field, pal.accent, 1.0, R_CHIP, false);
-        scene.stroke_rect(
-            field.inset(-2.0, -2.0),
-            pal.accent.faded(0.22),
-            2.0,
-            R_CHIP + 2.0,
-            false,
-        );
+        crate::ui::input::text_field(scene, pal, field, false);
         return;
     }
 
+    use crate::ui::ButtonHit;
+    use crate::ui::row::{ListRow, list_row};
+    use crate::ui::status::StatusDot;
+
     let hit_id = format!("sessions:row:{}", row.uid);
-    let motion = scene.motion(&hit_id);
-    let is_row_hovered =
-        motion.hover > 0.0 || sessions.hovered_row.as_deref() == Some(row.uid.as_str());
-    if selected {
-        scene.fill_rect(row_rect, pal.sel, R_CHIP);
-    } else if is_row_hovered {
-        let alpha = if motion.hover > 0.0 {
-            motion.hover
-        } else {
-            1.0
-        };
-        scene.fill_rect(row_rect, pal.hover.faded(alpha), R_CHIP);
-    }
-    scene.mark_hit_styled(&hit_id);
-
+    let hovered = sessions.hovered_row.as_deref() == Some(row.uid.as_str());
+    let show_more = hovered || scene.motion(&hit_id).hover > 0.0 || sessions.menu.as_deref() == Some(row.uid.as_str());
     let end = sessions.row_end(row, current);
-    let unread = sessions.is_unread(row, current);
-    let meta_tm = TypeRole::mono_meta();
-    let ui_tm = TypeRole::Ui.metrics();
-    let right_x = row_rect.right() - 8.0;
-    let cy = row_rect.y + row_rect.h * 0.5;
-    let show_more = is_row_hovered || sessions.menu.as_deref() == Some(row.uid.as_str());
-    let mut tail_x = right_x;
-
     if let RowEnd::Processes(n) = end {
         let label = if n == 1 { "process" } else { "processes" };
-        scene.tooltip(hit_id.clone(), format!("{n} {label}"), None);
+        scene.tooltip(&hit_id, format!("{n} {label}"), None);
     }
-    if show_more {
-        tail_x -= RAIL_MORE_W;
-    } else {
-        if let Some(team) = row.team.as_ref().filter(|_| !row.archived) {
-            let slots = if team.running_members > 0 {
-                format!("{}/{}", team.running_members, team.members)
-            } else {
-                team.members.to_string()
-            };
-            tail_x -= 12.0;
-            scene.icon(IconId::Team, Rect::new(tail_x, cy - 6.0, 12.0, 12.0),
-                if team.running_members > 0 { pal.accent } else { pal.fg2 }, ICON_STROKE);
-            tail_x -= 7.0 + measurer.measure_width(&slots, meta_tm.size, true);
-            scene.text(
-                tail_x,
-                cy - meta_tm.line_height * 0.5,
-                slots,
-                pal.fg3,
-                meta_tm.size,
-                meta_tm.line_height,
-                true,
-                FontWeight::Regular,
-                false,
-                None,
-            );
-            tail_x -= 7.0;
-        }
-        let time = match end {
-            RowEnd::AsksYou => String::new(),
-            RowEnd::Time if row.team.is_some() && !row.archived => String::new(),
-            RowEnd::Running if row.team.is_some() => String::new(),
-            RowEnd::Running => row.run_started_ms.map_or_else(String::new, |started| {
-                let seconds = wall_ms.saturating_sub(started.max(0) as u64) / 1000;
-                if seconds < 60 {
-                    format!("{seconds}s")
-                } else {
-                    format!("{}m", seconds / 60)
-                }
-            }),
-            _ => format_relative_time(row.updated_ms, wall_ms),
-        };
-        if !time.is_empty() {
-            tail_x -= measurer.measure_width(&time, meta_tm.size, true);
-            scene.text(
-                tail_x,
-                cy - meta_tm.line_height * 0.5,
-                &time,
-                pal.fg3,
-                meta_tm.size,
-                meta_tm.line_height,
-                true,
-                FontWeight::Regular,
-                false,
-                None,
-            );
-            if end != RowEnd::Time {
-                tail_x -= 7.0;
-            }
-        }
-        match end {
-            RowEnd::AsksYou => {
-                tail_x -= 7.0;
-                scene.fill_rect(Rect::new(tail_x, cy - 3.5, 7.0, 7.0), pal.amber_dot, 3.5);
-            }
-            RowEnd::Running => {
-                tail_x -= 9.0;
-                scene.spinner(tail_x + 4.5, cy, 4.0, pal.accent, phase);
-            }
-            RowEnd::Failed => {
-                tail_x -= 12.0;
-                scene.icon(
-                    IconId::X,
-                    Rect::new(tail_x, cy - 6.0, 12.0, 12.0),
-                    pal.red,
-                    ICON_STROKE,
-                );
-            }
-            RowEnd::Unread => {
-                tail_x -= 6.0;
-                scene.fill_rect(Rect::new(tail_x, cy - 3.0, 6.0, 6.0), pal.fg1, 3.0);
-            }
-            RowEnd::Processes(_) => {
-                tail_x -= 7.0;
-                // Inset by half the stroke so its outer diameter stays 7 px.
-                scene.stroke_rect(
-                    Rect::new(tail_x + 0.75, cy - 2.75, 5.5, 5.5),
-                    pal.accent,
-                    1.5,
-                    2.75,
-                    false,
-                );
-            }
-            RowEnd::Time => {}
-        }
-    }
-
-    // Left-aligned single-line title (14px from rail left = row_rect.x + 8px)
-    let mut title_x = row_rect.x + 8.0;
-    if row.isolation == Some(vf_harness_proto::workspace::IsolationKind::Worktree) {
-        scene.icon(
-            IconId::Branch,
-            Rect::new(title_x, cy - 6.0, 12.0, 12.0),
-            pal.fg3,
-            ICON_STROKE,
-        );
-        title_x += 16.0;
-    }
-    let title_max_w = (tail_x - 8.0 - title_x).max(0.0);
-    let title = short_session_title(&row.title, &row.uid);
-    let clipped = truncate_end(measurer, &title, ui_tm.size, false, title_max_w);
     let live = matches!(end, RowEnd::Running | RowEnd::AsksYou) || row.team.is_some();
-    let fg = if !row.archived && (selected || live || unread) {
-        pal.fg1
-    } else {
-        pal.fg2
+    let time = match end {
+        RowEnd::AsksYou => String::new(),
+        RowEnd::Time if row.team.is_some() && !row.archived => String::new(),
+        RowEnd::Running if row.team.is_some() => String::new(),
+        RowEnd::Running => row.run_started_ms.map_or_else(String::new, |started| {
+            let seconds = wall_ms.saturating_sub(started.max(0) as u64) / 1000;
+            if seconds < 60 { format!("{seconds}s") } else { format!("{}m", seconds / 60) }
+        }),
+        _ => format_relative_time(row.updated_ms, wall_ms),
     };
-    scene.text(
-        title_x,
-        cy - ui_tm.line_height * 0.5,
-        clipped,
-        fg,
-        ui_tm.size,
-        ui_tm.line_height,
-        false,
-        FontWeight::Regular,
-        false,
-        Some(title_max_w),
-    );
-
-    scene.push_hit(HitRegion {
-        id: hit_id,
-        rect: row_rect,
-        cursor: CursorKind::Pointer,
-        action: "sessions:open".to_owned(),
-        payload: row.uid.clone(),
+    let status = match end {
+        RowEnd::AsksYou => Some(StatusDot::Attention),
+        RowEnd::Running => Some(StatusDot::Busy(phase)),
+        RowEnd::Failed => Some(StatusDot::Failed),
+        RowEnd::Unread => Some(StatusDot::Unread),
+        RowEnd::Processes(_) => Some(StatusDot::Inactive),
+        RowEnd::Time => None,
+    };
+    let more_id = format!("sessions:more:{}", row.uid);
+    let trailing = show_more.then(|| (
+        ButtonHit { id: Some(&more_id), ..ButtonHit::new("sessions:menu", &row.uid) },
+        IconId::More, "Session actions",
+    ));
+    let team = row.team.as_ref().filter(|_| !row.archived && !show_more);
+    let count = team.map(|team| {
+        if team.running_members > 0 { format!("{}/{}", team.running_members, team.members) }
+        else { team.members.to_string() }
     });
-
-    // Pushed after the row so the button is the topmost hit under the pointer.
-    if show_more {
-        let more_r = Rect::new(
-            right_x + 4.0 - RAIL_MORE_W,
-            cy - RAIL_MORE_W * 0.5,
-            RAIL_MORE_W,
-            RAIL_MORE_W,
-        );
-        let more_id = format!("sessions:more:{}", row.uid);
-        let more_motion = scene.motion(&more_id);
-        if more_motion.hover > 0.0 {
-            scene.fill_rect(more_r, pal.sel.faded(more_motion.hover), R_CHIP);
-        }
-        scene.mark_hit_styled(&more_id);
-        scene.icon(
-            IconId::More,
-            Rect::new(more_r.x + 3.0, more_r.y + 3.0, 14.0, 14.0),
-            pal.fg2,
-            ICON_STROKE,
-        );
-        scene.push_hit(HitRegion {
-            id: more_id,
-            rect: more_r,
-            cursor: CursorKind::Pointer,
-            action: "sessions:menu".to_owned(),
-            payload: row.uid.clone(),
-        });
-    }
+    let team_icon = team.map(|team| (team.running_members > 0, IconId::Team));
+    list_row(scene, pal, measurer, row_rect,
+        ButtonHit { id: Some(&hit_id), ..ButtonHit::new("sessions:open", &row.uid) },
+        ListRow {
+            title: &short_session_title(&row.title, &row.uid),
+            leading: (row.isolation == Some(vf_harness_proto::workspace::IsolationKind::Worktree)).then_some(IconId::Branch),
+            detail: count.as_deref().zip(team_icon),
+            value: &time, status, trailing, selected, hovered,
+            emphasis: !row.archived && (selected || live || sessions.is_unread(row, current)),
+        },
+    );
 }
 
 /// Returns a short single-line session title (never the full first prompt paragraph).

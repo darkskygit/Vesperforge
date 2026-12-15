@@ -144,14 +144,14 @@ impl MemberView {
                 scene.fill_rect(pill, crate::tokens::Palette2026::for_mode(mode).well, geom.capsule(pill.h));
                 if has_bar && let Some(win) = window.filter(|&w| w > 0) {
                     let track = Rect::new(pill.x + 7.0, pill.y + 8.0, bar_w, 4.0);
-                    scene.fill_rect(track, theme.color(mode, "sep"), 2.0);
+                    scene.fill_rect(track, theme.color(mode, "sep"), crate::tokens::capsule_radius(4.0));
                     let frac = (used as f32 / win as f32).clamp(0.0, 1.0);
                     let fill_w = (track.w * frac).max(if used > 0 { 2.0 } else { 0.0 });
                     let past_eff = effective.is_some_and(|eff| used >= eff);
                     scene.fill_rect(
                         Rect::new(track.x, track.y, fill_w.min(track.w), track.h),
                         theme.color(mode, if past_eff { "warn" } else { "accent" }),
-                        2.0,
+                        crate::tokens::capsule_radius(4.0),
                     );
                     if let Some(eff) = effective {
                         let tick_frac = (eff as f32 / win as f32).clamp(0.0, 1.0);

@@ -1,5 +1,5 @@
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
+use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder, TextAlign};
 use vf_gpui::text::TextMeasurer;
 
 use crate::layout_row::{CHIP_GAP, CHIP_H, ICON_BOX_16};
@@ -8,7 +8,7 @@ use crate::tokens::{
     NARROW_BREAKPOINT, Palette2026, R_CHIP, RectExt, TOPBAR_H, TOPBAR_H_NARROW, TypeRole,
     truncate_end,
 };
-use crate::ui::{ButtonHit, ButtonKind, ButtonStyle, icon_button};
+use crate::ui::{ButtonHit, ButtonKind, ButtonStyle, chip, icon_button};
 use crate::ui::{Keycaps, block_hits, hit, hit_with_tooltip};
 
 /// Summary of uncommitted/branch changes shown in the topbar Changes chip.
@@ -106,23 +106,11 @@ pub(crate) fn render_topbar(
         9.0 + 16.0 + 6.0 + measurer.measure_width(&cmdk_key, meta_tm.size, true) + 9.0
     };
     let cmdk_rect = Rect::new(rx - cmdk_w, cy - 13.0, cmdk_w, 26.0);
-    draw_chip_bg(scene, pal, cmdk_rect, "topbar:cmdk", false);
-    if narrow {
-        draw_search_icon(scene, Rect::new(cmdk_rect.x + 10.0, cy - 7.0, 14.0, 14.0), pal.fg2);
-    } else {
-        draw_search_icon(scene, Rect::new(cmdk_rect.x + 10.0, cy - 7.0, 14.0, 14.0), pal.fg2);
-        scene.text(
-            cmdk_rect.x + 30.0,
-            cy - meta_tm.line_height * 0.5,
-            &cmdk_key,
-            pal.fg3,
-            meta_tm.size,
-            meta_tm.line_height,
-            true,
-            FontWeight::Regular,
-            false,
-            None,
-        );
+    crate::ui::chip::chip_frame(scene, pal, cmdk_rect, "topbar:cmdk", false);
+    draw_search_icon(scene, Rect::new(cmdk_rect.x + 10.0, cy - 7.0, 14.0, 14.0), pal.fg2);
+    if !narrow {
+        let key_rect = Rect::new(cmdk_rect.x + 28.0, cy - 9.0, cmdk_w - 32.0, 18.0);
+        scene.label(key_rect, &cmdk_key, pal.fg3, meta_tm.size, true, FontWeight::Regular, TextAlign::Center);
     }
     hit(scene, cmdk_rect, "topbar:cmdk", "");
     rx = cmdk_rect.x - 4.0;
@@ -147,7 +135,7 @@ pub(crate) fn render_topbar(
         } else {
             8.0 + ICON_BOX_16 + CHIP_GAP + measurer.measure_weighted(danger_label, ui_tm.size, false, FontWeight::Medium) + 8.0
         };
-        let d_rect = Rect::new(rx - dw, cy - CHIP_H * 0.5, dw, CHIP_H);
+        let d_rect = Rect::new(rx - dw, cy - chip::CHIP_H * 0.5, dw, chip::CHIP_H);
         scene.fill_rect(d_rect, pal.amber_bg, R_CHIP);
         scene.stroke_rect(d_rect, pal.amber_line, 1.0, R_CHIP, false);
         let icon_x = if narrow { d_rect.x + 6.0 } else { d_rect.x + 9.0 };
@@ -207,7 +195,7 @@ pub(crate) fn render_topbar(
                 + 10.0
         };
         let c_rect = Rect::new(rx - cw, cy - CHIP_H * 0.5, cw, CHIP_H);
-        draw_chip_bg(scene, pal, c_rect, "topbar:changes", changes_open);
+        crate::ui::chip::chip_frame(scene, pal, c_rect, "topbar:changes", changes_open);
         let mut cx = c_rect.x + 9.0;
         if let Some(phase) = changes.reviewing {
             scene.spinner(cx + 8.0, cy, 5.5, pal.accent, f32::from(phase));
@@ -268,7 +256,7 @@ pub(crate) fn render_topbar(
     let process_anchor = (process_opacity > 0.0).then(|| {
         let chip = Rect::new(rx - process_width, cy - CHIP_H * 0.5, process_width, CHIP_H);
         scene.push_layer(process_opacity, 1.0, (chip.x, chip.y), (0.0, 0.0));
-        draw_chip_bg(scene, pal, chip, "proc:toggle", process_open);
+        crate::ui::chip::chip_frame(scene, pal, chip, "proc:toggle", process_open);
         scene.icon(IconId::Terminal, Rect::new(chip.x + 9.0, cy - 8.0, 16.0, 16.0),
             pal.fg2, ICON_STROKE);
         scene.text(chip.x + 9.0 + ICON_BOX_16 + CHIP_GAP, cy - mono_tm.line_height * 0.5,
@@ -458,7 +446,7 @@ pub(crate) fn render_topbar(
 
     if branch_count > 1 {
         let b_rect = Rect::new(lx, cy - 13.0, branch_chip_w, 26.0);
-        draw_chip_bg(scene, pal, b_rect, "topbar:branch", tree_open);
+        crate::ui::chip::chip_frame(scene, pal, b_rect, "topbar:branch", tree_open);
         let mut bx = b_rect.x + 8.0;
         scene.icon(
             IconId::Fork,
@@ -506,23 +494,6 @@ pub(crate) fn render_topbar(
     }
 
     (bar, process_anchor)
-}
-
-fn draw_chip_bg(
-    scene: &mut SceneBuilder,
-    pal: &Palette2026,
-    rect: Rect,
-    id: &str,
-    active: bool,
-) {
-    let motion = scene.motion(id);
-    if active {
-        scene.fill_rect(rect, pal.sel, R_CHIP);
-    } else if motion.hover > 0.0 {
-        scene.fill_rect(rect, pal.hover.faded(motion.hover), R_CHIP);
-    }
-    scene.stroke_rect(rect, pal.line, 1.0, R_CHIP, false);
-    scene.mark_hit_styled(id);
 }
 
 fn draw_search_icon(scene: &mut SceneBuilder, rect: Rect, color: vf_gpui::theme::Color) {

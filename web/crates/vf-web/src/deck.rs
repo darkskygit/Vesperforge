@@ -314,11 +314,11 @@ pub fn render_command_deck(
         button_face(scene, pal, mr, ButtonKind::Ghost.style(), Some(ButtonHit::new("composer:model_menu", "")));
         let dot_r = Rect::new(mr.x + 8.0, cy - 3.5, 7.0, 7.0);
         match vm.model_residency {
-            Some(ModelResidency::Hot { .. }) => scene.fill_rect(dot_r, pal.green, 3.5),
+            Some(ModelResidency::Hot { .. }) => scene.fill_rect(dot_r, pal.green, crate::tokens::capsule_radius(7.0)),
             Some(ModelResidency::Loading { .. }) => {
                 crate::launchpad::draw_half_dot(scene, dot_r.x + 4.5, cy, 3.85, pal.accent);
             }
-            Some(ModelResidency::Cold) => scene.stroke_rect(dot_r, pal.fg3, 1.3, 3.5, false),
+            Some(ModelResidency::Cold) => scene.stroke_rect(dot_r, pal.fg3, 1.3, crate::tokens::capsule_radius(7.0), false),
             None => {}
         }
         let mut tx = mr.x + 8.0 + dot_w;
@@ -417,14 +417,14 @@ pub fn render_command_deck(
         let ruler_btn = Rect::new(lx, cy - 14.0, 50.0, 28.0);
         button_face(scene, pal, ruler_btn, ButtonKind::Ghost.style(), Some(ButtonHit::new("composer:usage_menu", "")));
         let r_rect = Rect::new(ruler_btn.x + 8.0, cy - 2.0, 34.0, 4.0);
-        scene.fill_rect(r_rect, pal.line2, 2.0);
+        scene.fill_rect(r_rect, pal.line2, crate::tokens::capsule_radius(4.0));
         if vm.context_fraction > 0.001 {
             let fill_w = (34.0 * vm.context_fraction.clamp(0.0, 1.0)).max(2.0);
             let fill_col = if vm.context_fraction >= vm.handoff_fraction { pal.amber } else { pal.fg2 };
-            scene.fill_rect(Rect::new(r_rect.x, r_rect.y, fill_w, 4.0), fill_col, 2.0);
+            scene.fill_rect(Rect::new(r_rect.x, r_rect.y, fill_w, 4.0), fill_col, crate::tokens::capsule_radius(4.0));
         }
         let tick_x = r_rect.x + 34.0 * vm.handoff_fraction.clamp(0.1, 0.95);
-        scene.fill_rect(Rect::new(tick_x, r_rect.y - 3.0, 1.5, 10.0), pal.fg1, 0.5);
+        scene.fill_rect(Rect::new(tick_x, r_rect.y - 3.0, 1.5, 10.0), pal.fg1, crate::tokens::MARKER_RADIUS);
 
         if vm.context_popover_open {
             overlays.context = Some(ruler_btn);
@@ -442,14 +442,13 @@ pub fn render_command_deck(
         let stop_action = if vm.is_team { "team:stop_all" } else { "composer:stop" };
         let (_, fg) = button_face(scene, pal, sr, ButtonKind::Reversed.style(), Some(ButtonHit::new(stop_action, "")));
         let sq_x = if narrow { sr.x + 14.0 } else { sr.x + 12.5 };
-        scene.fill_rect(Rect::new(sq_x, cy - 3.5, 7.0, 7.0), fg, 1.5);
+        scene.fill_rect(Rect::new(sq_x, cy - 3.5, 7.0, 7.0), fg, crate::tokens::R_CHIP * 0.25);
         let tx = sr.x + 31.0;
         scene.text(tx, cy - ui_tm.line_height * 0.5, stop_lbl, fg, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
         if !narrow && !vm.is_team {
             let kx = tx + stop_lbl_w + 6.0;
             let kr = Rect::new(kx, cy - 9.0, esc_w, 18.0);
-            scene.stroke_rect(kr, fg.faded(0.35), 1.0, 4.0, false);
-            scene.text(kr.x + 5.0, cy - meta_tm.line_height * 0.5, "esc", fg.faded(0.75), meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
+            crate::ui::keycap(scene, pal, kr, "esc", crate::ui::KeycapStyle::Reversed);
         }
 
         // `↵` hands the draft to the run now, `⌥↵` holds it until the run ends. While a queued
@@ -470,7 +469,7 @@ pub fn render_command_deck(
                 scene.text(hx, cy - 9.0, *word, pal.fg3, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
                 hx -= 6.0 + kbd_w;
                 let kr = Rect::new(hx, cy - 8.0, kbd_w, 16.0);
-                scene.stroke_rect(kr, pal.line, 1.0, 4.0, false);
+                scene.stroke_rect(kr, pal.line, 1.0, crate::tokens::R_CHIP - 2.0, false);
                 scene.text(kr.x + 4.0, cy - 8.0, keys.as_str(), pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
                 hx -= 12.0;
             }
@@ -499,7 +498,7 @@ pub fn render_command_deck(
             if vm.send == SendState::Uploading {
                 scene.spinner(kr.x + 9.0, cy, 5.5, white.faded(0.85), (now_ms % 900) as f32 * 0.4);
             } else {
-                scene.stroke_rect(kr, white.faded(0.32), 1.0, 4.0, false);
+                scene.stroke_rect(kr, white.faded(0.32), 1.0, crate::tokens::R_CHIP - 2.0, false);
                 scene.text(kr.x + 5.5, cy - meta_tm.line_height * 0.5, "↵", white.faded(0.85), meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
             }
         }

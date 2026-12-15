@@ -479,7 +479,18 @@ async function main() {
         const second = await hit(action, payload);
         return second && JSON.stringify(second.rect) === JSON.stringify(first.rect) ? second : null;
       }, 5000);
-      const [x, y] = center(region);
+      let [x, y] = center(region);
+      if (overlapsComposer) {
+        const composer = await evaluate('document.getElementById("vf-composer").getBoundingClientRect().toJSON()');
+        const { rect } = region;
+        const left = Math.max(rect.x, composer.left);
+        const top = Math.max(rect.y, composer.top);
+        const right = Math.min(rect.x + rect.w, composer.right);
+        const bottom = Math.min(rect.y + rect.h, composer.bottom);
+        assert(left < right && top < bottom, `${action} ${payload ?? ""} must overlap the composer`);
+        x = (left + right) / 2;
+        y = (top + bottom) / 2;
+      }
       await move(x, y);
       const dom = await evaluate(`(() => {
         const e = document.elementFromPoint(${x}, ${y});
@@ -761,11 +772,15 @@ async function main() {
       });
       const icons = f.scene.commands.filter(c => c.op === "icon" && inRow(c.rect) && c.rect.x > r.x + r.w * 0.55)
         .map(c => ({ id: c.id, x0: c.rect.x, x1: c.rect.x + c.rect.w }));
+      const failed = f.scene.commands.filter(c => c.op === "fill_rect" && inRow(c.rect) &&
+        c.rect.x > r.x + r.w * 0.55 && c.rect.w === 6 && c.rect.h === 6 && c.radius === 3 &&
+        ["#C62828", "#F47067"].includes(c.color))
+        .map(c => ({ x0: c.rect.x, x1: c.rect.x + c.rect.w }));
       const more = f.scene.hit_regions.find(h => h.action === "sessions:menu" && h.payload === ${JSON.stringify(uid)});
-      return { r, texts, icons, more: more?.rect ?? null };
+      return { r, texts, icons, failed, more: more?.rect ?? null };
     })()`);
     const overlaps = g => {
-      const items = [...g.texts, ...g.icons];
+      const items = [...g.texts, ...g.icons, ...g.failed];
       let bad = 0;
       for (let i = 0; i < items.length; i += 1) {
         for (let j = i + 1; j < items.length; j += 1) {
@@ -777,17 +792,17 @@ async function main() {
     await move(5, 5);
     const rest = await until("failed row at rest", async () => {
       const g = await rowGeometry(failSession.session);
-      return g && g.icons.some(i => i.id === "x") ? g : null;
+      return g && g.failed.length === 1 ? g : null;
     }, 3000).catch(() => rowGeometry(failSession.session));
-    check(rest && overlaps(rest) === 0 && rest.icons.some(i => i.id === "x"),
-      `failed row at rest: ${JSON.stringify(rest?.texts.map(t => t.text))} + ${JSON.stringify(rest?.icons.map(i => i.id))}, ${rest ? overlaps(rest) : "?"} overlaps`);
+    check(rest && overlaps(rest) === 0 && rest.failed.length === 1,
+      `failed row at rest: ${JSON.stringify(rest?.texts.map(t => t.text))} + ${rest?.failed.length ?? 0} red dot(s), ${rest ? overlaps(rest) : "?"} overlaps`);
     if (rest) {
       await move(rest.r.x + 40, rest.r.y + rest.r.h / 2);
       const hovered = await until("failed row hovered", async () => {
         const g = await rowGeometry(failSession.session);
-        return g && g.more && !g.icons.some(i => i.id === "x") ? g : null;
+        return g && g.more && g.failed.length === 0 ? g : null;
       }, 3000).catch(() => rowGeometry(failSession.session));
-      check(hovered && hovered.more && overlaps(hovered) === 0 && !hovered.icons.some(i => i.id === "x"),
+      check(hovered && hovered.more && overlaps(hovered) === 0 && hovered.failed.length === 0,
         `failed row hovered: menu button alone, ${hovered ? overlaps(hovered) : "?"} overlaps`);
       await click("sessions:menu", failSession.session);
       check(Boolean(await hit("sessions:rename", failSession.session)) && Boolean(await hit("sessions:archive", failSession.session)),
