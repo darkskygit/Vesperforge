@@ -645,13 +645,18 @@ impl LaneCore {
 
 /// A lane's share of the batched decode calls it joined, indexed by call width. Each call
 /// splits its time evenly over its lanes, so the shares of all lanes add up to the run total.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct DecodeShare {
-    ticks_by_width: [usize; 5],
-    seconds_by_width: [f64; 5],
+    ticks_by_width: Vec<usize>,
+    seconds_by_width: Vec<f64>,
 }
 
 impl DecodeShare {
+    fn new(streams: usize) -> Self {
+        let bins = streams.max(scheduler::MAX_PREFILL_LANES) + 1;
+        Self { ticks_by_width: vec![0; bins], seconds_by_width: vec![0.0; bins] }
+    }
+
     fn record(&mut self, width: usize, elapsed: f64) {
         self.ticks_by_width[width] += 1;
         self.seconds_by_width[width] += elapsed / width as f64;
@@ -1235,7 +1240,7 @@ fn admit<'model>(
         prefill_seconds: 0.0,
         prefill_trace: PrefillTrace::default(),
         decode_seconds: 0.0,
-        decode_share: DecodeShare::default(),
+        decode_share: DecodeShare::new(max_width),
         mtp_draft: None,
         token_window: None,
         core: lane_core,
@@ -1246,14 +1251,14 @@ fn admit<'model>(
 struct Stats {
     completed: usize,
     failed: usize,
-    admissions: [usize; 4],
-    ticks: [usize; 5],
-    decode_seconds_by_width: [f64; 5],
+    admissions: Vec<usize>,
+    ticks: Vec<usize>,
+    decode_seconds_by_width: Vec<f64>,
     max_active_sessions: usize,
     decoded: usize,
     /// Calls that carried at least one lane outside warm-up, each at its full wall time.
-    timed_ticks: [usize; 5],
-    timed_decode_seconds_by_width: [f64; 5],
+    timed_ticks: Vec<usize>,
+    timed_decode_seconds_by_width: Vec<f64>,
     /// Tokens that lanes outside warm-up committed in those calls.
     timed_decoded: usize,
     decode_seconds: f64,
@@ -1288,6 +1293,18 @@ struct Stats {
 }
 
 impl Stats {
+    fn with_streams(streams: usize) -> Self {
+        let slots = streams.max(scheduler::MAX_PREFILL_LANES);
+        Self {
+            admissions: vec![0; slots],
+            ticks: vec![0; slots + 1],
+            decode_seconds_by_width: vec![0.0; slots + 1],
+            timed_ticks: vec![0; slots + 1],
+            timed_decode_seconds_by_width: vec![0.0; slots + 1],
+            ..Self::default()
+        }
+    }
+
     /// Record one batched decode call. `timed` is set when a lane outside warm-up took part.
     fn record_decode(&mut self, width: usize, elapsed: f64, timed: bool) {
         self.ticks[width] += 1;
@@ -2078,15 +2095,13 @@ fn decode_tick<'model>(
             lane.external_draft_enabled || lane.session.dflash2_active(),
         )
     });
-    let mut batch = batched.as_slice();
-    for &width in text_engine::decode_widths(batch.len()) {
-        let (group, rest) = batch.split_at(width);
+    let decode_width = scheduler::decode_width(model.kind());
+    for group in batched.chunks(decode_width) {
         if let [slot] = group {
             decode_sampled(slots, *slot, run)?;
         } else {
             decode_sampled_group(model, slots, group, run)?;
         }
-        batch = rest;
     }
     for slot in serial {
         decode_sampled(slots, slot, run)?;
@@ -2179,11 +2194,9 @@ fn decode_tick<'model>(
             precision::ModelKind::Inkling2 => true,
             _ => false,
         };
-    let mut ready = ready.as_slice();
-    for &width in text_engine::decode_widths(ready.len()) {
-        let (group, rest) = ready.split_at(width);
+    for group in ready.chunks(decode_width) {
         if copy_batch
-            && width >= 2
+            && group.len() >= 2
             && group.iter().any(|&slot| {
                 slots[slot].as_ref().is_some_and(|lane| {
                     lane.generation.limit - lane.generation.ids.len() >= 2
@@ -2195,7 +2208,6 @@ fn decode_tick<'model>(
         } else {
             decode_group(model, slots, group, plan, run)?;
         }
-        ready = rest;
     }
     Ok(true)
 }
@@ -2888,7 +2900,30 @@ fn prefill_cohort<'model>(
     run: &mut Run<'_, 'model, impl Observer>,
 ) -> CliResult<bool> {
     let width = slots.len();
-    let mut selected = Vec::with_capacity(width);
+    let wide_deepseek = width > scheduler::MAX_PREFILL_LANES
+        && model.kind() == precision::ModelKind::DeepSeek41;
+    let (continuing_cohort, exact_cones_full) = if wide_deepseek {
+        let active = (0..width).filter_map(|offset| {
+            let lane = slots[(*cursor + offset) % width].as_ref()?;
+            if !lane.generation.ids.is_empty() || lane.core.special {
+                return None;
+            }
+            lane.session.prefill_cohort_id().map(|id| (lane.mode, id))
+        });
+        let mut exact_cones = 0;
+        let mut cohort = None;
+        for (mode, id) in active {
+            if mode == PrecisionMode::Exact {
+                exact_cones += 1;
+            } else if cohort.is_none() {
+                cohort = Some(id);
+            }
+        }
+        (cohort, exact_cones >= scheduler::MAX_PREFILL_LANES)
+    } else {
+        (None, false)
+    };
+    let mut selected = Vec::with_capacity(width.min(scheduler::MAX_PREFILL_LANES));
     let mut plan = None;
     for offset in 0..width {
         let slot = (*cursor + offset) % width;
@@ -2896,9 +2931,12 @@ fn prefill_cohort<'model>(
         if let Some(lane) = &mut slots[slot]
             && lane.generation.ids.is_empty()
             && !lane.core.special
+            && continuing_cohort.is_none_or(|id| lane.session.prefill_cohort_id() == Some(id))
+            && (!exact_cones_full || lane.session.prefill_cohort_id().is_some())
             && plan.is_none_or(|plan| plan == lane.plan.for_prefill())
         {
             let lane_plan = lane.plan.for_prefill();
+            let exact = lane.session.precision_mode() == PrecisionMode::Exact;
             if let Err(error) = lane.capture_snapshot() {
                 run.recover_prefill(&mut slots[slot], error)?;
                 if slots[slot].is_none() {
@@ -2907,6 +2945,11 @@ fn prefill_cohort<'model>(
             }
             plan = Some(lane_plan);
             selected.push(slot);
+            // Finish the group at an exact slot so faster peers after it cannot
+            // finish and refill their slots before the exact lane gets its turn.
+            if selected.len() == scheduler::MAX_PREFILL_LANES || (wide_deepseek && exact) {
+                break;
+            }
         }
     }
     if selected.is_empty() {
@@ -2918,6 +2961,7 @@ fn prefill_cohort<'model>(
         .filter(|(offset, _)| selected.contains(&((*cursor + offset) % width)))
         .map(|(_, lane)| &mut lane.as_mut().expect("prefilling slot").session)
         .collect();
+    let has_exact = inputs.iter().any(|s| s.precision_mode() == PrecisionMode::Exact);
     let shared = inputs.iter().filter(|session| session.precision_mode() != PrecisionMode::Exact).count() > 1;
     let hc_before = model.is_glm().then(|| unsafe { vf_glm_hc_mix_count() });
     let start = Instant::now();
@@ -2928,8 +2972,14 @@ fn prefill_cohort<'model>(
     if let Some(before) = hc_before {
         run.stats.glm_hc_mix_prefill_calls += unsafe { vf_glm_hc_mix_count() } - before;
     }
-    // Advance past the first lane so an interleaved plan gets a turn next.
-    *cursor = (selected[0] + 1) % width;
+    // A group that contains an exact lane can advance only part of its inputs.
+    // Keep skipped slots in rotation before their peers are reused.
+    let advance = if wide_deepseek && !has_exact && continuing_cohort.is_none() && !exact_cones_full {
+        selected[selected.len() - 1]
+    } else {
+        selected[0]
+    };
+    *cursor = (advance + 1) % width;
     let ready_at = finished - run.started;
     match result {
         Ok(outcomes) => {
@@ -3279,7 +3329,7 @@ fn batch_decode_tick_merges_sub_four_wide_m4_with_exact_and_keeps_full_w4() {
         assert_eq!(plan, Plan::EXACT);
         assert!(sampled.is_empty());
         assert_eq!(ready, expected_ready);
-        assert_eq!(text_engine::decode_widths(ready.len()), &[ready.len()]);
+        assert!(ready.len() <= scheduler::decode_width(precision::ModelKind::Qwen27));
     }
 
     let mut rot = Rotation::default();
@@ -3467,6 +3517,15 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
     let path = crate::model_path(options.model)?;
     crate::validate_model_path(&path)?;
     let gguf = crate::open_cli_gguf(&path, options.mtp_file.as_deref())?;
+    let checkpoint = gguf.as_ref().map_or_else(|| Checkpoint::probe(&path), Checkpoint::from_gguf);
+    let valid_streams = if checkpoint.deepseek41 {
+        (1..=scheduler::MAX_DEEPSEEK_DECODE_LANES).contains(&options.streams)
+    } else {
+        matches!(options.streams, 1 | 2 | 4)
+    };
+    if !valid_streams {
+        return Err("--streams must be 1, 2 or 4 for this checkpoint".into());
+    }
     let comparison = private_pipe::open("VESPERFORGE_BATCH_COMPARE_FD")?;
     let observe_margins = comparison_margins(
         comparison.is_some(),
@@ -3499,7 +3558,6 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
     let swap_before = Memory::sample().system_swap_used_bytes;
     let m1_requested =
         std::env::var_os("VESPERFORGE_FLASH_BATCH_M1_CACHE").is_none_or(|v| v == "1");
-    let checkpoint = gguf.as_ref().map_or_else(|| Checkpoint::probe(&path), Checkpoint::from_gguf);
     if options.context_cache.is_some() && checkpoint.ernie55 {
         return Err("This checkpoint does not support disk snapshots".into());
     }
@@ -3729,7 +3787,7 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
         token_sink,
         started,
         next_admit_seq: 0,
-        stats: Stats::default(),
+        stats: Stats::with_streams(options.streams),
         sentinel: Sentinel::new(options.sentinel),
         rotation: Rotation::default(),
         retired: Retired::default(),
@@ -4405,7 +4463,7 @@ mod tests {
                 glm_terminal_requires_eos: false,
                 started: Instant::now(),
                 next_admit_seq: 0,
-                stats: Stats::default(),
+                stats: Stats::with_streams(4),
                 sentinel: Sentinel::new(SentinelMode::Off),
                 rotation: Rotation::default(),
                 retired: Retired::default(),
@@ -4554,7 +4612,7 @@ mod tests {
             core: TextCore::load(fixture.root(), None, &chat, model.vocab_size(), false, true),
             output: &mut output, comparison: None, token_sink: None,
             observe_margins: false, observe_seeds: false, glm_terminal_requires_eos: false,
-            started: Instant::now(), next_admit_seq: 0, stats: Stats::default(),
+            started: Instant::now(), next_admit_seq: 0, stats: Stats::with_streams(4),
             sentinel: Sentinel::new(SentinelMode::Active), rotation: Rotation::default(),
             retired: Retired::default(), noted_lane_draft_disabled: false, noted_wide_draft: false,
         };
@@ -4608,7 +4666,7 @@ mod tests {
                 core: TextCore::load(fixture.root(), None, &chat, model.vocab_size(), false, true),
                 output: &mut output, comparison: None, token_sink: None,
                 observe_margins: false, observe_seeds: false, glm_terminal_requires_eos: false,
-                started: Instant::now(), next_admit_seq: 0, stats: Stats::default(),
+                started: Instant::now(), next_admit_seq: 0, stats: Stats::with_streams(4),
                 sentinel: Sentinel::new(SentinelMode::Active), rotation: Rotation::default(),
                 retired: Retired::default(), noted_lane_draft_disabled: false, noted_wide_draft: false,
             };
@@ -4670,7 +4728,7 @@ mod tests {
             core: TextCore::load(fixture.root(), None, &chat, model.vocab_size(), false, true),
             output: &mut output, comparison: None, token_sink: None,
             observe_margins: false, observe_seeds: false, glm_terminal_requires_eos: false,
-            started: Instant::now(), next_admit_seq: 0, stats: Stats::default(),
+            started: Instant::now(), next_admit_seq: 0, stats: Stats::with_streams(4),
             sentinel: Sentinel::new(SentinelMode::Active), rotation: Rotation::default(),
             retired: Retired::default(), noted_lane_draft_disabled: false, noted_wide_draft: false,
         };
@@ -4810,7 +4868,7 @@ mod tests {
             core: TextCore::load(fixture.root(), None, &chat, model.vocab_size(), false, true),
             output: &mut output, comparison: None, token_sink: None,
             observe_margins: false, observe_seeds: false, glm_terminal_requires_eos: false,
-            started: Instant::now(), next_admit_seq: 0, stats: Stats::default(),
+            started: Instant::now(), next_admit_seq: 0, stats: Stats::with_streams(4),
             sentinel: Sentinel::new(SentinelMode::Active), rotation: Rotation::default(),
             retired: Retired::default(), noted_lane_draft_disabled: false, noted_wide_draft: false,
         };
@@ -4939,7 +4997,7 @@ mod tests {
 
     #[test]
     fn dflash2_receipt_keeps_enabled_lanes_in_admission_order() {
-        let mut stats = Stats::default();
+        let mut stats = Stats::with_streams(4);
         stats.record_dflash2(None, 1, &[7], false);
         assert!(stats.dflash2_output_streams.is_empty());
         assert_eq!(stats.dflash2_output_streams(), None);
@@ -4996,7 +5054,7 @@ mod tests {
             external_draft_plan(PrecisionMode::Auto, kind, 8192, 4, false, true, || true, || true, Plan::EXACT).unwrap(),
             (Plan::EXACT, true)
         );
-        let mut stats = Stats::default();
+        let mut stats = Stats::with_streams(4);
         stats.record_dflash2(Some(DFlash2Stats::default()), 0, &[5], true);
         assert!(!stats.dflash2_sampling_active);
         let verified = DFlash2Stats {
@@ -5267,8 +5325,8 @@ mod tests {
         // Each call lists its wall time and, for each lane, (warmup, committed tokens).
         type Call<'a> = (f64, &'a [(bool, usize)]);
         let run = |calls: &[Call<'_>]| {
-            let mut stats = Stats::default();
-            let mut shares = [DecodeShare::default(); 4];
+            let mut stats = Stats::with_streams(4);
+            let mut shares: [DecodeShare; 4] = std::array::from_fn(|_| DecodeShare::new(4));
             for &(elapsed, lanes) in calls {
                 stats.record_decode(lanes.len(), elapsed, lanes.iter().any(|&(warmup, _)| !warmup));
                 for (share, &(warmup, committed)) in shares.iter_mut().zip(lanes) {
@@ -5289,7 +5347,8 @@ mod tests {
 
         // Warm-up lanes that drain first leave no trace in the timed figures.
         let (stats, _) = run(&[(0.500, &[(true, 1); 4]), (0.300, &[(true, 1); 2]), (0.010, &[(false, 1); 4])]);
-        assert_eq!((stats.ticks, stats.timed_ticks), ([0, 0, 1, 0, 2], [0, 0, 0, 0, 1]));
+        assert_eq!(stats.ticks, [0, 0, 1, 0, 2]);
+        assert_eq!(stats.timed_ticks, [0, 0, 0, 0, 1]);
         assert_eq!((stats.decoded, stats.timed_decoded), (10, 4));
         close(stats.timed_rate().unwrap(), 400.0);
 

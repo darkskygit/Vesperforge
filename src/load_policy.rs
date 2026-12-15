@@ -637,6 +637,7 @@ pub const DEEPSEEK41_COPY_HISTORY_HOST_BYTES: u64 = ((1u64 << 17) + (1u64 << 18)
 pub struct DeepSeek41LaneMemory {
     pub base: u64,
     pub per_token: u64,
+    cone_bytes: u64,
     slab_row_bytes: u64,
     prefill_rows: u64,
     forward_row_bytes: u64,
@@ -645,6 +646,22 @@ pub struct DeepSeek41LaneMemory {
 }
 
 impl DeepSeek41LaneMemory {
+    /// Fixed device memory of an active session once its prefill is materialized.
+    pub fn decode_base_bytes(self) -> u64 {
+        self.base - self.cone_bytes
+    }
+
+    /// The engine keeps deferred midpoint buffers for up to four sessions.
+    pub fn prefill_cone_bytes(self, streams: usize) -> u64 {
+        self.cone_bytes.saturating_mul(streams.min(crate::scheduler::MAX_PREFILL_LANES) as u64)
+    }
+
+    /// Fixed device memory for the decode sessions and the shared prefill capacity.
+    fn batch_base_bytes(self, streams: usize) -> u64 {
+        self.decode_base_bytes().saturating_mul(streams as u64)
+            .saturating_add(self.prefill_cone_bytes(streams))
+    }
+
     /// Host memory reserved for the lane's n-gram copy history ring and table.
     pub fn copy_history_host_bytes(self) -> u64 {
         self.copy_history_host_bytes
@@ -752,6 +769,7 @@ fn deepseek41_lane_memory_with_chunk(
     let cold_read_row_bytes = u64::from(geometry.engram_cols) * (engram_dim + engram_dim / 32) * 4;
     DeepSeek41LaneMemory {
         base: ring_bytes + pending_bytes + ratio2_owners * slab_row_bytes / 2 + cone_bytes,
+        cone_bytes,
         per_token: ratio1_owners * slab_row_bytes + ratio2_owners * slab_row_bytes / 2,
         slab_row_bytes,
         prefill_rows,
@@ -793,7 +811,7 @@ fn deepseek41_wired_floor_with_vision(
 ) -> u64 {
     let lane = deepseek41_lane_memory(&manifest.config, deepseek41_cone_enabled());
     manifest
-        .device_projection_bytes(false, false, lane.base.saturating_mul(streams as u64))
+        .device_projection_bytes(false, false, lane.batch_base_bytes(streams))
         .saturating_add(vision_bytes)
 }
 
@@ -817,7 +835,7 @@ pub fn deepseek41_dspark_enabled_env() -> bool {
     dspark.as_deref() != Some(OsStr::new("0")) && mtp.as_deref() != Some(OsStr::new("0"))
 }
 
-/// DSpark draft cap per lane on batched W = 2..4 decode steps.
+/// DSpark draft cap per lane on batched W = 2..32 decode steps.
 /// Set `VESPERFORGE_DSV41_DSPARK_BATCH_K` to `1..=5` to enable batched neural DSpark.
 /// Defaults to 0 (disabled).
 pub fn deepseek41_dspark_batch_k() -> usize {
@@ -2103,8 +2121,11 @@ mod tests {
                 assert_eq!(plain.forward_workspace_peak_bytes(tokens), tokens.min(expected_chunk) * 579_584);
                 assert_eq!(with_cone.forward_workspace_peak_bytes(tokens), tokens.min(expected_chunk) * 579_584);
             }
-            // Four-lane critical admission delta scales linearly with cone + forward workspace.
-            assert_eq!(4 * (with_cone.base - plain.base), 4 * expected_cone_bytes);
+            for streams in [1, 4, 8, 16, 32] {
+                assert_eq!(with_cone.batch_base_bytes(streams),
+                    streams as u64 * plain.base + streams.min(4) as u64 * expected_cone_bytes);
+                assert_eq!(plain.batch_base_bytes(streams), streams as u64 * plain.base);
+            }
         }
         assert_eq!(scaled_host_reserve(240 * GIB), HOST_RESERVE_BYTES);
         assert_eq!(scaled_host_reserve(64 * GIB), 8 * GIB);

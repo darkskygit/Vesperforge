@@ -8,7 +8,18 @@
 //! - Rotation: lanes whose plans still differ decode in plan groups that alternate 1:1 per
 //!   tick.
 
-use crate::precision::{Plan, PrecisionMode};
+use crate::precision::{ModelKind, Plan, PrecisionMode};
+
+pub const MAX_PREFILL_LANES: usize = 4;
+pub const MAX_DEEPSEEK_DECODE_LANES: usize = 32;
+
+/// The maximum width of a batched decode call for this model family.
+pub fn decode_width(kind: ModelKind) -> usize {
+    match kind {
+        ModelKind::DeepSeek41 => MAX_DEEPSEEK_DECODE_LANES,
+        _ => MAX_PREFILL_LANES,
+    }
+}
 
 /// The mode a request runs with, given the modes of the active lanes.
 pub fn admitted_mode(requested: PrecisionMode, active: impl IntoIterator<Item = PrecisionMode>) -> PrecisionMode {

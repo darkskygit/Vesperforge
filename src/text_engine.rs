@@ -9,7 +9,7 @@
 //! none. A ready lane therefore waits at most one prefill step between two decode steps, and
 //! a mixed prefill queue gives short prompts priority for a bounded number of steps.
 //!
-//! - Decode takes the ready lanes of one precision plan, at most [`MAX_BATCH`] of them from a
+//! - Decode takes the ready lanes of one precision plan, up to the model's decode width from a
 //!   rotating cursor. Greedy lanes on their MTP timeline verify `2W` rows in one exact trunk pass,
 //!   the other greedy lanes decode in one batched step, and sampled or constrained lanes read
 //!   one row each through the sampling readout.
@@ -36,7 +36,7 @@ use crate::{
     grammar::TokenMask,
     precision::{self, ModelKind, Plan, PrecisionMode, VfHealth},
     protocol::SamplingSpec,
-    scheduler::Rotation,
+    scheduler::{Rotation, decode_width, MAX_PREFILL_LANES},
     session_cache::{BlockChain, CacheScope, Domain, Restored, SnapshotPlan},
     text::{
         CohortOrder, CohortPrefill, CopyStep, MTP_VERIFY_ROWS, MtpStep, OwnedVisionSpan,
@@ -46,7 +46,7 @@ use crate::{
 };
 
 /// Lanes that one batched device call takes.
-pub const MAX_BATCH: usize = 4;
+pub const MAX_BATCH: usize = MAX_PREFILL_LANES;
 
 /// At most this many remaining prompt tokens qualify for short prefill priority.
 pub const PREFILL_SHORT_TOKENS: usize = 2048;
@@ -73,18 +73,6 @@ pub fn session_mtp(kind: ModelKind, mtp_loaded: bool, plan: Plan, greedy: bool) 
 /// Whether a decode tick can verify MTP pairs under its effective cohort plan.
 pub fn lane_mtp(kind: ModelKind, mtp_loaded: bool, effective_plan: Plan, greedy: bool) -> bool {
     mtp_loaded && effective_plan.allows_mtp(kind) && greedy
-}
-
-/// Widths of the batched decode calls for `width` ready lanes.
-pub fn decode_widths(width: usize) -> &'static [usize] {
-    match width {
-        0 => &[],
-        1 => &[1],
-        2 => &[2],
-        3 => &[3],
-        4 => &[4],
-        _ => unreachable!("batch width exceeds four"),
-    }
 }
 
 /// Why retired sessions must be freed before the next decode step, or `None` while they can
@@ -302,9 +290,11 @@ pub trait Device {
     /// Raise the capacity limit of an open slot after its lease grows.
     fn set_context_limit(&mut self, slot: usize, context_len: usize) -> Result<(), TextError>;
     fn facts(&self, slot: usize) -> Facts;
+    /// Maximum width of a decode call on the loaded model.
+    fn decode_width(&self) -> usize { MAX_BATCH }
     /// Whether the device can verify multiple draft pairs in one trunk pass.
     fn batch_mtp(&self) -> bool { true }
-    /// Whether the device can run batched copy or DSpark steps across 2..=4 lanes.
+    /// Whether the device can run batched copy or DSpark steps across multiple lanes.
     fn batch_copy(&self) -> bool { false }
     fn allows_mtp(&self, plan: Plan) -> bool { plan.for_decode().is_exact() }
     /// Run the next chunk of one lane's own prefill. The last chunk returns the first token.
@@ -331,7 +321,7 @@ pub trait Device {
     fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<Result<MtpStep, TextError>>;
     /// Run one lossless single-lane n-gram copy-draft step for a lane reporting `copy_ready`.
     fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> Result<CopyStep, TextError>;
-    /// Run one batched copy or DSpark step across two to four greedy lanes.
+    /// Run one batched copy or DSpark step across multiple greedy lanes.
     fn copy_batch(&mut self, _lanes: &[(usize, u32, usize)]) -> Result<Vec<CopyStep>, TextError> {
         Err(TextError::other("this device does not support batched copy steps".into()))
     }
@@ -829,19 +819,24 @@ impl TextEngine {
                 .chain(rotated(&long, self.long_prefill_cursor))
                 .collect()
         };
-        let lead = candidates[0];
-        if !forced_long {
-            self.prefill_cursor = lead + 1;
-        }
+        let wide_prefill = ready.len() > MAX_BATCH && self.device.decode_width() > MAX_BATCH;
+        let lead = if wide_prefill && !mixed {
+            candidates.iter().copied().find(|&slot| {
+                self.device.facts(slot).prefill_cohort.is_some()
+            }).unwrap_or(candidates[0])
+        } else {
+            candidates[0]
+        };
         let facts = self.device.facts(lead);
         let cohort = !facts.has_media
             && self.slot(lead).readout.greedy()
             && facts.mode.allows_certified_defaults();
         let group: Vec<usize> = if cohort {
-            candidates.into_iter()
+            std::iter::once(lead).chain(candidates.into_iter().filter(|&slot| slot != lead))
                 .filter(|&slot| {
                     let other = self.device.facts(slot);
-                    !other.has_media
+                    (!wide_prefill || other.prefill_cohort == facts.prefill_cohort)
+                        && !other.has_media
                         && self.lanes[slot].as_ref().expect("open lane").readout.greedy()
                         && other.mode.allows_certified_defaults()
                         && other.plan.for_prefill() == facts.plan.for_prefill()
@@ -851,6 +846,14 @@ impl TextEngine {
         } else {
             vec![lead]
         };
+        if !forced_long {
+            let advance = if wide_prefill && !mixed && group.len() > 1 {
+                group[group.len() - 1]
+            } else {
+                lead
+            };
+            self.prefill_cursor = advance + 1;
+        }
         let mut advanced_short = Vec::new();
         let mut advanced_long = Vec::new();
         if let [slot] = group[..] {
@@ -922,7 +925,7 @@ impl TextEngine {
                 let idx = ready.iter().position(|&s| s == slot).expect("ready slot");
                 effective[idx] == plan
             })
-            .take(MAX_BATCH)
+            .take(self.device.decode_width())
             .collect();
         self.decode_cursors.insert(plan, group.last().expect("a ready lane") + 1);
         let allow_mtp = self.device.allows_mtp(plan) && (group.len() == 1 || self.device.batch_mtp());
@@ -1457,6 +1460,10 @@ fn settle_mtp_step<S: StepSession + ?Sized>(
 }
 
 impl Device for ModelDevice<'_> {
+    fn decode_width(&self) -> usize {
+        decode_width(self.model.kind())
+    }
+
     fn allows_mtp(&self, plan: Plan) -> bool {
         plan.allows_mtp(self.model.kind())
     }
@@ -1628,10 +1635,8 @@ impl Device for ModelDevice<'_> {
     fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
         let model = self.model;
         let mut outcomes = Vec::with_capacity(lanes.len());
-        let mut rest = lanes;
-        for &width in decode_widths(lanes.len()) {
-            let (part, tail) = rest.split_at(width);
-            rest = tail;
+        for part in lanes.chunks(self.decode_width()) {
+            let width = part.len();
             let slots: Vec<usize> = part.iter().map(|&(slot, _)| slot).collect();
             let mut group = self.group(&slots);
             let mut sessions: Vec<&mut TextSession<'_>> = group.iter_mut().map(|lane| &mut lane.session).collect();
@@ -1896,6 +1901,7 @@ mod tests {
         fail_draft: Option<usize>,
         /// Whether `copy_batch` returns an error.
         fail_copy_batch: bool,
+        wide_decode: bool,
         /// Whether `copy_batch` returns zero-count steps.
         zero_copy_batch: bool,
         /// Keep the state of lanes that ended, and record opens and evictions (off when unset).
@@ -1988,6 +1994,10 @@ mod tests {
     }
 
     impl Device for Fake {
+        fn decode_width(&self) -> usize {
+            decode_width(if self.wide_decode { ModelKind::DeepSeek41 } else { ModelKind::Qwen27 })
+        }
+
         fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError> {
             if self.retired.is_some() {
                 self.calls.borrow_mut().push(Call::Open(slot));
@@ -2754,10 +2764,55 @@ mod tests {
     }
 
     #[test]
-    fn decode_widths_cover_up_to_four_lanes_in_one_call() {
-        for (width, expected) in [(0, &[][..]), (1, &[1]), (2, &[2]), (3, &[3]), (4, &[4])] {
-            assert_eq!(decode_widths(width), expected);
+    fn wide_engine_finishes_a_deferred_prefill_cohort_before_opening_another() {
+        let fake = Fake { wide_decode: true, chunk_rows: Some(400), cohorts: Some(Cohorts::default()), ..Fake::default() };
+        let (mut engine, calls) = engine_with(fake);
+        for _ in 0..8 {
+            engine.admit(spec(1600, 3, PrecisionMode::Auto, true, false)).unwrap();
         }
+        let mut events = Vec::new();
+        for _ in 0..8 {
+            let ready: Vec<_> = (0..8).filter(|&slot| matches!(engine.slot(slot).phase, Phase::Prefill)).collect();
+            engine.prefill_step(&ready, &mut events);
+        }
+        let groups: Vec<_> = calls.borrow().iter().filter_map(|call| match call {
+            Call::Cohort(slots) => Some(slots.clone()),
+            _ => None,
+        }).collect();
+        assert_eq!(groups[0..4], std::array::from_fn::<_, 4, _>(|_| vec![0, 1, 2, 3]));
+        for group in &groups[4..8] {
+            let mut slots = group.clone();
+            slots.sort_unstable();
+            assert_eq!(slots, [4, 5, 6, 7]);
+        }
+    }
+
+    #[test]
+    fn wide_engine_prefills_four_lanes_and_verifies_all_ready_lanes() {
+        for width in [8, 16, 32] {
+            let fake = Fake { copy_ready: true, batch_copy: true, wide_decode: true, ..Fake::default() };
+            let (mut engine, calls) = engine_with(fake);
+            let slots: Vec<_> = (0..width).collect();
+            for _ in &slots {
+                engine.admit(spec(100, 6, PrecisionMode::Auto, true, false)).unwrap();
+            }
+            let mut events = Vec::new();
+            for group in slots.chunks(MAX_PREFILL_LANES) {
+                engine.prefill_step(group, &mut events);
+            }
+            assert!(calls.borrow().iter().filter_map(|call| {
+                if let Call::Cohort(slots) = call { Some(slots.len()) } else { None }
+            }).eq(std::iter::repeat_n(4, width / 4)));
+            calls.borrow_mut().clear();
+            engine.decode_step(&slots, &mut events);
+            assert_eq!(*calls.borrow(), [Call::CopyBatch(slots.into_iter().map(|s| (s, 5)).collect())]);
+        }
+    }
+
+    #[test]
+    fn decode_width_is_model_specific() {
+        assert_eq!(decode_width(ModelKind::DeepSeek41), 32);
+        assert_eq!(decode_width(ModelKind::Inkling2), 4);
     }
 
     #[test]

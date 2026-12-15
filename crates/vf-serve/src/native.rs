@@ -388,6 +388,7 @@ pub struct NativeText {
     lane_base_bytes: u64,
     lane_bytes_per_token: u64,
     deepseek41_lane_memory: Option<load_policy::DeepSeek41LaneMemory>,
+    deepseek41_shared_cone_bytes: u64,
     deepseek41_dspark: bool,
     inkling2_mtp: Option<bool>,
     inkling2_plain_lane_memory: Option<(u64, u64)>,
@@ -670,6 +671,15 @@ fn request_lane_plan_applies_readout_width_and_candidate_errors() {
     }
 }
 
+fn text_load_width(lanes: usize, deepseek41: bool) -> usize {
+    let max_width = if deepseek41 {
+        vesperforge::scheduler::decode_width(precision::ModelKind::DeepSeek41)
+    } else {
+        text_engine::MAX_BATCH
+    };
+    lanes.clamp(1, max_width)
+}
+
 impl NativeText {
     pub fn load(config: TextModelConfig) -> Result<Self> {
         Self::load_with_limits(config, None, None, 1)
@@ -882,7 +892,9 @@ impl NativeText {
         };
         let max_position_embeddings = bailing.as_ref().map_or(max_position_embeddings,
             |manifest| manifest.config.max_position_embeddings as u64);
-        let deepseek = if vesperforge::deepseek41_loader::DeepSeek41Config::recognizes(&raw) {
+        let deepseek41 = vesperforge::deepseek41_loader::DeepSeek41Config::recognizes(&raw);
+        let streams = text_load_width(lanes, deepseek41);
+        let (deepseek, deepseek41_lane_memory, deepseek41_shared_cone_bytes) = if deepseek41 {
             let mut manifest = vesperforge::deepseek41_loader::DeepSeek41Manifest::inspect(
                 &checkpoint, load_policy::deepseek41_dspark_enabled_env(),
             ).map_err(|error| {
@@ -893,17 +905,29 @@ impl NativeText {
                 .as_ref()
                 .filter(|spec| spec.flavor() == VisionFlavor::DeepSeek41)
                 .map_or(0, |_| manifest.vision_bytes());
-            load_policy::select_deepseek41_dspark_with_vision(
-                &mut manifest,
-                deepseek_vision_bytes,
-                hardware_limits(),
-                lanes.clamp(1, text_engine::MAX_BATCH),
-                policy_cap_bytes,
-                metal_cap_bytes,
+            let memory = load_policy::deepseek41_lane_memory(
+                &manifest.config, load_policy::deepseek41_cone_enabled(),
             );
-            Some(manifest)
+            let shared_cone = if streams > text_engine::MAX_BATCH {
+                memory.prefill_cone_bytes(streams)
+            } else {
+                0
+            };
+            if policy_cap_bytes.is_some_and(|cap| cap < shared_cone) {
+                manifest.drop_mtp();
+            } else {
+                load_policy::select_deepseek41_dspark_with_vision(
+                    &mut manifest,
+                    deepseek_vision_bytes,
+                    hardware_limits(),
+                    streams,
+                    policy_cap_bytes.map(|cap| cap - shared_cone),
+                    metal_cap_bytes,
+                );
+            }
+            (Some(manifest), Some(memory), shared_cone)
         } else {
-            None
+            (None, None, 0)
         };
         let vision_cold_bytes = vision_spec
             .as_ref()
@@ -998,12 +1022,12 @@ impl NativeText {
         } else {
             vesperforge::text::streamable_table_bytes(&checkpoint).min(checkpoint_bytes)
         };
-        let deepseek41_lane_memory = deepseek.as_ref().map(|manifest| {
-            load_policy::deepseek41_lane_memory(&manifest.config, load_policy::deepseek41_cone_enabled())
-        });
         let (lane_base_bytes, lane_bytes_per_token) = deepseek41_lane_memory.map_or(
             (config.lane_base_bytes, config.lane_bytes_per_token),
-            |lane| (lane.base, lane.per_token),
+            |lane| {
+                let base = if streams > text_engine::MAX_BATCH { lane.decode_base_bytes() } else { lane.base };
+                (base, lane.per_token)
+            },
         );
         let (lane_base_bytes, lane_bytes_per_token) = bailing.as_ref().map_or(
             (lane_base_bytes, lane_bytes_per_token),
@@ -1023,7 +1047,6 @@ impl NativeText {
             load_policy::inkling2_lane_memory(manifest, false)
                 .map_err(|err| Fault::new("invalid_config", &err.to_string()))
         }).transpose()?;
-        let streams = lanes.clamp(1, text_engine::MAX_BATCH);
         let host = vesperforge::text::host_memory_bytes().unwrap_or(0);
         let limits = hardware_limits();
         let planned_wired = limits.and_then(|limits| {
@@ -1053,7 +1076,8 @@ impl NativeText {
             }
         } else {
             let cache = if startup_weights < checkpoint_bytes || deepseek.is_some() { host_cache_bytes } else { 0 };
-            Memory { wired: startup_weights, peak: startup_weights.saturating_add(cache) }
+            let wired = startup_weights.saturating_add(deepseek41_shared_cone_bytes);
+            Memory { wired, peak: wired.saturating_add(cache) }
         };
         let vision_active = Arc::new(AtomicBool::new(vision_spec.is_some()));
         Ok(Self {
@@ -1077,6 +1101,7 @@ impl NativeText {
             lane_base_bytes,
             lane_bytes_per_token,
             deepseek41_lane_memory,
+            deepseek41_shared_cone_bytes,
             deepseek41_dspark: deepseek.as_ref().is_some_and(|manifest| manifest.has_dspark_weights()),
             inkling2_mtp: inkling2_budget.map(|budget| budget.with_mtp),
             inkling2_plain_lane_memory,
@@ -1116,8 +1141,9 @@ impl NativeText {
             .as_ref()
             .map(|meta| meta.resident)
             .unwrap_or(Memory {
-                wired: self.checkpoint_bytes,
-                peak: self.checkpoint_bytes.saturating_add(self.host_cache_bytes),
+                wired: self.checkpoint_bytes.saturating_add(self.deepseek41_shared_cone_bytes),
+                peak: self.checkpoint_bytes.saturating_add(self.host_cache_bytes)
+                    .saturating_add(self.deepseek41_shared_cone_bytes),
             })
     }
 
@@ -1129,7 +1155,8 @@ impl NativeText {
             .as_ref()
             .map(|meta| meta.resident)
             .unwrap_or_else(|| {
-                let bytes = self.checkpoint_bytes.saturating_sub(self.streamable_table_bytes);
+                let bytes = self.checkpoint_bytes.saturating_sub(self.streamable_table_bytes)
+                    .saturating_add(self.deepseek41_shared_cone_bytes);
                 Memory {
                     wired: bytes,
                     peak: bytes.saturating_add(self.host_cache_bytes),
@@ -1206,8 +1233,8 @@ impl NativeText {
             &checkpoint,
             &EnvKnobs::from_env(),
         );
-        let streams = lanes.clamp(1, text_engine::MAX_BATCH);
         let deepseek41 = self.deepseek41_lane_memory.is_some();
+        let streams = text_load_width(lanes, deepseek41);
         let pre_load_limits = vesperforge::bench_memory::wired_limits();
         let mut inkling2_live_mtp = self.inkling2_mtp;
         let planned_wired = if checkpoint.ernie55 {
@@ -1477,6 +1504,7 @@ impl NativeText {
             drop(model);
             return Err(Fault::new("invalid_config", "Inkling 2 checkpoint changed during startup"));
         }
+        let resident = resident.saturating_add(self.deepseek41_shared_cone_bytes);
         if arbiter
             .update_slot(
                 slot.0.unwrap(),
@@ -1523,6 +1551,7 @@ impl NativeText {
             slot: slot.0.take(),
             loaded: Arc::clone(&self.loaded),
             generation,
+            extra_resident_bytes: vision_weight_bytes.saturating_add(self.deepseek41_shared_cone_bytes),
         }))
     }
 }
@@ -2803,6 +2832,10 @@ self_cell::self_cell! {
 }
 
 impl Device for OwnedDevice {
+    fn decode_width(&self) -> usize {
+        self.with_dependent(|_, device| device.decode_width())
+    }
+
     fn allows_mtp(&self, plan: vesperforge::precision::Plan) -> bool {
         self.with_dependent(|_, device| device.allows_mtp(plan))
     }
@@ -2909,6 +2942,7 @@ struct ArbiterDevice {
     slot: Option<vesperforge::governor::WiredSlotId>,
     loaded: Arc<RwLock<(u64, Option<LoadedMeta>)>>,
     generation: u64,
+    extra_resident_bytes: u64,
 }
 
 impl ArbiterDevice {
@@ -2933,6 +2967,10 @@ impl Drop for ArbiterDevice {
 }
 
 impl Device for ArbiterDevice {
+    fn decode_width(&self) -> usize {
+        self.inner().decode_width()
+    }
+
     fn unload(&mut self) -> std::result::Result<(), String> {
         let arbiter = vesperforge::governor::WiredLimitArbiter::global();
         if let Some(slot) = self.slot {
@@ -3025,6 +3063,7 @@ impl Device for ArbiterDevice {
     }
     fn resident_weight_bytes(&self) -> Option<u64> {
         self.inner().resident_weight_bytes()
+            .map(|weight_bytes| weight_bytes.saturating_add(self.extra_resident_bytes))
     }
     fn streamed_table_bytes(&self) -> u64 {
         self.inner().streamed_table_bytes()

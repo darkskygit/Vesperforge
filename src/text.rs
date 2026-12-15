@@ -1420,7 +1420,7 @@ impl TextModel {
         if sessions.iter().any(|s| s.has_media_prefill()) {
             return Err(TextError::other("cohort prefill does not accept sessions with vision spans".into()));
         }
-        if sessions.len() > 4 || sessions.iter().any(|s| {
+        if sessions.len() > crate::scheduler::MAX_PREFILL_LANES || sessions.iter().any(|s| {
             !std::ptr::eq(s.model, self) || s.plan.for_prefill() != plan.for_prefill() || s.pending_prefill.is_none()
         }) {
             return Err(TextError::other("cohort prefill needs up to four pending sessions with one plan".into()));
@@ -3869,19 +3869,20 @@ impl TextModel {
         self.decode_batch_readout(lanes, None, None, None).map(|(tokens, _)| tokens)
     }
 
-    /// Verify lossless copy or DSpark drafts across two to four ready DeepSeek or Inkling 2 sessions.
+    /// Verify lossless copy or DSpark drafts across ready DeepSeek or Inkling 2 sessions.
     pub fn decode_copy_batch(
         &self,
         lanes: &mut [(&mut TextSession<'_>, u32, usize)],
-    ) -> Result<[DeepSeekCopyBatchStep; 4], TextError> {
+    ) -> Result<Vec<DeepSeekCopyBatchStep>, TextError> {
+        use crate::scheduler::MAX_DEEPSEEK_DECODE_LANES;
+        let width = lanes.len();
         if !matches!(self.kind, ModelKind::DeepSeek41 | ModelKind::Inkling2)
-            || !(2..=4).contains(&lanes.len())
+            || !(2..=crate::scheduler::decode_width(self.kind)).contains(&width)
         {
             return Err(TextError::other(
-                "copy batch needs two to four DeepSeek or Inkling 2 sessions".into(),
+                "invalid DeepSeek or Inkling 2 copy batch width".into(),
             ));
         }
-        // Keep W * max_rows <= 16 so MoE stays on the exact batched path (0 ULP vs W = 1).
         let max_rows = match self.kind {
             ModelKind::Inkling2 => match lanes.len() {
                 2 => 8,
@@ -3891,15 +3892,16 @@ impl TextModel {
             _ => match lanes.len() {
                 2 => 6,
                 3 => 5,
-                _ => 4,
+                4 => 4,
+                _ => 6,
             },
         };
-        let mut inputs = [NativeDeepSeekCopyBatchLane::default(); 4];
-        let mut caps = [0usize; 4];
+        let mut inputs = [NativeDeepSeekCopyBatchLane::default(); MAX_DEEPSEEK_DECODE_LANES];
+        let mut caps = [0usize; MAX_DEEPSEEK_DECODE_LANES];
         let mut max_projected = 0;
         let mut growth = 0;
         for ((input, lane_cap), (session, token, max_emit)) in
-            inputs.iter_mut().zip(caps.iter_mut()).zip(lanes.iter())
+            inputs[..width].iter_mut().zip(&mut caps).zip(lanes.iter())
         {
             if !std::ptr::eq(session.model, self) || !session.ready || *max_emit == 0 {
                 return Err(TextError::other(
@@ -3923,8 +3925,11 @@ impl TextModel {
                 max_emit: cap as i32,
             };
         }
-        let plans: Vec<_> = lanes.iter().map(|(session, _, _)| session.plan).collect();
-        let plan = resolve_decode_batch_plan(&plans, |i| lanes[i].0.guard_nax_width)?;
+        let mut plans = [Plan::EXACT; MAX_DEEPSEEK_DECODE_LANES];
+        for (plan, (session, _, _)) in plans.iter_mut().zip(lanes.iter()) {
+            *plan = session.plan;
+        }
+        let plan = resolve_decode_batch_plan(&plans[..width], |i| lanes[i].0.guard_nax_width)?;
         let plan = if self.kind == ModelKind::Inkling2 { plan.for_decode() } else { plan };
         if self.kind == ModelKind::Inkling2 && !plan.without(Plan::C_VERIFY_NAX_SDPA).is_exact() {
             return Err(TextError::other(
@@ -3933,15 +3938,20 @@ impl TextModel {
         }
         self.maybe_evict_resident_tables(false, max_projected, growth)?;
 
-        let mut steps = [DeepSeekCopyBatchStep::default(); 4];
-        for (session, _, _) in lanes.iter_mut() {
-            session.ready = false;
+        let mut steps = [DeepSeekCopyBatchStep::default(); MAX_DEEPSEEK_DECODE_LANES];
+        let steps = &mut steps[..width];
+        // Every DeepSeek copy batch is transactional, including zero-draft steps.
+        // Preserve the Rust frontier when its FFI call rolls back.
+        if self.kind == ModelKind::Inkling2 {
+            for (session, _, _) in lanes.iter_mut() {
+                session.ready = false;
+            }
         }
         native_call(|err, cap| unsafe {
             match self.kind {
                 ModelKind::Inkling2 => inkling2_runtime::vf_inkling2_dspark_batch_step(
                     inputs.as_ptr(),
-                    lanes.len(),
+                    width,
                     plan.bits(),
                     steps.as_mut_ptr(),
                     err,
@@ -3949,7 +3959,7 @@ impl TextModel {
                 ),
                 _ => vf_dsv41_copy_batch_step(
                     inputs.as_ptr(),
-                    lanes.len(),
+                    width,
                     plan.bits(),
                     steps.as_mut_ptr(),
                     err,
@@ -3957,7 +3967,7 @@ impl TextModel {
                 ),
             }
         })?;
-        let nonfinite = steps[..lanes.len()].iter().any(|step| step.nonfinite);
+        let nonfinite = steps.iter().any(|step| step.nonfinite);
         for (((session, _, _), &cap), step) in
             lanes.iter_mut().zip(caps.iter()).zip(steps.iter())
         {
@@ -3981,7 +3991,7 @@ impl TextModel {
                 "non-finite DeepSeek copy batch logits".into()
             }));
         }
-        Ok(steps)
+        Ok(steps.to_vec())
     }
 
     /// Decode one tick and report a device-side health record per lane. A lane with
@@ -4016,8 +4026,11 @@ impl TextModel {
         lanes: &mut [(&mut TextSession<'_>, u32)],
         sampling: &[(&SamplingSpec, Option<&[u32]>)],
     ) -> Result<Vec<Result<u32, TextError>>, TextError> {
-        if lanes.len() != sampling.len() || !(1..=4).contains(&lanes.len()) {
-            return Err(TextError::other("batch sampling needs one readout for each of one to four lanes".into()));
+        if lanes.len() != sampling.len() || lanes.is_empty() {
+            return Err(TextError::other("batch sampling needs one readout per lane".into()));
+        }
+        if lanes.len() > crate::scheduler::decode_width(self.kind) {
+            return Err(TextError::other("batch sampling exceeds the model's decode width".into()));
         }
         let exact_only = matches!(self.kind, ModelKind::Inkling2 | ModelKind::Ernie55 | ModelKind::Bailing);
         if lanes.len() == 1 || (exact_only && !lanes[0].0.plan.for_decode().is_exact()) {
@@ -4043,25 +4056,32 @@ impl TextModel {
         margins: Option<&mut [f32]>,
         health: Option<&mut [VfHealth]>,
         sampling: Option<&[(&SamplingSpec, Option<&[u32]>)]>,
-    ) -> Result<(Vec<u32>, [u8; 4]), TextError> {
+    ) -> Result<(Vec<u32>, [u8; crate::scheduler::MAX_DEEPSEEK_DECODE_LANES]), TextError> {
+        use crate::scheduler::MAX_DEEPSEEK_DECODE_LANES;
+        let width = lanes.len();
         if !(self.is_flash_next() || matches!(self.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41 | ModelKind::Bailing | ModelKind::Inkling2 | ModelKind::Ernie55) || self.is_glm())
-            || !(1..=4).contains(&lanes.len()) {
+            || !(1..=crate::scheduler::decode_width(self.kind)).contains(&width) {
             return Err(TextError::other(
-                "batch decode needs one to four sessions of a supported model".into(),
+                "invalid batch decode model or width".into(),
             ));
         }
         let glm_schedule = lanes[0].0.glm_decode_schedule;
-        let mut raw_plans: Vec<Plan> = lanes.iter().map(|(session, _)| session.plain_decode_plan()).collect();
+        let mut raw_plans = [Plan::EXACT; MAX_DEEPSEEK_DECODE_LANES];
+        let raw_plans = &mut raw_plans[..width];
+        for (plan, (session, _)) in raw_plans.iter_mut().zip(lanes.iter()) {
+            *plan = session.plain_decode_plan();
+        }
         let guard_nax = |i: usize| lanes[i].0.guard_nax_width;
         let plan = if let Some(sampling) = sampling {
-            resolve_sampled_decode_batch_plan(&mut raw_plans, sampling, guard_nax)?
+            resolve_sampled_decode_batch_plan(raw_plans, sampling, guard_nax)?
         } else {
-            resolve_decode_batch_plan(&raw_plans, guard_nax)?
+            resolve_decode_batch_plan(raw_plans, guard_nax)?
         };
-        let mut inputs = Vec::with_capacity(lanes.len());
+        let mut inputs = [NativeDecodeLane::default(); MAX_DEEPSEEK_DECODE_LANES];
+        let inputs = &mut inputs[..width];
         let mut max_projected = 0usize;
         let mut growth = 0;
-        for (session, token) in lanes.iter() {
+        for (input, (session, token)) in inputs.iter_mut().zip(lanes.iter()) {
             if !std::ptr::eq(session.model, self) || !session.ready {
                 return Err(TextError::other("decode lanes must be ready sessions of one model".into()));
             }
@@ -4073,27 +4093,27 @@ impl TextModel {
                 .ok_or_else(|| TextError::context_limit("text position overflow".into()))?;
             max_projected = max_projected.max(session.consumed + 1);
             growth += session.projected_kv_growth(session.consumed, session.consumed + 1);
-            inputs.push(NativeDecodeLane {
+            *input = NativeDecodeLane {
                 session: session.native.as_ptr(),
                 token: *token,
                 position: session.next_position,
-            });
+            };
         }
+        let mut ok = [1; MAX_DEEPSEEK_DECODE_LANES];
         if let [(session, token)] = lanes {
             let health = health.map(|records| &mut records[0]);
             return if let Some(margins) = margins {
                 let mut result = session.output();
                 session.decode_with_readout(*token, Readout::Logits(&mut result), health, false)?;
                 margins[0] = top_two_margin(&result.logits);
-                Ok((vec![result.token_id], [1; 4]))
+                Ok((vec![result.token_id], ok))
             } else {
-                session.decode_greedy_observed(*token, health).map(|id| (vec![id], [1; 4]))
+                session.decode_greedy_observed(*token, health).map(|id| (vec![id], ok))
             };
         }
         let mut params = Vec::new();
         let mut masks = Vec::new();
         let mut mask_words = Vec::new();
-        let mut ok = [1; 4];
         if let Some(sampling) = sampling {
             for ((session, _), &(spec, mask)) in lanes.iter().zip(sampling) {
                 params.push(session.sampling_params(spec, session.consumed as u64 + 1, mask)?);
@@ -4126,7 +4146,7 @@ impl TextModel {
                        health, err, cap)
             }
         })?;
-        for ((session, _), ok) in lanes.iter_mut().zip(ok) {
+        for ((session, _), ok) in lanes.iter_mut().zip(ok.iter().copied()) {
             if ok != 0 {
                 session.consumed += 1;
                 session.next_position += 1;
@@ -8077,6 +8097,7 @@ struct NativePrefillLane {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
 struct NativeDecodeLane {
     session: *mut c_void,
     token: u32,
@@ -8843,6 +8864,90 @@ mod tests {
         assert_eq!(offset_of!(DeepSeekCopyBatchStep, drafted), 36);
         assert_eq!(offset_of!(DeepSeekCopyBatchStep, accepted), 40);
         assert_eq!(offset_of!(DeepSeekCopyBatchStep, nonfinite), 44);
+    }
+
+    #[test]
+    fn deepseek_wide_sampled_decode_matches_independent_sessions() {
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        let model = TextModel::load_batch_streams_with(&fixture.0, 32, |_| Ok(())).unwrap();
+        let sampling = SamplingSpec { temperature: 0.9, top_k: Some(12), seed: 31, ..SamplingSpec::default() };
+        for width in [8, 16, 32] {
+            let mut sessions = Vec::with_capacity(width);
+            let mut expected = Vec::with_capacity(width);
+            for lane in 0..width {
+                let prompt: Vec<_> = (10 + lane as u32..35 + lane as u32).collect();
+                let mut batched = model.session(128).unwrap();
+                let mut reference = model.session(128).unwrap();
+                let token = batched.prefill(&prompt).unwrap().token_id;
+                assert_eq!(reference.prefill(&prompt).unwrap().token_id, token);
+                expected.push(reference.decode_sampled(token, &sampling, None, None).unwrap());
+                sessions.push((batched, token));
+            }
+            let mut lanes: Vec<_> = sessions.iter_mut().map(|(session, token)| (session, *token)).collect();
+            let readouts = vec![(&sampling, None); width];
+            let actual = model.decode_sampled_batch(&mut lanes, &readouts).unwrap()
+                .into_iter().collect::<Result<Vec<_>, _>>().unwrap();
+            assert_eq!(actual, expected);
+            assert!(sessions.iter().all(|(session, _)| session.consumed() == 26));
+        }
+    }
+
+    #[test]
+    fn deepseek_zero_draft_error_keeps_wide_sessions_ready_for_retry() {
+        unsafe extern "C" fn fail_engram(
+            _: *const c_void, _: u32, _: *const DeepSeekEngramLane, _: usize, _: *mut u8,
+            _: *mut u8, _: *mut u8, error: *mut c_char, capacity: usize,
+        ) -> bool {
+            let message = b"test Engram read failure\0";
+            if capacity >= message.len() {
+                unsafe { std::ptr::copy_nonoverlapping(message.as_ptr(), error.cast(), message.len()) };
+            }
+            false
+        }
+
+        let (fixture, _) = deepseek41_fixture::Fixture::new();
+        fixture.add_dspark(false);
+        let model = TextModel::load_deepseek41_with_mtp(&fixture.0, 32, None, Some(true)).unwrap();
+        let mut batch = Vec::new();
+        let mut reference = Vec::new();
+        let mut seeds = Vec::new();
+        for slot in 0..32 {
+            let prompt: Vec<u32> = (10 + slot..30 + slot).collect();
+            let mut session = model.session(64).unwrap();
+            let mut serial = model.session(64).unwrap();
+            let seed = session.prefill(&prompt).unwrap().token_id;
+            assert_eq!(serial.prefill(&prompt).unwrap().token_id, seed);
+            assert!(session.deepseek_dspark_stats().dspark_loaded);
+            batch.push(session);
+            reference.push(serial);
+            seeds.push(seed);
+        }
+
+        let digest = |hash: &[u8; 32]| u64::from_le_bytes(hash[..8].try_into().unwrap());
+        let engram = model.deepseek_engram.as_deref().unwrap();
+        let bind_reader = |read| unsafe {
+            vf_dsv41_finish(
+                model.native.as_ptr(), (engram as *const DeepSeekEngram).cast(), read,
+                deepseek_engram_start_deferred, digest(&model.source_weight_fingerprint.unwrap()),
+                digest(&model.effective_weight_fingerprint),
+            );
+        };
+        let mut lanes: Vec<_> = batch.iter_mut().zip(&seeds).map(|(lane, &seed)| (lane, seed, 1)).collect();
+        bind_reader(fail_engram);
+        let failure = model.decode_copy_batch(&mut lanes);
+        bind_reader(deepseek_engram_read);
+        assert_eq!(failure.err().unwrap().to_string(), "test Engram read failure");
+        assert!(lanes.iter().all(|(lane, _, _)| lane.is_decode_ready() && lane.consumed() == 20));
+
+        let steps = model.decode_copy_batch(&mut lanes).unwrap();
+        assert_eq!(steps.len(), 32);
+        for (((session, seed, _), serial), step) in lanes.into_iter().zip(reference.iter_mut()).zip(steps) {
+            let expected = serial.decode(seed).unwrap().token_id;
+            assert_eq!(step.committed(), &[expected]);
+            let expected = serial.decode(expected).unwrap().logits;
+            let actual = session.decode(step.committed()[0]).unwrap().logits;
+            assert!(actual.iter().map(|v| v.to_bits()).eq(expected.iter().map(|v| v.to_bits())));
+        }
     }
 
     #[test]

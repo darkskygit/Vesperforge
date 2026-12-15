@@ -120,11 +120,14 @@ can be disabled with `--no-mtp` or `VESPERFORGE_MTP=0`. The ERNIE prefill
 precision plan also enables matrix routing in the drafter. The target
 verifies every proposed token with the exact decode path.
 
-DeepSeek-V4.1-Flash batches decode across up to four lanes and prefills in
-2,048-token chunks by default (`<= 8,192` ragged cohort rows, overridable with
-`VESPERFORGE_DSV41_PREFILL_CHUNK=1024|2048|4096` up to `<= 16,384` cohort rows)
-with phase-aware MLX buffer cache limits (`1.5 GiB` during prefill, dropping to
-`1.0 GiB` during decode).
+DeepSeek-V4.1-Flash batches decode across up to 32 lanes. Prefill cohorts
+take up to four lanes and use 2,048-token chunks by default (up to 8,192
+rows per cohort). `VESPERFORGE_DSV41_PREFILL_CHUNK=1024|2048|4096` selects the
+chunk size and allows up to 16,384 rows per cohort. The device budget counts
+each decode lane's KV state and at most four lanes of deferred Cone state.
+If another cohort needs that space, prefill replays earlier deferred chunks
+to release their midpoint buffers. The MLX buffer cache limit drops from
+`1.5 GiB` during prefill to `1.0 GiB` during decode.
 The wide single-lane interface and CLI start with a four-token copy draft
 limit. Accepting the full limit advances it to eight and then fifteen drafts.
 A rejection or a miss resets it to four. Verification includes the current
@@ -141,15 +144,21 @@ residual distribution and the verifier discards the remaining draft inputs.
 This preserves the seeded token sequence with temperature, top-k and top-p.
 Neural DSpark drafting remains greedy.
 
-Greedy decode with two to four lanes verifies copied continuations in up to
-six rows total by default, or up to sixteen rows total (`MAX_COHORT_VERIFY_ROWS = 16`)
-when batched neural DSpark is enabled (`VESPERFORGE_DSV41_DSPARK_BATCH_K=1..5`,
-default `0`). A lane first checks a six-token suffix against its existing
+Greedy decode with two to 32 lanes verifies copy or neural DSpark drafts in
+one trunk pass. It can verify up to 128 rows total, including one current
+token per lane, at 0 ULP against single-row target decode in `exact` and
+`auto`. Cohorts of two to four lanes keep a six-row copy budget and use
+up to sixteen rows when batched neural DSpark is enabled
+(`VESPERFORGE_DSV41_DSPARK_BATCH_K=1..5`, default `0`). A lane first checks a
+six-token suffix against its existing
 history ring. On the default copy-only path, matched lanes receive one draft
 each in rotating order before any lane receives another, a lane can request
 more drafts after it keeps all its drafts on the previous tick, and drafts fit
-within the KV slab capacity of the next plain decode. Compression layers share
-sparse attention dispatches across the verified rows. A miss across the whole
+within the KV slab capacity of the next plain decode. Sparse attention on
+compression layers packs up to 16 rows per dispatch and splits sooner when
+distinct KV buffers would exceed the 31-buffer Metal limit. The remaining
+operators see the full set of rows. The verifier commits or rolls back
+the target and DSpark state as a cohort. A miss across the whole
 cohort uses plain batched decode. Set `VESPERFORGE_DSV41_COPY_BATCH=0` for that
 path on every tick or set `VESPERFORGE_DSV41_COPY_BATCH_NGRAM` to check a
 prefix of 3 to 16 tokens.
@@ -218,8 +227,8 @@ product of the drafts so far, overrideable up to `5` drafts) after checking the
 `0 ms` n-gram copy cache (`0 ULP` verification, controlled by
 `VESPERFORGE_DSV41_DSPARK=0`, `VESPERFORGE_DSV41_DSPARK_K`,
 `VESPERFORGE_DSV41_DSPARK_CONF`, and `VESPERFORGE_DSV41_DSPARK_BATCH_K`, which
-defaults to `0` and accepts `1..5` to enable `W = 2..4` batched neural DSpark
-within the `16`-row exact cohort verification ceiling).
+defaults to `0` and accepts `1..5` to enable `W = 2..32` batched neural DSpark
+within the `128`-row exact cohort verification ceiling).
 
 Inkling-2-Mini runs 48 visits across 24 physical layers using fused
 `BlockAttnRes` and rank 64 `MessageController` projections. The loader maps

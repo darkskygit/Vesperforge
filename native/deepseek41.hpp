@@ -1,7 +1,7 @@
 #pragma once
 
 // Public C++ interface for the DeepSeek-V4.1 native model graph, paged state,
-// versioned snapshots, and shared-weight W=1..4 prefill cohort / batched decode.
+// versioned snapshots, ragged cohort prefill and batched decode.
 
 #include "deepseek41_block.hpp"
 #include "deepseek41_dspark.hpp"
@@ -12,6 +12,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -29,11 +30,19 @@ decltype(auto) profile_decode_readout(const Session& session, Read&& read) {
     return std::forward<Read>(read)();
 }
 
+inline constexpr size_t MAX_PREFILL_LANES = 4;
+inline constexpr size_t MAX_DECODE_LANES = 32;
+inline constexpr int MAX_COHORT_VERIFY_ROWS = 128;
+inline constexpr int MAX_VERIFY_ROWS_PER_LANE = 6;
+
 struct Model {
     Config config;
     Weights weights;
     std::string prefix = "language_model";
     std::vector<std::optional<Woa8Policy>> woa8_policies;
+    // Lanes own their deferred state. The model tracks live cohorts to cap the
+    // number of midpoint rings when the prefill scheduler switches cohorts.
+    mutable std::array<std::weak_ptr<ConeCohort>, MAX_PREFILL_LANES> prefill_cones;
 
     Model() = default;
     Model(Config cfg, Weights w, std::string pfx = "language_model")
@@ -183,11 +192,9 @@ private:
     int drafts_ = 4;
 };
 
-inline constexpr int MAX_COHORT_VERIFY_ROWS = 16;
 static_assert(MAX_SINGLE_VERIFY_ROWS <= moe_fused::kMaxRows);
 static_assert(MAX_COHORT_VERIFY_ROWS <= moe_fused::kMaxRows);
 inline constexpr int MAX_COPY_BATCH_EMIT = 8;
-inline constexpr size_t MAX_COHORT_VERIFY_LANES = 4;
 
 struct VerifyCohortLane {
     Session* session = nullptr;
@@ -205,9 +212,9 @@ struct CopyBatchStep {
     bool nonfinite = false;
 };
 
-// Verify up to sixteen causal rows from two to four independent sessions.
-// A non-finite retained row leaves every session at its input frontier.
-std::array<CopyBatchStep, MAX_COHORT_VERIFY_LANES> forward_verify_cohort(
+// Verify up to 128 causal rows from two to 32 independent sessions.
+// An exception or a non-finite retained row rolls every lane back to its input frontier.
+std::array<CopyBatchStep, MAX_DECODE_LANES> forward_verify_cohort(
     const Model& model,
     std::span<const VerifyCohortLane> lanes,
     const EngramBatchInput* engram_inputs,
@@ -246,5 +253,6 @@ void flush_cone_tail(const Model& model,
 // The cohort lives while any session holds it, so open sessions reporting one id
 // pin exactly the memory of that cohort.
 uint64_t cone_cohort_id(const Session& session);
+bool cone_midpoint_resident(const Session& session);
 
 }  // namespace vf::dsv41

@@ -254,9 +254,10 @@ memory budgets. The startup estimate counts the weights selected for loading.
 
 The DeepSeek-V4.1-Flash wired estimate covers the adopted checkpoint
 tensors, each lane's SWA rings, and about 890 bytes per leased token for
-global buffers. With decoder-cone replay active by default (disable with
-`VESPERFORGE_DSV41_CONE=0`), each production lane also reserves
-193,242,816 bytes (184.29 MiB) for the rolling midpoint ring.
+global buffers. Decoder-cone replay reserves rolling midpoint rings for up
+to four prefilling lanes, even when more lanes decode. The default 2,048-token
+chunk size uses 193,242,816 bytes (184.29 MiB) per ring on the production
+checkpoint. Set `VESPERFORGE_DSV41_CONE=0` to disable decoder-cone replay.
 
 The host peak includes the old slab that can coexist with its replacement
 during lease growth and the cold Engram read and lookahead buffers for each

@@ -392,7 +392,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                                       start_positions[i], layer, *sessions[i],
                                                       shared_attns[i], model.weights, lp,
                                                       exact_lanes, skip_owner_compress, swa_valid_start, shard_prefill);
-            const auto o_lane = sparse_attn_split_gpu({lane}, model.weights.get(ap + ".attn_sink"),
+            const auto o_lane = sparse_attn_split_gpu({&lane, 1}, model.weights.get(ap + ".attn_sink"),
                                                        cfg.swa_main_group_size, cfg.global_kv_group_size);
             o_parts.push_back(attention_finish_lane(o_lane, lane, cfg));
         } else {
@@ -652,6 +652,11 @@ uint64_t cone_cohort_id(const Session& session) {
     return session.cone.active ? session.cone.active->id : 0;
 }
 
+bool cone_midpoint_resident(const Session& session) {
+    return session.cone.active &&
+        session.cone.active->lanes[session.cone.lane].midpoint.h_bf16.has_value();
+}
+
 void flush_cone_tail(const Model& model, Session& session, vf::precision::Plan plan) {
     vf::precision::check(plan);
     if (session.cone.active) {
@@ -820,8 +825,8 @@ void forward_prefill_cohort(const Model& model,
                             bool use_cone,
                             std::vector<Array>& out_logits) {
     vf::precision::check(plan);
-    if (caller_sessions.size() != segments.size()) {
-        throw std::invalid_argument("sessions and segments counts must match");
+    if (caller_sessions.size() != segments.size() || caller_sessions.size() > MAX_PREFILL_LANES) {
+        throw std::invalid_argument("DeepSeek prefill needs matching sessions and segments for up to four lanes");
     }
     out_logits.clear();
     out_logits.resize(caller_sessions.size(), Array(0.0f));
@@ -1003,7 +1008,30 @@ void forward_prefill_cohort(const Model& model,
 
     {
         auto [h, pre_mix] = run_trunk(mid, nullptr);
-        if (!cohort) cohort = start_cone(cfg, sessions, nax_sparse_prefill, shard_prefill);
+        if (!cohort) {
+            // Reclaim deferred midpoint buffers before reserving rows for a new cohort.
+            // Replayed lanes adopt their materialized state on their next call.
+            size_t pinned = 0;
+            for (const auto& entry : model.prefill_cones) {
+                if (const auto live = entry.lock(); live && !live->chunks.empty()) {
+                    pinned += live->lanes.size();
+                }
+            }
+            for (auto& entry : model.prefill_cones) {
+                if (pinned + sessions.size() <= MAX_PREFILL_LANES) break;
+                if (const auto live = entry.lock(); live && !live->chunks.empty()) {
+                    replay_cone_decoder(model, *live);
+                    pinned -= live->lanes.size();
+                    entry.reset();
+                }
+            }
+            auto free = std::find_if(model.prefill_cones.begin(), model.prefill_cones.end(), [](const auto& entry) {
+                const auto live = entry.lock();
+                return !live || live->chunks.empty();
+            });
+            cohort = start_cone(cfg, sessions, nax_sparse_prefill, shard_prefill);
+            *free = cohort;
+        }
         for (size_t dropped = 0; dropped < *expired; ++dropped) {
             const auto& chunk = cohort->chunks.front();
             for (size_t i = 0; i < sessions.size(); ++i) {
@@ -1071,8 +1099,8 @@ void forward_decode_batch(const Model& model,
                           Array& out_logits,
                           bool maintain_dspark) {
     vf::precision::check(plan);
-    if (sessions.size() != tokens.size()) {
-        throw std::invalid_argument("sessions and tokens sizes must match");
+    if (sessions.size() != tokens.size() || sessions.size() > MAX_DECODE_LANES) {
+        throw std::invalid_argument("DeepSeek decode needs matching sessions and tokens for up to 32 lanes");
     }
     const int w = static_cast<int>(sessions.size());
     if (w == 0) {
@@ -1389,15 +1417,15 @@ VerifyStepResult forward_verify_step(const Model& model,
     }
 }
 
-std::array<CopyBatchStep, MAX_COHORT_VERIFY_LANES> forward_verify_cohort(
+std::array<CopyBatchStep, MAX_DECODE_LANES> forward_verify_cohort(
     const Model& model,
     std::span<const VerifyCohortLane> lanes,
     const EngramBatchInput* engram_inputs,
     vf::precision::Plan plan,
     Array* out_logits,
     bool maintain_dspark) {
-    if (plan != vf::precision::exact || lanes.size() < 2 || lanes.size() > MAX_COHORT_VERIFY_LANES) {
-        throw std::invalid_argument("DeepSeek cohort verification needs two to four exact lanes");
+    if (plan != vf::precision::exact || lanes.size() < 2 || lanes.size() > MAX_DECODE_LANES) {
+        throw std::invalid_argument("DeepSeek cohort verification needs 2 to 32 exact lanes");
     }
 
     std::vector<Session*> sessions;
@@ -1418,7 +1446,7 @@ std::array<CopyBatchStep, MAX_COHORT_VERIFY_LANES> forward_verify_cohort(
             throw std::invalid_argument("invalid DeepSeek cohort verify session");
         }
         const int ring_slack = lane.session->config.swa_ring_size - lane.session->config.window_size;
-        if (lane.tokens.empty() || lane.tokens.size() > 6 || lane.max_emit <= 0 ||
+        if (lane.tokens.empty() || lane.tokens.size() > MAX_VERIFY_ROWS_PER_LANE || lane.max_emit <= 0 ||
             static_cast<int>(lane.tokens.size()) > ring_slack ||
             (!lane.is_image.empty() && lane.is_image.size() != lane.tokens.size()) ||
             lane.tokens.size() > static_cast<size_t>(MAX_COHORT_VERIFY_ROWS - total_rows)) {
@@ -1448,8 +1476,8 @@ std::array<CopyBatchStep, MAX_COHORT_VERIFY_LANES> forward_verify_cohort(
         profile->totals.draft_tokens += total_rows - lanes.size();
     }
 
-    std::array<uint64_t, MAX_COHORT_VERIFY_LANES> marks{};
-    std::array<std::vector<DsparkRingMark>, MAX_COHORT_VERIFY_LANES> dspark_marks{};
+    std::array<uint64_t, MAX_DECODE_LANES> marks{};
+    std::array<std::vector<DsparkRingMark>, MAX_DECODE_LANES> dspark_marks{};
     size_t marked = 0;
     const auto restore_dspark_marks = [&] {
         for (size_t i = 0; i < lanes.size(); ++i) {
@@ -1528,7 +1556,7 @@ std::array<CopyBatchStep, MAX_COHORT_VERIFY_LANES> forward_verify_cohort(
         }
         if (out_logits != nullptr) *out_logits = std::move(logits);
 
-        std::array<CopyBatchStep, MAX_COHORT_VERIFY_LANES> results{};
+        std::array<CopyBatchStep, MAX_DECODE_LANES> results{};
         const uint32_t* row = readout.data<uint32_t>();
         bool any_nonfinite = false;
         for (size_t i = 0; i < lanes.size(); ++i) {

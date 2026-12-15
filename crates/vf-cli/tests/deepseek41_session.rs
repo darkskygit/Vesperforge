@@ -255,6 +255,153 @@ fn profile_preserves_stock_cone_and_woa8_outputs() {
 }
 
 #[test]
+fn cli_wide_deepseek_decode_matches_single_stream_in_exact_and_auto() {
+    let (fixture, _) = Fixture::new();
+    let requests = fixture.0.join("wide-requests.jsonl");
+    let lines: Vec<_> = (0..32).map(|lane| {
+        json!({
+            "id": format!("lane-{lane:02}"),
+            "prompt_ids": (10 + lane..35 + lane).collect::<Vec<_>>(),
+            "max_tokens": 5,
+            "ignore_eos": true,
+            "return_token_ids": true,
+        }).to_string()
+    }).collect();
+    fs::write(&requests, lines.join("\n")).unwrap();
+    let run = |width: usize, mode: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_vesperforge"))
+            .arg("--model").arg(&fixture.0)
+            .arg("--requests").arg(&requests)
+            .arg("--streams").arg(width.to_string())
+            .args(["--precision", mode, "--no-mtp"])
+            .env_remove("VESPERFORGE_DECODE_SLICE_MAX")
+            .output().unwrap();
+        assert!(output.status.success(), "{width}/{mode}: {}", String::from_utf8_lossy(&output.stderr));
+        let mut tokens = std::collections::BTreeMap::new();
+        let mut summary = None;
+        for line in String::from_utf8(output.stdout).unwrap().lines() {
+            let row: Value = serde_json::from_str(line).unwrap();
+            match row["type"].as_str() {
+                Some("request") => {
+                    assert_eq!(row["token_ids"].as_array().unwrap().len(), 5);
+                    tokens.insert(row["id"].as_str().unwrap().to_owned(), row["token_ids"].clone());
+                }
+                Some("summary") => summary = Some(row),
+                _ => {}
+            }
+        }
+        let summary = summary.unwrap();
+        assert_eq!(summary["completed"], 32);
+        assert_eq!(summary["max_active_sessions"], width);
+        assert!(summary["decode_ticks_by_width"][width].as_u64().unwrap() > 0);
+        assert_eq!(summary["slot_admissions"].as_array().unwrap().len(), width.max(4));
+        (tokens, summary)
+    };
+    let (expected, _) = run(1, "exact");
+    assert_eq!(expected.len(), 32);
+    for width in [8, 16, 32] {
+        for mode in ["exact", "auto"] {
+            assert_eq!(run(width, mode).0, expected, "{width}/{mode}");
+        }
+    }
+}
+
+#[test]
+fn cli_wide_prefill_services_existing_slots_before_refills() {
+    let (fixture, _) = Fixture::new();
+    let requests = fixture.0.join("prefill-refills.jsonl");
+    let ids: Vec<_> = (0..16).map(|lane| format!("lane-{lane:02}")).collect();
+
+    for mixed in [false, true] {
+        let lines: Vec<_> = ids.iter().enumerate().map(|(lane, id)| {
+            let precision = match (mixed, lane) {
+                (false, _) => "exact",
+                (true, 0) => "auto",
+                (true, 1) => "exact",
+                (true, _) => "fast",
+            };
+            json!({
+                "id": id, "prompt_ids": [10, 11, 12], "precision": precision,
+                "max_tokens": 1, "ignore_eos": true,
+            }).to_string()
+        }).collect();
+        fs::write(&requests, lines.join("\n")).unwrap();
+
+        let output = Command::new(env!("CARGO_BIN_EXE_vesperforge"))
+            .arg("--model").arg(&fixture.0)
+            .arg("--requests").arg(&requests)
+            .args(["--streams", "8", "--precision", "exact", "--no-mtp"])
+            .output().unwrap();
+        assert!(output.status.success(), "mixed={mixed}: {}", String::from_utf8_lossy(&output.stderr));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let completed: Vec<_> = stdout.lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|row| row["type"] == "request")
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(completed.len(), ids.len(), "mixed={mixed}");
+        let first_wave: std::collections::BTreeSet<_> = completed[..8].iter().collect();
+        assert_eq!(first_wave, ids[..8].iter().collect(), "mixed={mixed}");
+    }
+}
+
+#[test]
+fn cli_wide_multichunk_prefill_keeps_cones_and_exact_outputs() {
+    let (fixture, _) = Fixture::new();
+    let requests = fixture.0.join("long-requests.jsonl");
+    let lines: Vec<_> = (0..8).map(|lane| {
+        let prompt: Vec<_> = (0..544).map(|i| 10 + (i * 3 + lane) % 64).collect();
+        json!({
+            "id": format!("lane-{lane}"), "prompt_ids": prompt, "ignore_eos": true,
+            "max_tokens": 3, "return_token_ids": true,
+        }).to_string()
+    }).collect();
+    fs::write(&requests, lines.join("\n")).unwrap();
+
+    let run = |width: usize, mode: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_vesperforge"))
+            .arg("--model").arg(&fixture.0)
+            .arg("--requests").arg(&requests)
+            .arg("--streams").arg(width.to_string())
+            .args(["--precision", mode, "--no-mtp"])
+            .env("VESPERFORGE_DSV41_CONE", "1")
+            .env("VESPERFORGE_DSV41_PROFILE", "1")
+            .env_remove("VESPERFORGE_DECODE_SLICE_MAX")
+            .output().unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{width}/{mode}: {stderr}");
+        let reports: Vec<Value> = stderr.lines()
+            .filter_map(|line| line.strip_prefix("[dsv41-profile] "))
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|report: &Value| report["phase"] == "prefill")
+            .collect();
+        let cohort_width: u64 = if width == 8 && mode == "auto" { 4 } else { 1 };
+        assert_eq!(reports.len(), 8 / cohort_width as usize, "{width}/{mode}: {reports:?}");
+        for report in reports {
+            assert_eq!(report["max_width"], cohort_width);
+            assert_eq!(report["chunk_count"], 3);
+            assert_eq!(report["prompt_tokens"], 544 * cohort_width);
+            let replay = report["cone_replay_rows"].as_u64().unwrap();
+            assert!(replay > 0 && replay < 544 * cohort_width, "{width}/{mode}: {report}");
+        }
+
+        let mut tokens = std::collections::BTreeMap::new();
+        for line in String::from_utf8(output.stdout).unwrap().lines() {
+            let row: Value = serde_json::from_str(line).unwrap();
+            if row["type"] == "request" {
+                assert_eq!(row["prefill_chunks"], json!([256, 256, 32]));
+                tokens.insert(row["id"].as_str().unwrap().to_owned(), row["token_ids"].clone());
+            }
+        }
+        assert_eq!(tokens.len(), 8);
+        tokens
+    };
+    let single = run(1, "exact");
+    assert_eq!(run(8, "exact"), single);
+    assert_eq!(run(8, "auto"), single);
+}
+
+#[test]
 fn cli_cold_restore_and_four_stream_output_match() {
     let (fixture, _) = Fixture::new();
     let root = &fixture.0;
@@ -894,25 +1041,28 @@ fn dspark_policy_selects_the_same_weights_for_estimation_and_loading() {
 }
 
 #[test]
-fn dspark_batch_step_w4_matches_serial_and_mixes_copy_short_circuit() {
-    if std::env::var_os("VF_TEST_RUN_DSPARK_BATCH_W4").is_none() {
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "dspark_batch_step_w4_matches_serial_and_mixes_copy_short_circuit"])
-            .env("VF_TEST_RUN_DSPARK_BATCH_W4", "1")
-            .env("VESPERFORGE_DSV41_DSPARK_BATCH_K", "3")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "batch_k=3 w4: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+fn dspark_batch_matches_serial_and_mixes_copy_short_circuit() {
+    let Ok(width) = std::env::var("VF_TEST_DSPARK_BATCH_WIDTH") else {
+        for width in [4, 32] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "dspark_batch_matches_serial_and_mixes_copy_short_circuit"])
+                .env("VF_TEST_DSPARK_BATCH_WIDTH", width.to_string())
+                .env("VESPERFORGE_DSV41_DSPARK_BATCH_K", "3")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "batch_k=3 width={width}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
         return;
-    }
+    };
+    let width: usize = width.parse().unwrap();
     let (fixture, _) = Fixture::new();
     fixture.add_dspark(false);
-    let model = TextModel::load_batch_streams_with(&fixture.0, 4, |_| Ok(())).unwrap();
+    let model = TextModel::load_batch_streams_with(&fixture.0, width, |_| Ok(())).unwrap();
 
     // Lane 0 repeats a 16-token prefix so anchor 47 triggers the n-gram copy short-circuit,
     // while lanes 1..3 have non-repeating prompts and must use batched neural DSpark.
@@ -934,8 +1084,9 @@ fn dspark_batch_step_w4_matches_serial_and_mixes_copy_short_circuit() {
         lane.prefill(prompt).unwrap();
         lane
     };
-    let mut batch: Vec<_> = prompts.iter().map(|p| make_lane(p)).collect();
-    let mut serial: Vec<_> = prompts.iter().map(|p| make_lane(p)).collect();
+    let make_lanes = || (0..width).map(|i| make_lane(prompts[i % prompts.len()])).collect::<Vec<_>>();
+    let mut batch = make_lanes();
+    let mut serial = make_lanes();
 
     // First step: lane 0 hits copy short-circuit, lanes 1..2 use DSpark, lane 3 has max_emit=1 (0 drafts).
     let anchors = [47u32, 26u32, 35u32, 43u32];
@@ -943,14 +1094,15 @@ fn dspark_batch_step_w4_matches_serial_and_mixes_copy_short_circuit() {
     let mut lanes: Vec<_> = batch
         .iter_mut()
         .enumerate()
-        .map(|(i, s)| (s, anchors[i], budgets[i]))
+        .map(|(i, s)| (s, anchors[i % anchors.len()], budgets[i % budgets.len()]))
         .collect();
     let steps = model.decode_copy_batch(&mut lanes).unwrap();
+    assert_eq!(steps.len(), width);
     assert_eq!(steps[3].committed().len(), 1);
     assert_eq!(batch[3].deepseek_dspark_stats().draft_tokens, 0);
 
     for (i, ((session, step), reference)) in batch.iter_mut().zip(steps).zip(&mut serial).enumerate() {
-        let mut token = anchors[i];
+        let mut token = anchors[i % anchors.len()];
         for &expected in step.committed() {
             token = reference.decode(token).unwrap().token_id;
             assert_eq!(token, expected, "lane {i} token mismatch");
@@ -961,16 +1113,16 @@ fn dspark_batch_step_w4_matches_serial_and_mixes_copy_short_circuit() {
     assert!(batch[0].deepseek_dspark_stats().copy_short_circuits >= 1);
     assert!(batch[1].deepseek_dspark_stats().steps >= 1 || batch[2].deepseek_dspark_stats().steps >= 1);
 
-    // Follow-up step across all 4 lanes confirms post-rollback KV/SWA/Indexer/Engram/DSpark state is clean.
+    // Follow-up step across the full width confirms post-rollback KV/SWA/Indexer/Engram/DSpark state is clean.
     let next_anchors = [80u32, 81, 82, 83];
     let mut lanes2: Vec<_> = batch
         .iter_mut()
         .enumerate()
-        .map(|(i, s)| (s, next_anchors[i], 4usize))
+        .map(|(i, s)| (s, next_anchors[i % next_anchors.len()], 4usize))
         .collect();
     let steps2 = model.decode_copy_batch(&mut lanes2).unwrap();
     for (i, ((session, step), reference)) in batch.iter_mut().zip(steps2).zip(&mut serial).enumerate() {
-        let mut token = next_anchors[i];
+        let mut token = next_anchors[i % next_anchors.len()];
         for &expected in step.committed() {
             token = reference.decode(token).unwrap().token_id;
             assert_eq!(token, expected, "lane {i} follow-up token mismatch");

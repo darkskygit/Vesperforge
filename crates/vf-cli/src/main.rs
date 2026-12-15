@@ -34,7 +34,7 @@ const DEFAULT_MAX_TOKENS: usize = 128;
 const MAX_STOP_SEQUENCES: usize = 4;
 const MAX_STOP_BYTES: usize = 4096;
 const USAGE: &str = "Usage: vesperforge (--prompt TEXT | --prompt-file PATH) [OPTIONS]
-       vesperforge --requests PATH [--streams 1|2|4] [OPTIONS]
+       vesperforge --requests PATH [--streams N] [OPTIONS]
 ";
 const SERVE_HELP: &str = if cfg!(feature = "serve") {
     "       vesperforge serve [--help]    Start the HTTP and WebSocket server\n"
@@ -92,7 +92,7 @@ Options:
       --dry-run          Render and tokenize the prompt without loading weights or images
       --requests PATH    Run text JSONL requests, or use - for stdin
       --stream           Emit JSONL semantic events for every batch request (or VESPERFORGE_BATCH_STREAM=1)
-      --streams N        Active batch slots (1, 2 or 4, default: 2)
+      --streams N        Active batch slots (1, 2 or 4, up to 32 on DeepSeek-V4.1, default: 2)
   -h, --help             Show help
   -V, --version          Show version
 ";
@@ -672,8 +672,8 @@ fn parse_args_with_env(
                     text()?
                         .parse::<usize>()
                         .ok()
-                        .filter(|n| matches!(*n, 1 | 2 | 4))
-                        .ok_or("--streams must be 1, 2 or 4")?,
+                        .filter(|n| (1..=vesperforge::scheduler::MAX_DEEPSEEK_DECODE_LANES).contains(n))
+                        .ok_or("--streams must be between 1 and 32")?,
                 );
             }
             "--glm-sparse-nax" => {
@@ -2141,7 +2141,7 @@ mod batch_cli_tests {
         };
         assert_eq!(options.streams, 4);
         assert_eq!(options.requests, Path::new("-"));
-        assert!(parse(&["--requests", "-", "--streams", "3"]).is_err());
+        assert!(parse(&["--requests", "-", "--streams", "33"]).is_err());
         assert!(parse(&["--prompt", "hello", "--streams", "2"]).is_err());
         assert!(parse(&["--requests", "-", "--image", "photo.png"]).is_err());
         let Command::Batch(glm) = parse(&[

@@ -63,8 +63,8 @@ schedule, which caps each segment at 1024. Online serving keeps its fair
 Each request's `prefill_seconds` sums the duration of the prefill steps that
 advance that request.
 
-- Decode takes the ready lanes of one precision plan, at most four per tick from
-  a rotating cursor, so every lane advances when more than four are ready.
+- Decode takes the ready lanes of one precision plan from a rotating cursor.
+  DeepSeek-V4.1-Flash takes up to 32 lanes per tick. Other models take up to four.
   Greedy lanes on their MTP timeline verify `2W` rows in one trunk pass. The
   pass stays row-exact outside the certified routes. In `--precision auto`,
   one to four greedy lanes on Qwen3.8-27B take the certified
@@ -127,9 +127,9 @@ A lane reserves memory for its prompt and up to `lane_reserve_tokens` more.
 Its native context starts at that reserve. The coordinator reserves space for
 the next step, including a two-row MTP pair, before raising the native limit.
 A single Flash-Next, Qwen4 MoE or ERNIE-5.5 lane may commit multiple speculative
-tokens in one `copy_step` within the existing lease, and Inkling-2-Mini or
-DeepSeek-V4.1-Flash lanes may do the same across one to four lanes through
-`copy_step` or `copy_batch`.
+tokens in one `copy_step` within the existing lease. `copy_batch` can
+advance up to four Inkling-2-Mini lanes or 32 DeepSeek-V4.1-Flash lanes
+within their existing leases.
 The device and process caps use the full projections. The live OS check
 counts queued and unspent
 reservations because OS headroom already reflects process memory in use.

@@ -1093,6 +1093,73 @@ fn native_checkpoint_admission_and_tool_result_prefill() {
 }
 
 #[test]
+fn wide_deepseek_startup_selects_dspark_at_its_wired_floor_and_keeps_one_cone_reserve() {
+    use vesperforge::{
+        deepseek41_loader::DeepSeek41Manifest,
+        load_policy::{deepseek41_cone_enabled, deepseek41_lane_memory},
+    };
+    use vf_serve::{config::TextModelConfig, native::NativeText};
+
+    let (fixture, _) = checkpoint_fixture::Fixture::new();
+    fixture.add_dspark(false);
+    let manifest = DeepSeek41Manifest::inspect(&fixture.0, true).unwrap();
+    assert!(manifest.has_dspark_weights());
+    let memory = deepseek41_lane_memory(&manifest.config, deepseek41_cone_enabled());
+    let cone = memory.prefill_cone_bytes(32);
+    assert_eq!(cone, memory.prefill_cone_bytes(4));
+    assert!(cone > 0);
+    let floor = manifest.device_projection_bytes(false, false, 32 * memory.decode_base_bytes() + cone);
+    let inspect = |width, metal_cap, policy_cap| {
+        let config = TextModelConfig {
+            id: "deepseek-wide".into(),
+            checkpoint: fixture.0.clone(),
+            lane_base_bytes: 1,
+            lane_bytes_per_token: 1,
+            lane_reserve_tokens: 32,
+            precision: PrecisionMode::Exact,
+            convert_target: None,
+            quant_cache_dir: Some(fixture.0.join("cache")),
+        };
+        NativeText::load_with_limits(config, policy_cap, Some(metal_cap), width).unwrap()
+    };
+
+    let narrow = inspect(4, floor, None);
+    assert_eq!(narrow.minimum_resident_memory().wired, manifest.resident_bytes(false));
+    let tight = inspect(32, floor, None);
+    assert_eq!(tight.minimum_resident_memory().wired, manifest.trunk_bytes() + cone);
+    let peak = manifest.resident_bytes(false) + cone
+        + vesperforge::load_policy::deepseek41_engram_cache_bytes(&manifest);
+    let tight_peak = inspect(32, floor + 1, Some(peak - 1));
+    assert_eq!(tight_peak.minimum_resident_memory().wired, manifest.trunk_bytes() + cone);
+    let wide = Arc::new(inspect(32, floor + 1, Some(peak)));
+    assert_eq!(wide.minimum_resident_memory().wired, manifest.resident_bytes(false) + cone);
+    assert_eq!(wide.startup_preflight_memory().peak, peak);
+    assert_eq!(wide.lane_base_bytes(), memory.decode_base_bytes());
+
+    let baseline = narrow.start_device(None, None, 4).unwrap();
+    let weights = baseline.resident_weight_bytes().unwrap();
+    drop(baseline);
+
+    let startup = Arc::clone(&wide);
+    let coordinator = Coordinator::with_text(
+        DualGateBudget {
+            metal_cap_bytes: floor + 1,
+            policy_cap_bytes: 1 << 30,
+            os_reserve_bytes: 0,
+            max_active_lanes: 32,
+        },
+        Duration::ZERO,
+        || 1 << 30,
+        wide.resident_memory(),
+        wide.startup_preflight_memory(),
+        TextOptions { stall_limit: Duration::ZERO },
+        move || startup.start_device(None, None, 32),
+    ).unwrap();
+    assert_eq!(wide.resident_memory().wired, weights + cone);
+    assert_eq!(coordinator.resident_memory().wired, weights + cone);
+}
+
+#[test]
 fn native_deepseek41_alias_without_jinja_binds_dsml_tools() {
     use vf_serve::{
         backend::{ContextScope, NoContextStore},

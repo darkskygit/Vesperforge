@@ -123,7 +123,7 @@ SparseAttnLane make_lane(const LaneData& d, const Array& topk, int pos, int vali
 }
 
 Array split_one(const SparseAttnLane& lane, const Array& sink, const Geometry& g) {
-    return sparse_attn_split_gpu({lane}, sink, g.swa_gs, g.global_gs);
+    return sparse_attn_split_gpu({&lane, 1}, sink, g.swa_gs, g.global_gs);
 }
 
 // Q = 0 and sink = 0 give every live slot p = 1. Slot 0 carries 2^24, slots 64 and 65 carry 1 and
@@ -291,21 +291,31 @@ void test_ragged_lanes() {
                                     "buffer-chunked W=14 lane " + std::to_string(i));
             }
         }
-        // More distinct KV buffers / lanes than one dispatch takes.
-        std::vector<LaneData> data;
-        std::vector<SparseAttnLane> lanes;
-        const int width = kSparseSplitMaxLanes + 3;
-        for (int i = 0; i < width; ++i) data.push_back(make_lane_data(g, 40, 4600u + static_cast<uint32_t>(i)));
-        for (int i = 0; i < width; ++i) {
-            lanes.push_back(make_lane(data[static_cast<size_t>(i)], make_topk(1 + i * 7, 40, i), 100 + i, 0, true, g));
-        }
-        const auto out = sparse_attn_split_gpu(lanes, sink, g.swa_gs, g.global_gs);
-        for (int i = 0; i < width; ++i) {
-            require_lane_parity(lanes[static_cast<size_t>(i)], mx::slice(out, {i, 0, 0}, {i + 1, g.num_heads, g.head_dim}),
-                                sink, g, "chunked W=" + std::to_string(width) + " lane " + std::to_string(i));
+        // Exercise both limits with independent caches and ragged rows sharing a cache.
+        for (const auto& [width, rows] : std::array{
+                 std::pair{8, 17}, std::pair{16, 32}, std::pair{32, 64}, std::pair{32, 128},
+                 std::pair{32, 32}}) {
+            std::vector<LaneData> data;
+            std::vector<SparseAttnLane> lanes;
+            for (int i = 0; i < width; ++i) {
+                data.push_back(make_lane_data(g, 40, 4600u + static_cast<uint32_t>(i)));
+            }
+            for (int i = 0; i < rows; ++i) {
+                const int session = i * width / rows;
+                lanes.push_back(make_lane(data[static_cast<size_t>(session)],
+                                          make_topk(1 + i * 7, 40, i), 100 + i, 0, true, g));
+            }
+            const auto out = sparse_attn_split_gpu(lanes, sink, g.swa_gs, g.global_gs);
+            require_true(out.shape(0) == rows, "split output lost rows across dispatches");
+            for (int i = 0; i < rows; ++i) {
+                require_lane_parity(lanes[static_cast<size_t>(i)],
+                                    mx::slice(out, {i, 0, 0}, {i + 1, g.num_heads, g.head_dim}), sink, g,
+                                    "split W=" + std::to_string(width) + " R=" + std::to_string(rows)
+                                        + " row " + std::to_string(i));
+            }
         }
     }
-    std::printf("[split] ragged W=1/2/4/5/6 and chunked W=%d lanes 0-ULP\n", kSparseSplitMaxLanes + 3);
+    std::puts("[split] up to 32 sessions and 128 rows match independent attention at 0 ULP");
 }
 
 // Decode timing on production geometry. Each layer feeds the previous output in as Q, so the

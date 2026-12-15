@@ -3190,6 +3190,9 @@ inline std::string sparse_split_select(const char* name, const char* idx_var, in
 }
 
 inline const mx::fast::CustomKernelFunction& sparse_split_qk_kernel(int n_swa, int n_glob) {
+    if (n_swa + n_glob > kSparseSplitMaxUniqueKvBuffers) {
+        throw std::invalid_argument("sparse split QK exceeds the Metal buffer limit");
+    }
     static std::mutex mu;
     static std::unordered_map<int, mx::fast::CustomKernelFunction> cache;
     const int key = n_swa * 32 + n_glob;
@@ -3234,7 +3237,7 @@ inline const mx::fast::CustomKernelFunction& sparse_split_pv_kernel() {
 }
 
 // Single-row decode attention for every lane in two dispatches. Returns [lanes, H, D] bf16.
-inline Array sparse_attn_split_gpu(const std::vector<SparseAttnLane>& lanes,
+inline Array sparse_attn_split_gpu(std::span<const SparseAttnLane> lanes,
                                    const Array& attn_sink,
                                    int swa_gs,
                                    int global_gs) {
@@ -3292,9 +3295,7 @@ inline Array sparse_attn_split_gpu(const std::vector<SparseAttnLane>& lanes,
                 chunk_glob.emplace(lanes[end].global_main.id(), 1);
                 ++end;
             }
-            const std::vector<SparseAttnLane> chunk(lanes.begin() + static_cast<std::ptrdiff_t>(i),
-                                                    lanes.begin() + static_cast<std::ptrdiff_t>(end));
-            parts.push_back(sparse_attn_split_gpu(chunk, attn_sink, swa_gs, global_gs));
+            parts.push_back(sparse_attn_split_gpu(lanes.subspan(i, end - i), attn_sink, swa_gs, global_gs));
             i = end;
         }
         return mx::concatenate(parts, 0);

@@ -3856,6 +3856,174 @@ void test_speculative_verify_zero_ulp() {
     std::puts("[speculative verify] single and ragged cohort rows match serial decode at 0 ULP");
 }
 
+void test_independent_wide_prefill_groups_resume_at_zero_ulp() {
+    auto cfg = Config::mini_4();
+    cfg.engram_layers.clear();
+    const auto model = build_mini_model(cfg, 9037u);
+    std::array<std::vector<Session>, 2> actual;
+    std::array<std::vector<Session>, 2> reference;
+    for (size_t group = 0; group < actual.size(); ++group) {
+        for (size_t lane = 0; lane < MAX_PREFILL_LANES; ++lane) {
+            actual[group].emplace_back(cfg);
+            reference[group].emplace_back(cfg);
+        }
+    }
+    const auto prefill = [&](size_t group, int cursor, int rows, bool finish) {
+        std::vector<PrefillSegment> segments;
+        std::vector<Session*> lanes, serial;
+        for (size_t i = 0; i < MAX_PREFILL_LANES; ++i) {
+            std::vector<int32_t> tokens(rows);
+            for (int t = 0; t < rows; ++t) {
+                tokens[t] = static_cast<int32_t>((group * 31 + i * 7 + (cursor + t) * 13) % cfg.vocab_size);
+            }
+            segments.push_back({.tokens = std::move(tokens), .flush_cone = finish, .emit_logits = finish});
+            lanes.push_back(&actual[group][i]);
+            serial.push_back(&reference[group][i]);
+        }
+        std::vector<Array> got, expected;
+        forward_prefill_cohort(model, lanes, segments, nullptr, vf::precision::exact, true, got);
+        forward_prefill_cohort(model, serial, segments, nullptr, vf::precision::exact, false, expected);
+        if (finish) {
+            for (size_t i = 0; i < got.size(); ++i) {
+                require_true(compare_exact_f32(expected[i], got[i], "alternating prefill").equal,
+                             "alternating prefill changed final logits");
+            }
+        }
+    };
+    prefill(0, 0, 32, false);
+    prefill(0, 32, 32, false);
+    prefill(1, 0, 32, false);
+    prefill(1, 32, 32, false);
+    require_true(std::none_of(actual[0].begin(), actual[0].end(), cone_midpoint_resident),
+                 "second cohort did not release first cohort midpoints");
+    prefill(0, 64, 32, false);
+    require_true(std::none_of(actual[1].begin(), actual[1].end(), cone_midpoint_resident),
+                 "resumed cohort did not release the other cohort midpoints");
+    prefill(0, 96, 25, true);
+    prefill(1, 64, 25, true);
+
+    for (size_t group = 0; group < actual.size(); ++group) {
+        for (size_t i = 0; i < MAX_PREFILL_LANES; ++i) {
+            std::vector<Session*> lane{&actual[group][i]}, serial{&reference[group][i]};
+            Array got(0.0f), expected(0.0f);
+            forward_decode_batch(model, lane, {29}, nullptr, nullptr, vf::precision::exact, got);
+            forward_decode_batch(model, serial, {29}, nullptr, nullptr, vf::precision::exact, expected);
+            require_true(compare_exact_f32(expected, got, "alternating prefill decode").equal,
+                         "alternating prefill changed decode logits");
+        }
+    }
+    std::puts("[Cone] independent four-lane prefill groups resume at 0 ULP");
+}
+
+void test_wide_decode_and_verify_zero_ulp() {
+    auto cfg = Config::mini_4();
+    cfg.hidden_size = 1024;
+    cfg.q_lora_rank = 1024;
+    cfg.num_heads = 32;
+    cfg.o_lora_rank = 1024;
+    cfg.moe_inter_dim = 256;
+    cfg.engram_layers.clear();
+    auto model = build_mini_model(cfg, 9041u);
+    const auto pack = [&](const std::string& key, int group, int bits, vf::QuantMode mode) {
+        const bool affine = mode == vf::QuantMode::affine;
+        auto q = mx::quantize(model.weights.get(key + ".weight"), group, bits,
+                              affine ? "affine" : "mxfp8");
+        mx::eval(q);
+        model.weights.tensors.insert_or_assign(key + ".weight", std::move(q[0]));
+        model.weights.tensors.insert_or_assign(key + ".scales", std::move(q[1]));
+        if (affine) model.weights.tensors.insert_or_assign(key + ".biases", std::move(q[2]));
+        model.weights.overrides.insert_or_assign(key, vf::Quant{group, bits});
+        model.weights.modes.insert_or_assign(key, mode);
+    };
+    for (int l = 0; l < cfg.num_layers; ++l) {
+        const auto lp = model.layer_key(l);
+        pack(lp + ".attn.wq_b", 32, 8, vf::QuantMode::mxfp8);
+        pack(lp + ".attn.wo_a", 32, 8, vf::QuantMode::mxfp8);
+        model.set_woa8_policy(l, {});
+        for (const auto* key : {"w1", "w3", "w2"}) {
+            pack(lp + ".ffn.experts." + key, 64, l % 2 == 0 ? 2 : 3, vf::QuantMode::affine);
+        }
+    }
+    const SnapshotIdentity identity{7301u, config_digest(cfg), vf::precision::exact, kSnapshotVersion};
+    std::array<std::vector<std::vector<uint8_t>>, 2> blocks;
+    std::array<std::vector<uint8_t>, 2> anchors;
+    for (size_t i = 0; i < anchors.size(); ++i) {
+        Session session(cfg);
+        std::vector<Session*> lanes{&session};
+        std::vector<Array> logits;
+        std::vector<int32_t> prompt(static_cast<size_t>(cfg.swa_ring_size) - 1 + i);
+        std::iota(prompt.begin(), prompt.end(), 11);
+        forward_prefill_cohort(model, lanes, {{prompt, {}, true, false, false}}, nullptr,
+                               vf::precision::exact, false, logits);
+        blocks[i] = export_blocks(session, identity);
+        anchors[i] = export_anchor(session, identity);
+    }
+    const auto restore = [&](Session& lane, int index) {
+        const size_t i = static_cast<size_t>(index) % anchors.size();
+        import_snapshot(lane, blocks[i], anchors[i], identity);
+    };
+    const auto calls = [] {
+        return std::array{bf16_gemv::calls, mxfp8_gemv::calls, bf16_gemv::woa8_calls, moe_fused::calls};
+    };
+    for (const auto& [width, rows] : std::array{
+             std::pair{8, 17}, std::pair{16, 32}, std::pair{16, 64}, std::pair{32, 128}}) {
+        const std::string label = "W=" + std::to_string(width) + " R=" + std::to_string(rows);
+        std::vector<Session> sessions, decode_sessions;
+        sessions.reserve(width);
+        decode_sessions.reserve(width);
+        std::vector<std::vector<int32_t>> inputs(width);
+        std::vector<std::vector<uint32_t>> outputs(width);
+        std::vector<int32_t> decode_tokens;
+        std::vector<Session*> decode_lanes;
+        std::vector<VerifyCohortLane> lanes;
+        std::vector<Array> oracle;
+        for (int i = 0; i < width; ++i) {
+            Session serial(cfg);
+            restore(serial, i);
+            std::vector<Session*> single{&serial};
+            int32_t token = (19 + i * 7) % cfg.vocab_size;
+            const int len = rows / width + (i == width - 1 ? rows % width : 0);
+            for (int r = 0; r < len; ++r) {
+                inputs[i].push_back(token);
+                Array logits(0.0f);
+                forward_decode_batch(model, single, {token}, nullptr, nullptr, vf::precision::exact, logits);
+                token = mx::argmax(logits, -1).item<int32_t>();
+                outputs[i].push_back(static_cast<uint32_t>(token));
+                oracle.push_back(std::move(logits));
+            }
+            sessions.emplace_back(cfg);
+            restore(sessions.back(), i);
+            lanes.push_back({&sessions.back(), inputs[i], {}, len, {}});
+            decode_sessions.emplace_back(cfg);
+            restore(decode_sessions.back(), i);
+            decode_lanes.push_back(&decode_sessions.back());
+            decode_tokens.push_back(inputs[i][0]);
+        }
+
+        Array greedy(0.0f), logits(0.0f);
+        forward_decode_batch(model, decode_lanes, decode_tokens, nullptr, nullptr, vf::precision::exact, greedy);
+        const auto before = calls();
+        const auto steps = forward_verify_cohort(model, lanes, nullptr, vf::precision::exact, &logits);
+        const auto after = calls();
+        for (size_t i = 0; i < before.size(); ++i) {
+            require_true(after[i] - before[i] >= static_cast<uint64_t>(cfg.num_layers),
+                         label + " missed a BF16, MXFP8, WOA8 or compact MoE dispatch");
+        }
+        require_true(compare_exact_f32(mx::concatenate(oracle, 0), logits, label).equal,
+                     label + " cohort logits diverged from one-row decode");
+        int offset = 0;
+        for (int i = 0; i < width; ++i) {
+            const auto actual = mx::slice(greedy, {i, 0}, {i + 1, cfg.vocab_size});
+            require_true(compare_exact_f32(oracle[offset], actual, label).equal, label + " plain decode diverged");
+            require_true(steps[i].count == outputs[i].size() &&
+                         std::equal(outputs[i].begin(), outputs[i].end(), steps[i].emitted.begin()),
+                         label + " accepted tokens differ");
+            offset += static_cast<int>(outputs[i].size());
+        }
+        std::printf("[wide decode] %s 0-ULP with BF16, MXFP8, WOA8 and compact MoE dispatches\n", label.c_str());
+    }
+}
+
 void test_compact_candidate_cone() {
     constexpr int rows = 32771;
     constexpr int heads = 32;
@@ -4691,6 +4859,8 @@ int main(int argc, char** argv) {
         test_woa8_model_lifecycle();
         test_copy_history_unanchored();
         test_speculative_verify_zero_ulp();
+        test_independent_wide_prefill_groups_resume_at_zero_ulp();
+        test_wide_decode_and_verify_zero_ulp();
         test_sampled_copy_residual_distribution();
         test_gate_a_official_oracle();
         test_gate_b_mini_ced_parity();
