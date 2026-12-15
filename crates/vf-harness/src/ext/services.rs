@@ -16,8 +16,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, timeout};
-use tokio_util::sync::CancellationToken;
-use vf_harness_proto::ext::{NetworkSpec, PluginCapabilities, PluginToolClass, RpcError, RpcId, RpcRequest, RpcResponse, ServiceSpec};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use vf_harness_proto::events::ServiceHealthView;
+use vf_harness_proto::ext::{NetworkSpec, PluginCapabilities, RpcError, RpcId, RpcRequest, RpcResponse, ServiceSpec};
 use vf_harness_proto::jobs::BackendTaskSpec;
 
 use crate::jsonrpc_stdio::{FrameReadError, InboundFrame, OversizePolicy, encode_jsonl, read_jsonl_frame};
@@ -102,6 +103,8 @@ pub struct ServiceKey {
 }
 
 pub trait ServiceHostCallbacks: Send + Sync {
+    fn health(&self, _key: &ServiceKey, _health: &ServiceHealth) {}
+
     fn call<'a>(&'a self, key: &'a ServiceKey, method: &'a str, params: Value) -> BoxFuture<'a, Result<Value, RpcError>>;
 
     fn http_blob<'a>(&'a self, _key: &'a ServiceKey, _response: NetHttpResponse) -> BoxFuture<'a, Result<Value, RpcError>> {
@@ -120,8 +123,8 @@ pub enum Caller {
 pub enum ServiceHealth {
     Starting,
     Running { pgid: u32 },
-    Backoff { until: Instant, reason: ServiceExitReason, stderr: String },
-    Quarantined { crash_count: usize, reason: ServiceExitReason, stderr: String },
+    Backoff { until: Instant, crash_count: usize, reason: ServiceExitReason, stderr: String },
+    Quarantined { crash_count: usize, span_s: u64, reason: ServiceExitReason, stderr: String },
     Stopped,
 }
 
@@ -131,6 +134,30 @@ pub enum ServiceExitReason {
     Signaled { signal: i32 },
     HandshakeFailed,
     HealthCheckTimeout,
+}
+
+impl fmt::Display for ServiceExitReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exited { code } => write!(f, "exited with code {code}"),
+            Self::Signaled { signal } => write!(f, "killed by signal {signal}"),
+            Self::HandshakeFailed => f.write_str("did not answer the handshake"),
+            Self::HealthCheckTimeout => f.write_str("stopped answering health checks"),
+        }
+    }
+}
+
+impl ServiceHealth {
+    pub fn view(&self) -> ServiceHealthView {
+        match self {
+            Self::Starting | Self::Stopped => ServiceHealthView::Stopped,
+            Self::Running { .. } => ServiceHealthView::Running,
+            Self::Backoff { crash_count, reason, stderr, .. } =>
+                ServiceHealthView::Restarting { crash_count: *crash_count, reason: reason.to_string(), stderr: stderr.clone() },
+            Self::Quarantined { crash_count, reason, stderr, span_s } =>
+                ServiceHealthView::Quarantined { crash_count: *crash_count, span_s: *span_s, reason: reason.to_string(), stderr: stderr.clone() },
+        }
+    }
 }
 
 impl From<ExitStatus> for ServiceExitReason {
@@ -147,15 +174,22 @@ pub struct ServiceSupervisor {
     network: Arc<dyn NetworkConnector>,
     callbacks: Option<Arc<dyn ServiceHostCallbacks>>,
     closed: CancellationToken,
+    tasks: TaskTracker,
 }
 
 impl ServiceSupervisor {
     pub fn new(network: Arc<dyn NetworkConnector>, callbacks: Option<Arc<dyn ServiceHostCallbacks>>) -> Self {
-        Self { network, callbacks, closed: CancellationToken::new() }
+        Self { network, callbacks, closed: CancellationToken::new(), tasks: TaskTracker::new() }
     }
 
-    pub(crate) fn empty(&self) -> Self {
-        Self::new(self.network.clone(), self.callbacks.clone())
+    pub(crate) fn empty(&self, fallback: Arc<dyn ServiceHostCallbacks>) -> Self {
+        Self::new(self.network.clone(), self.callbacks.clone().or(Some(fallback)))
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        self.closed.cancel();
+        self.tasks.close();
+        self.tasks.wait().await;
     }
 
     pub(crate) fn service(&self, process: Arc<Process>, capabilities: PluginCapabilities) -> Arc<Service> {
@@ -174,7 +208,9 @@ impl ServiceSupervisor {
             current: Mutex::default(),
             health: watch::channel(ServiceHealth::Stopped).0,
             activated: CancellationToken::new(),
-            retired: self.closed.child_token(),
+            retired: CancellationToken::new(),
+            shutdown: self.closed.clone(),
+            tasks: self.tasks.clone(),
         })
     }
 }
@@ -196,6 +232,8 @@ pub(crate) struct Service {
     pub(crate) health: watch::Sender<ServiceHealth>,
     activated: CancellationToken,
     retired: CancellationToken,
+    shutdown: CancellationToken,
+    tasks: TaskTracker,
 }
 
 #[derive(Clone)]
@@ -221,7 +259,7 @@ impl Service {
 
     fn start(self: &Arc<Self>) -> Result<watch::Receiver<Option<Arc<Peer>>>, String> {
         let mut current = self.current.lock().unwrap();
-        if self.retired.is_cancelled() || !self.activated.is_cancelled() {
+        if self.shutdown.is_cancelled() || self.retired.is_cancelled() || !self.activated.is_cancelled() {
             return Err("service registration is inactive".into());
         }
         self.process.gate().check_enabled().map_err(|err| err.to_string())?;
@@ -235,7 +273,7 @@ impl Service {
         *current = Some(active.clone());
         let service = self.clone();
         let stop = active.stop.clone();
-        tokio::spawn(async move {
+        self.tasks.spawn(async move {
             let _tracked = tracked;
             service.supervise(&scope.closed, &stop, ready).await;
         });
@@ -245,6 +283,14 @@ impl Service {
     pub(crate) fn autostart(self: &Arc<Self>, eager: bool) {
         if eager || self.spec.autostart {
             let _ = self.start();
+        }
+    }
+
+    pub(crate) async fn wake(self: &Arc<Self>) {
+        tokio::select! {
+            _ = self.shutdown.cancelled() => (),
+            _ = self.retired.cancelled() => (),
+            _ = self.activated.cancelled() => self.autostart(true),
         }
     }
 
@@ -260,17 +306,22 @@ impl Service {
         }
     }
 
+    fn set_health(&self, health: ServiceHealth) {
+        if let Some(callbacks) = &self.callbacks { callbacks.health(&self.key, &health); }
+        self.health.send_replace(health);
+    }
+
     async fn supervise(
         &self, closed: &CancellationToken, stop: &CancellationToken, ready: watch::Sender<Option<Arc<Peer>>>,
     ) {
         let mut crashes = VecDeque::new();
         let mut retry = 0;
         loop {
-            self.health.send_replace(ServiceHealth::Starting);
+            if crashes.is_empty() { self.set_health(ServiceHealth::Starting); }
             let mut reset = false;
             let result = self.run(closed, stop, &ready, &mut reset).await;
             ready.send_replace(None);
-            if closed.is_cancelled() || stop.is_cancelled()
+            if self.shutdown.is_cancelled() || closed.is_cancelled() || stop.is_cancelled()
                 || self.process.gate().check_source().is_err()
             {
                 break;
@@ -285,19 +336,20 @@ impl Service {
             crashes.push_back(now);
             if crashes.len() == 5 {
                 self.process.gate().quarantine();
-                self.health.send_replace(ServiceHealth::Quarantined { crash_count: 5, reason, stderr });
+                self.set_health(ServiceHealth::Quarantined { crash_count: 5, span_s: now.duration_since(crashes[0]).as_secs(), reason, stderr });
                 return;
             }
             let until = now + Duration::from_secs(RETRY[retry]);
             retry = (retry + 1).min(RETRY.len() - 1);
-            self.health.send_replace(ServiceHealth::Backoff { until, reason, stderr });
+            self.set_health(ServiceHealth::Backoff { until, crash_count: crashes.len(), reason, stderr });
             tokio::select! {
+                _ = self.shutdown.cancelled() => break,
                 _ = closed.cancelled() => break,
                 _ = stop.cancelled() => break,
                 _ = tokio::time::sleep_until(until) => {}
             }
         }
-        self.health.send_replace(ServiceHealth::Stopped);
+        self.set_health(ServiceHealth::Stopped);
     }
 
     async fn run(
@@ -307,6 +359,7 @@ impl Service {
         let handshake_failure = || (ServiceExitReason::HandshakeFailed, String::new());
         let child = tokio::select! {
             biased;
+            _ = self.shutdown.cancelled() => return Ok(()),
             _ = closed.cancelled() => return Ok(()),
             _ = stop.cancelled() => return Ok(()),
             result = self.process.spawn(None) => result.map_err(|_| handshake_failure())?,
@@ -349,7 +402,7 @@ impl Service {
                     "capabilities": self.capabilities
                 }))).await.ok().and_then(Result::ok).ok_or(Some(ServiceExitReason::HandshakeFailed))?;
                 ready.send_replace(Some(peer.clone()));
-                self.health.send_replace(ServiceHealth::Running { pgid });
+                self.set_health(ServiceHealth::Running { pgid });
                 let started = Instant::now();
                 let interval = Duration::from_millis(self.spec.health_interval_ms);
                 loop {
@@ -376,6 +429,7 @@ impl Service {
             tokio::select! {
                 biased;
                 _ = drain => unreachable!(),
+                _ = self.shutdown.cancelled() => Ok(()),
                 _ = closed.cancelled() => Ok(()),
                 _ = stop.cancelled() => Ok(()),
                 _ = revoke => Ok(()),
@@ -388,7 +442,7 @@ impl Service {
         ready.send_replace(None);
         drop(network);
         let Err(reason) = result else {
-            let limit = if closed.is_cancelled() { 500 } else { self.spec.graceful_stop_ms.min(3000) };
+            let limit = if self.shutdown.is_cancelled() || closed.is_cancelled() { 500 } else { self.spec.graceful_stop_ms.min(3000) };
             let request = frame(&RpcRequest::new(RpcId::Num(0.into()), "service.shutdown", json!({})))
                 .map_err(|_| handshake_failure())?;
             let shutdown = async {
@@ -523,8 +577,8 @@ impl Service {
             .call(&self.key, method, params).await
     }
 
-    async fn call_tool(self: &Arc<Self>, name: &str, args: Value, caller: Caller) -> Result<ServiceToolReply, String> {
-        if !self.capabilities.tools.iter().any(|tool| tool.name() == name && tool.class() != PluginToolClass::Actuate) {
+    pub(crate) async fn call_tool(self: &Arc<Self>, name: &str, args: Value, caller: Caller) -> Result<ServiceToolReply, String> {
+        if !self.capabilities.tools.iter().any(|tool| tool.name() == name) {
             return Err("service tool is unavailable".into());
         }
         tokio::select! {
@@ -543,14 +597,14 @@ impl Service {
 }
 
 #[derive(Deserialize)]
-struct ServiceToolReply {
-    content: String,
+pub(crate) struct ServiceToolReply {
+    pub(crate) content: String,
     #[serde(default)]
-    is_error: bool,
+    pub(crate) is_error: bool,
     #[serde(default)]
     attachments: Vec<vf_harness_proto::tree::ToolAttachment>,
     #[serde(default, alias = "task")]
-    backend_task: Option<BackendTaskSpec>,
+    pub(crate) backend_task: Option<BackendTaskSpec>,
 }
 
 pub(crate) struct ServiceTool(pub Arc<Service>, pub ToolSpec);
@@ -589,7 +643,7 @@ async fn drain_tail(stderr: &mut tokio::process::ChildStderr, tail: &mut VecDequ
     let mut bytes = [0; 4096];
     while let Ok(count) = stderr.read(&mut bytes).await {
         if count == 0 { break; }
-        tail.extend(&bytes[..count]);
+        tail.extend(bytes[..count].iter().copied().filter(|b| *b == b'\n' || !b.is_ascii_control()));
         tail.drain(..tail.len().saturating_sub(4096));
     }
 }

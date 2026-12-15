@@ -275,6 +275,7 @@ pub enum StreamCard {
         who: String,
         scope_tags: Vec<String>,
         preview: ApprovalPreview,
+        reason: Option<String>,
         armed: bool,
         session_rule: Option<vf_harness_proto::events::SessionRuleView>,
     },
@@ -2692,6 +2693,7 @@ fn render_stream_card(
             who,
             scope_tags,
             preview,
+            reason,
             armed,
             session_rule,
         } => {
@@ -2728,9 +2730,11 @@ fn render_stream_card(
                 if wrapped.is_empty() { vec![title] } else { wrapped }
             };
             let header_h = (title_lines.len() as f32 * title_tm.line_height + 10.0).max(30.0);
+            let reason_lines = reason.as_deref().map_or_else(Vec::new, |text| measurer.wrap_lines(text, box_w, ui_tm.size, false));
+            let reason_h = if reason_lines.is_empty() { 0.0 } else { reason_lines.len() as f32 * ui_tm.line_height + 6.0 };
             let btn_top_gap = if narrow { 14.0 } else { 10.0 };
             let btn_bottom_pad = if narrow { 16.0 } else { 11.0 };
-            let card_h = 11.0 + header_h + cmd_h + btn_top_gap + 28.0 + btn_bottom_pad;
+            let card_h = 11.0 + header_h + reason_h + cmd_h + btn_top_gap + 28.0 + btn_bottom_pad;
             let card = Rect::new(x, y, w, card_h);
             scene.fill_rect(card, pal.amber_bg, R_CARD);
             scene.stroke_rect(card, pal.amber_line, 1.0, R_CARD, false);
@@ -2751,9 +2755,13 @@ fn render_stream_card(
                 trx = tr.x - 8.0;
             }
 
+            for (i, line) in reason_lines.iter().enumerate() {
+                scene.text(card.x + 13.0, hy + header_h + i as f32 * ui_tm.line_height, line, pal.fg2,
+                    ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, Some(box_w));
+            }
             // Structured preview box
             let cmd_bottom = render_preview_box(
-                scene, pal, measurer, &layout, pal.bg1, card.x + 13.0, hy + header_h, box_w, &expand_key, narrow,
+                scene, pal, measurer, &layout, pal.bg1, card.x + 13.0, hy + header_h + reason_h, box_w, &expand_key, narrow,
             );
 
             // Action buttons (44 px vertical hit target on narrow screens, visual height stays 28 px)
@@ -3214,6 +3222,7 @@ mod tests {
                         request_preview: None,
                     }),
                     B::Approval => TurnBlock::Card(StreamCard::Approval {
+                        reason: None,
                         approval_id: "a".to_owned(),
                         who: "bash".to_owned(),
                         scope_tags: Vec::new(),

@@ -364,6 +364,21 @@ The host menu, the session row menu and the Deck menus share a solid `float` mat
 
 The host menu offers no control to relax a host limit. Permissions and the sandbox show in the Deck's permission menu, and the context hard cap shows on hover over the used figure of the context popover. When the branch snapshot reports `can_sign_out: true`, the menu includes an in-app `Sign out` action that posts `POST /auth/logout?app=true` to revoke only the current browser lease (`Revoke all` remains on `/recovery`). Both explicit sign-out and `401` responses immediately close and fence the active event stream so stale SSE events cannot mutate state while preserving any in-progress composer draft in memory across re-authentication and stream reconnection. Sign out removes the drafts the browser stored (section 9.6).
 
+Service health uses the existing groups. Healthy services show `service running` or
+`on demand`. A degraded service shows `restarting after 1 crash` or
+`restarting after N crashes`. An isolated service shows `isolated after 5 service crashes`.
+A stopped service can also show `disabled` or `read-only preview`. The host shows the exit
+reason and the span of an isolation. **Details** shows the last 12 lines under `Plugin stderr`.
+**Copy diagnostics** retains the full captured stderr.
+
+Approval uses `lock always asks` for that domain and
+`target domain could not be verified, always asks` for a target the host cannot verify.
+A session rule reads `Allow <tool> on <domain>.* in this session`.
+
+Image progress shows `Queued`, `Loading model`, `Preparing`, `Generating`, `Finishing`,
+or `Upscaling`. An unknown stage shows `Working`. Generation shows a step count such as
+`12/50`. The queue shows the number of jobs ahead as `2 ahead`.
+
 ### 8.3 Slot error boundary
 
 #### 8.3.1 Per slot fallback strip

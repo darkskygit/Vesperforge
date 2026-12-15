@@ -270,6 +270,9 @@ pub(in crate::kernel) fn approvals(
                 } else {
                     Vec::new()
                 };
+                let (session_rule, reason) = if class == Some(vf_harness_proto::tree::ExecClass::Plugin) {
+                    super::approval_metadata(conn, &addr.session, approval.call_node_id)?
+                } else { (None, None) };
                 Ok(ApprovalView {
                     approval,
                     tool,
@@ -282,7 +285,8 @@ pub(in crate::kernel) fn approvals(
                         run_id,
                         principal: principal(conn, session, run_id)?,
                     },
-                    session_rule: None,
+                    session_rule,
+                    reason,
                     scope_tags,
                     class,
                 })

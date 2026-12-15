@@ -175,7 +175,7 @@ confirm_domains = ["lock"]
     kernel.refresh_workspace_plugins(&addr).await.unwrap();
 
     let pin = fixture.registry.pin_for_workspace(&addr, &fixture.workspace, &BTreeSet::new());
-    assert!(pin.tool("operate").is_none(), "device tools stay unavailable through the shared Agent and Team registry");
+    assert!(pin.tool("operate").is_some(), "the session guard votes on published device tools");
     let inspect = pin.tool("inspect").unwrap();
     assert_eq!(inspect.spec().description, "Inspect the service");
     assert_eq!(inspect.spec().parameters, json!({"type":"object","properties":{"job":{"type":"string"}}}));
@@ -196,7 +196,7 @@ confirm_domains = ["lock"]
     for delay in [1, 2, 5, 15] {
         assert!(inspect.call(json!({"crash":true}), &ctx).await.is_error);
         let state = status.wait_for(|state| matches!(state, ServiceHealth::Backoff { .. })).await.unwrap().clone();
-        let ServiceHealth::Backoff { until, reason, ref stderr } = state else { unreachable!() };
+        let ServiceHealth::Backoff { until, reason, ref stderr, .. } = state else { unreachable!() };
         assert_eq!(reason, ServiceExitReason::Exited { code: 29 });
         assert_eq!(stderr, "fixture crash");
         assert_group_reaped(pgid);
@@ -425,6 +425,36 @@ exports.service = ({method, id}) => {
     let pgid = running(&mut status).await;
     assert_eq!(tool.call(json!({}), &ctx).await.content, "2");
     assert_eq!(*status.borrow(), ServiceHealth::Running { pgid });
+    kernel.shutdown().await;
+    assert_group_reaped(pgid);
+    drop(clock);
+    assert!(clock_guard.await.unwrap().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_reset_keeps_the_old_service_and_breaker() {
+    use vf_harness::ext::breaker::Health;
+    let (clock, held) = std::sync::mpsc::channel::<()>();
+    let clock_guard = tokio::task::spawn_blocking(move || held.recv());
+    let fixture = Fixture::new(MANIFEST, LIFECYCLE, Arc::new(ReqwestWsNetworkConnector::default()), None);
+    fixture.grant();
+    let kernel = fixture.kernel();
+    let addr = kernel.open(fixture.workspace.clone(), HostInjection::default()).await.unwrap();
+    let mut state = fixture.registry.service_health(&fixture.workspace, ID).unwrap();
+    let pgid = running(&mut state).await;
+    let hash = fixture.registry.plugin_doc(&fixture.workspace, ID).unwrap().content_hash;
+    let breaker = fixture.host.breaker_for(&fixture.workspace).unwrap();
+    breaker.quarantine(ID, &hash);
+    std::fs::write(fixture.workspace.join(".vf/plugin.toml"), MANIFEST.replace(r#"version = "1""#, r#"version = "2""#)).unwrap();
+
+    let err = kernel.dispatch(vf_harness_proto::events::KernelCommand::Action {
+        addr: addr.clone(), instance: "host".into(), view_revision: kernel.view_revision(&addr).unwrap(),
+        op: vf_harness_proto::tree::OpId("stale-reset".into()), action_id: "retry_plugin".into(),
+        input: json!({"plugin_id":ID,"content_hash":hash}),
+    }).await.unwrap_err();
+    assert!(err.to_string().contains("stale"));
+    assert_eq!(breaker.health(ID, &hash), Health::Quarantined);
+    assert_eq!(*state.borrow(), ServiceHealth::Running { pgid });
     kernel.shutdown().await;
     assert_group_reaped(pgid);
     drop(clock);

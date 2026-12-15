@@ -780,7 +780,7 @@ impl SessionKernel {
     /// committed log is the only source: a commit in this process wakes the stream at once, and
     /// a commit of another process shows within the poll interval.
     pub fn subscribe_team(&self, team: i64, after: u64) -> Result<TeamStream, KernelError> {
-        let mut live = self.inner.bus.teams.subscribe(team);
+        let mut live = self.inner.bus.teams.subscribe(team, std::path::PathBuf::new());
         self.with_db(|conn| lead_of(conn, team))?;
         let (tx, rx) = mpsc::channel(64);
         let kernel = self.clone();

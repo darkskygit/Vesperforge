@@ -591,10 +591,19 @@ The service receives `service.init`, `service.ping`, `tool.call` and `service.sh
 2.0 messages on stdio. A healthy ping returns `{"ok": true}`. A JavaScript service exports
 `service(frame)`, keeps its globals and sends messages with `host.send(JSON.stringify(frame))`.
 A service tool can declare its `description` and object `parameters` schema. Device tools can declare
-`actuate` and `confirm_domains`. They become available when per call device confirmation is enabled.
+`actuate` and `confirm_domains`. All team presets hide device tools from leads and workers. A direct call returns
+`Denied by policy (a team run cannot control devices)`. Solo runs in Ask and
+Sandbox Auto require approval. Full Access can run ordinary device calls directly. A listed
+domain, a conflicting target, or a missing target requires approval on every call in all three
+modes. The approval carries the complete arguments and a host-written reason.
 
 The host checks capabilities for `state.publish`, `state.get`, `records.append`, `records.query`,
-`docs.get` and `docs.put`, then passes them to the configured storage provider.
+`docs.get` and `docs.put`, then uses the scoped plugin stores. Open views receive volatile
+updates up to 20 times per second. `GET /v1/sessions/{session}/plugins/{plugin}/view-state`
+returns a snapshot with `Cache-Control: no-store`. `POST /v1/sessions/{session}/plugins/{plugin}/ui-call`
+uses the same session authentication. Writes and device calls require a live session and
+are available to solo sessions and team leads. They use an operation ID in the plugin
+audit database. A backend task response returns 422 and directs the caller to a session turn.
 
 The broker accepts `net.http`, `net.ws_open`, `net.ws_send` and `net.ws_close` and sends `net.ws_event`.
 It checks the declared endpoint and port, then pins the resolved address and disables redirects.

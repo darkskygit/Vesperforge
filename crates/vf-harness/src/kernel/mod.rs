@@ -20,6 +20,7 @@ pub mod jobs;
 pub mod plugin_docs;
 mod plugin_receipts;
 pub mod plugin_store;
+pub mod plugin_views;
 mod plugin_state;
 mod review;
 pub use driver::loop_driver;
@@ -317,6 +318,8 @@ pub struct ApprovalView {
     /// can only be allowed once.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_rule: Option<vf_harness_proto::events::SessionRuleView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scope_tags: Vec<String>,
     #[serde(skip)]
@@ -604,6 +607,7 @@ struct Inner {
     file_writes: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     model: Arc<dyn Model>,
     bus: ShardedBus,
+    plugin_views: plugin_views::PendingViews,
     live_drafts: RwLock<HashMap<i64, Arc<Mutex<driver::LiveDraft>>>>,
     draft_flusher: std::sync::OnceLock<()>,
     #[cfg(test)]
@@ -1067,6 +1071,7 @@ impl SessionKernel {
             }
         };
         let (search_wake, search_woken) = std::sync::mpsc::sync_channel(1);
+        let callbacks = Arc::new(plugin_views::ServiceCallbacks::default());
         let kernel = Self {
             sandbox_grants: true,
             headless: false,
@@ -1088,7 +1093,7 @@ impl SessionKernel {
                 _lock: lock,
                 registry: cfg.registry,
                 permission_mode,
-                plugin_host: Arc::new(plugin_host.for_kernel()),
+                plugin_host: Arc::new(plugin_host.for_kernel(callbacks.clone())),
                 plugin_reloads: Mutex::new(HashMap::new()),
                 sandbox_offers: Mutex::new(HashMap::new()),
                 rollback_plans: Mutex::new(HashMap::new()),
@@ -1096,6 +1101,7 @@ impl SessionKernel {
                 file_writes: Mutex::new(HashMap::new()),
                 model: cfg.model,
                 bus: ShardedBus::default(),
+                plugin_views: plugin_views::PendingViews::default(),
                 live_drafts: RwLock::default(),
                 draft_flusher: std::sync::OnceLock::new(),
                 #[cfg(test)]
@@ -1125,6 +1131,7 @@ impl SessionKernel {
                 )),
             }),
         };
+        let _ = callbacks.0.set(Arc::downgrade(&kernel.inner));
         // A start catches up with the rows written since the checkpoint. A rebuild of a store
         // with sessions runs on the sync thread, and searches answer from what it indexed so far.
         let background = search.rebuilding() && !search.database_is_empty().unwrap_or(false);
@@ -1428,6 +1435,7 @@ impl SessionKernel {
         tokio::join!(
             self.shutdown_jobs(),
             self.inner.plugin_host.processes.shutdown(),
+            self.inner.plugin_host.services.shutdown(),
             self.inner.backend_work.wait(),
             self.inner.run_work.wait(),
             async {
@@ -3810,7 +3818,7 @@ impl SessionKernel {
         let built = self.with_db(|conn| {
             let snap = self.pin_workspace_in(conn, &abandoned_addr)?;
             let mut tools = snap.tools();
-            driver::retain_session_tools(conn, session_id, &mut tools)?;
+            driver::retain_session_tools(conn, session_id, &mut tools, &snap)?;
             let sections = snap.sections();
             let messages = self.project_path(conn, &abandoned_addr, session_id, abandoned_head, (&family, identity), &sections, memory_enabled)?;
             let bound = self.handoff_bounds_results(conn, &abandoned_addr, abandoned_head, selection.as_ref())?;
@@ -4048,7 +4056,9 @@ impl SessionKernel {
 
     /// Streams events of one branch. `Cursor::After(seq)` first replays the durable log.
     pub fn subscribe(&self, addr: &SessionAddr, from: Cursor) -> Result<EventStream, KernelError> {
-        let mut live = self.inner.bus.sessions.subscribe(addr.session.clone());
+        let workspace = self.session_workspace(&addr.session)?;
+        let root = workspace.canonicalize().unwrap_or(workspace);
+        let mut live = self.inner.bus.sessions.subscribe(addr.session.clone(), root);
         let (session_id, start, last_boundary) = self.with_db(|conn| {
             let tx = conn.transaction()?;
             let s = tree::session(&tx, &addr.session)?;
@@ -4128,6 +4138,10 @@ impl SessionKernel {
                             biased;
                             () = tx.closed() => return,
                             recv = live.recv() => match recv {
+                                Ok(BusEvent::PluginView(patch)) => {
+                                    let _ = tx.try_send(Envelope { addr: addr.clone(), run: None, seq: None,
+                                        ev: ServerEvent::PluginViewPatch((*patch).clone()) });
+                                }
                                 Ok(BusEvent::Envelope { envelope: env, step_base_seq }) if env.addr == addr => {
                                     match env.seq {
                                         Some(seq) if seq > last => {
@@ -4359,6 +4373,11 @@ impl SessionKernel {
                 s.workspace_root,
             ))
         })?;
+        for plugin in &mut snapshot.plugins {
+            if let Some(health) = plugin["plugin_id"].as_str()
+                .and_then(|id| self.inner.registry.service_health(Path::new(&workspace), id))
+            { plugin["service_health"] = serde_json::json!(health.borrow().view()); }
+        }
         if let Some(usage) = &mut snapshot.usage {
             usage.size = snapshot.selection.as_ref().and_then(|selection| {
                 self.cached_model_windows()?

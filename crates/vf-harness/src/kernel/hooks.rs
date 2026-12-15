@@ -752,7 +752,7 @@ impl SessionKernel {
                 memory_enabled,
             )?;
             let mut tools = prompt_view.tools();
-            super::driver::retain_session_tools(conn, base.session, &mut tools)?;
+            super::driver::retain_session_tools(conn, base.session, &mut tools, &prompt_view)?;
             let bound = self.handoff_bounds_results(conn, addr, base.head, selection.as_ref())?;
             Ok((messages, tools, bound))
         })?;

@@ -392,7 +392,7 @@ async fn job_start_wait_live_output_rollback_interlock_and_hunk_revert() {
     assert!(events.iter().any(|env| matches!(
         &env.ev,
         ServerEvent::RunProgress {
-            stage: RunProgressStage::WaitingJob { job_id: id, pattern },
+            stage: RunProgressStage::WaitingJob { job_id: id, pattern, backend_stage: None, queue_position: None },
             ..
         } if id == &job_id && pattern.as_deref() == Some("READY")
     )));

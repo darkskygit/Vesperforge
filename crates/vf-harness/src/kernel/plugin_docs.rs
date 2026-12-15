@@ -95,6 +95,14 @@ impl PluginDocuments<'_> {
         Ok(subdir(&dir, &CString::new(collection).unwrap(), create)?)
     }
 
+    pub(super) fn collection_exists(&self, collection: &str) -> Result<bool, KernelError> {
+        match self.collection(collection, false) {
+            Ok(_) => Ok(true),
+            Err(KernelError::Io(err)) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     pub fn get(&self, collection: &str, name: &str) -> Result<Option<PluginDocument>, KernelError> {
         validate_name(name)?;
         match self.collection(collection, false) {

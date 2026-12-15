@@ -37,6 +37,10 @@ fn json(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Option<Value
 impl SessionKernel {
     /// The host binds `plugin` to the caller's registered identity.
     pub fn plugin_receipts(&self, plugin: &str, query: &ReceiptQuery) -> Result<Vec<PluginReceipt>, KernelError> {
+        self.session_plugin_receipts(plugin, query, None)
+    }
+
+    pub(super) fn session_plugin_receipts(&self, plugin: &str, query: &ReceiptQuery, session: Option<&str>) -> Result<Vec<PluginReceipt>, KernelError> {
         super::plugin_docs::validate_name(plugin)?;
         self.with_db(|conn| {
             let tx = conn.transaction()?;
@@ -49,6 +53,7 @@ impl SessionKernel {
                     SELECT 1 FROM node_blob b JOIN blob_pin p ON p.content_hash=b.content_hash AND p.plugin_id=r.plugin_id
                     WHERE b.node_id=json_extract(r.summary_json,'$.result_node_id') AND b.audience!='model_only'
                  ))
+                 AND (?8 IS NULL OR s.uid=?8)
                  ORDER BY r.created_ms DESC,r.call_node_id DESC LIMIT ?7",
             )?;
             let mut bindings = tx.prepare_cached(
@@ -58,7 +63,7 @@ impl SessionKernel {
             )?;
             let rows = select.query_map(params![
                 plugin, query.before_ms.unwrap_or(i64::MAX), query.before_node_id.unwrap_or(i64::MAX),
-                query.tool_name, query.status, query.pinned_only, query.limit.min(100)
+                query.tool_name, query.status, query.pinned_only, query.limit.min(100), session
             ], |row| {
                 let summary = json(row, 6)?.unwrap_or_default();
                 let attachments = bindings.query_map(params![plugin, summary["result_node_id"].as_i64()], |row| {

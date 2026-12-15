@@ -1002,6 +1002,8 @@ impl SessionKernel {
             Progress::stage(RunProgressStage::WaitingJob {
                 job_id: parsed.job_id.clone(),
                 pattern: parsed.until_output.clone(),
+                backend_stage: None,
+                queue_position: None,
             }),
         );
 
@@ -1666,10 +1668,16 @@ fn image_receipt(result: &Value, asset: &str, hash: &str) -> String {
     for (value, before, after) in [
         (&result["seed"], "seed ", ""),
         (&result["effective"]["steps"], "", " steps"),
-        (&result["elapsed_ms"], "", " ms"),
     ] {
         if let Some(number) = value.as_u64() {
             parts.push(format!("{before}{number}{after}"));
+        }
+    }
+    let queued_ms = result["queued_ms"].as_u64().unwrap_or(0);
+    if let Some(elapsed_ms) = result["elapsed_ms"].as_u64() {
+        parts.push(format!("{} ms", elapsed_ms.saturating_sub(queued_ms)));
+        if queued_ms > 1_000 {
+            parts.push(format!("queued {queued_ms} ms"));
         }
     }
     parts.push(format!("asset {asset} (blob {})", &hash[..12]));
@@ -1836,9 +1844,12 @@ impl SessionKernel {
                             if let Some(progress) = job.progress {
                                 self.emit_volatile(&task.addr, Some(task.run), super::driver::progress_event(
                                     &task.addr, task.run, task.epoch, Progress {
-                                        stage: RunProgressStage::WaitingJob { job_id: view.job_id.clone(), pattern: None },
+                                        stage: RunProgressStage::WaitingJob {
+                                            job_id: view.job_id.clone(), pattern: None,
+                                            backend_stage: Some(progress.stage), queue_position: progress.queue_position,
+                                        },
                                         completed: progress.step, total: progress.total_steps, percent: None,
-                                        detail: serde_json::to_string(&progress).ok(),
+                                        detail: None,
                                     },
                                 ));
                             }

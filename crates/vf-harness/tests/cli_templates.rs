@@ -413,3 +413,27 @@ async fn read_only_policy_confines_a_trusted_cli_template() {
     assert!(out.is_error && out.content.contains("grant"), "{out:?}");
     assert!(out.sandbox.is_none());
 }
+
+#[tokio::test]
+async fn ui_call_freezes_a_trusted_cli_template() {
+    if !require_native() { return; }
+    let data = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let path = plugin(workspace.path(), MANIFEST);
+    let preview = PluginPreview::read(workspace.path(), &path).unwrap();
+    let trust = Arc::new(TrustStore::default());
+    trust.grant(workspace.path(), PLUGIN, &preview.content_hash).unwrap();
+    let kernel = SessionKernel::start_with_plugin_host(
+        KernelConfig {
+            data_dir: data.path().into(), model: Arc::new(PrintModel),
+            registry: Arc::new(Registry::new(Vec::new())), streams: None, log_poll: None,
+        },
+        Arc::new(PluginHost::for_workspaces(trust)),
+    ).unwrap();
+    let addr = kernel.open(workspace.path().into(), HostInjection::default()).await.unwrap();
+    let output = kernel.plugin_ui_call(addr.session, PLUGIN.into(), vf_harness::kernel::plugin_views::UiCall {
+        tool: TOOL.into(), op_id: "ui-template".into(), args: json!({"text":"two words"}), confirmed: false,
+    }).await.unwrap();
+    assert_eq!(output, json!({"content":"<two words>\n[exit 0]","is_error":false}));
+    kernel.shutdown().await;
+}

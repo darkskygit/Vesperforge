@@ -34,13 +34,40 @@ pub enum RunProgressStage {
         job_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pattern: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend_stage: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queue_position: Option<u64>,
     },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PluginViewPatch {
+    pub plugin_id: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub live_state: std::collections::BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub records: std::collections::BTreeMap<String, Vec<crate::ext::Record>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_health: Option<ServiceHealthView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receipt_appended: Vec<Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ServiceHealthView {
+    Running,
+    Restarting { crash_count: usize, reason: String, stderr: String },
+    Quarantined { crash_count: usize, span_s: u64, reason: String, stderr: String },
+    Stopped,
 }
 
 /// Incremental server-sent event payload for browser and headless clients.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerEvent {
+    PluginViewPatch(PluginViewPatch),
     TokenDelta {
         session_uid: String,
         branch_id: String,
@@ -150,6 +177,8 @@ pub enum ServerEvent {
         tool: String,
         args: Value,
         principal: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_rule: Option<SessionRuleView>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -818,6 +847,7 @@ mod tests {
                 tool: "bash".to_owned(),
                 args: json!({ "command": "ls" }),
                 principal: "root:1".to_owned(),
+                reason: None,
                 session_rule: Some(SessionRuleView {
                     id: "cmd:ls".to_owned(),
                     kind: SessionRuleKind::Command,

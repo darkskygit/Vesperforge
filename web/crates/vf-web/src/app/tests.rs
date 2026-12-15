@@ -1984,6 +1984,7 @@ fn plugin_trust_tombstone_closes_pending_trust_dialog_and_clears_capsule() {
         plugins: vec![PluginRegistration {
             plugin_id: "ws.gone".to_owned(),
             content_hash: "aaaa1111bbbb2222".to_owned(),
+            service_health: None,
             origin: Origin::Project,
             tier: PluginTier::C1,
             needs_trust: true,
@@ -2097,6 +2098,7 @@ fn load_path_snapshot_reprompts_untrusted_plugins_after_dialog_reset() {
         plugins: vec![PluginRegistration {
             plugin_id: "ws.untrusted".to_owned(),
             content_hash: "deadbeef1234".to_owned(),
+            service_health: None,
             origin: Origin::Project,
             tier: PluginTier::C1,
             needs_trust: true,
@@ -3605,6 +3607,7 @@ fn approval_request_fills_the_session_rule_and_sends_allow_in_session() {
             tool: "bash".to_owned(),
             args: json!({ "command": "cargo test -p vf-web" }),
             principal: "root:1".to_owned(),
+            reason: None,
             session_rule: Some(rule.clone()),
             scope_tags: Vec::new(),
         },
@@ -8215,6 +8218,7 @@ fn memory_slash_command_icons_approval_preview_and_changes_isolation() {
             tool: "memory_write".to_owned(),
             args: json!({ "file": "MEMORY.md", "content": "Prefer\n  nextest\nfor tests." }),
             principal: "root:1".to_owned(),
+            reason: None,
             session_rule: None,
             scope_tags: Vec::new(),
         },
@@ -8229,6 +8233,7 @@ fn memory_slash_command_icons_approval_preview_and_changes_isolation() {
             tool: "memory_write".to_owned(),
             args: json!({ "file": "build.md", "delete": true }),
             principal: "root:1".to_owned(),
+            reason: None,
             session_rule: None,
             scope_tags: Vec::new(),
         },
@@ -8243,6 +8248,7 @@ fn memory_slash_command_icons_approval_preview_and_changes_isolation() {
             tool: "memory_write".to_owned(),
             args: json!({ "file": "MEMORY.md", "content": "   " }),
             principal: "root:1".to_owned(),
+            reason: None,
             session_rule: None,
             scope_tags: Vec::new(),
         },
@@ -8342,6 +8348,7 @@ fn memory_write_approval_card_renders_full_wrapped_text_without_truncation() {
                 session_uid: "s1".to_owned(), branch_id: "main".to_owned(), run_id: 1,
                 approval: ApprovalId { call_node_id: call_id, fingerprint: format!("fp{idx}") },
                 tool: "memory_write".to_owned(), args, principal: "root:1".to_owned(),
+                reason: None,
                 session_rule: None, scope_tags: Vec::new(),
             },
         });
@@ -8611,6 +8618,7 @@ fn universal_approval_card_renders_all_classes_expand_narrow_hits_and_step_reque
                 session_uid: "s1".to_owned(), branch_id: "main".to_owned(), run_id: 1,
                 approval: ApprovalId { call_node_id: 20, fingerprint: "fp20".to_owned() },
                 tool: tool.to_owned(), args, principal: "root:1".to_owned(),
+                reason: (tool == "ha_call_service").then(|| "lock always asks".into()),
                 session_rule, scope_tags: Vec::new(),
             },
         });
@@ -8623,6 +8631,11 @@ fn universal_approval_card_renders_all_classes_expand_narrow_hits_and_step_reque
             _ => None,
         }).collect()
     }
+
+    let mut device = setup_app("ha_call_service", json!({"entity_id":"lock.front"}), None, None);
+    let frame = device.render_frame(1440.0, 900.0, 1.0);
+    assert!(frame.scene.commands.iter().any(|command| matches!(command,
+        vf_gpui::scene::DrawCommand::Text { text, .. } if text == "lock always asks")));
 
     // 1. Long bash single line (>300 chars) renders completely without ellipsis.
     let long_cmd = format!("cargo test {}", (0..32).map(|i| format!("case{i:02}_check")).collect::<Vec<_>>().join(" "));

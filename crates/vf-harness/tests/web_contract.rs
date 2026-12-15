@@ -387,6 +387,22 @@ const ROUTES: &[ExpectedRoute] = routes![
     ),
     (
         "mod",
+        "GET",
+        "/v1/sessions/{session}/plugins/{plugin}/view-state",
+        "plugin_view_state",
+        "/v1/sessions/s/plugins/p/view-state",
+        Always
+    ),
+    (
+        "mod",
+        "POST",
+        "/v1/sessions/{session}/plugins/{plugin}/ui-call",
+        "plugin_ui_call",
+        "/v1/sessions/s/plugins/p/ui-call",
+        Always
+    ),
+    (
+        "mod",
         "DELETE",
         "/v1/sessions/{session}/approvals/{id}",
         "revoke_session_rule",

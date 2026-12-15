@@ -1272,10 +1272,15 @@ impl VfWebApp {
             .records()
             .iter()
             .any(|r| crate::demo::DEMO_PLUGINS.contains(&r.plugin_id.as_str()));
-        if demo_plugins || self.demo.plugin_failures {
+        if demo_plugins || self.demo.plugin_failures || self.demo.service_health_menu {
             self.state.boundary = vf_gpui::boundary::SlotBoundaryRegistry::new();
             if self.demo.plugin_failures {
                 crate::demo::record_plugin_failures(&mut self.state.boundary);
+            }
+            if self.demo.service_health_menu {
+                crate::demo::record_service_health(&mut self.state);
+            } else {
+                self.state.popover_expanded_details.remove(crate::demo::DEMO_PLUGINS[2]);
             }
         }
         self.state.popover_overflow_plugin =

@@ -596,6 +596,7 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, wall_ms:
             );
         let preview = build_approval_preview(&exec.tool_name, effective_args, workspace_root);
         return TurnBlock::Card(StreamCard::Approval {
+            reason: exec.approval_reason.clone(),
             approval_id: format!("{}:{}", approval.call_node_id, approval.fingerprint),
             who,
             scope_tags: std::iter::once(exec.tool_name.clone())

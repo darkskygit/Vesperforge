@@ -1446,7 +1446,10 @@ impl VfWebApp {
                         .iter()
                         .filter(|diag| diag.plugin_id == rec.plugin_id)
                         .collect();
-                    let text = if !theme_diagnostics.is_empty() {
+                    let text = if rec.service_health.is_some() {
+                        serde_json::to_string_pretty(&json!({"service":rec.service_health,"theme":theme_diagnostics,
+                            "reload":rec.reload_report,"slot":rec.last_diagnostic})).unwrap_or_default()
+                    } else if !theme_diagnostics.is_empty() {
                         serde_json::to_string_pretty(&json!({
                             "theme": theme_diagnostics,
                             "reload": rec.reload_report,

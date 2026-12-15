@@ -36,7 +36,7 @@ pub struct PluginHost {
     trust: Arc<TrustStore>,
     breakers: Arc<Mutex<HashMap<PathBuf, Arc<CircuitBreaker>>>>,
     pub(crate) processes: Arc<super::proc::ProcessScope>,
-    services: Arc<ServiceSupervisor>,
+    pub(crate) services: Arc<ServiceSupervisor>,
     pub(crate) network: Arc<ReqwestWsNetworkConnector>,
     policy: Option<SandboxPolicy>,
     timeout: Duration,
@@ -72,10 +72,10 @@ impl PluginHost {
         }
     }
 
-    pub(crate) fn for_kernel(&self) -> Self {
+    pub(crate) fn for_kernel(&self, callbacks: Arc<dyn ServiceHostCallbacks>) -> Self {
         Self {
             processes: Arc::default(),
-            services: Arc::new(self.services.empty()),
+            services: Arc::new(self.services.empty(callbacks)),
             ..self.clone()
         }
     }
@@ -563,6 +563,19 @@ impl Registry {
         self.global_layer().plugins.get(workspace)?.get(plugin_id)?.service.clone()
     }
 
+    pub(crate) fn workspace_plugin_tool(&self, workspace: &Path, id: &str, hash: &str, name: &str)
+        -> Option<(Arc<dyn super::Tool>, Option<Arc<Service>>)>
+    {
+        let layer = self.global_layer();
+        let plugin = layer.plugins.get(workspace)?.get(id)?;
+        if plugin.gate.hash != hash { return None; }
+        plugin.gate.check_source().ok()?;
+        plugin.items.iter().find_map(|entry| match &entry.item {
+            Item::Tool(tool) if tool.spec().name == name => Some((tool.clone(), plugin.service.clone())),
+            _ => None,
+        })
+    }
+
     pub(crate) fn plugin_directory(&self, workspace: &Path, plugin_id: &str) -> Option<PathBuf> {
         let path = workspace.canonicalize().ok()?;
         let layer = self.global_layer();
@@ -676,15 +689,13 @@ async fn prepare(
         }));
     }
     for (index, spec) in manifest.cli_tools.iter().enumerate() {
-        if manifest.capabilities.tools.iter().any(|tool| tool.name() == spec.name && tool.class() == PluginToolClass::Actuate) {
-            continue;
-        }
         let tool = CliTemplateTool::new(
             spec.clone(),
             gate.clone(),
             policy.clone(),
             host.timeout,
             host.backend.clone(),
+            manifest.capabilities.tools.iter().find(|tool| tool.name() == spec.name).map(|tool| tool.class()),
         )
         .map_err(|err| Diagnostic::new(format!("/cli_tool/{index}/argv/0"), err))?;
         items.push(make(Item::Tool(Arc::new(tool))));
@@ -727,15 +738,13 @@ async fn prepare(
         if manifest.capabilities.service.is_some() {
             let entry = host.services.service(runner, manifest.capabilities.clone());
             for tool in &manifest.capabilities.tools {
-                if tool.class() != PluginToolClass::Actuate {
-                    let (description, parameters) = tool.presentation();
-                    items.push(make(Item::Tool(Arc::new(ServiceTool(entry.clone(), ToolSpec {
-                        name: tool.name().into(),
-                        description: description.unwrap_or_else(|| tool.name()).into(),
-                        parameters: parameters.cloned().unwrap_or_else(|| serde_json::json!({"type": "object"})),
-                        class: ExecClass::Plugin,
-                    })))));
-                }
+                let (description, parameters) = tool.presentation();
+                items.push(make(Item::Tool(Arc::new(ServiceTool(entry.clone(), ToolSpec {
+                    name: tool.name().into(),
+                    description: description.unwrap_or_else(|| tool.name()).into(),
+                    parameters: parameters.cloned().unwrap_or_else(|| serde_json::json!({"type": "object"})),
+                    class: plugin_exec_class(tool.class()),
+                })))));
             }
             service = Some(entry);
         } else {
@@ -770,11 +779,10 @@ async fn prepare(
             let supports_state = declared.state;
             let mut tools = BTreeSet::new();
             for tool in handshake.tools {
-                let spec = tool.spec();
-                let declaration = declared.tools.iter().find(|tool| tool.name() == spec.name);
+                let declaration = declared.tools.iter().find(|entry| entry.name() == tool.name);
                 if declaration.is_none()
-                    || !tools.insert(spec.name.clone())
-                    || spec.parameters.get("type").and_then(Value::as_str) != Some("object")
+                    || !tools.insert(tool.name.clone())
+                    || tool.parameters.get("type").and_then(Value::as_str) != Some("object")
                 {
                     gate.record(false);
                     return Err(Diagnostic::new(
@@ -782,9 +790,7 @@ async fn prepare(
                         "invalid advertised tool",
                     ));
                 }
-                if declaration.is_some_and(|tool| tool.class() == PluginToolClass::Actuate) {
-                    continue;
-                }
+                let spec = tool.spec(declaration.unwrap().class());
                 items.push(make(Item::Tool(Arc::new(ProcessTool {
                     runner: runner.clone(),
                     spec,
@@ -956,5 +962,12 @@ mod tests {
             .unwrap(),
             Path::new("/tmp/target/release/vesperforge-harness")
         );
+    }
+}
+
+pub(crate) fn plugin_exec_class(class: PluginToolClass) -> ExecClass {
+    match class {
+        PluginToolClass::Read => ExecClass::Read,
+        PluginToolClass::Write | PluginToolClass::Actuate => ExecClass::Plugin,
     }
 }

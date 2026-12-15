@@ -667,11 +667,12 @@ async fn member_diff_is_visible_and_callable_only_to_the_lead() {
     );
 
     for (addr, allowed) in [(&solo, false), (&beta, false), (&team.lead, true)] {
-        let mut tools = team.kernel.pin_workspace(addr).unwrap().tools();
+        let snap = team.kernel.pin_workspace(addr).unwrap();
+        let mut tools = snap.tools();
         team.kernel
             .with_db(|conn| {
                 let id = crate::kernel::tree::session(conn, &addr.session)?.id;
-                crate::kernel::driver::retain_session_tools(conn, id, &mut tools)
+                crate::kernel::driver::retain_session_tools(conn, id, &mut tools, &snap)
             })
             .unwrap();
         assert_eq!(tools.iter().any(|tool| tool.name == "member_diff"), allowed);

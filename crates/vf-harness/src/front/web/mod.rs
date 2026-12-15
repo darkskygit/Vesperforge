@@ -444,6 +444,8 @@ fn router_with_assets(
         .route("/v1/sessions/{session}/jobs/stop", post(stop_all_session_jobs))
         .route("/v1/sessions/{session}/files", get(session_files))
         .route("/v1/sessions/{session}/skills", get(session_skills))
+        .route("/v1/sessions/{session}/plugins/{plugin}/view-state", get(plugin_view_state))
+        .route("/v1/sessions/{session}/plugins/{plugin}/ui-call", post(plugin_ui_call))
         .route(
             "/v1/sessions/{session}/approvals/{id}",
             delete(revoke_session_rule),
@@ -732,6 +734,26 @@ async fn session_skills(State(state): State<AppState>, Path(session): Path<Strin
         Ok(json!({ "skills": crate::builtin::rules_skills::skills(&workspace) }))
     })
     .await
+}
+
+async fn plugin_view_state(State(state): State<AppState>, Path((session, plugin)): Path<(String, String)>) -> Response {
+    match state.kernel.plugin_view_state(&session, &plugin).await {
+        Ok(view) => ([(header::CACHE_CONTROL, "no-store")], Json(view)).into_response(),
+        Err(err) => error(err),
+    }
+}
+
+async fn plugin_ui_call(State(state): State<AppState>, Path((session, plugin)): Path<(String, String)>,
+    Json(call): Json<crate::kernel::plugin_views::UiCall>,
+) -> Response {
+    match state.kernel.plugin_ui_call(session, plugin, call).await {
+        Ok(reply) => (match reply["code"].as_str() {
+            Some("confirm_required") => StatusCode::CONFLICT,
+            Some("backend_task_requires_run") => StatusCode::UNPROCESSABLE_ENTITY,
+            _ => StatusCode::OK,
+        }, Json(reply)).into_response(),
+        Err(err) => error(err),
+    }
 }
 
 async fn command(State(state): State<AppState>, Json(cmd): Json<KernelCommand>) -> Response {

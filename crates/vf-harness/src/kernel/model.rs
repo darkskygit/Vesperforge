@@ -993,7 +993,7 @@ impl SessionKernel {
             let selection = self.model_selection(&full).ok().flatten();
             let snap = self.pin_workspace_in(conn, addr)?;
             let mut tools = snap.tools();
-            super::driver::retain_session_tools(conn, session.id, &mut tools)?;
+            super::driver::retain_session_tools(conn, session.id, &mut tools, &snap)?;
             Ok((session.id, target_head, branch.rev, selection, tools, snap))
         })?;
         let model = selection.as_ref().map(|selected| selected.model.clone());

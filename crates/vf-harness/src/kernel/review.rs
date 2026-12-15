@@ -910,6 +910,7 @@ impl SessionKernel {
         }
         let principal = Principal::root(0);
         let verdict = job.snap.decide(&GuardInput {
+            actuate_reason: None,
             principal: &principal,
             tool: &call.name,
             origin: crate::ext::Origin::Core,

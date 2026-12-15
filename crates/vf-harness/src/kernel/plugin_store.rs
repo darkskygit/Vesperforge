@@ -10,6 +10,12 @@ use vf_harness_proto::ext::{Record, RecordQuery};
 use super::{KernelError, db, lock};
 
 const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS plugin_ui_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, plugin_id TEXT NOT NULL, scope_key TEXT NOT NULL,
+    session_uid TEXT NOT NULL, op_id TEXT NOT NULL, fingerprint TEXT NOT NULL, tool_name TEXT NOT NULL,
+    domains_json TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL, created_ms INTEGER NOT NULL,
+    summary_json TEXT NOT NULL DEFAULT '{}', UNIQUE(session_uid, op_id)
+) STRICT;
 CREATE TABLE IF NOT EXISTS plugin_live_state (
     plugin_id TEXT NOT NULL, scope_key TEXT NOT NULL, entity_id TEXT NOT NULL,
     updated_ms INTEGER NOT NULL, state_json TEXT NOT NULL,
@@ -195,5 +201,61 @@ impl PluginStoreScope<'_> {
             ts_ms: row.get(3)?, payload: decode(row, 4)?,
         }))?.collect::<rusqlite::Result<_>>()?;
         Ok(result)
+    }
+}
+
+impl PluginStoreScope<'_> {
+    pub(super) fn all_live(&self) -> Result<std::collections::BTreeMap<String, Value>, KernelError> {
+        let reader = self.store.reader();
+        let mut stmt = reader.prepare_cached("SELECT entity_id, state_json FROM plugin_live_state WHERE plugin_id=?1 AND scope_key=?2")?;
+        Ok(stmt.query_map(params![self.plugin, self.scope], |row| Ok((row.get(0)?, decode(row, 1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(super) fn claim_ui(&self, session: &str, op: &str, fingerprint: &str, tool: &str, domains: &str)
+        -> Result<Option<Value>, KernelError>
+    {
+        let conn = lock(&self.store.writer);
+        if conn.execute(
+            "INSERT INTO plugin_ui_audit(plugin_id,scope_key,session_uid,op_id,fingerprint,tool_name,domains_json,status,created_ms)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,'pending',?8) ON CONFLICT(session_uid,op_id) DO NOTHING",
+            params![self.plugin, self.scope, session, op, fingerprint, tool, domains, db::now_ms()],
+        )? != 0 {
+            return Ok(None);
+        }
+        let (previous, status, response): (String, String, Value) = conn.query_row(
+            "SELECT fingerprint,status,summary_json FROM plugin_ui_audit WHERE session_uid=?1 AND op_id=?2",
+            params![session, op], |row| Ok((row.get(0)?, row.get(1)?, decode(row, 2)?)),
+        )?;
+        if previous != fingerprint || status == "pending" {
+            return Err(KernelError::Conflict("operation id already in use".into()));
+        }
+        Ok(Some(response))
+    }
+
+    pub(super) fn finish_ui(&self, session: &str, op: &str, response: &Value) -> Result<Value, KernelError> {
+        let status = match response["code"].as_str() {
+            Some(_) => "rejected",
+            None if response["is_error"] == true => "failed",
+            None => "succeeded",
+        };
+        lock(&self.store.writer).execute(
+            "UPDATE plugin_ui_audit SET status=?3, summary_json=?4 WHERE session_uid=?1 AND op_id=?2",
+            params![session, op, status, response.to_string()],
+        )?;
+        Ok(serde_json::json!({"session_uid":session,"op_id":op,"status":status,"summary":response}))
+    }
+
+    pub(super) fn recent_ui(&self, session: &str) -> Result<Vec<Value>, KernelError> {
+        let reader = self.store.reader();
+        let mut stmt = reader.prepare_cached(
+            "SELECT id,op_id,tool_name,status,created_ms,summary_json FROM plugin_ui_audit
+             WHERE plugin_id=?1 AND scope_key=?2 AND session_uid=?3 ORDER BY id DESC LIMIT 64",
+        )?;
+        Ok(stmt.query_map(params![self.plugin, self.scope, session], |row| Ok(serde_json::json!({
+            "id":row.get::<_, i64>(0)?, "op_id":row.get::<_, String>(1)?,
+            "tool_name":row.get::<_, String>(2)?, "status":row.get::<_, String>(3)?,
+            "created_ms":row.get::<_, i64>(4)?, "summary":decode(row, 5)?,
+        })))?.collect::<rusqlite::Result<_>>()?)
     }
 }

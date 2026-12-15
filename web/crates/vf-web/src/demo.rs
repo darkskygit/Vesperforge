@@ -80,6 +80,7 @@ pub struct DemoOverride {
     pub connection: Option<crate::state::ConnectionStatus>,
     /// Plugin records: one isolated after three failures and one degraded.
     pub plugin_failures: bool,
+    pub service_health_menu: bool,
     /// Opens the viewer on a prompt image (`node`, `index`), at 100% when `true`.
     pub viewer: Option<(i64, usize, bool)>,
     /// Per-hunk revert eligibility `(path, hunk_idx) -> can_revert`.
@@ -276,7 +277,7 @@ fn queued(n: usize) -> Vec<QueuedMessage> {
 }
 
 /// Plugin ids of the plugin health fixture.
-pub const DEMO_PLUGINS: [&str; 2] = ["lint-panel", "canvas-view"];
+pub const DEMO_PLUGINS: [&str; 4] = ["lint-panel", "canvas-view", "display-bridge", "light-bridge"];
 
 /// Records `lint-panel` isolated after three failures and `canvas-view` degraded.
 pub fn record_plugin_failures(boundary: &mut vf_gpui::boundary::SlotBoundaryRegistry) {
@@ -290,6 +291,26 @@ pub fn record_plugin_failures(boundary: &mut vf_gpui::boundary::SlotBoundaryRegi
         boundary.record_failure(DEMO_PLUGINS[0], "c21f7b0e9a4d", diag("eval_limit", "/root/children/2"));
     }
     boundary.record_degraded(DEMO_PLUGINS[1], "9d40e8a1b2c3", diag("missing_token", "/theme/ink"));
+}
+
+pub fn record_service_health(state: &mut crate::state::ClientState) {
+    use vf_harness_proto::events::ServiceHealthView;
+    let isolated = DEMO_PLUGINS[2];
+    let restarting = DEMO_PLUGINS[3];
+    state.boundary.register_plugin(isolated, "c21f7b0e9a4d");
+    state.boundary.register_plugin(restarting, "9d40e8a1b2c3");
+    state.boundary.service_health(isolated, ServiceHealthView::Quarantined {
+        crash_count: 5,
+        span_s: 23,
+        reason: "exited with code 1".into(),
+        stderr: "Could not open the display connection.\nConnection closed by the peer.".into(),
+    });
+    state.boundary.service_health(restarting, ServiceHealthView::Restarting {
+        crash_count: 2,
+        reason: "stopped answering health checks".into(),
+        stderr: String::new(),
+    });
+    state.popover_expanded_details.insert(isolated.into());
 }
 
 /// A workspace plugin waiting for trust.
@@ -625,7 +646,7 @@ pub fn btw_search_fixture(name: &str) -> Option<BtwSearchFixture> {
 
 /// Every fixture scene by name. A name outside this list loads the active session.
 pub const DEMO_SCENES: &[&str] = &[
-    "active", "apply-conflict", "apply-preflight", "approval-plain", "approval-split",
+    "active", "apply-conflict", "apply-preflight", "approval-device", "approval-plain", "approval-split",
     "approval-split-menu", "approval-split-menu-bottom", "archive-dirty-worktree",
     "ask-card-focused", "ask-card-multi", "ask-card-other", "ask-card-single", "ask-row-answered",
     "ask-row-skipped", "at-empty-query", "at-files", "at-folder-drill", "at-team-members",
@@ -644,8 +665,8 @@ pub const DEMO_SCENES: &[&str] = &[
     "deck-running-typing", "deck-states", "dialog-host-menu", "dialog-keycap", "drawer-narrow-apply-row",
     "drawer-narrow-changes", "drawer-narrow-details", "drawer-narrow-line-focused",
     "drawer-narrow-mid", "drawer-narrow-peek", "drawer-narrow-team", "empty", "host-menu", "host-menu-plugin-overflow", "host-menu-plugins", "host-menu-reconnecting",
-    "host-menu-rollback", "host-menu-sign-in", "host-menu-sign-out", "host-menu-switch-on", "hover-four-classes",
-    "launchpad-empty-config", "launchpad-inplace", "launchpad-resident", "launchpad-unreachable",
+    "host-menu-rollback", "host-menu-services", "host-menu-sign-in", "host-menu-sign-out", "host-menu-switch-on", "hover-four-classes",
+    "image-generating", "image-queued", "launchpad-empty-config", "launchpad-inplace", "launchpad-resident", "launchpad-unreachable",
     "launchpad-worktree-chip", "launchpad-ws-edit", "launchpad-ws-error", "launchpad-ws-hover",
     "locate-wash", "map", "markdown-heading-code",
     "model-menu-3-states", "model-menu-evict-busy", "model-menu-no-state", "narrow",
@@ -988,6 +1009,11 @@ fn load_engine_and_media_demo(name: &str) -> Option<DemoOverride> {
             connection: Some(crate::state::ConnectionStatus::LoadError { message: "401".to_owned() }),
             ..idle()
         },
+        "host-menu-services" => DemoOverride {
+            host_menu_open: true,
+            service_health_menu: true,
+            ..idle()
+        },
         "host-menu-plugins" | "host-menu-plugin-overflow" => DemoOverride {
             host_menu_open: true,
             plugin_failures: true,
@@ -1308,6 +1334,17 @@ pub fn load_demo(name: &str, mode: ThemeMode) -> DemoOverride {
         },
         "deck-running-typing" => DemoOverride { draft: Some(typing()), ..base(mode) },
         "deck-running-empty" => base(mode),
+        "image-generating" | "image-queued" => {
+            let (stage, target) = if name == "image-generating" {
+                crate::pulse::backend_wait("denoising", None, Some((12, 50)))
+            } else {
+                crate::pulse::backend_wait("queued", Some(3), None)
+            };
+            DemoOverride {
+                pulse: Some(PulseState::WaitingJob { stage, target, elapsed_ms: 2300 }),
+                ..base(mode)
+            }
+        }
         "prefill-unreported" => DemoOverride {
             pulse: Some(PulseState::Prefilling {
                 progress: None,
@@ -1438,8 +1475,9 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
             models: base_models,
             ..Default::default()
         },
-        "approval-plain" | "approval-split" | "approval-split-menu" | "approval-split-menu-bottom" => {
-            let split = name != "approval-plain";
+        "approval-device" | "approval-plain" | "approval-split" | "approval-split-menu" | "approval-split-menu-bottom" => {
+            let device = name == "approval-device";
+            let split = !device && name != "approval-plain";
             let mut turns_in = Vec::new();
             if name == "approval-split-menu-bottom" {
                 for idx in 0..3_i64 {
@@ -1476,7 +1514,7 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                 is_live: false,
                 is_error: false,
                 is_approval: true,
-                prompt: "Run the web crate unit tests.".to_owned(),
+                prompt: if device { "Lock the front door." } else { "Run the web crate unit tests." }.to_owned(),
                 attachments: Vec::new(),
                 sibling_idx: 1,
                 sibling_total: 1,
@@ -1487,10 +1525,16 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                 caret_alpha: 0.0,
                 receipt: None,
                 cards: vec![StreamCard::Approval {
+                    reason: device.then(|| "lock always asks".into()),
                     approval_id: "appr-1".to_owned(),
-                    who: "bash".to_owned(),
-                    scope_tags: vec!["bash".to_owned()],
-                    preview: crate::stream::ApprovalPreview::command("cargo test -p vf-web"),
+                    who: if device { "ha_call_service" } else { "bash" }.to_owned(),
+                    scope_tags: if device { Vec::new() } else { vec!["bash".to_owned()] },
+                    preview: if device {
+                        crate::bridge::build_approval_preview("ha_call_service",
+                            &serde_json::json!({"entity_id":"lock.front_door","service":"lock"}), None)
+                    } else {
+                        crate::stream::ApprovalPreview::command("cargo test -p vf-web")
+                    },
                     armed: true,
                     session_rule: split.then(|| vf_harness_proto::events::SessionRuleView {
                         id: "cmd:cargo test".to_owned(),

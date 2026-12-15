@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -10,6 +11,7 @@ use super::lock;
 
 #[derive(Clone)]
 pub(super) enum BusEvent {
+    PluginView(Arc<vf_harness_proto::events::PluginViewPatch>),
     Envelope {
         envelope: Envelope,
         step_base_seq: Option<u64>,
@@ -33,7 +35,7 @@ pub(super) struct ShardedBus {
     pub teams: Shards<i64, TeamSignal, 256>,
 }
 
-pub(super) struct Shards<K, T, const N: usize>(Arc<Mutex<HashMap<K, broadcast::WeakSender<T>>>>);
+pub(super) struct Shards<K, T, const N: usize>(Arc<Mutex<HashMap<K, (PathBuf, broadcast::WeakSender<T>)>>>);
 
 impl<K, T, const N: usize> Default for Shards<K, T, N> {
     fn default() -> Self {
@@ -42,14 +44,14 @@ impl<K, T, const N: usize> Default for Shards<K, T, N> {
 }
 
 impl<K: Clone + Eq + Hash, T: Clone, const N: usize> Shards<K, T, N> {
-    pub(super) fn subscribe(&self, key: K) -> Subscription<K, T> {
+    pub(super) fn subscribe(&self, key: K, workspace: PathBuf) -> Subscription<K, T> {
         let mut shards = lock(&self.0);
         let sender = shards
             .get(&key)
-            .and_then(broadcast::WeakSender::upgrade)
+            .and_then(|(_, sender)| sender.upgrade())
             .unwrap_or_else(|| broadcast::channel(N).0);
         let receiver = sender.subscribe();
-        shards.insert(key.clone(), sender.downgrade());
+        shards.insert(key.clone(), (workspace, sender.downgrade()));
         Subscription {
             shards: self.0.clone(),
             key,
@@ -64,15 +66,28 @@ impl<K: Clone + Eq + Hash, T: Clone, const N: usize> Shards<K, T, N> {
     {
         let sender = lock(&self.0)
             .get(key)
-            .and_then(broadcast::WeakSender::upgrade);
+            .and_then(|(_, sender)| sender.upgrade());
         if let Some(sender) = sender {
             let _ = sender.send(event());
         }
     }
 }
 
+impl ShardedBus {
+    pub(super) fn has_plugin_subscribers(&self, workspace: &Path) -> bool {
+        lock(&self.sessions.0).values().any(|(root, _)| root == workspace)
+    }
+
+    pub(super) fn plugin_view(&self, workspace: &Path, patch: vf_harness_proto::events::PluginViewPatch) {
+        let event = BusEvent::PluginView(Arc::new(patch));
+        for (_, sender) in lock(&self.sessions.0).values().filter(|(root, _)| root == workspace) {
+            if let Some(sender) = sender.upgrade() { let _ = sender.send(event.clone()); }
+        }
+    }
+}
+
 pub(super) struct Subscription<K: Eq + Hash, T: Clone> {
-    shards: Arc<Mutex<HashMap<K, broadcast::WeakSender<T>>>>,
+    shards: Arc<Mutex<HashMap<K, (PathBuf, broadcast::WeakSender<T>)>>>,
     key: K,
     sender: broadcast::Sender<T>,
     receiver: Option<broadcast::Receiver<T>>,
@@ -105,8 +120,8 @@ mod tests {
     #[test]
     fn a_session_burst_cannot_lag_another_shard_and_disconnect_reclaims_the_key() {
         let bus = Shards::<String, usize, 512>::default();
-        let mut busy = bus.subscribe("busy".into());
-        let mut quiet = bus.subscribe("quiet".into());
+        let mut busy = bus.subscribe("busy".into(), PathBuf::new());
+        let mut quiet = bus.subscribe("quiet".into(), PathBuf::new());
         for index in 0..768 {
             bus.send("busy", || index);
         }

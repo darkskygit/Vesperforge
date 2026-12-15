@@ -39,7 +39,7 @@ pub enum PulseState {
         command: String,
         elapsed_s: f32,
     },
-    WaitingJob { target: String, elapsed_ms: u64 },
+    WaitingJob { stage: &'static str, target: String, elapsed_ms: u64 },
     /// A branch summary run writes the summary of the abandoned turns.
     Summarizing { elapsed_s: f32 },
     ApprovalOutOfView {
@@ -378,11 +378,11 @@ pub fn render_pulse_bar(
                 Some(cmd_max),
             );
         }
-        PulseState::WaitingJob { target, elapsed_ms } => {
+        PulseState::WaitingJob { stage, target, elapsed_ms } => {
             let ix = row.alloc_left(16.0, None);
             scene.icon(vf_gpui::scene::IconId::Clock, Rect::new(ix, cy - 8.0, 16.0, 16.0),
                 pal.fg2, vf_gpui::scene::ICON_STROKE);
-            row.left_text(scene, measurer, "Waiting", pal.fg1, mono_tm.size, ui_tm.line_height, false,
+            row.left_text(scene, measurer, stage, pal.fg1, mono_tm.size, ui_tm.line_height, false,
                 FontWeight::Medium, Some(PULSE_PH_GAP));
             let elapsed = crate::proc_popover::elapsed_text(*elapsed_ms);
             row.right_text(scene, measurer, &elapsed, pal.fg2, mono_tm.size, mono_tm.line_height,
@@ -791,5 +791,37 @@ mod tests {
         assert_eq!(paths(&decoding(vec![40.0, 47.0], false)), 1);
         let narrow = texts(&decoding(vec![40.0, 47.0], true));
         assert!(!narrow.iter().any(|t| t == "prefill" || t == "cached"), "{narrow:?}");
+    }
+}
+
+pub(crate) fn backend_wait(stage: &str, position: Option<u64>, steps: Option<(u64, u64)>) -> (&'static str, String) {
+    let empty = String::new;
+    match stage {
+        "queued" => ("Queued", position.filter(|&pos| pos >= 2).map_or_else(empty, |pos| format!("{} ahead", pos - 1))),
+        "loading_model" => ("Loading model", empty()),
+        "encoding_prompt" => ("Preparing", empty()),
+        "denoising" => ("Generating", steps.filter(|&(_, total)| total > 0).map_or_else(empty, |(step, total)| format!("{step}/{total}"))),
+        "decoding_vae" => ("Finishing", empty()),
+        "upscaling" => ("Upscaling", empty()),
+        _ => ("Working", empty()),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn backend_wait_maps_the_image_wire_stages() {
+    for (stage, pos, label, target) in [
+        ("queued", Some(3), "Queued", "2 ahead"),
+        ("queued", Some(1), "Queued", ""),
+        ("queued", Some(0), "Queued", ""),
+        ("loading_model", None, "Loading model", ""),
+        ("encoding_prompt", None, "Preparing", ""),
+        ("denoising", None, "Generating", "12/50"),
+        ("decoding_vae", None, "Finishing", ""),
+        ("upscaling", None, "Upscaling", ""),
+        ("future", None, "Working", ""),
+    ] {
+        let steps = if stage == "denoising" { (12, 50) } else { (50, 50) };
+        assert_eq!(backend_wait(stage, pos, Some(steps)), (label, target.to_owned()));
     }
 }

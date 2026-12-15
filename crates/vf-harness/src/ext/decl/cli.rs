@@ -283,13 +283,18 @@ impl CliTemplateTool {
         policy: SandboxPolicy,
         timeout: Duration,
         backend: Arc<dyn SandboxBackend>,
+        class: Option<vf_harness_proto::ext::PluginToolClass>,
     ) -> Result<Self, String> {
         template.validate("").map_err(|err| err.to_string())?;
         let program = system_program(template.program())?;
         let spec = ToolSpec {
             name: template.name.clone(),
             description: template.description.clone(),
-            class: ExecClass::Shell,
+            class: match class {
+                Some(vf_harness_proto::ext::PluginToolClass::Read) => ExecClass::Read,
+                Some(vf_harness_proto::ext::PluginToolClass::Actuate) => ExecClass::Plugin,
+                _ => ExecClass::Shell,
+            },
             parameters: template.parameters(),
         };
         Ok(Self {

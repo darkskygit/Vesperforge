@@ -4,6 +4,7 @@
 //! every other origin uses. This module knows nothing about any transport.
 
 pub mod breaker;
+pub(crate) mod actuate;
 pub mod decl;
 pub mod hooks;
 pub mod loop_driver;
@@ -126,6 +127,17 @@ pub trait Tool: Send + Sync {
 
     fn call<'a>(&'a self, args: Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput>;
 
+    fn call_ui<'a>(&'a self, args: Value, ctx: &'a ToolCtx) -> BoxFuture<'a, (ToolOutput, bool)> {
+        Box::pin(async move {
+            let args = match self.freeze_args(args) {
+                Ok(args) => args,
+                Err(error) => return (ToolOutput::error(error), false),
+            };
+            let (out, _, extras) = self.call_with_extras(args, ctx, None).await;
+            (out, extras.backend_task.is_some())
+        })
+    }
+
     fn call_with_state<'a>(
         &'a self,
         args: Value,
@@ -200,6 +212,7 @@ pub struct GuardInput<'a> {
     /// Tier of the provider that registered the tool.
     pub origin: Origin,
     pub class: ExecClass,
+    pub actuate_reason: Option<&'a Option<String>>,
     pub args: &'a Value,
     /// Team preset of the run, read from its immutable membership. `None` for a fine-grained
     /// session, which votes by its approval mode.
@@ -238,6 +251,7 @@ pub trait ToolGuard: Send + Sync {
                 tool: input.tool,
                 origin: input.origin,
                 class: input.class,
+                actuate_reason: input.actuate_reason,
                 args: input.args,
                 preset: input.preset,
                 approval: input.approval,
@@ -469,6 +483,11 @@ impl RegistrySnapshot {
             }
             _ => None,
         })
+    }
+
+    pub(crate) fn plugin_tool(&self, id: &str, name: &str) -> Option<&vf_harness_proto::ext::PluginTool> {
+        self.active_plugins().find(|plugin| plugin.manifest.id == id)?
+            .manifest.capabilities.tools.iter().find(|tool| tool.name() == name)
     }
 
     /// The visible tool set, one entry per name, in registration order.
@@ -1271,6 +1290,7 @@ mod tests {
         let principal = Principal::root(7);
         let args = json!({ "command": "ls" });
         let input = GuardInput {
+            actuate_reason: None,
             principal: &principal,
             tool: "bash",
             origin: Origin::Core,
@@ -1333,6 +1353,7 @@ mod tests {
         let child = Principal::root(7).child(8);
         let args = json!({});
         let input = GuardInput {
+            actuate_reason: None,
             principal: &child,
             tool: "bash",
             origin: Origin::Core,
@@ -1409,6 +1430,7 @@ reason = "project restriction"
         let principal = Principal::root(7);
         let decide = |args: Value| {
             snapshot.decide(&GuardInput {
+                actuate_reason: None,
                 principal: &principal,
                 tool: "write",
                 origin: Origin::Core,
@@ -1535,6 +1557,7 @@ decision = "allow"
         let args = json!({});
         let decide = |snapshot: &RegistrySnapshot| {
             snapshot.decide(&GuardInput {
+                actuate_reason: None,
                 principal: &principal,
                 tool: "write",
                 origin: Origin::Core,
@@ -1641,6 +1664,7 @@ esac
         let principal = Principal::root(7);
         let decide = |args: Value| {
             snapshot.decide(&GuardInput {
+                actuate_reason: None,
                 principal: &principal,
                 tool: "write",
                 origin: Origin::Core,
@@ -1670,6 +1694,7 @@ esac
         assert!(!child.is_root());
         let child_vote = |args: Value| {
             snapshot.decide(&GuardInput {
+                actuate_reason: None,
                 principal: &child,
                 tool: "write",
                 origin: Origin::Core,

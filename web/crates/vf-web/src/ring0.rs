@@ -9,7 +9,7 @@ use vf_gpui::scene::{
 };
 use vf_gpui::text::{TextMeasurer, TypeStep, truncate_middle, type_metrics};
 use vf_gpui::theme::{Color, ThemeMode, ThemeTokenStore};
-use vf_harness_proto::events::RunPhase;
+use vf_harness_proto::events::{RunPhase, ServiceHealthView};
 use vf_harness_proto::ext::SandboxMode;
 use vf_harness_proto::tree::NodeKind;
 
@@ -828,17 +828,46 @@ fn overflow_height(rec: &PluginHealthRecord) -> f32 {
     }
 }
 
+const SERVICE_STDERR_LINES: usize = 12;
+
+fn service_labels(health: &ServiceHealthView) -> (String, Option<String>) {
+    match health {
+        ServiceHealthView::Running => ("service running".into(), None),
+        ServiceHealthView::Stopped => ("on demand".into(), None),
+        ServiceHealthView::Restarting { crash_count, reason, .. } => (
+            format!("restarting after {crash_count} {}", if *crash_count == 1 { "crash" } else { "crashes" }),
+            Some(reason.clone()),
+        ),
+        ServiceHealthView::Quarantined { crash_count, span_s, reason, .. } => (
+            format!("isolated after {crash_count} service crashes"),
+            Some(format!("{reason}   {crash_count} times in {span_s} s")),
+        ),
+    }
+}
+
+fn service_stderr(rec: &PluginHealthRecord) -> Option<&str> {
+    match &rec.service_health {
+        Some(ServiceHealthView::Quarantined { stderr, .. } | ServiceHealthView::Restarting { stderr, .. })
+            if !stderr.is_empty() => Some(stderr),
+        _ => None,
+    }
+}
+
 fn popover_row_height(
     state: &ClientState,
     rec: &PluginHealthRecord,
 ) -> f32 {
     let mut h = 28.0;
-    if rec.reload_report.is_some() || rec.last_diagnostic.is_some() {
+    if rec.reload_report.is_some()
+        || rec.last_diagnostic.is_some()
+        || matches!(rec.service_health, Some(ServiceHealthView::Restarting { .. } | ServiceHealthView::Quarantined { .. }))
+    {
         h += 20.0;
     }
     h += 32.0;
     if state.popover_expanded_details.contains(&rec.plugin_id) {
-        if rec.reload_report.is_some() {
+        if let Some(stderr) = service_stderr(rec) { h += 35.0 + 15.0 * stderr.lines().count().min(SERVICE_STDERR_LINES) as f32; }
+        else if rec.reload_report.is_some() {
             h += 64.0;
         } else if rec.last_diagnostic.is_some() {
             h += 44.0;
@@ -904,6 +933,8 @@ fn render_popover_row(
         }
     };
 
+    let service = rec.service_health.as_ref().filter(|_| !rec.disabled && !rec.needs_trust).map(service_labels);
+    let state_word = service.as_ref().map_or(state_word, |(label, _)| label.clone());
     scene.icon(
         glyph,
         Rect::new(x + pad_x, y + 6.0, 16.0, 16.0),
@@ -969,36 +1000,18 @@ fn render_popover_row(
 
     let mut cy = y + 28.0;
 
-    if let Some(report) = &rec.reload_report {
-        let msg = format!(
-            "Reload of {} failed at stage {} of 4 ({})",
-            short7(&report.target_hash),
-            report.failed_stage_index,
-            report.failed_stage_name
-        );
-        scene.text(
-            x + pad_x + 24.0,
-            cy + 1.0,
-            msg,
-            theme.default_color(mode, "ink-3"),
-            sm.size,
-            sm.line_height,
-            false,
-            FontWeight::Regular,
-            false,
-            Some((w - 2.0 * pad_x - 24.0).max(60.0)),
-        );
-        cy += 20.0;
-    } else if let Some(diag) = &rec.last_diagnostic {
-        let ptr = diag.pointer.as_deref().unwrap_or("");
-        let span = rec.strike_span_s.map_or_else(String::new, |s| {
-            format!("   {} times in {s} s", rec.strikes)
-        });
-        let line = if ptr.is_empty() {
-            format!("{}  {}{span}", diag.stage, diag.code)
-        } else {
-            format!("{}  {} at {ptr}{span}", diag.stage, diag.code)
-        };
+    let subtitle = service.and_then(|(_, line)| line).or_else(|| {
+        if let Some(report) = &rec.reload_report {
+            return Some(format!("Reload of {} failed at stage {} of 4 ({})",
+                short7(&report.target_hash), report.failed_stage_index, report.failed_stage_name));
+        }
+        rec.last_diagnostic.as_ref().map(|diag| {
+            let ptr = diag.pointer.as_deref().map_or_else(String::new, |ptr| format!(" at {ptr}"));
+            let span = rec.strike_span_s.map_or_else(String::new, |s| format!("   {} times in {s} s", rec.strikes));
+            format!("{}  {}{ptr}{span}", diag.stage, diag.code)
+        })
+    });
+    if let Some(line) = subtitle {
         scene.text(
             x + pad_x + 24.0,
             cy + 1.0,
@@ -1055,7 +1068,11 @@ fn render_popover_row(
                 let hover_id = format!("health_pop:reset:{}", rec.plugin_id);
                 button(scene, &pal, reset_rect, ButtonKind::Secondary.style().compact(), "Reset",
                     ButtonHit { id: Some(&hover_id), ..ButtonHit::new("ring0:retry_plugin", payload_id) });
-            } else if rec.reload_report.is_some() || rec.last_diagnostic.is_some() {
+            }
+            if service_stderr(rec).is_some()
+                || rec.state != PluginHealthState::BreakerOpen && (rec.reload_report.is_some() || rec.last_diagnostic.is_some())
+            {
+                if rec.state == PluginHealthState::BreakerOpen { bx -= 2.0 * u; }
                 let det_w = 60.0;
                 bx -= det_w;
                 let det_rect = Rect::new(bx, cy + 4.0, det_w, 24.0);
@@ -1068,7 +1085,8 @@ fn render_popover_row(
     }
 
     if state.popover_expanded_details.contains(&rec.plugin_id) {
-        if let Some(report) = &rec.reload_report {
+        let stderr = service_stderr(rec);
+        if let Some(report) = rec.reload_report.as_ref().filter(|_| stderr.is_none()) {
             cy = render_reload_stages_block(
                 report,
                 x + pad_x + 24.0,
@@ -1079,36 +1097,30 @@ fn render_popover_row(
                 measurer,
                 scene,
             );
-        } else if let Some(diag) = &rec.last_diagnostic {
-            let box_rect = Rect::new(x + pad_x + 24.0, cy, w - 2.0 * pad_x - 24.0, 38.0);
+        } else if stderr.is_some() || rec.last_diagnostic.is_some() {
+            let lines = if let Some(stderr) = stderr {
+                let tail = stderr.lines().count().saturating_sub(SERVICE_STDERR_LINES);
+                std::iter::once(("Plugin stderr".to_owned(), pal.fg3))
+                    .chain(stderr.lines().skip(tail).map(|line| (line.to_owned(), theme.default_color(mode, "ink"))))
+                    .collect::<Vec<_>>()
+            } else {
+                let diag = rec.last_diagnostic.as_ref().unwrap();
+                let mut lines = vec![(truncate_middle(&format!("{}: {}", diag.code, diag.message), 52), theme.default_color(mode, "ink"))];
+                lines.extend(diag.pointer.iter().map(|ptr| (ptr.clone(), theme.default_color(mode, "ink-3"))));
+                lines
+            };
+            let (h, line_step) = if stderr.is_some() {
+                ((14.0 + 15.0 * lines.len() as f32).max(38.0), 15.0)
+            } else {
+                (38.0, 16.0)
+            };
+            let box_rect = Rect::new(x + pad_x + 24.0, cy, w - 2.0 * pad_x - 24.0, h);
             scene.fill_rect(box_rect, pal.well, geom.radius_block);
-            scene.text(
-                box_rect.x + 8.0,
-                box_rect.y + 4.0,
-                truncate_middle(&format!("{}: {}", diag.code, diag.message), 52),
-                theme.default_color(mode, "ink"),
-                xs.size,
-                xs.line_height,
-                true,
-                FontWeight::Regular,
-                false,
-                Some(box_rect.w - 16.0),
-            );
-            if let Some(ptr) = &diag.pointer {
-                scene.text(
-                    box_rect.x + 8.0,
-                    box_rect.y + 20.0,
-                    ptr,
-                    theme.default_color(mode, "ink-3"),
-                    xs.size,
-                    xs.line_height,
-                    true,
-                    FontWeight::Regular,
-                    false,
-                    Some(box_rect.w - 16.0),
-                );
+            for (i, (line, color)) in lines.into_iter().enumerate() {
+                scene.text(box_rect.x + 8.0, cy + 4.0 + line_step * i as f32, line,
+                    color, xs.size, xs.line_height, true, FontWeight::Regular, false, Some(box_rect.w - 16.0));
             }
-            cy += 44.0;
+            cy += h + 6.0;
         }
     }
 
@@ -1590,4 +1602,17 @@ fn render_reload_stages_block(
 fn short7(hash: &str) -> &str {
     let len = hash.len().min(7);
     hash.get(..len).unwrap_or(hash)
+}
+
+#[cfg(test)]
+#[test]
+fn service_health_labels_keep_stderr_out_of_ring_zero_summary() {
+    assert_eq!(service_labels(&ServiceHealthView::Running), ("service running".into(), None));
+    assert_eq!(service_labels(&ServiceHealthView::Stopped), ("on demand".into(), None));
+    let stderr = "SECRET_STDERR_MARKER".to_owned();
+    let reason = "exited with code 29".to_owned();
+    assert_eq!(service_labels(&ServiceHealthView::Restarting { crash_count: 1, reason: reason.clone(), stderr: stderr.clone() }),
+        ("restarting after 1 crash".into(), Some(reason.clone())));
+    assert_eq!(service_labels(&ServiceHealthView::Quarantined { crash_count: 5, span_s: 23, reason, stderr }),
+        ("isolated after 5 service crashes".into(), Some("exited with code 29   5 times in 23 s".into())));
 }

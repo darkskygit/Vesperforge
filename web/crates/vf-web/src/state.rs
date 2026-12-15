@@ -317,6 +317,7 @@ pub struct ExecOverlay {
     pub interrupted: bool,
     pub adopted_from_branch: Option<String>,
     pub pending_approval: Option<ApprovalId>,
+    pub approval_reason: Option<String>,
     pub approval_source: Option<ApprovalSource>,
     pub session_rule: Option<SessionRuleView>,
     pub approved_by_rule: Option<String>,
@@ -681,6 +682,8 @@ pub struct PathApprovalView {
     pub approval: ApprovalId,
     pub tool: String,
     #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
     pub args: Value,
     pub source: ApprovalSource,
     #[serde(default)]
@@ -712,6 +715,8 @@ pub struct PluginRegistration {
     pub origin: Origin,
     #[serde(default)]
     pub disabled: bool,
+    #[serde(default)]
+    pub service_health: Option<vf_harness_proto::events::ServiceHealthView>,
     #[serde(default)]
     pub views: Vec<PluginView>,
     #[serde(flatten)]
@@ -807,6 +812,7 @@ impl Default for PluginRegistration {
             content_hash: String::new(),
             origin: Origin::Project,
             disabled: false,
+            service_health: None,
             views: Vec::new(),
             declarations: PluginDeclarations::default(),
             tier: PluginTier::A,
@@ -2245,6 +2251,9 @@ impl ClientState {
         let needs_trust = plugin.needs_trust && !plugin.disabled;
         self.boundary
             .set_needs_trust(&plugin.plugin_id, &plugin.content_hash, needs_trust);
+        if let Some(health) = &plugin.service_health {
+            self.boundary.service_health(&plugin.plugin_id, health.clone());
+        }
         if needs_trust {
             self.pending_trust_requests
                 .insert(plugin.plugin_id.clone(), plugin.into_trust_request());
@@ -2506,7 +2515,7 @@ impl ClientState {
             .collect();
         for av in snap.approvals {
             self.approval_scope_tags.insert(av.approval.call_node_id, av.scope_tags);
-            self.register_approval(av.source, av.approval, av.tool, av.args, av.session_rule);
+            self.register_approval(av.source, av.approval, av.tool, av.args, av.session_rule, av.reason);
         }
     }
 
@@ -2561,6 +2570,9 @@ impl ClientState {
         self.connection = ConnectionStatus::Connected;
 
         match env.event {
+            ServerEvent::PluginViewPatch(patch) => {
+                if let Some(health) = patch.service_health { self.boundary.service_health(&patch.plugin_id, health); }
+            }
             ServerEvent::TokenDelta {
                 session_uid,
                 branch_id,
@@ -2852,6 +2864,7 @@ impl ClientState {
                         interrupted: false,
                         adopted_from_branch: None,
                         pending_approval: None,
+                        approval_reason: None,
                         approval_source: None,
                         session_rule: None,
                         approved_by_rule: None,
@@ -2915,6 +2928,7 @@ impl ClientState {
                 args,
                 principal,
                 session_rule,
+                reason,
                 scope_tags,
             } => {
                 if !self.matches_session(&session_uid) {
@@ -2929,7 +2943,7 @@ impl ClientState {
                     principal,
                 };
                 self.approval_scope_tags.insert(approval.call_node_id, scope_tags);
-                self.register_approval(source, approval, tool, args, session_rule);
+                self.register_approval(source, approval, tool, args, session_rule, reason);
             }
             ServerEvent::RunProgress {
                 session_uid,
@@ -3917,6 +3931,7 @@ impl ClientState {
         tool: String,
         args: Value,
         session_rule: Option<SessionRuleView>,
+        reason: Option<String>,
     ) {
         let call_id = approval.call_node_id;
         let run_id = source.run_id;
@@ -3946,6 +3961,7 @@ impl ClientState {
             overlay.pending_approval = Some(approval);
             overlay.approval_source = Some(source);
             overlay.session_rule = session_rule;
+            overlay.approval_reason = reason;
             overlay.is_error = false;
             overlay.ui_details = synthesize_tool_ui_details(
                 &overlay.tool_name,
@@ -4173,6 +4189,7 @@ impl ClientState {
             interrupted: false,
             adopted_from_branch: None,
             pending_approval: None,
+            approval_reason: None,
             approval_source: None,
             session_rule: None,
             approved_by_rule: None,
@@ -4276,6 +4293,7 @@ impl ClientState {
                         .and_then(Value::as_str)
                         .map(ToOwned::to_owned),
                     pending_approval: None,
+                    approval_reason: None,
                     approval_source: None,
                     session_rule: None,
                     approved_by_rule: None,
@@ -4335,6 +4353,7 @@ impl ClientState {
                     interrupted: false,
                     adopted_from_branch: None,
                     pending_approval: None,
+                    approval_reason: None,
                     approval_source: None,
                     session_rule: None,
                     approved_by_rule: None,
@@ -5068,6 +5087,7 @@ mod tests {
             plugins: vec![PluginRegistration {
                 plugin_id: "bad.bar".to_owned(),
                 content_hash: "abc1234".to_owned(),
+                service_health: None,
                 origin: Origin::Project,
                 disabled: false,
                 views: vec![vf_harness_proto::view::PluginView {
@@ -5235,6 +5255,7 @@ mod tests {
                 tool: "bash".to_owned(),
                 args: json!({"command": "rm -rf /tmp/x"}),
                 principal: "agent".to_owned(),
+                reason: None,
                 session_rule: None,
                 scope_tags: Vec::new(),
             },
@@ -5491,6 +5512,7 @@ mod tests {
                 tool: "bash".to_owned(),
                 args: json!({ "command": "false" }),
                 principal: "root:7".to_owned(),
+                reason: None,
                 session_rule: None,
                 scope_tags: Vec::new(),
             },
@@ -5800,6 +5822,7 @@ mod tests {
         st.register_plugin_entry(PluginRegistration {
             plugin_id: "p.auth".to_owned(),
             content_hash: "hash-1".to_owned(),
+            service_health: None,
             origin: Origin::Project,
             tier: PluginTier::C1,
             needs_trust: true,

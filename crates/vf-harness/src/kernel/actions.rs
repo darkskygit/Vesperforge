@@ -872,6 +872,7 @@ impl SessionKernel {
                 "permissions": permissions,
                 "sandbox_summary": summary,
                 "needs_trust": !trusted,
+                "service_health": manifest.capabilities.service.map(|_| vf_harness_proto::events::ServiceHealthView::Stopped),
                 "disabled": disabled,
                 "previous_trust": previous_trust,
             });
@@ -1128,20 +1129,22 @@ impl SessionKernel {
             {
                 return Err(stale());
             }
+            let source_matches = || registry.plugin_directory(&workspace, id)
+                .and_then(|directory| PluginContent::read(&workspace, &directory).ok())
+                .is_some_and(|source| source.hash == hash);
             if let Some(service) = registry.workspace_service(&workspace, id) {
+                if !source_matches() { return Err(stale()); }
                 service.stop().await;
             }
-            host.breaker_for(&workspace)?.reset(id, hash);
+            if source_matches() {
+                host.breaker_for(&workspace)?.reset(id, hash);
+            }
             self.refresh_workspace_plugins(addr).await?;
             let current = registry
                 .plugin_doc(&workspace, id)
                 .filter(|doc| doc.content_hash == hash && doc.trusted)
                 .ok_or_else(stale)?;
-            let source_matches = registry
-                .plugin_directory(&workspace, id)
-                .and_then(|directory| PluginContent::read(&workspace, &directory).ok())
-                .is_some_and(|source| source.hash == current.content_hash);
-            if !source_matches {
+            if !source_matches() {
                 return Err(stale());
             }
             if let Some(service) = registry.workspace_service(&workspace, id) {

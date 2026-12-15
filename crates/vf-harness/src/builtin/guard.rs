@@ -6,7 +6,7 @@ use vf_harness_proto::ext::{SandboxMode, SandboxPolicy};
 use vf_harness_proto::tree::ExecClass;
 
 use super::job_tools::{JOB_START, JOB_STOP, JOB_WAIT};
-use crate::ext::{GuardInput, Origin, ToolDecision, ToolGuard};
+use crate::ext::{GuardInput, Origin, ToolDecision, ToolGuard, Verdict};
 use crate::kernel::memory::MEMORY_WRITE;
 
 /// Approval mode of a fine-grained session. The launch flag sets the default. A person can switch
@@ -31,9 +31,31 @@ impl CoreGuard {
     }
 }
 
+pub(crate) const TEAM_DEVICE_DENIAL: &str = "a team run cannot control devices";
+
 impl ToolGuard for CoreGuard {
+    fn verdict(&self, input: &GuardInput<'_>) -> Result<Option<Verdict>, String> {
+        let reason = if input.preset.is_some() && input.actuate_reason.is_some() {
+            TEAM_DEVICE_DENIAL.to_owned()
+        } else {
+            String::new()
+        };
+        self.decide(input).map(|decision| Some(Verdict { decision, reason }))
+    }
+
     fn decide(&self, input: &GuardInput<'_>) -> Result<ToolDecision, String> {
-        Ok(match (input.class, input.preset, input.approval.unwrap_or(self.mode)) {
+        let mode = input.approval.unwrap_or(self.mode);
+        if let Some(reason) = input.actuate_reason {
+            return Ok(match (input.preset, mode) {
+                (Some(_), _) => ToolDecision::Deny,
+                (_, PermissionMode::Plan) => ToolDecision::Deny,
+                (_, PermissionMode::FullAccess) if reason.is_none() => ToolDecision::Allow,
+                _ => ToolDecision::AskHuman,
+            });
+        }
+        Ok(match (input.class, input.preset, mode) {
+            (_, Some(preset), _) if preset.access == SandboxMode::ReadOnly
+                && input.origin == Origin::Project && matches!(input.class, ExecClass::Plugin | ExecClass::Shell) => ToolDecision::Deny,
             (ExecClass::Read, ..) => ToolDecision::Allow,
             (ExecClass::FsWrite, Some(_), _)
                 if input.origin == Origin::Core && input.tool == MEMORY_WRITE =>
@@ -267,6 +289,7 @@ pub enum SessionGrant {
     File(PathBuf),
     /// One MCP tool identified by its full `mcp__<server>__<tool>` name.
     McpTool(String),
+    Actuate { plugin: String, tool: String, domain: String },
 }
 
 fn valid_mcp_part(part: &str) -> bool {
@@ -316,6 +339,7 @@ impl SessionGrant {
             (Self::Dir(a), Self::Dir(b)) => b.starts_with(a),
             (Self::File(a), Self::File(b)) => a == b,
             (Self::McpTool(a), Self::McpTool(b)) => a == b,
+            (Self::Actuate { .. }, Self::Actuate { .. }) => self == other,
             _ => false,
         }
     }
@@ -323,6 +347,13 @@ impl SessionGrant {
     /// How a person sees the grant. Paths are relative to `root` and a directory ends in `/`.
     /// The id is the kind and the label, so it names the same grant on every read.
     pub fn view(&self, root: &Path) -> SessionRuleView {
+        if let Self::Actuate { plugin, tool, domain } = self {
+            return SessionRuleView {
+                id: format!("actuate:{plugin}:{tool}:{domain}"),
+                kind: SessionRuleKind::Command,
+                label: format!("Allow {tool} on {domain}.* in this session"),
+            };
+        }
         if let Self::McpTool(name) = self {
             return SessionRuleView {
                 id: format!("mcp:{name}"),
@@ -346,7 +377,7 @@ impl SessionGrant {
             ),
             Self::Dir(dir) => (SessionRuleKind::Dir, format!("{}/", rel(dir))),
             Self::File(file) => (SessionRuleKind::File, rel(file)),
-            Self::McpTool(_) => unreachable!(),
+            Self::McpTool(_) | Self::Actuate { .. } => unreachable!(),
         };
         SessionRuleView {
             id: format!("{}:{label}", kind.as_str()),
@@ -726,6 +757,7 @@ mod tests {
         let vote = |launch, approval, class| {
             CoreGuard::new(launch)
                 .decide(&GuardInput {
+                    actuate_reason: None,
                     principal: &principal,
                     tool: "bash",
                     origin: Origin::Core,
@@ -761,6 +793,7 @@ mod tests {
         let plan_vote = |tool| {
             CoreGuard::new(Plan)
                 .decide(&GuardInput {
+                    actuate_reason: None,
                     principal: &principal,
                     tool,
                     origin: Origin::Core,
@@ -794,6 +827,7 @@ mod tests {
         let vote = |sandbox_available, origin, tool: &str, class, args: &Value| {
             CoreGuard::new(PermissionMode::SandboxAuto)
                 .decide(&GuardInput {
+                    actuate_reason: None,
                     principal: &principal,
                     tool,
                     origin,
@@ -849,4 +883,24 @@ mod tests {
             assert_eq!(vote(false, *origin, tool, *class, args), ask, "{origin:?} {tool} {args}");
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn team_worker_denies_device_calls_and_read_only_worker_denies_plugin_writes() {
+    let marker = None;
+    let principal = crate::ext::Principal::root(1);
+    let guard = CoreGuard::new(PermissionMode::FullAccess);
+    let mut input = GuardInput {
+        principal: &principal, tool: "operate", origin: Origin::Project,
+        class: ExecClass::Plugin, args: &Value::Null, actuate_reason: Some(&marker),
+        preset: Some(crate::sandbox::RunPolicy { access: SandboxMode::WorkspaceWrite, network: false }),
+        approval: None, workspace: Path::new("/"), sandbox_available: true,
+    };
+    assert_eq!(guard.decide(&input).unwrap(), ToolDecision::Deny);
+    input.preset.as_mut().unwrap().access = SandboxMode::ReadOnly;
+    input.actuate_reason = None;
+    assert_eq!(guard.decide(&input).unwrap(), ToolDecision::Deny);
+    input.class = ExecClass::Read;
+    assert_eq!(guard.decide(&input).unwrap(), ToolDecision::Allow);
 }

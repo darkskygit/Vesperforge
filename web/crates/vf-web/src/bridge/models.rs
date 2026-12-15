@@ -61,6 +61,7 @@ pub fn build_pulse_state(
         let args = exec.record.final_args.as_ref()
             .or_else(|| node.meta.as_ref().and_then(|meta| meta.get("args")));
         return PulseState::WaitingJob {
+            stage: "Waiting",
             target: crate::proc_popover::wait_target(state, args),
             elapsed_ms: wall_ms.saturating_sub(node.created_ms.max(0) as u64),
         };
@@ -68,7 +69,7 @@ pub fn build_pulse_state(
 
     let elapsed_ms = state.session.as_ref()
         .and_then(|s| telemetry.run_elapsed_ms((&s.uid, bid, run.run_id), now_ms))
-        .unwrap_or(0);
+        .unwrap_or_else(|| wall_ms.saturating_sub(run.started_ms.max(0) as u64));
     let elapsed_s = (elapsed_ms as f32 / 1000.0).max(0.1);
     if state.run_is_summary(bid) {
         return PulseState::Summarizing { elapsed_s };
@@ -122,10 +123,13 @@ pub fn build_pulse_state(
                     elapsed_s,
                 };
             }
-            vf_harness_proto::events::RunProgressStage::WaitingJob { ref job_id, ref pattern } => {
-                let target = pattern.as_ref().map(|pattern| format!("match {pattern:?}"))
-                    .unwrap_or_else(|| state.jobs.get(job_id).map_or(job_id.clone(), |job| job.command.clone()));
-                return PulseState::WaitingJob { target, elapsed_ms: 0 };
+            vf_harness_proto::events::RunProgressStage::WaitingJob { ref job_id, ref pattern, ref backend_stage, queue_position } => {
+                let (stage, target) = backend_stage.as_deref().map_or_else(
+                    || ("Waiting", pattern.as_ref().map(|pattern| format!("match {pattern:?}"))
+                        .unwrap_or_else(|| state.jobs.get(job_id).map_or(job_id.clone(), |job| job.command.clone()))),
+                    |stage| crate::pulse::backend_wait(stage, queue_position, prog.completed.zip(prog.total)),
+                );
+                return PulseState::WaitingJob { stage, target, elapsed_ms };
             }
         }
     }

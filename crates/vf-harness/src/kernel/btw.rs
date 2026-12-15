@@ -109,7 +109,7 @@ impl SessionKernel {
             let snap = self.pin_workspace_in(conn, addr)?;
             // The same tools as a run step of this session, so the prompt prefix is the same.
             let mut tools = snap.tools();
-            super::driver::retain_session_tools(conn, session.id, &mut tools)?;
+            super::driver::retain_session_tools(conn, session.id, &mut tools, &snap)?;
             Ok((session.id, anchor, selection, tools, snap))
         })?;
         let identity = self.inner.model.identity(selection.as_ref());

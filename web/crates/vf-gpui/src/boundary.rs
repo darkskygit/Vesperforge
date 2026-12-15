@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use vf_harness_proto::events::ServiceHealthView;
 
 /// Health classification shown by the host menu and its button.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -85,6 +86,8 @@ pub struct PluginHealthRecord {
     pub needs_trust: bool,
     #[serde(default)]
     pub more_instances: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_health: Option<ServiceHealthView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_failed_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -210,6 +213,7 @@ impl SlotBoundaryRegistry {
             }
             if let Some(rec) = self.records.get_mut(&key)
                 && rec.state != PluginHealthState::BreakerOpen
+                && !matches!(rec.service_health, Some(ServiceHealthView::Restarting { .. }))
                 && (rec.strikes > 0 || rec.state == PluginHealthState::Degraded)
             {
                 rec.strikes = 0;
@@ -279,11 +283,28 @@ impl SlotBoundaryRegistry {
             reload_report: None,
             needs_trust: false,
             more_instances: 0,
+            service_health: None,
             first_failed_ms: None,
             last_failed_ms: None,
         });
         if plugin_path.is_some() {
             rec.plugin_path = plugin_path;
+        }
+    }
+
+    pub fn service_health(&mut self, plugin_id: &str, health: ServiceHealthView) {
+        for rec in self.records.values_mut().filter(|rec| rec.plugin_id == plugin_id) {
+            let (state, strikes) = match &health {
+                ServiceHealthView::Restarting { crash_count, .. } => (PluginHealthState::Degraded, *crash_count as u8),
+                ServiceHealthView::Quarantined { crash_count, .. } => (PluginHealthState::BreakerOpen, *crash_count as u8),
+                _ if rec.needs_trust => (PluginHealthState::NeedsTrust, 0),
+                _ if rec.reload_report.is_some() => (PluginHealthState::RolledBack, 0),
+                _ if rec.last_diagnostic.is_some() => (PluginHealthState::Degraded, rec.strikes),
+                _ => (PluginHealthState::Healthy, 0),
+            };
+            rec.state = state;
+            rec.strikes = strikes;
+            rec.service_health = Some(health.clone());
         }
     }
 
@@ -463,6 +484,7 @@ impl SlotBoundaryRegistry {
                 reload_report: None,
                 needs_trust: false,
                 more_instances: 0,
+                service_health: None,
                 first_failed_ms: None,
                 last_failed_ms: None,
             })

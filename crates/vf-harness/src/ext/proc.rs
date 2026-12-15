@@ -20,7 +20,6 @@ use uuid::Uuid;
 use vf_harness_proto::ext::{
     PluginCapabilities, PluginRunner, RpcId, RpcRequest, RpcResponse, SandboxMode,
 };
-use vf_harness_proto::tree::ExecClass;
 
 #[cfg(unix)]
 use crate::builtin::tools::signal_process_group;
@@ -85,12 +84,12 @@ pub(crate) struct AdvertisedTool {
 }
 
 impl AdvertisedTool {
-    pub(crate) fn spec(self) -> ToolSpec {
+    pub(crate) fn spec(self, class: vf_harness_proto::ext::PluginToolClass) -> ToolSpec {
         ToolSpec {
             name: self.name,
             description: self.description,
             parameters: self.parameters,
-            class: ExecClass::Plugin,
+            class: super::reload::plugin_exec_class(class),
         }
     }
 }
@@ -105,6 +104,7 @@ struct ToolReply {
     state_patch: StatePatch,
     #[serde(default)]
     attachments: Vec<vf_harness_proto::tree::ToolAttachment>,
+    #[serde(alias = "task")]
     backend_task: Option<vf_harness_proto::jobs::BackendTaskSpec>,
 }
 
@@ -221,12 +221,12 @@ impl Process {
         probe: bool,
         state: Option<&StateSnapshot>,
     ) -> Result<(String, StatePatch), String> {
-        let reply = self.invoke_reply(tool, input, probe, state).await?;
+        let reply = self.invoke_reply(tool, input, probe, state, false).await?;
         Ok((reply.content, reply.state_patch))
     }
 
     async fn invoke_reply(
-        &self, tool: &str, input: Value, probe: bool, state: Option<&StateSnapshot>,
+        &self, tool: &str, input: Value, probe: bool, state: Option<&StateSnapshot>, ui: bool,
     ) -> Result<ToolReply, String> {
         let policy = if probe {
             &self.probe_policy
@@ -241,7 +241,7 @@ impl Process {
             )
             .await
             .and_then(|result| {
-                if state.is_none() && result.get("state_patch").is_some() {
+                if !ui && state.is_none() && result.get("state_patch").is_some() {
                     return Err(RpcFailure::Execution(
                         "tool does not have writable state".into(),
                     ));
@@ -250,7 +250,7 @@ impl Process {
                     .map_err(|err| RpcFailure::Execution(err.to_string()))
             })
             .and_then(|reply| {
-                if reply.is_error {
+                if reply.is_error && !ui {
                     Err(RpcFailure::Execution(reply.content))
                 } else {
                     Ok(reply)
@@ -260,7 +260,7 @@ impl Process {
             self.record_failure(&outcome);
         } else {
             match &outcome {
-                Ok(_) => self.gate.record(true),
+                Ok(reply) => self.gate.record(!reply.is_error),
                 Err(RpcFailure::Execution(_)) => self.gate.record(false),
                 _ => {}
             }
@@ -560,6 +560,18 @@ impl Tool for ProcessTool {
         Box::pin(async move { self.call_with_state(args, ctx, None).await.0 })
     }
 
+    fn call_ui<'a>(&'a self, args: Value, ctx: &'a ToolCtx) -> BoxFuture<'a, (ToolOutput, bool)> {
+        Box::pin(async move {
+            if ctx.workspace != self.runner.gate.workspace {
+                return (ToolOutput::error("plugin tool belongs to another workspace"), false);
+            }
+            match self.runner.invoke_reply(&self.spec.name, args, false, None, true).await {
+                Ok(reply) => (ToolOutput { is_error: reply.is_error, ..ToolOutput::ok(reply.content) }, reply.backend_task.is_some()),
+                Err(error) => (ToolOutput::error(error), false),
+            }
+        })
+    }
+
     fn state_owner(&self) -> Option<&str> {
         self.supports_state
             .then_some(self.runner.gate.plugin_id.as_str())
@@ -583,7 +595,7 @@ impl Tool for ProcessTool {
                 return error("plugin tool belongs to another workspace".into());
             }
             let state = state.filter(|_| self.supports_state);
-            match self.runner.invoke_reply(&self.spec.name, args, false, state).await {
+            match self.runner.invoke_reply(&self.spec.name, args, false, state, false).await {
                 Ok(reply) if reply.backend_task.as_ref().is_some_and(|task| !self.image_tasks || !task.valid()) => {
                     error("plugin returned an undeclared or invalid backend task".into())
                 }

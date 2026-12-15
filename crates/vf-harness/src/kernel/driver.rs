@@ -1413,12 +1413,11 @@ async fn run_tool(
         snap: &snap,
     };
     let Some((tool_id, origin, tool)) = snap.tool_with_origin(&call.name) else {
-        // A plugin tool that plan mode keeps out of the run is denied by policy, not unknown.
-        if plan
-            && let Some((_, _, wider)) = kernel
-                .pin_workspace(&addr)?
-                .with_session_guards(&start.inherited_guards)
-                .tool_with_origin(&call.name)
+        let unconfined = kernel.pin_workspace(&addr)?;
+        if let Some((id, origin, wider)) = unconfined.tool_with_origin(&call.name)
+            && (plan || team.is_some()
+                && origin == Origin::Project
+                && unconfined.plugin_tool(id, &call.name).is_some_and(|tool| tool.class() == vf_harness_proto::ext::PluginToolClass::Actuate))
         {
             let fp = fingerprint(
                 &principal.label(),
@@ -1428,13 +1427,14 @@ async fn run_tool(
                 start.epoch,
                 &snap.policy_revision(),
             );
-            lock(&kernel.inner.plan_blocks).insert(call_node);
+            if plan { lock(&kernel.inner.plan_blocks).insert(call_node); }
             return kernel.commit_result(
                 &addr,
                 &start,
                 call_node,
                 &call,
-                ToolOutput::error("Denied by policy (plan mode runs only core read tools)"),
+                ToolOutput::error(if plan { "Denied by policy (plan mode runs only core read tools)".to_owned() }
+                    else { format!("Denied by policy ({})", crate::builtin::guard::TEAM_DEVICE_DENIAL) }),
                 Some(Denial::Guard(wider.spec().class, fp.clone())),
             ).await;
         }
@@ -1560,11 +1560,13 @@ async fn run_tool(
         () = cancelled(&mut cancel) => return Ok(false),
         result = hooks.invoke(HookPoint::PrepareToolArgs, &mut request, Some(&tool.spec().parameters), &mut effects) => result,
     };
+    let mut tool_args = Value::Null;
     let args = match prepared.and_then(|()| {
         if !effects.current(&hooks) {
             return Err(KernelError::Invalid("tool rewrite provider changed".into()));
         }
-        tool.freeze_args(request["args"].take())
+        tool_args = request["args"].take();
+        tool.freeze_args(tool_args.clone())
             .map_err(KernelError::Invalid)
     }) {
         Ok(args) => args,
@@ -1610,7 +1612,18 @@ async fn run_tool(
     }
     // Set when the session entered plan mode while the call waited for its approval.
     let mut switched = false;
+    let actuation = (origin == Origin::Project).then(|| snap.plugin_tool(tool_id, &call.name)).flatten()
+        .filter(|tool| tool.class() == vf_harness_proto::ext::PluginToolClass::Actuate)
+        .map(|tool| {
+            let target = crate::ext::actuate::extract_actuate_domains(&tool_args);
+            let reason = target.reason(tool.confirm_domains());
+            let grant = target.single().filter(|_| reason.is_none()).map(|domain| SessionGrant::Actuate {
+                plugin: tool_id.to_owned(), tool: call.name.clone(), domain: domain.to_owned(),
+            });
+            (reason, grant)
+        });
     let mut verdict = snap.decide(&GuardInput {
+        actuate_reason: actuation.as_ref().map(|(reason, _)| reason),
         principal: &principal,
         tool: &call.name,
         origin,
@@ -1628,21 +1641,28 @@ async fn run_tool(
         && !start.headless
         && team.is_none()
         && !plan
-        && let Some(rule) = kernel.session_allows(&addr.session, &start.workspace, origin, class, Some(tool_id), &call.name, &args)
+        && let Some(rule) = kernel.session_allows(&addr.session, &start.workspace,
+            if let Some((_, grant)) = &actuation { grant.clone() }
+            else { call_session_grant(origin, class, Some(tool_id), &call.name, &args, &start.workspace) })
     {
         verdict.decision = ToolDecision::Allow;
         lock(&kernel.inner.rule_hits).insert(call_node, rule.label);
     }
     // Plan mode runs only core tools. A plugin or server tool that shares a core name never
     // takes its place there.
-    if plan && origin != Origin::Core {
+    if plan && origin != Origin::Core && (origin != Origin::Project || class != ExecClass::Read) {
         verdict.decision = ToolDecision::Deny;
         verdict.reason = "plan mode runs only core read tools".to_owned();
     }
     // A team run never waits for a person, so a final ask denies the call.
-    if team.is_some() && verdict.decision == ToolDecision::AskHuman {
-        verdict.decision = ToolDecision::Deny;
-        verdict.reason = format!("a team run cannot ask for approval: {}", verdict.reason);
+    if team.is_some() {
+        if actuation.is_some() {
+            verdict.decision = ToolDecision::Deny;
+            verdict.reason = crate::builtin::guard::TEAM_DEVICE_DENIAL.to_owned();
+        } else if verdict.decision == ToolDecision::AskHuman {
+            verdict.decision = ToolDecision::Deny;
+            verdict.reason = format!("a team run cannot ask for approval: {}", verdict.reason);
+        }
     }
     if *cancel.borrow() || !kernel.owns_run(&addr, &start)? {
         return Ok(true);
@@ -1667,6 +1687,7 @@ async fn run_tool(
             let _slot = ApprovalSlot::register(&kernel, call_node, tx);
             if !kernel.request_approval(
                 &addr, &start, call_node, &call, origin, class, tool_id, &args, &fp, &principal,
+                actuation.as_ref().map(|(reason, grant)| (reason, grant, &tool_args)),
             )? {
                 return Ok(true);
             }
@@ -2172,6 +2193,7 @@ async fn run_tool(
             ) == grant
     });
     let guard = current.decide(&GuardInput {
+        actuate_reason: None,
         principal: &principal,
         tool: &call.name,
         origin,
@@ -2752,11 +2774,11 @@ impl SessionKernel {
         let sections = snap.sections();
         let mut tools = snap.tools();
         let memory_enabled = self.inner.registry.has_core_tool(super::memory::MEMORY_READ);
-        let (kernel, addr, start) = (self.clone(), addr.clone(), start.clone());
+        let (kernel, addr, start, snap) = (self.clone(), addr.clone(), start.clone(), snap.clone());
         self.read_async(move |conn| {
             let tx = conn.transaction()?;
             let conn = &tx;
-            retain_session_tools(conn, start.session_id, &mut tools)?;
+            retain_session_tools(conn, start.session_id, &mut tools, &snap)?;
             let step_base_seq = tree::last_seq(conn, start.session_id, &addr.branch)?;
             let tail: Option<i64> = conn.query_row(
                 "SELECT tail_node_id FROM run WHERE id = ?1",
@@ -3285,6 +3307,7 @@ impl SessionKernel {
         args: &Value,
         fp: &str,
         principal: &Principal,
+        actuation: Option<(&Option<String>, &Option<SessionGrant>, &Value)>,
     ) -> Result<bool, KernelError> {
         let envs = self.write(|tx| {
             if !owns_head(tx,self.owner(),addr,start)? {
@@ -3296,8 +3319,11 @@ impl SessionKernel {
                 params![call_node, start.run_id, class.as_str(), if start.headless { "denied" } else { "awaiting" }, args.to_string(), fp, db::WRITE_LOCK_PROTOCOL],
             )?;
             let session_rule = self.approval_binding(&start.workspace).and_then(|binding| {
-                call_session_grant(origin, class, Some(plugin_id), &call.name, args, &binding.workspace)
-                    .map(|grant| grant.view(&binding.workspace))
+                match actuation {
+                    Some((_, grant, _)) => grant.as_ref().map(|grant| grant.view(&binding.workspace)),
+                    None => call_session_grant(origin, class, Some(plugin_id), &call.name, args, &binding.workspace)
+                        .map(|grant| grant.view(&binding.workspace)),
+                }
             });
             let mut envs = subtask::approval(tx,start,addr,
                 ServerEvent::ApprovalRequested {
@@ -3306,8 +3332,9 @@ impl SessionKernel {
                     run_id: start.run_id,
                     approval: ApprovalId { call_node_id: call_node, fingerprint: fp.to_owned() },
                     tool: call.name.clone(),
-                    args: args.clone(),
+                    args: actuation.map_or(args, |(_, _, original)| original).clone(),
                     principal: principal.label(),
+                    reason: actuation.and_then(|(reason, _, _)| reason.clone()),
                     session_rule,
                     scope_tags: if call.name == JOB_START {
                         vec!["background".to_owned()]
@@ -3358,11 +3385,16 @@ impl SessionKernel {
         let meta = parse(meta);
         let args = parse(args);
         let class = class.as_deref().and_then(parse_exec_class);
+        let (rule, _) = approval_metadata(tx, &session, call_node)?;
         let grant = self
             .approval_binding(Path::new(&workspace))
             .and_then(|binding| {
                 let tool = meta.get("tool")?.as_str()?;
-                let grant = stored_session_grant(class, tool, &args, &binding.workspace)?;
+                let grant = if class == Some(ExecClass::Plugin) {
+                    let mut parts = rule.as_ref()?.id.strip_prefix("actuate:")?.split(':');
+                    let (plugin, tool, domain) = (parts.next()?, parts.next()?, parts.next()?);
+                    SessionGrant::Actuate { plugin: plugin.to_owned(), tool: tool.to_owned(), domain: domain.to_owned() }
+                } else { stored_session_grant(class, tool, &args, &binding.workspace)? };
                 Some((binding, grant))
             });
         let Some((binding, grant)) = grant else {
@@ -3397,14 +3429,10 @@ impl SessionKernel {
         &self,
         session: &str,
         workspace: &Path,
-        origin: Origin,
-        class: ExecClass,
-        plugin_id: Option<&str>,
-        tool: &str,
-        args: &Value,
+        grant: Option<SessionGrant>,
     ) -> Option<SessionRuleView> {
         let binding = self.approval_binding(workspace)?;
-        let grant = call_session_grant(origin, class, plugin_id, tool, args, &binding.workspace)?;
+        let grant = grant?;
         let all = lock(&self.inner.session_approvals);
         let covering = all.get(session)?.covering(&binding, &grant)?;
         Some(covering.view(&binding.workspace))
@@ -3416,6 +3444,7 @@ impl SessionKernel {
             return;
         };
         for approval in &mut snapshot.approvals {
+            if approval.class == Some(ExecClass::Plugin) { continue; }
             approval.session_rule =
                 stored_session_grant(approval.class, &approval.tool, &approval.args, &binding.workspace)
                     .map(|grant| grant.view(&binding.workspace));
@@ -3817,6 +3846,7 @@ pub(super) fn retain_session_tools(
     conn: &rusqlite::Connection,
     session: i64,
     tools: &mut Vec<crate::ext::ToolSpec>,
+    snap: &RegistrySnapshot,
 ) -> Result<(), KernelError> {
     let member = team::member_for(conn, session)?.is_some();
     let leads = team::leads(conn, session)?;
@@ -3827,7 +3857,9 @@ pub(super) fn retain_session_tools(
         START_MEMBER | RETIRE_MEMBER | MEMBER_DIFF => leads,
         SET_TITLE => names,
         MEMORY_WRITE => !member && !leads,
-        _ => tool.class != ExecClass::Mcp || mcp,
+        _ => (tool.class != ExecClass::Mcp || mcp) && (!member
+            || !snap.tool_with_origin(&tool.name).is_some_and(|(id, origin, _)| origin == Origin::Project
+                && snap.plugin_tool(id, &tool.name).is_some_and(|tool| tool.class() == vf_harness_proto::ext::PluginToolClass::Actuate))),
     });
     Ok(())
 }
@@ -3849,6 +3881,22 @@ fn call_session_grant(origin: Origin, class: ExecClass, plugin_id: Option<&str>,
         Origin::UserGlobal | Origin::Session => SessionGrant::of_mcp_call(origin, class, plugin_id, tool),
         Origin::Project => None,
     }
+}
+
+fn approval_metadata(conn: &rusqlite::Connection, session: &str, call: i64)
+    -> Result<(Option<SessionRuleView>, Option<String>), KernelError>
+{
+    let event = conn.query_row(
+        "SELECT payload_json FROM change_log WHERE session_id = (SELECT id FROM session WHERE uid=?1)
+         AND json_extract(payload_json, '$.ev.type') = 'approval_requested'
+         AND json_extract(payload_json, '$.ev.approval.call_node_id') = ?2
+         ORDER BY seq DESC LIMIT 1",
+        params![session, call], |row| row.get::<_, String>(0),
+    ).optional()?;
+    Ok(match event.and_then(|payload| serde_json::from_str::<Envelope>(&payload).ok()).map(|env| env.ev) {
+        Some(ServerEvent::ApprovalRequested { session_rule, reason, .. }) => (session_rule, reason),
+        _ => (None, None),
+    })
 }
 
 fn stored_session_grant(class: Option<ExecClass>, tool: &str, args: &Value, workspace: &Path) -> Option<SessionGrant> {
