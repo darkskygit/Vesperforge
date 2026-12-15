@@ -202,9 +202,33 @@ pub(crate) fn tile_card(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect,
     super::media::thumb_contain(scene, pal, square, hash, None);
 }
 
-pub(crate) fn notice_bar(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, notice: &str) {
+pub(crate) fn plugin_notice(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer, rect: Rect,
+    left: &str, right: &str, dot: Option<StatusDot>, reset: Option<&str>) {
+    scene.push_clip(rect);
     scene.fill_rect(rect, pal.well, 0.0);
-    section_header(scene, pal, rect.inset(16.0, 0.0), notice);
+    let cy = rect.y + rect.h * 0.5;
+    let mut end = rect.right() - 12.0;
+    if let Some(payload) = reset {
+        let button = Rect::new(end - 50.0, rect.y, 50.0, rect.h);
+        super::button(scene, pal, button, ButtonKind::Secondary.style().compact(), "Reset", ButtonHit::new("ring0:retry_plugin", payload));
+        end = button.x - 8.0;
+    }
+    if !right.is_empty() {
+        let width = (measure.measure_width(right, TypeRole::Meta.metrics().size, false) + 12.0)
+            .min((end - rect.x - 16.0).max(12.0));
+        if let Some(dot) = dot { status_dot(scene, pal, end - width, cy, dot); }
+        section_header(scene, pal, Rect::new(end - width + 12.0, rect.y, width - 12.0, rect.h), right);
+        end -= width + 8.0;
+    }
+    let mut start = rect.x + 16.0;
+    if right.is_empty() && let Some(dot) = dot {
+        status_dot(scene, pal, start, cy, dot);
+        start += 12.0;
+    }
+    if !left.is_empty() && end > start {
+        section_header(scene, pal, Rect::new(start, rect.y, end - start, rect.h), left);
+    }
+    scene.pop_clip();
 }
 
 pub(crate) fn choice_menu(scene: &mut SceneBuilder, pal: &Palette2026, plates: &mut super::surface::Plates,

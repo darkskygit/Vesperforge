@@ -1,11 +1,12 @@
 //! Private atomic documents under a plugin's user or workspace directory.
 
 use std::{
+    collections::BTreeMap,
     ffi::{CStr, CString},
     fs::{File, OpenOptions},
     io::{self, Read},
     os::{
-        fd::AsRawFd,
+        fd::{AsRawFd, IntoRawFd},
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
@@ -95,12 +96,35 @@ impl PluginDocuments<'_> {
         Ok(subdir(&dir, &CString::new(collection).unwrap(), create)?)
     }
 
-    pub(super) fn collection_exists(&self, collection: &str) -> Result<bool, KernelError> {
-        match self.collection(collection, false) {
-            Ok(_) => Ok(true),
-            Err(KernelError::Io(err)) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(err) => Err(err),
+    pub(super) fn list_collection(&self, collection: &str) -> Result<BTreeMap<String, PluginDocument>, KernelError> {
+        if self.scope != DocScope::Workspace {
+            return Err(KernelError::Invalid("only workspace documents can be listed".into()));
         }
+        let dir = match self.collection(collection, false) {
+            Ok(dir) => dir,
+            Err(KernelError::Io(err)) if err.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(err) => return Err(err),
+        };
+        struct Entries(*mut libc::DIR);
+        impl Drop for Entries {
+            fn drop(&mut self) { unsafe { libc::closedir(self.0) }; }
+        }
+        let fd = dir.try_clone()?;
+        let entries = unsafe { libc::fdopendir(fd.as_raw_fd()) };
+        if entries.is_null() { return Err(io::Error::last_os_error().into()); }
+        let _ = fd.into_raw_fd();
+        let entries = Entries(entries);
+        let mut docs = BTreeMap::new();
+        loop {
+            let item = unsafe { libc::readdir(entries.0) };
+            if item.is_null() { break; }
+            let file = unsafe { CStr::from_ptr((*item).d_name.as_ptr()) };
+            let Some(key) = file.to_str().ok().and_then(|name| name.strip_suffix(".json")) else { continue };
+            if validate_name(key).is_ok() && let Some(doc) = read(&dir, file)? {
+                docs.insert(key.to_owned(), doc);
+            }
+        }
+        Ok(docs)
     }
 
     pub fn get(&self, collection: &str, name: &str) -> Result<Option<PluginDocument>, KernelError> {

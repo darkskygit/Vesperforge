@@ -100,6 +100,7 @@ pub fn build_palette_items(
         });
     }
     for cmd in project_commands {
+        if cmd.action.starts_with("view:") { continue; }
         out.push(PaletteItem {
             group: PaletteGroup::Commands,
             title: cmd.label.clone(),
@@ -110,6 +111,11 @@ pub fn build_palette_items(
             payload: cmd.label.clone(),
         });
     }
+    out.extend(state.plugin_pages().filter(|(_, view)| view.param.is_none()).map(|(plugin, view)| PaletteItem {
+        group: PaletteGroup::Commands, title: view.title.clone(), tag: Some(plugin.title().into()),
+        residency: None, right_meta: None, action: "view:page".into(),
+        payload: format!("{}/{}", plugin.plugin_id, view.id),
+    }));
     for skill in &state.workspace_skills {
         let label = format!("/{}", skill.name);
         out.push(PaletteItem {

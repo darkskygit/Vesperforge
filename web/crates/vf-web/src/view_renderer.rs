@@ -3,6 +3,7 @@ use std::{borrow::Cow, collections::{BTreeMap, BTreeSet}, sync::Arc};
 use serde_json::{Value, json};
 use vf_gpui::{anchor::DomAnchor, layout::Rect, scene::{IconId, SceneBuilder}, text::TextMeasurer};
 use vf_harness_proto::{
+    events::ServiceHealthView,
     expr::{EvalBudget, EvalContext, eval_expr},
     view::{ChoiceOption, ItemStatus, ListLayout, PluginView, ViewAction, ViewNode, image_aspect, view_text},
 };
@@ -23,6 +24,9 @@ pub(crate) struct ViewButtonAction {
     pub item: Option<Value>,
     pub value: Value,
     pub input: Option<InputKind>,
+    pub plugin_title: String,
+    pub target_title: String,
+    pub button_label: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -62,6 +66,11 @@ pub(crate) struct PageFrame {
     pub actions: Vec<ViewButtonAction>,
     pub busy: bool,
     pub choice_scroll: Option<(Rect, f32)>,
+    pub overflow: Option<ui::tabs::Overflow>,
+    pub first_visible: Option<(String, f32)>,
+    pub anchor_position: Option<f32>,
+    pub receipts: bool,
+    pub scroll_y: Option<f32>,
 }
 
 pub(crate) fn document(state: &ClientState, plugin: &str, view: &PluginView, param: Option<&str>) -> Value {
@@ -73,10 +82,7 @@ pub(crate) fn document(state: &ClientState, plugin: &str, view: &PluginView, par
             "state" => data["live_state"].get(key),
             "records" => data["recent_records"].get(key),
             "receipts" => data.get("recent_receipts"),
-            "docs" => key.split_once('.').and_then(|(scope, key)| state.plugin_docs.iter()
-                .find(|((s, id, branch, k), _)| s == scope && id == plugin && k.as_deref() == Some(key)
-                    && branch.as_deref().is_none_or(|branch| Some(branch) == state.active_branch_id()))
-                .map(|(_, value)| value)),
+            "docs" => key.strip_prefix("workspace.").and_then(|name| data["workspace_docs"].get(name)),
             _ => None,
         };
         doc.insert(alias.clone(), value.cloned().unwrap_or(Value::Null));
@@ -91,6 +97,15 @@ pub(crate) fn instance(plugin: &str, view: &str, param: Option<&str>) -> String 
     format!("{plugin}/{view}/{}", param.unwrap_or_default())
 }
 
+fn section_has_tiles(section: &ViewNode) -> bool {
+    matches!(section, ViewNode::Section { children, .. }
+        if children.iter().any(|child| matches!(child, ViewNode::List { layout: ListLayout::Tiles, .. })))
+}
+
+pub(crate) fn has_tiles(view: &PluginView) -> bool {
+    view.spec.as_ref().is_some_and(|spec| spec.sections.iter().any(section_has_tiles))
+}
+
 pub(crate) struct Page<'a> {
     pub state: &'a ClientState,
     pub interaction: &'a PageInteraction,
@@ -99,6 +114,11 @@ pub(crate) struct Page<'a> {
     pub param: Option<&'a str>,
     pub offline: bool,
     pub offline_since_ms: u64,
+    pub local_ms: u64,
+    pub service: Option<ServiceHealthView>,
+    pub stage: bool,
+    pub anchor: Option<&'a str>,
+    pub busy_action: Option<(&'a str, &'a str)>,
     pub obscured: bool,
     pub narrow: bool,
     pub now_ms: u64,
@@ -108,10 +128,9 @@ impl Page<'_> {
     pub(crate) fn render(&self, scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer,
         body: Rect, scroll: f32, plates: &mut ui::surface::Plates, frame: &mut PageFrame) -> f32 {
         let mut body = body;
-        if self.offline {
-            let notice = format!("Not updating since {}", ui::text::format_clock(self.offline_since_ms));
+        if self.offline || self.service.as_ref().is_some_and(|health| *health != ServiceHealthView::Running) {
             let notice_h = body.h.min(28.0);
-            ui::row::notice_bar(scene, pal, Rect { h: notice_h, ..body }, &notice);
+            self.notice(scene, pal, measure, Rect { h: notice_h, ..body }, frame);
             body.y += notice_h;
             body.h -= notice_h;
         }
@@ -127,38 +146,50 @@ impl Page<'_> {
         let Some(spec) = &self.view.spec else { return 0.0 };
         let instance_id = instance(self.plugin, &self.view.id, self.param);
         let local = self.state.local_states.get(&instance_id).unwrap_or(&Value::Null);
+        let doc = Arc::new(document(self.state, self.plugin, self.view, self.param));
+        let title = self.view.resolved_title(&EvalContext { doc: &doc, local, item: None }).into_owned();
+        let plugin_title = self.state.plugin_registrations.get(self.plugin).map_or(self.plugin, |plugin| plugin.title());
+        frame.receipts = self.view.data.values().any(|source| source == "receipts");
         let mut draw = Draw {
-            scene, pal, measure, plates, frame, page: self, doc: Arc::new(document(self.state, self.plugin, self.view, self.param)),
-            local, instance: instance_id, body, menu: None,
+            scene, pal, measure, plates, frame, page: self, doc, local, instance: instance_id, body, menu: None,
+            title, item_title: None, plugin_title,
         };
         draw.scene.push_clip(body);
         let mut y = body.y + 14.0 - scroll;
-        let w = (body.w - 32.0).max(1.0);
+        let full = (body.w - 32.0).max(1.0);
+        let w = if self.stage { full.min(crate::tokens::PROSE_MAX_W) } else { full };
+        let x = body.x + 16.0 + if self.stage && !has_tiles(self.view) { (full - w) * 0.5 } else { 0.0 };
         for (i, section) in spec.sections.iter().enumerate() {
             let ViewNode::Section { title, actions, children, collapsible } = section else { continue };
             let id = format!("s{i}");
             let title = title.as_deref().map_or(String::new(), |s| draw.text(s, None));
             let closed = local[&id].as_bool().unwrap_or(false);
-            let x = body.x + 16.0;
             if *collapsible || !title.is_empty() || !actions.is_empty() {
-                let mut right = x + w;
+                let bar_w = if section_has_tiles(section) { full } else { w };
+                let mut right = x + bar_w;
                 for (j, control) in actions.iter().enumerate().rev() {
-                    let width = draw.control_width(control, None).min(w / (actions.len() as f32 + 0.5));
+                    let width = draw.control_width(control, None).min(bar_w / (actions.len() as f32 + 0.5));
                     right -= width;
                     draw.control(control, Rect::new(right, y, width, 24.0), &format!("{id}/a{j}"), None);
                     right -= 6.0;
                 }
                 ui::row::section_bar(draw.scene, pal, Rect::new(x, y, (right - x).max(0.0), 24.0),
                     &title, collapsible.then_some((id.as_str(), closed)));
-                y += 26.0;
+                y += 32.0;
             }
             if !closed {
                 for (j, node) in children.iter().enumerate() {
                     let gap = if matches!(node, ViewNode::Field { .. } | ViewNode::Input { .. }) { 16.0 } else { 4.0 };
-                    y += draw.node(node, Rect::new(x, y, w, if self.narrow { 44.0 } else { 32.0 }), &format!("{id}/{j}")) + gap;
+                    let width = if matches!(node, ViewNode::List { layout: ListLayout::Tiles, .. }) { full } else { w };
+                    y += draw.node(node, Rect::new(x, y, width, if self.narrow { 44.0 } else { 32.0 }), &format!("{id}/{j}")) + gap;
                 }
             }
             y += 12.0;
+        }
+        if self.view.data.iter().any(|(alias, source)| source.starts_with("records.")
+            && draw.doc[alias].as_array().is_some_and(|records| records.len() == 64)) {
+            ui::row::section_header(draw.scene, pal, Rect::new(x, y, w, 24.0), "Showing the latest 64");
+            y += 28.0;
         }
         draw.scene.pop_clip();
         if let Some((rect, rows)) = draw.menu.take() {
@@ -167,6 +198,37 @@ impl Page<'_> {
                 self.narrow, self.interaction.menu_scroll, |i| rows[i].2));
         }
         (y + scroll - body.bottom()).max(0.0)
+    }
+
+    fn invokes_disabled(&self) -> bool {
+        self.offline || self.service.as_ref().is_some_and(|health| *health != ServiceHealthView::Running)
+            || self.state.is_read_only_member()
+    }
+
+    fn notice(&self, scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer, rect: Rect, frame: &mut PageFrame) {
+        let since = || {
+            let date = crate::tokens::format_month_day(self.offline_since_ms);
+            let clock = ui::text::format_clock(self.offline_since_ms);
+            let time = if self.local_ms / 86_400_000 == self.offline_since_ms / 86_400_000 { clock }
+                else { format!("{date}, {clock}") };
+            format!("Not updating since {time}")
+        };
+        let crash = |n| if n == 1 { "1 crash".into() } else { format!("{n} crashes") };
+        let (left, right, dot) = match (&self.service, self.offline) {
+            (Some(ServiceHealthView::Quarantined { crash_count, .. }), _) => (if self.offline { since() } else { String::new() },
+                format!("isolated after {crash_count} service crashes"), Some(StatusDot::Failed)),
+            (Some(ServiceHealthView::Restarting { crash_count, .. }), _) => (since(),
+                format!("restarting after {}", crash(*crash_count)), Some(StatusDot::Attention)),
+            (Some(ServiceHealthView::Starting), false) => {
+                frame.busy = true;
+                ("Starting service".into(), String::new(), Some(StatusDot::Busy((self.now_ms % 1000) as f32 * 0.36)))
+            }
+            _ => (since(), String::new(), None),
+        };
+        let reset = matches!(self.service, Some(ServiceHealthView::Quarantined { .. })).then(|| {
+            self.state.plugin_registrations.get(self.plugin).map(|plugin| json!({"plugin_id": self.plugin, "content_hash": plugin.content_hash}).to_string())
+        }).flatten();
+        ui::row::plugin_notice(scene, pal, measure, rect, &left, &right, dot, reset.as_deref());
     }
 }
 
@@ -182,6 +244,9 @@ struct Draw<'a, 'b> {
     instance: String,
     body: Rect,
     menu: Option<(Rect, Vec<(String, String, bool)>)>,
+    title: String,
+    item_title: Option<String>,
+    plugin_title: &'a str,
 }
 
 impl Draw<'_, '_> {
@@ -198,12 +263,20 @@ impl Draw<'_, '_> {
     }
 
     fn bind(&mut self, id: &str, action: &ViewAction, item: Option<&Value>, value: Value, input: Option<InputKind>) -> bool {
-        if action.is_invoke() && (self.page.offline || self.page.state.is_read_only_member()) { return false; }
+        if action.is_invoke() && (self.page.invokes_disabled() || self.busy(id)) { return false; }
         self.frame.actions.push(ViewButtonAction {
             id: id.to_owned(), plugin_id: self.page.plugin.to_owned(), instance_id: self.instance.clone(),
             action: action.clone(), doc: self.doc.clone(), item: item.cloned(), value, input,
+            plugin_title: self.plugin_title.into(), target_title: self.item_title.as_ref().unwrap_or(&self.title).clone(),
+            button_label: None,
         });
         true
+    }
+
+    fn busy(&mut self, id: &str) -> bool {
+        let busy = self.page.busy_action == Some((self.instance.as_str(), id));
+        self.frame.busy |= busy;
+        busy
     }
 
     fn node(&mut self, node: &ViewNode, rect: Rect, id: &str) -> f32 {
@@ -250,8 +323,15 @@ impl Draw<'_, '_> {
                     }
                     for (i, (key, item)) in rows.iter().enumerate() {
                         let cell = Rect::new(rect.x + (i % columns) as f32 * (w + 8.0), y + (i / columns) as f32 * h, w, h);
+                        let id = format!("{id}/{key}");
+                        if key.starts_with("key:") {
+                            if self.page.anchor == Some(&id) { self.frame.anchor_position = Some(cell.y); }
+                            if self.frame.first_visible.is_none() && cell.intersect(self.body).h > 0.0 {
+                                self.frame.first_visible = Some((id.clone(), cell.y));
+                            }
+                        }
                         if cell.intersect(self.body).h > 0.0 {
-                            self.item(template, cell, &format!("{id}/{key}"), Some(item), tiles);
+                            self.item(template, cell, &id, Some(item), tiles);
                         }
                     }
                     y += h * rows.len().div_ceil(columns) as f32;
@@ -260,10 +340,12 @@ impl Draw<'_, '_> {
             }
             ViewNode::Item { .. } => self.item(node, Rect { h: rect.h.max(42.0), ..rect }, id, None, false),
             ViewNode::Field { label, control } => {
-                let width = self.control_width(control, None).min(rect.w);
+                let multiline = matches!(control.as_ref(), ViewNode::Input { multiline: true, .. });
+                let width = if multiline { (rect.w * 0.68).max(160.0) } else { self.control_width(control, None) }.min(rect.w);
                 let title = self.text(label, None);
                 let stretch = matches!(control.as_ref(), ViewNode::Choice { .. } | ViewNode::Number { .. } | ViewNode::Input { .. });
-                let face = ui::row::field_row_layout(self.scene, self.pal, self.measure, rect, &title, width, stretch, self.page.narrow);
+                let mut face = ui::row::field_row_layout(self.scene, self.pal, self.measure, rect, &title, width, stretch, self.page.narrow);
+                if multiline { face.h = 92.0; }
                 self.control(control, face, id, None);
                 face.bottom() - rect.y
             }
@@ -275,7 +357,8 @@ impl Draw<'_, '_> {
                 else { ui::media::thumb(self.scene, self.pal, rect, &hash, hit); }
                 rect.h
             }
-            ViewNode::Input { .. } => {
+            ViewNode::Input { multiline, .. } => {
+                let rect = if *multiline { Rect { h: 92.0, ..rect } } else { rect };
                 self.control(node, rect, id, None);
                 rect.h
             }
@@ -286,6 +369,8 @@ impl Draw<'_, '_> {
     fn item(&mut self, node: &ViewNode, rect: Rect, id: &str, item: Option<&Value>, tile: bool) -> f32 {
         let ViewNode::Item { title, subtitle, image, status, leading, value, progress, progress_text, action, trailing } = node else { return 0.0 };
         let original = rect;
+        let title = self.text(title, item);
+        self.item_title = Some(title.clone());
         let status_text = status.as_deref().map(|s| self.text(s, item));
         let dot = match status_text.and_then(|s| serde_json::from_value(json!(s)).ok()) {
             Some(ItemStatus::Busy) => {
@@ -309,7 +394,6 @@ impl Draw<'_, '_> {
             rect.h -= rect.w + 2.0;
         }
         let control_w = trailing.as_ref().map_or(0.0, |node| self.control_width(node, item).min(rect.w * 0.55));
-        let title = self.text(title, item);
         let subtitle = subtitle.as_deref().map_or(String::new(), |s| self.text(s, item));
         let value = value.as_deref().map_or(String::new(), |s| self.text(s, item));
         let progress_text = progress_text.as_deref().map_or(String::new(), |s| self.text(s, item));
@@ -328,6 +412,7 @@ impl Draw<'_, '_> {
         if let Some(node) = trailing {
             self.control(node, Rect::new(rect.right() - control_w, rect.y, control_w, rect.h), &format!("{id}/control"), item);
         }
+        self.item_title = None;
         original.h
     }
 
@@ -369,6 +454,7 @@ impl Draw<'_, '_> {
             ViewNode::Button { label, action, primary } => {
                 let label = self.text(label, item);
                 let enabled = self.bind(id, action, item, Value::Null, None);
+                if enabled { self.frame.actions.last_mut().unwrap().button_label = Some(label.clone()); }
                 let mut style = if *primary { ButtonKind::Primary } else { ButtonKind::Secondary }.style().disabled(!enabled);
                 if rect.h < 28.0 { style = style.compact(); }
                 let hit = ButtonHit { target: Some(rect), ..ButtonHit::new("view:button", id) };
@@ -393,7 +479,8 @@ impl Draw<'_, '_> {
                     keys.push(format!("{id}/{i}"));
                     labels.push(option.label.as_str());
                 }
-                let enabled = !options.is_empty() && !(on_change.is_invoke() && (self.page.offline || self.page.state.is_read_only_member()));
+                let enabled = !options.is_empty() && !(on_change.is_invoke()
+                    && (self.page.invokes_disabled() || keys.iter().any(|key| self.busy(key))));
                 let segments: Vec<_> = labels.iter().zip(&keys).map(|(label, key)| (*label, key.as_str())).collect();
                 if !multiple && (1..=4).contains(&options.len()) && ui::toggle::segmented_width(self.measure, &labels) <= rect.w
                     && labels.iter().all(|s| s.chars().count() <= 12)
@@ -426,7 +513,7 @@ impl Draw<'_, '_> {
             ViewNode::Input { value, placeholder, multiline, mono, on_submit } => {
                 let value = self.value(value, item);
                 let enabled = self.bind(id, on_submit, item, value.clone(), Some(InputKind::Text { multiline: *multiline }));
-                self.text_field(rect, id, value.as_str().unwrap_or_default(), placeholder.as_deref().unwrap_or(""), enabled, *mono);
+                self.text_field(rect, id, value.as_str().unwrap_or_default(), placeholder.as_deref().unwrap_or(""), enabled, *mono, *multiline);
             }
             ViewNode::Number { value, min, max, step, unit, on_change } => {
                 let value = self.value(value, item);
@@ -447,17 +534,17 @@ impl Draw<'_, '_> {
                     ui::hit(self.scene, Rect { w: rect.w - 56.0, ..rect }, if enabled { "view:slide" } else { "" }, id);
                     ui::hit(self.scene, value_rect, if enabled { "view:edit" } else { "" }, id);
                 } else {
-                    self.text_field(rect, id, &text, "", enabled, true);
+                    self.text_field(rect, id, &text, "", enabled, true, false);
                 }
             }
             _ => {}
         }
     }
 
-    fn text_field(&mut self, rect: Rect, id: &str, value: &str, placeholder: &str, enabled: bool, mono: bool) {
+    fn text_field(&mut self, rect: Rect, id: &str, value: &str, placeholder: &str, enabled: bool, mono: bool, multiline: bool) {
         let edit = self.page.interaction.edit.as_ref().filter(|(act, _)| enabled && act.id == id);
         let text = edit.map_or(value, |(_, draft)| draft);
-        ui::input::page_text_field(self.scene, self.pal, rect, id, text, placeholder, edit.is_some(), !enabled, mono);
+        ui::input::page_text_field(self.scene, self.pal, self.measure, rect, id, text, placeholder, edit.is_some(), !enabled, mono, multiline);
         ui::hit(self.scene, rect, if enabled { "view:edit" } else { "" }, id);
     }
 }
@@ -473,6 +560,7 @@ mod tests {
         Page {
             state: &app.state, interaction: &app.page_interaction, plugin: "studio", view: &view,
             param: None, offline, offline_since_ms: 0, obscured: false, narrow: true, now_ms: 0,
+            local_ms: 0, service: None, stage: false, anchor: None, busy_action: None,
         }.render(&mut scene, &Palette2026::light(), &CachedTextMeasurer::new(), Rect::new(0.0, 44.0, 390.0, 800.0),
             0.0, &mut ui::surface::Plates::default(), &mut app.page_frame);
         scene.finish()

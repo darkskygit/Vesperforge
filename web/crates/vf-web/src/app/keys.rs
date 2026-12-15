@@ -65,6 +65,20 @@ impl VfWebApp {
         branch_id: &str,
     ) -> (bool, Vec<ClientIntent>) {
         self.note_motion_event();
+        if let Some(confirm) = &mut self.plugin_views.confirmation
+            && !self.dialogs.is_open() && !self.state.has_pending_approval()
+        {
+            let mut intents = Vec::new();
+            if !repeat && !alt && key == "Enter" && (mod_primary || confirm.confirm_focused) {
+                self.confirm_plugin_call(&mut intents);
+            } else if key == "Escape" || (!repeat && !mod_primary && key == "Enter") {
+                self.plugin_views.confirmation = None;
+            } else if !mod_primary && matches!(key.as_str(), "Tab" | "ArrowLeft" | "ArrowRight") {
+                confirm.confirm_focused = !confirm.confirm_focused;
+            }
+            self.needs_rerender = true;
+            return (true, intents);
+        }
         if !mod_primary && !ctrl && !alt && self.viewer_key(&key) {
             return (true, Vec::new());
         }
@@ -295,6 +309,10 @@ impl VfWebApp {
             if key == "Escape" {
                 self.shortcuts_open = false;
             }
+            return (true, intents);
+        }
+        if key == "Escape" && self.top_escape_surface() == Some(SurfaceId::PluginTabs) {
+            SurfaceId::PluginTabs.close(self);
             return (true, intents);
         }
         if self.processes.open && !mod_primary && !ctrl && !alt {
@@ -818,6 +836,7 @@ impl VfWebApp {
         } else if self.plugin_page_accepts_keys()
             && (self.page_interaction.edit.take().is_some() || self.page_interaction.menu.take().is_some())
         {
+            self.page_interaction.focus = None;
             self.needs_rerender = true;
         } else if self.tree_nav.open.is_some() {
             self.close_tree();
@@ -826,6 +845,16 @@ impl VfWebApp {
         } else if self.close_turn_detail() {
         } else if self.panels.drawer_left_open {
             self.panels.drawer_left_open = false;
+        } else if matches!(self.right_stage, crate::inspector::RightStageMode::PluginPanel { .. }) {
+            if self.plugin_views.full_stage {
+                self.plugin_views.full_stage = false;
+            } else {
+                self.save_plugin_scroll();
+                self.right_stage = crate::inspector::RightStageMode::Closed;
+                #[cfg(feature = "visual-fixture")]
+                if self.demo.active { self.demo.right_stage = self.right_stage.clone(); }
+            }
+            self.motion_cause = vf_gpui::motion::MotionCause::Epistemic;
         } else if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT && self.right_stage.is_drawer() {
             self.right_stage = crate::inspector::RightStageMode::Closed;
             self.file_action_menu = None;

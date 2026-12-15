@@ -7426,6 +7426,17 @@ fn outside_press_and_escape_close_turn_and_file_menus() {
 
 fn open_test_surface(app: &mut VfWebApp, surface: SurfaceId) {
     match surface {
+        SurfaceId::PluginTabs => app.plugin_views.overflow = true,
+        SurfaceId::PluginConfirmation => {
+            app.plugin_views.confirmation = Some(super::plugin_pages::Confirmation {
+                call: super::plugin_pages::Invocation {
+                    session: "session".into(), plugin: "studio".into(), op: "op".into(), tool: "delete".into(),
+                    args: json!({}), title: "Delete recipe?".into(), label: "Delete".into(),
+                    plugin_title: "Image Studio".into(), action: "delete".into(), instance: "studio/recipe/".into(),
+                },
+                reason: "this action cannot be undone".into(), confirm_focused: false,
+            });
+        }
         SurfaceId::SecurityDialog => app.dialogs.enqueue_trust(
             crate::state::TrustRequest {
                 plugin_id: "lint-bot".to_owned(),
@@ -9247,7 +9258,7 @@ fn a_fresh_or_reopened_stream_reveals_each_prefix_once() {
 }
 
 #[test]
-fn plugin_fields_submit_only_changed_text_or_explicit_number_entry() {
+fn plugin_fields_submit_only_changed_text_or_numbers() {
     use crate::view_renderer::InputKind;
     let mut app = VfWebApp::new(ThemeMode::Light, false);
     let action = ViewButtonAction {
@@ -9255,6 +9266,7 @@ fn plugin_fields_submit_only_changed_text_or_explicit_number_entry() {
         action: ViewAction::SetLocal { key: "draft".into(), value: None },
         doc: std::sync::Arc::new(Value::Null), item: None, value: Value::Null,
         input: Some(InputKind::Text { multiline: false }),
+        plugin_title: "Image Studio".into(), target_title: "Recipe".into(), button_label: None,
     };
     let mut intents = Vec::new();
     app.page_interaction.edit = Some((action.clone(), String::new()));
@@ -9270,13 +9282,15 @@ fn plugin_fields_submit_only_changed_text_or_explicit_number_entry() {
         input: Some(InputKind::Number { min: Some(0.0), max: Some(10.0), step: 1.0, track: None }),
         ..action
     };
-    app.page_interaction.edit = Some((number.clone(), "8".into()));
-    app.commit_page_edit(false, &mut intents);
-    assert_eq!(app.state.local_states["studio/recipe/"]["draft"], "new");
+    for (enter, changed) in [(false, 8), (true, 9)] {
+        app.page_interaction.edit = Some((number.clone(), changed.to_string()));
+        app.commit_page_edit(enter, &mut intents);
+        assert_eq!(app.state.local_states["studio/recipe/"]["draft"], f64::from(changed));
 
-    app.page_interaction.edit = Some((number, "8".into()));
-    app.commit_page_edit(true, &mut intents);
-    assert_eq!(app.state.local_states["studio/recipe/"]["draft"], 8.0);
+        app.page_interaction.edit = Some((number.clone(), "7.0".into()));
+        app.commit_page_edit(enter, &mut intents);
+        assert_eq!(app.state.local_states["studio/recipe/"]["draft"], f64::from(changed));
+    }
 }
 
 #[test]

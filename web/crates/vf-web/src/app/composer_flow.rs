@@ -361,6 +361,13 @@ impl VfWebApp {
             .project_commands
             .iter()
             .find(|cmd| cmd.action == action)?;
+        if let Some(page) = action.strip_prefix("view:") {
+            if self.composer.draft_for(session_uid, branch_id).text.trim_start().starts_with('/') {
+                self.composer.clear_draft(session_uid, branch_id);
+            }
+            self.handle_hit_action("view:page", page, &mut Vec::new());
+            return None;
+        }
         let draft = self.composer.draft_for(session_uid, branch_id);
         if draft.expanded_slash {
             return None;

@@ -361,6 +361,8 @@ pub struct AttachmentBlobRef {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PluginRegistration {
     pub plugin_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
     pub content_hash: String,
     pub origin: Origin,
     #[serde(default)]
@@ -440,6 +442,7 @@ impl From<vf_harness_proto::session::KeybindingSpec> for DeclaredKeybinding {
 }
 
 impl PluginRegistration {
+    pub(crate) fn title(&self) -> &str { self.title.as_deref().unwrap_or(&self.plugin_id) }
     pub fn into_trust_request(&self) -> TrustRequest {
         let mut perms = self.permissions.clone();
         perms.sort_by_key(|p| p.risk);
@@ -470,6 +473,7 @@ impl Default for PluginRegistration {
     fn default() -> Self {
         Self {
             plugin_id: String::new(),
+            title: None,
             content_hash: String::new(),
             origin: Origin::Project,
             disabled: false,
@@ -645,7 +649,9 @@ pub enum ClientIntent {
     FetchWorkspaceSkills {
         session_uid: String,
     },
-    PluginUiCall { session_uid: String, plugin_id: String, op_id: String, tool: String, args: Value },
+    PluginUiCall { session_uid: String, plugin_id: String, op_id: String, tool: String, args: Value, confirmed: bool },
+    PluginViewState { session_uid: String, plugin_id: String, request: String },
+    PluginReceipts { session_uid: String, plugin_id: String, request: String, before_ms: String, before_node_id: String },
     OpenTarget {
         target_kind: String,
         target: String,
@@ -1293,6 +1299,8 @@ impl ClientIntent {
             | Self::SaveTreeSummary { .. }
             | Self::ResolveApproval { .. }
             | Self::PluginUiCall { .. }
+            | Self::PluginViewState { .. }
+            | Self::PluginReceipts { .. }
             | Self::OpenTarget { .. }
             | Self::CopyText { .. }
             | Self::WarmModel { .. }
@@ -1430,6 +1438,7 @@ pub struct ClientState {
     pub safe_mode: bool,
     pub boundary: SlotBoundaryRegistry,
     pub plugin_registrations: BTreeMap<String, PluginRegistration>,
+    plugin_registration_order: Vec<String>,
     pub pending_trust_requests: BTreeMap<String, TrustRequest>,
     pub trusted_hashes: BTreeSet<(String, String)>,
     pub prompted_trust_keys: BTreeSet<(String, String)>,
@@ -1556,6 +1565,7 @@ impl ClientState {
             safe_mode,
             boundary: SlotBoundaryRegistry::new(),
             plugin_registrations: BTreeMap::new(),
+            plugin_registration_order: Vec::new(),
             pending_trust_requests: BTreeMap::new(),
             trusted_hashes: BTreeSet::new(),
             prompted_trust_keys: BTreeSet::new(),
@@ -1728,10 +1738,18 @@ impl ClientState {
             .session
             .as_ref()
             .is_some_and(|prev| prev.uid != snap.session.uid);
+        let same_plugin_scope = self.session.as_ref().is_some_and(|prev| {
+            prev.uid == snap.session.uid && prev.workspace_root == snap.session.workspace_root
+        });
         if switching_session {
             self.trusted_hashes.clear();
             self.prompted_trust_keys.clear();
             self.terminal_runs.clear();
+        }
+        if !same_plugin_scope {
+            self.plugin_view_data.clear();
+            self.plugin_registration_order.clear();
+            self.local_states.clear();
         }
         self.session = Some(snap.session);
         self.branches = snap
@@ -1754,7 +1772,6 @@ impl ClientState {
         self.external_approval_call = None;
         self.active_runs.clear();
         self.plugin_docs.clear();
-        self.local_states.clear();
         self.raw_toggles.clear();
         self.card_expand_overrides.clear();
         self.reasoning_expand_overrides.clear();
@@ -1809,13 +1826,21 @@ impl ClientState {
         self.connection = ConnectionStatus::Connected;
         self.head_state = HeadState::Idle;
 
-        self.plugin_view_data.clear();
         for plugin in snap.plugins {
             self.register_plugin_entry(plugin);
         }
+        self.plugin_registration_order.retain(|id| self.plugin_registrations.contains_key(id));
     }
 
     pub fn register_plugin_entry(&mut self, mut plugin: PluginRegistration) {
+        if !self.plugin_registration_order.contains(&plugin.plugin_id) {
+            self.plugin_registration_order.push(plugin.plugin_id.clone());
+        }
+        if plugin.disabled || plugin.needs_trust || self.plugin_registrations.get(&plugin.plugin_id)
+            .is_some_and(|old| old.content_hash != plugin.content_hash)
+        {
+            self.plugin_view_data.remove(&plugin.plugin_id);
+        }
         self.boundary.register_plugin_with_path(
             &plugin.plugin_id,
             &plugin.content_hash,
@@ -1877,15 +1902,45 @@ impl ClientState {
     }
 
     pub fn plugin_pages(&self) -> impl Iterator<Item = (&PluginRegistration, &PluginView)> {
-        self.plugin_registrations.values().filter(|plugin| {
-            !self.safe_mode && !plugin.disabled && !plugin.needs_trust
-                && !self.boundary.is_blocked(&plugin.plugin_id, &plugin.content_hash)
-        }).flat_map(|plugin| plugin.views.iter().map(move |view| (plugin, view)))
+        self.plugin_registration_order.iter().filter(|id| self.plugin_enabled(id))
+            .filter_map(|id| self.plugin_registrations.get(id))
+            .flat_map(|plugin| plugin.views.iter().map(move |view| (plugin, view)))
+    }
+
+    pub(crate) fn plugin_enabled(&self, plugin: &str) -> bool {
+        !self.safe_mode && self.plugin_registrations.get(plugin).is_some_and(|entry| {
+            !entry.disabled && !entry.needs_trust && (!self.boundary.is_blocked(plugin, &entry.content_hash)
+                || self.boundary.record(plugin, &entry.content_hash).is_some_and(|record| {
+                    !record.disabled && matches!(record.service_health, Some(vf_harness_proto::events::ServiceHealthView::Quarantined { .. }))
+                }))
+        })
+    }
+
+    pub(crate) fn apply_plugin_view_patch(&mut self, patch: vf_harness_proto::events::PluginViewPatch) {
+        if !self.plugin_enabled(&patch.plugin_id) { return; }
+        if let Some(health) = patch.service_health { self.boundary.service_health(&patch.plugin_id, health); }
+        let data = self.plugin_view_data.entry(patch.plugin_id).or_insert_with(|| json!({}));
+        for (key, value) in patch.live_state { data["live_state"][key] = value; }
+        for (key, value) in patch.records { data["recent_records"][key] = json!(value); }
+        for (collection, entries) in patch.docs {
+            for (key, doc) in entries {
+                let slot = &mut data["workspace_docs"][&collection][&key];
+                if slot["rev"].as_u64().is_none_or(|old| old < doc.rev) { *slot = json!(doc); }
+            }
+        }
+        let uid = self.session.as_ref().map(|s| s.uid.as_str());
+        if !patch.receipt_appended.is_empty() {
+            let receipts = data["recent_ui_calls"].as_array().cloned().unwrap_or_default();
+            data["recent_ui_calls"] = json!(patch.receipt_appended.into_iter()
+                .filter(|receipt| receipt["session_uid"].as_str() == uid)
+                .chain(receipts).take(64).collect::<Vec<_>>());
+        }
     }
 
     /// Removes a workspace plugin and all of its host state on tombstone delivery.
     pub fn remove_plugin_entry(&mut self, plugin_id: &str) {
         self.plugin_registrations.remove(plugin_id);
+        self.plugin_registration_order.retain(|id| id != plugin_id);
         self.plugin_view_data.remove(plugin_id);
         self.plugin_docs
             .retain(|(_, pid, _, _), _| pid != plugin_id);
@@ -2127,17 +2182,7 @@ impl ClientState {
 
         match env.event {
             ServerEvent::PluginViewPatch(patch) => {
-                if let Some(health) = patch.service_health { self.boundary.service_health(&patch.plugin_id, health); }
-                let data = self.plugin_view_data.entry(patch.plugin_id).or_insert_with(|| json!({}));
-                for (field, values) in [("live_state", json!(patch.live_state)), ("recent_records", json!(patch.records))] {
-                    if let Some(values) = values.as_object() {
-                        for (key, value) in values { data[field][key] = value.clone(); }
-                    }
-                }
-                if !patch.receipt_appended.is_empty() {
-                    let receipts = data["recent_receipts"].as_array().cloned().unwrap_or_default();
-                    data["recent_receipts"] = json!(patch.receipt_appended.into_iter().chain(receipts).take(64).collect::<Vec<_>>());
-                }
+                self.apply_plugin_view_patch(patch);
             }
             ServerEvent::TokenDelta {
                 session_uid,
@@ -4386,6 +4431,7 @@ mod tests {
         let plugin_action = json!({
             "kind":"plugin_ui_call", "session_uid":"session", "plugin_id":"demo",
             "tool":"check", "op_id":"plugin-action", "args":{"value":1},
+            "confirmed":false,
         });
         let intent: ClientIntent = serde_json::from_value(plugin_action.clone()).unwrap();
         assert_eq!(intent.project(&mut state).unwrap(), plugin_action);

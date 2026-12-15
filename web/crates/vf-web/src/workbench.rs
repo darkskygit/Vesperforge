@@ -550,12 +550,14 @@ pub fn render_workbench_frame(
         }
     };
 
-    let plugin_full = !narrow && app.inspector_maximized && matches!(active_right, RightStageMode::PluginPanel { .. });
+    let plugin_panel = matches!(active_right, RightStageMode::PluginPanel { .. });
+    let plugin_full = !narrow && plugin_panel && app.plugin_views.full_stage;
+    let changes_maximized = !narrow && !plugin_panel && app.inspector_maximized;
     let drawer_w = if narrow {
         (vw - 44.0).min(INSPECTOR_DEFAULT_W).max(240.0)
     } else if plugin_full {
         vw - left_w
-    } else if app.inspector_maximized {
+    } else if changes_maximized {
         (vw - left_w - 320.0).max(INSPECTOR_DEFAULT_W)
     } else {
         app.inspector_w.clamp(INSPECTOR_MIN_W, INSPECTOR_MAX_W)
@@ -644,19 +646,28 @@ pub fn render_workbench_frame(
             reduced_motion: app.reduced_motion,
         };
         let mut page_frame = crate::view_renderer::PageFrame::default();
-        let metrics = motion.paint(scene, |scene| render_right_stage(
-            scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer),
-            &render_mode, rect, &changed_files, peek_data.as_ref(), &members, &details,
-            app.now_ms, !narrow && app.inspector_maximized, &diff_state, plates, &mut page_frame,
-        ));
+        let mut overflow_scroll = None;
+        let metrics = motion.paint(scene, |scene| {
+            let metrics = render_right_stage(scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer),
+                &render_mode, rect, &changed_files, peek_data.as_ref(), &members, &details,
+                app.now_ms, plugin_full || changes_maximized, &diff_state, plates, &mut page_frame);
+            if let Some(menu) = page_frame.overflow.take() {
+                overflow_scroll = Some(crate::ui::tabs::overflow_menu(scene, &pal, menu, app.plugin_views.overflow_scroll, narrow, plates));
+            }
+            metrics
+        });
         if motion.open {
             app.page_frame = page_frame;
+            if let Some(y) = app.page_frame.scroll_y { app.diff_scroll_y = y; }
             app.right_stage_metrics = metrics;
             app.settle_turn_detail_draw(scene, &pal);
             app.settle_review_scroll();
             app.register_right_scroll(rect, narrow);
             if let Some((menu, max)) = app.page_frame.choice_scroll {
                 app.register_scroll("plugin_choice", menu, ScrollAxes::Vertical, app.page_interaction.menu_scroll, max, narrow);
+            }
+            if let Some((menu, max)) = overflow_scroll {
+                app.register_scroll("plugin_tabs", menu, ScrollAxes::Vertical, app.plugin_views.overflow_scroll, max, narrow);
             }
         }
         scene.set_layer(prev);
@@ -1280,6 +1291,12 @@ pub fn render_workbench_frame(
     scene.set_layer(previous_layer);
 
     render_dialog(app, &mut scene, &pal, keys, &mut plates);
+    if !app.dialogs.is_open() && !app.state.has_pending_approval()
+        && let Some(confirm) = &app.plugin_views.confirmation
+    {
+        let measurer = crate::browser_measure::LiveMeasurer::new(&app.measurer);
+        crate::dialogs::render_plugin_confirmation(&mut scene, &pal, &measurer, keys, narrow, confirm, &mut plates);
+    }
 
     // Ring 0: the host menu and, over a security dialog's scrim, its button are drawn after
     // every dialog, so Safe mode and Recovery stay reachable.

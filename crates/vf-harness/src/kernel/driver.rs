@@ -3672,6 +3672,7 @@ impl SessionKernel {
                 }
             }
             let mut meta = json!({ "tool": call.name, "is_error": out.is_error, "status": state.as_str(), "final_args":call.args });
+            if let Some(plugin) = plugin { meta["plugin_id"] = json!(plugin); }
             if let Some(ms) = ran_ms {
                 meta["duration_ms"] = Value::from(ms);
             }

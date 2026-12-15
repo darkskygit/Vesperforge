@@ -104,7 +104,8 @@
       pointer-events: none;
     }
     #vf-composer,
-    #vf-ephemeral-input {
+    #vf-ephemeral-input,
+    #vf-ephemeral-textarea {
       position: fixed;
       left: 0;
       top: 0;
@@ -125,11 +126,14 @@
     #vf-composer::-webkit-scrollbar {
       display: none;
     }
-    #vf-ephemeral-input {
+    #vf-ephemeral-input,
+    #vf-ephemeral-textarea {
       z-index: 11;
     }
+    #vf-ephemeral-textarea { resize: none; }
     #vf-composer::placeholder,
-    #vf-ephemeral-input::placeholder {
+    #vf-ephemeral-input::placeholder,
+    #vf-ephemeral-textarea::placeholder {
       color: var(--ink-3);
     }
     /* Input anchors are never disabled or removed, which would end an input method composition.
@@ -174,6 +178,7 @@
   <div id="vf-live-region" aria-live="polite" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;"></div>
   <textarea id="vf-composer" class="vf-anchor-parked" aria-hidden="true" placeholder="Ask, or type / for commands" rows="3"></textarea>
   <input id="vf-ephemeral-input" class="vf-anchor-parked" aria-hidden="true" type="text" autocomplete="off" spellcheck="false">
+  <textarea id="vf-ephemeral-textarea" class="vf-anchor-parked" aria-hidden="true" autocomplete="off" spellcheck="false"></textarea>
   <noscript>
     <p style="padding: 40px 16px;">JavaScript is disabled. Open <a href="/recovery">/recovery</a> for static harness diagnostics and safe controls.</p>
   </noscript>

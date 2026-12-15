@@ -938,6 +938,7 @@ impl SessionKernel {
                 "content_hash": preview.content_hash,
                 "origin": Origin::Project,
                 "views": manifest.views,
+                "title": manifest.title,
                 "commands": declarations.map_or(&[][..], |manifest| &manifest.commands),
                 "keybindings": declarations.map_or(&[][..], |manifest| &manifest.keybindings),
                 "tier": tier,

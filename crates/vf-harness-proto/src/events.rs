@@ -48,6 +48,8 @@ pub struct PluginViewPatch {
     pub live_state: std::collections::BTreeMap<String, Value>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub records: std::collections::BTreeMap<String, Vec<crate::ext::Record>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub docs: std::collections::BTreeMap<String, std::collections::BTreeMap<String, crate::ext::PluginDocument>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_health: Option<ServiceHealthView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -57,6 +59,7 @@ pub struct PluginViewPatch {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ServiceHealthView {
+    Starting,
     Running,
     Restarting { crash_count: usize, reason: String, stderr: String },
     Quarantined { crash_count: usize, span_s: u64, reason: String, stderr: String },

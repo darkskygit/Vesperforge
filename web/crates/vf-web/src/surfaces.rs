@@ -64,6 +64,7 @@ macro_rules! surfaces {
 surfaces! {
     SecurityDialog,
     ApprovalDialog,
+    PluginConfirmation,
     Rollback,
     IrreversibleRevertDialog,
     ApplyDialog,
@@ -75,6 +76,7 @@ surfaces! {
     WorkspaceEditor,
     CommandPalette,
     Shortcuts,
+    PluginTabs,
     Processes,
     CardMenu,
     SplitMenu,
@@ -108,6 +110,7 @@ impl SurfaceId {
         match self {
             Self::SecurityDialog
             | Self::ApprovalDialog
+            | Self::PluginConfirmation
             | Self::Rollback
             | Self::IrreversibleRevertDialog
             | Self::ApplyDialog
@@ -124,6 +127,7 @@ impl SurfaceId {
             Self::SplitMenu => spec(TransientMenu, OtherAction, false, Some(12)),
             Self::TurnMenu => spec(TransientMenu, OtherAction, false, Some(11)),
             Self::FileActionMenu => spec(TransientMenu, OtherAction, false, Some(10)),
+            Self::PluginTabs => spec(TransientMenu, OtherAction, false, Some(15)),
             Self::SessionsMenu => spec(TransientMenu, OtherAction, false, Some(9)),
             Self::SessionsNewMenu => spec(TransientMenu, OtherAction, false, Some(8)),
             Self::RecipientMenu => spec(TransientMenu, OtherAction, false, Some(7)),
@@ -141,6 +145,7 @@ impl SurfaceId {
         match self {
             Self::SecurityDialog => app.dialogs.is_open(),
             Self::ApprovalDialog => app.approval_dialog_open,
+            Self::PluginConfirmation => app.plugin_views.confirmation.is_some(),
             Self::Rollback => app.rollback.is_some(),
             Self::IrreversibleRevertDialog => app.irreversible_revert_dialog.is_some(),
             Self::ApplyDialog => app.apply_dialog.is_some(),
@@ -162,6 +167,7 @@ impl SurfaceId {
             Self::SplitMenu => app.fold.split_menu_for.is_some(),
             Self::TurnMenu => app.turn_menu.is_some() || app.turn_detail.menu,
             Self::FileActionMenu => app.file_action_menu.is_some(),
+            Self::PluginTabs => app.plugin_views.overflow,
             Self::CardMenu => app.state.card_menu_open.is_some(),
             Self::SessionsMenu => app.sessions.menu.is_some(),
             Self::SessionsNewMenu => app.sessions_new_menu_open,
@@ -182,6 +188,7 @@ impl SurfaceId {
         match self {
             Self::SecurityDialog => {}
             Self::ApprovalDialog => app.approval_dialog_open = false,
+            Self::PluginConfirmation => app.plugin_views.confirmation = None,
             Self::Rollback => app.close_rollback(),
             Self::IrreversibleRevertDialog => app.irreversible_revert_dialog = None,
             Self::ApplyDialog => app.apply_dialog = None,
@@ -203,6 +210,7 @@ impl SurfaceId {
             Self::SplitMenu => app.fold.split_menu_for = None,
             Self::TurnMenu => { app.turn_menu = None; app.turn_detail.menu = false; }
             Self::FileActionMenu => app.file_action_menu = None,
+            Self::PluginTabs => app.plugin_views.overflow = false,
             Self::CardMenu => app.state.card_menu_open = None,
             Self::SessionsMenu => app.sessions.menu = None,
             Self::SessionsNewMenu => app.sessions_new_menu_open = false,
@@ -229,6 +237,7 @@ impl SurfaceId {
         match self {
             Self::SecurityDialog
             | Self::ApprovalDialog
+            | Self::PluginConfirmation
             | Self::Rollback
             | Self::IrreversibleRevertDialog
             | Self::ApplyDialog
@@ -252,6 +261,7 @@ impl SurfaceId {
             ),
             Self::TurnMenu => matches!(action, "turn:more_menu" | "detail:menu"),
             Self::FileActionMenu => action == "diff:file_menu",
+            Self::PluginTabs => matches!(action, "view:overflow" | "view:overflow_body"),
             Self::CardMenu => matches!(action, "card:menu" | "rollback:open"),
             Self::SessionsMenu => matches!(action, "sessions:menu" | "sessions:noop"),
             Self::SessionsNewMenu => matches!(action, "sessions:new_menu" | "sessions:noop"),

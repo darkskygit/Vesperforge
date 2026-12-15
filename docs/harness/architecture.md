@@ -618,11 +618,30 @@ modes. The approval carries the complete arguments and a host-written reason.
 
 The host checks capabilities for `state.publish`, `state.get`, `records.append`, `records.query`,
 `docs.get` and `docs.put`, then uses the scoped plugin stores. Open views receive volatile
-updates up to 20 times per second. `GET /v1/sessions/{session}/plugins/{plugin}/view-state`
-returns a snapshot with `Cache-Control: no-store`. `POST /v1/sessions/{session}/plugins/{plugin}/ui-call`
-uses the same session authentication. Writes and device calls require a live session and
-are available to solo sessions and team leads. They use an operation ID in the plugin
-audit database. A backend task response returns 422 and directs the caller to a session turn.
+updates up to 20 times per second. Opening a page requests `view-state` for that session and
+plugin and starts an on demand service. The service reports `starting` until its handshake
+completes. The response includes declared `workspace_docs` collections and uses
+`Cache-Control: no-store`. Document patches carry changed keys and revisions. User documents
+stay in the service scope and `docs.user.*` bindings are rejected by the manifest parser.
+
+The `receipts` endpoint on the same session and plugin path accepts the last receipt's
+`before_ms` and `before_node_id` as an exclusive cursor and returns up to 64 older receipts.
+Both reads require session access and a trusted, enabled plugin.
+
+The `ui-call` endpoint uses the same session authentication. Writes and device calls require
+a live session and are available to solo sessions and team leads. They use an operation ID
+in the plugin audit database. A tool with `confirm = true` or a matching device confirmation
+rule returns 409 before dispatch. The client can confirm and resubmit the frozen operation.
+A `costly` tool returns 422 before dispatch. The caller starts that tool through a session turn.
+Invoke arguments can use `object("field", $local.value)` to assemble an object from bindings.
+Object keys must be distinct strings. The expression limits bound the number of arguments,
+nesting depth and evaluation steps.
+
+Copy either reference plugin from `plugins/` into `.vf/plugins/` in a workspace, then open
+the workspace and approve its contents. Image Studio edits recipes with document revisions,
+composes a generation prompt and displays completed job images. Home Assistant simulates
+household devices in a persistent service. It publishes state and records, and demonstrates
+the lock confirmation and service reset paths with its local devices.
 
 The broker accepts `net.http`, `net.ws_open`, `net.ws_send` and `net.ws_close` and sends `net.ws_event`.
 It checks the declared endpoint and port, then pins the resolved address and disables redirects.
@@ -912,7 +931,7 @@ stay independent of HTTP and ACP.
   While a peer lock exists, active subscriptions check for recovery with the 500 ms cross-process poll.
   The kernel seals the last checkpoint with `reason: "crashed"` and publishes the interrupted run state.
   Stopping a recovered turn returns its interrupted receipt.
-- **Standalone distribution**. The harness release embeds the browser shell in the same executable as all four modes. The harness and inference archives build independently.
+- **Release distribution**. One archive contains both `vesperforge` and `vesperforge-harness`. The harness executable embeds the browser shell and provides all four modes.
 - **Glass**. A frame describes its scrim and glass plates separately from its Canvas commands. The browser blurs and saturates the backdrop with CSS `backdrop-filter` and draws each plate's tint, border and shadow in the same element. Solid mode, reduced transparency and browsers without backdrop filters use an opaque fill with the same geometry and shadow. A surface above another overlay uses a solid Canvas background so it can cover that overlay's text.
 - **Images on the canvas**. An `image` command carries a lowercase SHA3-256 content hash and a target rectangle. The Canvas host fetches raster bytes only from its own `/blob/{hash}` endpoint and rejects redirects. It fits the bitmap inside the rectangle and draws a placeholder if loading or decoding fails. The cache accepts up to 16 distinct hashes in the current scene and keeps bitmaps with a longest edge of at most 512 pixels. When a frame draws a bitmap larger than its cached size, as the image viewer does at fit or 100 percent, the host decodes the original once more without the edge limit and keeps it while that hash stays in the scene. A pasted or dropped image shows at once from a local preview keyed by a random 64 hex handle until its upload returns the content hash. The host closes discarded bitmaps and clears the cache when the session changes, the browser signs out, or the page is hidden for navigation.
 - **Browser event streams**. Branch and team pages use a cancelable fetch and resume with `Last-Event-ID`.

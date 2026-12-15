@@ -25,6 +25,9 @@ autostart = false
 [capabilities]
 state = true
 tasks = ["vf.image"]
+[capabilities.docs]
+workspace = ["recipes"]
+user = ["private"]
 [[capabilities.tools]]
 name = "ha_call_service"
 class = "actuate"
@@ -38,6 +41,14 @@ class = "read"
 [[capabilities.tools]]
 name = "generate"
 class = "write"
+[[capabilities.tools]]
+name = "costly"
+class = "write"
+costly = true
+[[capabilities.tools]]
+name = "erase"
+class = "write"
+confirm = true
 "#;
 
 const SERVICE: &str = r#"#!/bin/sh
@@ -178,8 +189,8 @@ impl Fixture {
             .uri(format!("/v1/sessions/{}/plugins/{ID}/{suffix}", self.addr.session))
             .header("content-type", "application/json").body(Body::from(value.to_string())).unwrap())
             .await;
-        if method == "GET" { assert_eq!(response.headers()["cache-control"], "no-store"); }
         let status = response.status();
+        if method == "GET" && status.is_success() { assert_eq!(response.headers()["cache-control"], "no-store"); }
         let body = to_bytes(response.into_body(), 512 * 1024).await.unwrap();
         (status, serde_json::from_slice(&body).unwrap())
     }
@@ -198,6 +209,57 @@ impl Fixture {
     fn count(&self, file: &str, sql: &str) -> i64 {
         rusqlite::Connection::open(self.data.join(file)).unwrap().query_row(sql, [], |row| row.get(0)).unwrap()
     }
+}
+
+#[test]
+fn reference_manifests_use_spec_pages_and_host_gates() {
+    use vf_harness::ext::manifest::Manifest;
+    use vf_harness_proto::view::ViewKind;
+    let studio = Manifest::parse(include_str!("../../../plugins/image-studio/plugin.toml")).unwrap();
+    let home = Manifest::parse(include_str!("../../../plugins/home-assistant/plugin.toml")).unwrap();
+    for plugin in [&studio, &home] {
+        assert_eq!(plugin.views.len(), 3);
+        assert!(plugin.views.iter().all(|view| view.kind == ViewKind::Spec && view.entrypoint.is_none()));
+    }
+    assert!(studio.capabilities.tools.iter().any(|tool| tool.confirm()));
+    assert!(studio.capabilities.tools.iter().any(|tool| tool.costly()));
+    assert_eq!(home.capabilities.tools[0].confirm_domains(), ["lock"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn page_state_excludes_user_docs_and_receipt_cursor_covers_the_last_page() {
+    let fx = Fixture::new(Scripted::default()).await;
+    let workspace = fx.kernel.session_workspace(&fx.addr.session).unwrap();
+    fx.kernel.plugin_documents(ID, Some(&workspace)).unwrap()
+        .put("recipes", "portrait", None, json!({"guidance":6})).unwrap();
+    fx.kernel.plugin_documents(ID, None).unwrap()
+        .put("private", "sample", None, json!("private fixture")).unwrap();
+    let (status, view) = fx.request("GET", "view-state", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(view["service_health"]["state"], "starting");
+    assert_eq!(view["workspace_docs"]["recipes"]["portrait"]["value"]["guidance"], 6);
+    assert!(!view.to_string().contains("private"));
+    let (status, answer) = fx.ui("erase", "guard", json!({}), false).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(answer["reason"], "this action cannot be undone");
+    assert_eq!(fx.ui("costly", "guard", json!({}), true).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let conn = rusqlite::Connection::open(fx.data.join("harness.sqlite")).unwrap();
+    conn.execute("WITH RECURSIVE ids(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM ids WHERE i<70)
+        INSERT INTO node (session_id,kind,created_ms) SELECT session.id,'tool_call',42 FROM ids JOIN session ON uid=?1",
+        [&fx.addr.session]).unwrap();
+    conn.execute("INSERT INTO plugin_receipt_index (call_node_id,plugin_id,tool_name,session_id,branch_id,status,created_ms)
+        SELECT n.id,?1,'generate',n.session_id,'main','succeeded',42 FROM node n JOIN session s ON s.id=n.session_id
+        WHERE s.uid=?2 AND n.kind='tool_call'", [ID, &fx.addr.session]).unwrap();
+    let (_, first) = fx.request("GET", "receipts?limit=64", Value::Null).await;
+    let first = first.as_array().unwrap();
+    assert_eq!(first.len(), 64);
+    let last = first.last().unwrap()["call_node_id"].as_i64().unwrap();
+    let (_, rest) = fx.request("GET", &format!("receipts?limit=64&before_ms=42&before_node_id={last}"), Value::Null).await;
+    let rest = rest.as_array().unwrap();
+    assert_eq!(rest.len(), 6);
+    assert_eq!(rest[0]["call_node_id"], last - 1);
+    fx.kernel.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)]

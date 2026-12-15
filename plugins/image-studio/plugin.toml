@@ -1,0 +1,63 @@
+id = "image-studio"
+title = "Image Studio"
+version = "1.0.0"
+description = "Edit image recipes and browse completed images."
+entry = "worker.js"
+
+[capabilities]
+slots = ["page"]
+tasks = ["vf.image"]
+tools = [
+  { name = "studio.edit_recipe", class = "write" },
+  { name = "studio.delete_recipe", class = "write", confirm = true },
+  { name = "studio.generate", class = "write", costly = true, description = "Generate an image from a prompt and guidance value.", parameters = { type = "object", properties = { prompt = { type = "string" }, guidance = { type = "number" } }, required = ["prompt"] } },
+]
+
+[capabilities.docs]
+workspace = ["recipes"]
+
+[service]
+autostart = false
+
+[[view]]
+id = "recipes"
+title = "Recipes"
+kind = "spec"
+data = { recipes = "docs.workspace.recipes" }
+
+[[view.spec.sections]]
+kind = "section"
+children = [
+  { kind = "list", source = '$doc.recipes.catalog.value', layout = "rows", key = '$item.id', empty = "No recipes", template = { kind = "item", title = '{$item.name}', subtitle = '{$item.prompt}', leading = "image", action = { kind = "open", target = { kind = "page", id = "recipe", param = '{$item.id}' } } } },
+]
+
+[[view]]
+id = "gallery"
+title = "Gallery"
+kind = "spec"
+data = { receipts = "receipts" }
+
+[[view.spec.sections]]
+kind = "section"
+children = [
+  { kind = "list", source = 'filter($doc.receipts, len($item.attachments) > 0)', layout = "tiles", key = '$item.call_node_id', empty = "Generate an image to start your gallery", template = { kind = "item", title = 'Image {$item.call_node_id}', image = '{$item.attachments[0].blob_hash}' } },
+]
+
+[[view]]
+id = "recipe"
+title = '{filter($doc.recipes.catalog.value, $item.id == $doc.recipe_id)[0].name}'
+kind = "spec"
+param = "recipe_id"
+data = { recipes = "docs.workspace.recipes" }
+
+[[view.spec.sections]]
+kind = "section"
+actions = [
+  { kind = "button", label = "Delete", action = { kind = "invoke", tool = "studio.delete_recipe", args = 'object("id", $doc.recipe_id, "rev", $doc.recipes.catalog.rev)' } },
+  { kind = "button", label = "Generate", primary = true, action = { kind = "compose", text = 'Use studio.generate to generate this image with guidance {filter($doc.recipes.catalog.value, $item.id == $doc.recipe_id)[0].guidance}: {filter($doc.recipes.catalog.value, $item.id == $doc.recipe_id)[0].prompt}' } },
+]
+children = [
+  { kind = "field", label = "Name", control = { kind = "input", value = 'filter($doc.recipes.catalog.value, $item.id == $doc.recipe_id)[0].name', placeholder = "Recipe name", on_submit = { kind = "invoke", tool = "studio.edit_recipe", args = 'object("id", $doc.recipe_id, "rev", $doc.recipes.catalog.rev, "field", "name", "value", $local.value)' } } },
+  { kind = "field", label = "Prompt", control = { kind = "input", multiline = true, value = 'filter($doc.recipes.catalog.value, $item.id == $doc.recipe_id)[0].prompt', placeholder = "Describe the image", on_submit = { kind = "invoke", tool = "studio.edit_recipe", args = 'object("id", $doc.recipe_id, "rev", $doc.recipes.catalog.rev, "field", "prompt", "value", $local.value)' } } },
+  { kind = "field", label = "Guidance", control = { kind = "number", min = 1.0, max = 15.0, step = 0.5, value = 'filter($doc.recipes.catalog.value, $item.id == $doc.recipe_id)[0].guidance', on_change = { kind = "invoke", tool = "studio.edit_recipe", args = 'object("id", $doc.recipe_id, "rev", $doc.recipes.catalog.rev, "field", "guidance", "value", $local.value)' } } },
+]

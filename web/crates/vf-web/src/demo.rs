@@ -415,6 +415,7 @@ fn tool(node_id: i64, tool: &str, summary: &str, ms: u64, changed: Option<(&str,
             removed,
         }),
         request_preview: None,
+        plugin_page: None,
     })
 }
 
@@ -674,7 +675,10 @@ pub const DEMO_SCENES: &[&str] = &[
     "plan-card-collapse-mid", "plan-card-long", "plan-card-no-steps", "plan-card-pending",
     "plan-card-superseded", "plan-row-done", "plan-row-live", "plan-row-open",
     "plugin-view-empty", "plugin-view-full-form", "plugin-view-full-stage",
-    "plugin-view-offline", "plugin-view-rows", "plugin-view-split",
+    "plugin-view-home-confirm", "plugin-view-home-devices", "plugin-view-home-events",
+    "plugin-view-home-isolated", "plugin-view-home-starting", "plugin-view-offline",
+    "plugin-view-rows", "plugin-view-split", "plugin-view-studio-gallery", "plugin-view-studio-gallery-full",
+    "plugin-view-studio-recipe", "plugin-view-tabs-overflow",
     "prefill-unreported", "prompt-with-mentions", "rail-archive-collapsed", "rail-archive-loading",
     "rail-archive-menu", "rail-archive-open", "rail-archive-session", "rail-archive-undo",
     "rail-groups", "rail-groups-collapsed", "rail-menu-export", "rail-worktree-row", "revert-irreversible-dialog",
@@ -1608,6 +1612,7 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                         approved_by_rule: Some("cargo test".to_owned()),
                         policy_blocked: false,
                         request_preview: None,
+                        plugin_page: None,
                     }),
                 );
             }
@@ -2403,6 +2408,7 @@ fn load_plan_and_ask_demo(name: &str) -> Option<DemoOverride> {
                 approved_by_rule: None,
                 policy_blocked: true,
                 request_preview: None,
+                plugin_page: None,
             });
             let blocked_bash = TurnBlock::Tool(ToolStep {
                 node_id: 12,
@@ -2415,6 +2421,7 @@ fn load_plan_and_ask_demo(name: &str) -> Option<DemoOverride> {
                 approved_by_rule: None,
                 policy_blocked: true,
                 request_preview: None,
+                plugin_page: None,
             });
             let t = mk_turn(
                 1,
@@ -3067,6 +3074,10 @@ mod tests {
 pub(crate) fn plugin_view_demo(app: &mut crate::app::VfWebApp, name: &str) {
     use crate::state::{ConnectionStatus, PluginRegistration};
     use serde_json::json;
+    if name.starts_with("plugin-view-home-") || name.starts_with("plugin-view-studio-") || name == "plugin-view-tabs-overflow" {
+        reference_plugin_demo(app, name);
+        return;
+    }
     let offline = name == "plugin-view-offline";
     let rows = [
         json!({"title":"Matterhorn", "detail":"Landscape study", "hash":DEMO_IMAGES[0].0}),
@@ -3166,4 +3177,101 @@ pub(crate) fn plugin_view_demo(app: &mut crate::app::VfWebApp, name: &str) {
     }
     app.plugin_offline_since_ms = offline.then_some((14 * 60 + 32) * 60_000);
     app.state.connection = if offline { ConnectionStatus::Reconnecting { retry_in_s: 3 } } else { ConnectionStatus::Connected };
+}
+
+fn reference_plugin_demo(app: &mut crate::app::VfWebApp, scene: &str) {
+    use crate::app::plugin_pages::{Confirmation, Invocation};
+    use crate::state::{ConnectionStatus, PluginRegistration};
+    use serde_json::json;
+    use vf_harness_proto::events::ServiceHealthView;
+
+    let section = |children| json!({"sections":[{"kind":"section","children":children}]});
+    let gallery = section(json!([{"kind":"list","source":"$doc.receipts","key":"$item.call_node_id","layout":"tiles",
+        "template":{"kind":"item","title":"{$item.title}","image":"{$item.attachments[0].blob_hash}"}}]));
+    let recipes = section(json!([{"kind":"item","title":"Portrait","subtitle":"Soft shadow and warm film grain",
+        "action":{"kind":"open","target":{"kind":"page","id":"recipe","param":"portrait"}}}]));
+    let recipe = json!({"sections":[{"kind":"section","actions":[
+        {"kind":"button","label":"Delete","action":{"kind":"invoke","tool":"studio.delete_recipe"}},
+        {"kind":"button","label":"Generate","primary":true,"action":{"kind":"compose","text":"Use studio.generate for a portrait"}}
+    ],"children":[
+        {"kind":"field","label":"Name","control":{"kind":"input","value":"$doc.recipes.catalog.value[0].name","on_submit":{"kind":"set_local","key":"name"}}},
+        {"kind":"field","label":"Prompt","control":{"kind":"input","multiline":true,"value":"$doc.recipes.catalog.value[0].prompt","on_submit":{"kind":"set_local","key":"prompt"}}},
+        {"kind":"field","label":"Guidance","control":{"kind":"number","value":"6","min":1,"max":15,"step":0.5,"on_change":{"kind":"set_local","key":"guidance"}}}
+    ]}]});
+    let devices = [
+        json!({"id":"lock.front_door","name":"Front Door","room":"Entrance","readout":"Locked","on":true,"icon":"lock"}),
+        json!({"id":"light.hall","name":"Hall Light","room":"Entrance","readout":"Off","on":false,"icon":"sun"}),
+        json!({"id":"light.floor","name":"Floor Lamp","room":"Living Room","readout":"On","on":true,"icon":"sun"}),
+        json!({"id":"switch.fan","name":"Ceiling Fan","room":"Living Room","readout":"Off","on":false,"icon":"power"}),
+        json!({"id":"light.counter","name":"Counter Lights","room":"Kitchen","readout":"On","on":true,"icon":"sun"}),
+    ];
+    let device_list = section(json!([{"kind":"list","source":"$doc.devices","key":"$item.id","group_by":"$item.room",
+        "template":{"kind":"item","title":"{$item.name}","subtitle":"{$item.readout}","leading":"{$item.icon}",
+            "trailing":{"kind":"toggle","value":"$item.on","on_change":{"kind":"invoke","tool":"ha.set_device"}}}}]));
+    let events = section(json!([{"kind":"list","source":"$doc.events","key":"$item.id","template":{"kind":"item",
+        "title":"{$item.payload.name}","subtitle":"{$item.payload.room}","value":"{$item.payload.readout}","leading":"{$item.payload.icon}"}}]));
+    let lock = json!({"sections":[{"kind":"section","actions":[{"kind":"button","label":"Unlock","primary":true,
+        "action":{"kind":"invoke","tool":"ha.set_device"}}],"children":[{"kind":"item","title":"lock.front_door","value":"Locked"}]}]});
+    let studio_views = [
+        json!({"id":"recipes","title":"Recipes","spec":recipes}),
+        json!({"id":"gallery","title":"Gallery","data":{"receipts":"receipts"},"spec":gallery}),
+        json!({"id":"recipe","title":"{$doc.recipes.catalog.value[0].name}","param":"recipe_id","spec":recipe,"data":{"recipes":"docs.workspace.recipes"}}),
+    ];
+    let home_views = [
+        json!({"id":"devices","title":"Devices","data":{"devices":"state.devices"},"spec":device_list}),
+        json!({"id":"events","title":"Events","data":{"events":"records.events"},"spec":events}),
+        json!({"id":"device","title":"Front Door","param":"entity","spec":lock}),
+    ];
+    for (id, title, specs) in [("image-studio", "Image Studio", studio_views), ("home-assistant", "Home Assistant", home_views)] {
+        app.state.register_plugin_entry(PluginRegistration {
+            plugin_id: id.into(), title: Some(title.into()), content_hash: "fixture".into(),
+            views: specs.into_iter().map(|view| serde_json::from_value(view).expect("reference page fixture")).collect(),
+            ..PluginRegistration::default()
+        });
+    }
+    let images: Vec<_> = DEMO_IMAGES.iter().zip(["Portrait", "Mountain light", "Coastal study", "Quiet interior", "Blue hour"])
+        .enumerate().map(|(i, ((hash, _), title))| json!({"call_node_id":i,"title":title,"attachments":[{"blob_hash":hash}]})).collect();
+    app.state.plugin_view_data.insert("image-studio".into(), json!({"recent_receipts":images,
+        "workspace_docs":{"recipes":{"catalog":{"rev":1,"value":[{"name":"Portrait","prompt":"A studio portrait by a tall window\nSoft shadow, warm film grain"}]}}}}));
+    let rows: Vec<_> = (1..=64).rev().map(|id| json!({"id":id,"payload":devices[id % devices.len()]})).collect();
+    app.state.plugin_view_data.insert("home-assistant".into(), json!({"live_state":{"devices":devices},"recent_records":{"events":rows}}));
+    let mode = |plugin: &str, view: &str, param: Option<&str>| RightStageMode::PluginPanel {
+        plugin_id: plugin.into(), view_id: view.into(), param: param.map(str::to_owned),
+    };
+    let home_scene = scene.starts_with("plugin-view-home-");
+    let (view, param) = match scene {
+        "plugin-view-home-events" => ("events", None),
+        "plugin-view-home-confirm" => ("device", Some("lock.front_door")),
+        "plugin-view-studio-recipe" => ("recipe", Some("portrait")),
+        _ if home_scene => ("devices", None),
+        _ => ("gallery", None),
+    };
+    let plugin = if home_scene { "home-assistant" } else { "image-studio" };
+    app.right_stage = mode(plugin, view, param);
+    app.demo.right_stage = app.right_stage.clone();
+    if scene == "plugin-view-studio-gallery-full" {
+        app.demo.pulse = load_demo("image-generating", app.mode).pulse;
+    }
+    app.state.connection = ConnectionStatus::Connected;
+    if param.is_some() {
+        app.plugin_views.parents.push(mode(plugin, if home_scene { "devices" } else { "recipes" }, None));
+    }
+    app.diff_scroll_y = if scene == "plugin-view-home-events" { 2800.0 } else { 0.0 };
+    app.plugin_views.overflow = scene == "plugin-view-tabs-overflow";
+    let health = match scene {
+        "plugin-view-home-starting" => ServiceHealthView::Starting,
+        "plugin-view-home-isolated" => ServiceHealthView::Quarantined {
+            crash_count: 5, span_s: 21, reason: "service exited".into(), stderr: String::new(),
+        },
+        _ => ServiceHealthView::Running,
+    };
+    app.state.boundary.service_health("home-assistant", health);
+    if scene == "plugin-view-home-confirm" {
+        app.plugin_views.confirmation = Some(Confirmation { call: Invocation {
+            session: "fixture".into(), plugin: plugin.into(), op: "unlock".into(), tool: "ha.set_device".into(),
+            args: json!({"entity_id":"lock.front_door","on":false}), title: "Unlock Front Door?".into(),
+            label: "Unlock".into(), plugin_title: "Home Assistant".into(), action: "s0/a0".into(),
+            instance: format!("{plugin}/{view}/lock.front_door"),
+        }, reason: "lock always asks".into(), confirm_focused: false });
+    }
 }

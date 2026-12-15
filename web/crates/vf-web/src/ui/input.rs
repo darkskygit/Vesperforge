@@ -69,17 +69,32 @@ pub(crate) fn number_field(scene: &mut SceneBuilder, pal: &Palette2026, rect: Re
     track_marker(scene, pal, track, track.x + track.w * fraction, enabled);
 }
 
-pub(crate) fn page_text_field(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, id: &str,
-    text: &str, placeholder: &str, focused: bool, disabled: bool, mono: bool) {
+pub(crate) fn page_text_field(scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer, rect: Rect, id: &str,
+    text: &str, placeholder: &str, focused: bool, disabled: bool, mono: bool, multiline: bool) {
     if focused {
         text_field(scene, pal, rect, false);
-        scene.push_anchor(DomAnchor::ephemeral_input(id, if mono { "plugin-field-mono" } else { "plugin-field" }, rect.inset(7.0, 0.0), placeholder, text));
+        let purpose = match (multiline, mono) {
+            (true, true) => "plugin-field-multiline-mono",
+            (true, false) => "plugin-field-multiline",
+            (false, true) => "plugin-field-mono",
+            (false, false) => "plugin-field",
+        };
+        scene.push_anchor(DomAnchor::ephemeral_input(id, purpose, rect.inset(7.0, if multiline { 6.0 } else { 0.0 }), placeholder, text));
     } else {
         scene.fill_rect(rect, pal.well, R_CHIP);
         scene.stroke_rect(rect, pal.line2, 1.0, R_CHIP, false);
         let tm = if mono { TypeRole::mono_meta() } else { TypeRole::Ui.metrics() };
-        super::label(scene, rect.x + 7.0, rect.y + (rect.h - tm.line_height) * 0.5,
-            if text.is_empty() { placeholder } else { text }, if disabled || text.is_empty() { pal.fg3 } else { pal.fg1 },
-            tm, FontWeight::Regular, (rect.w - 14.0).max(0.0));
+        let label = if text.is_empty() { placeholder } else { text };
+        let w = (rect.w - 14.0).max(1.0);
+        let lines = if multiline {
+            label.lines().flat_map(|line| measure.wrap_lines(line, w, tm.size, mono)).collect::<Vec<_>>()
+        } else { vec![label.to_owned()] };
+        let limit = if multiline { ((rect.h - 12.0) / tm.line_height).max(1.0) as usize } else { 1 };
+        let top = rect.y + if multiline { 6.0 } else { (rect.h - tm.line_height) * 0.5 };
+        for (index, line) in lines.into_iter().take(limit).enumerate() {
+            super::label(scene, rect.x + 7.0, top + index as f32 * tm.line_height,
+                line, if disabled || text.is_empty() { pal.fg3 } else { pal.fg1 },
+                tm, FontWeight::Regular, w);
+        }
     }
 }

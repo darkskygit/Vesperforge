@@ -1,0 +1,384 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use vf_harness_proto::events::{PluginViewPatch, ServiceHealthView};
+
+use super::VfWebApp;
+use crate::{
+    inspector::RightStageMode,
+    state::{ClientIntent, ConnectionStatus, ToastMessage, ToastTone},
+    view_renderer::instance,
+};
+
+const RECEIPT_PAGE: usize = 64;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginRequest {
+    ViewState,
+    Receipts,
+    UiCall,
+}
+
+#[derive(Clone)]
+pub(crate) struct Invocation {
+    pub session: String,
+    pub plugin: String,
+    pub op: String,
+    pub tool: String,
+    pub args: Value,
+    pub title: String,
+    pub label: String,
+    pub plugin_title: String,
+    pub action: String,
+    pub instance: String,
+}
+
+impl Invocation {
+    pub fn intent(&self, confirmed: bool) -> ClientIntent {
+        ClientIntent::PluginUiCall { session_uid: self.session.clone(), plugin_id: self.plugin.clone(),
+            op_id: self.op.clone(), tool: self.tool.clone(), args: self.args.clone(), confirmed }
+    }
+}
+
+pub(crate) struct Confirmation {
+    pub call: Invocation,
+    pub reason: String,
+    pub confirm_focused: bool,
+}
+
+#[derive(Default)]
+struct ReceiptPage {
+    request: Option<String>,
+    more: bool,
+    retry_on_scroll: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct PluginViewStore {
+    loading: BTreeMap<String, (String, PluginViewPatch)>,
+    refreshed: Option<String>,
+    ready: BTreeMap<String, (Value, PluginViewPatch)>,
+    buffered: BTreeMap<String, PluginViewPatch>,
+    pages: BTreeMap<String, ReceiptPage>,
+    scrolls: BTreeMap<String, f32>,
+    last_update: BTreeMap<String, u64>,
+    pub parents: Vec<RightStageMode>,
+    pub full_stage: bool,
+    pub overflow: bool,
+    pub overflow_scroll: f32,
+    pub confirmation: Option<Confirmation>,
+    pub pending: Option<(Invocation, bool)>,
+    pub anchor: Option<(String, f32)>,
+}
+
+impl PluginViewStore {
+    pub(super) fn address_loading(&mut self) {
+        self.loading.clear();
+        self.ready.clear();
+        self.buffered.clear();
+        self.refreshed = None;
+        self.confirmation = None;
+        self.pending = None;
+        self.overflow = false;
+        for page in self.pages.values_mut() { page.request = None; }
+    }
+    pub fn loading(&self, plugin: &str) -> bool { self.loading.contains_key(plugin) }
+
+    pub fn last_update(&self, plugin: &str) -> Option<u64> { self.last_update.get(plugin).copied() }
+
+    pub(super) fn refresh(&mut self) { self.refreshed = None; }
+
+    fn merge_patch(slot: &mut PluginViewPatch, patch: PluginViewPatch) {
+        slot.plugin_id = patch.plugin_id;
+        slot.live_state.extend(patch.live_state);
+        slot.records.extend(patch.records);
+        for (collection, entries) in patch.docs {
+            let newest = slot.docs.entry(collection).or_default();
+            for (name, doc) in entries {
+                if newest.get(&name).is_none_or(|old| old.rev < doc.rev) { newest.insert(name, doc); }
+            }
+        }
+        slot.service_health = patch.service_health.or(slot.service_health.take());
+        slot.receipt_appended.extend(patch.receipt_appended);
+        let excess = slot.receipt_appended.len().saturating_sub(RECEIPT_PAGE);
+        slot.receipt_appended.drain(..excess);
+    }
+}
+
+impl VfWebApp {
+    pub(super) fn save_plugin_scroll(&mut self) {
+        if let RightStageMode::PluginPanel { plugin_id, view_id, param } = &self.right_stage {
+            self.plugin_views.scrolls.insert(instance(plugin_id, view_id, param.as_deref()), self.diff_scroll_y);
+        }
+        self.page_interaction = Default::default();
+        self.plugin_views.anchor = None;
+    }
+
+    pub(super) fn restore_plugin_scroll(&mut self) {
+        if let RightStageMode::PluginPanel { plugin_id, view_id, param } = &self.right_stage {
+            self.diff_scroll_y = self.plugin_views.scrolls.get(&instance(plugin_id, view_id, param.as_deref())).copied().unwrap_or_default();
+        }
+    }
+
+    fn active_plugin(&self) -> Option<&str> {
+        match &self.right_stage {
+            RightStageMode::PluginPanel { plugin_id, .. } => Some(plugin_id),
+            _ => None,
+        }
+    }
+
+    fn plugin_patch_blocked(&self) -> bool {
+        self.page_interaction.edit.is_some()
+            || self.page_interaction.drag.is_some() || self.page_interaction.menu.is_some()
+            || self.plugin_views.overflow || self.plugin_views.confirmation.is_some()
+    }
+
+    pub(super) fn queue_plugin_patch(&mut self, patch: PluginViewPatch) {
+        if !self.state.plugin_enabled(&patch.plugin_id) { return; }
+        if let Some((_, replay)) = self.plugin_views.loading.get_mut(&patch.plugin_id) {
+            PluginViewStore::merge_patch(replay, patch.clone());
+        }
+        if let Some((_, replay)) = self.plugin_views.ready.get_mut(&patch.plugin_id) {
+            PluginViewStore::merge_patch(replay, patch.clone());
+        }
+        if patch.service_health == Some(ServiceHealthView::Running) || !patch.live_state.is_empty() || !patch.records.is_empty() {
+            self.plugin_views.last_update.insert(patch.plugin_id.clone(), self.local_clock_ms);
+        }
+        if self.active_plugin() == Some(patch.plugin_id.as_str()) {
+            PluginViewStore::merge_patch(self.plugin_views.buffered.entry(patch.plugin_id.clone()).or_default(), patch);
+        } else {
+            self.state.apply_plugin_view_patch(patch);
+        }
+    }
+
+    pub(super) fn prepare_plugin_frame(&mut self) {
+        let enabled: BTreeSet<_> = self.state.plugin_pages().map(|(plugin, _)| plugin.plugin_id.clone()).collect();
+        self.state.plugin_view_data.retain(|id, _| enabled.contains(id));
+        self.plugin_views.loading.retain(|id, _| enabled.contains(id));
+        self.plugin_views.ready.retain(|id, _| enabled.contains(id));
+        self.plugin_views.buffered.retain(|id, _| enabled.contains(id));
+        self.plugin_views.pages.retain(|id, _| enabled.contains(id));
+        if self.plugin_views.confirmation.as_ref().is_some_and(|c| !enabled.contains(&c.call.plugin)) {
+            self.plugin_views.confirmation = None;
+        }
+        if self.plugin_views.pending.as_ref().is_some_and(|(call, _)| !enabled.contains(&call.plugin)) {
+            self.plugin_views.pending = None;
+        }
+        if let RightStageMode::PluginPanel { plugin_id, view_id, .. } = &self.right_stage
+            && !self.state.plugin_pages().any(|(p, view)| &p.plugin_id == plugin_id && &view.id == view_id)
+        {
+            self.save_plugin_scroll();
+            self.right_stage = RightStageMode::Details;
+            self.plugin_views.full_stage = false;
+            self.diff_scroll_y = 0.0;
+            self.plugin_views.parents.clear();
+            self.motion_cause = vf_gpui::motion::MotionCause::Epistemic;
+        }
+        if !self.plugin_patch_blocked() {
+            let ready = std::mem::take(&mut self.plugin_views.ready);
+            let buffered = std::mem::take(&mut self.plugin_views.buffered);
+            if self.active_plugin().is_some_and(|id| buffered.contains_key(id) || ready.contains_key(id)) {
+                self.plugin_views.anchor = self.page_frame.first_visible.clone();
+            }
+            for (_, patch) in buffered { self.state.apply_plugin_view_patch(patch); }
+            for (id, (payload, replay)) in ready { self.apply_plugin_view_state(id, payload, replay); }
+        }
+        let active = self.active_plugin().map(str::to_owned);
+        if self.address_loading || self.state.connection != ConnectionStatus::Connected || active.is_none() {
+            self.plugin_views.refreshed = None;
+            return;
+        }
+        let id = active.unwrap();
+        if self.plugin_views.refreshed.as_ref() == Some(&id) { return; }
+        self.plugin_views.refreshed = Some(id.clone());
+        let Some(session) = self.state.session.as_ref().map(|s| s.uid.clone()) else { return; };
+        if self.plugin_views.loading(&id) || self.plugin_views.ready.contains_key(&id) { return; }
+        let request = self.state.next_op_id();
+        self.plugin_views.loading.insert(id.clone(), (request.clone(), Default::default()));
+        self.frame_intents.push(ClientIntent::PluginViewState { session_uid: session, plugin_id: id, request });
+    }
+
+    pub(super) fn finish_plugin_frame(&mut self) {
+        self.plugin_views.anchor = None;
+        if !self.page_frame.receipts { return; }
+        let Some(plugin) = self.active_plugin().map(str::to_owned) else { return; };
+        let Some(session) = self.state.session.as_ref().map(|s| s.uid.clone()) else { return; };
+        let Some(page) = self.plugin_views.pages.get_mut(&plugin) else { return; };
+        if self.right_stage_metrics.max_scroll_y - self.diff_scroll_y > 120.0 {
+            page.retry_on_scroll = false;
+            return;
+        }
+        if !page.more || page.request.is_some() || page.retry_on_scroll { return; }
+        let Some(last) = self.state.plugin_view_data[&plugin]["recent_receipts"].as_array().and_then(|rows| rows.last()) else { return; };
+        let (Some(ms), Some(node)) = (last["created_ms"].as_i64(), last["call_node_id"].as_i64()) else { return; };
+        let request = self.state.next_op_id();
+        page.request = Some(request.clone());
+        self.frame_intents.push(ClientIntent::PluginReceipts { session_uid: session, plugin_id: plugin,
+            request, before_ms: ms.to_string(), before_node_id: node.to_string() });
+    }
+
+    pub(super) fn plugin_reply(&mut self, kind: PluginRequest, plugin: String, request: String, status: u16, payload: Value, intents: &mut Vec<ClientIntent>) {
+        if !self.state.plugin_enabled(&plugin) { return; }
+        match kind {
+            PluginRequest::ViewState => {
+                if self.plugin_views.loading.get(&plugin).is_none_or(|(id, _)| id != &request) { return; }
+                let (_, replay) = self.plugin_views.loading.remove(&plugin).unwrap();
+                if status != 200 || payload["plugin_id"].as_str() != Some(&plugin) { return; }
+                self.plugin_views.ready.insert(plugin, (payload, replay));
+            }
+            PluginRequest::Receipts => {
+                let Some(page) = self.plugin_views.pages.get_mut(&plugin) else { return; };
+                if page.request.as_deref() != Some(&request) { return; }
+                page.request = None;
+                if status != 200 {
+                    page.retry_on_scroll = true;
+                    return;
+                }
+                page.more = payload.as_array().is_some_and(|rows| rows.len() == RECEIPT_PAGE);
+                if status == 200 && let Some(data) = self.state.plugin_view_data.get_mut(&plugin) {
+                    merge_receipts(&mut data["recent_receipts"], payload);
+                }
+            }
+            PluginRequest::UiCall => {
+                if self.plugin_views.pending.as_ref().is_none_or(|(call, _)| call.op != request) { return; }
+                let (call, confirmed) = self.plugin_views.pending.take().unwrap();
+                if status == 409 && !confirmed && payload["code"] == "confirm_required"
+                    && let Some(reason) = payload["reason"].as_str()
+                {
+                    self.close_transient_overlays();
+                    self.plugin_views.confirmation = Some(Confirmation { call, reason: reason.into(), confirm_focused: false });
+                    intents.push(ClientIntent::BlurComposer);
+                } else if status != 200 || payload["is_error"] == true {
+                    self.state.toast = Some(ToastMessage { text: "Plugin action failed".into(), tone: ToastTone::Danger });
+                }
+            }
+        }
+        self.needs_rerender = true;
+    }
+
+    fn apply_plugin_view_state(&mut self, plugin: String, mut payload: Value, replay: PluginViewPatch) {
+        let data = self.state.plugin_view_data.entry(plugin.clone()).or_insert_with(|| json!({}));
+        let saved = std::mem::take(&mut data["recent_receipts"]);
+        let fresh = payload["recent_receipts"].as_array().is_some_and(|rows| rows.len() == RECEIPT_PAGE);
+        let page = self.plugin_views.pages.entry(plugin.clone()).or_default();
+        if saved.as_array().is_none_or(|rows| rows.len() < RECEIPT_PAGE) { page.more = fresh; }
+        merge_receipts(&mut payload["recent_receipts"], saved);
+        if let Ok(health) = serde_json::from_value::<ServiceHealthView>(payload["service_health"].clone()) {
+            self.state.boundary.service_health(&plugin, health);
+        }
+        *data = payload;
+        self.plugin_views.last_update.insert(plugin, self.local_clock_ms);
+        self.state.apply_plugin_view_patch(replay);
+    }
+
+    pub(super) fn confirm_plugin_call(&mut self, intents: &mut Vec<ClientIntent>) {
+        let Some(confirmation) = self.plugin_views.confirmation.take() else { return; };
+        let call = confirmation.call;
+        if self.state.plugin_enabled(&call.plugin) && self.state.connection == ConnectionStatus::Connected {
+            intents.push(call.intent(true));
+            self.plugin_views.pending = Some((call, true));
+        }
+    }
+}
+
+fn merge_receipts(current: &mut Value, incoming: Value) {
+    let mut receipts = BTreeMap::new();
+    for receipt in incoming.as_array().into_iter().flatten().chain(current.as_array().into_iter().flatten()) {
+        if let (Some(ms), Some(node)) = (receipt["created_ms"].as_i64(), receipt["call_node_id"].as_i64()) {
+            receipts.insert((ms, node), receipt.clone());
+        }
+    }
+    *current = Value::Array(receipts.into_values().rev().collect());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::PluginRegistration;
+
+    #[test]
+    fn isolated_page_retains_its_reset_and_disable_returns_to_details() {
+        let mut app = VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        let mut registration = PluginRegistration { plugin_id: "home".into(), content_hash: "test".into(), ..Default::default() };
+        registration.views.push(serde_json::from_value(json!({"id":"devices","title":"Devices","spec":{"sections":[
+            {"kind":"section","children":[{"kind":"item","title":"Lamp"}]}
+        ]}})).unwrap());
+        app.state.register_plugin_entry(registration.clone());
+        app.right_stage = RightStageMode::PluginPanel { plugin_id: "home".into(), view_id: "devices".into(), param: None };
+        app.state.apply_plugin_view_patch(PluginViewPatch { plugin_id: "home".into(), service_health: Some(ServiceHealthView::Quarantined {
+            crash_count: 5, span_s: 20, reason: "crashed".into(), stderr: String::new(),
+        }), ..Default::default() });
+        let frame = app.render_frame(1440.0, 900.0, 2.0);
+        assert!(frame.scene.hit_regions.iter().any(|region| region.action == "ring0:retry_plugin"));
+        registration.disabled = true;
+        app.state.register_plugin_entry(registration);
+        app.render_frame(1440.0, 900.0, 2.0);
+        assert_eq!(app.right_stage, RightStageMode::Details);
+    }
+
+    #[test]
+    fn plugin_full_stage_and_changes_maximum_are_independent() {
+        let mut app = VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        let plugin = RightStageMode::PluginPanel { plugin_id: "home".into(), view_id: "devices".into(), param: None };
+        let mut intents = Vec::new();
+        app.right_stage = RightStageMode::Changes;
+        app.handle_hit_action("inspector:maximize", "", &mut intents);
+        assert!(app.inspector_maximized && !app.plugin_views.full_stage);
+        app.right_stage = plugin.clone();
+        app.handle_hit_action("inspector:maximize", "", &mut intents);
+        assert!(app.inspector_maximized && app.plugin_views.full_stage);
+        assert!(app.close_escape_layer());
+        assert_eq!(app.right_stage, plugin);
+        assert!(app.inspector_maximized && !app.plugin_views.full_stage);
+        assert!(app.close_escape_layer());
+        assert_eq!(app.right_stage, RightStageMode::Closed);
+        assert!(app.inspector_maximized);
+    }
+
+    #[test]
+    fn tab_focus_keeps_plugin_patches_live() {
+        let mut app = VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        let mut registration = PluginRegistration { plugin_id: "home".into(), content_hash: "test".into(), ..Default::default() };
+        registration.views.push(serde_json::from_value(json!({"id":"devices","title":"Devices","spec":{"sections":[
+            {"kind":"section","children":[{"kind":"field","label":"Brightness","control":{
+                "kind":"number","value":"$doc.lamp","on_change":{"kind":"set_local","key":"lamp"}
+            }}]}
+        ]},"data":{"lamp":"state.lamp"}})).unwrap());
+        app.state.register_plugin_entry(registration);
+        app.right_stage = RightStageMode::PluginPanel { plugin_id: "home".into(), view_id: "devices".into(), param: None };
+        app.render_frame(1440.0, 900.0, 2.0);
+        app.dispatch_ui_event(crate::app::UiEvent::KeyDown {
+            key: "Tab".into(), shift: false, ctrl: false, alt: false, mod_primary: false, repeat: false,
+        });
+        assert!(app.page_interaction.focus.is_some() && app.page_interaction.edit.is_none());
+        app.queue_plugin_patch(PluginViewPatch { plugin_id: "home".into(), live_state: BTreeMap::from([("lamp".into(), json!(50))]),
+            ..Default::default() });
+        app.prepare_plugin_frame();
+        assert_eq!(app.state.plugin_view_data["home"]["live_state"]["lamp"], 50);
+        app.dispatch_ui_event(crate::app::UiEvent::ComposerFocus { focused: true });
+        assert!(app.page_interaction.focus.is_none());
+    }
+
+    #[test]
+    fn patches_wait_for_a_control_menu_and_keep_its_scroll_anchor() {
+        let mut app = VfWebApp::new(vf_gpui::theme::ThemeMode::Light, false);
+        let mut registration = PluginRegistration { plugin_id: "home".into(), content_hash: "test".into(), ..Default::default() };
+        registration.views.push(serde_json::from_value(json!({"id":"events","title":"Events","spec":{"sections":[
+            {"kind":"section","children":[{"kind":"item","title":"Event"}]}
+        ]}})).unwrap());
+        app.state.register_plugin_entry(registration);
+        app.right_stage = RightStageMode::PluginPanel { plugin_id: "home".into(), view_id: "events".into(), param: None };
+        app.page_interaction.menu = Some("menu".into());
+        app.page_frame.first_visible = Some(("s0/0/key:17".into(), 132.0));
+        app.queue_plugin_patch(PluginViewPatch { plugin_id: "home".into(), live_state: BTreeMap::from([("lamp".into(), json!(true))]),
+            ..Default::default() });
+        app.prepare_plugin_frame();
+        assert!(!app.state.plugin_view_data.contains_key("home"));
+        app.page_interaction.menu = None;
+        app.prepare_plugin_frame();
+        assert_eq!(app.state.plugin_view_data["home"]["live_state"]["lamp"], true);
+        assert_eq!(app.plugin_views.anchor, Some(("s0/0/key:17".into(), 132.0)));
+    }
+}

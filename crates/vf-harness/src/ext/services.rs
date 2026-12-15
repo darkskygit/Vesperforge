@@ -150,7 +150,8 @@ impl fmt::Display for ServiceExitReason {
 impl ServiceHealth {
     pub fn view(&self) -> ServiceHealthView {
         match self {
-            Self::Starting | Self::Stopped => ServiceHealthView::Stopped,
+            Self::Starting => ServiceHealthView::Starting,
+            Self::Stopped => ServiceHealthView::Stopped,
             Self::Running { .. } => ServiceHealthView::Running,
             Self::Backoff { crash_count, reason, stderr, .. } =>
                 ServiceHealthView::Restarting { crash_count: *crash_count, reason: reason.to_string(), stderr: stderr.clone() },
@@ -271,6 +272,7 @@ impl Service {
         let (ready, receiver) = watch::channel(None);
         let active = Active { stop: self.retired.child_token(), ready: receiver };
         *current = Some(active.clone());
+        self.set_health(ServiceHealth::Starting);
         let service = self.clone();
         let stop = active.stop.clone();
         self.tasks.spawn(async move {
@@ -317,7 +319,6 @@ impl Service {
         let mut crashes = VecDeque::new();
         let mut retry = 0;
         loop {
-            if crashes.is_empty() { self.set_health(ServiceHealth::Starting); }
             let mut reset = false;
             let result = self.run(closed, stop, &ready, &mut reset).await;
             ready.send_replace(None);

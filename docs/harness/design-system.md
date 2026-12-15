@@ -252,6 +252,28 @@ The left and right panels resize the stage in one frame on wide viewports. Narro
 
 ### 6.2 Plugin pages
 
+The Right Stage groups extra top level plugin pages in an overflow menu. The header shows
+up to two plugin tabs. The active page takes the second slot when it is outside the first
+two. Tab tooltips name the plugin. The header shortens titles to 64 px, reduces the number
+of visible plugin tabs and then moves them all into the menu as space runs out.
+
+Maximizing a plugin page fills the stage between the top bar and the Command Deck, keeping
+the Pulse Bar visible. It takes effect in one frame. Escape restores the split view and
+then closes it. Pages with tiles fill the available width and their form controls use at most
+680 px. Other pages use a centered column up to 680 px. On narrow screens Compose closes
+the drawer before focusing the draft.
+
+The 28 px service notice shows startup, lost updates, restarts or isolation. During isolation
+the notice offers Reset. Offline and unavailable services disable tool controls. Live patches
+wait while the user edits, drags or uses a menu. Keyed rows retain their scroll position when
+updates apply. Receipt lists load older results within 120 px of the bottom. Record lists
+show `Showing the latest 64` when they reach the display limit.
+
+A confirmed action opens a centered dialog with the action and its target as the title.
+For controls without a button label, the title starts with `Change` and the action is `Confirm`.
+The dialog includes the plugin name and the host reason. Cancel has initial focus and Escape
+also dismisses the dialog. The reversed button and `Mod+Enter` submit the original arguments.
+
 Plugins declare pages in the `page` slot. Each page renders in the Right Stage and has one scroll container. A 28 px offline notice sits below the page header in a recessed surface and stays fixed while the content scrolls. A canvas page uses a sandboxed HTML entry under `surfaces/`.
 
 ## 7. Primitive specifications

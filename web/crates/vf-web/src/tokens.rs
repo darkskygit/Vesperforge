@@ -367,14 +367,14 @@ pub fn format_relative_time(updated_ms: i64, now_ms: u64) -> String {
         const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
         DAYS[wday].to_owned()
     } else {
-        let days = updated_ms.div_euclid(86_400_000);
-        let (month, day) = month_day_from_unix_days(days);
-        const MONTHS: [&str; 12] = [
-            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-        ];
-        let m_str = MONTHS.get(month.saturating_sub(1) as usize).copied().unwrap_or("Jan");
-        format!("{m_str} {day}")
+        format_month_day(updated_ms as u64)
     }
+}
+
+pub(crate) fn format_month_day(ms: u64) -> String {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let (month, day) = month_day_from_unix_days((ms / 86_400_000) as i64);
+    format!("{} {day}", MONTHS[(month - 1) as usize])
 }
 
 fn month_day_from_unix_days(z: i64) -> (u32, u32) {

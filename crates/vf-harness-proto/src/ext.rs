@@ -279,6 +279,8 @@ pub enum PluginTool {
         class: PluginToolClass,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         costly: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        confirm: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         confirm_domains: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -294,6 +296,7 @@ impl PluginTool {
     pub fn confirm_domains(&self) -> &[String] { self.parts().2 }
 
     pub fn costly(&self) -> bool { matches!(self, Self::Classified { costly: true, .. }) }
+    pub fn confirm(&self) -> bool { matches!(self, Self::Classified { confirm: true, .. }) }
 
     pub fn presentation(&self) -> (Option<&str>, Option<&Value>) {
         match self {

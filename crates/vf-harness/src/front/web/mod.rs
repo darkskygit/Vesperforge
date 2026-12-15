@@ -30,7 +30,7 @@ use vf_harness_proto::rollback::{
 };
 use vf_harness_proto::review::{ReviewFindingUpdate, ReviewRequest};
 use vf_harness_proto::search::SearchQuery;
-use vf_harness_proto::tree::{SessionAddr, TreeNavigatePlacement, TreeNavigateRequest};
+use vf_harness_proto::tree::{ReceiptQuery, SessionAddr, TreeNavigatePlacement, TreeNavigateRequest};
 use vf_harness_proto::workspace::{
     ApplyPatchRequest, ApplyPatchResult, RevertDiffRequest, UndoRevertRequest,
 };
@@ -446,6 +446,7 @@ fn router_with_assets(
         .route("/v1/sessions/{session}/files", get(session_files))
         .route("/v1/sessions/{session}/skills", get(session_skills))
         .route("/v1/sessions/{session}/plugins/{plugin}/view-state", get(plugin_view_state))
+        .route("/v1/sessions/{session}/plugins/{plugin}/receipts", get(plugin_view_receipts))
         .route("/v1/sessions/{session}/plugins/{plugin}/ui-call", post(plugin_ui_call))
         .route(
             "/v1/sessions/{session}/approvals/{id}",
@@ -753,6 +754,15 @@ async fn plugin_ui_call(State(state): State<AppState>, Path((session, plugin)): 
             Some("backend_task_requires_run") => StatusCode::UNPROCESSABLE_ENTITY,
             _ => StatusCode::OK,
         }, Json(reply)).into_response(),
+        Err(err) => error(err),
+    }
+}
+
+async fn plugin_view_receipts(State(state): State<AppState>, Path((session, plugin)): Path<(String, String)>,
+    Query(query): Query<ReceiptQuery>,
+) -> Response {
+    match state.kernel.plugin_view_receipts(&session, &plugin, query).await {
+        Ok(receipts) => ([(header::CACHE_CONTROL, "no-store")], Json(receipts)).into_response(),
         Err(err) => error(err),
     }
 }

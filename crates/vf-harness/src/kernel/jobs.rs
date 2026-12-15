@@ -2038,7 +2038,7 @@ impl SessionKernel {
         let original = tree::node(tx, &addr.session, call)?;
         let tool = super::model::meta_str(&original, "tool");
         let status = if out.is_error { ExecStatus::Failed } else { ExecStatus::Done };
-        let meta = json!({"tool": tool, "is_error": out.is_error, "status": status.as_str()});
+        let meta = json!({"tool": tool, "is_error": out.is_error, "status": status.as_str(), "plugin_id": plugin});
         let result = tree::insert_node(tx, session, tree::NewNode {
             parent: branch.head, gen_id: None, kind: NodeKind::ToolResult, call_node_id: Some(call),
             call_id: original.call_id.as_deref(), body: &out.content, meta: Some(meta),

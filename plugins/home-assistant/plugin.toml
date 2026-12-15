@@ -1,0 +1,60 @@
+id = "home-assistant"
+title = "Home Assistant"
+version = "1.0.0"
+description = "A self contained reference home with room state and an event log."
+entry = "service.js"
+
+[capabilities]
+slots = ["page"]
+state = true
+tools = [
+  { name = "ha.set_device", class = "actuate", confirm_domains = ["lock"], description = "Set a reference device on or off. For a lock, on means locked.", parameters = { type = "object", properties = { entity_id = { type = "string" }, on = { type = "boolean" } }, required = ["entity_id", "on"] } },
+]
+
+[capabilities.records]
+streams = ["events"]
+max_mb = 2
+retention_days = 7
+
+[service]
+autostart = false
+
+[[view]]
+id = "devices"
+title = "Devices"
+kind = "spec"
+data = { devices = "state.devices" }
+
+[[view.spec.sections]]
+kind = "section"
+children = [
+  { kind = "list", source = '$doc.devices', layout = "rows", key = '$item.id', group_by = '$item.room', empty = "No devices connected", template = { kind = "item", title = '{$item.name}', subtitle = '{$item.readout}', leading = '{$item.icon}', action = { kind = "open", target = { kind = "page", id = "device", param = '{$item.id}' } }, trailing = { kind = "toggle", value = '$item.on', on_change = { kind = "invoke", tool = "ha.set_device", args = 'object("entity_id", $item.id, "on", $local.value)' } } } },
+]
+
+[[view]]
+id = "events"
+title = "Events"
+kind = "spec"
+data = { events = "records.events" }
+
+[[view.spec.sections]]
+kind = "section"
+children = [
+  { kind = "list", source = '$doc.events', layout = "rows", key = '$item.id', empty = "No events", template = { kind = "item", title = '{$item.payload.name}', subtitle = '{$item.payload.room}', value = '{$item.payload.readout}', leading = '{$item.payload.icon}' } },
+]
+
+[[view]]
+id = "device"
+title = '{filter($doc.devices, $item.id == $doc.entity)[0].name}'
+kind = "spec"
+param = "entity"
+data = { devices = "state.devices" }
+
+[[view.spec.sections]]
+kind = "section"
+actions = [
+  { kind = "button", label = '{filter($doc.devices, $item.id == $doc.entity)[0].verb}', primary = true, action = { kind = "invoke", tool = "ha.set_device", args = 'object("entity_id", $doc.entity, "on", !filter($doc.devices, $item.id == $doc.entity)[0].on)' } },
+]
+children = [
+  { kind = "item", title = '{$doc.entity}', value = '{filter($doc.devices, $item.id == $doc.entity)[0].readout}' },
+]

@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { constants as fsConstants } from "node:fs";
-import { mkdir, mkdtemp, open as openFile, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, open as openFile, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -187,6 +187,26 @@ function modelServer(state) {
         res.end(JSON.stringify({ status: "estimated", input_tokens: 1200, reusable_tokens: 900 }));
         return;
       }
+      if (req.method === "POST" && req.url === "/vf/v1/image-jobs") {
+        let body = "";
+        for await (const part of req) body += part;
+        const request = JSON.parse(body);
+        assert.equal(request.cfg, 9);
+        assert.equal(request.prompt, "Reference portrait");
+        res.writeHead(202, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: "reference", status: "queued" }));
+        return;
+      }
+      if (req.method === "GET" && req.url === "/vf/v1/image-jobs/reference") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: "reference", status: "completed", asset_id: "reference", result: { elapsed_ms: 320 } }));
+        return;
+      }
+      if (req.method === "GET" && req.url === "/vf/v1/assets/reference") {
+        res.writeHead(200, { "content-type": "image/png" });
+        res.end(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGPI81D7DwAD4AHcKdCQfQAAAABJRU5ErkJggg==", "base64"));
+        return;
+      }
       if (req.method !== "POST" || req.url !== "/v1/chat/completions") {
         throw new Error("no mock route");
       }
@@ -254,7 +274,10 @@ function modelServer(state) {
         { text: "Decision received." },
       ] : null;
       // Scripted turns: each step streams optional reasoning and text, then one call or the end.
-      const script = reviewing ? state.reviewScript : teamScript || fixtures || (lastUser.includes("DETAIL_RUN") ? [
+      const script = reviewing ? state.reviewScript : teamScript || fixtures || (lastUser.includes("Use studio.generate") ? [
+        { call: ["studio.generate", { prompt: "Reference portrait", guidance: 9 }] },
+        { text: "The reference image is ready." },
+      ] : lastUser.includes("DETAIL_RUN") ? [
         { think: Array.from({ length: 80 }, (_, i) => `Thought line ${i + 1}.`).join("\n"),
           call: ["bash", { command: "i=1; while [ \"$i\" -le 200 ]; do printf 'check line %03d\\n' \"$i\"; i=$((i+1)); done; exit 3" }] },
         { call: ["write", { path: "detail-notes.txt", content: "status: checked\noutput: reviewed\n" }] },
@@ -2471,6 +2494,128 @@ async function main() {
       "read-only member has no tree actions after double Escape and Mod+Shift+T");
     check(await evaluate(`!performance.getEntriesByType("resource").some(e =>
       new URL(e.name).pathname.split("/").includes("tree"))`), "read-only member issued zero tree requests");
+
+    const pluginWorkspace = join(tmp, "reference-plugins");
+    const installed = join(pluginWorkspace, ".vf", "plugins");
+    await mkdir(installed, { recursive: true });
+    for (const id of ["image-studio", "home-assistant"]) {
+      await cp(new URL(`../plugins/${id}`, import.meta.url), join(installed, id), { recursive: true });
+    }
+    const pluginSession = await api("/v1/sessions", { cwd: pluginWorkspace });
+    const pluginBranch = `/v1/sessions/${pluginSession.session}/branches/main`;
+    const pluginPath = id => `/v1/sessions/${pluginSession.session}/plugins/${id}`;
+    const pluginTab = async (page) => {
+      if (!await hit("view:page", page)) await click("view:overflow");
+      await click("view:page", page);
+    };
+    for (const id of ["image-studio", "home-assistant"]) {
+      const snapshot = await api(pluginBranch);
+      const entry = snapshot.plugins.find(entry => entry.plugin_id === id);
+      assert(entry?.needs_trust, `Missing reference plugin ${id}`);
+      await api("/v1/commands", { type: "action", addr: pluginSession, instance: "host", op: `trust-${id}`,
+        view_revision: snapshot.view_revision, action_id: "trust_plugin", input: { plugin_id: id, content_hash: entry.content_hash } });
+    }
+    await open(pluginSession);
+    await click("topbar:cmdk");
+    await cdp.send("Input.insertText", { text: "Recipes" });
+    await click("view:page", "image-studio/recipes");
+    const portrait = 's0/0/key:"portrait"';
+    await click("view:button", portrait);
+    await until("dynamic recipe title", () => hasText("Portrait"));
+    await click("inspector:maximize");
+    check(Boolean(await hit("composer:send")) || !(await evaluate("vfObserved.frame.composer_disabled")),
+      "full stage keeps the Command Deck available");
+    await shot("studio-recipe-full");
+    await key("Escape", "Escape", 27);
+    await click("view:slide", "s0/2");
+    const recipe = async () => (await api(`${pluginPath("image-studio")}/view-state`)).workspace_docs.recipes.catalog;
+    const edited = await until("recipe revision advanced after dragging guidance", async () => {
+      const doc = await recipe();
+      return doc.rev > 1 && doc.value[0].guidance !== 6 ? doc : null;
+    });
+    await click("view:edit", "s0/1");
+    check(await evaluate(`document.activeElement?.id === "vf-ephemeral-textarea" && document.activeElement.value.includes("\\n")`),
+      "a multiline recipe prompt uses the native textarea");
+    const nUi = () => evaluate(`performance.getEntriesByType("resource").filter(entry => entry.name.endsWith("/ui-call")).length`);
+    const beforeBlur = await nUi();
+    await evaluate("document.activeElement.blur(); true");
+    await waitFrames();
+    check(await nUi() === beforeBlur && (await recipe()).rev === edited.rev, "unchanged recipe blur makes no request");
+    await click("view:button", "s0/a0");
+    await until("delete confirmation", () => hasText("Delete Portrait?"));
+    check(await hasText("this action cannot be undone") && (await recipe()).rev === edited.rev,
+      "delete confirmation holds the recipe revision and displays the host reason");
+    await key("Escape", "Escape", 27);
+    check(!await hit("view:confirm") && (await recipe()).rev === edited.rev, "Escape cancels without applying the edit");
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: false });
+    await click("view:button", "s0/a1");
+    check(await evaluate(`!vfObserved.frame.composer_disabled && document.activeElement?.id === "vf-composer" &&
+      document.activeElement.value.includes("Use studio.generate")`), "390px Generate closes the drawer and focuses the composed prompt");
+    await click("composer:send");
+    const imageReceipts = `${pluginPath("image-studio")}/receipts`;
+    const generated = await until("reference image is committed", async () => {
+      const rows = await api(`${imageReceipts}?limit=64`);
+      return rows.length ? rows : null;
+    });
+    await waitIdle(pluginSession, "reference image run ends");
+    check(generated.length === 1 && generated[0].attachments.length === 1, "the reference worker returns a backend image receipt");
+    const { stdout: oldestReceipt } = await execFile("python3", ["-c", `
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    session, ts, summary = db.execute("SELECT session_id, created_ms, summary_json FROM plugin_receipt_index WHERE call_node_id=?", (sys.argv[2],)).fetchone()
+    for _ in range(69):
+        node = db.execute("INSERT INTO node(session_id, kind, created_ms) VALUES (?, 'tool_call', ?)", (session, ts - 1)).lastrowid
+        db.execute("INSERT INTO plugin_receipt_index VALUES (?, 'image-studio', 'studio.generate', ?, 'main', 'done', ?, ?)", (node, session, ts - 1, summary))
+    print(db.execute("SELECT min(call_node_id) FROM plugin_receipt_index WHERE session_id=? AND created_ms<?", (session, ts)).fetchone()[0])
+`, join(tmp, "data", "harness.sqlite"), String(generated[0].call_node_id)]);
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
+    await click("topbar:details");
+    await click("view:overflow");
+    await shot("plugin-tabs-overflow");
+    await pluginTab("image-studio/gallery");
+    await click("view:image", generated[0].attachments[0].blob_hash);
+    check(Boolean(await hit("viewer:close")), "a gallery tile opens a large image preview");
+    await key("Escape", "Escape", 27);
+    await until("gallery lightbox closed", async () => !(await hit("viewer:close")) && !(await hit("viewer:closing")));
+    await shot("studio-gallery-split");
+    await click("inspector:maximize");
+    await until("gallery full stage", async () => (await hit("inspector:bg"))?.rect.w > 1000);
+    await shot("studio-gallery-full");
+    const wheelPlugin = async () => {
+      const [x, y] = center(await hit("inspector:bg"));
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: 0, deltaY: 18000 });
+      await waitFrames();
+    };
+    await wheelPlugin();
+    await until("gallery requested the next cursor", () => evaluate(`performance.getEntriesByType("resource").some(entry =>
+      entry.name.includes("/plugins/image-studio/receipts?before_ms=") && entry.responseStatus === 200)`));
+    await wheelPlugin();
+    await until("oldest gallery tile is visible", () => hasText(`Image ${oldestReceipt.trim()}`));
+    check(true, "the gallery appends all 6 remaining images");
+    await key("Escape", "Escape", 27);
+    await until("gallery split restored", async () => (await hit("inspector:bg"))?.rect.w < 600);
+    await pluginTab("image-studio/recipes");
+    await click("view:button", portrait);
+    await click("view:button", "s0/a0");
+    await click("view:confirm");
+    await until("confirmed recipe deletion", async () => !(await recipe()).value.some(entry => entry.id === "portrait"));
+    await pluginTab("home-assistant/devices");
+    await until("room list", () => hasText("Front Door"));
+    await shot("home-devices");
+    await click("view:button", 's0/0/key:"lock.front_door"');
+    await click("view:button", "s0/a0");
+    await until("lock confirmation", () => hasText("Unlock Front Door?"));
+    check(await hasText("lock always asks") && await hasText("Locked"), "lock confirmation keeps the device state and names its policy");
+    await shot("home-lock-confirmation");
+    await key("Enter", "Enter", 13, mac ? 4 : 2);
+    await until("lock state arrived", () => hasText("Unlocked"));
+    await pluginTab("home-assistant/events");
+    const home = await api(`${pluginPath("home-assistant")}/view-state`);
+    check(home.recent_records.events.length === 64, "Home Assistant exposes the latest 64 events");
+    await wheelPlugin();
+    await until("event list limit message", () => hasText("Showing the latest 64"));
+    await shot("home-latest-events");
+    check(await evaluate("document.querySelectorAll('iframe').length === 0"), "reference plugins use zero iframes");
 
     check(state.consoleErrors.length === 0, `console.error ${state.consoleErrors.length}: ${JSON.stringify(state.consoleErrors.slice(0, 5))}`);
     check(state.pageErrors.length === 0, `pageerror ${state.pageErrors.length}: ${JSON.stringify(state.pageErrors.slice(0, 5))}`);

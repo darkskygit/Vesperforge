@@ -847,6 +847,7 @@ const SERVICE_STDERR_LINES: usize = 12;
 
 fn service_labels(health: &ServiceHealthView) -> (String, Option<String>) {
     match health {
+        ServiceHealthView::Starting => ("starting service".into(), None),
         ServiceHealthView::Running => ("service running".into(), None),
         ServiceHealthView::Stopped => ("on demand".into(), None),
         ServiceHealthView::Restarting { crash_count, reason, .. } => (

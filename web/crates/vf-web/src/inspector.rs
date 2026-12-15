@@ -188,7 +188,7 @@ pub(crate) fn render_right_stage(
     block_hits(scene, rect, "inspector:bg");
 
     // Draggable left edge handle (desktop docked mode only)
-    if !diff_state.narrow {
+    if !diff_state.narrow && !(maximized && matches!(mode, RightStageMode::PluginPanel { .. })) {
         let edge_rect = Rect::new(rect.x - 3.0, rect.y, 6.0, rect.h);
         scene.push_hit(HitRegion {
             id: "inspector:divider".to_owned(),
@@ -279,49 +279,89 @@ pub(crate) fn render_right_stage(
         }
     }
 
-    render_tabs(
-        scene,
-        pal,
-        measurer,
-        mode,
-        head,
-        lx,
-        rx,
-        changes.len(),
-        team.len(),
-        diff_state.has_team || !team.is_empty(),
-    );
-    let body = Rect::new(rect.x, head.bottom(), rect.w, (rect.bottom() - head.bottom()).max(0.0));
+    use crate::ui::tabs::{self, PageTab};
+    let mut pages = Vec::new();
+    let mut active = None;
     if let Some(app) = diff_state.plugin_app {
-        let mut pages = app.state.plugin_pages();
-        let active = if let RightStageMode::PluginPanel { plugin_id, view_id, param } = mode {
-            let page = pages.find(|(plugin, view)| &plugin.plugin_id == plugin_id && &view.id == view_id);
-            page.map(|(plugin, view)| (plugin, view, param.as_deref()))
-        } else {
-            pages.filter(|(_, view)| view.param.is_none()).next().map(|(plugin, view)| (plugin, view, None))
-        };
-        if let Some((plugin, view, param)) = active {
-            let id = format!("{}/{}", plugin.plugin_id, view.id);
-            let doc = crate::view_renderer::document(&app.state, &plugin.plugin_id, view, param);
-            let title = view.resolved_title(&vf_harness_proto::expr::EvalContext {
-                doc: &doc, local: app.state.local_states.get(&crate::view_renderer::instance(&plugin.plugin_id, &view.id, param))
-                    .unwrap_or(&serde_json::Value::Null), item: None,
-            });
-            let mut style = ButtonKind::Ghost.style().compact();
-            style.selected = matches!(mode, RightStageMode::PluginPanel { .. });
-            crate::ui::button(scene, pal, Rect::new(lx + 134.0, head.y, (rx - lx - 138.0).clamp(0.0, 156.0), head.h),
-                style, &title, ButtonHit::new("view:page", id));
-            if style.selected {
-                let offline = !matches!(app.state.connection, crate::state::ConnectionStatus::Connected);
-                let page = crate::view_renderer::Page {
-                    state: &app.state, interaction: &app.page_interaction, plugin: &plugin.plugin_id, view, param,
-                    offline, offline_since_ms: app.plugin_offline_since_ms.unwrap_or(app.local_clock_ms), obscured: app.has_modal_overlay(), narrow: diff_state.narrow,
-                    now_ms: if diff_state.reduced_motion { 0 } else { now_ms },
-                };
-                let max_scroll_y = page.render(scene, pal, measurer, body, diff_state.scroll_y, plates, page_frame);
-                return RightStageMetrics { max_scroll_y, viewport_h: body.h, ..RightStageMetrics::default() };
+        let root = app.plugin_views.parents.first().unwrap_or(mode);
+        for (plugin, view) in app.state.plugin_pages().filter(|(_, view)| view.param.is_none()) {
+            if matches!(root, RightStageMode::PluginPanel { plugin_id, view_id, .. }
+                if plugin_id == &plugin.plugin_id && view_id == &view.id)
+            {
+                active = Some(pages.len());
             }
+            pages.push(PageTab { plugin: &plugin.plugin_id, plugin_title: plugin.title(), view: &view.id, title: &view.title });
         }
+    }
+    let builtins = if diff_state.has_team || !team.is_empty() {
+        [("changes", "Changes", changes.len()), ("team", "Team", team.len())]
+    } else {
+        [("details", "Details", 0), ("changes", "Changes", changes.len())]
+    };
+    let remaining = tabs::builtins(scene, pal, measurer, head, lx - 8.0,
+        rx - if pages.is_empty() { 0.0 } else { 30.0 }, &builtins, mode.tab());
+    let mut body = Rect::new(rect.x, head.bottom(), rect.w, (rect.bottom() - head.bottom()).max(0.0));
+    if let Some(app) = diff_state.plugin_app {
+        if let RightStageMode::PluginPanel { plugin_id, view_id, param } = mode
+            && let Some((plugin, view)) = app.state.plugin_pages().find(|(plugin, view)| &plugin.plugin_id == plugin_id && &view.id == view_id)
+        {
+            let param = param.as_deref();
+            if param.is_some() {
+                let doc = crate::view_renderer::document(&app.state, plugin_id, view, param);
+                let title = view.resolved_title(&vf_harness_proto::expr::EvalContext {
+                    doc: &doc, local: app.state.local_states.get(&crate::view_renderer::instance(plugin_id, view_id, param))
+                        .unwrap_or(&serde_json::Value::Null), item: None,
+                });
+                let (x, w) = if maximized && !diff_state.narrow && !crate::view_renderer::has_tiles(view) {
+                    let full = (body.w - 32.0).max(1.0);
+                    let w = full.min(crate::tokens::PROSE_MAX_W);
+                    (body.x + 16.0 + (full - w) * 0.5 - 4.0, w + 4.0)
+                } else {
+                    (body.x + 12.0, body.w - 24.0)
+                };
+                let heading = Rect::new(x, body.y, w, 32.0);
+                if !app.plugin_views.parents.is_empty() {
+                    icon_button(scene, pal, Rect { w: 28.0, ..heading }, ButtonKind::Ghost.style(), IconId::ChevLeft,
+                        ButtonHit::new("view:back", ""), ("Back to plugin page", None));
+                }
+                crate::ui::row::section_header(scene, pal, Rect { x: heading.x + 36.0, w: heading.w - 36.0, ..heading }, &title);
+                body.y += heading.h;
+                body.h = (body.h - heading.h).max(0.0);
+            }
+            let offline = !matches!(app.state.connection, crate::state::ConnectionStatus::Connected);
+            let mut service = app.state.boundary.record(plugin_id, &plugin.content_hash).and_then(|record| record.service_health.clone());
+            if app.plugin_views.loading(plugin_id) && service == Some(vf_harness_proto::events::ServiceHealthView::Stopped) {
+                service = Some(vf_harness_proto::events::ServiceHealthView::Starting);
+            }
+            let page = crate::view_renderer::Page {
+                state: &app.state, interaction: &app.page_interaction, plugin: plugin_id, view, param, offline,
+                offline_since_ms: app.plugin_views.last_update(plugin_id).or(app.plugin_offline_since_ms).unwrap_or(app.local_clock_ms),
+                local_ms: app.local_clock_ms, service, stage: maximized, obscured: app.has_modal_overlay(), narrow: diff_state.narrow,
+                now_ms: if diff_state.reduced_motion { 0 } else { now_ms },
+                anchor: app.plugin_views.anchor.as_ref().map(|(key, _)| key.as_str()),
+                busy_action: app.plugin_views.pending.as_ref()
+                    .map(|(call, _)| (call.instance.as_str(), call.action.as_str())),
+            };
+            let checkpoint = scene.checkpoint();
+            let old_plates = plates.clone();
+            let old_scroll = diff_state.scroll_y;
+            let mut max_scroll_y = page.render(scene, pal, measurer, body, old_scroll, plates, page_frame);
+            let correction = app.plugin_views.anchor.as_ref().zip(page_frame.anchor_position)
+                .map_or(0.0, |((_, old), new)| new - old);
+            let scroll = (old_scroll + correction).clamp(0.0, max_scroll_y);
+            if (scroll - old_scroll).abs() > 0.001 {
+                scene.rollback(checkpoint);
+                *plates = old_plates;
+                *page_frame = Default::default();
+                max_scroll_y = page.render(scene, pal, measurer, body, scroll, plates, page_frame);
+            }
+            page_frame.scroll_y = Some(scroll);
+            page_frame.overflow = tabs::pages(scene, pal, measurer, head, remaining + 4.0, rx, &pages, active,
+                app.plugin_views.overflow);
+            return RightStageMetrics { max_scroll_y, viewport_h: body.h, ..RightStageMetrics::default() };
+        }
+        page_frame.overflow = tabs::pages(scene, pal, measurer, head, remaining + 4.0, rx, &pages, active,
+            app.plugin_views.overflow);
     }
     scene.push_clip(body);
     match mode {
@@ -1361,94 +1401,6 @@ pub(crate) fn render_diff_file_card_measured(
 
     scene.stroke_rect(card, pal.line, 1.0, R_CARD, false);
     (card.bottom(), max_scroll_x)
-}
-
-const TABS: [(&str, &str); 3] = [("details", "Details"), ("changes", "Changes"), ("team", "Team")];
-
-#[allow(clippy::too_many_arguments)]
-fn render_tabs(
-    scene: &mut SceneBuilder,
-    pal: &Palette2026,
-    measurer: &dyn TextMeasurer,
-    mode: &RightStageMode,
-    head: Rect,
-    left: f32,
-    right: f32,
-    changes: usize,
-    members: usize,
-    has_team: bool,
-) {
-    let ui_tm = TypeRole::Ui.metrics();
-    let meta_tm = TypeRole::mono_meta();
-    let cy = head.y + head.h * 0.5 - 0.5;
-    let active = mode.tab();
-    let tabs: Vec<(&str, &str)> = TABS
-        .iter()
-        .copied()
-        .filter(|(id, _)| if has_team { matches!(*id, "team" | "changes") } else { *id != "team" })
-        .collect();
-    let avail = (right - (left - 8.0)).max(0.0);
-
-    let total_width = |show_counts: bool, pad: f32| -> f32 {
-        tabs.iter()
-            .enumerate()
-            .map(|(i, (id, label))| {
-                let on = active == Some(*id);
-                let weight = if on { FontWeight::Medium } else { FontWeight::Regular };
-                let lw = measurer.measure_weighted(label, ui_tm.size, false, weight);
-                let cw = if show_counts {
-                    match *id {
-                        "changes" if changes > 0 => 5.0 + measurer.measure_width(&changes.to_string(), meta_tm.size, true),
-                        "team" if members > 0 => 5.0 + measurer.measure_width(&members.to_string(), meta_tm.size, true),
-                        _ => 0.0,
-                    }
-                } else {
-                    0.0
-                };
-                lw + cw + pad * 2.0 + if i + 1 < tabs.len() { 2.0 } else { 0.0 }
-            })
-            .sum()
-    };
-
-    let (show_counts, pad) = if total_width(true, 10.0) <= avail {
-        (true, 10.0)
-    } else if total_width(false, 10.0) <= avail {
-        (false, 10.0)
-    } else {
-        (false, 6.0)
-    };
-
-    let mut x = left - 8.0;
-    for (id, label) in tabs {
-        let count = if show_counts {
-            match id {
-                "changes" if changes > 0 => Some(changes.to_string()),
-                "team" if members > 0 => Some(members.to_string()),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let on = active == Some(id);
-        let weight = if on { FontWeight::Medium } else { FontWeight::Regular };
-        let lw = measurer.measure_weighted(label, ui_tm.size, false, weight);
-        let cw = count.as_ref().map_or(0.0, |c| 5.0 + measurer.measure_width(c, meta_tm.size, true));
-        let tab = Rect::new(x, cy - 13.0, lw + cw + pad * 2.0, 26.0);
-        let hit_id = format!("inspector:tab:{id}");
-        let motion = scene.motion(&hit_id);
-        if on {
-            scene.fill_rect(tab, pal.sel, R_CHIP);
-        } else if motion.hover > 0.0 {
-            scene.fill_rect(tab, pal.hover.faded(motion.hover), R_CHIP);
-        }
-        scene.mark_hit_styled(&hit_id);
-        scene.text(tab.x + pad, cy - ui_tm.line_height * 0.5, label, if on { pal.fg1 } else { pal.fg2 }, ui_tm.size, ui_tm.line_height, false, weight, false, None);
-        if let Some(c) = &count {
-            scene.text(tab.x + pad + lw + 5.0, cy - meta_tm.line_height * 0.5, c.as_str(), pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
-        }
-        hit(scene, tab, "inspector:tab", id);
-        x = tab.right() + 2.0;
-    }
 }
 
 fn render_details_body(

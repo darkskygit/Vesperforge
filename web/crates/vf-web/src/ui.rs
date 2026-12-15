@@ -10,6 +10,7 @@ pub(crate) mod media;
 pub(crate) mod row;
 pub(crate) mod status;
 pub(crate) mod surface;
+pub(crate) mod tabs;
 pub(crate) mod text;
 pub(crate) mod toggle;
 

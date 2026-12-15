@@ -164,7 +164,7 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
                         }
                         note_end(turn, node.created_ms);
                     } else {
-                        let block = tool_block(state, node, wall_ms, is_running);
+                        let block = tool_block(state, node, results_by_call.get(&node.id).copied(), wall_ms, is_running);
                         if matches!(block, TurnBlock::Card(StreamCard::Approval { .. })) {
                             turn.is_approval = true;
                         }
@@ -529,7 +529,7 @@ fn tool_summary(details: &serde_json::Value, args: Option<&serde_json::Value>) -
         .unwrap_or_default()
 }
 
-fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, wall_ms: u64, run_active: bool) -> TurnBlock {
+fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, result: Option<&vf_harness_proto::tree::Node>, wall_ms: u64, run_active: bool) -> TurnBlock {
     use crate::proc_popover::{elapsed_ms, elapsed_text};
     use vf_harness_proto::jobs::JobStatus;
 
@@ -573,6 +573,7 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, wall_ms:
             approved_by_rule: None,
             policy_blocked: false,
             request_preview: None,
+            plugin_page: None,
         });
     };
     let workspace_root = state.session.as_ref().map(|s| s.workspace_root.as_str());
@@ -661,6 +662,10 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, wall_ms:
     };
     let request_preview = show_step_request_preview(&exec.tool_name)
         .then(|| build_approval_preview(&exec.tool_name, effective_args, workspace_root));
+    let plugin_page = result.and_then(|result| result.meta.as_ref()?.get("plugin_id")?.as_str())
+        .and_then(|id| state.plugin_pages().find(|(plugin, view)| plugin.plugin_id == id && view.param.is_none()
+            && view.data.values().any(|source| source == "receipts")))
+        .map(|(plugin, view)| format!("{}/{}", plugin.plugin_id, view.id));
     TurnBlock::Tool(ToolStep {
         node_id: node.id,
         tool: exec.tool_name.clone(),
@@ -678,6 +683,7 @@ fn tool_block(state: &ClientState, node: &vf_harness_proto::tree::Node, wall_ms:
         approved_by_rule: exec.approved_by_rule.clone(),
         policy_blocked,
         request_preview,
+        plugin_page,
     })
 }
 

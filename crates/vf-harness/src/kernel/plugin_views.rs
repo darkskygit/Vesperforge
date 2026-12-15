@@ -7,9 +7,9 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use vf_harness_proto::events::{PluginViewPatch};
+use vf_harness_proto::events::PluginViewPatch;
 use vf_harness_proto::ext::{DocScope, PluginToolClass, Record, RecordQuery, RpcError};
-use vf_harness_proto::tree::{ReceiptQuery, SessionAddr};
+use vf_harness_proto::tree::{PluginReceipt, ReceiptQuery, SessionAddr};
 
 use crate::ext::actuate::extract_actuate_domains;
 use crate::ext::reload::PluginDoc;
@@ -82,13 +82,14 @@ impl ServiceHostCallbacks for ServiceCallbacks {
                         max_bytes: spec.max_mb as u32 * 1024 * 1024,
                         retention_days: spec.retention_days as u32, ..RecordQuota::default()
                     }).map_err(rpc)?;
-                    if let Some(root) = root {
+                    if let Some(root) = root.filter(|root| kernel.inner.bus.has_plugin_subscribers(root)) {
+                        let streams: std::collections::BTreeSet<_> = records.iter().map(|record| &record.stream).collect();
+                        let mut recent = std::collections::BTreeMap::new();
+                        for stream in streams {
+                            recent.insert(stream.clone(), store.records(&recent_records(stream)).map_err(rpc)?);
+                        }
                         kernel.patch_view(root, &key.plugin_id, |patch| {
-                            for record in records {
-                                let batch = patch.records.entry(record.stream.clone()).or_default();
-                                if batch.len() == 64 { batch.remove(0); }
-                                batch.push(record);
-                            }
+                            patch.records.extend(recent);
                         });
                     }
                     Ok(Value::Null)
@@ -103,8 +104,17 @@ impl ServiceHostCallbacks for ServiceCallbacks {
                     if method == "docs.get" {
                         Ok(json!(docs.get(collection, name).map_err(rpc)?))
                     } else {
-                        Ok(json!(docs.put(collection, name, decode(&params["expected_rev"])?,
-                            params.get("value").ok_or_else(|| rpc("missing document value"))?.clone()).map_err(rpc)?))
+                        let doc = docs.put(collection, name, decode(&params["expected_rev"])?,
+                            params.get("value").ok_or_else(|| rpc("missing document value"))?.clone()).map_err(rpc)?;
+                        if let Some(root) = scope {
+                            kernel.patch_view(root, &key.plugin_id, |patch| {
+                                let latest = patch.docs.entry(collection.into()).or_default();
+                                if latest.get(name).is_none_or(|old| old.rev < doc.rev) {
+                                    latest.insert(name.into(), doc.clone());
+                                }
+                            });
+                        }
+                        Ok(json!(doc))
                     }
                 }
                 _ => Err(rpc("unknown service method")),
@@ -136,6 +146,10 @@ pub struct UiCall {
     pub args: Value,
     #[serde(default)]
     pub confirmed: bool,
+}
+
+fn recent_records(stream: &str) -> RecordQuery {
+    RecordQuery { stream: stream.into(), limit: 64, entity_id: None, since_ms: None, until_ms: None, before_id: None }
 }
 
 impl SessionKernel {
@@ -183,20 +197,16 @@ impl SessionKernel {
         } else { None };
         let store = self.plugin_store().scope(id, Some(&root))?;
         let caps = doc.manifest.capabilities;
-        let mut docs_summary = HashMap::new();
+        let mut workspace_docs = HashMap::new();
         if let Some(spec) = &caps.docs {
-            for (scope, collections, workspace) in [("user", &spec.user, None), ("workspace", &spec.workspace, Some(root.as_path()))] {
-                let docs = self.plugin_documents(id, workspace)?;
-                let entries = collections.iter().map(|name| Ok((name, docs.collection_exists(name)?)))
-                    .collect::<Result<HashMap<_, _>, KernelError>>()?;
-                docs_summary.insert(scope, entries);
+            let docs = self.plugin_documents(id, Some(&root))?;
+            for name in &spec.workspace {
+                workspace_docs.insert(name, docs.list_collection(name)?);
             }
         }
         let mut records = HashMap::new();
         for stream in caps.records.iter().flat_map(|spec| &spec.streams) {
-            records.insert(stream, store.records(&RecordQuery {
-                stream: stream.clone(), limit: 64, entity_id: None, since_ms: None, until_ms: None, before_id: None,
-            })?);
+            records.insert(stream, store.records(&recent_records(stream))?);
         }
         let receipts = self.session_plugin_receipts(id, &ReceiptQuery {
             limit: 64, before_ms: None, before_node_id: None, status: None, tool_name: None, pinned_only: false,
@@ -211,14 +221,23 @@ impl SessionKernel {
             })))?.collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
         Ok(json!({"plugin_id":id,"rev":self.inner.registry.pin(&SessionAddr { session: session.into(), branch: "main".into() }).rev,"service_health":service_health,
-            "docs_summary":docs_summary,"live_state":store.all_live()?,"recent_records":records,
+            "workspace_docs":workspace_docs,"live_state":store.all_live()?,"recent_records":records,
             "active_tasks":active_tasks,"recent_receipts":receipts,"recent_ui_calls":store.recent_ui(session)?}))
+    }
+
+    pub async fn plugin_view_receipts(&self, session: &str, id: &str, mut query: ReceiptQuery) -> Result<Vec<PluginReceipt>, KernelError> {
+        self.view_plugin(session, id).await?;
+        query.limit = query.limit.clamp(1, 64);
+        self.session_plugin_receipts(id, &query, Some(session))
     }
 
     pub async fn plugin_ui_call(&self, session: String, id: String, call: UiCall) -> Result<Value, KernelError> {
         let (root, doc) = self.view_plugin(&session, &id).await?;
         let declaration = doc.manifest.capabilities.tools.iter().find(|entry| entry.name() == call.tool)
             .ok_or_else(|| KernelError::NotFound(format!("plugin {id} has no tool {}", call.tool)))?;
+        if declaration.costly() {
+            return Ok(backend_task_requires_run());
+        }
         let class = declaration.class();
         let audit = class != PluginToolClass::Read;
         if audit {
@@ -237,9 +256,9 @@ impl SessionKernel {
             })?;
         }
         let domain = extract_actuate_domains(&call.args);
-        if class == PluginToolClass::Actuate && !call.confirmed
-            && let Some(reason) = domain.reason(declaration.confirm_domains())
-        {
+        let reason = (class == PluginToolClass::Actuate).then(|| domain.reason(declaration.confirm_domains())).flatten()
+            .or_else(|| declaration.confirm().then(|| "this action cannot be undone".into()));
+        if !call.confirmed && let Some(reason) = reason {
             return Ok(json!({"code":"confirm_required","plugin_id":id,"tool":call.tool,"domains":domain.domains,"reason":reason}));
         }
         let (tool, service) = self.inner.registry.workspace_plugin_tool(&root, &id, &doc.content_hash, &call.tool)
@@ -265,7 +284,7 @@ impl SessionKernel {
                 (out.content, out.is_error, needs_run)
             };
             let result = if needs_run {
-                json!({"code":"backend_task_requires_run","message":"long-running backend tasks must run through a session turn"})
+                backend_task_requires_run()
             } else { json!({"content":content,"is_error":is_error}) };
             if audit {
                 let receipt = store.finish_ui(&session, &call.op_id, &result)?;
@@ -274,4 +293,8 @@ impl SessionKernel {
             Ok(result)
         }).await.map_err(|error| KernelError::Io(std::io::Error::other(error)))?
     }
+}
+
+fn backend_task_requires_run() -> Value {
+    json!({"code":"backend_task_requires_run","message":"long-running backend tasks must run through a session turn"})
 }

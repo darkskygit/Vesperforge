@@ -1730,3 +1730,46 @@ fn format_keeps_summary(policy: &SandboxPolicy) -> String {
         format!("{mode_str}. {net_str}.")
     }
 }
+
+pub(crate) fn render_plugin_confirmation(
+    scene: &mut SceneBuilder, pal: &Palette2026, measure: &dyn TextMeasurer, keys: crate::ui::Keycaps, narrow: bool,
+    confirmation: &crate::app::plugin_pages::Confirmation, plates: &mut crate::ui::surface::Plates,
+) {
+    use crate::{tokens::RectExt, ui::{self, KeycapStyle}};
+    let viewport = Rect::new(0.0, 0.0, scene.viewport_width(), scene.viewport_height());
+    let width = 392.0_f32.min(viewport.w - 32.0);
+    let rect = Rect::new((viewport.w - width) * 0.5, (viewport.h - 158.0) * 0.5, width, 158.0);
+    let layer = scene.layer();
+    scene.set_layer(vf_gpui::scene::LayerId::Overlay);
+    ui::surface::scrim(scene, plates, ui::surface::Scrim::Workbench(pal), 1.0);
+    ui::block_hits(scene, viewport, "view:cancel");
+    ui::surface::dialog_shell(scene, pal, rect, plates);
+    ui::block_hits(scene, rect, "view:confirm_body");
+    let x = rect.x + 18.0;
+    let w = rect.w - 36.0;
+    ui::label(scene, x, rect.y + 16.0, &confirmation.call.title, pal.fg1,
+        TypeRole::Title.metrics(), FontWeight::Medium, w);
+    let body = format!("{} will do this right away.", confirmation.call.plugin_title);
+    ui::label(scene, x, rect.y + 48.0, &body, pal.fg1, TypeRole::Ui.metrics(), FontWeight::Regular, w);
+    ui::label(scene, x, rect.y + 70.0, &confirmation.reason, pal.fg3, TypeRole::Meta.metrics(), FontWeight::Regular, w);
+    let y = rect.y + 106.0;
+    let cancel = Rect::new(x, y, 76.0, 36.0);
+    ui::button(scene, pal, cancel, ButtonKind::Secondary.style().focused(!confirmation.confirm_focused),
+        "Cancel", ButtonHit::new("view:cancel", ""));
+    let tm = TypeRole::Ui.metrics();
+    let label_w = measure.measure_weighted(&confirmation.call.label, tm.size, false, FontWeight::Medium);
+    let chord = (!narrow).then(|| keys.chord("Mod+Enter"));
+    let key_w = chord.as_ref().map_or(0.0, |key| measure.measure_width(key, TypeRole::mono_meta().size, true) + 10.0);
+    let confirm_w = (label_w + key_w + 25.0).min(w - 84.0);
+    let confirm = Rect::new(rect.right() - 18.0 - confirm_w, y, confirm_w, 36.0);
+    if let Some(chord) = chord {
+        let (_, ink) = ui::button_face(scene, pal, confirm, ButtonKind::Reversed.style().focused(confirmation.confirm_focused),
+            Some(ButtonHit::new("view:confirm", "")));
+        ui::label(scene, confirm.x + 10.0, y + 9.0, &confirmation.call.label, ink, tm, FontWeight::Medium, confirm_w - key_w - 25.0);
+        ui::keycap(scene, pal, Rect::new(confirm.right() - key_w - 7.0, y + 9.0, key_w, 18.0), &chord, KeycapStyle::Reversed);
+    } else {
+        ui::button(scene, pal, confirm, ButtonKind::Reversed.style().focused(confirmation.confirm_focused),
+            &confirmation.call.label, ButtonHit::new("view:confirm", ""));
+    }
+    scene.set_layer(layer);
+}

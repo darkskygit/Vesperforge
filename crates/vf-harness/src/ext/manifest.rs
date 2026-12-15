@@ -54,6 +54,7 @@ pub enum SelfTest {
 #[derive(Clone, Debug, Serialize)]
 pub struct Manifest {
     pub id: String,
+    pub title: Option<String>,
     pub version: String,
     pub description: String,
     pub capabilities: PluginCapabilities,
@@ -100,6 +101,10 @@ impl ValidatedManifest {
         );
         let id: String = root.required("id")?;
         check_name("/id", &id)?;
+        let title: Option<String> = root.optional("title")?;
+        if let Some(title) = &title {
+            validate_view_title(title, false).map_err(|code| Diagnostic::new("/title", code))?;
+        }
         let version: String = root.required("version")?;
         if version.trim().is_empty() {
             return Err(Diagnostic::new("/version", "version must be nonempty"));
@@ -393,6 +398,7 @@ impl ValidatedManifest {
         Ok(Self {
             manifest: Manifest {
                 id,
+                title,
                 version,
                 description,
                 capabilities,

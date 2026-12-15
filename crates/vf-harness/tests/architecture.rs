@@ -1128,7 +1128,7 @@ fn craft_ratchet_component_boundaries() {
             ("deck.rs", 13),
             ("deck_popovers.rs", 13),
             ("dialogs.rs", 7),
-            ("inspector.rs", 21),
+            ("inspector.rs", 19),
             ("launchpad.rs", 14),
             ("layout_row.rs", 1),
             ("lightbox.rs", 2),

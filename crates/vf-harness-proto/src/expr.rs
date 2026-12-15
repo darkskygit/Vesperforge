@@ -4,6 +4,8 @@ use std::io::Write;
 
 use serde_json::{Map, Number, Value};
 
+const MAX_FUNCTION_ARGS: usize = 8;
+
 /// Execution bounds enforced by both parser and evaluator to guarantee total termination.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct EvalBudget {
@@ -62,6 +64,7 @@ pub enum EvalError {
         expected: &'static str,
         got: usize,
     },
+    DuplicateObjectKey(String),
     ArrayLimitExceeded {
         len: usize,
         max: usize,
@@ -94,6 +97,7 @@ impl fmt::Display for EvalError {
                 expected,
                 got,
             } => write!(f, "function {name} expects {expected} args, got {got}"),
+            Self::DuplicateObjectKey(key) => write!(f, "duplicate object key {key:?}"),
             Self::ArrayLimitExceeded { len, max } => {
                 write!(f, "array length {len} exceeds limit {max}")
             }
@@ -1171,10 +1175,10 @@ impl Parser {
         }
         loop {
             args.push(self.parse_ternary(depth + 1)?);
-            if args.len() > 8 {
+            if args.len() > MAX_FUNCTION_ARGS {
                 return Err(EvalError::ParseError {
                     pos: self.peek().map_or(0, |t| t.pos),
-                    message: "function call exceeds maximum 8 arguments".to_owned(),
+                    message: format!("function call exceeds maximum {MAX_FUNCTION_ARGS} arguments"),
                 });
             }
             match self.peek().map(|t| &t.kind) {
@@ -1498,6 +1502,24 @@ fn eval_call(
     depth: usize,
 ) -> Result<Value, EvalError> {
     match name {
+        "object" => {
+            if args.len() > MAX_FUNCTION_ARGS || !args.len().is_multiple_of(2) {
+                return Err(EvalError::ArityMismatch { name: name.into(), expected: "zero to four key and value pairs", got: args.len() });
+            }
+            let mut values = Map::new();
+            for [key, value] in args.as_chunks::<2>().0 {
+                let key = eval_inner(key, ctx, budget, ops, depth + 1)?;
+                let Value::String(key) = key else {
+                    return Err(EvalError::TypeMismatch { expected: "string", found: type_name(&key) });
+                };
+                if key.len() > budget.max_string_len {
+                    return Err(EvalError::StringLimitExceeded { len: key.len(), max: budget.max_string_len });
+                }
+                if values.contains_key(&key) { return Err(EvalError::DuplicateObjectKey(key)); }
+                values.insert(key, eval_inner(value, ctx, budget, ops, depth + 1)?);
+            }
+            Ok(Value::Object(values))
+        }
         "len" => {
             let [arg] = args else {
                 return Err(EvalError::ArityMismatch {
@@ -2181,6 +2203,23 @@ mod tests {
                 { "name": "lint_check", "status": "failed", "ms": 40 }
             ]
         })
+    }
+
+    #[test]
+    fn object_builds_typed_arguments_within_expression_bounds() {
+        let doc = json!({"id": "lock.front", "rev": 3});
+        let local = json!({"value": false});
+        let ctx = EvalContext { doc: &doc, local: &local, item: None };
+        let budget = EvalBudget::default();
+        assert_eq!(eval_expr(r#"object("entity_id", $doc.id, "on", $local.value, "rev", $doc.rev)"#, &ctx, &budget),
+            Ok(json!({"entity_id":"lock.front","on":false,"rev":3})));
+        assert_eq!(eval_expr("object()", &ctx, &budget), Ok(json!({})));
+        assert!(matches!(eval_expr(r#"object("id")"#, &ctx, &budget), Err(EvalError::ArityMismatch { .. })));
+        assert!(matches!(eval_expr("object(3, true)", &ctx, &budget), Err(EvalError::TypeMismatch { .. })));
+        assert_eq!(eval_expr(r#"object("id", 1, "id", 2)"#, &ctx, &budget), Err(EvalError::DuplicateObjectKey("id".into())));
+        assert!(parse_expr(r#"object("a", 1, "b", 2, "c", 3, "d", 4, "e", 5)"#, &budget).is_err());
+        assert!(eval_expr(r#"object("id", $doc.id)"#, &ctx, &EvalBudget { max_ops: 2, ..budget }).is_err());
+        assert!(eval_expr(r#"object("a", object("b", object()))"#, &ctx, &EvalBudget { max_depth: 2, ..budget }).is_err());
     }
 
     #[test]

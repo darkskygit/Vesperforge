@@ -194,8 +194,13 @@ impl VfWebApp {
             return true;
         }
         if action == "inspector:close" || action == "inspector:scrim" {
+            if matches!(self.right_stage, crate::inspector::RightStageMode::PluginPanel { .. }) {
+                self.plugin_views.full_stage = false;
+            } else {
+                self.inspector_maximized = false;
+            }
+            self.save_plugin_scroll();
             self.right_stage = crate::inspector::RightStageMode::Closed;
-            self.inspector_maximized = false;
             self.file_action_menu = None;
             #[cfg(feature = "visual-fixture")]
             if self.demo.active {
@@ -204,13 +209,20 @@ impl VfWebApp {
             return true;
         }
         if action == "inspector:maximize" {
-            self.inspector_maximized = !self.inspector_maximized;
+            if matches!(self.right_stage, crate::inspector::RightStageMode::PluginPanel { .. }) {
+                self.plugin_views.full_stage = !self.plugin_views.full_stage;
+                self.motion_cause = vf_gpui::motion::MotionCause::Epistemic;
+            } else {
+                self.inspector_maximized = !self.inspector_maximized;
+            }
             return true;
         }
         if action == "inspector:tab" {
             let Some(next) = crate::inspector::RightStageMode::from_tab(payload) else {
                 return true;
             };
+            self.save_plugin_scroll();
+            self.plugin_views.parents.clear();
             self.right_stage = next.clone();
             self.diff_scroll_y = 0.0;
             if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT {
@@ -612,10 +624,25 @@ impl VfWebApp {
                 }
             }
             "view:page" => {
+                self.command_palette_open = false;
                 if let Some((plugin, page)) = payload.split_once('/') {
                     self.open_plugin_page(plugin, page, None);
                 }
             }
+            "view:back" => {
+                if let Some(parent) = self.plugin_views.parents.pop() {
+                    self.save_plugin_scroll();
+                    self.right_stage = parent;
+                    self.restore_plugin_scroll();
+                }
+            }
+            "view:overflow" => {
+                self.plugin_views.overflow = !self.plugin_views.overflow;
+                self.plugin_views.overflow_scroll = 0.0;
+            }
+            "view:overflow_body" | "view:confirm_body" => {}
+            "view:cancel" => self.plugin_views.confirmation = None,
+            "view:confirm" => self.confirm_plugin_call(intents),
             "view:fold" => {
                 if let crate::inspector::RightStageMode::PluginPanel { plugin_id, view_id, param } = &self.right_stage {
                     let instance = crate::view_renderer::instance(plugin_id, view_id, param.as_deref());
@@ -2107,11 +2134,25 @@ impl VfWebApp {
         if !self.state.plugin_pages().any(|(plugin, view)| {
             plugin.plugin_id == plugin_id && view.id == view_id && view.param.is_some() == param.is_some()
         }) { return; }
-        self.right_stage = crate::inspector::RightStageMode::PluginPanel {
+        let next = crate::inspector::RightStageMode::PluginPanel {
             plugin_id: plugin_id.to_owned(), view_id: view_id.to_owned(), param,
         };
-        self.page_interaction = Default::default();
-        self.diff_scroll_y = 0.0;
+        if next == self.right_stage { return; }
+        if !matches!(self.right_stage, crate::inspector::RightStageMode::PluginPanel { .. }) {
+            self.plugin_views.full_stage = false;
+        }
+        if matches!(&next, crate::inspector::RightStageMode::PluginPanel { param: Some(_), .. }) {
+            if matches!(&self.right_stage, crate::inspector::RightStageMode::PluginPanel { plugin_id: id, param: None, .. } if id == plugin_id) {
+                self.plugin_views.parents.push(self.right_stage.clone());
+            }
+        } else {
+            self.plugin_views.parents.clear();
+        }
+        self.save_plugin_scroll();
+        self.right_stage = next;
+        self.plugin_views.refresh();
+        self.restore_plugin_scroll();
+        self.panels.drawer_left_open = false;
         #[cfg(feature = "visual-fixture")]
         if self.demo.active { self.demo.right_stage = self.right_stage.clone(); }
     }
@@ -2122,13 +2163,14 @@ impl VfWebApp {
             matches!(action.input, Some(InputKind::Text { multiline: true }))
         }) { return; }
         let Some((mut action, draft)) = self.page_interaction.edit.take() else { return };
+        self.page_interaction.focus = None;
         self.needs_rerender = true;
         action.value = if let Some(kind @ InputKind::Number { .. }) = action.input {
-            if !enter { return; }
             let Some(value) = draft.parse::<f64>().ok().and_then(|n| kind.number(n)) else { return };
+            if Some(value) == action.value.as_f64() { return; }
             json!(value)
         } else {
-            if !enter && draft == action.value.as_str().unwrap_or_default() { return; }
+            if draft == action.value.as_str().unwrap_or_default() { return; }
             json!(draft)
         };
         self.activate_view_action(action, intents);
@@ -2149,14 +2191,20 @@ impl VfWebApp {
                 if let Some(value) = value { self.state.set_local_value(&act.instance_id, &key, value); }
             }
             ViewAction::Invoke { tool, args } if !session.is_empty() && !self.state.is_read_only_member()
-                && self.state.connection == crate::state::ConnectionStatus::Connected => {
+                && self.state.connection == crate::state::ConnectionStatus::Connected
+                && self.state.plugin_enabled(&act.plugin_id) && self.plugin_views.pending.is_none() => {
                 let args = match args {
                     Some(expr) => eval_expr(&expr, &ctx, &EvalBudget::default()).ok(),
                     None => Some(json!({})),
                 };
                 if let Some(args) = args {
-                    intents.push(ClientIntent::PluginUiCall { plugin_id: act.plugin_id, session_uid: session,
-                        tool, args, op_id: self.state.next_op_id() });
+                    let label = act.button_label.as_deref().unwrap_or("Confirm").to_owned();
+                    let verb = act.button_label.as_deref().unwrap_or("Change");
+                    let call = super::plugin_pages::Invocation { session, plugin_title: act.plugin_title,
+                        plugin: act.plugin_id, op: self.state.next_op_id(), tool, args, label,
+                        title: format!("{verb} {}?", act.target_title), action: act.id, instance: act.instance_id };
+                    intents.push(call.intent(false));
+                    self.plugin_views.pending = Some((call, false));
                 }
             }
             ViewAction::Invoke { .. } => {}
@@ -2188,6 +2236,10 @@ impl VfWebApp {
             },
             ViewAction::Compose { text } => {
                 if let Some(text) = view_text(&text, &ctx) {
+                    if self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT {
+                        self.handle_hit_action("inspector:close", "", intents);
+                        self.motion_cause = vf_gpui::motion::MotionCause::Epistemic;
+                    }
                     let branch = self.state.active_branch_id().unwrap_or("main");
                     self.composer.set_draft_text(&session, branch, text);
                     intents.push(ClientIntent::FocusComposerAtEnd);

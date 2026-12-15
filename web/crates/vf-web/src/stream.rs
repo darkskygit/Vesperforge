@@ -210,6 +210,7 @@ pub struct ToolStep {
     pub policy_blocked: bool,
     /// Structured request preview shown above the result when expanded (`memory_write` and MCP/plugins).
     pub request_preview: Option<ApprovalPreview>,
+    pub plugin_page: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2218,6 +2219,11 @@ fn render_tool_row(
 
     // Right status: spinner while running, the failure mark, the changed lines, then the time.
     let mut rx = axis_x + axis_w;
+    let plugin_button = step.plugin_page.as_ref().map(|page| {
+        let rect = Rect::new(rx - 28.0, y, 28.0, row.h);
+        rx -= 34.0;
+        (rect, page)
+    });
     if let Some(ms) = step.duration_ms {
         let elapsed = if step.tool == "job_wait" && step.status == ToolStatus::Running {
             crate::proc_popover::elapsed_text(ms)
@@ -2269,6 +2275,10 @@ fn render_tool_row(
         hit(scene, row, "topbar:changes", &change.path);
     } else if expandable {
         hit(scene, row, "turn:toggle_step", step.node_id.to_string());
+    }
+    if let Some((rect, page)) = plugin_button {
+        crate::ui::icon_button(scene, pal, rect, crate::ui::ButtonKind::Ghost.style().compact(), IconId::External,
+            crate::ui::ButtonHit::new("view:page", page), ("Open plugin receipts", None));
     }
     if let Some(eye_r) = plan_blocked_rect {
         crate::ui::inert_with_tooltip(
@@ -3196,6 +3206,7 @@ mod tests {
                         approved_by_rule: None,
                         policy_blocked: false,
                         request_preview: None,
+                        plugin_page: None,
                     }),
                     B::Approval => TurnBlock::Card(StreamCard::Approval {
                         reason: None,

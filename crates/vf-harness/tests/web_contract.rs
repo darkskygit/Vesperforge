@@ -395,6 +395,14 @@ const ROUTES: &[ExpectedRoute] = routes![
     ),
     (
         "mod",
+        "GET",
+        "/v1/sessions/{session}/plugins/{plugin}/receipts",
+        "plugin_view_receipts",
+        "/v1/sessions/s/plugins/p/receipts?limit=64",
+        Always
+    ),
+    (
+        "mod",
         "POST",
         "/v1/sessions/{session}/plugins/{plugin}/ui-call",
         "plugin_ui_call",

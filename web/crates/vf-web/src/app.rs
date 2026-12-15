@@ -58,6 +58,7 @@ mod turn_detail;
 mod composer_flow;
 mod draft_flow;
 mod keys;
+pub(crate) mod plugin_pages;
 mod team_flow;
 pub(crate) use team_flow::{ArchiveTeam, RetireMember};
 mod review;
@@ -187,6 +188,13 @@ fn scroll_region(id: &str, rect: Rect, axes: ScrollAxes, offset: f32, max: f32, 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UiEvent {
+    PluginReply {
+        kind: plugin_pages::PluginRequest,
+        plugin_id: String,
+        request: String,
+        status: u16,
+        payload: String,
+    },
     PointerMove {
         x: f32,
         y: f32,
@@ -715,6 +723,7 @@ pub struct VfWebApp {
     pub(crate) force_full_frame: bool,
     pub(crate) page_frame: PageFrame,
     pub(crate) page_interaction: PageInteraction,
+    pub(crate) plugin_views: plugin_pages::PluginViewStore,
     pub(crate) last_viewport: (f32, f32, f32),
     pub(crate) current_cursor: CursorKind,
     pub(crate) interaction: InteractionState,
@@ -1031,6 +1040,7 @@ impl VfWebApp {
             force_full_frame: false,
             page_frame: PageFrame::default(),
             page_interaction: PageInteraction::default(),
+            plugin_views: Default::default(),
             last_viewport: (1280.0, 800.0, 1.0),
             current_cursor: CursorKind::Default,
             interaction: InteractionState::default(),
@@ -1140,7 +1150,8 @@ impl VfWebApp {
         self.snap_motion();
         self.page_interaction = PageInteraction::default();
         self.plugin_offline_since_ms = None;
-        self.state.remove_plugin_entry("studio");
+        self.plugin_views = Default::default();
+        for plugin in ["studio", "image-studio", "home-assistant"] { self.state.remove_plugin_entry(plugin); }
         self.team = None;
         self.launchpad_team = None;
         if name.is_empty() || name == "none" {
@@ -1382,7 +1393,8 @@ impl VfWebApp {
             self.sessions.menu = self.demo.rail_menu.clone();
             self.panels.drawer_left_open = self.demo.rail_menu.is_some();
         }
-        self.inspector_maximized = matches!(name, "changes-maximized" | "plugin-view-full-stage" | "plugin-view-full-form");
+        self.inspector_maximized = name == "changes-maximized";
+        self.plugin_views.full_stage = matches!(name, "plugin-view-full-stage" | "plugin-view-full-form" | "plugin-view-studio-gallery-full" | "plugin-view-studio-recipe");
         self.hovered_hit_id = self.demo.hovered_hit.clone().or_else(|| {
             (name == "changes-line-hover").then(|| "diff:line:src/net.rs:1".to_owned())
         });
@@ -1810,6 +1822,12 @@ impl VfWebApp {
     }
 
     pub fn load_snapshot(&mut self, snap: SessionSnapshot) {
+        if self.state.session.as_ref().is_none_or(|session| {
+            session.uid != snap.session.uid || session.workspace_root != snap.session.workspace_root
+        }) {
+            self.plugin_views = Default::default();
+            self.page_interaction = Default::default();
+        }
         self.snap_motion();
         self.address_loading = false;
         self.draft_store.signed_in();
@@ -2206,7 +2224,10 @@ impl VfWebApp {
     }
 
     pub fn load_path_snapshot(&mut self, snap: PathSnapshot) {
-        if self.state.session.as_ref().is_none_or(|session| session.uid != snap.addr.session) {
+        if self.state.session.as_ref().is_none_or(|session| {
+            session.uid != snap.addr.session || snap.workspace.as_ref().is_some_and(|workspace| workspace != &session.workspace_root)
+        }) {
+            self.plugin_views = Default::default();
             self.page_interaction = PageInteraction::default();
             self.page_frame = PageFrame::default();
         }
@@ -2419,6 +2440,11 @@ impl VfWebApp {
     }
 
     pub fn ingest_server_event(&mut self, env: ServerEventEnvelope) {
+        if let vf_harness_proto::events::ServerEvent::PluginViewPatch(patch) = env.event {
+            self.queue_plugin_patch(patch);
+            self.needs_rerender = true;
+            return;
+        }
         self.note_motion_event();
         let review_event = matches!(env.event, vf_harness_proto::events::ServerEvent::ReviewUpdated { .. });
         let previous_review = review_event.then(|| self.state.review.clone()).flatten();
@@ -2626,6 +2652,11 @@ impl VfWebApp {
         let job_update = matches!(&env.event, vf_harness_proto::events::ServerEvent::JobUpdated { .. });
         let was_offline = self.is_offline();
         self.state.apply_server_event(env);
+        if self.page_frame.receipts && run_state_event.as_ref().is_some_and(|(session, branch, phase)|
+            *phase == RunPhase::Done && self.is_active_branch(session, branch))
+        {
+            self.plugin_views.refresh();
+        }
         if job_update {
             self.sync_job_count();
             self.sessions.stale = true;
@@ -3114,6 +3145,8 @@ impl VfWebApp {
     }
 
     pub fn begin_address_load(&mut self) {
+        self.plugin_views.address_loading();
+        self.page_interaction = Default::default();
         self.snap_motion();
         self.last_escape_ms = None;
         self.close_turn_detail();
@@ -3183,6 +3216,14 @@ impl VfWebApp {
                     }
                 }
             }
+            for (plugin, view) in self.state.plugin_pages().filter(|(_, view)| view.param.is_none()) {
+                let label = format!("/{}-{}", plugin.plugin_id, view.id);
+                if occupied.insert(label.clone()) {
+                    commands.push((label.clone(), ProjectSlashCommand { label,
+                        description: format!("{} / {}", plugin.title(), view.title),
+                        action: format!("view:{}/{}", plugin.plugin_id, view.id), template: None }));
+                }
+            }
         }
         commands.sort_by(|(a, _), (b, _)| a.cmp(b));
         let commands = commands.into_iter().map(|(_, command)| command).collect();
@@ -3195,8 +3236,11 @@ impl VfWebApp {
     /// Renders a full frame at `(viewport_w, viewport_h, dpr)` and retains hit regions.
     pub fn render_frame(&mut self, viewport_w: f32, viewport_h: f32, dpr: f32) -> RenderedAppFrame {
         self.reconcile_loaded_draft();
+        self.prepare_plugin_frame();
         if self.team.is_none() { self.sync_pause_cards_before_render(); }
-        let frame = crate::workbench::render_workbench_frame(self, viewport_w, viewport_h, dpr);
+        let mut frame = crate::workbench::render_workbench_frame(self, viewport_w, viewport_h, dpr);
+        self.finish_plugin_frame();
+        frame.intents.append(&mut self.frame_intents);
         if self.team.is_none() { self.sync_pause_cards_after_render(viewport_h); }
         frame
     }
@@ -3855,6 +3899,7 @@ impl VfWebApp {
             "right_stage" if self.turn_detail_target().is_some() => self.turn_detail.scroll = y,
             "right_stage" => self.diff_scroll_y = y,
             "plugin_choice" => self.page_interaction.menu_scroll = y,
+            "plugin_tabs" => self.plugin_views.overflow_scroll = y,
             "palette" => self.palette_scroll = y,
             "slash" => {
                 if let Some(session) = &self.state.session {
@@ -3933,6 +3978,7 @@ impl VfWebApp {
 
     fn release_page_slide(&mut self, x: f32, cancelled: bool, intents: &mut Vec<ClientIntent>) -> bool {
         let Some((mut action, value)) = self.page_interaction.drag.take() else { return false };
+        self.page_interaction.focus = None;
         if !cancelled && !self.has_modal_overlay() {
             action.value = json!(action.input.and_then(|input| input.at(x)).unwrap_or(value));
             self.activate_view_action(action, intents);
@@ -4049,6 +4095,9 @@ impl VfWebApp {
             return intents;
         }
         match event {
+            UiEvent::PluginReply { kind, plugin_id, request, status, payload } => {
+                self.plugin_reply(kind, plugin_id, request, status, serde_json::from_str(&payload).unwrap_or_default(), &mut intents);
+            }
             UiEvent::PointerMove { x, y } => {
                 if self.move_page_slide(x) { return intents; }
                 let dragging = self.selection.is_dragging() || self.detail_selection.is_dragging();
@@ -4333,6 +4382,7 @@ impl VfWebApp {
             UiEvent::ComposerFocus { focused } => {
                 if focused {
                     self.clear_text_selection();
+                    self.needs_rerender |= self.page_interaction.focus.take().is_some();
                 }
                 self.composer.focused = focused;
                 if !focused {
@@ -4786,7 +4836,7 @@ impl VfWebApp {
                 purpose,
                 text,
             } => {
-                if matches!(purpose.as_str(), "plugin-field" | "plugin-field-mono") {
+                if purpose.starts_with("plugin-field") {
                     if let Some((action, draft)) = &mut self.page_interaction.edit && action.id == id {
                         *draft = text;
                     }
@@ -4840,13 +4890,13 @@ impl VfWebApp {
                 shift,
                 mod_primary,
             } => {
-                if matches!(purpose.as_str(), "plugin-field" | "plugin-field-mono") {
+                if purpose.starts_with("plugin-field") {
                     if self.page_interaction.edit.as_ref().is_some_and(|(act, _)| act.id == id) {
                         if key == "Enter" {
                             self.commit_page_edit(true, &mut intents);
                         } else if key == "Tab" && !mod_primary {
-                            self.page_interaction.focus = Some(id);
                             self.commit_page_edit(false, &mut intents);
+                            self.page_interaction.focus = Some(id);
                             if self.plugin_page_accepts_keys() && let Some(next) = self.move_page_focus(shift) {
                                 self.handle_hit_action("view:edit", &next, &mut intents);
                             }
@@ -4938,8 +4988,9 @@ impl VfWebApp {
                 }
             }
             UiEvent::EphemeralBlur { id, purpose } => {
-                if matches!(purpose.as_str(), "plugin-field" | "plugin-field-mono") && self.page_interaction.edit.as_ref().is_some_and(|(act, _)| act.id == id) {
+                if purpose.starts_with("plugin-field") && self.page_interaction.edit.as_ref().is_some_and(|(act, _)| act.id == id) {
                     self.commit_page_edit(false, &mut intents);
+                    self.page_interaction.focus = None;
                 }
             }
             UiEvent::SessionsLoaded { page, now_ms } => {
