@@ -1,7 +1,9 @@
 use super::{
-    Asset, Fault, HandoffFrame, HandoffPixels, ImageDevice, ImageFrame, ImagePipeline, ImageRun,
-    ImageStageOutput, Memory, Path, PathBuf, Result, Tokenizer, build_non_upscale_pipeline,
-    handoff_to_image_frame, image_frame_to_handoff, resolve_lora_layers,
+    Asset, Fault, H3_PROMPT_TOKENS, HandoffFrame, HandoffPixels, ImageDetails, ImageDevice,
+    ImageFrame, ImageIssue, ImagePipeline, ImageRun, ImageStage, ImageStageOutput, Memory,
+    MossLoraLayer, Path, PathBuf, Result, Tokenizer, build_non_upscale_pipeline,
+    handoff_to_image_frame, image_frame_to_handoff, image_limits, json, prompt_warning,
+    resolve_lora_layers,
 };
 use crate::{
     backend::GenerationOptions,
@@ -11,19 +13,31 @@ use crate::{
 };
 use vesperforge::{
     anima::{
-        ANIMA_DEFAULT_SHIFT, AnimaLoraSpec, AnimaPromptTokens, AnimaRun, AnimaRunRequest,
-        encode_anima_prompt, load_anima_tokenizer,
+        ANIMA_DEFAULT_SHIFT, ANIMA_MAX_TEXT_TOKENS, AnimaLoraSpec, AnimaPromptTokens, AnimaRun,
+        AnimaRunRequest, AnimaRunStage, encode_anima_prompt_with_stats, load_anima_tokenizer,
     },
     governor::{WiredDemand, WiredLimitArbiter, WiredSlotId},
     h3_cond::{H3ConditioningTokens, encode_bare_text_prompt},
-    h3_image::{H3_PDD_SIGMAS, H3Run, H3RunRequest},
+    h3_image::{H3_PDD_SIGMAS, H3Run, H3RunRequest, H3RunStage},
     image_flow::{FlowSampler, FlowSchedule},
-    image_job::{EncodeFormat, ImageJobSpec, ModelCapabilities, ProcessorSpec},
+    image_job::{EncodeFormat, ImageJobSpec, ProcessorSpec},
     krea2::{
-        Krea2LoraSpec, Krea2Options, Krea2PromptTokens, Krea2Run, encode_krea2_prompt,
-        load_krea2_tokenizer, validate_krea2_options,
+        KREA2_MAX_USER_TOKENS, Krea2LoraSpec, Krea2Options, Krea2PromptTokens, Krea2Run, Krea2RunStage,
+        encode_krea2_prompt_with_stats, load_krea2_tokenizer, validate_krea2_options,
     },
 };
+
+pub(super) const ANIMA_STEPS: usize = 30;
+pub(super) const ANIMA_CFG: f32 = 4.0;
+pub(super) const STAGED_MAX_STEPS: usize = 1000;
+
+pub(super) struct Preparation {
+    pub width: u32,
+    pub height: u32,
+    pub prepared: PreparedStaged,
+    pub details: ImageDetails,
+    pub loras: Vec<MossLoraLayer>,
+}
 
 pub(super) struct StagedImage {
     paths: StagedImagePaths,
@@ -71,96 +85,130 @@ impl StagedImage {
         })
     }
 
+    pub(super) fn krea_defaults(&self) -> Option<Krea2Options> {
+        match &self.paths {
+            StagedImagePaths::Krea2(paths) => Some(Krea2Options::for_variant(paths.variant)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn lora_dir(&self) -> Option<&Path> {
+        match self.paths {
+            StagedImagePaths::H3(_) => None,
+            _ => self.lora_dir.as_deref(),
+        }
+    }
+
     pub(super) fn prepare(
         &self,
         job: &ImageJobSpec,
         options: &GenerationOptions,
-    ) -> Result<(u32, u32, PreparedStaged)> {
-        let h3 = matches!(self.paths, StagedImagePaths::H3(_));
-        let multiple = if h3 { 32 } else { 16 };
-        let caps = ModelCapabilities {
-            model: match self.paths {
-                StagedImagePaths::Anima(_) => "Anima",
-                StagedImagePaths::Krea2(_) => "Krea 2",
-                StagedImagePaths::H3(_) => "MiniMax-H3-Image",
-            }
-            .into(),
-            negative_prompt: !h3,
-            loras: !h3,
-            min_side: multiple,
-            max_side: 4096,
-            max_pixels: 4096 * 4096,
-            size_multiple: multiple,
-            ..ModelCapabilities::moss_image()
+    ) -> Result<Preparation> {
+        let family = match self.paths {
+            StagedImagePaths::Anima(_) => "anima",
+            StagedImagePaths::Krea2(_) => "krea2",
+            StagedImagePaths::H3(_) => "h3-image",
         };
+        let h3 = family == "h3-image";
+        let caps = image_limits(family);
         if let vesperforge::protocol::ImageSizeSpec::AspectPreset { max_side, .. } = job.size
             && max_side > caps.max_side
         {
-            return Err(invalid("Image size exceeds 4096 pixels per side"));
+            return Err(invalid("Image size exceeds 4096 pixels per side").at("/size"));
         }
-        caps.validate(job).map_err(|err| invalid(err.to_string()))?;
-        let (width, height) = job.pixels(&caps).map_err(|err| invalid(err.to_string()))?;
+        caps.validate(job).map_err(|err| {
+            let message = err.to_string();
+            let pointer = super::capability_fault(err).pointer;
+            invalid(message).at(pointer)
+        })?;
+        let (width, height) = job.pixels(&caps).map_err(|err| invalid(err.to_string()).at("/size"))?;
         let seed = job.seed.unwrap_or_else(crate::random_seed);
+        let mut details = ImageDetails { effective: json!({
+            "model": job.model, "width": width, "height": height, "seed": seed,
+            "weights_digest": self.disk_fingerprint.as_ref().map(|disk| &disk.weights_digest),
+        }), ..Default::default() };
         if h3 {
             if options
                 .steps
                 .is_some_and(|steps| steps != H3_PDD_SIGMAS.len() - 1)
             {
-                return Err(invalid("MiniMax-H3-Image requires exactly 6 steps"));
+                return Err(invalid("MiniMax-H3-Image requires exactly 6 steps").at("/steps"));
             }
             if options.cfg.is_some() || options.sampler.as_deref().is_some_and(|s| s != "pdd") {
                 return Err(invalid(
-                    "MiniMax-H3-Image uses the fixed PDD sampler without CFG",
-                ));
+                    "MiniMax-H3-Image uses the fixed PDD sampler without CFG").at(if options.cfg.is_some() { "/cfg" } else { "/sampler" },
+                    ),
+                );
             }
             let tokens = encode_bare_text_prompt(&self.tokenizer, &job.prompt)
-                .map_err(|err| invalid(err.to_string()))?;
-            if tokens.token_ids.len() > 4096 {
+                .map_err(|err| invalid(err.to_string()).at("/prompt"))?;
+            if tokens.token_ids.len() > H3_PROMPT_TOKENS {
                 return Err(invalid(
-                    "MiniMax-H3-Image accepts at most 4096 prompt tokens",
-                ));
+                    "MiniMax-H3-Image accepts at most 4096 prompt tokens").at("/prompt"),
+                );
             }
-            return Ok((width, height, PreparedStaged::H3(tokens)));
+            details.effective["steps"] = json!(H3_PDD_SIGMAS.len() - 1);
+            details.effective["cfg"] = serde_json::Value::Null;
+            details.effective["sampler"] = json!("pdd");
+            details.effective["prompt_tokens"] = json!(tokens.token_ids.len());
+            details.effective["max_prompt_tokens"] = json!(H3_PROMPT_TOKENS);
+            return Ok(Preparation {
+                width, height,
+                prepared: PreparedStaged::H3(tokens), details,
+                loras: Vec::new(),
+            });
         }
 
         if options
             .steps
-            .is_some_and(|steps| !(1..=1000).contains(&steps))
+            .is_some_and(|steps| !(1..=STAGED_MAX_STEPS).contains(&steps))
         {
-            return Err(invalid("Steps must be between 1 and 1000"));
+            return Err(invalid(format!("Steps must be between 1 and {STAGED_MAX_STEPS}")).at("/steps"));
         }
         let sampler = options
             .sampler
             .as_deref()
             .map(FlowSampler::parse)
             .transpose()
-            .map_err(invalid)?
+            .map_err(|err| invalid(err).at("/sampler"))?
             .unwrap_or(FlowSampler::Euler);
-        let loras = resolve_lora_layers(&job.loras, self.lora_dir.as_deref())?;
+        let loras = resolve_lora_layers(&job.loras, self.lora_dir.as_deref())
+            .map_err(|fault| fault.at("/loras"))?;
         let negative_prompt = job.negative_prompt.as_deref().unwrap_or("");
+        let cfg;
+        let steps;
+        let limit;
+        let negative_used;
         let prepared = match &self.paths {
             StagedImagePaths::Anima(_) => {
-                let cfg = options.cfg.unwrap_or(4.0);
+                cfg = options.cfg.unwrap_or(ANIMA_CFG);
+                steps = options.steps.unwrap_or(ANIMA_STEPS);
+                limit = ANIMA_MAX_TEXT_TOKENS;
+                negative_used = (cfg - 1.0).abs() > 1e-6;
                 if !cfg.is_finite() || cfg < 0.0 {
-                    return Err(invalid("Anima CFG must be finite and non-negative"));
+                    return Err(invalid("Anima CFG must be finite and non-negative").at("/cfg"));
                 }
                 let t5 = self.t5_tokenizer.as_ref().ok_or_else(Fault::internal)?;
-                let encode = |prompt| {
-                    encode_anima_prompt(&self.tokenizer, t5, prompt)
-                        .map_err(|err| invalid(err.to_string()))
+                let mut encode = |prompt: &str, pointer: &str| -> Result<_> {
+                    let stats = encode_anima_prompt_with_stats(&self.tokenizer, t5, prompt)
+                        .map_err(|err| invalid(err.to_string()).at(pointer))?;
+                    let count = stats.qwen_original_tokens.max(stats.t5_original_tokens);
+                    prompt_warning(&mut details, pointer, count, limit);
+                    if pointer == "/prompt" {
+                        details.effective["prompt_tokens"] = json!(count);
+                    }
+                    Ok(stats.tokens)
                 };
                 PreparedStaged::Anima {
-                    positive: encode(&job.prompt)?,
-                    negative: ((cfg - 1.0).abs() > 1e-6)
-                        .then(|| encode(negative_prompt))
-                        .transpose()?,
+                    positive: encode(&job.prompt, "/prompt")?,
+                    negative: negative_used.then(|| encode(negative_prompt, "/negative_prompt")).transpose()?,
                     sampler,
-                    steps: options.steps.unwrap_or(30),
+                    steps,
                     cfg,
                     loras: loras
-                        .into_iter()
+                        .iter()
                         .map(|l| AnimaLoraSpec {
-                            path: l.path.into(),
+                            path: PathBuf::from(&l.path),
                             scale: l.scale,
                         })
                         .collect(),
@@ -176,31 +224,50 @@ impl StagedImage {
                     steps: options.steps.unwrap_or(defaults.steps),
                     cfg: options.cfg.unwrap_or(defaults.cfg),
                     loras: loras
-                        .into_iter()
+                        .iter()
                         .map(|l| Krea2LoraSpec {
-                            path: l.path.into(),
+                            path: PathBuf::from(&l.path),
                             scale: l.scale,
                         })
                         .collect(),
                     ..defaults
                 };
-                let guidance =
-                    validate_krea2_options(&options).map_err(|err| invalid(err.to_string()))?;
-                let encode = |prompt| {
-                    encode_krea2_prompt(&self.tokenizer, prompt)
-                        .map_err(|err| invalid(err.to_string()))
+                let guidance = validate_krea2_options(&options)
+                    .map_err(|err| invalid(err.to_string()).at("/cfg"))?;
+                cfg = options.cfg;
+                steps = options.steps;
+                limit = KREA2_MAX_USER_TOKENS;
+                negative_used = guidance > 0.0;
+                let mut encode = |prompt: &str, pointer: &str| -> Result<_> {
+                    let stats = encode_krea2_prompt_with_stats(&self.tokenizer, prompt)
+                        .map_err(|err| invalid(err.to_string()).at(pointer))?;
+                    prompt_warning(&mut details, pointer, stats.original_user_tokens, limit);
+                    if pointer == "/prompt" {
+                        details.effective["prompt_tokens"] = json!(stats.original_user_tokens);
+                    }
+                    Ok(stats.tokens)
                 };
                 PreparedStaged::Krea2 {
-                    positive: encode(&job.prompt)?,
-                    negative: (guidance > 0.0)
-                        .then(|| encode(negative_prompt))
-                        .transpose()?,
+                    positive: encode(&job.prompt, "/prompt")?,
+                    negative: negative_used.then(|| encode(negative_prompt, "/negative_prompt")).transpose()?,
                     options,
                 }
             }
             StagedImagePaths::H3(_) => unreachable!(),
         };
-        Ok((width, height, prepared))
+        if job.negative_prompt.is_some() && !negative_used {
+            details.warnings.push(ImageIssue {
+                pointer: "/negative_prompt".into(),
+                severity: "warning",
+                code: "negative_ignored_at_cfg",
+                message: "Negative prompt has no effect at this CFG value".into(),
+            });
+        }
+        details.effective["steps"] = json!(steps);
+        details.effective["cfg"] = json!(cfg);
+        details.effective["sampler"] = json!(sampler.as_str());
+        details.effective["max_prompt_tokens"] = json!(limit);
+        Ok(Preparation { width, height, prepared, details, loras })
     }
 
     pub(super) fn start(
@@ -290,6 +357,7 @@ impl StagedImage {
         super::require_unchanged_image(self.disk_fingerprint.as_ref())?;
         Ok(Box::new(StagedRun {
             active: Some((run, slot)),
+            progress: (ImageStage::EncodingPrompt, 0, 0),
             pipeline,
             handoff_only,
         }))
@@ -346,13 +414,36 @@ enum NativeRun {
 }
 
 impl NativeRun {
-    fn advance(&mut self) -> Result<bool> {
+    fn advance(&mut self) -> Result<(ImageStage, u32, u32, bool)> {
+        let stage = |encoding, denoising| {
+            if encoding { ImageStage::EncodingPrompt }
+            else if denoising { ImageStage::Denoising }
+            else { ImageStage::DecodingVae }
+        };
         match self {
-            Self::Anima(run) => run.advance().map(|step| step.done),
-            Self::Krea2(run) => run.advance().map(|step| step.done),
-            Self::H3(run) => run.advance().map(|step| step.done),
-        }
-        .map_err(device_error)
+            Self::Anima(run) => run.advance().map(|step| {
+                (
+                stage(matches!(step.stage, AnimaRunStage::EncodeText | AnimaRunStage::EncodeConditioner | AnimaRunStage::PrepareDit),
+                    step.stage == AnimaRunStage::DenoiseStep,
+                    ),
+                step.step_index as u32, step.total_steps as u32, step.done,
+            )
+            }),
+            Self::Krea2(run) => run.advance().map(|step| {
+                (
+                stage(matches!(step.stage, Krea2RunStage::EncodeText | Krea2RunStage::PrepareDit), step.stage == Krea2RunStage::DenoiseStep,
+                    ),
+                step.step_index, step.total_steps, step.done,
+            )
+            }),
+            Self::H3(run) => run.advance().map(|step| {
+                (
+                stage(matches!(step.stage, H3RunStage::EncodeText | H3RunStage::PrepareDit), step.stage == H3RunStage::DenoiseStep,
+                    ),
+                step.step_index, step.total_steps, step.done,
+            )
+            }),
+        }.map_err(device_error)
     }
 
     fn take_frame(&mut self) -> Result<HandoffFrame> {
@@ -374,11 +465,20 @@ impl NativeRun {
 struct StagedRun {
     // Drop the native run before releasing the allocator demand.
     active: Option<(NativeRun, StagedWiredSlot)>,
+    progress: (ImageStage, u32, u32),
     pipeline: ImagePipeline,
     handoff_only: bool,
 }
 
 impl ImageRun for StagedRun {
+    fn step_progress(&self) -> Option<(u32, u32)> {
+        Some((self.progress.1, self.progress.2))
+    }
+
+    fn stage(&self) -> ImageStage {
+        self.progress.0
+    }
+
     fn advance(&mut self) -> Result<Option<Asset>> {
         match self.advance_stage()? {
             Some(ImageStageOutput::Asset(asset)) => Ok(Some(asset)),
@@ -389,7 +489,9 @@ impl ImageRun for StagedRun {
 
     fn advance_stage(&mut self) -> Result<Option<ImageStageOutput>> {
         let (run, _) = self.active.as_mut().ok_or_else(Fault::internal)?;
-        if !run.advance()? {
+        let (stage, step, total, done) = run.advance()?;
+        self.progress = (stage, step, total);
+        if !done {
             return Ok(None);
         }
         let frame = run.take_frame()?;
@@ -494,8 +596,9 @@ mod tests {
             height: 32,
         });
         let seed = |job: &ImageJobSpec| {
-            let (_, _, PreparedStaged::Krea2 { options, .. }) =
+            let PreparedStaged::Krea2 { options, .. } =
                 model.prepare(job, &GenerationOptions::default()).unwrap()
+                .prepared
             else {
                 panic!("expected Krea 2 preparation");
             };

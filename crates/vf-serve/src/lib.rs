@@ -163,6 +163,8 @@ impl App {
             .route("/v1/images/edits", post(images::edit))
             .route("/vf/v1/images/upscale", post(images::upscale))
             .route("/vf/v1/image-jobs", post(images::create))
+            .route("/vf/v1/image-jobs/plan", post(images::plan))
+            .route("/vf/v1/loras", get(images::loras))
             .route(
                 "/vf/v1/image-jobs/{id}",
                 get(images::get).delete(images::cancel),
@@ -483,6 +485,19 @@ fn model_objects(app: &App) -> Vec<serde_json::Value> {
                     "evict_count": snap.evict_count,
                     "max_position_embeddings": snap.max_position_embeddings,
                 });
+                match snap.kind {
+                    registry::ModelKind::Image => {
+                        obj["image_capabilities"] = app.images.image_capabilities(
+                            &snap.id, &snap.family, &snap.weights_digest,
+                        );
+                    }
+                    registry::ModelKind::Upscale => {
+                        obj["image_capabilities"] = json!({
+                            "operations": ["upscale"], "weights_digest": snap.weights_digest,
+                        });
+                    }
+                    registry::ModelKind::Text => {}
+                }
                 if let Some(pct) = snap.load_progress_pct {
                     obj["load_progress_pct"] = json!(pct);
                 }
@@ -720,7 +735,9 @@ fn fault_status(code: &str) -> Option<StatusCode> {
         "request_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
         "model_not_found" | "response_not_found" | "asset_not_found" | "job_not_found" => StatusCode::NOT_FOUND,
         "websocket_disabled" | "upgrade_required" => StatusCode::UPGRADE_REQUIRED,
-        "request_cancelled" | "model_busy" | "pinned_capacity" => StatusCode::CONFLICT,
+        "request_cancelled" | "model_busy" | "pinned_capacity" | "idempotency_key_conflict" => {
+            StatusCode::CONFLICT
+        }
         "internal_error" | "invalid_asset" | "output_parse_error" | "grammar_violation"
         | "engine_contract" => StatusCode::INTERNAL_SERVER_ERROR,
         "unsupported_realtime" | "unsupported_backend" => StatusCode::NOT_IMPLEMENTED,

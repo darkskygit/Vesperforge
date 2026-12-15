@@ -22,6 +22,45 @@ Implemented` (`base_image = false`), and staged families (`Anima`, `Krea 2`,
 `MiniMax-H3-Image`) reject them with `400 Bad Request`. Upscale accepts one
 input image and a model-specific scale.
 
+## Capabilities and planning
+
+`GET /v1/models` and `GET /v1/models/{id}` include `image_capabilities` for
+image and upscale models. Generation capabilities include the supported
+operations, dimension limits, aspect presets, step and CFG limits, samplers,
+adapter support, prompt token limits and the checkpoint digest. Upscalers
+advertise the `upscale` operation.
+
+`GET /vf/v1/loras` lists up to 256 regular `.safetensors` files per configured
+adapter directory in name order. Use `?model=<id>` to filter the list. Each
+entry reports the model, relative name, byte size, SHA-256 checksum and any
+trigger words from file metadata.
+
+`POST /vf/v1/image-jobs/plan` accepts the same JSON as job submission. It
+reports `valid`, the `effective` settings, and `estimated_memory` with
+`wired_bytes` and `peak_bytes`. Each item in `issues` has a JSON Pointer,
+severity, code and message. For example, an unsupported adapter produces an
+error at `/loras`. Prompt truncation and an ineffective negative prompt
+produce warnings. A valid JSON request that fails validation returns HTTP
+200 with `valid: false` and the first validation error. Planning uses CPU
+preparation and creates no job.
+
+## Retries and progress
+
+Send an optional `idempotency_key` of 1 to 128 printable ASCII characters
+when submitting a job. A retry with the same normalized request returns the
+existing job ID and current status until the job expires. The server hashes
+the request before assigning a seed. Reusing a live key for a different
+request returns HTTP 409 with `idempotency_key_conflict`.
+
+While a job is active, its status response includes `progress` with `stage`,
+`step`, `total_steps` and a one-based `queue_position` for queued work.
+Completed jobs return `result` with the output dimensions, seed, effective
+settings, checkpoint and adapter digests, timings and warnings. The server
+measures `elapsed_ms` from submission through execution and `queued_ms` from
+submission until the job starts running. Both values use milliseconds.
+The result and asset survive restart until expiry. A queued or running job
+interrupted by a restart reports `failed` with `server_restarted`.
+
 ## Pipeline
 
 A generation job has one synthesis operation and optional conditions.

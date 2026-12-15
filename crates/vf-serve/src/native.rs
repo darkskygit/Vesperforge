@@ -5,6 +5,13 @@
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap, VecDeque},
+    ffi::CString,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Component, Path, PathBuf},
     rc::Rc,
     sync::{Arc, Condvar, Mutex, OnceLock, RwLock, atomic::{AtomicBool, AtomicU64, Ordering}},
@@ -56,8 +63,9 @@ use vesperforge::{
 
 use crate::{
     backend::{
-        Asset, CacheProbe, ContextScope, ContextStoreBackend, Fault, HandoffFrame, HandoffPixels, ImageDevice,
-        ImageEngineBackend, ImageJob, ImageRun, ImageStageOutput, LaneBudget, Memory, Model,
+        Asset, CacheProbe, ContextScope, ContextStoreBackend, Fault, HandoffFrame, HandoffPixels,
+        ImageDetails, ImageDevice, ImageEngineBackend, ImageIssue, ImageJob, ImageRun, ImageStage,
+        ImageStageOutput, LaneBudget, Memory, Model,
         NoContextStore, Prepared, PreparedImage, PreparedPipeline, PreparedStage, PreparedText,
         PreparedUpscaleStage, Result, TextEngineBackend, TextRequest, TextRun, TextStep, Turn,
     },
@@ -68,7 +76,7 @@ use crate::{
 };
 
 mod staged_images;
-use staged_images::{StagedImage, StagedImageDevice};
+use staged_images::{ANIMA_CFG, ANIMA_STEPS, STAGED_MAX_STEPS, StagedImage, StagedImageDevice};
 
 type ImageStart = Box<dyn FnOnce(
     &mut dyn ImageDevice, &[ProcessorSpec], bool,
@@ -3387,8 +3395,10 @@ impl ConfiguredMoss {
                 format!("MOSS model `{}` requires a tokenizer.json file", entry.config.id),
             ));
         }
-        let tokenizer =
+        let mut tokenizer =
             Tokenizer::from_file(&entry.config.tokenizer).map_err(|_| unavailable())?;
+        tokenizer.with_padding(None);
+        tokenizer.with_truncation(None).map_err(|_| unavailable())?;
         Ok(Self {
             config: entry.config,
             disk_fingerprint,
@@ -3413,6 +3423,7 @@ pub struct NativeImages {
     staged_entries: BTreeMap<String, ModelEntryConfig>,
     moss_entries: BTreeMap<String, ModelEntryConfig>,
     upscale_paths: BTreeMap<String, PathBuf>,
+    lora_cache: Mutex<HashMap<LoraFileId, LoraInfo>>,
     upscale_aliases: BTreeMap<String, String>,
     upscale_lane_memory: BTreeMap<String, Memory>,
     wired_limit: Option<u64>,
@@ -3572,6 +3583,7 @@ impl NativeImages {
             staged_entries: BTreeMap::new(),
             moss_entries: BTreeMap::new(),
             upscale_paths,
+            lora_cache: Mutex::default(),
             upscale_aliases,
             upscale_lane_memory,
             wired_limit,
@@ -4220,26 +4232,206 @@ fn decode_image_data(encoded: &str) -> Result<Vec<u8>> {
         .map_err(|_| crate::text_api::invalid("Invalid base64 image payload"))
 }
 
-fn moss_prompt_ids(tokenizer: &Tokenizer, text: &str) -> Result<Vec<u32>> {
-    let formatted = if text.starts_with("<|im_start|>") {
-        text.to_owned()
-    } else {
-        format!(
-            "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n",
-            text.trim()
-        )
+const MOSS_STEPS: usize = 50;
+const MOSS_CFG: f32 = 3.0;
+const MOSS_PROMPT_TOKENS: usize = 512;
+const H3_PROMPT_TOKENS: usize = 4096;
+
+pub(crate) fn image_limits(family: &str) -> ModelCapabilities {
+    let caps = ModelCapabilities::moss_image();
+    match family {
+        "anima" | "krea2" | "h3-image" => {
+            let h3 = family == "h3-image";
+            let multiple = if h3 { 32 } else { 16 };
+            ModelCapabilities {
+                model: family.to_owned(),
+                min_side: multiple,
+                max_side: 4096,
+                max_pixels: 4096 * 4096,
+                size_multiple: multiple,
+                negative_prompt: !h3,
+                loras: !h3,
+                max_loras: if h3 { 0 } else { caps.max_loras },
+                ..caps
+            }
+        }
+        _ => caps,
+    }
+}
+
+pub(crate) fn image_capabilities(
+    family: &str,
+    digest: &str,
+    krea_defaults: Option<vesperforge::krea2::Krea2Options>,
+) -> Value {
+    use vesperforge::{
+        anima::ANIMA_MAX_TEXT_TOKENS, h3_image::H3_PDD_SIGMAS,
+        image_manifest::Krea2Variant, krea2::{KREA2_MAX_USER_TOKENS, Krea2Options},
     };
-    let ids = tokenizer
-        .encode(formatted, false)
-        .map_err(|_| crate::text_api::invalid("Failed to tokenize image prompt"))?
-        .get_ids()
-        .to_vec();
-    if ids.is_empty() || ids.len() > 4096 {
-        return Err(crate::text_api::invalid(
-            "Image prompt token count must be in 1..=4096",
+    let caps = image_limits(family);
+    let (steps, cfg, max_prompt_tokens, samplers) = match family {
+        "anima" | "krea2" => {
+            let (steps, cfg, min_cfg, tokens) = if family == "anima" {
+                (ANIMA_STEPS, ANIMA_CFG, 0.0, ANIMA_MAX_TEXT_TOKENS)
+            } else {
+                let defaults = krea_defaults.unwrap_or_else(|| Krea2Options::for_variant(Krea2Variant::Raw));
+                (defaults.steps, defaults.cfg, 1.0, KREA2_MAX_USER_TOKENS)
+            };
+            let mut cfg = json!({"default": cfg, "min": min_cfg, "max": f32::MAX, "negative_effective_above": 1.0,
+            });
+            if family == "anima" {
+                cfg["negative_effective_below"] = json!(1.0);
+            }
+            (
+                json!({"default": steps, "min": 1, "max": STAGED_MAX_STEPS, "fixed": null}),
+                cfg,
+                tokens, json!(["euler", "er_sde"]),
+            )
+        }
+        "h3-image" => {
+            let steps = H3_PDD_SIGMAS.len() - 1;
+            (json!({"default":steps,"min":steps,"max":steps,"fixed":steps}),
+                Value::Null, H3_PROMPT_TOKENS, json!(["pdd"]),
+            )
+        }
+        _ => (
+            json!({"default":MOSS_STEPS,"min":MOSS_STEPS,"max":MOSS_STEPS,"fixed":MOSS_STEPS}),
+            json!({"default":MOSS_CFG,"min":MOSS_CFG,"max":MOSS_CFG,"negative_effective_above":1.0}),
+            MOSS_PROMPT_TOKENS, json!(["flow_euler"]),
+        ),
+    };
+    json!({
+        "operations": ["generate"],
+        "min_side": caps.min_side, "max_side": caps.max_side,
+        "max_pixels": caps.max_pixels, "size_multiple": caps.size_multiple,
+        "aspect_presets": ["1:1", "4:3", "3:4", "16:9", "9:16"],
+        "steps": steps, "cfg": cfg, "samplers": samplers,
+        "supports_negative_prompt": caps.negative_prompt, "supports_loras": caps.loras,
+        "max_loras": caps.max_loras, "max_prompt_tokens": max_prompt_tokens,
+        "weights_digest": digest,
+    })
+}
+
+type LoraFileId = (u64, u64, u64, i64, i64);
+
+#[derive(Clone)]
+struct LoraInfo {
+    sha256: String,
+    bytes: u64,
+    trigger_words: Vec<String>,
+}
+
+fn lora_file_id(file: &File) -> io::Result<LoraFileId> {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Expected a regular adapter file",
         ));
     }
-    Ok(ids)
+    Ok((meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec(),
+    ))
+}
+
+fn lora_trigger_words(file: &mut File, bytes: u64) -> Option<Vec<String>> {
+    let mut length = [0; 8];
+    file.read_exact(&mut length).ok()?;
+    let length = u64::from_le_bytes(length);
+    if length > bytes.saturating_sub(8) || length > 1024 * 1024 {
+        return None;
+    }
+    let mut header = vec![0; length as usize];
+    file.read_exact(&mut header).ok()?;
+    let header: Value = serde_json::from_slice(&header).ok()?;
+    let metadata = &header["__metadata__"];
+    let words = ["trigger_words", "activation_text", "trigger_word"]
+        .into_iter().find_map(|key| metadata[key].as_str())?;
+    if let Ok(words) = serde_json::from_str::<Vec<String>>(words) {
+        return Some(words);
+    }
+    Some(words.split(',').map(str::trim).filter(|word| !word.is_empty()).map(str::to_owned).collect(),
+    )
+}
+
+impl NativeImages {
+    fn lora_info(&self, mut file: File) -> io::Result<LoraInfo> {
+        let key = lora_file_id(&file)?;
+        if let Some(info) = self.lora_cache.lock().unwrap().get(&key).cloned() {
+            return Ok(info);
+        }
+        let trigger_words = lora_trigger_words(&mut file, key.2).unwrap_or_default();
+        file.rewind()?;
+        let mut hash = Sha256::new();
+        io::copy(&mut file, &mut hash)?;
+        if lora_file_id(&file)? != key {
+            return Err(io::Error::other("Adapter file changed while reading it"));
+        }
+        let info = LoraInfo { sha256: format!("{:x}", hash.finalize()), bytes: key.2, trigger_words,
+        };
+        let mut cache = self.lora_cache.lock().unwrap();
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(key, info.clone());
+        Ok(info)
+    }
+
+    fn record_loras(
+        &self, details: &mut ImageDetails, root: Option<&Path>, loras: &[MossLoraLayer],
+    ) -> Result<()> {
+        let mut effective = Vec::new();
+        for layer in loras {
+            let path = Path::new(&layer.path);
+            let name = root.and_then(|root| path.strip_prefix(root).ok())
+                .ok_or_else(Fault::internal)?;
+            let info = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)
+                .and_then(|file| self.lora_info(file)).map_err(|_| {
+                crate::text_api::invalid("Cannot read the LoRA adapter").at("/loras")
+            })?;
+            effective.push(json!({"path": name, "scale": layer.scale}));
+            details.loras.push(json!({"name": name, "sha256": info.sha256, "scale": layer.scale}));
+        }
+        details.effective["loras"] = json!(effective);
+        Ok(())
+    }
+}
+
+fn prompt_warning(details: &mut ImageDetails, pointer: &str, count: usize, limit: usize) {
+    if count > limit {
+        details.warnings.push(ImageIssue {
+            pointer: pointer.into(), severity: "warning", code: "prompt_truncated",
+            message: format!("Prompt exceeds {limit} tokens and will be truncated"),
+        });
+    }
+}
+
+fn moss_prompt_ids(tokenizer: &Tokenizer, text: &str) -> Result<(Vec<u32>, usize)> {
+    const SUFFIX: &str = "<|im_end|>\n<|im_start|>assistant\n<think>\n";
+    let wrapped = !text.starts_with("<|im_start|>");
+    let formatted = if wrapped {
+        format!("<|im_start|>user\n{}{SUFFIX}", text.trim())
+    } else {
+        text.to_owned()
+    };
+    let encoding = tokenizer.encode(formatted.as_str(), false)
+        .map_err(|_| crate::text_api::invalid("Failed to tokenize image prompt"))?;
+    let ids = encoding.get_ids();
+    if ids.is_empty() {
+        return Err(crate::text_api::invalid("Image prompt must contain tokens"));
+    }
+    let mut kept = ids[..ids.len().min(MOSS_PROMPT_TOKENS)].to_vec();
+    if wrapped && ids.len() > MOSS_PROMPT_TOKENS {
+        let suffix_start = formatted.len() - SUFFIX.len();
+        if let Some(suffix) = encoding.get_offsets().iter().position(|&(start, _)| start >= suffix_start) {
+            let suffix = &ids[suffix..];
+            if suffix.len() < MOSS_PROMPT_TOKENS {
+                kept.truncate(MOSS_PROMPT_TOKENS - suffix.len());
+                kept.extend_from_slice(suffix);
+            }
+        }
+    }
+    Ok((kept, ids.len()))
 }
 
 fn resolve_lora_layers(
@@ -4276,11 +4468,19 @@ fn resolve_lora_layers(
 }
 
 fn capability_fault(error: CapabilityError) -> Fault {
-    match error {
+    let pointer = match &error {
+        CapabilityError::UnsupportedSlot { slot, .. } => {
+            format!("/{}", serde_json::to_value(slot).unwrap().as_str().unwrap())
+        }
+        CapabilityError::UnsupportedControl { .. } => "/controls".into(),
+        CapabilityError::InvalidField { field, .. } => format!("/{field}"),
+    };
+    let fault = match error {
         CapabilityError::UnsupportedSlot { message, .. }
         | CapabilityError::UnsupportedControl { message, .. } => unsupported(&message),
         CapabilityError::InvalidField { message, .. } => crate::text_api::invalid(message),
-    }
+    };
+    fault.at(pointer)
 }
 
 fn build_non_upscale_pipeline(specs: &[ProcessorSpec]) -> Result<ImagePipeline> {
@@ -4374,6 +4574,7 @@ fn start_moss_run_on_device(
     handoff_only: bool,
 ) -> Result<Box<dyn ImageRun>> {
     let pipeline = build_non_upscale_pipeline(pre_upscale_processors)?;
+    let sigmas = vesperforge::moss::sgm_uniform_sigmas(MOSS_STEPS, 5.0);
     if let Some(resident) = device.as_any_mut().downcast_mut::<MossResidentDevice>() {
         let model = resident
             .model
@@ -4393,18 +4594,18 @@ fn start_moss_run_on_device(
             &moss.config.tokenizer,
             positive,
             negative,
-            3.0,
+            MOSS_CFG,
         )?;
         if resident.cond_cache.bytes_resident() != prev_l1 && resident.sync_arbiter_slot().is_err() {
             resident.cond_cache.clear();
             let _ = resident.sync_arbiter_slot();
         }
         let run_req = MossRunRequest {
-            sigmas: None,
+            sigmas: Some(&sigmas),
             seed,
             width: width as i32,
             height: height as i32,
-            guidance: 3.0,
+            guidance: MOSS_CFG,
             skip_unconditional: None,
             noise: None,
             dump: None,
@@ -4415,6 +4616,7 @@ fn start_moss_run_on_device(
         })?;
         return Ok(Box::new(MossImageRun {
             run: Some(run),
+            step: 0,
             pipeline,
             handoff_only,
             _staged_model: None,
@@ -4436,11 +4638,11 @@ fn start_moss_run_on_device(
             &moss.config.text_encoder,
             positive,
             negative,
-            3.0,
-        )
+            MOSS_CFG)
         .map_err(|e| {
             let _ = arbiter.complete_unload_barrier(slot);
-            Fault::new("device_unavailable", format!("MOSS conditioning failed: {e}"))
+            Fault::new("device_unavailable", format!("MOSS conditioning failed: {e}"),
+                    )
         })?;
         let _ = arbiter.purge_and_sync();
         let loaded = match MossModel::open(
@@ -4462,11 +4664,11 @@ fn start_moss_run_on_device(
         };
         let model = Rc::new(RefCell::new(loaded));
         let run_req = MossRunRequest {
-            sigmas: None,
+            sigmas: Some(&sigmas),
             seed,
             width: width as i32,
             height: height as i32,
-            guidance: 3.0,
+            guidance: MOSS_CFG,
             skip_unconditional: None,
             noise: None,
             dump: None,
@@ -4486,6 +4688,7 @@ fn start_moss_run_on_device(
         };
         return Ok(Box::new(MossImageRun {
             run: Some(run),
+            step: 0,
             pipeline,
             handoff_only,
             _staged_model: Some(model),
@@ -4637,7 +4840,79 @@ impl ImageEngineBackend for NativeImages {
         }
     }
 
+    fn image_capabilities(&self, id: &str, family: &str, digest: &str) -> Value {
+        let staged = self.staged_models.read().unwrap();
+        image_capabilities(family, digest, staged.get(id).and_then(|model| model.krea_defaults()),
+        )
+    }
+
+    fn loras(&self, requested: Option<&str>) -> Vec<Value> {
+        let mut roots = BTreeMap::new();
+        for (id, model) in self.moss_models.read().unwrap().iter() {
+            if let Some(root) = &model.config.lora_dir {
+                roots.insert(id.clone(), root.clone());
+            }
+        }
+        for (id, model) in self.staged_models.read().unwrap().iter() {
+            if let Some(root) = model.lora_dir() {
+                roots.insert(id.clone(), root.to_owned());
+            }
+        }
+        let mut records = Vec::new();
+        for (id, root) in roots {
+            if requested.is_some_and(|model| model != id) || root.canonicalize().as_ref().ok() != Some(&root) {
+                continue;
+            }
+            let Ok(dir) = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(&root)
+            else {
+                continue;
+            };
+            let Ok(entries) = fs::read_dir(&root) else { continue };
+            let mut names = std::collections::BTreeSet::new();
+            for entry in entries.filter_map(std::result::Result::ok) {
+                let path = entry.path();
+                if path.extension().is_some_and(|ext| ext == "safetensors")
+                    && entry.file_type().is_ok_and(|kind| kind.is_file())
+                {
+                    names.insert(entry.file_name());
+                    if names.len() > 256 {
+                        names.pop_last();
+                    }
+                }
+            }
+            for name in names {
+                let Some(name) = name.to_str() else { continue };
+                let Ok(entry) = CString::new(name.as_bytes()) else {
+                    continue;
+                };
+                // The directory descriptor confines reads even if a listed file is replaced.
+                let fd = unsafe {
+                    libc::openat(
+                        dir.as_raw_fd(),
+                        entry.as_ptr(),
+                        libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+                    )
+                };
+                if fd >= 0
+                    && let Ok(info) = self.lora_info(unsafe { File::from_raw_fd(fd) }) {
+                    records.push(json!({
+                        "model": id, "name": name, "sha256": info.sha256,
+                        "bytes": info.bytes, "trigger_words": info.trigger_words,
+                    }));
+                }
+            }
+        }
+        records
+    }
+
     fn prepare_on_device(&self, request: ImageJob) -> Result<PreparedImage> {
+        self.prepare_with_details(request).map(|(prepared, _)| prepared)
+    }
+
+    fn prepare_with_details(&self, request: ImageJob) -> Result<(PreparedImage, ImageDetails)> {
         match request {
             ImageJob::Upscale {
                 model,
@@ -4645,11 +4920,41 @@ impl ImageEngineBackend for NativeImages {
                 scale,
                 tile_size,
             } => {
-                let (model_id, kind, weights, memory) = self.resolve_upscale_entry(&model)?;
-                let bytes = decode_image_data(&input)?;
+                let (model_id, kind, weights, memory) = self.resolve_upscale_entry(&model)
+                    .map_err(|fault| fault.at("/model"))?;
+                let bytes = decode_image_data(&input).map_err(|fault| fault.at("/input"))?;
                 let frame = ImageFrame::decode(&bytes)
-                    .map_err(|e| crate::text_api::invalid(format!("Invalid input image: {e}")))?;
+                    .map_err(|e| crate::text_api::invalid(format!("Invalid input image: {e}")).at("/input"))?;
+                let native_scale = if let Some(kind) = kind {
+                    Some(upscale::arch_of(kind).scale())
+                } else if scale.is_some() {
+                    let checkpoint = upscale::pth::load(&weights).map_err(|_| {
+                        crate::text_api::invalid("Cannot inspect the upscale checkpoint")
+                            .at("/model")
+                    })?;
+                    Some(
+                        upscale::prepare(&checkpoint, None)
+                            .map_err(|_| {
+                                crate::text_api::invalid("Invalid upscale checkpoint").at("/model")
+                            })?
+                            .arch
+                            .scale(),
+                    )
+                } else {
+                    None
+                };
+                if let (Some(native), Some(want)) = (native_scale, scale)
+                    && native != want
+                {
+                    return Err(crate::text_api::invalid(format!("Model has native scale {native}x, not {want}x"))
+                        .at("/scale"));
+                }
                 let tile = tile_size.unwrap_or(512).max(16);
+                let details = ImageDetails { effective: json!({
+                    "model": model_id, "scale": native_scale.or(scale), "tile_size": tile,
+                    "width": native_scale.map(|scale| frame.width().saturating_mul(scale)),
+                    "height": native_scale.map(|scale| frame.height().saturating_mul(scale)),
+                }), ..Default::default() };
                 let options = RunOptions {
                     tiling: Tiling::Exact,
                     tile,
@@ -4684,7 +4989,7 @@ impl ImageEngineBackend for NativeImages {
                         Ok(Box::new(dev))
                     });
                 let model_for_err = model.clone();
-                Ok(PreparedImage::Device(PreparedStage {
+                let stage = PreparedStage {
                     model_id,
                     memory,
                     load_if_single: Some(load_if_single),
@@ -4699,7 +5004,8 @@ impl ImageEngineBackend for NativeImages {
                             false,
                         )
                     }),
-                }))
+                };
+                Ok((PreparedImage::Device(stage), details))
             }
             ImageJob::Generate {
                 model,
@@ -4716,7 +5022,10 @@ impl ImageEngineBackend for NativeImages {
                 seed,
                 options,
             } => {
-                let resolved_processors = self.resolve_processors(&post_processors)?;
+                let resolved_processors = self.resolve_processors(&post_processors)
+                    .map_err(|fault| fault.at("/post_processors"))?;
+                build_non_upscale_pipeline(&post_processors.iter().filter(|p| !matches!(p, ProcessorSpec::Upscale(_))).cloned().collect::<Vec<_>>(),
+                ).map_err(|fault| fault.at("/post_processors"))?;
                 let seed = seed.unwrap_or_else(crate::random_seed);
                 let spec = ImageJobSpec {
                     model: model.clone(),
@@ -4759,7 +5068,11 @@ impl ImageEngineBackend for NativeImages {
                 };
                 let staged = self.staged_models.read().unwrap().get(&model).cloned();
                 if let Some(staged) = staged {
-                    let (width, height, prepared) = staged.prepare(&spec, &options)?;
+                    let staged_images::Preparation {
+                        width, height, prepared, mut details,
+                        loras,
+                    } = staged.prepare(&spec, &options)?;
+                    self.record_loras(&mut details, staged.lora_dir(), &loras)?;
                     let memory = staged.memory;
                     let wired_limit = self.wired_limit;
                     let cache_limit = self.cache_limit;
@@ -4771,33 +5084,46 @@ impl ImageEngineBackend for NativeImages {
                         Box::new(move |device, processors, handoff_only| {
                             require_current_image(&models, &run_id, &staged)?;
                             staged.start(device, prepared, width, height, seed,
-                                memory, wired_limit, cache_limit, processors, handoff_only)
+                                memory, wired_limit, cache_limit, processors, handoff_only,
+                                )
                         }),
-                    );
+                    ).map(|prepared| (prepared, details));
                 }
 
-                let (model_id, moss) = self.resolve_moss(&model)?;
+                let (model_id, moss) = self.resolve_moss(&model).map_err(|fault| fault.at("/model"))?;
                 if options.steps.is_some() || options.cfg.is_some() || options.sampler.is_some() {
                     return Err(crate::text_api::invalid(
                         "MOSS-Image does not support custom steps, cfg or sampler",
-                    ));
+                    ).at(if options.steps.is_some() { "/steps" } else if options.cfg.is_some() { "/cfg" } else { "/sampler" }));
                 }
                 let caps = ModelCapabilities::moss_image();
                 caps.validate(&spec).map_err(capability_fault)?;
-                let (width, height) = spec.pixels(&caps).map_err(capability_fault)?;
+                let (width, height) = spec.pixels(&caps).map_err(|err| capability_fault(err).at("/size"))?;
 
-                let loras = resolve_lora_layers(&spec.loras, moss.config.lora_dir.as_deref())?;
+                let loras = resolve_lora_layers(&spec.loras, moss.config.lora_dir.as_deref())
+                    .map_err(|fault| fault.at("/loras"))?;
                 if !loras.is_empty() {
                     let pristine = PristineSource::open(&moss.config.transformer)
                         .map_err(|_| unavailable())?;
                     let target =
                         TargetModel::from_header(pristine.header()).map_err(|_| unavailable())?;
                     normalize_lora_layers(&loras, &target)
-                        .map_err(|e| crate::text_api::invalid(e.to_string()))?;
+                        .map_err(|e| crate::text_api::invalid(e.to_string()).at("/loras"))?;
                 }
-                let positive = moss_prompt_ids(&moss.tokenizer, &prompt)?;
-                let negative =
-                    moss_prompt_ids(&moss.tokenizer, negative_prompt.as_deref().unwrap_or(""))?;
+                let (positive, prompt_tokens) = moss_prompt_ids(&moss.tokenizer, &prompt)
+                    .map_err(|fault| fault.at("/prompt"))?;
+                let (negative, negative_tokens) = moss_prompt_ids(&moss.tokenizer, negative_prompt.as_deref().unwrap_or(""))
+                    .map_err(|fault| fault.at("/negative_prompt"))?;
+                let mut details = ImageDetails { effective: json!({
+                    "model": model_id, "width": width, "height": height, "seed": seed,
+                    "steps": MOSS_STEPS, "cfg": MOSS_CFG, "sampler": "flow_euler",
+                    "prompt_tokens": prompt_tokens, "max_prompt_tokens": MOSS_PROMPT_TOKENS,
+                    "weights_digest": moss.disk_fingerprint.as_ref().map(|disk| &disk.weights_digest),
+                }), ..Default::default() };
+                prompt_warning(&mut details, "/prompt", prompt_tokens, MOSS_PROMPT_TOKENS);
+                prompt_warning(&mut details, "/negative_prompt", negative_tokens, MOSS_PROMPT_TOKENS,
+                );
+                self.record_loras(&mut details, moss.config.lora_dir.as_deref(), &loras)?;
                 let (effective_residency, memory) = if moss.disk_fingerprint.is_some() {
                     (moss.residency, moss.lane_memory)
                 } else {
@@ -4846,7 +5172,7 @@ impl ImageEngineBackend for NativeImages {
                             &loras, seed, processors, handoff_only,
                         )
                     }),
-                )
+                ).map(|prepared| (prepared, details))
             }
         }
     }
@@ -5050,6 +5376,10 @@ struct UpscaleRun {
 }
 
 impl ImageRun for UpscaleRun {
+    fn stage(&self) -> ImageStage {
+        ImageStage::Upscaling
+    }
+
     fn advance(&mut self) -> Result<Option<Asset>> {
         match self.advance_stage()? {
             Some(ImageStageOutput::Asset(asset)) => Ok(Some(asset)),
@@ -5135,6 +5465,7 @@ mod upscale_tests {
 
 struct MossImageRun {
     run: Option<OwnedMossRun>,
+    step: u32,
     pipeline: ImagePipeline,
     handoff_only: bool,
     _staged_model: Option<Rc<RefCell<MossModel>>>,
@@ -5152,6 +5483,14 @@ impl Drop for MossImageRun {
 }
 
 impl ImageRun for MossImageRun {
+    fn step_progress(&self) -> Option<(u32, u32)> {
+        Some((self.step, MOSS_STEPS as u32))
+    }
+
+    fn stage(&self) -> ImageStage {
+        if self.step == MOSS_STEPS as u32 { ImageStage::DecodingVae } else { ImageStage::Denoising }
+    }
+
     fn advance(&mut self) -> Result<Option<Asset>> {
         match self.advance_stage()? {
             Some(ImageStageOutput::Asset(asset)) => Ok(Some(asset)),
@@ -5165,6 +5504,7 @@ impl ImageRun for MossImageRun {
         let progress = run
             .advance(DEFAULT_MOSS_MAX_BLOCKS)
             .map_err(|e| Fault::new("device_unavailable", format!("MOSS step failed: {e}")))?;
+        self.step = progress.current_step as u32;
         if !progress.done {
             return Ok(None);
         }

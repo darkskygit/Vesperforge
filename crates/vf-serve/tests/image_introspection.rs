@@ -1,0 +1,527 @@
+use std::{
+    fs::{self, File},
+    os::{fd::AsRawFd, unix::fs::symlink},
+    path::Path,
+    sync::{
+        Arc, Barrier, Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
+
+use reqwest::{Client, StatusCode};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::{net::TcpListener, sync::mpsc as async_mpsc, task::JoinHandle};
+use vf_serve::{
+    App,
+    admission::AdmissionConfig,
+    backend::{
+        Asset, Fault, ImageEngineBackend, ImageJob, ImageRun, ImageStage, Memory, NoContextStore,
+        Prepared, Result,
+    },
+    config::Config,
+    coordinator::{Coordinator, TextOptions},
+    governor::DualGateBudget,
+    native::{NativeImages, NoText},
+    registry::ModelRegistry,
+};
+
+const JOBS: &str = "/vf/v1/image-jobs";
+const GIB: u64 = 1 << 30;
+
+fn budget() -> DualGateBudget {
+    DualGateBudget {
+        metal_cap_bytes: 64 * GIB,
+        policy_cap_bytes: 64 * GIB,
+        os_reserve_bytes: 8 * GIB,
+        max_active_lanes: 4,
+    }
+}
+
+async fn listen(app: &Arc<App>) -> (String, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = app.router();
+    (
+        base,
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }),
+    )
+}
+
+async fn get(client: &Client, base: &str, path: &str) -> Value {
+    client
+        .get(format!("{base}{path}"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+async fn plan(client: &Client, base: &str, body: Value) -> Value {
+    client
+        .post(format!("{base}{JOBS}/plan"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+fn job_count(path: &Path) -> i64 {
+    Connection::open(path)
+        .unwrap()
+        .query_row("SELECT count(*) FROM image_jobs", [], |row| row.get(0))
+        .unwrap()
+}
+
+async fn stop(app: Arc<App>, server: JoinHandle<()>) {
+    app.begin_shutdown();
+    server.abort();
+    let _ = server.await;
+    app.drained().await;
+}
+
+#[tokio::test]
+async fn catalog_and_plan_use_native_capabilities_without_running_a_model() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let db = root.join("jobs.sqlite");
+    let adapters = root.join("adapters");
+    let tokenizer = root.join("tokenizer.json");
+    let up = root.join("up.safetensors");
+    fs::create_dir(&adapters).unwrap();
+    fs::write(&up, "synthetic checkpoint").unwrap();
+    fs::write(
+        &tokenizer,
+        json!({
+            "version": "1.0",
+            "pre_tokenizer": {"type": "Whitespace"},
+            "model": {"type": "WordLevel", "vocab": {"[UNK]":0,"test":1}, "unk_token":"[UNK]"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let header = br#"{"__metadata__":{"trigger_words":"grain, film"}}"#;
+    let mut adapter = (header.len() as u64).to_le_bytes().to_vec();
+    adapter.extend_from_slice(header);
+    fs::write(adapters.join("z.safetensors"), &adapter).unwrap();
+    fs::write(adapters.join("a.safetensors"), &adapter).unwrap();
+    fs::write(adapters.join("readme.txt"), "test").unwrap();
+    symlink(&up, adapters.join("escape.safetensors")).unwrap();
+    fs::create_dir(adapters.join("folder.safetensors")).unwrap();
+
+    let mut settings = format!("database = {db:?}\n[models.up]\nkind = 'upscale'\npath = {up:?}\n");
+    let text = root.join("text");
+    fs::create_dir(&text).unwrap();
+    settings.push_str(&format!("[models.text]\nkind = 'text'\npath = {text:?}\n"));
+    for family in ["moss-image", "anima", "krea2", "h3-image"] {
+        let model = root.join(family);
+        let dit = model.join("transformer");
+        let encoder = model.join("text_encoder");
+        let vae = model.join("vae");
+        for dir in [&dit, &encoder, &vae, &model.join("text_conditioner")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let class = match family {
+            "anima" => "CosmosTransformer3DModel",
+            "krea2" => "Krea2Transformer",
+            _ => "Fixture",
+        };
+        fs::write(
+            dit.join("config.json"),
+            json!({"_class_name": class}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            vae.join("config.json"),
+            json!({
+                "latents_mean": vec![0.0; 24], "latents_std": vec![1.0; 24],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        settings.push_str(&format!(
+            "[models.{family}]\nkind = {family:?}\nresidency_mode = 'staged'\npath = {model:?}\n             transformer = {dit:?}\ntext_encoder = {encoder:?}\nvae = {vae:?}\n             tokenizer = {tokenizer:?}\nt5_tokenizer = {tokenizer:?}\n"
+        ));
+        if family == "anima" {
+            settings.push_str(&format!("lora_dir = {adapters:?}\n"));
+        }
+    }
+    let config = Config::parse_toml(&settings).unwrap_or_else(|fault| panic!("{}", fault.message));
+    let registry = ModelRegistry::from_config(&config).unwrap();
+    let mut images = NativeImages::load(None, Default::default()).unwrap();
+    for spec in registry.specs() {
+        if spec.family == "moss-image" {
+            images
+                .add_moss_model(spec, &config.models[&spec.id], &budget())
+                .unwrap();
+        } else if matches!(spec.family.as_str(), "anima" | "krea2" | "h3-image") {
+            images
+                .add_staged_model(spec, &config.models[&spec.id], &budget())
+                .unwrap();
+        }
+    }
+    images.configure_budget(budget(), registry.specs().map(Arc::as_ref));
+    let images = Arc::new(images);
+    let device = Coordinator::with_multi_model(
+        AdmissionConfig {
+            budget: budget(),
+            max_queued: 8,
+            max_queue_bytes: 1 << 20,
+            max_stall_ms: 1000,
+        },
+        Duration::from_millis(25),
+        || 128 * GIB,
+        TextOptions {
+            stall_limit: Duration::from_secs(1),
+        },
+        registry.clone(),
+        images.clone(),
+    )
+    .unwrap();
+    let app = App::with_context_and_registry(
+        config,
+        None,
+        Arc::new(NoText),
+        images,
+        device,
+        Arc::new(NoContextStore),
+        Some(Arc::new(registry)),
+    )
+    .await
+    .unwrap();
+    let (base, server) = listen(&app).await;
+    let client = Client::new();
+    let collection = get(&client, &base, "/v1/models").await;
+    for (model, size, limit) in [
+        ("moss-image", (256, 2048, 16), 512),
+        ("anima", (16, 4096, 16), 512),
+        ("krea2", (16, 4096, 16), 473),
+        ("h3-image", (32, 4096, 32), 4096),
+    ] {
+        let item = get(&client, &base, &format!("/v1/models/{model}")).await;
+        let listed = collection["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == model)
+            .unwrap();
+        assert_eq!(listed, &item);
+        let caps = &item["image_capabilities"];
+        assert_eq!(caps["operations"], json!(["generate"]));
+        assert_eq!(caps["min_side"], size.0);
+        assert_eq!(caps["max_side"], size.1);
+        assert_eq!(caps["size_multiple"], size.2);
+        assert_eq!(caps["max_prompt_tokens"], limit);
+        assert_eq!(caps["weights_digest"].as_str().unwrap().len(), 64);
+        if model == "h3-image" {
+            assert_eq!(caps["steps"]["fixed"], 6);
+            assert_eq!(caps["cfg"], Value::Null);
+            assert_eq!(caps["supports_loras"], false);
+            assert_eq!(caps["supports_negative_prompt"], false);
+            assert_eq!(caps["samplers"], json!(["pdd"]));
+        }
+    }
+    let upscale = get(&client, &base, "/v1/models/up").await;
+    assert_eq!(
+        upscale["image_capabilities"]["operations"],
+        json!(["upscale"])
+    );
+    let text = get(&client, &base, "/v1/models/text").await;
+    assert!(text.get("image_capabilities").is_none());
+
+    let list = get(&client, &base, "/vf/v1/loras").await;
+    let data = list["data"].as_array().unwrap();
+    assert_eq!(data.len(), 2);
+    assert_eq!(
+        data[0],
+        json!({
+            "model":"anima", "name":"a.safetensors", "bytes":adapter.len(),
+            "sha256":format!("{:x}", Sha256::digest(&adapter)), "trigger_words":["grain","film"],
+        })
+    );
+    assert_eq!(data[1]["name"], "z.safetensors");
+    assert_eq!(get(&client, &base, "/vf/v1/loras?model=anima").await, list);
+    assert_eq!(
+        get(&client, &base, "/vf/v1/loras?model=h3-image").await["data"],
+        json!([])
+    );
+
+    let report = plan(
+        &client,
+        &base,
+        json!({
+            "model": "anima", "prompt": "test ".repeat(540), "negative_prompt": "test",
+            "size": "32x32", "cfg": 1, "loras": [{"path":"a.safetensors","scale":0.8}],
+        }),
+    )
+    .await;
+    assert_eq!(report["valid"], true, "{report}");
+    assert_eq!(report["effective"]["prompt_tokens"], 540);
+    assert_eq!(report["effective"]["steps"], 30);
+    assert_eq!(report["effective"]["loras"][0]["path"], "a.safetensors");
+    assert!(report["estimated_memory"]["wired_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(report["issues"][0]["code"], "prompt_truncated");
+    assert_eq!(report["issues"][1]["code"], "negative_ignored_at_cfg");
+    for (model, size, path, pointer) in [
+        ("anima", "32x32", Some("../up.safetensors"), "/loras"),
+        ("anima", "32x32", Some("escape.safetensors"), "/loras"),
+        ("h3-image", "32x32", Some("a.safetensors"), "/loras"),
+        ("h3-image", "48x32", None, "/size"),
+    ] {
+        let mut request = json!({"model":model,"size":size,"prompt":"test","cfg":1});
+        if let Some(path) = path {
+            request["loras"] = json!([{"path":path,"scale":1}]);
+        }
+        let report = plan(&client, &base, request).await;
+        assert_eq!(report["valid"], false, "{report}");
+        assert_eq!(report["issues"][0]["pointer"], pointer, "{report}");
+        assert_eq!(report["issues"][0]["severity"], "error");
+    }
+    let malformed = client
+        .post(format!("{base}{JOBS}/plan"))
+        .header("content-type", "application/json")
+        .body("{")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    let invalid_key = plan(
+        &client,
+        &base,
+        json!({
+            "model": "anima", "prompt": "test", "idempotency_key": "invalid\nkey",
+        }),
+    )
+    .await;
+    assert_eq!(invalid_key["valid"], false);
+    assert_eq!(invalid_key["issues"][0]["pointer"], "/idempotency_key");
+    assert_eq!(job_count(&db), 0);
+    assert_eq!(app.device.active_lanes(), 0);
+    assert!(
+        app.device
+            .model_snapshots()
+            .iter()
+            .all(|model| model.load_count == 0)
+    );
+    stop(app, server).await;
+}
+
+struct GateBackend {
+    prepared: AtomicUsize,
+    barrier: Barrier,
+    started: Arc<AtomicUsize>,
+    steps: async_mpsc::UnboundedSender<u32>,
+    next: Arc<Mutex<mpsc::Receiver<()>>>,
+}
+
+impl ImageEngineBackend for GateBackend {
+    fn prepare(&self, _: ImageJob) -> Result<Prepared<dyn ImageRun>> {
+        if self.prepared.fetch_add(1, Ordering::Relaxed) < 2 {
+            self.barrier.wait();
+        }
+        let started = self.started.clone();
+        let steps = self.steps.clone();
+        let next = self.next.clone();
+        Ok(Prepared {
+            memory: Memory {
+                wired: 12,
+                peak: 16,
+            },
+            start: Box::new(move || {
+                started.fetch_add(1, Ordering::Relaxed);
+                Ok(Box::new(GateRun {
+                    steps,
+                    next,
+                    step: 0,
+                }))
+            }),
+        })
+    }
+}
+
+struct GateRun {
+    steps: async_mpsc::UnboundedSender<u32>,
+    next: Arc<Mutex<mpsc::Receiver<()>>>,
+    step: u32,
+}
+
+impl ImageRun for GateRun {
+    fn step_progress(&self) -> Option<(u32, u32)> {
+        Some((self.step.min(2), 2))
+    }
+
+    fn stage(&self) -> ImageStage {
+        ImageStage::Denoising
+    }
+
+    fn advance(&mut self) -> Result<Option<Asset>> {
+        let cancelled = || Fault::new("request_cancelled", "The test stopped the image job");
+        self.steps.send(self.step).map_err(|_| cancelled())?;
+        self.next.lock().unwrap().recv().map_err(|_| cancelled())?;
+        self.step += 1;
+        Ok((self.step > 2).then(|| Asset {
+            media_type: "image/png",
+            bytes: b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x01\0\0\0\x02\0".to_vec(),
+        }))
+    }
+}
+
+async fn open_test_app(db: &Path, images: Arc<dyn ImageEngineBackend>) -> Arc<App> {
+    let config = Config {
+        database: db.to_owned(),
+        max_preparations: 2,
+        ..Config::default()
+    };
+    let device = Coordinator::new(budget(), Duration::from_millis(25), || 128 * GIB).unwrap();
+    App::new(config, None, Arc::new(NoText), images, device)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn idempotent_concurrent_jobs_publish_progress_and_keep_their_result_on_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("jobs.sqlite");
+    // Start from the original table shape.
+    Connection::open(&db).unwrap().execute_batch(
+        "CREATE TABLE image_jobs(id TEXT PRIMARY KEY, request BLOB NOT NULL,
+            status TEXT NOT NULL, error TEXT, expires INTEGER NOT NULL);
+         INSERT INTO image_jobs VALUES ('unfinished', x'00', 'running', NULL, 9223372036854775807);"
+    ).unwrap();
+    let (step_tx, mut step_rx) = async_mpsc::unbounded_channel();
+    let (next_tx, next_rx) = mpsc::channel();
+    let started = Arc::new(AtomicUsize::new(0));
+    let images = Arc::new(GateBackend {
+        prepared: AtomicUsize::new(0),
+        barrier: Barrier::new(2),
+        started: started.clone(),
+        steps: step_tx,
+        next: Arc::new(Mutex::new(next_rx)),
+    });
+    let app = open_test_app(&db, images.clone()).await;
+    let (base, server) = listen(&app).await;
+    let client = Client::new();
+    let started_terminal = get(&client, &base, &format!("{JOBS}/unfinished")).await;
+    assert_eq!(started_terminal["error"], "server_restarted");
+    assert!(started_terminal.get("result").is_none());
+    let body = json!({"prompt":"test","size":"256x256","idempotency_key":"one job"});
+    let submit = |request| client.post(format!("{base}{JOBS}")).json(&request).send();
+    let (first, second) = tokio::join!(submit(body.clone()), submit(body.clone()));
+    let first = first.unwrap();
+    let second = second.unwrap();
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
+    assert_eq!(second.status(), StatusCode::ACCEPTED);
+    assert_eq!(first.headers()["location"], second.headers()["location"]);
+    let location = first.headers()["location"].to_str().unwrap().to_owned();
+    let response: Value = first.json().await.unwrap();
+    assert_eq!(job_count(&db), 2);
+    assert_eq!(step_rx.recv().await, Some(0));
+    let audit = Connection::open(&db).unwrap();
+    audit
+        .execute_batch(
+            "CREATE TABLE progress_audit(sequence INTEGER PRIMARY KEY, status TEXT NOT NULL);
+         CREATE TRIGGER audit_steps AFTER UPDATE ON image_jobs
+         WHEN new.id != 'unfinished'
+         BEGIN INSERT INTO progress_audit(status) VALUES (new.status); END;",
+        )
+        .unwrap();
+    let mut conflict = body.clone();
+    conflict["prompt"] = json!("different");
+    let conflict = submit(conflict).await.unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        conflict.json::<Value>().await.unwrap()["error"]["code"],
+        "idempotency_key_conflict"
+    );
+    for step in 1..=2 {
+        next_tx.send(()).unwrap();
+        assert_eq!(step_rx.recv().await, Some(step));
+        let job = get(&client, &base, &location).await;
+        assert_eq!(
+            job["progress"],
+            json!({
+                "stage":"denoising", "step":step, "total_steps":2, "queue_position":null,
+            })
+        );
+    }
+    let writes: i64 = audit
+        .query_row(
+            "SELECT count(*) FROM progress_audit WHERE status <> 'running'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(writes, 0);
+    next_tx.send(()).unwrap();
+    stop(app, server).await;
+    let writes: i64 = audit
+        .query_row(
+            "SELECT count(*) FROM progress_audit WHERE status = 'completed'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(writes, 1);
+    let running_writes: i64 = audit
+        .query_row(
+            "SELECT count(*) FROM progress_audit WHERE status = 'running'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(running_writes <= 1);
+    let stored: String = audit
+        .query_row(
+            "SELECT result_json FROM image_jobs WHERE id = ?1",
+            [response["id"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let stored: Value = serde_json::from_str(&stored).unwrap();
+    let queued_ms = stored["queued_ms"].as_u64().unwrap();
+    assert!(queued_ms <= stored["elapsed_ms"].as_u64().unwrap());
+    drop(audit);
+    let owner = File::open(db.with_extension("sqlite.owner")).unwrap();
+    let unlocked = tokio::task::spawn_blocking(move || {
+        // The writer releases the sidecar when the last server handle closes.
+        assert_eq!(unsafe { libc::flock(owner.as_raw_fd(), libc::LOCK_EX) }, 0);
+        drop(owner);
+    });
+    unlocked.await.unwrap();
+    let restarted = open_test_app(&db, images).await;
+    let (base, server) = listen(&restarted).await;
+    let completed = get(&client, &base, &location).await;
+    assert_eq!(completed["status"], "completed");
+    assert_eq!(completed["asset_id"], response["id"]);
+    assert!(completed["result"]["seed"].as_u64().is_some());
+    assert_eq!(completed["result"]["width"], 256);
+    assert_eq!(completed["result"]["height"], 512);
+    assert_eq!(completed["result"]["warnings"], json!([]));
+    assert_eq!(completed["result"]["queued_ms"], queued_ms);
+    assert!(completed.get("progress").is_none());
+    let replay = client
+        .post(format!("{base}{JOBS}"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        replay.json::<Value>().await.unwrap(),
+        json!({"id": response["id"], "status": "completed"})
+    );
+    assert_eq!(started.load(Ordering::Relaxed), 1);
+    stop(restarted, server).await;
+}

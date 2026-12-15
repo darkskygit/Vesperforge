@@ -47,6 +47,8 @@ pub(crate) struct JobRecord {
     pub status: String,
     pub asset_id: Option<String>,
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
 }
 
 pub(crate) fn now() -> i64 {
@@ -235,7 +237,15 @@ impl Store {
                     }
                     add_column(&db, "assets", "token_sha256", "BLOB")?;
                     add_column(&db, "assets", "token_expires", "INTEGER")?;
-                    db.execute_batch("CREATE INDEX IF NOT EXISTS responses_access ON responses(last_access); COMMIT")
+                    add_column(&db, "image_jobs", "idempotency_key", "TEXT")?;
+                    add_column(&db, "image_jobs", "request_sha256", "BLOB")?;
+                    add_column(&db, "image_jobs", "result_json", "TEXT")?;
+                    db.execute_batch(
+                        "CREATE INDEX IF NOT EXISTS responses_access ON responses(last_access);
+                         CREATE UNIQUE INDEX IF NOT EXISTS image_jobs_idempotency
+                            ON image_jobs(idempotency_key) WHERE idempotency_key IS NOT NULL;
+                         COMMIT",
+                    )
                         .map_err(storage)?;
                     Ok((db, owner, path))
                 };
@@ -481,15 +491,38 @@ impl Store {
         .await
     }
 
-    pub(crate) async fn create_job(&self, id: String, job: ImageJob, ttl: Duration) -> Result<()> {
+    pub(crate) async fn job_for_key(&self, key: Idempotency) -> Result<Option<String>> {
+        self.call(move |db| find_job_for_key(db, &key, now())).await
+    }
+
+    pub(crate) async fn create_job(
+        &self,
+        id: String,
+        job: ImageJob,
+        ttl: Duration,
+        key: Option<Idempotency>,
+    ) -> Result<Option<String>> {
         let data = serde_json::to_vec(&job).map_err(|_| Fault::internal())?;
         self.call(move |db| {
-            db.execute(
-                "INSERT INTO image_jobs VALUES (?1,?2,'queued',NULL,?3)",
-                params![id, data, expires(ttl)],
-            )
-            .map_err(storage)?;
-            Ok(())
+            let tx = db.transaction().map_err(storage)?;
+            if let Some(key) = &key {
+                let at = now();
+                if let Some(id) = find_job_for_key(&tx, key, at)? {
+                    return Ok(Some(id));
+                }
+                tx.execute(
+                    "DELETE FROM image_jobs WHERE idempotency_key=?1 AND expires<=?2
+                     AND status NOT IN ('queued','running')",
+                    params![key.0, at],
+                ).map_err(storage)?;
+            }
+            tx.execute(
+                "INSERT INTO image_jobs (id,request,status,expires,idempotency_key,request_sha256)
+                 VALUES (?1,?2,'queued',?3,?4,?5)",
+                params![id, data, expires(ttl), key.as_ref().map(|k| &k.0), key.as_ref().map(|k| &k.1)],
+            ).map_err(storage)?;
+            tx.commit().map_err(storage)?;
+            Ok(None)
         })
         .await
     }
@@ -497,7 +530,7 @@ impl Store {
     pub(crate) async fn job(&self, id: String) -> Result<JobRecord> {
         self.call(move |db| {
             db.query_row(
-                "SELECT id,status,error FROM image_jobs WHERE id=?1
+                "SELECT id,status,error,result_json FROM image_jobs WHERE id=?1
                 AND (expires>?2 OR status IN ('queued','running'))",
                 params![id, now()],
                 |row| {
@@ -509,6 +542,13 @@ impl Store {
                         status,
                         asset_id,
                         error: row.get(2)?,
+                        result: row.get::<_, Option<String>>(3)?.map(|value| {
+                            serde_json::from_str(&value).map_err(|err| {
+                                rusqlite::Error::FromSqlConversionFailure(
+                                    3, rusqlite::types::Type::Text, Box::new(err),
+                                )
+                            })
+                        }).transpose()?,
                     })
                 },
             )
@@ -543,6 +583,7 @@ impl Store {
         &self,
         id: String,
         asset: Asset,
+        result: serde_json::Value,
         ttl: Duration,
         cancel: CancellationToken,
         token_hash: Option<[u8; 32]>,
@@ -553,9 +594,9 @@ impl Store {
             let status = if cancelled { "cancelled" } else { "completed" };
             let changed = tx
                 .execute(
-                    "UPDATE image_jobs SET status=?3,expires=?2
+                    "UPDATE image_jobs SET status=?3,expires=?2,result_json=?4
                 WHERE id=?1 AND status IN ('queued','running')",
-                    params![id, expires(ttl), status],
+                    params![id, expires(ttl), status, (!cancelled).then(|| result.to_string())],
                 )
                 .map_err(storage)?;
             let published = changed != 0 && !cancelled;
@@ -612,6 +653,23 @@ pub(crate) fn history_limit() -> Fault {
         "request_too_large",
         "Response history exceeds the transport byte budget",
     )
+}
+
+pub(crate) type Idempotency = (String, [u8; 32]);
+
+fn find_job_for_key(db: &Connection, key: &Idempotency, at: i64) -> Result<Option<String>> {
+    let found: Option<(String, [u8; 32])> = db.query_row(
+        "SELECT id,request_sha256 FROM image_jobs WHERE idempotency_key=?1
+         AND (expires>?2 OR status IN ('queued','running'))",
+        params![key.0, at],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional().map_err(storage)?;
+    match found {
+        Some((id, hash)) if key.1 == hash => Ok(Some(id)),
+        Some(_) => Err(Fault::new("idempotency_key_conflict", "This key names a different image request",
+        )),
+        None => Ok(None),
+    }
 }
 
 fn job_missing() -> Fault {

@@ -12,6 +12,7 @@ use vesperforge::{
 pub struct Fault {
     pub code: &'static str,
     pub message: String,
+    pub(crate) pointer: String,
 }
 
 impl Fault {
@@ -19,7 +20,13 @@ impl Fault {
         Self {
             code,
             message: message.into(),
+            pointer: String::new(),
         }
+    }
+
+    pub(crate) fn at(mut self, pointer: impl Into<String>) -> Self {
+        self.pointer = pointer.into();
+        self
     }
 
     pub(crate) fn internal() -> Self {
@@ -152,6 +159,33 @@ pub enum ImageJob {
         #[serde(default)]
         tile_size: Option<u32>,
     },
+}
+
+#[derive(Serialize)]
+pub struct ImageIssue {
+    pub pointer: String,
+    pub severity: &'static str,
+    pub code: &'static str,
+    pub message: String,
+}
+
+#[derive(Default)]
+pub struct ImageDetails {
+    pub effective: Value,
+    pub loras: Vec<Value>,
+    pub warnings: Vec<ImageIssue>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[repr(u8)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageStage {
+    Queued,
+    LoadingModel,
+    EncodingPrompt,
+    Denoising,
+    DecodingVae,
+    Upscaling,
 }
 
 pub struct Asset {
@@ -369,6 +403,23 @@ pub trait ImageEngineBackend: Send + Sync + 'static {
     fn prepare_on_device(&self, request: ImageJob) -> Result<PreparedImage> {
         self.prepare(request).map(PreparedImage::Standalone)
     }
+    fn prepare_with_details(&self, request: ImageJob) -> Result<(PreparedImage, ImageDetails)> {
+        let (model, seed) = match &request {
+            ImageJob::Generate { model, seed, .. } => (model, *seed),
+            ImageJob::Upscale { model, .. } => (model, None),
+        };
+        let effective = serde_json::json!({"model": model, "seed": seed});
+        Ok((self.prepare_on_device(request)?, ImageDetails { effective, ..Default::default() },
+        ))
+    }
+
+    fn image_capabilities(&self, _id: &str, family: &str, digest: &str) -> Value {
+        crate::native::image_capabilities(family, digest, None)
+    }
+
+    fn loras(&self, _model: Option<&str>) -> Vec<Value> {
+        Vec::new()
+    }
 }
 
 pub(crate) fn replay_reasoning_tokens(replay: &[ReplaySeg]) -> u64 {
@@ -417,6 +468,13 @@ pub trait TextRun: Send {
 }
 
 pub trait ImageRun {
+    fn step_progress(&self) -> Option<(u32, u32)> {
+        None
+    }
+    fn stage(&self) -> ImageStage {
+        ImageStage::Denoising
+    }
+
     fn advance(&mut self) -> Result<Option<Asset>>;
     fn advance_stage(&mut self) -> Result<Option<ImageStageOutput>> {
         Ok(self.advance()?.map(ImageStageOutput::Asset))
