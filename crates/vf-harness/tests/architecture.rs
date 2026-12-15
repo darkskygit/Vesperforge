@@ -1078,7 +1078,7 @@ fn assert_craft_ceiling(
 fn craft_ratchet_type_scale() {
     assert_craft_ceiling(
         "literal text sizes and line heights",
-        BTreeMap::from([("view_renderer.rs", 7)]),
+        BTreeMap::new(),
         |_, c| c.type_scale,
     );
     let roles = craft_counts()
@@ -1094,7 +1094,7 @@ fn craft_ratchet_type_scale() {
 fn craft_ratchet_semibold_whitelist() {
     assert_craft_ceiling(
         "Semibold usages outside prose",
-        BTreeMap::from([("tokens.rs", 1), ("view_renderer.rs", 1)]),
+        BTreeMap::from([("tokens.rs", 1)]),
         |file, c| {
             if file == "prose.rs" { 0 } else { c.semibold }
         },
@@ -1105,7 +1105,7 @@ fn craft_ratchet_semibold_whitelist() {
 fn craft_ratchet_corner_radii() {
     assert_craft_ceiling(
         "literal nonzero corner radii",
-        BTreeMap::from([("view_renderer.rs", 6)]),
+        BTreeMap::new(),
         |_, c| c.corner_radii,
     );
 }
@@ -1125,8 +1125,8 @@ fn craft_ratchet_component_boundaries() {
         "raw scene draws outside UI components",
         BTreeMap::from([
             ("app/turn_detail.rs", 1),
-            ("deck.rs", 14),
-            ("deck_popovers.rs", 14),
+            ("deck.rs", 13),
+            ("deck_popovers.rs", 13),
             ("dialogs.rs", 7),
             ("inspector.rs", 21),
             ("launchpad.rs", 14),
@@ -1150,11 +1150,10 @@ fn craft_ratchet_component_boundaries() {
             ("tray_queue.rs", 3),
             ("tree_nav.rs", 4),
             ("turn_detail.rs", 7),
-            ("view_renderer.rs", 23),
             ("workbench.rs", 3),
         ]),
         |file, c| {
-            if matches!(file, "ui.rs" | "prose.rs" | "tokens.rs" | "builtins.rs")
+            if matches!(file, "ui.rs" | "prose.rs" | "tokens.rs")
                 || file.starts_with("ui/")
             {
                 0

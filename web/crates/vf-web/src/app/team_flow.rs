@@ -156,7 +156,7 @@ impl VfWebApp {
     pub(crate) fn team_error(&mut self, message: &str) {
         self.state.toast = Some(ToastMessage {
             text: message.to_owned(),
-            tone: Tone::Danger,
+            tone: ToastTone::Danger,
         });
     }
 

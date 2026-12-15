@@ -78,7 +78,7 @@ impl VfWebApp {
         if files.is_empty() {
             self.state.toast = Some(ToastMessage {
                 text: "No changes to review".to_owned(),
-                tone: Tone::Default,
+                tone: ToastTone::Default,
             });
             self.state.toast_action = None;
             return;
@@ -86,7 +86,7 @@ impl VfWebApp {
         if self.run_busy() {
             self.state.toast = Some(ToastMessage {
                 text: "Wait for the run to finish".to_owned(),
-                tone: Tone::Default,
+                tone: ToastTone::Default,
             });
             self.state.toast_action = None;
             return;
@@ -192,7 +192,7 @@ impl VfWebApp {
             action: "review:undo".to_owned(),
             payload: finding_id.to_owned(),
             until_ms: self.now_ms.saturating_add(UNDO_TOAST_MS),
-            tone: Tone::Default,
+            tone: ToastTone::Default,
         });
     }
 
@@ -384,7 +384,7 @@ impl VfWebApp {
                     if !review.diff_truncated {
                         self.state.toast = Some(ToastMessage {
                             text: "No findings".to_owned(),
-                            tone: Tone::Success,
+                            tone: ToastTone::Success,
                         });
                         self.state.toast_action = None;
                     }
@@ -401,7 +401,7 @@ impl VfWebApp {
                         .clone()
                         .filter(|e| !e.trim().is_empty())
                         .unwrap_or_else(|| "Review failed".to_owned()),
-                    tone: Tone::Danger,
+                    tone: ToastTone::Danger,
                 });
                 self.state.toast_action = None;
             }
@@ -446,7 +446,7 @@ impl VfWebApp {
                     .unwrap_or_else(|| format!("HTTP {status}"));
                 self.state.toast = Some(ToastMessage {
                     text: message,
-                    tone: Tone::Danger,
+                    tone: ToastTone::Danger,
                 });
                 self.state.toast_action = None;
             }
@@ -463,7 +463,7 @@ impl VfWebApp {
                 if started.empty_diff {
                     self.state.toast = Some(ToastMessage {
                         text: "No changes to review".to_owned(),
-                        tone: Tone::Default,
+                        tone: ToastTone::Default,
                     });
                     self.state.toast_action = None;
                 } else if let Some(review) = started.review {

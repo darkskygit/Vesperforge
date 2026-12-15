@@ -882,10 +882,10 @@ fn every_rendered_hit_action_has_a_handler() {
                 action: "composer:queue_restore".to_owned(),
                 payload: "q-0".to_owned(),
                 until_ms: u64::MAX,
-                tone: Tone::Default,
+                tone: ToastTone::Default,
             });
         }),
-        ("toast", false, |a| a.state.toast = Some(ToastMessage { text: "note".to_owned(), tone: Tone::Default })),
+        ("toast", false, |a| a.state.toast = Some(ToastMessage { text: "note".to_owned(), tone: ToastTone::Default })),
         ("host menu", false, |a| a.host_menu_open = true),
         ("team tab", false, |a| a.right_stage = crate::inspector::RightStageMode::Team),
         ("launchpad", false, |a| {
@@ -1831,7 +1831,7 @@ fn failed_prompt_restores_draft_attachments_and_reuses_op_id_until_acked() {
     );
     assert_eq!(
         app.state.toast.as_ref().map(|t| (t.text.as_str(), t.tone)),
-        Some(("Request failed", Tone::Danger))
+        Some(("Request failed", ToastTone::Danger))
     );
 
     let retry_intents = app.dispatch_ui_event(UiEvent::ComposerKeyDown {
@@ -1957,10 +1957,7 @@ fn plugin_trust_tombstone_closes_pending_trust_dialog_and_clears_capsule() {
 
     let mut app = VfWebApp::new(ThemeMode::Dark, false);
     let view_json = json!({"id": "bar", "title": "Bar", "spec": {
-        "version": 1,
-        "slot": { "slot": "topbar_items" },
-        "local": {},
-        "root": { "kind": "text", "value": "Widget" }
+        "sections": [{ "kind": "section", "title": "Widget" }]
     }});
     app.load_path_snapshot(PathSnapshot {
         archived: false,
@@ -2013,10 +2010,8 @@ fn plugin_trust_tombstone_closes_pending_trust_dialog_and_clears_capsule() {
 
     assert!(app.dialogs.is_open());
     assert_eq!(app.state.boundary.records().len(), 1);
-    assert_eq!(
-        app.state.plugin_views.get("topbar.items").map(Vec::len),
-        Some(1)
-    );
+    assert_eq!(app.state.plugin_registrations["ws.gone"].views.len(), 1);
+    assert!(app.state.plugin_pages().next().is_none());
 
     app.ingest_server_event(ServerEventEnvelope {
         seq: 2,
@@ -2040,7 +2035,7 @@ fn plugin_trust_tombstone_closes_pending_trust_dialog_and_clears_capsule() {
 
     assert!(!app.dialogs.is_open());
     assert!(app.state.boundary.records().is_empty());
-    assert!(app.state.plugin_views.is_empty());
+    assert!(app.state.plugin_pages().next().is_none());
     assert!(!app.state.plugin_registrations.contains_key("ws.gone"));
 
     app.ingest_server_event(ServerEventEnvelope {
@@ -2064,10 +2059,8 @@ fn plugin_trust_tombstone_closes_pending_trust_dialog_and_clears_capsule() {
     });
     assert!(app.dialogs.is_open());
     assert!(!app.state.boundary.is_blocked("ws.gone", "aaaa1111bbbb2222"));
-    assert_eq!(
-        app.state.plugin_views.get("topbar.items").map(Vec::len),
-        Some(1)
-    );
+    assert_eq!(app.state.plugin_registrations["ws.gone"].views.len(), 1);
+    assert!(app.state.plugin_pages().next().is_none());
 }
 
 #[test]
@@ -4468,7 +4461,7 @@ fn diff_revert_hunk_file_undo_conflict_and_irreversible_confirm() {
     );
     assert_eq!(
         app.state.toast.as_ref().map(|t| (t.text.as_str(), t.tone)),
-        Some(("File changed on disk. Nothing restored.", Tone::Danger))
+        Some(("File changed on disk. Nothing restored.", ToastTone::Danger))
     );
 
     // 5. needs_confirm opens 3-line Ring 0 dialog preserving real hunk_idx, shows hint during 500ms arming,
@@ -4567,7 +4560,7 @@ fn diff_revert_hunk_file_undo_conflict_and_irreversible_confirm() {
         action: "diff:undo_revert".to_owned(),
         payload: "undo-2".to_owned(),
         until_ms: app.now_ms + 6_000,
-        tone: Tone::Default,
+        tone: ToastTone::Default,
     });
     app.file_action_menu = Some("src/lib.rs".to_owned());
     app.begin_address_load();
@@ -4605,7 +4598,7 @@ fn diff_revert_hunk_file_undo_conflict_and_irreversible_confirm() {
     );
     assert_eq!(
         app.state.toast.as_ref().map(|t| (t.text.as_str(), t.tone)),
-        Some(("File changed on disk. Nothing reverted.", Tone::Danger))
+        Some(("File changed on disk. Nothing reverted.", ToastTone::Danger))
     );
 
 
@@ -9252,4 +9245,38 @@ fn a_fresh_or_reopened_stream_reveals_each_prefix_once() {
         assert_eq!(app.streaming_reveal.reveal(Some((7, 1)), reply, true, 0), reply);
         assert_eq!(app.streaming_reveal.reveal(Some((7, 1)), "Shorter", true, 1), "Shorter");
     }
+}
+
+
+#[test]
+fn plugin_fields_submit_only_changed_text_or_explicit_number_entry() {
+    use crate::view_renderer::InputKind;
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    let action = ViewButtonAction {
+        id: "field".into(), plugin_id: "studio".into(), instance_id: "studio/recipe/".into(),
+        action: ViewAction::SetLocal { key: "draft".into(), value: None },
+        doc: std::sync::Arc::new(Value::Null), item: None, value: Value::Null,
+        input: Some(InputKind::Text { multiline: false }),
+    };
+    let mut intents = Vec::new();
+    app.page_interaction.edit = Some((action.clone(), String::new()));
+    app.commit_page_edit(false, &mut intents);
+    assert!(app.state.local_states.is_empty());
+
+    app.page_interaction.edit = Some((action.clone(), "new".into()));
+    app.commit_page_edit(false, &mut intents);
+    assert_eq!(app.state.local_states["studio/recipe/"]["draft"], "new");
+
+    let number = ViewButtonAction {
+        value: json!(7),
+        input: Some(InputKind::Number { min: Some(0.0), max: Some(10.0), step: 1.0, track: None }),
+        ..action
+    };
+    app.page_interaction.edit = Some((number.clone(), "8".into()));
+    app.commit_page_edit(false, &mut intents);
+    assert_eq!(app.state.local_states["studio/recipe/"]["draft"], "new");
+
+    app.page_interaction.edit = Some((number, "8".into()));
+    app.commit_page_edit(true, &mut intents);
+    assert_eq!(app.state.local_states["studio/recipe/"]["draft"], 8.0);
 }

@@ -9,6 +9,15 @@ pub(crate) fn chip(
     scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, text: &str,
     leading: Option<IconId>, arrow: bool, accented: bool,
 ) {
+    chip_with_role(scene, pal, rect, text, leading, arrow, accented, TypeRole::mono_meta());
+}
+
+pub(crate) fn choice_chip(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, text: &str, open: bool) {
+    chip_with_role(scene, pal, rect, text, None, true, open, TypeRole::Ui.metrics());
+}
+
+fn chip_with_role(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, text: &str,
+    leading: Option<IconId>, arrow: bool, accented: bool, tm: vf_gpui::text::TypeMetrics) {
     let r = Rect::new(rect.x, rect.y + (rect.h - CHIP_H) * 0.5, rect.w, CHIP_H);
     let fg = if accented { pal.accent } else { pal.fg2 };
     scene.fill_rect(r, if accented { pal.accent.faded(0.10) } else { pal.sel }, R_CHIP);
@@ -23,8 +32,7 @@ pub(crate) fn chip(
         scene.icon(IconId::ChevDown, Rect::new(right, r.y + 5.0, 12.0, 12.0), fg, ICON_STROKE);
         right -= 4.0;
     }
-    let tm = TypeRole::mono_meta();
-    super::label(scene, x, r.y + 3.0, text, fg, tm, FontWeight::Regular, (right - x).max(0.0));
+    super::label(scene, x, r.y + (r.h - tm.line_height) * 0.5, text, fg, tm, FontWeight::Regular, (right - x).max(0.0));
 }
 
 pub(crate) fn chip_frame(

@@ -380,7 +380,7 @@ impl VfWebApp {
                 Ok(_) | Err(_) => {
                     self.state.toast = Some(ToastMessage {
                         text: "This command could not fill the draft.".to_owned(),
-                        tone: Tone::Danger,
+                        tone: ToastTone::Danger,
                     });
                     return None;
                 }
@@ -1014,7 +1014,7 @@ impl VfWebApp {
         let Some(branch) = branch else {
             self.state.toast = Some(ToastMessage {
                 text: kept.message.filter(|m| !m.trim().is_empty()).unwrap_or_else(|| "The answer could not be kept.".to_owned()),
-                tone: Tone::Danger,
+                tone: ToastTone::Danger,
             });
             return;
         };
@@ -1033,7 +1033,7 @@ impl VfWebApp {
             action: "branch:checkout".to_owned(),
             payload: branch,
             until_ms: self.now_ms.saturating_add(UNDO_TOAST_MS),
-            tone: Tone::Success,
+            tone: ToastTone::Success,
         });
     }
 }

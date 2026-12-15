@@ -12,7 +12,6 @@ use axum::response::{Html, IntoResponse, Response};
 
 use serde::Deserialize;
 use serde_json::Value;
-use vf_harness_proto::layout::StageLayoutRef;
 
 use super::session::{AuthSource, Identity, Sessions};
 use super::{AppState, auth_status, cookie_redirect, error};
@@ -310,14 +309,8 @@ fn stage_layouts(state: &AppState, target: &Target) -> String {
             let nonce = issue_nonce(state, Purpose::Layout);
             let mut content = String::new();
             for row in rows {
-                let plugin = match &row.layout {
-                    StageLayoutRef::Builtin { .. } => String::new(),
-                    StageLayoutRef::Plugin { plugin_id, .. } => {
-                        format!("<span>{}</span>", escape(plugin_id))
-                    }
-                };
                 content.push_str(&format!(
-                    r#"<div class="row"><span>{}</span><span>{}</span>{plugin}{}</div>"#,
+                    r#"<div class="row"><span>{}</span><span>{}</span>{}</div>"#,
                     escape(&row.workspace_root),
                     escape(&row.title),
                     layout_form(target, &row.id.to_string(), &nonce, "Reset")

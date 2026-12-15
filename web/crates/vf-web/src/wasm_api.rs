@@ -216,6 +216,7 @@ impl WasmClient {
     }
 
     pub fn set_connection_connected(&mut self) -> bool {
+        self.app.plugin_offline_since_ms = None;
         if matches!(self.app.state.connection, crate::state::ConnectionStatus::Connected) {
             return false;
         }
@@ -227,11 +228,17 @@ impl WasmClient {
     }
 
     pub fn set_connection_reconnecting(&mut self, retry_in_s: u32) {
+        if matches!(self.app.state.connection, crate::state::ConnectionStatus::Connected) || self.app.plugin_offline_since_ms.is_none() {
+            self.app.plugin_offline_since_ms = Some(self.app.local_clock_ms);
+        }
         self.app.snap_surface_motion();
         self.app.state.connection = crate::state::ConnectionStatus::Reconnecting { retry_in_s };
     }
 
     pub fn set_connection_error(&mut self, message: &str) {
+        if matches!(self.app.state.connection, crate::state::ConnectionStatus::Connected) || self.app.plugin_offline_since_ms.is_none() {
+            self.app.plugin_offline_since_ms = Some(self.app.local_clock_ms);
+        }
         self.app.snap_surface_motion();
         self.app.fail_turn_detail_request();
         if let Some(request) = &self.app.tree_nav.writing { self.app.discard_tree_request(request.generation); }

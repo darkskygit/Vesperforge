@@ -439,7 +439,7 @@ impl VfWebApp {
             panel.load_error = load;
             panel.error = Some(message);
         } else {
-            self.state.toast = Some(ToastMessage { text: message, tone: Tone::Danger });
+            self.state.toast = Some(ToastMessage { text: message, tone: ToastTone::Danger });
         }
         false
     }
@@ -486,7 +486,7 @@ impl VfWebApp {
                 format!("Rewound {files} {}", if files == 1 { "file" } else { "files" })
             } else if switched { "Switched".to_owned() } else { "Rewound".to_owned() },
             action_label: "Undo".to_owned(), action: "nav:undo".to_owned(), payload: String::new(),
-            until_ms: self.now_ms.saturating_add(UNDO_TOAST_MS), tone: Tone::Success,
+            until_ms: self.now_ms.saturating_add(UNDO_TOAST_MS), tone: ToastTone::Success,
         });
     }
 }

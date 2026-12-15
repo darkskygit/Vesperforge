@@ -2069,57 +2069,20 @@ async fn workspace_run_and_rollback_intents_exclude_each_other_and_recover_dead_
 #[tokio::test]
 async fn stage_layout_is_shared_and_recovery_validates_origin_and_nonce() {
     let f = Fixture::new().await;
-    let plugin = f.root.join(".vf/plugins/layouts");
-    fs::create_dir_all(&plugin).unwrap();
-    fs::write(plugin.join("plugin.toml"), r#"
-id = "repo.layouts"
-version = "1.0"
-[capabilities]
-slots = ["stage.main"]
-
-[[view]]
-id = "review"
-title = "Review workspace"
-spec = { slot = { slot = "stage_main" }, root = { kind = "col", children = [{ kind = "host", widget = "transcript" }, { kind = "host", widget = "composer" }] } }
-
-[[view]]
-id = "board"
-title = "Work board"
-spec = { slot = { slot = "stage_main" }, root = { kind = "text", value = "Board" } }
-"#).unwrap();
-    f.kernel.refresh_workspace_plugins(&f.addr).await.unwrap();
-    let plugin_snapshot = f.kernel.snapshot(&f.addr).unwrap().plugins.remove(0);
-    let hash = plugin_snapshot["content_hash"].as_str().unwrap();
-    let views: Vec<vf_harness_proto::view::PluginView> =
-        serde_json::from_value(plugin_snapshot["views"].clone()).unwrap();
-    assert_eq!(views[0].id, "review");
-    assert_eq!(views[0].title, "Review workspace");
-    let layout = |template_id: &str, content_hash: &str| StageLayoutRef::Plugin {
-        template_id: template_id.to_owned(),
-        plugin_id: "repo.layouts".to_owned(),
-        content_hash: content_hash.to_owned(),
-    };
+    use vf_harness_proto::layout::BuiltinStageLayout;
+    let conn = f.conn();
+    conn.execute(
+        "INSERT INTO stage_layout (workspace_root, layout_json, title, updated_ms) VALUES (?1, ?2, ?3, 0)",
+        params![f.root.canonicalize().unwrap().to_string_lossy(), r#"{"source":"plugin","template_id":"review","plugin_id":"repo.layouts","content_hash":"old"}"#, "Old layout"],
+    ).unwrap();
+    assert_eq!(f.kernel.snapshot(&f.addr).unwrap().stage_layout, StageLayoutRef::default());
+    assert_eq!(f.kernel.saved_stage_layouts().unwrap()[0].layout, StageLayoutRef::default());
+    drop(conn);
     let set = |op: &str, layout| KernelCommand::SetStageLayout {
         addr: f.addr.clone(),
         op: OpId(op.into()),
         layout,
     };
-    assert_eq!(
-        f.kernel
-            .dispatch(set("missing", layout("review", "wrong")))
-            .await
-            .unwrap_err()
-            .code(),
-        "layout_unknown"
-    );
-    assert_eq!(
-        f.kernel
-            .dispatch(set("ineligible", layout("board", hash)))
-            .await
-            .unwrap_err()
-            .code(),
-        "layout_ineligible"
-    );
     let alias = f.data.path().join("alias");
     symlink(&f.root, &alias).unwrap();
     let other = f
@@ -2128,7 +2091,7 @@ spec = { slot = { slot = "stage_main" }, root = { kind = "text", value = "Board"
         .await
         .unwrap();
     let mut events = f.kernel.subscribe(&other, Cursor::Live).unwrap();
-    let saved = layout("review", hash);
+    let saved = StageLayoutRef::Builtin { template_id: BuiltinStageLayout::Focused };
     let first = f
         .kernel
         .dispatch(set("review", saved.clone()))
@@ -2161,7 +2124,7 @@ spec = { slot = { slot = "stage_main" }, root = { kind = "text", value = "Board"
         .text()
         .await
         .unwrap();
-    assert!(listing.contains("Review workspace") && listing.contains("repo.layouts"));
+    assert!(listing.contains("Focused transcript"));
     assert!(!listing.contains("<script") && !listing.contains(".wasm"));
     let layout_form = listing
         .split_once(r#"action="/recovery/stage-layout/reset""#)

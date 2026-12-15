@@ -6,8 +6,17 @@ use crate::tokens::{Palette2026, R_CHIP};
 use crate::ui::{ButtonHit, hit::hit_id};
 
 pub(crate) fn thumb(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, hash: &str, hit: Option<ButtonHit<'_>>) {
+    thumbnail(scene, pal, rect, hash, hit, true);
+}
+
+pub(crate) fn thumb_contain(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, hash: &str, hit: Option<ButtonHit<'_>>) {
+    thumbnail(scene, pal, rect, hash, hit, false);
+}
+
+fn thumbnail(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, hash: &str, hit: Option<ButtonHit<'_>>, cover: bool) {
     scene.fill_rect(rect, pal.well, R_CHIP);
-    scene.image_cover(hash, rect, R_CHIP);
+    if cover { scene.image_cover(hash, rect, R_CHIP); }
+    else { scene.image_contain(hash, rect, R_CHIP); }
     if let Some(hit) = hit {
         let id = hit_id(&hit);
         let hover = scene.motion(&id).hover;

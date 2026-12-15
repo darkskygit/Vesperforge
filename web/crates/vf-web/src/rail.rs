@@ -490,8 +490,7 @@ fn draw_rail_row(
         RowEnd::Running => Some(StatusDot::Busy(phase)),
         RowEnd::Failed => Some(StatusDot::Failed),
         RowEnd::Unread => Some(StatusDot::Unread),
-        RowEnd::Processes(_) => Some(StatusDot::Inactive),
-        RowEnd::Time => None,
+        RowEnd::Processes(_) | RowEnd::Time => None,
     };
     let more_id = format!("sessions:more:{}", row.uid);
     let trailing = show_more.then(|| (
@@ -504,12 +503,17 @@ fn draw_rail_row(
         else { team.members.to_string() }
     });
     let team_icon = team.map(|team| (team.running_members > 0, IconId::Team));
+    let processes = match end {
+        RowEnd::Processes(n) => Some(n.to_string()),
+        _ => None,
+    };
     list_row(scene, pal, measurer, row_rect,
         ButtonHit { id: Some(&hit_id), ..ButtonHit::new("sessions:open", &row.uid) },
         ListRow {
             title: &short_session_title(&row.title, &row.uid),
-            leading: (row.isolation == Some(vf_harness_proto::workspace::IsolationKind::Worktree)).then_some(IconId::Branch),
-            detail: count.as_deref().zip(team_icon),
+            leading: (row.isolation == Some(vf_harness_proto::workspace::IsolationKind::Worktree)).then_some(crate::ui::row::RowLeading::Icon(IconId::Branch)),
+            subtitle: "", progress: None, progress_text: "", inactive: false, control_w: 0.0, external: false,
+            detail: count.as_deref().zip(team_icon), process_count: processes.as_deref(),
             value: &time, status, trailing, selected, hovered,
             emphasis: !row.archived && (selected || live || sessions.is_unread(row, current)),
         },

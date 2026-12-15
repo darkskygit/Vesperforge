@@ -23,7 +23,7 @@ impl VfWebApp {
         if self.state.run_blocks_rollback() {
             self.state.toast = Some(ToastMessage {
                 text: "Stop the run first. A running tool can write the same files.".to_owned(),
-                tone: Tone::Warning,
+                tone: ToastTone::Warning,
             });
             return;
         }
@@ -114,7 +114,7 @@ impl VfWebApp {
                 if let Some(dialog) = self.rollback.as_mut() {
                     dialog.stopping_jobs = false;
                 }
-                self.state.toast = Some(ToastMessage { text: message, tone: Tone::Danger });
+                self.state.toast = Some(ToastMessage { text: message, tone: ToastTone::Danger });
             }
         }
     }
@@ -164,7 +164,7 @@ impl VfWebApp {
             }
             self.state.toast = Some(ToastMessage {
                 text: "No file changes to roll back in these steps.".to_owned(),
-                tone: Tone::Default,
+                tone: ToastTone::Default,
             });
             return;
         }
@@ -213,7 +213,7 @@ impl VfWebApp {
             action: "rollback:retry".to_owned(),
             payload: String::new(),
             until_ms: self.now_ms.saturating_add(10_000),
-            tone: Tone::Danger,
+            tone: ToastTone::Danger,
         });
     }
 
@@ -375,7 +375,7 @@ impl VfWebApp {
                 "Rolling back files".to_owned(),
                 "View",
                 "rollback:focus_record",
-                Tone::Default,
+                ToastTone::Default,
             )
         } else if rows
             .iter()
@@ -385,7 +385,7 @@ impl VfWebApp {
                 "Review rollback results".to_owned(),
                 "View",
                 "rollback:focus_record",
-                Tone::Warning,
+                ToastTone::Warning,
             )
         } else {
             let restored = rows
@@ -401,7 +401,7 @@ impl VfWebApp {
                 format!("{restored} {files} rolled back"),
                 "Undo",
                 "rollback:undo",
-                Tone::Success,
+                ToastTone::Success,
             )
         };
         self.undo_toast = Some(UndoToast {

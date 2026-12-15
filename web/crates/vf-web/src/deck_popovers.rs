@@ -215,7 +215,7 @@ pub(crate) fn render_model_menu(
         scene.fill_rect(Rect::new(rr.x + 8.0, rr.y, rr.w - 16.0, 1.0), pal.line, 0.0);
         let bar = Rect::new(rr.x + 8.0, cy - 2.0, 36.0, 4.0);
         let frac = (used as f32 / limit.max(1) as f32).clamp(0.0, 1.0);
-        crate::ui::input::number_field(scene, pal, bar, frac, &text);
+        crate::ui::input::number_readout(scene, pal, bar, frac, &text);
     }
     if max_scroll > 0.0 { scene.pop_clip(); }
     (r, max_scroll)
@@ -377,7 +377,7 @@ fn draw_context_popover(
         }
     }
     let tick_x = bar.x + bar.w * ctx.handoff_fraction.clamp(0.1, 0.95);
-    scene.fill_rect(Rect::new(tick_x, bar.y - 3.0, 1.5, 12.0), pal.fg1, crate::tokens::MARKER_RADIUS);
+    crate::ui::input::track_marker(scene, pal, bar, tick_x, true);
 
     let py = pop.y + 50.5;
     let mut px = pop.x + 12.0;

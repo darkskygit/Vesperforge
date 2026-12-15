@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use vf_gpui::boundary::{ReloadReport, SlotBoundaryRegistry, SlotDiagnostic};
 use vf_harness_proto::events::{
-    ActionRequest, ActionResponse, ApprovalDecision, ApprovalId, ApprovalSource, RunPhase,
+    ActionResponse, ApprovalDecision, ApprovalId, ApprovalSource, RunPhase,
     RunProgressStage, ServerEvent, ServerEventEnvelope, SessionRuleView, WaitFor, WaitKind,
 };
 use vf_harness_proto::ext::{Origin, SandboxMode, SandboxPolicy};
@@ -21,7 +21,7 @@ use vf_harness_proto::tree::{
     Branch, ExecClass, ExecRecord, ExecStatus, Node, NodeKind, SessionAddr, SessionMeta,
     TurnSummary,
 };
-use vf_harness_proto::view::{PluginView, Tone, ViewSlot, ViewSpec, validate_view_spec, validate_view_title};
+use vf_harness_proto::view::{PluginView, ViewKind, valid_canvas_entry, validate_view_spec, validate_view_title};
 
 /// Browser input capabilities. The host updates them when media or viewport state changes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,10 +63,19 @@ pub enum HeadState {
 }
 
 /// Transient feedback toast rendered above the bottom status bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToastTone {
+    Default,
+    Success,
+    Warning,
+    Danger,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToastMessage {
     pub text: String,
-    pub tone: Tone,
+    pub tone: ToastTone,
 }
 
 /// Optional action button (`Undo`) and auto-dismiss deadline attached to a toast.
@@ -696,17 +705,6 @@ pub struct AttachmentBlobRef {
     pub mime: String,
 }
 
-/// Declarative view registration owned by a plugin.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RegisteredViewSpec {
-    pub plugin_id: String,
-    pub content_hash: String,
-    pub origin: Origin,
-    pub view_id: String,
-    pub title: String,
-    pub spec: ViewSpec,
-}
-
 /// Plugin metadata and declared views loaded from the harness registry.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PluginRegistration {
@@ -1040,7 +1038,7 @@ pub enum ClientIntent {
     FetchWorkspaceSkills {
         session_uid: String,
     },
-    DispatchAction(ActionRequest),
+    PluginUiCall { session_uid: String, plugin_id: String, op_id: String, tool: String, args: Value },
     OpenTarget {
         target_kind: String,
         target: String,
@@ -1713,7 +1711,7 @@ impl ClientIntent {
             | Self::SessionTree { .. }
             | Self::SaveTreeSummary { .. }
             | Self::ResolveApproval { .. }
-            | Self::DispatchAction(..)
+            | Self::PluginUiCall { .. }
             | Self::OpenTarget { .. }
             | Self::CopyText { .. }
             | Self::WarmModel { .. }
@@ -1792,7 +1790,7 @@ pub struct ClientState {
     pub run_turn_keys: BTreeMap<i64, String>,
     pub pending_summary_branch: Option<String>,
     pub plugin_docs: BTreeMap<(String, String, Option<String>, Option<String>), Value>,
-    pub plugin_views: BTreeMap<String, Vec<RegisteredViewSpec>>,
+    pub plugin_view_data: BTreeMap<String, Value>,
     pub local_states: BTreeMap<String, Value>,
     pub raw_toggles: BTreeSet<i64>,
     pub card_expand_overrides: BTreeMap<i64, bool>,
@@ -1930,7 +1928,7 @@ impl ClientState {
             run_turn_keys: BTreeMap::new(),
             pending_summary_branch: None,
             plugin_docs: BTreeMap::new(),
-            plugin_views: BTreeMap::new(),
+            plugin_view_data: BTreeMap::new(),
             local_states: BTreeMap::new(),
             raw_toggles: BTreeSet::new(),
             card_expand_overrides: BTreeMap::new(),
@@ -2230,13 +2228,13 @@ impl ClientState {
         self.connection = ConnectionStatus::Connected;
         self.head_state = HeadState::Idle;
 
-        self.plugin_views.clear();
+        self.plugin_view_data.clear();
         for plugin in snap.plugins {
             self.register_plugin_entry(plugin);
         }
     }
 
-    pub fn register_plugin_entry(&mut self, plugin: PluginRegistration) {
+    pub fn register_plugin_entry(&mut self, mut plugin: PluginRegistration) {
         self.boundary.register_plugin_with_path(
             &plugin.plugin_id,
             &plugin.content_hash,
@@ -2279,58 +2277,35 @@ impl ClientState {
                 report.clone(),
             );
         }
-        self.remove_plugin_views(&plugin.plugin_id);
-        for view in &plugin.views {
-            let invalid = match validate_view_title(&view.title) {
-                Err(code) => Some((
-                    code.to_owned(),
-                    format!("view {} has an invalid title", view.id),
-                )),
-                Ok(()) => validate_view_spec(&view.spec)
-                    .err()
-                    .map(|err| ("invalid_view_spec".to_owned(), err.to_string())),
-            };
-            if let Some((code, message)) = invalid {
-                self.boundary.record_failure(
-                    &plugin.plugin_id,
-                    &plugin.content_hash,
-                    SlotDiagnostic {
-                        stage: "validate".to_owned(),
-                        code,
-                        message,
-                        pointer: None,
-                    },
-                );
-                continue;
-            }
-            let slot_key = slot_storage_key(&view.spec.slot);
-            self.plugin_views
-                .entry(slot_key)
-                .or_default()
-                .push(RegisteredViewSpec {
-                    plugin_id: plugin.plugin_id.clone(),
-                    content_hash: plugin.content_hash.clone(),
-                    origin: plugin.origin,
-                    view_id: view.id.clone(),
-                    title: view.title.clone(),
-                    spec: view.spec.clone(),
+        plugin.views.retain(|view| {
+            let error = validate_view_title(&view.title, view.param.is_some()).err().map(str::to_owned)
+                .or_else(|| match (view.kind, &view.spec, &view.entrypoint) {
+                    (ViewKind::Spec, Some(spec), None) => validate_view_spec(spec).err().map(|e| e.to_string()),
+                    (ViewKind::Canvas, None, Some(entry)) if valid_canvas_entry(entry) => None,
+                    _ => Some("invalid page presentation".to_owned()),
                 });
-        }
-        self.plugin_registrations
-            .insert(plugin.plugin_id.clone(), plugin);
+            if let Some(message) = error {
+                self.boundary.record_failure(&plugin.plugin_id, &plugin.content_hash, SlotDiagnostic {
+                    stage: "validate".to_owned(), code: "invalid_view_spec".to_owned(), message, pointer: None,
+                });
+                return false;
+            }
+            true
+        });
+        self.plugin_registrations.insert(plugin.plugin_id.clone(), plugin);
     }
 
-    fn remove_plugin_views(&mut self, plugin_id: &str) {
-        self.plugin_views.retain(|_, entries| {
-            entries.retain(|spec| spec.plugin_id != plugin_id);
-            !entries.is_empty()
-        });
+    pub fn plugin_pages(&self) -> impl Iterator<Item = (&PluginRegistration, &PluginView)> {
+        self.plugin_registrations.values().filter(|plugin| {
+            !self.safe_mode && !plugin.disabled && !plugin.needs_trust
+                && !self.boundary.is_blocked(&plugin.plugin_id, &plugin.content_hash)
+        }).flat_map(|plugin| plugin.views.iter().map(move |view| (plugin, view)))
     }
 
     /// Removes a workspace plugin and all of its host state on tombstone delivery.
     pub fn remove_plugin_entry(&mut self, plugin_id: &str) {
         self.plugin_registrations.remove(plugin_id);
-        self.remove_plugin_views(plugin_id);
+        self.plugin_view_data.remove(plugin_id);
         self.plugin_docs
             .retain(|(_, pid, _, _), _| pid != plugin_id);
         self.pending_trust_requests.remove(plugin_id);
@@ -2572,6 +2547,16 @@ impl ClientState {
         match env.event {
             ServerEvent::PluginViewPatch(patch) => {
                 if let Some(health) = patch.service_health { self.boundary.service_health(&patch.plugin_id, health); }
+                let data = self.plugin_view_data.entry(patch.plugin_id).or_insert_with(|| json!({}));
+                for (field, values) in [("live_state", json!(patch.live_state)), ("recent_records", json!(patch.records))] {
+                    if let Some(values) = values.as_object() {
+                        for (key, value) in values { data[field][key] = value.clone(); }
+                    }
+                }
+                if !patch.receipt_appended.is_empty() {
+                    let receipts = data["recent_receipts"].as_array().cloned().unwrap_or_default();
+                    data["recent_receipts"] = json!(patch.receipt_appended.into_iter().chain(receipts).take(64).collect::<Vec<_>>());
+                }
             }
             ServerEvent::TokenDelta {
                 session_uid,
@@ -3071,7 +3056,7 @@ impl ClientState {
                     };
                     self.toast = Some(ToastMessage {
                         text: "This branch moved elsewhere. The tree is up to date.".to_owned(),
-                        tone: Tone::Warning,
+                        tone: ToastTone::Warning,
                     });
                 } else if let Some((branch, run_id)) = self
                     .active_branch_id()
@@ -3085,7 +3070,7 @@ impl ClientState {
                 } else {
                     self.toast = Some(ToastMessage {
                         text: message,
-                        tone: Tone::Danger,
+                        tone: ToastTone::Danger,
                     });
                 }
             }
@@ -3126,7 +3111,7 @@ impl ClientState {
                 self.pending_reload_ops.clear();
                 self.toast = Some(ToastMessage {
                     text: msg,
-                    tone: Tone::Warning,
+                    tone: ToastTone::Warning,
                 });
             }
             ActionResponse::Rejected { code, message } => {
@@ -3142,7 +3127,7 @@ impl ClientState {
                 self.pending_reload_ops.clear();
                 self.toast = Some(ToastMessage {
                     text: message,
-                    tone: Tone::Danger,
+                    tone: ToastTone::Danger,
                 });
             }
         }
@@ -3253,7 +3238,7 @@ impl ClientState {
         self.head_state = HeadState::Idle;
         self.toast = Some(ToastMessage {
             text: format!("On {branch_name}. Nothing was rerun."),
-            tone: Tone::Default,
+            tone: ToastTone::Default,
         });
         Some(ClientIntent::CheckoutBranch {
             session_uid,
@@ -3432,7 +3417,7 @@ impl ClientState {
         if self.active_runs.contains_key(&branch_id) {
             self.toast = Some(ToastMessage {
                 text: "Wait for the current run to finish before switching models.".to_owned(),
-                tone: Tone::Warning,
+                tone: ToastTone::Warning,
             });
             return None;
         }
@@ -3490,7 +3475,7 @@ impl ClientState {
             if !(1..=100).contains(&ratio) {
                 self.toast = Some(ToastMessage {
                     text: "Context threshold ratio must be between 1% and 100%.".to_owned(),
-                    tone: Tone::Warning,
+                    tone: ToastTone::Warning,
                 });
                 return None;
             }
@@ -3498,7 +3483,7 @@ impl ClientState {
         if limits.cap == Some(0) {
             self.toast = Some(ToastMessage {
                 text: "Context token cap must be greater than zero.".to_owned(),
-                tone: Tone::Warning,
+                tone: ToastTone::Warning,
             });
             return None;
         }
@@ -3530,7 +3515,7 @@ impl ClientState {
         if self.active_runs.contains_key(&branch_id) {
             self.toast = Some(ToastMessage {
                 text: "Wait for the current run to finish before handing off.".to_owned(),
-                tone: Tone::Warning,
+                tone: ToastTone::Warning,
             });
             return None;
         }
@@ -3627,7 +3612,7 @@ impl ClientState {
         };
         self.toast = Some(ToastMessage {
             text: detail,
-            tone: Tone::Danger,
+            tone: ToastTone::Danger,
         });
     }
 
@@ -3695,38 +3680,6 @@ impl ClientState {
             .and_then(Value::as_bool)
             .unwrap_or(default_val);
         self.set_local_value(instance_id, key, json!(!cur));
-    }
-
-    /// Resolves the active `ViewSpec` for `render.tool:<name>`, honoring Safe Mode and breaker state.
-    pub fn resolve_tool_card_spec(&self, tool_name: &str) -> Option<&RegisteredViewSpec> {
-        if !self.safe_mode {
-            let key = format!("render.tool:{tool_name}");
-            if let Some(entries) = self.plugin_views.get(&key)
-                && let Some(plugin_entry) = entries
-                    .iter()
-                    .rev()
-                    .find(|e| !self.boundary.is_blocked(&e.plugin_id, &e.content_hash))
-            {
-                return Some(plugin_entry);
-            }
-        }
-        None
-    }
-
-    /// Resolves the active `ViewSpec` for `tool.card.actions:<name>`, honoring Safe Mode and breaker state.
-    pub fn resolve_tool_card_actions_spec(&self, tool_name: &str) -> Option<&RegisteredViewSpec> {
-        if !self.safe_mode {
-            let key = format!("tool.card.actions:{tool_name}");
-            if let Some(entries) = self.plugin_views.get(&key)
-                && let Some(plugin_entry) = entries
-                    .iter()
-                    .rev()
-                    .find(|e| !self.boundary.is_blocked(&e.plugin_id, &e.content_hash))
-            {
-                return Some(plugin_entry);
-            }
-        }
-        None
     }
 
     /// Notes one failed instance in the open render pass (section 8.3.1 counting).
@@ -4482,21 +4435,7 @@ pub(crate) fn is_unknown_skip(node: &Node) -> bool {
             == Some("unknown")
 }
 
-pub fn slot_storage_key(slot: &ViewSlot) -> String {
-    match slot {
-        ViewSlot::SidebarLeft => "sidebar.left".to_owned(),
-        ViewSlot::SidebarRight => "sidebar.right".to_owned(),
-        ViewSlot::PanelBottom => "panel.bottom".to_owned(),
-        ViewSlot::ComposerDock => "composer.dock".to_owned(),
-        ViewSlot::StatusbarItems => "statusbar.items".to_owned(),
-        ViewSlot::TopbarItems => "topbar.items".to_owned(),
-        ViewSlot::StageMain => "stage.main".to_owned(),
-        ViewSlot::RenderNode { kind } => format!("render.node:{kind}"),
-        ViewSlot::RenderTool { name } => format!("render.tool:{name}"),
-        ViewSlot::ToolCardActions { name } => format!("tool.card.actions:{name}"),
-        ViewSlot::RenderBlob { ext } => format!("render.blob:{ext}"),
-    }
-}
+
 
 fn infer_exec_class(tool_name: &str) -> ExecClass {
     match tool_name {
@@ -4866,8 +4805,8 @@ mod tests {
             json!({"kind":"stale_host_view"})
         );
         let plugin_action = json!({
-            "kind":"dispatch_action", "instance":"demo", "view_revision":42,
-            "action_id":"trust_plugin", "op_id":"plugin-action", "input":{"value":1},
+            "kind":"plugin_ui_call", "session_uid":"session", "plugin_id":"demo",
+            "tool":"check", "op_id":"plugin-action", "args":{"value":1},
         });
         let intent: ClientIntent = serde_json::from_value(plugin_action.clone()).unwrap();
         assert_eq!(intent.project(&mut state).unwrap(), plugin_action);
@@ -5055,13 +4994,7 @@ mod tests {
         st.raw_toggles.insert(99);
         st.set_local_value("inst", "k", json!(1));
 
-        let invalid_spec: ViewSpec = serde_json::from_value(json!({
-            "version": 1,
-            "slot": {"slot": "statusbar_items"},
-            "local": {},
-            "root": {"kind": "col", "children": []}
-        }))
-        .unwrap_or_else(|e| panic!("bad spec: {e}"));
+        let invalid_spec = ViewSpec { sections: Vec::new() };
 
         st.load_snapshot(SessionSnapshot {
             session: SessionMeta {
@@ -5093,7 +5026,8 @@ mod tests {
                 views: vec![vf_harness_proto::view::PluginView {
                     id: "invalid-spec".to_owned(),
                     title: "Test view".to_owned(),
-                    spec: invalid_spec,
+                    spec: Some(invalid_spec),
+                    kind: Default::default(), param: None, data: Default::default(), entrypoint: None,
                 }],
                 ..PluginRegistration::default()
             }],
@@ -5102,7 +5036,7 @@ mod tests {
 
         assert!(st.raw_toggles.is_empty());
         assert!(st.local_states.is_empty());
-        assert!(st.plugin_views.is_empty());
+        assert!(st.plugin_pages().next().is_none());
         assert_eq!(st.boundary.summary().degraded, 1);
     }
 
@@ -5673,10 +5607,7 @@ mod tests {
         });
 
         let view_json = json!({"id": "bar", "title": "Bar", "spec": {
-            "version": 1,
-            "slot": { "slot": "topbar_items" },
-            "local": {},
-            "root": { "kind": "text", "value": "Plugin item" }
+            "sections": [{ "kind": "section", "title": "Plugin item" }]
         }});
         st.apply_server_event(ServerEventEnvelope {
             seq: 2,
@@ -5697,7 +5628,7 @@ mod tests {
             },
         });
         assert!(st.plugin_registrations.contains_key("p.demo"));
-        assert_eq!(st.plugin_views.get("topbar.items").map(Vec::len), Some(1));
+        assert_eq!(st.plugin_pages().count(), 1);
         assert!(!st.boundary.is_blocked("p.demo", "hash-same"));
 
         st.apply_server_event(ServerEventEnvelope {
@@ -5739,7 +5670,7 @@ mod tests {
             },
         });
         assert!(!st.boundary.is_blocked("p.demo", "hash-same"));
-        assert_eq!(st.plugin_views.get("topbar.items").map(Vec::len), Some(1));
+        assert_eq!(st.plugin_pages().count(), 1);
 
         st.apply_server_event(ServerEventEnvelope {
             seq: 5,
@@ -5761,7 +5692,7 @@ mod tests {
             },
         });
         assert!(!st.plugin_registrations.contains_key("p.demo"));
-        assert!(!st.plugin_views.contains_key("topbar.items"));
+        assert!(st.plugin_pages().next().is_none());
         assert!(st.boundary.records().is_empty());
 
         st.apply_server_event(ServerEventEnvelope {
@@ -5784,7 +5715,7 @@ mod tests {
         });
         assert!(st.plugin_registrations.contains_key("p.demo"));
         assert!(!st.boundary.is_blocked("p.demo", "hash-same"));
-        assert_eq!(st.plugin_views.get("topbar.items").map(Vec::len), Some(1));
+        assert_eq!(st.plugin_pages().count(), 1);
     }
 
     #[test]

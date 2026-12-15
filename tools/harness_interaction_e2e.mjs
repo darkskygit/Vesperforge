@@ -772,12 +772,18 @@ async function main() {
       });
       const icons = f.scene.commands.filter(c => c.op === "icon" && inRow(c.rect) && c.rect.x > r.x + r.w * 0.55)
         .map(c => ({ id: c.id, x0: c.rect.x, x1: c.rect.x + c.rect.w }));
-      const failed = f.scene.commands.filter(c => c.op === "fill_rect" && inRow(c.rect) &&
-        c.rect.x > r.x + r.w * 0.55 && c.rect.w === 6 && c.rect.h === 6 && c.radius === 3 &&
-        ["#C62828", "#F47067"].includes(c.color))
-        .map(c => ({ x0: c.rect.x, x1: c.rect.x + c.rect.w }));
+      const red = c => ["#C62828", "#F47067"].includes(c.color);
+      const strokes = f.scene.commands.filter(c => c.op === "line" && red(c) &&
+        inRow({ y: c.y1 }) && inRow({ y: c.y2 }) && c.x1 > r.x + r.w * 0.55 &&
+        c.x2 - c.x1 === 6 && Math.abs(c.y2 - c.y1) === 6);
+      const [a, b] = strokes;
+      const cross = strokes.length === 2 && a.x1 === b.x1 && a.x2 === b.x2 &&
+        a.y1 === b.y2 && a.y2 === b.y1;
+      const redDots = f.scene.commands.filter(c => c.op === "fill_rect" && red(c) && inRow(c.rect) &&
+        c.rect.x > r.x + r.w * 0.55 && c.rect.w === 6 && c.rect.h === 6 && c.radius === 3).length;
+      const failed = cross ? [{ x0: a.x1, x1: a.x2 }] : [];
       const more = f.scene.hit_regions.find(h => h.action === "sessions:menu" && h.payload === ${JSON.stringify(uid)});
-      return { r, texts, icons, failed, more: more?.rect ?? null };
+      return { r, texts, icons, failed, strokes: strokes.length, redDots, more: more?.rect ?? null };
     })()`);
     const overlaps = g => {
       const items = [...g.texts, ...g.icons, ...g.failed];
@@ -792,17 +798,17 @@ async function main() {
     await move(5, 5);
     const rest = await until("failed row at rest", async () => {
       const g = await rowGeometry(failSession.session);
-      return g && g.failed.length === 1 ? g : null;
+      return g && g.failed.length === 1 && g.redDots === 0 ? g : null;
     }, 3000).catch(() => rowGeometry(failSession.session));
-    check(rest && overlaps(rest) === 0 && rest.failed.length === 1,
-      `failed row at rest: ${JSON.stringify(rest?.texts.map(t => t.text))} + ${rest?.failed.length ?? 0} red dot(s), ${rest ? overlaps(rest) : "?"} overlaps`);
+    check(rest && overlaps(rest) === 0 && rest.failed.length === 1 && rest.redDots === 0,
+      `failed row at rest: ${JSON.stringify(rest?.texts.map(t => t.text))} + ${rest?.failed.length ?? 0} red cross(es), ${rest ? overlaps(rest) : "?"} overlaps`);
     if (rest) {
       await move(rest.r.x + 40, rest.r.y + rest.r.h / 2);
       const hovered = await until("failed row hovered", async () => {
         const g = await rowGeometry(failSession.session);
-        return g && g.more && g.failed.length === 0 ? g : null;
+        return g && g.more && g.strokes === 0 && g.redDots === 0 ? g : null;
       }, 3000).catch(() => rowGeometry(failSession.session));
-      check(hovered && hovered.more && overlaps(hovered) === 0 && hovered.failed.length === 0,
+      check(hovered && hovered.more && overlaps(hovered) === 0 && hovered.strokes === 0 && hovered.redDots === 0,
         `failed row hovered: menu button alone, ${hovered ? overlaps(hovered) : "?"} overlaps`);
       await click("sessions:menu", failSession.session);
       check(Boolean(await hit("sessions:rename", failSession.session)) && Boolean(await hit("sessions:archive", failSession.session)),

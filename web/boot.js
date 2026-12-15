@@ -1270,10 +1270,11 @@ const InputAnchorPool = {
       ephemeralInput.style.opacity = animated ? frame.ephemeral_opacity ?? 1 : 1;
       ephemeralInput.style.pointerEvents = anchor.inert ? "none" : "auto";
       ephemeralInput.style.color = frame.composer_theme.foreground;
-      ephemeralInput.style.fontFamily = isWorkspace
+      const mono = isWorkspace || purpose === "plugin-field-mono";
+      ephemeralInput.style.fontFamily = mono
         ? (frame.composer_theme.font_mono || MONO_FONT)
         : frame.composer_theme.font_sans;
-      const fontSize = isWorkspace ? frame.composer_theme.mono_font_size_px
+      const fontSize = mono ? frame.composer_theme.mono_font_size_px
         : isRename || purpose === "tree-label" ? frame.composer_theme.ui_font_size_px : frame.composer_theme.font_size_px;
       ephemeralInput.style.fontSize = `${fontSize}px`;
       ephemeralInput.style.lineHeight = `${anchor.rect.h}px`;
@@ -2700,18 +2701,18 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
         link.remove();
       }
       break;
-    case "dispatch_action":
-      if (intent.instance === "host") break;
-      await sendCommand({
-        type: "action",
-        addr: { session: activeSid, branch: activeBid },
-        op: intent.op_id,
-        instance: intent.instance,
-        view_revision: intent.view_revision,
-        action_id: intent.action_id,
-        input: intent.input,
-      });
+    case "plugin_ui_call": {
+      const url = `/v1/sessions/${encodeURIComponent(intent.session_uid)}/plugins/${encodeURIComponent(intent.plugin_id)}/ui-call`;
+      try {
+        const reply = await fetch(url, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: jsonBody({ tool: intent.tool, args: intent.args, op_id: intent.op_id }),
+        });
+        if (reply.status === 401) requireSignIn(intentGeneration);
+      } catch (_) {}
       break;
+    }
   }
 }
 

@@ -27,7 +27,7 @@ version = "1.0"
 [capabilities]
 commands = ["audit"]
 points = ["tool_guard", "pre_tool"]
-slots = ["sidebar.right"]
+slots = ["page"]
 
 [[command]]
 name = "audit"
@@ -40,7 +40,7 @@ text = "Review changed files"
 [[view]]
 id = "status"
 title = "Review"
-spec = { slot = { slot = "sidebar_right" }, root = { kind = "text", value = "Review" } }
+spec = { sections = [{ kind = "section", children = [{ kind = "item", title = "Review" }] }] }
 
 [[rule]]
 id = "approved"
@@ -123,7 +123,7 @@ fn static_diagnostics_identify_the_exact_declaration() {
         (format!("{DECLARATIVE}\n[theme]\n"), "/theme"),
         (DECLARATIVE.replace("commands = [\"audit\"]", ""), "/command/0/name"),
         (DECLARATIVE.replace("points = [\"tool_guard\", \"pre_tool\"]", ""), "/rule/0/point"),
-        (DECLARATIVE.replace("slots = [\"sidebar.right\"]", ""), "/view/0/spec/slot"),
+        (DECLARATIVE.replace("slots = [\"page\"]", ""), "/view/0/id"),
         (
             "id = \"sample\"\nversion = \"1\"\nuses = \"metrics\"".to_owned(),
             "/uses",
@@ -137,11 +137,11 @@ fn static_diagnostics_identify_the_exact_declaration() {
             "/rule/0/decision",
         ),
         (
-            DECLARATIVE.replace("sidebar_right", "unknown"),
+            DECLARATIVE.replace("kind = \"section\"", "kind = \"unknown\""),
             "/view/0/spec",
         ),
         (
-            DECLARATIVE.replace("slot = { slot", "version = 0, slot = { slot"),
+            DECLARATIVE.replace("spec = { sections", "spec = { version = 0, sections"),
             "/view/0/spec",
         ),
         (
@@ -831,4 +831,41 @@ fn read_fifo_to_end(fifo: PathBuf) -> tokio::sync::oneshot::Receiver<std::io::Re
         let _ = tx.send(read);
     });
     rx
+}
+
+#[test]
+fn view_diagnostics_reject_costly_actions_and_canvas_entries_outside_the_snapshot() {
+    let costly = r#"
+id = "studio"
+version = "1"
+[capabilities]
+slots = ["page"]
+tools = [{ name = "generate", class = "read", costly = true }]
+[[view]]
+id = "gallery"
+title = "Gallery"
+spec = { sections = [{ kind = "section", actions = [{ kind = "button", label = "Generate", action = { kind = "invoke", tool = "generate" } }] }] }
+"#;
+    assert_eq!(Manifest::parse(costly).unwrap_err().pointer, "/view/0/spec/sections/0/actions/0/action/tool");
+
+    let workspace = TempDir::new().unwrap();
+    let canvas = r#"
+id = "studio"
+version = "1"
+[capabilities]
+slots = ["page"]
+[[view]]
+id = "drawing"
+title = "Drawing"
+kind = "canvas"
+entrypoint = "surfaces/canvas.html"
+"#;
+    let directory = plugin(workspace.path(), canvas);
+    let err = PluginPreview::read(workspace.path(), &directory).err().unwrap();
+    assert_eq!(err.pointer, "/view/0/entrypoint");
+    fs::create_dir_all(workspace.path().join(&directory).join("surfaces")).unwrap();
+    fs::write(workspace.path().join(&directory).join("surfaces/canvas.html"), "<p>Drawing</p>").unwrap();
+    assert!(PluginPreview::read(workspace.path(), &directory).is_ok());
+    let outside = canvas.replace("surfaces/canvas.html", "surfaces/../canvas.html");
+    assert_eq!(Manifest::parse(&outside).unwrap_err().pointer, "/view/0/entrypoint");
 }

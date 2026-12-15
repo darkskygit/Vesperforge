@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use vf_gpui::layout::Rect;
 
 use vf_harness_proto::tree::NodeKind;
-use vf_harness_proto::view::Tone;
+use crate::state::ToastTone;
 
 use crate::state::{ClientIntent, SessionPage, SessionStatus, SessionSummary, ToastMessage};
 use crate::tokens::{M_ENTER, M_EXIT};
@@ -585,7 +585,7 @@ impl super::VfWebApp {
             }
             None => {
                 self.locate = None;
-                self.state.toast = Some(ToastMessage { text: MESSAGE_GONE.to_owned(), tone: Tone::Default });
+                self.state.toast = Some(ToastMessage { text: MESSAGE_GONE.to_owned(), tone: ToastTone::Default });
             }
         }
     }
@@ -691,7 +691,7 @@ impl super::VfWebApp {
                 action: "toast:dismiss".to_owned(),
                 payload: String::new(),
                 until_ms: u64::MAX,
-                tone: Tone::Success,
+                tone: ToastTone::Success,
             });
         }
         if let Some((query, response)) = fixture.search {

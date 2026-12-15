@@ -424,7 +424,7 @@ pub fn render_command_deck(
             scene.fill_rect(Rect::new(r_rect.x, r_rect.y, fill_w, 4.0), fill_col, crate::tokens::capsule_radius(4.0));
         }
         let tick_x = r_rect.x + 34.0 * vm.handoff_fraction.clamp(0.1, 0.95);
-        scene.fill_rect(Rect::new(tick_x, r_rect.y - 3.0, 1.5, 10.0), pal.fg1, crate::tokens::MARKER_RADIUS);
+        crate::ui::input::track_marker(scene, pal, r_rect, tick_x, true);
 
         if vm.context_popover_open {
             overlays.context = Some(ruler_btn);

@@ -29,7 +29,11 @@ pub(crate) fn status_dot(scene: &mut SceneBuilder, pal: &Palette2026, x: f32, cy
             return;
         }
         StatusDot::Attention => pal.amber_dot,
-        StatusDot::Failed => pal.red,
+        StatusDot::Failed => {
+            scene.line(x, cy - radius, x + STATUS_DOT_W, cy + radius, pal.red, 1.5);
+            scene.line(x, cy + radius, x + STATUS_DOT_W, cy - radius, pal.red, 1.5);
+            return;
+        }
         StatusDot::Ready => pal.green,
         StatusDot::Active => pal.accent,
         StatusDot::Unread => pal.fg1,

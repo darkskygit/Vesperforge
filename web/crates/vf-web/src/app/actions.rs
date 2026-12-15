@@ -611,65 +611,43 @@ impl VfWebApp {
                     el.checkbox_checked = !el.checkbox_checked;
                 }
             }
-            "view:set_local" => {
-                if let Ok(v) = serde_json::from_str::<Value>(payload)
-                    && let (Some(inst), Some(key), Some(val)) = (
-                        v.get("instance").and_then(Value::as_str),
-                        v.get("key").and_then(Value::as_str),
-                        v.get("value").cloned(),
-                    )
-                {
-                    self.state.set_local_value(inst, key, val);
+            "view:page" => {
+                if let Some((plugin, page)) = payload.split_once('/') {
+                    self.open_plugin_page(plugin, page, None);
                 }
             }
-            "view:toggle_local" => {
-                if let Ok(v) = serde_json::from_str::<Value>(payload)
-                    && let (Some(inst), Some(key)) = (
-                        v.get("instance").and_then(Value::as_str),
-                        v.get("key").and_then(Value::as_str),
-                    )
-                {
-                    let def = v.get("default").and_then(Value::as_bool).unwrap_or(false);
-                    self.state.toggle_local_bool(inst, key, def);
-                    if let Some(idx) = v.get("action_idx").and_then(Value::as_u64)
-                        && let Some(act) = self.last_actions.get(idx as usize).cloned()
-                    {
-                        self.activate_view_action(act, intents);
-                    }
+            "view:fold" => {
+                if let crate::inspector::RightStageMode::PluginPanel { plugin_id, view_id, param } = &self.right_stage {
+                    let instance = crate::view_renderer::instance(plugin_id, view_id, param.as_deref());
+                    self.state.toggle_local_bool(&instance, payload, false);
                 }
             }
-            "view:cycle_select" => {
-                if let Ok(v) = serde_json::from_str::<Value>(payload)
-                    && let (Some(inst), Some(key), Some(next_val)) = (
-                        v.get("instance").and_then(Value::as_str),
-                        v.get("key").and_then(Value::as_str),
-                        v.get("next_value").cloned(),
-                    )
-                {
-                    self.state.set_local_value(inst, key, next_val);
-                    if let Some(idx) = v.get("action_idx").and_then(Value::as_u64)
-                        && let Some(act) = self.last_actions.get(idx as usize).cloned()
-                    {
-                        self.activate_view_action(act, intents);
-                    }
+            "view:menu" => {
+                let menu = &mut self.page_interaction.menu;
+                *menu = (menu.as_deref() != Some(payload)).then(|| payload.to_owned());
+                self.page_interaction.menu_scroll = 0.0;
+            }
+            "view:menu_body" => {}
+            "view:edit" => {
+                if let Some(act) = self.page_action(payload) {
+                    self.page_interaction.menu = None;
+                    let draft = if act.value.is_null() { String::new() } else {
+                        act.value.as_str().map_or_else(|| act.value.to_string(), str::to_owned)
+                    };
+                    self.page_interaction.focus = Some(act.id.clone());
+                    self.page_interaction.edit = Some((act, draft));
                 }
             }
-            "view:focus_input" => {
-                if let Ok(v) = serde_json::from_str::<Value>(payload)
-                    && let Some(inst) = v.get("instance").and_then(Value::as_str)
-                {
-                    self.state.toast = Some(ToastMessage {
-                        text: format!("Focused input {inst}"),
-                        tone: Tone::Default,
-                    });
-                }
+            "view:image" => {
+                let origin = self.last_frame.as_ref().and_then(|frame| frame.hit_regions.iter()
+                    .find(|region| region.action == "view:image" && region.payload == payload)).map(|region| region.rect);
+                self.viewer.open(vec![crate::lightbox::ViewerItem {
+                    hash: payload.to_owned(), name: "Image".to_owned(), size: None, byte_len: 0,
+                }], 0, origin, self.now_ms);
             }
             "view:button" => {
-                if let Ok(idx) = payload.parse::<usize>()
-                    && let Some(act) = self.last_actions.get(idx).cloned()
-                {
-                    self.activate_view_action(act, intents);
-                }
+                self.page_interaction.menu = None;
+                if let Some(action) = self.page_action(payload) { self.activate_view_action(action, intents); }
             }
             "card:focus" => {
                 if let Ok(cid) = payload.parse::<i64>() {
@@ -722,7 +700,7 @@ impl VfWebApp {
                     }
                     self.state.toast = Some(ToastMessage {
                         text: "Copied sandbox details".to_owned(),
-                        tone: Tone::Default,
+                        tone: ToastTone::Default,
                     });
                     intents.push(ClientIntent::CopyText {
                         text: lines.join("\n"),
@@ -965,7 +943,7 @@ impl VfWebApp {
                         action: "composer:queue_restore".to_owned(),
                         payload: payload.to_owned(),
                         until_ms: self.now_ms.saturating_add(UNDO_TOAST_MS),
-                        tone: Tone::Default,
+                        tone: ToastTone::Default,
                     });
                 }
             }
@@ -1465,7 +1443,7 @@ impl VfWebApp {
                     };
                     self.state.toast = Some(ToastMessage {
                         text: "Copied plugin diagnostics".to_owned(),
-                        tone: Tone::Default,
+                        tone: ToastTone::Default,
                     });
                     intents.push(ClientIntent::CopyText { text });
                 }
@@ -1487,7 +1465,7 @@ impl VfWebApp {
                 {
                     self.state.toast = Some(ToastMessage {
                         text: "Copied plugin path".to_owned(),
-                        tone: Tone::Default,
+                        tone: ToastTone::Default,
                     });
                     intents.push(ClientIntent::CopyText { text: path });
                 }
@@ -2125,68 +2103,102 @@ impl VfWebApp {
         true
     }
 
-    pub(super) fn activate_view_action(&mut self, act: ViewButtonAction, intents: &mut Vec<ClientIntent>) {
-        let budget = EvalBudget::default();
-        let ctx = EvalContext {
-            doc: &act.doc,
-            local: &act.local,
-            item: act.item.as_ref(),
+    pub(super) fn page_action(&self, id: &str) -> Option<ViewButtonAction> {
+        self.page_frame.actions.iter().find(|action| action.id == id).cloned()
+    }
+
+    fn open_plugin_page(&mut self, plugin_id: &str, view_id: &str, param: Option<String>) {
+        if !self.state.plugin_pages().any(|(plugin, view)| {
+            plugin.plugin_id == plugin_id && view.id == view_id && view.param.is_some() == param.is_some()
+        }) { return; }
+        self.right_stage = crate::inspector::RightStageMode::PluginPanel {
+            plugin_id: plugin_id.to_owned(), view_id: view_id.to_owned(), param,
         };
+        self.page_interaction = Default::default();
+        self.diff_scroll_y = 0.0;
+        #[cfg(feature = "visual-fixture")]
+        if self.demo.active { self.demo.right_stage = self.right_stage.clone(); }
+    }
+
+    pub(super) fn commit_page_edit(&mut self, enter: bool, intents: &mut Vec<ClientIntent>) {
+        use crate::view_renderer::InputKind;
+        if enter && self.page_interaction.edit.as_ref().is_some_and(|(action, _)| {
+            matches!(action.input, Some(InputKind::Text { multiline: true }))
+        }) { return; }
+        let Some((mut action, draft)) = self.page_interaction.edit.take() else { return };
+        self.needs_rerender = true;
+        action.value = if let Some(kind @ InputKind::Number { .. }) = action.input {
+            if !enter { return; }
+            let Some(value) = draft.parse::<f64>().ok().and_then(|n| kind.number(n)) else { return };
+            json!(value)
+        } else {
+            if !enter && draft == action.value.as_str().unwrap_or_default() { return; }
+            json!(draft)
+        };
+        self.activate_view_action(action, intents);
+    }
+
+    pub(crate) fn activate_view_action(&mut self, act: ViewButtonAction, intents: &mut Vec<ClientIntent>) {
+        use vf_harness_proto::view::{OpenTarget, view_text, web_url};
+        let mut local = self.state.local_states.get(&act.instance_id).cloned().unwrap_or_else(|| json!({}));
+        local["value"] = act.value.clone();
+        let ctx = EvalContext { doc: &act.doc, local: &local, item: act.item.as_ref() };
+        let session = self.state.session.as_ref().map(|s| s.uid.clone()).unwrap_or_default();
         match act.action {
-            ViewAction::SetLocal { key, value_expr } => {
-                if let Ok(val) = eval_expr(&value_expr, &ctx, &budget) {
-                    self.state.set_local_value(&act.instance_id, &key, val);
+            ViewAction::SetLocal { key, value } => {
+                let value = match value {
+                    Some(expr) => eval_expr(&expr, &ctx, &EvalBudget::default()).ok(),
+                    None => Some(act.value),
+                };
+                if let Some(value) = value { self.state.set_local_value(&act.instance_id, &key, value); }
+            }
+            ViewAction::Invoke { tool, args } if !session.is_empty() && !self.state.is_read_only_member()
+                && self.state.connection == crate::state::ConnectionStatus::Connected => {
+                let args = match args {
+                    Some(expr) => eval_expr(&expr, &ctx, &EvalBudget::default()).ok(),
+                    None => Some(json!({})),
+                };
+                if let Some(args) = args {
+                    intents.push(ClientIntent::PluginUiCall { plugin_id: act.plugin_id, session_uid: session,
+                        tool, args, op_id: self.state.next_op_id() });
                 }
             }
-            ViewAction::ToggleLocal { key } => {
-                self.state.toggle_local_bool(&act.instance_id, &key, false);
-            }
-            ViewAction::Dispatch {
-                action_id,
-                input_expr,
-            } => {
-                let input = input_expr
-                    .as_deref()
-                    .and_then(|e| eval_expr(e, &ctx, &budget).ok())
-                    .unwrap_or(Value::Null);
-                let op_id = self.state.next_op_id();
-                intents.push(ClientIntent::DispatchAction(ActionRequest {
-                    instance: act.instance_id,
-                    view_revision: self.state.view_revision,
-                    action_id,
-                    op_id,
-                    input,
-                }));
-            }
-            ViewAction::Open {
-                target_kind,
-                target_expr,
-            } => {
-                if let Ok(val) = eval_expr(&target_expr, &ctx, &budget) {
-                    let target = val
-                        .as_str()
-                        .map_or_else(|| val.to_string(), ToOwned::to_owned);
-                    intents.push(ClientIntent::OpenTarget {
-                        target_kind: format!("{target_kind:?}").to_lowercase(),
-                        target,
-                    });
+            ViewAction::Invoke { .. } => {}
+            ViewAction::Open { target } => match target {
+                OpenTarget::Page { id, param } => {
+                    let param = param.as_deref().and_then(|s| view_text(s, &ctx));
+                    self.open_plugin_page(&act.plugin_id, &id, param);
                 }
-            }
-            ViewAction::Copy { text_expr } => {
-                if let Ok(val) = eval_expr(&text_expr, &ctx, &budget) {
-                    let text = val
-                        .as_str()
-                        .map_or_else(|| val.to_string(), ToOwned::to_owned);
-                    self.state.toast = Some(ToastMessage {
-                        text: format!("Copied: {}", truncate_middle(&text, 36)),
-                        tone: Tone::Default,
-                    });
-                    intents.push(ClientIntent::CopyText { text });
+                OpenTarget::Url { href } => {
+                    if let Some(target) = view_text(&href, &ctx).filter(|s| web_url(s)) {
+                        intents.push(ClientIntent::OpenTarget { target_kind: "url".into(), target });
+                    }
+                }
+                OpenTarget::Node { id } => {
+                    if let Some(node) = view_text(&id, &ctx).and_then(|id| id.parse().ok()) {
+                        self.set_focused_node(Some(node));
+                    }
+                }
+                OpenTarget::Blob { hash } => {
+                    if let Some(hash) = view_text(&hash, &ctx) {
+                        intents.push(ClientIntent::DownloadBlob { hash, file_name: "attachment".into() });
+                    }
+                }
+                OpenTarget::File { path } => {
+                    if let Some(path) = view_text(&path, &ctx) {
+                        self.insert_mention(&path, None, false, intents);
+                    }
+                }
+            },
+            ViewAction::Compose { text } => {
+                if let Some(text) = view_text(&text, &ctx) {
+                    let branch = self.state.active_branch_id().unwrap_or("main");
+                    self.composer.set_draft_text(&session, branch, text);
+                    intents.push(ClientIntent::FocusComposerAtEnd);
                 }
             }
         }
     }
-
 
     /// Handles toast, card menu and rollback hit actions. Returns whether it did.
     pub(super) fn handle_phase_two_hit(
@@ -2232,7 +2244,7 @@ impl VfWebApp {
                         self.state.toast = Some(ToastMessage {
                             text: "Stop the run first. A running tool can write the same files."
                                 .to_owned(),
-                            tone: Tone::Warning,
+                            tone: ToastTone::Warning,
                         });
                     } else {
                         self.request_rollback_preflight(
@@ -2259,7 +2271,7 @@ impl VfWebApp {
                         self.state.toast = Some(ToastMessage {
                             text: "Stop the run first. A running tool can write the same files."
                                 .to_owned(),
-                            tone: Tone::Warning,
+                            tone: ToastTone::Warning,
                         });
                     } else {
                         self.request_rollback_preflight(

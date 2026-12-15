@@ -16,11 +16,11 @@ use vf_gpui::layout::Rect;
 use vf_gpui::motion::{MotionCause, PresenceTable, SpringSpec, SpringValue};
 use vf_gpui::scroll::{ScrollAxes, ScrollDelta, ScrollId, ScrollRegion, ScrollRouter, WheelInput};
 use vf_gpui::scene::SceneFrame;
-use vf_gpui::text::{CachedTextMeasurer, truncate_middle};
+use vf_gpui::text::CachedTextMeasurer;
 use vf_gpui::theme::{ThemeMode, ThemeTokenStore};
 use vf_gpui::virtual_list::{VirtualItemMetrics, VirtualListState};
 use vf_harness_proto::events::{
-    ActionRequest, ActionResponse, ApprovalDecision, ApprovalId, RunPhase, ServerEventEnvelope,
+    ActionResponse, ApprovalDecision, ApprovalId, RunPhase, ServerEventEnvelope,
 };
 use vf_harness_proto::expr::{EvalBudget, EvalContext, eval_expr, eval_template};
 use vf_harness_proto::rollback::{
@@ -28,7 +28,8 @@ use vf_harness_proto::rollback::{
     FileRollbackPlan, FileRollbackResult, FileRollbackVersion,
 };
 use vf_harness_proto::tree::NodeKind;
-use vf_harness_proto::view::{Tone, ViewAction};
+use vf_harness_proto::view::ViewAction;
+use crate::state::ToastTone;
 
 use crate::composer::{
     AttachmentUploadState, BUILTIN_SLASH_COMMANDS, ComposerKeyOutcome, ComposerRoute,
@@ -50,7 +51,7 @@ use crate::state::{
     abbreviate_home, grant_allows_elevation,
 };
 use crate::surfaces::{Dismiss, LayerKind, SurfaceId};
-use crate::view_renderer::ViewButtonAction;
+use crate::view_renderer::{PageFrame, PageInteraction, ViewButtonAction};
 
 mod actions;
 mod turn_detail;
@@ -622,7 +623,7 @@ pub struct UndoToast {
     pub action: String,
     pub payload: String,
     pub until_ms: u64,
-    pub tone: Tone,
+    pub tone: ToastTone,
 }
 
 /// Panel visibility and narrow-viewport drawer flags.
@@ -696,6 +697,7 @@ pub struct VfWebApp {
     /// outlives the toast that announced it and clears when the view moves elsewhere.
     pending_rollback_toast: Option<(String, String, i64)>,
     pub local_clock_ms: u64,
+    pub(crate) plugin_offline_since_ms: Option<u64>,
     pub(crate) draft_store: crate::draft_store::DraftStore,
     /// The prompt history item the composer shows, as `(session, branch, index)`.
     pub(crate) recall: Option<(String, String, usize)>,
@@ -711,7 +713,8 @@ pub struct VfWebApp {
     pub(crate) modality: crate::state::InputModality,
     pub(crate) pointer_changed: bool,
     pub(crate) force_full_frame: bool,
-    pub(crate) last_actions: Vec<ViewButtonAction>,
+    pub(crate) page_frame: PageFrame,
+    pub(crate) page_interaction: PageInteraction,
     pub(crate) last_viewport: (f32, f32, f32),
     pub(crate) current_cursor: CursorKind,
     pub(crate) interaction: InteractionState,
@@ -916,6 +919,9 @@ impl VfWebApp {
 
     /// Closes every surface a hit action does not keep open.
     pub(crate) fn close_transient_menus(&mut self, action: &str) {
+        if !matches!(action, "view:menu" | "view:menu_body") {
+            self.needs_rerender |= self.page_interaction.menu.take().is_some();
+        }
         self.close_surfaces(|s| s.spec().dismiss == Dismiss::OtherAction && !s.keep_open_for_action(action));
     }
 
@@ -932,6 +938,7 @@ impl VfWebApp {
 
     /// Closes every menu and popover below a modal surface.
     pub(crate) fn close_transient_overlays(&mut self) {
+        self.needs_rerender |= self.page_interaction.menu.take().is_some();
         self.close_surfaces(|s| matches!(s.spec().dismiss, Dismiss::OtherAction | Dismiss::OutsidePress));
     }
 
@@ -1000,6 +1007,7 @@ impl VfWebApp {
             archive_undo: None,
             pending_rollback_toast: None,
             local_clock_ms: 0,
+            plugin_offline_since_ms: None,
             draft_store: Default::default(),
             recall: None,
             draft_view: None,
@@ -1014,7 +1022,8 @@ impl VfWebApp {
             modality: crate::state::InputModality::default(),
             pointer_changed: false,
             force_full_frame: false,
-            last_actions: Vec::new(),
+            page_frame: PageFrame::default(),
+            page_interaction: PageInteraction::default(),
             last_viewport: (1280.0, 800.0, 1.0),
             current_cursor: CursorKind::Default,
             interaction: InteractionState::default(),
@@ -1122,6 +1131,9 @@ impl VfWebApp {
     #[cfg(feature = "visual-fixture")]
     pub fn load_demo_state(&mut self, name: &str) {
         self.snap_motion();
+        self.page_interaction = PageInteraction::default();
+        self.plugin_offline_since_ms = None;
+        self.state.remove_plugin_entry("studio");
         self.team = None;
         self.launchpad_team = None;
         if name.is_empty() || name == "none" {
@@ -1191,6 +1203,9 @@ impl VfWebApp {
             return;
         }
         self.sessions = crate::demo::build_demo_sessions();
+        if name == "active" && let Some(row) = self.sessions.rows.iter_mut().find(|row| row.uid == "demo-sched") {
+            row.running_jobs = 2;
+        }
         self.sessions.reduced_motion = self.reduced_motion;
         let rail_fixture = crate::demo::configure_rail_fixture(name, &mut self.sessions);
         if let Some(session) = rail_fixture.as_ref().and_then(|fixture| fixture.session.clone()) {
@@ -1266,6 +1281,7 @@ impl VfWebApp {
         } else if self.is_offline() {
             self.state.connection = crate::state::ConnectionStatus::Connected;
         }
+        if name.starts_with("plugin-view-") { crate::demo::plugin_view_demo(self, name); }
         let demo_plugins = self
             .state
             .boundary
@@ -1325,7 +1341,7 @@ impl VfWebApp {
             action: if name == "rail-archive-undo" { "sessions:unarchive" } else { "toast:dismiss" }.to_owned(),
             payload: String::new(),
             until_ms: u64::MAX,
-            tone: if name == "rail-archive-undo" { Tone::Default } else { Tone::Success },
+            tone: if name == "rail-archive-undo" { ToastTone::Default } else { ToastTone::Success },
         });
         self.rollback = self.demo.rollback_plan.clone().and_then(|plan| {
             let plan: FileRollbackPlan = serde_json::from_value(plan).ok()?;
@@ -1359,7 +1375,7 @@ impl VfWebApp {
             self.sessions.menu = self.demo.rail_menu.clone();
             self.panels.drawer_left_open = self.demo.rail_menu.is_some();
         }
-        self.inspector_maximized = name == "changes-maximized";
+        self.inspector_maximized = matches!(name, "changes-maximized" | "plugin-view-full-stage" | "plugin-view-full-form");
         self.hovered_hit_id = self.demo.hovered_hit.clone().or_else(|| {
             (name == "changes-line-hover").then(|| "diff:line:src/net.rs:1".to_owned())
         });
@@ -2037,7 +2053,7 @@ impl VfWebApp {
             };
             self.state.toast = Some(ToastMessage {
                 text,
-                tone: Tone::Success,
+                tone: ToastTone::Success,
             });
             if target_kind == "worktree" {
                 intents.push(ClientIntent::FetchSessionDiff {
@@ -2079,7 +2095,7 @@ impl VfWebApp {
         self.archive_worktree_dialog = None;
         self.state.toast = Some(ToastMessage {
             text: message.to_owned(),
-            tone: Tone::Danger,
+            tone: ToastTone::Danger,
         });
     }
 
@@ -2177,6 +2193,10 @@ impl VfWebApp {
     }
 
     pub fn load_path_snapshot(&mut self, snap: PathSnapshot) {
+        if self.state.session.as_ref().is_none_or(|session| session.uid != snap.addr.session) {
+            self.page_interaction = PageInteraction::default();
+            self.page_frame = PageFrame::default();
+        }
         self.snap_motion();
         self.address_loading = false;
         self.draft_store.signed_in();
@@ -2691,7 +2711,7 @@ impl VfWebApp {
             };
             self.state.toast = Some(ToastMessage {
                 text,
-                tone: Tone::Danger,
+                tone: ToastTone::Danger,
             });
         }
         if let Some((_, _, ref mut ts)) = self.state.reload_success
@@ -2779,7 +2799,7 @@ impl VfWebApp {
         };
         self.state.toast = Some(ToastMessage {
             text: err_text,
-            tone: Tone::Danger,
+            tone: ToastTone::Danger,
         });
     }
 
@@ -2901,7 +2921,7 @@ impl VfWebApp {
         {
             self.state.toast = Some(ToastMessage {
                 text: "That approval is no longer pending.".to_owned(),
-                tone: Tone::Warning,
+                tone: ToastTone::Warning,
             });
             self.sync_deny_and_steer_binding();
             return;
@@ -2950,7 +2970,7 @@ impl VfWebApp {
                 .unwrap_or("Could not deny the approval.");
             self.state.toast = Some(ToastMessage {
                 text: err_text.to_owned(),
-                tone: Tone::Danger,
+                tone: ToastTone::Danger,
             });
             return;
         }
@@ -2981,7 +3001,7 @@ impl VfWebApp {
         {
             self.state.toast = Some(ToastMessage {
                 text: "Denied, but steer was not sent. Your draft is still in the box.".to_owned(),
-                tone: Tone::Warning,
+                tone: ToastTone::Warning,
             });
             return;
         }
@@ -3384,6 +3404,7 @@ impl VfWebApp {
         let mut at = |d: u64| {
             next = Some(next.map_or(d, |c: u64| c.min(d)));
         };
+        if self.page_frame.busy && !self.reduced_motion { at(16); }
         if self.turn_detail_target().is_some() && self.turn_detail.loading() && !self.reduced_motion {
             at(50);
         }
@@ -3794,6 +3815,7 @@ impl VfWebApp {
             "rail" => self.sessions.scroll_by(dy),
             "right_stage" if self.turn_detail_target().is_some() => self.turn_detail.scroll = y,
             "right_stage" => self.diff_scroll_y = y,
+            "plugin_choice" => self.page_interaction.menu_scroll = y,
             "palette" => self.palette_scroll = y,
             "slash" => {
                 if let Some(session) = &self.state.session {
@@ -3824,6 +3846,60 @@ impl VfWebApp {
             }
         }
         self.needs_rerender |= dx != 0.0 || dy != 0.0;
+    }
+
+    fn plugin_page_accepts_keys(&self) -> bool {
+        matches!(self.right_stage, crate::inspector::RightStageMode::PluginPanel { .. })
+            && !self.has_drawer_blocking_overlay() && !self.state.has_pending_approval()
+    }
+
+    fn move_page_focus(&mut self, reverse: bool) -> Option<String> {
+        let fields: Vec<_> = self.page_frame.actions.iter().filter(|action| action.input.is_some()).collect();
+        let current = self.page_interaction.focus.as_deref()
+            .and_then(|id| fields.iter().position(|action| action.id == id));
+        let index = match (current, reverse) {
+            (Some(i), false) => Some(i + 1),
+            (Some(i), true) => i.checked_sub(1),
+            (None, true) => fields.len().checked_sub(1),
+            (None, false) => Some(0),
+        };
+        let focus = index.and_then(|i| fields.get(i)).map(|action| action.id.clone());
+        self.needs_rerender |= self.page_interaction.focus != focus;
+        self.page_interaction.focus = focus.clone();
+        focus
+    }
+
+    fn start_page_slide(&mut self, x: f32, y: f32) -> bool {
+        if self.has_modal_overlay() { return false; }
+        let action = self.last_frame.as_ref().and_then(|frame| hit_test(&frame.hit_regions, x, y))
+            .filter(|hit| hit.action == "view:slide")
+            .and_then(|hit| self.page_action(&hit.payload));
+        let Some(action) = action else { return false };
+        let Some(value) = action.input.and_then(|input| input.at(x)) else { return false };
+        self.page_interaction.menu = None;
+        self.page_interaction.focus = Some(action.id.clone());
+        self.page_interaction.drag = Some((action, value));
+        self.needs_rerender = true;
+        true
+    }
+
+    fn move_page_slide(&mut self, x: f32) -> bool {
+        let Some((action, value)) = &mut self.page_interaction.drag else { return false };
+        if let Some(next) = action.input.and_then(|input| input.at(x)) {
+            self.pointer_changed = next != *value;
+            *value = next;
+        }
+        true
+    }
+
+    fn release_page_slide(&mut self, x: f32, cancelled: bool, intents: &mut Vec<ClientIntent>) -> bool {
+        let Some((mut action, value)) = self.page_interaction.drag.take() else { return false };
+        if !cancelled && !self.has_modal_overlay() {
+            action.value = json!(action.input.and_then(|input| input.at(x)).unwrap_or(value));
+            self.activate_view_action(action, intents);
+        }
+        self.needs_rerender = true;
+        true
     }
 
     fn touch_start(&mut self, x: f32, y: f32, clicks: u8) {
@@ -3935,6 +4011,7 @@ impl VfWebApp {
         }
         match event {
             UiEvent::PointerMove { x, y } => {
+                if self.move_page_slide(x) { return intents; }
                 let dragging = self.selection.is_dragging() || self.detail_selection.is_dragging();
                 if dragging && self.selection_pointer != Some((x, y)) {
                     self.selection_pointer = Some((x, y));
@@ -4025,6 +4102,13 @@ impl VfWebApp {
                     .as_ref()
                     .and_then(|f| hit_test(&f.hit_regions, x, y))
                     .cloned();
+                if button == 0 && !touch && self.start_page_slide(x, y) { return intents; }
+                if self.page_interaction.menu.is_some()
+                    && hit.as_ref().is_none_or(|region| !matches!(region.action.as_str(), "view:menu" | "view:menu_body" | "view:button"))
+                {
+                    self.page_interaction.menu = None;
+                    self.needs_rerender = true;
+                }
                 if hit.as_ref().is_some_and(|region| region.action.is_empty()) {
                     let owner = self.last_frame.as_ref().and_then(|f| f.hit_regions.iter().rev()
                         .find(|r| !r.action.is_empty() && r.rect.contains(x, y)))
@@ -4075,7 +4159,8 @@ impl VfWebApp {
                     }
                 }
             }
-            UiEvent::PointerUp { .. } => {
+            UiEvent::PointerUp { x, .. } => {
+                self.release_page_slide(x, false, &mut intents);
                 self.selection.release();
                 self.detail_selection.release();
                 self.selection_pointer = None;
@@ -4100,12 +4185,15 @@ impl VfWebApp {
             }
             UiEvent::TouchStart { x, y, clicks } => {
                 let press = UiEvent::PointerDown { x, y, clicks, shift: false, button: 0, touch: true };
-                if !self.viewer_pointer(&press) {
+                if !self.viewer_pointer(&press) && !self.start_page_slide(x, y) {
                     self.touch_start(x, y, clicks);
                 }
             }
-            UiEvent::TouchMove { x, y } => self.touch_move(x, y),
+            UiEvent::TouchMove { x, y } => {
+                if !self.move_page_slide(x) { self.touch_move(x, y); }
+            }
             UiEvent::TouchEnd { x, y, cancelled } => {
+                if self.release_page_slide(x, cancelled, &mut intents) { return intents; }
                 if let Some(tap) = self.touch_end(x, y, cancelled) {
                     intents.extend(self.dispatch_ui_event(tap));
                 }
@@ -4619,7 +4707,7 @@ impl VfWebApp {
                         self.state.models = page.models;
                         self.state.wired_limit_bytes = page.wired_limit_bytes;
                     }
-                    self.state.toast = Some(ToastMessage { text, tone: Tone::Warning });
+                    self.state.toast = Some(ToastMessage { text, tone: ToastTone::Warning });
                     if self.needs_model_poll() {
                         self.model_poll_at = Some(self.now_ms.saturating_add(MODEL_POLL_INTERVAL_MS));
                     }
@@ -4655,11 +4743,16 @@ impl VfWebApp {
                 }
             }
             UiEvent::EphemeralInput {
-                id: _,
+                id,
                 purpose,
                 text,
             } => {
-                if purpose.starts_with("tree-") {
+                if matches!(purpose.as_str(), "plugin-field" | "plugin-field-mono") {
+                    if let Some((action, draft)) = &mut self.page_interaction.edit && action.id == id {
+                        *draft = text;
+                    }
+                    self.needs_rerender = true;
+                } else if purpose.starts_with("tree-") {
                     self.tree_input(&purpose, text, &mut intents);
                 } else if purpose == "palette" && self.command_palette_open {
                     let trimmed = text.trim().to_owned();
@@ -4702,13 +4795,25 @@ impl VfWebApp {
                 }
             }
             UiEvent::EphemeralKeyDown {
-                id: _,
+                id,
                 purpose,
                 key,
                 shift,
                 mod_primary,
             } => {
-                if purpose.starts_with("tree-") {
+                if matches!(purpose.as_str(), "plugin-field" | "plugin-field-mono") {
+                    if self.page_interaction.edit.as_ref().is_some_and(|(act, _)| act.id == id) {
+                        if key == "Enter" {
+                            self.commit_page_edit(true, &mut intents);
+                        } else if key == "Tab" && !mod_primary {
+                            self.page_interaction.focus = Some(id);
+                            self.commit_page_edit(false, &mut intents);
+                            if self.plugin_page_accepts_keys() && let Some(next) = self.move_page_focus(shift) {
+                                self.handle_hit_action("view:edit", &next, &mut intents);
+                            }
+                        }
+                    }
+                } else if purpose.starts_with("tree-") {
                     self.tree_key(&key, mod_primary, shift, &mut intents);
                 } else if purpose == "palette" && self.command_palette_open {
                     match key.as_str() {
@@ -4793,7 +4898,11 @@ impl VfWebApp {
                     self.needs_rerender = true;
                 }
             }
-            UiEvent::EphemeralBlur { id: _, purpose: _ } => {}
+            UiEvent::EphemeralBlur { id, purpose } => {
+                if matches!(purpose.as_str(), "plugin-field" | "plugin-field-mono") && self.page_interaction.edit.as_ref().is_some_and(|(act, _)| act.id == id) {
+                    self.commit_page_edit(false, &mut intents);
+                }
+            }
             UiEvent::SessionsLoaded { page, now_ms } => {
                 let current_uid = self.active_rail_uid().map(ToOwned::to_owned);
                 let current = current_uid.as_deref();
@@ -4882,7 +4991,7 @@ impl VfWebApp {
                             action: "sessions:unarchive".to_owned(),
                             payload: summary.uid.clone(),
                             until_ms: self.now_ms.saturating_add(UNDO_TOAST_MS),
-                            tone: Tone::Default,
+                            tone: ToastTone::Default,
                         });
                     }
                     self.sessions.apply_update(summary);
@@ -4897,7 +5006,7 @@ impl VfWebApp {
                 }
                 self.state.toast = Some(ToastMessage {
                     text: message,
-                    tone: Tone::Danger,
+                    tone: ToastTone::Danger,
                 });
             }
             UiEvent::SessionUpdateFailed { session_uid: failed_uid, code, message } => {
@@ -4914,7 +5023,7 @@ impl VfWebApp {
                 } else {
                     self.state.toast = Some(ToastMessage {
                         text: message,
-                        tone: Tone::Danger,
+                        tone: ToastTone::Danger,
                     });
                 }
             }
@@ -4969,7 +5078,7 @@ impl VfWebApp {
                         let lbl = revoked_label.unwrap_or_else(|| id.clone());
                         self.state.toast = Some(ToastMessage {
                             text: format!("Revoked {lbl}"),
-                            tone: Tone::Default,
+                            tone: ToastTone::Default,
                         });
                         self.state.toast_action = Some(crate::state::ToastAction {
                             label: "Undo".to_owned(),
@@ -5032,7 +5141,7 @@ impl VfWebApp {
             UiEvent::SessionRuleOpFailed { message } => {
                 self.state.toast = Some(ToastMessage {
                     text: message,
-                    tone: Tone::Danger,
+                    tone: ToastTone::Danger,
                 });
                 self.state.toast_action = None;
             }
@@ -5271,7 +5380,7 @@ impl VfWebApp {
                             action: "diff:undo_revert".to_owned(),
                             payload: undo_id,
                             until_ms: self.now_ms.saturating_add(UNDO_TOAST_MS),
-                            tone: Tone::Default,
+                            tone: ToastTone::Default,
                         });
                     } else {
                         self.last_diff_undo = None;
@@ -5279,7 +5388,7 @@ impl VfWebApp {
                         self.state.toast_action = None;
                         self.state.toast = Some(ToastMessage {
                             text: "Reverted".to_owned(),
-                            tone: Tone::Default,
+                            tone: ToastTone::Default,
                         });
                     }
                 }
@@ -5307,7 +5416,7 @@ impl VfWebApp {
         };
         self.state.toast = Some(ToastMessage {
             text,
-            tone: Tone::Danger,
+            tone: ToastTone::Danger,
         });
         if !session_uid.is_empty() && status != 0 {
             intents.push(ClientIntent::FetchSessionDiff {
@@ -5368,7 +5477,7 @@ impl VfWebApp {
         };
         self.state.toast = Some(ToastMessage {
             text,
-            tone: Tone::Danger,
+            tone: ToastTone::Danger,
         });
         if !session_uid.is_empty() && status != 0 {
             intents.push(ClientIntent::FetchSessionDiff {

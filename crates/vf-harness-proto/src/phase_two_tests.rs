@@ -4,7 +4,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::events::{KernelCommand, ServerEvent};
-use crate::layout::{StageLayoutRef, StageLayoutState};
+use crate::layout::StageLayoutRef;
 use crate::rollback::{
     FileRollbackDiff, FileRollbackDiffRequest, FileRollbackFileRow, FileRollbackMeta,
     FileRollbackPlan, FileRollbackPreflight, FileRollbackResult, FileRollbackUndoPreflight,
@@ -31,34 +31,9 @@ fn stage_layout_references_and_state_match_the_contract() {
     for template in ["default", "focused", "split_compare", "workbench"] {
         check_wire::<StageLayoutRef>(json!({"source": "builtin", "template_id": template}));
     }
-    let plugin = json!({
-        "source": "plugin", "template_id": "review", "plugin_id": "repo.layouts",
-        "content_hash": "3f9a1c2b"
-    });
-    check_wire::<StageLayoutRef>(plugin.clone());
-    assert!(
-        serde_json::from_value::<StageLayoutRef>(json!({
-            "source": "plugin", "template_id": "review", "plugin_id": "repo.layouts"
-        }))
-        .is_err()
-    );
-    check_wire::<StageLayoutState>(json!({
-        "saved": plugin,
-        "effective": {
-            "source": "builtin", "template_id": "default", "folded_panes": [],
-            "fallback": {
-                "plugin_id": "repo.layouts", "content_hash": "3f9a1c2b",
-                "code": "eval_limit", "pointer": "/root/second"
-            }
-        },
-        "preview": null,
-        "templates": [
-            {"source": "builtin", "template_id": "default", "title": "Default", "eligible": true},
-            {"source": "plugin", "template_id": "review", "plugin_id": "repo.layouts",
-                "content_hash": "3f9a1c2b", "title": "Review", "eligible": false,
-                "ineligible_reason": "missing_composer"}
-        ]
-    }));
+    assert!(serde_json::from_value::<StageLayoutRef>(json!({
+        "source": "plugin", "template_id": "review", "plugin_id": "repo.layouts", "content_hash": "3f9a1c2b"
+    })).is_err());
 }
 
 #[test]

@@ -82,6 +82,11 @@ impl PluginContent {
         })
         .transpose()?;
         let surfaces = read_surfaces(&root, &directory, observe)?;
+        for (i, view) in validated.manifest.views.iter().enumerate() {
+            if let Some(entry) = &view.entrypoint && !surfaces.contains_key(Path::new(entry)) {
+                return Err(Diagnostic::new(format!("/view/{i}/entrypoint"), "canvas entry is missing"));
+            }
+        }
         for (path, bytes) in &surfaces {
             hash_part(&mut hasher, b"surface");
             hash_part(&mut hasher, path.as_os_str().as_encoded_bytes());

@@ -236,9 +236,9 @@ sandbox is optional. The host grants execution separately.
 | Field | Declaration |
 | --- | --- |
 | `commands` | Names in `[[command]]`, without the leading slash. |
-| `tools` | Tool names or `[[capabilities.tools]]` tables with `name`, `class` and optional `confirm_domains`. A bare name defaults to `write`. |
+| `tools` | Tool names or `[[capabilities.tools]]` tables with `name`, `class` and optional `confirm_domains` and `costly`. A costly tool cannot be invoked by a view. A bare name defaults to `write`. |
 | `points` | Guard points in `[[rule]]`, executable hooks or the exclusive `driver` point. |
-| `slots` | Slot targets in `[[view]]`, such as `sidebar.right` and `render.tool:check`. |
+| `slots` | Use `["page"]` for `[[view]]` declarations. |
 | `state` | Private branch and session storage for eligible worker calls. See [plugin state](#7-plugin-state). |
 | `service` | Optional background service settings. The top level `[service]` table has the same meaning. |
 | `network` | Explicit `endpoints` with ports and optional `tls`. A native command may request `raw_sockets`. |
@@ -367,15 +367,15 @@ points = ["pre_request"]
 ```
 
 ```js
-exports.capabilities = { points: ["pre_request"] };
-exports.tools = [];
+exports.capabilities = { points: ["pre_request"] }
+exports.tools = []
 
 exports.hook = (point, input) => {
   if (point === "pre_request" && input.step === 1) {
-    return { inject: "Cite the source files for factual claims." };
+    return { inject: "Cite the source files for factual claims." }
   }
-  return {};
-};
+  return {}
+}
 ```
 
 ### Trust, reload and browser publication
@@ -396,14 +396,32 @@ setup failure do not count as ordinary plugin execution failures.
 Browser commands and key bindings follow the published hash in the session snapshot and
 `DocPatch` events. Disabled or revoked registrations and Safe Mode suppress their contributions.
 
-The browser renders `ViewSpec` with the shared bounded expression evaluator. Local values such
-as a collapsed card or typed filter stay in browser memory.
-The validator limits a view to 16 levels and 2,000 nodes and checks primitive placement by slot.
-The stage layout refers to the host transcript, composer and tree navigation by handle. Host
-actions use a fixed set of names and carry the exact branch address, view revision and
-operation ID. The Web client builds the full command before sending it to `POST /v1/commands`.
-The kernel checks for a prior receipt before it rejects a stale revision as `stale_view`.
-Other instances keep open action IDs and currently return `unsupported`.
+The browser renders `ViewSpec` with the shared bounded expression evaluator. Each page contains
+sections, with at most four levels and 2,000 nodes. A drilldown title can use document or local
+bindings. Missing bindings fall back to the static text, then to the view ID. User document
+sources cannot be declared as page data. Local edits and folded sections stay in browser memory.
+
+A list can supply `key` as an expression over each item. Nonempty string and numeric keys
+keep row actions and editing attached to the same record across reordering. The list uses
+positions when `key` is absent and skips missing or duplicate keys when it is present.
+`group_by` evaluates a group title for each item and keeps groups in first-seen order.
+`empty` supplies the message when the list has no rows. Item templates can bind `leading`
+to an icon name, `value` to a right-aligned value and `progress_text` to a step count.
+
+A choice can declare static `options` or bind `options_source` to an array of objects with
+`value` and `label` strings. A number can display a `unit` while keeping its submitted value
+numeric. An input with `mono` uses the monospace face in the page and during native editing.
+
+A canvas page declares a relative `surfaces/*.html` entry. The manifest loader checks that the
+entry exists in the same content snapshot the sandbox can serve. The browser loads that entry
+through the session scoped surface route.
+
+View actions can invoke a declared tool, set local state, open a target or fill the composer.
+The browser sends tool calls to `POST /v1/sessions/{session}/plugins/{plugin}/ui-call`. Offline
+pages keep local actions available. Host actions carry the branch address, view revision and
+operation ID to `POST /v1/commands`. The kernel checks for a prior receipt before rejecting a
+stale revision as `stale_view`. Stage layout settings refer to built in layouts. Older stored
+plugin layouts resolve to the default.
 
 ## 6. Hooks, Tool Execution and Drivers
 
@@ -678,7 +696,7 @@ holds a whole tree in memory, and names a binary change, or a text change over 4
 side, without encoding it. A copy separates work only: it adds no sandbox, full access still
 reaches other directories and links keep their targets.
 
-**Member copy startup and patch export.** The lead's `start_member` tool accepts an optional boolean `copy` parameter (default `false`). When `copy` is `true`, the kernel allocates the member's session UID and calls `prepare_copy` against the lead's shared workspace before opening the database transaction that inserts the member session and its initial brief, recording the copy's `root` directory as the member's `workspace_root`. If `prepare_copy` fails, the tool call records an error and creates no member session rather than falling back to the shared root. If the subsequent commit fails, is fenced, or is cancelled before committing, the kernel removes the prepared copy directory. To inspect a member's changes, `GET /v1/teams/{team}/members/{session}/patch` verifies in SQLite that `session` belongs to `team` (returning `404` otherwise), invokes `export_patch`, and returns the Git-style unified diff against the base as `text/plain; charset=utf-8` (`404` when the member has no copy). `POST /v1/teams/{team}/members/{session}/apply-patch` applies that patch to the lead's shared workspace under its writer lease and returns `ApplyPatchResult` (`applied`, `dry_run`, `files`, `conflicts`, `message`). It reads every old and new path from the patch headers before Git sees the patch, renames and copies included, and refuses a path that leaves the workspace through `..` or a link, a binary change named without its content, a quoted header it cannot read, and any path Git would touch that the headers do not name. Then it refuses the patch when a touched file has uncommitted changes, then runs `git apply --check`, and only then `git apply`. A refusal is `409` with the conflicting files and writes nothing. It never stashes, forces or applies part of a patch. An optional body `{"dry_run": true}` runs every check and writes nothing: `200` with empty `conflicts` means the patch would apply. Exporting a worktree patch builds a separate temporary index from the base tree with `git read-tree` in a scratch directory. It copies no stat cache from the worktree's index, adds untracked files as intents to add and diffs the worktree against it, so reading it never writes the worktree or its index and racy stat entries cannot hide a change.
+**Member copy startup and patch export.** The lead's `start_member` tool accepts an optional boolean `copy` parameter (default `false`). When `copy` is `true`, the kernel allocates the member's session UID and calls `prepare_copy` against the lead's shared workspace before opening the database transaction that inserts the member session and its initial brief, recording the copy's `root` directory as the member's `workspace_root`. If `prepare_copy` fails, the tool call records an error and creates no member session rather than falling back to the shared root. If the subsequent commit fails, is fenced, or is cancelled before committing, the kernel removes the prepared copy directory. To inspect a member's changes, `GET /v1/teams/{team}/members/{session}/patch` verifies in SQLite that `session` belongs to `team` (returning `404` otherwise), invokes `export_patch`, and returns the Git-style unified diff against the base as `text/plain` with UTF-8 encoding (`404` when the member has no copy). `POST /v1/teams/{team}/members/{session}/apply-patch` applies that patch to the lead's shared workspace under its writer lease and returns `ApplyPatchResult` (`applied`, `dry_run`, `files`, `conflicts`, `message`). It reads every old and new path from the patch headers before Git sees the patch, renames and copies included, and refuses a path that leaves the workspace through `..` or a link, a binary change named without its content, a quoted header it cannot read, and any path Git would touch that the headers do not name. Then it refuses the patch when a touched file has uncommitted changes, then runs `git apply --check`, and only then `git apply`. A refusal is `409` with the conflicting files and writes nothing. It never stashes, forces or applies part of a patch. An optional body `{"dry_run": true}` runs every check and writes nothing: `200` with empty `conflicts` means the patch would apply. Exporting a worktree patch builds a separate temporary index from the base tree with `git read-tree` in a scratch directory. It copies no stat cache from the worktree's index, adds untracked files as intents to add and diffs the worktree against it, so reading it never writes the worktree or its index and racy stat entries cannot hide a change.
 
 The lead can call `member_diff` to read a member's patch and check the whole patch against the shared root without taking its writer lease. An optional path filters the file list and patch lines, and `offset` and `limit` page through the patch. Team members use the lead's project memory, share the same system prompt prefix, and receive their individual member identity in a system reminder prefixed to their first user message.
 
@@ -978,7 +996,7 @@ stay independent of HTTP and ACP.
   - `PUT /v1/sessions/{session}/nodes/{node}/label` (and session-scoped `KernelCommand::LabelNode`) sets or clears a bookmark label (up to 64 characters, empty or `null` clears) in `node_label` without mutating `node`, and emits `DocPatch` plus `ServerEvent::TreeUpdated { session_uid, tree_rev, updated_siblings?, turn_summary? }`. `Fork`, `MoveHead`, new sibling turns, and run completion also emit `TreeUpdated` with incremental `updated_siblings` and `turn_summary`. Team sessions are rejected with `409 member_session`.
   - `PathSnapshot` and live SSE `NodeCommitted` events truncate inline `NodeKind::ToolResult` bodies over 4 KiB to a UTF-8 safe 4 KiB preview with `body_bytes` and `body_truncated: true` and leave live `ExecOutputDelta` streaming untouched. Local stdio front ends (`acp` and `run`) subscribe with `PayloadMode::Full` so committed tool results arrive untruncated from the read pool. If the read fails, both cancel the run. The CLI exits with `1` and reports `node_body_unavailable`. ACP returns an error with `data.kind` set to `node_body_unavailable`. `PathSnapshot` also includes `turn_summaries: Vec<TurnSummary>` (`turn_node_id`, `tip_node_id`, `prompt_tokens = uncached_in + cache_read + cache_write`, `uncached_in`, `tokens_out`, `cache_read`, `cache_write`, first-step `ttft_ms`, token-weighted `prefill_tok_s`/`decode_tok_s`, `duration_ms`, `tool_count`, `changed_files`, and inline `siblings: Vec<SiblingTurnRef>` for `< 1/2 >` branch switching).
   - `GET /v1/sessions/{session}/turns/{turn_node_id}?tip=&branch=` and `GET /v1/sessions/{session}/branches/{branch}/turns/{turn_node_id}?tip=` return `TurnDetailView` with `Cache-Control: no-store` for any turn in the session (walking upward from `tip` when provided for zero DAG ambiguity, and read-only on team member sessions): the turn prompt, bookmark label, `TurnSummary`, ordered per-step reasoning/text with node IDs, model/effort, `TurnStepTelemetry`, full tool call arguments, structured `approval_source`, `exit_code`, `changed_file` summary, and inline `output` (capped at 2 MiB with `output_total_bytes` and `output_truncated`), plus historical `files` (`{diff: GitFileDiff, call_node_ids}`) reconstructed directly from `fs_write_file` and `assetpack` blobs independent of the current workspace `git diff HEAD`.
-  - `GET /v1/sessions/{session}/nodes/{node}/raw` streams the raw untruncated `node.body` directly from SQLite as `text/plain; charset=utf-8` with `Cache-Control: no-store` (read-only for both solo and team member sessions) so clients can copy outputs larger than 2 MiB without JSON wrapping.
+  - `GET /v1/sessions/{session}/nodes/{node}/raw` streams the raw untruncated `node.body` directly from SQLite as `text/plain` with UTF-8 encoding with `Cache-Control: no-store` (read-only for both solo and team member sessions) so clients can copy outputs larger than 2 MiB without JSON wrapping.
 
 ## 12. Distribution and Source Builds
 

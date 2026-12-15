@@ -28,6 +28,7 @@ pub enum RightStageMode {
     PluginPanel {
         plugin_id: String,
         view_id: String,
+        param: Option<String>,
     },
 }
 
@@ -102,6 +103,7 @@ pub struct InspectorDiffViewState<'a> {
     pub flash_line: Option<(&'a str, usize)>,
     pub worktree_active: bool,
     pub has_team: bool,
+    pub(crate) plugin_app: Option<&'a crate::app::VfWebApp>,
     pub(crate) turn_app: Option<&'a crate::app::VfWebApp>,
     pub(crate) team_state: Option<&'a crate::app::team::TeamState>,
     pub(crate) wall_ms: i64,
@@ -161,7 +163,7 @@ pub struct RightStageMetrics {
 
 /// Renders the Right Stage (`Changes` / `Map` / `MemberPeek`) matching `2026-team-light.png`.
 #[allow(clippy::too_many_arguments)]
-pub fn render_right_stage(
+pub(crate) fn render_right_stage(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
@@ -174,6 +176,8 @@ pub fn render_right_stage(
     now_ms: u64,
     maximized: bool,
     diff_state: &InspectorDiffViewState<'_>,
+    plates: &mut crate::ui::surface::Plates,
+    page_frame: &mut crate::view_renderer::PageFrame,
 ) -> RightStageMetrics {
     if matches!(mode, RightStageMode::Closed) || rect.w <= 0.0 || rect.h <= 0.0 {
         return RightStageMetrics::default();
@@ -288,6 +292,37 @@ pub fn render_right_stage(
         diff_state.has_team || !team.is_empty(),
     );
     let body = Rect::new(rect.x, head.bottom(), rect.w, (rect.bottom() - head.bottom()).max(0.0));
+    if let Some(app) = diff_state.plugin_app {
+        let mut pages = app.state.plugin_pages();
+        let active = if let RightStageMode::PluginPanel { plugin_id, view_id, param } = mode {
+            let page = pages.find(|(plugin, view)| &plugin.plugin_id == plugin_id && &view.id == view_id);
+            page.map(|(plugin, view)| (plugin, view, param.as_deref()))
+        } else {
+            pages.filter(|(_, view)| view.param.is_none()).next().map(|(plugin, view)| (plugin, view, None))
+        };
+        if let Some((plugin, view, param)) = active {
+            let id = format!("{}/{}", plugin.plugin_id, view.id);
+            let doc = crate::view_renderer::document(&app.state, &plugin.plugin_id, view, param);
+            let title = view.resolved_title(&vf_harness_proto::expr::EvalContext {
+                doc: &doc, local: app.state.local_states.get(&crate::view_renderer::instance(&plugin.plugin_id, &view.id, param))
+                    .unwrap_or(&serde_json::Value::Null), item: None,
+            });
+            let mut style = ButtonKind::Ghost.style().compact();
+            style.selected = matches!(mode, RightStageMode::PluginPanel { .. });
+            crate::ui::button(scene, pal, Rect::new(lx + 134.0, head.y, (rx - lx - 138.0).clamp(0.0, 156.0), head.h),
+                style, &title, ButtonHit::new("view:page", id));
+            if style.selected {
+                let offline = !matches!(app.state.connection, crate::state::ConnectionStatus::Connected);
+                let page = crate::view_renderer::Page {
+                    state: &app.state, interaction: &app.page_interaction, plugin: &plugin.plugin_id, view, param,
+                    offline, offline_since_ms: app.plugin_offline_since_ms.unwrap_or(app.local_clock_ms), obscured: app.has_modal_overlay(), narrow: diff_state.narrow,
+                    now_ms: if diff_state.reduced_motion { 0 } else { now_ms },
+                };
+                let max_scroll_y = page.render(scene, pal, measurer, body, diff_state.scroll_y, plates, page_frame);
+                return RightStageMetrics { max_scroll_y, viewport_h: body.h, ..RightStageMetrics::default() };
+            }
+        }
+    }
     scene.push_clip(body);
     match mode {
         RightStageMode::Closed => {}

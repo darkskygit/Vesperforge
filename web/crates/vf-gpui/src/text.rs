@@ -769,7 +769,7 @@ mod tests {
                 TextRun {
                     text: "verify --all",
                     metrics: code,
-                    background: Some(color("well")),
+                    background: Some(color("card")),
                     ..plain
                 },
                 TextRun {
@@ -839,7 +839,7 @@ mod tests {
                 y += line.height;
             }
             y += 10.0;
-            scene.fill_rect(Rect::new(56.0, y, 528.0, 36.0), color("well"), 8.0);
+            scene.fill_rect(Rect::new(56.0, y, 528.0, 36.0), color("card"), 8.0);
             for line in wrap_text_runs(&measurer, &example, 504.0) {
                 scene.text_run_line(68.0, y + 8.0, &line);
             }

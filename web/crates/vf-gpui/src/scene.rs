@@ -285,7 +285,6 @@ pub enum SurfaceTier {
     Paper,
     Card,
     CardRaised,
-    Well,
 }
 
 /// Top of the host islands.
@@ -754,7 +753,6 @@ impl SceneBuilder {
                 self.fill_rect(rect, theme.color(mode, "card-raised"), radius);
                 self.stroke_rect(rect, theme.color(mode, "sep-strong"), 0.5, radius, false);
             }
-            SurfaceTier::Well => self.fill_rect(rect, theme.color(mode, "well"), radius),
         }
     }
 
@@ -1159,6 +1157,10 @@ impl SceneBuilder {
     /// Draws an attachment that fills `rect`, cropped to it with corners of `radius`.
     pub fn image_cover(&mut self, hash: &str, rect: Rect, radius: f32) {
         self.image_with(hash, rect, true, radius);
+    }
+
+    pub fn image_contain(&mut self, hash: &str, rect: Rect, radius: f32) {
+        self.image_with(hash, rect, false, radius);
     }
 
     fn image_with(&mut self, hash: &str, rect: Rect, cover: bool, radius: f32) {

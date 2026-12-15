@@ -325,6 +325,38 @@ async function main() {
           const materialSuffix = glassMode === "solid" ? "-solid" : "";
           const file = `${scene}${materialSuffix}.${theme}.${width}x${height}.png`;
           await writeFile(join(out, file), png);
+          const clickHit = async (action, payload) => {
+            const rect = await evaluate(`window.__vfLastFrame.scene.hit_regions.find(
+              hit => hit.action === ${JSON.stringify(action)} && hit.payload === ${JSON.stringify(payload)})?.rect`);
+            assert(rect, `Missing ${action} target ${payload} on the plugin page`);
+            const point = { x: rect.x + rect.w / 2, y: rect.y + rect.h / 2, button: "left", clickCount: 1 };
+            await send("Input.dispatchMouseEvent", { type: "mousePressed", ...point });
+            await send("Input.dispatchMouseEvent", { type: "mouseReleased", ...point });
+            await evaluate("Boolean(window.__vfRenderNow())");
+          };
+          const captureState = async suffix => {
+            const shot = await send("Page.captureScreenshot", { format: "png" });
+            const bytes = Buffer.from(shot.data, "base64");
+            assert.equal(bytes.readUInt32BE(16), Math.round(width * dpr));
+            assert.equal(bytes.readUInt32BE(20), Math.round(height * dpr));
+            await writeFile(join(out, file.replace(".png", `.${suffix}.png`)), bytes);
+          };
+          if (scene === "plugin-view-split") {
+            for (const [field, payload] of [["number", "s0/1"], ["input", "s0/3"]]) {
+              await clickHit("view:edit", payload);
+              assert(await evaluate('document.activeElement?.id === "vf-ephemeral-input"'),
+                `The ${field} did not focus the native input`);
+              if (field === "number") {
+                assert(await evaluate('getComputedStyle(document.activeElement).fontFamily.includes("monospace")'));
+              }
+              await captureState(`${field}-focus`);
+            }
+          }
+          if (scene === "plugin-view-offline") {
+            await clickHit("view:menu", "s0/0");
+            assert(await evaluate('window.__vfLastFrame.scene.hit_regions.some(hit => hit.action === "view:menu_body")'));
+            await captureState("choice-open");
+          }
           const row = {
             scene, theme, width, height, file, bytes: png.length,
             consoleErrors: errors.console, pageErrors: errors.page, missing: missing.slice(missedBefore),

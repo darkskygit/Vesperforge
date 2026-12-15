@@ -296,3 +296,18 @@ mod tests {
         )));
     }
 }
+
+pub(crate) fn page_button(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, style: ButtonStyle,
+    text: &str, external: bool, hit: ButtonHit<'_>) {
+    if !external {
+        button(scene, pal, rect, style, text, hit);
+        return;
+    }
+    let (face, ink) = button_face(scene, pal, rect, style, Some(hit));
+    let tm = TypeRole::Ui.metrics();
+    let y = face.y + (face.h - tm.line_height) * 0.5;
+    scene.label(Rect::new(face.x + 5.0, y, (face.w - 24.0).max(0.0), tm.line_height), text,
+        ink, tm.size, tm.mono, if matches!(style.kind, ButtonKind::Primary | ButtonKind::Reversed) { FontWeight::Medium } else { FontWeight::Regular }, TextAlign::Center);
+    scene.icon(IconId::External, Rect::new(face.right() - 17.0, face.y + (face.h - 11.0) * 0.5, 11.0, 11.0),
+        ink, ICON_STROKE);
+}

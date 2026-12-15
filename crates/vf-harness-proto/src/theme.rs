@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ext::Origin;
-use crate::view::Tone;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -234,7 +233,6 @@ pub struct ThemeTokenStore {
     syntax_dark: BTreeMap<String, Color>,
     scrim_light: Color,
     scrim_dark: Color,
-    tone_map: BTreeMap<String, String>,
     default_geometry: GeometryTokens,
     active_geometry: GeometryTokens,
     /// `active_geometry` with `text_base` multiplied by `font_scale`. Frames lay out with it.
@@ -358,7 +356,6 @@ impl ThemeTokenStore {
             syntax_dark,
             scrim_light,
             scrim_dark,
-            tone_map: doc.tone_map,
             active_geometry: default_geometry.clone(),
             frame_geometry: default_geometry.clone(),
             font_scale: 1.0,
@@ -439,19 +436,6 @@ impl ThemeTokenStore {
         }
     }
 
-    /// Maps a `ViewSpec` `Tone` to the host semantic color token.
-    pub fn tone_color(&self, mode: ThemeMode, tone: Option<Tone>) -> Color {
-        let key = match tone.unwrap_or(Tone::Default) {
-            Tone::Default => "default",
-            Tone::Muted => "muted",
-            Tone::Accent => "accent",
-            Tone::Success => "success",
-            Tone::Warning => "warning",
-            Tone::Danger => "danger",
-        };
-        let token = self.tone_map.get(key).map_or("ink", String::as_str);
-        self.color(mode, token)
-    }
 
     /// Resets active tokens back to the built-in Light and Dark defaults.
     pub fn reset_overrides(&mut self) {
@@ -851,7 +835,6 @@ impl ThemeTokenStore {
             syntax_dark: BTreeMap::new(),
             scrim_light: Color::rgba(0, 0, 0, 18),
             scrim_dark: Color::rgba(0, 0, 0, 82),
-            tone_map: BTreeMap::new(),
             default_geometry: geometry.clone(),
             frame_geometry: geometry.clone(),
             font_scale: 1.0,
@@ -1114,7 +1097,6 @@ struct RawThemeFile {
     semantic_order: Vec<String>,
     themes: RawThemes,
     materials: RawMaterials,
-    tone_map: BTreeMap<String, String>,
     syntax: RawThemes,
     geometry: BTreeMap<String, RawGeometryEntry>,
     override_clamp: RawOverrideClamp,
@@ -1234,8 +1216,8 @@ mod tests {
     #[test]
     fn loads_semantic_tokens_radius_ladder_and_workbench_palette() {
         let store = ThemeTokenStore::from_embedded();
-        assert_eq!(store.semantic_token_names().len(), 29);
-        assert_eq!(store.total_token_count(), 40);
+        assert_eq!(store.semantic_token_names().len(), 28);
+        assert_eq!(store.total_token_count(), 39);
         let cases = [
             (ThemeMode::Light, "canvas", "#F3F3F1"),
             (ThemeMode::Light, "paper", "#FFFFFF"),
@@ -1341,7 +1323,7 @@ mod tests {
                 ),
             );
             let m = mode.as_str();
-            for bg in ["canvas", "paper", "card", "card-raised", "well"] {
+            for bg in ["canvas", "paper", "card", "card-raised"] {
                 for (fg, min) in [("ink", 4.5), ("ink-3", 2.5)] {
                     let ratio = store.color(mode, fg).contrast_ratio(store.color(mode, bg));
                     assert!(ratio >= min, "{m} {fg} on {bg} got {ratio:.2}");

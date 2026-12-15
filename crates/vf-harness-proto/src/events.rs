@@ -803,7 +803,7 @@ mod tests {
             },
             ServerEvent::UiRegistryUpdated {
                 view_revision: 5,
-                slots: vec!["render.tool:repo.check".to_owned()],
+                slots: vec!["page".to_owned()],
             },
             ServerEvent::RunState {
                 session_uid: "s1".to_owned(),

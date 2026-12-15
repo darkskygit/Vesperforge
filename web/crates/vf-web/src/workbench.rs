@@ -550,8 +550,11 @@ pub fn render_workbench_frame(
         }
     };
 
+    let plugin_full = !narrow && app.inspector_maximized && matches!(active_right, RightStageMode::PluginPanel { .. });
     let drawer_w = if narrow {
         (vw - 44.0).min(INSPECTOR_DEFAULT_W).max(240.0)
+    } else if plugin_full {
+        vw - left_w
     } else if app.inspector_maximized {
         (vw - left_w - 320.0).max(INSPECTOR_DEFAULT_W)
     } else {
@@ -562,18 +565,22 @@ pub fn render_workbench_frame(
     let stage = Rect::new(
         left_w,
         topbar_rect.bottom(),
-        (vw - left_w - if right_open { drawer_w } else { 0.0 }).max(240.0),
+        (vw - left_w - if right_open && !plugin_full { drawer_w } else { 0.0 }).max(240.0),
         (vh - topbar_rect.bottom()).max(160.0),
     );
     app.right_stage_metrics = Default::default();
+    app.page_frame = Default::default();
     let right = app.presence.get(&PresenceKey::RightDrawer).and_then(|entry| {
         let PresenceSnapshot::Right(mode) = entry.snapshot else { return None };
         Some((mode.clone(), entry.progress, SurfaceMotion::new(&entry, (vw, 0.0), 0.0, false, &scene)))
     });
-    let paint_right = |app: &mut VfWebApp, scene: &mut SceneBuilder, plates: &mut crate::ui::surface::Plates| {
+    let paint_right = |app: &mut VfWebApp, scene: &mut SceneBuilder, plates: &mut crate::ui::surface::Plates, deck: Option<Rect>| {
         let Some((render_mode, progress, mut motion)) = right.clone() else { return };
         let prev = scene.layer();
-        let rect = if narrow {
+        let rect = if plugin_full {
+            Rect::new(left_w, topbar_rect.bottom(), drawer_w,
+                (deck.map_or(vh, |r| r.y) - topbar_rect.bottom()).max(0.0))
+        } else if narrow {
             scene.set_layer(vf_gpui::scene::LayerId::Overlay);
             scrim(scene, plates, Scrim::Workbench(&pal), progress);
             if motion.open {
@@ -620,6 +627,7 @@ pub fn render_workbench_frame(
             flash_line,
             worktree_active: worktree_active && !has_team,
             has_team,
+            plugin_app: Some(&*app),
             turn_app: matches!(render_mode, RightStageMode::TurnDetail { .. }).then_some(&*app),
             team_state: app.team.as_ref(),
             wall_ms: app.job_wall_ms() as i64,
@@ -635,20 +643,25 @@ pub fn render_workbench_frame(
             review_can_cancel,
             reduced_motion: app.reduced_motion,
         };
+        let mut page_frame = crate::view_renderer::PageFrame::default();
         let metrics = motion.paint(scene, |scene| render_right_stage(
             scene, &pal, &crate::browser_measure::LiveMeasurer::new(&app.measurer),
             &render_mode, rect, &changed_files, peek_data.as_ref(), &members, &details,
-            app.now_ms, !narrow && app.inspector_maximized, &diff_state,
+            app.now_ms, !narrow && app.inspector_maximized, &diff_state, plates, &mut page_frame,
         ));
         if motion.open {
+            app.page_frame = page_frame;
             app.right_stage_metrics = metrics;
             app.settle_turn_detail_draw(scene, &pal);
             app.settle_review_scroll();
             app.register_right_scroll(rect, narrow);
+            if let Some((menu, max)) = app.page_frame.choice_scroll {
+                app.register_scroll("plugin_choice", menu, ScrollAxes::Vertical, app.page_interaction.menu_scroll, max, narrow);
+            }
         }
         scene.set_layer(prev);
     };
-    if !narrow && right_open { paint_right(app, &mut scene, &mut plates); }
+    if !narrow && right_open && !plugin_full { paint_right(app, &mut scene, &mut plates, None); }
 
     let session_uid_owned = app.state.session.as_ref().map_or_else(String::new, |s| s.uid.clone());
     let session_uid = session_uid_owned.as_str();
@@ -1206,7 +1219,9 @@ pub fn render_workbench_frame(
             paint_rail(app, &mut scene, &pal, &mut plates, Rect::new(-w * (1.0 - progress), 0.0, w, vh),
                 is_empty, demo_selected_uid, keys, true, motion, progress);
         }
-        paint_right(app, &mut scene, &mut plates);
+    }
+    if narrow || plugin_full {
+        paint_right(app, &mut scene, &mut plates, active_deck_rect);
     }
 
     let previous_layer = scene.layer();
@@ -1918,7 +1933,7 @@ fn render_top_right_toast(
     pal: &Palette2026,
     measurer: &dyn vf_gpui::text::TextMeasurer,
     text: &str,
-    tone: vf_harness_proto::view::Tone,
+    tone: crate::state::ToastTone,
     action: Option<&crate::state::ToastAction>,
     vw: f32,
     vh: f32,
@@ -1951,7 +1966,7 @@ fn render_top_right_toast(
         ((stage_right - 16.0 - tw).max(16.0), topbar_h + 12.0)
     };
     let r = Rect::new(rx, ry, tw, th);
-    let is_danger = tone == vf_harness_proto::view::Tone::Danger;
+    let is_danger = tone == crate::state::ToastTone::Danger;
     let text_col = if is_danger { pal.red } else { pal.fg1 };
     float(scene, pal, r, FloatKind::Toast { danger: is_danger, opaque }, depth, plates);
     for (i, line) in lines.iter().enumerate() {

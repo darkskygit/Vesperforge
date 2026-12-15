@@ -87,22 +87,13 @@ An override that names a token outside this set is reported as `unknown_token`.
 
 Denial and error share the red. They stay apart by icon and word: denial means the system worked and said no, error means something broke.
 
-### 3.3 Tone mapping for `ViewSpec`
+### 3.3 Plugin item status
 
-`ViewSpec` nodes carry a `Tone` (`default`, `muted`, `accent`, `success`, `warning`, `danger`). The host maps each tone to a token. Host status capsules always carry their icon and word, so a plugin tone never stands in for a host owned state.
-
-| Tone | Text, icon, badge | Button |
-|---|---|---|
-| `default` | `ink` | `well` fill, `ink` label, `sep` outline |
-| `muted` | `ink-3` | No fill, `ink-3` label |
-| `accent` | `accent-ink` | `accent-fill` fill, `on-accent` label |
-| `success` | `ok` | `card` fill, `ok` label and outline |
-| `warning` | `warn` | `card` fill, `warn` label and outline |
-| `danger` | `err` | `err` fill, `on-accent` label |
+An available item has no status mark. Busy uses the accent spinner, attention uses an amber dot and failure uses a red cross. Inactive uses a hollow grey dot and dims the row text.
 
 ### 3.4 Syntax palette
 
-Syntax colors are fixed per theme and are not part of the semantic token set. There are eight roles. Every role reaches 4.5 against `well`, `card`, `diff-add` and `diff-del`.
+Syntax colors are fixed per theme and are not part of the semantic token set. There are eight roles. Every role reaches 4.5 against `card`, `diff-add` and `diff-del`.
 
 | Role | Light | Dark |
 |---|---|---|
@@ -117,16 +108,16 @@ Syntax colors are fixed per theme and are not part of the semantic token set. Th
 
 ### 3.5 Contrast verification
 
-`theme-tokens.json` holds 160 checks (80 per theme). All pass. Text pairs need 4.5. A primary button label needs 4.0, the accent as a focus ring, progress line or spine and the waiting dot need 3.0, and faint meta text and the waiting dot on the rail need 2.5. The override clamp in section 5 enforces these constraints:
+`theme-tokens.json` holds 136 checks (68 per theme). All pass. Text pairs need 4.5. A primary button label needs 4.0, the accent as a focus ring, progress line or spine and the waiting dot need 3.0, and faint meta text and the waiting dot on the rail need 2.5. The override clamp in section 5 enforces these constraints:
 
 | Foreground | Backgrounds | Min |
 |---|---|---|
-| `ink` | `canvas`, `paper`, `card`, `card-raised`, `well`, `bubble`, `diff-add`, `diff-del` | 4.5 |
-| `ink-2` | `canvas`, `paper`, `card`, `card-raised`, `well`, `bubble` | 4.5 |
-| `ink-3` | `canvas`, `paper`, `card`, `card-raised`, `well`, `bubble` | 2.5 |
+| `ink` | `canvas`, `paper`, `card`, `card-raised`, `bubble`, `diff-add`, `diff-del` | 4.5 |
+| `ink-2` | `canvas`, `paper`, `card`, `card-raised`, `bubble` | 4.5 |
+| `ink-3` | `canvas`, `paper`, `card`, `card-raised`, `bubble` | 2.5 |
 | `accent-ink` | `paper`, `card`, `card-raised`, `bubble` | 4.5 |
 | `accent` | `paper`, `card`, `card-raised` | 4.5 |
-| `accent` | `canvas`, `well`, `bubble` | 3.0 |
+| `accent` | `canvas`, `bubble` | 3.0 |
 | `on-accent` | `accent-fill` | 4.0 |
 | `ok` | `paper`, `card`, `card-raised` | 4.5 |
 | `warn` | `paper`, `card`, `card-raised` | 4.5 |
@@ -198,7 +189,7 @@ Motion uses critically damped springs that can reverse from their current positi
 
 Elevation: the run dock floats on a soft shadow and a 150 px fade above it. The command palette and popovers use a deeper shadow. In dark mode the surface ladder goes from canvas to paper, prompt blocks, raised cards, floats and nested floats. An opaque fade stop uses the parent surface blended with `well`.
 
-Menus share 30 px rows on desktop and 44 px rows for touch. The approval menu opens above its button when the space below ends at the Deck or viewport edge. The session rail uses an 8 px blue spinner while a session runs. Its static status dots are 6 px. Amber marks a request for attention, red marks failure and a hollow grey dot marks background processes. An unread session keeps its filled text color dot. Chips for branches and labels use a 22 px face with a 6 px radius. Text fields keep the native input for editing and use a common focus and error frame. Thumbnails reserve space from the image aspect and open the viewer from the same bounds.
+Menus share 30 px rows on desktop and 44 px rows for touch. The approval menu opens above its button when the space below ends at the Deck or viewport edge. The session rail uses an 8 px blue spinner while a session runs. Its static status marks are 6 px. An amber dot marks a request for attention and a red cross marks failure. Background processes use a terminal icon and their count to the left of the right-aligned session age. An unread session keeps its filled text color dot. Chips for branches and labels use a 22 px face with a 6 px radius. Text fields keep the native input for editing and use a common focus and error frame. Thumbnails reserve space from the image aspect and open the viewer from the same bounds.
 
 ## 5. Theme override safety clamp
 
@@ -224,17 +215,6 @@ User themes override tokens through `ThemeTokenStore`. The host validates every 
 The search always ends: black or white reaches at least 4.58 against any opaque background, above both thresholds.
 
 **Geometry rules.** Values outside the range in section 4 clamp to the nearest bound and emit `geometry_clamped`. Non numeric values are rejected. Nothing can collapse a column to 0 px or move plugin content above the 56 px line below the host islands.
-
-**`ViewSpec` numeric props.**
-
-| Prop | Clamp |
-|---|---|
-| `row.gap`, `col.gap` | 0 to 32 px |
-| `split.ratio` | Validator requires 0 < ratio < 1. The host also keeps each pane at least 160 px. |
-| `scroll.max_height` | 48 px to the slot height |
-| `image.max_width` | 16 px to the slot width |
-| `image.max_height` | 16 to 1600 px |
-| `surface.height` | 120 to 1600 px, default 320 |
 
 ## 6. Shell layout and slots
 
@@ -270,57 +250,26 @@ The workbench is one column of work with its controls around it. Every part belo
 
 The left and right panels resize the stage in one frame on wide viewports. Narrow drawers use `PANEL_UNIT` to drive the fraction of the panel on screen and the scrim opacity. See the motion rules in section 4. A settled transition stops requesting frames. `PathSnapshot.stage_layout` remains on the wire for compatibility.
 
-### 6.2 Slot and primitive matrix
+### 6.2 Plugin pages
 
-The table restates `validate_view_spec`. Y means legal, a dash means the validator rejects it.
-
-| Primitive | stage.main | sidebar.left, sidebar.right, panel.bottom | composer.dock | render.node, render.tool, render.blob | statusbar.items, topbar.items, tool.card.actions |
-|---|---|---|---|---|---|
-| `row` | Y | Y | Y | Y | Y |
-| `col`, `split`, `tabs`, `scroll`, `list`, `disclosure` | Y | Y | Y | Y | - |
-| `text`, `badge`, `icon`, `button`, `toggle`, `progress` | Y | Y | Y | Y | Y |
-| `input`, `select` | Y | Y | Y | Y | - |
-| `markdown`, `code`, `diff`, `image` | Y | Y | Y | Y | - |
-| `host` Transcript, TreeNav | Y | - | - | - | - |
-| `host` Composer (at most one) | Y | - | - | - | - |
-| `host` ToolCardDefault, ToolCardRawOutput | Y | - | - | Y | - |
-| `surface` | Y | Y | - | Y | - |
-
-Within `stage.main`, each of Transcript, TreeNav, Composer and ToolCardDefault may appear at most once and may not appear inside a list.
-
-Inline bar slots are single row, 24 px high in the session sidebar footer and the tool card header, and 28 px inside the `topbar.items` island. The host truncates overflowing items from the end and shows a `+N` overflow menu.
+Plugins declare pages in the `page` slot. Each page renders in the Right Stage and has one scroll container. A 28 px offline notice sits below the page header in a recessed surface and stays fixed while the content scrolls. A canvas page uses a sandboxed HTML entry under `surfaces/`.
 
 ## 7. Primitive specifications
 
-All sizes at default tokens. u is `space-unit`. Taffy terms refer to the style each primitive sets on its node.
+| Primitive | Placement and behavior |
+|---|---|
+| `section` | A page has one or more sections. A section may fold and can put up to three buttons, choices or toggles beside its heading. |
+| `list` | A section can contain a list of rows or tiles. The item template has a bound title. Lists can group by title and show an empty message. Tile images fit entirely in a square recess. |
+| `item` | A section or list can contain items with status, progress and one trailing toggle, number, button or choice. A row can show a leading icon, a right-aligned monospace value and a step count. When the template specifies status, all titles reserve the same status space. An external link shows the external arrow. |
+| `field` | A section can contain a label paired with a toggle, choice, number, input or button. On narrow pages a choice, number or input sits 4 px below its label. A toggle or button stays on the same line if it fits. Adjacent fields have 16 px between them. |
+| `image` | A section can contain an image with its own aspect ratio. Clicking it opens the viewer. |
+| `toggle` | A switch shows a Boolean value. |
+| `choice` | Up to four short single select options fit in a segmented control. Longer or multiple choices open a menu with a proportional trigger label. The menu aligns to the right edge of the trigger and keeps at least 8 px from the panel edge. |
+| `number` | A bounded value with at most 200 steps uses the Deck track marker. Dragging previews the value and releasing commits it. The right-aligned readout displays optional units and accepts direct entry in a native monospace field. A disabled track keeps its fill in a muted color. |
+| `input` | A native input handles text editing. A changed draft commits on blur, and Enter submits a single line. |
+| `button` | A page can have one primary button. Other buttons use the secondary face. |
 
-Host buttons and inline labels can carry a built-in vector icon. The host draws each icon on a 16 px grid with a 1.5 px round stroke and centers it in the first line box beside text. Tool card icons, disclosure chevrons and select indicators use these paths. Labels and code keep their literal text, including text that contains punctuation used by an icon elsewhere.
-
-| Primitive | Taffy layout | Size and spacing | Visual | States |
-|---|---|---|---|---|
-| `row` | `flex_direction: row`, `align_items` from `align` (default `center`), `gap` px, `flex_wrap: no_wrap`, children `flex_shrink: 1`, text children `min_width: 0` | No padding | None | None |
-| `col` | `flex_direction: column`, `align_items` from `align` (default `stretch`), `gap` px | No padding | None | None |
-| `split` | Two children, `flex_basis` = ratio and 1 - ratio, 1 px divider with an 8 px hit area | Pane min 160 px | Divider `sep`, `accent` while dragging | Drag preview is local. One persistence command on release. Double click resets. |
-| `tabs` | Column: tab list 32 px, then content `flex_grow: 1` | Tab padding 0 3u, gap 1u | Label `ink-3`, active label `ink` with a 2 px `accent` underline | Hover `ink`. Focus `accent`. Arrow keys move between tabs. |
-| `scroll` | `overflow: scroll` on the main axis, `max_size.height` from `max_height` | Scrollbar 8 px overlay | Thumb `sep`, hover `sep-strong` | Wheel, keyboard page keys when focused |
-| `list` | Column, virtualized above 200 items, fixed 28 px rows unless the template sets its own height | Row padding 0 2u | Hover `well`, selected `bubble` | `empty` renders when the list is empty. Up and down move selection. |
-| `disclosure` | Column: header 28 px, then child | Header padding 0 2u, chevron 12 px | Title `ink` weight 500, chevron `ink-3` | Open, closed. `Space` or `Enter` toggles. 160 ms height transition. |
-| `text` | Inline text run, wraps | Line height from scale | Tone color, size `base` | None |
-| `badge` | Row, `align_items: center` | Height 18, padding 0 1.5u, text `xs` weight 500, radius full | `card` fill, 1 px outline and label in tone color | None |
-| `icon` | Fixed box | 14 px inline, 16 px in buttons and headers | Tone color, 1.5 px stroke | None |
-| `button` | Row, center, `gap` 1.5u | Height 28, padding 0 2.5u, capsule, label `base` weight 500. Icon only: 28 by 28. | From tone (section 3.3) | Hover: fill 8 percent toward `ink`. Pressed: 14 percent. Focus: 2 px `accent` outside with 1 px gap. Disabled: 50 percent opacity, no pointer. |
-| `toggle` | Row: 28 by 16 track, then label | Gap 2u | Off: `ink-3` track, `paper` knob. On: `accent` track, `on-accent` knob | Focus `accent`. `Space` toggles. |
-| `input` | Fixed height 28, `flex_grow: 1` | Padding 0 2u, capsule, text `base` | `paper` fill, 1 px `sep-strong` border, placeholder `ink-3` | Focus: border `accent` plus 2 px `accent` at 40 percent alpha. `Enter` runs `on_submit`. |
-| `select` | Like `input` with a 12 px chevron | Menu row 28, max 8 rows visible | Menu in `float` with `line2` and elevation | Up and down move, `Enter` picks, `Esc` closes |
-| `progress` | Row: optional label, then 4 px track | Track radius full, min width 64 | Track `well`, fill `accent` | Indeterminate when `max_expr` is absent and the value is not a number: sliding 30 percent segment |
-| `markdown` | Column of blocks | Block gap 2u, paragraphs `base` | Links `accent` underlined on hover. Inline code on `well` with a 4 px radius. Tables with `sep`. | Code blocks inside follow `code` |
-| `code` | Column, `overflow_x: scroll` | Padding 2u 3u, text `sm` mono, line height 18 | `well`, `ink`, syntax palette, `radius-block` | Line numbers in `ink-3` above 3 lines. Copy button appears on hover (host chrome). |
-| `diff` | Column of 18 px lines | Gutter 2 by 40 px numbers plus 16 px sign column | Unified view. Added lines `diff-add` with `diff-add-ink` sign. Removed lines `diff-del` with `diff-del-ink` sign. Path header 24 px in `well`. | Unchanged runs over 6 lines fold to "N unchanged lines" rows. Side by side above 1100 px stage width. |
-| `image` | Fixed box from intrinsic size within `max_width` and `max_height` | `radius-block`, 1 px `sep` | `well` placeholder while loading | Loading skeleton, loaded, failed (icon plus `alt`). Click opens the blob viewer. |
-| `host` | The host widget fills its box | Per widget (section 9) | Per widget | Per widget |
-| `surface` | Fixed `height`, width fills | `radius-block`, 1 px `sep` | Opaque iframe placeholder `well` until visible | Lazy mounted when visible. Hidden and replaced by a placeholder while any approval dialog is open. Fails to a card with the error and a reload button. |
-
-Conditional rendering: a node whose `when` is false takes no space. Text in `value`, `label`, `title` and `content` supports `${expr}` interpolation.
+At 390 px the page uses 44 px control targets. Offline pages keep local changes, navigation and composing available. Plugin calls are disabled.
 
 ## 8. Ring 0 host islands and plugin health
 
@@ -408,7 +357,7 @@ Nested and repeated failures:
 | Case | Rule |
 |---|---|
 | Nested in one plugin | The boundary is the outermost failing node of a contribution. One strip per contribution instance. Strips never stack inside one another. |
-| One plugin failing in many instances | In list slots (`render.node`, `render.tool`, `render.blob`, `composer.dock`) the first visible instance shows the full strip with "and 12 more" after the first sentence. The other instances show only a 16 px `(!)` icon in their card header in the state color, with the same tooltip and click target. |
+| One plugin failing in many instances | The first visible page shows the full strip with "and 12 more" after the first sentence. The other instances show only a 16 px `(!)` icon in their card header in the state color, with the same tooltip and click target. |
 | Inline bar slots | `statusbar.items`, `topbar.items` and `tool.card.actions` have no room for a strip. A failed item becomes a 16 px icon button in the state color with the tooltip "<plugin_id> failed. Open plugin health." |
 
 #### 8.3.2 Jump to plugin health
@@ -459,7 +408,7 @@ Nested and repeated failures:
 
 ### 8.4 Reload failed strip (last known good kept)
 
-When `plugin_reload` fails at any stage and the host keeps the last known good snapshot, a non blocking strip appears at the top of `stage.main`, right below the host islands. The transcript rows start below it. It never overlays content, never takes focus, and does not stop a run.
+When `plugin_reload` fails at any stage and the host keeps the last known good snapshot, a non blocking strip appears at the top of the Work Stream, right below the host islands. The transcript rows start below it. It never overlays content, never takes focus, and does not stop a run.
 
 ```text
 + ! canvas-view reload failed at stage 3 of 4 (self test). Still running 9d40e8a.   [Details] [Reload] [x] +
@@ -677,9 +626,9 @@ permission capsule shows the team's preset. With members running, the primary bu
 `Stop all` for an empty draft. Typing makes `Send` the primary action and moves stop to a
 separate icon.
 
-Below 900 px the Right Stage opens as a full-height overlay drawer (`min(viewport width - 44, 420)`, square corners, 44 px header with a 44 by 44 close target, no maximize or resize handle) on the `Overlay` layer over a `scrim` that uses `CursorKind::Default` and swallows wheel events. The left rail drawer and narrow right drawer are mutually exclusive; exiting renders `with_hits_inert` from the first frame with the scrim removed, and crossing 900 px switches between docked and overlay forms without animation. Isolated worktree sessions place `+A −D`, `Copy patch` and `Apply` in a 40 px sub-bar below the narrow header. On touch/narrow viewports, revertable file headers collapse `@` and revert into `···` (non-revertable headers show `@` directly), and tapping a diff line focuses it to reveal `@` in the gutter and the hunk revert key on the right.
+Below 900 px the Right Stage opens as a full height overlay drawer (`min(viewport width - 44, 420)`, square corners, 44 px header with a 44 by 44 close target, no maximize or resize handle) on the `Overlay` layer over a `scrim` that uses `CursorKind::Default` and swallows wheel events. The left rail drawer and narrow right drawer are mutually exclusive. Exiting renders `with_hits_inert` from the first frame with the scrim removed, and crossing 900 px switches between docked and overlay forms without animation. Isolated worktree sessions place `+A −D`, `Copy patch` and `Apply` in a 40 px sub-bar below the narrow header. On touch/narrow viewports, revertable file headers collapse `@` and revert into `···` (non-revertable headers show `@` directly), and tapping a diff line focuses it to reveal `@` in the gutter and the hunk revert key on the right.
 
-In `Changes`, reverting a file or a single hunk executes directly against the workspace baseline and shows a 6 s `Reverted` toast with `Undo` (`Mod+Z` triggers it while visible; conflicts show `File changed on disk. Nothing reverted.` and stale restores show `File changed on disk. Nothing restored.`). Hovering a hunk or focusing a line reveals a 20 by 20 revert key on its first line; hovering a revert key draws a 2 px `accent` range bar down the affected lines (extending through `+N lines` when the hunk continues into folded lines). While a run holds a write lease, revert keys render at 40 percent opacity with a `Running` tooltip. When the kernel cannot record an undo snapshot, it returns `needs_confirm` and opens the 3-line Ring 0 `Revert <path>?` dialog (section 13).
+In `Changes`, reverting a file or a single hunk executes directly against the workspace baseline and shows a 6 s `Reverted` toast with `Undo` (`Mod+Z` triggers it while visible. Conflicts show `File changed on disk. Nothing reverted.` and stale restores show `File changed on disk. Nothing restored.`). Hovering a hunk or focusing a line reveals a 20 by 20 revert key on its first line. Hovering a revert key draws a 2 px `accent` range bar down the affected lines (extending through `+N lines` when the hunk continues into folded lines). While a run holds a write lease, revert keys render at 40 percent opacity with a `Running` tooltip. When the kernel cannot record an undo snapshot, it returns `needs_confirm` and opens the 3-line Ring 0 `Revert <path>?` dialog (section 13).
 
 A solo turn opens under `Details` from its receipt, prompt actions or an expanded step. The drawer shows the turn's wall time, measured usage, full step text, tool results and historical diffs. Reasoning and reply headers show generation measurements on hover. Use `Show all` to fetch a large stored result and drag to select text in the drawer. A standalone read-only member session offers the same inspection and copy actions. Team and its member preview stay on their own tabs.
 
@@ -964,7 +913,7 @@ Both security dialogs (workspace plugin trust in section 13.1 and sandbox allow 
 |---|---|
 | Layer | Top layer together with the host islands (section 8.1). The `scrim` covers the whole viewport and the islands stay above it, so the host menu button stays clickable for Safe mode and Recovery. Nothing a plugin draws can sit above the dialog. |
 | Plugin iframes | On open, every `surface` iframe is hidden (`display: none`, not just covered) and its slot shows the placeholder "Paused while a security dialog is open" (`xs`, `ink-3` on `card`). Its `MessagePort` queue is held, not delivered, and is bounded at 64 messages per instance. On overflow the host drops the oldest messages and marks the instance as overflowed. On close, iframes are shown again and the held messages are delivered in order. An overflowed instance first receives one `{"kind": "resync"}` message so it reloads its state from `$doc` instead of trusting a partial stream. |
-| Plugin input | Plugin keybindings, `ViewSpec` actions and `composer.dock` actions are suspended while open. Host reserved keys still work. |
+| Plugin input | Plugin keybindings, `ViewSpec` actions are suspended while open. Host reserved keys still work. |
 | Surface | `float`, radius 14, a 1 px `line2` border and a shadow with 16 px offset and 40 px blur. Width is at most 560 px with a viewport margin. The body scrolls within its 24 px padding while the title and footer stay fixed. |
 | Title | `Title` (16/24), weight 500, `ink`. |
 | Field grid | Two columns. Label column 96 px, `sm` (12/18) `ink-3`. Value column mono `sm` `ink`, middle truncated with the full value in a tooltip and in Copy. Row height 24 px, row gap 1u. |

@@ -394,7 +394,7 @@ const SURFACE_MANIFEST: &str = r#"
 id = "demo-surface"
 version = "1.0"
 [capabilities]
-slots = ["sidebar.right"]
+slots = ["page"]
 
 [[section]]
 key = "demo.instructions"
@@ -403,7 +403,8 @@ text = "Fictional plugin instructions."
 [[view]]
 id = "panel"
 title = "Surface"
-spec = { slot = { slot = "sidebar_right" }, root = { kind = "surface", surface_id = "panel", entrypoint = "/plugins/demo-surface/surfaces/panel.html" } }
+kind = "canvas"
+entrypoint = "surfaces/panel.html"
 "#;
 
 async fn serve_router(app: axum::Router) -> String {
@@ -739,12 +740,12 @@ async fn corrected_manifest_reloads_by_its_diagnostic_directory() {
 version = "1"
 
 [capabilities]
-slots = ["sidebar.right"]
+slots = ["page"]
 
 [[view]]
 id = "panel"
 title = "Panel"
-spec = { slot = { slot = "sidebar_right" }, root = { kind = "text", value = "Fixed" } }
+spec = { sections = [{ kind = "section", title = "Fixed" }] }
 "#;
     std::fs::write(&manifest, good.replace("title = \"Panel\"\n", "")).unwrap();
     let store = tempfile::tempdir().unwrap();

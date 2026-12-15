@@ -96,7 +96,7 @@ pub struct DemoOverride {
     /// Pre-hovered hit id for diff hover fixture shots.
     pub hovered_hit: Option<String>,
     /// Plain or danger toast shown in the top-right slot.
-    pub toast: Option<(String, vf_harness_proto::view::Tone)>,
+    pub toast: Option<(String, crate::state::ToastTone)>,
     /// Opens the 3-line Ring 0 irreversible revert confirmation dialog.
     pub irreversible_revert_dialog: bool,
     /// The review of the branch and the finding the drawer keys act on.
@@ -223,7 +223,7 @@ fn load_review_demo(name: &str, mode: ThemeMode) -> Option<DemoOverride> {
             review.findings.clear();
             review.diff_truncated = name == "review-partial";
             if name == "review-clean" {
-                d.toast = Some(("No findings".to_owned(), vf_harness_proto::view::Tone::Success));
+                d.toast = Some(("No findings".to_owned(), crate::state::ToastTone::Success));
             } else {
                 d.hovered_hit = Some("review:start".to_owned());
                 d.hovered.push("review:start".to_owned());
@@ -232,7 +232,7 @@ fn load_review_demo(name: &str, mode: ThemeMode) -> Option<DemoOverride> {
         "review-no-changes" => {
             d.changed_files.clear();
             d.changes = TopbarChanges::default();
-            d.toast = Some(("No changes to review".to_owned(), vf_harness_proto::view::Tone::Default));
+            d.toast = Some(("No changes to review".to_owned(), crate::state::ToastTone::Default));
         }
         _ => return None,
     }
@@ -673,6 +673,8 @@ pub const DEMO_SCENES: &[&str] = &[
     "pause-out-of-view", "peek-running", "perm-menu-plan", "perm-menu-rules",
     "plan-card-collapse-mid", "plan-card-long", "plan-card-no-steps", "plan-card-pending",
     "plan-card-superseded", "plan-row-done", "plan-row-live", "plan-row-open",
+    "plugin-view-empty", "plugin-view-full-form", "plugin-view-full-stage",
+    "plugin-view-offline", "plugin-view-rows", "plugin-view-split",
     "prefill-unreported", "prompt-with-mentions", "rail-archive-collapsed", "rail-archive-loading",
     "rail-archive-menu", "rail-archive-open", "rail-archive-session", "rail-archive-undo",
     "rail-groups", "rail-groups-collapsed", "rail-menu-export", "rail-worktree-row", "revert-irreversible-dialog",
@@ -1260,6 +1262,13 @@ fn rail_fixture_session(uid: &str, workspace_root: &str, archived: bool) -> vf_h
 
 /// Loads a fixture by name. The queue, rewind, stream and export fixtures build on `active`.
 pub fn load_demo(name: &str, mode: ThemeMode) -> DemoOverride {
+    if name.starts_with("plugin-view-") {
+        let mut demo = load_demo("active", mode);
+        demo.state_name = name.to_owned();
+        demo.pulse = None;
+        demo.right_stage = RightStageMode::PluginPanel { plugin_id: "studio".into(), view_id: "gallery".into(), param: None };
+        return demo;
+    }
     let base_scene = match name {
         "deck-button-pressed" => Some("empty"),
         "rollback-button-focused" => Some("hover-four-classes"),
@@ -1963,7 +1972,7 @@ fn load_base_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                 "changes-revert-conflict" => {
                     d.toast = Some((
                         "File changed on disk. Nothing reverted.".to_owned(),
-                        vf_harness_proto::view::Tone::Danger,
+                        crate::state::ToastTone::Danger,
                     ));
                 }
                 "changes-revert-running" => {
@@ -3051,4 +3060,109 @@ mod tests {
         sorted.dedup();
         assert_eq!(sorted, DEMO_SCENES, "DEMO_SCENES stays sorted without duplicates");
     }
+}
+
+
+pub(crate) fn plugin_view_demo(app: &mut crate::app::VfWebApp, name: &str) {
+    use crate::state::{ConnectionStatus, PluginRegistration};
+    use serde_json::json;
+    let offline = name == "plugin-view-offline";
+    let rows = [
+        json!({"title":"Matterhorn", "detail":"Landscape study", "hash":DEMO_IMAGES[0].0}),
+        json!({"title":"Evening light", "detail":"Portrait study", "hash":DEMO_IMAGES[1].0, "status":"attention"}),
+        json!({"title":"Studio grid", "detail":"Source unavailable", "hash":DEMO_IMAGES[2].0, "status":"inactive"}),
+        json!({"title":"Coastline", "detail":"Export failed", "hash":DEMO_IMAGES[3].0, "status":"failed"}),
+    ];
+    let devices = if name == "plugin-view-empty" { vec![] } else { vec![
+        json!({"id":"lamp","room":"Studio","title":"Desk lamp","readout":"62 %","on":true,"status":"busy","progress":0.43,"steps":"12/28"}),
+        json!({"id":"sensor","room":"Studio","title":"Ceiling sensor","readout":"21.5 °C","status":"attention"}),
+        json!({"id":"strip","room":"Studio","title":"Window light strip with a long device name","readout":"18 W","on":true}),
+        json!({"id":"hub","room":"Workshop","title":"Workshop hub","readout":"08:42","status":"failed"}),
+        json!({"id":"fan","room":"Workshop","title":"Exhaust fan","readout":"0 rpm","status":"inactive"}),
+    ] };
+    let mut spec = json!({
+        "id":"gallery", "title":"Image studio",
+        "data":{"images":"records.images", "devices":"records.devices", "draft":"state.draft"},
+        "spec":{"sections":[
+            {"kind":"section", "title":"Recipe", "collapsible":true, "actions":[
+                {"kind":"button","label":"Generate","primary":true,"action":{"kind":"compose","text":"Generate an image using this recipe."}},
+                {"kind":"button","label":"Save","action":{"kind":"invoke","tool":"save_recipe"}}
+            ], "children":[
+                {"kind":"field","label":"Preset","control":{"kind":"choice","value":"$local.preset","options_source":"$doc.draft.presets", "on_change":{"kind":"set_local","key":"preset"}}},
+                {"kind":"field","label":"Guidance","control":{"kind":"number","value":"$local.guidance",
+                    "min":1.0,"max":20.0,"step":0.5,"on_change":{"kind":"set_local","key":"guidance"}}},
+                {"kind":"field","label":"Restore faces","control":{"kind":"toggle","value":"$doc.draft.faces",
+                    "on_change":{"kind":"invoke","tool":"set_faces"}}},
+                {"kind":"input","value":"$local.prompt","placeholder":"Prompt","on_submit":{"kind":"set_local","key":"prompt"}},
+                {"kind":"field","label":"Use this recipe in chat","control":{"kind":"button","label":"Compose",
+                    "action":{"kind":"compose","text":"Use the studio recipe for a landscape."}}}
+            ]},
+            {"kind":"section", "title":"Recent images", "children":[
+                {"kind":"list","source":"$doc.images","layout":"tiles","template":{"kind":"item","title":"{$item.title}",
+                    "subtitle":"{$item.detail}","status":"{$item.status}","image":"{$item.hash}"}}
+            ]}
+        ]}
+    });
+    if matches!(name, "plugin-view-rows" | "plugin-view-empty") {
+        spec["title"] = json!("Device monitor");
+        spec["spec"]["sections"] = json!([
+            {"kind":"section","title":"Devices","collapsible":true,"children":[
+                {"kind":"list","source":"$doc.devices","key":"$item.id","group_by":"$item.room",
+                    "empty":"No devices match this filter.","template":{"kind":"item",
+                    "title":"{$item.title}","status":"{$item.status}","value":"{$item.readout}",
+                    "progress":"$item.progress","progress_text":"{$item.steps}",
+                    "action":{"kind":"open","target":{"kind":"url","href":"https://example.com/device/{$item.id}"}},
+                    "trailing":{"kind":"toggle","value":"$item.on",
+                        "on_change":{"kind":"invoke","tool":"set_device"}}}}
+            ]},
+            {"kind":"section","title":"Display","children":[
+                {"kind":"field","label":"Show","control":{"kind":"choice","value":"$local.filter","options":[
+                    {"value":"all","label":"All"},{"value":"active","label":"Active"},{"value":"offline","label":"Offline"}
+                ],"on_change":{"kind":"set_local","key":"filter"}}}
+            ]}
+        ]);
+    } else if name == "plugin-view-full-form" {
+        spec["title"] = json!("Studio settings");
+        spec["spec"]["sections"] = json!([
+            {"kind":"section","title":"Output","collapsible":true,"children":[
+                {"kind":"field","label":"Quality","control":{"kind":"choice","value":"$local.quality","options":[
+                    {"value":"draft","label":"Draft"},{"value":"standard","label":"Standard"},{"value":"high","label":"High"}
+                ],"on_change":{"kind":"set_local","key":"quality"}}},
+                {"kind":"field","label":"Seed","control":{"kind":"number","value":"$local.seed","min":1.0,
+                    "max":999999.0,"step":1.0,"on_change":{"kind":"set_local","key":"seed"}}},
+                {"kind":"field","label":"Scale","control":{"kind":"number","value":"$local.scale","unit":"%",
+                    "min":0.0,"max":100.0,"step":1.0,"on_change":{"kind":"set_local","key":"scale"}}},
+                {"kind":"field","label":"File prefix","control":{"kind":"input","value":"$local.prefix","mono":true,
+                    "on_submit":{"kind":"set_local","key":"prefix"}}}
+            ]},
+            {"kind":"section","title":"Reference image","children":[
+                {"kind":"image","src":DEMO_IMAGES[0].0,"aspect":"3:1"}
+            ]},
+            {"kind":"section","title":"Advanced","collapsible":true,"children":[
+                {"kind":"item","title":"Render on the current device","leading":"chip"}
+            ]}
+        ]);
+    }
+    let view = serde_json::from_value(spec).expect("valid plugin page fixture");
+    app.state.register_plugin_entry(PluginRegistration {
+        plugin_id: "studio".into(), origin: vf_harness_proto::ext::Origin::Project,
+        content_hash: "demo".into(), views: vec![view], ..PluginRegistration::default()
+    });
+    app.state.plugin_view_data.insert("studio".into(), json!({
+        "live_state":{"draft":{"faces":true,"presets":[
+            {"value":"film","label":"Film portrait"},{"value":"studio","label":"Studio light"},
+            {"value":"landscape","label":"Wide landscape"},{"value":"ink","label":"Ink study"},
+            {"value":"draft","label":"Quick draft"}
+        ]}},
+        "recent_records":{"images":rows,"devices":devices}
+    }));
+    for (key, value) in [
+        ("preset", json!("film")), ("guidance", json!(7.5)), ("prompt", json!("A coastal landscape at dusk")),
+        ("filter", json!("all")), ("quality", json!("standard")), ("seed", json!(35821)),
+        ("scale", json!(75)), ("prefix", json!("studio_render")),
+    ] {
+        app.state.set_local_value("studio/gallery/", key, value);
+    }
+    app.plugin_offline_since_ms = offline.then_some((14 * 60 + 32) * 60_000);
+    app.state.connection = if offline { ConnectionStatus::Reconnecting { retry_in_s: 3 } } else { ConnectionStatus::Connected };
 }

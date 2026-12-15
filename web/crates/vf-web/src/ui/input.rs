@@ -1,4 +1,5 @@
 use vf_gpui::layout::Rect;
+use vf_gpui::anchor::DomAnchor;
 use vf_gpui::scene::{FontWeight, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 
@@ -27,13 +28,58 @@ pub(crate) fn search_field(
     }
 }
 
-pub(crate) fn number_field(scene: &mut SceneBuilder, pal: &Palette2026, track: Rect, fraction: f32, value: &str) {
-    let radius = track.h * 0.5;
-    scene.fill_rect(track, pal.line2, radius);
-    if fraction > 0.0 {
-        scene.fill_rect(Rect::new(track.x, track.y, (track.w * fraction.min(1.0)).max(radius), track.h), pal.fg2, radius);
-    }
+pub(crate) fn number_readout(scene: &mut SceneBuilder, pal: &Palette2026, track: Rect, fraction: f32, value: &str) {
+    track_fill(scene, pal, track, fraction, true);
     let tm = TypeRole::mono_meta();
     scene.text(track.right() + 8.0, track.y + (track.h - tm.line_height) * 0.5, value,
         pal.fg3, tm.size, tm.line_height, true, FontWeight::Regular, false, None);
+}
+
+
+fn track_fill(scene: &mut SceneBuilder, pal: &Palette2026, track: Rect, fraction: f32, enabled: bool) {
+    let radius = track.h * 0.5;
+    scene.fill_rect(track, pal.line2, radius);
+    if fraction > 0.0 {
+        let ink = if enabled { pal.fg2 } else { pal.fg3 };
+        scene.fill_rect(Rect::new(track.x, track.y, (track.w * fraction.min(1.0)).max(radius), track.h), ink, radius);
+    }
+}
+
+pub(crate) fn track_marker(scene: &mut SceneBuilder, pal: &Palette2026, track: Rect, x: f32, enabled: bool) {
+    scene.fill_rect(Rect::new(x, track.y - 3.0, 1.5, track.h + 6.0),
+        if enabled { pal.fg1 } else { pal.fg3 }, crate::tokens::MARKER_RADIUS);
+}
+
+pub(crate) fn number_track(rect: Rect) -> Rect {
+    Rect::new(rect.x + 6.0, rect.y + (rect.h - 6.0) * 0.5, (rect.w - 66.0).max(1.0), 6.0)
+}
+
+pub(crate) fn number_field(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, fraction: f32,
+    value: &str, id: &str, enabled: bool, focused: bool) {
+    let track = number_track(rect);
+    let hovered = enabled && scene.motion(&format!("view:slide:{id}")).hover > 0.0;
+    if hovered || focused {
+        scene.stroke_rect(rect, if focused { pal.accent } else { pal.line2 }, 1.0, R_CHIP, false);
+    }
+    track_fill(scene, pal, track, fraction, enabled);
+    let tm = TypeRole::mono_meta();
+    let x = track.right() + 8.0;
+    let readout = Rect::new(x, rect.y + (rect.h - tm.line_height) * 0.5, (rect.right() - x).max(0.0), tm.line_height);
+    scene.label(readout, value, pal.fg3, tm.size, true, FontWeight::Regular, vf_gpui::scene::TextAlign::Right);
+    track_marker(scene, pal, track, track.x + track.w * fraction, enabled);
+}
+
+pub(crate) fn page_text_field(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, id: &str,
+    text: &str, placeholder: &str, focused: bool, disabled: bool, mono: bool) {
+    if focused {
+        text_field(scene, pal, rect, false);
+        scene.push_anchor(DomAnchor::ephemeral_input(id, if mono { "plugin-field-mono" } else { "plugin-field" }, rect.inset(7.0, 0.0), placeholder, text));
+    } else {
+        scene.fill_rect(rect, pal.well, R_CHIP);
+        scene.stroke_rect(rect, pal.line2, 1.0, R_CHIP, false);
+        let tm = if mono { TypeRole::mono_meta() } else { TypeRole::Ui.metrics() };
+        super::label(scene, rect.x + 7.0, rect.y + (rect.h - tm.line_height) * 0.5,
+            if text.is_empty() { placeholder } else { text }, if disabled || text.is_empty() { pal.fg3 } else { pal.fg1 },
+            tm, FontWeight::Regular, (rect.w - 14.0).max(0.0));
+    }
 }

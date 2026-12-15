@@ -1,5 +1,11 @@
 use serde::{Deserialize, Serialize};
-use vf_harness_proto::view::Align;
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Align {
+    Start,
+    Center,
+    End,
+    Stretch,
+}
 
 /// Axis-aligned layout rectangle in logical CSS pixels.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

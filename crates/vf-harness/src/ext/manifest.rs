@@ -12,7 +12,7 @@ use vf_harness_proto::expr::{EvalBudget, Expr, parse_expr, validate_template};
 use vf_harness_proto::ext::{
     L0Rule, PluginCapabilities, PluginRunner, PluginTool, PluginToolClass, SandboxMode, ToolDecision,
 };
-use vf_harness_proto::view::{PluginView, ViewSlot, ViewSpec, validate_view_spec, validate_view_title};
+use vf_harness_proto::view::{PluginView, ViewKind, valid_canvas_entry, check_view_tools, validate_view_title};
 
 use super::decl::{CliTemplateArg, CliTemplateSpec};
 use super::hooks::HookPoint;
@@ -336,23 +336,41 @@ impl ValidatedManifest {
             Ok(spec)
         })?;
         let views = root.list("view", |value, pointer| {
-            let mut view = Table::new(decode(value, &pointer)?, pointer.clone());
-            let id: String = view.required("id")?;
-            check_name(&format!("{pointer}/id"), &id)?;
-            let title: String = view.required("title")?;
-            validate_view_title(&title)
+            let mut fields = Table::new(decode(value, &pointer)?, pointer.clone());
+            let view = PluginView {
+                id: fields.required("id")?, title: fields.required("title")?,
+                kind: fields.optional("kind")?.unwrap_or_default(),
+                param: fields.optional("param")?, data: fields.optional("data")?.unwrap_or_default(),
+                spec: fields.optional("spec")?, entrypoint: fields.optional("entrypoint")?,
+            };
+            fields.finish()?;
+            check_name(&format!("{pointer}/id"), &view.id)?;
+            validate_view_title(&view.title, view.param.is_some())
                 .map_err(|code| Diagnostic::new(format!("{pointer}/title"), code))?;
-            let spec: ViewSpec = view.required("spec")?;
-            if !capabilities.slots.contains(&view_slot_name(&spec.slot)) {
-                return Err(Diagnostic::new(
-                    format!("{pointer}/spec/slot"),
-                    "view slot is missing from capabilities.slots",
-                ));
+            if let Some(param) = &view.param {
+                check_name(&format!("{pointer}/param"), param)?;
             }
-            validate_view_spec(&spec)
-                .map_err(|err| Diagnostic::new(format!("{pointer}/spec"), err))?;
-            view.finish()?;
-            Ok(PluginView { id, title, spec })
+            if !capabilities.slots.iter().any(|slot| slot == "page") {
+                return Err(Diagnostic::new(format!("{pointer}/id"), "view requires the page slot"));
+            }
+            for (key, source) in &view.data {
+                check_name(&format!("{pointer}/data"), key)?;
+                let valid = source == "receipts" || ["state.", "records.", "docs.workspace."]
+                    .iter().any(|prefix| source.strip_prefix(prefix).is_some_and(|name| !name.is_empty()));
+                if !valid {
+                    return Err(Diagnostic::new(format!("{pointer}/data/{key}"), "expected a state, records, workspace document or receipt source"));
+                }
+            }
+            match (view.kind, &view.spec, &view.entrypoint) {
+                (ViewKind::Spec, Some(spec), None) => {
+                    check_view_tools(spec, |name| capabilities.tools.iter().any(|tool| tool.name() == name && tool.costly()))
+                        .map_err(|err| Diagnostic::new(format!("{pointer}/spec{}", err.pointer), err))?;
+                }
+                (ViewKind::Canvas, None, Some(entry)) if valid_canvas_entry(entry) => {}
+                (ViewKind::Canvas, _, _) => return Err(Diagnostic::new(format!("{pointer}/entrypoint"), "expected a canvas entry under surfaces/ ending in .html")),
+                (ViewKind::Spec, _, _) => return Err(Diagnostic::new(format!("{pointer}/spec"), "expected a page spec without a canvas entry")),
+            }
+            Ok(view)
         })?;
         let self_tests = root.list("self_test", |value, pointer| decode(value, &pointer))?;
         let description = root.optional("description")?.unwrap_or_default();
@@ -392,10 +410,10 @@ impl ValidatedManifest {
             }
         }
         for (index, slot) in capabilities.slots.iter().enumerate() {
-            if !views.iter().any(|view| view_slot_name(&view.spec.slot) == *slot) {
+            if slot != "page" || views.is_empty() {
                 return Err(Diagnostic::new(
                     format!("/capabilities/slots/{index}"),
-                    "missing view for this slot",
+                    "expected page with a declared view",
                 ));
             }
         }
@@ -592,22 +610,6 @@ fn validate_carrier(
         }
     }
     Ok(())
-}
-
-fn view_slot_name(slot: &ViewSlot) -> String {
-    match slot {
-        ViewSlot::SidebarLeft => "sidebar.left".to_owned(),
-        ViewSlot::SidebarRight => "sidebar.right".to_owned(),
-        ViewSlot::PanelBottom => "panel.bottom".to_owned(),
-        ViewSlot::ComposerDock => "composer.dock".to_owned(),
-        ViewSlot::StatusbarItems => "statusbar.items".to_owned(),
-        ViewSlot::TopbarItems => "topbar.items".to_owned(),
-        ViewSlot::StageMain => "stage.main".to_owned(),
-        ViewSlot::RenderNode { kind } => format!("render.node:{kind}"),
-        ViewSlot::RenderTool { name } => format!("render.tool:{name}"),
-        ViewSlot::ToolCardActions { name } => format!("tool.card.actions:{name}"),
-        ViewSlot::RenderBlob { ext } => format!("render.blob:{ext}"),
-    }
 }
 
 fn parse_chord(pointer: &str, value: &str) -> Result<KeyChordSpec, Diagnostic> {

@@ -183,10 +183,27 @@ impl VfWebApp {
             {
                 return (true, intents);
             }
-            if !mod_primary && !ctrl && !alt && !self.composer.focused && matches!(lower.as_str(), "z" | "escape" | "esc") {
+            if !mod_primary && !ctrl && !alt && !self.composer.focused && matches!(lower.as_str(), "z" | "escape" | "esc")
+                && !(key == "Escape" && self.plugin_page_accepts_keys()
+                    && (self.page_interaction.edit.is_some() || self.page_interaction.menu.is_some()))
+            {
                 if let Some(team) = self.team.as_mut() {
                     team.reply_to = None;
                 }
+                return (true, intents);
+            }
+        }
+        if !prefer_text && !mod_primary && !ctrl && !alt && !self.composer.focused
+            && self.plugin_page_accepts_keys()
+        {
+            if key == "Tab" && self.move_page_focus(shift).is_some() {
+                return (true, intents);
+            }
+            if key == "Enter" && let Some(id) = self.page_interaction.focus.clone()
+                && self.page_action(&id).is_some_and(|action| action.input.is_some())
+            {
+                self.handle_hit_action("view:edit", &id, &mut intents);
+                self.needs_rerender = true;
                 return (true, intents);
             }
         }
@@ -703,7 +720,7 @@ impl VfWebApp {
                 .unwrap_or_else(|| "{}".to_owned());
             self.state.toast = Some(ToastMessage {
                 text: "Copied frozen arguments".to_owned(),
-                tone: Tone::Default,
+                tone: ToastTone::Default,
             });
             intents.push(ClientIntent::CopyText { text });
         }
@@ -798,6 +815,10 @@ impl VfWebApp {
     pub(super) fn close_escape_layer(&mut self) -> bool {
         if let Some(surface) = self.top_escape_surface() {
             surface.close(self);
+        } else if self.plugin_page_accepts_keys()
+            && (self.page_interaction.edit.take().is_some() || self.page_interaction.menu.take().is_some())
+        {
+            self.needs_rerender = true;
         } else if self.tree_nav.open.is_some() {
             self.close_tree();
         } else if self.selection.has_selection() || self.detail_selection.has_selection() {

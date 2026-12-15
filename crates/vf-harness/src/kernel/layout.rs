@@ -5,7 +5,6 @@ use serde_json::{Value, json};
 use vf_harness_proto::events::{Envelope, ServerEvent};
 use vf_harness_proto::layout::{BuiltinStageLayout, StageLayoutRef};
 use vf_harness_proto::tree::{OpId, SessionAddr};
-use vf_harness_proto::view::validate_stage_layout;
 
 use super::{Ack, KernelError, SessionKernel, db, duplicate_ack, op_fingerprint, tree};
 
@@ -40,7 +39,11 @@ pub(super) fn saved_layout(conn: &Connection, root: &str) -> Result<StageLayoutR
 }
 
 fn decode(raw: &str) -> Result<StageLayoutRef, KernelError> {
-    serde_json::from_str(raw).map_err(|err| KernelError::Invalid(err.to_string()))
+    let value: Value = serde_json::from_str(raw).map_err(|err| KernelError::Invalid(err.to_string()))?;
+    if value["source"] == "plugin" {
+        return Ok(StageLayoutRef::default());
+    }
+    serde_json::from_value(value).map_err(|err| KernelError::Invalid(err.to_string()))
 }
 
 fn layout_event(addr: &SessionAddr, value: Value) -> ServerEvent {
@@ -122,26 +125,7 @@ impl SessionKernel {
                     BuiltinStageLayout::SplitCompare => "Split compare",
                     BuiltinStageLayout::Workbench => "Workbench",
                 }.to_owned(),
-                StageLayoutRef::Plugin { template_id, plugin_id, content_hash } => {
-                    let unknown = || KernelError::Rejected {
-                        code: "layout_unknown", message: "the layout is not loaded in this workspace",
-                    };
-                    let doc = self.inner.registry.plugin_doc(&root, plugin_id)
-                        .filter(|doc| &doc.content_hash == content_hash)
-                        .ok_or_else(unknown)?;
-                    let view = doc.manifest.views.iter().find(|view| &view.id == template_id)
-                        .ok_or_else(unknown)?;
-                    if !doc.trusted
-                        || super::actions::disabled_plugins(tx, session.id)?.contains(plugin_id)
-                        || doc.health == crate::ext::breaker::Health::Quarantined
-                        || validate_stage_layout(&view.spec).is_err()
-                    {
-                        return Err(KernelError::Rejected {
-                            code: "layout_ineligible", message: "the template cannot be used as the stage layout",
-                        });
-                    }
-                    view.title.clone()
-                }
+
             };
             let root_text = root.to_string_lossy();
             if layout == StageLayoutRef::default() {
