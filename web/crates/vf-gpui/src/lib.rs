@@ -4,7 +4,7 @@ pub mod anchor;
 pub mod boundary;
 pub mod input;
 pub mod layout;
-pub mod overlay;
+pub mod motion;
 pub mod scene;
 pub mod scroll;
 pub mod selection;

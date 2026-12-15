@@ -616,7 +616,9 @@ pub enum HitHoverStyle {
     Neutral { radius: f32 },
     /// Solid primary buttons: 10% white over the fill on hover and 10% black on press.
     Solid { radius: f32 },
-    /// Regions such as scrims, scroll areas and whole cards, and controls that draw their own hover.
+    /// Controls that draw their own hover and use the palette fill on press.
+    PressOnly { radius: f32 },
+    /// Regions such as scrims, scroll areas and whole cards.
     None,
 }
 
@@ -625,6 +627,7 @@ impl HitHoverStyle {
     pub const DEFAULT: Self = Self::Neutral { radius: 6.0 };
 }
 
+const NO_HOVER: Color = Color::rgba(0, 0, 0, 0);
 const SOLID_HOVER: Color = Color::rgba(255, 255, 255, 26);
 const SOLID_PRESS: Color = Color::rgba(0, 0, 0, 26);
 
@@ -651,11 +654,10 @@ pub struct SceneBuilder {
     scopes: Vec<Scope>,
     cursor: CursorKind,
     interaction: BTreeMap<String, ControlMotion>,
-    overlays: BTreeMap<String, f32>,
     hit_hover: BTreeMap<String, HitHoverStyle>,
     hover_fill: Color,
     press_fill: Color,
-    hits_inert: bool,
+    inert_hit_depth: usize,
     tooltips: BTreeMap<String, TooltipSpec>,
     selectable: Option<SelectableText>,
 }
@@ -680,11 +682,10 @@ impl SceneBuilder {
             scopes: Vec::new(),
             cursor: CursorKind::Default,
             interaction: BTreeMap::new(),
-            overlays: BTreeMap::new(),
             hit_hover: BTreeMap::new(),
             hover_fill: Color::rgba(0, 0, 0, 0),
             press_fill: Color::rgba(0, 0, 0, 0),
-            hits_inert: false,
+            inert_hit_depth: 0,
             tooltips: BTreeMap::new(),
             selectable: None,
         }
@@ -693,10 +694,9 @@ impl SceneBuilder {
     /// Runs `f` with hit region and tooltip registration suppressed (for example during exit
     /// animations). Does not affect `push_anchor`.
     pub fn with_hits_inert<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
-        let prev = self.hits_inert;
-        self.hits_inert = true;
+        self.inert_hit_depth += 1;
         let out = f(self);
-        self.hits_inert = prev;
+        self.inert_hit_depth -= 1;
         out
     }
 
@@ -707,7 +707,7 @@ impl SceneBuilder {
         label: impl Into<String>,
         keycap: Option<&str>,
     ) {
-        if self.hits_inert {
+        if self.inert_hit_depth != 0 {
             return;
         }
         self.tooltips.insert(
@@ -737,32 +737,19 @@ impl SceneBuilder {
 
     /// Sets how `push_hit` paints hover and press for the pointer hit region `id`.
     pub fn set_hit_hover(&mut self, id: &str, style: HitHoverStyle) {
-        self.hit_hover.insert(id.to_owned(), style);
-    }
-
-    /// Marks `id` as drawing its own hover and press, which is `HitHoverStyle::None`.
-    pub fn mark_hit_styled(&mut self, id: &str) {
-        self.set_hit_hover(id, HitHoverStyle::None);
-    }
-
-    /// Attaches the current frame's eased overlay entrance progress (`0.0..=1.0`) per key.
-    pub fn set_overlays(&mut self, overlays: BTreeMap<String, f32>) {
-        self.overlays = overlays;
-    }
-
-    /// Pushes a smooth ease-out entrance layer (alpha + subtle scale + vertical slide) for an overlay.
-    /// Returns `true` if a layer was pushed and must be closed with `pop_layer()`.
-    pub fn begin_overlay(&mut self, key: &str, rect: Rect, slide_y: f32) -> bool {
-        let progress = self.overlays.get(key).copied().unwrap_or(1.0);
-        if progress >= 0.999 {
-            return false;
+        if self.inert_hit_depth == 0 {
+            self.hit_hover.insert(id.to_owned(), style);
         }
-        let alpha = (0.15 + 0.85 * progress).clamp(0.0, 1.0);
-        let scale = 0.97 + 0.03 * progress;
-        let offset_y = slide_y * (1.0 - progress);
-        let origin = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
-        self.push_layer(alpha, scale, origin, (0.0, offset_y));
-        true
+    }
+
+    /// Marks `id` as drawing its own hover with the default press feedback.
+    pub fn mark_hit_styled(&mut self, id: &str) {
+        self.mark_hit_styled_with_radius(id, 6.0);
+    }
+
+    /// Uses the control's own radius for its default press feedback.
+    pub fn mark_hit_styled_with_radius(&mut self, id: &str, radius: f32) {
+        self.set_hit_hover(id, HitHoverStyle::PressOnly { radius });
     }
 
     /// Paints a semantic surface according to the design system material ladder.
@@ -1428,7 +1415,7 @@ impl SceneBuilder {
     /// Registers a hit region clipped to the active clip, so a row scrolled out of its container
     /// cannot take a click meant for the chrome around it. A region clipped away is dropped.
     pub fn push_hit(&mut self, mut region: HitRegion) {
-        if self.hits_inert {
+        if self.inert_hit_depth != 0 {
             return;
         }
         if let Some(clip) = self.active_clip() {
@@ -1445,6 +1432,7 @@ impl SceneBuilder {
         let fills = match style {
             HitHoverStyle::Neutral { radius } => Some((self.hover_fill, self.press_fill, radius)),
             HitHoverStyle::Solid { radius } => Some((SOLID_HOVER, SOLID_PRESS, radius)),
+            HitHoverStyle::PressOnly { radius } => Some((NO_HOVER, self.press_fill, radius)),
             HitHoverStyle::None => None,
         };
         if region.cursor == CursorKind::Pointer
@@ -1453,7 +1441,7 @@ impl SceneBuilder {
         {
             // Press replaces hover instead of stacking on it.
             let hover_alpha = motion.hover * (1.0 - motion.press);
-            if hover_alpha > 0.001 {
+            if hover_alpha > 0.001 && hover.a != 0 {
                 self.fill_rect(region.rect, hover.faded(hover_alpha), radius);
             }
             if motion.press > 0.001 {
@@ -1510,7 +1498,7 @@ impl SceneBuilder {
     }
 
     pub fn finish(self) -> SceneFrame {
-        debug_assert!(!self.hits_inert, "SceneBuilder finished while hits_inert is active");
+        debug_assert_eq!(self.inert_hit_depth, 0, "finish while hit registration is inert");
         let [commands, mut overlay] = self.queues;
         key_glass_backdrops(&commands, &mut overlay);
         SceneFrame {
@@ -1781,6 +1769,77 @@ mod tests {
         for (id, cursor, style, press, want) in cases {
             assert_eq!(fills(id, cursor, style, press), want, "{id}");
         }
+    }
+
+    #[test]
+    fn marked_hits_keep_custom_hover_and_gain_default_press() {
+        let rect = Rect::new(10.0, 10.0, 80.0, 28.0);
+        let press_fill = Color::rgba(0, 0, 0, 17);
+        for (custom_radius, press) in [(None, 0.0), (None, 1.0), (Some(14.0), 1.0)] {
+            let mut scene = SceneBuilder::new(200.0, 100.0, 1.0);
+            scene.set_palette_hover(Color::rgba(0, 0, 0, 10), press_fill);
+            scene.set_interaction(BTreeMap::from([(
+                "button".to_owned(),
+                ControlMotion { hover: 1.0, press },
+            )]));
+            if let Some(radius) = custom_radius {
+                scene.mark_hit_styled_with_radius("button", radius);
+            } else {
+                scene.mark_hit_styled("button");
+            }
+            scene.push_hit(HitRegion {
+                id: "button".to_owned(),
+                rect,
+                cursor: CursorKind::Pointer,
+                action: "click".to_owned(),
+                payload: String::new(),
+            });
+            let commands = scene.finish().commands;
+            if press == 0.0 {
+                assert!(commands.is_empty());
+            } else {
+                assert!(matches!(
+                    commands.as_slice(),
+                    [DrawCommand::FillRect { color, radius, .. }]
+                        if *color == press_fill.to_css() && *radius == custom_radius.unwrap_or(6.0)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn inert_hits_pass_through_nested_scopes_and_restore_registration() {
+        let mut scene = SceneBuilder::new(100.0, 100.0, 1.0);
+        let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let add = |scene: &mut SceneBuilder, id: &str| {
+            scene.push_hit(HitRegion {
+                id: id.to_owned(),
+                rect,
+                cursor: CursorKind::Pointer,
+                action: "click".to_owned(),
+                payload: String::new(),
+            });
+            scene.tooltip(id, id, None);
+        };
+        add(&mut scene, "underlay");
+        let count = scene.with_hits_inert(|scene| {
+            add(scene, "exit");
+            scene.with_hits_inert(|scene| {
+                add(scene, "nested exit");
+                scene.fill_rect(rect, Color::rgb(1, 2, 3), 0.0);
+            });
+            add(scene, "exit after nesting");
+            scene.hit_count()
+        });
+        assert_eq!(count, 1);
+        add(&mut scene, "live");
+        let frame = scene.finish();
+        assert_eq!(
+            frame.hit_regions.iter().map(|hit| hit.id.as_str()).collect::<Vec<_>>(),
+            vec!["underlay", "live"],
+        );
+        assert_eq!(frame.tooltips.keys().map(String::as_str).collect::<Vec<_>>(), vec!["live", "underlay"]);
+        assert_eq!(frame.commands.len(), 1);
     }
 
     #[test]

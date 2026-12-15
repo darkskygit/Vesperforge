@@ -575,7 +575,7 @@ fn draw_pb_hover(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, id: &s
     if m.hover > 0.0 {
         scene.fill_rect(rect, pal.hover.faded(m.hover), R_DECK_BTN);
     }
-    scene.mark_hit_styled(id);
+    scene.mark_hit_styled_with_radius(id, R_DECK_BTN);
 }
 
 #[cfg(test)]

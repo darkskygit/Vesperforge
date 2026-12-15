@@ -291,7 +291,7 @@ impl ViewerState {
             let close = Rect::new(viewport.right() - 16.0 - 28.0, viewport.y + 16.0, 28.0, 28.0);
             let m = scene.motion("viewer:close");
             scene.fill_rect(close, white.faded(0.10 + 0.10 * m.hover), 14.0);
-            scene.mark_hit_styled("viewer:close");
+            scene.mark_hit_styled_with_radius("viewer:close", 14.0);
             scene.icon(IconId::X, Rect::new(close.x + 7.0, close.y + 7.0, 14.0, 14.0), white.faded(0.85), ICON_STROKE);
             hit_with_tooltip(scene, close, "viewer:close", "", "Close", Some("esc"));
             let caption = caption(&item);

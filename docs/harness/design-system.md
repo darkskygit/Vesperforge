@@ -174,7 +174,7 @@ Weights: 400 body, 500 names, the current item and prompt blocks, 600 the empty 
 
 Spacing in units of `space-unit` (u): 0.5u, 1u, 1.5u, 2u, 3u, 4u, 6u, 8u (2, 4, 6, 8, 12, 16, 24, 32 px at default).
 
-Hover and press come in four classes. Icon keys, chips, menu rows, list rows and outlined buttons fill with `hover`, then `selected` on press. Solid buttons (`accent-fill`, `err`) take 10 percent white on hover and 10 percent black on press. Both follow the control's own radius and draw no outline. Regions such as scrims, scroll areas and whole cards show nothing. A pointer hit with no style of its own gets the first class at a 6 px radius.
+Hover and press come in four classes. Icon keys, chips, menu rows, list rows and outlined buttons fill with `hover`, then `selected` on press. Solid buttons (`accent-fill`, `err`) take 10 percent white on hover and 10 percent black on press. Controls that draw their own hover fill with `selected` on press. All three follow the control's own radius and draw no outline. Regions such as scrims, scroll areas and whole cards show nothing. A pointer hit with no style of its own gets the first class at a 6 px radius.
 
 Motion: 120 ms for hover and press, 160 ms for disclosure and tab changes, 200 ms for popovers and dialogs, ease out. The first message moves the run dock from the center to the bottom in 240 ms with `transform` only. Switching to an existing session places it at once. `prefers-reduced-motion` sets all durations to 0. The running spinner rotates once per second and stops under reduced motion.
 

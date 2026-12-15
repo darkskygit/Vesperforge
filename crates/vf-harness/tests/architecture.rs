@@ -1,9 +1,11 @@
 //! Static layering checks. They read source files, so they hold on every platform.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
+use syn::parse::ParseStream;
 use syn::visit::{self, Visit};
 
 fn root() -> PathBuf {
@@ -645,4 +647,628 @@ fn clock_scan_finds_each_kind_of_wait() {
     let helper = parse("fn helper() { std::thread::park_timeout(D); }");
     let (found, _) = clock_waits(&path, &helper, true);
     assert_eq!(found.len(), 1);
+}
+
+#[derive(Default)]
+struct CraftCounts {
+    type_scale: usize,
+    semibold: usize,
+    corner_radii: usize,
+    middledot: usize,
+    raw_draws: usize,
+    demo_motion: usize,
+}
+
+#[derive(Default)]
+struct CraftScan {
+    counts: CraftCounts,
+    demo: bool,
+    type_roles: Option<usize>,
+}
+
+fn fixture_cfg(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::NameValue(pair) => {
+            pair.path.is_ident("feature")
+                && matches!(&pair.value, syn::Expr::Lit(lit)
+                    if matches!(&lit.lit, syn::Lit::Str(value) if value.value() == "visual-fixture"))
+        }
+        syn::Meta::List(list) => list
+            .parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )
+            .is_ok_and(|args| {
+                (list.path.is_ident("all") && args.iter().any(fixture_cfg))
+                    || (list.path.is_ident("any")
+                        && !args.is_empty()
+                        && args.iter().all(fixture_cfg))
+            }),
+        syn::Meta::Path(_) => false,
+    }
+}
+
+fn fixture_only(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg")
+            && attr
+                .parse_args::<syn::Meta>()
+                .is_ok_and(|meta| fixture_cfg(&meta))
+    })
+}
+
+fn demo_action(lit: &syn::LitStr) -> bool {
+    lit.value().starts_with("demo:")
+}
+
+fn demo_condition(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Macro(expr) if expr.mac.path.is_ident("cfg") => expr
+            .mac
+            .parse_body::<syn::Meta>()
+            .is_ok_and(|meta| fixture_cfg(&meta)),
+        syn::Expr::Paren(expr) => demo_condition(&expr.expr),
+        syn::Expr::Binary(expr) if matches!(expr.op, syn::BinOp::And(_)) => {
+            demo_condition(&expr.left) || demo_condition(&expr.right)
+        }
+        syn::Expr::Binary(expr) if matches!(expr.op, syn::BinOp::Or(_)) => {
+            demo_condition(&expr.left) && demo_condition(&expr.right)
+        }
+        syn::Expr::Binary(expr) if matches!(expr.op, syn::BinOp::Eq(_)) => {
+            [&*expr.left, &*expr.right].into_iter().any(|expr| {
+                matches!(expr, syn::Expr::Lit(lit)
+                    if matches!(&lit.lit, syn::Lit::Str(value) if demo_action(value)))
+            })
+        }
+        syn::Expr::MethodCall(call) if call.method == "starts_with" => {
+            matches!(call.args.first(), Some(syn::Expr::Lit(lit))
+                if matches!(&lit.lit, syn::Lit::Str(value) if demo_action(value)))
+        }
+        syn::Expr::Let(expr) => demo_pattern(&expr.pat),
+        _ => false,
+    }
+}
+
+fn demo_pattern(pat: &syn::Pat) -> bool {
+    match pat {
+        syn::Pat::Lit(lit) => matches!(&lit.lit, syn::Lit::Str(value) if demo_action(value)),
+        syn::Pat::Or(pat) => pat.cases.iter().all(demo_pattern),
+        syn::Pat::Paren(pat) => demo_pattern(&pat.pat),
+        _ => false,
+    }
+}
+
+fn float_literal(expr: &syn::Expr) -> Option<f64> {
+    match expr {
+        syn::Expr::Lit(lit) => match &lit.lit {
+            syn::Lit::Float(value) => value.base10_parse().ok(),
+            _ => None,
+        },
+        syn::Expr::Paren(expr) => float_literal(&expr.expr),
+        syn::Expr::Unary(expr) if matches!(expr.op, syn::UnOp::Neg(_)) => {
+            float_literal(&expr.expr).map(|value| -value)
+        }
+        _ => None,
+    }
+}
+
+fn corner_slot(method: &str) -> Option<usize> {
+    match method {
+        "fill_rect" => Some(2),
+        "stroke_rect" => Some(3),
+        "shadow" | "glass" => Some(1),
+        _ => None,
+    }
+}
+
+fn type_slots(method: &str) -> &[usize] {
+    match method {
+        "text" | "text_weighted" => &[4, 5],
+        "measure_width" | "measure_weighted" => &[1],
+        "wrap_lines" => &[2],
+        _ => &[],
+    }
+}
+
+const MIDDLE_DOTS: [char; 3] = ['\u{00b7}', '\u{2022}', '\u{30fb}'];
+
+fn is_motion_method(method: &str) -> bool {
+    matches!(
+        method,
+        "trigger" | "start" | "open" | "close" | "replace_anchor" | "retarget"
+    )
+}
+
+// Most Rust macros here take expression lists. For other grammars, walk nested token groups
+// so strings and characters in macros still use the same decoded-literal check.
+fn macro_literals(input: ParseStream<'_>, scan: &mut CraftScan) -> syn::Result<()> {
+    while !input.is_empty() {
+        if input.peek(syn::LitStr) {
+            scan.visit_lit_str(&input.parse()?);
+        } else if input.peek(syn::LitChar) {
+            scan.visit_lit_char(&input.parse()?);
+        } else if input.peek(syn::token::Paren) {
+            let group;
+            syn::parenthesized!(group in input);
+            macro_literals(&group, scan)?;
+        } else if input.peek(syn::token::Bracket) {
+            let group;
+            syn::bracketed!(group in input);
+            macro_literals(&group, scan)?;
+        } else if input.peek(syn::token::Brace) {
+            let group;
+            syn::braced!(group in input);
+            macro_literals(&group, scan)?;
+        } else {
+            input.step(|cursor| {
+                cursor
+                    .token_tree()
+                    .ok_or_else(|| cursor.error("expected macro token"))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+impl CraftScan {
+    fn scoped_demo(&mut self, demo: bool, visit: impl FnOnce(&mut Self)) {
+        let previous = self.demo;
+        self.demo |= demo;
+        visit(self);
+        self.demo = previous;
+    }
+
+    fn production(&mut self, attrs: &[syn::Attribute], visit: impl FnOnce(&mut Self)) {
+        if !is_test(attrs) {
+            self.scoped_demo(fixture_only(attrs), visit);
+        }
+    }
+}
+
+macro_rules! visit_production {
+    ($($method:ident: $item:ty),+ $(,)?) => {
+        $(
+            fn $method(&mut self, node: &'ast $item) {
+                self.production(&node.attrs, |scan| visit::$method(scan, node));
+            }
+        )+
+    };
+}
+
+impl<'ast> Visit<'ast> for CraftScan {
+    visit_production!(
+        visit_item_mod: syn::ItemMod,
+        visit_item_fn: syn::ItemFn,
+        visit_item_impl: syn::ItemImpl,
+        visit_impl_item_fn: syn::ImplItemFn,
+        visit_item_trait: syn::ItemTrait,
+        visit_trait_item_fn: syn::TraitItemFn,
+        visit_item_const: syn::ItemConst,
+        visit_item_static: syn::ItemStatic,
+        visit_item_macro: syn::ItemMacro,
+        visit_local: syn::Local,
+        visit_expr_block: syn::ExprBlock,
+        visit_expr_macro: syn::ExprMacro,
+        visit_stmt_macro: syn::StmtMacro,
+    );
+
+    // Attributes include doc strings, which do not appear in the rendered interface.
+    fn visit_attribute(&mut self, _: &'ast syn::Attribute) {}
+
+    fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
+        self.production(&item.attrs, |scan| {
+            if item.ident == "TypeRole" {
+                scan.type_roles = Some(item.variants.len());
+            }
+            visit::visit_item_enum(scan, item);
+        });
+    }
+
+    fn visit_expr_if(&mut self, expr: &'ast syn::ExprIf) {
+        self.production(&expr.attrs, |scan| {
+            scan.visit_expr(&expr.cond);
+            scan.scoped_demo(demo_condition(&expr.cond), |scan| {
+                scan.visit_block(&expr.then_branch)
+            });
+            if let Some((_, other)) = &expr.else_branch {
+                let demo = matches!(&*expr.cond, syn::Expr::Unary(unary)
+                    if matches!(unary.op, syn::UnOp::Not(_)) && demo_condition(&unary.expr));
+                scan.scoped_demo(demo, |scan| scan.visit_expr(other));
+            }
+        });
+    }
+
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        self.production(&arm.attrs, |scan| {
+            let demo = demo_pattern(&arm.pat)
+                || arm
+                    .guard
+                    .as_ref()
+                    .is_some_and(|(_, guard)| demo_condition(guard));
+            scan.scoped_demo(demo, |scan| visit::visit_arm(scan, arm));
+        });
+    }
+
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        self.production(&call.attrs, |scan| {
+            let method = call.method.to_string();
+            scan.counts.type_scale += type_slots(&method)
+                .iter()
+                .filter(|&&index| {
+                    call.args
+                        .iter()
+                        .nth(index)
+                        .and_then(float_literal)
+                        .is_some()
+                })
+                .count();
+            if let Some(index) = corner_slot(&method) {
+                let scene = match &*call.receiver {
+                    syn::Expr::Path(expr) => expr.path.is_ident("scene"),
+                    syn::Expr::Field(expr) => {
+                        matches!(&expr.member, syn::Member::Named(name) if name == "scene")
+                    }
+                    _ => false,
+                };
+                scan.counts.raw_draws += usize::from(scene);
+                scan.counts.corner_radii += usize::from(
+                    call.args
+                        .iter()
+                        .nth(index)
+                        .and_then(float_literal)
+                        .is_some_and(|value| value != 0.0),
+                );
+            }
+            if scan.demo && is_motion_method(&method) {
+                scan.counts.demo_motion += 1;
+            }
+            visit::visit_expr_method_call(scan, call);
+        });
+    }
+
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        let mut segments = path.segments.iter().rev();
+        if segments.next().is_some_and(|s| s.ident == "Semibold")
+            && segments.next().is_some_and(|s| s.ident == "FontWeight")
+        {
+            self.counts.semibold += 1;
+        }
+        visit::visit_path(self, path);
+    }
+
+    fn visit_lit_str(&mut self, lit: &'ast syn::LitStr) {
+        self.counts.middledot += lit.value().matches(MIDDLE_DOTS).count();
+    }
+
+    fn visit_lit_char(&mut self, lit: &'ast syn::LitChar) {
+        self.counts.middledot += usize::from(MIDDLE_DOTS.contains(&lit.value()));
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        let parse = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
+        if let Ok(args) = mac.parse_body_with(parse) {
+            for expr in &args {
+                self.visit_expr(expr);
+            }
+        } else {
+            mac.parse_body_with(|input: ParseStream<'_>| macro_literals(input, self))
+                .expect("walk macro token groups");
+        }
+    }
+}
+
+fn may_hold_craft_nodes(text: &str) -> bool {
+    text.contains(MIDDLE_DOTS)
+        || text.contains(r"\u{")
+        || idents(text).any(|word| {
+            matches!(word, "TypeRole" | "Semibold")
+                || is_motion_method(word)
+                || corner_slot(word).is_some()
+                || !type_slots(word).is_empty()
+        })
+}
+
+fn craft_counts() -> &'static BTreeMap<String, CraftScan> {
+    static COUNTS: OnceLock<BTreeMap<String, CraftScan>> = OnceLock::new();
+    COUNTS.get_or_init(|| {
+        let src = root().join("../../web/crates/vf-web/src");
+        let lib = syn::parse_file(&fs::read_to_string(src.join("lib.rs")).unwrap()).unwrap();
+        let fixture_modules: Vec<_> = lib
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                syn::Item::Mod(module)
+                    if module.content.is_none() && fixture_only(&module.attrs) =>
+                {
+                    Some(module.ident.to_string())
+                }
+                _ => None,
+            })
+            .collect();
+        rust_files(&src)
+            .into_iter()
+            .filter(|(path, text)| !path.ends_with("app/tests.rs") && may_hold_craft_nodes(text))
+            .map(|(path, text)| {
+                let name = path
+                    .strip_prefix(&src)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let file = syn::parse_file(&text)
+                    .unwrap_or_else(|err| panic!("parse {}: {err}", path.display()));
+                let mut scan = CraftScan {
+                    demo: fixture_modules.iter().any(|module| {
+                        name.strip_suffix(".rs").is_some_and(|stem| stem == module)
+                            || name.split_once('/').is_some_and(|(part, _)| part == module)
+                    }),
+                    ..CraftScan::default()
+                };
+                scan.production(&file.attrs, |scan| scan.visit_file(&file));
+                (name, scan)
+            })
+            .collect()
+    })
+}
+
+// Only files with baseline findings need an entry. Every other file has a ceiling of zero.
+fn assert_craft_ceiling(
+    label: &str,
+    ceiling: BTreeMap<&'static str, usize>,
+    count: impl Fn(&str, &CraftCounts) -> usize,
+) {
+    let scanned = craft_counts();
+    let files: BTreeSet<&str> = scanned
+        .keys()
+        .map(String::as_str)
+        .chain(ceiling.keys().copied())
+        .collect();
+    let failures: Vec<_> = files
+        .into_iter()
+        .filter_map(|file| {
+            let actual = scanned.get(file).map_or(0, |scan| count(file, &scan.counts));
+            let limit = ceiling.get(file).copied().unwrap_or(0);
+            match actual.cmp(&limit) {
+                std::cmp::Ordering::Greater => Some(format!(
+                    "{file}: found {actual} with a ceiling of {limit}; remove the new violations"
+                )),
+                std::cmp::Ordering::Less => Some(format!(
+                    "{file}: found {actual} with a ceiling of {limit}; lower the ceiling to {actual}"
+                )),
+                std::cmp::Ordering::Equal => None,
+            }
+        })
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{label} differs from the per-file ceiling:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn craft_ratchet_type_scale() {
+    assert_craft_ceiling(
+        "literal text sizes and line heights",
+        BTreeMap::from([
+            ("deck.rs", 6),
+            ("dialogs.rs", 1),
+            ("inspector.rs", 11),
+            ("launchpad.rs", 6),
+            ("palette.rs", 8),
+            ("stream.rs", 26),
+            ("team_feed.rs", 7),
+            ("team_strip.rs", 4),
+            ("team_tab.rs", 10),
+            ("tree_nav.rs", 3),
+            ("turn_detail.rs", 7),
+            ("view_renderer.rs", 7),
+        ]),
+        |_, c| c.type_scale,
+    );
+    let roles = craft_counts()
+        .get("tokens.rs")
+        .and_then(|scan| scan.type_roles);
+    assert!(
+        roles.is_some_and(|count| count <= 8),
+        "expected at most 8 TypeRole variants, found {roles:?}"
+    );
+}
+
+#[test]
+fn craft_ratchet_semibold_whitelist() {
+    assert_craft_ceiling(
+        "Semibold usages outside prose",
+        BTreeMap::from([
+            ("dialogs.rs", 3),
+            ("inspector.rs", 4),
+            ("launchpad.rs", 4),
+            ("member.rs", 1),
+            ("mention_menu.rs", 2),
+            ("palette.rs", 4),
+            ("pulse.rs", 3),
+            ("rollback.rs", 6),
+            ("tokens.rs", 1),
+            ("view_renderer.rs", 1),
+        ]),
+        |file, c| {
+            if file == "prose.rs" { 0 } else { c.semibold }
+        },
+    );
+}
+
+#[test]
+fn craft_ratchet_corner_radii() {
+    assert_craft_ceiling(
+        "literal nonzero corner radii",
+        BTreeMap::from([
+            ("deck.rs", 9),
+            ("deck_popovers.rs", 19),
+            ("dialogs.rs", 6),
+            ("inspector.rs", 18),
+            ("launchpad.rs", 3),
+            ("lightbox.rs", 1),
+            ("member.rs", 2),
+            ("mention_menu.rs", 2),
+            ("menu.rs", 4),
+            ("palette.rs", 7),
+            ("pause_card.rs", 5),
+            ("perm_rules.rs", 1),
+            ("plan_row.rs", 1),
+            ("proc_popover.rs", 2),
+            ("prose.rs", 4),
+            ("pulse.rs", 10),
+            ("rail.rs", 5),
+            ("review_card.rs", 3),
+            ("ring0.rs", 4),
+            ("rollback.rs", 3),
+            ("stream.rs", 16),
+            ("team_feed.rs", 10),
+            ("team_strip.rs", 6),
+            ("team_tab.rs", 9),
+            ("tray_attachments.rs", 4),
+            ("tray_queue.rs", 2),
+            ("tree_nav.rs", 8),
+            ("view_renderer.rs", 6),
+            ("workbench.rs", 6),
+        ]),
+        |_, c| c.corner_radii,
+    );
+}
+
+#[test]
+fn craft_ratchet_no_middledot() {
+    assert_craft_ceiling(
+        "middle dots in literals",
+        BTreeMap::from([
+            ("bridge/team.rs", 1),
+            ("deck_vm.rs", 2),
+            ("lightbox.rs", 1),
+            ("palette.rs", 1),
+            ("pause_card.rs", 1),
+            ("ring0.rs", 1),
+            ("rollback.rs", 1),
+            ("turn_detail.rs", 4),
+        ]),
+        |_, c| c.middledot,
+    );
+}
+
+#[test]
+fn craft_ratchet_component_boundaries() {
+    assert_craft_ceiling(
+        "raw scene draws outside UI components",
+        BTreeMap::from([
+            ("app/turn_detail.rs", 1),
+            ("btw_card.rs", 3),
+            ("deck.rs", 19),
+            ("deck_popovers.rs", 27),
+            ("dialogs.rs", 20),
+            ("inspector.rs", 53),
+            ("launchpad.rs", 20),
+            ("layout_row.rs", 1),
+            ("lightbox.rs", 2),
+            ("member.rs", 8),
+            ("mention_menu.rs", 5),
+            ("menu.rs", 12),
+            ("palette.rs", 14),
+            ("pause_card.rs", 18),
+            ("perm_rules.rs", 2),
+            ("plan_row.rs", 2),
+            ("proc_popover.rs", 3),
+            ("pulse.rs", 10),
+            ("rail.rs", 16),
+            ("review_card.rs", 9),
+            ("ring0.rs", 28),
+            ("rollback.rs", 22),
+            ("stream.rs", 54),
+            ("team_feed.rs", 10),
+            ("team_strip.rs", 12),
+            ("team_tab.rs", 12),
+            ("tooltip.rs", 4),
+            ("topbar.rs", 10),
+            ("tray_attachments.rs", 9),
+            ("tray_queue.rs", 5),
+            ("tree_nav.rs", 14),
+            ("turn_detail.rs", 7),
+            ("view_renderer.rs", 23),
+            ("workbench.rs", 10),
+        ]),
+        |file, c| {
+            if matches!(file, "ui.rs" | "prose.rs" | "tokens.rs" | "builtins.rs")
+                || file.starts_with("ui/")
+            {
+                0
+            } else {
+                c.raw_draws
+            }
+        },
+    );
+}
+
+#[test]
+fn craft_ban_demo_only_motion() {
+    assert_craft_ceiling(
+        "demo-only motion calls",
+        BTreeMap::from([("app.rs", 3)]),
+        |_, c| c.demo_motion,
+    );
+}
+
+#[test]
+fn craft_scan_counts_production_nodes_and_demo_branches() {
+    let file = syn::parse_file(
+        r#"
+        enum TypeRole { A, B }
+
+        /// A literal doc example with ·
+        fn draw() {
+            scene.text(12.0, 5.0, "", color, 13.0, 18.0, false, FontWeight::Semibold, false, None);
+            measurer.wrap_lines("", 400.0, 12.0, false);
+            scene.fill_rect(rect, color, 0.0);
+            scene.stroke_rect(rect, color, 1.0, (6.0), false);
+            scene.shadow(rect, R_CARD, 2.0, 4.0, color);
+            scene.glass(rect, concentric(R_CARD, 2.0), tier);
+            format!("a \u{00b7} {}", '•');
+            custom!(pair => ("・"));
+            if action.starts_with("demo:") {
+                anim.trigger(true);
+            } else {
+                anim.trigger(false);
+            }
+            match action {
+                "demo:reopen" => anim.start(),
+                _ => anim.start(),
+            }
+            if cfg!(feature = "visual-fixture") {
+                anim.start();
+                presence.open();
+                presence.close();
+                presence.replace_anchor();
+                spring.retarget();
+            }
+            #[cfg(not(feature = "visual-fixture"))]
+            anim.start();
+        }
+
+        #[cfg(feature = "visual-fixture")]
+        fn demo() { anim.start(); }
+
+        #[cfg(test)]
+        mod test_helpers {
+            fn draw() {
+                scene.fill_rect(rect, color, 4.0);
+                let _ = (FontWeight::Semibold, "·");
+            }
+        }
+    "#,
+    )
+    .unwrap();
+    let mut scan = CraftScan::default();
+    scan.visit_file(&file);
+    assert_eq!(scan.type_roles, Some(2));
+    assert_eq!(scan.counts.type_scale, 3);
+    assert_eq!(scan.counts.semibold, 1);
+    assert_eq!(scan.counts.corner_radii, 1);
+    assert_eq!(scan.counts.middledot, 3);
+    assert_eq!(scan.counts.raw_draws, 4);
+    assert_eq!(scan.counts.demo_motion, 8);
 }

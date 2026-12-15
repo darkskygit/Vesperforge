@@ -853,7 +853,7 @@ pub fn render_omni_palette(
             } else if motion.hover > 0.0 {
                 scene.fill_rect(row, pal.hover.faded(motion.hover), R_DECK_BTN);
             }
-            scene.mark_hit_styled(&hit_id);
+            scene.mark_hit_styled_with_radius(&hit_id, R_DECK_BTN);
 
             match prow {
                 PaletteRow::Local(m) => draw_local_row(scene, pal, measurer, m, row, is_sel, query, &warm_label),
