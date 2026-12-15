@@ -37,6 +37,7 @@ pub mod workspace_git;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -47,7 +48,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use vf_harness_proto::events::{
     ApprovalDecision, ApprovalId, ApprovalSource, ContentPart, Envelope, KernelCommand, RunPhase,
-    ServerEvent, WaitFor, WaitKind,
+    RunProgressStage, ServerEvent, WaitFor, WaitKind,
 };
 use vf_harness_proto::ext::SandboxMode;
 use vf_harness_proto::layout::StageLayoutRef;
@@ -296,6 +297,7 @@ pub struct RunView {
     pub owner: String,
     /// The guard identity of the run, as in `ApprovalRequested.principal`.
     pub principal: String,
+    pub started_ms: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -3336,6 +3338,36 @@ impl SessionKernel {
         })
     }
 
+    pub(super) fn side_progress_sink<'a>(
+        &'a self,
+        addr: &'a SessionAddr,
+        run_id: i64,
+        epoch: i64,
+    ) -> impl Fn(model::Delta) + Send + Sync + 'a {
+        let send = move |progress: model::Progress| {
+            let ev = driver::progress_event(addr, run_id, epoch, progress);
+            let _ = self.inner.bus.send(BusEvent {
+                envelope: Envelope { addr: addr.clone(), run: Some(run_id), seq: None, ev },
+                step_base_seq: None,
+            });
+        };
+        send(model::Progress::stage(RunProgressStage::Prefilling));
+        let decoding = AtomicBool::new(false);
+        move |delta| match delta {
+            model::Delta::Progress(progress) => {
+                if progress.stage == RunProgressStage::Decoding {
+                    decoding.store(true, Ordering::Relaxed);
+                }
+                send(progress);
+            }
+            model::Delta::Text(_) | model::Delta::Reasoning(_) => {
+                if !decoding.swap(true, Ordering::Relaxed) {
+                    send(model::Progress::stage(RunProgressStage::Decoding));
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_fenced_branch_summary(
         &self,
@@ -3393,7 +3425,8 @@ impl SessionKernel {
                     first_abandoned_prompt.as_deref(),
                     focus.as_deref(),
                 );
-                self.side_request(session_id, rev, 0, None, self.inner.model.complete(req, &|_| {})).await
+                let sink = self.side_progress_sink(&addr, run_id, epoch);
+                self.side_request(session_id, rev, 0, None, self.inner.model.complete(req, &sink)).await
             } => Some(res),
         };
 
@@ -3710,14 +3743,14 @@ impl SessionKernel {
             let mut run = conn
                 .query_row(
                     &format!(
-                        "SELECT id, epoch, status, turn_key, owner FROM run WHERE session_id = ?1 AND branch_id = ?2 AND {LIVE}
+                        "SELECT id, epoch, status, turn_key, owner, COALESCE(started_ms, updated_ms) FROM run WHERE session_id = ?1 AND branch_id = ?2 AND {LIVE}
                          ORDER BY id DESC LIMIT 1"
                     ),
                     params![s.id, addr.branch],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
                 )
                 .optional()?
-                .map(|(id, epoch, status, turn_key, owner)| -> Result<RunView, KernelError> {
+                .map(|(id, epoch, status, turn_key, owner, started_ms)| -> Result<RunView, KernelError> {
                     Ok(RunView {
                         id,
                         epoch,
@@ -3726,6 +3759,7 @@ impl SessionKernel {
                         resume_turn_key: None,
                         owner,
                         principal: driver::subtask::principal(conn, s.id, id)?,
+                        started_ms,
                     })
                 })
                 .transpose()?;

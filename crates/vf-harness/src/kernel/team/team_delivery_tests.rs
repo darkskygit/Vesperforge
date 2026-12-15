@@ -277,7 +277,8 @@ async fn crash_between_commits_adopts_once() {
         team.deliveries(),
         [("picked_up".to_owned(), Some(adopted.id))]
     );
-    assert_eq!(team.inputs(), [adopted.body.clone()]);
+    let reminder = "<system-reminder>\nTeam member identity: . Your responsibilities: the scope assigned in your brief.\n</system-reminder>\n\n";
+    assert_eq!(team.inputs(), [format!("{reminder}{}", adopted.body)]);
 
     // Waking again, recovering again or restarting adopts nothing more.
     team.kernel.wake_team(team.ids.1);
@@ -330,10 +331,11 @@ async fn post_during_a_run_joins_before_it_ends() {
     use NodeKind::{Assistant, Inject};
     assert_eq!(kinds, [Inject, Assistant, Inject, Assistant]);
     let lead = &team.lead.session;
+    let reminder = "<system-reminder>\nTeam member identity: . Your responsibilities: the scope assigned in your brief.\n</system-reminder>\n\n";
     assert_eq!(
         team.inputs(),
         [
-            format!("Message #{first} from lead ({lead}):\nplan"),
+            format!("{reminder}Message #{first} from lead ({lead}):\nplan"),
             format!("Message #{second} from lead ({lead}):\nchange"),
         ]
     );

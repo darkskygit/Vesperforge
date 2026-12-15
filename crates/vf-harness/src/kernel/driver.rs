@@ -2429,12 +2429,12 @@ pub(super) fn append_chain(
     Ok((ids, !moved))
 }
 
-fn progress_event(addr: &SessionAddr, start: &RunStart, progress: Progress) -> ServerEvent {
+pub(super) fn progress_event(addr: &SessionAddr, run_id: i64, epoch: i64, progress: Progress) -> ServerEvent {
     ServerEvent::RunProgress {
         session_uid: addr.session.clone(),
         branch_id: addr.branch.clone(),
-        run_id: start.run_id,
-        epoch: start.epoch.max(0) as u64,
+        run_id,
+        epoch: epoch.max(0) as u64,
         stage: progress.stage,
         completed: progress.completed,
         total: progress.total,
@@ -2471,7 +2471,8 @@ impl SessionKernel {
                 d.decoding = true;
                 events.push(progress_event(
                     addr,
-                    start,
+                    start.run_id,
+                    start.epoch,
                     Progress::stage(RunProgressStage::Decoding),
                 ));
             }
@@ -2538,7 +2539,7 @@ impl SessionKernel {
         step_base_seq: Option<u64>,
         progress: Progress,
     ) {
-        self.send_volatile(addr, start, step_base_seq, progress_event(addr, start, progress));
+        self.send_volatile(addr, start, step_base_seq, progress_event(addr, start.run_id, start.epoch, progress));
     }
 
     fn send_volatile(

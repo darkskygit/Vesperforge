@@ -19,7 +19,7 @@ use vf_harness::kernel::model::{
 };
 use vf_harness::kernel::{Cursor, HostInjection, KernelConfig, KernelError, SessionKernel};
 use vf_harness_proto::events::{
-    ContentPart, KernelCommand, RunPhase, ServerEvent, TeamPreset,
+    ContentPart, KernelCommand, RunPhase, RunProgressStage, ServerEvent, TeamPreset,
 };
 use vf_harness_proto::tree::{
     NodeKind, OpId, SNAPSHOT_TOOL_RESULT_PREVIEW_BYTES, SessionAddr, SessionTreeView,
@@ -1368,6 +1368,168 @@ async fn branch_summary_rejects_steer_and_yields_to_new_prompt() {
             .iter()
             .any(|n| n.kind == NodeKind::Assistant && n.body == "New prompt answer")
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branch_summary_emits_progress_without_deltas_and_exposes_started_ms() {
+    let store = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let summary_entered = Arc::new(Notify::new());
+    let summary_release = Arc::new(Notify::new());
+
+    struct SummaryStreamingModel {
+        scripted: ScriptedModel,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+    impl Model for SummaryStreamingModel {
+        fn family(&self) -> &str {
+            "summary-streaming"
+        }
+        fn complete<'a>(
+            &'a self,
+            req: ModelRequest,
+            sink: &'a (dyn Fn(Delta) + Send + Sync),
+        ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
+            if req.disable_tool_calls && req.ephemeral_store {
+                let entered = self.entered.clone();
+                let release = self.release.clone();
+                return Box::pin(async move {
+                    entered.notify_waiters();
+                    release.notified().await;
+                    sink(Delta::Reasoning("thinking".to_owned()));
+                    sink(Delta::Text("Abandoned branch summary".to_owned()));
+                    Ok(ModelTurn {
+                        provider: "local".to_owned(),
+                        protocol: "responses".to_owned(),
+                        model: "m1".to_owned(),
+                        text: "Abandoned branch summary".to_owned(),
+                        ..ModelTurn::default()
+                    })
+                });
+            }
+            self.scripted.complete(req, sink)
+        }
+    }
+
+    let model = Arc::new(SummaryStreamingModel {
+        scripted: ScriptedModel::new(vec![
+            ModelTurn {
+                provider: "local".to_owned(),
+                protocol: "responses".to_owned(),
+                model: "m1".to_owned(),
+                text: "Answer 1".to_owned(),
+                ..ModelTurn::default()
+            },
+            ModelTurn {
+                provider: "local".to_owned(),
+                protocol: "responses".to_owned(),
+                model: "m1".to_owned(),
+                text: "Answer 2".to_owned(),
+                ..ModelTurn::default()
+            },
+        ]),
+        entered: summary_entered.clone(),
+        release: summary_release.clone(),
+    });
+    let kernel = SessionKernel::start(KernelConfig {
+        data_dir: store.path().to_path_buf(),
+        model,
+        registry: core_registry(),
+        streams: None,
+        log_poll: None,
+    })
+    .unwrap();
+    let addr = kernel
+        .open(ws.path().to_path_buf(), HostInjection::default())
+        .await
+        .unwrap();
+
+    for (op, text) in [("p1", "Prompt 1"), ("p2", "Prompt 2")] {
+        let snap = kernel.snapshot(&addr).unwrap();
+        let ack = kernel
+            .dispatch(KernelCommand::Prompt {
+                addr: addr.clone(),
+                op: OpId(op.to_owned()),
+                content: vec![ContentPart::Text {
+                    text: text.to_owned(),
+                }],
+                expected_head: snap.head,
+                turn_key: None,
+                plan_implement: false,
+            })
+            .await
+            .unwrap();
+        wait_run_done(&kernel, &addr, ack.run.unwrap()).await;
+    }
+    let snap = kernel.snapshot(&addr).unwrap();
+    let turn1_tip = snap
+        .nodes
+        .iter()
+        .find(|n| n.kind == NodeKind::Assistant && n.body == "Answer 1")
+        .unwrap()
+        .id;
+
+    let mut events = kernel.subscribe(&addr, Cursor::Live).unwrap();
+    let entered_wait = summary_entered.notified();
+    let nav = kernel
+        .navigate_tree(
+            &addr.session,
+            None,
+            TreeNavigateRequest {
+                target_node_id: turn1_tip,
+                mode: TreeNavigateMode::RewindInPlace,
+                placement: TreeNavigatePlacement::After,
+                branch_name: None,
+                expected_rev: None,
+                restore_files: false,
+                summarize_abandoned: true,
+                summary_focus: None,
+            },
+        )
+        .await
+        .unwrap();
+    let summary_run_id = nav.nav.summary_run_id.unwrap();
+    entered_wait.await;
+
+    let active_run = kernel.snapshot(&addr).unwrap().run.unwrap();
+    assert_eq!(active_run.id, summary_run_id);
+    assert!(active_run.started_ms > 0);
+    summary_release.notify_waiters();
+
+    let mut stages = Vec::new();
+    let mut saw_summary_node = false;
+    loop {
+        let env = events.next().await.unwrap();
+        match env.ev {
+            ServerEvent::RunProgress { run_id, stage, .. } if run_id == summary_run_id => {
+                stages.push(stage);
+            }
+            ServerEvent::TokenDelta { run_id, .. }
+            | ServerEvent::ReasoningDelta { run_id, .. }
+                if run_id == summary_run_id =>
+            {
+                panic!("branch summary must not emit token/reasoning events: {:?}", env.ev);
+            }
+            ServerEvent::UsageUpdated { .. } => {
+                panic!("branch summary must not emit usage events: {:?}", env.ev);
+            }
+            ServerEvent::NodeCommitted { node, .. } if node.kind == NodeKind::Summary => {
+                saw_summary_node = true;
+            }
+            ServerEvent::RunState {
+                run_id,
+                phase: RunPhase::Done,
+                ..
+            } if run_id == summary_run_id => break,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        stages,
+        vec![RunProgressStage::Prefilling, RunProgressStage::Decoding]
+    );
+    assert!(saw_summary_node);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

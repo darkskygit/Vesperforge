@@ -880,10 +880,12 @@ impl SessionKernel {
             let pos = rules.partition_point(|r| r.call.is_none());
             rules.insert(pos, RuleNote { call: None, text });
         }
+        let role_notes = super::team::role_notes(conn, session_id)?;
         let pos = rules.partition_point(|r| r.call.is_none());
         rules.splice(
             pos..pos,
-            super::team::role_notes(conn, session_id)?
+            role_notes
+                .system
                 .into_iter()
                 .map(|text| RuleNote { call: None, text }),
         );
@@ -894,6 +896,7 @@ impl SessionKernel {
             sections,
             images: &images,
             rules: &rules,
+            user_prefix: role_notes.member_identity.as_deref(),
         }))
     }
 
@@ -1101,6 +1104,8 @@ pub struct ProjectionInput<'a> {
     pub images: &'a HashMap<String, Arc<[u8]>>,
     /// Workspace rule files, in the order they were reached.
     pub rules: &'a [RuleNote],
+    /// Optional reminder prefixed to the first user message so system prefixes stay shared.
+    pub user_prefix: Option<&'a str>,
 }
 
 /// Index of the first path node after the last compaction node, or 0 without one. Images
@@ -1303,6 +1308,14 @@ pub fn project(input: &ProjectionInput<'_>) -> Vec<Message> {
         }
     }
     flush(&mut out, &mut pending_results, &call_order);
+    if let Some(prefix) = input.user_prefix.filter(|p| !p.is_empty()) {
+        let block = format!("<system-reminder>\n{prefix}\n</system-reminder>");
+        if let Some(Message::User { text, .. }) = out.iter_mut().find(|m| matches!(m, Message::User { .. })) {
+            *text = if text.is_empty() { block } else { format!("{block}\n\n{text}") };
+        } else {
+            out.push(Message::User { text: block, steered: false, images: Vec::new() });
+        }
+    }
     out
 }
 
@@ -1385,6 +1398,7 @@ mod tests {
             sections: &sections,
             images: &HashMap::new(),
             rules: &[],
+            user_prefix: None,
         });
         assert_eq!(
             intact,
@@ -1422,6 +1436,7 @@ mod tests {
             sections: &[],
             images: &HashMap::new(),
             rules: &[],
+            user_prefix: None,
         });
         assert!(matches!(
             &truncated[1],
@@ -1464,6 +1479,7 @@ mod tests {
                 sections: &[],
                 images: &HashMap::new(),
                 rules: &rules,
+                user_prefix: None,
             })
         };
         let expected = render([
@@ -1551,6 +1567,7 @@ mod tests {
             sections: &[],
             images: &images,
             rules: &[],
+            user_prefix: None,
         });
         let user = |text: &str, images: Vec<ImagePart>| Message::User {
             text: text.to_owned(),
@@ -1615,6 +1632,7 @@ mod tests {
                 sections: &[("core".to_owned(), "core".to_owned())],
                 images: &HashMap::new(),
                 rules,
+                user_prefix: None,
             })
         };
         let render = |messages: &[Message]| -> Vec<String> {

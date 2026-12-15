@@ -589,7 +589,7 @@ impl SessionKernel {
         };
         self.refresh_workspace_plugins(addr).await?;
         let snap = self.pin_workspace(addr)?;
-        let note = self.generate_handoff(addr, &snap, &snap, &base, None).await?;
+        let note = self.generate_handoff(addr, &snap, &snap, &base, None, None).await?;
         let (ack, envs) = self.write(|tx| {
             if let Some(env) = tree::claim_op(tx, base.session, &op.0, &fingerprint)? {
                 return Ok((duplicate_ack(&env), Vec::new()));
@@ -667,7 +667,7 @@ impl SessionKernel {
         })?;
         let prompt_view = self.request_view(addr, start)?;
         let note = self
-            .generate_handoff(addr, snap, &prompt_view, &base, held)
+            .generate_handoff(addr, snap, &prompt_view, &base, held, Some((start.run_id, start.epoch)))
             .await?;
         let envs = self.write(|tx| {
             if let Some((provider, grant)) = &note.provider
@@ -715,6 +715,7 @@ impl SessionKernel {
         prompt_view: &RegistrySnapshot,
         base: &HandoffBase,
         held: Option<&super::team::budget::StreamPermit>,
+        progress_run: Option<(i64, i64)>,
     ) -> Result<HandoffNote<'a>, KernelError> {
         let input = json!({ "messages": base.messages });
         for binding in hook_snap.hooks(HookPoint::Compact) {
@@ -764,13 +765,17 @@ impl SessionKernel {
             ephemeral_store: false,
         };
         let request = super::handoff::build_handoff(request, bound);
+        let side_sink = progress_run.map(|(r, e)| self.side_progress_sink(addr, r, e));
+        let noop = |_: super::model::Delta| {};
+        let sink: &(dyn Fn(super::model::Delta) + Send + Sync) =
+            side_sink.as_ref().map_or(&noop, |s| s);
         let (turn, gen_id) = self
             .side_request(
                 base.session,
                 prompt_view.rev,
                 base.before.unwrap_or_default(),
                 held,
-                self.inner.model.complete(request, &|_| {}),
+                self.inner.model.complete(request, sink),
             )
             .await?;
         // A model that cannot write a usable note fails the handoff instead of an excerpt.

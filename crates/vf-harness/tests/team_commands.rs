@@ -1073,7 +1073,14 @@ impl Model for TeamContractModel {
                 _ => None,
             }).collect();
             let is_lead = system.iter().any(|text| text.starts_with("Team role: lead."));
-            let writer = system.iter().any(|text| text.starts_with("Team member identity: writer."));
+            assert!(!system.iter().any(|text| text.contains("Team member identity:")));
+            let first_user = request.messages.iter().find_map(|message| match message {
+                Message::User { text, .. } => Some(text.as_str()),
+                _ => None,
+            });
+            let writer = first_user.is_some_and(|text| {
+                text.starts_with("<system-reminder>\nTeam member identity: writer.")
+            });
             let selection = request.selection.as_ref().unwrap();
             assert_eq!(selection.model, if writer { "alternate" } else { "selected" });
             assert_eq!(selection.effort.as_str(), if writer { "low" } else { "high" });
@@ -1106,7 +1113,9 @@ impl Model for TeamContractModel {
                 Some(Message::User { text: input, .. })
                     if input.ends_with("Write the notes\nDetails") =>
                 {
-                    assert!(system.contains(&"Team member identity: writer. Your responsibilities: Edit the notes."));
+                    assert!(input.starts_with(
+                        "<system-reminder>\nTeam member identity: writer. Your responsibilities: Edit the notes.\n</system-reminder>\n\n"
+                    ));
                     call(
                         "write",
                         "write",

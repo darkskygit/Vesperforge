@@ -417,7 +417,45 @@ const WORKER_TEAM_PROTOCOL: &str = concat!(
     "no tool work is left, end the turn with one short plain text reply and no tool calls."
 );
 
-pub(super) fn role_notes(conn: &Connection, session: i64) -> Result<Vec<String>, KernelError> {
+#[derive(Default)]
+pub(super) struct RoleNotes {
+    pub system: Vec<String>,
+    pub member_identity: Option<String>,
+}
+
+fn sanitize_reminder_tag(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let (mut out, mut i) = (String::with_capacity(raw.len()), 0);
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let mut p = i + 1;
+            while bytes.get(p).is_some_and(u8::is_ascii_whitespace) { p += 1; }
+            if bytes.get(p) == Some(&b'/') { p += 1; }
+            while bytes.get(p).is_some_and(u8::is_ascii_whitespace) { p += 1; }
+            if bytes[p..].get(..15).is_some_and(|s| s.eq_ignore_ascii_case(b"system-reminder")) {
+                out.push_str("&lt;");
+                let rest = &bytes[p + 15..];
+                if let Some(rel) = rest.iter().position(|&b| b == b'>' || b == b'<')
+                    && rest[rel] == b'>'
+                {
+                    let end = p + 15 + rel;
+                    out.push_str(&raw[i + 1..end]);
+                    out.push_str("&gt;");
+                    i = end + 1;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub(super) fn role_notes(conn: &Connection, session: i64) -> Result<RoleNotes, KernelError> {
     let role: Option<(bool, String, Option<String>)> = conn
         .query_row(
             "SELECT m.started_by IS NULL, s.title, p.role FROM member m
@@ -428,7 +466,7 @@ pub(super) fn role_notes(conn: &Connection, session: i64) -> Result<Vec<String>,
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    Ok(role.map_or_else(Vec::new, |(lead, name, role)| {
+    Ok(role.map_or_else(RoleNotes::default, |(lead, name, role)| {
         if lead {
             const LEAD_ROLE_PROTOCOL: &str = concat!(
                 "Team role: lead. Ordinary assistant text is invisible to the user. ",
@@ -444,13 +482,17 @@ pub(super) fn role_notes(conn: &Connection, session: i64) -> Result<Vec<String>,
                 "Once a report sent without needs_reply returns delivered and no tool work is left, ",
                 "end the turn with one short plain text reply and no tool calls."
             );
-            vec![LEAD_ROLE_PROTOCOL.to_owned()]
+            RoleNotes { system: vec![LEAD_ROLE_PROTOCOL.to_owned()], member_identity: None }
         } else {
             let responsibilities = role.as_deref().unwrap_or("the scope assigned in your brief");
-            vec![
-                WORKER_TEAM_PROTOCOL.to_owned(),
-                format!("Team member identity: {name}. Your responsibilities: {responsibilities}."),
-            ]
+            RoleNotes {
+                system: vec![WORKER_TEAM_PROTOCOL.to_owned()],
+                member_identity: Some(format!(
+                    "Team member identity: {}. Your responsibilities: {}.",
+                    sanitize_reminder_tag(&name),
+                    sanitize_reminder_tag(responsibilities),
+                )),
+            }
         }
     }))
 }

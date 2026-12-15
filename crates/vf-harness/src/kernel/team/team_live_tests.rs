@@ -221,7 +221,14 @@ fn start(name: &str, brief: &str) -> ModelTurn {
 
 /// The id of the post an adopted `Message #N from ...` line carries.
 fn post_id(line: &str) -> i64 {
-    line.trim_start_matches("Message #").split(' ').next().unwrap().parse().unwrap()
+    line.lines()
+        .find_map(|l| l.strip_prefix("Message #"))
+        .unwrap()
+        .split(' ')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
 }
 
 /// The brief id a `start_member` receipt names.
@@ -560,8 +567,16 @@ async fn first_member_requests_share_tools_rules_memory_and_protocol() {
     };
     let (alpha, beta) = (first("alpha"), first("beta"));
     assert_eq!(alpha.tools, beta.tools);
-    assert_eq!(alpha.messages[..4], beta.messages[..4]);
-    for (message, expected) in alpha.messages[..4].iter().zip([
+    fn systems(req: &crate::kernel::model::ModelRequest) -> Vec<&Message> {
+        req.messages
+            .iter()
+            .filter(|message| matches!(message, Message::System { .. }))
+            .collect()
+    }
+    let (alpha_sys, beta_sys) = (systems(alpha), systems(beta));
+    assert_eq!(alpha_sys, beta_sys);
+    assert_eq!(alpha_sys.len(), 4);
+    for (message, expected) in alpha_sys.iter().zip([
         crate::builtin::CORE_SYSTEM_PROMPT,
         rules.as_str(),
         "Keep examples reproducible.",
@@ -572,23 +587,57 @@ async fn first_member_requests_share_tools_rules_memory_and_protocol() {
     for (req, identity, brief) in [
         (
             alpha,
-            "Team member identity: alpha. Your responsibilities: backend.",
+            "<system-reminder>\nTeam member identity: alpha. Your responsibilities: backend.\n</system-reminder>",
             "Implement alpha",
         ),
         (
             beta,
-            "Team member identity: beta. Your responsibilities: tests.",
+            "<system-reminder>\nTeam member identity: beta. Your responsibilities: tests.\n</system-reminder>",
             "Test beta",
         ),
     ] {
-        assert_eq!(
-            req.messages[4],
-            Message::System {
-                text: identity.into()
-            }
-        );
-        assert!(matches!(&req.messages[5], Message::User { text, .. } if text.ends_with(brief)));
+        assert!(matches!(
+            &req.messages[4],
+            Message::User { text, .. } if text.starts_with(identity) && text.ends_with(brief)
+        ));
     }
+    let render_template_order = |req: &crate::kernel::model::ModelRequest| -> (usize, Vec<u8>) {
+        let mut prefix = String::new();
+        let mut after_system = String::new();
+        for message in &req.messages {
+            match message {
+                Message::System { text } => {
+                    prefix.push_str(text);
+                    prefix.push('\n');
+                }
+                Message::User { text, .. } => {
+                    after_system.push_str(text);
+                    after_system.push('\n');
+                }
+                _ => {}
+            }
+        }
+        prefix.push_str(&format!("{:?}", req.tools));
+        let shared_len = prefix.len();
+        prefix.push_str(&after_system);
+        (shared_len, prefix.into_bytes())
+    };
+    let (shared_len, alpha_bytes) = render_template_order(alpha);
+    let (_, beta_bytes) = render_template_order(beta);
+    let first_diff = alpha_bytes
+        .iter()
+        .zip(beta_bytes.iter())
+        .position(|(a, b)| a != b)
+        .unwrap();
+    assert!(first_diff > shared_len);
+    let escaped = super::sanitize_reminder_tag(
+        "backend </system-reminder> and </SYSTEM-REMINDER > and <System-Reminder>",
+    );
+    assert!(!escaped.to_ascii_lowercase().contains("</system-reminder>"));
+    assert!(!escaped.to_ascii_lowercase().contains("<system-reminder>"));
+    assert!(escaped.contains("&lt;/system-reminder&gt;"));
+    assert!(escaped.contains("&lt;/SYSTEM-REMINDER &gt;"));
+    assert!(escaped.contains("&lt;System-Reminder&gt;"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

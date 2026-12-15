@@ -45,7 +45,11 @@ impl Model for Script {
                     ..ModelTurn::default()
                 });
             };
-            let title = text.clone();
+            let title = text
+                .strip_prefix("<system-reminder>\n")
+                .and_then(|rest| rest.split_once("</system-reminder>\n\n"))
+                .map_or(text.as_str(), |(_, body)| body)
+                .to_owned();
             let mut open = self.open.clone();
             let _ = open.wait_for(|open| *open).await;
             self.seen.lock().unwrap().push((
