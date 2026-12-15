@@ -98,18 +98,24 @@ pub(crate) fn stats(
             pal.fg2,
             ICON_STROKE,
         );
-    } else if files > 0 || card.diff_stats.added > 0 || card.diff_stats.removed > 0 {
+    } else {
         let muted = card.patch_state == TeamPatchState::Applied;
-        for (text, color) in [
+        // A side with no lines is left out, as in the top bar.
+        for (n, text, color) in [
             (
+                card.diff_stats.removed,
                 format!("−{}", card.diff_stats.removed),
                 if muted { pal.fg3 } else { pal.red },
             ),
             (
+                card.diff_stats.added,
                 format!("+{}", card.diff_stats.added),
                 if muted { pal.fg3 } else { pal.green },
             ),
         ] {
+            if n == 0 {
+                continue;
+            }
             let w = measure.measure_width(&text, 11.0, true);
             left -= w;
             label(
@@ -502,6 +508,27 @@ mod tests {
             } else {
                 text.chars().count() as f32 * 6.25
             }
+        }
+    }
+
+    #[test]
+    fn member_stats_leave_out_a_side_without_lines() {
+        let snapshot = serde_json::from_str(include_str!("../../../fixtures/team/twelve-members.json")).unwrap();
+        let team = crate::app::team::TeamState::new(snapshot);
+        let mut card = crate::bridge::build_bento_agents(&team, None).remove(0);
+        card.has_copy = true;
+        card.patch_state = TeamPatchState::Pending;
+        let pal = Palette2026::for_mode(vf_gpui::theme::ThemeMode::Light);
+        for (added, removed, want) in [(1, 0, vec!["+1"]), (0, 3, vec!["−3"]), (2, 3, vec!["−3", "+2"]), (0, 0, vec![])] {
+            card.diff_stats = vf_harness_proto::team::TeamDiffStats { files: 1, added, removed };
+            let mut scene = SceneBuilder::new(390.0, 200.0, 1.0);
+            stats(&mut scene, &pal, &FractionalWidths, &card, 300.0, 10.0);
+            let frame = scene.finish();
+            let texts: Vec<String> = frame.all_commands().filter_map(|command| match command {
+                DrawCommand::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            }).collect();
+            assert_eq!(texts, want, "+{added} −{removed}");
         }
     }
 

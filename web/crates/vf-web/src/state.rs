@@ -630,6 +630,9 @@ pub(crate) fn prompt_token_total(input: Option<u64>, read: Option<u64>, write: O
         .saturating_add(write.unwrap_or(0))
 }
 
+/// The turn key of the run that writes a branch summary after a rewind.
+pub const BRANCH_SUMMARY_TURN_KEY: &str = "branch_summary";
+
 /// Run ids kept after a terminal state so a late delta cannot revive the run.
 const TERMINAL_RUNS_KEPT: usize = 64;
 
@@ -642,6 +645,9 @@ pub struct PathRunView {
     pub turn_key: Option<String>,
     #[serde(default)]
     pub resume_turn_key: Option<String>,
+    /// When the run started, in server wall ms.
+    #[serde(default)]
+    pub started_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2450,7 +2456,7 @@ impl ClientState {
                         phase,
                         turn_key: run.turn_key,
                         resume_turn_key: run.resume_turn_key,
-                        started_ms: 0,
+                        started_ms: run.started_ms.unwrap_or(0),
                         elapsed_s: 0,
                         streaming_text: String::new(),
                         streaming_reasoning: String::new(),
@@ -3992,6 +3998,12 @@ impl ClientState {
             .or_else(|| self.run_turn_keys.get(&run.run_id).map(String::as_str))
     }
 
+    /// Whether the running run of `branch_id` writes a branch summary, which cannot be steered.
+    pub fn run_is_summary(&self, branch_id: &str) -> bool {
+        self.active_runs.get(branch_id).is_some_and(|run| run.phase == RunPhase::Running)
+            && self.run_turn_key(branch_id) == Some(BRANCH_SUMMARY_TURN_KEY)
+    }
+
     /// Records the key of a run this client started.
     pub fn remember_run_turn_key(&mut self, run_id: i64, turn_key: String) {
         if self.run_turn_keys.len() >= TERMINAL_RUNS_KEPT {
@@ -5075,6 +5087,7 @@ mod tests {
                 status: "running".to_owned(),
                 turn_key: None,
                 resume_turn_key: None,
+                started_ms: None,
             }),
             failure: None,
             approvals: Vec::new(),

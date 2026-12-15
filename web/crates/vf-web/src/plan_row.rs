@@ -295,7 +295,7 @@ pub fn render_plan_row(
                     iy += 4.0;
                 } else {
                     let line_count = summary.lines().count().max(1);
-                    let lbl = format!("+{line_count} lines");
+                    let lbl = format!("+{}", crate::tokens::counted(line_count, "line"));
                     let foot = Rect::new(content_x - 4.0, iy, (axis_x + axis_w - content_x + 4.0).max(80.0), 26.0);
                     scene.text(
                         content_x,

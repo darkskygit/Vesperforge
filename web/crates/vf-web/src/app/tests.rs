@@ -4009,7 +4009,7 @@ fn approval_and_mention_scenes_keep_chrome_copy_to_the_whitelist() {
         "Coordinate the relea…",
     ]);
     let mut team_allowed = allowed.to_vec();
-    team_allowed.extend(["1 running", "lanes"]);
+    team_allowed.push("1 of 3 running");
     crate::ui::assert_chrome_copy_whitelist(&frame.scene, None, &team_data, &team_allowed);
 }
 
@@ -4501,6 +4501,7 @@ fn narrow_drawer_and_revert_fixtures_pass_copy_whitelist_and_layout() {
         "Write the notes",
         "writer",
         "Revert src/net.rs?",
+        "Ship this build?",
     ];
 
     // Strict per-screen whitelists matching the wave2 design copy budget.
@@ -5080,6 +5081,7 @@ fn ask_user_keyboard_and_slash_plan_flows() {
             status: "parked".to_owned(),
             turn_key: Some("tk-1".to_owned()),
             resume_turn_key: None,
+            started_ms: None,
         }),
         failure: None,
         approvals: Vec::new(),
@@ -5202,6 +5204,7 @@ fn ask_user_escape_blur_no_stop_and_allow_custom_send_state() {
             status: "parked".to_owned(),
             turn_key: Some("tk-esc".to_owned()),
             resume_turn_key: None,
+            started_ms: None,
         }),
         failure: None,
         approvals: Vec::new(),
@@ -8388,4 +8391,302 @@ fn universal_approval_card_renders_all_classes_expand_narrow_hits_and_step_reque
     let title_joined = title_parts.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(title_joined, format!("{medium_mcp} wants to run"), "header title must show full tool name: {title_parts:?}");
     assert!(!f_hdr.scene.commands.iter().any(|c| matches!(c, vf_gpui::scene::DrawCommand::Text { text, mono: true, .. } if text == medium_mcp)), "duplicate tool tag must be hidden when header wraps");
+}
+
+/// A one-branch session `sum` built from `nodes`, with an optional run, seen at server wall
+/// time `1_000_000` by a page that has been open for 62.4 s.
+fn summary_session(head: i64, nodes: serde_json::Value, run: serde_json::Value, wait_for: serde_json::Value) -> VfWebApp {
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+    app.set_local_clock_ms(1_000_000);
+    app.now_ms = 62_400;
+    let snap = serde_json::from_value(json!({
+        "addr": {"session": "sum", "branch": "main"}, "head": head, "rev": 1,
+        "branches": [{"session_uid": "sum", "id": "main", "name": "main", "head_node_id": head, "rev": 1, "updated_ms": 0}],
+        "nodes": nodes, "run": run, "wait_for": wait_for,
+    }))
+    .unwrap_or_else(|err| panic!("fixture snapshot: {err}"));
+    app.load_path_snapshot(snap);
+    app
+}
+
+fn frame_texts(app: &mut VfWebApp, w: f32) -> Vec<String> {
+    let frame = app.render_frame(w, 900.0, 1.0);
+    frame.scene.commands.iter().filter_map(|c| match c {
+        vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.clone()),
+        _ => None,
+    }).collect()
+}
+
+fn pulse_of(app: &VfWebApp) -> crate::pulse::PulseState {
+    crate::bridge::build_pulse_state(&app.state, app.team.as_ref(), &app.telemetry, app.now_ms, app.job_wall_ms())
+}
+
+#[test]
+fn a_summary_alone_draws_one_row_that_opens_to_its_whole_text() {
+    use crate::stream::TurnBlock;
+    let body = "Kept the parser fix.\n\nThe tests now cover empty input and long lines.";
+    let mut app = summary_session(1, json!([
+        {"id": 1, "session_uid": "sum", "kind": "summary", "body": body, "created_ms": 1}
+    ]), json!(null), json!([]));
+    let turns = crate::bridge::build_stream_turns(&app.state, 0);
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].blocks, [TurnBlock::Summary { node_id: 1, text: body.to_owned() }]);
+    let closed = frame_texts(&mut app, 1440.0);
+    assert!(closed.iter().any(|t| t == "Summary") && closed.iter().any(|t| t == "Kept the parser fix."), "{closed:?}");
+    assert!(!closed.iter().any(|t| t.contains("long lines")), "the row starts closed");
+
+    let mut intents = Vec::new();
+    assert!(app.handle_hit_action("turn:toggle_step", "1", &mut intents));
+    let _ = app.render_frame(1440.0, 900.0, 1.0);
+    app.now_ms += 1_000;
+    let open = frame_texts(&mut app, 1440.0);
+    assert!(open.iter().any(|t| t.contains("long lines")), "opened, the row shows the whole summary: {open:?}");
+    assert_eq!(open.iter().filter(|t| t.as_str() == "Kept the parser fix.").count(), 1, "the open row does not repeat its first line");
+    app.selection.select_all();
+    let copied = app.selection.selected_text();
+    assert!(copied.contains("Kept the parser fix.") && copied.contains("The tests now cover empty input and long lines."), "{copied:?}");
+    assert!(!copied.contains("fix.The"), "paragraphs keep their break: {copied:?}");
+}
+
+#[test]
+fn a_hand_off_summary_stands_between_turns() {
+    use crate::stream::TurnBlock;
+    let app = summary_session(4, json!([
+        {"id": 1, "session_uid": "sum", "kind": "user", "body": "first", "created_ms": 1},
+        {"id": 2, "session_uid": "sum", "parent_id": 1, "kind": "assistant", "body": "one", "created_ms": 2},
+        {"id": 3, "session_uid": "sum", "parent_id": 2, "kind": "compaction", "body": "# Handoff\nState so far", "created_ms": 3},
+        {"id": 4, "session_uid": "sum", "parent_id": 3, "kind": "user", "body": "next", "created_ms": 4}
+    ]), json!(null), json!([]));
+    let turns = crate::bridge::build_stream_turns(&app.state, 0);
+    let ids: Vec<i64> = turns.iter().map(|t| t.node_id).collect();
+    assert_eq!(ids, [1, 3, 4]);
+    assert!(turns[1].hide_prompt && turns[1].receipt.is_none());
+    assert!(matches!(&turns[1].blocks[..], [TurnBlock::Summary { node_id: 3, .. }]));
+    assert_eq!(turns[0].blocks, [TurnBlock::Prose("one".to_owned())], "the summary takes nothing from the turn before it");
+}
+
+#[test]
+fn a_branch_summary_run_counts_from_its_start_and_enter_only_queues() {
+    use crate::pulse::PulseState;
+    let mut app = summary_session(2, json!([
+        {"id": 1, "session_uid": "sum", "kind": "user", "body": "ask", "created_ms": 1},
+        {"id": 2, "session_uid": "sum", "parent_id": 1, "kind": "assistant", "body": "answer", "created_ms": 2}
+    ]), json!({"id": 5, "epoch": 1, "status": "running", "turn_key": "branch_summary", "started_ms": 999_900}), json!([]));
+    assert_eq!(pulse_of(&app), PulseState::Summarizing { elapsed_s: 0.1 }, "not the 62.4 s the page has been open");
+    app.now_ms += 2_000;
+    assert_eq!(pulse_of(&app), PulseState::Summarizing { elapsed_s: 2.1 });
+
+    app.composer.set_draft_text("sum", "main", "ask, reworded".to_owned());
+    let texts = frame_texts(&mut app, 1440.0);
+    assert!(texts.iter().any(|t| t == "Summarizing") && texts.iter().any(|t| t == "queue"), "{texts:?}");
+    assert!(!texts.iter().any(|t| t == "steer" || t == "Prefilling"), "{texts:?}");
+    assert_eq!(app.submit_composer("sum", "main"), None, "Enter sends nothing to the summary run");
+    let draft = app.composer.draft_for("sum", "main");
+    assert_eq!(draft.queued.iter().map(|q| q.text.as_str()).collect::<Vec<_>>(), ["ask, reworded"]);
+    assert!(draft.sent_steers.is_empty() && draft.text.is_empty());
+}
+
+#[test]
+fn a_new_run_times_from_zero_however_long_the_page_was_open() {
+    use crate::pulse::PulseState;
+    use vf_harness_proto::events::ServerEvent;
+    let mut app = summary_session(1, json!([
+        {"id": 1, "session_uid": "sum", "kind": "user", "body": "ask", "created_ms": 1}
+    ]), json!(null), json!([]));
+    assert_eq!(pulse_of(&app), PulseState::Idle);
+    app.ingest_server_event(ServerEventEnvelope { seq: 5, event: ServerEvent::RunState {
+        session_uid: "sum".to_owned(), branch_id: "main".to_owned(), run_id: 8, epoch: 1,
+        phase: RunPhase::Running, resume_turn_key: None,
+    }});
+    let elapsed = |app: &VfWebApp| match pulse_of(app) {
+        PulseState::Prefilling { elapsed_s, .. } => elapsed_s,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(elapsed(&app), 0.1);
+    app.now_ms += 1_500;
+    assert_eq!(elapsed(&app), 1.5);
+}
+
+#[test]
+fn the_team_timer_counts_from_the_earliest_running_member_run() {
+    use crate::pulse::PulseState;
+    use vf_harness_proto::team::TeamEvent;
+    let member = |session: &str, lead: bool, run: i64, started: i64| json!({
+        "session": session, "name": session, "lead": lead, "status": "active",
+        "run": {"id": run, "epoch": 1, "status": "running"},
+        "activity": {"kind": "tool", "summary": "cargo test", "started_ms": started}
+    });
+    let snap: team::TeamSnapshot = serde_json::from_value(json!({
+        "team": 1, "lead": "lead", "members": [member("lead", true, 1, 1_000), member("w1", false, 2, 5_000),
+            {"session": "w2", "name": "w2", "status": "active", "brief_summary": "Review the parser"}],
+    })).unwrap_or_else(|err| panic!("team: {err}"));
+    let mut team = team::TeamState::new(snap);
+    let pulse = |team: &team::TeamState, wall: u64| crate::bridge::build_pulse_state(
+        &ClientState::new(false), Some(team), &crate::pulse::TelemetryTracker::default(), 0, wall);
+    assert_eq!(pulse(&team, 85_000), PulseState::TeamRunning { running_count: 2, member_count: 3, elapsed_s: 84 });
+    // The lead starts its next step: the timer keeps counting from its run start.
+    team.apply_event(serde_json::from_value::<TeamEvent>(json!({"seq": 0, "kind": "member_pulse", "subject": {
+        "session_uid": "lead", "member": "lead", "diff_stats": {"files": 0, "added": 0, "removed": 0},
+        "activity": {"kind": "thinking", "summary": "", "started_ms": 80_000}}})).unwrap_or_else(|err| panic!("{err}")));
+    assert_eq!(pulse(&team, 86_000), PulseState::TeamRunning { running_count: 2, member_count: 3, elapsed_s: 85 });
+
+    struct Widths;
+    impl vf_gpui::text::TextMeasurer for Widths {
+        fn measure_weighted(&self, text: &str, size: f32, _: bool, _: vf_gpui::scene::FontWeight) -> f32 {
+            text.chars().count() as f32 * size * 0.55
+        }
+    }
+    let mut scene = vf_gpui::scene::SceneBuilder::new(760.0, 40.0, 1.0);
+    let pal = crate::tokens::Palette2026::for_mode(ThemeMode::Light);
+    crate::pulse::render_pulse_bar(&mut scene, &pal, &Widths, &pulse(&team, 86_000),
+        vf_gpui::layout::Rect::new(0.0, 0.0, 760.0, 28.0), 0, false, crate::ui::Keycaps::default());
+    let texts: Vec<String> = scene.finish().all_commands().filter_map(|c| match c {
+        vf_gpui::scene::DrawCommand::Text { text, .. } => Some(text.clone()),
+        _ => None,
+    }).collect();
+    assert_eq!(texts, ["2 of 3 running", "1m 25s"]);
+}
+
+#[test]
+fn a_member_card_shows_its_newest_message_once_it_stops() {
+    let post = |message: i64, from: &str, body: &str, created: i64| json!({
+        "message": message, "from": from, "to": "lead", "body": body, "created_ms": created
+    });
+    let snap: team::TeamSnapshot = serde_json::from_value(json!({
+        "team": 1, "lead": "lead",
+        "members": [
+            {"session": "lead", "name": "lead", "lead": true, "status": "active", "brief_summary": "Lead the work"},
+            {"session": "w1", "name": "w1", "status": "active", "brief_summary": "Review the parser",
+                "diff_stats": {"files": 1, "added": 1, "removed": 0}},
+            {"session": "w2", "name": "w2", "status": "active", "brief_summary": "Write the docs",
+                "run": {"id": 3, "epoch": 1, "status": "running"}}
+        ],
+        "activity": [post(7, "w1", "Earlier note", 100), post(9, "w1", "\n## **Parser fixed**, 3 tests added\nDetails follow", 300),
+            post(8, "w2", "Started on docs", 200)],
+    })).unwrap_or_else(|err| panic!("team: {err}"));
+    let team = team::TeamState::new(snap);
+    let text = |uid: &str| crate::bridge::team::build_agent(&team, uid, None).map(|card| card.action_text);
+    assert_eq!(text("w1").as_deref(), Some("Parser fixed, 3 tests added"), "a stopped member shows what it said last");
+    assert_eq!(text("w2").as_deref(), Some("Write the docs"), "a running member without a tool shows its brief");
+    assert_eq!(text("lead").as_deref(), Some("Lead the work"), "a member that said nothing shows its brief");
+}
+
+#[test]
+fn details_name_counts_and_waits_in_words_and_keep_long_tool_names() {
+    let mut app = summary_session(1, json!([
+        {"id": 1, "session_uid": "sum", "kind": "tool_call", "gen_id": 1, "created_ms": 1,
+            "meta": {"tool": "mcp__local__echo_kv", "args": {"key": "a"}}}
+    ]), json!({"id": 5, "epoch": 1, "status": "parked", "turn_key": "t-1"}), json!([{"kind": "approval", "request_id": 1}]));
+    let details = crate::bridge::build_session_details(&app.state, "");
+    let rows: Vec<(String, String)> = details.into_iter().flat_map(|s| s.rows).collect();
+    let value = |label: &str| rows.iter().find(|(l, _)| l == label).map(|(_, v)| v.as_str());
+    assert_eq!(value("Run"), Some("waiting for approval"));
+    assert_eq!(value("mcp__local__echo_kv"), Some("1 call"));
+    assert_eq!(value("Current"), Some("main (1 node)"));
+    app.state.wait_for = Some((5, vec![vf_harness_proto::events::WaitFor {
+        kind: vf_harness_proto::events::WaitKind::Question, target: None, request_id: Some(1) }]));
+    let details = crate::bridge::build_session_details(&app.state, "");
+    assert!(details.iter().flat_map(|s| &s.rows).any(|(l, v)| l == "Run" && v == "waiting for your reply"));
+
+    let mut intents = Vec::new();
+    app.handle_hit_action("topbar:details", "", &mut intents);
+    let texts = frame_texts(&mut app, 1440.0);
+    assert!(texts.iter().any(|t| t == "mcp__local__echo_kv"), "the key column fits the tool name: {texts:?}");
+    assert!(!texts.iter().any(|t| t.ends_with('\u{2026}') && t.starts_with("mcp__")));
+}
+
+#[test]
+fn a_final_newline_adds_no_empty_preview_row() {
+    use crate::stream::PreviewRow;
+    let twelve: String = (1..=12).map(|i| format!("line {i}\n")).collect();
+    let lines = |tool: &str, args: serde_json::Value| crate::bridge::build_approval_preview(tool, &args, None).rows.into_iter()
+        .filter(|row| matches!(row, PreviewRow::Line { .. })).count();
+    assert_eq!(lines("write", json!({"path": "a.txt", "content": twelve})), 12);
+    assert_eq!(lines("memory_write", json!({"content": "one\ntwo\n"})), 2);
+    assert_eq!(lines("edit", json!({"path": "a.txt", "old": "a\n", "new": "b\nc\n"})), 3);
+    assert_eq!(lines("write", json!({"path": "a.txt", "content": "a\n\n"})), 2, "a blank last line stays");
+}
+
+#[test]
+fn a_finished_work_row_leaves_the_time_to_the_receipt() {
+    let mut app = summary_session(5, json!([
+        {"id": 1, "session_uid": "sum", "kind": "user", "body": "look", "created_ms": 1_000},
+        {"id": 2, "session_uid": "sum", "parent_id": 1, "kind": "reasoning", "body": "plan", "created_ms": 2_000,
+            "meta": {"duration_ms": 500}},
+        {"id": 3, "session_uid": "sum", "parent_id": 2, "kind": "tool_call", "gen_id": 1, "created_ms": 3_000,
+            "meta": {"tool": "read", "args": {"path": "a.txt"}}},
+        {"id": 4, "session_uid": "sum", "parent_id": 3, "call_node_id": 3, "kind": "tool_result", "body": "x", "created_ms": 3_500,
+            "meta": {"tool": "read", "status": "done", "is_error": false}},
+        {"id": 5, "session_uid": "sum", "parent_id": 4, "kind": "assistant", "body": "done", "created_ms": 9_800}
+    ]), json!(null), json!([]));
+    let texts = frame_texts(&mut app, 1440.0);
+    assert!(texts.iter().any(|t| t == "steps"), "{texts:?}");
+    assert_eq!(texts.iter().filter(|t| t.as_str() == "8.8s").count(), 1, "only the receipt names the turn time: {texts:?}");
+    assert!(!texts.iter().any(|t| t == "2.5s"), "the work row draws no time: {texts:?}");
+}
+
+#[test]
+fn a_waiting_lead_keeps_the_team_timer_from_its_run_start() {
+    use crate::pulse::PulseState;
+    let snap: team::TeamSnapshot = serde_json::from_value(json!({
+        "team": 1, "lead": "lead",
+        "members": [
+            {"session": "lead", "name": "lead", "lead": true, "status": "active",
+                "run": {"id": 1, "epoch": 1, "status": "parked"},
+                "activity": {"kind": "waiting", "summary": "", "started_ms": 1_000}},
+            {"session": "w1", "name": "w1", "status": "active",
+                "run": {"id": 2, "epoch": 1, "status": "running"},
+                "activity": {"kind": "tool", "summary": "cargo test", "started_ms": 30_000}}
+        ],
+        "wait_for": [{"member": "lead", "kind": "inbox", "target": "w1"}],
+    })).unwrap_or_else(|err| panic!("team: {err}"));
+    let mut team = team::TeamState::new(snap);
+    let pulse = |team: &team::TeamState| crate::bridge::build_pulse_state(
+        &ClientState::new(false), Some(team), &crate::pulse::TelemetryTracker::default(), 0, 61_000);
+    assert_eq!(pulse(&team), PulseState::TeamRunning { running_count: 1, member_count: 2, elapsed_s: 60 });
+    // A run that ends leaves the timer, and its start is forgotten.
+    team.snapshot.members[0].run = None;
+    team.note_run_starts();
+    assert_eq!(pulse(&team), PulseState::TeamRunning { running_count: 1, member_count: 2, elapsed_s: 31 });
+    team.snapshot.members[0].run = Some(serde_json::from_value(json!({"id": 1, "epoch": 1, "status": "running"})).unwrap_or_else(|err| panic!("{err}")));
+    team.snapshot.members[0].activity = None;
+    team.note_run_starts();
+    assert_eq!(team.earliest_run_start(), Some(30_000));
+}
+
+#[test]
+fn a_branch_summary_run_leaves_the_last_turn_finished() {
+    let app = summary_session(2, json!([
+        {"id": 1, "session_uid": "sum", "kind": "user", "body": "ask", "created_ms": 1_000},
+        {"id": 2, "session_uid": "sum", "parent_id": 1, "kind": "assistant", "body": "answer", "created_ms": 3_000}
+    ]), json!({"id": 5, "epoch": 1, "status": "running", "turn_key": "branch_summary", "started_ms": 999_900}), json!([]));
+    let turns = crate::bridge::build_stream_turns(&app.state, 0);
+    assert_eq!(turns.len(), 1);
+    assert!(!turns[0].is_live && !turns[0].show_caret);
+    assert_eq!(turns[0].receipt.as_ref().and_then(|r| r.duration_ms), Some(2_000));
+}
+
+#[test]
+fn a_hand_off_inside_a_run_stays_in_its_turn() {
+    use crate::stream::TurnBlock;
+    let app = summary_session(5, json!([
+        {"id": 1, "session_uid": "sum", "kind": "user", "body": "ask", "created_ms": 1_000},
+        {"id": 2, "session_uid": "sum", "parent_id": 1, "kind": "tool_call", "gen_id": 1, "created_ms": 2_000,
+            "meta": {"tool": "read", "args": {"path": "a.txt"}}},
+        {"id": 3, "session_uid": "sum", "parent_id": 2, "call_node_id": 2, "kind": "tool_result", "body": "x", "created_ms": 2_500,
+            "meta": {"tool": "read", "status": "done", "is_error": false}},
+        {"id": 4, "session_uid": "sum", "parent_id": 3, "kind": "compaction", "body": "State so far", "created_ms": 3_000},
+        {"id": 5, "session_uid": "sum", "parent_id": 4, "kind": "assistant", "body": "done", "created_ms": 4_000}
+    ]), json!(null), json!([]));
+    let turns = crate::bridge::build_stream_turns(&app.state, 0);
+    assert_eq!(turns.len(), 1, "{turns:?}");
+    assert_eq!(turns[0].node_id, 1);
+    let kinds: Vec<&str> = turns[0].blocks.iter().map(|b| match b {
+        TurnBlock::Tool(_) => "tool",
+        TurnBlock::Summary { .. } => "summary",
+        TurnBlock::Prose(_) => "prose",
+        _ => "other",
+    }).collect();
+    assert_eq!(kinds, ["tool", "summary", "prose"]);
+    assert_eq!(turns[0].receipt.as_ref().and_then(|r| r.duration_ms), Some(3_000));
 }

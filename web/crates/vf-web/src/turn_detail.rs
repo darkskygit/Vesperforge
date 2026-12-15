@@ -62,6 +62,11 @@ fn rate(rate: Option<f64>) -> Option<String> {
     })
 }
 
+/// A prefill rate in the form the receipt and the Pulse Bar use.
+fn prefill_rate(rate: Option<f64>) -> Option<String> {
+    rate.filter(|v| v.is_finite() && *v > 0.0).map(|v| format!("{} tok/s", crate::pulse::format_prefill_rate(v as f32)))
+}
+
 fn cache(prompt: u64, read: u64, write: u64) -> String {
     pieces([
         (prompt > 0 && read > 0).then(|| format!("{:.0}%", read as f64 * 100.0 / prompt as f64)),
@@ -490,7 +495,7 @@ pub(crate) fn render(
     let (mut y, hidden) =
         if fits_title { (top, 0) } else { d.wrapped(top, &view.prompt, x, w, if ui.prompt_open { usize::MAX } else { 3 }, pal.fg1) };
     if hidden > 0 {
-        d.action(Rect::new(x, y, w, row_h), &format!("+{hidden} lines"), "detail:prompt", "");
+        d.action(Rect::new(x, y, w, row_h), &format!("+{}", crate::tokens::counted(hidden, "line")), "detail:prompt", "");
         y += row_h;
     }
     if let Some(node) = nodes.first() {
@@ -524,7 +529,7 @@ pub(crate) fn render(
     for (label, value) in [
         ("Model", pieces([s.model.clone(), s.effort.clone()])),
         ("Time", pieces([clock, wall.map(format_receipt_duration), ms(s.ttft_ms, "TTFT ")])),
-        ("Prefill", pieces([count(s.prompt_tokens, " tok"), rate(s.prefill_tok_s)])),
+        ("Prefill", pieces([count(s.prompt_tokens, " tok"), prefill_rate(s.prefill_tok_s)])),
         ("Decode", pieces([count(s.tokens_out, " tok"), rate(s.decode_tok_s)])),
         ("Cached", cache(s.prompt_tokens, s.cache_read, s.cache_write)),
     ] {
@@ -682,5 +687,15 @@ mod tests {
         ] {
             assert_eq!(super::step_arg(&args).as_deref(), Some(expected));
         }
+    }
+
+    #[test]
+    fn the_detail_and_the_receipt_write_a_prefill_rate_alike() {
+        for (rate, want) in [(923.8, "924 tok/s"), (1_000.0, "1.0k tok/s"), (12_840.0, "12.8k tok/s")] {
+            assert_eq!(super::prefill_rate(Some(rate)).as_deref(), Some(want));
+            let receipt = crate::stream::TurnReceipt { prefill_tok_s: Some(rate), ..Default::default() };
+            assert_eq!(receipt.items(false), [format!("prefill {want}")]);
+        }
+        assert_eq!(super::prefill_rate(Some(0.0)), None);
     }
 }

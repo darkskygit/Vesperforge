@@ -1381,7 +1381,7 @@ pub(crate) fn render_diff_file_card_measured(
             pal.fg3,
             ICON_STROKE,
         );
-        let ml = format!("+{remaining_lines} lines");
+        let ml = format!("+{}", crate::tokens::counted(remaining_lines, "line"));
         scene.text(
             card.x + 62.0,
             fy + 4.0,
@@ -1508,21 +1508,26 @@ fn render_details_body(
 ) {
     let meta_tm = TypeRole::Meta.metrics();
     let ui_tm = TypeRole::Ui.metrics();
-    let label_w = 96.0;
     let x = body.x + 17.0;
-    let value_x = x + label_w;
-    let value_w = (body.right() - 16.0 - value_x).max(80.0);
     let mut y = body.y + 14.0;
     for section in sections {
+        // A section's key column fits its widest key up to half the drawer. A longer key wraps.
+        let widest = section.rows.iter().map(|(label, _)| measurer.measure_width(label, ui_tm.size, false)).fold(0.0, f32::max);
+        let label_w = (widest + 12.0).clamp(96.0, ((body.w - 33.0) * 0.5).max(96.0));
+        let value_x = x + label_w;
+        let value_w = (body.right() - 16.0 - value_x).max(80.0);
         scene.text(x, y, &section.title, pal.fg3, meta_tm.size, meta_tm.line_height, false, FontWeight::Medium, false, None);
         y += meta_tm.line_height + 4.0;
         for (label, value) in &section.rows {
-            scene.text(x, y, label, pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, Some(label_w - 8.0));
+            let keys = measurer.wrap_lines(label, label_w - 8.0, ui_tm.size, false);
+            for (i, line) in keys.iter().take(3).enumerate() {
+                scene.text(x, y + i as f32 * ui_tm.line_height, line, pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, Some(label_w - 8.0));
+            }
             let lines = measurer.wrap_lines(value, value_w, ui_tm.size, false);
             for (i, line) in lines.iter().take(6).enumerate() {
                 scene.text(value_x, y + i as f32 * ui_tm.line_height, line, pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, Some(value_w));
             }
-            y += ui_tm.line_height * lines.len().clamp(1, 6) as f32 + 4.0;
+            y += ui_tm.line_height * lines.len().clamp(1, 6).max(keys.len().min(3)) as f32 + 4.0;
         }
         y += 12.0;
         if y > body.bottom() {
@@ -1613,7 +1618,7 @@ pub fn render_apply_preflight_dialog(
         let msg = if !dlg.result.message.is_empty() {
             dlg.result.message.clone()
         } else {
-            format!("Conflicts in {} files", dlg.result.conflicts.len())
+            format!("Conflicts in {}", crate::tokens::counted(dlg.result.conflicts.len(), "file"))
         };
         let clipped = truncate_end(measurer, &msg, ui_tm.size, false, w - 40.0);
         scene.text(r.x + 20.0, y, clipped, pal.red, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);

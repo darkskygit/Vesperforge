@@ -56,19 +56,23 @@ pub(crate) fn format_preview_path(raw: &str, workspace_root: Option<&str>) -> St
     raw.strip_prefix("./").unwrap_or(raw).to_owned()
 }
 
+/// The lines of a text. A final newline ends the last line and adds no empty one.
+fn text_lines(text: &str) -> std::str::Split<'_, char> {
+    text.strip_suffix('\n').unwrap_or(text).split('\n')
+}
+
 fn diff_rows(old: &str, new: &str) -> Vec<PreviewRow> {
-    let mut rows: Vec<PreviewRow> = old
-        .split('\n')
+    let mut rows: Vec<PreviewRow> = text_lines(old)
         .map(|l| PreviewRow::Line { mark: Some(PreviewMark::Remove), text: l.to_owned() })
         .collect();
     if !new.is_empty() {
-        rows.extend(new.split('\n').map(|l| PreviewRow::Line { mark: Some(PreviewMark::Add), text: l.to_owned() }));
+        rows.extend(text_lines(new).map(|l| PreviewRow::Line { mark: Some(PreviewMark::Add), text: l.to_owned() }));
     }
     rows
 }
 
 fn add_rows(text: &str) -> Vec<PreviewRow> {
-    text.split('\n').map(|l| PreviewRow::Line { mark: Some(PreviewMark::Add), text: l.to_owned() }).collect()
+    text_lines(text).map(|l| PreviewRow::Line { mark: Some(PreviewMark::Add), text: l.to_owned() }).collect()
 }
 
 pub(crate) fn build_approval_preview(tool: &str, args: &Value, workspace_root: Option<&str>) -> ApprovalPreview {

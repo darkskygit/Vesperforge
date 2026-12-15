@@ -281,6 +281,11 @@ pub fn single_axis_bounds(stage_x: f32, stage_w: f32, narrow: bool) -> (f32, f32
     }
 }
 
+/// A count and its noun: `1 call`, `2 calls`.
+pub fn counted(n: usize, noun: &str) -> String {
+    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
+}
+
 /// Truncates `text` at the end with an ellipsis so it fits within `max_w`.
 pub fn truncate_end(
     measurer: &dyn vf_gpui::text::TextMeasurer,

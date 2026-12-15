@@ -471,7 +471,7 @@ pub fn draw_card(
         ty += CARD_LINE_H;
     }
     if layout.hidden > 0 {
-        let more = format!("+{} lines", layout.hidden);
+        let more = format!("+{}", crate::tokens::counted(layout.hidden, "line"));
         scene.text(tx, ty + 1.0, &more, pal.fg3, meta.size, meta.line_height, true, FontWeight::Regular, false, None);
         hit(scene, Rect::new(rect.x, ty, (rect.w - CARD_PAD_RIGHT).max(0.0), CARD_LINE_H), "review:more", finding.id.clone());
     }

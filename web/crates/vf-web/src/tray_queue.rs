@@ -330,7 +330,7 @@ pub fn render(
     }
     let hovered = hovered_key(app).or_else(|| tray.focused.clone());
     let branch_id = app.state.active_branch_id().unwrap_or("main");
-    let steerable = tray.running && can_queue(&app.state, branch_id);
+    let steerable = tray.running && can_queue(&app.state, branch_id) && !app.state.run_is_summary(branch_id);
     let x = slot_rect.x + SIDE_INSET;
     let w = (slot_rect.w - 2.0 * SIDE_INSET).max(80.0);
     let rows_top = slot_rect.y + TOP_PAD;

@@ -454,6 +454,9 @@ impl VfWebApp {
         let bid = navigation.branch_id.clone();
         self.close_tree();
         self.tree_nav.cache = None;
+        if let Some(run) = navigation.summary_run_id {
+            self.state.remember_run_turn_key(run, crate::state::BRANCH_SUMMARY_TURN_KEY.to_owned());
+        }
         self.load_path_snapshot(snapshot);
         self.transcript_scroll.follow_tail = true;
         let attachments = navigation.prefill_blobs.into_iter().map(|blob| DraftAttachment {

@@ -553,7 +553,7 @@ impl VfWebApp {
         branch_id: &str,
         id: &str,
     ) -> Option<ClientIntent> {
-        if self.is_offline() || !can_queue(&self.state, branch_id) {
+        if self.is_offline() || !can_queue(&self.state, branch_id) || self.state.run_is_summary(branch_id) {
             return None;
         }
         if self.queued_blocked_by_modality(session_uid, branch_id, id) {
@@ -758,6 +758,10 @@ impl VfWebApp {
                     head_node_id: None,
                     op_id: self.state.next_op_id(),
                 },
+                ComposerRoute::Queue => {
+                    self.queue_composer_draft(session_uid, branch_id);
+                    return None;
+                }
                 ComposerRoute::Inspect { .. } | ComposerRoute::StopOnly => return None,
             }
         };

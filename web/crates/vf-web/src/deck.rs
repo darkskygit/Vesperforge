@@ -55,6 +55,8 @@ pub struct DeckViewModel {
     pub border_pulse: f32,
     /// A queued item is open in the composer: `↵` saves it back and `esc` drops the edit.
     pub queue_editing: bool,
+    /// The run cannot be steered, so `↵` queues the draft.
+    pub queue_only: bool,
     /// Height the text area grows by for a draft that wraps to more lines.
     pub input_extra_h: f32,
 }
@@ -463,9 +465,11 @@ pub fn render_command_deck(
         // `↵` hands the draft to the run now, `⌥↵` holds it until the run ends. While a queued
         // item is open, `↵` saves it back and `esc` drops the edit.
         let hints = if vm.queue_editing {
-            [("esc".to_owned(), "cancel"), ("↵".to_owned(), "save")]
+            vec![("esc".to_owned(), "cancel"), ("↵".to_owned(), "save")]
+        } else if vm.queue_only {
+            vec![("↵".to_owned(), "queue")]
         } else {
-            [(vm.keys.chord("Alt+Enter"), "queue"), ("↵".to_owned(), "steer")]
+            vec![(vm.keys.chord("Alt+Enter"), "queue"), ("↵".to_owned(), "steer")]
         };
         if !narrow && !vm.is_team && (vm.queue_editing || !vm.input_text.trim().is_empty()) {
             let mut hx = sr.x - 10.0;
@@ -631,6 +635,7 @@ mod tests {
             workspace_worktree: false,
             border_pulse: 0.0,
             queue_editing: false,
+            queue_only: false,
             input_extra_h: 0.0,
         };
         let mut scene = SceneBuilder::new(1280.0, 800.0, 1.0);
@@ -658,6 +663,10 @@ mod tests {
     }
 
     fn deck_frame(input: &str, running: bool, queue_editing: bool) -> vf_gpui::scene::SceneFrame {
+        deck_frame_with(input, running, queue_editing, false)
+    }
+
+    fn deck_frame_with(input: &str, running: bool, queue_editing: bool, queue_only: bool) -> vf_gpui::scene::SceneFrame {
         let pal = Palette2026::for_mode(ThemeMode::Light);
         let stage = Rect::new(232.0, 40.0, 1048.0, 760.0);
         let pulse = if running {
@@ -704,6 +713,7 @@ mod tests {
             workspace_worktree: false,
             border_pulse: 0.0,
             queue_editing,
+            queue_only,
             input_extra_h: 0.0,
         };
         let mut scene = SceneBuilder::new(1280.0, 800.0, 1.0);
@@ -738,6 +748,14 @@ mod tests {
         let empty = texts(&running_frame(""));
         assert!(!empty.iter().any(|(_, s)| s == "steer" || s == "queue"), "no key hints for an empty draft");
         assert!(empty.iter().any(|(_, s)| s == "Steer or queue"));
+    }
+
+    #[test]
+    fn a_run_that_cannot_be_steered_hints_only_enter_queue() {
+        let t = texts(&deck_frame_with("keep the timeout", true, false, true));
+        let words: Vec<&str> = t.iter().map(|(_, s)| s.as_str()).collect();
+        assert!(words.contains(&"queue") && words.contains(&"↵"), "{words:?}");
+        assert!(!words.contains(&"steer") && !words.iter().any(|w| w.contains('⌥')), "{words:?}");
     }
 
     #[test]

@@ -1185,6 +1185,8 @@ async function main() {
     await click("detail:menu");
     const detailHits = (await hits()).filter(h => /^(detail:(step|menu|back|copy|all)|turn:rewind|nav:show)$/.test(h.action));
     assert(detailHits.length && detailHits.every(h => h.rect.h >= 44), "narrow drawer actions have 44 px targets");
+    const tapColor = await evaluate("getComputedStyle(document.getElementById('vf-layer-content')).webkitTapHighlightColor");
+    assert.equal(tapColor, "rgba(0, 0, 0, 0)", "a tap never tints the canvas");
     await click("detail:menu");
     await shot("turn-detail-narrow");
     log("PASS reload restores the recorded detail and the 390 px drawer actions are at least 44 px tall");

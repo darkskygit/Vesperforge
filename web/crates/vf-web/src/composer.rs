@@ -199,6 +199,8 @@ pub enum ComposerRoute {
     Prompt,
     /// Branch is running (or parked on an approval) with a known turn key: submitting steers it.
     Steer { turn_key: String },
+    /// Branch is writing a branch summary: submitting queues the draft until the summary lands.
+    Queue,
     /// Driver parked waiting for a user reply: submitting steers with `resume_turn_key`.
     Reply { resume_turn_key: String },
     /// Parent run is parked waiting on a subtask branch: cannot send; seat offers Inspect + Stop.
@@ -213,6 +215,7 @@ pub fn composer_route(state: &ClientState, branch_id: &str) -> ComposerRoute {
         return ComposerRoute::Prompt;
     };
     match run.phase {
+        RunPhase::Running if state.run_is_summary(branch_id) => ComposerRoute::Queue,
         RunPhase::Running => match state.run_turn_key(branch_id) {
             Some(key) if !key.is_empty() => ComposerRoute::Steer {
                 turn_key: key.to_owned(),
@@ -256,6 +259,7 @@ pub fn composer_placeholder(state: &ClientState, branch_id: &str) -> &'static st
     match composer_route(state, branch_id) {
         ComposerRoute::Steer { .. } => "Steer or queue",
         ComposerRoute::Prompt
+        | ComposerRoute::Queue
         | ComposerRoute::Reply { .. }
         | ComposerRoute::Inspect { .. }
         | ComposerRoute::StopOnly => {

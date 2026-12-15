@@ -1588,6 +1588,7 @@ impl VfWebApp {
         if let Some(team) = self.team.as_mut().filter(|team| team.snapshot.team == snap.team) {
             if snap.last_seq >= team.snapshot.last_seq {
                 team.snapshot = snap;
+                team.note_run_starts();
             }
         } else {
             self.close_transient_overlays();
@@ -1959,6 +1960,7 @@ impl VfWebApp {
         let previous_approval = self.state.external_approval().map(|(call_id, _)| call_id);
         let previous_review = self.state.review.as_ref().map(|r| r.review_id.clone());
         self.state.load_path_snapshot(snap);
+        self.restore_run_telemetry();
         if !self.is_empty_launchpad() {
             self.launchpad_team = None;
         } else if self.launchpad_team == Some(team::TeamPresetOption::Full) && !self.team_full_allowed() {
@@ -1981,6 +1983,21 @@ impl VfWebApp {
         // A start whose answer this page will not read must not spin forever.
         self.review_ui.starting = false;
         self.after_review_change(previous_review.as_deref().filter(|_| same_branch), true);
+    }
+
+    /// Times a restored run from its server start, so the Pulse Bar does not count from page load.
+    fn restore_run_telemetry(&mut self) {
+        let run = self.state.session.as_ref().zip(self.state.active_branch_id()).and_then(|(s, b)| {
+            let run = self.state.active_runs.get(b)?;
+            Some((s.uid.clone(), b.to_owned(), run.run_id, run.started_ms))
+        });
+        let Some((session, branch, run_id, started)) = run else {
+            self.telemetry = crate::pulse::TelemetryTracker::default();
+            return;
+        };
+        let wall = self.job_wall_ms();
+        let prior = if started > 0 && wall > 0 { wall.saturating_sub(started as u64) } else { 0 };
+        self.telemetry.ensure_run_with_prior((&session, &branch, run_id), self.now_ms, prior);
     }
 
     /// Session and branch before a snapshot replaces them.

@@ -45,7 +45,8 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
     let nodes = state.active_branch_path();
     let active_bid = state.active_branch_id().unwrap_or("main");
     let active_run = state.active_runs.get(active_bid);
-    let is_running = active_run.is_some_and(|r| r.phase == RunPhase::Running);
+    // A branch summary run writes no turn, so the last turn stays finished while it runs.
+    let is_running = active_run.is_some_and(|r| r.phase == RunPhase::Running) && !state.run_is_summary(active_bid);
     let plan_pending = state.plan_is_pending();
     let pending_plan_node = plan_pending
         .then(|| state.plan.as_ref().map(|p| p.updated_node_id))
@@ -65,7 +66,7 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
     let mut timing = TurnTiming::default();
     let mut last_plan: Option<PlanSnapshot> = None;
 
-    for node in &nodes {
+    for (idx, node) in nodes.iter().enumerate() {
         match node.kind {
             NodeKind::User => {
                 if let Some(prev) = current.take() {
@@ -233,6 +234,27 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
                     }
                 }
             }
+            // A hand off inside a run stays in its turn. Any other summary stands between turns.
+            NodeKind::Summary | NodeKind::Compaction => {
+                let block = TurnBlock::Summary { node_id: node.id, text: node.body.trim().to_owned() };
+                let rest = &nodes[idx + 1..];
+                let next_turn = rest.iter().position(|n| matches!(n.kind, NodeKind::User | NodeKind::Summary | NodeKind::Compaction));
+                let in_turn = node.kind == NodeKind::Compaction && rest[..next_turn.unwrap_or(rest.len())].iter().any(|n| matches!(n.kind,
+                    NodeKind::Reasoning | NodeKind::ToolCall | NodeKind::ToolResult | NodeKind::SkippedToolResult | NodeKind::Assistant))
+                    || node.kind == NodeKind::Compaction && next_turn.is_none() && is_running;
+                if let Some(turn) = current.as_mut().filter(|_| in_turn) {
+                    turn.blocks.push(block);
+                    note_end(turn, node.created_ms);
+                    continue;
+                }
+                turns.extend(current.take());
+                turns.push(StreamTurn {
+                    node_id: node.id, is_fork: false, is_live: false, is_error: false, is_approval: false,
+                    hide_prompt: true, wake: None, prompt: String::new(), attachments: Vec::new(),
+                    sibling_idx: 1, sibling_total: 1, blocks: vec![block], start_ms: 0, ends_ms: Vec::new(),
+                    show_caret: false, caret_alpha: 0.0, receipt: None,
+                });
+            }
             // Config / PluginStatePatch noise is suppressed from the main timeline per `r2-carbon.md` §3.4.
             _ => {}
         }
@@ -283,9 +305,10 @@ pub fn build_stream_turns(state: &ClientState, wall_ms: u64) -> Vec<StreamTurn> 
         let prompt = crate::state::prompt_token_total(u.input_tokens, u.cache_read_tokens, u.cache_write_tokens);
         (prompt > 0).then(|| ((read as f64 / prompt as f64) * 100.0).round() as u8)
     });
-    let last_id = turns.last().map(|t| t.node_id);
+    let standalone = |t: &StreamTurn| t.hide_prompt && matches!(t.blocks.first(), Some(TurnBlock::Summary { .. }));
+    let last_id = turns.iter().rev().find(|t| !standalone(t)).map(|t| t.node_id);
     for turn in &mut turns {
-        if turn.is_live {
+        if turn.is_live || standalone(turn) {
             turn.receipt = None;
             continue;
         }

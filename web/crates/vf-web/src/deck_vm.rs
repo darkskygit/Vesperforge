@@ -192,6 +192,7 @@ pub(crate) fn build_deck_vm(
             .draft_for(app.state.session.as_ref().map_or("", |s| s.uid.as_str()), app.state.active_branch_id().unwrap_or("main"))
             .editing_queue_id
             .is_some(),
+        queue_only: app.state.active_branch_id().is_some_and(|b| app.state.run_is_summary(b)),
         input_extra_h: 0.0,
         model_menu: (app.composer.model_menu_open && !is_team && show_model_controls).then(|| {
             let draft_has_image = draft_attachments(app).iter().any(|a| a.mime.starts_with("image/"));

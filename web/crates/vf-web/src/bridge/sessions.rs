@@ -202,8 +202,17 @@ pub fn build_session_details(state: &ClientState, workspace: &str) -> Vec<Detail
                 .join(", "),
         ));
     }
-    if let Some(run) = state.active_branch_id().and_then(|b| state.active_runs.get(b)) {
-        model.push(row("Run", format!("{:?}", run.phase).to_lowercase()));
+    if let Some((branch, run)) = state.active_branch_id().and_then(|b| Some((b, state.active_runs.get(b)?))) {
+        use crate::state::RunWait;
+        use vf_harness_proto::events::RunPhase;
+        let label = match (run.phase, state.run_wait(branch)) {
+            (RunPhase::Parked, Some(RunWait::Approval)) => "waiting for approval".to_owned(),
+            (RunPhase::Parked, Some(RunWait::User { .. } | RunWait::Question)) => "waiting for your reply".to_owned(),
+            (RunPhase::Parked, Some(RunWait::Join { branch })) => format!("waiting for {branch}"),
+            (RunPhase::Parked, None) => "waiting".to_owned(),
+            (phase, _) => format!("{phase:?}").to_lowercase(),
+        };
+        model.push(row("Run", label));
     }
     out.push(DetailSection {
         title: "Model".to_owned(),
@@ -273,7 +282,7 @@ pub fn build_session_details(state: &ClientState, workspace: &str) -> Vec<Detail
     }
     let mut tool_rows: Vec<(String, String)> = tools
         .into_iter()
-        .map(|(name, n)| (name.to_owned(), format!("{n} calls")))
+        .map(|(name, n)| (name.to_owned(), crate::tokens::counted(n, "call")))
         .collect();
     for plugin in state.plugin_registrations.values() {
         tool_rows.push((
@@ -317,7 +326,7 @@ pub fn build_session_details(state: &ClientState, workspace: &str) -> Vec<Detail
                     "Branch".to_owned()
                 },
                 if id == active {
-                    format!("{} ({nodes} nodes)", b.name)
+                    format!("{} ({})", b.name, crate::tokens::counted(nodes, "node"))
                 } else {
                     b.name.clone()
                 },

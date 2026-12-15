@@ -150,6 +150,9 @@ pub enum TurnBlock {
     /// A tool call.
     Tool(ToolStep),
     Card(StreamCard),
+    /// A summary that replaced earlier context: a hand off or a rewind that kept the
+    /// abandoned turns as a summary.
+    Summary { node_id: i64, text: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -483,7 +486,6 @@ pub struct WorkSegment {
     /// Steps and narration, in the order the run produced them.
     pub items: Vec<usize>,
     pub steps: usize,
-    pub duration_ms: Option<u64>,
     pub added: usize,
     pub removed: usize,
     pub failed: usize,
@@ -623,32 +625,18 @@ fn segment_stats(turn: &StreamTurn, ordinal: usize, items: &[usize], steps: &[us
     let blocks = &turn.blocks;
     let (mut added, mut removed, mut failed) = (0, 0, 0);
     let mut first_changed_path = None;
-    let mut known_ms: Option<u64> = None;
     for &i in steps {
-        let ms = match &blocks[i] {
-            TurnBlock::Thought { duration_ms, .. } => *duration_ms,
-            TurnBlock::Tool(step) => {
-                if step.status == ToolStatus::Failed {
-                    failed += 1;
-                }
-                if let Some(change) = &step.changed {
-                    added += change.added;
-                    removed += change.removed;
-                    first_changed_path.get_or_insert_with(|| change.path.clone());
-                }
-                step.duration_ms
+        if let TurnBlock::Tool(step) = &blocks[i] {
+            if step.status == ToolStatus::Failed {
+                failed += 1;
             }
-            _ => None,
-        };
-        if let Some(ms) = ms {
-            known_ms = Some(known_ms.unwrap_or(0) + ms);
+            if let Some(change) = &step.changed {
+                added += change.added;
+                removed += change.removed;
+                first_changed_path.get_or_insert_with(|| change.path.clone());
+            }
         }
     }
-    // Wall time from what came before the segment to its last stored node.
-    let first = items[0];
-    let before = if first == 0 { turn.start_ms } else { turn.ends_ms.get(first - 1).copied().unwrap_or(0) };
-    let end = items.iter().filter_map(|&i| turn.ends_ms.get(i).copied()).max().unwrap_or(0);
-    let wall = (before > 0 && end >= before).then(|| u64::try_from(end - before).unwrap_or(0));
     let current = if turn.is_live && tail_is_last(turn, items) {
         match steps.last().map(|&i| &blocks[i]) {
             Some(TurnBlock::Thought { live: true, .. }) => Some(("Thinking".to_owned(), String::new())),
@@ -664,7 +652,6 @@ fn segment_stats(turn: &StreamTurn, ordinal: usize, items: &[usize], steps: &[us
         ordinal,
         items: items.to_vec(),
         steps: steps.len(),
-        duration_ms: if turn.is_live || turn.is_approval { None } else { wall.or(known_ms) },
         added,
         removed,
         failed,
@@ -877,7 +864,7 @@ pub fn render_work_stream(
                                 _ => {}
                             }
                         }
-                        TurnBlock::Thought { .. } | TurnBlock::Tool(_) => {
+                        TurnBlock::Thought { .. } | TurnBlock::Tool(_) | TurnBlock::Summary { .. } => {
                             y = render_step(scene, pal, measurer, turn, bi, &[], axis_x, y, axis_w, fold, now_ms);
                         }
                     }
@@ -1040,6 +1027,7 @@ pub fn render_work_stream(
     if let Some((t_idx, _, push_up)) = sticky_candidate
         && let Some(turn) = turns.get(t_idx)
         && turn.wake.is_none()
+        && !matches!(turn.blocks.first(), Some(TurnBlock::Summary { .. }))
     {
         render_sticky_prompt_bar(scene, pal, measurer, turn, stage, axis_x, axis_w, push_up, narrow);
         sticky_bottom += STICKY_HEADER_H - push_up;
@@ -1763,7 +1751,7 @@ impl StreamFold {
 
 fn step_open(block: &TurnBlock, fold: &StreamFold) -> bool {
     match block {
-        TurnBlock::Thought { node_id, .. } => fold.steps.contains(node_id),
+        TurnBlock::Thought { node_id, .. } | TurnBlock::Summary { node_id, .. } => fold.steps.contains(node_id),
         TurnBlock::Tool(step) => step.changed.is_none() && fold.steps.contains(&step.node_id),
         _ => false,
     }
@@ -1907,9 +1895,53 @@ fn render_step(
                 }
             }
         }
+        TurnBlock::Summary { node_id, text } => {
+            y = render_summary_row(scene, pal, measurer, *node_id, text, x, y, w, opened);
+            let shown = fold.revealed(FoldKey::Step(*node_id), opened, now_ms);
+            if shown > 0.0 {
+                let top = y;
+                y = reveal_body(scene, stage, top, shown, opened, |scene| {
+                    scene.set_selectable_owner(turn.node_id, (idx + 1) as u32);
+                    crate::prose::render(scene, pal, measurer, text, x + 18.0, top + 2.0, (w - 18.0).min(PROSE_MAX_W), None) + 6.0
+                })
+                .0;
+            }
+        }
         _ => {}
     }
     y
+}
+
+/// The row of a summary: its first line, and the whole text when opened.
+#[allow(clippy::too_many_arguments)]
+fn render_summary_row(
+    scene: &mut SceneBuilder,
+    pal: &Palette2026,
+    measurer: &dyn TextMeasurer,
+    node_id: i64,
+    text: &str,
+    axis_x: f32,
+    y: f32,
+    axis_w: f32,
+    expanded: bool,
+) -> f32 {
+    let row = Rect::new(axis_x - 8.0, y, axis_w + 16.0, 28.0);
+    let ui_tm = TypeRole::Ui.metrics();
+    let cy = row.y + 14.0;
+    scene.icon(if expanded { IconId::ChevDown } else { IconId::ChevRight }, Rect::new(axis_x, cy - 6.5, 11.0, 11.0), pal.fg3, ICON_STROKE);
+    scene.icon(IconId::Handoff, Rect::new(axis_x + 18.0, cy - 8.0, 16.0, 16.0), pal.fg2, ICON_STROKE);
+    let mut lx = axis_x + 40.0;
+    scene.text(lx, cy - ui_tm.line_height * 0.5, "Summary", pal.fg1, ui_tm.size, ui_tm.line_height, false, FontWeight::Medium, false, None);
+    lx += measurer.measure_weighted("Summary", ui_tm.size, false, FontWeight::Medium) + 8.0;
+    let first = text.lines().map(|line| line.trim().trim_start_matches('#').trim()).find(|line| !line.is_empty()).unwrap_or("");
+    let avail = axis_x + axis_w - lx;
+    // Opened, the whole text shows below, so the row does not repeat its first line.
+    if avail > 24.0 && !expanded {
+        let shown = truncate_end(measurer, first, ui_tm.size, false, avail);
+        scene.text(lx, cy - ui_tm.line_height * 0.5, shown, pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, Some(avail));
+    }
+    hit(scene, row, "turn:toggle_step", node_id.to_string());
+    row.bottom()
 }
 
 /// The viewport a step body may fill before its reveal jumps to the end.
@@ -2030,14 +2062,9 @@ fn render_work_row(
     scene.text(lx, cy - ui_tm.line_height * 0.5, "steps", pal.fg2, ui_tm.size, ui_tm.line_height, false, FontWeight::Regular, false, None);
     lx += measurer.measure_width("steps", ui_tm.size, false) + 10.0;
 
-    // Right side, from the edge inward: time, failures, then the change pill.
+    // Right side, from the edge inward: failures, then the change pill. The turn's receipt
+    // carries its time.
     let mut rx = axis_x + axis_w;
-    if let Some(ms) = seg.duration_ms {
-        let t = format_duration_ms(ms);
-        let tw = measurer.measure_width(&t, meta_tm.size, true);
-        scene.text(rx - tw, cy - meta_tm.line_height * 0.5, &t, pal.fg3, meta_tm.size, meta_tm.line_height, true, FontWeight::Regular, false, None);
-        rx -= tw + 10.0;
-    }
     if seg.failed > 0 {
         if seg.failed > 1 {
             let n = seg.failed.to_string();
@@ -2762,7 +2789,7 @@ fn render_stream_card(
                     } else {
                         by + 32.0
                     };
-                    let menu_x = allow_r.x.min((vp_w - 8.0 - menu_w).max(8.0));
+                    let menu_x = card.x.min((vp_w - 8.0 - menu_w).max(8.0));
                     fold.deferred_split_menu = Some(DeferredSplitMenu {
                         rect: Rect::new(menu_x, menu_y, menu_w, menu_h),
                         approval_id: approval_id.clone(),
@@ -3301,22 +3328,6 @@ mod tests {
         });
         assert_eq!(ordinal(&live), Some(0));
         assert_eq!(ordinal(&done), Some(0), "an opened row stays open after the run ends");
-    }
-
-    #[test]
-    fn a_work_row_shows_wall_time_or_the_measured_steps() {
-        use B::*;
-        let mut t = turn(&[T, Tool("read", ToolStatus::Done, false), Text("answer")], false);
-        let seg = |t: &StreamTurn| layout_turn(t).into_iter().find_map(|p| match p {
-            TurnPiece::Work(seg) => Some(seg),
-            _ => None,
-        });
-        assert_eq!(seg(&t).and_then(|s| s.duration_ms), Some(150), "without timestamps the measured steps add up");
-        t.start_ms = 1_000;
-        t.ends_ms = vec![1_400, 1_900, 2_500];
-        assert_eq!(seg(&t).and_then(|s| s.duration_ms), Some(900), "from the prompt to the last step");
-        t.is_live = true;
-        assert_eq!(seg(&t).and_then(|s| s.duration_ms), None, "a live row shows no time");
     }
 
     #[test]

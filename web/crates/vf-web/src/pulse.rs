@@ -40,6 +40,8 @@ pub enum PulseState {
         elapsed_s: f32,
     },
     WaitingJob { target: String, elapsed_ms: u64 },
+    /// A branch summary run writes the summary of the abandoned turns.
+    Summarizing { elapsed_s: f32 },
     ApprovalOutOfView {
         command: String,
         approval_id: String,
@@ -51,9 +53,7 @@ pub enum PulseState {
     },
     TeamRunning {
         running_count: usize,
-        lanes_active: usize,
-        lanes_total: usize,
-        total_tok: u64,
+        member_count: usize,
         elapsed_s: u32,
     },
 }
@@ -80,6 +80,8 @@ pub struct TelemetryTracker {
     /// The run the figures belong to: session, branch and run id.
     pub run: Option<(String, String, i64)>,
     pub run_started_ms: Option<u64>,
+    /// How long the run had been going when this page first saw it.
+    pub prior_elapsed_ms: u64,
     pub first_token_ms: Option<u64>,
     pub last_sample_ms: Option<u64>,
     pub total_tokens: u64,
@@ -115,6 +117,22 @@ impl TelemetryTracker {
             ..Self::default()
         };
         true
+    }
+
+    /// Like `ensure_run`, for a run that started `prior_ms` before this page saw it.
+    pub fn ensure_run_with_prior(&mut self, run: (&str, &str, i64), now_ms: u64, prior_ms: u64) -> bool {
+        let fresh = self.ensure_run(run, now_ms);
+        if fresh {
+            self.prior_elapsed_ms = prior_ms;
+        }
+        fresh
+    }
+
+    /// The run's time so far, when the figures belong to `run`.
+    pub fn run_elapsed_ms(&self, run: (&str, &str, i64), now_ms: u64) -> Option<u64> {
+        let (s, b, id) = self.run.as_ref()?;
+        let t0 = self.run_started_ms.filter(|_| s == run.0 && b == run.1 && *id == run.2)?;
+        Some(self.prior_elapsed_ms.saturating_add(now_ms.saturating_sub(t0)))
     }
 
     /// Counts one stream delta frame. The engine sends about one token per frame, so the frame
@@ -161,6 +179,7 @@ impl TelemetryTracker {
         *self = Self {
             run: self.run.take(),
             run_started_ms: self.run_started_ms,
+            prior_elapsed_ms: self.prior_elapsed_ms,
             cached_percent: self.cached_percent,
             ..Self::default()
         };
@@ -498,39 +517,25 @@ pub fn render_pulse_bar(
                 HitHoverStyle::Neutral { radius: 6.0 },
             );
         }
+        PulseState::Summarizing { elapsed_s } => {
+            let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
+            row.left_spinner_box(scene, SPINNER_BOX, SPINNER_R, pal.accent, phase, None);
+            row.left_text(scene, measurer, "Summarizing", pal.fg1, 12.0, ui_tm.line_height, false, FontWeight::Medium, Some(PULSE_PH_GAP));
+            let el_s = format!("{elapsed_s:.1}s");
+            row.right_text(scene, measurer, &el_s, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, None);
+        }
         PulseState::TeamRunning {
             running_count,
-            lanes_active,
-            lanes_total,
-            total_tok,
+            member_count,
             elapsed_s,
         } => {
             let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
             row.left_spinner_box(scene, SPINNER_BOX, SPINNER_R, pal.accent, phase, None);
-            let title = format!("{running_count} running");
+            let title = format!("{running_count} of {member_count} running");
             row.left_text(scene, measurer, &title, pal.fg1, 12.0, ui_tm.line_height, false, FontWeight::Medium, Some(PULSE_PH_GAP));
-            let mins = elapsed_s / 60;
-            let secs = elapsed_s % 60;
-            let el_s = if mins > 0 {
-                format!("{mins}m {secs:02}s")
-            } else {
-                format!("{secs}s")
-            };
-            let lanes_val = format!("{lanes_active}/{lanes_total}");
-            let tok_val = crate::bridge::format_ctx_short(*total_tok);
-            let mut metrics = vec![(Some("lanes"), lanes_val.as_str())];
-            if *total_tok > 0 {
-                metrics.push((Some("tok"), tok_val.as_str()));
-            }
-            metrics.push((None, el_s.as_str()));
-            draw_right_metric_pairs(
-                scene,
-                pal,
-                measurer,
-                rx,
-                cy,
-                &metrics,
-            );
+            let (mins, secs) = (elapsed_s / 60, elapsed_s % 60);
+            let el_s = if mins > 0 { format!("{mins}m {secs:02}s") } else { format!("{secs}s") };
+            row.right_text(scene, measurer, &el_s, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, None);
         }
     }
 }

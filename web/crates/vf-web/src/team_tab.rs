@@ -276,7 +276,7 @@ pub(crate) fn render(
                         label(
                             scene,
                             Rect::new(prefix_x, y, width - 20.0, 18.0),
-                            &format!("+{} lines", lines.len() - 8),
+                            &format!("+{}", crate::tokens::counted(lines.len() - 8, "line")),
                             pal.fg3,
                             11.0,
                             true,

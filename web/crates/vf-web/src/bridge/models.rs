@@ -25,22 +25,10 @@ pub fn build_pulse_state(
         }
         let running = t.running_count();
         if running > 0 {
-            let total_tok: u64 = t
-                .snapshot
-                .members
-                .iter()
-                .filter_map(|m| m.context_used)
-                .sum();
-            let elapsed_s = t.snapshot.members.iter().filter(|member| t.member_is_running(member))
-                .filter_map(|member| member.activity.as_ref())
-                .map(|activity| wall_ms.saturating_sub(activity.started_ms.max(0) as u64) / 1000)
-                .max().unwrap_or(0) as u32;
             return PulseState::TeamRunning {
                 running_count: running,
-                lanes_active: running,
-                lanes_total: t.snapshot.members.iter().filter(|member| member.status != "exited").count().max(1),
-                total_tok,
-                elapsed_s,
+                member_count: t.snapshot.members.iter().filter(|member| member.status != "exited").count().max(1),
+                elapsed_s: t.earliest_run_start().map_or(0, |start| wall_ms.saturating_sub(start.max(0) as u64) / 1000) as u32,
             };
         }
         return PulseState::Idle;
@@ -78,7 +66,13 @@ pub fn build_pulse_state(
         };
     }
 
-    let elapsed_s = ((now_ms.saturating_sub(run.started_ms.max(0) as u64)) as f32 / 1000.0).max(0.1);
+    let elapsed_ms = state.session.as_ref()
+        .and_then(|s| telemetry.run_elapsed_ms((&s.uid, bid, run.run_id), now_ms))
+        .unwrap_or(0);
+    let elapsed_s = (elapsed_ms as f32 / 1000.0).max(0.1);
+    if state.run_is_summary(bid) {
+        return PulseState::Summarizing { elapsed_s };
+    }
     if let Some(prog) = run.progress.as_ref() {
         match prog.stage {
             vf_harness_proto::events::RunProgressStage::LoadingWeights => {

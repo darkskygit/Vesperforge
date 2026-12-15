@@ -101,11 +101,13 @@ pub struct TeamState {
     pub selected_patch_error: Option<String>,
     /// On-demand fetched member peek cache keyed by member `session_uid`.
     pub peek_cache: BTreeMap<String, Vec<crate::inspector::ChangedFileSummary>>,
+    /// The earliest step start seen for each member run, in server wall ms.
+    run_starts: BTreeMap<i64, i64>,
 }
 
 impl TeamState {
     pub fn new(snapshot: TeamSnapshot) -> Self {
-        Self {
+        let mut team = Self {
             question_focus: None,
             question_cursor: 0,
             question_choices: Default::default(),
@@ -127,8 +129,40 @@ impl TeamState {
             selected_patch_text: None,
             selected_patch_error: None,
             peek_cache: std::collections::BTreeMap::new(),
+            run_starts: BTreeMap::new(),
             snapshot,
+        };
+        team.note_run_starts();
+        team
+    }
+
+    /// Records the first step start of each active member run. A run outlives its steps, so
+    /// the team timer counts from the earliest of these.
+    pub fn note_run_starts(&mut self) {
+        let active: Vec<i64> = self.active_runs().map(|run| run.id).collect();
+        self.run_starts.retain(|id, _| active.contains(id));
+        for member in &self.snapshot.members {
+            if let (Some(run), Some(activity)) = (member.run.as_ref(), member.activity.as_ref())
+                && Self::is_timed_run(run)
+            {
+                let start = self.run_starts.entry(run.id).or_insert(activity.started_ms);
+                *start = (*start).min(activity.started_ms);
+            }
         }
+    }
+
+    /// When the longest active member run started, in server wall ms. A Lead that waits for its
+    /// members still runs, so the timer keeps counting through the wait.
+    pub fn earliest_run_start(&self) -> Option<i64> {
+        self.active_runs().filter_map(|run| self.run_starts.get(&run.id).copied()).min()
+    }
+
+    fn is_timed_run(run: &TeamMemberRun) -> bool {
+        run.id > 0 && matches!(run.status.as_str(), "running" | "parked" | "stopping")
+    }
+
+    fn active_runs(&self) -> impl Iterator<Item = &TeamMemberRun> {
+        self.snapshot.members.iter().filter(|m| m.status != "exited").filter_map(|m| m.run.as_ref()).filter(|run| Self::is_timed_run(run))
     }
 
     pub fn toggle_recipient(&mut self, target: &str) {
@@ -399,6 +433,7 @@ impl TeamState {
                     member.activity = pulse.subject.activity.clone();
                     member.diff_stats = pulse.subject.diff_stats;
                 }
+                self.note_run_starts();
                 return false;
             }
             TeamEvent::Journal(event) => event,

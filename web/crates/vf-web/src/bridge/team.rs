@@ -119,6 +119,11 @@ pub(crate) fn build_agent(
     } else if shape == MemberShape::Waiting {
         wait.and_then(|wait| wait.target.as_deref())
             .map_or_else(|| brief.to_owned(), |target| team.recipient_label(target))
+    } else if shape != MemberShape::Running
+        && let Some(post) = last_post(team, uid)
+    {
+        let line = post.lines().find(|line| !line.trim().is_empty()).unwrap_or("");
+        line.trim().trim_start_matches('#').trim().replace("**", "")
     } else {
         brief.to_owned()
     };
@@ -153,6 +158,18 @@ pub(crate) fn build_agent(
         patch_state: m.patch_state,
         selected: peeked_uid == Some(uid),
     })
+}
+
+/// The body of the newest message `uid` sent, to the team or to a person.
+fn last_post<'a>(team: &'a TeamState, uid: &str) -> Option<&'a str> {
+    let main = team.snapshot.main.iter().filter_map(|entry| match entry {
+        TeamFeedEntry::Post(post) => Some(post),
+        TeamFeedEntry::Run { .. } => None,
+    });
+    main.chain(&team.snapshot.activity)
+        .filter(|post| post.from.as_deref() == Some(uid) && !post.body.trim().is_empty())
+        .max_by_key(|post| (post.created_ms, post.message))
+        .map(|post| post.body.as_str())
 }
 
 /// Builds `MemberPeekData` for a team member, with the current activity and the on-demand workspace diff.
