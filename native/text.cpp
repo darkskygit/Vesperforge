@@ -317,16 +317,16 @@ int deepseek_dspark_batch_k() {
     return static_cast<int>(std::min<long>(val, 5));
 }
 
-// Optional DSpark prefix cutoff on the cumulative product of draft confidences (default 0.4).
+// Optional DSpark prefix cutoff on the cumulative product of draft confidences (default 0.15).
 float deepseek_dspark_conf_threshold() {
     const char* env = std::getenv("VESPERFORGE_DSV41_DSPARK_CONF");
     if (!env || !*env) {
-        return 0.4f;
+        return 0.15f;
     }
     char* end = nullptr;
     const float val = std::strtof(env, &end);
     if (!end || *end != '\0' || !std::isfinite(val)) {
-        return 0.4f;
+        return 0.15f;
     }
     return std::clamp(val, 0.0f, 1.0f);
 }
@@ -1358,7 +1358,8 @@ void deepseek_forward(Session& state, std::span<const uint32_t> ids, const int32
     std::vector<dsv41::Session*> sessions{&session};
     Array scores(0.0f);
     if (decoding) {
-        const bool maintain_dspark = !session.is_multimodal() && deepseek_dspark_enabled() && deepseek_dspark_k() > 0;
+        const bool maintain_dspark = !session.is_multimodal() && deepseek_dspark_enabled()
+            && (deepseek_dspark_k() > 0 || deepseek_dspark_batch_k() > 0);
         dsv41::forward_decode_batch(*state.model.deepseek, sessions, tokens,
                                    image_mask.empty() ? nullptr : &image_mask, &engram,
                                    plan, scores, maintain_dspark);
@@ -2882,7 +2883,7 @@ void decode_deepseek_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t
     Array scores(0.0f);
     const auto image_mask = deepseek_image_mask(model, tokens);
     const bool maintain_dspark = !any_multimodal && deepseek_dspark_enabled()
-        && (lanes.size() == 1 ? deepseek_dspark_k() > 0 : deepseek_dspark_batch_k() > 0);
+        && (deepseek_dspark_k() > 0 || deepseek_dspark_batch_k() > 0);
     dsv41::forward_decode_batch(*model.deepseek, sessions, tokens,
                                image_mask.empty() ? nullptr : &image_mask, &engram,
                                plan, scores, maintain_dspark);
@@ -7942,7 +7943,8 @@ extern "C" bool vf_dsv41_copy_ready(const void* session_handle) noexcept {
     }
     const bool copy_on = state.deepseek_copy.has_value() && vf::deepseek_copy_draft_k() > 0;
     const bool dspark_on = state.model.deepseek->config.has_dspark() &&
-                           vf::deepseek_dspark_enabled() && vf::deepseek_dspark_k() > 0 &&
+                           vf::deepseek_dspark_enabled() &&
+                           (vf::deepseek_dspark_k() > 0 || vf::deepseek_dspark_batch_k() > 0) &&
                            state.deepseek->dspark_warm();
     return copy_on || dspark_on;
 }
@@ -8071,7 +8073,8 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
             const auto engram = vf::deepseek_engram(state.model, {&lane, 1});
             auto image_mask = vf::deepseek_image_mask(state.model, ids);
             vf::Array scores(0.0f);
-            const bool maintain_dspark = !multimodal && vf::deepseek_dspark_enabled() && vf::deepseek_dspark_k() > 0;
+            const bool maintain_dspark = !multimodal && vf::deepseek_dspark_enabled()
+                && (vf::deepseek_dspark_k() > 0 || vf::deepseek_dspark_batch_k() > 0);
             vf::dsv41::forward_decode_batch(*state.model.deepseek, sessions, ids,
                                             image_mask.empty() ? nullptr : &image_mask, &engram,
                                             effective_plan, scores, maintain_dspark);
@@ -8099,7 +8102,8 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
         auto image_mask = vf::deepseek_image_mask(state.model, ids);
         const auto lane = vf::deepseek_lane(ds, ids);
         const auto engram = vf::deepseek_engram(state.model, {&lane, 1});
-        const bool maintain_dspark = vf::deepseek_dspark_enabled() && vf::deepseek_dspark_k() > 0;
+        const bool maintain_dspark = vf::deepseek_dspark_enabled()
+            && (vf::deepseek_dspark_k() > 0 || vf::deepseek_dspark_batch_k() > 0);
         auto result = vf::dsv41::forward_verify_step(
             *state.model.deepseek, ds, ids, image_mask.empty() ? nullptr : &image_mask,
             &engram, effective_plan, max_emit, state.stop_ids, nullptr, maintain_dspark);
@@ -8161,9 +8165,17 @@ extern "C" int vf_dsv41_copy_batch_step(const vf::CopyBatchLane* lanes, size_t c
         // Set VESPERFORGE_DSV41_COPY_BATCH=0 to compare with plain batched decode.
         const char* batch_env = std::getenv("VESPERFORGE_DSV41_COPY_BATCH");
         const bool enabled = !batch_env || std::strcmp(batch_env, "0") != 0;
-        std::array<std::array<uint32_t, 4>, MAX_COHORT_VERIFY_LANES> inputs{};
+        const int dspark_batch_k = vf::deepseek_dspark_batch_k();
+        const bool dspark_enabled = enabled && model.deepseek->config.has_dspark() &&
+                                    vf::deepseek_dspark_enabled() && dspark_batch_k > 0;
+        const int dspark_per_lane_row_cap = std::min(6, MAX_COHORT_VERIFY_ROWS / static_cast<int>(count));
+
+        std::array<std::array<uint32_t, 6>, MAX_COHORT_VERIFY_LANES> inputs{};
         std::array<int, MAX_COHORT_VERIFY_LANES> proposed{};
-        int extra_budget = MAX_COHORT_VERIFY_ROWS - static_cast<int>(count);
+        std::array<bool, MAX_COHORT_VERIFY_LANES> lane_dspark_available{};
+        std::array<bool, MAX_COHORT_VERIFY_LANES> used_dspark{};
+        bool any_multimodal = false;
+        int extra_budget = 6 - static_cast<int>(count);
         const int per_lane_limit = count == 2 ? 3 : 2;
         if (enabled) {
             // VESPERFORGE_DSV41_COPY_BATCH_NGRAM sets the verified prefix length from 3 to 16.
@@ -8174,29 +8186,84 @@ extern "C" int vf_dsv41_copy_batch_step(const vf::CopyBatchLane* lanes, size_t c
                 const long value = std::strtol(env, &end, 10);
                 if (*end == '\0' && value >= 3 && value <= 16) min_prefix = static_cast<size_t>(value);
             }
+            const int copy_k = vf::deepseek_copy_draft_k();
+            std::vector<size_t> propose_indices;
+            std::vector<vf::dsv41::DsparkProposeLane> propose_lanes;
+            if (dspark_enabled) {
+                propose_indices.reserve(count);
+                propose_lanes.reserve(count);
+            }
             for (size_t i = 0; i < count; ++i) {
                 const auto& lane = lanes[i];
                 const auto& state = *lane.session;
                 const auto& ds = *state.deepseek;
                 inputs[i][0] = lane.token;
+                const bool multimodal = ds.is_multimodal();
+                any_multimodal = any_multimodal || multimodal;
                 const int ring_slack = ds.swa_rings[0].ring_size() - ds.config.window_size;
-                const int draft_limit = ds.is_multimodal() ? 0 : std::min({extra_budget, lane.max_emit - 1,
-                    ds.context_limit - ds.cursor - 1, ring_slack - 1,
-                    state.copy_streak_active ? per_lane_limit : 1});
-                if (draft_limit > 0 && state.deepseek_copy) {
+                const int cap_left = ds.context_limit - ds.cursor;
+                lane_dspark_available[i] = dspark_enabled && !multimodal && ds.dspark_warm();
+
+                const int copy_limit = multimodal ? 0
+                    : dspark_enabled
+                        ? std::min({copy_k, dspark_per_lane_row_cap - 1, lane.max_emit - 1,
+                                    cap_left - 1, ring_slack - 1, 4})
+                        : std::min({extra_budget, lane.max_emit - 1, cap_left - 1, ring_slack - 1,
+                                    state.copy_streak_active ? per_lane_limit : 1});
+                if (copy_limit > 0 && state.deepseek_copy) {
                     proposed[i] = state.deepseek_copy->propose_unanchored(
-                        lane.token, draft_limit, std::span{inputs[i]}.subspan(1),
+                        lane.token, copy_limit, std::span{inputs[i]}.subspan(1, static_cast<size_t>(copy_limit)),
                         [&](uint32_t token) { return state.stops(token); }, min_prefix);
-                    // A rejected suffix must not grow a KV slab ahead of plain decode.
-                    for (const auto& pool : ds.global_pools) {
-                        if (proposed[i] == 0) break;
-                        const int ratio = pool.ratio();
-                        const int plain_rows = (ds.cursor + 1) / ratio;
-                        const int capacity = plain_rows > pool.capacity_rows()
-                            ? pool.next_capacity(plain_rows) : pool.capacity_rows();
-                        const int64_t last_end = (static_cast<int64_t>(capacity) + 1) * ratio - 1;
-                        proposed[i] = static_cast<int>(std::clamp<int64_t>(
-                            last_end - ds.cursor - 1, 0, proposed[i]));
+                    if (!dspark_enabled) {
+                        // A rejected suffix must not grow a KV slab ahead of plain decode.
+                        for (const auto& pool : ds.global_pools) {
+                            if (proposed[i] == 0) break;
+                            const int ratio = pool.ratio();
+                            const int plain_rows = (ds.cursor + 1) / ratio;
+                            const int capacity = plain_rows > pool.capacity_rows()
+                                ? pool.next_capacity(plain_rows) : pool.capacity_rows();
+                            const int64_t last_end = (static_cast<int64_t>(capacity) + 1) * ratio - 1;
+                            proposed[i] = static_cast<int>(std::clamp<int64_t>(
+                                last_end - ds.cursor - 1, 0, proposed[i]));
+                        }
+                    }
+                }
+                if (proposed[i] == 0 && lane_dspark_available[i]) {
+                    const int dspark_limit = std::min({
+                        dspark_batch_k,
+                        ds.config.dspark_block_size,
+                        dspark_per_lane_row_cap - 1,
+                        lane.max_emit - 1,
+                        cap_left - 1,
+                        ring_slack - 1,
+                        5,
+                    });
+                    if (dspark_limit > 0) {
+                        propose_indices.push_back(i);
+                        propose_lanes.push_back({&ds, lane.token, dspark_limit});
+                    }
+                }
+            }
+            if (!propose_lanes.empty()) {
+                const auto proposals = vf::dsv41::forward_dspark_propose_batch(
+                    *model.deepseek, propose_lanes, vf::deepseek_dspark_conf_threshold(), true);
+                for (size_t p = 0; p < propose_indices.size(); ++p) {
+                    const size_t i = propose_indices[p];
+                    const auto& state = *lanes[i].session;
+                    const int limit = propose_lanes[p].max_drafts;
+                    int draft_count = 0;
+                    for (uint32_t dt : proposals[p].draft_tokens) {
+                        if (state.stops(dt)) {
+                            break;
+                        }
+                        inputs[i][static_cast<size_t>(++draft_count)] = dt;
+                        if (draft_count >= limit) {
+                            break;
+                        }
+                    }
+                    if (draft_count > 0) {
+                        proposed[i] = draft_count;
+                        used_dspark[i] = true;
                     }
                 }
             }
@@ -8215,21 +8282,27 @@ extern "C" int vf_dsv41_copy_batch_step(const vf::CopyBatchLane* lanes, size_t c
             return;
         }
 
-        // Give every matched lane its first draft before distributing any further rows.
         static thread_local std::array<size_t, MAX_COHORT_VERIFY_LANES + 1> cursors{};
         const size_t first = cursors[count];
         std::array<int, MAX_COHORT_VERIFY_LANES> kept_drafts{};
-        for (int round = 0; round < per_lane_limit && extra_budget > 0; ++round) {
-            for (size_t j = 0; j < count && extra_budget > 0; ++j) {
-                const size_t i = (first + j) % count;
-                if (proposed[i] > round) {
-                    ++kept_drafts[i];
-                    --extra_budget;
+        if (dspark_enabled) {
+            for (size_t i = 0; i < count; ++i) {
+                kept_drafts[i] = proposed[i];
+            }
+        } else {
+            // Give every matched lane its first draft before distributing any further rows.
+            for (int round = 0; round < per_lane_limit && extra_budget > 0; ++round) {
+                for (size_t j = 0; j < count && extra_budget > 0; ++j) {
+                    const size_t i = (first + j) % count;
+                    if (proposed[i] > round) {
+                        ++kept_drafts[i];
+                        --extra_budget;
+                    }
                 }
             }
         }
 
-        std::array<std::array<int32_t, 4>, MAX_COHORT_VERIFY_LANES> ids{};
+        std::array<std::array<int32_t, 6>, MAX_COHORT_VERIFY_LANES> ids{};
         std::array<std::vector<uint8_t>, MAX_COHORT_VERIFY_LANES> masks;
         std::array<vf::DeepSeekEngramLane, MAX_COHORT_VERIFY_LANES> engram_lanes{};
         std::array<vf::dsv41::VerifyCohortLane, MAX_COHORT_VERIFY_LANES> verify_lanes{};
@@ -8247,24 +8320,38 @@ extern "C" int vf_dsv41_copy_batch_step(const vf::CopyBatchLane* lanes, size_t c
         }
 
         const auto engram = vf::deepseek_engram(model, {engram_lanes.data(), count});
+        const bool maintain_dspark = !any_multimodal && vf::deepseek_dspark_enabled()
+            && (vf::deepseek_dspark_k() > 0 || dspark_batch_k > 0);
         const auto steps = vf::dsv41::forward_verify_cohort(
-            *model.deepseek, {verify_lanes.data(), count}, &engram, effective_plan);
+            *model.deepseek, {verify_lanes.data(), count}, &engram, effective_plan, nullptr, maintain_dspark);
         std::copy_n(steps.begin(), count, out);
         if (std::any_of(steps.begin(), steps.begin() + count, [](const auto& step) { return step.nonfinite; })) {
             return;
         }
-        cursors[count] = (first + 1) % count;
+        if (!dspark_enabled) {
+            cursors[count] = (first + 1) % count;
+        }
         for (size_t i = 0; i < count; ++i) {
             auto& state = *lanes[i].session;
             const auto& step = steps[i];
             if (state.deepseek_copy && !state.deepseek->is_multimodal()) state.deepseek_copy->append({inputs[i].data(), step.count});
-            state.copy_streak_active = step.drafted > 0 && step.count == step.drafted + 1;
-            auto& stats = state.deepseek_copy_stats;
-            ++stats.steps;
-            stats.draft_steps += step.drafted > 0;
-            stats.draft_tokens += step.drafted;
-            stats.accepted += step.accepted;
-            stats.committed += step.count;
+            state.copy_streak_active = !used_dspark[i] && step.drafted > 0 && step.count == step.drafted + 1;
+            if (used_dspark[i]) {
+                ++state.deepseek_dspark_stats.steps;
+                state.deepseek_dspark_stats.draft_tokens += step.drafted;
+                state.deepseek_dspark_stats.accepted += step.accepted;
+                state.deepseek_dspark_stats.committed += step.count;
+            } else {
+                auto& stats = state.deepseek_copy_stats;
+                ++stats.steps;
+                stats.draft_steps += step.drafted > 0;
+                stats.draft_tokens += step.drafted;
+                stats.accepted += step.accepted;
+                stats.committed += step.count;
+                if (step.drafted > 0 && lane_dspark_available[i]) {
+                    ++state.deepseek_dspark_stats.copy_short_circuits;
+                }
+            }
         }
     });
 }

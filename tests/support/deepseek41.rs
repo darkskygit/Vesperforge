@@ -114,6 +114,19 @@ impl Fixture {
 
         let mut draft = Shard::default();
         let base = "language_model.mtp.0";
+        for stage in ["attn", "ffn"] {
+            draft.bf16(&format!("{base}.{stage}_norm.weight"), &[64], |_| 0x3f80);
+            draft.bf16(&format!("{base}.hc_{stage}_fn"), &[24, 256], |i| {
+                0x3a00 + (i % 33) as u16
+            });
+            draft.bf16(&format!("{base}.hc_{stage}_base"), &[24], |i| {
+                0x3c00 + i as u16
+            });
+            draft.bf16(&format!("{base}.hc_{stage}_scale"), &[3], |_| 0x3d80);
+        }
+        draft.bf16(&format!("{base}.attn.attn_sink"), &[8], |_| 0x3d00);
+        draft.bf16(&format!("{base}.attn.q_norm.weight"), &[64], |_| 0x3f80);
+        draft.bf16(&format!("{base}.attn.kv_norm.weight"), &[64], |_| 0x3f80);
         for (name, shape) in [
             ("main_proj.weight", &[64, 128][..]),
             ("main_norm.weight", &[64]),
@@ -126,10 +139,24 @@ impl Fixture {
             ("markov_head.embed.weight", &[256, 16]),
             ("markov_head.head.weight", &[256, 16]),
         ] {
-            draft.bf16(&format!("{base}.{name}"), shape, |_| 0x3f80);
+            draft.bf16(&format!("{base}.{name}"), shape, |i| {
+                if name.ends_with("norm.weight") {
+                    0x3f80
+                } else {
+                    0x3c00 + (i % 29) as u16
+                }
+            });
         }
+        draft.bf16(&format!("{base}.ffn.gate.weight"), &[8, 64], |i| {
+            0x3a00 + (i % 143) as u16
+        });
+        draft.bf16(&format!("{base}.ffn.gate.bias"), &[8], |i| {
+            0x3b00 + 19 * i as u16
+        });
+        draft.bf16(&format!("{base}.ffn.gate.bias_vl"), &[8], |_| 0);
         for name in ["w1", "w3", "w2"] {
             draft.expert(&format!("{base}.ffn.experts.{name}"), 2);
+            draft.mxfp8(&format!("{base}.ffn.shared_experts.{name}"), 64, 64);
         }
         if legacy {
             draft.header.get_mut(&format!("{base}.main_proj.weight")).unwrap()["dtype"] = json!("LEGACY");

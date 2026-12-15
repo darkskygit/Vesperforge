@@ -799,6 +799,11 @@ fn dspark_multishard_fingerprint_and_live_admission_degradation() {
 
 #[test]
 fn dspark_policy_selects_the_same_weights_for_estimation_and_loading() {
+    if let Some(root) = std::env::var_os("VF_TEST_DSPARK_BATCH_K3_ROOT") {
+        let cli_w4 = TextModel::load_batch_streams_with(Path::new(&root), 4, |_| Ok(())).unwrap();
+        assert!(cli_w4.session(1024).unwrap().deepseek_dspark_stats().dspark_loaded);
+        return;
+    }
     let (fixture, _) = Fixture::new();
     fixture.add_dspark(false);
     let full = DeepSeek41Manifest::inspect(&fixture.0, true).unwrap();
@@ -824,12 +829,111 @@ fn dspark_policy_selects_the_same_weights_for_estimation_and_loading() {
         assert_eq!(model.resident_weight_bytes() - plain.resident_weight_bytes(), estimate - trunk_bytes);
     }
 
-    // Fixed-width batch loading drops unused DSpark weights at W > 1 when batch_k == 0.
+    // Fixed-width batch loading drops unused DSpark weights at W > 1 when batch_k == 0 (default),
+    // and admits DSpark weights at W > 1 when VESPERFORGE_DSV41_DSPARK_BATCH_K=3.
     let cli_w1 = TextModel::load_batch_streams_with(&fixture.0, 1, |_| Ok(())).unwrap();
     assert!(cli_w1.session(1024).unwrap().deepseek_dspark_stats().dspark_loaded);
     let cli_w4 = TextModel::load_batch_streams_with(&fixture.0, 4, |_| Ok(())).unwrap();
     assert!(!cli_w4.session(1024).unwrap().deepseek_dspark_stats().dspark_loaded);
     assert_eq!(cli_w4.resident_weight_bytes(), plain.resident_weight_bytes());
+    let k3_out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "dspark_policy_selects_the_same_weights_for_estimation_and_loading"])
+        .env("VF_TEST_DSPARK_BATCH_K3_ROOT", &fixture.0)
+        .env("VESPERFORGE_DSV41_DSPARK_BATCH_K", "3")
+        .output()
+        .unwrap();
+    assert!(
+        k3_out.status.success(),
+        "batch_k=3: {}{}",
+        String::from_utf8_lossy(&k3_out.stdout),
+        String::from_utf8_lossy(&k3_out.stderr)
+    );
+}
+
+#[test]
+fn dspark_batch_step_w4_matches_serial_and_mixes_copy_short_circuit() {
+    if std::env::var_os("VF_TEST_RUN_DSPARK_BATCH_W4").is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "dspark_batch_step_w4_matches_serial_and_mixes_copy_short_circuit"])
+            .env("VF_TEST_RUN_DSPARK_BATCH_W4", "1")
+            .env("VESPERFORGE_DSV41_DSPARK_BATCH_K", "3")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "batch_k=3 w4: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let (fixture, _) = Fixture::new();
+    fixture.add_dspark(false);
+    let model = TextModel::load_batch_streams_with(&fixture.0, 4, |_| Ok(())).unwrap();
+
+    // Lane 0 repeats a 16-token prefix so anchor 47 triggers the n-gram copy short-circuit,
+    // while lanes 1..3 have non-repeating prompts and must use batched neural DSpark.
+    let copy_prompt: Vec<u32> = (32..=47).chain([64, 65, 66, 67]).chain(32..47).collect();
+    let dspark_prompts: [Vec<u32>; 3] = [
+        (3..25).collect(),
+        (10..34).collect(),
+        (20..42).collect(),
+    ];
+    let prompts: [&[u32]; 4] = [
+        &copy_prompt,
+        &dspark_prompts[0],
+        &dspark_prompts[1],
+        &dspark_prompts[2],
+    ];
+    let make_lane = |prompt: &[u32]| {
+        let mut lane = model.session(128).unwrap();
+        lane.set_precision_mode(PrecisionMode::Exact);
+        lane.prefill(prompt).unwrap();
+        lane
+    };
+    let mut batch: Vec<_> = prompts.iter().map(|p| make_lane(p)).collect();
+    let mut serial: Vec<_> = prompts.iter().map(|p| make_lane(p)).collect();
+
+    // First step: lane 0 hits copy short-circuit, lanes 1..2 use DSpark, lane 3 has max_emit=1 (0 drafts).
+    let anchors = [47u32, 26u32, 35u32, 43u32];
+    let budgets = [4usize, 4, 4, 1];
+    let mut lanes: Vec<_> = batch
+        .iter_mut()
+        .enumerate()
+        .map(|(i, s)| (s, anchors[i], budgets[i]))
+        .collect();
+    let steps = model.decode_copy_batch(&mut lanes).unwrap();
+    assert_eq!(steps[3].committed().len(), 1);
+    assert_eq!(batch[3].deepseek_dspark_stats().draft_tokens, 0);
+
+    for (i, ((session, step), reference)) in batch.iter_mut().zip(steps).zip(&mut serial).enumerate() {
+        let mut token = anchors[i];
+        for &expected in step.committed() {
+            token = reference.decode(token).unwrap().token_id;
+            assert_eq!(token, expected, "lane {i} token mismatch");
+        }
+        assert_eq!(session.consumed(), reference.consumed());
+    }
+
+    assert!(batch[0].deepseek_dspark_stats().copy_short_circuits >= 1);
+    assert!(batch[1].deepseek_dspark_stats().steps >= 1 || batch[2].deepseek_dspark_stats().steps >= 1);
+
+    // Follow-up step across all 4 lanes confirms post-rollback KV/SWA/Indexer/Engram/DSpark state is clean.
+    let next_anchors = [80u32, 81, 82, 83];
+    let mut lanes2: Vec<_> = batch
+        .iter_mut()
+        .enumerate()
+        .map(|(i, s)| (s, next_anchors[i], 4usize))
+        .collect();
+    let steps2 = model.decode_copy_batch(&mut lanes2).unwrap();
+    for (i, ((session, step), reference)) in batch.iter_mut().zip(steps2).zip(&mut serial).enumerate() {
+        let mut token = next_anchors[i];
+        for &expected in step.committed() {
+            token = reference.decode(token).unwrap().token_id;
+            assert_eq!(token, expected, "lane {i} follow-up token mismatch");
+        }
+        assert_eq!(session.consumed(), reference.consumed());
+    }
 }
 
 #[test]

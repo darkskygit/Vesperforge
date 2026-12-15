@@ -124,27 +124,41 @@ inline void inject_dspark_context_kv(const Weights& weights,
     }
 }
 
-// Batched single-token context KV injection across W >= 1 decode lanes:
-// runs main_proj + main_norm and each stage's wkv + kv_norm once over [W, dim],
-// then applies per-lane RoPE at start_positions[i] and FP8 round-trip before writing.
-inline void inject_dspark_context_kv_batch(const Weights& weights,
-                                           const std::string& prefix,
-                                           const Config& cfg,
-                                           std::vector<Session*>& sessions,
-                                           const std::vector<Array>& taps,
-                                           const std::vector<int>& start_positions,
-                                           bool exact_lanes) {
+// Batched multi-lane context KV injection across W >= 1 sessions with arbitrary
+// per-lane row counts: runs main_proj + main_norm and each stage's wkv + kv_norm
+// once over [sum(lane_lengths), dim], then applies per-lane RoPE and FP8 round-trip.
+inline void inject_dspark_context_kv_cohort(const Weights& weights,
+                                            const std::string& prefix,
+                                            const Config& cfg,
+                                            std::vector<Session*>& sessions,
+                                            const std::vector<Array>& taps,
+                                            const std::vector<int>& start_positions,
+                                            const std::vector<int>& lane_lengths,
+                                            bool exact_lanes) {
     const int w = static_cast<int>(sessions.size());
     if (!cfg.has_dspark() || taps.empty() || w <= 0) {
         return;
     }
     if (w == 1) {
+        if (lane_lengths.empty() || lane_lengths[0] <= 0) {
+            return;
+        }
         inject_dspark_context_kv(weights, prefix, cfg, *sessions[0], taps,
                                  start_positions[0], exact_lanes);
         return;
     }
     if (taps.size() != cfg.dspark_target_layer_ids.size()) {
         throw std::invalid_argument("DSpark tap count does not match target_layer_ids");
+    }
+    if (static_cast<int>(start_positions.size()) != w || static_cast<int>(lane_lengths.size()) != w) {
+        throw std::invalid_argument("DSpark cohort injection metadata size mismatch");
+    }
+    int total_rows = 0;
+    for (int len : lane_lengths) {
+        if (len > 0) total_rows += len;
+    }
+    if (total_rows <= 0) {
+        return;
     }
     Array captured = (taps.size() == 1) ? taps[0] : mx::concatenate(taps, -1);
 
@@ -157,15 +171,37 @@ inline void inject_dspark_context_kv_batch(const Weights& weights,
         const std::string ap = dspark_key(prefix, "mtp." + std::to_string(s) + ".attn");
         auto kv_all = rms_norm(decode_linear(weights, main_x, ap + ".wkv", exact_lanes),
                                weights.get(ap + ".kv_norm.weight"), cfg.norm_eps);
+        int offset = 0;
         for (int i = 0; i < w; ++i) {
-            auto kv_i = mx::slice(kv_all, {i, 0}, {i + 1, cfg.head_dim});
+            const int len = lane_lengths[static_cast<size_t>(i)];
+            if (len <= 0) {
+                continue;
+            }
+            const int keep = std::min(len, cfg.dspark_ring_size);
+            const int src_base = offset + (len - keep);
+            const int pos_base = start_positions[static_cast<size_t>(i)] + (len - keep);
+            auto kv_i = mx::slice(kv_all, {src_base, 0}, {src_base + keep, cfg.head_dim});
             kv_i = rope::apply_partial_traditional_gpu(
-                kv_i, inv_freqs, start_positions[static_cast<size_t>(i)], 1, cfg.rope_head_dim, false);
+                kv_i, inv_freqs, pos_base, 1, cfg.rope_head_dim, false);
             kv_i = quant::act_quant_bf16_gpu(kv_i, cfg.swa_main_group_size);
             sessions[static_cast<size_t>(i)]->dspark_rings[static_cast<size_t>(s)].write_rows_gpu(
-                start_positions[static_cast<size_t>(i)], kv_i);
+                pos_base, kv_i);
+            offset += len;
         }
     }
+}
+
+// Batched single-token context KV injection across W >= 1 decode lanes.
+inline void inject_dspark_context_kv_batch(const Weights& weights,
+                                           const std::string& prefix,
+                                           const Config& cfg,
+                                           std::vector<Session*>& sessions,
+                                           const std::vector<Array>& taps,
+                                           const std::vector<int>& start_positions,
+                                           bool exact_lanes) {
+    std::vector<int> ones(sessions.size(), 1);
+    inject_dspark_context_kv_cohort(weights, prefix, cfg, sessions, taps,
+                                    start_positions, ones, exact_lanes);
 }
 
 // Dense attention over [kv_hist, kv_blk] with FP32 online softmax and attn_sink.
@@ -280,8 +316,7 @@ inline DsparkProposal propose_dspark_block(const Weights& weights,
                                         cfg.head_dim, causal_block_for_test);
         o = rope::apply_partial_traditional_gpu(o, inv_freqs, block_start_pos, 1, cfg.rope_head_dim, true);
 
-        const bool woa_exact = exact_lanes && !weights.has(ap + ".wo_a.scales");
-        auto attn_out = attention_output_proj_cohort(o, weights, ap, stage_cfg, woa_exact, std::nullopt);
+        auto attn_out = attention_output_proj_cohort(o, weights, ap, stage_cfg, exact_lanes, std::nullopt);
         h = hc_post(attn_out, h, attn_mix.post, attn_mix.comb);
 
         auto [h_next, pre_next] = block_ffn_cohort(h, attn_mix.pre, lane_lengths, lane_image_masks,
@@ -409,6 +444,291 @@ inline DsparkProposal propose_dspark_block(const Weights& weights,
     }
 
     return proposal;
+}
+
+struct DsparkProposeLane {
+    const Session* session = nullptr;
+    uint32_t anchor_token = 0;
+    int max_drafts = 0;
+};
+
+// Run the 3-stage DSpark drafter across a cohort of lanes in one weight pass
+// without mutating any session.dspark_rings. Keeps 0-ULP parity with independent
+// propose_dspark_block calls when exact_lanes is true.
+inline std::vector<DsparkProposal> propose_dspark_block_batch(
+    const Weights& weights,
+    const std::string& prefix,
+    const Config& cfg,
+    std::span<const DsparkProposeLane> lanes,
+    float confidence_threshold = 0.0f,
+    bool exact_lanes = true,
+    bool causal_block_for_test = false,
+    bool always_eval_confidence = false) {
+    std::vector<DsparkProposal> proposals(lanes.size());
+    if (!cfg.has_dspark() || lanes.empty()) {
+        return proposals;
+    }
+
+    std::vector<size_t> active_indices;
+    std::vector<int> lane_lengths;
+    std::vector<int> offsets;
+    active_indices.reserve(lanes.size());
+    lane_lengths.reserve(lanes.size());
+    offsets.reserve(lanes.size());
+
+    int total_rows = 0;
+    int max_block = 0;
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        const auto& lane = lanes[i];
+        if (!lane.session || !lane.session->dspark_warm() || lane.max_drafts <= 0) {
+            continue;
+        }
+        const int block_len = std::min(cfg.dspark_block_size, lane.max_drafts);
+        if (block_len <= 0) {
+            continue;
+        }
+        active_indices.push_back(i);
+        lane_lengths.push_back(block_len);
+        offsets.push_back(total_rows);
+        proposals[i].raw_block_size = block_len;
+        total_rows += block_len;
+        max_block = std::max(max_block, block_len);
+    }
+
+    if (active_indices.empty()) {
+        return proposals;
+    }
+    if (active_indices.size() == 1) {
+        const size_t idx = active_indices[0];
+        const auto& lane = lanes[idx];
+        proposals[idx] = propose_dspark_block(weights, prefix, cfg, *lane.session,
+                                              lane.anchor_token, lane.max_drafts,
+                                              confidence_threshold, exact_lanes,
+                                              causal_block_for_test, always_eval_confidence);
+        return proposals;
+    }
+
+    const int p_count = static_cast<int>(active_indices.size());
+    std::vector<int32_t> block_ids(static_cast<size_t>(total_rows), cfg.dspark_noise_token_id);
+    for (int p = 0; p < p_count; ++p) {
+        block_ids[static_cast<size_t>(offsets[static_cast<size_t>(p)])] =
+            static_cast<int32_t>(lanes[active_indices[static_cast<size_t>(p)]].anchor_token);
+    }
+    Array tok_arr(block_ids.data(), {total_rows}, mx::int32);
+
+    auto emb = weights.embedding(tok_arr, dspark_key(prefix, "embed"));
+    if (emb.dtype() != mx::bfloat16) {
+        emb = mx::astype(emb, mx::bfloat16);
+    }
+    Array h = mx::broadcast_to(mx::expand_dims(emb, 1), {total_rows, cfg.hc_mult, cfg.hidden_size});
+    Array pre_mix = make_identity_pre_mix(total_rows, cfg.hc_mult);
+
+    const Config stage_cfg = cfg.dspark_stage_config();
+    const Array inv_freqs = dspark_inv_freqs_gpu(cfg);
+    const std::vector<const std::vector<uint8_t>*> lane_image_masks(static_cast<size_t>(p_count), nullptr);
+
+    for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+        const std::string lp = dspark_key(prefix, "mtp." + std::to_string(s));
+        const std::string ap = lp + ".attn";
+
+        auto attn_mix = hc_mixes(h, weights.get(lp + ".hc_attn_fn"),
+                                 weights.get(lp + ".hc_attn_scale"),
+                                 weights.get(lp + ".hc_attn_base"), stage_cfg, exact_lanes);
+        auto x_attn = rms_norm(hc_pre(h, pre_mix),
+                               weights.get(lp + ".attn_norm.weight"), cfg.norm_eps);
+
+        auto qr = rms_norm(decode_linear(weights, x_attn, ap + ".wq_a", exact_lanes),
+                           weights.get(ap + ".q_norm.weight"), cfg.norm_eps);
+        auto q_all = mx::reshape(decode_linear(weights, qr, ap + ".wq_b", exact_lanes),
+                                 {total_rows, cfg.num_heads, cfg.head_dim});
+        auto kv_all = rms_norm(decode_linear(weights, x_attn, ap + ".wkv", exact_lanes),
+                               weights.get(ap + ".kv_norm.weight"), cfg.norm_eps);
+
+        const Array& attn_sink = weights.get(ap + ".attn_sink");
+        std::vector<Array> o_parts;
+        o_parts.reserve(static_cast<size_t>(p_count));
+        for (int p = 0; p < p_count; ++p) {
+            const int off = offsets[static_cast<size_t>(p)];
+            const int len = lane_lengths[static_cast<size_t>(p)];
+            const Session& sess = *lanes[active_indices[static_cast<size_t>(p)]].session;
+            const int start_pos = sess.cursor;
+
+            auto q_p = mx::slice(q_all, {off, 0, 0}, {off + len, cfg.num_heads, cfg.head_dim});
+            q_p = rope::apply_partial_traditional_gpu(q_p, inv_freqs, start_pos, 1, cfg.rope_head_dim, false);
+
+            auto kv_p = mx::slice(kv_all, {off, 0}, {off + len, cfg.head_dim});
+            kv_p = rope::apply_partial_traditional_gpu(kv_p, inv_freqs, start_pos, 1, cfg.rope_head_dim, false);
+            kv_p = quant::act_quant_bf16_gpu(kv_p, cfg.swa_main_group_size);
+
+            auto kv_hist = sess.dspark_rings[static_cast<size_t>(s)].read_window_gpu(start_pos);
+            auto o_p = dspark_block_attention(q_p, kv_hist, kv_p, attn_sink,
+                                              cfg.head_dim, causal_block_for_test);
+            o_p = rope::apply_partial_traditional_gpu(o_p, inv_freqs, start_pos, 1, cfg.rope_head_dim, true);
+            o_parts.push_back(std::move(o_p));
+        }
+        Array o_all = mx::concatenate(std::move(o_parts), 0);
+
+        auto attn_out = attention_output_proj_cohort(o_all, weights, ap, stage_cfg, exact_lanes, std::nullopt);
+        h = hc_post(attn_out, h, attn_mix.post, attn_mix.comb);
+
+        auto [h_next, pre_next] = block_ffn_cohort(h, attn_mix.pre, lane_lengths, lane_image_masks,
+                                                   weights, lp, stage_cfg, exact_lanes);
+        h = std::move(h_next);
+        pre_mix = std::move(pre_next);
+    }
+
+    const std::string last_p = dspark_key(prefix, "mtp." + std::to_string(cfg.dspark_num_stages - 1));
+    Array hidden_before_norm = hc_pre(h, pre_mix);
+    Array normed = rms_norm(hidden_before_norm, weights.get(last_p + ".norm.weight"), cfg.norm_eps);
+    Array base_logits = decode_linear(weights, normed, dspark_key(prefix, "head"), exact_lanes);
+    if (base_logits.dtype() != mx::float32) {
+        base_logits = mx::astype(base_logits, mx::float32);
+    }
+
+    const std::string markov_embed_key = last_p + ".markov_head.embed";
+    const std::string markov_head_key = last_p + ".markov_head.head";
+    const bool has_markov = weights.has(markov_embed_key + ".weight") &&
+                            weights.has(markov_head_key + ".weight");
+    const std::string conf_prefix = last_p + ".confidence_head.proj";
+    const std::string conf_key = conf_prefix + ".weight";
+    const bool eval_confidence = (confidence_threshold > 0.0f || always_eval_confidence)
+                                 && has_markov && weights.has(conf_key);
+
+    if (has_markov) {
+        std::vector<int32_t> prev_init(static_cast<size_t>(p_count));
+        for (int p = 0; p < p_count; ++p) {
+            prev_init[static_cast<size_t>(p)] =
+                static_cast<int32_t>(lanes[active_indices[static_cast<size_t>(p)]].anchor_token);
+        }
+        Array prev_tok_gpu(prev_init.data(), {p_count}, mx::int32);
+        std::vector<Array> step_readouts;
+        step_readouts.reserve(static_cast<size_t>(max_block));
+        std::vector<Array> step_latents;
+        if (eval_confidence) {
+            step_latents.reserve(static_cast<size_t>(max_block));
+        }
+
+        for (int step = 0; step < max_block; ++step) {
+            auto latent = weights.embedding(prev_tok_gpu, markov_embed_key);
+            if (latent.dtype() != mx::bfloat16) {
+                latent = mx::astype(latent, mx::bfloat16);
+            }
+            if (eval_confidence) {
+                step_latents.push_back(latent);
+            }
+            auto bias = decode_linear(weights, latent, markov_head_key, exact_lanes);
+            if (bias.dtype() != mx::float32) {
+                bias = mx::astype(bias, mx::float32);
+            }
+            std::vector<int32_t> row_idxs(static_cast<size_t>(p_count));
+            for (int p = 0; p < p_count; ++p) {
+                const int len = lane_lengths[static_cast<size_t>(p)];
+                row_idxs[static_cast<size_t>(p)] =
+                    offsets[static_cast<size_t>(p)] + std::min(step, len - 1);
+            }
+            auto row_base = mx::take(base_logits, Array(row_idxs.data(), {p_count}, mx::int32), 0);
+            auto step_logits = mx::add(row_base, bias);
+            auto readout = vf::verify_readout(step_logits);
+            step_readouts.push_back(readout);
+            if (step + 1 < max_block) {
+                auto ok = mx::greater(mx::slice(readout, {0, 0}, {p_count, 1}), Array(0u, mx::uint32));
+                auto raw_next = mx::astype(mx::slice(readout, {0, 1}, {p_count, 2}), mx::int32);
+                prev_tok_gpu = mx::reshape(mx::where(ok, raw_next, Array(0, mx::int32)), {p_count});
+            }
+        }
+        Array all_readouts = (step_readouts.size() == 1)
+            ? step_readouts[0]
+            : mx::concatenate(std::move(step_readouts), 0);
+
+        Array conf_logits(0.0f);
+        if (eval_confidence) {
+            Array stacked_latents = (step_latents.size() == 1)
+                ? step_latents[0]
+                : mx::concatenate(std::move(step_latents), 0);
+            std::vector<int32_t> gather_idxs;
+            gather_idxs.reserve(static_cast<size_t>(total_rows));
+            for (int p = 0; p < p_count; ++p) {
+                const int len = lane_lengths[static_cast<size_t>(p)];
+                for (int step = 0; step < len; ++step) {
+                    gather_idxs.push_back(step * p_count + p);
+                }
+            }
+            Array markov_latents = mx::take(
+                stacked_latents, Array(gather_idxs.data(), {total_rows}, mx::int32), 0);
+            if (markov_latents.dtype() != hidden_before_norm.dtype()) {
+                markov_latents = mx::astype(markov_latents, hidden_before_norm.dtype());
+            }
+            if (weights.has(conf_prefix + ".scales")) {
+                auto features = mx::concatenate({hidden_before_norm, markov_latents}, -1);
+                if (features.dtype() != mx::bfloat16) {
+                    features = mx::astype(features, mx::bfloat16);
+                }
+                conf_logits = decode_linear(weights, features, conf_prefix, exact_lanes);
+                if (conf_logits.dtype() != mx::float32) {
+                    conf_logits = mx::astype(conf_logits, mx::float32);
+                }
+                conf_logits = mx::squeeze(conf_logits, -1);
+            } else {
+                auto features = mx::astype(mx::concatenate({hidden_before_norm, markov_latents}, -1), mx::float32);
+                const auto& conf_w = weights.get(conf_key);
+                auto conf_w_f32 = conf_w.dtype() == mx::float32 ? conf_w : mx::astype(conf_w, mx::float32);
+                conf_logits = mx::squeeze(mx::matmul(features, mx::transpose(conf_w_f32)), -1);
+            }
+            mx::eval({all_readouts, conf_logits});
+        } else {
+            mx::eval(all_readouts);
+        }
+
+        const uint32_t* selected = all_readouts.data<uint32_t>();
+        const float* logits_ptr = eval_confidence ? conf_logits.data<float>() : nullptr;
+        for (int p = 0; p < p_count; ++p) {
+            auto& proposal = proposals[active_indices[static_cast<size_t>(p)]];
+            const int len = lane_lengths[static_cast<size_t>(p)];
+            const int off = offsets[static_cast<size_t>(p)];
+            proposal.draft_tokens.reserve(static_cast<size_t>(len));
+            bool ok_lane = true;
+            for (int step = 0; step < len; ++step) {
+                const int idx = step * p_count + p;
+                if (!selected[2 * idx]) {
+                    proposal.draft_tokens.clear();
+                    ok_lane = false;
+                    break;
+                }
+                proposal.draft_tokens.push_back(selected[2 * idx + 1]);
+            }
+            if (ok_lane && eval_confidence && !proposal.draft_tokens.empty()) {
+                proposal.confidence_logits.resize(static_cast<size_t>(len));
+                proposal.confidence_probs.resize(static_cast<size_t>(len));
+                for (int step = 0; step < len; ++step) {
+                    const float logit = logits_ptr[off + step];
+                    proposal.confidence_logits[static_cast<size_t>(step)] = logit;
+                    proposal.confidence_probs[static_cast<size_t>(step)] = 1.0f / (1.0f + std::exp(-logit));
+                }
+                proposal.draft_tokens.resize(
+                    static_cast<size_t>(dspark_confident_drafts(proposal.confidence_probs, confidence_threshold)));
+            }
+        }
+    } else {
+        auto readout = vf::verify_readout(base_logits);
+        mx::eval(readout);
+        const uint32_t* selected = readout.data<uint32_t>();
+        for (int p = 0; p < p_count; ++p) {
+            auto& proposal = proposals[active_indices[static_cast<size_t>(p)]];
+            const int len = lane_lengths[static_cast<size_t>(p)];
+            const int off = offsets[static_cast<size_t>(p)];
+            proposal.draft_tokens.reserve(static_cast<size_t>(len));
+            for (int step = 0; step < len; ++step) {
+                const int idx = off + step;
+                if (!selected[2 * idx]) {
+                    proposal.draft_tokens.clear();
+                    break;
+                }
+                proposal.draft_tokens.push_back(selected[2 * idx + 1]);
+            }
+        }
+    }
+
+    return proposals;
 }
 
 }  // namespace vf::dsv41

@@ -671,7 +671,7 @@ void test_end_to_end_dspark_loop_zero_ulp() {
     uint32_t spec_cur = 0;
     std::vector<uint32_t> spec_out = spec_loop(spec_sess, 0.0f, spec_cur);
     require(spec_out == ref_out, "end-to-end DSpark speculative sequence diverged from 1-by-1 decode");
-    for (float threshold : {0.4f, 0.75f}) {
+    for (float threshold : {0.15f, 0.4f, 0.75f}) {
         Session gated_sess(cfg);
         std::vector<Session*> gated_v{&gated_sess};
         std::vector<Array> gated_pref;
@@ -766,6 +766,442 @@ void test_end_to_end_dspark_loop_zero_ulp() {
     require(!skip0.dspark_warm(), "resume_after_skip_stays_cold_until_full_window");
 }
 
+void test_batched_dspark_propose_zero_ulp() {
+    std::printf("[9/10] Batched propose_dspark_block_batch (W=2 and W=4, ragged + 0-draft + 0.15 cutoff) 0-ULP parity...\n");
+    Config cfg = make_dspark_mini_config({1, 2, 3});
+    Model model = build_mini_dspark_model(cfg, 901u);
+
+    const std::vector<std::vector<int32_t>> prompts = {
+        {3, 7, 11, 15, 19, 23, 27, 31},
+        {4, 9, 14, 19, 24, 29, 34, 39, 44, 49},
+        {5, 11, 17, 23, 29, 35},
+        {6, 13, 20, 27, 34, 41, 48, 55, 62, 69, 76, 83},
+    };
+    std::vector<Session> sessions;
+    sessions.reserve(4);
+    for (int i = 0; i < 4; ++i) {
+        sessions.emplace_back(cfg);
+        std::vector<Session*> sv{&sessions.back()};
+        std::vector<Array> out;
+        forward_prefill_cohort(model, sv, {{.tokens = prompts[static_cast<size_t>(i)], .flush_cone = true, .emit_logits = true}},
+                               nullptr, vf::precision::exact, false, out);
+    }
+
+    const std::array<uint32_t, 4> anchors{12u, 37u, 64u, 91u};
+    const std::array<int, 4> ragged_limits{3, 0, 2, 3};
+
+    for (float threshold : {0.0f, 0.15f}) {
+        // W = 2
+        std::vector<DsparkProposeLane> w2_lanes{
+            {&sessions[0], anchors[0], 4},
+            {&sessions[1], anchors[1], 2},
+        };
+        auto w2_batch = forward_dspark_propose_batch(model, w2_lanes, threshold, true, false, true);
+        require(w2_batch.size() == 2, "w2_batch size");
+        for (size_t i = 0; i < 2; ++i) {
+            auto solo = forward_dspark_propose(model, sessions[i], anchors[i], w2_lanes[i].max_drafts,
+                                               threshold, true, false, true);
+            require(w2_batch[i].draft_tokens == solo.draft_tokens, "w2 propose draft_tokens parity");
+            require(w2_batch[i].confidence_logits.size() == solo.confidence_logits.size(), "w2 conf size");
+            for (size_t j = 0; j < solo.confidence_logits.size(); ++j) {
+                require(std::bit_cast<uint32_t>(w2_batch[i].confidence_logits[j]) ==
+                            std::bit_cast<uint32_t>(solo.confidence_logits[j]),
+                        "w2 propose confidence_logits 0-ULP parity");
+            }
+        }
+
+        // W = 4 with ragged limits including a 0-draft lane.
+        std::vector<DsparkProposeLane> w4_lanes;
+        for (size_t i = 0; i < 4; ++i) {
+            w4_lanes.push_back({&sessions[i], anchors[i], ragged_limits[i]});
+        }
+        auto w4_batch = forward_dspark_propose_batch(model, w4_lanes, threshold, true, false, true);
+        require(w4_batch.size() == 4, "w4_batch size");
+        require(w4_batch[1].draft_tokens.empty(), "0-draft lane must emit empty draft_tokens");
+        for (size_t i = 0; i < 4; ++i) {
+            auto solo = forward_dspark_propose(model, sessions[i], anchors[i], ragged_limits[i],
+                                               threshold, true, false, true);
+            require(w4_batch[i].draft_tokens == solo.draft_tokens, "w4 propose draft_tokens parity");
+            require(w4_batch[i].confidence_logits.size() == solo.confidence_logits.size(), "w4 conf size");
+            for (size_t j = 0; j < solo.confidence_logits.size(); ++j) {
+                require(std::bit_cast<uint32_t>(w4_batch[i].confidence_logits[j]) ==
+                            std::bit_cast<uint32_t>(solo.confidence_logits[j]),
+                        "w4 propose confidence_logits 0-ULP parity");
+            }
+        }
+    }
+
+    // Quantized mtp.*.attn.wo_a and wo_b (MXFP8 with .scales) must also keep 0-ULP batch parity.
+    Model qmodel = build_mini_dspark_model(cfg, 901u);
+    auto quantize_mxfp8 = [&](const std::string& key) {
+        auto q = mx::quantize(qmodel.weights.get(key + ".weight"), 32, 8, "mxfp8");
+        auto packed = mx::contiguous(q[0]);
+        auto scales = mx::contiguous(q[1]);
+        mx::eval({packed, scales});
+        qmodel.weights.tensors.insert_or_assign(key + ".weight", std::move(packed));
+        qmodel.weights.tensors.insert_or_assign(key + ".scales", std::move(scales));
+        qmodel.weights.overrides.insert_or_assign(key, vf::Quant{32, 8});
+        qmodel.weights.modes.insert_or_assign(key, vf::QuantMode::mxfp8);
+    };
+    for (int st = 0; st < cfg.dspark_num_stages; ++st) {
+        const std::string ap = "language_model.mtp." + std::to_string(st) + ".attn";
+        quantize_mxfp8(ap + ".wo_a");
+        quantize_mxfp8(ap + ".wo_b");
+    }
+    std::vector<DsparkProposeLane> q_lanes{
+        {&sessions[0], anchors[0], 3},
+        {&sessions[1], anchors[1], 2},
+        {&sessions[2], anchors[2], 3},
+        {&sessions[3], anchors[3], 3},
+    };
+    auto q_batch = forward_dspark_propose_batch(qmodel, q_lanes, 0.15f, true, false, true);
+    for (size_t i = 0; i < 4; ++i) {
+        auto q_solo = forward_dspark_propose(qmodel, sessions[i], anchors[i], q_lanes[i].max_drafts,
+                                             0.15f, true, false, true);
+        require(q_batch[i].draft_tokens == q_solo.draft_tokens, "quantized wo_a/wo_b draft_tokens parity");
+        require(q_batch[i].confidence_logits.size() == q_solo.confidence_logits.size(),
+                "quantized wo_a/wo_b conf size");
+        for (size_t j = 0; j < q_solo.confidence_logits.size(); ++j) {
+            require(std::bit_cast<uint32_t>(q_batch[i].confidence_logits[j]) ==
+                        std::bit_cast<uint32_t>(q_solo.confidence_logits[j]),
+                    "quantized wo_a/wo_b confidence_logits 0-ULP parity");
+        }
+    }
+}
+
+void test_batched_w2_w4_dspark_cohort_verify_and_rollback() {
+    std::printf("[10/10] Batched W=2 and W=4 DSpark verify cohort, rollback & multi-step loop 0-ULP parity...\n");
+    Config cfg = make_dspark_mini_config({1, 2, 3});
+    Model model = build_mini_dspark_model(cfg, 1001u);
+
+    const std::vector<std::vector<int32_t>> prompts = {
+        {2, 8, 14, 20, 26, 32, 38, 44, 50, 56},
+        {5, 11, 17, 23, 29, 35, 41, 47, 53, 59, 65, 71},
+        {7, 15, 23, 31, 39, 47, 55, 63},
+        {9, 18, 27, 36, 45, 54, 63, 72, 81, 90, 99},
+    };
+
+    // Part A: W=4 explicit 13-row cohort covering full accept (lane 0: 3/3), partial accept (lane 1: 1/3),
+    // 0 accept (lane 2: 0/3), and 0-draft lane (lane 3: 0/0), plus post-rollback multi-step state parity.
+    {
+        std::vector<Session> refs, batch;
+        refs.reserve(4);
+        batch.reserve(4);
+        std::array<uint32_t, 4> seeds{};
+        for (size_t i = 0; i < 4; ++i) {
+            refs.emplace_back(cfg);
+            batch.emplace_back(cfg);
+            std::vector<Session*> rv{&refs.back()}, bv{&batch.back()};
+            std::vector<Array> ro, bo;
+            forward_prefill_cohort(model, rv, {{.tokens = prompts[i], .flush_cone = true, .emit_logits = true}},
+                                   nullptr, vf::precision::exact, false, ro);
+            forward_prefill_cohort(model, bv, {{.tokens = prompts[i], .flush_cone = true, .emit_logits = true}},
+                                   nullptr, vf::precision::exact, false, bo);
+            auto r0 = vf::verify_readout(ro[0]);
+            mx::eval(r0);
+            seeds[i] = r0.data<uint32_t>()[1];
+        }
+
+        // Collect 6 ground-truth tokens per lane on refs.
+        std::array<std::vector<uint32_t>, 4> gt_tokens;
+        std::array<std::vector<Array>, 4> gt_logits;
+        for (size_t i = 0; i < 4; ++i) {
+            uint32_t cur = seeds[i];
+            std::vector<Session*> rv{&refs[i]};
+            for (int step = 0; step < 6; ++step) {
+                Array l(0.0f);
+                forward_decode_batch(model, rv, {static_cast<int32_t>(cur)}, nullptr, nullptr,
+                                     vf::precision::exact, l, true);
+                auto r = vf::verify_readout(l);
+                mx::eval({l, r});
+                gt_logits[i].push_back(l);
+                cur = r.data<uint32_t>()[1];
+                gt_tokens[i].push_back(cur);
+            }
+        }
+
+        auto corrupt = [&](uint32_t tok) {
+            return static_cast<int32_t>((tok + 19u) % static_cast<uint32_t>(cfg.vocab_size));
+        };
+
+        // Lane 0: 4 rows (3 drafts, all accepted).
+        std::vector<int32_t> t0{static_cast<int32_t>(seeds[0]), static_cast<int32_t>(gt_tokens[0][0]),
+                                static_cast<int32_t>(gt_tokens[0][1]), static_cast<int32_t>(gt_tokens[0][2])};
+        // Lane 1: 4 rows (3 drafts, draft 0 accepted, draft 1 mismatched -> partial accept 1).
+        std::vector<int32_t> t1{static_cast<int32_t>(seeds[1]), static_cast<int32_t>(gt_tokens[1][0]),
+                                corrupt(gt_tokens[1][1]), static_cast<int32_t>(gt_tokens[1][2])};
+        // Lane 2: 4 rows (3 drafts, draft 0 mismatched -> 0 accepted).
+        std::vector<int32_t> t2{static_cast<int32_t>(seeds[2]), corrupt(gt_tokens[2][0]),
+                                static_cast<int32_t>(gt_tokens[2][1]), static_cast<int32_t>(gt_tokens[2][2])};
+        // Lane 3: 1 row (0 drafts).
+        std::vector<int32_t> t3{static_cast<int32_t>(seeds[3])};
+
+        std::array<VerifyCohortLane, 4> vlanes{{
+            {&batch[0], t0, {}, 4, {}},
+            {&batch[1], t1, {}, 4, {}},
+            {&batch[2], t2, {}, 4, {}},
+            {&batch[3], t3, {}, 4, {}},
+        }};
+        auto steps = forward_verify_cohort(model, vlanes, nullptr, vf::precision::exact, nullptr, true);
+
+        require(steps[0].drafted == 3 && steps[0].accepted == 3 && steps[0].count == 4, "lane0 full accept");
+        require(steps[1].drafted == 3 && steps[1].accepted == 1 && steps[1].count == 2, "lane1 partial accept");
+        require(steps[2].drafted == 3 && steps[2].accepted == 0 && steps[2].count == 1, "lane2 zero accept");
+        require(steps[3].drafted == 0 && steps[3].accepted == 0 && steps[3].count == 1, "lane3 zero draft");
+
+        for (size_t i = 0; i < 4; ++i) {
+            require(batch[i].cursor == static_cast<int>(prompts[i].size()) + static_cast<int>(steps[i].count),
+                    "cohort rollback cursor mismatch");
+            require(batch[i].dspark_rings[0].length() == batch[i].cursor,
+                    "cohort rollback dspark_ring length mismatch");
+            for (uint32_t k = 0; k < steps[i].count; ++k) {
+                require(steps[i].emitted[k] == gt_tokens[i][k], "cohort verify emitted token mismatch");
+            }
+            // Verify subsequent steps match gt_logits at 0 ULP (proves KV/SWA/Indexer/Engram clean).
+            std::vector<Session*> bv{&batch[i]};
+            uint32_t cur = steps[i].emitted[steps[i].count - 1];
+            for (size_t pos = steps[i].count; pos < 6; ++pos) {
+                Array l(0.0f);
+                forward_decode_batch(model, bv, {static_cast<int32_t>(cur)}, nullptr, nullptr,
+                                     vf::precision::exact, l, true);
+                assert_exact_f32(l, gt_logits[i][pos],
+                                 "post_cohort_rollback_lane" + std::to_string(i) + "_step" + std::to_string(pos));
+                cur = gt_tokens[i][pos];
+            }
+            // Verify DSpark rings match refs bit-for-bit after catching up to the same cursor!
+            for (int st = 0; st < cfg.dspark_num_stages; ++st) {
+                assert_exact_bf16(
+                    batch[i].dspark_rings[static_cast<size_t>(st)].read_window_gpu(batch[i].cursor),
+                    refs[i].dspark_rings[static_cast<size_t>(st)].read_window_gpu(refs[i].cursor),
+                    "post_cohort_dspark_ring_lane" + std::to_string(i) + "_stage" + std::to_string(st));
+            }
+        }
+
+        // True 16-row ceiling ({6, 6, 4}) must match refs at 0 ULP, and 17 rows ({6, 6, 5}) must throw.
+        std::vector<Session> ceiling_sess;
+        ceiling_sess.reserve(3);
+        for (size_t i = 0; i < 3; ++i) {
+            ceiling_sess.emplace_back(cfg);
+            std::vector<Session*> sv{&ceiling_sess.back()};
+            std::vector<Array> out;
+            forward_prefill_cohort(model, sv, {{.tokens = prompts[i], .flush_cone = true, .emit_logits = true}},
+                                   nullptr, vf::precision::exact, false, out);
+        }
+        std::vector<int32_t> c0{static_cast<int32_t>(seeds[0]), static_cast<int32_t>(gt_tokens[0][0]),
+                                static_cast<int32_t>(gt_tokens[0][1]), static_cast<int32_t>(gt_tokens[0][2]),
+                                static_cast<int32_t>(gt_tokens[0][3]), static_cast<int32_t>(gt_tokens[0][4])};
+        std::vector<int32_t> c1{static_cast<int32_t>(seeds[1]), static_cast<int32_t>(gt_tokens[1][0]),
+                                static_cast<int32_t>(gt_tokens[1][1]), corrupt(gt_tokens[1][2]),
+                                static_cast<int32_t>(gt_tokens[1][3]), static_cast<int32_t>(gt_tokens[1][4])};
+        std::vector<int32_t> c2{static_cast<int32_t>(seeds[2]), static_cast<int32_t>(gt_tokens[2][0]),
+                                static_cast<int32_t>(gt_tokens[2][1]), static_cast<int32_t>(gt_tokens[2][2])};
+        std::vector<int32_t> c2_over = c2;
+        c2_over.push_back(static_cast<int32_t>(gt_tokens[2][3]));
+        bool rejected_17 = false;
+        try {
+            std::array<VerifyCohortLane, 3> over_lanes{{
+                {&ceiling_sess[0], c0, {}, 6, {}},
+                {&ceiling_sess[1], c1, {}, 6, {}},
+                {&ceiling_sess[2], c2_over, {}, 5, {}},
+            }};
+            (void)forward_verify_cohort(model, over_lanes, nullptr, vf::precision::exact, nullptr, true);
+        } catch (const std::invalid_argument&) {
+            rejected_17 = true;
+        }
+        require(rejected_17, "17-row cohort ({6,6,5}) must be rejected");
+
+        std::array<VerifyCohortLane, 3> ceil_lanes{{
+            {&ceiling_sess[0], c0, {}, 6, {}},
+            {&ceiling_sess[1], c1, {}, 6, {}},
+            {&ceiling_sess[2], c2, {}, 4, {}},
+        }};
+        Array ceil_logits(0.0f);
+        auto ceil_steps = forward_verify_cohort(model, ceil_lanes, nullptr, vf::precision::exact, &ceil_logits, true);
+        require(ceil_logits.shape() == mx::Shape({16, cfg.vocab_size}), "16-row ceiling logits shape");
+        require(ceil_steps[0].drafted == 5 && ceil_steps[0].accepted == 5 && ceil_steps[0].count == 6,
+                "16-row ceiling lane0 full accept");
+        require(ceil_steps[1].drafted == 5 && ceil_steps[1].accepted == 2 && ceil_steps[1].count == 3,
+                "16-row ceiling lane1 partial accept");
+        require(ceil_steps[2].drafted == 3 && ceil_steps[2].accepted == 3 && ceil_steps[2].count == 4,
+                "16-row ceiling lane2 full accept");
+        const std::array<int, 3> ceil_offsets{0, 6, 12};
+        for (size_t i = 0; i < 3; ++i) {
+            for (uint32_t k = 0; k < ceil_steps[i].count; ++k) {
+                require(ceil_steps[i].emitted[k] == gt_tokens[i][k], "16-row ceiling emitted token mismatch");
+                const int row = ceil_offsets[i] + static_cast<int>(k);
+                assert_exact_f32(mx::slice(ceil_logits, {row, 0}, {row + 1, cfg.vocab_size}),
+                                 gt_logits[i][k],
+                                 "16row_ceiling_logits_lane" + std::to_string(i) + "_row" + std::to_string(k));
+            }
+        }
+
+        // Late-stage DSpark injection failure (missing stage 2 kv_norm.weight after stages 0..1 write)
+        // must atomically roll back both trunk state and DSpark rings across every lane.
+        std::vector<Session> fail_sess;
+        fail_sess.reserve(3);
+        std::vector<int> before_cursors(3);
+        std::vector<std::vector<int>> before_ring_lens(3), before_ring_vstarts(3);
+        std::vector<std::vector<Array>> before_ring_wins(3);
+        for (size_t i = 0; i < 3; ++i) {
+            fail_sess.emplace_back(cfg);
+            std::vector<Session*> sv{&fail_sess.back()};
+            std::vector<Array> out;
+            forward_prefill_cohort(model, sv, {{.tokens = prompts[i], .flush_cone = true, .emit_logits = true}},
+                                   nullptr, vf::precision::exact, false, out);
+            before_cursors[i] = fail_sess[i].cursor;
+            for (int st = 0; st < cfg.dspark_num_stages; ++st) {
+                const auto& ring = fail_sess[i].dspark_rings[static_cast<size_t>(st)];
+                before_ring_lens[i].push_back(ring.length());
+                before_ring_vstarts[i].push_back(ring.valid_start());
+                auto win = mx::copy(ring.read_window_gpu(fail_sess[i].cursor));
+                mx::eval(win);
+                before_ring_wins[i].push_back(std::move(win));
+            }
+        }
+        Model broken_model = build_mini_dspark_model(cfg, 1001u);
+        broken_model.weights.tensors.erase("language_model.mtp.2.attn.kv_norm.weight");
+        std::array<VerifyCohortLane, 3> fail_lanes{{
+            {&fail_sess[0], c0, {}, 6, {}},
+            {&fail_sess[1], c1, {}, 6, {}},
+            {&fail_sess[2], c2, {}, 4, {}},
+        }};
+        bool threw = false;
+        try {
+            (void)forward_verify_cohort(broken_model, fail_lanes, nullptr, vf::precision::exact, nullptr, true);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        require(threw, "late-stage DSpark injection failure must throw");
+        for (size_t i = 0; i < 3; ++i) {
+            require(!fail_sess[i].active_step.has_value(), "failed cohort must clear active_step");
+            require(fail_sess[i].cursor == before_cursors[i], "failed cohort must restore cursor");
+            for (int st = 0; st < cfg.dspark_num_stages; ++st) {
+                const auto& ring = fail_sess[i].dspark_rings[static_cast<size_t>(st)];
+                require(ring.length() == before_ring_lens[i][static_cast<size_t>(st)],
+                        "failed cohort must restore dspark ring length");
+                require(ring.valid_start() == before_ring_vstarts[i][static_cast<size_t>(st)],
+                        "failed cohort must restore dspark ring valid_start");
+                assert_exact_bf16(ring.read_window_gpu(fail_sess[i].cursor),
+                                  before_ring_wins[i][static_cast<size_t>(st)],
+                                  "failed_cohort_dspark_ring_lane" + std::to_string(i) + "_stage" + std::to_string(st));
+            }
+            // Trunk state must also produce 0-ULP identical logits on the next decode.
+            Array after_fail(0.0f);
+            std::vector<Session*> fv{&fail_sess[i]};
+            forward_decode_batch(model, fv, {static_cast<int32_t>(seeds[i])}, nullptr, nullptr,
+                                 vf::precision::exact, after_fail, true);
+            assert_exact_f32(after_fail, gt_logits[i][0],
+                             "post_failed_cohort_trunk_0ulp_lane" + std::to_string(i));
+        }
+    }
+
+    // Part B: End-to-end W=2 and W=4 batched DSpark propose + verify loop (including mixed
+    // copy-style draft on lane 0 and neural DSpark on lanes 1..W-1) matches serial decode 100%.
+    for (size_t width : {size_t{2}, size_t{4}}) {
+        std::vector<Session> refs, batch;
+        refs.reserve(width);
+        batch.reserve(width);
+        std::vector<uint32_t> cur_ref(width), cur_batch(width);
+        for (size_t i = 0; i < width; ++i) {
+            refs.emplace_back(cfg);
+            batch.emplace_back(cfg);
+            std::vector<Session*> rv{&refs.back()}, bv{&batch.back()};
+            std::vector<Array> ro, bo;
+            forward_prefill_cohort(model, rv, {{.tokens = prompts[i], .flush_cone = true, .emit_logits = true}},
+                                   nullptr, vf::precision::exact, false, ro);
+            forward_prefill_cohort(model, bv, {{.tokens = prompts[i], .flush_cone = true, .emit_logits = true}},
+                                   nullptr, vf::precision::exact, false, bo);
+            auto r0 = vf::verify_readout(ro[0]);
+            mx::eval(r0);
+            cur_ref[i] = cur_batch[i] = r0.data<uint32_t>()[1];
+        }
+
+        const int target_tokens = 10;
+        std::vector<std::vector<uint32_t>> ref_out(width), batch_out(width);
+        for (size_t i = 0; i < width; ++i) {
+            std::vector<Session*> rv{&refs[i]};
+            for (int step = 0; step < target_tokens; ++step) {
+                Array l(0.0f);
+                forward_decode_batch(model, rv, {static_cast<int32_t>(cur_ref[i])}, nullptr, nullptr,
+                                     vf::precision::exact, l, true);
+                auto r = vf::verify_readout(l);
+                mx::eval(r);
+                cur_ref[i] = r.data<uint32_t>()[1];
+                ref_out[i].push_back(cur_ref[i]);
+            }
+        }
+
+        const int per_lane_draft_cap = std::min(3, MAX_COHORT_VERIFY_ROWS / static_cast<int>(width) - 1);
+        int iter = 0;
+        size_t total_dspark_drafts = 0;
+        while (true) {
+            bool any_left = false;
+            for (size_t i = 0; i < width; ++i) {
+                if (static_cast<int>(batch_out[i].size()) < target_tokens) any_left = true;
+            }
+            if (!any_left) break;
+
+            std::vector<DsparkProposeLane> prop_lanes;
+            std::vector<size_t> prop_indices;
+            std::vector<std::vector<int32_t>> lane_tokens(width);
+            std::vector<int> lane_max_emit(width, 1);
+
+            for (size_t i = 0; i < width; ++i) {
+                const int rem = target_tokens - static_cast<int>(batch_out[i].size());
+                lane_tokens[i].push_back(static_cast<int32_t>(cur_batch[i]));
+                if (rem <= 0) {
+                    lane_max_emit[i] = 1;
+                    continue;
+                }
+                lane_max_emit[i] = std::min(rem, per_lane_draft_cap + 1);
+                const int dlimit = std::min(per_lane_draft_cap, rem - 1);
+                if (dlimit > 0) {
+                    if (i == 0 && (iter % 2 == 0)) {
+                        // Simulate a copy short-circuit draft on lane 0 while other lanes use DSpark.
+                        lane_tokens[i].push_back(static_cast<int32_t>((cur_batch[i] + 1u) % static_cast<uint32_t>(cfg.vocab_size)));
+                    } else {
+                        prop_indices.push_back(i);
+                        prop_lanes.push_back({&batch[i], cur_batch[i], dlimit});
+                    }
+                }
+            }
+            if (!prop_lanes.empty()) {
+                auto props = forward_dspark_propose_batch(model, prop_lanes, 0.15f, true);
+                for (size_t p = 0; p < prop_indices.size(); ++p) {
+                    const size_t i = prop_indices[p];
+                    total_dspark_drafts += props[p].draft_tokens.size();
+                    for (uint32_t dt : props[p].draft_tokens) {
+                        lane_tokens[i].push_back(static_cast<int32_t>(dt));
+                    }
+                }
+            }
+
+            std::vector<VerifyCohortLane> vlanes(width);
+            for (size_t i = 0; i < width; ++i) {
+                vlanes[i] = {&batch[i], lane_tokens[i], {}, lane_max_emit[i], {}};
+            }
+            auto steps = forward_verify_cohort(model, vlanes, nullptr, vf::precision::exact, nullptr, true);
+            for (size_t i = 0; i < width; ++i) {
+                if (static_cast<int>(batch_out[i].size()) >= target_tokens) continue;
+                for (uint32_t k = 0; k < steps[i].count; ++k) {
+                    if (static_cast<int>(batch_out[i].size()) < target_tokens) {
+                        batch_out[i].push_back(steps[i].emitted[k]);
+                        cur_batch[i] = steps[i].emitted[k];
+                    }
+                }
+            }
+            ++iter;
+        }
+
+        require(total_dspark_drafts > 0,
+                "W=" + std::to_string(width) + " loop must propose non-empty DSpark drafts");
+        for (size_t i = 0; i < width; ++i) {
+            require(batch_out[i] == ref_out[i],
+                    "W=" + std::to_string(width) + " lane " + std::to_string(i) + " diverged from serial decode");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -779,7 +1215,9 @@ int main() {
         test_confident_drafts_cumulative_product();
         test_six_row_verify_zero_ulp_parity();
         test_end_to_end_dspark_loop_zero_ulp();
-        std::printf("ALL 8 native_dsv41_dspark TESTS PASSED (0 ULP)\n");
+        test_batched_dspark_propose_zero_ulp();
+        test_batched_w2_w4_dspark_cohort_verify_and_rollback();
+        std::printf("ALL 10 native_dsv41_dspark TESTS PASSED (0 ULP)\n");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "native_dsv41_dspark FAILED: %s\n", e.what());

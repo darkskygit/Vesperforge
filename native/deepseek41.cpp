@@ -349,7 +349,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     const bool single_rows = total_n == static_cast<int>(sessions.size()) &&
         std::all_of(lane_lengths.begin(), lane_lengths.end(), [](int len) { return len == 1; });
     const bool cohort_split = verify_split && (single_rows ||
-        (exact_lanes && sessions.size() > 1 && ratio > 0 && total_n <= kSparseSplitMaxLanes));
+        (exact_lanes && sessions.size() > 1 && ratio > 0 && total_n <= MAX_COHORT_VERIFY_ROWS));
     std::vector<SparseAttnLane> split_lanes;
     if (cohort_split) split_lanes.reserve(static_cast<size_t>(total_n));
     int offset = 0;
@@ -1382,8 +1382,8 @@ std::array<CopyBatchStep, MAX_COHORT_VERIFY_LANES> forward_verify_cohort(
     std::span<const VerifyCohortLane> lanes,
     const EngramBatchInput* engram_inputs,
     vf::precision::Plan plan,
-    Array* out_logits) {
-    static_assert(MAX_COHORT_VERIFY_ROWS == kSparseSplitMaxLanes);
+    Array* out_logits,
+    bool maintain_dspark) {
     if (plan != vf::precision::exact || lanes.size() < 2 || lanes.size() > MAX_COHORT_VERIFY_LANES) {
         throw std::invalid_argument("DeepSeek cohort verification needs two to four exact lanes");
     }
@@ -1406,7 +1406,7 @@ std::array<CopyBatchStep, MAX_COHORT_VERIFY_LANES> forward_verify_cohort(
             throw std::invalid_argument("invalid DeepSeek cohort verify session");
         }
         const int ring_slack = lane.session->config.swa_ring_size - lane.session->config.window_size;
-        if (lane.tokens.empty() || lane.tokens.size() > 4 || lane.max_emit <= 0 ||
+        if (lane.tokens.empty() || lane.tokens.size() > 6 || lane.max_emit <= 0 ||
             static_cast<int>(lane.tokens.size()) > ring_slack ||
             (!lane.is_image.empty() && lane.is_image.size() != lane.tokens.size()) ||
             lane.tokens.size() > static_cast<size_t>(MAX_COHORT_VERIFY_ROWS - total_rows)) {
@@ -1437,8 +1437,18 @@ std::array<CopyBatchStep, MAX_COHORT_VERIFY_LANES> forward_verify_cohort(
     }
 
     std::array<uint64_t, MAX_COHORT_VERIFY_LANES> marks{};
+    std::array<std::vector<DsparkRingMark>, MAX_COHORT_VERIFY_LANES> dspark_marks{};
     size_t marked = 0;
+    const auto restore_dspark_marks = [&] {
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            for (size_t s = 0; s < dspark_marks[i].size() && s < sessions[i]->dspark_rings.size(); ++s) {
+                sessions[i]->dspark_rings[s].restore_cow(dspark_marks[i][s]);
+            }
+            dspark_marks[i].clear();
+        }
+    };
     const auto discard = [&] {
+        restore_dspark_marks();
         for (size_t i = 0; i < marked; ++i) {
             sessions[i]->rollback_step(marks[i], 0);
             sessions[i]->commit_step(marks[i]);
@@ -1467,10 +1477,22 @@ std::array<CopyBatchStep, MAX_COHORT_VERIFY_LANES> forward_verify_cohort(
         Array pre_mix = make_identity_pre_mix(total_rows, cfg.hc_mult);
 
         std::vector<LaneSharedAttn> shared_attns(lanes.size());
+        const bool track_dspark = maintain_dspark && cfg.has_dspark();
+        std::vector<Array> verify_taps;
+        if (track_dspark) {
+            verify_taps.resize(cfg.dspark_target_layer_ids.size(), Array(0.0f));
+        }
         for (int l = 0; l < cfg.num_layers; ++l) {
+            Array* tap_ptr = nullptr;
+            if (track_dspark) {
+                const int tap_idx = cfg.dspark_tap_index(l);
+                if (tap_idx >= 0) {
+                    tap_ptr = &verify_taps[static_cast<size_t>(tap_idx)];
+                }
+            }
             auto [h_next, pre_next] = run_layer_cohort(model, l, h, pre_mix, sessions, starts, lengths,
                                                        masks, shared_attns, engram_inputs, true, false, 0,
-                                                       single_row_mqa8, {}, split_attn);
+                                                       single_row_mqa8, {}, split_attn, tap_ptr);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
             if (((l + 1) % 8) == 0 && l + 1 < cfg.num_layers) {
@@ -1484,6 +1506,9 @@ std::array<CopyBatchStep, MAX_COHORT_VERIFY_LANES> forward_verify_cohort(
         Array readout = vf::verify_readout(logits);
         std::vector<Array> roots{readout};
         if (out_logits != nullptr) roots.push_back(logits);
+        if (track_dspark) {
+            for (const auto& t : verify_taps) roots.push_back(t);
+        }
         for (const Session* session : sessions) append_verify_state_roots(*session, roots);
         {
             ProfileTimer eval(profile ? &profile->totals.phase(ProfilePhase::sync_eval) : nullptr);
@@ -1524,13 +1549,63 @@ std::array<CopyBatchStep, MAX_COHORT_VERIFY_LANES> forward_verify_cohort(
             return results;
         }
 
-        // Keep every mark active until all lane rollbacks have succeeded.
+        // Keep every mark active until lane rollbacks and DSpark injection have all succeeded.
         for (size_t i = 0; i < lanes.size(); ++i) {
             sessions[i]->cursor += lengths[i];
             sessions[i]->rollback_step(marks[i], static_cast<int>(results[i].count),
                                        lanes[i].tokens.data(), masks[i] ? masks[i]->data() : nullptr);
         }
+
+        if (track_dspark) {
+            for (size_t i = 0; i < lanes.size(); ++i) {
+                dspark_marks[i].clear();
+                dspark_marks[i].reserve(sessions[i]->dspark_rings.size());
+                for (const auto& ring : sessions[i]->dspark_rings) {
+                    dspark_marks[i].push_back(ring.capture_cow());
+                }
+            }
+            std::vector<int> kept_lengths(lanes.size(), 0);
+            bool all_kept = true;
+            for (size_t i = 0; i < lanes.size(); ++i) {
+                kept_lengths[i] = static_cast<int>(results[i].count);
+                if (kept_lengths[i] != lengths[i]) all_kept = false;
+            }
+            std::vector<Array> kept_taps;
+            kept_taps.reserve(verify_taps.size());
+            if (all_kept) {
+                kept_taps = std::move(verify_taps);
+            } else {
+                for (const auto& t : verify_taps) {
+                    std::vector<Array> parts;
+                    parts.reserve(lanes.size());
+                    int off = 0;
+                    for (size_t i = 0; i < lanes.size(); ++i) {
+                        if (kept_lengths[i] > 0) {
+                            parts.push_back(mx::slice(t, {off, 0}, {off + kept_lengths[i], cfg.hidden_size}));
+                        }
+                        off += lengths[i];
+                    }
+                    kept_taps.push_back(parts.size() == 1 ? std::move(parts[0]) : mx::concatenate(std::move(parts), 0));
+                }
+            }
+            inject_dspark_context_kv_cohort(model.weights, model.prefix, cfg, sessions,
+                                            kept_taps, starts, kept_lengths, true);
+            std::vector<Array> dspark_roots;
+            for (const Session* session : sessions) {
+                for (const auto& ring : session->dspark_rings) {
+                    dspark_roots.push_back(ring.ring_array());
+                }
+            }
+            {
+                ProfileTimer eval(profile ? &profile->totals.phase(ProfilePhase::sync_eval) : nullptr);
+                mx::eval(std::move(dspark_roots));
+            }
+            for (auto& lane_marks : dspark_marks) lane_marks.clear();
+        }
+
         for (size_t i = 0; i < marked; ++i) sessions[i]->commit_step(marks[i]);
+        marked = 0;
+
         if (profile) {
             for (size_t i = 0; i < lanes.size(); ++i) {
                 profile->totals.committed_tokens += results[i].count;
@@ -1559,6 +1634,30 @@ DsparkProposal forward_dspark_propose(const Model& model,
     return propose_dspark_block(model.weights, model.prefix, model.config, session,
                                 anchor_token, max_drafts, confidence_threshold,
                                 exact_lanes, causal_block_for_test, always_eval_confidence);
+}
+
+std::vector<DsparkProposal> forward_dspark_propose_batch(
+    const Model& model,
+    std::span<const DsparkProposeLane> lanes,
+    float confidence_threshold,
+    bool exact_lanes,
+    bool causal_block_for_test,
+    bool always_eval_confidence) {
+    std::vector<Session*> profile_lanes;
+    profile_lanes.reserve(lanes.size());
+    for (const auto& lane : lanes) {
+        if (lane.session) {
+            profile_lanes.push_back(const_cast<Session*>(lane.session));
+        }
+    }
+    std::optional<ProfileScope> profile;
+    if (!profile_lanes.empty()) {
+        begin_profile(profile, profile_lanes, model.config, false, false);
+    }
+    ProfileTimer draft(profile ? &profile->totals.phase(ProfilePhase::dspark_draft) : nullptr);
+    return propose_dspark_block_batch(model.weights, model.prefix, model.config, lanes,
+                                      confidence_threshold, exact_lanes,
+                                      causal_block_for_test, always_eval_confidence);
 }
 
 }  // namespace vf::dsv41

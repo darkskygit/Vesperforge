@@ -163,7 +163,8 @@ VerifyStepResult forward_verify_step(const Model& model,
                                      Array* out_logits = nullptr,
                                      bool maintain_dspark = true);
 
-inline constexpr int MAX_COHORT_VERIFY_ROWS = 6;
+inline constexpr int MAX_COHORT_VERIFY_ROWS = 16;
+static_assert(MAX_COHORT_VERIFY_ROWS <= moe_fused::kMaxRows);
 inline constexpr int MAX_COPY_BATCH_EMIT = 8;
 inline constexpr size_t MAX_COHORT_VERIFY_LANES = 4;
 
@@ -183,14 +184,15 @@ struct CopyBatchStep {
     bool nonfinite = false;
 };
 
-// Verify up to six causal rows from two to four independent sessions.
+// Verify up to sixteen causal rows from two to four independent sessions.
 // A non-finite retained row leaves every session at its input frontier.
 std::array<CopyBatchStep, MAX_COHORT_VERIFY_LANES> forward_verify_cohort(
     const Model& model,
     std::span<const VerifyCohortLane> lanes,
     const EngramBatchInput* engram_inputs,
     vf::precision::Plan plan,
-    Array* out_logits = nullptr);
+    Array* out_logits = nullptr,
+    bool maintain_dspark = true);
 
 // Propose up to max_drafts speculative tokens from the checkpoint-local DSpark drafter
 // without mutating session state.
@@ -202,6 +204,16 @@ DsparkProposal forward_dspark_propose(const Model& model,
                                       bool exact_lanes = false,
                                       bool causal_block_for_test = false,
                                       bool always_eval_confidence = false);
+
+// Propose speculative tokens across a cohort of sessions in one DSpark weight pass
+// without mutating any session state.
+std::vector<DsparkProposal> forward_dspark_propose_batch(
+    const Model& model,
+    std::span<const DsparkProposeLane> lanes,
+    float confidence_threshold = 0.0f,
+    bool exact_lanes = true,
+    bool causal_block_for_test = false,
+    bool always_eval_confidence = false);
 
 // Flush any pending DS_CONE midpoint tail on a session (for example at a canonical
 // anchor boundary before exporting a snapshot).

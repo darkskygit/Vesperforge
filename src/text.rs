@@ -3856,20 +3856,18 @@ impl TextModel {
                 "copy batch needs two to four DeepSeek or Inkling 2 sessions".into(),
             ));
         }
-        // Keep W * max_rows <= 16 on Inkling 2 so MoE stays on the exact unsorted path (0 ULP vs W = 1).
+        // Keep W * max_rows <= 16 so MoE stays on the exact batched path (0 ULP vs W = 1).
         let max_rows = match self.kind {
             ModelKind::Inkling2 => match lanes.len() {
                 2 => 8,
                 3 => 5,
                 _ => 4,
             },
-            _ => {
-                if lanes.len() == 2 {
-                    4
-                } else {
-                    3
-                }
-            }
+            _ => match lanes.len() {
+                2 => 6,
+                3 => 5,
+                _ => 4,
+            },
         };
         let mut inputs = [NativeDeepSeekCopyBatchLane::default(); 4];
         let mut caps = [0usize; 4];
@@ -3891,12 +3889,7 @@ impl TextModel {
                 .next_position
                 .checked_add(cap as i32)
                 .ok_or_else(|| TextError::context_limit("text position overflow".into()))?;
-            let projected = if self.kind == ModelKind::Inkling2 {
-                session.consumed + cap
-            } else {
-                // Native DeepSeek drafting stays within the KV capacity that a plain decode would use.
-                session.consumed + 1
-            };
+            let projected = session.consumed + cap;
             max_projected = max_projected.max(projected);
             growth += session.projected_kv_growth(session.consumed, projected);
             *input = NativeDeepSeekCopyBatchLane {

@@ -124,15 +124,17 @@ DeepSeek-V4.1-Flash batches decode across up to four lanes and prefills in
 1,024-token chunks (`<= 4,096` ragged cohort rows) with phase-aware MLX buffer
 cache limits (`1.5 GiB` during prefill, dropping to `1.0 GiB` during decode).
 Greedy decode with two to four lanes verifies copied continuations in up to
-six rows total. A lane first checks a six-token suffix against its existing
-history ring. Matched lanes receive one draft each in rotating order before
-any lane receives another. A lane can request more drafts after it keeps all
-its drafts on the previous tick. Drafts fit within the KV slab capacity of
-the next plain decode. Compression layers share one sparse
-attention dispatch across the verified rows. A miss across the whole cohort
-uses plain batched decode. Set `VESPERFORGE_DSV41_COPY_BATCH=0` for that path
-on every tick or set `VESPERFORGE_DSV41_COPY_BATCH_NGRAM` to check a prefix of
-3 to 16 tokens.
+six rows total by default, or up to sixteen rows total (`MAX_COHORT_VERIFY_ROWS = 16`)
+when batched neural DSpark is enabled (`VESPERFORGE_DSV41_DSPARK_BATCH_K=1..5`,
+default `0`). A lane first checks a six-token suffix against its existing
+history ring. On the default copy-only path, matched lanes receive one draft
+each in rotating order before any lane receives another, a lane can request
+more drafts after it keeps all its drafts on the previous tick, and drafts fit
+within the KV slab capacity of the next plain decode. Compression layers share
+sparse attention dispatches across the verified rows. A miss across the whole
+cohort uses plain batched decode. Set `VESPERFORGE_DSV41_COPY_BATCH=0` for that
+path on every tick or set `VESPERFORGE_DSV41_COPY_BATCH_NGRAM` to check a
+prefix of 3 to 16 tokens.
 The `auto` plan can combine those chunks in a shared-weight prefill cohort.
 For sorted routed prefill with at least 64 rows per lane, qualified NAX
 kernels accept 2- and 3-bit affine gate/up banks with group size 64.
@@ -193,11 +195,13 @@ values and the stock output probe bit for bit. When a checkpoint includes the
 working-set headroom above trunk plus drafter weights, Vesperforge injects
 trailing `256`-token context KV rings during prefill and decode and drafts up
 to `4` speculative tokens below `65,536` context tokens or `3` at `>= 65,536`
-tokens (default cutoff `0.4` on the cumulative confidence product of the drafts so far,
-overrideable up to `5` drafts) per
-`W = 1` verify step after checking the `0 ms` n-gram copy cache (`0 ULP`
-verification, controlled by `VESPERFORGE_DSV41_DSPARK=0`,
-`VESPERFORGE_DSV41_DSPARK_K`, and `VESPERFORGE_DSV41_DSPARK_CONF`).
+tokens on `W = 1` steps (default cutoff `0.15` on the cumulative confidence
+product of the drafts so far, overrideable up to `5` drafts) after checking the
+`0 ms` n-gram copy cache (`0 ULP` verification, controlled by
+`VESPERFORGE_DSV41_DSPARK=0`, `VESPERFORGE_DSV41_DSPARK_K`,
+`VESPERFORGE_DSV41_DSPARK_CONF`, and `VESPERFORGE_DSV41_DSPARK_BATCH_K`, which
+defaults to `0` and accepts `1..5` to enable `W = 2..4` batched neural DSpark
+within the `16`-row exact cohort verification ceiling).
 
 Inkling-2-Mini runs 48 visits across 24 physical layers using fused
 `BlockAttnRes` and rank 64 `MessageController` projections. The loader maps

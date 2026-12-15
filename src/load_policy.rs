@@ -804,9 +804,9 @@ pub fn deepseek41_dspark_enabled_env() -> bool {
     dspark.as_deref() != Some(OsStr::new("0")) && mtp.as_deref() != Some(OsStr::new("0"))
 }
 
-/// DSpark draft cap when the batch scheduler has exactly one ready lane.
-/// Set `VESPERFORGE_DSV41_DSPARK_BATCH_K` to `1..=5` to enable drafting on that lane.
-/// The default of 0 disables this route.
+/// DSpark draft cap per lane on batched W = 2..4 decode steps.
+/// Set `VESPERFORGE_DSV41_DSPARK_BATCH_K` to `1..=5` to enable batched neural DSpark.
+/// Defaults to 0 (disabled).
 pub fn deepseek41_dspark_batch_k() -> usize {
     std::env::var("VESPERFORGE_DSV41_DSPARK_BATCH_K")
         .ok()
@@ -1987,6 +1987,50 @@ mod tests {
         assert!(!deepseek41_dspark_admitted(195 * GIB, 8 * GIB, 218 * GIB));
         assert!(!deepseek41_dspark_admitted(195 * GIB, 0, 240 * GIB));
         assert!(deepseek41_dspark_admitted(16 << 20, 4 << 20, 10 * GIB));
+    }
+
+    #[test]
+    fn deepseek41_dspark_batch_k_and_streams_policy() {
+        if let Some(expected_k) = std::env::var("VF_TEST_EXPECT_DSPARK_BATCH_K").ok() {
+            let expected_k: usize = expected_k.parse().unwrap();
+            assert_eq!(deepseek41_dspark_batch_k(), expected_k);
+            assert!(deepseek41_dspark_supports_streams(1));
+            assert_eq!(deepseek41_dspark_supports_streams(2), expected_k > 0);
+            assert_eq!(deepseek41_dspark_supports_streams(4), expected_k > 0);
+            return;
+        }
+        // Default without env override: batch_k = 0, supporting W = 1 only.
+        if std::env::var_os("VESPERFORGE_DSV41_DSPARK_BATCH_K").is_none() {
+            assert_eq!(deepseek41_dspark_batch_k(), 0);
+            assert!(deepseek41_dspark_supports_streams(1));
+            assert!(!deepseek41_dspark_supports_streams(2));
+            assert!(!deepseek41_dspark_supports_streams(4));
+        }
+        let exe = std::env::current_exe().unwrap();
+        for (raw, expected) in [
+            (None, "0"),
+            (Some("0"), "0"),
+            (Some("1"), "1"),
+            (Some("3"), "3"),
+            (Some("5"), "5"),
+            (Some("9"), "5"),
+            (Some("invalid"), "0"),
+        ] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", "load_policy::tests::deepseek41_dspark_batch_k_and_streams_policy"])
+                .env("VF_TEST_EXPECT_DSPARK_BATCH_K", expected);
+            match raw {
+                Some(v) => cmd.env("VESPERFORGE_DSV41_DSPARK_BATCH_K", v),
+                None => cmd.env_remove("VESPERFORGE_DSV41_DSPARK_BATCH_K"),
+            };
+            let output = cmd.output().unwrap();
+            assert!(
+                output.status.success(),
+                "raw={raw:?} expected={expected}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[test]
