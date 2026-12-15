@@ -9,6 +9,9 @@ const octx = overlayCanvas.getContext("2d");
 const textarea = document.getElementById("vf-composer");
 const ephemeralInput = document.getElementById("vf-ephemeral-input");
 const surfacesRoot = document.getElementById("vf-surfaces");
+const scrimPlate = document.getElementById("vf-scrim-plate");
+const glassPlates = [...document.querySelectorAll(".vf-glass-plate")];
+const safeAreaProbe = document.getElementById("vf-safe-area");
 const liveRegion = document.getElementById("vf-live-region");
 const bootRing0 = document.getElementById("vf-boot-ring0");
 const bootStatus = document.getElementById("vf-boot-status");
@@ -18,8 +21,13 @@ const safeMode = params.get("safe") === "1";
 const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
 const reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
 const reducedTransparencyQuery = window.matchMedia("(prefers-reduced-transparency: reduce)");
-const realNow = Performance.prototype.now.bind(performance);
-const macKeyboard = navigator.platform.includes("Mac");
+let reduceTransparency = reducedTransparencyQuery.matches;
+const coarseQuery = window.matchMedia("(pointer: coarse)");
+const hoverQuery = window.matchMedia("(hover: hover)");
+const supportsBackdrop = CSS.supports("backdrop-filter", "blur(1px)") ||
+  CSS.supports("-webkit-backdrop-filter", "blur(1px)");
+const macKeyboard = navigator.userAgentData?.platform === "macOS" ||
+  /Macintosh|iPad|iPhone/.test(navigator.userAgent);
 
 let client = null;
 let eventSource = null;
@@ -27,14 +35,17 @@ let addressLoad = null;
 let addressGeneration = 0;
 let reconnectTimer = null;
 let frameTimer = null;
-let frameRaf = null;
+let rafId = null;
+let tickOnFrame = false;
+let focusComposer = null;
+let draftTimer = null;
+let inputModality = "";
+let lastDpr = window.devicePixelRatio || 1;
 let reconnectSeconds = 1;
-let scheduledWidthCorrection = null;
 let imeComposing = false;
 let securityDialogOpen = false;
 const MAX_IFRAME_QUEUE = 64;
 const surfaceFrames = new Map();
-const measuredKeys = new Set();
 const MAX_SCENE_IMAGES = 16;
 const MAX_BITMAP_EDGE = 512;
 const INLINE_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
@@ -47,21 +58,20 @@ const localPreviews = new Map();
 const pendingUploads = new Map();
 let loadingSceneImages = false;
 let canLoadImages = false;
-let sceneImageRevision = 0;
+let imagesDirty = false;
+let imagePlaceholder = null;
+let contentCommands = [];
+let overlayCommands = [];
+let contentHasImages = false;
+let overlayHasImages = false;
 let glassMode = "auto";
 let themePreference = "system";
-let glassCache = null;
 
 function effectiveDark() {
   if (themePreference === "dark") return true;
   if (themePreference === "light") return false;
   return darkQuery.matches;
 }
-let glassFrameBudget = null;
-let glassLastCost = 0;
-let glassWarmupFrames = 0;
-let glassSlowStreak = 0;
-let autoGlassTooSlow = false;
 const SANS_FONT = 'system-ui, -apple-system, "SF Pro Text", "Segoe UI", Roboto, sans-serif';
 const MONO_FONT = 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace';
 const fontMetricsCache = new Map();
@@ -85,17 +95,12 @@ function canvasFont(size, mono, weight, italic) {
 }
 
 const measureCtx = document.createElement("canvas").getContext("2d");
-const liveMeasureCache = new Map();
-const MAX_LIVE_MEASURE_CACHE = 8192;
 let lastMeasureFont = "";
 let lastMeasureSpacing = "0px";
 
-// Direct synchronous JS<->Wasm text width hook backed by Canvas2D ctx.measureText + Map cache.
+// The Wasm measurer calls Canvas2D only on a width-cache miss.
 globalThis.__vfMeasureText = function vfMeasureText(text, sizePx, mono, weight) {
   if (!measureCtx || !text) return 0;
-  const key = `${sizePx}|${mono ? 1 : 0}|${weight}|${text}`;
-  const cached = liveMeasureCache.get(key);
-  if (cached !== undefined) return cached;
   const font = canvasFont(sizePx, mono, weight, false);
   const spacing = (!mono && sizePx >= 19.5 && weight >= 600) ? "-0.01em" : "0px";
   if (font !== lastMeasureFont) {
@@ -106,43 +111,33 @@ globalThis.__vfMeasureText = function vfMeasureText(text, sizePx, mono, weight) 
     measureCtx.letterSpacing = spacing;
     lastMeasureSpacing = spacing;
   }
-  const w = measureCtx.measureText(text).width;
-  if (liveMeasureCache.size >= MAX_LIVE_MEASURE_CACHE) {
-    liveMeasureCache.clear();
-  }
-  liveMeasureCache.set(key, w);
-  return w;
+  return measureCtx.measureText(text).width;
 };
 
-let cachedTextWidthsJson = null;
-
-function buildTextWidthsJson() {
-  if (cachedTextWidthsJson !== null) return cachedTextWidthsJson;
-  const ascii = Array.from({ length: 95 }, (_, index) => String.fromCodePoint(0x20 + index)).join("");
-  const chars = ascii + "…·—–→←↑↓⌘⇧⌥⏎↵✓×−中😀";
-  const glyphs = [...chars];
-  const sizes = [11, 11.5, 12, 13, 14.5, 15, 20];
-  const faces = [];
-  ctx.save();
-  try {
-    for (const size of sizes) {
-      for (const mono of [false, true]) {
-        for (const weight of [400, 500, 600]) {
-          ctx.font = canvasFont(size, mono, weight, false);
-          const advances = glyphs.map(glyph => ctx.measureText(glyph).width);
-          faces.push({ mono, weight, size_px: size, chars, advances });
-        }
-      }
-    }
-  } finally {
-    ctx.restore();
-  }
-  cachedTextWidthsJson = jsonBody({ faces });
-  return cachedTextWidthsJson;
+function invalidateMeasurements() {
+  fontMetricsCache.clear();
+  fittedText.clear();
+  client?.invalidate_text_measurements();
 }
 
-function seedTextWidths() {
-  client.set_measured_widths_json(buildTextWidthsJson());
+function refreshImageColors() {
+  const style = getComputedStyle(document.documentElement);
+  imagePlaceholder = { border: style.getPropertyValue("--sep").trim(), ink: style.getPropertyValue("--ink-3").trim() };
+  imagesDirty = true;
+}
+
+function updateInputModality() {
+  if (!client) return;
+  const viewport = window.visualViewport;
+  const keyboardInset = viewport && viewport.scale === 1
+    ? Math.max(0, Math.round(window.innerHeight - viewport.height - viewport.offsetTop))
+    : 0;
+  const safeBottom = parseFloat(getComputedStyle(safeAreaProbe).paddingBottom) || 0;
+  const values = [coarseQuery.matches, hoverQuery.matches, keyboardInset, safeBottom];
+  const key = values.join("|");
+  if (key === inputModality) return;
+  inputModality = key;
+  if (client.set_input_modality(...values)) scheduleRender();
 }
 
 // Icon outlines on a 16 px grid as [stroke, fill] SVG path data. The ids match `IconId` in vf-gpui.
@@ -279,24 +274,34 @@ function isSafeSurfaceEntrypoint(ep) {
   return idx > 0 && !rest.slice(0, idx).includes("/") && rest.slice(idx + "/surfaces/".length).length > 0;
 }
 
-function scheduleRender(widthCorrection = false) {
+function scheduleRender() {
   if (!client) return;
-  if (scheduledWidthCorrection !== null) {
-    scheduledWidthCorrection &&= widthCorrection;
+  if (document.hidden) {
+    const { title, away, intents } = JSON.parse(client.service_hidden_page_json());
+    document.title = title;
+    syncAwayIcon(away);
+    for (const intent of intents) {
+      executeIntent(intent).catch((err) => console.error("background intent failed", err));
+    }
     return;
   }
-  scheduledWidthCorrection = widthCorrection;
-  const run = () => {
-    const widthCorrection = scheduledWidthCorrection;
-    scheduledWidthCorrection = null;
-    renderFrame(widthCorrection);
-  };
-  // A hidden tab gets no animation frames, but its title and icon still follow the run.
-  if (document.hidden) {
-    window.setTimeout(run, 0);
-  } else {
-    window.requestAnimationFrame(run);
-  }
+  if (rafId !== null) return;
+  rafId = window.requestAnimationFrame(() => {
+    rafId = null;
+    if (document.hidden) return;
+    if (tickOnFrame) {
+      tickOnFrame = false;
+      dispatchAndExecute({ type: "tick", now_ms: Math.floor(performance.now()) }, false);
+    }
+    renderFrame();
+  });
+}
+
+function cancelFrame() {
+  if (rafId !== null) window.cancelAnimationFrame(rafId);
+  window.clearTimeout(frameTimer);
+  rafId = frameTimer = null;
+  tickOnFrame = false;
 }
 
 // The tab icon of a hidden page: the default icon with a 6 px dot in the lower right, amber while
@@ -363,17 +368,26 @@ function readCollapsedGroups() {
   }
 }
 
-function renderFrame(widthCorrection) {
+function renderFrame() {
   if (!client || !ctx) return;
-  const started = realNow();
   const w = window.innerWidth;
   const h = window.innerHeight;
   const dpr = window.devicePixelRatio || 1;
+  if (dpr !== lastDpr) {
+    lastDpr = dpr;
+    invalidateMeasurements();
+  }
+  let resized = false;
   for (const layer of [canvas, overlayCanvas]) {
     if (layer.width !== Math.round(w * dpr) || layer.height !== Math.round(h * dpr)) {
       layer.width = Math.round(w * dpr);
       layer.height = Math.round(h * dpr);
+      resized = true;
     }
+  }
+  if (resized && !overlayWarmed) {
+    octx.clearRect(0, 0, 1, 1);
+    overlayWarmed = true;
   }
 
   let frame;
@@ -381,82 +395,120 @@ function renderFrame(widthCorrection) {
     client.set_now_ms(Math.floor(performance.now()));
     const clock = localClock();
     client.set_local_clock_ms(clock.localMs, clock.offsetMs);
-    const rawFrame = client.render_frame_json(w, h, dpr);
-    frame = JSON.parse(rawFrame);
+    frame = JSON.parse(client.render_frame_json(w, h, dpr));
   } catch (err) {
     console.error("render_frame failed", err);
     return;
   }
-  flushDrafts(false);
   const detail = addressLoad ? null : client.take_turn_detail_request();
   if (detail) void fetchTurnDetail(JSON.parse(detail), addressGeneration);
   document.title = frame.title || "VF Harness";
   syncAwayIcon(frame.away);
   securityDialogOpen = Boolean(frame.security_dialog_open);
-  if (liveRegion && typeof frame.live_announcement === "string" && frame.live_announcement.length > 0) {
-    liveRegion.textContent = "";
+  if (liveRegion && frame.live_announcement) {
     liveRegion.textContent = frame.live_announcement;
   }
   window.clearTimeout(frameTimer);
   frameTimer = null;
-  if (frameRaf !== null) {
-    window.cancelAnimationFrame(frameRaf);
-    frameRaf = null;
-  }
-  if (typeof frame.next_timer_ms === "number" && frame.next_timer_ms > 0) {
-    if (frame.next_timer_ms <= 20) {
-      frameRaf = window.requestAnimationFrame(() => {
-        frameRaf = null;
-        dispatchAndExecute({ type: "tick", now_ms: Math.floor(performance.now()) }, true);
-      });
-    } else {
-      frameTimer = window.setTimeout(() => {
-        frameTimer = null;
-        dispatchAndExecute({ type: "tick", now_ms: Math.floor(performance.now()) });
-      }, frame.next_timer_ms);
-    }
+  tickOnFrame = frame.next_timer_ms > 0 && frame.next_timer_ms <= 20;
+  if (tickOnFrame) {
+    scheduleRender();
+  } else if (frame.next_timer_ms > 0) {
+    frameTimer = window.setTimeout(() => {
+      frameTimer = null;
+      tickOnFrame = true;
+      scheduleRender();
+    }, frame.next_timer_ms);
   }
 
-  const { commands, overlay } = frame.scene;
-  syncSceneImages(commands, overlay);
-  const missingWidths = [];
-  ctx.save();
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, w, h);
-  for (const cmd of commands) drawCommand(ctx, cmd, missingWidths);
-  ctx.restore();
-  const glassCost = drawOverlay(overlay, dpr, w, h, missingWidths);
-  if (glassMode === "auto" && glassCache && glassCost != null) {
-    glassLastCost = glassCost;
-    checkGlassBudget();
+  if (!frame.content_unchanged) {
+    contentCommands = frame.scene.commands;
+    contentHasImages = contentCommands.some(({ op }) => op === "image");
   }
+  if (!frame.overlay_unchanged) {
+    overlayCommands = frame.scene.overlay;
+    overlayHasImages = overlayCommands.some(({ op }) => op === "image");
+  }
+  if (!frame.content_unchanged || !frame.overlay_unchanged || imagesDirty) {
+    syncSceneImages(contentCommands, overlayCommands);
+  }
+  if (resized || !frame.content_unchanged || (imagesDirty && contentHasImages)) {
+    paintLayer(ctx, contentCommands, dpr, w, h, resized || imagesDirty ? null : frame.content_damage);
+  }
+  if (resized || !frame.overlay_unchanged || (imagesDirty && overlayHasImages)) {
+    if (overlayPainted || overlayCommands.length) {
+      paintLayer(octx, overlayCommands, dpr, w, h, null, overlayPainted && !resized);
+    }
+    overlayPainted = overlayCommands.length > 0;
+  }
+  imagesDirty = false;
+  canvas.style.cursor = frame.scene.cursor || "default";
+  syncDomAnchors(frame);
 
   for (const intent of frame.intents || []) {
     executeIntent(intent).catch((err) => console.error("frame intent failed", err));
   }
+  if (focusComposer) {
+    const atEnd = focusComposer === "focus_composer_at_end";
+    focusComposer = null;
+    if (!InputAnchorPool.composerParked && !securityDialogOpen) {
+      textarea.focus({ preventScroll: true });
+      if (atEnd) textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+    }
+  }
 
+  // Apply backdrop styles after the input pool has focused and laid out its anchor.
+  syncPlates(frame);
   if (typeof client.load_demo_state === "function") {
+    frame.scene.commands = contentCommands;
+    frame.scene.overlay = overlayCommands;
     window.__vfLastFrame = frame;
     window.__vfLastNowMs = Math.floor(performance.now());
-    if (typeof window.__vfOnFrameRendered === "function") {
-      window.__vfOnFrameRendered(window.__vfLastNowMs);
-    }
+    window.__vfOnFrameRendered?.(window.__vfLastNowMs);
   }
-  if (missingWidths.length > 0) {
-    try {
-      client.set_measured_widths_json(jsonBody({ strings: missingWidths }));
-      const pass = typeof widthCorrection === "number" ? widthCorrection : (widthCorrection ? 1 : 0);
-      if (pass < 2) {
-        renderFrame(pass + 1);
-        return;
-      }
-    } catch (err) {
-      console.error("set_measured_widths failed", err);
-    }
-  }
+}
 
-  canvas.style.cursor = frame.scene.cursor || "default";
-  syncDomAnchors(frame);
+function paintLayer(context, commands, dpr, w, h, damage, clear = true) {
+  context.save();
+  context.setTransform(dpr, 0, 0, dpr, 0, 0);
+  if (damage) {
+    const y = Math.floor(damage.y * dpr) / dpr;
+    const bottom = Math.ceil((damage.y + damage.h) * dpr) / dpr;
+    context.clearRect(0, y, w, bottom - y);
+    context.beginPath();
+    context.rect(0, y, w, bottom - y);
+    context.clip();
+    let layerDepth = 0;
+    for (const cmd of commands) {
+      if (cmd.op === "push_layer") layerDepth++;
+      if (layerDepth !== 0 || !outsideDamageY(cmd, y, bottom)) drawCommand(context, cmd);
+      if (cmd.op === "pop_layer") layerDepth--;
+    }
+  } else {
+    if (clear) context.clearRect(0, 0, w, h);
+    for (const cmd of commands) drawCommand(context, cmd);
+  }
+  context.restore();
+}
+
+function outsideDamageY(cmd, top, bottom) {
+  const outside = (y1, y2, margin) => y2 + margin < top || y1 - margin > bottom;
+  switch (cmd.op) {
+    case "text":
+    case "text_run": {
+      const y = cmd.baseline ?? cmd.y;
+      const textOutside = outside(y, y + (cmd.line_height ?? 0), 2 * cmd.size);
+      const bg = cmd.background?.rect;
+      return textOutside && (!bg || outside(bg.y, bg.y + bg.h, 2));
+    }
+    case "fill_rect": case "stroke_rect": case "image": case "icon":
+    case "gradient_fill": case "gradient_stroke": case "linear_gradient":
+      return outside(cmd.rect.y, cmd.rect.y + cmd.rect.h, (cmd.width ?? 0) + 2);
+    case "line":
+      return outside(Math.min(cmd.y1, cmd.y2), Math.max(cmd.y1, cmd.y2), cmd.width + 2);
+    default:
+      return false;
+  }
 }
 
 function dropSceneImage(hash, entry) {
@@ -464,7 +516,7 @@ function dropSceneImage(hash, entry) {
   entry.controller?.abort();
   entry.bitmap?.close();
   entry.full?.close();
-  sceneImageRevision += 1;
+  imagesDirty = true;
 }
 
 function clearSceneImages() {
@@ -510,7 +562,7 @@ function dropFullImage(entry) {
   if (entry.full) {
     entry.full.close();
     entry.full = null;
-    sceneImageRevision += 1;
+    imagesDirty = true;
   }
 }
 
@@ -576,7 +628,7 @@ async function loadSceneImages() {
       } finally {
         entry.controller = null;
         if (sceneImages.get(hash) === entry) {
-          sceneImageRevision += 1;
+          imagesDirty = true;
           scheduleRender();
         }
       }
@@ -600,7 +652,7 @@ async function loadFullImage(hash, entry) {
     const bitmap = await createImageBitmap(blob);
     if (sceneImages.get(hash) === entry && entry.fullWanted) {
       entry.full = bitmap;
-      sceneImageRevision += 1;
+      imagesDirty = true;
       scheduleRender();
     } else {
       bitmap.close();
@@ -635,254 +687,75 @@ function drawSceneImage(c, { hash, rect, cover, radius }) {
     c.restore();
     return;
   }
-  const style = getComputedStyle(canvas);
   c.save();
-  c.strokeStyle = style.getPropertyValue("--sep").trim();
+  c.strokeStyle = imagePlaceholder.border;
   c.lineWidth = 1;
   drawRoundedRect(c, rect, radius || 8);
   c.stroke();
   if (!entry || entry.state === "failed") {
     const size = Math.min(20, rect.w, rect.h);
     drawIcon(c, {
-      id: "image", color: style.getPropertyValue("--ink-3").trim(), stroke: 1.5,
+      id: "image", color: imagePlaceholder.ink, stroke: 1.5,
       rect: { x: rect.x + (rect.w - size) / 2, y: rect.y + (rect.h - size) / 2, w: size, h: size },
     });
   }
   c.restore();
 }
 
-function traceRoundedRect(c, rect, radius) {
-  const r = Math.min(radius, rect.w * 0.5, rect.h * 0.5);
-  if (r <= 0) {
-    c.rect(rect.x, rect.y, rect.w, rect.h);
-  } else {
-    c.roundRect(rect.x, rect.y, rect.w, rect.h, r);
-  }
-}
-
 function drawRoundedRect(c, rect, radius) {
   c.beginPath();
-  traceRoundedRect(c, rect, radius);
+  c.roundRect(rect.x, rect.y, rect.w, rect.h, Math.max(0, radius));
 }
 
-const GLASS_PAD = 22;
-const GLASS_DOWNSAMPLE = 10;
-const GLASS_FILTER_SUPPORTED = (() => {
-  try {
-    const probe = document.createElement("canvas").getContext("2d");
-    if (!probe || !("filter" in probe)) return false;
-    probe.filter = "blur(2px)";
-    return probe.filter === "blur(2px)";
-  } catch (_) {
-    return false;
-  }
-})();
-const GLASS_STYLE = {
-  light: {
-    tint: {
-      thin: "rgba(250, 252, 254, 0.42)",
-      regular: "rgba(250, 252, 254, 0.58)",
-      thick: "rgba(249, 250, 252, 0.84)",
-    },
-    edge: ["rgba(255, 255, 255, 0.95)", "rgba(255, 255, 255, 0.30)"],
-    hair: "rgba(21, 26, 31, 0.10)",
-    solidBg: "#FFFFFF",
-    solidSep: "rgba(21, 26, 31, 0.14)",
-    saturation: 1.6,
-    regular: [[0.5, 1, 0.10], [4, 14, 0.09]],
-    thick: [],
-    shadow: "13, 23, 32",
-  },
-  dark: {
-    tint: {
-      thin: "rgba(41, 46, 52, 0.40)",
-      regular: "rgba(39, 44, 49, 0.56)",
-      thick: "rgba(34, 39, 44, 0.84)",
-    },
-    edge: ["rgba(255, 255, 255, 0.22)", "rgba(255, 255, 255, 0.05)"],
-    hair: "rgba(0, 0, 0, 0.42)",
-    solidBg: "#21252A",
-    solidSep: "rgba(255, 255, 255, 0.14)",
-    saturation: 1.5,
-    regular: [[0.5, 1, 0.40], [6, 18, 0.34]],
-    thick: [[1, 2, 0.40], [16, 44, 0.50]],
-    shadow: "0, 0, 0",
-  },
-};
-
+let overlayPainted = false;
+let overlayWarmed = false;
+let activePlates = null;
+let appliedSolid = null;
 export function setGlassMode(mode) {
   if (!["auto", "translucent", "solid"].includes(mode) || mode === glassMode) return;
   glassMode = mode;
-  autoGlassTooSlow = false;
-  glassWarmupFrames = 0;
-  glassSlowStreak = 0;
   scheduleRender();
 }
 
-function checkGlassBudget() {
-  if (glassFrameBudget === null) {
-    glassFrameBudget = 0;
-    requestAnimationFrame(() => {
-      const first = document.timeline.currentTime;
-      requestAnimationFrame(() => {
-        glassFrameBudget = document.timeline.currentTime - first;
-        checkGlassBudget();
-      });
+function syncPlates(frame) {
+  const forceSolid = glassMode === "solid" || reduceTransparency || !supportsBackdrop;
+  if (!frame.overlay_unchanged) activePlates = frame;
+  else if (forceSolid === appliedSolid) return;
+  appliedSolid = forceSolid;
+  const scrim = activePlates?.scrim;
+  scrimPlate.style.backgroundColor = scrim?.color ?? "";
+  scrimPlate.style.opacity = scrim?.opacity ?? 0;
+  const specs = activePlates?.glass_plates ?? [];
+  while (glassPlates.length < specs.length) {
+    const plate = document.createElement("div");
+    plate.className = "vf-glass-plate";
+    plate.setAttribute("aria-hidden", "true");
+    glassPlates.at(-1).after(plate);
+    glassPlates.push(plate);
+  }
+  for (const [index, plate] of glassPlates.entries()) {
+    const spec = specs[index];
+    if (!spec) {
+      plate.classList.remove("vf-glass-active");
+      continue;
+    }
+    const { x, y, w, h } = spec.rect;
+    const solid = forceSolid || spec.solid;
+    const filter = solid ? "none" : `blur(${spec.blur_px}px) saturate(${spec.saturate})`;
+    Object.assign(plate.style, {
+      width: `${w}px`,
+      height: `${h}px`,
+      borderRadius: `${spec.radius}px`,
+      backgroundColor: solid ? spec.solid_fill : spec.fill,
+      backdropFilter: filter,
+      webkitBackdropFilter: filter,
+      boxShadow: `var(--vf-shadow-${spec.shadow_tier}) ${spec.shadow_color}`,
     });
-    return;
-  }
-  if (glassMode !== "auto" || !glassCache || reducedTransparencyQuery.matches || glassFrameBudget <= 0) {
-    return;
-  }
-  if (glassWarmupFrames < 3) {
-    glassWarmupFrames += 1;
-    return;
-  }
-  const threshold = Math.max(glassFrameBudget, 16.0) * 1.5;
-  if (glassLastCost > threshold) {
-    glassSlowStreak += 1;
-    if (glassSlowStreak >= 5 && !autoGlassTooSlow) {
-      autoGlassTooSlow = true;
-      scheduleRender();
-    }
-  } else {
-    glassSlowStreak = 0;
-  }
-}
-
-function sampleGlass(rect, dpr, saturation) {
-  const x = Math.max(0, Math.floor((rect.x - GLASS_PAD) * dpr));
-  const y = Math.max(0, Math.floor((rect.y - GLASS_PAD) * dpr));
-  const right = Math.min(canvas.width, Math.ceil((rect.x + rect.w + GLASS_PAD) * dpr));
-  const bottom = Math.min(canvas.height, Math.ceil((rect.y + rect.h + GLASS_PAD) * dpr));
-  const w = right - x;
-  const h = bottom - y;
-  if (w <= 0 || h <= 0) return null;
-  const buffer = document.createElement("canvas");
-  if (GLASS_FILTER_SUPPORTED) {
-    const scale = 0.5;
-    buffer.width = Math.max(1, Math.ceil((w / dpr) * scale));
-    buffer.height = Math.max(1, Math.ceil((h / dpr) * scale));
-    const sample = buffer.getContext("2d");
-    sample.imageSmoothingQuality = "high";
-    sample.filter = `blur(${Math.round(GLASS_PAD * scale)}px) saturate(${saturation})`;
-    sample.drawImage(canvas, x, y, w, h, 0, 0, buffer.width, buffer.height);
-    sample.filter = "none";
-    return { buffer, x: x / dpr, y: y / dpr, w: w / dpr, h: h / dpr };
-  }
-  buffer.width = Math.max(1, Math.ceil(w / dpr / GLASS_DOWNSAMPLE));
-  buffer.height = Math.max(1, Math.ceil(h / dpr / GLASS_DOWNSAMPLE));
-  const sample = buffer.getContext("2d", { willReadFrequently: true });
-  sample.imageSmoothingQuality = "high";
-  sample.drawImage(canvas, x, y, w, h, 0, 0, buffer.width, buffer.height);
-  // Adjust saturation on the small sample so the same material works without Canvas filters.
-  const pixels = sample.getImageData(0, 0, buffer.width, buffer.height);
-  const { data } = pixels;
-  for (let i = 0; i < data.length; i += 4) {
-    const gray = data[i] * 0.213 + data[i + 1] * 0.715 + data[i + 2] * 0.072;
-    data[i] = gray + saturation * (data[i] - gray);
-    data[i + 1] = gray + saturation * (data[i + 1] - gray);
-    data[i + 2] = gray + saturation * (data[i + 2] - gray);
-  }
-  sample.putImageData(pixels, 0, 0);
-  return { buffer, x: x / dpr, y: y / dpr, w: w / dpr, h: h / dpr };
-}
-
-// The overlay canvas. Every glass surface samples the finished content canvas.
-let overlayPainted = false;
-
-function drawOverlay(commands, dpr, w, h, missingWidths) {
-  if (commands.length === 0) {
-    if (overlayPainted) {
-      octx.save();
-      octx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      octx.clearRect(0, 0, w, h);
-      octx.restore();
-      overlayPainted = false;
-    }
-    glassCache = null;
-    return null;
-  }
-  overlayPainted = true;
-  octx.save();
-  octx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  octx.clearRect(0, 0, w, h);
-  if (!commands.some((cmd) => cmd.op === "glass")) {
-    for (const cmd of commands) drawCommand(octx, cmd, missingWidths);
-    octx.restore();
-    glassCache = null;
-    return null;
-  }
-  const glassStart = realNow();
-  const properties = getComputedStyle(canvas);
-  const darkNow = effectiveDark();
-  const style = GLASS_STYLE[darkNow ? "dark" : "light"];
-  const translucent = glassMode === "translucent" ||
-    (glassMode === "auto" && !reducedTransparencyQuery.matches && !autoGlassTooSlow);
-  const backdrops = new Map();
-  if (translucent) {
-    // The scene keys each surface by the content its sample can see, so content that changes
-    // elsewhere, such as a streamed reply below the islands, keeps the samples.
-    const key = `${canvas.width}x${canvas.height}@${dpr}:${darkNow}:${sceneImageRevision}`;
-    const previous = glassCache?.key === key ? glassCache.backdrops : null;
-    for (const cmd of commands) {
-      if (cmd.op !== "glass") continue;
-      const area = glassArea(cmd);
-      if (!backdrops.has(area)) {
-        backdrops.set(area, previous?.get(area) ?? sampleGlass(cmd.rect, dpr, style.saturation));
-      }
-    }
-    glassCache = { key, backdrops };
-  } else {
-    glassCache = null;
-  }
-  const glass = { properties, style, backdrops, dpr };
-  for (const cmd of commands) drawCommand(octx, cmd, missingWidths, glass);
-  octx.restore();
-  return realNow() - glassStart;
-}
-
-function glassArea({ rect, backdrop }) {
-  return `${backdrop}:${rect.x},${rect.y},${rect.w},${rect.h}`;
-}
-
-function drawGlass(c, cmd, { style, backdrops }) {
-  const { rect, radius, tier } = cmd;
-  const backdrop = backdrops.get(glassArea(cmd));
-  // Both materials keep the outside shadow, so a surface keeps its elevation when Auto turns solid.
-  for (const [offset_y, blur, opacity] of style[tier] ?? []) {
-    drawShadow(c, { rect, radius, offset_y, blur, color: `rgba(${style.shadow}, ${opacity})` });
-  }
-  if (!backdrop) {
-    c.save();
-    drawRoundedRect(c, rect, radius);
-    c.fillStyle = style.solidBg;
-    c.fill();
-    c.strokeStyle = style.solidSep;
-    c.lineWidth = 0.75;
-    drawRoundedRect(c, { x: rect.x - 0.25, y: rect.y - 0.25, w: rect.w + 0.5, h: rect.h + 0.5 }, radius + 0.25);
-    c.stroke();
-    c.restore();
-    return;
-  }
-  c.save();
-  drawRoundedRect(c, rect, radius);
-  c.clip();
-  c.imageSmoothingQuality = "high";
-  c.drawImage(backdrop.buffer, backdrop.x, backdrop.y, backdrop.w, backdrop.h);
-  c.fillStyle = style.tint[tier] ?? style.tint.regular;
-  c.fillRect(rect.x, rect.y, rect.w, rect.h);
-  c.restore();
-  const [top, bottom] = style.edge;
-  drawGradientStroke(c, { rect, radius, top, bottom });
-  // Crisp 0.5 px outer hairline for thin/regular glass; thick overlays draw their own 1px line2 border.
-  if (tier !== "thick") {
-    c.save();
-    c.strokeStyle = style.hair;
-    c.lineWidth = 0.5;
-    drawRoundedRect(c, { x: rect.x - 0.25, y: rect.y - 0.25, w: rect.w + 0.5, h: rect.h + 0.5 }, radius + 0.25);
-    c.stroke();
-    c.restore();
+    plate.style.setProperty("--vf-border-top", spec.border_top);
+    plate.style.setProperty("--vf-border-bottom", spec.border_bottom);
+    plate.style.setProperty("--vf-plate-opacity", spec.opacity);
+    plate.style.setProperty("--vf-plate-translation", `translate3d(${x}px, ${y}px, 0)`);
+    plate.classList.add("vf-glass-active");
   }
 }
 
@@ -896,8 +769,8 @@ function drawShadow(c, { rect, radius, offset_y: offsetY, blur, color }) {
   c.save();
   c.beginPath();
   c.rect(rect.x - reach, rect.y - reach, rect.w + 2 * reach, rect.h + 2 * reach);
-  traceRoundedRect(c, rect, radius);
-  c.clip("evenodd");
+  c.roundRect(rect.x + rect.w, rect.y, -rect.w, rect.h, radius);
+  c.clip();
   c.shadowColor = color;
   c.shadowBlur = blur * scale;
   c.shadowOffsetX = shift * scale;
@@ -949,7 +822,7 @@ function drawIcon(c, { id, rect, color, stroke }) {
   c.restore();
 }
 
-function drawText(c, cmd, missingWidths) {
+function drawText(c, cmd) {
   c.font = canvasFont(cmd.size, cmd.mono, cmd.weight, cmd.italic);
   if ("letterSpacing" in c) {
     c.letterSpacing = (!cmd.mono && cmd.size >= 19.5 && cmd.weight >= 600) ? "-0.01em" : "0px";
@@ -968,22 +841,7 @@ function drawText(c, cmd, missingWidths) {
   // Canvas squeezes glyphs to meet a maxWidth argument, so text that does not fit ends in an
   // ellipsis instead.
   c.fillText(cmd.max_width == null ? cmd.text : fitText(c, cmd.text, cmd.max_width), cmd.x, y);
-  if (missingWidths.length < 512 && cmd.text.length > 0 && cmd.text.length < 160) {
-    const key = `${cmd.size}|${cmd.mono ? 1 : 0}|${cmd.weight}|${cmd.text}`;
-    if (!measuredKeys.has(key)) {
-      if (measuredKeys.size >= 2048) {
-        measuredKeys.clear();
-      }
-      measuredKeys.add(key);
-      missingWidths.push({
-        text: cmd.text,
-        size_px: cmd.size,
-        mono: cmd.mono,
-        weight: cmd.weight,
-        width: c.measureText(cmd.text).width,
-      });
-    }
-  }
+
 }
 
 const fittedText = new Map();
@@ -1011,7 +869,7 @@ function fitText(c, text, maxWidth) {
   return fitted;
 }
 
-function drawCommand(c, cmd, missingWidths, glass) {
+function drawCommand(c, cmd) {
   switch (cmd.op) {
     case "push_clip":
       c.save();
@@ -1058,7 +916,7 @@ function drawCommand(c, cmd, missingWidths, glass) {
       c.stroke();
       break;
     case "text":
-      drawText(c, cmd, missingWidths);
+      drawText(c, cmd);
       break;
     case "text_run":
       if (cmd.background) {
@@ -1066,13 +924,10 @@ function drawCommand(c, cmd, missingWidths, glass) {
         drawRoundedRect(c, cmd.background.rect, 4.0);
         c.fill();
       }
-      drawText(c, cmd, missingWidths);
+      drawText(c, cmd);
       break;
     case "image":
       drawSceneImage(c, cmd);
-      break;
-    case "glass":
-      drawGlass(c, cmd, glass);
       break;
     case "shadow":
       drawShadow(c, cmd);
@@ -1156,6 +1011,8 @@ function drawCommand(c, cmd, missingWidths, glass) {
       c.restore();
       break;
     }
+    default:
+      throw new Error(`Unknown draw command ${cmd.op}`);
   }
 }
 
@@ -1320,6 +1177,20 @@ const InputAnchorPool = {
   composerParked: true,
   // The composer was hidden during a composition. It gives up focus at compositionend.
   composerBlurPending: false,
+  rename: null,
+  renameSession(intent) {
+    this.finishRename(false);
+    this.rename = intent;
+  },
+
+  finishRename(keep) {
+    const rename = this.rename;
+    if (!rename) return;
+    this.rename = null;
+    const title = keep ? ephemeralInput.value : null;
+    dispatchAndExecute({ type: "session_title_edited", session_uid: rename.session_uid, title });
+  },
+
   ephemeralId: null,
   ephemeralPurpose: "",
   ephemeralComposing: false,
@@ -1386,16 +1257,28 @@ const InputAnchorPool = {
   },
 
   syncEphemeral(anchor, frame) {
+    if (this.rename) {
+      const { rect, title } = this.rename;
+      anchor = {
+        id: "vf-session-title", visible: true,
+        rect: { ...rect, x: rect.x + 8, w: rect.w - 16 },
+        kind: { purpose: "session-title", placeholder: "Session title", text: title },
+      };
+    }
     if (anchor && anchor.visible && anchor.rect.h > 0) {
       const { purpose, placeholder, text } = anchor.kind;
       const opening = this.ephemeralId !== anchor.id;
       const isWorkspace = purpose === "workspace";
+      const isRename = purpose === "session-title";
+      ephemeralInput.classList.toggle("vf-title-field", isRename);
+      if (isRename) ephemeralInput.maxLength = 200;
+      else ephemeralInput.removeAttribute("maxlength");
       this.place(ephemeralInput, anchor);
       ephemeralInput.style.color = frame.composer_theme.foreground;
       ephemeralInput.style.fontFamily = isWorkspace
         ? (frame.composer_theme.font_mono || MONO_FONT)
         : frame.composer_theme.font_sans;
-      ephemeralInput.style.fontSize = isWorkspace
+      ephemeralInput.style.fontSize = isWorkspace || isRename
         ? "13px"
         : `${frame.composer_theme.font_size_px}px`;
       ephemeralInput.style.lineHeight = `${anchor.rect.h}px`;
@@ -1409,9 +1292,9 @@ const InputAnchorPool = {
         ephemeralInput.value = text;
         if (!securityDialogOpen) {
           ephemeralInput.focus({ preventScroll: true });
-          if (isWorkspace) ephemeralInput.select();
+          if (isWorkspace || isRename) ephemeralInput.select();
         }
-      } else if (!this.ephemeralComposing && ephemeralInput.value !== text) {
+      } else if (!isRename && !this.ephemeralComposing && ephemeralInput.value !== text) {
         ephemeralInput.value = text;
         if (isWorkspace && !securityDialogOpen) {
           ephemeralInput.focus({ preventScroll: true });
@@ -1424,6 +1307,7 @@ const InputAnchorPool = {
     const hadFocus = document.activeElement === ephemeralInput;
     this.ephemeralId = null;
     this.ephemeralPurpose = "";
+    ephemeralInput.classList.remove("vf-title-field");
     this.ephemeralComposing = false;
     ephemeralInput.value = "";
     this.park(ephemeralInput);
@@ -1437,12 +1321,12 @@ const InputAnchorPool = {
   },
 
   ephemeralEvent(type, fields = {}) {
-    if (this.ephemeralId === null) return;
+    if (this.ephemeralId === null || this.ephemeralPurpose === "session-title") return;
     dispatchAndExecute({ type, id: this.ephemeralId, purpose: this.ephemeralPurpose, ...fields });
   },
 };
 
-async function dispatchAndExecute(uiEvent, immediate = false) {
+async function dispatchAndExecute(uiEvent, requestFrame = true) {
   if (!client) return;
   let intents = [];
   try {
@@ -1453,11 +1337,10 @@ async function dispatchAndExecute(uiEvent, immediate = false) {
     console.error("dispatch_ui_event failed", err);
     return;
   }
-  if (immediate) {
-    renderFrame(false);
-  } else {
-    scheduleRender();
-  }
+  if (requestFrame && (uiEvent.type !== "pointer_move" || client.pointer_changed())) scheduleRender();
+  if (["composer_input", "composer_key_down", "composer_attachment_removed",
+       "composer_attachment_state", "composer_paste_files", "stage_drop_files",
+       "pointer_down", "ephemeral_key_down"].includes(uiEvent.type)) scheduleDraftWrites();
   const generation = addressGeneration;
   for (const intent of intents) {
     await executeIntent(intent, generation);
@@ -1677,6 +1560,7 @@ async function sendCommand(command) {
             run_id: typeof resp?.run === "number" ? resp.run : null,
           }),
         );
+        scheduleDraftWrites();
         scheduleRender();
       } catch (err) {
         console.error("handle_prompt_response failed", err);
@@ -1736,6 +1620,7 @@ async function loadBranchSnapshot(sessionUid, branchId) {
       }
       const snapshotLastSeq = Math.max(0, Math.floor(Number(snap.last_seq) || 0));
       client.load_snapshot_json(snapText);
+      scheduleDraftWrites();
       canLoadImages = true;
       const uid = client.active_session_uid() || sessionUid;
       const bid = client.active_branch_id() || branch;
@@ -1833,14 +1718,8 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
   switch (intent.kind) {
     case "focus_composer":
     case "focus_composer_at_end":
-      requestAnimationFrame(() => {
-        if (InputAnchorPool.composerParked || securityDialogOpen) return;
-        textarea.focus({ preventScroll: true });
-        if (intent.kind === "focus_composer_at_end") {
-          const end = textarea.value.length;
-          textarea.setSelectionRange(end, end);
-        }
-      });
+      focusComposer = intent.kind;
+      scheduleRender();
       break;
     case "blur_composer":
       textarea.blur();
@@ -2134,6 +2013,7 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
         themePreference = intent.preference;
         document.documentElement.style.colorScheme =
           themePreference === "system" ? "" : themePreference;
+        refreshImageColors();
         if (client) {
           client.set_dark_mode(effectiveDark());
           scheduleRender();
@@ -2148,7 +2028,7 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       break;
     }
     case "sign_out": {
-      flushDrafts(true);
+      flushDrafts();
       addressGeneration += 1;
       canLoadImages = false;
       clearSceneImages();
@@ -2667,7 +2547,8 @@ async function executeIntent(intent, intentGeneration = addressGeneration) {
       break;
     }
     case "edit_session_title":
-      editSessionTitle(intent);
+      InputAnchorPool.renameSession(intent);
+      scheduleRender();
       break;
     case "update_session":
       if (intentGeneration === addressGeneration) await updateSession(intent, intentGeneration);
@@ -2895,57 +2776,6 @@ async function updateSession(
   }
 }
 
-// The rename field sits over the row's title. Enter and leaving the field keep the text, Escape
-// drops it.
-let titleField = null;
-
-function editSessionTitle({ session_uid: sessionUid, rect, title }) {
-  titleField?.finish(false);
-  const input = document.createElement("input");
-  input.type = "text";
-  input.className = "vf-title-field";
-  input.value = title;
-  input.maxLength = 200;
-  input.setAttribute("aria-label", "Session title");
-  Object.assign(input.style, {
-    position: "fixed", zIndex: "20", boxSizing: "border-box", margin: "0", padding: "0 8px",
-    left: `${rect.x}px`, top: `${rect.y}px`, width: `${rect.w}px`, height: `${rect.h}px`,
-    // The canvas draws the field's frame under it, so the input only draws text.
-    border: "0", borderRadius: "6px", outline: "none",
-    background: "transparent", color: "var(--ink)", font: "400 13px/18px var(--font-sans)",
-  });
-  let done = false;
-  const finish = (keep) => {
-    if (done) return;
-    done = true;
-    const value = keep ? input.value : null;
-    titleField = null;
-    input.remove();
-    dispatchAndExecute({ type: "session_title_edited", session_uid: sessionUid, title: value });
-  };
-  input.addEventListener("keydown", (ev) => {
-    ev.stopPropagation();
-    if (ev.isComposing || ev.keyCode === 229) return;
-    if (ev.key === "Enter") {
-      ev.preventDefault();
-      finish(true);
-    } else if (ev.key === "Escape") {
-      ev.preventDefault();
-      finish(false);
-    }
-  });
-  input.addEventListener("blur", () => finish(true));
-  titleField = { input, finish };
-  // The click that asked for the field still moves focus when its pointerdown ends, so the field
-  // appears once that has happened.
-  setTimeout(() => {
-    if (done) return;
-    document.body.appendChild(input);
-    input.focus();
-    input.select();
-  }, 0);
-}
-
 async function postTextJson(url, body) {
   try {
     const res = await fetch(url, {
@@ -3063,8 +2893,18 @@ function loadDrafts() {
   applyDraftWrites(client.load_drafts(JSON.stringify(entries)));
 }
 
-function flushDrafts(force) {
-  if (client) applyDraftWrites(client.take_draft_writes(force));
+function scheduleDraftWrites() {
+  window.clearTimeout(draftTimer);
+  draftTimer = window.setTimeout(flushDrafts, 300);
+}
+
+function flushDrafts() {
+  window.clearTimeout(draftTimer);
+  draftTimer = null;
+  if (!client) return;
+  const clock = localClock();
+  client.set_local_clock_ms(clock.localMs, clock.offsetMs);
+  applyDraftWrites(client.take_draft_writes(true));
 }
 
 // A full storage drops the oldest half of the drafts once, then gives up quietly.
@@ -3088,7 +2928,7 @@ function applyDraftWrites(raw) {
 function leavePage() {
   clearSceneImages();
   if (!client) return;
-  flushDrafts(true);
+  flushDrafts();
   const activeTeam = client.active_team_id();
   if (addressLoad) {
     cachedAddress = activeTeam != null
@@ -3481,13 +3321,31 @@ function copyCanvasSelection() {
 }
 
 function wireDomListeners() {
-  window.addEventListener("resize", () => scheduleRender());
+  window.addEventListener("resize", () => {
+    updateInputModality();
+    scheduleRender();
+  });
+  coarseQuery.addEventListener("change", updateInputModality);
+  hoverQuery.addEventListener("change", updateInputModality);
+  window.visualViewport?.addEventListener("resize", updateInputModality);
+  window.visualViewport?.addEventListener("scroll", updateInputModality);
+  document.fonts.addEventListener("loadingdone", () => {
+    invalidateMeasurements();
+    scheduleRender();
+  });
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) flushDrafts(true);
+    if (document.hidden) {
+      cancelFrame();
+      flushDrafts();
+    }
     dispatchAndExecute({ type: "visibility", hidden: document.hidden });
   });
-  reducedTransparencyQuery.addEventListener("change", () => scheduleRender());
+  reducedTransparencyQuery.addEventListener("change", (event) => {
+    reduceTransparency = event.matches;
+    scheduleRender();
+  });
   window.addEventListener("pagehide", leavePage);
+  window.addEventListener("beforeunload", flushDrafts);
   window.addEventListener("pageshow", (event) => {
     if (!event.persisted) return;
     returnToPage();
@@ -3496,6 +3354,7 @@ function wireDomListeners() {
   darkQuery.addEventListener("change", () => {
     if (!client) return;
     if (themePreference === "system") {
+      refreshImageColors();
       client.set_dark_mode(effectiveDark());
       scheduleRender();
     }
@@ -3513,7 +3372,7 @@ function wireDomListeners() {
       treeTouch.y = ev.clientY;
       dispatchAndExecute({ type: "wheel", x: ev.clientX, y: ev.clientY, delta_y: deltaY });
     }
-    dispatchAndExecute({ type: "pointer_move", ...pointerFields(ev) });
+    if (ev.pointerType !== "touch") dispatchAndExecute({ type: "pointer_move", ...pointerFields(ev) });
   });
   canvas.addEventListener("pointerdown", (ev) => {
     // Capture keeps a text selection drag on the canvas when the pointer crosses an input,
@@ -3578,7 +3437,7 @@ function wireDomListeners() {
     // The composer may blur while this event is still bubbling.
     if (ev.target === textarea || ev.target === ephemeralInput ||
         document.activeElement === textarea || document.activeElement === ephemeralInput ||
-        ev.isComposing || ev.keyCode === 229 || imeComposing) return;
+        ev.isComposing || imeComposing) return;
     const modPrimary = macKeyboard ? ev.metaKey : ev.ctrlKey;
     if (document.activeElement === canvas && isCopyChord(ev, modPrimary) && copyCanvasSelection()) {
       ev.preventDefault();
@@ -3601,12 +3460,20 @@ function wireDomListeners() {
     InputAnchorPool.ephemeralEvent("ephemeral_input", { text: ephemeralInput.value });
   });
   ephemeralInput.addEventListener("blur", () => {
-    InputAnchorPool.ephemeralEvent("ephemeral_blur");
+    if (InputAnchorPool.ephemeralPurpose === "session-title") InputAnchorPool.finishRename(true);
+    else InputAnchorPool.ephemeralEvent("ephemeral_blur");
   });
   ephemeralInput.addEventListener("keydown", async (ev) => {
     ev.stopPropagation();
-    if (ev.isComposing || ev.keyCode === 229 || InputAnchorPool.ephemeralComposing) return;
+    if (ev.isComposing || InputAnchorPool.ephemeralComposing) return;
     const modPrimary = macKeyboard ? ev.metaKey : ev.ctrlKey;
+    if (InputAnchorPool.ephemeralPurpose === "session-title") {
+      if (ev.key === "Enter" || ev.key === "Escape") {
+        ev.preventDefault();
+        InputAnchorPool.finishRename(ev.key === "Enter");
+      }
+      return;
+    }
     const treeKey = InputAnchorPool.ephemeralPurpose === "tree-search" && (
       ["ArrowLeft", "ArrowRight", "Home", "End"].includes(ev.key) ||
       (ev.key === " " && ephemeralInput.value === "") ||
@@ -3659,7 +3526,7 @@ function wireDomListeners() {
   });
   textarea.addEventListener("keydown", async (ev) => {
     const modPrimary = macKeyboard ? ev.metaKey : ev.ctrlKey;
-    if (ev.isComposing || ev.keyCode === 229 || imeComposing) {
+    if (ev.isComposing || imeComposing) {
       return;
     }
     const lowerKey = ev.key.toLowerCase();
@@ -3701,7 +3568,6 @@ function wireDomListeners() {
       type: "composer_key_down",
       key: ev.key,
       shift: ev.shiftKey,
-      key_code: ev.keyCode || 0,
       is_composing: Boolean(ev.isComposing),
       modified,
       inner,
@@ -3908,9 +3774,18 @@ async function boot() {
   try {
     await Promise.all([init(), document.fonts.ready]);
     if (!ctx) throw new Error("Canvas 2D is unavailable");
+    lastDpr = window.devicePixelRatio || 1;
+    for (const [size, mono, weight] of [
+      [11, false, 600], [12, true, 400], [11.5, true, 400], [13, false, 500],
+      [14.5, false, 400], [15, false, 400], [20, false, 600],
+    ]) {
+      octx.font = canvasFont(size, mono, weight, false);
+      fontCapHeight(octx, size);
+    }
+    refreshImageColors();
     client = new WasmClient(darkQuery.matches, safeMode);
     try { client.set_tree_summary(localStorage.getItem("vf.treeSummary") === "true"); } catch {}
-    seedTextWidths();
+    updateInputModality();
     client.set_control_is_mod(!macKeyboard);
     client.set_op_prefix(instanceOpPrefix);
     client.set_reduced_motion(reducedMotionQuery.matches);
@@ -3928,6 +3803,8 @@ async function boot() {
     const themeParam = params.get("theme");
     if (themeParam === "light" || themeParam === "dark") {
       themePreference = themeParam;
+      document.documentElement.style.colorScheme = themeParam;
+      refreshImageColors();
       client.set_dark_mode(themeParam === "dark");
     }
     if (demoParam && typeof client.load_demo_state === "function") {
@@ -3937,38 +3814,32 @@ async function boot() {
         const prev = localPreviews.get(hash);
         if (prev?.bitmap) prev.bitmap.close();
         localPreviews.set(hash, { bitmap: await createImageBitmap(blob) });
-        sceneImageRevision += 1;
+        imagesDirty = true;
         scheduleRender();
       };
       window.__vfHasDemoImage = (hash) => localPreviews.has(hash);
       window.__vfDemoTrigger = (action) => {
         client.set_now_ms(Math.floor(performance.now()));
         client.trigger_demo_action(action);
-        renderFrame(false);
+        cancelFrame();
+        renderFrame();
       };
       window.__vfRenderNow = () => {
-        renderFrame(false);
+        cancelFrame();
+        renderFrame();
         return window.__vfLastFrame;
       };
       // Rebuilds a clean WasmClient in place on the loaded Wasm module so sequential fixture
       // captures never inherit state from an earlier scene.
       window.__vfRenderFixture = (scene, dark, _width, _height) => {
-        window.clearTimeout(frameTimer);
-        frameTimer = null;
-        if (frameRaf !== null) {
-          window.cancelAnimationFrame(frameRaf);
-          frameRaf = null;
-        }
-        scheduledWidthCorrection = null;
+        cancelFrame();
         if (client) {
           client.free();
           client = null;
         }
-        measuredKeys.clear();
-        glassCache = null;
-        glassWarmupFrames = 0;
-        glassSlowStreak = 0;
-        autoGlassTooSlow = false;
+        activePlates = null;
+        inputModality = "";
+        InputAnchorPool.rename = null;
         securityDialogOpen = false;
         clearSceneImages();
         for (const [id, entry] of surfaceFrames.entries()) {
@@ -3995,8 +3866,10 @@ async function boot() {
 
         const isDark = Boolean(dark);
         themePreference = isDark ? "dark" : "light";
+        document.documentElement.style.colorScheme = themePreference;
+        refreshImageColors();
         client = new WasmClient(isDark, false);
-        seedTextWidths();
+        updateInputModality();
         client.set_control_is_mod(!macKeyboard);
         client.set_op_prefix(instanceOpPrefix);
         client.set_reduced_motion(reducedMotionQuery.matches);
@@ -4004,7 +3877,8 @@ async function boot() {
         client.set_dark_mode(isDark);
         client.set_connection_connected();
         client.load_demo_state(scene);
-        renderFrame(false);
+        cancelFrame();
+        renderFrame();
         return window.__vfLastFrame;
       };
       client.set_connection_connected();

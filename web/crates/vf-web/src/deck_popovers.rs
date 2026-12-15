@@ -331,10 +331,11 @@ pub(crate) fn render_context_popover(
     measurer: &dyn TextMeasurer,
     anchor: Rect,
     ctx: &ContextPopover,
+    plates: &mut crate::ui::plates::Plates,
 ) {
     // The glass surface moves drawing to the overlay layer. The caller's layer comes back.
     let prev = scene.layer();
-    draw_context_popover(scene, pal, measurer, anchor, ctx);
+    draw_context_popover(scene, pal, measurer, anchor, ctx, plates);
     scene.set_layer(prev);
 }
 
@@ -344,18 +345,12 @@ fn draw_context_popover(
     measurer: &dyn TextMeasurer,
     anchor: Rect,
     ctx: &ContextPopover,
+    plates: &mut crate::ui::plates::Plates,
 ) {
     let h = ctx.height();
     let x = (anchor.x + 1.0).min(scene.viewport_width() - 8.0 - 262.0).max(8.0);
     let pop = Rect::new(x, anchor.y - h - 7.0, 262.0, h);
-    let sh_caster = Rect::new(pop.x + 12.0, pop.y + 18.0, (pop.w - 24.0).max(1.0), (pop.h - 18.0).max(1.0));
-    scene.shadow(sh_caster, 10.0, 8.0, 16.0, vf_gpui::theme::Color::rgba(0, 0, 0, 38));
-    scene.glass(pop, 10.0, vf_gpui::scene::GlassTier::Thick);
-    if pal.bg1.r > 128 {
-        scene.fill_rect(pop, vf_gpui::theme::Color::rgba(252, 252, 251, 224), 10.0);
-    }
-    let border_r = Rect::new(pop.x + 0.5, pop.y + 0.5, pop.w - 1.0, pop.h - 1.0);
-    scene.stroke_rect(border_r, pal.line2, 1.0, 9.5, false);
+    plates.menu(scene, pop, 10.0, pal);
     block_hits(scene, pop, "composer:usage_popover");
 
     let label_tm = TypeRole::Meta.metrics();

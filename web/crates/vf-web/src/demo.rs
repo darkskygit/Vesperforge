@@ -601,8 +601,8 @@ pub const DEMO_SCENES: &[&str] = &[
     "deck-narrow-long-model", "deck-plan-idle", "deck-plan-narrow", "deck-running-empty",
     "deck-running-typing", "deck-states", "dialog-keycap", "drawer-narrow-apply-row",
     "drawer-narrow-changes", "drawer-narrow-details", "drawer-narrow-line-focused",
-    "drawer-narrow-mid", "drawer-narrow-peek", "drawer-narrow-team", "empty", "host-menu", "host-menu-plugins", "host-menu-reconnecting", "host-menu-sign-in",
-    "host-menu-sign-out", "hover-four-classes",
+    "drawer-narrow-mid", "drawer-narrow-peek", "drawer-narrow-team", "empty", "host-menu", "host-menu-plugins", "host-menu-reconnecting",
+    "host-menu-rollback", "host-menu-sign-in", "host-menu-sign-out", "hover-four-classes",
     "launchpad-empty-config", "launchpad-inplace", "launchpad-resident", "launchpad-unreachable",
     "launchpad-worktree-chip", "launchpad-ws-edit", "launchpad-ws-error", "launchpad-ws-hover",
     "locate-wash", "map",
@@ -1253,6 +1253,12 @@ pub fn load_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                 ..BranchDraft::default()
             }),
             undo_toast: Some(("Rewound".to_owned(), "Undo".to_owned())),
+            ..base(mode)
+        },
+        "host-menu-rollback" => DemoOverride {
+            pulse: None,
+            rollback_plan: Some(rewind_plan(false)),
+            host_menu_open: true,
             ..base(mode)
         },
         // One hover of each class: a segment, the outlined and the solid button, and the scrim.

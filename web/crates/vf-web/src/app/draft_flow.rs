@@ -82,7 +82,7 @@ impl VfWebApp {
 
     /// Drops a loaded draft equal to the last prompt of its branch, since that send went through,
     /// then notes every draft.
-    pub(super) fn sync_drafts(&mut self) {
+    pub(super) fn reconcile_loaded_draft(&mut self) {
         let view = self.draft_key().filter(|_| !self.address_loading);
         if let Some((sid, bid)) = view.as_ref().filter(|key| self.draft_store.unchecked.remove(*key))
             && self.prompt_history().first() == Some(&self.composer.draft_for(sid, bid).text)
@@ -93,6 +93,10 @@ impl VfWebApp {
             self.draft_view = view;
             self.draft_store.poke(self.now_ms);
         }
+    }
+
+    fn sync_drafts(&mut self) {
+        self.reconcile_loaded_draft();
         self.draft_store.observe(self.composer.drafts.iter().map(|(k, d)| (k, d.text.as_str())), self.now_ms);
     }
 

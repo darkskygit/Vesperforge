@@ -981,7 +981,7 @@ fn deck_popovers_sit_above_the_tray_and_give_back_the_layer() {
         } else {
             ("composer:usage_popover", USAGE_KEYS)
         };
-        crate::ui::assert_overlay_wins_hit_and_restores_layer(&frame.scene, surface, keys, None);
+        crate::ui::assert_overlay_panel_and_hits(&frame.scene, &frame.glass_plates, surface, keys, None);
         let pop = frame.scene.hit_regions.iter().find(|r| r.action == surface).map(|r| r.rect);
         let Some(pop) = pop else { panic!("{opener} opens its surface") };
         // Every thumbnail point the popover covers answers to the popover.
@@ -996,15 +996,17 @@ fn deck_popovers_sit_above_the_tray_and_give_back_the_layer() {
     let pal = crate::tokens::Palette2026::light();
     let mut scene = vf_gpui::scene::SceneBuilder::new(800.0, 600.0, 1.0);
     crate::ui::hit(&mut scene, vf_gpui::layout::Rect::new(0.0, 0.0, 800.0, 600.0), "page:bg", "");
+    let mut plates = crate::ui::plates::Plates::default();
     crate::deck_popovers::render_context_popover(
         &mut scene,
         &pal,
         &crate::browser_measure::LiveMeasurer::new(&app.measurer),
         vf_gpui::layout::Rect::new(300.0, 500.0, 50.0, 28.0),
         &crate::deck_popovers::ContextPopover { window: Some(1000), ..Default::default() },
+        &mut plates,
     );
     let layer = scene.layer();
-    crate::ui::assert_overlay_wins_hit_and_restores_layer(&scene.finish(), "composer:usage_popover", USAGE_KEYS, Some(layer));
+    crate::ui::assert_overlay_panel_and_hits(&scene.finish(), &plates.glass, "composer:usage_popover", USAGE_KEYS, Some(layer));
 }
 
 #[test]
@@ -6086,6 +6088,49 @@ fn workbench_controls_stay_stable_under_hover_micro_jitter() {
         .cloned()
         .unwrap_or_else(|| panic!("turn:copy hit region"));
     assert_jitter_stable(&mut app, "turn:copy", copy.rect);
+}
+
+#[test]
+fn the_host_menu_uses_a_plate_only_with_an_empty_overlay() {
+    let mut app = rich_app(false);
+    app.reduced_motion = true;
+    app.host_menu_open = true;
+    let frame = app.render_frame(1440.0, 900.0, 2.0);
+    assert_eq!(frame.glass_plates.len(), 1);
+    assert!(frame.glass_plates.first().is_some_and(|plate| plate.solid));
+
+    open_test_surface(&mut app, SurfaceId::Rollback);
+    let frame = app.render_frame(1440.0, 900.0, 2.0);
+    assert!(frame.glass_plates.is_empty());
+}
+
+#[test]
+fn narrow_drawer_stays_below_host_menu_and_modal_scrim() {
+    use crate::tokens::Palette2026;
+    use vf_gpui::scene::DrawCommand;
+
+    let mut app = rich_app(false);
+    app.reduced_motion = true;
+    app.right_stage = crate::inspector::RightStageMode::Details;
+    app.host_menu_open = true;
+    let frame = app.render_frame(390.0, 844.0, 2.0);
+    let menu = frame.scene.hit_regions.iter().find(|hit| hit.id == "host_menu:bg")
+        .unwrap_or_else(|| panic!("missing Host menu"));
+    assert!(frame.glass_plates.is_empty());
+    assert!(frame.scene.overlay.iter().any(|command| {
+        matches!(command, DrawCommand::FillRect { rect, color, .. }
+            if *rect == menu.rect.snap(2.0) && *color == Palette2026::for_mode(app.mode).raised.to_css())
+    }));
+
+    app.host_menu_open = false;
+    open_test_surface(&mut app, SurfaceId::IrreversibleRevertDialog);
+    let frame = app.render_frame(390.0, 844.0, 2.0);
+    assert_eq!(frame.scrim.map(|scrim| scrim.opacity), Some(0.14));
+    let drawer = Rect::new(44.0, 0.0, 346.0, 844.0);
+    assert!(frame.scene.overlay.iter().any(|command| {
+        matches!(command, DrawCommand::FillRect { rect, color, radius }
+            if *rect == drawer && *radius == 0.0 && *color == app.theme.scrim(app.mode).to_css())
+    }));
 }
 
 #[test]

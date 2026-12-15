@@ -122,6 +122,13 @@ async function connectCdp(url, onEvent) {
 
 // Runs in the page before boot.js. Records each frame, counts renders and hashes canvas pixels.
 function observeFrames() {
+  // This suite drives a desktop mouse through CDP. Headless Linux can report no primary pointer.
+  const matchMedia = window.matchMedia.bind(window);
+  window.matchMedia = query => {
+    const media = matchMedia(query);
+    if (query === "(hover: hover)") Object.defineProperty(media, "matches", { value: true });
+    return media;
+  };
   const observed = { frame: null, renders: 0, renderMs: [], lastOutput: "" };
   globalThis.vfObserved = observed;
   const parse = JSON.parse;
@@ -129,7 +136,12 @@ function observeFrames() {
     const value = parse.apply(this, args);
     if (value?.ev?.type === "exec_output_delta") observed.lastOutput = value.ev.chunk;
     if (value?.scene?.hit_regions) {
-      observed.frame = value;
+      const previous = observed.frame?.scene;
+      observed.frame = { ...value, scene: {
+        ...value.scene,
+        commands: value.content_unchanged && previous ? previous.commands : value.scene.commands,
+        overlay: value.overlay_unchanged && previous ? previous.overlay : value.scene.overlay,
+      } };
       observed.renders += 1;
     }
     return value;
@@ -590,7 +602,7 @@ async function main() {
       }
     };
     const copyChord = async () => {
-      const modifiers = await evaluate('/Mac|iPhone|iPad|iPod/.test(navigator.platform)') ? 4 : 2;
+      const modifiers = await evaluate('(navigator.userAgentData?.platform === "macOS" || /Macintosh|iPad|iPhone/.test(navigator.userAgent))') ? 4 : 2;
       await cdp.send("Input.dispatchKeyEvent", {
         type: "keyDown", key: "c", code: "KeyC", modifiers, windowsVirtualKeyCode: 67,
       });
@@ -885,7 +897,7 @@ async function main() {
 
     // Command palette: open, search, run with Enter, close.
     await move(900, 500);
-    const mac = await evaluate('navigator.platform.includes("Mac")');
+    const mac = await evaluate('(navigator.userAgentData?.platform === "macOS" || /Macintosh|iPad|iPhone/.test(navigator.userAgent))');
     await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "k", code: "KeyK", modifiers: mac ? 4 : 2, windowsVirtualKeyCode: 75 });
     await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "k", code: "KeyK", modifiers: mac ? 4 : 2, windowsVirtualKeyCode: 75 });
     await until("palette", () => hit("palette:close"), 3000).catch(() => null);

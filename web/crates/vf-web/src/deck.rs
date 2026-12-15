@@ -2,6 +2,7 @@ use vf_gpui::anchor::DomAnchor;
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, HitHoverStyle, ICON_STROKE, IconId, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
+use vf_gpui::theme::Color;
 
 use crate::deck_popovers::{
     ContextPopover, ModelMenu, render_context_popover, render_deck_menu, render_model_menu,
@@ -418,11 +419,7 @@ pub fn render_command_deck(
     if show_context_ruler {
         // `34×4` Context Ruler (hidden when narrow Launchpad shows workspace chip or long model name overflows)
         let ruler_btn = Rect::new(lx, cy - 14.0, 50.0, 28.0);
-        if vm.context_popover_open {
-            scene.fill_rect(ruler_btn, pal.sel, R_DECK_BTN);
-        } else {
-            draw_pb_hover(scene, pal, ruler_btn, "composer:usage_menu");
-        }
+        draw_pb_hover(scene, pal, ruler_btn, "composer:usage_menu");
         let r_rect = Rect::new(ruler_btn.x + 8.0, cy - 2.0, 34.0, 4.0);
         scene.fill_rect(r_rect, pal.line2, 2.0);
         if vm.context_fraction > 0.001 {
@@ -544,17 +541,23 @@ pub struct DeckRender {
 
 /// Draws the deck's menus and the context popover on the overlay layer, above the tray. Call it
 /// after the tray, so a popover's hit regions come before a thumbnail's.
-pub fn render_deck_overlays(
+pub(crate) fn render_deck_overlays(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
     vm: &DeckViewModel,
     overlays: DeckOverlays,
+    plates: &mut crate::ui::plates::Plates,
 ) {
     let prev = scene.layer();
     scene.set_layer(vf_gpui::scene::LayerId::Overlay);
     if let Some(anchor) = overlays.context {
-        render_context_popover(scene, pal, measurer, anchor, &vm.context_popover);
+        // The selection mark belongs to the open surface. The underlying ruler stays resident.
+        let hover = pal.hover.faded(scene.motion("composer:usage_menu").hover);
+        let selected = f32::from(pal.sel.a.saturating_sub(hover.a)) / f32::from(255 - hover.a);
+        let fill = Color::rgba(pal.sel.r, pal.sel.g, pal.sel.b, (selected * 255.0).round() as u8);
+        scene.fill_rect(anchor, fill, R_DECK_BTN);
+        render_context_popover(scene, pal, measurer, anchor, &vm.context_popover, plates);
     }
     if let Some(menu) = &vm.model_menu
         && let Some((DeckMenuKind::Model, anchor)) = overlays.menu

@@ -85,22 +85,45 @@ impl WasmClient {
         Ok(())
     }
 
-    /// Loads browser text measurements: face tables before the first frame and exact widths of
-    /// drawn strings after each frame. A rejected batch leaves the measurer unchanged.
-    pub fn set_measured_widths_json(&mut self, raw: &str) -> Result<(), JsValue> {
-        let batch = serde_json::from_str(raw)
-            .map_err(|err| JsValue::from_str(&format!("invalid widths: {err}")))?;
-        self.app
-            .measurer
-            .load_measurements(batch)
-            .map_err(|err| JsValue::from_str(&format!("invalid widths: {err}")))
+    pub fn invalidate_text_measurements(&mut self) {
+        crate::browser_measure::invalidate();
+        self.app.force_full_frame = true;
+    }
+
+    pub fn set_input_modality(
+        &mut self, coarse_pointer: bool, can_hover: bool, keyboard_inset_bottom: f32, safe_area_bottom: f32,
+    ) -> bool {
+        self.app.set_input_modality(crate::state::InputModality {
+            coarse_pointer,
+            can_hover,
+            keyboard_inset_bottom,
+            safe_area_bottom,
+        })
+    }
+
+    pub fn pointer_changed(&self) -> bool {
+        self.app.pointer_changed
+    }
+
+    pub fn service_hidden_page_json(&mut self) -> Result<String, JsValue> {
+        let intents = std::mem::take(&mut self.app.frame_intents);
+        Ok(serde_json::json!({
+            "title": self.app.page_title(self.app.current_title_string()),
+            "away": self.app.away_mark(),
+            "intents": self.project_intents(&intents)?,
+        }).to_string())
     }
 
     /// Multiplies every type step except the host islands, after the theme override clamp, so
     /// layout, wrapping and hit regions follow a larger reading size. Returns the scale in effect,
     /// clamped to `vf_gpui::theme::FONT_SCALE_RANGE`.
     pub fn set_font_scale(&mut self, scale: f32) -> f32 {
-        self.app.theme.set_font_scale(scale)
+        let previous = self.app.theme.geometry().text_base;
+        let applied = self.app.theme.set_font_scale(scale);
+        if self.app.theme.geometry().text_base != previous {
+            self.invalidate_text_measurements();
+        }
+        applied
     }
 
     pub fn dispatch_ui_event_json(&mut self, raw: &str) -> Result<String, JsValue> {
@@ -145,7 +168,15 @@ impl WasmClient {
         height: f32,
         dpr: f32,
     ) -> Result<String, JsValue> {
-        let frame = self.app.render_frame(width, height, dpr);
+        let mut frame = self.app.render_frame(width, height, dpr);
+        if frame.content_unchanged {
+            frame.scene.commands.clear();
+        }
+        if frame.overlay_unchanged {
+            frame.scene.overlay.clear();
+            frame.scrim = None;
+            frame.glass_plates.clear();
+        }
         serde_json::to_string(&frame)
             .map_err(|err| JsValue::from_str(&format!("serialize frame: {err}")))
     }

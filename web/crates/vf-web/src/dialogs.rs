@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, GlassTier, HOST_SAFE_BOTTOM, HitHoverStyle, SceneBuilder};
+use vf_gpui::scene::{FontWeight, HOST_SAFE_BOTTOM, HitHoverStyle, SceneBuilder};
 use vf_gpui::text::{TextMeasurer, TypeStep, truncate_middle, type_metrics};
 use vf_gpui::theme::{Color, ThemeMode, ThemeTokenStore};
 use vf_harness_proto::ext::{SandboxMode, SandboxPolicy};
@@ -605,13 +605,9 @@ pub fn render_security_dialog(
             .min((viewport_h - safe_top - dlg_h).max(0.0));
     let dlg_rect = Rect::new(dlg_x, dlg_y, dlg_w, dlg_h);
 
-    scene.glass(dlg_rect, geom.radius_overlay, GlassTier::Thick);
-    scene.stroke_rect(
-        dlg_rect,
-        theme.color(mode, "sep"),
-        1.0,
-        geom.radius_overlay,
-        false,
+    let pal = crate::tokens::Palette2026::for_mode(mode);
+    crate::ui::plates::draw_solid_panel(
+        scene, dlg_rect, geom.radius_overlay, &pal, theme.color(mode, "sep"),
     );
     scene.push_hit(HitRegion {
         id: "dialog:surface".to_owned(),

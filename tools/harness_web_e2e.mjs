@@ -115,7 +115,7 @@ export async function pressKey(cdp, key, windowsVirtualKeyCode) {
 // Presses Mod+Alt+key. Mod is Meta on macOS and Control elsewhere.
 async function pressChord(cdp, key, windowsVirtualKeyCode) {
   const mac = (await cdp.send("Runtime.evaluate", {
-    expression: 'navigator.platform.includes("Mac")', returnByValue: true,
+    expression: '(navigator.userAgentData?.platform === "macOS" || /Macintosh|iPad|iPhone/.test(navigator.userAgent))', returnByValue: true,
   })).result.value;
   const event = { key, code: `Key${key.toUpperCase()}`, modifiers: mac ? 5 : 3, windowsVirtualKeyCode };
   await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...event });
@@ -298,7 +298,7 @@ function showPrimitiveSample(commands) {
     const value = parse.apply(this, args);
     if (value?.scene?.commands) {
       Object.assign(value.scene, { commands, hit_regions: [], dom_anchors: [] });
-      Object.assign(value, { intents: [], next_timer_ms: null });
+      Object.assign(value, { intents: [], next_timer_ms: null, content_unchanged: false, content_damage: null });
     }
     return value;
   };
@@ -307,7 +307,10 @@ function showPrimitiveSample(commands) {
 function glassSample(tokens, width, height) {
   const rect = (x, y, w, h) => ({ x, y, w, h });
   const color = name => tokens[name].hex;
-  const commands = [];
+  const content = [];
+  const overlay = [];
+  const glassPlates = [];
+  let commands = content;
   const fill = (rect, tone, radius = 0) => commands.push({
     op: "fill_rect", rect, color: color(tone), radius,
   });
@@ -315,7 +318,18 @@ function glassSample(tokens, width, height) {
     op: "text", text, x, y, size, weight, color: color(tone),
     line_height: size + 6, mono: false, italic: false, max_width: null,
   });
-  const glass = (rect, radius, tier = "regular") => commands.push({ op: "glass", rect, radius, tier, backdrop: "" });
+  const dark = Number.parseInt(color("canvas").slice(1, 3), 16) < 128;
+  const plate = (rect, radius, shadow_tier = "menu") => glassPlates.push({
+    rect, radius, blur_px: 22, saturate: dark ? 1.5 : 1.6,
+    fill: dark ? "rgba(50,52,56,0.92)" : "rgba(252,252,251,0.98)",
+    solid_fill: dark ? "#2E3034" : "#FCFCFB",
+    border_top: dark ? "rgba(255,255,255,0.22)" : color("sep-strong"),
+    border_bottom: dark ? "rgba(255,255,255,0.05)" : color("sep-strong"),
+    shadow_tier,
+    shadow_color: dark ? "rgba(0,0,0,0.71)" : "rgba(0,0,0,0.25)",
+    opacity: 1,
+    solid: false,
+  });
   const icon = (id, x, y) => commands.push({
     op: "icon", id, rect: rect(x, y, 16, 16), color: color("ink"), stroke: 1.5,
   });
@@ -340,27 +354,28 @@ function glassSample(tokens, width, height) {
   for (let i = 0; i < 8; i += 1) {
     fill(rect(dock.x + 16 + i * 92, dock.y + 42, 46, 36), i % 2 ? "diff-add" : "diff-del", 4);
   }
-  glass(rect(20, 20, 305, 36), 18);
+  commands = overlay;
+  plate(rect(20, 20, 305, 36), 18);
   icon("sidebar", 34, 30);
   label("Release review", 62, 28, 13, 600);
   icon("chev_down", 292, 30);
-  glass(rect(width - 226, 20, 206, 36), 18);
+  plate(rect(width - 226, 20, 206, 36), 18);
   icon("shield", width - 212, 30);
   label("Ask", width - 185, 28, 13, 600);
   icon("inspector", width - 83, 30);
   icon("more", width - 50, 30);
-  glass(dock, 24);
+  plate(dock, 24, "panel");
   label("Ask, or type / for commands", dock.x + 20, dock.y + 15, 14, 400);
   icon("plus", dock.x + 20, dock.y + 64);
   label("Default model", dock.x + 52, dock.y + 61, 13, 500);
   fill(rect(dock.x + dock.w - 84, dock.y + 54, 64, 32), "accent", 16);
   label("Send", dock.x + dock.w - 69, dock.y + 61, 13, 600, "on-accent");
-  return { commands, alternate: color("paper") };
+  return { content, overlay, glassPlates, alternate: color("paper") };
 }
 
-function installGlassSample({ commands, alternate }) {
+function installGlassSample({ content, overlay, glassPlates, alternate }) {
   if (window !== window.top) return;
-  const sample = globalThis.glassSample = { changeBackdrop: false };
+  const sample = globalThis.glassSample = { changeBackdrop: false, extraPlate: false };
   let painted = 0;
   let flip = false;
   let finish;
@@ -369,12 +384,17 @@ function installGlassSample({ commands, alternate }) {
   JSON.parse = function (...args) {
     const frame = parse.apply(this, args);
     if (frame?.scene?.commands) {
-      let view = [...commands];
+      const view = [...content];
       if (sample.changeBackdrop && (flip = !flip)) view[0] = { ...view[0], color: alternate };
-      // The scene keys each surface by its backdrop. Every surface here sees the first fill.
-      view = view.map(cmd => cmd.op === "glass" ? { ...cmd, backdrop: view[0].color } : cmd);
-      Object.assign(frame.scene, { commands: view, hit_regions: [], dom_anchors: [] });
-      Object.assign(frame, { intents: [], next_timer_ms: null });
+      Object.assign(frame.scene, { commands: view, overlay, hit_regions: [], dom_anchors: [] });
+      Object.assign(frame, {
+        intents: [], next_timer_ms: null, content_damage: null, content_unchanged: painted > 0 && !sample.changeBackdrop && !flip,
+        overlay_unchanged: false,
+        glass_plates: sample.extraPlate ? [...glassPlates, {
+          ...glassPlates[0], rect: { x: 180, y: 300, w: 120, h: 44 },
+        }] : glassPlates,
+      });
+      if (!sample.changeBackdrop) flip = false;
       painted += 1;
       passes = [];
     }
@@ -383,8 +403,12 @@ function installGlassSample({ commands, alternate }) {
   const drawImage = CanvasRenderingContext2D.prototype.drawImage;
   CanvasRenderingContext2D.prototype.drawImage = function (source, ...args) {
     if (source.id === "vf-layer-content") passes.push("sample");
-    else if (this.canvas.id === "vf-layer-overlay") passes.push("overlay");
     return drawImage.call(this, source, ...args);
+  };
+  const clearRect = CanvasRenderingContext2D.prototype.clearRect;
+  CanvasRenderingContext2D.prototype.clearRect = function (...args) {
+    if (this.canvas.id === "vf-layer-content") passes.push("content");
+    return clearRect.apply(this, args);
   };
   const realNow = Performance.prototype.now.bind(performance);
   const animationFrame = window.requestAnimationFrame.bind(window);
@@ -415,6 +439,8 @@ function installImageSample() {
     if (!frame?.scene?.commands || !sample.commands) return frame;
     Object.assign(frame.scene, { commands: sample.commands, hit_regions: [], dom_anchors: [] });
     frame.next_timer_ms = null;
+    frame.content_unchanged = false;
+    frame.content_damage = null;
     if (sample.switchTo) {
       const { session, branch } = sample.switchTo;
       frame.intents = [{ kind: "checkout_branch", session_uid: session, branch_id: branch }];
@@ -790,7 +816,14 @@ function observePage() {
   const parse = JSON.parse;
   JSON.parse = function (...args) {
     const value = parse.apply(this, args);
-    if (value?.scene?.hit_regions) observed.frame = value;
+    if (value?.scene?.hit_regions) {
+      const previous = observed.frame?.scene;
+      observed.frame = { ...value, scene: {
+        ...value.scene,
+        commands: value.content_unchanged && previous ? previous.commands : value.scene.commands,
+        overlay: value.overlay_unchanged && previous ? previous.overlay : value.scene.overlay,
+      } };
+    }
     if (value?.ev?.type) {
       observed.events.push(value.ev);
       if (Number.isInteger(value.seq)) observed.lastSeq = Math.max(observed.lastSeq, value.seq);
@@ -1092,19 +1125,38 @@ async function runWeb({ harnessBin, webDir, screenshotsDir, replay }, chromeBin,
     const paint = () => evaluate("glassSample.paint()");
     const setMode = mode => evaluate(`glassSample.setMode(${JSON.stringify(mode)})`);
     const changeBackdrop = enabled => evaluate(`glassSample.changeBackdrop = ${enabled}`);
-    const sampled = [...Array(3).fill("sample"), ...Array(3).fill("overlay")];
-    const reused = Array(3).fill("overlay");
+    const plateStyles = () => evaluate(`[...document.querySelectorAll(".vf-glass-active")].map(plate => {
+      const style = getComputedStyle(plate);
+      const { x, y, width, height } = plate.getBoundingClientRect();
+      return { x, y, width, height, radius: style.borderRadius, shadow: style.boxShadow, filter: style.backdropFilter };
+    })`);
     await setMode("solid");
-    assert.deepEqual((await paint()).passes, [], "Solid must never sample or replay a backdrop");
+    assert.deepEqual((await paint()).passes, [], "Solid keeps the content canvas resident");
+    const solidStyles = await plateStyles();
+    assert.equal(solidStyles.length, 3);
+    assert(solidStyles.every(plate => plate.filter === "none" && plate.shadow !== "none"));
     const solid = await capture(cdp, screenshotsDir, "glass-solid", replay);
+    await evaluate("glassSample.extraPlate = true");
+    await paint();
+    assert.equal((await plateStyles()).length, 4, "The plate pool grows with the scene");
+    assert(await evaluate(`[...document.querySelectorAll(".vf-glass-plate")].every(
+      plate => plate.compareDocumentPosition(document.getElementById("vf-layer-overlay")) & Node.DOCUMENT_POSITION_FOLLOWING
+    )`), "Every plate comes before the overlay canvas");
+    await evaluate("glassSample.extraPlate = false");
+    await paint();
+    assert.equal((await plateStyles()).length, 3, "The extra plate returns to the pool");
 
     await setMode("translucent");
     await changeBackdrop(true);
-    assert.deepEqual((await paint()).passes, sampled, "All samples must come from the content pass");
-    assert.deepEqual((await paint()).passes, sampled, "A changed backdrop must invalidate the samples");
+    assert.deepEqual((await paint()).passes, ["content"], "The underlying canvas is the only backdrop source");
+    assert.deepEqual((await paint()).passes, ["content"], "A changed backdrop repaints without sampling");
     await changeBackdrop(false);
     await paint();
-    assert.deepEqual((await paint()).passes, reused, "An unchanged backdrop must reuse all three samples");
+    assert.deepEqual((await paint()).passes, [], "An unchanged backdrop never repaints the content");
+    const style = await plateStyles();
+    assert(style.every(plate => plate.filter.includes("blur(22px)")));
+    assert.deepEqual(style.map(({ filter, ...geometry }) => geometry),
+      solidStyles.map(({ filter, ...geometry }) => geometry), "Material preserves position, radius and shadow");
     const glass = await capture(cdp, screenshotsDir, "glass", replay);
     assert(!glass.equals(solid), "The translucent material must show the underlying colors");
     const tokens = (await api("/assets/theme-tokens.json")).themes[replay.theme];
@@ -1113,8 +1165,7 @@ async function runWeb({ harnessBin, webDir, screenshotsDir, replay }, chromeBin,
       { x: 168, y: 37 }, { x: 277, y: 37 }, { x: replay.width - 138, y: 42 },
       { x: dockLeft + 132, y: replay.height - 74 }, { x: dockLeft + 218, y: replay.height - 74 },
     ];
-    const pixels = await evaluate(`(${readCanvasPixels.toString()})(
-      ${JSON.stringify(contrastPoints)})`);
+    const pixels = await composedPixels(glass, contrastPoints);
     assert(pixels.every(point => point.length > 0), "Every contrast point must be visible");
     const relativeLuma = rgb => luma(rgb.map(value => {
       const srgb = value / 255;
@@ -1132,8 +1183,8 @@ async function runWeb({ harnessBin, webDir, screenshotsDir, replay }, chromeBin,
     const costs = {};
     for (const [path, mode, changes, passes] of [
       ["direct", "solid", false, []],
-      ["sampled", "translucent", true, sampled],
-      ["reused", "translucent", false, reused],
+      ["updated", "translucent", true, ["content"]],
+      ["resident", "translucent", false, []],
     ]) {
       const frames = await evaluate(`(async () => {
         glassSample.setMode(${JSON.stringify(mode)});
@@ -1167,7 +1218,7 @@ async function runWeb({ harnessBin, webDir, screenshotsDir, replay }, chromeBin,
     assert.deepEqual((await paint()).passes, [], "Auto obeys reduced transparency");
     const reduced = await capture(cdp, screenshotsDir, "glass-reduced", replay);
     assert(reduced.equals(solid), "Auto with reduced transparency must paint the same solid surface");
-    console.log("PASS glass sampling order, backdrop reuse, solid mode, and Auto reduced transparency");
+    console.log("PASS native glass stacking, resident backdrop, solid mode, and Auto reduced transparency");
   }
 
   // Frame cost while a reply streams under translucent islands and composer. Each rendered frame
@@ -1194,9 +1245,7 @@ async function runWeb({ harnessBin, webDir, screenshotsDir, replay }, chromeBin,
         const frame = harnessObservations.frame;
         if (!record.on || frame === previous) return;
         previous = frame;
-        const commands = frame.scene.commands;
-        const first = commands.findIndex(item => item.op === "glass");
-        const content = JSON.stringify(first < 0 ? commands : commands.slice(0, first));
+        const content = JSON.stringify(frame.scene.commands);
         record.frames.push({ ms, samples: record.samples - samples, contentChanged: content !== previousContent });
         previousContent = content;
       });
@@ -1234,8 +1283,8 @@ async function runWeb({ harnessBin, webDir, screenshotsDir, replay }, chromeBin,
     console.log(`Streaming glass frame costs ${JSON.stringify(cost)}`);
     await mkdir(screenshotsDir, { recursive: true });
     await writeFile(join(screenshotsDir, "stream-glass-cost.json"), JSON.stringify(cost, null, 2) + "\n");
-    assert(cost.frames_sampling < cost.frames_with_changed_content,
-      "Keys from the scene must skip samples when only content outside the surfaces changes");
+    assert(cost.frames_with_changed_content > 0 && cost.backdrop_samples === 0,
+      "Streaming updates the canvas without CPU backdrop sampling");
     await capture(cdp, screenshotsDir, "stream-glass", replay, addr.session);
   }
 
@@ -1381,42 +1430,45 @@ async function runWeb({ harnessBin, webDir, screenshotsDir, replay }, chromeBin,
     })()`);
   }
 
-  // The left island casts a shadow below its middle in both materials: the pixel there is darker
-  // than the opaque fill the scene paints at that point.
-  async function assertIslandShadow() {
-    const probe = await evaluate(`(() => {
-      const commands = harnessObservations.frame.scene.commands;
-      const first = commands.findIndex(item => item.op === "glass");
-      const island = commands.filter(item => item.op === "glass" && item.rect.y === 12 && item.rect.h === 36)
-        .sort((a, b) => a.rect.x - b.rect.x)[0]?.rect;
-      if (!island) return null;
-      const point = { x: Math.round(island.x + island.w / 2), y: island.y + island.h + 6 };
-      const ctx = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
-      let background = null;
-      for (const item of commands.slice(0, first)) {
-        const { rect } = item;
-        if (item.op !== "fill_rect" || point.x < rect.x || point.x >= rect.x + rect.w ||
-            point.y < rect.y || point.y >= rect.y + rect.h) continue;
-        ctx.clearRect(0, 0, 1, 1);
-        ctx.fillStyle = item.color;
-        ctx.fillRect(0, 0, 1, 1);
-        const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
-        if (a === 255) background = [r, g, b];
-      }
-      return { point, background };
-    })()`);
-    assert(probe?.background, "Missing the left host island or the fill below it");
-    const read = async () => luma((await evaluate(`(${readCanvasPixels.toString()})(${JSON.stringify([probe.point])})`))[0][0]);
-    const background = luma(probe.background);
-    const glass = await read();
+  const composedPixels = (png, points) => evaluate(`(async () => {
+    const bytes = Uint8Array.from(atob("${png.toString("base64")}"), ch => ch.charCodeAt(0));
+    const blob = new Blob([bytes], { type: "image/png" });
+    const image = await createImageBitmap(blob);
+    const canvas = document.createElement("canvas");
+    canvas.width = image.width;
+    canvas.height = image.height;
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    context.drawImage(image, 0, 0);
+    image.close();
+    return ${JSON.stringify(points)}.map(({ x, y }) => [
+      [...context.getImageData(Math.floor(x * devicePixelRatio), Math.floor(y * devicePixelRatio), 1, 1).data].slice(0, 3),
+    ]);
+  })()`);
+
+  // A panel must cast the same visible shadow in both materials.
+  async function assertPanelShadow() {
+    const key = { key: "k", code: "KeyK", windowsVirtualKeyCode: 75,
+      modifiers: await evaluate('(navigator.userAgentData?.platform === "macOS" || /Macintosh|iPad|iPhone/.test(navigator.userAgent))') ? 4 : 2 };
+    await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...key });
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
+    const point = await until("palette shadow", () => evaluate(`(() => {
+      const panel = document.querySelector(".vf-glass-active");
+      if (!panel) return null;
+      const { x, bottom, width } = panel.getBoundingClientRect();
+      return { x: x + width / 2, y: bottom + 8 };
+    })()`));
+    const sample = async () => {
+      const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
+      return luma((await composedPixels(Buffer.from(shot.data, "base64"), [point]))[0][0]);
+    };
+    const glass = await sample();
     await setGlassMode("solid");
-    const solid = await read();
-    await setGlassMode("translucent");
-    for (const [material, value] of [["glass", glass], ["solid", solid]]) {
-      assert(value < background - 2,
-        `The left island casts no ${material} shadow: luma ${value.toFixed(1)} on a ${background.toFixed(1)} fill`);
-    }
-    console.log(`PASS island shadow: luma ${glass.toFixed(1)} glass, ${solid.toFixed(1)} solid, fill ${background.toFixed(1)}`);
+    const solid = await sample();
+    await evaluate("document.querySelector('.vf-glass-active').style.boxShadow = 'none'");
+    const fill = await sample();
+    assert(glass < fill - 2 && solid < fill - 2, "The panel casts a visible shadow in both materials");
+    assert(Math.abs(glass - solid) <= 1, "The two materials cast the same shadow");
+    console.log(`PASS panel shadow ${glass.toFixed(1)} glass, ${solid.toFixed(1)} solid, ${fill.toFixed(1)} fill`);
   }
 
   async function assertNoSqueezedText() {
@@ -1502,29 +1554,6 @@ async function runWeb({ harnessBin, webDir, screenshotsDir, replay }, chromeBin,
     const own = before.find(rect => rect.y <= field.y && field.y + field.h <= rect.y + rect.h);
     assert(own, "The title field is not inside its row");
     console.log("PASS rename field opens inside its row without moving rows");
-  }
-
-  // The host islands come from render_frame_json as glass surfaces with icons painted on them.
-  async function assertHostIslands() {
-    const { glass, icon, safeBottom } = await until("host islands", () => evaluate(`(() => {
-      const { commands, hit_regions, host } = globalThis.harnessObservations?.frame?.scene ?? {};
-      const toggle = hit_regions?.find(item => item.id === "ring0:sidebar");
-      if (!toggle) return null;
-      const inside = rect => rect.x >= toggle.rect.x && rect.x + rect.w <= toggle.rect.x + toggle.rect.w;
-      return {
-        glass: commands.filter(item => item.op === "glass" && item.rect.y === 12 && item.rect.h === 36),
-        icon: commands.find(item => item.op === "icon" && item.id === "sidebar" && inside(item.rect)),
-        safeBottom: host.safe_bottom,
-      };
-    })()`));
-    assert.equal(glass.length, 2, "two host islands");
-    assert(glass.every(item => /^[0-9a-f]{16}$/.test(item.backdrop)), "islands carry backdrop keys");
-    assert.equal(safeBottom, 56);
-    const [pixels] = await evaluate(`(${readCanvasPixels.toString()})(${JSON.stringify([icon.rect])})`);
-    const ink = hexRgb(icon.color);
-    const painted = pixels.filter(pixel => channelGap(pixel, ink) <= 24).length;
-    assert(painted >= 8, `The sidebar icon painted only ${painted} ink pixels`);
-    console.log(`PASS host islands: 2 glass surfaces, sidebar icon ${painted} ink pixels`);
   }
 
   async function assertBuiltinCardIcon() {
@@ -1635,8 +1664,7 @@ async function runWeb({ harnessBin, webDir, screenshotsDir, replay }, chromeBin,
   if (replay) {
     const enter = () => pressKey(cdp, "Enter", 13);
     const verifyLayout = replay.scene === "session" && replay.fontScale === 1.3 && [320, 390].includes(replay.width);
-    // Auto glass turns solid when a frame takes longer than the display interval, which depends
-    // on host load. Scenes pin the material so their pixels do not.
+    // Pin the replay material independently of the browser preference.
     if (replay.scene !== "glass") await setGlassMode("translucent");
     if (replay.fontScale > 1 && !verifyLayout) await applyFontScale(replay.fontScale);
     if (replay.scene === "glass") {
@@ -1714,7 +1742,7 @@ spec = { slot = { slot = "composer_dock" }, root = { kind = "text", value = "Lin
         console.log("PASS font scale 1 preserves the screenshot bytes");
       }
     }
-    if (replay.scene === "session") await assertIslandShadow();
+    if (replay.scene === "session") await assertPanelShadow();
     if (sample) {
       const readPixels = points => evaluate(`(${readCanvasPixels.toString()})(${JSON.stringify(points)})`);
       if (replay.scene === "rich-text") await checkTextRunSample(readPixels, sample.commands);

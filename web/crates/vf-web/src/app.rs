@@ -171,6 +171,7 @@ pub enum UiEvent {
     ComposerKeyDown {
         key: String,
         shift: bool,
+        #[serde(default)]
         key_code: u32,
         is_composing: bool,
         /// `Alt`, `Ctrl` or `Meta` is held.
@@ -388,10 +389,26 @@ pub struct ComposerDomTheme {
     pub line_height_px: f32,
 }
 
+/// Independent revisions for the two paint layers and their DOM anchors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameDirtyMask {
+    pub content_rev: u64,
+    pub overlay_rev: u64,
+    pub anchors_rev: u64,
+}
+
 /// Complete frame payload consumed by `boot.js` or host tests.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RenderedAppFrame {
     pub scene: SceneFrame,
+    pub content_unchanged: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_damage: Option<Rect>,
+    pub overlay_unchanged: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scrim: Option<crate::ui::plates::ScrimPlateSpec>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub glass_plates: Vec<crate::ui::plates::GlassPlateSpec>,
     pub composer_text: String,
     pub composer_placeholder: String,
     pub composer_disabled: bool,
@@ -591,11 +608,17 @@ pub struct VfWebApp {
     pub(crate) frame_intents: Vec<ClientIntent>,
     pub(crate) needs_rerender: bool,
     pub(crate) last_frame: Option<SceneFrame>,
+    pub(crate) frame_dirty: FrameDirtyMask,
+    pub(crate) last_plates: crate::ui::plates::Plates,
+    pub(crate) last_deck_rect: Option<Rect>,
+    pub(crate) stream_paint: Option<crate::workbench::StreamPaint>,
+    pub(crate) modality: crate::state::InputModality,
+    pub(crate) pointer_changed: bool,
+    pub(crate) force_full_frame: bool,
     pub(crate) last_actions: Vec<ViewButtonAction>,
     pub(crate) last_viewport: (f32, f32, f32),
     pub(crate) current_cursor: CursorKind,
     pub(crate) interaction: InteractionState,
-    pub(crate) overlays: crate::ui::OverlayAnimator,
     pub(crate) tooltip: crate::tooltip::TooltipState,
     pub(crate) deck_tray: crate::deck_tray::DeckTrayState,
     pub(crate) tray_attachments: std::cell::RefCell<crate::tray_attachments::TrayAttachmentsState>,
@@ -869,11 +892,17 @@ impl VfWebApp {
             frame_intents: Vec::new(),
             needs_rerender: false,
             last_frame: None,
+            frame_dirty: FrameDirtyMask::default(),
+            last_plates: crate::ui::plates::Plates::default(),
+            last_deck_rect: None,
+            stream_paint: None,
+            modality: crate::state::InputModality::default(),
+            pointer_changed: false,
+            force_full_frame: false,
             last_actions: Vec::new(),
             last_viewport: (1280.0, 800.0, 1.0),
             current_cursor: CursorKind::Default,
             interaction: InteractionState::default(),
-            overlays: crate::ui::OverlayAnimator::default(),
             tooltip: crate::tooltip::TooltipState::default(),
             deck_tray: crate::deck_tray::DeckTrayState::default(),
             tray_attachments: std::cell::RefCell::default(),
@@ -1541,13 +1570,40 @@ impl VfWebApp {
         self.reduced_motion = reduced;
         self.sessions.reduced_motion = reduced;
         self.interaction.set_reduced_motion(reduced);
-        self.overlays.set_reduced_motion(reduced);
         self.deck_tray.set_reduced_motion(reduced);
         self.tray_attachments.borrow_mut().set_reduced_motion(reduced);
         self.viewer.set_reduced_motion(reduced);
         self.streaming_reveal.set_reduced_motion(reduced);
         self.fold.reduced_motion = reduced;
         self.fold.pause_collapse.set_reduced_motion(reduced);
+    }
+
+    pub fn set_input_modality(&mut self, modality: crate::state::InputModality) -> bool {
+        if self.modality == modality {
+            return false;
+        }
+        self.modality = modality;
+        if !modality.can_hover {
+            self.interaction.clear_pointer(self.now_ms);
+            self.hovered_hit_id = None;
+            self.hovered_turn = None;
+            self.sessions.set_hovering(false);
+            self.sessions.hovered_row = None;
+            self.tooltip.on_hover_change(None, None, self.now_ms);
+        }
+        true
+    }
+
+    pub fn frame_dirty_mask(&self) -> FrameDirtyMask {
+        self.frame_dirty
+    }
+
+    pub(crate) fn page_title(&self, title: String) -> String {
+        match self.away_mark() {
+            Some(AwayMark::Waiting) => format!("● {title}"),
+            Some(AwayMark::Done) => format!("✓ {title}"),
+            None => title,
+        }
     }
 
     pub fn focus_node(&mut self, node_id: Option<i64>) {
@@ -2912,7 +2968,7 @@ impl VfWebApp {
 
     /// Renders a full frame at `(viewport_w, viewport_h, dpr)` and retains hit regions.
     pub fn render_frame(&mut self, viewport_w: f32, viewport_h: f32, dpr: f32) -> RenderedAppFrame {
-        self.sync_drafts();
+        self.reconcile_loaded_draft();
         if self.team.is_none() { self.sync_pause_cards_before_render(); }
         let frame = crate::workbench::render_workbench_frame(self, viewport_w, viewport_h, dpr);
         if self.team.is_none() { self.sync_pause_cards_after_render(viewport_h); }
@@ -3155,7 +3211,7 @@ impl VfWebApp {
             })
     }
 
-    pub(crate) fn compute_next_timer_ms(&self) -> Option<u64> {
+    pub fn compute_next_timer_ms(&self) -> Option<u64> {
         let mut next = self.dialogs.next_timer_ms(self.now_ms, self.reduced_motion);
         let mut at = |d: u64| {
             next = Some(next.map_or(d, |c: u64| c.min(d)));
@@ -3224,7 +3280,6 @@ impl VfWebApp {
             self.message_search.next_timer_ms(self.now_ms),
             self.locate_next_timer_ms(),
             self.btw.next_timer_ms(self.now_ms),
-            self.draft_store.next_timer_ms(self.now_ms),
         ]
         .into_iter()
         .flatten()
@@ -3234,7 +3289,6 @@ impl VfWebApp {
         if self.needs_rerender
             || self.selection_scroll_delta() != 0.0
             || self.interaction.is_animating()
-            || self.overlays.is_animating(self.now_ms)
             || self.deck_tray.is_animating(self.now_ms)
             || self.fold.approval_collapse.is_animating(self.now_ms)
             || self.fold.pause_collapse.is_animating(self.now_ms)
@@ -3399,15 +3453,19 @@ impl VfWebApp {
             .unwrap_or_default();
         let branch_id = self.state.active_branch_id().unwrap_or("main").to_owned();
 
+        self.pointer_changed = false;
         if self.viewer_pointer(&event) {
+            self.pointer_changed = true;
             self.needs_rerender = true;
             return intents;
         }
         match event {
             UiEvent::PointerMove { x, y } => {
-                if self.selection.is_dragging() || self.detail_selection.is_dragging() {
+                let dragging = self.selection.is_dragging() || self.detail_selection.is_dragging();
+                if dragging && self.selection_pointer != Some((x, y)) {
                     self.selection_pointer = Some((x, y));
                     self.extend_text_selection();
+                    self.pointer_changed = true;
                 }
                 let hit = self
                     .last_frame
@@ -3418,6 +3476,8 @@ impl VfWebApp {
                 } else {
                     hit.map_or(CursorKind::Default, |r| r.cursor)
                 };
+                self.pointer_changed |= cursor != self.current_cursor
+                    || hit.map(|r| r.id.as_str()) != self.hovered_hit_id.as_deref();
                 self.hovered_hit_id = hit.map(|r| r.id.clone());
                 let tooltip_target = hit.and_then(|r| {
                     let spec = self.last_frame.as_ref()?.tooltips.get(&r.id)?;
@@ -3432,7 +3492,7 @@ impl VfWebApp {
                     tooltip_target,
                     self.now_ms,
                 );
-                self.hovered_turn = self.last_frame.as_ref().and_then(|frame| {
+                let hovered_turn = self.last_frame.as_ref().and_then(|frame| {
                     frame
                         .hit_regions
                         .iter()
@@ -3440,23 +3500,30 @@ impl VfWebApp {
                         .find(|r| r.action == "turn:hover" && r.rect.contains(x, y))
                         .and_then(|r| r.payload.parse().ok())
                 });
+                self.pointer_changed |= self.hovered_turn != hovered_turn;
+                self.hovered_turn = hovered_turn;
                 if let Some((start_x, start_w)) = self.inspector_drag {
-                    self.inspector_w = (start_w + start_x - x)
+                    let width = (start_w + start_x - x)
                         .clamp(crate::tokens::INSPECTOR_MIN_W, crate::tokens::INSPECTOR_MAX_W);
+                    self.pointer_changed |= self.inspector_w != width || self.inspector_maximized;
+                    self.inspector_w = width;
                     self.inspector_maximized = false;
                 }
                 let hovered_hit = hit
-                    .filter(|r| r.cursor == CursorKind::Pointer)
+                    .filter(|r| self.modality.can_hover && r.cursor == CursorKind::Pointer)
                     .map(|r| r.id.clone());
-                self.interaction.set_hovered(hovered_hit, self.now_ms);
+                self.pointer_changed |= self.interaction.set_hovered(hovered_hit, self.now_ms);
                 let over_row = hit.and_then(|r| {
                     r.id.strip_prefix("sessions:row:")
                         .or_else(|| r.id.strip_prefix("sessions:more:"))
                         .map(ToOwned::to_owned)
                 });
                 let over_list = self.sessions.list_rect.contains(x, y);
+                let over_row = over_row.filter(|_| over_list);
+                self.pointer_changed |= self.sessions.hovering != over_list
+                    || self.sessions.hovered_row != over_row;
                 self.sessions.set_hovering(over_list);
-                self.sessions.hovered_row = over_row.filter(|_| over_list);
+                self.sessions.hovered_row = over_row;
                 self.current_cursor = cursor;
                 if let Some(frame) = &mut self.last_frame {
                     frame.cursor = cursor;
@@ -3471,6 +3538,13 @@ impl VfWebApp {
                 touch,
             } => {
                 self.tooltip.dismiss(self.now_ms);
+                if touch || !self.modality.can_hover {
+                    self.interaction.clear_pointer(self.now_ms);
+                    self.hovered_hit_id = None;
+                    self.hovered_turn = None;
+                    self.sessions.set_hovering(false);
+                    self.sessions.hovered_row = None;
+                }
                 self.last_shift_down = shift;
                 let hit = self
                     .last_frame
@@ -3494,7 +3568,9 @@ impl VfWebApp {
                     self.close_transient_overlays();
                 } else if let Some(region) = hit {
                     self.clear_text_selection();
-                    if region.cursor == CursorKind::Pointer {
+                    if region.cursor == CursorKind::Pointer && !touch && self.modality.can_hover
+                        && !matches!(region.action.as_str(), "ring0:toggle_host_menu" | "composer:usage_menu")
+                    {
                         self.interaction
                             .set_pressed(Some(region.id.clone()), self.now_ms);
                     }
@@ -3532,6 +3608,9 @@ impl VfWebApp {
                 self.tooltip.on_hover_change(None, None, self.now_ms);
                 self.sessions.set_hovering(false);
                 self.hovered_turn = None;
+                self.hovered_hit_id = None;
+                self.sessions.hovered_row = None;
+                self.current_cursor = CursorKind::Default;
                 self.interaction.clear_pointer(self.now_ms);
             }
             UiEvent::Wheel {
@@ -4154,6 +4233,12 @@ impl VfWebApp {
                 if hidden {
                     self.model_poll_at = None;
                 } else {
+                    self.drawer_anim.start_ms = None;
+                    self.palette_anim.start_ms = None;
+                    self.pulse_anim.start_ms = None;
+                    self.deck_pulse_started_ms = None;
+                    self.mention_flash = None;
+                    self.force_full_frame = true;
                     self.resync_review(&mut intents);
                     if self.needs_model_poll() && !self.model_poll_in_flight {
                         self.model_poll_in_flight = true;

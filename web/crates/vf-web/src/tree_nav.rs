@@ -1,6 +1,6 @@
 use vf_gpui::anchor::DomAnchor;
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, GlassTier, HitHoverStyle, ICON_STROKE, IconId, PathData, SceneBuilder};
+use vf_gpui::scene::{FontWeight, HitHoverStyle, ICON_STROKE, IconId, PathData, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 use vf_gpui::theme::{Color, ThemeMode};
 use vf_harness_proto::tree::NodeKind;
@@ -11,7 +11,7 @@ use crate::menu::{draw_segmented, draw_switch, segmented_width, SWITCH_W};
 use crate::tokens::{NARROW_BREAKPOINT, PALETTE_TOP, Palette2026, R_DECK, RectExt, truncate_end};
 use crate::ui::{Keycaps, block_hits, format_clock, hit, hit_styled, hit_with_tooltip};
 
-pub(crate) fn render(app: &mut VfWebApp, scene: &mut SceneBuilder, pal: &Palette2026, stage: Rect, keys: Keycaps) {
+pub(crate) fn render(app: &mut VfWebApp, scene: &mut SceneBuilder, pal: &Palette2026, stage: Rect, keys: Keycaps, plates: &mut crate::ui::plates::Plates) {
     if !app.tree_allowed() || app.has_blocking_dialog() { return; }
     let rows = tree::rows(&app.tree_nav, &app.state);
     let saving = app.tree_nav.writing.is_some();
@@ -42,16 +42,13 @@ pub(crate) fn render(app: &mut VfWebApp, scene: &mut SceneBuilder, pal: &Palette
     let rect = Rect::new(x, top, width, if narrow { available } else { desired.max(240.0).min(available) });
     let radius = if narrow { 0.0 } else { R_DECK };
     let screen = Rect::new(0.0, 0.0, vw, vh);
-    scene.fill_rect(screen, pal.scrim, 0.0);
+    plates.cover(scene, pal.scrim);
     block_hits(scene, screen, "nav:scrim");
     hit_styled(scene, screen, "nav:close", "", HitHoverStyle::None);
     if narrow {
         scene.fill_rect(rect, pal.bg1, 0.0);
     } else {
-        scene.shadow(rect, radius, 16.0, 40.0, pal.shadow_float);
-        scene.glass(rect, radius, GlassTier::Thick);
-        if pal.bg1.r > 128 { scene.fill_rect(rect, Color::rgba(252, 252, 251, 224), radius); }
-        scene.stroke_rect(rect.inset(0.5, 0.5), pal.line2, 1.0, radius - 0.5, false);
+        plates.panel(scene, rect, radius, pal);
     }
     block_hits(scene, rect, "nav:panel");
     scene.push_clip(rect);

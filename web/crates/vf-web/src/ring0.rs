@@ -2,7 +2,7 @@ use vf_gpui::boundary::{PluginHealthRecord, PluginHealthState, ReloadReport, Rel
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{
-    FontWeight, GlassTier, HOST_ISLAND_TOP, HitHoverStyle, ICON_STROKE, IconId,
+    FontWeight, HOST_ISLAND_TOP, HitHoverStyle, ICON_STROKE, IconId,
     SceneBuilder,
 };
 use vf_gpui::text::{TextMeasurer, TypeStep, truncate_middle, type_metrics};
@@ -338,278 +338,6 @@ pub fn layout_host_islands(
     }
 }
 
-fn island_icon(scene: &mut SceneBuilder, id: IconId, rect: Rect, color: Color) {
-    let size = 16.0;
-    scene.icon(
-        id,
-        Rect::new(
-            rect.x + (rect.w - size) * 0.5,
-            rect.y + (rect.h - size) * 0.5,
-            size,
-            size,
-        ),
-        color,
-        ICON_STROKE,
-    );
-}
-
-/// Registers an island control. Its hover follows the island's capsule.
-fn island_hit(scene: &mut SceneBuilder, id: &str, rect: Rect, action: &str, payload: &str) {
-    scene.set_hit_hover(id, HitHoverStyle::Neutral { radius: rect.h * 0.5 });
-    scene.push_hit(HitRegion {
-        id: id.to_owned(),
-        rect,
-        cursor: CursorKind::Pointer,
-        action: action.to_owned(),
-        payload: payload.to_owned(),
-    });
-}
-
-/// Pill with a leading icon. Returns nothing: the caller owns the hit region.
-fn island_pill(
-    scene: &mut SceneBuilder,
-    rect: Rect,
-    icon: IconId,
-    text: &str,
-    fill: Option<Color>,
-    fg: Color,
-    icon_color: Color,
-) {
-    let tm = island_text();
-    if let Some(fill) = fill {
-        scene.fill_rect(rect, fill, rect.h * 0.5);
-    }
-    let icon_x = if text.is_empty() {
-        rect.x + (rect.w - 16.0) * 0.5
-    } else {
-        rect.x + 8.0
-    };
-    scene.icon(
-        icon,
-        Rect::new(icon_x, rect.y + (rect.h - 16.0) * 0.5, 16.0, 16.0),
-        icon_color,
-        ICON_STROKE,
-    );
-    if !text.is_empty() {
-        let text_x = icon_x + 22.0;
-        scene.text(
-            text_x,
-            rect.y + (rect.h - tm.line_height) * 0.5,
-            text,
-            fg,
-            tm.size,
-            tm.line_height,
-            false,
-            FontWeight::Medium,
-            false,
-            Some((rect.x + rect.w - 10.0 - text_x).max(0.0)),
-        );
-    }
-}
-
-/// Draws both islands. They are the topmost layer: only the host draws here, in the built-in
-/// colors that overrides never reach. While a security dialog is open only the host menu button
-/// reacts.
-pub fn render_host_islands(
-    layout: &IslandLayout,
-    controls: bool,
-    now_ms: u64,
-    theme: &ThemeTokenStore,
-    mode: ThemeMode,
-    scene: &mut SceneBuilder,
-) {
-    let island_h = theme.geometry().host_island_height;
-    let ink = theme.default_color(mode, "ink");
-    let ink2 = theme.default_color(mode, "ink-2");
-    let ink3 = theme.default_color(mode, "ink-3");
-    let accent = theme.default_color(mode, "accent");
-    let accent_ink = theme.default_color(mode, "accent-ink");
-    let warn = theme.default_color(mode, "warn");
-    let sep = theme.default_color(mode, "sep-strong");
-    let tm = island_text();
-    for island in [layout.left, layout.right] {
-        scene.glass(island, island_h * 0.5, GlassTier::Regular);
-        let mut previous: Option<Rect> = None;
-        for (item, rect) in layout
-            .items
-            .iter()
-            .filter(|(_, rect)| island.contains(rect.x + 1.0, rect.y + 1.0))
-        {
-            let separated = matches!(
-                item,
-                IslandItem::Branch { .. }
-                    | IslandItem::Running { .. }
-                    | IslandItem::Reconnecting { .. }
-            );
-            if separated && let Some(prev) = previous {
-                let sx = ((prev.x + prev.w + rect.x) * 0.5).round();
-                scene.fill_rect(Rect::new(sx, rect.y + 6.0, 0.5, 16.0), sep, 0.0);
-            }
-            previous = Some(*rect);
-            match item {
-                IslandItem::Sidebar { open } | IslandItem::Inspector { open } => {
-                    let sidebar = matches!(item, IslandItem::Sidebar { .. });
-                    if *open {
-                        scene.fill_rect(*rect, accent.faded(0.10), rect.h * 0.5);
-                    }
-                    let id = if sidebar {
-                        IconId::Sidebar
-                    } else {
-                        IconId::Inspector
-                    };
-                    island_icon(scene, id, *rect, if *open { accent_ink } else { ink2 });
-                    if controls {
-                        let (hit_id, action) = if sidebar {
-                            ("ring0:sidebar", "ring0:toggle_sidebar")
-                        } else {
-                            ("ring0:inspector", "ring0:toggle_inspector")
-                        };
-                        island_hit(scene, hit_id, *rect, action, "");
-                    }
-                }
-                IslandItem::Title { text, placeholder } => {
-                    scene.text(
-                        rect.x + 6.0,
-                        rect.y + (rect.h - tm.line_height) * 0.5,
-                        text.clone(),
-                        if *placeholder { ink3 } else { ink },
-                        tm.size,
-                        tm.line_height,
-                        false,
-                        FontWeight::Medium,
-                        false,
-                        Some((rect.w - 12.0).max(0.0)),
-                    );
-                }
-                IslandItem::Branch { id, name } => {
-                    island_pill(
-                        scene,
-                        *rect,
-                        IconId::Branch,
-                        &truncate_middle(name, 22),
-                        None,
-                        ink,
-                        ink2,
-                    );
-                    if controls {
-                        island_hit(scene, "ring0:branch", *rect, "nav:open", id);
-                    }
-                }
-                IslandItem::Running { branch_id, name } => {
-                    scene.fill_rect(*rect, accent.faded(0.10), rect.h * 0.5);
-                    let phase = (now_ms % 1000) as f32 * 0.36;
-                    scene.spinner(rect.x + 15.0, rect.y + rect.h * 0.5, 6.0, accent, phase);
-                    scene.text(
-                        rect.x + 30.0,
-                        rect.y + (rect.h - tm.line_height) * 0.5,
-                        name.clone(),
-                        accent_ink,
-                        tm.size,
-                        tm.line_height,
-                        false,
-                        FontWeight::Medium,
-                        false,
-                        Some((rect.w - 40.0).max(0.0)),
-                    );
-                    if controls {
-                        island_hit(
-                            scene,
-                            "ring0:running",
-                            *rect,
-                            "ring0:jump_running_branch",
-                            branch_id,
-                        );
-                    }
-                }
-                IslandItem::Reconnecting { retry_in_s } => {
-                    island_pill(
-                        scene,
-                        *rect,
-                        IconId::Clock,
-                        &format!("Reconnecting in {retry_in_s} s"),
-                        Some(warn.faded(0.16)),
-                        warn,
-                        warn,
-                    );
-                }
-                IslandItem::Permissions {
-                    mode: perm,
-                    sandbox,
-                    network,
-                } => {
-                    let full = *perm == PermissionMode::FullAccess;
-                    let text = if layout.compact {
-                        ""
-                    } else {
-                        permission_label(*perm, *sandbox)
-                    };
-                    let (fill, fg, icon_fg) = if full {
-                        (Some(warn.faded(0.16)), warn, warn)
-                    } else {
-                        (None, ink, ink2)
-                    };
-                    let icon = if full {
-                        IconId::Warning
-                    } else {
-                        IconId::Shield
-                    };
-                    let body = Rect::new(
-                        rect.x,
-                        rect.y,
-                        rect.w
-                            - if *network && !layout.compact {
-                                20.0
-                            } else {
-                                0.0
-                            },
-                        rect.h,
-                    );
-                    if let Some(fill) = fill {
-                        scene.fill_rect(*rect, fill, rect.h * 0.5);
-                    }
-                    island_pill(scene, body, icon, text, None, fg, icon_fg);
-                    if *network && !layout.compact {
-                        scene.icon(
-                            IconId::Globe,
-                            Rect::new(rect.x + rect.w - 24.0, rect.y + 7.0, 14.0, 14.0),
-                            icon_fg,
-                            ICON_STROKE,
-                        );
-                    }
-                }
-                IslandItem::SafeMode => {
-                    let text = if layout.compact { "" } else { "Safe mode" };
-                    island_pill(
-                        scene,
-                        *rect,
-                        IconId::ShieldCheck,
-                        text,
-                        Some(warn.faded(0.16)),
-                        warn,
-                        warn,
-                    );
-                }
-                IslandItem::Menu { open, issue } => {
-                    if *open {
-                        scene.fill_rect(*rect, ink.faded(0.09), rect.h * 0.5);
-                    }
-                    island_icon(scene, IconId::More, *rect, if *open { ink } else { ink2 });
-                    if let Some(token) = issue {
-                        let dot = Rect::new(rect.x + rect.w - 12.0, rect.y + 5.0, 7.0, 7.0);
-                        scene.fill_rect(
-                            dot.inset(-1.5, -1.5),
-                            theme.default_color(mode, "paper"),
-                            5.0,
-                        );
-                        scene.fill_rect(dot, theme.default_color(mode, token), 3.5);
-                    }
-                    island_hit(scene, "ring0:menu", *rect, "ring0:toggle_host_menu", "");
-                }
-            }
-        }
-    }
-}
-
 fn theme_diagnostics<'a>(
     rec: &'a PluginHealthRecord,
     theme: &'a ThemeTokenStore,
@@ -675,7 +403,7 @@ fn connection_issue(state: &ClientState) -> Option<(bool, &'static str)> {
 /// the built-in palette, so no theme override reaches the escape routes. `with_plugins` is
 /// false in Safe mode and while a security dialog is open.
 #[allow(clippy::too_many_arguments)]
-pub fn render_host_menu(
+pub(crate) fn render_host_menu(
     state: &ClientState,
     anchor: Rect,
     with_plugins: bool,
@@ -691,12 +419,13 @@ pub fn render_host_menu(
     reduced_motion: bool,
     measurer: &dyn TextMeasurer,
     scene: &mut SceneBuilder,
+    plates: Option<&mut crate::ui::plates::Plates>,
 ) {
     // The menu sits on the overlay layer, above dialogs and their scrim. The caller's layer
     // comes back.
     let prev = scene.layer();
     scene.set_layer(vf_gpui::scene::LayerId::Overlay);
-    draw_host_menu(state, anchor, with_plugins, scroll_y, max_scroll_y, viewport_w, viewport_h, top, theme, mode, motion, now_ms, reduced_motion, measurer, scene);
+    draw_host_menu(state, anchor, with_plugins, scroll_y, max_scroll_y, viewport_w, viewport_h, top, theme, mode, motion, now_ms, reduced_motion, measurer, scene, plates);
     scene.set_layer(prev);
 }
 
@@ -717,6 +446,7 @@ fn draw_host_menu(
     reduced_motion: bool,
     measurer: &dyn TextMeasurer,
     scene: &mut SceneBuilder,
+    plates: Option<&mut crate::ui::plates::Plates>,
 ) {
     let pal = crate::tokens::Palette2026::for_mode(mode);
     let u = theme.geometry().space_unit;
@@ -732,7 +462,7 @@ fn draw_host_menu(
 
     if !with_plugins {
         let rect = Rect::new(px, py, pop_w, rows_h.min(max_h));
-        crate::menu::draw_menu_surface(scene, &pal, rect);
+        draw_host_menu_surface(scene, &pal, rect, plates);
         block_menu_hits(scene, rect);
         render_menu_rows(state, rect, &pal, mode, motion, now_ms, reduced_motion, measurer, scene);
         return;
@@ -776,7 +506,7 @@ fn draw_host_menu(
     let pop_h = (rows_h + crate::menu::MENU_SEP_H + header_h + content_h + 2.0 * u).min(max_h);
     let rect = Rect::new(px, py, pop_w, pop_h);
 
-    crate::menu::draw_menu_surface(scene, &pal, rect);
+    draw_host_menu_surface(scene, &pal, rect, plates);
     block_menu_hits(scene, rect);
     render_menu_rows(state, rect, &pal, mode, motion, now_ms, reduced_motion, measurer, scene);
 
@@ -867,6 +597,19 @@ fn draw_host_menu(
     }
 
     scene.pop_clip();
+}
+
+fn draw_host_menu_surface(
+    scene: &mut SceneBuilder,
+    pal: &crate::tokens::Palette2026,
+    rect: Rect,
+    plates: Option<&mut crate::ui::plates::Plates>,
+) {
+    if let Some(plates) = plates {
+        plates.solid_menu(scene, rect, pal);
+    } else {
+        crate::menu::draw_menu_surface(scene, pal, rect);
+    }
 }
 
 fn block_menu_hits(scene: &mut SceneBuilder, rect: Rect) {

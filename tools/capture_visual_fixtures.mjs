@@ -27,7 +27,7 @@ const types = {
 
 const usage = "Usage: node tools/capture_visual_fixtures.mjs (--scenes a,b | --all) --out DIR\n" +
   "  [--sizes 1440x900,390x844] [--themes light,dark] [--dpr 2] [--concurrency 4]\n" +
-  "  [--tar FILE.tar.gz] [--web-dir web] [--list]";
+  "  [--tar FILE.tar.gz] [--web-dir web] [--elevation] [--list]";
 
 // Scene names come from DEMO_SCENES in demo.rs, which a unit test keeps in step with the loaders.
 export async function demoScenes() {
@@ -144,7 +144,8 @@ async function main() {
     scenes: { type: "string" }, all: { type: "boolean" }, out: { type: "string" },
     sizes: { type: "string" }, themes: { type: "string" }, dpr: { type: "string" },
     concurrency: { type: "string" }, tar: { type: "string" },
-    "web-dir": { type: "string" }, list: { type: "boolean" },
+    "web-dir": { type: "string" }, list: { type: "boolean" }, elevation: { type: "boolean" },
+    "glass-mode": { type: "string" },
   } });
   const known = await demoScenes();
   if (values.list) {
@@ -159,6 +160,8 @@ async function main() {
     .map(size => size.split("x").map(Number));
   const themes = list(values.themes ?? "light,dark", /^(light|dark)$/, "--themes");
   const dpr = Number(values.dpr ?? 2);
+  const glassMode = values["glass-mode"] ?? "auto";
+  assert(["auto", "solid"].includes(glassMode), "--glass-mode must be auto or solid");
   assert(Number.isFinite(dpr) && dpr > 0 && dpr <= 4, "--dpr must be greater than 0 and at most 4");
   const concurrency = Number(values.concurrency ?? 4);
   assert(Number.isInteger(concurrency) && concurrency >= 1 && concurrency <= 16,
@@ -168,6 +171,12 @@ async function main() {
     .map(path => readFile(join(webDir, path)).then(() => {}, () => assert.fail(`${webDir} lacks ${path}`))));
   const out = resolve(values.out);
   await mkdir(out, { recursive: true });
+  const elevationActions = new Map([
+    ["ctx-popover-full", "composer:usage_popover"],
+    ["cmdk-messages", "palette:panel"],
+    ["host-menu", "health_pop:noop"],
+  ]);
+  if (values.elevation) await mkdir(join(out, "elevation"), { recursive: true });
   const images = await demoImages();
   const imagesJson = JSON.stringify(images);
 
@@ -285,16 +294,62 @@ async function main() {
           activeErrors = errors;
           const missedBefore = taskIdx === 0 ? bootMissed : missing.length;
           await evaluate(`(${renderSceneInTab.toString()})(${JSON.stringify(scene)}, ${theme === "dark"}, ${width}, ${height}, ${imagesJson})`);
+          if (glassMode === "solid") await evaluate(`(async () => {
+            (await import("/boot.js")).setGlassMode("solid");
+            window.__vfRenderNow();
+            const plates = [...document.querySelectorAll(".vf-glass-active")];
+            if (!plates.length || plates.some(plate => getComputedStyle(plate).backdropFilter !== "none")) {
+              throw new Error("The requested Solid fixture has no opaque plates");
+            }
+          })()`);
+          if (scene === "host-menu-rollback") await evaluate(`(() => {
+            const { scene } = window.__vfLastFrame;
+            const menu = scene.hit_regions.find(hit => hit.id === "host_menu:bg");
+            const dialog = scene.hit_regions.findLastIndex(hit => hit.action === "rollback:cancel");
+            const menuHit = scene.hit_regions.findIndex(hit => hit.id === "host_menu:bg");
+            if (!menu || dialog < 0 || menuHit <= dialog || !scene.overlay.some(cmd =>
+              cmd.op === "fill_rect" && cmd.rect.x === menu.rect.x && cmd.rect.y === menu.rect.y
+              && cmd.rect.w === menu.rect.w && cmd.rect.h === menu.rect.h)) {
+              throw new Error("The Solid Host menu must paint above the rollback dialog");
+            }
+          })()`);
           const { data } = await send("Page.captureScreenshot", { format: "png" });
           const png = Buffer.from(data, "base64");
           assert.equal(png.readUInt32BE(16), Math.round(width * dpr), `${scene}: screenshot width`);
           assert.equal(png.readUInt32BE(20), Math.round(height * dpr), `${scene}: screenshot height`);
-          const file = `${scene}.${theme}.${width}x${height}.png`;
+          const materialSuffix = glassMode === "solid" ? "-solid" : "";
+          const file = `${scene}${materialSuffix}.${theme}.${width}x${height}.png`;
           await writeFile(join(out, file), png);
           const row = {
             scene, theme, width, height, file, bytes: png.length,
             consoleErrors: errors.console, pageErrors: errors.page, missing: missing.slice(missedBefore),
           };
+          const elevationAction = values.elevation && theme === "dark" && width === 1440
+            ? elevationActions.get(scene) : null;
+          if (elevationAction) {
+            const rect = await evaluate(`window.__vfLastFrame.scene.hit_regions
+              .find(hit => hit.action === ${JSON.stringify(elevationAction)})?.rect`);
+            assert(rect, `${scene}: elevation panel hit region missing`);
+            const composition = await evaluate(`[...document.querySelectorAll(".vf-glass-active")].map(plate => {
+              const style = getComputedStyle(plate);
+              return { filter: style.backdropFilter, fill: style.backgroundColor, shadow: style.boxShadow };
+            })`);
+            const original = await evaluate(`[...document.querySelectorAll("#vf-layer-overlay, #vf-scrim-plate, .vf-glass-plate")]
+              .map(layer => {
+                const display = layer.style.display;
+                layer.style.display = "none";
+                return display;
+              })`);
+            try {
+              const underlay = await send("Page.captureScreenshot", { format: "png" });
+              const target = `elevation/${scene}.underlay.png`;
+              await writeFile(join(out, target), Buffer.from(underlay.data, "base64"));
+              row.elevation = { rect, composition, underlay: target };
+            } finally {
+              await evaluate(`[...document.querySelectorAll("#vf-layer-overlay, #vf-scrim-plate, .vf-glass-plate")]
+                .forEach((layer, index) => { layer.style.display = ${JSON.stringify(original)}[index]; })`);
+            }
+          }
           rows[orderIndex] = row;
           const ok = !row.consoleErrors.length && !row.pageErrors.length && !row.missing.length;
           console.log(`${ok ? "ok  " : "FAIL"} ${file} ${(png.length / 1024).toFixed(1)} KB` +

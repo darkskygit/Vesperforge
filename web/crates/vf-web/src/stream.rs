@@ -309,7 +309,7 @@ pub struct DeferredSplitMenu {
 }
 
 /// Which rows of the stream the reader opened, and the motion of the stream. Kept in memory only.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct StreamFold {
     /// Open step rows, by node id.
     pub steps: BTreeSet<i64>,
@@ -417,7 +417,7 @@ impl Default for StreamFold {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct CommandTail {
     pub expanded: bool,
     status: Option<vf_harness_proto::jobs::JobStatus>,
@@ -1651,6 +1651,17 @@ impl StreamFold {
     /// Ends the reveal of a body taller than the viewport, which moves straight to its end.
     fn settle(&mut self, key: FoldKey) {
         self.anims.remove(&key);
+    }
+
+    pub(crate) fn paint_is_time_dependent(&self, now_ms: u64) -> bool {
+        // Draw the final state before gc clears each completed transition.
+        !self.anims.is_empty()
+            || !self.relay_in.is_empty()
+            || self.receipt_in.is_some()
+            || self.copied.is_some()
+            || self.approval_collapse.is_animating(now_ms)
+            || self.pause_collapse.is_animating(now_ms)
+            || self.commands.values().any(|tail| tail.animating(now_ms))
     }
 
     /// Whether a fold, a copy check or a relay fade still needs frames.
@@ -3479,6 +3490,22 @@ mod tests {
         );
         let zero = TurnReceipt { cached_percent: Some(0), ..TurnReceipt::default() };
         assert!(zero.items(false).is_empty());
+    }
+
+    #[test]
+    fn settled_stream_motion_still_paints_its_last_frame() {
+        let mut fold = StreamFold::default();
+        fold.toggle_work((1, 0), 1_000);
+        fold.relay_in.insert(1, 1_000);
+        fold.receipt_in = Some(1_000);
+        fold.copied = Some((1, 1_000));
+        let end = 1_000 + COPIED_MS.max(FOLD_OPEN_MS).max(crate::tokens::M_ENTER);
+        assert!(!fold.is_animating(end));
+        assert!(fold.paint_is_time_dependent(end));
+        let (settled, _, _) = draw(&mut fold, &two_turns(), 0.0, end, false);
+        assert!(!fold.paint_is_time_dependent(end));
+        let (resting, _, _) = draw(&mut fold, &two_turns(), 0.0, end + 1, false);
+        assert_eq!(settled.total_h, resting.total_h);
     }
 
     #[test]

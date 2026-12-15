@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+pub(crate) mod plates;
+
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, HitHoverStyle, ICON_STROKE, IconId, SceneBuilder, SurfaceTier};
@@ -347,72 +349,7 @@ pub fn lerp_rect(from: Rect, to: Rect, t: f32) -> Rect {
 
 /// Tracks open entrance animations for floating overlays (popovers, menus, dialogs, toasts).
 /// Entrance is 150 ms ease-out cubic; closing is instant so hit targets release on frame 1.
-#[derive(Clone, Debug, Default)]
-pub struct OverlayAnimator {
-    opened_at: BTreeMap<&'static str, (u64, u32)>,
-    reduced_motion: bool,
-}
-
-impl OverlayAnimator {
-    const DURATION_MS: f32 = 150.0;
-
-    pub fn set_reduced_motion(&mut self, reduced: bool) {
-        self.reduced_motion = reduced;
-    }
-
-    /// Synchronizes whether `key` is currently open and returns eased entrance progress `0.0..=1.0`.
-    pub fn sync(&mut self, key: &'static str, open: bool, now_ms: u64) -> f32 {
-        if !open {
-            self.opened_at.remove(key);
-            return 0.0;
-        }
-        let entry = self.opened_at.entry(key).or_insert((now_ms, 0));
-        if self.reduced_motion {
-            entry.1 = 10;
-            return 1.0;
-        }
-        let elapsed_wall = now_ms.saturating_sub(entry.0) as f32;
-        let elapsed_frames = (entry.1 as f32) * 16.0;
-        let elapsed = elapsed_wall.max(elapsed_frames);
-        if elapsed < Self::DURATION_MS {
-            entry.1 = entry.1.saturating_add(1);
-        }
-        let t = (elapsed / Self::DURATION_MS).clamp(0.0, 1.0);
-        1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
-    }
-
-    /// Returns `true` while any open overlay is still in its 150 ms entrance transition.
-    pub fn is_animating(&self, now_ms: u64) -> bool {
-        if self.reduced_motion {
-            return false;
-        }
-        self.opened_at.values().any(|&(start, frames)| {
-            let elapsed = (now_ms.saturating_sub(start) as f32).max((frames as f32) * 16.0);
-            elapsed < Self::DURATION_MS
-        })
-    }
-
-    /// Pushes a subtle translate + scale + alpha entrance layer for `rect`.
-    /// `slide_y` is the starting vertical offset in CSS px (positive slides up, negative slides down).
-    pub fn push_overlay_layer(
-        scene: &mut SceneBuilder,
-        rect: Rect,
-        progress: f32,
-        slide_y: f32,
-    ) -> bool {
-        if progress >= 0.999 {
-            return false;
-        }
-        let alpha = (0.15 + 0.85 * progress).clamp(0.0, 1.0);
-        let scale = 0.97 + 0.03 * progress;
-        let offset_y = slide_y * (1.0 - progress);
-        let origin = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
-        scene.push_layer(alpha, scale, origin, (0.0, offset_y));
-        true
-    }
-}
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct PresenceEntry {
     opened_at: u64,
     closed_at: Option<u64>,
@@ -421,7 +358,7 @@ struct PresenceEntry {
 }
 
 /// String-keyed presence animator with configurable enter/exit durations and automatic GC.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct KeyedPresenceAnimator {
     entries: BTreeMap<String, PresenceEntry>,
     enter_ms: u64,
@@ -597,12 +534,23 @@ impl KeyedPresenceAnimator {
 /// covers. Each region drawn after the surface that touches it must carry one of
 /// `allowed_actions` and stay inside it, and on a 5 by 5 grid the topmost hit is the surface or
 /// one of those regions, so nothing underneath or drawn later takes a click through it. The
-/// overlay canvas must paint a fill or glass panel on the surface's bounds. `layer_after` is the
+/// overlay canvas or a glass plate must paint a panel on the surface's bounds. `layer_after` is the
 /// builder's layer once the overlay is drawn, when the caller drew it on its own builder, and it
 /// must be back on the content layer.
 #[cfg(test)]
 pub fn assert_overlay_wins_hit_and_restores_layer(
     frame: &vf_gpui::scene::SceneFrame,
+    overlay_action: &str,
+    allowed_actions: &[&str],
+    layer_after: Option<vf_gpui::scene::LayerId>,
+) {
+    assert_overlay_panel_and_hits(frame, &[], overlay_action, allowed_actions, layer_after);
+}
+
+#[cfg(test)]
+pub(crate) fn assert_overlay_panel_and_hits(
+    frame: &vf_gpui::scene::SceneFrame,
+    glass_plates: &[crate::ui::plates::GlassPlateSpec],
     overlay_action: &str,
     allowed_actions: &[&str],
     layer_after: Option<vf_gpui::scene::LayerId>,
@@ -614,13 +562,16 @@ pub fn assert_overlay_wins_hit_and_restores_layer(
     };
     let surface = regions[surface_ix].rect;
     let near = |a: f32, b: f32| (a - b).abs() <= 1.0;
-    let panel = frame.overlay.iter().any(|c| match c {
-        DrawCommand::FillRect { rect, .. } | DrawCommand::Glass { rect, .. } => {
-            near(rect.x, surface.x) && near(rect.y, surface.y) && near(rect.w, surface.w) && near(rect.h, surface.h)
+    let matches_surface = |rect: Rect| {
+        near(rect.x, surface.x) && near(rect.y, surface.y) && near(rect.w, surface.w) && near(rect.h, surface.h)
+    };
+    let panel = glass_plates.iter().any(|plate| matches_surface(plate.rect)) || frame.overlay.iter().any(|c| match c {
+        DrawCommand::FillRect { rect, .. } => {
+            matches_surface(*rect)
         }
         _ => false,
     });
-    assert!(panel, "{overlay_action}: the overlay canvas paints no panel on {surface:?}");
+    assert!(panel, "{overlay_action}: the overlay paints no panel on {surface:?}");
     let inside = |r: Rect| {
         r.x >= surface.x - 0.5
             && r.y >= surface.y - 0.5

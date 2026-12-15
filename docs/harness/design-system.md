@@ -16,7 +16,7 @@ Interaction density, foldable tool cards and branch navigation take cues from ex
 
 ## 2. Palette
 
-The palette is neutral. One blue carries what is running and the one primary action, amber means a person must act, red means something failed and green means an explicit pass. Control selection uses neutral colors. Surfaces, the topbar, the rail and the run dock are solid. Glass is only for the command palette, popovers and notifications, at most two or three at once. No font ships in the binary: the stacks in section 4 use the system faces, so pixel baselines hold only on macOS.
+The palette is neutral. One blue carries what is running and the one primary action, amber means a person must act, red means something failed and green means an explicit pass. Control selection uses neutral colors. Surfaces, the topbar, the rail and the run dock are solid. Glass is reserved for the command palette, Tree, context popovers and notifications. No font ships in the binary: the stacks in section 4 use the system faces, so pixel baselines hold only on macOS.
 
 | Color | Used only for |
 |---|---|
@@ -57,9 +57,9 @@ There are 29 color tokens and 11 geometry tokens (section 4), 40 in total. `them
 | `diff-add-ink` | `#197C36` | `#57AB5A` | Added line signs and counts |
 | `diff-del` | `#FAEEEE` | `#342323` | Removed line background |
 | `diff-del-ink` | `#C62828` | `#F47067` | Removed line signs and counts |
-| `glass-thin` | `#FFFFFFA3` | `#1E1F22A3` | Notifications |
-| `glass-regular` | `#FFFFFFCC` | `#1E1F22C7` | Popovers |
-| `glass-thick` | `#FCFCFBE0` | `#1C1D20E0` | The command palette |
+| Glass tint | `rgba(252, 252, 251, 0.98)` | `rgba(50, 52, 56, 0.92)` | Plate fill with 22 px backdrop blur and saturation 1.6 light or 1.5 dark |
+| Solid plate | `#FCFCFB` | `#2E3034` | Opaque glass alternative with matching geometry and shadow |
+| Plate edge | 1 px `line2` | 1 px white at 22% on top and 5% at the bottom | Hairline with a dark theme highlight |
 | `sep` | `#00000014` | `#FFFFFF14` | Hairlines |
 | `sep-strong` | `#00000024` | `#FFFFFF24` | Field borders, button outlines and stronger dividers |
 | `hover` | `#0000000A` | `#FFFFFF0D` | Hover layer on rows and buttons |
@@ -327,11 +327,11 @@ Host menu:
 +--------------------------------------+
 ```
 
-The host menu, the session row menu and the Deck menus share one solid container (`menu::draw_menu_surface`): a `shadow_float` shadow (offset 8, blur 24), a `raised` fill and a 1 px `line2` border with radius 10, 4 px padding, 30 px rows with a `hover` fill of radius 6, `Ui` 13/18 labels in `fg1`, and separators of 1 px `line` inset 8 px on each side with 4 px above and below. Check marks are 16 px and labels start 32 px into a row that has an icon. The menus use no glass, so nothing under them shows through.
+The host menu, the session row menu and the Deck menus share a solid material with a `shadow_float` shadow (offset 8, blur 24), a 1 px `line2` border with radius 10, 4 px padding, 30 px rows with a `hover` fill of radius 6, `Ui` 13/18 labels in `fg1`, and separators of 1 px `line` inset 8 px on each side with 4 px above and below. Check marks are 16 px and labels start 32 px into a row that has an icon. The menus use no glass, so nothing under them shows through.
 
 | Part | Spec |
 |---|---|
-| Surface | Width 256 (420 with plugin records, at most viewport width - 16), right aligned to the menu button, 4 px below the topbar, down to at most 16 px above the viewport bottom with internal scroll. Colors come from the built-in `Palette2026`, so no theme override reaches it. Height 167 in the common case. It is drawn on the overlay layer after every dialog, and while a security dialog is open the menu button is drawn again above its scrim, so Safe mode and Recovery stay one click away. Plugin rows use the built-in colors too. Closes on `Esc`, outside click or a click on the menu button. While it is open every plugin `surface` iframe gets `pointer-events: none` and `inert`, so an iframe can neither take the click that closes the menu nor take focus. Both are removed on close. |
+| Surface | Width 256 (420 with plugin records, at most viewport width - 16), right aligned to the menu button, 4 px below the topbar, down to at most 16 px above the viewport bottom with internal scroll. Colors come from the built-in `Palette2026`, so no theme override reaches it. Height 167 in the common case. The menu rests on a solid CSS plate in the primary layer. Above a dialog or narrow drawer it draws a solid surface on the overlay canvas. While a security dialog is open the menu button is drawn above its scrim so Safe mode and Recovery stay one click away. Plugin rows use the built-in colors too. Closes on `Esc`, outside click or a click on the menu button. While it is open every plugin `surface` iframe gets `pointer-events: none` and `inert`, so an iframe can neither take the click that closes the menu nor take focus. Both are removed on close. |
 | Rows | Labels start 12 px into the menu. `Theme` with a segmented control (`System`, `Light`, `Dark`), `Glass` with a segmented control (`Auto`, `Solid`), `Notify when away` with a switch, a separator, `Safe mode` with a switch and `Open Recovery` with a 12 px `External` icon in `fg3`. The switch rows and `Open Recovery` are clickable over their whole width. |
 | Segmented control | A 22 px groove (`bg2` light, `well` dark) with radius 6. The chosen segment is a `raised` thumb with a 1 px `line2` border, inset 2, radius 4, that slides over `M_HOVER`. `Meta` 11 Medium labels, 9 px side padding, `fg1` chosen and `fg2` otherwise, `fg1` on hover. Selection stays neutral. |
 | Switch | 28 by 16, radius 8. Off: the groove color with a 1 px `line2` border and a 12 px `raised` knob on the left. On: an `fg1` track with a `bg1` knob on the right. The knob slides over `M_HOVER`. |

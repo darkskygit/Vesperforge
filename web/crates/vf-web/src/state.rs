@@ -25,6 +25,26 @@ use vf_harness_proto::view::{PluginView, Tone, ViewSlot, validate_view_spec, val
 
 use crate::builtins::{BuiltinCardRegistry, RegisteredViewSpec};
 
+/// Browser input capabilities. The host updates them when media or viewport state changes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InputModality {
+    pub coarse_pointer: bool,
+    pub can_hover: bool,
+    pub keyboard_inset_bottom: f32,
+    pub safe_area_bottom: f32,
+}
+
+impl Default for InputModality {
+    fn default() -> Self {
+        Self {
+            coarse_pointer: false,
+            can_hover: true,
+            keyboard_inset_bottom: 0.0,
+            safe_area_bottom: 0.0,
+        }
+    }
+}
+
 /// Transport and history synchronization state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

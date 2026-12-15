@@ -278,15 +278,6 @@ pub struct TextRunBackground {
     pub color: String,
 }
 
-/// Material thickness for a floating surface.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GlassTier {
-    Thin,
-    Regular,
-    Thick,
-}
-
 /// Semantic surface tiers matching the design system token ladder.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SurfaceTier {
@@ -295,13 +286,7 @@ pub enum SurfaceTier {
     Card,
     CardRaised,
     Well,
-    GlassThin,
-    GlassRegular,
-    GlassThick,
 }
-
-/// Content within this many CSS pixels around a glass surface shows through its blur.
-pub const GLASS_SAMPLE_PAD: f32 = 22.0;
 
 /// Top of the host islands.
 pub const HOST_ISLAND_TOP: f32 = 12.0;
@@ -450,14 +435,6 @@ pub enum DrawCommand {
         cover: bool,
         #[serde(default, skip_serializing_if = "is_zero")]
         radius: f32,
-    },
-    /// The host samples the content before the first glass command. `backdrop` hashes the
-    /// content commands that reach the sampled area, so an unchanged key reuses the sample.
-    Glass {
-        rect: Rect,
-        radius: f32,
-        tier: GlassTier,
-        backdrop: String,
     },
     Spinner {
         cx: f32,
@@ -778,9 +755,6 @@ impl SceneBuilder {
                 self.stroke_rect(rect, theme.color(mode, "sep-strong"), 0.5, radius, false);
             }
             SurfaceTier::Well => self.fill_rect(rect, theme.color(mode, "well"), radius),
-            SurfaceTier::GlassThin => self.glass(rect, radius, GlassTier::Thin),
-            SurfaceTier::GlassRegular => self.glass(rect, radius, GlassTier::Regular),
-            SurfaceTier::GlassThick => self.glass(rect, radius, GlassTier::Thick),
         }
     }
 
@@ -793,6 +767,10 @@ impl SceneBuilder {
     /// Canvas that receives the commands drawn from now on.
     pub fn layer(&self) -> LayerId {
         self.layer
+    }
+
+    pub fn has_overlay(&self) -> bool {
+        !self.queues[LayerId::Overlay as usize].is_empty()
     }
 
     /// Moves drawing to `layer`. Open clips and layers move with it: they close on the canvas left
@@ -1162,27 +1140,6 @@ impl SceneBuilder {
         });
     }
 
-    /// Adds a floating surface on the overlay canvas. It blurs the finished content canvas below
-    /// it. A call on the content layer moves drawing to the overlay layer first, so draw each
-    /// surface's children just after its glass command.
-    pub fn glass(&mut self, rect: Rect, radius: f32, tier: GlassTier) {
-        if ![rect.x, rect.y, rect.w, rect.h, radius]
-            .into_iter()
-            .all(f32::is_finite)
-            || rect.w <= 0.0
-            || rect.h <= 0.0
-        {
-            return;
-        }
-        self.set_layer(LayerId::Overlay);
-        self.emit(DrawCommand::Glass {
-            rect: rect.snap(self.dpr),
-            radius: radius.max(0.0),
-            tier,
-            backdrop: String::new(),
-        });
-    }
-
     /// Adds an outer shadow below the shape drawn after it. Draw one layer per call.
     pub fn shadow(&mut self, rect: Rect, radius: f32, offset_y: f32, blur: f32, color: Color) {
         let blur = blur.max(0.0);
@@ -1499,8 +1456,7 @@ impl SceneBuilder {
 
     pub fn finish(self) -> SceneFrame {
         debug_assert_eq!(self.inert_hit_depth, 0, "finish while hit registration is inert");
-        let [commands, mut overlay] = self.queues;
-        key_glass_backdrops(&commands, &mut overlay);
+        let [commands, overlay] = self.queues;
         SceneFrame {
             width: self.width,
             height: self.height,
@@ -1516,187 +1472,16 @@ impl SceneBuilder {
     }
 }
 
-/// Area a content command can paint, or `None` when it has no bounded area.
-fn paint_bounds(command: &DrawCommand) -> Option<Rect> {
-    let open_right = |x: f32, y: f32, h: f32| Some(Rect::new(x, y, f32::MAX, h));
-    match command {
-        DrawCommand::FillRect { rect, .. }
-        | DrawCommand::Image { rect, .. }
-        | DrawCommand::GradientFill { rect, .. }
-        | DrawCommand::GradientStroke { rect, .. }
-        | DrawCommand::Icon { rect, .. }
-        | DrawCommand::PushClip { rect }
-        | DrawCommand::Glass { rect, .. } => Some(*rect),
-        DrawCommand::StrokeRect { rect, width, .. } => Some(Rect::new(
-            rect.x - width,
-            rect.y - width,
-            rect.w + 2.0 * width,
-            rect.h + 2.0 * width,
-        )),
-        DrawCommand::Line {
-            x1,
-            y1,
-            x2,
-            y2,
-            width,
-            ..
-        } => Some(Rect::new(
-            x1.min(*x2) - width,
-            y1.min(*y2) - width,
-            (x1 - x2).abs() + 2.0 * width,
-            (y1 - y2).abs() + 2.0 * width,
-        )),
-        DrawCommand::Text {
-            x,
-            y,
-            line_height,
-            max_width,
-            align,
-            ..
-        } => match (max_width, align) {
-            (Some(w), TextAlign::Left) => Some(Rect::new(*x, *y, *w, *line_height)),
-            (Some(w), TextAlign::Center) => Some(Rect::new(x - w * 0.5, *y, *w, *line_height)),
-            (Some(w), TextAlign::Right) => Some(Rect::new(x - w, *y, *w, *line_height)),
-            (None, TextAlign::Left) => open_right(*x, *y, *line_height),
-            (None, _) => Some(Rect::new(f32::MIN / 2.0, *y, f32::MAX, *line_height)),
-        },
-        DrawCommand::TextRun {
-            x,
-            baseline,
-            size,
-            background,
-            ..
-        } => {
-            let top = baseline - 1.5 * size;
-            let text = Rect::new(*x, top, f32::MAX, 2.0 * size);
-            Some(background.as_ref().map_or(text, |bg| {
-                let y = top.min(bg.rect.y);
-                let bottom = (top + 2.0 * size).max(bg.rect.y + bg.rect.h);
-                Rect::new(x.min(bg.rect.x), y, f32::MAX, bottom - y)
-            }))
-        }
-        DrawCommand::Spinner { cx, cy, radius, .. } => Some(Rect::new(
-            cx - radius - 2.0,
-            cy - radius - 2.0,
-            2.0 * radius + 4.0,
-            2.0 * radius + 4.0,
-        )),
-        DrawCommand::Shadow {
-            rect,
-            offset_y,
-            blur,
-            ..
-        } => {
-            let spread = blur + offset_y.abs();
-            Some(Rect::new(
-                rect.x - spread,
-                rect.y - spread,
-                rect.w + 2.0 * spread,
-                rect.h + 2.0 * spread,
-            ))
-        }
-        DrawCommand::LinearGradient { rect, .. } => Some(*rect),
-        DrawCommand::Arc {
-            cx,
-            cy,
-            radius,
-            width,
-            ..
-        }
-        | DrawCommand::Dot {
-            cx,
-            cy,
-            radius,
-            width,
-            ..
-        } => {
-            let reach = radius + width;
-            Some(Rect::new(cx - reach, cy - reach, 2.0 * reach, 2.0 * reach))
-        }
-        DrawCommand::Polyline { points, width, .. } => {
-            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-            for [x, y] in points {
-                x0 = x0.min(*x);
-                y0 = y0.min(*y);
-                x1 = x1.max(*x);
-                y1 = y1.max(*y);
-            }
-            Some(Rect::new(
-                x0 - width,
-                y0 - width,
-                x1 - x0 + 2.0 * width,
-                y1 - y0 + 2.0 * width,
-            ))
-        }
-        DrawCommand::Path { .. }
-        | DrawCommand::PopClip
-        | DrawCommand::PushLayer { .. }
-        | DrawCommand::PopLayer => None,
-    }
-}
-
 // Serde's `skip_serializing_if` passes a reference.
 #[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_zero(value: &f32) -> bool {
     *value == 0.0
 }
 
-fn overlaps(a: Rect, b: Rect) -> bool {
-    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
-}
-
 /// Rounds to hundredths of a CSS pixel, below a device pixel at every supported ratio.
 fn round2(value: f32) -> f32 {
     let rounded = (value * 100.0).round() / 100.0;
     if rounded == 0.0 { 0.0 } else { rounded }
-}
-
-/// 64 bit FNV-1a over everything written to it.
-struct BackdropHasher(u64);
-
-impl std::io::Write for BackdropHasher {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        for byte in bytes {
-            self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Keys every glass surface by the content its sample can see. A command counts when its paint
-/// area reaches the surface plus the sample margin. A command without a bounded area always
-/// counts, so the key never misses a change. Glass samples only the content canvas.
-fn key_glass_backdrops(content: &[DrawCommand], overlay: &mut [DrawCommand]) {
-    if !overlay
-        .iter()
-        .any(|cmd| matches!(cmd, DrawCommand::Glass { .. }))
-    {
-        return;
-    }
-    let bounds: Vec<Option<Rect>> = content.iter().map(paint_bounds).collect();
-    for cmd in overlay {
-        let DrawCommand::Glass { rect, backdrop, .. } = cmd else {
-            continue;
-        };
-        let area = Rect::new(
-            rect.x - GLASS_SAMPLE_PAD,
-            rect.y - GLASS_SAMPLE_PAD,
-            rect.w + 2.0 * GLASS_SAMPLE_PAD,
-            rect.h + 2.0 * GLASS_SAMPLE_PAD,
-        );
-        let mut hasher = BackdropHasher(0xcbf2_9ce4_8422_2325);
-        for (item, reach) in content.iter().zip(&bounds) {
-            if reach.is_none_or(|r| overlaps(r, area)) {
-                // Writing to the hasher cannot fail.
-                let _ = serde_json::to_writer(&mut hasher, item);
-            }
-        }
-        *backdrop = format!("{:016x}", hasher.0);
-    }
 }
 
 #[cfg(test)]
@@ -1947,112 +1732,6 @@ mod tests {
     const ALL_ICONS: &[IconId] = IconId::ALL;
 
     #[test]
-    fn glass_backdrop_key_follows_only_content_the_sample_sees() {
-        let frame_key = |near: &str, far: &str, path: &str| {
-            let mut scene = SceneBuilder::new(400.0, 600.0, 2.0);
-            scene.fill_rect(
-                Rect::new(0.0, 0.0, 400.0, 600.0),
-                Color::rgb(252, 253, 254),
-                0.0,
-            );
-            let row = |scene: &mut SceneBuilder, y: f32, text: &str| {
-                scene.text(
-                    10.0,
-                    y,
-                    text,
-                    Color::rgb(21, 26, 31),
-                    14.0,
-                    22.0,
-                    false,
-                    FontWeight::Regular,
-                    false,
-                    Some(300.0),
-                );
-            };
-            // The bottom of this row is 10 px from the surface, inside the sample margin.
-            row(&mut scene, 60.0, near);
-            row(&mut scene, 400.0, far);
-            if !path.is_empty() {
-                let d = PathData::default()
-                    .move_to(300.0, 500.0)
-                    .line_to(310.0, 510.0);
-                scene.path(&d, Color::rgb(38, 102, 162), Some(1.5));
-            }
-            scene.glass(Rect::new(16.0, 92.0, 200.0, 36.0), 18.0, GlassTier::Regular);
-            scene.fill_rect(
-                Rect::new(20.0, 96.0, 28.0, 28.0),
-                Color::rgb(21, 26, 31),
-                14.0,
-            );
-            scene
-                .finish()
-                .overlay
-                .into_iter()
-                .find_map(|cmd| match cmd {
-                    DrawCommand::Glass { backdrop, .. } => Some(backdrop),
-                    _ => None,
-                })
-        };
-        let base = frame_key("near", "far", "");
-        assert!(base.is_some());
-        assert_eq!(
-            frame_key("near", "streamed far text", ""),
-            base,
-            "far rows keep the sample"
-        );
-        assert_ne!(
-            frame_key("near edit", "far", ""),
-            base,
-            "rows in the margin resample"
-        );
-        assert_ne!(
-            frame_key("near", "far", "path"),
-            base,
-            "unbounded commands always count"
-        );
-    }
-
-    #[test]
-    fn glass_moves_drawing_to_the_overlay_canvas() -> Result<(), serde_json::Error> {
-        let mut scene = SceneBuilder::new(320.0, 200.0, 2.0);
-        let content = Rect::new(0.0, 0.0, 320.0, 200.0);
-        let floating = Rect::new(16.2, 12.0, 128.0, 36.0);
-        let child = Rect::new(20.0, 16.0, 28.0, 28.0);
-        scene.fill_rect(content, Color::rgb(225, 231, 237), 0.0);
-        scene.glass(floating, 18.0, GlassTier::Regular);
-        assert_eq!(scene.layer(), LayerId::Overlay);
-        scene.fill_rect(child, Color::rgb(21, 26, 31), 14.0);
-        scene.glass(floating, 20.0, GlassTier::Thick);
-        let frame = scene.finish();
-        let key = frame.overlay.iter().find_map(|cmd| match cmd {
-            DrawCommand::Glass { backdrop, .. } => Some(backdrop.clone()),
-            _ => None,
-        });
-        let key = key.unwrap_or_default();
-        assert_eq!(key.len(), 16);
-        assert_eq!(
-            serde_json::to_value(&frame.commands)?,
-            serde_json::json!([
-                {"op": "fill_rect", "rect": content, "color": "#E1E7ED", "radius": 0.0},
-            ])
-        );
-        let wire = serde_json::to_value(&frame.overlay)?;
-        assert_eq!(
-            wire,
-            serde_json::json!([
-                {"op": "glass", "rect": {"x": 16.0, "y": 12.0, "w": 128.0, "h": 36.0},
-                  "radius": 18.0, "tier": "regular", "backdrop": key},
-                {"op": "fill_rect", "rect": child, "color": "#151A1F", "radius": 14.0},
-                {"op": "glass", "rect": {"x": 16.0, "y": 12.0, "w": 128.0, "h": 36.0},
-                  "radius": 20.0, "tier": "thick", "backdrop": key}
-            ])
-        );
-        assert_eq!(serde_json::from_value::<Vec<DrawCommand>>(wire)?, frame.overlay);
-        assert_eq!(frame.all_commands().count(), 4);
-        Ok(())
-    }
-
-    #[test]
     fn layer_switch_moves_open_clips_and_layers_across_canvases() {
         let mut scene = SceneBuilder::new(400.0, 300.0, 1.0);
         let list = Rect::new(0.0, 40.0, 400.0, 200.0);
@@ -2121,39 +1800,12 @@ mod tests {
         let mut scene = SceneBuilder::new(200.0, 200.0, 1.0);
         scene.fill_rect(Rect::new(0.0, 0.0, 10.0, 10.0), Color::rgb(1, 1, 1), 0.0);
         let cp = scene.checkpoint();
-        scene.glass(Rect::new(10.0, 10.0, 50.0, 50.0), 8.0, GlassTier::Thin);
+        scene.set_layer(LayerId::Overlay);
         scene.fill_rect(Rect::new(0.0, 0.0, 10.0, 10.0), Color::rgb(2, 2, 2), 0.0);
         scene.rollback(cp);
         assert_eq!(scene.layer(), LayerId::Content);
         let frame = scene.finish();
         assert_eq!((frame.commands.len(), frame.overlay.len()), (1, 0));
-    }
-
-    #[test]
-    fn overlay_glass_key_ignores_overlay_commands_and_far_content() {
-        let key = |overlay_text: &str, far: f32| {
-            let mut scene = SceneBuilder::new(400.0, 600.0, 1.0);
-            scene.fill_rect(Rect::new(100.0, far, 50.0, 10.0), Color::rgb(9, 9, 9), 0.0);
-            scene.set_layer(LayerId::Overlay);
-            scene.label(
-                Rect::new(0.0, 0.0, 100.0, 20.0),
-                overlay_text,
-                Color::rgb(0, 0, 0),
-                12.0,
-                false,
-                FontWeight::Regular,
-                TextAlign::Left,
-            );
-            scene.glass(Rect::new(100.0, 100.0, 100.0, 40.0), 10.0, GlassTier::Regular);
-            scene.finish().overlay.into_iter().find_map(|cmd| match cmd {
-                DrawCommand::Glass { backdrop, .. } => Some(backdrop),
-                _ => None,
-            })
-        };
-        let base = key("a", 500.0);
-        assert_eq!(key("b", 500.0), base, "the sample never sees the overlay canvas");
-        assert_eq!(key("a", 520.0), base, "far content keeps the sample");
-        assert_ne!(key("a", 110.0), base, "content under the surface resamples");
     }
 
     #[test]

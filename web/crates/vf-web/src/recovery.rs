@@ -113,14 +113,12 @@ mod tests {
             );
             assert!(light.contains(&decl) && !dark.contains(&format!("--ring0-{var}:")));
         }
-        for var in used_vars(RECOVERY_HTML)
-            .into_iter()
-            .chain(used_vars(INDEX_HTML))
-        {
-            assert!(
-                RECOVERY_CSS.contains(&format!("--{var}:")),
-                "undefined --{var}"
-            );
+        for html in [RECOVERY_HTML, INDEX_HTML] {
+            for var in used_vars(html) {
+                let definition = format!("--{var}:");
+                assert!(RECOVERY_CSS.contains(&definition) || html.contains(&definition),
+                    "undefined --{var}");
+            }
         }
     }
 }

@@ -91,6 +91,10 @@ pub struct Palette2026 {
     pub scrim: Color,
     pub shadow_deck: Color,
     pub shadow_float: Color,
+    pub glass_fill: Color,
+    pub glass_solid: Color,
+    pub glass_border_top: Color,
+    pub glass_border_bottom: Color,
     pub syntax_k: Color,
     pub syntax_f: Color,
     pub syntax_n: Color,
@@ -110,6 +114,7 @@ impl Palette2026 {
     }
 
     pub const fn light() -> Self {
+        let line2 = Color::rgba(0, 0, 0, 36);
         Self {
             bg0: Color::rgb(0xF3, 0xF3, 0xF1),
             bg1: Color::rgb(0xFF, 0xFF, 0xFF),
@@ -117,7 +122,7 @@ impl Palette2026 {
             well: Color::rgb(0xFA, 0xFA, 0xF8),
             raised: Color::rgb(0xFF, 0xFF, 0xFF),
             line: Color::rgba(0, 0, 0, 20),
-            line2: Color::rgba(0, 0, 0, 36),
+            line2,
             line3: Color::rgba(0, 0, 0, 82),
             fg1: Color::rgb(0x1B, 0x1B, 0x1A),
             fg2: Color::rgb(0x5F, 0x5F, 0x5B),
@@ -139,6 +144,10 @@ impl Palette2026 {
             scrim: Color::rgba(0, 0, 0, 18),
             shadow_deck: Color::rgba(0, 0, 0, 36),
             shadow_float: Color::rgba(0, 0, 0, 64),
+            glass_fill: Color::rgba(252, 252, 251, 250),
+            glass_solid: Color::rgb(252, 252, 251),
+            glass_border_top: line2,
+            glass_border_bottom: line2,
             syntax_k: Color::rgb(0x7A, 0x3F, 0xC4),
             syntax_f: Color::rgb(0x1F, 0x5F, 0xBF),
             syntax_n: Color::rgb(0xA2, 0x5B, 0x00),
@@ -180,6 +189,10 @@ impl Palette2026 {
             scrim: Color::rgba(0, 0, 0, 82),
             shadow_deck: Color::rgba(0, 0, 0, 150),
             shadow_float: Color::rgba(0, 0, 0, 180),
+            glass_fill: Color::rgba(50, 52, 56, 235),
+            glass_solid: Color::rgb(46, 48, 52),
+            glass_border_top: Color::rgba(255, 255, 255, 56),
+            glass_border_bottom: Color::rgba(255, 255, 255, 13),
             syntax_k: Color::rgb(0xC2, 0x97, 0xFF),
             syntax_f: Color::rgb(0x8A, 0xB4, 0xFF),
             syntax_n: Color::rgb(0xE3, 0xB3, 0x41),

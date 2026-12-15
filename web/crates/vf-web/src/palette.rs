@@ -1,7 +1,7 @@
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{
-    FontWeight, GlassTier, HitHoverStyle, ICON_STROKE, IconId, PathData, SceneBuilder,
+    FontWeight, HitHoverStyle, ICON_STROKE, IconId, PathData, SceneBuilder,
 };
 use vf_gpui::text::TextMeasurer;
 
@@ -679,12 +679,13 @@ fn soft_breaks(measurer: &dyn TextMeasurer, text: &str, width: f32, size: f32) -
 
 /// Renders the `⌘K` Omni-Palette (`560px` wide, `top: 96px`, glass surface + scrim).
 #[allow(clippy::too_many_arguments)]
-pub fn render_omni_palette(
+pub(crate) fn render_omni_palette(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
     vw: f32,
     vh: f32,
+    plates: &mut crate::ui::plates::Plates,
     query: &str,
     list: &PaletteList,
     selected: usize,
@@ -696,7 +697,7 @@ pub fn render_omni_palette(
     let warm_label = format!("{} warm", keys.chord("Alt+Enter"));
     // Scrim backdrop
     let full = Rect::new(0.0, 0.0, vw, vh);
-    scene.fill_rect(full, pal.scrim, 0.0);
+    plates.cover(scene, pal.scrim);
     block_hits(scene, full, "palette:scrim");
     hit_styled(scene, full, "palette:close", "", HitHoverStyle::None);
 
@@ -726,14 +727,7 @@ pub fn render_omni_palette(
     let total_h = (48.0 + body_h + 12.0 + preview_h).min((vh - pal_y - 24.0).max(160.0));
     let rect = Rect::new(pal_x, pal_y, pal_w, total_h);
 
-    let pal_sh_caster = Rect::new(rect.x + 10.0, rect.y + 14.0, (rect.w - 20.0).max(1.0), (rect.h - 14.0).max(1.0));
-    scene.shadow(pal_sh_caster, R_DECK, 16.0, 40.0, pal.shadow_float);
-    scene.glass(rect, R_DECK, GlassTier::Thick);
-    if pal.bg1.r > 128 {
-        scene.fill_rect(rect, vf_gpui::theme::Color::rgba(252, 252, 251, 224), R_DECK);
-    }
-    let border_r = Rect::new(rect.x + 0.5, rect.y + 0.5, rect.w - 1.0, rect.h - 1.0);
-    scene.stroke_rect(border_r, pal.line2, 1.0, R_DECK - 0.5, false);
+    plates.panel(scene, rect, R_DECK, pal);
     block_hits(scene, rect, "palette:panel");
 
     // Search input header (`48px`)

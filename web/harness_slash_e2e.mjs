@@ -192,15 +192,31 @@ paper = "${projectBackground}"
   }
   await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `
     globalThis.slashFixture = { frame: null, events: [], forkReplies: [] };
+    const requestFrame = window.requestAnimationFrame.bind(window);
+    let vsync = null;
+    window.requestAnimationFrame = callback => requestFrame(timestamp => {
+      vsync = timestamp;
+      try { callback(timestamp); } finally { vsync = null; }
+    });
     const fixtureParse = JSON.parse;
     JSON.parse = function (...args) {
       const out = fixtureParse.apply(this, args);
-      if (out?.scene?.hit_regions) slashFixture.frame = out;
-      // The first frame that lists Recovery has only the startup width table, not its exact width.
-      // The slash menu draws on the overlay layer.
-      if ([...out?.scene?.commands ?? [], ...out?.scene?.overlay ?? []].some(item => item.op === "text" && item.text === "/recovery")) {
-        slashFixture.firstRecoveryFrame ??= out;
-        slashFixture.recoveryFrames = (slashFixture.recoveryFrames ?? 0) + 1;
+      if (out?.scene?.hit_regions) {
+        const previous = slashFixture.frame?.scene;
+        slashFixture.frame = { ...out, scene: {
+          ...out.scene,
+          commands: out.content_unchanged && previous ? previous.commands : out.scene.commands,
+          overlay: out.overlay_unchanged && previous ? previous.overlay : out.scene.overlay,
+        } };
+        slashFixture.sequence = (slashFixture.sequence ?? 0) + 1;
+        if (slashFixture.lastVsync !== vsync) slashFixture.passes = 0;
+        slashFixture.lastVsync = vsync;
+        slashFixture.passes += 1;
+        slashFixture.maxPasses = Math.max(slashFixture.maxPasses ?? 0, slashFixture.passes);
+        if (vsync === null) slashFixture.outsideVsync = true;
+        if (slashFixture.frame.scene.overlay.some(item => item.op === "text" && item.text === "/recovery")) {
+          slashFixture.firstRecoveryFrame ??= slashFixture.frame;
+        }
       }
       if (out?.ev?.type) slashFixture.events.push(out.ev);
       if ((typeof out?.branch === "string" && Number.isSafeInteger(out.node) && Number.isSafeInteger(out.seq)) ||
@@ -399,7 +415,7 @@ paper = "${projectBackground}"
   await click(send.rect);
   await confirmExpansion(2);
 
-  const modifiers = await evaluate('navigator.platform.includes("Mac") ? 5 : 3');
+  const modifiers = await evaluate( '(navigator.userAgentData?.platform === "macOS" || /Macintosh|iPad|iPhone/.test(navigator.userAgent)) ? 5 : 3' );
   const shortcut = { key: "j", code: "KeyJ", modifiers, windowsVirtualKeyCode: 74 };
   await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...shortcut });
   await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", ...shortcut });
@@ -409,10 +425,12 @@ paper = "${projectBackground}"
   await visible("built-in tree command", hit("/tree"));
   assert.equal(await evaluate(`[...slashFixture.frame.scene.commands, ...(slashFixture.frame.scene.overlay ?? [])].some(item =>
     item.op === "text" && item.text.includes("Shadowed tree"))`), false);
-  // Every command name keeps its drawn glyphs inside each enclosing clip, on the first frame that
-  // lists Recovery and on the frame after its exact width came back.
-  await visible("unclipped command names before and after measuring their labels", `(() => {
-    if (!(slashFixture.recoveryFrames >= 2)) return false;
+  // The synchronous width hook must fit real glyphs on the first frame and subsequent frames.
+  const beforeResize = await evaluate("slashFixture.sequence");
+  await evaluate('window.dispatchEvent(new Event("resize"))');
+  await visible("unclipped command names on the first and subsequent frame", `(() => {
+    if (!slashFixture.firstRecoveryFrame || slashFixture.sequence <= ${beforeResize}) return false;
+    if (slashFixture.outsideVsync || slashFixture.maxPasses !== 1) throw new Error("Expected one render per VSync");
     const ctx = document.getElementById("vf-layer-content").getContext("2d");
     const whole = frame => {
       const clips = [];

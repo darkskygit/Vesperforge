@@ -32,7 +32,9 @@ impl VfWebApp {
 
     fn present_turn_detail(&mut self, turn: i64, tip: Option<i64>, step: Option<i64>, intents: &mut Vec<ClientIntent>) {
         if self.right_stage != (RightStageMode::TurnDetail { turn }) || self.turn_detail.tree_tip != tip {
-            if !self.right_stage.is_drawer() {
+            if !self.right_stage.is_drawer()
+                && self.last_viewport.0 < crate::tokens::NARROW_BREAKPOINT
+            {
                 self.drawer_anim.trigger(true, self.now_ms, self.reduced_motion);
             }
             self.right_stage = RightStageMode::TurnDetail { turn };
