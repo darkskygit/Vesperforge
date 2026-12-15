@@ -8,6 +8,7 @@
 //     softmax_offset sink, VHA)
 //   - Exact prefix commit and rollback across block and window boundaries
 
+#include "stream_sync.hpp"
 #include "ernie55_blocks.hpp"
 #include "ernie55_types.hpp"
 #include "ernie55_indexer.hpp"
@@ -1500,7 +1501,7 @@ inline Array hca_run_chunked_splitk_swa(const Ernie55AttnConfig& cfg,
         const int q1 = std::min(seq, q0 + q_step);
         parts.push_back(run_sub(mx::slice(q_rot, {q0, 0, 0}, {q1, cfg.num_attention_heads, cfg.head_dim}),
                                 mx::slice(pos_arr, {q0}, {q1}), mx::slice(lq_arr, {q0}, {q1})));
-        mx::async_eval(parts.back());
+        vf::async_eval(parts.back());
     }
     return mx::concatenate(parts, 0);
 }
@@ -2115,7 +2116,7 @@ inline Array run_mla_sparse_splitk_decode(const Array& q_abs, const Array& q_rop
                 mx::slice(q_rope, {q0, 0, 0}, {q1, num_heads, rope_dim}),
                 sink_f32, mx::slice(selected_ids, {q0, 0}, {q1, m_sel}),
                 mx::slice(positions, {q0}, {q1}), pages, page_rows, max_vis, topk_w, r_kv, rope_dim, sm_scale));
-            mx::async_eval(parts.back());
+            vf::async_eval(parts.back());
         }
         return mx::concatenate(parts, 0);
     }
@@ -2344,7 +2345,7 @@ inline Array select_mla_dsa_indices(const Ernie55AttnConfig& cfg,
             std::vector<Array> dummy{mx::full({qn, 1}, uint32_t{0xFFFFFFFFu}, mx::uint32)};
             tile_outs.push_back(indexer_detail::radix_select_chunks(
                 dummy, old_arr, pos_arr, 1, topk, topk_w, near_w));
-            if (seq > q_tile) mx::async_eval(tile_outs.back());
+            if (seq > q_tile) vf::async_eval(tile_outs.back());
             continue;
         }
 
@@ -2369,7 +2370,7 @@ inline Array select_mla_dsa_indices(const Ernie55AttnConfig& cfg,
 
         tile_outs.push_back(indexer_detail::radix_select_chunks(
             key_chunks, old_arr, pos_arr, chunk_stride, topk, topk_w, near_w));
-        if (seq > q_tile) mx::async_eval(tile_outs.back());
+        if (seq > q_tile) vf::async_eval(tile_outs.back());
     }
     return tile_outs.size() == 1 ? tile_outs[0] : mx::concatenate(tile_outs, 0);
 }

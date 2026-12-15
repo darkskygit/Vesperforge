@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stream_sync.hpp"
 #include "metal_kernel.hpp"
 #include "flash_prefill_moe.hpp"
 #include "glm_kda_prefill.hpp"
@@ -281,7 +282,7 @@ inline std::optional<RouteMaps> route_maps(const Array& ids, int experts) {
     const auto qualify = [](int experts, int rows, int top_k) {
         try {
             glm_prefill_phases::ScopedPause pause;
-            return route_sort_probe(mx::new_stream(mx::default_device()), experts, rows, top_k);
+            return route_sort_probe(vf::new_stream(mx::default_device()), experts, rows, top_k);
         } catch (const std::exception& error) {
             std::fprintf(stderr, "vesperforge: GLM prefill route sort probe failed: %s\n",
                          error.what());
@@ -707,7 +708,7 @@ inline bool available(int group = 64) {
     const auto probe = [](int gs) {
         try {
             glm_prefill_phases::ScopedPause pause;
-            return exact_probe(mx::new_stream(mx::default_device()), gs);
+            return exact_probe(vf::new_stream(mx::default_device()), gs);
         } catch (const std::exception&) {
             return false;
         }
@@ -788,7 +789,7 @@ bool seg_qualified(int group) {
     const auto probe = [](int gs) {
         try {
             glm_prefill_phases::ScopedPause pause;
-            return seg_probe(plan, mx::new_stream(mx::default_device()), gs);
+            return seg_probe(plan, vf::new_stream(mx::default_device()), gs);
         } catch (const std::exception& error) {
             std::fprintf(stderr, "vesperforge: GLM prefill MoE seg probe failed: %s\n", error.what());
             return false;

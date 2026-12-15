@@ -24,6 +24,7 @@
 // arithmetic. A failed probe keeps the stock path. VESPERFORGE_GLM_DECODE_HC_V2=0
 // keeps the stock path without probing.
 
+#include "stream_sync.hpp"
 #include "metal_kernel.hpp"
 #include "glm_decode_profile.hpp"
 #include "glm_g6.hpp"
@@ -453,7 +454,7 @@ const Status& status(const Weights4& w, float eps, StockPre&& stock_pre, StockFi
     }
     status.probed = true;
     ++counts.probes;
-    static const auto probe_stream = mx::new_stream(mx::Device::gpu);
+    const auto probe_stream = vf::new_stream(mx::Device::gpu);
     mx::StreamContext context(probe_stream);
     const auto saved_mix_calls = glm_hc_mix::calls;
     const auto saved_mix_widths = glm_hc_mix::dispatches_by_width;

@@ -25,6 +25,7 @@
 // (`session_transaction.hpp`): K/V and index banks are addressed by integer length and
 // never held by a second handle, so every append stays an in-place slice_update.
 
+#include "stream_sync.hpp"
 #include "attention.hpp"
 #include "flash_batch_qk_prep.hpp"
 #include "flash_batch_qsa.hpp"
@@ -1023,7 +1024,7 @@ inline Array rows_gate(RowStage& stage, AttentionCache& cache, std::vector<Array
     cache = std::move(stage.updated);
     auto out = mx::concatenate(std::move(outputs), 0);
     auto gated = mx::reshape(out * mx::sigmoid(stage.gate), {stage.rows, stage.q_heads * attention_detail::full_head_dim});
-    if (cache.paged) mx::async_eval(gated);
+    if (cache.paged) vf::async_eval(gated);
     return gated;
 }
 
@@ -1156,13 +1157,13 @@ inline Array rows_finish(RowStage& stage, AttentionCache& cache) {
         if (selected_rows[r]) {
             auto selected = pool ? pool->remap(*selected_rows[r], end, appends) : *selected_rows[r];
             outputs[r] = selected_attention(row.q, pool ? pool->keys : keys, pool ? pool->values : values, selected);
-            if (pool) mx::async_eval(outputs[r]);
+            if (pool) vf::async_eval(outputs[r]);
             continue;
         }
         if (end <= pair_dense_limit) {
             if (pool) std::tie(keys, values) = visible_kv(k, v, end, pool, appends);
             outputs[r] = attend_dense(row.q, keys, values);
-            if (pool) mx::async_eval(outputs[r]);
+            if (pool) vf::async_eval(outputs[r]);
             continue;
         }
         if (!score_bank) {

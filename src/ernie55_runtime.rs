@@ -188,7 +188,7 @@ impl TextModel {
             ));
         }
         let with_dspark = with_dspark && crate::load_policy::ernie55_mtp_enabled();
-        let mut wired = if apply_wired {
+        let wired = if apply_wired {
             Some(crate::load_policy::configure_ernie55_wired(
                 with_dspark,
                 requested,
@@ -226,6 +226,7 @@ impl TextModel {
             streams,
             mtp: with_dspark,
             source_weight_fingerprint: None,
+            _allocator_lease: wired,
             source: None,
             effective_weight_fingerprint: [0; 32],
             policy_cap_bytes: None,
@@ -234,9 +235,6 @@ impl TextModel {
             .await
             .map_err(|err| file_error(path, err))?;
         model.loaded_weight_bytes = unsafe { vf_text_model_weight_bytes(native) };
-        if let Some(wired) = wired.as_mut() {
-            wired.keep();
-        }
         Ok(model)
     }
 }

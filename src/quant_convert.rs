@@ -684,24 +684,6 @@ impl Drop for Batch {
     }
 }
 
-/// Restores the MLX cache limit when the conversion ends.
-struct CacheLimit(u64);
-
-impl CacheLimit {
-    fn set(limit: u64) -> Result<Self, String> {
-        crate::load_policy::exchange_cache_limit(limit)
-            .map(Self)
-            .map_err(|err| err.to_string())
-    }
-}
-
-impl Drop for CacheLimit {
-    fn drop(&mut self) {
-        // The load continues with the caller's limit even if MLX refuses it here.
-        let _ = crate::load_policy::exchange_cache_limit(self.0);
-    }
-}
-
 /// Layouts of the converted packed tensors, stacked expert banks included.
 pub(crate) type Layouts = BTreeMap<String, QuantSpec>;
 
@@ -713,7 +695,9 @@ async fn run(
     sink: &mut dyn FnMut(&Batch, bool) -> Result<(), String>,
 ) -> Result<Layouts, String> {
     let tensors = reader.tensors();
-    let mut limit = Some(CacheLimit::set(CACHE_LIMIT)?);
+    let arbiter = crate::governor::WiredLimitArbiter::global();
+    let mut limit = Some(arbiter.cache_ceiling_lease(CACHE_LIMIT)?);
+    let cooperative = crate::text::cooperative_load();
     let batch = Batch::new()?;
     let mut layouts = Layouts::new();
     let total = plan.jobs.len();
@@ -818,9 +802,11 @@ async fn run(
             .peek()
             .is_some_and(|(_, (next, _))| *next != shard || in_step == width)
         {
-            drop(limit.take());
-            crate::text::yield_load_step().await;
-            limit = Some(CacheLimit::set(CACHE_LIMIT)?);
+            if cooperative {
+                drop(limit.take());
+                crate::text::yield_load_step().await;
+                limit = Some(arbiter.cache_ceiling_lease(CACHE_LIMIT)?);
+            }
             in_step = 0;
         }
     }

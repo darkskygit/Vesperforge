@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stream_sync.hpp"
 #include "metal_kernel.hpp"
 #include "flash_moe_epilogue.hpp"
 #include "text_weights.hpp"
@@ -239,7 +240,7 @@ inline bool exact_probe(mx::Stream stream, int hidden = flash_prefill_moe::hidde
 
 inline bool probe_geometry(int hidden, int intermediate, int group) {
     try {
-        return exact_probe(mx::new_stream(mx::default_device()), hidden, intermediate, group);
+        return exact_probe(vf::new_stream(mx::default_device()), hidden, intermediate, group);
     } catch (const std::exception&) {
         return false;
     }

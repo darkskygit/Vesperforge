@@ -1,3 +1,4 @@
+#include "stream_sync.hpp"
 #include "moss_dit.hpp"
 #include "metal_kernel.hpp"
 #include "moss_cache.hpp"
@@ -821,7 +822,7 @@ bool advance_dit_blocks(
                     ++stats->block_syncs;
                 }
             } else if (++cursor.pending_async == 7) {
-                mx::async_eval(collect_eval());
+                vf::async_eval(collect_eval());
                 cursor.pending_async = 0;
                 if (stats) {
                     ++stats->async_evals;
@@ -1021,7 +1022,7 @@ Array Denoiser::forward(const Array& latent, float sigma, int skip_layer, Denois
                     roots.push_back(pre_norm1->prescaled->meta);
                 }
             }
-            mx::async_eval(std::move(roots));
+            vf::async_eval(std::move(roots));
             pending = 0;
             if (stats) {
                 ++stats->async_evals;
@@ -1106,7 +1107,7 @@ std::pair<Array, Array> Denoiser::forward_pair(const Denoiser& negative, const A
                     roots.push_back(pre_norm1->prescaled->meta);
                 }
             }
-            mx::async_eval(std::move(roots));
+            vf::async_eval(std::move(roots));
             pending = 0;
             if (stats) {
                 ++stats->async_evals;

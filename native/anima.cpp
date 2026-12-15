@@ -10,7 +10,6 @@
 #include "h3_image.hpp"
 #include "image_text_encoder.hpp"
 #include "image_vae_qwen16.hpp"
-#include "moss_cache_limit.hpp"
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
@@ -718,7 +717,7 @@ Array dit_forward_with_tc(const Weights& w, const Array& latent_nchw,
             x = add_gated(x, gate, ff);
         }
         if ((i + 1) % 4 == 0 && (i + 1) < cfg.num_layers) {
-            mx::async_eval(x);
+            vf::async_eval(x);
         }
     }
 
@@ -916,8 +915,7 @@ public:
           use_cfg_(std::fabs(req.cfg_scale - 1.0f) > 1e-6f),
           width_(req.width),
           height_(req.height),
-          seed_(req.seed),
-          manage_cache_limit_(req.manage_cache_limit) {
+          seed_(req.seed) {
         if (use_cfg_) {
             neg_qwen_ids_.assign(req.neg_qwen_ids, req.neg_qwen_ids + req.neg_qwen_len);
             neg_qwen_mask_.assign(req.neg_qwen_mask, req.neg_qwen_mask + req.neg_qwen_len);
@@ -966,7 +964,7 @@ public:
 
     VfAnimaRunStep step() {
         using Clock = std::chrono::steady_clock;
-        mx::set_default_device(mx::Device::gpu);
+        vf::set_default_device(mx::Device::gpu);
         if (stage_ == Stage::Done) {
             return VfAnimaRunStep{VF_ANIMA_STAGE_DONE, true, num_steps_, num_steps_};
         }
@@ -1235,10 +1233,6 @@ private:
         using Clock = std::chrono::steady_clock;
         const auto t0 = Clock::now();
         {
-            std::unique_ptr<vf::moss::MossCacheLimit> cache_limit;
-            if (manage_cache_limit_) {
-                cache_limit = std::make_unique<vf::moss::MossCacheLimit>(size_t{512} << 20);
-            }
             vf::image_vae16::Qwen16VaeConfig vcfg{};
             // Decode up to 1M pixels untiled for global mid-block attention parity.
             // Enable 256px tiled decoding for larger images.
@@ -1327,7 +1321,6 @@ private:
     int32_t width_ = 0;
     int32_t height_ = 0;
     uint64_t seed_ = 0;
-    bool manage_cache_limit_ = false;
 
     Stage stage_ = Stage::EncodeText;
     size_t denoise_step_index_ = 0;
@@ -1993,7 +1986,7 @@ std::pair<Array, Array> dit_forward_pair(const Weights& w, const Array& latent_n
         w.get("blocks.0.self_attn.q_proj.weight"));
     const auto tc = compute_timestep_cond(w, sigma, cfg, trunk_dtype, bypasses);
     auto v_cond = dit_forward_with_tc(w, latent_nchw, cond_kv, rope, tc, cfg, bypasses);
-    mx::async_eval(v_cond);
+    vf::async_eval(v_cond);
     auto v_uncond = dit_forward_with_tc(w, latent_nchw, uncond_kv, rope, tc, cfg, bypasses);
     return {std::move(v_cond), std::move(v_uncond)};
 }

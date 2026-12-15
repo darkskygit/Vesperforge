@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 use vesperforge::{
-    load_policy::{self, ModelLoad},
+    load_policy::ModelLoad,
     moss_lora::{Sha256, hex_sha256, sha256_bytes},
     precision::{self, ModelKind, Plan},
     text::{self, TextModel, TextSession},
@@ -193,7 +193,7 @@ impl batch::Observer for Probe {
 
     fn wired_applied(&mut self, receipt: Option<glm_wired::Receipt>) {
         self.wired.applied = Some(receipt.map_or_else(
-            || json!({"requested_bytes": load_policy::current_wired_limit()}),
+            || json!({"requested_bytes": vesperforge::governor::current_wired_limit()}),
             |receipt| json!(receipt),
         ));
     }

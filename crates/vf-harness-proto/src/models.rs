@@ -18,7 +18,7 @@ pub enum ModelState {
 }
 
 impl ModelState {
-    /// Reads a server state name. `failed_transient` and `failed_permanent` are both `Failed`.
+    /// Reads a server state name. A failed unload is reported as `Failed`.
     pub fn parse(name: &str) -> Option<Self> {
         Some(match name {
             "cold" => Self::Cold,
@@ -26,7 +26,7 @@ impl ModelState {
             "loaded" => Self::Loaded,
             "draining" => Self::Draining,
             "evicting" => Self::Evicting,
-            "failed" | "failed_transient" | "failed_permanent" => Self::Failed,
+            "failed" | "failed_transient" | "failed_permanent" | "unload_failed" => Self::Failed,
             _ => return None,
         })
     }
@@ -97,6 +97,7 @@ mod tests {
             ("loaded", Some(ModelState::Loaded)),
             ("draining", Some(ModelState::Draining)),
             ("evicting", Some(ModelState::Evicting)),
+            ("unload_failed", Some(ModelState::Failed)),
             ("failed_transient", Some(ModelState::Failed)),
             ("failed_permanent", Some(ModelState::Failed)),
             ("warm", None),

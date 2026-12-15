@@ -23,6 +23,7 @@
 // using that signature, for all four lane counts on a separate GPU stream.
 // A failed probe or VESPERFORGE_GLM_DECODE_KDA_V2=0 keeps the stock path.
 
+#include "stream_sync.hpp"
 #include "metal_kernel.hpp"
 #include "glm_decode_profile.hpp"
 #include "precision.hpp"
@@ -1008,7 +1009,7 @@ void probe_status(const std::array<Projection, 6>& p, const Layer& layer, Stock&
     std::string failed;
     bool chosen = false;
     try {
-        const auto probe_stream = mx::new_stream(mx::Device::gpu);
+        const auto probe_stream = vf::new_stream(mx::Device::gpu);
         mx::StreamContext context(probe_stream);
         for (int rows = 1; rows <= max_lanes; ++rows) {
             auto normal = [](mx::Shape shape, uint64_t seed, float scale, mx::Dtype dtype) {
@@ -1108,7 +1109,7 @@ inline bool pair_ready(const std::array<Projection, 6>& p, const Layer& layer, i
     std::call_once(probe->pair_once, [&] {
         const auto saved = counts;
         try {
-            const auto stream = mx::new_stream(mx::Device::gpu);
+            const auto stream = vf::new_stream(mx::Device::gpu);
             mx::StreamContext context(stream);
             const auto normal = [](mx::Shape shape, uint64_t seed, float scale, mx::Dtype dtype) {
                 return mx::astype(mx::random::normal(shape, mx::float32, 0.f, scale,
@@ -1198,7 +1199,7 @@ inline bool pairs_ready(const std::array<Projection, 6>& p, const Layer& layer,
     std::call_once(probe->pairs_once, [&] {
         const auto saved = counts;
         try {
-            const auto stream = mx::new_stream(mx::Device::gpu);
+            const auto stream = vf::new_stream(mx::Device::gpu);
             mx::StreamContext context(stream);
             probe->pairs_enabled = pairs_match(layer, constants, mode);
         } catch (const std::exception& error) {

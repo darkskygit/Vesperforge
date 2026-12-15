@@ -19,6 +19,7 @@
 // K/V depend on nothing but `fc`, `input_layernorm`, `k_proj`/`v_proj`, `k_norm`
 // and RoPE, so the SDPA, MLP and lm_head of those rows are never built.
 
+#include "stream_sync.hpp"
 #include "qwen35.hpp"
 
 #include <cstdint>
@@ -672,7 +673,7 @@ inline void observe(const Weights& weights, const Layout& layout,
     state.consumed = false;
     std::vector<Array> roots;
     retain(roots, state);
-    mx::async_eval(std::move(roots));
+    vf::async_eval(std::move(roots));
 }
 
 // Load-time repair: legacy conversions left some head

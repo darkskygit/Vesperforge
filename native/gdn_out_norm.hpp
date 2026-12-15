@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stream_sync.hpp"
 #include "metal_kernel.hpp"
 #include "text_weights.hpp"
 
@@ -49,7 +50,7 @@ inline Array fused(const Array& y, const Array& z, const Array& weight, float ep
 
 inline bool probe(bool silu) {
     try {
-        const auto stream = mx::new_stream(mx::Device::gpu);
+        const auto stream = vf::new_stream(mx::Device::gpu);
         const mx::Shape shape{1, 16, 48, 128};
         const auto make = [&](const mx::Shape& dims, uint64_t seed, float scale) {
             return mx::astype(mx::random::normal(dims, mx::float32, 0.f, scale,

@@ -480,6 +480,10 @@ impl TextBatch {
         self.stall_limit = limit;
     }
 
+    pub(crate) fn unload(&mut self) -> std::result::Result<(), String> {
+        self.engine.unload()
+    }
+
     pub(crate) fn evict_streamable(&mut self) -> u64 {
         self.engine.evict()
     }

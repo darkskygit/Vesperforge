@@ -21,6 +21,7 @@
 // glm53::forward on each segment in order (same operations per row; only the
 // GEMM row count of the shared projections differs).
 
+#include "stream_sync.hpp"
 #include "metal_kernel.hpp"
 #include "glm53.hpp"
 #include "glm_prefill_phases.hpp"
@@ -107,12 +108,12 @@ public:
             if ((layer + 1) % group_size_ != 0 && !last) {
                 return;
             }
-            mx::async_eval(current_);
+            vf::async_eval(current_);
             ++glm_schedule::counts.layer_async;
             drain(previous_);
             previous_.swap(current_);
         } else if (paired_ && layer % 2 == 0 && !last) {
-            mx::async_eval(current_);
+            vf::async_eval(current_);
             ++glm_schedule::counts.layer_async;
         } else {
             drain(current_);
@@ -606,7 +607,7 @@ inline bool fused_select_supported(const Array& x, const Array& gate, const Arra
 inline bool fused_select_available() {
     static const bool passed = [] {
         try {
-            const auto stream = mx::new_stream(mx::Device::gpu);
+            const auto stream = vf::new_stream(mx::Device::gpu);
             mx::StreamContext context(stream);
             constexpr int rows = 96;
             auto raw = mx::random::normal({rows, glm_router::experts}, mx::float32, 0.f, 2.f,

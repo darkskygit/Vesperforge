@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stream_sync.hpp"
 #include "metal_kernel.hpp"
 #include "precision.hpp"
 
@@ -517,7 +518,7 @@ const V2Status& v2_status(const Plan& bound, Score&& score, Select&& select) {
         std::atomic<bool>& done;
         ~Publish() { done.store(true, std::memory_order_release); }
     } publish{probe.done};
-    static const auto probe_stream = mx::new_stream(mx::Device::gpu);
+    const auto probe_stream = vf::new_stream(mx::Device::gpu);
     mx::StreamContext context(probe_stream);
     ++v2_counts.probes;
     bool gate_ok = true, down_ok = true, select_ok = true, select4_ok = true, zero_ok = true;

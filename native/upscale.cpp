@@ -1,4 +1,5 @@
 #include "upscale.hpp"
+#include "stream_sync.hpp"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
@@ -952,6 +953,7 @@ struct CFRef {
 extern "C" VfUpscaler* vf_upscaler_new(const VfUpscaleDesc* desc, const VfTensor* tensors, size_t count, char* error,
                                        size_t capacity) noexcept {
     return guarded(error, capacity, [&]() -> VfUpscaler* {
+        vf::track_default_gpu_stream();
         if (!desc || (!tensors && count)) {
             throw std::runtime_error("null upscale descriptor");
         }
@@ -1002,6 +1004,7 @@ extern "C" VfUpscaleRunHandle* vf_upscaler_run_new(const VfUpscaler* model, cons
                                                    const VfUpscaleRun* options, char* error,
                                                    size_t capacity) noexcept {
     return guarded(error, capacity, [&] {
+        vf::track_default_gpu_stream();
         const auto o = run_options(model, input, options);
         return new VfUpscaleRunHandle(*model, *input, o);
     });
@@ -1009,6 +1012,7 @@ extern "C" VfUpscaleRunHandle* vf_upscaler_run_new(const VfUpscaler* model, cons
 
 extern "C" int32_t vf_upscaler_run_step(VfUpscaleRunHandle* handle, char* error, size_t capacity) noexcept {
     return guarded(error, capacity, [&]() -> int32_t {
+        vf::track_default_gpu_stream();
         if (!handle) {
             throw std::runtime_error("null upscale run");
         }
@@ -1018,6 +1022,7 @@ extern "C" int32_t vf_upscaler_run_step(VfUpscaleRunHandle* handle, char* error,
 
 extern "C" VfFrame* vf_upscaler_run_take(VfUpscaleRunHandle* handle, char* error, size_t capacity) noexcept {
     return guarded(error, capacity, [&] {
+        vf::track_default_gpu_stream();
         if (!handle) {
             throw std::runtime_error("null upscale run");
         }
@@ -1033,6 +1038,7 @@ extern "C" VfFrame* vf_upscaler_run(const VfUpscaler* model, const VfFrame* inpu
                                     VfYield yield, void* user, VfUpscaleStats* stats, char* error,
                                     size_t capacity) noexcept {
     return guarded(error, capacity, [&]() -> VfFrame* {
+        vf::track_default_gpu_stream();
         const auto o = run_options(model, input, options);
         vf::upscale::Yield cb;
         if (yield) {
@@ -1050,6 +1056,7 @@ extern "C" VfFrame* vf_upscaler_run(const VfUpscaler* model, const VfFrame* inpu
 extern "C" VfFrame* vf_frame_from_host(const void* data, int32_t host_type, int32_t height, int32_t width,
                                        int32_t channels, char* error, size_t capacity) noexcept {
     return guarded(error, capacity, [&]() -> VfFrame* {
+        vf::track_default_gpu_stream();
         if (!data || height < 1 || width < 1 || channels < 1 || channels > 4) {
             throw std::runtime_error("invalid host image");
         }
@@ -1083,6 +1090,7 @@ extern "C" VfFrame* vf_frame_from_host(const void* data, int32_t host_type, int3
 extern "C" int vf_frame_to_host(const VfFrame* frame, int32_t host_type, void* out, size_t bytes, char* error,
                                 size_t capacity) noexcept {
     return guarded(error, capacity, [&]() -> int {
+        vf::track_default_gpu_stream();
         if (!frame || !out) {
             throw std::runtime_error("null frame");
         }
@@ -1136,6 +1144,7 @@ extern "C" void vf_frame_free(VfFrame* frame) noexcept {
 extern "C" VfFrame* vf_frame_resize(const VfFrame* frame, int32_t height, int32_t width, char* error,
                                     size_t capacity) noexcept {
     return guarded(error, capacity, [&]() -> VfFrame* {
+        vf::track_default_gpu_stream();
         if (!frame || height < 1 || width < 1) {
             throw std::runtime_error("invalid resize");
         }
@@ -1146,6 +1155,7 @@ extern "C" VfFrame* vf_frame_resize(const VfFrame* frame, int32_t height, int32_
 extern "C" VfFrame* vf_frame_pad(const VfFrame* frame, int32_t top, int32_t left, int32_t bottom, int32_t right,
                                  char* error, size_t capacity) noexcept {
     return guarded(error, capacity, [&]() -> VfFrame* {
+        vf::track_default_gpu_stream();
         if (!frame || top < 0 || left < 0 || bottom < 0 || right < 0) {
             throw std::runtime_error("invalid pad");
         }
@@ -1156,6 +1166,7 @@ extern "C" VfFrame* vf_frame_pad(const VfFrame* frame, int32_t top, int32_t left
 extern "C" VfFrame* vf_frame_crop(const VfFrame* frame, int32_t top, int32_t left, int32_t height, int32_t width,
                                   char* error, size_t capacity) noexcept {
     return guarded(error, capacity, [&]() -> VfFrame* {
+        vf::track_default_gpu_stream();
         if (!frame || top < 0 || left < 0 || height < 1 || width < 1 || top + height > frame->image.shape(0) ||
             left + width > frame->image.shape(1)) {
             throw std::runtime_error("invalid crop");
@@ -1168,6 +1179,7 @@ extern "C" VfFrame* vf_frame_crop(const VfFrame* frame, int32_t top, int32_t lef
 extern "C" VfFrame* vf_frame_composite(const VfFrame* frame, float r, float g, float b, char* error,
                                        size_t capacity) noexcept {
     return guarded(error, capacity, [&]() -> VfFrame* {
+        vf::track_default_gpu_stream();
         if (!frame || frame->image.shape(2) != 4) {
             throw std::runtime_error("alpha composite needs an RGBA frame");
         }
@@ -1184,6 +1196,7 @@ extern "C" VfFrame* vf_frame_composite(const VfFrame* frame, float r, float g, f
 extern "C" int vf_frame_split_alpha(const VfFrame* frame, VfFrame** rgb, VfFrame** alpha, char* error,
                                     size_t capacity) noexcept {
     return guarded(error, capacity, [&]() -> int {
+        vf::track_default_gpu_stream();
         if (!frame || !rgb || !alpha || frame->image.shape(2) != 4) {
             throw std::runtime_error("alpha split needs an RGBA frame");
         }
@@ -1199,6 +1212,7 @@ extern "C" int vf_frame_split_alpha(const VfFrame* frame, VfFrame** rgb, VfFrame
 extern "C" VfFrame* vf_frame_merge_alpha(const VfFrame* rgb, const VfFrame* alpha, char* error,
                                          size_t capacity) noexcept {
     return guarded(error, capacity, [&]() -> VfFrame* {
+        vf::track_default_gpu_stream();
         if (!rgb || !alpha || rgb->image.shape(2) != 3 || alpha->image.shape(2) != 1 ||
             rgb->image.shape(0) != alpha->image.shape(0) || rgb->image.shape(1) != alpha->image.shape(1)) {
             throw std::runtime_error("alpha merge needs matching RGB and alpha frames");

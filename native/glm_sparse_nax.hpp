@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stream_sync.hpp"
 #include "metal_kernel.hpp"
 #include <algorithm>
 #include <limits>
@@ -91,7 +92,7 @@ inline bool staged_k_probe() {
     }
     try {
         glm_prefill_phases::ScopedPause pause;
-        const auto stream = mx::new_stream(mx::default_device());
+        const auto stream = vf::new_stream(mx::default_device());
         for (const auto [rows, pools, past] :
              {std::tuple{71, 131, 450}, std::tuple{64, 256, 960}}) {
             auto q = mx::astype(

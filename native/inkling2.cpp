@@ -1,3 +1,4 @@
+#include "stream_sync.hpp"
 #include "inkling2.hpp"
 
 #include <mlx/config.h>
@@ -451,7 +452,7 @@ inline void run_logical_visit(const Inkling2Model& model,
     if (total_rows >= 256 && is_global && visit_idx + 1 < cfg.num_visits()) {
         std::vector<Array> stage = pending_roots;
         stage.push_back(partial);
-        mx::async_eval(stage);
+        vf::async_eval(stage);
     }
 }
 

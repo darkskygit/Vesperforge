@@ -1,3 +1,4 @@
+#include "stream_sync.hpp"
 #include "deepseek41.hpp"
 #include "text_readout.hpp"
 
@@ -593,7 +594,7 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
             if (((l + 1 - mid) % 8) == 0 && l + 1 < cfg.num_layers) {
                 std::vector<Array> roots{h, pre_mix};
                 append_rings(roots);
-                mx::async_eval(std::move(roots));
+                vf::async_eval(std::move(roots));
             }
         }
         if (need_dspark_taps) {
@@ -763,7 +764,7 @@ Array forward_prefill_multimodal(const Model& model,
             if (((l + 1) % 8) == 0 && l + 1 < cfg.num_layers) {
                 std::vector<Array> step_roots{h, pre_mix};
                 append_state_roots(session, step_roots);
-                mx::async_eval(std::move(step_roots));
+                vf::async_eval(std::move(step_roots));
             }
         }
 
@@ -944,7 +945,7 @@ void forward_prefill_cohort(const Model& model,
             if (((l + 1) % 8) == 0 && l + 1 < layers) {
                 std::vector<Array> step_roots{h, pre_mix};
                 for (const Session* session : sessions) append_state_roots(*session, step_roots);
-                mx::async_eval(std::move(step_roots));
+                vf::async_eval(std::move(step_roots));
             }
         }
         return std::pair{std::move(h), std::move(pre_mix)};
@@ -1144,7 +1145,7 @@ void forward_decode_batch(const Model& model,
             for (const Session* s : sessions) {
                 append_state_roots(*s, step_roots);
             }
-            mx::async_eval(step_roots);
+            vf::async_eval(step_roots);
         }
     }
 
@@ -1158,7 +1159,7 @@ void forward_decode_batch(const Model& model,
             }
         }
         profile_eval(ProfilePhase::sync_eval, dspark_roots);
-        mx::async_eval(std::move(dspark_roots));
+        vf::async_eval(std::move(dspark_roots));
     }
 
     for (int i = 0; i < w; ++i) {
@@ -1263,7 +1264,7 @@ VerifyStepResult forward_verify_step(const Model& model,
             if (((l + 1) % 8) == 0 && l + 1 < cfg.num_layers) {
                 std::vector<Array> step_roots{h, pre_mix};
                 append_state_roots(session, step_roots);
-                mx::async_eval(std::move(step_roots));
+                vf::async_eval(std::move(step_roots));
             }
         }
 
@@ -1356,7 +1357,7 @@ VerifyStepResult forward_verify_step(const Model& model,
                 dspark_roots.push_back(ring.ring_array());
             }
             profile_eval(ProfilePhase::sync_eval, dspark_roots);
-            mx::async_eval(std::move(dspark_roots));
+            vf::async_eval(std::move(dspark_roots));
         }
 
         if (out_logits != nullptr) {
@@ -1475,7 +1476,7 @@ std::array<CopyBatchStep, MAX_COHORT_VERIFY_LANES> forward_verify_cohort(
             if (((l + 1) % 8) == 0 && l + 1 < cfg.num_layers) {
                 std::vector<Array> roots{h, pre_mix};
                 for (const Session* session : sessions) append_verify_state_roots(*session, roots);
-                mx::async_eval(std::move(roots));
+                vf::async_eval(std::move(roots));
             }
         }
 

@@ -1,3 +1,4 @@
+#include "stream_sync.hpp"
 #include "ernie55.hpp"
 
 #include <algorithm>
@@ -465,7 +466,7 @@ Array run_chunk(const Ernie55Model& model, std::span<const PrefillLane> lanes, b
             for (const auto& capture : captures) {
                 if (capture) stage.push_back(*capture);
             }
-            mx::async_eval(std::move(stage));
+            vf::async_eval(std::move(stage));
             stage_start = l + 1;
         }
     }
@@ -567,7 +568,7 @@ Array run_prefill_cohort(const Ernie55Model& model, std::span<const PrefillLane>
             chunk[i].session->collect_roots(roots);
         }
         if (!more) {
-            mx::async_eval(roots);
+            vf::async_eval(roots);
             break;
         }
         mx::eval(roots);
@@ -651,7 +652,7 @@ DsparkVerifyResult forward_dspark_verify(const Ernie55Model& model, Ernie55Sessi
                            base_pos, res, draft_exact_lanes);
     std::vector<Array> roots;
     session.collect_roots(roots);
-    mx::async_eval(roots);
+    vf::async_eval(roots);
     return res;
 }
 

@@ -202,7 +202,6 @@ struct NativeAnimaRequest {
     width: i32,
     height: i32,
     seed: u64,
-    manage_cache_limit: bool,
 }
 
 #[repr(C)]
@@ -442,10 +441,30 @@ fn validate_token_pair(tokens: &AnimaPromptTokens, branch: &str) -> Result<()> {
     Ok(())
 }
 
+fn with_vae_cache<B: crate::governor::LimitBackend, T>(
+    arbiter: &crate::governor::WiredLimitArbiter<B>,
+    manage_cache_limit: bool,
+    last_step: Option<AnimaRunStep>,
+    advance: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let decode_vae = last_step.is_some_and(|step| {
+        step.stage == AnimaRunStage::DenoiseStep && step.step_index + 1 == step.total_steps
+    });
+    let mut cache = (manage_cache_limit && decode_vae)
+        .then(|| arbiter.cache_ceiling_lease(512 << 20))
+        .transpose()?;
+    let step = advance()?;
+    if let Some(cache) = cache.as_mut() {
+        cache.finish()?;
+    }
+    Ok(step)
+}
+
 /// Stateful staged Anima generation handle yielding at stage and denoising-step boundaries.
 pub struct AnimaRun {
     ptr: NonNull<c_void>,
     last_step: Option<AnimaRunStep>,
+    manage_cache_limit: bool,
 }
 
 impl Drop for AnimaRun {
@@ -557,7 +576,6 @@ impl AnimaRun {
             width: request.width,
             height: request.height,
             seed: request.seed,
-            manage_cache_limit: request.manage_cache_limit,
         };
 
         let mut raw_run: *mut c_void = ptr::null_mut();
@@ -579,6 +597,7 @@ impl AnimaRun {
         Ok(Self {
             ptr,
             last_step: None,
+            manage_cache_limit: request.manage_cache_limit,
         })
     }
 
@@ -617,6 +636,15 @@ impl AnimaRun {
 
     /// Advances execution by one stage or one denoising step and yields at the boundary.
     pub fn advance(&mut self) -> Result<AnimaRunStep> {
+        with_vae_cache(
+            crate::governor::WiredLimitArbiter::global(),
+            self.manage_cache_limit,
+            self.last_step,
+            || self.advance_native(),
+        )
+    }
+
+    fn advance_native(&mut self) -> Result<AnimaRunStep> {
         let mut raw = NativeAnimaRunStep::default();
         let mut error_buf = vec![0u8; 1024];
         // SAFETY: `self.ptr` is a valid non-null handle owned exclusively by `&mut self`.
@@ -637,6 +665,7 @@ impl AnimaRun {
             step_index: raw.step_index,
             total_steps: raw.total_steps,
         };
+        // Keep the native stage even if restoring the temporary cache limit fails.
         self.last_step = Some(step);
         Ok(step)
     }
@@ -782,6 +811,45 @@ mod tests {
             }
         }"#;
         Tokenizer::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn managed_vae_decode_scopes_the_cache_ceiling() {
+        use crate::governor::{LimitBackend, UnloadBarrierSnapshot, WiredLimitArbiter};
+        use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+        #[derive(Clone)]
+        struct CacheBackend(Arc<AtomicU64>);
+        impl LimitBackend for CacheBackend {
+            fn exchange_wired_limit(&self, _: u64) -> std::result::Result<u64, String> {
+                unreachable!()
+            }
+            fn exchange_cache_limit(&self, limit: u64) -> std::result::Result<u64, String> {
+                Ok(self.0.swap(limit, Ordering::Relaxed))
+            }
+            fn purge_tls_caches(&self) {}
+            fn sync_all_streams(&self) -> std::result::Result<(), String> { Ok(()) }
+            fn clear_cache(&self) -> std::result::Result<(), String> { Ok(()) }
+            fn memory_counters(&self) -> Option<UnloadBarrierSnapshot> { None }
+        }
+
+        let original = 768 << 20;
+        let cache = Arc::new(AtomicU64::new(original));
+        let arbiter = WiredLimitArbiter::with_backend(CacheBackend(cache.clone()), None, None);
+        let denoised = AnimaRunStep {
+            stage: AnimaRunStage::DenoiseStep, done: false, step_index: 1, total_steps: 2,
+        };
+        for (manage, step, expected) in [
+            (true, Some(denoised), 512 << 20),
+            (false, Some(denoised), original),
+            (true, None, original),
+        ] {
+            with_vae_cache(&arbiter, manage, step, || {
+                assert_eq!(cache.load(Ordering::Relaxed), expected);
+                Ok(())
+            }).unwrap();
+            assert_eq!(cache.load(Ordering::Relaxed), original);
+            assert_eq!(arbiter.active_slot_count(), 0);
+        }
     }
 
     #[test]

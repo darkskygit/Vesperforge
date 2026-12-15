@@ -6,6 +6,7 @@
 // heads inside the Metal kernel without broadcast copies, and runs strict FP32
 // online softmax with zero score materialization in DRAM.
 
+#include "stream_sync.hpp"
 #include "bailing_state.hpp"
 #include "metal_kernel.hpp"
 
@@ -737,7 +738,7 @@ inline Array mla_prefill_flash_paged(const Array& q_nope, const Array& q_pe,
             // before waiting on the previous one so the GPU stays saturated while
             // capping peak transient memory at <= 256 MiB for 200K and 1M.
             auto wait_o = std::exchange(prev_async_o, o_run);
-            mx::async_eval({o_run, m_run, l_run});
+            vf::async_eval({o_run, m_run, l_run});
             if (wait_o.has_value()) {
                 mx::eval(*wait_o);
             }

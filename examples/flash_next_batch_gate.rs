@@ -5,7 +5,6 @@ use serde_json::{Value, json};
 use vesperforge::{bench_memory::Memory, text::TextModel};
 
 unsafe extern "C" {
-    fn vf_bench_set_cache_limit(bytes: u64) -> bool;
     fn vf_flash_batch_counts(out: *mut u64);
 }
 
@@ -140,9 +139,7 @@ fn run() -> Result<Value, &'static str> {
     {
         return Err("geometry");
     }
-    if !unsafe { vf_bench_set_cache_limit(4 * 1024 * 1024 * 1024) } {
-        return Err("cache_limit");
-    }
+    let _cache = vesperforge::governor::WiredLimitArbiter::global().cache_lease(4 << 30).map_err(|_| "cache_limit")?;
     let model = TextModel::load(path).map_err(|_| "model_load")?;
     let baseline_memory = Memory::sample();
     let mut controls = Vec::with_capacity(data.prompts.len());

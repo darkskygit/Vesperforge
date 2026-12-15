@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stream_sync.hpp"
 #include "device_verdicts.hpp"
 #include "metal_kernel.hpp"
 #include "qsa_block_keys.hpp"
@@ -149,7 +150,7 @@ inline Array metal_attention(const Array& q, const Array& k, const Array& v,
 
 inline bool probe_metal_attention(mx::Device device, mx::Dtype dtype, int heads) {
     try {
-        const auto stream = mx::new_stream(device);
+        const auto stream = vf::new_stream(device);
         constexpr int rows = 2;
         constexpr int kv_len = 40;
         constexpr int past = 38;
@@ -225,7 +226,7 @@ inline bool probe_nax_attention(mx::Device device, int heads = 24) {
     try {
         // Compile and launch one synthetic query before building the request graph.
         // A separate stream keeps probe errors out of the request command encoder.
-        const auto stream = mx::new_stream(device);
+        const auto stream = vf::new_stream(device);
         auto q = mx::zeros({1, heads, 1, 256}, mx::bfloat16, stream);
         auto kv = mx::zeros({1, 2, 4, 256}, mx::bfloat16, stream);
         auto indices = mx::zeros({1, 512}, mx::int32, stream);
@@ -495,7 +496,7 @@ inline Array indexed_attention(const Array& q, const Array& k, const Array& v,
         auto keys = mx::expand_dims(pool->keys, 0);
         auto values = mx::expand_dims(pool->values, 0);
         outputs.push_back(launch(query, keys, values, Array(picks.data(), {count, columns}, mx::int32), past + first));
-        mx::async_eval(outputs.back());
+        vf::async_eval(outputs.back());
         ++counts.paged_dispatches;
         first += count;
     }
@@ -543,7 +544,7 @@ inline Array rows(const Array& q, const Array& k, const Array& v,
         if (score_bytes >= (uint64_t{512} << 20)) {
             // Submit large (>= 512 MiB) score-sheet tiles asynchronously without blocking the host
             // so two QSA layers in the same 8-layer group reuse one score buffer instead of stacking.
-            mx::async_eval(output);
+            vf::async_eval(output);
         }
         out.push_back(std::move(output));
     }

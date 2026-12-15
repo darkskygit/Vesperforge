@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stream_sync.hpp"
 #include "metal_kernel.hpp"
 #include "kv_capacity.hpp"
 
@@ -136,7 +137,7 @@ inline Array centered_norm_fused(const Array& x, const Array& weight,
 
 inline bool centered_norm_probe(int dim, mx::Dtype weight_dtype) {
     try {
-        const auto stream = mx::new_stream(mx::Device::gpu);
+        const auto stream = vf::new_stream(mx::Device::gpu);
         constexpr int rows = 16;
         constexpr int heads = 4;
         const auto raw = mx::astype(
@@ -399,7 +400,7 @@ inline Array centered_norm_rope_fused(const Array& x, const Array& weight,
 
 inline bool centered_norm_rope_probe(int dim, mx::Dtype weight_dtype, bool yarn) {
     try {
-        const auto stream = mx::new_stream(mx::Device::gpu);
+        const auto stream = vf::new_stream(mx::Device::gpu);
         constexpr int rows = 17;
         constexpr int heads = 4;
         const RotaryEmbedding rot(yarn);
@@ -715,7 +716,7 @@ inline std::vector<Array> gdn_decay_beta_fused(const Array& a, const Array& b,
 
 inline bool gdn_decay_beta_probe(bool rate_f32) {
     try {
-        const auto stream = mx::new_stream(mx::Device::gpu);
+        const auto stream = vf::new_stream(mx::Device::gpu);
         constexpr int rows = 16;
         constexpr int hv = 48;
         const auto a = mx::astype(
@@ -1159,7 +1160,7 @@ inline Array sparse_rows(const Array& queries, const Array& keys, const Array& v
             if (auto out = qsa_indexed_decode::attention(queries, pool ? pool->keys : keys,
                                                          pool ? pool->values : values, tokens,
                                                          indexed_batch_width)) {
-                if (pool) mx::async_eval(*out);
+                if (pool) vf::async_eval(*out);
                 return *out;
             }
             if (pool) {
@@ -1167,7 +1168,7 @@ inline Array sparse_rows(const Array& queries, const Array& keys, const Array& v
                 auto v = mx::transpose(mx::take(pool->values, tokens, 1), {1, 0, 2, 3});
                 auto out = mx::squeeze(
                     mx::fast::scaled_dot_product_attention(mx::expand_dims(queries, 2), k, v, scale, -1, "", mask), 2);
-                mx::async_eval(out);
+                vf::async_eval(out);
                 return out;
             }
         }
@@ -1189,7 +1190,7 @@ inline Array sparse_rows(const Array& queries, const Array& keys, const Array& v
                 gathered_k.push_back(gather(pool->keys, selected));
                 gathered_v.push_back(gather(pool->values, selected));
                 // Materialize this row's gathers before the next row can reuse any slot.
-                mx::async_eval(gathered_k.back(), gathered_v.back());
+                vf::async_eval(gathered_k.back(), gathered_v.back());
             }
             outputs.push_back(attend(mx::concatenate(gathered_k, 0), mx::concatenate(gathered_v, 0)));
         }
@@ -1249,7 +1250,7 @@ inline std::optional<Array> singleton_sparse(const Array& q, const Array& k, con
     if (!pool) return selected_attention(q, k, v, *selected, indexed_batch_width);
     auto mapped = pool->remap(*selected, end, appends);
     auto out = selected_attention(q, pool->keys, pool->values, mapped, indexed_batch_width);
-    mx::async_eval(out);
+    vf::async_eval(out);
     return out;
 }
 
@@ -1398,7 +1399,7 @@ inline Array qsa_out_gate_fused(const Array& out, const Array& gate, int rows, i
 
 inline bool qsa_out_gate_probe(int q_heads) {
     try {
-        const auto stream = mx::new_stream(mx::Device::gpu);
+        const auto stream = vf::new_stream(mx::Device::gpu);
         constexpr int rows = 16;
         const auto out = mx::astype(
             mx::random::normal({rows, q_heads, full_head_dim}, mx::float32, 0.0f, 1.0f,
@@ -1510,7 +1511,7 @@ inline Array full_attention_state(const Weights& weights, const std::string& pre
             mx::expand_dims(dense_q, 0), mx::expand_dims(dense_k, 0),
             mx::expand_dims(dense_v, 0), scale, -1, dense_rows == 1 ? "" : "causal");
         outputs.push_back(mx::transpose(mx::squeeze(out, 0), {1, 0, 2}));
-        if (pool) mx::async_eval(outputs.back());
+        if (pool) vf::async_eval(outputs.back());
     }
     if (dense_rows < rows) {
         auto index_q = mx::slice(index_proj, {dense_rows, 0, 0}, {rows, index_heads, index_head_dim});

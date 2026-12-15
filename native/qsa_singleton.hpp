@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stream_sync.hpp"
 #include "device_verdicts.hpp"
 #include "metal_kernel.hpp"
 #include "qsa_block_keys.hpp"
@@ -211,7 +212,7 @@ inline bool pair_scores_qualified() {
     return qualified.get(device, [&]() -> bool {
         bool verdict = false;
         try {
-            const auto stream = mx::new_stream(device);
+            const auto stream = vf::new_stream(device);
             uint64_t seed = 0x5eed;
             auto full_keys = mx::random::normal({65536, 128}, mx::float32, 0.0f, 1.0f,
                                                 mx::random::key(seed++), stream);
@@ -380,7 +381,7 @@ inline bool topk_qualified() {
         try {
             // Few distinct values put many equal scores across the 512 boundary, at a
             // size below and above the single-threadgroup selector limit.
-            const auto stream = mx::new_stream(device);
+            const auto stream = vf::new_stream(device);
             bool same = true;
             for (const int blocks : {1031, threads * 32 + 4099}) {
                 auto ids = mx::arange(blocks, mx::uint32, stream);

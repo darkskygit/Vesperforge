@@ -32,7 +32,6 @@
 #include "glm_cohort_prefill.hpp"
 #include "glm_batch_mtp.hpp"
 #include "vision.h"
-#include "moss_cache_limit.hpp"
 #include "mlx/config.h"
 #include "mlx/io/load.h"
 #include "flash_decode_eval.hpp"
@@ -1227,7 +1226,7 @@ void flash_mtp_observe(const Model& model, std::span<const FlashFold> folds, boo
         flash_mtp::retain(roots, *head);
     }
     if (!roots.empty()) {
-        mx::async_eval(std::move(roots));
+        vf::async_eval(std::move(roots));
     }
 }
 
@@ -1240,10 +1239,6 @@ struct SampledReadout {
 thread_local const SampledReadout* sampled_readout = nullptr;
 thread_local SampledReadout sampled_readout_storage{};
 thread_local std::vector<uint32_t> sampled_readout_mask;
-
-void sync_all_streams() {
-    vf::sync_current_thread_streams();
-}
 
 template <class Eval>
 uint32_t read_scores(const Array& scores, std::span<float> logits, Eval&& eval) {
@@ -1929,9 +1924,9 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
             if (eager_decode && flash_decode_eval::eager_boundary(static_cast<int>(i), layers, eager_stride)) {
                 // The token readout still waits for the cache roots kept by Pending.
                 if (hc_residual) {
-                    mx::async_eval(x, hc_residual->first, hc_residual->second);
+                    vf::async_eval(x, hc_residual->first, hc_residual->second);
                 } else {
-                    mx::async_eval(x);
+                    vf::async_eval(x);
                 }
                 ++flash_decode_async_submissions;
             }
@@ -3467,7 +3462,7 @@ uint32_t flash_mtp_draft(Session& session, uint32_t token) {
     flash_mtp::retain(roots, head);
     const bool early_ple = ple_detail::early_prefetch_enabled() && !session.stops(token);
     if (early_ple) {
-        mx::async_eval(roots);
+        vf::async_eval(roots);
         for (size_t i = 0; i < model.layers.size(); ++i) {
             if (model.layers[i].has_ple && session.layers[i].ple.hash_tables) {
                 if (const auto& src = model.ple_source(i); src && src.prefetch) {
@@ -3762,9 +3757,9 @@ FlashVerifyOutput verify_flash_trunk_rows(
         keep_cache_roots(pending, state);
         if (eager && flash_decode_eval::eager_boundary(i, layers, eager_stride)) {
             if (hc_residual) {
-                mx::async_eval(x, hc_residual->first, hc_residual->second);
+                vf::async_eval(x, hc_residual->first, hc_residual->second);
             } else {
-                mx::async_eval(x);
+                vf::async_eval(x);
             }
         }
     }
@@ -3871,9 +3866,9 @@ FlashVerifyOutput verify_flash_trunk_rows(
                 if (early_ple) {
                     // Submit trunk readout and speculative draft asynchronously so the GPU never
                     // stalls, then wake as soon as readout completes to start Stage 1 PLE I/O.
-                    mx::async_eval(readout);
+                    vf::async_eval(readout);
                     auto [submitted, cache_arrays] = pending.take(out.head_rows, *out.draft, *out.predicted_pending);
-                    mx::async_eval(submitted);
+                    vf::async_eval(submitted);
                     mx::eval(readout);
                     const auto* words = readout.data<uint32_t>();
                     for (int r = 0; r < rows; ++r) {
@@ -4807,9 +4802,9 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
         }
         if (eager && flash_decode_eval::eager_boundary(i, layers, eager_stride)) {
             if (hc_residual) {
-                mx::async_eval(x, hc_residual->first, hc_residual->second);
+                vf::async_eval(x, hc_residual->first, hc_residual->second);
             } else {
-                mx::async_eval(x);
+                vf::async_eval(x);
             }
         }
     }
@@ -5088,9 +5083,9 @@ void decode_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
         }
         if (eager && flash_decode_eval::eager_boundary(i, layers, eager_stride)) {
             if (hc_residual) {
-                mx::async_eval(x, hc_residual->first, hc_residual->second);
+                vf::async_eval(x, hc_residual->first, hc_residual->second);
             } else {
-                mx::async_eval(x);
+                vf::async_eval(x);
             }
         }
     }
@@ -5926,14 +5921,10 @@ const dsv41::Model& calib_model(void* handle) {
 }  // namespace vf
 
 extern "C" {
-int vf_glm_model_new_managed(int group_size, int bits, int mode, bool clamp_cache,
+int vf_glm_model_new(int group_size, int bits, int mode,
                              void** output, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
-        vf::mx::set_default_device(vf::mx::Device::gpu);
-        if (clamp_cache) {
-            // Keep freed expert staging buffers from accumulating beside the packed weights.
-            vf::moss::MossCacheLimit::clamp_base_limit(size_t{4} << 30);
-        }
+        vf::set_default_device(vf::mx::Device::gpu);
         auto model = std::make_unique<vf::Model>(false, false);
         model->glm.emplace();
         model->glm->generation = model->weights.generation;
@@ -5943,10 +5934,6 @@ int vf_glm_model_new_managed(int group_size, int bits, int mode, bool clamp_cach
     });
 }
 
-int vf_glm_model_new(int group_size, int bits, int mode, void** output, char* error,
-                     size_t capacity) noexcept {
-    return vf_glm_model_new_managed(group_size, bits, mode, true, output, error, capacity);
-}
 
 void vf_text_flash_batch_defaults(void* model) noexcept {
     static_cast<vf::Model*>(model)->scoped_batch_defaults = true;
@@ -5996,7 +5983,7 @@ int vf_text_model_new(const uint8_t* plan, size_t layers, uint32_t eos, size_t t
                       void** output,
                       char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
-        vf::mx::set_default_device(vf::mx::Device::gpu);
+        vf::set_default_device(vf::mx::Device::gpu);
         auto model = std::make_unique<vf::Model>(yarn_4x, dense_27b);
         model->weights.pair_exact_four = true;
         model->eos = eos;
@@ -6133,7 +6120,7 @@ int vf_text_evict_resident_tables(void* handle, uint64_t* evicted_bytes,
             throw std::invalid_argument("null model handle for table eviction");
         }
         auto& model = *static_cast<vf::Model*>(handle);
-        vf::sync_all_streams();
+        vf::sync_current_thread_streams();
         if (model.glm && model.glm_embedding_standby) {
             model.glm_embedding = model.glm_embedding_standby;
         }
@@ -6187,7 +6174,7 @@ extern "C" int vf_ernie55_model_new(int32_t max_context, bool with_dspark, void*
                                     char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         if (!output) throw std::invalid_argument("missing ERNIE 5.5 model output");
-        vf::mx::set_default_device(vf::mx::Device::gpu);
+        vf::set_default_device(vf::mx::Device::gpu);
         auto model = std::make_unique<vf::Model>(false, false);
         vf::ernie55::Ernie55Config config;
         config.max_position_embeddings = max_context;
@@ -6254,7 +6241,7 @@ extern "C" int vf_inkling2_model_new(const vf::inkling2::NativeConfig* config,
                                      void** output, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         if (!config || !output) throw std::invalid_argument("invalid Inkling 2 configuration");
-        vf::mx::set_default_device(vf::mx::Device::gpu);
+        vf::set_default_device(vf::mx::Device::gpu);
         auto model = std::make_unique<vf::Model>(false, false);
         model->max_context = config->max_position_embeddings;
         model->inkling2.emplace(config->config());
@@ -6332,7 +6319,7 @@ int vf_bailing_model_new(const vf::bailing::NativeConfig* config, uint32_t kv_mo
             (config->shared_count && !config->shared_limits)) {
             throw std::invalid_argument("invalid Bailing model configuration");
         }
-        vf::mx::set_default_device(vf::mx::Device::gpu);
+        vf::set_default_device(vf::mx::Device::gpu);
         auto model = std::make_unique<vf::Model>(false, false);
         model->max_context = config->max_position_embeddings;
         model->bailing_kv_mode = static_cast<vf::bailing::LatentKvMode>(kv_mode);
@@ -6378,7 +6365,7 @@ int vf_bailing_finish(void* handle, char* error, size_t capacity) noexcept {
 int vf_dsv41_model_new(int max_context, const int32_t* ratios, size_t count,
                        bool cone, int32_t image_token, void** output, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
-        vf::mx::set_default_device(vf::mx::Device::gpu);
+        vf::set_default_device(vf::mx::Device::gpu);
         if (max_context <= 0 || (count != 4 && count != 40)) {
             throw std::invalid_argument("invalid DeepSeek model geometry");
         }
@@ -7541,7 +7528,7 @@ extern "C" int vf_sample_scores_f32(const float* scores, size_t vocab, const vf:
         if (!scores || !params || !token || vocab == 0 || vocab > size_t{std::numeric_limits<int>::max()}) {
             throw std::invalid_argument("invalid sampling readout input");
         }
-        mx::set_default_device(mx::Device::gpu);
+        vf::set_default_device(mx::Device::gpu);
         const mx::array row(scores, {1, static_cast<int>(vocab)}, mx::float32);
         auto readout = vf::sampling::sample_readout(row, {params, 1}, {mask, mask ? words : 0});
         mx::eval(readout);

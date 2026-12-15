@@ -305,27 +305,28 @@ impl TextModel {
     ) -> Result<Self, TextError> {
         let manifest = Inkling2Manifest::inspect(path).map_err(|err| file_error(path, err))?;
         let mtp_enabled = mtp && crate::load_policy::inkling2_mtp_enabled();
-        let budget = if apply_wired {
-            crate::load_policy::configure_inkling2_wired(
+        let (budget, allocator_lease) = if apply_wired {
+            let (budget, lease) = crate::load_policy::configure_inkling2_wired(
                 &manifest,
                 streams,
                 mtp_enabled,
                 requested,
                 wired_limit,
-            )?
+            )?;
+            (budget, Some(lease))
         } else {
             let limits = crate::bench_memory::wired_limits().ok_or_else(|| {
                 TextError::other("Inkling 2 checkpoint exceeds available unified memory".into())
             })?;
-            crate::load_policy::plan_inkling2_wired(
+            let (_, budget) = crate::load_policy::plan_inkling2_wired(
                 &manifest,
                 limits,
                 streams,
                 mtp_enabled,
                 requested,
                 wired_limit,
-            )?
-            .1
+            )?;
+            (budget, None)
         };
         let cfg = &manifest.config.text_config;
         let mtp_cfg = manifest.config.mtp_config.as_ref();
@@ -385,6 +386,7 @@ impl TextModel {
             mtp: budget.with_mtp,
             policy_cap_bytes: None,
             source_weight_fingerprint: None,
+            _allocator_lease: allocator_lease,
             source: Some(source),
             effective_weight_fingerprint,
         };
@@ -718,6 +720,7 @@ impl TextModel {
             mtp: false,
             policy_cap_bytes: None,
             source_weight_fingerprint: None,
+            _allocator_lease: None,
             source: None,
             effective_weight_fingerprint: [0u8; 32],
         }

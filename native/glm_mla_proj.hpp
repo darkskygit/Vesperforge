@@ -33,6 +33,7 @@
 //   VESPERFORGE_GLM_MLA_HEAD_QMV=0|1   0 stock both head contractions, 1 both fused;
 //                                      unset: the directions measured faster (head_default)
 
+#include "stream_sync.hpp"
 #include "metal_kernel.hpp"
 #include "flash_decode_moe.hpp"
 #include "text_weights.hpp"
@@ -601,7 +602,7 @@ bool qualified(const std::string& key, Check&& check) {
     }
     bool ok = false;
     try {
-        static const auto stream = mx::new_stream(mx::Device::gpu);
+        const auto stream = vf::new_stream(mx::Device::gpu);
         const mx::StreamContext scope(stream);
         ok = check();
     } catch (const std::exception& error) {

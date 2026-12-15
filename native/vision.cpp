@@ -1,4 +1,5 @@
 #include "vision.h"
+#include "stream_sync.hpp"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
@@ -1269,6 +1270,7 @@ VfVision* vf_vision_load_shards(
     const char* const* shards, size_t count, const char* prefix, uint32_t output_width,
     char* error, size_t error_capacity) {
     try {
+        vf::track_default_gpu_stream();
         Weights weights = load_prefixed_shards(shards, count, prefix);
         std::string merge_in_prefix = "merger.linear_fc1";
         std::string merge_out_prefix = "merger.linear_fc2";
@@ -1318,6 +1320,7 @@ VfVision* vf_vision_load(const char* shard, uint32_t output_width, char* error, 
 
 VfVision* vf_glm_vision_load(const char* const* shards, size_t count, char* error, size_t capacity) {
     try {
+        vf::track_default_gpu_stream();
         Weights weights;
         constexpr std::string_view prefix = "model.visual.";
         for (size_t i = 0; i < count; ++i) {
@@ -1342,6 +1345,7 @@ VfVision* vf_inkling2_vision_load(
     const char* const* shards, size_t count, uint32_t num_hidden_layers, uint32_t output_width,
     float layer_norm_eps, float rope_theta, bool projector_bias, char* error, size_t error_capacity) {
     try {
+        vf::track_default_gpu_stream();
         if (!shards || count == 0) {
             throw std::invalid_argument("Inkling-2 vision loader received no checkpoint shards");
         }
@@ -1378,6 +1382,7 @@ VfVision* vf_deepseek41_vision_load(
     const char* const* shards, size_t count, uint32_t num_hidden_layers, uint32_t output_width,
     char* error, size_t error_capacity) {
     try {
+        vf::track_default_gpu_stream();
         if (!shards || count == 0) {
             throw std::invalid_argument("DeepSeek-V4.1 vision loader received no checkpoint shards");
         }
@@ -1487,6 +1492,7 @@ VfImageEmbedding* vf_vision_encode_coords_thw(
     uint32_t grid_t, uint32_t grid_h, uint32_t grid_w, uint32_t patch_extent,
     char* error, size_t error_capacity) {
     try {
+        vf::track_default_gpu_stream();
         if (!vision || !pixels || !patch_y || !patch_x) {
             throw std::invalid_argument("Vision encode received a null buffer pointer");
         }
@@ -1578,6 +1584,7 @@ VfImageEmbedding* vf_inkling2_vision_encode(
     const VfVision* vision, const float* pixels, size_t pixel_count,
     uint32_t grid_rows, uint32_t grid_cols, char* error, size_t error_capacity) {
     try {
+        vf::track_default_gpu_stream();
         if (!vision || !pixels) {
             throw std::invalid_argument("Inkling-2 vision encode received a null buffer pointer");
         }
@@ -1606,6 +1613,7 @@ VfImageEmbedding* vf_deepseek41_vision_encode(
     const VfVision* vision, const float* pixels, size_t pixel_count,
     uint32_t grid_h, uint32_t grid_w, char* error, size_t error_capacity) {
     try {
+        vf::track_default_gpu_stream();
         if (!vision || !pixels) {
             throw std::invalid_argument("DeepSeek-V4.1 vision encode received a null buffer pointer");
         }
@@ -1645,6 +1653,7 @@ bool vf_vision_embedding_copy(
     const VfImageEmbedding* embedding, float* output, size_t count,
     char* error, size_t error_capacity) {
     try {
+        vf::track_default_gpu_stream();
         const auto values = mx::contiguous(mx::astype(embedding->values, mx::float32));
         if (count != values.size()) {
             throw std::runtime_error("Vision embedding output size mismatch");

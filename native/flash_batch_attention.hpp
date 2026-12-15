@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stream_sync.hpp"
 #include "attention.hpp"
 #include "flash_batch_qk_prep.hpp"
 #include "flash_batch_qsa.hpp"
@@ -146,7 +147,7 @@ inline std::optional<Array> sparse_lanes(const Weights& weights, const std::stri
     }
     ++sparse_lane_layers[width];
     auto out = mx::concatenate(std::move(outs), 0);
-    if (paged) mx::async_eval(out);
+    if (paged) vf::async_eval(out);
     return out;
 }
 

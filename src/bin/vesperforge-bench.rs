@@ -41,10 +41,6 @@ enum Failure {
     Interrupted,
 }
 
-unsafe extern "C" {
-    fn vf_bench_set_cache_limit(limit: u64) -> bool;
-}
-
 struct Progress {
     phase: AtomicUsize,
     done: AtomicUsize,
@@ -248,11 +244,10 @@ fn benchmark(args: &Args, progress: &Progress) -> Result<Value, Failure> {
     }));
     progress.start(1, 0);
     let load_started = Instant::now();
-    if let Some(limit) = args.cache_limit {
-        if !unsafe { vf_bench_set_cache_limit(limit) } {
-            return Err(Failure::Fixed("mlx_cache_limit_failed"));
-        }
-    }
+    let _cache = args.cache_limit.map(|limit| {
+        vesperforge::governor::WiredLimitArbiter::global().cache_lease(limit)
+            .map_err(|_| Failure::Fixed("mlx_cache_limit_failed"))
+    }).transpose()?;
     let model = TextModel::load(&args.model).map_err(Failure::Model)?;
     let mut session = model.session(context).map_err(Failure::Model)?;
     let load_seconds = load_started.elapsed().as_secs_f64();

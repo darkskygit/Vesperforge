@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stream_sync.hpp"
 #include "metal_kernel.hpp"
 #include "glm_mtp.hpp"
 
@@ -528,7 +529,7 @@ inline std::pair<Array, Array> readout_rows(const Array& residual, const Array& 
     // One-time bitwise check of the hoisted rows against the operators of each row.
     static const bool hoisted = [&] {
         try {
-            const auto stream = mx::new_stream(mx::Device::gpu);
+            const auto stream = vf::new_stream(mx::Device::gpu);
             mx::StreamContext context(stream);
             for (int rows : {4, 6, 8}) {
                 const auto x = glm_proj::random_rows({rows, glm53::streams, glm53::hidden},

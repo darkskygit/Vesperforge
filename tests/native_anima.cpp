@@ -37,21 +37,6 @@ void check(bool ok, const char* what) {
     }
 }
 
-void test_scoped_cache_limit() {
-    constexpr size_t limit = size_t{512} << 20;
-    const size_t saved = mx::set_cache_limit(0);
-    for (const size_t caller_limit : {limit * 2, limit, limit / 2, size_t{0}}) {
-        mx::set_cache_limit(caller_limit);
-        const size_t expected = std::min(caller_limit, limit);
-        {
-            const vf::moss::MossCacheLimit cap(limit);
-            check(mx::set_cache_limit(expected) == expected, "anima_vae_cache_limit_respects_caller");
-        }
-        check(mx::set_cache_limit(caller_limit) == caller_limit, "anima_vae_cache_limit_restores_caller");
-    }
-    mx::set_cache_limit(saved);
-}
-
 bool bit_equal_f32(const Array& a, const Array& b) {
     if (a.shape() != b.shape()) {
         return false;
@@ -1222,8 +1207,7 @@ VfAnimaRequest make_run_request(
     float cfg_scale,
     int32_t width,
     int32_t height,
-    uint64_t seed,
-    bool manage_cache_limit) {
+    uint64_t seed) {
     VfAnimaRequest req{};
     req.text_encoder = te;
     req.conditioner = nullptr;
@@ -1255,7 +1239,6 @@ VfAnimaRequest make_run_request(
     req.width = width;
     req.height = height;
     req.seed = seed;
-    req.manage_cache_limit = manage_cache_limit;
     return req;
 }
 
@@ -1293,7 +1276,7 @@ void test_run_handle_parity_and_cancellation() {
         const VfAnimaRequest req = make_run_request(
             f, te_s.c_str(), tf_s.c_str(), vae_s.c_str(),
             lora_paths, lora_scales, 1, sigmas, no_coeffs,
-            0, kCfg, kWidth, kHeight, kSeed, false);
+            0, kCfg, kWidth, kHeight, kSeed);
 
         void* run = nullptr;
         char err[512] = {};
@@ -1323,7 +1306,7 @@ void test_run_handle_parity_and_cancellation() {
         check(seen_stages == expected_stages, "anima_run_euler_exact_stage_yield_sequence");
         check(seen_steps == (std::vector<size_t>{0, 1, 2}), "anima_run_euler_denoise_step_indices");
 
-        // Verify RunHandle with manage_cache_limit=false never overwrote caller's cache_limit.
+        // The native run leaves the caller's cache limit in place.
         check(mx::set_cache_limit(saved_cap) == kCallerCap, "anima_run_does_not_trample_cache_limit");
 
         uint32_t w = 0;
@@ -1366,7 +1349,7 @@ void test_run_handle_parity_and_cancellation() {
         const VfAnimaRequest req = make_run_request(
             f, te_s.c_str(), tf_s.c_str(), vae_s.c_str(),
             lora_paths, lora_scales, 1, sigmas, coeffs,
-            1, kCfg, kWidth, kHeight, kSeed + 7, false);
+            1, kCfg, kWidth, kHeight, kSeed + 7);
 
         void* run = nullptr;
         char err[512] = {};
@@ -1390,7 +1373,6 @@ void test_run_handle_parity_and_cancellation() {
         VfAnimaRequest sync_req = req;
         const std::string png_str = png_path.string();
         sync_req.output = png_str.c_str();
-        sync_req.manage_cache_limit = true;
         VfAnimaReceipt sync_receipt{};
         check(vf_anima_generate(&sync_req, &sync_receipt, err, sizeof(err)) == 0 &&
                   std::filesystem::is_regular_file(png_path) &&
@@ -1415,7 +1397,7 @@ void test_run_handle_parity_and_cancellation() {
         const VfAnimaRequest req = make_run_request(
             f, te_s.c_str(), tf_s.c_str(), vae_s.c_str(),
             lora_paths, lora_scales, 1, sigmas, coeffs,
-            1, kCfg, kWidth, kHeight, kSeed + 19, false);
+            1, kCfg, kWidth, kHeight, kSeed + 19);
 
         struct CancelTarget {
             int steps_before_free;
@@ -1449,7 +1431,7 @@ void test_run_handle_parity_and_cancellation() {
     const VfAnimaRequest req = make_run_request(
         f, te_s.c_str(), tf_s.c_str(), vae_s.c_str(),
         lora_paths, lora_scales, 1, sigmas, no_coeffs,
-        0, kCfg, kWidth, kHeight, kSeed, false);
+        0, kCfg, kWidth, kHeight, kSeed);
     for (const auto& [steps, path] : {
              std::pair{1, f.transformer},
              std::pair{2, f.transformer},
@@ -1482,7 +1464,6 @@ void test_run_handle_parity_and_cancellation() {
 
 int main() {
     mx::set_default_device(mx::Device::gpu);
-    test_scoped_cache_limit();
     test_conditioner_dual_rope_exact_gelu_and_empty_prompt();
     test_standalone_diffusers_text_conditioner_without_prefix();
     test_patchify_68_to_64_and_asymmetric_unpatchify();

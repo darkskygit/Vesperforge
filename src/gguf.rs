@@ -2070,17 +2070,6 @@ impl Checkpoint {
         stream_ple: bool,
     ) -> Result<(), TextError> {
         use crate::text::{LOAD_TENSORS_PER_STEP, native_call, yield_load_step};
-        struct CacheLimit(u64);
-        impl CacheLimit {
-            fn for_import() -> Result<Self, TextError> {
-                crate::load_policy::exchange_cache_limit(512 << 20).map(Self)
-            }
-        }
-        impl Drop for CacheLimit {
-            fn drop(&mut self) {
-                let _ = crate::load_policy::exchange_cache_limit(self.0);
-            }
-        }
         let layers = self.trunk_layers()?;
         let glm = self.is_glm();
         let flash = !glm && !matches!(self.architecture(), "qwen35" | "qwen3_5");
@@ -2097,6 +2086,9 @@ impl Checkpoint {
         .unwrap();
         let embedding = CString::new(format!("{trunk}.embed_tokens")).unwrap();
 
+        let arbiter = crate::governor::WiredLimitArbiter::global();
+        let mut cache = Some(arbiter.cache_ceiling_lease(512 << 20).map_err(TextError::other)?);
+        let cooperative = crate::text::cooperative_load();
         for shard in &self.shards {
             let fd = shard.pin.file.as_raw_fd();
             // SAFETY: The open file outlives all synchronous imports.
@@ -2109,7 +2101,6 @@ impl Checkpoint {
             }
             for batch in shard.tensors.chunks(LOAD_TENSORS_PER_STEP) {
                 crate::signal::check().map_err(|_| TextError::interrupted())?;
-                let cache = CacheLimit::for_import()?;
                 for tensor in batch {
                     if stream_ple && tensor.name == PLE_TENSOR {
                         continue;
@@ -2138,12 +2129,15 @@ impl Checkpoint {
                         crate::text::record_loaded_bytes(repacked_bytes(kind, elements));
                     }
                 }
-                drop(cache);
-                yield_load_step().await;
+                if cooperative {
+                    drop(cache.take());
+                    yield_load_step().await;
+                    cache = Some(arbiter.cache_ceiling_lease(512 << 20).map_err(TextError::other)?);
+                }
             }
         }
 
-        let _cache = CacheLimit::for_import()?;
+        let _cache = cache;
         let join = |prefix: &str, output, first, second| {
             let names = [output, first, second]
                 .map(|name| CString::new(format!("{prefix}{name}")).unwrap());

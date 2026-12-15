@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stream_sync.hpp"
 #include "metal_kernel.hpp"
 #include "precision.hpp"
 #include "text_weights.hpp"
@@ -361,7 +362,7 @@ inline bool dense_available() {
     }
     static const bool passed = [] {
         try {
-            return dense_exact_probe(mx::new_stream(mx::default_device()));
+            return dense_exact_probe(vf::new_stream(mx::default_device()));
         } catch (const std::exception&) {
             return false;
         }

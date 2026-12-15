@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stream_sync.hpp"
 #include "metal_kernel.hpp"
 #include "text_weights.hpp"
 
@@ -1039,7 +1040,7 @@ inline Array sdpa_prescaled_f16(
 
 inline bool probe_proj(mx::Device device) {
     try {
-        const auto stream = mx::new_stream(device);
+        const auto stream = vf::new_stream(device);
         const auto x = mx::random::normal({67, 64}, mx::float32, mx::random::key(12061), stream) * 1e4f;
         const auto w = mx::random::normal({64, 64}, mx::float32, mx::random::key(12062), stream) * 1e-4f;
         const auto out = project_fp16_nax(x, w, nullptr, stream);
@@ -1082,7 +1083,7 @@ inline bool sdpa_available(mx::Device device) {
     auto [it, inserted] = cache.try_emplace(device, false);
     if (inserted) {
         try {
-            const auto stream = mx::new_stream(device);
+            const auto stream = vf::new_stream(device);
             const auto q = mx::random::normal({16, 4, 128}, mx::float32, mx::random::key(12063), stream);
             const auto k = mx::random::normal({16, 4, 128}, mx::float32, mx::random::key(12064), stream);
             const auto v = mx::random::normal({16, 4, 128}, mx::float32, mx::random::key(12065), stream) * 1e4f;

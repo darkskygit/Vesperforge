@@ -32,6 +32,7 @@
 // the stock operators; the other components keep running.
 // VESPERFORGE_GLM_HC_PREFILL=0 keeps every component on the stock operators.
 
+#include "stream_sync.hpp"
 #include "metal_kernel.hpp"
 #include "precision.hpp"
 #include "text_weights.hpp"
@@ -1203,7 +1204,7 @@ const Status& status(const Array& fn, const Array& scale, const Array& base,
         last_generation() = active_gen;
         return status;
     }
-    static const auto probe_stream = mx::new_stream(mx::Device::gpu);
+    const auto probe_stream = vf::new_stream(mx::Device::gpu);
     mx::StreamContext context(probe_stream);
     std::string failed;
     try {

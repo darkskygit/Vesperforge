@@ -1080,20 +1080,22 @@ impl MossModel {
         conditioning: &MossConditioning,
         release_dit_on_finish: bool,
     ) -> Result<OwnedMossRun> {
-        let (ptr, lease, last_progress) = {
+        let (ptr, lease, cache, last_progress) = {
             let mut guard = model.borrow_mut();
             let run = guard.start_run_inner(request, conditioning, release_dit_on_finish)?;
             let ptr = run.ptr;
             let progress = run.last_progress;
-            // Transfer ownership of `ptr` and `_lease` out without running `MossRun::drop`.
+            // Transfer the native handle and its leases without destroying the run.
+            let run = std::mem::ManuallyDrop::new(run);
             let lease = unsafe { ptr::read(&run._lease) };
-            std::mem::forget(run);
-            (ptr, lease, progress)
+            let cache = unsafe { ptr::read(&run._cache) };
+            (ptr, lease, cache, progress)
         };
         Ok(OwnedMossRun {
             ptr,
             _model: model,
             _lease: lease,
+            _cache: cache,
             last_progress,
         })
     }
@@ -1125,6 +1127,7 @@ impl MossModel {
         };
         validate_sigmas(sigmas)?;
 
+        let cache = image_cache_lease(request.width, request.height)?;
         let lease = self.set_loras(request.loras)?;
         let c_noise = request.noise.map(path_arg).transpose()?;
         let mut raw_run = ptr::null_mut();
@@ -1165,6 +1168,7 @@ impl MossModel {
             ptr: run_ptr,
             _model: self,
             _lease: lease,
+            _cache: cache,
             last_progress: MossStepProgress {
                 done: false,
                 vae_decoded: false,
@@ -1178,11 +1182,27 @@ impl MossModel {
     }
 }
 
+fn image_cache_lease(width: i32, height: i32) -> Result<crate::governor::WiredLease<'static>> {
+    const GIB: u64 = 1 << 30;
+    let host = crate::text::host_memory_bytes().unwrap_or(0);
+    let limit = if (width / 16) * (height / 16) <= 4096 {
+        4 * GIB
+    } else if host >= 192 * GIB {
+        12 * GIB
+    } else if host >= 64 * GIB {
+        8 * GIB
+    } else {
+        4 * GIB
+    };
+    Ok(crate::governor::WiredLimitArbiter::global().cache_ceiling_lease(limit)?)
+}
+
 /// Stateful diffusion session yielding every `max_blocks` DiT blocks with GPU `eval` sync.
 pub struct MossRun<'m> {
     ptr: NonNull<c_void>,
     _model: &'m MossModel,
     _lease: VariantLease,
+    _cache: crate::governor::WiredLease<'static>,
     last_progress: MossStepProgress,
 }
 
@@ -1197,6 +1217,7 @@ pub struct OwnedMossRun {
     ptr: NonNull<c_void>,
     _model: Rc<RefCell<MossModel>>,
     _lease: VariantLease,
+    _cache: crate::governor::WiredLease<'static>,
     last_progress: MossStepProgress,
 }
 
@@ -1474,6 +1495,7 @@ pub fn generate_with_options(
         sampler: options.sampler,
     };
     let mut error = [0u8; 2048];
+    let _cache = image_cache_lease(input.width, input.height)?;
     if unsafe { vf_moss_generate(&request, error.as_mut_ptr().cast(), error.len()) } != 0 {
         return Err(c_error_string(&error).into());
     }

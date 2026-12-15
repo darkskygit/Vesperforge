@@ -315,6 +315,9 @@ the [official model card](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image)).
 - `POST /vf/v1/models/{id}/load` and `POST /vf/v1/models/{id}/unload` (with
   optional `?drain=true|false`) load or unload a configured model behind bearer
   auth.
+  If a Metal unload fence fails, the model reports `unload_failed` and keeps its
+  memory reservation. Load and unload requests for that model return HTTP 503
+  while the fence has failed. The coordinator retries the fence on its next tick.
 
 The first `SIGTERM` or `SIGINT` stops admitting new work and allows in-flight
 work to drain to completion within `drain_seconds` before the server exits. A

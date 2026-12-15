@@ -403,7 +403,7 @@ struct StagedWiredSlot(WiredSlotId);
 
 impl Drop for StagedWiredSlot {
     fn drop(&mut self) {
-        let _ = WiredLimitArbiter::global().complete_unload_barrier(self.0);
+        let _ = WiredLimitArbiter::global().retire_slot(self.0);
     }
 }
 

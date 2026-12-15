@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stream_sync.hpp"
 #include "deepseek41_quant.hpp"
 #include "device_verdicts.hpp"
 #include "metal_kernel.hpp"
@@ -177,7 +178,7 @@ inline bool qualified(int k, int n, int bits, mx::Dtype dtype) {
     static DeviceVerdicts<std::tuple<int, int, int, int>, bool> verdicts;
     return verdicts.get({k, n, bits, static_cast<int>(dtype.val())}, [&] {
         try {
-            return probe(k, n, bits, dtype, mx::new_stream(mx::default_device()));
+            return probe(k, n, bits, dtype, vf::new_stream(mx::default_device()));
         } catch (const std::exception& error) {
             std::fprintf(stderr, "vesperforge: narrow row QMV probe failed: %s\n", error.what());
         }

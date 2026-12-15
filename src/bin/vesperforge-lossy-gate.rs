@@ -38,24 +38,6 @@ use vesperforge::{
         nax_verify_sdpa_calls_by_width},
 };
 
-unsafe extern "C" {
-    fn vf_bench_set_cache_limit(bytes: u64) -> bool;
-    fn vf_glm_wired_exchange(requested: u64, previous: *mut u64) -> bool;
-}
-
-struct WiredGuard(Option<u64>);
-
-impl Drop for WiredGuard {
-    fn drop(&mut self) {
-        if let Some(previous) = self.0.take() {
-            let mut applied = 0;
-            unsafe {
-                let _ = vf_glm_wired_exchange(previous, &mut applied);
-            }
-        }
-    }
-}
-
 #[derive(Deserialize)]
 struct Question {
     ids: Vec<u32>,
@@ -308,9 +290,6 @@ impl Gate {
             return Ok(m);
         }
         let checkpoint = load_policy::Checkpoint::probe(&self.model_path);
-        if self.wired_limit.is_none() && checkpoint.deepseek41 {
-            load_policy::configure_deepseek41_wired(&self.model_path, 1)?;
-        }
         let mut loaded = if self.sparse_nax {
             TextModel::load_glm_sparse_nax(&self.model_path)?
         } else if let Some(limit) = self.wired_limit.filter(|_| checkpoint.manages_wired_budget()) {
@@ -1518,18 +1497,12 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
             .ok_or("--wired-gib requires a positive number of GiB")
     }).transpose()?;
     let checkpoint = load_policy::Checkpoint::probe(&model);
-    let _wired = if let Some(requested) = wired_limit.filter(|_| !checkpoint.manages_wired_budget()) {
-        let mut previous = 0;
-        if !unsafe { vf_glm_wired_exchange(requested, &mut previous) } {
-            return Err("could not apply --wired-gib".into());
-        }
-        WiredGuard(Some(previous))
-    } else {
-        WiredGuard(None)
-    };
-    if !unsafe { vf_bench_set_cache_limit(cache_gib << 30) } {
-        return Err("could not set the MLX cache limit".into());
-    }
+    let arbiter = vesperforge::governor::WiredLimitArbiter::global();
+    let _wired = wired_limit.filter(|_| !checkpoint.manages_wired_budget())
+        .map(|requested| arbiter.wired_lease(requested)).transpose()?;
+    let _deepseek_wired = (wired_limit.is_none() && checkpoint.deepseek41)
+        .then(|| load_policy::configure_deepseek41_wired(&model, 1)).transpose()?;
+    let _cache = arbiter.cache_lease(cache_gib << 30)?;
     let chat_opt = chat::Chat::load(&model).ok();
     let mut gate = Gate {
         model_path: model,

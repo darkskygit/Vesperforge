@@ -1,3 +1,4 @@
+#include "stream_sync.hpp"
 #include "bailing.hpp"
 
 #include <mlx/config.h>
@@ -585,7 +586,7 @@ Array forward_prefill_multimodal(const BailingModel& model,
             h = residual_add(h, ffn);
             if ((l + 1) % cfg.layer_group_size == 0 && l + 1 < cfg.num_hidden_layers) {
                 pending.push_back(h);
-                mx::async_eval(std::move(pending));
+                vf::async_eval(std::move(pending));
                 pending.clear();
             }
         }
@@ -655,7 +656,7 @@ Array forward_prefill_cohort(const BailingModel& model, std::span<const PrefillL
         h = residual_add(h, ffn);
         if ((l + 1) % cfg.layer_group_size == 0 && l + 1 < cfg.num_hidden_layers) {
             pending.push_back(h);
-            mx::async_eval(std::move(pending));
+            vf::async_eval(std::move(pending));
             pending.clear();
         }
     }

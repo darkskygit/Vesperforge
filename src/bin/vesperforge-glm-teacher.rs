@@ -20,7 +20,6 @@ mod chat;
 mod glm_wired;
 
 unsafe extern "C" {
-    fn vf_bench_set_cache_limit(bytes: u64) -> bool;
     fn vf_glm_schedule_counts(out: *mut u64);
     fn vf_glm_router_counts(out: *mut u64);
     fn vf_glm_moe_counts(out: *mut u64);
@@ -63,9 +62,8 @@ fn run() -> Result<(), &'static str> {
     {
         return Err("input_shape");
     }
-    if !unsafe { vf_bench_set_cache_limit(4 << 30) } {
-        return Err("cache_limit");
-    }
+    let _cache = vesperforge::governor::WiredLimitArbiter::global().cache_lease(4 << 30)
+        .map_err(|_| "cache_limit")?;
     let wired = glm_wired::Budget::for_checkpoint(
         wired_gib,
         model,

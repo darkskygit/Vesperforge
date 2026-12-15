@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stream_sync.hpp"
 #include "glm53.hpp"
 
 #include <atomic>
@@ -223,7 +224,7 @@ inline const MlaHoistStatus& mla_hoist_status(const Weights& w, const std::strin
         return status;
     }
     status.probed = true;
-    static const auto probe_stream = mx::new_stream(mx::Device::gpu);
+    const auto probe_stream = vf::new_stream(mx::Device::gpu);
     mx::StreamContext context(probe_stream);
     std::string failed;
     try {

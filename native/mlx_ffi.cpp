@@ -1,4 +1,3 @@
-#include "moss_cache_limit.hpp"
 #include "quant_repack.hpp"
 #include "stream_sync.hpp"
 
@@ -135,21 +134,12 @@ extern "C" void vf_mlx_memory(uint64_t* active, uint64_t* peak, uint64_t* cache)
     }
 }
 
-extern "C" bool vf_bench_set_cache_limit(uint64_t limit) noexcept {
-    try {
-        vf::moss::MossCacheLimit::exchange_base_limit(limit);
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
 extern "C" bool vf_bench_exchange_cache_limit(uint64_t limit, uint64_t* previous) noexcept {
     if (!previous) {
         return false;
     }
     try {
-        *previous = vf::moss::MossCacheLimit::exchange_base_limit(limit);
+        *previous = mlx::core::set_cache_limit(limit);
         return true;
     } catch (...) {
         return false;
@@ -158,7 +148,7 @@ extern "C" bool vf_bench_exchange_cache_limit(uint64_t limit, uint64_t* previous
 
 extern "C" bool vf_device_sync_all_streams() noexcept {
     try {
-        vf::sync_current_thread_streams();
+        vf::sync_all_streams();
         return true;
     } catch (...) {
         return false;
@@ -167,7 +157,7 @@ extern "C" bool vf_device_sync_all_streams() noexcept {
 
 extern "C" void vf_device_clear_thread_streams() noexcept {
     try {
-        mlx::core::clear_streams();
+        vf::clear_thread_streams();
     } catch (...) {
     }
 }
@@ -186,18 +176,6 @@ extern "C" void vf_mlx_synchronize_and_clear_cache() noexcept {
         vf::sync_current_thread_streams();
         mlx::core::clear_cache();
     } catch (...) {
-    }
-}
-
-extern "C" bool vf_bench_switch_cache_limit(uint64_t limit) noexcept {
-    try {
-        if (!vf_device_sync_all_streams()) {
-            return false;
-        }
-        mlx::core::clear_cache();
-        return vf_bench_set_cache_limit(limit);
-    } catch (...) {
-        return false;
     }
 }
 
@@ -231,17 +209,15 @@ extern "C" bool vf_text_wired_exchange(uint64_t requested, uint64_t* previous) n
         return false;
     }
     try {
-        mlx::core::synchronize(mlx::core::default_stream(mlx::core::Device::gpu));
+        const auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
+        vf::stream_sync::thread_queues().track(stream);
+        mlx::core::synchronize(stream);
         *previous = mlx::core::set_wired_limit(requested);
         text_wired_limit.store(requested, std::memory_order_relaxed);
         return true;
     } catch (...) {
         return false;
     }
-}
-
-extern "C" bool vf_glm_wired_exchange(uint64_t requested, uint64_t* previous) noexcept {
-    return vf_text_wired_exchange(requested, previous);
 }
 
 namespace {
@@ -251,6 +227,7 @@ namespace qr = vf::quant_repack;
 template<class Operation>
 int quant_call(char* error, size_t capacity, Operation&& operation) noexcept {
     try {
+        vf::track_default_gpu_stream();
         operation();
         return 0;
     } catch (const std::exception& failure) {

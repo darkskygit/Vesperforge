@@ -730,7 +730,7 @@ fn fault_status(code: &str) -> Option<StatusCode> {
         "invalid_api_key" => StatusCode::UNAUTHORIZED,
         "lane_limit" | "queue_full" => StatusCode::TOO_MANY_REQUESTS,
         "memory_pressure" | "device_unavailable" | "storage_unavailable" | "queue_timeout"
-        | "load_timeout" | "estimate_unavailable" | "pinned_budget_exceeded" => StatusCode::SERVICE_UNAVAILABLE,
+        | "load_timeout" | "unload_failed" | "estimate_unavailable" | "pinned_budget_exceeded" => StatusCode::SERVICE_UNAVAILABLE,
         "model_too_large" | "request_too_large_for_model" => StatusCode::UNPROCESSABLE_ENTITY,
         "request_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
         "model_not_found" | "response_not_found" | "asset_not_found" | "job_not_found" => StatusCode::NOT_FOUND,

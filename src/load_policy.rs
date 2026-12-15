@@ -12,7 +12,6 @@ use std::{
     fs::File,
     io::BufReader,
     path::Path,
-    time::Duration,
 };
 
 use serde_json::Value;
@@ -927,8 +926,15 @@ pub fn deepseek41_want_dspark(want_mtp: Option<bool>, streams: usize, env: &EnvK
     }
 }
 
+type MemoryLease = crate::governor::WiredLease<'static>;
+
+fn wired_lease(bytes: u64, family: &str) -> Result<MemoryLease, TextError> {
+    crate::governor::WiredLimitArbiter::global().wired_lease(bytes)
+        .map_err(|error| TextError::wired_admission(format!("{family}: {error}")))
+}
+
 /// Apply the host-admitted DeepSeek wired pool before loading weights.
-pub fn configure_deepseek41_wired(path: &Path, streams: usize) -> Result<(), TextError> {
+pub fn configure_deepseek41_wired(path: &Path, streams: usize) -> Result<MemoryLease, TextError> {
     configure_deepseek41_wired_with_mtp(path, streams, None)
 }
 
@@ -937,7 +943,7 @@ pub fn configure_deepseek41_wired_with_mtp(
     path: &Path,
     streams: usize,
     want_mtp: Option<bool>,
-) -> Result<(), TextError> {
+) -> Result<MemoryLease, TextError> {
     let env = EnvKnobs::from_env();
     let want_dspark = deepseek41_want_dspark(want_mtp, streams, &env);
     let manifest = crate::deepseek41_loader::DeepSeek41Manifest::inspect(path, want_dspark)
@@ -994,9 +1000,9 @@ pub(crate) fn configure_deepseek41_wired_manifest(
     manifest: &crate::deepseek41_loader::DeepSeek41Manifest,
     streams: usize,
     allow_drop_mtp: bool,
-) -> Result<(), TextError> {
+) -> Result<MemoryLease, TextError> {
     let unavailable = || TextError::wired_admission("DeepSeek checkpoint exceeds available unified memory".into());
-    let mut limits = crate::bench_memory::wired_limits().ok_or_else(unavailable)?;
+    let limits = crate::bench_memory::wired_limits().ok_or_else(unavailable)?;
     let static_cap = static_wired_cap(limits);
     let full_floor = deepseek41_wired_floor(manifest, streams);
     let trunk_floor = full_floor.saturating_sub(manifest.mtp_bytes());
@@ -1019,34 +1025,14 @@ pub(crate) fn configure_deepseek41_wired_manifest(
     {
         return Err(unavailable());
     }
-    // A process can exit before IOGPU finishes unpinning its wired pool.
-    for step in 0..120 {
-        if wired_limit_for_floor(effective_floor, limits).is_some() {
-            break;
-        }
-        if crate::signal::interrupted() {
-            return Err(TextError::interrupted());
-        }
-        if step == 4 {
-            eprintln!(
-                "vesperforge: waiting for GPU memory to settle (need {:.2} GiB reclaimable, currently {:.2} GiB)",
-                effective_floor.saturating_add(reserve) as f64 / GIB as f64,
-                limits[1] as f64 / GIB as f64,
-            );
-        }
-        std::thread::sleep(Duration::from_millis(250));
-        if let Some(updated) = crate::bench_memory::wired_limits() {
-            limits = updated;
-        }
-    }
+    let limits = crate::governor::wait_for_wired_memory(
+        limits, 120, effective_floor.saturating_add(reserve),
+        |limits| wired_limit_for_floor(effective_floor, limits).is_some(),
+        crate::governor::resample_wired_memory,
+    )?;
     let bytes = plan_deepseek41_wired(manifest, limits, streams, allow_drop_mtp)
         .map_err(|error| TextError::wired_admission(error.to_string()))?;
-    let mut previous = 0;
-    if unsafe { vf_text_wired_exchange(bytes, &mut previous) } {
-        Ok(())
-    } else {
-        Err(TextError::wired_admission("MLX rejected the DeepSeek wired limit".into()))
-    }
+    wired_lease(bytes, "DeepSeek")
 }
 
 std::thread_local! {
@@ -1095,23 +1081,6 @@ pub fn ernie55_lane_memory(with_dspark: bool) -> (u64, u64) {
     )
 }
 
-pub(crate) struct Ernie55Wired(Option<u64>);
-
-impl Ernie55Wired {
-    pub(crate) fn keep(&mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for Ernie55Wired {
-    fn drop(&mut self) {
-        if let Some(previous) = self.0 {
-            let mut ignored = 0;
-            unsafe { vf_text_wired_exchange(previous, &mut ignored) };
-        }
-    }
-}
-
 /// Compute the ERNIE 5.5 wired pool from one live headroom snapshot with no sleep or FFI write.
 pub fn plan_ernie55_wired(
     with_dspark: bool,
@@ -1138,16 +1107,12 @@ pub fn plan_ernie55_wired(
 
 pub(crate) fn configure_ernie55_wired(
     with_dspark: bool, requested: usize, streams: usize, cap: Option<u64>,
-) -> Result<Ernie55Wired, TextError> {
+) -> Result<MemoryLease, TextError> {
     let unavailable = || TextError::wired_admission("ERNIE 5.5 checkpoint exceeds available unified memory".into());
     let limits = crate::bench_memory::wired_limits().ok_or_else(unavailable)?;
     let wired = plan_ernie55_wired(with_dspark, requested, streams, limits, cap)
         .map_err(|error| TextError::wired_admission(error.to_string()))?;
-    let mut previous = 0;
-    if !unsafe { vf_text_wired_exchange(wired, &mut previous) } {
-        return Err(TextError::wired_admission("MLX rejected the ERNIE 5.5 wired limit".into()));
-    }
-    Ok(Ernie55Wired(Some(previous)))
+    wired_lease(wired, "ERNIE 5.5")
 }
 
 /// Disable loading the Inkling 2 DSpark head with `VESPERFORGE_MTP=0`.
@@ -1274,7 +1239,7 @@ pub fn plan_inkling2_wired_with_vision(
 /// Adopt a live wired budget and select the draft head before allocating any weights.
 pub fn configure_inkling2_wired(
     manifest: &Inkling2Manifest, streams: usize, mtp: bool, requested: usize, cap: Option<u64>,
-) -> Result<Inkling2MemoryBudget, TextError> {
+) -> Result<(Inkling2MemoryBudget, MemoryLease), TextError> {
     let unavailable = || TextError::wired_admission("Inkling 2 checkpoint exceeds available unified memory".into());
     let limits = crate::bench_memory::wired_limits().ok_or_else(unavailable)?;
     let (wired, budget) = plan_inkling2_wired(manifest, limits, streams, mtp, requested, cap)
@@ -1287,11 +1252,7 @@ pub fn configure_inkling2_wired(
             .unwrap_or("unavailable for this configuration");
         eprintln!("vesperforge: note: Inkling 2 DSpark draft head disabled ({reason})");
     }
-    let mut previous = 0;
-    if !unsafe { vf_text_wired_exchange(wired, &mut previous) } {
-        return Err(TextError::wired_admission("MLX rejected the Inkling 2 wired limit".into()));
-    }
-    Ok(budget)
+    Ok((budget, wired_lease(wired, "Inkling 2")?))
 }
 
 /// Disable mapping the Bailing NextN weights with `VESPERFORGE_MTP=0`.
@@ -1368,18 +1329,11 @@ pub fn plan_bailing_wired_with_vision(
         .ok_or_else(unavailable)
 }
 
-/// Check device and host headroom before copying checkpoint tensors into Metal.
-pub fn configure_bailing_wired(
-    manifest: &crate::bailing_loader::BailingManifest, streams: usize, q8: bool, requested: Option<u64>,
-) -> Result<(), TextError> {
-    configure_bailing_wired_bytes(manifest, streams, q8, requested).map(|_| ())
-}
-
 pub(crate) fn configure_bailing_wired_bytes(
     manifest: &crate::bailing_loader::BailingManifest, streams: usize, q8: bool, requested: Option<u64>,
-) -> Result<u64, TextError> {
+) -> Result<(u64, MemoryLease), TextError> {
     let unavailable = || TextError::wired_admission("Bailing checkpoint exceeds available unified memory".into());
-    let mut limits = crate::bench_memory::wired_limits().ok_or_else(unavailable)?;
+    let limits = crate::bench_memory::wired_limits().ok_or_else(unavailable)?;
     let (base, _) = bailing_lane_memory(&manifest.config, manifest.has_mtp_weights(), q8);
     let resident = manifest.resident_bytes();
     let floor = resident.saturating_add(base.saturating_mul(streams as u64));
@@ -1396,33 +1350,12 @@ pub(crate) fn configure_bailing_wired_bytes(
         bailing_wired_bytes(floor, limits, requested)
             .filter(|_| load_peak <= limits[1].saturating_sub(host_reserve))
     };
-    // IOGPU can release a previous process's wired pool after the process exits.
-    for step in 0..120 {
-        if admitted(limits).is_some() {
-            break;
-        }
-        if crate::signal::interrupted() {
-            return Err(TextError::interrupted());
-        }
-        if step == 4 {
-            eprintln!(
-                "vesperforge: waiting for GPU memory to settle (need {:.2} GiB reclaimable, currently {:.2} GiB)",
-                needed as f64 / GIB as f64,
-                limits[1] as f64 / GIB as f64,
-            );
-        }
-        std::thread::sleep(Duration::from_millis(250));
-        if let Some(updated) = crate::bench_memory::wired_limits() {
-            limits = updated;
-        }
-    }
+    let limits = crate::governor::wait_for_wired_memory(
+        limits, 120, needed, |limits| admitted(limits).is_some(),
+        crate::governor::resample_wired_memory,
+    )?;
     let bytes = admitted(limits).ok_or_else(unavailable)?;
-    let mut previous = 0;
-    if unsafe { vf_text_wired_exchange(bytes, &mut previous) } {
-        Ok(bytes)
-    } else {
-        Err(TextError::wired_admission("MLX rejected the Bailing wired limit".into()))
-    }
+    Ok((bytes, wired_lease(bytes, "Bailing")?))
 }
 
 /// Optional weights and their admission cap for a Bailing load.
@@ -1683,19 +1616,16 @@ pub fn default_wired_for_load_with_gguf<'a>(
     wait_for_default_wired(
         candidates, limits, host, streams, extra_resident,
         || crate::text::weight_stream_plan(path, load, target, host, gguf),
-        || {
-            std::thread::sleep(Duration::from_millis(250));
-            crate::bench_memory::wired_limits()
-        },
+        crate::governor::resample_wired_memory,
     )
 }
 
 fn wait_for_default_wired(
     candidates: Option<&[u64]>, limits: Option<[u64; 4]>, host: u64, streams: usize, extra_resident: u64,
     weights: impl FnOnce() -> Result<(u64, u64, crate::engram_stream::StreamMode), TextError>,
-    mut resample: impl FnMut() -> Option<[u64; 4]>,
+    resample: impl FnMut() -> Option<[u64; 4]>,
 ) -> Result<Option<AutomaticWiredPlan<'_>>, TextError> {
-    let (Some(candidates), Some(mut limits)) = (candidates, limits) else {
+    let (Some(candidates), Some(limits)) = (candidates, limits) else {
         return Ok(None);
     };
     let checkpoint = WiredCheckpoint { candidates, weights: weights()?, host, streams, extra_resident };
@@ -1710,27 +1640,13 @@ fn wait_for_default_wired(
         return Err(default_wired_admission_error(candidates, limits, host, minimum, u64::MAX));
     }
     let needed = minimum.saturating_add(reserve);
-    for step in 0..120 {
-        if (target.is_none()
+    let limits = crate::governor::wait_for_wired_memory(
+        limits, 120, needed,
+        |limits| (target.is_none()
             && plan_wired_bytes(candidates, limits, host, checkpoint.floor(limits, u64::MAX)).is_some())
-            || (limits[1] >= needed && limits[2] == 1)
-        {
-            break;
-        }
-        if crate::signal::interrupted() {
-            return Err(TextError::interrupted());
-        }
-        if step == 4 {
-            eprintln!(
-                "vesperforge: waiting for GPU memory to settle (need {:.2} GiB reclaimable, currently {:.2} GiB)",
-                needed as f64 / GIB as f64,
-                limits[1] as f64 / GIB as f64,
-            );
-        }
-        if let Some(updated) = resample() {
-            limits = updated;
-        }
-    }
+            || (limits[1] >= needed && limits[2] == 1),
+        resample,
+    )?;
     let selected = checkpoint.select(limits, u64::MAX)?;
     Ok(Some(AutomaticWiredPlan { checkpoint, selected }))
 }
@@ -1748,17 +1664,6 @@ fn default_wired_admission_error(
     ))
 }
 
-unsafe extern "C" {
-    fn vf_text_wired_limit() -> u64;
-    fn vf_text_wired_exchange(requested: u64, previous: *mut u64) -> bool;
-    fn vf_bench_exchange_cache_limit(bytes: u64, previous: *mut u64) -> bool;
-}
-
-/// The last wired pool successfully installed by the text engine in this process.
-pub fn current_wired_limit() -> u64 {
-    unsafe { vf_text_wired_limit() }
-}
-
 /// Size the PLE hot-row cache from the host memory left outside the wired pool.
 pub fn ple_cache_limit_bytes(host: u64, planned_wired: u64, backbone: u64) -> usize {
     crate::engram_stream::cache_limit_bytes(default_ple_cache_mib(host, planned_wired, backbone))
@@ -1769,16 +1674,6 @@ fn default_ple_cache_mib(host: u64, wired: u64, backbone: u64) -> usize {
         1024
     } else {
         crate::engram_stream::DEFAULT_PLE_CACHE_MIB
-    }
-}
-
-/// Set the MLX buffer-cache limit and return the previous one.
-pub fn exchange_cache_limit(bytes: u64) -> Result<u64, TextError> {
-    let mut previous = 0;
-    if unsafe { vf_bench_exchange_cache_limit(bytes, &mut previous) } {
-        Ok(previous)
-    } else {
-        Err(TextError::other("MLX rejected the buffer-cache limit".into()))
     }
 }
 

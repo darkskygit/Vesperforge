@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stream_sync.hpp"
 #include "metal_kernel.hpp"
 #include "moss_fp16.hpp"
 #include "text_weights.hpp"
@@ -319,7 +320,7 @@ inline ProbeReport run_live_probe() {
         return report;
     }
     try {
-        const auto stream = mx::new_stream(mx::Device::gpu);
+        const auto stream = vf::new_stream(mx::Device::gpu);
         const auto x = mx::random::normal({16, hidden}, mx::float32, mx::random::key(20261204), stream);
         const auto proj = mx::random::normal({16, hidden}, mx::float32, mx::random::key(20261205), stream);
         const auto gate = mx::random::normal({1, hidden}, mx::float32, mx::random::key(20261206), stream);

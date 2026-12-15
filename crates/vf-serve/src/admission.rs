@@ -51,6 +51,8 @@ pub enum SlotState {
         generation: u64,
         op_id: u64,
         target_model: Option<String>,
+        barrier_error: Option<String>,
+        retrying: bool,
         releasing_wired: u64,
         releasing_peak: u64,
     },
@@ -75,6 +77,7 @@ impl SlotState {
                 ..
             } => "draining",
             Self::Loaded { .. } => "loaded",
+            Self::Evicting { barrier_error: Some(_), .. } => "unload_failed",
             Self::Evicting { .. } => "evicting",
             Self::FailedTransient { .. } => "failed_transient",
             Self::FailedPermanent { .. } => "failed_permanent",
@@ -92,6 +95,7 @@ impl SlotState {
                 ..
             } => "l1_degraded",
             Self::Loading { .. } => "loading",
+            Self::Evicting { barrier_error: Some(_), .. } => "unload_failed",
             Self::Evicting { .. } => "evicting",
             Self::Cold | Self::FailedTransient { .. } | Self::FailedPermanent { .. } => "cold",
         }
@@ -1087,6 +1091,8 @@ impl AdmissionEngine {
                     generation,
                     op_id,
                     target_model: target.clone(),
+                    barrier_error: None,
+                    retrying: false,
                     releasing_wired: resident_wired,
                     releasing_peak: resident_peak,
                 };
@@ -1388,8 +1394,12 @@ impl AdmissionEngine {
                 generation: cur_gen,
                 op_id: cur_op,
                 target_model,
+                barrier_error,
+                retrying,
                 ..
-            } if *cur_gen == generation && *cur_op == op_id => target_model.clone(),
+            } if *cur_gen == generation && *cur_op == op_id && (barrier_error.is_none() || *retrying) => {
+                target_model.clone()
+            }
             _ => {
                 self.stale_acks_dropped += 1;
                 return (false, actions);
@@ -1408,6 +1418,46 @@ impl AdmissionEngine {
         (true, actions)
     }
 
+    pub fn on_evict_failed(
+        &mut self,
+        model_id: &str,
+        generation: u64,
+        op_id: u64,
+        error: String,
+        now_ms: u64,
+        mut os_available_bytes: u64,
+    ) -> Vec<Action> {
+        let mut actions = Vec::new();
+        if let Some(slot) = self.slots.get_mut(model_id)
+            && let SlotState::Evicting {
+                generation: current_generation,
+                op_id: current_op,
+                barrier_error,
+                retrying,
+                ..
+            } = &mut slot.state
+            && *current_generation == generation
+            && *current_op == op_id
+        {
+            *barrier_error = Some(error);
+            *retrying = false;
+            if !self.any_evicting() {
+                self.directed_target = None;
+            }
+            self.schedule(now_ms, &mut os_available_bytes, &mut actions);
+        } else {
+            self.stale_acks_dropped += 1;
+        }
+        actions
+    }
+
+    pub fn eviction_error(&self, model_id: &str) -> Option<Fault> {
+        let SlotState::Evicting { barrier_error: Some(error), .. } = &self.slots.get(model_id)?.state else {
+            return None;
+        };
+        Some(Fault::new("unload_failed", format!("Could not unload model `{model_id}`: {error}")))
+    }
+
     /// Control-plane `POST /vf/v1/models/{id}/load`.
     pub fn request_manual_load(
         &mut self,
@@ -1415,6 +1465,9 @@ impl AdmissionEngine {
         now_ms: u64,
         mut os_available_bytes: u64,
     ) -> Result<Vec<Action>> {
+        if let Some(error) = self.eviction_error(model_id) {
+            return Err(error);
+        }
         self.validate_request_envelope(model_id, Memory::default())?;
         let mut actions = Vec::new();
         let slot = self.slots.get(model_id).unwrap();
@@ -1467,7 +1520,13 @@ impl AdmissionEngine {
         slot.manual_load_pending = false;
         let mut actions = Vec::new();
         match &mut slot.state {
-            SlotState::Cold | SlotState::Evicting { .. } | SlotState::FailedTransient { .. } => {
+            SlotState::Evicting { .. } => {
+                if let Some(action) = Self::retry_eviction(model_id, &mut slot.state) {
+                    actions.push(action);
+                }
+                return Ok(actions);
+            }
+            SlotState::Cold | SlotState::FailedTransient { .. } => {
                 return Ok(actions);
             }
             SlotState::FailedPermanent { .. } => {
@@ -1522,6 +1581,8 @@ impl AdmissionEngine {
                         generation,
                         op_id,
                         target_model: None,
+                        barrier_error: None,
+                        retrying: false,
                         releasing_wired,
                         releasing_peak,
                     };
@@ -1536,6 +1597,25 @@ impl AdmissionEngine {
         }
         self.schedule(now_ms, &mut os_available_bytes, &mut actions);
         Ok(actions)
+    }
+
+    fn retry_eviction(model_id: &str, state: &mut SlotState) -> Option<Action> {
+        let SlotState::Evicting {
+            generation, op_id, target_model, barrier_error: Some(_), retrying,
+            ..
+        } = state else {
+            return None;
+        };
+        if *retrying {
+            return None;
+        }
+        *retrying = true;
+        Some(Action::EvictL2 {
+            model_id: model_id.to_owned(),
+            generation: *generation,
+            op_id: *op_id,
+            target_model: target_model.clone(),
+        })
     }
 
     /// Periodic virtual-clock tick: timeouts, orphan grace expiry, passive OS memory
@@ -1556,6 +1636,9 @@ impl AdmissionEngine {
         );
         self.expire_idle_ttls(now_ms, &mut actions);
         self.schedule_ready(now_ms, &mut os_available_bytes, &mut actions);
+        actions.extend(self.slots.iter_mut().filter_map(|(model_id, slot)| {
+            Self::retry_eviction(model_id, &mut slot.state)
+        }));
         actions
     }
 
@@ -2246,6 +2329,7 @@ impl AdmissionEngine {
                     already_draining_p = already_draining_p.saturating_add(resident_peak);
                 }
                 SlotState::Evicting {
+                    barrier_error: None,
                     releasing_wired,
                     releasing_peak,
                     ..
@@ -2333,6 +2417,8 @@ impl AdmissionEngine {
                         generation,
                         op_id,
                         target_model: Some(target_model.to_owned()),
+                        barrier_error: None,
+                        retrying: false,
                         releasing_wired,
                         releasing_peak,
                     };
@@ -2532,6 +2618,8 @@ impl AdmissionEngine {
                     generation,
                     op_id,
                     target_model: target_model.clone(),
+                    barrier_error: None,
+                    retrying: false,
                     releasing_wired: resident_wired,
                     releasing_peak: resident_peak,
                 };
@@ -2568,7 +2656,7 @@ impl AdmissionEngine {
     fn any_evicting(&self) -> bool {
         self.slots
             .values()
-            .any(|slot| matches!(slot.state, SlotState::Evicting { .. }) || slot.pending_l1_op.is_some())
+            .any(|slot| matches!(slot.state, SlotState::Evicting { barrier_error: None, .. }) || slot.pending_l1_op.is_some())
     }
 
     fn total_model_memory(&self) -> (u64, u64) {
@@ -2655,6 +2743,54 @@ impl AdmissionEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_unload_preserves_reservation_until_a_successful_retry() {
+        let config = crate::config::Config::parse_toml(
+            "[models.alpha]\npath = \"/example/alpha\"\nkind = \"text\"\n",
+        ).unwrap();
+        let available = 1 << 30;
+        let mut engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: DualGateBudget {
+                    metal_cap_bytes: available,
+                    policy_cap_bytes: available,
+                    os_reserve_bytes: 0,
+                    max_active_lanes: 2,
+                },
+                max_queued: 4,
+                max_queue_bytes: 1024,
+                max_stall_ms: 1000,
+            },
+            ModelRegistry::from_config(&config).unwrap(),
+        ).unwrap();
+        let load = engine.request_manual_load("alpha", 0, available).unwrap();
+        let [Action::StartLoad { generation, op_id, .. }] = load.as_slice() else {
+            panic!("expected model load");
+        };
+        assert!(engine.on_load_complete("alpha", *generation, *op_id, 1024, 2048, 1, 1, available).0);
+        let evict = engine.request_manual_unload("alpha", true, 2, available).unwrap();
+        let [Action::EvictL2 { generation, op_id, .. }] = evict.as_slice() else {
+            panic!("expected model eviction");
+        };
+        engine.directed_target = Some("alpha".into());
+        engine.on_evict_failed("alpha", *generation, *op_id, "stream fence failed".into(), 2, available);
+        assert!(!engine.any_evicting());
+        assert!(engine.directed_target.is_none());
+        let failed = &engine.snapshots()[0];
+        assert_eq!(failed.state, "unload_failed");
+        assert_eq!(failed.evict_count, 0);
+        assert_eq!((failed.resident_wired_bytes, failed.resident_peak_bytes), (1024, 2048));
+        assert_eq!(engine.eviction_error("alpha").unwrap().code, "unload_failed");
+        assert_eq!(engine.request_manual_load("alpha", 3, available).unwrap_err().code, "unload_failed");
+        assert!(!engine.on_evict_complete("alpha", *generation, *op_id, 3, available).0);
+
+        let retry = engine.tick(4, available, 0);
+        assert_eq!(engine.eviction_error("alpha").unwrap().code, "unload_failed");
+        assert!(matches!(retry.as_slice(), [Action::EvictL2 { .. }]));
+        assert!(engine.on_evict_complete("alpha", *generation, *op_id, 5, available).0);
+        assert_eq!(engine.snapshots()[0].state, "cold");
+    }
 
     #[test]
     fn polling_a_load_deadline_wakes_a_waiting_model() {

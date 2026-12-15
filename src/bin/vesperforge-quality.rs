@@ -14,8 +14,6 @@ const MAX_OUTPUT_TOKENS: usize = 1408;
 const WIRED_USAGE: &str = "Use --wired-gib N to set the Metal wired budget in GiB.";
 
 unsafe extern "C" {
-    fn vf_bench_set_cache_limit(bytes: u64) -> bool;
-    fn vf_bench_switch_cache_limit(bytes: u64) -> bool;
     fn vf_mlx_memory(active: *mut u64, peak: *mut u64, cache: *mut u64);
     fn vf_bench_flash_phase(decode: bool, begin: bool);
     fn vf_flash_prefill_layer_eval_count() -> u64;
@@ -110,9 +108,8 @@ fn run() -> Result<(), &'static str> {
         return Err("input_ids");
     }
     let chat = chat::Chat::load(model).map_err(|_| "tokenizer")?;
-    if !unsafe { vf_bench_set_cache_limit(cache_bytes) } {
-        return Err("cache_limit");
-    }
+    let mut cache = vesperforge::governor::WiredLimitArbiter::global().cache_lease(cache_bytes)
+        .map_err(|_| "cache_limit")?;
     let session_limit = ids.len().checked_add(limit).ok_or("context_limit")?;
     let checkpoint = vesperforge::load_policy::Checkpoint::probe(model);
     let family_wired = checkpoint.manages_wired_budget();
@@ -221,7 +218,7 @@ fn run() -> Result<(), &'static str> {
     let before_transition = record_phases.then(mlx_memory);
     let transition = decode_cache_bytes.map(|bytes| {
         let start = Instant::now();
-        let applied = unsafe { vf_bench_switch_cache_limit(bytes) };
+        let applied = cache.set_cache_limit(bytes).is_ok();
         (applied, start.elapsed().as_secs_f64())
     });
     let after_transition = record_phases.then(mlx_memory);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stream_sync.hpp"
 #include "metal_kernel.hpp"
 #include "text_weights.hpp"
 
@@ -175,7 +176,7 @@ inline bool probe(mx::Device device) {
         // Compile and run a small synthetic check on a separate stream so any Metal
         // compiler failure never poisons the active request command encoder.
         // M=35, N=32 exercises both shifted edge tiles and an inactive simdgroup.
-        const auto stream = mx::new_stream(device);
+        const auto stream = vf::new_stream(device);
         const auto a = mx::ones({35, 64}, mx::bfloat16, stream);
         const auto b = mx::ones({32, 64}, mx::bfloat16, stream);
         const auto out = matmul_bf16_to_f32(a, b, stream);

@@ -1339,9 +1339,6 @@ fn token_rate(tokens: usize, seconds: f64) -> Option<f64> {
 }
 
 unsafe extern "C" {
-    fn vf_bench_set_cache_limit(bytes: u64) -> bool;
-    fn vf_bench_exchange_cache_limit(bytes: u64, previous: *mut u64) -> bool;
-    fn vf_bench_switch_cache_limit(bytes: u64) -> bool;
     fn vf_flash_singleton_counts(out: *mut u64);
     fn vf_flash_mtp_counts(out: *mut u64);
     fn vf_flash_qk_prep_count() -> u64;
@@ -3358,7 +3355,7 @@ fn flash_prefill_cache_bytes() -> u64 {
 struct BatchPhaseCache {
     prefill_limit: u64,
     decode_limit: u64,
-    previous_limit: Option<u64>,
+    lease: Option<vesperforge::governor::WiredLease<'static>>,
     decoding: bool,
     decode_transitions: u64,
     prefill_restores: u64,
@@ -3369,7 +3366,7 @@ impl BatchPhaseCache {
         Self {
             prefill_limit,
             decode_limit,
-            previous_limit: None,
+            lease: None,
             decoding: false,
             decode_transitions: 0,
             prefill_restores: 0,
@@ -3388,19 +3385,15 @@ impl BatchPhaseCache {
     }
 
     fn enter(&mut self) -> io::Result<()> {
-        let mut previous = 0;
-        if !unsafe { vf_bench_exchange_cache_limit(self.prefill_limit, &mut previous) } {
-            return Err(io::Error::other("Could not set the batch prefill cache limit"));
-        }
-        self.previous_limit = Some(previous);
+        self.lease = Some(vesperforge::governor::WiredLimitArbiter::global()
+            .cache_lease(self.prefill_limit).map_err(io::Error::other)?);
         Ok(())
     }
 
     fn prefill(&mut self) -> io::Result<()> {
         if self.decoding {
-            if !unsafe { vf_bench_set_cache_limit(self.prefill_limit) } {
-                return Err(io::Error::other("Could not restore the batch prefill cache limit"));
-            }
+            self.lease.as_mut().expect("active batch cache lease")
+                .set_cache_limit(self.prefill_limit).map_err(io::Error::other)?;
             self.decoding = false;
             self.prefill_restores += 1;
         }
@@ -3414,10 +3407,8 @@ impl BatchPhaseCache {
     }
 
     fn decode(&mut self) -> io::Result<()> {
-        if self.previous_limit.is_some() && !self.decoding {
-            if !reclaim_telemetry::measure(|| unsafe { vf_bench_switch_cache_limit(self.decode_limit) }) {
-                return Err(io::Error::other("Could not set the batch decode cache limit"));
-            }
+        if let Some(lease) = self.lease.as_mut().filter(|_| !self.decoding) {
+            reclaim_telemetry::measure(|| lease.set_cache_limit(self.decode_limit)).map_err(io::Error::other)?;
             self.decoding = true;
             self.decode_transitions += 1;
         }
@@ -3425,20 +3416,13 @@ impl BatchPhaseCache {
     }
 
     fn restore(&mut self) -> io::Result<Option<u64>> {
-        if let Some(limit) = self.previous_limit {
-            if !unsafe { vf_bench_set_cache_limit(limit) } {
-                return Err(io::Error::other("Could not restore the previous MLX cache limit"));
-            }
-            self.previous_limit = None;
-            return Ok(Some(limit));
-        }
-        Ok(None)
-    }
-}
-
-impl Drop for BatchPhaseCache {
-    fn drop(&mut self) {
-        let _ = self.restore();
+        let Some(lease) = self.lease.as_mut() else {
+            return Ok(None);
+        };
+        let previous = lease.previous_limits().1;
+        lease.finish().map_err(io::Error::other)?;
+        self.lease = None;
+        Ok(Some(previous))
     }
 }
 
@@ -3553,13 +3537,13 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
     // in one 2W-row trunk pass (M5 Ultra, Qwen4-35B-A3B 200K W=4: 210.2 tok/s with MTP vs
     // 178.9 batched one-row decode). VESPERFORGE_FLASH_MTP=0|1 decides explicitly.
     let flash_mtp = policy.flash_mtp || options.mtp_file.is_some();
+    let mut cache_lease = None;
     let mut configure_cache = |is_flash| {
         if (is_flash && m1_requested) || checkpoint.deepseek41 {
             cache.enter()?;
-        } else if let Some(bytes) = policy.cache_limit_bytes
-            && !unsafe { vf_bench_set_cache_limit(bytes) }
-        {
-            return Err(io::Error::other("Could not set the batch cache limit"));
+        } else if let Some(bytes) = policy.cache_limit_bytes {
+            cache_lease = Some(vesperforge::governor::WiredLimitArbiter::global()
+                .cache_lease(bytes).map_err(io::Error::other)?);
         }
         Ok(())
     };
@@ -3624,15 +3608,18 @@ fn run_batch<O: Observer>(mut options: Options, output: &mut dyn Write, observer
     if checkpoint.manages_wired_budget() || (checkpoint.deepseek41 && options.wired_gib.is_none()) {
         observer.wired_candidate("model", &[]);
     }
-    if checkpoint.deepseek41 && options.wired_gib.is_none() {
-        load_policy::configure_deepseek41_wired_with_mtp(&path, options.streams, want_mtp)
+    let _deepseek_wired = if checkpoint.deepseek41 && options.wired_gib.is_none() {
+        let lease = load_policy::configure_deepseek41_wired_with_mtp(&path, options.streams, want_mtp)
             .inspect_err(|error| {
                 if error.is_wired_admission() {
                     observer.wired_rejected("pool_admission");
                 }
             })?;
         observer.wired_applied(None);
-    }
+        Some(lease)
+    } else {
+        None
+    };
     let load = policy.load;
     observer.load_start();
     let mut model = load_policy::with_cli_mtp_override(want_mtp, || -> CliResult<_> {
@@ -5176,10 +5163,7 @@ mod tests {
         struct Session;
         static LIMIT_AT_DROP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         fn limit() -> u64 {
-            let mut current = 0;
-            assert!(unsafe { vf_bench_exchange_cache_limit(GIB / 2, &mut current) });
-            assert!(unsafe { vf_bench_set_cache_limit(current) });
-            current
+            vesperforge::governor::WiredLimitArbiter::global().current_limits().1.unwrap()
         }
         impl Drop for Session {
             fn drop(&mut self) {

@@ -5,10 +5,6 @@ use vesperforge::{dflash2, load_policy, quant_convert};
 
 const GIB: u64 = 1 << 30;
 
-unsafe extern "C" {
-    fn vf_glm_wired_exchange(requested: u64, previous: *mut u64) -> bool;
-}
-
 pub enum Budget<'a> {
     Explicit { requested: u64, checkpoint: u64 },
     Automatic(load_policy::AutomaticWiredPlan<'a>),
@@ -62,7 +58,7 @@ impl<'a> Budget<'a> {
     }
 
     pub fn enter_observed(self, observe: impl FnOnce(Admission)) -> CliResult<Scope> {
-        let mut limits = vesperforge::bench_memory::wired_limits()
+        let limits = vesperforge::bench_memory::wired_limits()
             .ok_or("Could not read Metal or host memory limits for the wired budget")?;
         let (requested, _) = self.selected();
         if let Self::Explicit { .. } = self {
@@ -75,37 +71,22 @@ impl<'a> Budget<'a> {
                 return Err(shortfall("total host memory", needed, total).into());
             }
         }
-        // XNU IOGPU unpins large wired pools asynchronously for ~1-3s after a prior GPU process exits.
-        for step in 0..20 {
-            if load_policy::wired_admits(requested, limits) {
-                break;
-            }
-            vesperforge::signal::check()?;
-            if step == 4 {
-                let needed = requested.saturating_add(load_policy::scaled_host_reserve(limits[0]));
-                eprintln!(
-                    "vesperforge: waiting for GPU memory to settle (need {:.2} GiB reclaimable, currently {:.2} GiB)",
-                    gib(needed),
-                    gib(limits[1]),
-                );
-            }
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            if let Some(updated) = vesperforge::bench_memory::wired_limits() {
-                limits = updated;
-            }
-        }
+        let needed = requested.saturating_add(load_policy::scaled_host_reserve(limits[0]));
+        let limits = vesperforge::governor::wait_for_wired_memory(
+            limits, 20, needed, |limits| load_policy::wired_admits(requested, limits),
+            vesperforge::governor::resample_wired_memory,
+        )?;
         let admission = self.admission(limits, observe)?;
         let requested = admission.requested_bytes;
         let model_limit_bytes = match &self {
             Self::Automatic(plan) => plan.reserved_model_limit(requested),
             Self::Explicit { .. } => None,
         };
-        let mut previous = 0;
-        if !unsafe { vf_glm_wired_exchange(requested, &mut previous) } {
-            return Err("Could not apply the wired budget".into());
-        }
+        let lease = vesperforge::governor::WiredLimitArbiter::global()
+            .wired_lease(requested)?;
+        let previous = lease.previous_limits().0;
         Ok(Scope {
-            previous: Some(previous),
+            lease: Some(lease),
             receipt: Receipt {
                 requested_bytes: requested,
                 checkpoint_bytes: admission.checkpoint_bytes,
@@ -311,7 +292,7 @@ pub struct Admission {
 }
 
 pub struct Scope {
-    previous: Option<u64>,
+    lease: Option<vesperforge::governor::WiredLease<'static>>,
     receipt: Receipt,
 }
 
@@ -325,15 +306,9 @@ impl Scope {
     }
 
     fn restore(&mut self) -> CliResult<()> {
-        if let Some(previous) = self.previous {
-            let mut applied = 0;
-            if !unsafe { vf_glm_wired_exchange(previous, &mut applied) } {
-                return Err("Could not restore the previous Metal wired limit".into());
-            }
-            self.previous = None;
-            if applied != self.receipt.requested_bytes {
-                return Err("The active Metal wired limit changed during inference".into());
-            }
+        if let Some(lease) = self.lease.as_mut() {
+            lease.finish()?;
+            self.lease = None;
         }
         Ok(())
     }

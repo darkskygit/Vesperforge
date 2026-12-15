@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stream_sync.hpp"
 #include "metal_kernel.hpp"
 #include "attention.hpp"
 #include "qwen27_pair_sdpa.hpp"
@@ -400,7 +401,7 @@ inline bool full_gate_available() {
         return passed;
     }
     try {
-        static const auto probe_stream = mx::new_stream(mx::Device::gpu);
+        const auto probe_stream = vf::new_stream(mx::Device::gpu);
         mx::StreamContext context(probe_stream);
         constexpr int rows = 16;
         auto keys = mx::random::split(mx::random::key(0x71776667u), 2);
@@ -496,7 +497,7 @@ inline bool swiglu_kernel_available() {
         return passed;
     }
     try {
-        static const auto probe_stream = mx::new_stream(mx::Device::gpu);
+        const auto probe_stream = vf::new_stream(mx::Device::gpu);
         mx::StreamContext context(probe_stream);
         constexpr int rows = 16;
         auto keys = mx::random::split(mx::random::key(0x71777367u), 2);
@@ -601,7 +602,7 @@ inline bool gdn_norm_silu_gate_available() {
         return passed;
     }
     try {
-        static const auto probe_stream = mx::new_stream(mx::Device::gpu);
+        const auto probe_stream = vf::new_stream(mx::Device::gpu);
         mx::StreamContext context(probe_stream);
         constexpr int rows = 16;
         constexpr int hv = gdn::value_heads;

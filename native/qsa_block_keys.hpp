@@ -13,6 +13,7 @@
 // bank nor writes or re-reads a head-score sheet. A one-time probe on a private stream
 // compares the fused dots with the MLX product at several widths before the route is used.
 
+#include "stream_sync.hpp"
 #include "device_verdicts.hpp"
 #include "glm_kda_prefill.hpp"
 #include "metal_kernel.hpp"
@@ -1579,7 +1580,7 @@ inline mx::Stream probe_stream() {
     const auto device = mx::default_device();
     auto it = streams.find(device);
     if (it == streams.end()) {
-        it = streams.emplace(device, mx::new_stream(device)).first;
+        it = streams.emplace(device, vf::new_stream(device)).first;
     }
     return it->second;
 }

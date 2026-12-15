@@ -786,7 +786,7 @@ Array dit_forward_with_mod(const Weights& w,
         }
 
         if ((i + 1) % 4 == 0 && (i + 1) < cfg.num_layers) {
-            mx::async_eval(x);
+            vf::async_eval(x);
         }
     }
 
@@ -1453,7 +1453,7 @@ std::pair<Array, Array> dit_forward_pair(const Weights& w,
                                          const LoraBypassMap* loras) {
     const auto tm = compute_timestep_mod_fp32(w, sigma, cfg, loras);
     auto v_cond = dit_forward_with_mod(w, latent_nchw, cond_txt, rope, tm, cfg, loras);
-    mx::async_eval(v_cond);
+    vf::async_eval(v_cond);
     auto v_uncond = dit_forward_with_mod(w, latent_nchw, uncond_txt, rope, tm, cfg, loras);
     return {std::move(v_cond), std::move(v_uncond)};
 }
@@ -1575,6 +1575,7 @@ extern "C" int vf_krea2_run_new(const VfKrea2Request* req,
     using namespace vf;
     using namespace vf::krea2;
     try {
+        vf::track_default_gpu_stream();
         if (!out_run) {
             write_error(error, error_cap, "Null Krea 2 run output pointer");
             return -1;
@@ -1708,7 +1709,7 @@ extern "C" int vf_krea2_run_step(VfKrea2Run* run,
             return -1;
         }
 
-        mx::set_default_device(mx::Device::gpu);
+        vf::set_default_device(mx::Device::gpu);
         if (!run->started) {
             run->t_total_start = std::chrono::steady_clock::now();
             run->started = true;

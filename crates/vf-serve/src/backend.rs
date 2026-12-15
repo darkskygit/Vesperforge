@@ -223,6 +223,10 @@ pub enum ImageStageOutput {
 
 /// Explicit device-thread-owned resident image or upscale model handle.
 pub trait ImageDevice: 'static {
+    fn unload(&mut self) -> std::result::Result<(), String> {
+        Ok(())
+    }
+
     /// Release L1 caches (for example prompt conditioning) and return reclaimed bytes.
     fn evict_l1(&mut self) -> u64 {
         0

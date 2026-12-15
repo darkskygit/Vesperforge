@@ -3,6 +3,7 @@
 use std::{
     collections::BTreeMap,
     sync::{Mutex, OnceLock},
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
@@ -157,8 +158,10 @@ pub trait LimitBackend: Send + Sync {
 }
 
 /// Production MLX/Metal backend for [`WiredLimitArbiter`].
-#[derive(Clone, Copy, Debug, Default)]
-pub struct MlxLimitBackend;
+#[derive(Debug)]
+pub struct MlxLimitBackend {
+    _private: (),
+}
 
 impl LimitBackend for MlxLimitBackend {
     fn exchange_wired_limit(&self, requested: u64) -> Result<u64, String> {
@@ -210,14 +213,39 @@ impl LimitBackend for MlxLimitBackend {
     }
 }
 
-/// Run the native steps of the physical unload barrier: purge TLS caches, synchronize
-/// every MLX stream, clear the allocator cache, and resample MLX memory counters.
-pub fn device_unload_barrier() -> Result<UnloadBarrierSnapshot, String> {
-    let backend = MlxLimitBackend;
-    backend.purge_tls_caches();
-    backend.sync_all_streams()?;
-    backend.clear_cache()?;
-    Ok(backend.memory_counters().unwrap_or_default())
+/// Let the driver unpin a previous process's pool while sampling fresh headroom.
+pub fn wait_for_wired_memory(
+    mut limits: [u64; 4],
+    attempts: usize,
+    needed: u64,
+    mut admitted: impl FnMut([u64; 4]) -> bool,
+    mut resample: impl FnMut() -> Option<[u64; 4]>,
+) -> Result<[u64; 4], crate::text::TextError> {
+    const GIB: f64 = (1_u64 << 30) as f64;
+    for step in 0..attempts {
+        if admitted(limits) {
+            break;
+        }
+        if crate::signal::interrupted() {
+            return Err(crate::text::TextError::interrupted());
+        }
+        if step == 4 {
+            eprintln!(
+                "vesperforge: waiting for GPU memory to settle (need {:.2} GiB reclaimable, currently {:.2} GiB)",
+                needed as f64 / GIB,
+                limits[1] as f64 / GIB,
+            );
+        }
+        if let Some(updated) = resample() {
+            limits = updated;
+        }
+    }
+    Ok(limits)
+}
+
+pub fn resample_wired_memory() -> Option<[u64; 4]> {
+    std::thread::sleep(Duration::from_millis(250));
+    crate::bench_memory::wired_limits()
 }
 
 /// Destroy any MLX streams created on the current thread before the thread exits so
@@ -229,7 +257,7 @@ pub fn clear_thread_streams() {
 #[derive(Default)]
 struct ArbiterState {
     next_id: u64,
-    slots: BTreeMap<WiredSlotId, WiredDemand>,
+    slots: BTreeMap<WiredSlotId, ArbiterSlot>,
     metal_cap_bytes: Option<u64>,
     default_cache_limit_bytes: Option<u64>,
     initial_wired_limit: Option<u64>,
@@ -238,18 +266,28 @@ struct ArbiterState {
     current_cache_limit: Option<u64>,
 }
 
+#[derive(Clone, Copy)]
+struct ArbiterSlot {
+    demand: WiredDemand,
+    cache_ceiling: bool,
+    lease: bool,
+}
+
 impl ArbiterState {
     fn aggregated(&self) -> (Option<u64>, Option<u64>) {
         let mut resident_sum = 0u64;
         let mut target_max = None::<u64>;
         let mut cache_min = self.default_cache_limit_bytes;
-        for demand in self.slots.values() {
+        let mut scoped_cache = None::<u64>;
+        for slot in self.slots.values() {
+            let demand = slot.demand;
             resident_sum = resident_sum.saturating_add(demand.resident_wired_bytes);
             if let Some(target) = demand.target_wired_bytes {
                 target_max = Some(target_max.map_or(target, |cur| cur.max(target)));
             }
             if let Some(cache) = demand.cache_limit_bytes {
-                cache_min = Some(cache_min.map_or(cache, |cur| cur.min(cache)));
+                let limit = if slot.cache_ceiling { &mut scoped_cache } else { &mut cache_min };
+                *limit = Some(limit.map_or(cache, |cur| cur.min(cache)));
             }
         }
         let wired = if self.slots.is_empty() {
@@ -263,7 +301,11 @@ impl ArbiterState {
             };
             raw.map(|limit| self.metal_cap_bytes.map_or(limit, |cap| limit.min(cap)))
         };
-        (wired, cache_min)
+        let cache = match scoped_cache {
+            Some(cap) => Some(cache_min.or(self.initial_cache_limit).map_or(cap, |base| base.min(cap))),
+            None => cache_min,
+        };
+        (wired, cache)
     }
 }
 
@@ -278,13 +320,9 @@ pub struct WiredLimitArbiter<B: LimitBackend = MlxLimitBackend> {
 }
 
 impl WiredLimitArbiter<MlxLimitBackend> {
-    pub fn new(metal_cap_bytes: Option<u64>, default_cache_limit_bytes: Option<u64>) -> Self {
-        Self::with_backend(MlxLimitBackend, metal_cap_bytes, default_cache_limit_bytes)
-    }
-
     pub fn global() -> &'static Self {
         static GLOBAL: OnceLock<WiredLimitArbiter<MlxLimitBackend>> = OnceLock::new();
-        GLOBAL.get_or_init(|| Self::new(None, None))
+        GLOBAL.get_or_init(|| Self::with_backend(MlxLimitBackend { _private: () }, None, None))
     }
 }
 
@@ -338,19 +376,54 @@ impl<B: LimitBackend> WiredLimitArbiter<B> {
         Ok(())
     }
 
-    /// Register an active model demand before loading weights. Raises wired limit and tightens
-    /// cache limit immediately if the new demand exceeds current limits.
+    /// Register a demand whose lifetime owns its contribution to the limits.
+    pub fn lease(&self, demand: WiredDemand) -> Result<WiredLease<'_, B>, String> {
+        self.lease_with_ceiling(demand, false)
+    }
+
+    pub fn cache_ceiling_lease(&self, bytes: u64) -> Result<WiredLease<'_, B>, String> {
+        self.lease_with_ceiling(
+            WiredDemand { cache_limit_bytes: Some(bytes), ..WiredDemand::default() }, true,
+        )
+    }
+
+    fn lease_with_ceiling(&self, demand: WiredDemand, cache_ceiling: bool) -> Result<WiredLease<'_, B>, String> {
+        let (id, previous) = self.acquire(ArbiterSlot { demand, cache_ceiling, lease: true })?;
+        Ok(WiredLease {
+            arbiter: self,
+            id: Some(id),
+            previous,
+        })
+    }
+
     pub fn acquire_slot(&self, demand: WiredDemand) -> Result<WiredSlotId, String> {
+        self.acquire(ArbiterSlot { demand, cache_ceiling: false, lease: false }).map(|(id, _)| id)
+    }
+
+    fn acquire(&self, slot: ArbiterSlot) -> Result<(WiredSlotId, (u64, u64)), String> {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        state.next_id = state.next_id.saturating_add(1);
+        let (previous_wired, previous_cache) = (state.current_wired_limit, state.current_cache_limit);
+        state.next_id = state.next_id.checked_add(1).expect("wired slot id overflow");
         let id = WiredSlotId(state.next_id);
-        state.slots.insert(id, demand);
+        state.slots.insert(id, slot);
         let (desired_wired, desired_cache) = state.aggregated();
-        if let Err(err) = self.apply_tighter_locked(&mut state, desired_wired, desired_cache) {
+        let result = self.apply_tighter_locked(&mut state, desired_wired, desired_cache).and_then(|()| {
+            // The first exchange reveals MLX's baseline. Apply that baseline if the lease
+            // only caps the cache and the baseline is already tighter.
+            if slot.demand.cache_limit_bytes.is_some() {
+                let (_, cache) = state.aggregated();
+                self.apply_cache_locked(&mut state, cache)?;
+            }
+            Ok(())
+        });
+        if let Err(err) = result {
             state.slots.remove(&id);
             return Err(err);
         }
-        Ok(id)
+        Ok((id, (
+            previous_wired.or(state.initial_wired_limit).unwrap_or(0),
+            previous_cache.or(state.initial_cache_limit).unwrap_or(0),
+        )))
     }
 
     /// Update an existing slot's demand (for example after settled resident weight measurement).
@@ -360,32 +433,62 @@ impl<B: LimitBackend> WiredLimitArbiter<B> {
         let Some(slot) = state.slots.get_mut(&id) else {
             return Err("unknown wired arbiter slot".into());
         };
-        let previous = *slot;
-        *slot = demand;
+        let previous = slot.demand;
+        slot.demand = demand;
         let (desired_wired, desired_cache) = state.aggregated();
         if let Err(err) = self.apply_tighter_locked(&mut state, desired_wired, desired_cache) {
             if let Some(slot) = state.slots.get_mut(&id) {
-                *slot = previous;
+                slot.demand = previous;
             }
             return Err(err);
         }
         Ok(())
     }
 
-    /// Run steps 3 through 5 of the physical unload barrier and only then lower the global
-    /// wired limit and relax the cache limit to the remaining active set (or initial values).
+    /// Finish unloading a model that can retry a failed fence.
     pub fn complete_unload_barrier(&self, id: WiredSlotId) -> Result<UnloadBarrierSnapshot, String> {
+        self.release_slot(id, true)
+    }
+
+    /// Retire the demand of a dropped owner. A later successful fence can lower the
+    /// limits if this fence fails.
+    pub fn retire_slot(&self, id: WiredSlotId) -> Result<UnloadBarrierSnapshot, String> {
+        self.release_slot(id, false)
+    }
+
+    fn release_slot(&self, id: WiredSlotId, retryable: bool) -> Result<UnloadBarrierSnapshot, String> {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        // The caller already dropped the physical model before entering the barrier, so
-        // unconditionally retire the slot even if stream synchronization fails.
-        state.slots.remove(&id);
-        self.backend.purge_tls_caches();
-        self.backend.sync_all_streams()?;
-        self.backend.clear_cache()?;
-        let snapshot = self.backend.memory_counters().unwrap_or_default();
-        let (desired_wired, desired_cache) = state.aggregated();
-        self.apply_exact_locked(&mut state, desired_wired, desired_cache)?;
-        Ok(snapshot)
+        let slot = state.slots.remove(&id).ok_or("unknown wired arbiter slot")?;
+        let (wired, cache) = state.aggregated();
+        let cache_only = slot.lease && slot.demand.resident_wired_bytes == 0
+            && slot.demand.target_wired_bytes.is_none();
+        let mut setting_limits = false;
+        let result = if cache_only {
+            self.apply_lease_cache(&mut state, cache).map(|()| UnloadBarrierSnapshot::default())
+        } else {
+            self.backend.purge_tls_caches();
+            self.backend.sync_all_streams().and_then(|()| self.backend.clear_cache()).and_then(|()| {
+                let snapshot = self.backend.memory_counters().unwrap_or_default();
+                setting_limits = true;
+                self.apply_exact_locked(&mut state, wired, cache)?;
+                Ok(snapshot)
+            })
+        };
+        if let Err(error) = &result && retryable {
+            state.slots.insert(id, slot);
+            if setting_limits {
+                let (wired, cache) = state.aggregated();
+                if let Err(rollback) = self.apply_tighter_locked(&mut state, wired, cache) {
+                    return Err(format!("{error}. Could not restore active allocator limits: {rollback}"));
+                }
+            }
+        }
+        result
+    }
+
+    /// Drain GPU work before destroying a resident model's resources.
+    pub fn sync_before_unload(&self) -> Result<(), String> {
+        self.backend.sync_all_streams()
     }
 
     /// Purge TLS caches, synchronize all streams, and clear the allocator cache without
@@ -404,8 +507,13 @@ impl<B: LimitBackend> WiredLimitArbiter<B> {
         self.backend.purge_tls_caches();
         self.backend.sync_all_streams()?;
         self.backend.clear_cache()?;
+        self.apply_exact_locked(&mut state, None, None)?;
         state.slots.clear();
-        self.apply_exact_locked(&mut state, None, None)
+        Ok(())
+    }
+
+    pub fn memory_counters(&self) -> Option<UnloadBarrierSnapshot> {
+        self.backend.memory_counters()
     }
 
     pub fn current_limits(&self) -> (Option<u64>, Option<u64>) {
@@ -472,6 +580,20 @@ impl<B: LimitBackend> WiredLimitArbiter<B> {
             state.initial_wired_limit.get_or_insert(previous);
         }
         state.current_wired_limit = desired_wired;
+        self.apply_cache_locked(state, desired_cache)
+    }
+
+    fn apply_lease_cache(&self, state: &mut ArbiterState, desired: Option<u64>) -> Result<(), String> {
+        if let Some(target) = desired.or(state.initial_cache_limit)
+            && state.current_cache_limit.is_none_or(|current| target < current)
+        {
+            self.backend.sync_all_streams()?;
+            self.backend.clear_cache()?;
+        }
+        self.apply_cache_locked(state, desired)
+    }
+
+    fn apply_cache_locked(&self, state: &mut ArbiterState, desired_cache: Option<u64>) -> Result<(), String> {
         let target_cache = desired_cache.or(state.initial_cache_limit);
         if let Some(target) = target_cache
             && state.current_cache_limit != Some(target)
@@ -484,21 +606,77 @@ impl<B: LimitBackend> WiredLimitArbiter<B> {
     }
 }
 
-impl<B: LimitBackend> Drop for WiredLimitArbiter<B> {
-    fn drop(&mut self) {
-        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        if state.current_wired_limit.is_none() && state.current_cache_limit.is_none() {
-            return;
+/// A wired and cache demand. Drop it after the resources it covers.
+#[must_use]
+pub struct WiredLease<'a, B: LimitBackend = MlxLimitBackend> {
+    arbiter: &'a WiredLimitArbiter<B>,
+    id: Option<WiredSlotId>,
+    previous: (u64, u64),
+}
+
+impl<B: LimitBackend> WiredLease<'_, B> {
+    pub fn previous_limits(&self) -> (u64, u64) {
+        self.previous
+    }
+
+    pub fn set_cache_limit(&mut self, bytes: u64) -> Result<(), String> {
+        let id = self.id.expect("active allocator lease");
+        let mut state = self.arbiter.state.lock().unwrap_or_else(|err| err.into_inner());
+        let slot = state.slots.get_mut(&id).ok_or("unknown wired arbiter slot")?;
+        let previous = slot.demand.cache_limit_bytes.replace(bytes);
+        let (_, cache) = state.aggregated();
+        let result = self.arbiter.apply_lease_cache(&mut state, cache);
+        if result.is_err() && let Some(slot) = state.slots.get_mut(&id) {
+            slot.demand.cache_limit_bytes = previous;
         }
-        self.backend.purge_tls_caches();
-        let _ = self.backend.sync_all_streams();
-        let _ = self.backend.clear_cache();
-        state.slots.clear();
-        let _ = self.apply_exact_locked(&mut state, None, None);
+        result
+    }
+
+    /// Release explicitly. A failed fence leaves the lease available for retry.
+    pub fn finish(&mut self) -> Result<UnloadBarrierSnapshot, String> {
+        let id = self.id.expect("active allocator lease");
+        let snapshot = self.arbiter.complete_unload_barrier(id)?;
+        self.id = None;
+        Ok(snapshot)
     }
 }
 
+impl<B: LimitBackend> Drop for WiredLease<'_, B> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take()
+            && let Err(error) = self.arbiter.retire_slot(id)
+        {
+            eprintln!("vesperforge: allocator lease release failed: {error}");
+        }
+    }
+}
+
+impl WiredLimitArbiter<MlxLimitBackend> {
+    pub fn wired_lease(&self, bytes: u64) -> Result<WiredLease<'_>, String> {
+        self.lease(WiredDemand { target_wired_bytes: Some(bytes), ..WiredDemand::default() })
+    }
+
+    pub fn cache_lease(&self, bytes: u64) -> Result<WiredLease<'_>, String> {
+        self.lease(WiredDemand { cache_limit_bytes: Some(bytes), ..WiredDemand::default() })
+    }
+
+
+}
+
+impl<B: LimitBackend> Drop for WiredLimitArbiter<B> {
+    fn drop(&mut self) {
+        if let Err(error) = self.restore_initial() {
+            eprintln!("vesperforge: allocator limits could not be restored: {error}");
+        }
+    }
+}
+
+pub fn current_wired_limit() -> u64 {
+    unsafe { vf_text_wired_limit() }
+}
+
 unsafe extern "C" {
+    fn vf_text_wired_limit() -> u64;
     fn vf_text_wired_exchange(requested: u64, previous: *mut u64) -> bool;
     fn vf_bench_exchange_cache_limit(bytes: u64, previous: *mut u64) -> bool;
     fn vf_device_purge_tls_caches();
@@ -580,6 +758,84 @@ mod tests {
             self.events.lock().unwrap().push("sample".into());
             Some(UnloadBarrierSnapshot::default())
         }
+    }
+
+    #[test]
+    fn cache_ceiling_respects_the_initial_limit_and_other_leases() {
+        for baseline in [0, 2, 8] {
+            let arbiter = WiredLimitArbiter::with_backend(MockBackend::new(10, baseline), None, None);
+            let ceiling = arbiter.lease_with_ceiling(WiredDemand {
+                cache_limit_bytes: Some(4),
+                ..WiredDemand::default()
+            }, true).unwrap();
+            assert_eq!(*arbiter.backend.cache.lock().unwrap(), baseline.min(4));
+            let temporary = arbiter.lease(WiredDemand {
+                cache_limit_bytes: Some(1),
+                ..WiredDemand::default()
+            }).unwrap();
+            assert_eq!(*arbiter.backend.cache.lock().unwrap(), 1);
+            drop(temporary);
+            assert_eq!(*arbiter.backend.cache.lock().unwrap(), baseline.min(4));
+            drop(ceiling);
+            assert_eq!(*arbiter.backend.cache.lock().unwrap(), baseline);
+        }
+    }
+
+    #[test]
+    fn terminal_release_drops_demand_and_keeps_limits_after_fence_failure() {
+        let arbiter = WiredLimitArbiter::with_backend(MockBackend::new(10, 8), None, None);
+        let demand = WiredDemand { target_wired_bytes: Some(20), ..WiredDemand::default() };
+        let mut lease = arbiter.lease(demand).unwrap();
+        *arbiter.backend.fail_sync.lock().unwrap() = true;
+        assert!(lease.finish().is_err());
+        assert_eq!(arbiter.active_slot_count(), 1);
+        drop(lease);
+        assert_eq!(arbiter.active_slot_count(), 0);
+        assert_eq!(*arbiter.backend.wired.lock().unwrap(), 20);
+        *arbiter.backend.fail_sync.lock().unwrap() = false;
+        arbiter.restore_initial().unwrap();
+        assert_eq!(*arbiter.backend.wired.lock().unwrap(), 10);
+    }
+
+    #[test]
+    fn cache_lease_relaxation_does_not_drain_streams() {
+        let arbiter = WiredLimitArbiter::with_backend(MockBackend::new(10, 8), None, None);
+        let lease = arbiter.lease(WiredDemand {
+            cache_limit_bytes: Some(2),
+            ..WiredDemand::default()
+        }).unwrap();
+        arbiter.backend.take_events();
+        drop(lease);
+        assert_eq!(arbiter.backend.take_events(), ["cache:8"]);
+    }
+
+    #[test]
+    fn concurrent_leases_restore_only_their_own_demands() {
+        let arbiter = WiredLimitArbiter::with_backend(MockBackend::new(10, 8), None, None);
+        let demand = |wired, cache| WiredDemand {
+            resident_wired_bytes: wired,
+            cache_limit_bytes: Some(cache),
+            ..WiredDemand::default()
+        };
+        let first = arbiter.lease(demand(20, 4)).unwrap();
+        std::thread::scope(|scope| {
+            let (ready, ready_rx) = std::sync::mpsc::channel();
+            let (release, release_rx) = std::sync::mpsc::channel();
+            let arbiter = &arbiter;
+            scope.spawn(move || {
+                let _second = arbiter.lease(demand(30, 2)).unwrap();
+                ready.send(()).unwrap();
+                let _ = release_rx.recv();
+            });
+            ready_rx.recv().unwrap();
+            assert_eq!(arbiter.current_limits(), (Some(50), Some(2)));
+            drop(first);
+            assert_eq!(arbiter.current_limits(), (Some(30), Some(2)));
+            release.send(()).unwrap();
+        });
+        assert_eq!(arbiter.active_slot_count(), 0);
+        assert_eq!(*arbiter.backend.wired.lock().unwrap(), 10);
+        assert_eq!(*arbiter.backend.cache.lock().unwrap(), 8);
     }
 
     #[test]
@@ -683,7 +939,7 @@ mod tests {
     }
 
     #[test]
-    fn wired_arbiter_removes_slot_without_lowering_when_barrier_sync_fails() {
+    fn wired_arbiter_retains_slot_and_limits_when_barrier_sync_fails() {
         let gib = 1_u64 << 30;
         let backend = MockBackend::new(8 * gib, 8 * gib);
         let arbiter = WiredLimitArbiter::with_backend(backend, Some(64 * gib), None);
@@ -696,8 +952,7 @@ mod tests {
             .unwrap();
         *arbiter.backend.fail_sync.lock().unwrap() = true;
         assert!(arbiter.complete_unload_barrier(slot).is_err());
-        // Slot must be retired after model drop, while limits stay unlowered when sync fails.
-        assert_eq!(arbiter.active_slot_count(), 0);
+        assert_eq!(arbiter.active_slot_count(), 1);
         assert_eq!(arbiter.current_limits(), (Some(24 * gib), Some(2 * gib)));
         assert_eq!(*arbiter.backend.wired.lock().unwrap(), 24 * gib);
         assert_eq!(*arbiter.backend.cache.lock().unwrap(), 2 * gib);

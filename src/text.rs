@@ -1111,6 +1111,7 @@ pub struct TextModel {
     /// The checkpoint files every other loader read, which name the source weights.
     source: Option<Arc<PinnedSource>>,
     effective_weight_fingerprint: [u8; 32],
+    _allocator_lease: Option<crate::governor::WiredLease<'static>>,
 }
 
 pub(crate) const DENSE_MTP_ROOTS: [&str; 4] =
@@ -2152,6 +2153,7 @@ impl TextModel {
             policy_cap_bytes: options.policy_cap_bytes,
             spatial_merge_size: cfg.vision_config.map_or(2, |vision| vision.spatial_merge_size),
             source_weight_fingerprint: None,
+            _allocator_lease: None,
             source: None,
             effective_weight_fingerprint: crate::session_cache::effective_weights_fingerprint(
                 None,
@@ -2349,6 +2351,7 @@ impl TextModel {
         let index_bytes = pinned.index_bytes;
         let pinned_files = pinned.files;
         let shard_names = pinned.names;
+        let mut allocator_lease = None;
         if let Some((admitted_text_bytes, admitted_vision_bytes, configure_wired)) = admitted {
             if manifest.device_projection_bytes(false, false, 0) != admitted_text_bytes
                 || (admitted_vision_bytes > 0 && manifest.vision_bytes() != admitted_vision_bytes)
@@ -2357,7 +2360,9 @@ impl TextModel {
                 return Err(TextError::other("DeepSeek checkpoint changed after memory planning".into()));
             }
             if configure_wired {
-                crate::load_policy::configure_deepseek41_wired_manifest(&manifest, streams, false)?;
+                allocator_lease = Some(crate::load_policy::configure_deepseek41_wired_manifest(
+                    &manifest, streams, false,
+                )?);
             }
         } else {
             let had_dspark_weights = manifest.has_dspark_weights();
@@ -2499,6 +2504,7 @@ impl TextModel {
             mtp: false,
             policy_cap_bytes: None,
             source_weight_fingerprint: Some(source),
+            _allocator_lease: allocator_lease,
             source: None,
             effective_weight_fingerprint: [0; 32],
         };
@@ -2719,13 +2725,16 @@ impl TextModel {
                 "--glm-sparse-nax requires a GLM prefill chunk of 1024 or 2048".into(),
             ));
         }
+        // Limit freed expert staging buffers beside the packed weights.
+        let cache_lease = clamp_cache
+            .then(|| crate::governor::WiredLimitArbiter::global().cache_ceiling_lease(4 << 30))
+            .transpose().map_err(TextError::other)?;
         let mut native = std::ptr::null_mut();
         native_call(|err, cap| unsafe {
-            vf_glm_model_new_managed(
+            vf_glm_model_new(
                 defaults.group_size,
                 defaults.bits,
                 defaults.mode.code(),
-                clamp_cache,
                 &mut native,
                 err,
                 cap,
@@ -2757,6 +2766,7 @@ impl TextModel {
             glm_prefill_width: Some(width),
             streams: 1,
             source_weight_fingerprint: None,
+            _allocator_lease: cache_lease,
             source: None,
             effective_weight_fingerprint: crate::session_cache::effective_weights_fingerprint(
                 None,
@@ -2861,7 +2871,7 @@ impl TextModel {
         let streamable = checkpoint.streamable_ple()?.map(|ple| ple.bytes()).unwrap_or_default();
         let limits = crate::bench_memory::wired_limits();
         let host = host_memory_bytes().unwrap_or(0);
-        let wired = load_policy::current_wired_limit();
+        let wired = crate::governor::current_wired_limit();
         let expected = load_policy::resident_after_streaming(
             total_weight_bytes, streamable.resident, self.stream_mode, self.streams, limits,
             model_limit.unwrap_or(wired),
@@ -3088,7 +3098,7 @@ impl TextModel {
 
         let limits = crate::bench_memory::wired_limits();
         let host = host_memory_bytes().unwrap_or(0);
-        let wired = load_policy::current_wired_limit();
+        let wired = crate::governor::current_wired_limit();
         let glm = model.glm_prefill_width.is_some();
         // The GLM NextN layer is a trunk-named layer that loads only with the head.
         let oqh_heads: &[&str] = if glm { &crate::glm53::NEXTN_PREFIXES } else { &[] };
@@ -8378,11 +8388,10 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
-    fn vf_glm_model_new_managed(
+    fn vf_glm_model_new(
         group_size: i32,
         bits: i32,
         mode: i32,
-        clamp_cache: bool,
         output: *mut *mut c_void,
         error: *mut c_char,
         capacity: usize,
@@ -10484,6 +10493,7 @@ mod tests {
             mtp: false,
             policy_cap_bytes: None,
             source_weight_fingerprint: None,
+            _allocator_lease: None,
             source: None,
             effective_weight_fingerprint: [0; 32],
         };
@@ -10983,6 +10993,7 @@ mod tests {
                 mtp: false,
                 policy_cap_bytes: None,
                 source_weight_fingerprint: None,
+                _allocator_lease: None,
                 source: None,
                 effective_weight_fingerprint: effective_weights_fingerprint(
                     Some(target),
@@ -11539,6 +11550,7 @@ mod tests {
             mtp: true,
             policy_cap_bytes: None,
             source_weight_fingerprint: None,
+            _allocator_lease: None,
             source: None,
             effective_weight_fingerprint: [0; 32],
         });
@@ -12523,6 +12535,7 @@ mod tests {
                 mtp: false,
                 policy_cap_bytes: None,
                 source_weight_fingerprint: None,
+                _allocator_lease: None,
                 source: None,
                 effective_weight_fingerprint: [0; 32],
             }
@@ -12578,12 +12591,9 @@ mod tests {
         };
 
         let _cache_guard = CACHE_LIMIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        unsafe extern "C" {
-            fn vf_bench_switch_cache_limit(limit: u64) -> bool;
-        }
         let reset_mlx = || {
-            let prev = crate::load_policy::exchange_cache_limit(64 << 20).unwrap();
-            assert!(unsafe { vf_bench_switch_cache_limit(prev) });
+            let mut cache = crate::governor::WiredLimitArbiter::global().cache_lease(64 << 20).unwrap();
+            cache.finish().unwrap();
             crate::upscale::reset_peak_memory();
         };
 
@@ -12789,6 +12799,7 @@ mod tests {
             mtp: false,
             policy_cap_bytes: None,
             source_weight_fingerprint: None,
+            _allocator_lease: None,
             source: None,
             effective_weight_fingerprint: [0; 32],
         };
@@ -12959,7 +12970,7 @@ mod tests {
 
         let new_glm_shell = || -> TextModel {
             let mut native = std::ptr::null_mut();
-            native_call(|err, cap| unsafe { vf_glm_model_new_managed(64, 4, 0, true, &mut native, err, cap) })
+            native_call(|err, cap| unsafe { vf_glm_model_new(64, 4, 0, &mut native, err, cap) })
                 .unwrap();
             TextModel {
                 native: NonNull::new(native).unwrap(),
@@ -12986,6 +12997,7 @@ mod tests {
                 mtp: false,
                 policy_cap_bytes: None,
                 source_weight_fingerprint: None,
+                _allocator_lease: None,
                 source: None,
                 effective_weight_fingerprint: [0; 32],
             }
@@ -13143,6 +13155,7 @@ mod tests {
                 mtp: false,
                 policy_cap_bytes: None,
                 source_weight_fingerprint: None,
+                _allocator_lease: None,
                 source: None,
                 effective_weight_fingerprint: [0; 32],
             }
@@ -13773,6 +13786,7 @@ mod tests {
             mtp: false,
             policy_cap_bytes: None,
             source_weight_fingerprint: None,
+            _allocator_lease: None,
             source: None,
             effective_weight_fingerprint: [0; 32],
         };

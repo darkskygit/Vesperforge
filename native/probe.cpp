@@ -7,6 +7,7 @@
 // calls. Inputs come from fixed seeds. Nothing here reads routing switches or changes
 // global MLX settings other than the memory limit of the calling process.
 
+#include "stream_sync.hpp"
 #include "attention.hpp"
 #include "deepseek41_gptq.hpp"
 #include "flash_decode_moe.hpp"
@@ -550,7 +551,7 @@ void run_sched(Out& out, const Spec&, const std::vector<Spec>& specs, int hot) {
             break;
         case 2:  // Submission of one tiny kernel without waiting, from an idle queue.
             variants.push_back({[&] {
-                                    mx::async_eval(x * 1.01f);
+                                    vf::async_eval(x * 1.01f);
                                     return Arrays{};
                                 },
                                 nullptr, nullptr, {}, [] { mx::synchronize(); }, true});
@@ -562,7 +563,7 @@ void run_sched(Out& out, const Spec&, const std::vector<Spec>& specs, int hot) {
                                     for (int i = 0; i < 48; ++i) {
                                         z = z * 1.01f;
                                         if ((i + 1) % group == 0 && group < 48) {
-                                            mx::async_eval(z);
+                                            vf::async_eval(z);
                                         }
                                     }
                                     return Arrays{z};
@@ -1112,7 +1113,7 @@ extern "C" int vf_probe_run(const char* kind, const int64_t* group, size_t group
             out.line("error", "unknown probe kind", kind);
             return 2;
         }
-        mx::set_default_device(mx::Device::gpu);
+        vf::set_default_device(mx::Device::gpu);
         if (memory_limit_bytes > 0) {
             mx::set_memory_limit(memory_limit_bytes);
         }

@@ -510,19 +510,22 @@ impl TextModel {
         let cfg = &manifest.config;
         let kv_q8 = crate::load_policy::bailing_kv_q8();
         let mut native_config = NativeConfig::new(cfg)?;
-        let applied = if apply_wired {
-            crate::load_policy::configure_bailing_wired_bytes(&manifest, streams, kv_q8, wired_limit)?
+        let (applied, allocator_lease) = if apply_wired {
+            let (applied, lease) =
+                crate::load_policy::configure_bailing_wired_bytes(&manifest, streams, kv_q8, wired_limit)?;
+            (applied, Some(lease))
         } else {
             let limits = crate::bench_memory::wired_limits().ok_or_else(|| {
                 TextError::other("Bailing checkpoint exceeds available unified memory".into())
             })?;
-            crate::load_policy::plan_bailing_wired(
+            let applied = crate::load_policy::plan_bailing_wired(
                 &manifest,
                 limits,
                 streams,
                 kv_q8,
                 wired_limit,
-            )?
+            )?;
+            (applied, None)
         };
         options.policy_cap_bytes = Some(options.policy_cap_bytes.map_or(applied, |cap| cap.min(applied)));
         native_config.q3_draft_head = u32::from(crate::load_policy::bailing_mtp_draft_head_admitted(
@@ -570,6 +573,7 @@ impl TextModel {
             mtp: manifest.has_mtp_weights(),
             policy_cap_bytes: None,
             source_weight_fingerprint: None,
+            _allocator_lease: allocator_lease,
             source: Some(source),
             effective_weight_fingerprint: {
                 let mut hasher = crate::moss_lora::Sha256::new();

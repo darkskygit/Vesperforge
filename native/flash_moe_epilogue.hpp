@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stream_sync.hpp"
 #include "metal_kernel.hpp"
 #include "text_weights.hpp"
 
@@ -203,7 +204,7 @@ inline bool qualified(int h, int k) {
     }
     const auto probe = [](int ph, int pk) {
         try {
-            return exact_probe(mx::new_stream(mx::default_device()), ph, pk);
+            return exact_probe(vf::new_stream(mx::default_device()), ph, pk);
         } catch (const std::exception&) {
             return false;
         }

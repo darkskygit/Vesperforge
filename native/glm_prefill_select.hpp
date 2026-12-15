@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stream_sync.hpp"
 #include "metal_kernel.hpp"
 #include "text_weights.hpp"
 
@@ -218,7 +219,7 @@ inline Array radix(const Array& scores, int past, int context) {
 
 inline bool probe() {
     try {
-        const auto stream = mx::new_stream(mx::default_device());
+        const auto stream = vf::new_stream(mx::default_device());
         const mx::StreamContext scope(stream);
         constexpr int rows = 8;
         // One case per selector width: 1, 2 and 4 words (up to 1M tokens).

@@ -17,6 +17,7 @@
 // Environment controls:
 //   VESPERFORGE_QWEN_PAIR_SDPA_KERNEL=0  fall back to stock SDPA for A/B checks
 
+#include "stream_sync.hpp"
 #include "metal_kernel.hpp"
 #include "precision.hpp"
 #include <mlx/mlx.h>
@@ -1052,7 +1053,7 @@ inline bool available() {
     }
     static const bool passed = [] {
         try {
-            const auto stream = mx::new_stream(mx::Device::gpu);
+            const auto stream = vf::new_stream(mx::Device::gpu);
             const mx::StreamContext context(stream);
             const int threshold = rows_two_pass_threshold(gpu_arch_tail());
             const int short_past = std::min(1024, threshold - 8);
@@ -1118,7 +1119,7 @@ inline bool rows_available() {
     const std::lock_guard lock(mutex);
     if (!done.load(std::memory_order_relaxed)) {
         try {
-            static const auto probe_stream = mx::new_stream(mx::Device::gpu);
+            const auto probe_stream = vf::new_stream(mx::Device::gpu);
             const mx::StreamContext context(probe_stream);
             const int threshold = rows_two_pass_threshold(gpu_arch_tail());
             // Stop the boundary block one row before the partition plan changes.

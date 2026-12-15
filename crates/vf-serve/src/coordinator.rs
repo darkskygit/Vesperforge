@@ -1346,6 +1346,20 @@ struct ActiveLoadFlight {
     ready_at: Instant,
 }
 
+fn unload_text_batch(
+    batches: &mut BTreeMap<String, TextBatch>,
+    model_id: &str,
+) -> std::result::Result<bool, String> {
+    let Some(batch) = batches.get_mut(model_id) else {
+        return Ok(false);
+    };
+    batch.release_retired("evict");
+    debug_assert!(batch.idle());
+    batch.unload()?;
+    batches.remove(model_id);
+    Ok(true)
+}
+
 fn run_multi(
     rx: mpsc::Receiver<Submission>,
     shared: &Shared,
@@ -1538,13 +1552,20 @@ fn run_multi(
                     op_id,
                     ..
                 } => {
-                    if let Some(mut batch) = state.batches.remove(&model_id) {
-                        batch.release_retired("evict");
-                        debug_assert!(batch.idle());
-                        drop(batch);
-                    }
-                    if let Some(img_dev) = state.image_devices.remove(&model_id) {
-                        drop(img_dev);
+                    let unload = unload_text_batch(&mut state.batches, &model_id).and_then(|text| {
+                        if !text && let Some(device) = state.image_devices.get_mut(&model_id) {
+                            device.unload()?;
+                            state.image_devices.remove(&model_id);
+                        }
+                        Ok(())
+                    });
+                    if let Err(error) = unload {
+                        eprintln!("vesperforge: model {model_id} unload barrier failed: {error}");
+                        queue.extend(engine.on_evict_failed(
+                            &model_id, generation, op_id, error, started_at.elapsed().as_millis() as u64,
+                            (shared.available)(),
+                        ));
+                        continue;
                     }
                     let now_ms = started_at.elapsed().as_millis() as u64;
                     let (_, follow) = engine.on_evict_complete(
@@ -1753,6 +1774,10 @@ fn run_multi(
             {
                 Ok(actions) => {
                     process_actions(actions, engine, state);
+                    if let Some(fault) = engine.eviction_error(&model_id) {
+                        let _ = reply.send(Err(fault));
+                        return;
+                    }
                     let snap = engine
                         .snapshots()
                         .into_iter()
@@ -2533,6 +2558,15 @@ mod tests {
 
     #[test]
     fn coordinator_drop_runs_device_barrier_on_device_thread_before_join_returns() {
+        check_text_device_barrier(false);
+    }
+
+    #[test]
+    fn failed_unload_keeps_text_batch_until_retry_completes() {
+        check_text_device_barrier(true);
+    }
+
+    fn check_text_device_barrier(fail_first_unload: bool) {
         use vesperforge::governor::{
             LimitBackend, UnloadBarrierSnapshot, WiredDemand, WiredLimitArbiter, WiredSlotId,
         };
@@ -2598,6 +2632,7 @@ mod tests {
             arbiter: Arc<WiredLimitArbiter<RecordingBackend>>,
             slot: Option<WiredSlotId>,
             drop_thread: Arc<Mutex<Option<String>>>,
+            fail_first_unload: bool,
         }
 
         impl Drop for DroppingDevice {
@@ -2605,12 +2640,23 @@ mod tests {
                 *self.drop_thread.lock().unwrap() =
                     std::thread::current().name().map(str::to_owned);
                 if let Some(slot) = self.slot.take() {
-                    let _ = self.arbiter.complete_unload_barrier(slot);
+                    let _ = self.arbiter.retire_slot(slot);
                 }
             }
         }
 
         impl Device for DroppingDevice {
+            fn unload(&mut self) -> std::result::Result<(), String> {
+                if std::mem::take(&mut self.fail_first_unload) {
+                    return Err("Metal unload fence failed".into());
+                }
+                if let Some(slot) = self.slot {
+                    self.arbiter.complete_unload_barrier(slot)?;
+                    self.slot = None;
+                }
+                Ok(())
+            }
+
             fn open(&mut self, _: usize, _: SessionOpen) -> std::result::Result<Opened, TextError> {
                 unreachable!()
             }
@@ -2701,8 +2747,25 @@ mod tests {
             })
             .unwrap();
         let drop_thread = Arc::new(Mutex::new(None));
-        let dev_arbiter = arbiter.clone();
-        let dev_thread = drop_thread.clone();
+        let device = DroppingDevice {
+            arbiter: arbiter.clone(),
+            slot: Some(slot),
+            drop_thread: drop_thread.clone(),
+            fail_first_unload,
+        };
+        if fail_first_unload {
+            let mut batches = BTreeMap::from([(
+                "alpha".to_owned(),
+                TextBatch::new(Box::new(device), Duration::from_secs(5)),
+            )]);
+            assert_eq!(unload_text_batch(&mut batches, "alpha").unwrap_err(), "Metal unload fence failed");
+            assert!(batches.contains_key("alpha"));
+            assert_eq!(arbiter.active_slot_count(), 1);
+            assert!(unload_text_batch(&mut batches, "alpha").unwrap());
+            assert!(batches.is_empty());
+            assert_eq!(arbiter.active_slot_count(), 0);
+            return;
+        }
         let coord = Coordinator::with_text(
             DualGateBudget {
                 metal_cap_bytes: 64 * GIB,
@@ -2717,13 +2780,7 @@ mod tests {
             TextOptions {
                 stall_limit: Duration::from_secs(5),
             },
-            move || {
-                Ok(Box::new(DroppingDevice {
-                    arbiter: dev_arbiter,
-                    slot: Some(slot),
-                    drop_thread: dev_thread,
-                }))
-            },
+            move || Ok(Box::new(device)),
         )
         .unwrap();
 

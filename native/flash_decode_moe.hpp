@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stream_sync.hpp"
 #include "device_verdicts.hpp"
 #include "metal_kernel.hpp"
 #include "precision.hpp"
@@ -520,7 +521,7 @@ template <int Hidden>
 inline bool dense_selector_probe() {
     static const bool exact = [] {
         try {
-            const auto stream = mx::new_stream(mx::Device::gpu);
+            const auto stream = vf::new_stream(mx::Device::gpu);
             const auto sample = [&](const mx::Shape& shape, uint64_t seed) {
                 return mx::astype(mx::random::normal(shape, mx::float32, 0.f, 0.2f,
                                                     mx::random::key(seed), stream),
@@ -575,7 +576,7 @@ inline Array fused_swiglu(const Array& gate, const Array& up, mx::StreamOrDevice
 inline bool prefill_swiglu_qualified() {
     static const bool passed = [] {
         try {
-            const auto stream = mx::new_stream(mx::default_device());
+            const auto stream = vf::new_stream(mx::default_device());
             const auto i = mx::arange(64 * 640, mx::float32, stream);
             const auto gate = mx::reshape(mx::astype(
                 mx::multiply(mx::sin(i, stream), Array(24.0f), stream), mx::bfloat16, stream),
@@ -709,7 +710,7 @@ inline bool prefill_router_qualified(int experts, int k, bool normalize) {
     static DeviceVerdicts<std::tuple<int, int, bool>, bool> verdicts;
     return verdicts.get({experts, k, normalize}, [&] {
         try {
-            return prefill_router_probe(experts, k, normalize, mx::new_stream(mx::default_device()));
+            return prefill_router_probe(experts, k, normalize, vf::new_stream(mx::default_device()));
         } catch (const std::exception& error) {
             std::fprintf(stderr, "vesperforge: prefill router probe failed: %s\n", error.what());
         }

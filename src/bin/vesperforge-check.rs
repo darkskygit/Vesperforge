@@ -16,10 +16,6 @@ use vesperforge::{
 const MAX_NEW_TOKENS: usize = 120;
 const CACHE_LIMIT: u64 = 4 << 30;
 
-unsafe extern "C" {
-    fn vf_bench_set_cache_limit(limit: u64) -> bool;
-}
-
 #[derive(Deserialize)]
 struct Request {
     cases: Vec<Case>,
@@ -184,9 +180,8 @@ fn check() -> Result<bool, &'static str> {
     let glm = config["model_type"] == "glm5_next";
     let tokenizer =
         Tokenizer::from_file(model_path.join("tokenizer.json")).map_err(|_| "tokenizer_load")?;
-    if !unsafe { vf_bench_set_cache_limit(CACHE_LIMIT) } {
-        return Err("cache_limit");
-    }
+    let _cache = vesperforge::governor::WiredLimitArbiter::global().cache_lease(CACHE_LIMIT)
+        .map_err(|_| "cache_limit")?;
     let vision = request
         .cases
         .iter()

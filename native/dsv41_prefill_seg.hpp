@@ -3,6 +3,7 @@
 // Sorted DeepSeek-V4.1 routed experts on NAX. Gate/up reads the token rows
 // through the route map and writes weighted BF16 for the stock down projection.
 
+#include "stream_sync.hpp"
 #include "deepseek41_profile.hpp"
 #include "device_verdicts.hpp"
 #include "glm_prefill_moe.hpp"
@@ -273,7 +274,7 @@ inline auto& verdicts() {
 inline bool qualify(Plan plan, const Shape& shape) {
     return verdicts().get(key(plan, shape), [&] {
         try {
-            return probe(plan, shape, mx::new_stream(mx::default_device()));
+            return probe(plan, shape, vf::new_stream(mx::default_device()));
         } catch (const std::exception& error) {
             std::fprintf(stderr, "vesperforge: DeepSeek prefill MoE seg probe failed: %s\n", error.what());
             return false;

@@ -261,7 +261,6 @@ struct VfAnimaRequest {
     int32_t width;
     int32_t height;
     uint64_t seed;
-    bool manage_cache_limit;
 };
 
 struct VfAnimaReceipt {

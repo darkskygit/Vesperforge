@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stream_sync.hpp"
 #include "metal_kernel.hpp"
 #include "glm_decode_moe.hpp"
 #include "glm_prefill_moe.hpp"
@@ -680,7 +681,7 @@ inline bool clamped_swiglu_kernel_available() {
         return passed;
     }
     try {
-        static const auto probe_stream = mx::new_stream(mx::Device::gpu);
+        const auto probe_stream = vf::new_stream(mx::Device::gpu);
         mx::StreamContext context(probe_stream);
         constexpr int rows = 16;
         constexpr int cols = glm_prefill_moe::intermediate;
@@ -1792,7 +1793,7 @@ inline bool probe_decode_pool_selection(const Array& q, const Array& weights, co
         auto probe_weights = mx::copy(weights);
         auto probe_bank = mx::copy(bank);
         mx::eval(probe_q, probe_weights, probe_bank);
-        static thread_local const auto stream = mx::new_stream(mx::default_device());
+        static thread_local const auto stream = vf::new_stream(mx::default_device());
         struct StreamDrain {
             mx::Stream s;
             ~StreamDrain() noexcept {
@@ -2454,7 +2455,7 @@ inline Array forward(Weights& w, Parameters& params, std::span<Cache> states,
                 if (i % 3 == 2) {
                     std::vector<Array> chunk(prefill_pending.begin() + prefill_submitted,
                                              prefill_pending.end());
-                    mx::async_eval(std::move(chunk));
+                    vf::async_eval(std::move(chunk));
                     prefill_submitted = prefill_pending.size();
                     ++glm_schedule::counts.layer_async;
                 }

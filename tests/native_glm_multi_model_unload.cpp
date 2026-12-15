@@ -305,7 +305,7 @@ void test_20_round_safe_unload_barrier() {
     vf_mlx_memory(&base_active, &base_peak, &base_cache);
     check(base_active == 0 && base_cache == 0, "baseline memory before 20-round loop is zero");
 
-    const auto aux_stream = mx::new_stream(mx::Device::gpu);
+    const auto aux_stream = vf::new_stream(mx::Device::gpu);
     for (int round = 0; round < 20; ++round) {
         {
             void* model_handle = nullptr;
@@ -330,7 +330,7 @@ void test_20_round_safe_unload_barrier() {
             {
                 mx::StreamContext aux_ctx(aux_stream);
                 auto [pre, post, comb] = glm::mixing(mixes, glm::fp32_weight(scale), glm::fp32_weight(base));
-                mx::async_eval(pre, post, comb);
+                vf::async_eval(pre, post, comb);
             }
             vf::sampling::Params sp{};
             sp.temperature = 1.0f;

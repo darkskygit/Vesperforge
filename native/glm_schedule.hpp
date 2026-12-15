@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stream_sync.hpp"
 #include "text_weights.hpp"
 
 #include <array>
@@ -126,7 +127,7 @@ public:
         for (auto i = dispatched_; i < roots_.size(); ++i) {
             dispatch.push_back(roots_[i]);
         }
-        mx::async_eval(std::move(dispatch));
+        vf::async_eval(std::move(dispatch));
         dispatched_ = roots_.size();
         ++counts.layer_async;
     }

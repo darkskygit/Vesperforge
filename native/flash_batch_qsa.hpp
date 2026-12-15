@@ -8,6 +8,7 @@
 // indexed decode partial/reduce passes), so every lane's tokens and output equal its
 // one-lane `qsa_singleton::tokens` and `qsa_indexed_decode::attention` bit for bit.
 
+#include "stream_sync.hpp"
 #include "device_verdicts.hpp"
 #include "metal_kernel.hpp"
 #include "qsa_indexed_decode.hpp"
@@ -136,7 +137,7 @@ inline mx::Stream probe_stream() {
     const auto device = mx::default_device();
     auto it = streams.find(device);
     if (it == streams.end()) {
-        it = streams.emplace(device, mx::new_stream(device)).first;
+        it = streams.emplace(device, vf::new_stream(device)).first;
     }
     return it->second;
 }

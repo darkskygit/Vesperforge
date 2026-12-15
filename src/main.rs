@@ -1643,12 +1643,12 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         }
     };
     let wired = wired.map(glm_wired::Budget::enter).transpose()?;
-    if checkpoint.deepseek41 && options.wired_gib.is_none() {
-        load_policy::configure_deepseek41_wired_with_mtp(&model_path, 1, effective_mtp_override)?;
-    }
-    if let Some(bytes) = policy.cache_limit_bytes {
-        load_policy::exchange_cache_limit(bytes)?;
-    }
+    let _deepseek_wired = (checkpoint.deepseek41 && options.wired_gib.is_none())
+        .then(|| load_policy::configure_deepseek41_wired_with_mtp(&model_path, 1, effective_mtp_override))
+        .transpose()?;
+    let _cache = policy.cache_limit_bytes
+        .map(|bytes| vesperforge::governor::WiredLimitArbiter::global().cache_lease(bytes))
+        .transpose()?;
     let images = if options.images.is_empty() {
         Vec::new()
     } else {

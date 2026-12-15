@@ -10,6 +10,7 @@
 // - Inline D_REL dot product (zero [T, H, 1024] DRAM materialization) and
 //   per-token sink initialization (m_row = sink * log2(e), l_row = 1.0f)
 
+#include "stream_sync.hpp"
 #include "inkling2_state.hpp"
 #include "metal_kernel.hpp"
 
@@ -726,7 +727,7 @@ inline Array inkling2_global_attention_prefill(const Array& q, const Array& r, c
 
         if (last_page) {
             if (!prev_eval.empty()) {
-                mx::async_eval(outs[3]);
+                vf::async_eval(outs[3]);
                 mx::eval(prev_eval);
             }
             return outs[3];
@@ -736,7 +737,7 @@ inline Array inkling2_global_attention_prefill(const Array& q, const Array& r, c
         acc_cur = outs[2];
         if (t_len >= 256 && active_pages > 1) {
             std::vector<Array> cur_eval = {m_cur, l_cur, acc_cur};
-            mx::async_eval(cur_eval);
+            vf::async_eval(cur_eval);
             if (!prev_eval.empty()) {
                 mx::eval(prev_eval);
             }

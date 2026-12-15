@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stream_sync.hpp"
 #include "metal_kernel.hpp"
 #include "flash_hc_nax.hpp"
 #include "text_weights.hpp"
@@ -285,7 +286,7 @@ inline bool qualified(int hidden) {
     }
     const auto probe = [](int h) {
         try {
-            return exact_probe(mx::new_stream(mx::Device::gpu), h);
+            return exact_probe(vf::new_stream(mx::Device::gpu), h);
         } catch (const std::exception&) {
             return false;
         }
@@ -342,7 +343,7 @@ inline int mix_mode(int h) {
     }
     const auto probe = [](int hidden_w) -> int {
         try {
-            auto stream = mx::new_stream(mx::Device::gpu);
+            auto stream = vf::new_stream(mx::Device::gpu);
             constexpr int rows = probe_rows;
             const int w = streams * hidden_w;
             auto seq = mx::arange(rows * w, mx::float32, stream);
@@ -374,7 +375,7 @@ inline bool silu_quarter_qualified() {
     }
     static const bool ok = [] {
         try {
-            auto stream = mx::new_stream(mx::Device::gpu);
+            auto stream = vf::new_stream(mx::Device::gpu);
             auto seq = mx::arange(probe_rows * 256, mx::float32, stream);
             auto p = mx::reshape(mx::astype(mx::multiply(mx::sin(mx::multiply(seq, Array(0.193F), stream), stream),
                                                          Array(6.0F), stream), mx::bfloat16, stream), {probe_rows, 256}, stream);
@@ -392,7 +393,7 @@ inline bool inject_scale_qualified() {
     }
     static const bool ok = [] {
         try {
-            auto stream = mx::new_stream(mx::Device::gpu);
+            auto stream = vf::new_stream(mx::Device::gpu);
             auto seq = mx::arange(probe_rows * streams, mx::float32, stream);
             auto p = mx::reshape(mx::astype(mx::multiply(mx::sin(mx::multiply(seq, Array(0.311F), stream), stream),
                                                          Array(6.0F), stream), mx::bfloat16, stream), {probe_rows, streams}, stream);
@@ -406,7 +407,7 @@ inline bool inject_scale_qualified() {
 
 inline bool up_mix_probe(int h, int rank, int group_size, int mode) {
     try {
-        const auto stream = mx::new_stream(mx::Device::gpu);
+        const auto stream = vf::new_stream(mx::Device::gpu);
         const auto sample = [&](const mx::Shape& shape, uint64_t seed, float scale) {
             return mx::astype(mx::random::normal(shape, mx::float32, 0.f, scale,
                                                 mx::random::key(seed), stream),
@@ -440,7 +441,7 @@ inline bool up_mix_qualified(int h, int mode) {
 
 inline bool up_mix_dense_probe(int h, int rank, int mode) {
     try {
-        const auto stream = mx::new_stream(mx::Device::gpu);
+        const auto stream = vf::new_stream(mx::Device::gpu);
         const auto sample = [&](const mx::Shape& shape, uint64_t seed, float scale) {
             return mx::astype(mx::random::normal(shape, mx::float32, 0.f, scale,
                                                 mx::random::key(seed), stream),

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stream_sync.hpp"
 #include "qwen35.hpp"
 
 #include <charconv>
@@ -61,14 +62,14 @@ public:
         if (fence_previous_) {
             // Queue this group before waiting on the previous one, so the GPU never
             // idles while the host encodes: two groups are in flight at most.
-            mx::async_eval(ready);
+            vf::async_eval(ready);
             fence();
             in_flight_ = std::move(ready);
             roots_.clear();
             submitted_ = 0;
             return true;
         }
-        mx::async_eval(std::move(ready));
+        vf::async_eval(std::move(ready));
         submitted_ = roots_.size();
         return true;
     }

@@ -9,6 +9,7 @@
 // a probe on synthetic experts checks each reachable plan pair on the running device at load,
 // and a request only takes a pair that passed, so it never probes or compiles a kernel.
 
+#include "stream_sync.hpp"
 #include "device_verdicts.hpp"
 #include "metal_kernel.hpp"
 #include "glm_prefill_moe.hpp"
@@ -183,7 +184,7 @@ inline bool qualify(const Pair& pair) {
         bool passed = false;
         ++usage.probes;
         try {
-            passed = probe(pair.gate, pair.down, pair.hidden, pair.inner, mx::new_stream(mx::default_device()),
+            passed = probe(pair.gate, pair.down, pair.hidden, pair.inner, vf::new_stream(mx::default_device()),
                            pair.group, pair.down_group, pair.gu_bits, pair.down_bits);
         } catch (const std::exception& error) {
             std::fprintf(stderr, "vesperforge: Flash prefill MoE seg probe failed: %s\n", error.what());

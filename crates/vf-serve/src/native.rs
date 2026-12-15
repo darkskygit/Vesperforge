@@ -2998,7 +2998,7 @@ impl Drop for TextLoadSlot {
     fn drop(&mut self) {
         if let Some(slot) = self.0.take() {
             let _ =
-                vesperforge::governor::WiredLimitArbiter::global().complete_unload_barrier(slot);
+                vesperforge::governor::WiredLimitArbiter::global().retire_slot(slot);
         }
     }
 }
@@ -3022,24 +3022,36 @@ impl ArbiterDevice {
 
 impl Drop for ArbiterDevice {
     fn drop(&mut self) {
-        self.inner.take();
-        {
-            let mut guard = self.loaded.write().unwrap();
-            if guard.0 == self.generation {
-                // The unloaded model's in-memory snapshots can never be read again.
-                if let Some(weights) = guard.1.as_ref().and_then(|meta| meta.snapshot_weights()) {
-                    vesperforge::context_store::memory::clear_weights_all(weights);
-                }
-                guard.1 = None;
+        if let Err(error) = self.unload() {
+            if let Some(slot) = self.slot.take() {
+                let _ = vesperforge::governor::WiredLimitArbiter::global().retire_slot(slot);
             }
-        }
-        if let Some(slot) = self.slot.take() {
-            let _ = vesperforge::governor::WiredLimitArbiter::global().complete_unload_barrier(slot);
+            eprintln!("vesperforge: text unload failed: {error}");
         }
     }
 }
 
 impl Device for ArbiterDevice {
+    fn unload(&mut self) -> std::result::Result<(), String> {
+        let arbiter = vesperforge::governor::WiredLimitArbiter::global();
+        if let Some(slot) = self.slot {
+            arbiter.sync_before_unload()?;
+            self.inner.take();
+            {
+                let mut guard = self.loaded.write().unwrap();
+                if guard.0 == self.generation {
+                    if let Some(weights) = guard.1.as_ref().and_then(|meta| meta.snapshot_weights()) {
+                        vesperforge::context_store::memory::clear_weights_all(weights);
+                    }
+                    guard.1 = None;
+                }
+            }
+            arbiter.complete_unload_barrier(slot)?;
+            self.slot = None;
+        }
+        Ok(())
+    }
+
     fn allows_mtp(&self, plan: vesperforge::precision::Plan) -> bool {
         self.inner().allows_mtp(plan)
     }
@@ -3909,8 +3921,7 @@ fn precision_tag(mode: PrecisionMode) -> u8 {
 }
 
 fn sample_mlx_active_bytes() -> u64 {
-    use vesperforge::governor::LimitBackend as _;
-    vesperforge::governor::MlxLimitBackend
+    vesperforge::governor::WiredLimitArbiter::global()
         .memory_counters()
         .map_or(0, |snap| snap.active_bytes)
 }
@@ -4002,7 +4013,7 @@ fn open_moss_resident_device(
         },
     )
     .map_err(|e| {
-        let _ = arbiter.complete_unload_barrier(slot);
+        let _ = arbiter.retire_slot(slot);
         eprintln!("MOSS model initialization failed: {e}");
         unavailable()
     })?;
@@ -4023,7 +4034,7 @@ fn open_moss_resident_device(
         .is_err()
     {
         drop(loaded);
-        let _ = arbiter.complete_unload_barrier(slot);
+        let _ = arbiter.retire_slot(slot);
         return Err(Fault::new("invalid_config", "MLX rejected an allocator limit"));
     }
     Ok(MossResidentDevice {
@@ -4063,7 +4074,7 @@ fn open_upscale_resident_device(
         upscale::Precision::Fp16
     };
     let upscaler = upscale::Upscaler::load(weights, kind, precision).map_err(|e| {
-        let _ = arbiter.complete_unload_barrier(slot);
+        let _ = arbiter.retire_slot(slot);
         Fault::new("device_unavailable", format!("Upscaler load failed: {e}"))
     })?;
     let after_active = sample_mlx_active_bytes();
@@ -4083,7 +4094,7 @@ fn open_upscale_resident_device(
         .is_err()
     {
         drop(upscaler);
-        let _ = arbiter.complete_unload_barrier(slot);
+        let _ = arbiter.retire_slot(slot);
         return Err(Fault::new("invalid_config", "MLX rejected an allocator limit"));
     }
     Ok(UpscaleResidentDevice {
@@ -4130,6 +4141,18 @@ impl MossResidentDevice {
 }
 
 impl ImageDevice for MossResidentDevice {
+    fn unload(&mut self) -> std::result::Result<(), String> {
+        let arbiter = vesperforge::governor::WiredLimitArbiter::global();
+        if let Some(slot) = self.slot {
+            arbiter.sync_before_unload()?;
+            self.cond_cache.clear();
+            self.model.take();
+            arbiter.complete_unload_barrier(slot)?;
+            self.slot = None;
+        }
+        Ok(())
+    }
+
     fn evict_l1(&mut self) -> u64 {
         let reclaimed = self.cond_cache.bytes_resident() as u64;
         self.cond_cache.clear();
@@ -4166,10 +4189,11 @@ impl ImageDevice for MossResidentDevice {
 
 impl Drop for MossResidentDevice {
     fn drop(&mut self) {
-        self.cond_cache.clear();
-        self.model.take();
-        if let Some(slot) = self.slot.take() {
-            let _ = vesperforge::governor::WiredLimitArbiter::global().complete_unload_barrier(slot);
+        if let Err(error) = self.unload() {
+            if let Some(slot) = self.slot.take() {
+                let _ = vesperforge::governor::WiredLimitArbiter::global().retire_slot(slot);
+            }
+            eprintln!("vesperforge: image unload failed: {error}");
         }
     }
 }
@@ -4194,6 +4218,17 @@ struct UpscaleResidentDevice {
 }
 
 impl ImageDevice for UpscaleResidentDevice {
+    fn unload(&mut self) -> std::result::Result<(), String> {
+        let arbiter = vesperforge::governor::WiredLimitArbiter::global();
+        if let Some(slot) = self.slot {
+            arbiter.sync_before_unload()?;
+            self.upscaler.take();
+            arbiter.complete_unload_barrier(slot)?;
+            self.slot = None;
+        }
+        Ok(())
+    }
+
     fn resident_memory(&self) -> Memory {
         Memory {
             wired: self.measured_wired,
@@ -4208,9 +4243,11 @@ impl ImageDevice for UpscaleResidentDevice {
 
 impl Drop for UpscaleResidentDevice {
     fn drop(&mut self) {
-        self.upscaler.take();
-        if let Some(slot) = self.slot.take() {
-            let _ = vesperforge::governor::WiredLimitArbiter::global().complete_unload_barrier(slot);
+        if let Err(error) = self.unload() {
+            if let Some(slot) = self.slot.take() {
+                let _ = vesperforge::governor::WiredLimitArbiter::global().retire_slot(slot);
+            }
+            eprintln!("vesperforge: image unload failed: {error}");
         }
     }
 }
@@ -4640,7 +4677,7 @@ fn start_moss_run_on_device(
             negative,
             MOSS_CFG)
         .map_err(|e| {
-            let _ = arbiter.complete_unload_barrier(slot);
+            let _ = arbiter.retire_slot(slot);
             Fault::new("device_unavailable", format!("MOSS conditioning failed: {e}"),
                     )
         })?;
@@ -4657,7 +4694,7 @@ fn start_moss_run_on_device(
             Ok(loaded) => loaded,
             Err(e) => {
                 drop(cond);
-                let _ = arbiter.complete_unload_barrier(slot);
+                let _ = arbiter.retire_slot(slot);
                 eprintln!("MOSS staged initialization failed: {e}");
                 return Err(unavailable());
             }
@@ -4679,7 +4716,7 @@ fn start_moss_run_on_device(
             Err(e) => {
                 drop(cond);
                 drop(model);
-                let _ = arbiter.complete_unload_barrier(slot);
+                let _ = arbiter.retire_slot(slot);
                 return Err(Fault::new(
                     "device_unavailable",
                     format!("MOSS run start failed: {e}"),
@@ -5477,7 +5514,7 @@ impl Drop for MossImageRun {
         self.run.take();
         self._staged_model.take();
         if let Some(slot) = self.staged_slot.take() {
-            let _ = vesperforge::governor::WiredLimitArbiter::global().complete_unload_barrier(slot);
+            let _ = vesperforge::governor::WiredLimitArbiter::global().retire_slot(slot);
         }
     }
 }
@@ -5541,7 +5578,7 @@ impl ImageRun for MossImageRun {
         };
         if let Some(slot) = self.staged_slot.take() {
             self._staged_model.take();
-            let _ = vesperforge::governor::WiredLimitArbiter::global().complete_unload_barrier(slot);
+            let _ = vesperforge::governor::WiredLimitArbiter::global().retire_slot(slot);
         }
         Ok(Some(stage_out))
     }
@@ -5550,7 +5587,7 @@ impl ImageRun for MossImageRun {
         self.run.take();
         self._staged_model.take();
         if let Some(slot) = self.staged_slot.take() {
-            let _ = vesperforge::governor::WiredLimitArbiter::global().complete_unload_barrier(slot);
+            let _ = vesperforge::governor::WiredLimitArbiter::global().retire_slot(slot);
         }
     }
 }

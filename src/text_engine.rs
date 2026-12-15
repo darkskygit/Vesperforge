@@ -280,6 +280,11 @@ pub struct Facts {
 /// The device side of a [`TextEngine`]: sessions in numbered slots. Every batched call
 /// reports one outcome per lane, in the order of its input.
 pub trait Device {
+    /// Drain and release model memory before acknowledging eviction.
+    fn unload(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
     fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError>;
     fn close(&mut self, slot: usize);
     /// Empty the slot of a lane that finished its prefill. Returns true when the device keeps
@@ -464,6 +469,10 @@ impl TextEngine {
             retired: false,
             retired_lanes: Vec::new(),
         }
+    }
+
+    pub fn unload(&mut self) -> Result<(), String> {
+        self.device.unload()
     }
 
     /// Open a lane in a free slot.

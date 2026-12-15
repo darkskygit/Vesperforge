@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stream_sync.hpp"
 #include "text_weights.hpp"
 
 #include <charconv>
@@ -76,7 +77,7 @@ public:
         // Submit the current group first so Metal overlaps it with the predecessor fence.
         counts.roots += ready_.size();
         ready_.push_back(hidden);
-        mx::async_eval(ready_);
+        vf::async_eval(ready_);
         const bool fenced = fence();
         in_flight_.swap(ready_);
         ++counts.submissions;

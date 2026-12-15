@@ -189,7 +189,7 @@ public:
         std::copy_n(req.latents_mean, 24, vae_cfg_.latents_mean.begin());
         std::copy_n(req.latents_std, 24, vae_cfg_.latents_std.begin());
         if (dump_) {
-            mx::set_default_device(mx::Device::gpu);
+            vf::set_default_device(mx::Device::gpu);
             std::vector<int32_t> ids_i32(token_ids_.size());
             for (size_t i = 0; i < token_ids_.size(); ++i) {
                 ids_i32[i] = static_cast<int32_t>(token_ids_[i]);
@@ -333,7 +333,7 @@ private:
     }
 
     void step_encode_text() {
-        mx::set_default_device(mx::Device::gpu);
+        vf::set_default_device(mx::Device::gpu);
         const auto t0 = Clock::now();
         {
             Weights enc_weights = load_qwen3vl_weights(text_encoder_path_.check(), enc_cfg_.num_layers);
@@ -352,7 +352,7 @@ private:
     }
 
     void step_prepare_dit() {
-        mx::set_default_device(mx::Device::gpu);
+        vf::set_default_device(mx::Device::gpu);
         const auto t0 = Clock::now();
         const int lat_h = static_cast<int>(height_ / 16);
         const int lat_w = static_cast<int>(width_ / 16);
@@ -401,7 +401,7 @@ private:
     }
 
     void step_denoise() {
-        mx::set_default_device(mx::Device::gpu);
+        vf::set_default_device(mx::Device::gpu);
         const auto t0 = Clock::now();
         const uint32_t k = step_index_;
         {
@@ -435,7 +435,7 @@ private:
     }
 
     void step_decode_vae() {
-        mx::set_default_device(mx::Device::gpu);
+        vf::set_default_device(mx::Device::gpu);
         const auto t0 = Clock::now();
         {
             Array rgb_hwc(0.0f);

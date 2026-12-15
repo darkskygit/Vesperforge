@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stream_sync.hpp"
 #include "metal_kernel.hpp"
 #include "glm_batch.hpp"
 #include "mlx/config.h"
@@ -237,7 +238,7 @@ inline bool fuse_kernel_available() {
         return passed;
     }
     try {
-        static const auto probe_stream = mx::new_stream(mx::Device::gpu);
+        const auto probe_stream = vf::new_stream(mx::Device::gpu);
         mx::StreamContext context(probe_stream);
         constexpr int rows = 16;
         auto keys = mx::random::split(mx::random::key(0x6d747066u), 4);
@@ -292,7 +293,7 @@ inline void evaluate(glm53::Cache& cache, std::vector<Array> roots = {}) {
 
 inline void async_evaluate(glm53::Cache& cache, std::vector<Array> roots = {}) {
     glm53::retain_cache(cache, roots, nullptr);
-    mx::async_eval(std::move(roots));
+    vf::async_eval(std::move(roots));
 }
 
 inline void sync(State& state) {
@@ -699,7 +700,7 @@ inline void observe_cohort(const Weights& w, std::span<const ObserveView> views)
         }
         if (!roots.empty()) {
             if (glm_kda_prefill::env_flag("VESPERFORGE_GLM_MTP_ASYNC_OBSERVE", true)) {
-                mx::async_eval(std::move(roots));
+                vf::async_eval(std::move(roots));
             } else {
                 mx::eval(std::move(roots));
             }

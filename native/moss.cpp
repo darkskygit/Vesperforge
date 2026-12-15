@@ -1,6 +1,6 @@
+#include "stream_sync.hpp"
 #include "moss.hpp"
 #include "moss_cache.hpp"
-#include "moss_cache_limit.hpp"
 #include "moss_dit.hpp"
 #include "moss_nax_proj.hpp"
 
@@ -110,7 +110,6 @@ struct NativeMossModelHandle {
 };
 
 struct NativeMossRunHandle {
-    std::unique_ptr<MossCacheLimit> cache_limit;
     MossRun run;
     Array noise;
     Array positive_encoded;
@@ -141,16 +140,6 @@ uint64_t host_memory_bytes() {
         return 0;
     }
     return memsize;
-}
-
-size_t moss_cache_limit(uint64_t memory, int latent_tokens) {
-    if (latent_tokens <= 4096) {
-        return 4 * gib;
-    }
-    if (memory >= 192 * gib) {
-        return 12 * gib;
-    }
-    return memory >= 64 * gib ? 8 * gib : 4 * gib;
 }
 
 std::vector<uint8_t> extract_rgb_u8(const Array& image, int& h, int& w) {
@@ -384,8 +373,7 @@ Receipt build_receipt(const MossRun& run, bool use_nax_f32_out, Precision reques
 void generate(const Request& r) {
     validate_sigma_schedule(r.sigmas, r.sigma_count);
     const int h = r.height / 16, width = r.width / 16;
-    mx::set_default_device(mx::Device::gpu);
-    const MossCacheLimit cache_limit(moss_cache_limit(host_memory_bytes(), h * width));
+    vf::set_default_device(mx::Device::gpu);
     using Clock = std::chrono::steady_clock;
     const auto steps = r.sigma_count - 1;
     const auto sampler = sampler_from_raw(static_cast<int32_t>(r.sampler));
@@ -584,7 +572,7 @@ extern "C" int vf_moss_model_create_empty(
     try {
         using namespace vf;
         using namespace vf::moss;
-        mx::set_default_device(mx::Device::gpu);
+        vf::set_default_device(mx::Device::gpu);
         const auto route = static_cast<DenoiseRoute>(route_raw);
         const auto precision = static_cast<Precision>(precision_raw);
         auto cfg = resolve_route_config(route, precision, experimental_d1c, fp32_edge_steps, 50);
@@ -811,7 +799,7 @@ extern "C" int vf_moss_encode_text(
     try {
         using namespace vf;
         using namespace vf::moss;
-        mx::set_default_device(mx::Device::gpu);
+        vf::set_default_device(mx::Device::gpu);
         Array pos(0.0f);
         std::optional<Array> neg;
         {
@@ -865,7 +853,7 @@ extern "C" int vf_moss_cond_synthetic(
     try {
         using namespace vf;
         using namespace vf::moss;
-        mx::set_default_device(mx::Device::gpu);
+        vf::set_default_device(mx::Device::gpu);
         auto pos = Array(pos_f32, {pos_rows, pos_cols}, mx::float32);
         mx::eval(pos);
         std::optional<Array> neg;
@@ -899,7 +887,7 @@ extern "C" int vf_moss_cond_synthetic_bf16(
     try {
         using namespace vf;
         using namespace vf::moss;
-        mx::set_default_device(mx::Device::gpu);
+        vf::set_default_device(mx::Device::gpu);
         auto pos = mx::astype(Array(pos_f32, {pos_rows, pos_cols}, mx::float32), mx::bfloat16);
         mx::eval(pos);
         std::optional<Array> neg;
@@ -953,12 +941,10 @@ extern "C" int vf_moss_run_create(
         const auto sampler = sampler_from_raw(sampler_raw);
         const int h = height / 16;
         const int w = width / 16;
-        auto cache_limit = std::make_unique<MossCacheLimit>(moss_cache_limit(host_memory_bytes(), h * w));
         auto noise = initial_noise(noise_path, seed, mh->model.config().latent_channels, h, w);
         std::vector<float> sigma_vec(sigmas, sigmas + sigma_count);
         const Array* neg_ptr = (guidance != 1.0f && ch->negative) ? &*ch->negative : nullptr;
         auto* rh = new NativeMossRunHandle{
-            std::move(cache_limit),
             MossRun(
                 mh->model,
                 ch->positive,

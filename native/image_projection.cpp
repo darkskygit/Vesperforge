@@ -1,3 +1,4 @@
+#include "stream_sync.hpp"
 #include "image_projection.hpp"
 #include "metal_kernel.hpp"
 
@@ -855,7 +856,7 @@ Array run_w8a8_simd(const Array& a_i8, const Array& x_scale_1d, const Array& b_i
 
 bool probe_w8a8_nax(mx::Device device) {
     try {
-        const auto stream = mx::new_stream(device);
+        const auto stream = vf::new_stream(device);
         struct StreamDrainGuard {
             mx::Stream stream;
             ~StreamDrainGuard() noexcept {
