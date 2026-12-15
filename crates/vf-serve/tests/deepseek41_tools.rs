@@ -1226,8 +1226,13 @@ fn four_deepseek_cones_require_their_wired_memory() {
 
     let stock = production_deepseek_lane_budget(false).memory(8192).unwrap();
     let cone = production_deepseek_lane_budget(true).memory(8192).unwrap();
-    assert_eq!(cone.wired - stock.wired, 151_283_392);
-    assert_eq!(cone.peak - stock.peak, 151_283_392);
+    let expected_cone_delta = match vesperforge::text::deepseek41_prefill_chunk() {
+        1024 => 151_283_392,
+        4096 => 277_161_664,
+        _ => 193_242_816,
+    };
+    assert_eq!(cone.wired - stock.wired, expected_cone_delta);
+    assert_eq!(cone.peak - stock.peak, expected_cone_delta);
     let mut caps = DualGateBudget {
         metal_cap_bytes: 4 * stock.wired + 1,
         policy_cap_bytes: 4 * cone.peak,

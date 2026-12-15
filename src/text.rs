@@ -181,7 +181,8 @@ pub(crate) fn cooperative_load() -> bool {
 pub(crate) const LOAD_TENSORS_PER_STEP: usize = 64;
 
 const PREFILL_CHUNK: usize = 256;
-const DEEPSEEK_PREFILL_CHUNK: usize = 1024;
+const DEEPSEEK_PREFILL_CHUNK_MIN: usize = 1024;
+const DEEPSEEK_PREFILL_CHUNK: usize = 2048;
 /// Version of the DeepSeek prefill that shapes snapshot state. Version 1 could store state of
 /// shared `exact` chunks under the canonical keys. Raise it when equal keys would mix state
 /// from different prefill arithmetic or chunk geometry.
@@ -190,8 +191,23 @@ const DEEPSEEK_PREFILL_VERSION: u8 = 4;
 const INKLING2_SNAPSHOT_VERSION: u8 = 5;
 const BAILING_SNAPSHOT_VERSION: u8 = 2;
 
+fn deepseek41_prefill_chunk_from_env(setting: Option<&OsStr>) -> usize {
+    match setting.and_then(OsStr::to_str) {
+        Some("1024") => 1024,
+        Some("2048") => 2048,
+        Some("4096") => 4096,
+        _ => DEEPSEEK_PREFILL_CHUNK,
+    }
+}
+
+/// Default DeepSeek-V4.1 production prefill chunk width (2048), overridable to 1024, 2048, or 4096
+/// via `VESPERFORGE_DSV41_PREFILL_CHUNK`.
+pub fn deepseek41_prefill_chunk() -> usize {
+    deepseek41_prefill_chunk_from_env(env::var_os("VESPERFORGE_DSV41_PREFILL_CHUNK").as_deref())
+}
+
 pub(crate) fn deepseek41_prefill_rows(config: &crate::deepseek41_loader::DeepSeek41Config) -> usize {
-    if config.num_hidden_layers == 4 { SNAPSHOT_BLOCK } else { DEEPSEEK_PREFILL_CHUNK }
+    if config.num_hidden_layers == 4 { SNAPSHOT_BLOCK } else { deepseek41_prefill_chunk() }
 }
 // An explicit bounded schedule (`512` / `1024`) narrows chunks after this prefix.
 const FLASH_WIDE_PREFILL_PREFIX: usize = 8 * 1024;
@@ -1419,7 +1435,10 @@ impl TextModel {
     ) -> Result<Vec<CohortPrefill>, TextError> {
         let plan = sessions.first().ok_or_else(|| TextError::other("empty prefill cohort".into()))?.plan;
         let (rounds, rows, max_segment) = match self.kind() {
-            ModelKind::DeepSeek41 => (1, 4096, DEEPSEEK_PREFILL_CHUNK),
+            ModelKind::DeepSeek41 => {
+                let chunk = self.deepseek_engram.as_ref().map_or_else(deepseek41_prefill_chunk, |e| e.prefill_rows);
+                (1, 4096.max(chunk.saturating_mul(sessions.len().min(4))), chunk)
+            }
             ModelKind::Inkling2 => (1, 4096, inkling2_prefill_chunk()),
             ModelKind::Ernie55 => (1, 1024, 1024),
             ModelKind::Bailing => {
@@ -5067,15 +5086,15 @@ fn longest_remaining_layout(
 /// Advances only the lanes with the maximum remaining canonical chunk count
 /// (measured to `tokens.len()`, never `stop`, so snapshot holds do not hide the
 /// final tail) while the prompt spread stays within `max(4096, min_rem / 2)`.
-/// Every lane keeps its canonical 1024-token (`SNAPSHOT_BLOCK`-aligned) chunk
-/// grid, nearby prompts finish on the same final cohort step with zero stagger,
-/// and bimodal mixes fall back to advancing every lane so short requests do not
-/// starve behind long prompts.
+/// Every lane keeps its canonical chunk (`SNAPSHOT_BLOCK`-aligned) grid, nearby
+/// prompts finish on the same final cohort step with zero stagger, and bimodal
+/// mixes fall back to advancing every lane so short requests do not starve behind
+/// long prompts.
 fn deepseek_cohort_layout(pending: &[&TextPrefill]) -> Vec<(usize, std::ops::Range<usize>)> {
     if pending.len() >= 2
         && pending
             .iter()
-            .all(|p| matches!(p.schedule, PrefillChunks::Full(width) if width >= DEEPSEEK_PREFILL_CHUNK))
+            .all(|p| matches!(p.schedule, PrefillChunks::Full(width) if width >= DEEPSEEK_PREFILL_CHUNK_MIN))
     {
         let mut min_rem = usize::MAX;
         let mut max_rem = 0usize;
@@ -5926,7 +5945,7 @@ impl TextSession<'_> {
 
         if self.model.kind == ModelKind::DeepSeek41
             && vision.is_empty()
-            && token_ids.len() > DEEPSEEK_PREFILL_CHUNK
+            && token_ids.len() > self.model.deepseek_engram.as_ref().map_or(deepseek41_prefill_chunk(), |e| e.prefill_rows)
         {
             self.start_text_prefill(token_ids.to_vec())?;
             loop {
@@ -9728,19 +9747,19 @@ mod tests {
         // Real 200K natural prompt lengths: 196, 197, 195, 195 canonical 1024-token chunks.
         let lens = [199_752usize, 200_879, 198_822, 199_484];
         let mut prompts: Vec<_> = lens.iter().map(|&len| TextPrefill {
-            schedule: PrefillChunks::Full(DEEPSEEK_PREFILL_CHUNK),
+            schedule: PrefillChunks::Full(1024),
             tokens: vec![0; len],
             positions: Vec::new(),
             cursor: 0,
             next_position: len as i32,
-            stop: Some((len / DEEPSEEK_PREFILL_CHUNK) * DEEPSEEK_PREFILL_CHUNK), vision_spans: Vec::new(), multimodal: false }).collect();
+            stop: Some((len / 1024) * 1024), vision_spans: Vec::new(), multimodal: false }).collect();
         let mut steps = Vec::new();
         while prompts.iter().any(|p| p.cursor < p.tokens.len()) {
             let pending: Vec<_> = prompts.iter().collect();
             let layout = deepseek_cohort_layout(&pending);
             for &(lane, ref range) in &layout {
                 // Every chunk starts on the canonical 1024-token (and SNAPSHOT_BLOCK) grid.
-                assert_eq!(range.start % DEEPSEEK_PREFILL_CHUNK, 0);
+                assert_eq!(range.start % 1024, 0);
                 prompts[lane].cursor = range.end;
                 if prompts[lane].stop == Some(range.end) {
                     prompts[lane].stop = None;
@@ -9756,6 +9775,35 @@ mod tests {
         let last = steps.last().unwrap();
         assert_eq!(last.iter().map(|(l, _)| *l).collect::<Vec<_>>(), [0, 1, 2, 3]);
         assert_eq!(last.iter().map(|(_, r)| r.len()).collect::<Vec<_>>(), [72, 175, 166, 828]);
+
+        // Default 2048-token chunk grid aligns the same 200K prompts in half the steps.
+        let mut wide: Vec<_> = lens.iter().map(|&len| TextPrefill {
+            schedule: PrefillChunks::Full(DEEPSEEK_PREFILL_CHUNK),
+            tokens: vec![0; len],
+            positions: Vec::new(),
+            cursor: 0,
+            next_position: len as i32,
+            stop: Some((len / DEEPSEEK_PREFILL_CHUNK) * DEEPSEEK_PREFILL_CHUNK),
+            vision_spans: Vec::new(),
+            multimodal: false,
+        }).collect();
+        let mut wide_steps = Vec::new();
+        while wide.iter().any(|p| p.cursor < p.tokens.len()) {
+            let pending: Vec<_> = wide.iter().collect();
+            let layout = deepseek_cohort_layout(&pending);
+            for &(lane, ref range) in &layout {
+                assert_eq!(range.start % DEEPSEEK_PREFILL_CHUNK, 0);
+                wide[lane].cursor = range.end;
+                if wide[lane].stop == Some(range.end) {
+                    wide[lane].stop = None;
+                }
+            }
+            wide_steps.push(layout);
+        }
+        assert_eq!(wide_steps.len(), 99);
+        assert_eq!(wide_steps[0].iter().map(|(l, _)| *l).collect::<Vec<_>>(), [1]);
+        assert!(wide_steps[1..98].iter().all(|s| s.len() == 4 && s.iter().all(|(_, r)| r.len() == DEEPSEEK_PREFILL_CHUNK)));
+        assert_eq!(wide_steps.last().unwrap().iter().map(|(l, _)| *l).collect::<Vec<_>>(), [0, 1, 2, 3]);
 
         // Bimodal mix (512 vs 200K): spread exceeds max(4096, min_rem/2), so the short
         // request advances immediately instead of starving behind the 200K prompt.
@@ -9777,9 +9825,9 @@ mod tests {
         ];
         let pending: Vec<_> = bimodal.iter().collect();
         let first = deepseek_cohort_layout(&pending);
-        assert_eq!(first, vec![(0, 0..512), (1, 0..1024)]);
+        assert_eq!(first, vec![(0, 0..512), (1, 0..DEEPSEEK_PREFILL_CHUNK)]);
 
-        // Small synthetic fixtures (`width < DEEPSEEK_PREFILL_CHUNK`) keep advancing every lane
+        // Small synthetic fixtures (`width < DEEPSEEK_PREFILL_CHUNK_MIN`) keep advancing every lane
         // on the first cohort call, matching `flash_cohort_tail_layout`'s `>= 1024` gate.
         let synthetic: Vec<_> = [257usize, 256, 255, 254]
             .iter()
@@ -14561,6 +14609,40 @@ mod tests {
         assert_ne!(
             layout_1024.session_cache_domain(weights, Plan::EXACT, true, false),
             layout_2048.session_cache_domain(weights, Plan::EXACT, true, false),
+        );
+    }
+
+    #[test]
+    fn deepseek41_prefill_chunk_defaults_to_2048_and_distinguishes_cache_domains() {
+        assert_eq!(deepseek41_prefill_chunk_from_env(None), 2048);
+        assert_eq!(deepseek41_prefill_chunk_from_env(Some(OsStr::new("1024"))), 1024);
+        assert_eq!(deepseek41_prefill_chunk_from_env(Some(OsStr::new("2048"))), 2048);
+        assert_eq!(deepseek41_prefill_chunk_from_env(Some(OsStr::new("4096"))), 4096);
+        assert_eq!(deepseek41_prefill_chunk_from_env(Some(OsStr::new("512"))), 2048);
+        assert_eq!(deepseek41_prefill_chunk_from_env(Some(OsStr::new(""))), 2048);
+        assert_eq!(deepseek41_prefill_chunk_from_env(Some(OsStr::new(" 1024"))), 2048);
+
+        let weights = [0x43_u8; 32];
+        let layout_1024 = TextLayout {
+            kind: ModelKind::DeepSeek41,
+            mtp: false,
+            schedule: PrefillChunks::Full(1024),
+            source_weights: Some(weights),
+            effective_weights: weights,
+        };
+        let layout_2048 = TextLayout { schedule: PrefillChunks::Full(2048), ..layout_1024 };
+        let layout_4096 = TextLayout { schedule: PrefillChunks::Full(4096), ..layout_1024 };
+        assert_ne!(
+            layout_1024.session_cache_domain(weights, Plan::EXACT, false, false),
+            layout_2048.session_cache_domain(weights, Plan::EXACT, false, false),
+        );
+        assert_ne!(
+            layout_2048.session_cache_domain(weights, Plan::EXACT, false, false),
+            layout_4096.session_cache_domain(weights, Plan::EXACT, false, false),
+        );
+        assert_ne!(
+            layout_1024.session_cache_domain(weights, Plan::EXACT, false, false),
+            layout_4096.session_cache_domain(weights, Plan::EXACT, false, false),
         );
     }
 

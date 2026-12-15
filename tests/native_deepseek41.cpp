@@ -4466,6 +4466,189 @@ void test_verify_readout() {
 
 }  // namespace
 
+void test_prefill_chunk_rows_scaling_and_ragged_cohort() {
+    std::printf("[prefill-chunk] Checking VESPERFORGE_DSV41_PREFILL_CHUNK, 2048/4096 0-ULP, cone wrap, and W=4 ragged cohorts...\n");
+    // 1. Verify production default (2048) and VESPERFORGE_DSV41_PREFILL_CHUNK overrides.
+    {
+        const char* prev_raw = std::getenv("VESPERFORGE_DSV41_PREFILL_CHUNK");
+        const std::optional<std::string> prev = prev_raw ? std::optional<std::string>(prev_raw) : std::nullopt;
+        const auto restore = [&]() {
+            if (prev) {
+                setenv("VESPERFORGE_DSV41_PREFILL_CHUNK", prev->c_str(), 1);
+            } else {
+                unsetenv("VESPERFORGE_DSV41_PREFILL_CHUNK");
+            }
+        };
+        try {
+            unsetenv("VESPERFORGE_DSV41_PREFILL_CHUNK");
+            require_true(Config::production_40().prefill_chunk_rows == 2048,
+                         "production default prefill_chunk_rows must be 2048");
+            require_true(Config::mini_4().prefill_chunk_rows == 256,
+                         "mini_4 prefill_chunk_rows must remain 256");
+            for (const auto& [val, expected] : std::array<std::pair<const char*, int>, 6>{{
+                     {"1024", 1024},
+                     {"2048", 2048},
+                     {"4096", 4096},
+                     {"512", 2048},
+                     {"", 2048},
+                     {" 1024", 2048},
+                 }}) {
+                setenv("VESPERFORGE_DSV41_PREFILL_CHUNK", val, 1);
+                require_true(Config::production_40().prefill_chunk_rows == expected,
+                             std::string("VESPERFORGE_DSV41_PREFILL_CHUNK=") + val + " mismatch");
+                require_true(Config::mini_4().prefill_chunk_rows == 256,
+                             std::string("mini_4 prefill_chunk_rows must remain 256 under override ") + val);
+            }
+            restore();
+        } catch (...) {
+            restore();
+            throw;
+        }
+    }
+
+    // 2. Verify 1024/2048/4096 prefill chunk parity at 0-ULP (with and without decoder cone)
+    //    plus W=4 ragged cohorts with >=2 non-final chunks, cone eviction/wrap, and next-step decode.
+    Config base = Config::mini_4();
+    base.max_position_embeddings = 16384;
+    base.engram_layers = {};
+    Model base_model = build_mini_model(base, 4103u);
+
+    auto make_tokens = [&](int len, int salt) {
+        std::vector<int32_t> toks(static_cast<size_t>(len));
+        for (int i = 0; i < len; ++i) {
+            toks[static_cast<size_t>(i)] = static_cast<int32_t>((i * 29 + salt * 73 + 11) % base.vocab_size);
+        }
+        return toks;
+    };
+
+    struct SingleOutcome {
+        Array prefill_logits;
+        Array decode_logits;
+    };
+    auto run_single = [&](const std::vector<int32_t>& prompt, int chunk_rows, bool use_cone,
+                          int32_t decode_tok, int cone_rows_override = 0) -> SingleOutcome {
+        Config cfg = base;
+        cfg.prefill_chunk_rows = chunk_rows;
+        if (cone_rows_override > 0) cfg.cone_rows = cone_rows_override;
+        Model model(cfg, vf::test::make_weights_variant(base_model.weights), base_model.prefix);
+        Session sess(cfg);
+        std::vector<Session*> ptrs{&sess};
+        std::vector<Array> out;
+        const int len = static_cast<int>(prompt.size());
+        for (int start = 0; start < len; start += chunk_rows) {
+            const int take = std::min(chunk_rows, len - start);
+            const bool is_last = (start + take == len);
+            std::vector<int32_t> slice(prompt.begin() + start, prompt.begin() + start + take);
+            forward_prefill_cohort(
+                model, ptrs,
+                {{.tokens = std::move(slice), .flush_cone = is_last, .emit_logits = is_last}},
+                nullptr, vf::precision::exact, use_cone, out);
+        }
+        mx::eval(out[0]);
+        Array dec_logits(0.0f);
+        forward_decode_batch(model, ptrs, {decode_tok}, nullptr, nullptr, vf::precision::exact, dec_logits);
+        mx::eval(dec_logits);
+        return {std::move(out[0]), std::move(dec_logits)};
+    };
+
+    const auto prompt_4096 = make_tokens(4096, 0);
+    const SingleOutcome ref_1024 = run_single(prompt_4096, 1024, false, 17);
+    for (int chunk_rows : {1024, 2048, 4096}) {
+        for (bool use_cone : {false, true}) {
+            const SingleOutcome got = run_single(prompt_4096, chunk_rows, use_cone, 17);
+            const std::string label = "single-lane 4096 chunk=" + std::to_string(chunk_rows) +
+                                      (use_cone ? " cone" : " nocone");
+            require_true(compare_exact_f32(ref_1024.prefill_logits, got.prefill_logits, label + " prefill").equal,
+                         label + " prefill must match 1024 at 0-ULP");
+            require_true(compare_exact_f32(ref_1024.decode_logits, got.decode_logits, label + " decode").equal,
+                         label + " decode must match 1024 at 0-ULP");
+        }
+    }
+
+    // 3. W=4 ragged cohort at 2048 and 4096 chunk widths: all 4 lanes run >=2 non-final chunks
+    //    before staggered tails, exercising cone ring wrap-around, eviction, replay, and next-step decode.
+    struct CohortCase {
+        int chunk_rows;
+        std::array<int, 4> lengths;
+    };
+    for (const auto& cc : std::array<CohortCase, 2>{{
+             {2048, {5200, 5000, 4900, 4800}},
+             {4096, {9600, 9400, 9200, 9000}},
+         }}) {
+        std::array<std::vector<int32_t>, 4> prompts{
+            make_tokens(cc.lengths[0], 1),
+            make_tokens(cc.lengths[1], 2),
+            make_tokens(cc.lengths[2], 3),
+            make_tokens(cc.lengths[3], 4),
+        };
+        const std::vector<int32_t> decode_toks{23, 41, 59, 83};
+        const int cone_rows = cc.chunk_rows + 620;
+        std::array<SingleOutcome, 4> refs{
+            run_single(prompts[0], cc.chunk_rows, false, decode_toks[0]),
+            run_single(prompts[1], cc.chunk_rows, false, decode_toks[1]),
+            run_single(prompts[2], cc.chunk_rows, false, decode_toks[2]),
+            run_single(prompts[3], cc.chunk_rows, false, decode_toks[3]),
+        };
+        for (bool use_cone : {false, true}) {
+            Config cfg = base;
+            cfg.prefill_chunk_rows = cc.chunk_rows;
+            if (use_cone) cfg.cone_rows = cone_rows;
+            Model model(cfg, vf::test::make_weights_variant(base_model.weights), base_model.prefix);
+            std::vector<Session> sessions;
+            sessions.reserve(4);
+            for (int i = 0; i < 4; ++i) sessions.emplace_back(cfg);
+            std::array<int, 4> cursors{0, 0, 0, 0};
+            std::array<Array, 4> cohort_logits{Array(0.0f), Array(0.0f), Array(0.0f), Array(0.0f)};
+            while (cursors[0] < cc.lengths[0] || cursors[1] < cc.lengths[1] ||
+                   cursors[2] < cc.lengths[2] || cursors[3] < cc.lengths[3]) {
+                std::vector<size_t> active;
+                std::vector<Session*> ptrs;
+                std::vector<PrefillSegment> segs;
+                for (size_t i = 0; i < 4; ++i) {
+                    if (cursors[i] >= cc.lengths[i]) continue;
+                    const int take = std::min(cc.chunk_rows, cc.lengths[i] - cursors[i]);
+                    const bool is_last = (cursors[i] + take == cc.lengths[i]);
+                    std::vector<int32_t> slice(prompts[i].begin() + cursors[i],
+                                               prompts[i].begin() + cursors[i] + take);
+                    active.push_back(i);
+                    ptrs.push_back(&sessions[i]);
+                    segs.push_back({.tokens = std::move(slice), .flush_cone = is_last, .emit_logits = is_last});
+                    cursors[i] += take;
+                }
+                std::vector<Array> out;
+                forward_prefill_cohort(model, ptrs, segs, nullptr, vf::precision::exact, use_cone, out);
+                for (size_t j = 0; j < active.size(); ++j) {
+                    if (segs[j].emit_logits) {
+                        mx::eval(out[j]);
+                        cohort_logits[active[j]] = std::move(out[j]);
+                    }
+                }
+            }
+            if (use_cone) {
+                for (size_t i = 0; i < 4; ++i) {
+                    require_true(sessions[i].cone.evicted_chunks > 0,
+                                 "W=4 ragged cohort must exercise cone chunk eviction");
+                }
+            }
+            std::vector<Session*> all_ptrs{&sessions[0], &sessions[1], &sessions[2], &sessions[3]};
+            Array cohort_dec(0.0f);
+            forward_decode_batch(model, all_ptrs, decode_toks, nullptr, nullptr, vf::precision::exact, cohort_dec);
+            mx::eval(cohort_dec);
+            for (size_t i = 0; i < 4; ++i) {
+                const std::string label = "ragged W=4 chunk=" + std::to_string(cc.chunk_rows) +
+                                          " lane=" + std::to_string(i) + (use_cone ? " cone" : " nocone");
+                require_true(compare_exact_f32(refs[i].prefill_logits, cohort_logits[i], label + " prefill").equal,
+                             label + " prefill must match single-lane at 0-ULP");
+                auto lane_dec = mx::slice(cohort_dec, {static_cast<int>(i), 0},
+                                          {static_cast<int>(i) + 1, cfg.vocab_size});
+                require_true(compare_exact_f32(refs[i].decode_logits, lane_dec, label + " decode").equal,
+                             label + " decode must match single-lane at 0-ULP");
+            }
+        }
+    }
+    std::printf("  [prefill-chunk] PASSED\n");
+}
+
 int main(int argc, char** argv) {
     try {
         mx::set_default_device(mx::Device::gpu);
@@ -4516,6 +4699,7 @@ int main(int argc, char** argv) {
         test_gate_e_dspark_contract_oracle();
         test_gate_f_production_gpu_and_quant();
         test_sparse_nax_prefill();
+        test_prefill_chunk_rows_scaling_and_ragged_cohort();
         const auto t1 = std::chrono::steady_clock::now();
         const double secs = std::chrono::duration<double>(t1 - t0).count();
         std::printf("ALL DEEPSEEK41 GATES PASSED (%.2fs)\n", secs);

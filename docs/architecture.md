@@ -121,8 +121,10 @@ precision plan also enables matrix routing in the drafter. The target
 verifies every proposed token with the exact decode path.
 
 DeepSeek-V4.1-Flash batches decode across up to four lanes and prefills in
-1,024-token chunks (`<= 4,096` ragged cohort rows) with phase-aware MLX buffer
-cache limits (`1.5 GiB` during prefill, dropping to `1.0 GiB` during decode).
+2,048-token chunks by default (`<= 8,192` ragged cohort rows, overridable with
+`VESPERFORGE_DSV41_PREFILL_CHUNK=1024|2048|4096` up to `<= 16,384` cohort rows)
+with phase-aware MLX buffer cache limits (`1.5 GiB` during prefill, dropping to
+`1.0 GiB` during decode).
 The wide single-lane interface and CLI start with a four-token copy draft
 limit. Accepting the full limit advances it to eight and then fifteen drafts.
 A rejection or a miss resets it to four. Verification includes the current

@@ -699,6 +699,15 @@ pub fn deepseek41_lane_memory(
 pub fn deepseek41_lane_memory_with_copy(
     config: &crate::deepseek41_loader::DeepSeek41Config, cone: bool, copy_history: bool,
 ) -> DeepSeek41LaneMemory {
+    deepseek41_lane_memory_with_chunk(config, cone, copy_history, None)
+}
+
+fn deepseek41_lane_memory_with_chunk(
+    config: &crate::deepseek41_loader::DeepSeek41Config,
+    cone: bool,
+    copy_history: bool,
+    prefill_chunk: Option<u64>,
+) -> DeepSeek41LaneMemory {
     let geometry = config.geometry().expect("supported DeepSeek checkpoint geometry");
     let hidden = u64::from(geometry.hidden_size);
     let q_heads = u64::from(geometry.q_heads);
@@ -718,7 +727,11 @@ pub fn deepseek41_lane_memory_with_copy(
         * u64::from(geometry.swa_row_bytes) * u64::from(geometry.num_layers);
     let pending_bytes = ratio2_owners * kv_heads * head * 2 * 4;
     let slab_row_bytes = u64::from(geometry.slab_row_bytes);
-    let prefill_rows = u64::from(geometry.prefill_chunk_rows);
+    let prefill_rows = if geometry.num_layers == 40 {
+        prefill_chunk.unwrap_or_else(|| crate::text::deepseek41_prefill_chunk() as u64)
+    } else {
+        u64::from(geometry.prefill_chunk_rows)
+    };
     let cone_bytes = if cone {
         (u64::from(geometry.cone_tail_rows) + prefill_rows) * hc * (hidden * 2 + 4)
     } else {
@@ -2063,17 +2076,35 @@ mod tests {
         let mini = deepseek41_lane_memory(&make_cfg(4), false);
         assert_eq!(mini.per_token, 105);
         assert_eq!(mini.forward_workspace_peak_bytes(1), 6_280);
-        let prod = deepseek41_lane_memory(&make_cfg(40), false);
+        let prod_cfg = make_cfg(40);
+        let prod = deepseek41_lane_memory_with_chunk(&prod_cfg, false, true, Some(2048));
         assert_eq!(prod.per_token, 890);
         assert_eq!(prod.forward_workspace_peak_bytes(1), 579_584);
         assert_eq!(prod.forward_workspace_peak_bytes(1024), 1024 * 579_584);
-        assert_eq!(prod.forward_workspace_peak_bytes(2048), 1024 * 579_584);
-        let cone = deepseek41_lane_memory(&make_cfg(40), true);
-        assert_eq!(cone.base - prod.base, 151_283_392);
+        assert_eq!(prod.forward_workspace_peak_bytes(2048), 2048 * 579_584);
+        assert_eq!(prod.forward_workspace_peak_bytes(4096), 2048 * 579_584);
+        let cone = deepseek41_lane_memory_with_chunk(&prod_cfg, true, true, Some(2048));
+        assert_eq!(cone.base - prod.base, 193_242_816);
         assert_eq!(deepseek41_lane_memory(&make_cfg(4), true).base - mini.base, 146_784);
         for tokens in [17, 512, 1024, 2048, 2541, 2668, 8192] {
-            assert_eq!(cone.forward_workspace_peak_bytes(tokens), tokens.min(1024) * 579_584);
+            assert_eq!(cone.forward_workspace_peak_bytes(tokens), tokens.min(2048) * 579_584);
             assert_eq!(cone.forward_workspace_peak_bytes(tokens), prod.forward_workspace_peak_bytes(tokens));
+        }
+        // Cover explicit 1024 / 2048 / 4096 chunk widths independent of host environment.
+        for (override_chunk, expected_chunk, expected_cone_bytes) in [
+            (Some(1024u64), 1024u64, 151_283_392u64),
+            (Some(2048), 2048, 193_242_816),
+            (Some(4096), 4096, 277_161_664),
+        ] {
+            let plain = deepseek41_lane_memory_with_chunk(&prod_cfg, false, true, override_chunk);
+            let with_cone = deepseek41_lane_memory_with_chunk(&prod_cfg, true, true, override_chunk);
+            assert_eq!(with_cone.base - plain.base, expected_cone_bytes);
+            for tokens in [512, 1024, 2048, 4096, 8192] {
+                assert_eq!(plain.forward_workspace_peak_bytes(tokens), tokens.min(expected_chunk) * 579_584);
+                assert_eq!(with_cone.forward_workspace_peak_bytes(tokens), tokens.min(expected_chunk) * 579_584);
+            }
+            // Four-lane critical admission delta scales linearly with cone + forward workspace.
+            assert_eq!(4 * (with_cone.base - plain.base), 4 * expected_cone_bytes);
         }
         assert_eq!(scaled_host_reserve(240 * GIB), HOST_RESERVE_BYTES);
         assert_eq!(scaled_host_reserve(64 * GIB), 8 * GIB);
