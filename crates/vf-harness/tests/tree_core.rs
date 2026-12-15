@@ -1404,6 +1404,10 @@ async fn branch_summary_emits_progress_without_deltas_and_exposes_started_ms() {
                         protocol: "responses".to_owned(),
                         model: "m1".to_owned(),
                         text: "Abandoned branch summary".to_owned(),
+                        usage: Usage {
+                            input: Some(91), output: Some(17), cache_read: Some(38),
+                            ..Usage::default()
+                        },
                         ..ModelTurn::default()
                     })
                 });
@@ -1469,6 +1473,8 @@ async fn branch_summary_emits_progress_without_deltas_and_exposes_started_ms() {
         .find(|n| n.kind == NodeKind::Assistant && n.body == "Answer 1")
         .unwrap()
         .id;
+    let before = snap.turn_summaries[0].clone();
+    let detail_before = kernel.turn_detail(&addr, before.turn_node_id, None).unwrap();
 
     let mut events = kernel.subscribe(&addr, Cursor::Live).unwrap();
     let entered_wait = summary_entered.notified();
@@ -1530,6 +1536,19 @@ async fn branch_summary_emits_progress_without_deltas_and_exposes_started_ms() {
         vec![RunProgressStage::Prefilling, RunProgressStage::Decoding]
     );
     assert!(saw_summary_node);
+    let after = kernel.snapshot(&addr).unwrap();
+    let summary = after.nodes.last().unwrap();
+    assert_eq!(summary.kind, NodeKind::Summary);
+    set_generation_duration(store.path(), summary.gen_id.unwrap());
+    assert_eq!(kernel.snapshot(&addr).unwrap().turn_summaries, [before]);
+    for tip in [None, Some(summary.id)] {
+        assert_eq!(kernel.turn_detail(&addr, detail_before.turn_node_id, tip).unwrap(), detail_before);
+    }
+}
+
+fn set_generation_duration(store: &std::path::Path, gen_id: i64) {
+    let conn = db::open(&store.join("harness.sqlite")).unwrap();
+    assert_eq!(conn.execute("UPDATE generation SET duration_ms = 1000 WHERE id = ?1", [gen_id]).unwrap(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1922,7 +1941,11 @@ async fn concurrent_results_commit_by_completion_and_replay_by_call() {
 async fn tree_keeps_a_handoff_checkpoint_separate_between_turns() {
     let store = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    let reply = |text: String| ModelTurn { text, ..ModelTurn::default() };
+    let reply = |text: String| ModelTurn {
+        text,
+        usage: Usage { input: Some(42), output: Some(7), cache_read: Some(16), ..Usage::default() },
+        ..ModelTurn::default()
+    };
     let note = vf_harness::kernel::handoff::SECTIONS
         .map(|title| format!("## {title}\nKeep the parser fix.\n"))
         .join("\n");
@@ -1945,7 +1968,10 @@ async fn tree_keeps_a_handoff_checkpoint_separate_between_turns() {
         }).await.unwrap();
         wait_run_done(&kernel, &addr, ack.run.unwrap()).await;
     }
-    let assistant = kernel.snapshot(&addr).unwrap().head.unwrap();
+    let before = kernel.snapshot(&addr).unwrap();
+    let assistant = before.head.unwrap();
+    let turn = before.turn_summaries[1].turn_node_id;
+    let detail_before = kernel.turn_detail(&addr, turn, None).unwrap();
     kernel.dispatch(KernelCommand::Compact {
         addr: addr.clone(), op: OpId("handoff".into()),
     }).await.unwrap();
@@ -1965,6 +1991,26 @@ async fn tree_keeps_a_handoff_checkpoint_separate_between_turns() {
     let rewind = kernel.tree_preview(&addr.session, None, assistant, TreeNavigatePlacement::After).unwrap();
     assert_eq!(rewind.effective_head_node_id, Some(assistant));
     assert_eq!((rewind.leaves_turns, rewind.leaves_has_reply), (0, false));
+    set_generation_duration(store.path(), checkpoint.gen_id.unwrap());
+    assert_eq!(kernel.snapshot(&addr).unwrap().turn_summaries, before.turn_summaries);
+    let detail = kernel.turn_detail(&addr, turn, None).unwrap();
+    assert_eq!(detail, detail_before);
+    let detail = kernel.turn_detail(&addr, turn, Some(checkpoint.id)).unwrap();
+    assert_eq!(detail, detail_before);
+    kernel.navigate_tree(&addr.session, None, TreeNavigateRequest {
+        target_node_id: turn,
+        mode: TreeNavigateMode::RewindInPlace,
+        placement: TreeNavigatePlacement::Before,
+        branch_name: None,
+        expected_rev: None,
+        restore_files: false,
+        summarize_abandoned: false,
+        summary_focus: None,
+    }).await.unwrap();
+    let detached = kernel.turn_detail(&addr, turn, None).unwrap();
+    assert_eq!(detached.branch_id, None);
+    assert_eq!(detached.summary, detail_before.summary);
+    assert_eq!(detached.steps, detail_before.steps);
 }
 
 #[tokio::test]
@@ -1980,14 +2026,20 @@ async fn tree_folds_a_handoff_followed_by_more_steps_into_the_turn() {
     }).unwrap();
     let addr = kernel.open(workspace.path().to_owned(), HostInjection::default()).await.unwrap();
     let conn = db::open(&store.path().join("harness.sqlite")).unwrap();
+    let gen_id: i64 = conn.query_row(
+        "INSERT INTO generation (session_id, registry_rev, provider, protocol, model, tokens_in, tokens_out, cache_read, duration_ms)
+         VALUES ((SELECT id FROM session WHERE uid = ?1), 0, 'local', 'responses', 'm1', 42, 7, 16, 1000)
+         RETURNING id",
+        [&addr.session], |row| row.get(0),
+    ).unwrap();
     // Seed the durable chain an in-run handoff leaves, including metadata before the reply.
     let mut parent = None;
     for kind in ["user", "compaction", "config", "assistant"] {
         parent = Some(conn.query_row(
-            "INSERT INTO node (session_id, parent_id, kind, body, created_ms)
-             VALUES ((SELECT id FROM session WHERE uid = ?1), ?2, ?3, 'fixture', 1)
+            "INSERT INTO node (session_id, parent_id, kind, gen_id, body, created_ms)
+             VALUES ((SELECT id FROM session WHERE uid = ?1), ?2, ?3, ?4, 'fixture', 1)
              RETURNING id",
-            rusqlite::params![addr.session, parent, kind], |row| row.get::<_, i64>(0),
+            rusqlite::params![addr.session, parent, kind, (kind == "compaction").then_some(gen_id)], |row| row.get::<_, i64>(0),
         ).unwrap());
     }
     conn.execute("UPDATE branch SET head_node_id = ?1", [parent]).unwrap();
@@ -1996,4 +2048,11 @@ async fn tree_folds_a_handoff_followed_by_more_steps_into_the_turn() {
     assert!(tree.nodes[0].has_compaction);
     assert_eq!(Some(tree.nodes[0].tip_node_id), parent);
     assert_eq!(serde_json::to_value(&tree.nodes[0]).unwrap()["kind"], "user");
+    let snap = kernel.snapshot(&addr).unwrap();
+    let receipt = &snap.turn_summaries[0];
+    assert_eq!(Some(receipt.tip_node_id), parent);
+    assert_eq!((receipt.duration_ms, receipt.uncached_in, receipt.tokens_out, receipt.cache_read), (1000, 42, 7, 16));
+    let detail = kernel.turn_detail(&addr, receipt.turn_node_id, None).unwrap();
+    assert_eq!(detail.summary, *receipt);
+    assert_eq!(detail.steps.last().unwrap().text_node_id, parent);
 }

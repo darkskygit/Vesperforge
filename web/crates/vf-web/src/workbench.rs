@@ -1349,16 +1349,6 @@ pub fn render_workbench_frame(
 
     let geom = app.theme.geometry();
     let prompt_tm = TypeRole::Prompt.metrics();
-    let demo_has_pulse = {
-        #[cfg(feature = "visual-fixture")]
-        {
-            app.demo.active && app.demo.pulse.is_some()
-        }
-        #[cfg(not(feature = "visual-fixture"))]
-        {
-            false
-        }
-    };
     let placeholder = if app.team.as_ref().is_some_and(|team| team.snapshot.archived) {
         String::new()
     } else if app.team.as_ref().is_some_and(|team| team.reply_to.is_some()) {
@@ -1367,14 +1357,6 @@ pub fn render_workbench_frame(
         "Direct the team".to_owned()
     } else if app.launchpad_team.is_some() {
         "Brief the team".to_owned()
-    } else if demo_has_pulse
-        || app
-            .state
-            .active_branch_id()
-            .and_then(|b| app.state.active_runs.get(b))
-            .is_some_and(|r| r.phase == RunPhase::Running)
-    {
-        "Steer or queue".to_owned()
     } else {
         let p = composer_placeholder(&app.state, &branch_id);
         if p.is_empty() {

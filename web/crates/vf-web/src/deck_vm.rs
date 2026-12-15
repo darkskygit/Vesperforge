@@ -82,12 +82,6 @@ pub(crate) fn build_deck_vm(
         Some(preset) => preset.label().to_owned(),
         None => crate::state::permission_label(permission_mode.unwrap_or(crate::state::PermissionMode::Ask)).to_owned(),
     };
-    let in_plan = !is_team
-        && app
-            .state
-            .permissions
-            .as_ref()
-            .is_some_and(|p| p.mode == crate::state::PermissionMode::Plan);
     let ask_allows_custom = app
         .state
         .active_question()
@@ -105,12 +99,8 @@ pub(crate) fn build_deck_vm(
         "Answer".to_owned()
     } else if app.plan_revising {
         "Revise the plan".to_owned()
-    } else if running {
-        "Steer or queue".to_owned()
-    } else if in_plan {
-        "Plan, or type / for commands".to_owned()
     } else {
-        "Ask, or type / for commands".to_owned()
+        crate::composer::composer_placeholder(&app.state, app.state.active_branch_id().unwrap_or("main")).to_owned()
     };
 
     let show_model_controls = !app.state.model_catalog_unavailable();

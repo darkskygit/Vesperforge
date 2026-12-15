@@ -193,6 +193,7 @@ impl WasmClient {
 
     pub fn set_connection_error(&mut self, message: &str) {
         self.app.fail_turn_detail_request();
+        if let Some(request) = &self.app.tree_nav.writing { self.app.discard_tree_request(request.generation); }
         self.app.close_tree();
         self.app.state.connection = crate::state::ConnectionStatus::LoadError {
             message: message.to_owned(),

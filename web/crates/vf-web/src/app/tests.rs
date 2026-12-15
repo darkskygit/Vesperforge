@@ -8598,6 +8598,79 @@ fn a_hand_off_summary_stands_between_turns() {
 }
 
 #[test]
+fn turn_detail_keeps_in_run_compaction_and_stops_at_standalone_summaries() {
+    use crate::bridge::turn_detail::turn_nodes;
+    for kind in ["compaction", "summary"] {
+        let app = summary_session(5, json!([
+            {"id": 1, "session_uid": "sum", "kind": "user", "body": "ask", "created_ms": 1},
+            {"id": 2, "session_uid": "sum", "parent_id": 1, "kind": "compaction", "body": "in-run handoff", "created_ms": 2},
+            {"id": 3, "session_uid": "sum", "parent_id": 2, "kind": "user", "body": "lean toward tests", "created_ms": 3, "meta": {"steered": true}},
+            {"id": 4, "session_uid": "sum", "parent_id": 3, "kind": "assistant", "body": "answer", "created_ms": 4},
+            {"id": 5, "session_uid": "sum", "parent_id": 4, "kind": kind, "body": "standalone summary", "created_ms": 5}
+        ]), json!(null), json!([]));
+        assert_eq!(turn_nodes(&app.state, 1).iter().map(|n| n.id).collect::<Vec<_>>(), [1, 2, 3, 4], "{kind}");
+    }
+}
+
+#[test]
+fn a_branch_summary_run_has_the_right_first_frame_before_navigation_replies() {
+    use crate::bridge::tree::Completion;
+    use crate::pulse::PulseState;
+    use vf_harness_proto::events::ServerEvent;
+    use vf_harness_proto::tree::TreeNavigatePlacement;
+
+    let nodes = json!([
+        {"id": 1, "session_uid": "sum", "kind": "user", "body": "ask", "created_ms": 1},
+        {"id": 2, "session_uid": "sum", "parent_id": 1, "kind": "assistant", "body": "answer", "created_ms": 2},
+        {"id": 3, "session_uid": "sum", "parent_id": 2, "kind": "user", "body": "follow up", "created_ms": 3},
+        {"id": 4, "session_uid": "sum", "parent_id": 3, "kind": "assistant", "body": "another answer", "created_ms": 4}
+    ]);
+    let snapshot = |head, nodes| serde_json::from_value(json!({
+        "addr": {"session": "sum", "branch": "main"}, "head": head, "rev": 2,
+        "branches": [{"session_uid": "sum", "id": "main", "name": "main", "head_node_id": head, "rev": 2, "updated_ms": 0}],
+        "nodes": nodes
+    })).unwrap();
+    let running = |id, seq| ServerEventEnvelope { seq, event: ServerEvent::RunState {
+        session_uid: "sum".to_owned(), branch_id: "main".to_owned(), run_id: id, epoch: id as u64,
+        phase: RunPhase::Running, resume_turn_key: None,
+    }};
+    for settlement in ["sse", "failed", "discarded", "closed", "closed_then_failed", "address", "snapshot"] {
+        let mut app = summary_session(4, nodes.clone(), json!(null), json!([]));
+        app.open_tree(None, false, &mut Vec::new());
+        let mut intents = Vec::new();
+        app.navigate_tree(2, TreeNavigatePlacement::After, false, false, true, Completion::Move, &mut intents);
+        let [ClientIntent::SessionTree { request }] = intents.as_slice() else { panic!("expected navigation") };
+        if matches!(settlement, "closed" | "closed_then_failed") {
+            assert!(app.tree_key("Escape", false, false, &mut Vec::new()));
+            assert!(app.tree_nav.open.is_none());
+        }
+        match settlement {
+            "failed" | "closed_then_failed" => assert!(!app.finish_tree_request(request.generation, false, "")),
+            "discarded" => assert!(app.discard_tree_request(request.generation)),
+            "address" => app.begin_address_load(),
+            "snapshot" => app.load_path_snapshot(snapshot(4, nodes.clone())),
+            _ => {}
+        }
+        app.ingest_server_event(running(8, 5));
+        let pulse = pulse_of(&app);
+        if matches!(settlement, "sse" | "closed") {
+            assert_eq!(pulse, PulseState::Summarizing { elapsed_s: 0.1 });
+            assert!(crate::bridge::build_stream_turns(&app.state, 0).iter().all(|turn| !turn.is_live));
+            app.right_stage = crate::inspector::RightStageMode::TurnDetail { turn: 3 };
+            assert_eq!(app.turn_detail_target(), Some((3, false)));
+            let deck = crate::deck_vm::build_deck_vm(&app, pulse, String::new(), false, false, false);
+            assert_eq!(deck.placeholder, "Ask, or type / for commands");
+            assert_eq!(app.render_frame(1440.0, 900.0, 1.0).composer_placeholder, deck.placeholder);
+            app.ingest_server_event(running(9, 6));
+            assert!(matches!(pulse_of(&app), PulseState::Prefilling { .. }), "the hint is consumed by the summary run");
+        } else {
+            assert!(matches!(pulse, PulseState::Prefilling { .. }), "{settlement}: {pulse:?}");
+        }
+        assert_eq!(app.state.pending_summary_branch, None);
+    }
+}
+
+#[test]
 fn a_branch_summary_run_counts_from_its_start_and_enter_only_queues() {
     use crate::pulse::PulseState;
     let mut app = summary_session(2, json!([

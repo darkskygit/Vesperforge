@@ -121,12 +121,13 @@ pub(crate) fn is_turn_start(node: &Node) -> bool {
 }
 
 pub(crate) fn turn_nodes(state: &ClientState, turn: i64) -> Vec<&Node> {
-    state
-        .active_branch_path()
-        .into_iter()
-        .skip_while(|node| node.id != turn)
-        .enumerate()
-        .take_while(|(idx, node)| *idx == 0 || !is_turn_start(node))
+    let nodes = state.active_branch_path();
+    let starts_turn = |n: &Node| is_turn_start(n) || n.kind == NodeKind::Summary;
+    nodes.iter().copied().enumerate()
+        .skip_while(|(_, node)| node.id != turn)
+        .take_while(|(idx, node)| node.id == turn || !starts_turn(node) && (node.kind != NodeKind::Compaction
+            || nodes[idx + 1..].iter().take_while(|n| !starts_turn(n) && n.kind != NodeKind::Compaction)
+                .any(|n| matches!(n.kind, NodeKind::Reasoning | NodeKind::ToolCall | NodeKind::ToolResult | NodeKind::SkippedToolResult | NodeKind::Assistant))))
         .map(|(_, node)| node)
         .collect()
 }
@@ -235,7 +236,7 @@ impl VfWebApp {
             return None;
         }
         let RightStageMode::TurnDetail { turn } = self.right_stage else { return None };
-        let live = self.run_busy() && self.state.active_branch_path().iter().rev().find(|n| is_turn_start(n)).is_some_and(|n| n.id == turn);
+        let live = self.run_busy() && !self.state.run_is_summary(self.state.active_branch_id()?) && self.state.active_branch_path().iter().rev().find(|n| is_turn_start(n)).is_some_and(|n| n.id == turn);
         Some((turn, live))
     }
 

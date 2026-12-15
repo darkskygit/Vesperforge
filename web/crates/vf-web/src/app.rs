@@ -2812,6 +2812,7 @@ impl VfWebApp {
     pub fn begin_address_load(&mut self) {
         self.last_escape_ms = None;
         self.close_turn_detail();
+        if let Some(request) = &self.tree_nav.writing { self.discard_tree_request(request.generation); }
         self.close_tree();
         self.tree_nav.cache = None;
         self.tree_nav.undo = None;

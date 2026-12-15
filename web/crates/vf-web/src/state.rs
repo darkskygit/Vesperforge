@@ -1755,6 +1755,7 @@ pub struct ClientState {
     pub wait_for: Option<(i64, Vec<WaitFor>)>,
     /// Turn keys of runs this client started, from the prompt acknowledgement.
     pub run_turn_keys: BTreeMap<i64, String>,
+    pub pending_summary_branch: Option<String>,
     pub plugin_docs: BTreeMap<(String, String, Option<String>, Option<String>), Value>,
     pub plugin_views: BTreeMap<String, Vec<RegisteredViewSpec>>,
     pub local_states: BTreeMap<String, Value>,
@@ -1893,6 +1894,7 @@ impl ClientState {
             active_runs: BTreeMap::new(),
             wait_for: None,
             run_turn_keys: BTreeMap::new(),
+            pending_summary_branch: None,
             plugin_docs: BTreeMap::new(),
             plugin_views: BTreeMap::new(),
             local_states: BTreeMap::new(),
@@ -2109,6 +2111,7 @@ impl ClientState {
 
     /// Loads a full session snapshot (resets tree & branch views cleanly).
     pub fn load_snapshot(&mut self, snap: SessionSnapshot) {
+        self.pending_summary_branch = None;
         let switching_session = self
             .session
             .as_ref()
@@ -2718,6 +2721,7 @@ impl ClientState {
                 if terminal {
                     self.mark_run_terminal(run_id);
                 }
+                let pending_summary = phase == RunPhase::Running && self.pending_summary_branch.as_deref() == Some(&branch_id);
                 let mut cleared_wait = false;
                 if let Some(active) = self.ensure_run_epoch(&branch_id, run_id, epoch) {
                     active.phase = phase;
@@ -2732,6 +2736,10 @@ impl ClientState {
                         active.streaming_reasoning.clear();
                     } else if matches!(phase, RunPhase::Aborted | RunPhase::Interrupted) {
                         active.streaming_reasoning.clear();
+                    }
+                    if pending_summary && active.turn_key.is_none() {
+                        active.turn_key = Some(BRANCH_SUMMARY_TURN_KEY.to_owned());
+                        self.pending_summary_branch = None;
                     }
                 }
                 if cleared_wait && self.wait_for.as_ref().is_some_and(|(id, _)| *id == run_id) {

@@ -772,6 +772,17 @@ pub(crate) fn is_turn_start(kind: NodeKind, meta: Option<&Value>) -> bool {
         && !meta.is_some_and(|m| m["steered"] == true || m.get("job_wake").is_some())
 }
 
+fn is_turn_boundary(chain: &[Node], idx: usize) -> bool {
+    let starts_turn = |n: &Node| is_turn_start(n.kind, n.meta.as_ref()) || n.kind == NodeKind::Summary;
+    starts_turn(&chain[idx]) || chain[idx].kind == NodeKind::Compaction && !chain[idx + 1..].iter()
+        .take_while(|n| !starts_turn(n) && n.kind != NodeKind::Compaction)
+        .any(|n| matches!(n.kind, NodeKind::Reasoning | NodeKind::ToolCall | NodeKind::ToolResult | NodeKind::SkippedToolResult | NodeKind::Assistant))
+}
+
+fn turn_end(chain: &[Node], start: usize) -> usize {
+    (start + 1..chain.len()).find(|&idx| is_turn_boundary(chain, idx)).unwrap_or(chain.len())
+}
+
 /// Truncates inline `ToolResult` bodies over 4 KiB in a path snapshot while recording full byte
 /// counts so clients can fetch full output on demand via the turn detail route.
 pub(crate) fn truncate_snapshot_tool_results(nodes: &mut [Node]) {
@@ -1053,6 +1064,7 @@ pub(crate) fn turn_summaries(
         let end = turn_starts
             .get(pos + 1)
             .map_or(path.len(), |(next, _)| *next);
+        let end = turn_end(&path[..end], *start);
         let turn_node_id = path[*start].id;
         let mut summary = summarize_turn_slice(
             turn_node_id,
@@ -1917,10 +1929,7 @@ fn load_turn_slice(
                     addr.session
                 ))
             })?;
-        let end_idx = chain[start_idx + 1..]
-            .iter()
-            .position(|n| is_turn_start(n.kind, n.meta.as_ref()))
-            .map_or(chain.len(), |offset| start_idx + 1 + offset);
+        let end_idx = turn_end(&chain, start_idx);
         let effort = chain[..=start_idx].iter().rev().find_map(config_effort);
         let resolved_branch = if head == Some(tip) {
             Some(addr.branch.clone())
@@ -1938,10 +1947,7 @@ fn load_turn_slice(
         .iter()
         .position(|n| n.id == turn_node_id && is_turn_start(n.kind, n.meta.as_ref()))
     {
-        let end_idx = branch_nodes[start_idx + 1..]
-            .iter()
-            .position(|n| is_turn_start(n.kind, n.meta.as_ref()))
-            .map_or(branch_nodes.len(), |offset| start_idx + 1 + offset);
+        let end_idx = turn_end(&branch_nodes, start_idx);
         let effort = branch_nodes[..=start_idx]
             .iter()
             .rev()
@@ -1982,6 +1988,7 @@ fn load_turn_slice(
             node_from_row(row, &addr.session)
         })?
         .collect::<rusqlite::Result<Vec<Node>>>()?;
+    nodes.truncate(turn_end(&nodes, 0));
     for n in &mut nodes {
         attach_blobs(conn, n)?;
     }

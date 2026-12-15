@@ -43,7 +43,7 @@ impl VfWebApp {
         self.tree_nav.open = None;
         self.tree_nav.loading = None;
         self.tree_nav.previewing = None;
-        self.tree_nav.writing = None;
+        self.tree_nav.writing.take_if(|r| !matches!(&r.kind, RequestKind::Navigate { navigation, .. } if navigation.summarize_abandoned));
     }
 
     pub(crate) fn open_tree(&mut self, selected: Option<i64>, direct: bool, intents: &mut Vec<ClientIntent>) {
@@ -68,6 +68,8 @@ impl VfWebApp {
         let Some(branch) = self.state.active_branch() else { return };
         self.tree_nav.generation = self.tree_nav.generation.wrapping_add(1);
         let request = Request { generation: self.tree_nav.generation, session: session.uid.clone(), branch: branch.id.clone(), revision: branch.rev, kind };
+        if let RequestKind::Navigate { navigation, .. } = &request.kind
+            && navigation.summarize_abandoned && navigation.mode == TreeNavigateMode::RewindInPlace { self.state.pending_summary_branch = Some(request.branch.clone()); }
         let slot = match request.kind {
             RequestKind::Load => &mut self.tree_nav.loading,
             RequestKind::Preview { .. } => &mut self.tree_nav.previewing,
@@ -354,13 +356,14 @@ impl VfWebApp {
         self.tree_request(RequestKind::Navigate { navigation, previous: branch.head_node_id, completion }, intents);
     }
 
-    #[cfg(any(test, target_arch = "wasm32"))]
     fn take_tree_request(&mut self, generation: u32) -> Option<Request> {
         [&mut self.tree_nav.loading, &mut self.tree_nav.previewing, &mut self.tree_nav.writing]
             .into_iter().find_map(|slot| slot.take_if(|r| r.generation == generation))
+            .inspect(|request| {
+                if matches!(request.kind, RequestKind::Navigate { .. }) { self.state.pending_summary_branch = None; }
+            })
     }
 
-    #[cfg(any(test, target_arch = "wasm32"))]
     pub(crate) fn discard_tree_request(&mut self, generation: u32) -> bool {
         self.take_tree_request(generation).is_some()
     }
