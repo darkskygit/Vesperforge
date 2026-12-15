@@ -177,7 +177,7 @@ void test_single_lane_table() {
                     const Array topk = has_global ? make_topk(count, pool_rows, pos / 3)
                                                   : mx::full({1, 1}, -1, mx::int32);
                     for (int live_swa : {0, 1, 63, 64, 65, g.window}) {
-                        const int valid_start = pos + 1 - live_swa;
+                        const int valid_start = std::max(0, pos + 1 - live_swa);
                         const auto lane = make_lane(d, topk, pos, valid_start, has_global, g);
                         const auto label = "head_dim=" + std::to_string(g.head_dim) + " ratio=" +
                                            std::to_string(ratio) + " pos=" + std::to_string(pos) + " topk=" +
@@ -243,7 +243,55 @@ void test_ragged_lanes() {
                                     "ragged W=" + std::to_string(width) + " lane " + std::to_string(i));
             }
         }
-        // More lanes than one dispatch takes.
+        // Cohort-style 16 rows across 4 sessions sharing swa_src and global_main (single dispatch).
+        {
+            std::vector<LaneData> sess_data;
+            std::vector<SparseAttnLane> cohort_lanes;
+            for (int s = 0; s < 4; ++s) {
+                sess_data.push_back(make_lane_data(g, 80, 4550u + static_cast<uint32_t>(s) * 13u));
+            }
+            for (int s = 0; s < 4; ++s) {
+                for (int r = 0; r < 4; ++r) {
+                    const int pos = 120 + s * 37 + r;
+                    const auto q_r = synth_array({1, g.num_heads, g.head_dim}, mx::bfloat16,
+                                                 4580u + static_cast<uint32_t>(s * 4 + r), 0.4f);
+                    mx::eval(q_r);
+                    auto lane = make_lane(sess_data[static_cast<size_t>(s)], make_topk(16 + r * 20, 80, s * 7 + r),
+                                          pos, 0, true, g);
+                    lane.q = q_r;
+                    cohort_lanes.push_back(std::move(lane));
+                }
+            }
+            const auto out = sparse_attn_split_gpu(cohort_lanes, sink, g.swa_gs, g.global_gs);
+            require_true(out.shape(0) == 16, "cohort split output must have 16 rows");
+            for (int i = 0; i < 16; ++i) {
+                require_lane_parity(cohort_lanes[static_cast<size_t>(i)],
+                                    mx::slice(out, {i, 0, 0}, {i + 1, g.num_heads, g.head_dim}), sink, g,
+                                    "cohort W=16 (4x4) lane " + std::to_string(i));
+            }
+        }
+        // 14 distinct lanes (<= kSparseSplitMaxLanes=16, but 28 unique KV buffers > 26):
+        // triggers buffer-budget chunking while staying under the lane ceiling.
+        {
+            constexpr int distinct_w = 14;
+            std::vector<LaneData> distinct_data;
+            std::vector<SparseAttnLane> distinct_lanes;
+            for (int i = 0; i < distinct_w; ++i) {
+                distinct_data.push_back(make_lane_data(g, 48, 4590u + static_cast<uint32_t>(i)));
+            }
+            for (int i = 0; i < distinct_w; ++i) {
+                distinct_lanes.push_back(make_lane(distinct_data[static_cast<size_t>(i)],
+                                                   make_topk(8 + i * 5, 48, i), 110 + i, 0, true, g));
+            }
+            const auto out = sparse_attn_split_gpu(distinct_lanes, sink, g.swa_gs, g.global_gs);
+            require_true(out.shape(0) == distinct_w, "buffer-chunked split output must have 14 rows");
+            for (int i = 0; i < distinct_w; ++i) {
+                require_lane_parity(distinct_lanes[static_cast<size_t>(i)],
+                                    mx::slice(out, {i, 0, 0}, {i + 1, g.num_heads, g.head_dim}), sink, g,
+                                    "buffer-chunked W=14 lane " + std::to_string(i));
+            }
+        }
+        // More distinct KV buffers / lanes than one dispatch takes.
         std::vector<LaneData> data;
         std::vector<SparseAttnLane> lanes;
         const int width = kSparseSplitMaxLanes + 3;

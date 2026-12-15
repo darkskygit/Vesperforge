@@ -483,6 +483,28 @@ void test_mxfp8_shapes_parity() {
         }
         require_zero_diff(compare_bf16(ref, got_off), "mxfp8_env_off_fallback");
 
+        // Verify non-divisible tail N on both SG=4 (N=519) and SG=8 (N=2049) for W=7 and W=16.
+        for (int n_tail : {519, 2049}) {
+            auto qt = mx::quantize(make_rand_bf16({n_tail, tail_k}, 7910u + static_cast<uint64_t>(n_tail)),
+                                   32, 8, "mxfp8");
+            auto wt = mx::contiguous(qt[0]);
+            auto sct = mx::contiguous(qt[1]);
+            mx::eval(wt, sct);
+            for (int width : {7, 16}) {
+                auto xt = make_distinct_lanes_bf16(width, tail_k, 7920u + static_cast<uint64_t>(n_tail + width));
+                mx::eval(xt);
+                auto ref_t = mx::squeeze(mx::quantized_matmul(
+                    mx::expand_dims(xt, 1), mx::expand_dims(wt, 0), mx::expand_dims(sct, 0),
+                    std::nullopt, true, 32, 8, "mxfp8"), 1);
+                auto got_t = vf::dsv41::mxfp8_gemv::project(xt, wt, sct, vf::Quant{32, 8}, vf::QuantMode::mxfp8);
+                if (!got_t) {
+                    throw std::runtime_error("mxfp8_gemv declined tail-N SG=4/8 shape");
+                }
+                require_zero_diff(compare_bf16(ref_t, *got_t),
+                                  "mxfp8_tail_n" + std::to_string(n_tail) + "_w" + std::to_string(width));
+            }
+        }
+
         // W=1 stays on stock MLX.
         auto x1 = make_distinct_lanes_bf16(1, tail_k, 7903);
         mx::eval(x1);
