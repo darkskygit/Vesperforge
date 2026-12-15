@@ -9,6 +9,7 @@
 
 #include "metal_kernel.hpp"
 
+#include "deepseek41_linear.hpp"
 #include "deepseek41_profile.hpp"
 #include "text_weights.hpp"
 
@@ -384,17 +385,17 @@ inline std::optional<Array> project_routed(const Array& x,
     const auto& w3_b = weights.get(k3 + ".biases");
 
     ++calls;
-    if (auto* profile = decode_profile) {
-        profile->projection(weights, k1, x, "dsv41_moe_fused");
-        profile->projection(weights, k3, x, "dsv41_moe_fused");
-    }
+    profile_eval(ProfilePhase::moe_take, x, sorted_idx, sorted_w);
     auto wact = project_w13_swiglu_single(x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b,
                                           sorted_idx, sorted_w, *w13_bits, swiglu_limit,
                                           moe_lut_enabled());
     if (down) {
         wact = oqh::fwht(wact, *down);
     }
-    return mx::squeeze(decode_expert(weights, wact, sorted_idx, k2), 2);
+    profile_eval(ProfilePhase::moe_w13, wact);
+    auto output = mx::squeeze(weights.expert(wact, sorted_idx, k2), 2);
+    profile_eval(ProfilePhase::moe_w2, output);
+    return output;
 }
 
 }  // namespace vf::dsv41::moe_fused

@@ -6503,6 +6503,12 @@ impl TextSession<'_> {
         Ok(CopyStep { tokens, count })
     }
 
+    pub(crate) fn finish_generation_profile(&self) {
+        if self.model.kind == ModelKind::DeepSeek41 {
+            unsafe { vf_dsv41_finish_generation_profile(self.native.as_ptr()) };
+        }
+    }
+
     /// DeepSeek n-gram copy-draft counters of this session.
     pub fn deepseek_copy_stats(&self) -> DeepSeekCopyStats {
         let mut out = [0u64; 5];
@@ -8627,6 +8633,7 @@ unsafe extern "C" {
     fn vf_dsv41_copy_ready(session: *const c_void) -> bool;
     fn vf_dsv41_nax_sparse_prefill_calls() -> u64;
     fn vf_dsv41_indexer_shard_stats(out: *mut u64);
+    fn vf_dsv41_finish_generation_profile(session: *mut c_void);
     fn vf_dsv41_copy_stats(session: *const c_void, out: *mut u64);
     fn vf_dsv41_dspark_stats(session: *const c_void, out: *mut u64);
     fn vf_dsv41_copy_batch_step(

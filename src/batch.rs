@@ -1397,7 +1397,7 @@ impl<'a, 'model, O: Observer> Run<'a, 'model, O> {
     /// prefill state is freed at once.
     fn retire(&mut self, session: TextSession<'model>) {
         if session.prefill_cohort_id().is_none() {
-            self.retired.push(session);
+            self.retired.retire(session);
         }
     }
 

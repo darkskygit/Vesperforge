@@ -4,7 +4,7 @@
 //   - Metal kernel for mHC split + Sinkhorn-20 (#pragma clang fp reassociate(off) contract(off))
 //   - Pure GPU FP32 sqrt(softplus) MoE router (per-request slicing + uint64 sortable-key tie-break)
 //   - Asymmetric clamped SwiGLU (routed and shared experts)
-//   - Zero CPU loops, zero mx::eval() in forward path.
+//   - Lazy GPU execution in the default forward path.
 
 #include "metal_kernel.hpp"
 #include "deepseek41_attention.hpp"
@@ -709,7 +709,7 @@ struct HessianTap {
     std::optional<Array> expert_ids;    // [N * top_k] expert of each weighted_act row, ascending
 };
 
-// Pure GPU MoE FFN across a packed cohort (shared weights across W lanes, zero mx::eval()).
+// Pure GPU MoE FFN across a packed cohort (shared weights across W lanes, lazy execution).
 // Sort routed experts by ascending expert id, apply FP32 routing weights before BF16 cast and w2,
 // accumulate routed experts sequentially in FP32, then add shared_experts output last.
 inline Array moe_forward_routed(const Array& x,
@@ -757,10 +757,12 @@ inline Array moe_forward_routed(const Array& x,
         auto [row_map, inv] = moe_route_maps_gpu(order, topk);
         auto x_sorted = mx::expand_dims(mx::take(x_w1, row_map, 0), 1);
         auto x_sorted_w3 = one_input ? x_sorted : mx::expand_dims(mx::take(x_w3, row_map, 0), 1);
-        auto g = decode_expert(weights, x_sorted, ids, ep + ".w1", true);
-        auto u = decode_expert(weights, x_sorted_w3, ids, ep + ".w3", true);
+        auto g = weights.expert(x_sorted, ids, ep + ".w1", true);
+        auto u = weights.expert(x_sorted_w3, ids, ep + ".w3", true);
         auto w_sorted = mx::take(mx::reshape(sorted_w, {-1}), order, 0);
+        profile_eval(ProfilePhase::moe_take, ids, inv, x_sorted, x_sorted_w3, w_sorted);
         auto weighted_act = rotate_down(swiglu_clamped_weighted_bf16_gpu(g, u, w_sorted, cfg.swiglu_limit));
+        profile_eval(ProfilePhase::moe_w13, weighted_act);
         if (tap) {
             tap->weighted_act = mx::reshape(weighted_act, {n * topk, weighted_act.shape(-1)});
             tap->expert_ids = ids;
@@ -768,8 +770,10 @@ inline Array moe_forward_routed(const Array& x,
                 return x;
             }
         }
-        auto down_sorted = decode_expert(weights, weighted_act, ids, ep + ".w2", true);
+        auto down_sorted = weights.expert(weighted_act, ids, ep + ".w2", true);
+        profile_eval(ProfilePhase::moe_w2, down_sorted);
         down = mx::reshape(mx::take(mx::squeeze(down_sorted, 1), inv, 0), {n, topk, dim});
+        profile_eval(ProfilePhase::moe_take, down);
     } else if (tap) {
         throw std::invalid_argument("Hessian taps need the sorted prefill path");
     } else if (one_input && (fused = moe_fused::project_routed(x_w1, sorted_idx, sorted_w, weights, ep,
@@ -778,22 +782,23 @@ inline Array moe_forward_routed(const Array& x,
     } else {
         auto x_exp = mx::expand_dims(mx::expand_dims(x_w1, 1), 2);
         auto x_exp_w3 = one_input ? x_exp : mx::expand_dims(mx::expand_dims(x_w3, 1), 2);
-        auto g = decode_expert(weights, x_exp, sorted_idx, ep + ".w1");
-        auto u = decode_expert(weights, x_exp_w3, sorted_idx, ep + ".w3");
+        profile_eval(ProfilePhase::moe_take, sorted_idx, sorted_w, x_exp, x_exp_w3);
+        auto g = weights.expert(x_exp, sorted_idx, ep + ".w1");
+        auto u = weights.expert(x_exp_w3, sorted_idx, ep + ".w3");
         auto act = swiglu_clamped(g, u, cfg.swiglu_limit);
         auto weighted_act = mx::multiply(act, mx::expand_dims(mx::expand_dims(sorted_w, -1), -1));
         auto weighted = rotate_down(mx::astype(weighted_act, x.dtype()));
-        down = mx::squeeze(decode_expert(weights, weighted, sorted_idx, ep + ".w2"), 2);
+        profile_eval(ProfilePhase::moe_w13, weighted);
+        down = mx::squeeze(weights.expert(weighted, sorted_idx, ep + ".w2"), 2);
+        profile_eval(ProfilePhase::moe_w2, down);
     }
-
-    if (auto* profile = decode_profile) profile->roots(DecodePhase::routed, {down});
 
     const std::string sp = ffn_prefix + ".shared_experts";
     auto sh_g = decode_linear(weights, x, sp + ".w1", exact_lanes);
     auto sh_u = decode_linear(weights, x, sp + ".w3", exact_lanes);
     auto sh_act = mx::astype(swiglu_clamped(sh_g, sh_u, cfg.swiglu_limit), x.dtype());
     auto shared_out = decode_linear(weights, sh_act, sp + ".w2", exact_lanes);
-    if (auto* profile = decode_profile) profile->roots(DecodePhase::shared, {shared_out});
+    profile_eval(ProfilePhase::moe_shared, shared_out);
     return moe_sum_routed_shared(down, shared_out);
 }
 
@@ -811,6 +816,7 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
                             weights.get(lp + ".hc_ffn_base"), cfg, exact_lanes);
     auto x_ffn = rms_norm(hc_pre(h, attn_pre), weights.get(lp + ".ffn_norm.weight"), cfg.norm_eps);
 
+    profile_materialize(x_ffn, ffn_mix.pre, ffn_mix.post, ffn_mix.comb);
     std::vector<Array> idx_parts;
     std::vector<Array> w_parts;
     int offset = 0;
@@ -831,10 +837,8 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
         idx_parts.size() == 1 ? idx_parts[0] : mx::concatenate(idx_parts, 0),
         w_parts.size() == 1 ? w_parts[0] : mx::concatenate(w_parts, 0),
     };
-    if (auto* profile = decode_profile) {
-        profile->roots(DecodePhase::ffn_prep, {x_ffn, ffn_mix.pre, ffn_mix.post, ffn_mix.comb});
-        profile->roots(DecodePhase::routed, {combined.indices, combined.weights});
-    }
+    profile_eval(ProfilePhase::moe_router, combined.indices, combined.weights);
+    if (auto* profile = active_profile) profile->routed_experts(combined.indices, cfg.moe_experts);
     int min_lane_len = std::numeric_limits<int>::max();
     for (int len : lane_lengths) {
         if (len > 0 && len < min_lane_len) min_lane_len = len;
@@ -851,7 +855,7 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
         return {h, ffn_mix.pre};
     }
     auto h_next = hc_post(ffn_out, h, ffn_mix.post, ffn_mix.comb);
-    if (auto* profile = decode_profile) profile->roots(DecodePhase::ffn_post, {h_next});
+    profile_materialize(h_next);
     return {h_next, ffn_mix.pre};
 }
 

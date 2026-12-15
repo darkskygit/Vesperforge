@@ -34,8 +34,28 @@ fn checkpoint_streaming_batch_and_snapshot_share_one_model() {
             .into_iter()
             .map(f32::to_bits)
             .collect();
-        let trace =
-            json!({"weights": model.resident_weight_bytes(), "seed": seed, "logits": logits});
+        let repeated: Vec<u32> = (0..257).map(|i| 17 + i % 7).collect();
+        let mut cohort: Vec<_> = (0..4).map(|_| model.session(1024).unwrap()).collect();
+        for lane in &mut cohort {
+            lane.start_text_prefill(repeated.clone()).unwrap();
+        }
+        let mut lanes: Vec<_> = cohort.iter_mut().collect();
+        model.prefill_cohort(&mut lanes).unwrap();
+        let prefills = model.prefill_cohort(&mut lanes).unwrap();
+        let batch_seeds: Vec<_> = prefills.iter().map(|lane| lane.seed.unwrap()).collect();
+        let mut batch: Vec<_> = cohort.iter_mut().map(|lane| (lane, 22)).collect();
+        let batch_next = model.decode_batch_greedy(&mut batch).unwrap();
+        let mut batch: Vec<_> = cohort.iter_mut().map(|lane| (lane, 23, 2)).collect();
+        let steps = model.decode_copy_batch(&mut batch).unwrap();
+        assert_eq!(
+            cohort.iter().map(|lane| lane.deepseek_copy_stats().draft_tokens).sum::<u64>(),
+            2
+        );
+        let batch_spec: Vec<_> = steps.iter().map(|step| step.committed()).collect();
+        let trace = json!({
+            "weights": model.resident_weight_bytes(), "seed": seed, "logits": logits,
+            "batch_seeds": batch_seeds, "batch_next": batch_next, "batch_spec": batch_spec,
+        });
         fs::write(
             std::env::var_os("VF_TEST_DEEPSEEK_TRACE").unwrap(),
             trace.to_string(),
@@ -146,11 +166,12 @@ fn prompt_tokens() -> Vec<u32> {
 }
 
 #[test]
-fn stock_cone_and_woa8_match_across_processes() {
+fn profile_preserves_stock_cone_and_woa8_outputs() {
     let (fixture, _) = Fixture::new();
-    let run = |variant: &str, cone: &str, woa8: &str| -> Value {
+    let run = |variant: &str, cone: &str, woa8: &str, profile: bool| -> Value {
         let trace = fixture.0.join(variant);
-        let result = Command::new(std::env::current_exe().unwrap())
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
             .args([
                 "--exact",
                 "checkpoint_streaming_batch_and_snapshot_share_one_model",
@@ -160,26 +181,72 @@ fn stock_cone_and_woa8_match_across_processes() {
             .env("VF_TEST_DEEPSEEK_TRACE", &trace)
             .env("VESPERFORGE_DSV41_CONE", cone)
             .env("VESPERFORGE_DSV41_WOA8", woa8)
-            .env("VESPERFORGE_DSV41_PROFILE", "1")
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&result.stdout),
-            String::from_utf8_lossy(&result.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&result.stderr).contains("dsv41 profile width=1 "),
-            "{variant} missed the native single-lane decode path"
-        );
+            .env("VESPERFORGE_DSV41_COPY_DRAFT_K", "3")
+            .env("VESPERFORGE_DSV41_COPY_BATCH", "1")
+            .env("VESPERFORGE_DSV41_COPY_BATCH_NGRAM", "6")
+            .env_remove("VESPERFORGE_DSV41_PROFILE");
+        if profile {
+            command.env("VESPERFORGE_DSV41_PROFILE", "1");
+        }
+        let result = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{}{stderr}", String::from_utf8_lossy(&result.stdout));
+        let reports: Vec<Value> = stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("[dsv41-profile] "))
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        if profile {
+            assert_eq!(reports.len(), 4, "{variant}: {reports:?}");
+            assert!(reports.iter().all(|row| row["profile_mode"] == "sync_phases"));
+            for (width, tokens) in [(1, 257), (4, 1028)] {
+                let prefill = reports
+                    .iter()
+                    .find(|row| row["phase"] == "prefill" && row["max_width"] == width)
+                    .unwrap();
+                assert_eq!(prefill["prompt_tokens"], tokens);
+                assert_eq!(prefill["chunk_count"], 2);
+                assert_eq!(prefill["prefill_chunk_rows"], 256);
+                assert_eq!(prefill["cone_replay_rows"], if cone == "1" { tokens } else { 0 });
+                for key in [
+                    "encoder_ms", "decoder_ms", "attn_dense_ms", "moe_router_ms", "engram_merge_ms",
+                    "kv_append_ms", "swa_write_ms", "indexer_query_ms",
+                ] {
+                    assert!(prefill[key].as_f64().unwrap() > 0.0, "{variant}: {key}");
+                }
+            }
+            let single = reports
+                .iter()
+                .find(|row| row["phase"] == "generation" && row["max_width"] == 1)
+                .unwrap();
+            assert_eq!(single["steps"], 1);
+            assert_eq!(single["total_verify_rows"], 1);
+            assert_eq!(single["committed_tokens"], 1);
+            for key in ["kv_append_ms", "swa_write_ms", "indexer_query_ms"] {
+                assert!(single[key].as_f64().unwrap() > 0.0, "{variant}: {key}");
+            }
+            let batch = reports
+                .iter()
+                .find(|row| row["phase"] == "generation" && row["max_width"] == 4)
+                .unwrap();
+            assert_eq!(batch["steps"], 2);
+            assert_eq!(batch["total_verify_rows"], 10);
+            assert_eq!(batch["draft_tokens"], 2);
+            assert_eq!(batch["dspark_loaded"], false);
+            assert!(batch["avg_unique_experts_per_layer"].as_f64().unwrap() >= 2.0);
+            assert!(batch["avg_ms_per_step"]["lm_head_ms"].as_f64().unwrap() > 0.0);
+        } else {
+            assert!(reports.is_empty(), "{variant}: {reports:?}");
+        }
         serde_json::from_slice(&fs::read(trace).unwrap()).unwrap()
     };
-    let stock = run("stock", "0", "0");
+    let stock = run("stock", "0", "0", false);
+    assert_eq!(run("profiled", "0", "0", true), stock);
     for (name, cone, woa8) in [("cone", "1", "0"), ("packed", "0", "1")] {
-        let result = run(name, cone, woa8);
-        assert_eq!(result["seed"], stock["seed"], "{name}");
-        assert_eq!(result["logits"], stock["logits"], "{name}");
+        let result = run(name, cone, woa8, true);
+        for key in ["seed", "logits", "batch_seeds", "batch_next", "batch_spec"] {
+            assert_eq!(result[key], stock[key], "{name}: {key}");
+        }
         if woa8 == "1" {
             assert!(result["weights"].as_u64().unwrap() < stock["weights"].as_u64().unwrap());
         }

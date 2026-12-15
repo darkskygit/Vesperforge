@@ -152,6 +152,19 @@ keeps the original score and key order. Layers that produce candidate block
 masks still use the full score array. Set `VESPERFORGE_DSV41_STOCK_INDEXER=1`
 to measure the full selector in an A/B run.
 
+Set `VESPERFORGE_DSV41_PROFILE=1` before creating sessions to print
+`[dsv41-profile]` JSON to stderr at the end of prefill and generation.
+Sessions that share a dispatch report together. Prefill counts evaluated
+prompt rows, chunks, and deferred decoder replay rows. Generation counts target
+steps, target rows, proposed drafts, and committed output from those steps.
+Its expert mean counts distinct selected experts across all rows of each target
+layer and averages over those layers and steps. DSpark draft work is timed
+separately. The operator timings measure host elapsed time at synchronous MLX
+phase boundaries, including submission and fence overhead. Use these timings
+to compare runs of the same binary. The fences give asynchronous Engram reads
+more time to complete, which lowers reported `engram_wait_ms`. Use the default
+asynchronous route to measure end-to-end throughput.
+
 The checkpoint manifest selects one copy of each Engram projection.
 The external tables stream directly from the two SafeTensors extents with
 deferred async lookahead across both tables (`0` and `1`) on both cohort and

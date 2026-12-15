@@ -143,6 +143,14 @@ impl<T> Retired<T> {
         entry.1 += ms;
     }
 }
+impl<'model> Retired<TextSession<'model>> {
+    /// Finish reporting the completed lane and defer freeing its native buffers.
+    pub fn retire(&mut self, session: TextSession<'model>) {
+        session.finish_generation_profile();
+        self.push(session);
+    }
+}
+
 /// How a lane draws its next token.
 #[derive(Clone, Debug)]
 pub struct Readout {
@@ -1554,7 +1562,8 @@ impl Device for ModelDevice<'_> {
     }
 
     fn retire(&mut self, slot: usize) -> bool {
-        self.retired.push(self.lanes[slot].take().expect("open model lane").session);
+        let session = self.lanes[slot].take().expect("open model lane").session;
+        self.retired.retire(session);
         true
     }
 

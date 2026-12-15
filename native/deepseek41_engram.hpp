@@ -8,7 +8,7 @@
 
 #include "metal_kernel.hpp"
 #include "deepseek41_state.hpp"
-#include "deepseek41_profile.hpp"
+#include "deepseek41_linear.hpp"
 
 #include <cmath>
 #include <cstdint>

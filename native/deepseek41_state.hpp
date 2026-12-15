@@ -4,6 +4,8 @@
 // COW sliding-window rings, ratio-2 pending GPU state, GPU cone midpoint buffer,
 // and two-level TurnMark / StepMark transaction state.
 
+#include "deepseek41_profile.hpp"
+
 #include <mlx/mlx.h>
 
 #include <algorithm>
@@ -393,6 +395,7 @@ public:
         if (needed <= capacity_rows()) {
             return;
         }
+        ProfileTimer resize(active_profile ? &active_profile->totals.phase(ProfilePhase::pool_resize) : nullptr);
         const int new_cap = next_capacity(needed);
         auto next = std::make_shared<GlobalKvSlab>(new_cap, main_stride_, index_stride_);
         if (slab_ && length_ > 0) {
@@ -405,6 +408,8 @@ public:
             // Materialize the copy before releasing the old slab so only one owner's
             // previous slab coexists with its replacement at a time.
             mx::eval({next->main_bytes, next->index_bytes});
+        } else {
+            profile_materialize(next->main_bytes, next->index_bytes);
         }
         slab_ = std::move(next);
     }
@@ -1024,6 +1029,9 @@ struct Session {
     LaneRng rng;
     ConeState cone;
     bool multimodal_ = false;
+    bool profiling = false;
+    std::shared_ptr<ProfileRun> prefill_profile;
+    std::shared_ptr<ProfileRun> generation_profile;
 
     std::optional<TurnMark> active_turn;
     std::optional<StepMark> active_step;
@@ -1036,7 +1044,8 @@ struct Session {
     explicit Session(const Config& cfg, int max_ctx = 0, uint64_t rng_seed = 0x9e3779b97f4a7c15ULL)
         : config(cfg),
           context_limit(max_ctx > 0 ? std::min(max_ctx, cfg.max_position_embeddings)
-                                    : cfg.max_position_embeddings) {
+                                    : cfg.max_position_embeddings),
+          profiling(profile_enabled()) {
         config.validate();
         rng.state = rng_seed;
         rng.step_count = 0;

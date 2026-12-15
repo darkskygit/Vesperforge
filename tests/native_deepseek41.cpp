@@ -4145,6 +4145,16 @@ void test_sharded_indexer_cone_replay() {
     std::puts("[sharded indexer] prefill and deferred Cone replay use the latched route");
 }
 
+void test_profile_expert_counts() {
+    std::array<uint64_t, 6> seen{};
+    const std::array<uint32_t, 9> ids{0, 0, 63, 64, 65, 65, 383, 384, UINT32_MAX};
+    require_true(count_unique_experts(ids, seen) == 5, "profile must count unique IDs across rows and words");
+    require_true(count_unique_experts(ids, {}) == 0, "an empty expert bank must count zero");
+    require_true(count_unique_experts({}, seen) == 0, "an empty routing result must count zero");
+    require_true(count_unique_experts(ids, seen) == 5, "profile must clear expert IDs between layers");
+    std::puts("[profile] unique expert counts");
+}
+
 void test_verify_readout() {
     const float inf = std::numeric_limits<float>::infinity();
     const float nan = std::numeric_limits<float>::quiet_NaN();
@@ -4196,6 +4206,7 @@ int main(int argc, char** argv) {
         test_shared_indexer_scores();
         test_compact_candidate_cone();
         test_verify_readout();
+        test_profile_expert_counts();
         test_single_row_mqa8(false);
         test_mqa8_decode_batch();
         test_split_attn_decode_batch();

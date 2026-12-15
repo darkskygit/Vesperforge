@@ -579,6 +579,8 @@ void test_end_to_end_dspark_loop_zero_ulp() {
     std::vector<int32_t> prompt = {2, 9, 14, 27, 33, 41, 55, 62, 71, 84};
     Session ref_sess(cfg);
     Session spec_sess(cfg);
+    ref_sess.profiling = false;
+    spec_sess.profiling = true;
     std::vector<Session*> ref_v{&ref_sess};
     std::vector<Session*> spec_v{&spec_sess};
     std::vector<Array> ref_pref, spec_pref;

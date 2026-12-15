@@ -1376,9 +1376,9 @@ void deepseek_forward(Session& state, std::span<const uint32_t> ids, const int32
         scores = std::move(result.front());
     }
     if (seed) {
-        *seed = read_scores(scores, logits);
+        *seed = dsv41::profile_decode_readout(session, [&] { return read_scores(scores, logits); });
     } else if (decoding) {
-        mx::eval(scores);
+        dsv41::profile_decode_readout(session, [&] { mx::eval(scores); });
     }
     state.copy_streak_active = false;
     if (state.deepseek_copy && !session.is_multimodal()) {
@@ -2890,8 +2890,10 @@ void decode_deepseek_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t
     dsv41::forward_decode_batch(*model.deepseek, sessions, tokens,
                                image_mask.empty() ? nullptr : &image_mask, &engram,
                                plan, scores, maintain_dspark);
-    read_batch_scores(scores, next, margins, [](const auto&... out) { mx::eval(out...); },
-                      model.deepseek->config.vocab_size, "DeepSeek", sample);
+    dsv41::profile_decode_readout(*sessions.front(), [&] {
+        read_batch_scores(scores, next, margins, [](const auto&... out) { mx::eval(out...); },
+                          model.deepseek->config.vocab_size, "DeepSeek", sample);
+    });
     for (const auto& lane : lanes) {
         lane.session->copy_streak_active = false;
         if (lane.session->deepseek_copy && !lane.session->deepseek->is_multimodal()) {
@@ -7243,6 +7245,11 @@ void vf_text_session_free(void* session) noexcept {
     delete static_cast<vf::Session*>(session);
 }
 
+void vf_dsv41_finish_generation_profile(void* handle) noexcept {
+    auto& session = *static_cast<vf::Session*>(handle);
+    if (session.deepseek) session.deepseek->generation_profile.reset();
+}
+
 bool vf_text_session_decode_room(const void* session, size_t rows) noexcept {
     return vf::decode_room(*static_cast<const vf::Session*>(session), static_cast<int>(rows));
 }
@@ -8083,7 +8090,7 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
             vf::dsv41::forward_decode_batch(*state.model.deepseek, sessions, ids,
                                             image_mask.empty() ? nullptr : &image_mask, &engram,
                                             effective_plan, scores, maintain_dspark);
-            const uint32_t next = vf::read_scores(scores, {});
+            const uint32_t next = vf::dsv41::profile_decode_readout(ds, [&] { return vf::read_scores(scores, {}); });
             if (state.deepseek_copy && !multimodal) {
                 state.deepseek_copy->append({&token, 1});
             }

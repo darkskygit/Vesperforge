@@ -1,136 +1,165 @@
 #include "deepseek41.hpp"
 #include "text_readout.hpp"
 
-#include <mlx/backend/metal/device.h>
-#include <mlx/primitives.h>
-
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <future>
+#include <deque>
+#include <iomanip>
+#include <locale>
+#include <mutex>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_set>
-#include <deque>
 
 namespace vf::dsv41 {
 
 namespace {
 
-class DecodePhaseEnd : public mx::UnaryPrimitive {
-public:
-    DecodePhaseEnd(mx::Stream stream, const std::shared_ptr<std::promise<double>>& end)
-        : UnaryPrimitive(stream), end_(end) {}
-
-    void eval_cpu(const std::vector<Array>& inputs, Array& output) override {
-        output.copy_shared_buffer(inputs.front());
-        end_->set_value(0);
-    }
-
-    void eval_gpu(const std::vector<Array>& inputs, Array& output) override {
-        output.copy_shared_buffer(inputs.front());
-        mx::metal::get_command_encoder(stream()).get_command_buffer()->addCompletedHandler(
-            [end = end_](MTL::CommandBuffer* buffer) { end->set_value(buffer->GPUEndTime()); });
-    }
-
-    const char* name() const override { return "DeepSeekDecodePhaseEnd"; }
-
-private:
-    std::shared_ptr<std::promise<double>> end_;
-};
+std::mutex& profile_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
 
 }  // namespace
 
-struct DecodeProfile::GpuSpan {
-    std::future<double> begin;
-    std::future<double> end;
-};
-
-DecodeProfile::DecodeProfile(int width) : width_(width) {
-    decode_profile = this;
+void ProfileTotals::merge(const ProfileTotals& other) {
+    for (size_t i = 0; i < ms.size(); ++i) ms[i] += other.ms[i];
+    wall_ms += other.wall_ms;
+    encoder_ms += other.encoder_ms;
+    decoder_ms += other.decoder_ms;
+    prompt_tokens += other.prompt_tokens;
+    chunk_count += other.chunk_count;
+    cone_replay_rows += other.cone_replay_rows;
+    steps += other.steps;
+    total_verify_rows += other.total_verify_rows;
+    committed_tokens += other.committed_tokens;
+    accepted_tokens += other.accepted_tokens;
+    draft_tokens += other.draft_tokens;
+    unique_experts += other.unique_experts;
+    routed_layers += other.routed_layers;
+    max_width = std::max(max_width, other.max_width);
 }
 
-DecodeProfile::~DecodeProfile() {
-    decode_profile = nullptr;
+std::string ProfileTotals::json(bool prefill, int prefill_chunk_rows, bool dspark_loaded) const {
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << std::fixed << std::setprecision(6) << std::boolalpha
+        << "{\"profile_mode\":\"sync_phases\",\"phase\":\""
+        << (prefill ? "prefill" : "generation") << "\",\"max_width\":" << max_width
+        << ",\"wall_ms\":" << wall_ms;
+    if (prefill) {
+        out << ",\"prompt_tokens\":" << prompt_tokens
+            << ",\"chunk_count\":" << chunk_count
+            << ",\"prefill_chunk_rows\":" << prefill_chunk_rows
+            << ",\"cone_replay_rows\":" << cone_replay_rows
+            << ",\"encoder_ms\":" << encoder_ms
+            << ",\"decoder_ms\":" << decoder_ms;
+    } else {
+        const auto average = [](uint64_t sum, uint64_t count) {
+            return count ? static_cast<double>(sum) / static_cast<double>(count) : 0.0;
+        };
+        out << ",\"steps\":" << steps
+            << ",\"total_verify_rows\":" << total_verify_rows
+            << ",\"committed_tokens\":" << committed_tokens
+            << ",\"accepted_tokens\":" << accepted_tokens
+            << ",\"draft_tokens\":" << draft_tokens
+            << ",\"dspark_loaded\":" << dspark_loaded
+            << ",\"avg_verify_rows\":" << average(total_verify_rows, steps)
+            << ",\"avg_committed_tokens\":" << average(committed_tokens, steps)
+            << ",\"avg_accepted_tokens\":" << average(accepted_tokens, steps)
+            << ",\"avg_draft_tokens\":" << average(draft_tokens, steps)
+            << ",\"avg_unique_experts_per_layer\":" << average(unique_experts, routed_layers);
+    }
+
+    const auto timings = [&](double divisor) {
+        double attributed = 0;
+        for (size_t i = 0; i < ms.size(); ++i) {
+            const auto phase = static_cast<ProfilePhase>(i);
+            if (prefill && (phase == ProfilePhase::moe_w2 || phase == ProfilePhase::dspark_draft ||
+                            phase == ProfilePhase::lm_head || phase == ProfilePhase::sync_eval)) {
+                continue;
+            }
+            auto name = profile_phase_names[i];
+            double duration = ms[i];
+            if (prefill && phase == ProfilePhase::moe_w13) {
+                name = "moe_routed";
+                duration += ms[static_cast<size_t>(ProfilePhase::moe_w2)];
+            }
+            out << ",\"" << name << "_ms\":" << duration / divisor;
+            attributed += duration;
+        }
+        out << ",\"other_ms\":" << std::max(0.0, wall_ms - attributed) / divisor;
+    };
+    timings(1.0);
+    if (!prefill) {
+        const double divisor = static_cast<double>(std::max<uint64_t>(1, steps));
+        out << ",\"avg_ms_per_step\":{\"wall_ms\":" << wall_ms / divisor;
+        timings(divisor);
+        out << '}';
+    }
+    out << '}';
+    return out.str();
 }
 
-void DecodeProfile::roots(DecodePhase phase, std::initializer_list<Array> arrays) {
-    auto& roots = roots_[static_cast<size_t>(phase)];
-    roots.insert(roots.end(), arrays);
-}
-
-void DecodeProfile::submit(DecodePhase phase, std::vector<Array> arrays) {
-    std::erase_if(arrays, [](const Array& a) { return a.status() != Array::Status::unscheduled; });
-    if (arrays.empty()) return;
-    if (mx::default_device() != mx::Device::gpu) return;
-
-    const auto encode_start = Clock::now();
-    const auto stream = mx::default_stream(mx::Device::gpu);
-    auto begin = std::make_shared<std::promise<double>>();
-    auto end = std::make_shared<std::promise<double>>();
-    spans_.emplace_back(phase, std::make_shared<GpuSpan>(GpuSpan{begin->get_future(), end->get_future()}));
-    mx::metal::get_command_encoder(stream).get_command_buffer()->addCompletedHandler(
-        [begin](MTL::CommandBuffer* buffer) { begin->set_value(buffer->GPUStartTime()); });
-
-    auto shape = arrays.front().shape();
-    const auto dtype = arrays.front().dtype();
-    Array boundary(std::move(shape), dtype, std::make_shared<DecodePhaseEnd>(stream, end),
-                   std::move(arrays));
-    // Submit groups of roots without a CPU wait between phases.
-    mx::async_eval(boundary);
-    encode_ms_ += std::chrono::duration<double, std::milli>(Clock::now() - encode_start).count();
-}
-
-void DecodeProfile::submit_layer() {
-    for (size_t i = 0; i < roots_.size(); ++i) {
-        submit(static_cast<DecodePhase>(i), std::exchange(roots_[i], {}));
+ProfileRun::~ProfileRun() {
+    if (parent_ || (prefill_ ? totals_.chunk_count == 0 : totals_.steps == 0)) return;
+    try {
+        const auto line = totals_.json(prefill_, prefill_chunk_rows_, dspark_loaded_);
+        std::fprintf(stderr, "[dsv41-profile] %s\n", line.c_str());
+    } catch (...) {
+        // Reporting must leave session teardown safe.
     }
 }
 
-void DecodeProfile::projection(const Weights& weights, const std::string& key,
-                               const Array& x, const char* routing) {
-    const auto& weight = weights.get(key + ".weight");
-    const bool packed = weights.has(key + ".scales");
-    const auto quant = packed ? weights.quant(key) : Quant{0, 0};
-    std::ostringstream weight_dtype, input_dtype;
-    weight_dtype << weight.dtype();
-    input_dtype << x.dtype();
-    ++projections_[{key, weight_dtype.str() + "/" + input_dtype.str(),
-                    packed ? mode_name(weights.mode(key)) : "dense", routing,
-                    x.shape(-1), weight.shape(-2), quant.bits, quant.group_size}];
+std::shared_ptr<ProfileRun> ProfileRun::root(std::shared_ptr<ProfileRun> run) {
+    while (run->parent_) run = run->parent_;
+    return run;
 }
 
-void DecodeProfile::finish(const Array& logits) {
-    submit(DecodePhase::readout, {logits});
-    const auto before_wait = Clock::now();
-    mx::eval(logits);
-    const double wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - start_).count();
-    const double cpu_ms = std::chrono::duration<double, std::milli>(before_wait - start_).count();
-    constexpr std::array names{"engram", "dense", "swa", "indexer", "sparse",
-                               "ffn_prep", "moe_routed", "moe_shared", "ffn_post", "readout"};
-    std::array<double, names.size()> times{};
-    for (const auto& [phase, span] : spans_) {
-        const double begin = span->begin.get();
-        const double end = span->end.get();
-        if (begin > 0 && end >= begin) times[static_cast<size_t>(phase)] += (end - begin) * 1000;
+void ProfileRun::join(std::shared_ptr<ProfileRun>& run, std::shared_ptr<ProfileRun>& lane) {
+    std::lock_guard lock(profile_mutex());
+    if (run) run = root(run);
+    if (lane) lane = root(lane);
+    if (!run) {
+        run = lane;
+    } else if (!lane) {
+        lane = run;
+    } else if (run != lane) {
+        run->totals_.merge(lane->totals_);
+        lane->parent_ = run;
+        lane = run;
     }
-    std::ostringstream log;
-    log << "dsv41 profile width=" << width_ << " wall_segmented_ms=" << wall_ms
-        << " cpu_build_ms=" << std::max(0.0, cpu_ms - encode_ms_ - engram_wait_ms)
-        << " cpu_encode_ms=" << encode_ms_ << " engram_wait_ms=" << engram_wait_ms;
-    for (size_t i = 0; i < names.size(); ++i) {
-        log << " gpu_span_" << names[i] << "_ms=" << times[i];
-    }
-    log << '\n';
-    for (const auto& [shape, calls] : projections_) {
-        const auto& [key, dtype, mode, routing, k, n, bits, group] = shape;
-        log << "dsv41 projection " << key << " dtype=" << dtype << " mode=" << mode
-            << " K=" << k << " N=" << n << " bits=" << bits << " group_size=" << group
-            << " path=" << routing << " calls=" << calls << '\n';
-    }
-    std::fputs(log.str().c_str(), stderr);
+}
+
+void ProfileRun::add(const ProfileTotals& totals) {
+    std::lock_guard lock(profile_mutex());
+    auto* run = this;
+    while (run->parent_) run = run->parent_.get();
+    run->totals_.merge(totals);
+}
+
+ProfileScope::ProfileScope(std::shared_ptr<ProfileRun> run, bool prefill, bool instrument)
+    : run_(std::move(run)), previous_(std::exchange(active_profile, instrument ? this : nullptr)),
+      prefill_(prefill) {}
+
+ProfileScope::~ProfileScope() {
+    totals.wall_ms += std::chrono::duration<double, std::milli>(ProfileClock::now() - start_).count();
+    active_profile = previous_;
+    run_->add(totals);
+}
+
+void ProfileScope::routed_experts(const Array& ids, int experts) {
+    if (prefill_) return;
+    auto contiguous = mx::contiguous(ids);
+    mx::eval(contiguous);
+    seen_experts_.resize((static_cast<size_t>(experts) + 63) / 64);
+    totals.unique_experts += count_unique_experts(
+        {contiguous.data<uint32_t>(), contiguous.size()}, seen_experts_);
+    ++totals.routed_layers;
 }
 
 uint64_t Model::weight_bytes() const {
@@ -179,6 +208,34 @@ struct ConeCohort {
 
 namespace {
 
+void begin_profile(std::optional<ProfileScope>& scope, std::span<Session* const> sessions,
+                   const Config& cfg, bool prefill, bool instrument = true) {
+    if (!sessions.front()->profiling) return;
+    std::shared_ptr<ProfileRun> run;
+    for (auto* session : sessions) {
+        auto& lane = prefill ? session->prefill_profile : session->generation_profile;
+        if (prefill) session->generation_profile.reset();
+        else session->prefill_profile.reset();
+        ProfileRun::join(run, lane);
+    }
+    if (!run) run = std::make_shared<ProfileRun>(prefill, cfg.prefill_chunk_rows, cfg.has_dspark());
+    for (auto* session : sessions) {
+        auto& lane = prefill ? session->prefill_profile : session->generation_profile;
+        if (!lane) lane = run;
+    }
+    scope.emplace(std::move(run), prefill, instrument);
+    scope->totals.max_width = sessions.size();
+}
+
+void finish_prefill_profile(std::optional<ProfileScope>& scope, std::span<Session* const> sessions,
+                            std::span<const PrefillSegment> segments) {
+    if (!scope) return;
+    scope.reset();
+    for (size_t i = 0; i < sessions.size(); ++i) {
+        if (segments[i].emit_logits) sessions[i]->prefill_profile.reset();
+    }
+}
+
 // Readout at Layer (num_layers - 1) exit:
 // Uses the last layer's learned FFN pre_mix (NEVER hardcoded [1, 0, 0, 0]) -> final_norm -> head.
 // Calls weights.linear directly on BF16/quantized head.weight (zero 2.46 GiB FP32 weight copy)
@@ -190,8 +247,11 @@ Array final_readout(const Model& model,
     const Config& cfg = model.config;
     auto collapsed = hc_pre(h, final_pre_mix);
     auto normed = rms_norm(collapsed, model.weights.get(model.key("norm.weight")), cfg.norm_eps);
+    profile_materialize(normed);
     auto logits = decode_linear(model.weights, normed, model.key("head"), exact_lanes);
-    return logits.dtype() == mx::float32 ? logits : mx::astype(logits, mx::float32);
+    auto result = logits.dtype() == mx::float32 ? logits : mx::astype(logits, mx::float32);
+    profile_eval(ProfilePhase::lm_head, result);
+    return result;
 }
 
 std::pair<Array, Array> run_layer_cohort(const Model& model,
@@ -217,18 +277,24 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     const Config& cfg = model.config;
     const std::string lp = model.layer_key(layer);
     Array h = h_in;
+    auto* profile = active_profile;
+    double* layer_ms = nullptr;
+    if (profile && profile->prefill()) {
+        const int split = cfg.candidate_source_layer > 0 ? cfg.candidate_source_layer : cfg.num_layers / 2;
+        layer_ms = layer < split ? &profile->totals.encoder_ms : &profile->totals.decoder_ms;
+    }
+    ProfileTimer layer_timer(layer_ms);
 
     if (cfg.has_engram(layer) && engram_inputs != nullptr) {
         const int eng_idx = cfg.engram_layer_index(layer);
-        const auto wait_start = decode_profile ? DecodeProfile::Clock::now() : DecodeProfile::Clock::time_point{};
-        auto eng_in = engram_inputs->resolve(layer, eng_idx, caller_by_lane, lane_lengths);
-        if (auto* profile = decode_profile) {
-            profile->engram_wait_ms += std::chrono::duration<double, std::milli>(
-                DecodeProfile::Clock::now() - wait_start).count();
-        }
+        const auto eng_in = [&] {
+            ProfileTimer wait(profile ? &profile->totals.phase(ProfilePhase::engram_wait) : nullptr);
+            return engram_inputs->resolve(layer, eng_idx, caller_by_lane, lane_lengths);
+        }();
         if (eng_in) {
+            profile_materialize(h);
             h = apply_engram(h, *eng_in, model.weights, lp, cfg, exact_lanes);
-            if (auto* profile = decode_profile) profile->roots(DecodePhase::engram, {h});
+            profile_eval(ProfilePhase::engram_merge, h);
             if (engram_inputs->consumed) {
                 engram_inputs->consumed(eng_idx);
             }
@@ -245,6 +311,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     auto x_attn = rms_norm(hc_pre(h, pre_mix_in),
                            model.weights.get(lp + ".attn_norm.weight"), cfg.norm_eps);
 
+    profile_materialize(x_attn, attn_mix.pre, attn_mix.post, attn_mix.comb);
     const std::string ap = lp + ".attn";
     const int total_n = x_attn.shape(0);
     auto qr_all = rms_norm(decode_linear(model.weights, x_attn, ap + ".wq_a", exact_lanes),
@@ -254,9 +321,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
     auto wkv_all = rms_norm(decode_linear(model.weights, x_attn, ap + ".wkv", exact_lanes),
                             model.weights.get(ap + ".kv_norm.weight"), cfg.norm_eps);
 
-    if (auto* profile = decode_profile) {
-        profile->roots(DecodePhase::dense, {q_all, wkv_all, attn_mix.pre, attn_mix.post, attn_mix.comb});
-    }
+    profile_eval(ProfilePhase::attn_dense, q_all, wkv_all);
 
     const int ratio = cfg.compress_ratio(layer);
     std::optional<Array> iq_all;
@@ -271,6 +336,7 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
             mx::multiply(decode_linear(model.weights, x_attn, idx_p + ".weights_proj", exact_lanes),
                          Array(w_scale, mx::bfloat16)),
             mx::bfloat16);
+        profile_eval(ProfilePhase::indexer_query, *iq_all, *iw_all);
     }
 
     std::vector<Array> o_parts;
@@ -350,10 +416,11 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
         }
     }
     Array o_all = (o_parts.size() == 1) ? o_parts[0] : mx::concatenate(o_parts, 0);
+    profile_eval(ProfilePhase::sparse_attn, o_all);
     Array attn_out = attention_output_proj_cohort(o_all, model.weights, ap, cfg, exact_lanes,
                                                   model.woa8_policy(layer));
+    profile_eval(ProfilePhase::attn_dense, attn_out);
     h = hc_post(attn_out, h, attn_mix.post, attn_mix.comb);
-    if (auto* profile = decode_profile) profile->roots(DecodePhase::ffn_prep, {h});
 
     return block_ffn_cohort(h, attn_mix.pre, lane_lengths, lane_image_masks,
                             model.weights, lp, cfg, exact_lanes, hessian_tap);
@@ -491,6 +558,9 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
             }
         }
 
+        if (active_profile) {
+            active_profile->totals.cone_replay_rows += std::accumulate(lengths.begin(), lengths.end(), uint64_t{0});
+        }
         auto h = width == 1 ? std::move(h_parts.front()) : mx::concatenate(h_parts, 0);
         auto pre_mix = width == 1 ? std::move(pre_parts.front()) : mx::concatenate(pre_parts, 0);
         h_parts.clear();
@@ -583,6 +653,8 @@ uint64_t cone_cohort_id(const Session& session) {
 void flush_cone_tail(const Model& model, Session& session, vf::precision::Plan plan) {
     vf::precision::check(plan);
     if (session.cone.active) {
+        std::optional<ProfileScope> profile;
+        if (session.prefill_profile) profile.emplace(session.prefill_profile, true);
         replay_cone_decoder(model, *session.cone.active);
         adopt_cone(session);
     }
@@ -657,6 +729,9 @@ Array forward_prefill_multimodal(const Model& model,
         flush_cone_tail(model, session, plan);
     }
 
+    std::optional<ProfileScope> profile;
+    const std::array profile_lanes{&session};
+    begin_profile(profile, profile_lanes, cfg, true);
     const bool had_turn = session.active_turn.has_value();
     const uint64_t mark = had_turn ? session.save_step_mark() : session.save_turn_mark();
     try {
@@ -715,6 +790,12 @@ Array forward_prefill_multimodal(const Model& model,
             session.commit_step(mark);
         } else {
             session.commit_turn(mark);
+        }
+        if (profile) {
+            ++profile->totals.chunk_count;
+            profile->totals.prompt_tokens += len;
+            profile.reset();
+            if (emit_logits) session.prefill_profile.reset();
         }
         return scores;
     } catch (...) {
@@ -808,6 +889,13 @@ void forward_prefill_cohort(const Model& model,
         for (auto* session : caller_sessions) flush_cone_tail(model, *session, plan);
     }
     if (std::is_sorted(caller_by_lane.begin(), caller_by_lane.end())) caller_by_lane.clear();
+
+    std::optional<ProfileScope> profile;
+    begin_profile(profile, caller_sessions, cfg, true);
+    if (profile) {
+        ++profile->totals.chunk_count;
+        profile->totals.prompt_tokens += total_n;
+    }
 
     // Normalize a continuing cohort to the lane order of its first chunk.
     const auto caller_index = [&](size_t lane) {
@@ -907,6 +995,7 @@ void forward_prefill_cohort(const Model& model,
             offset += len;
         }
         mx::eval(roots);
+        finish_prefill_profile(profile, caller_sessions, segments);
         return;
     }
 
@@ -942,7 +1031,10 @@ void forward_prefill_cohort(const Model& model,
             auto lane_x = sessions.size() == 1 ? x_norm
                 : mx::slice(x_norm, {offset, 0}, {end, cfg.hidden_size});
             replay.midpoint.push_rows_gpu(start, lane_h, lane_pre, image_mask);
-            compress_and_append_owner(lane_x, start, mid, session, model.weights, lp + ".attn", exact_lanes);
+            {
+                ProfileTimer decoder(profile ? &profile->totals.decoder_ms : nullptr);
+                compress_and_append_owner(lane_x, start, mid, session, model.weights, lp + ".attn", exact_lanes);
+            }
             replay.decoder.global_pools[owner] = session.global_pools[owner];
 
             for (int t = 0; t < len; ++t) {
@@ -965,6 +1057,7 @@ void forward_prefill_cohort(const Model& model,
         replay_cone_decoder(model, *cohort, &segments, &out_logits, caller_by_lane);
         for (auto* session : sessions) adopt_cone(*session);
     }
+    finish_prefill_profile(profile, caller_sessions, segments);
 }
 
 void forward_decode_batch(const Model& model,
@@ -1011,12 +1104,8 @@ void forward_decode_batch(const Model& model,
         }
     }
 
-    // VESPERFORGE_DSV41_PROFILE=1 submits coarse GPU phases and reports their
-    // command-buffer spans. Use the regular path for end-to-end latency.
-    std::optional<DecodeProfile> profile;
-    if (const char* env = std::getenv("VESPERFORGE_DSV41_PROFILE"); env && std::strcmp(env, "1") == 0) {
-        profile.emplace(w);
-    }
+    std::optional<ProfileScope> profile;
+    begin_profile(profile, sessions, cfg, false);
 
     auto tok_buf = mx::allocator::malloc(tokens.size() * sizeof(int32_t));
     std::memcpy(tok_buf.buffer().raw_ptr(), tokens.data(), tokens.size() * sizeof(int32_t));
@@ -1050,9 +1139,7 @@ void forward_decode_batch(const Model& model,
                                                    {}, split_attn, tap_ptr);
         h = std::move(h_next);
         pre_mix = std::move(pre_next);
-        if (profile) {
-            profile->submit_layer();
-        } else if (((l + 1) % 8) == 0 && l + 1 < cfg.num_layers) {
+        if (((l + 1) % 8) == 0 && l + 1 < cfg.num_layers) {
             std::vector<Array> step_roots{h, pre_mix};
             for (const Session* s : sessions) {
                 append_state_roots(*s, step_roots);
@@ -1070,6 +1157,7 @@ void forward_decode_batch(const Model& model,
                 dspark_roots.push_back(ring.ring_array());
             }
         }
+        profile_eval(ProfilePhase::sync_eval, dspark_roots);
         mx::async_eval(std::move(dspark_roots));
     }
 
@@ -1081,7 +1169,11 @@ void forward_decode_batch(const Model& model,
     }
 
     out_logits = final_readout(model, h, pre_mix, exact_lanes);
-    if (profile) profile->finish(out_logits);
+    if (profile) {
+        ++profile->totals.steps;
+        profile->totals.total_verify_rows += w;
+        profile->totals.committed_tokens += w;
+    }
 }
 
 VerifyStepResult forward_verify_step(const Model& model,
@@ -1110,6 +1202,15 @@ VerifyStepResult forward_verify_step(const Model& model,
         flush_cone_tail(model, session, plan);
     }
     session.check_capacity(rows);
+
+    std::optional<ProfileScope> profile;
+    const std::array profile_lanes{&session};
+    begin_profile(profile, profile_lanes, model.config, false);
+    if (profile) {
+        ++profile->totals.steps;
+        profile->totals.total_verify_rows += rows;
+        profile->totals.draft_tokens += rows - 1;
+    }
 
     const uint64_t mark = session.save_step_mark();
     try {
@@ -1193,7 +1294,10 @@ VerifyStepResult forward_verify_step(const Model& model,
                 }
             }
         }
-        mx::eval(std::move(eval_roots));
+        {
+            ProfileTimer eval(profile ? &profile->totals.phase(ProfilePhase::sync_eval) : nullptr);
+            mx::eval(std::move(eval_roots));
+        }
 
         VerifyStepResult result;
         result.argmax.resize(static_cast<size_t>(rows));
@@ -1251,11 +1355,16 @@ VerifyStepResult forward_verify_step(const Model& model,
             for (const auto& ring : session.dspark_rings) {
                 dspark_roots.push_back(ring.ring_array());
             }
+            profile_eval(ProfilePhase::sync_eval, dspark_roots);
             mx::async_eval(std::move(dspark_roots));
         }
 
         if (out_logits != nullptr) {
             *out_logits = std::move(logits);
+        }
+        if (profile) {
+            profile->totals.committed_tokens += result.emitted.size();
+            profile->totals.accepted_tokens += result.accepted_drafts;
         }
         return result;
     } catch (...) {
@@ -1318,6 +1427,14 @@ std::array<CopyBatchStep, MAX_COHORT_VERIFY_LANES> forward_verify_cohort(
         if (session->cone.active) flush_cone_tail(model, *session, plan);
     }
 
+    std::optional<ProfileScope> profile;
+    begin_profile(profile, sessions, model.config, false);
+    if (profile) {
+        ++profile->totals.steps;
+        profile->totals.total_verify_rows += total_rows;
+        profile->totals.draft_tokens += total_rows - lanes.size();
+    }
+
     std::array<uint64_t, MAX_COHORT_VERIFY_LANES> marks{};
     size_t marked = 0;
     const auto discard = [&] {
@@ -1367,7 +1484,10 @@ std::array<CopyBatchStep, MAX_COHORT_VERIFY_LANES> forward_verify_cohort(
         std::vector<Array> roots{readout};
         if (out_logits != nullptr) roots.push_back(logits);
         for (const Session* session : sessions) append_verify_state_roots(*session, roots);
-        mx::eval(std::move(roots));
+        {
+            ProfileTimer eval(profile ? &profile->totals.phase(ProfilePhase::sync_eval) : nullptr);
+            mx::eval(std::move(roots));
+        }
         if (out_logits != nullptr) *out_logits = std::move(logits);
 
         std::array<CopyBatchStep, MAX_COHORT_VERIFY_LANES> results{};
@@ -1410,6 +1530,12 @@ std::array<CopyBatchStep, MAX_COHORT_VERIFY_LANES> forward_verify_cohort(
                                        lanes[i].tokens.data(), masks[i] ? masks[i]->data() : nullptr);
         }
         for (size_t i = 0; i < marked; ++i) sessions[i]->commit_step(marks[i]);
+        if (profile) {
+            for (size_t i = 0; i < lanes.size(); ++i) {
+                profile->totals.committed_tokens += results[i].count;
+                profile->totals.accepted_tokens += results[i].accepted;
+            }
+        }
         return results;
     } catch (...) {
         discard();
@@ -1418,13 +1544,17 @@ std::array<CopyBatchStep, MAX_COHORT_VERIFY_LANES> forward_verify_cohort(
 }
 
 DsparkProposal forward_dspark_propose(const Model& model,
-                                      const Session& session,
+                                      Session& session,
                                       uint32_t anchor_token,
                                       int max_drafts,
                                       float confidence_threshold,
                                       bool exact_lanes,
                                       bool causal_block_for_test,
                                       bool always_eval_confidence) {
+    std::optional<ProfileScope> profile;
+    const std::array profile_lanes{&session};
+    begin_profile(profile, profile_lanes, model.config, false, false);
+    ProfileTimer draft(profile ? &profile->totals.phase(ProfilePhase::dspark_draft) : nullptr);
     return propose_dspark_block(model.weights, model.prefix, model.config, session,
                                 anchor_token, max_drafts, confidence_threshold,
                                 exact_lanes, causal_block_for_test, always_eval_confidence);

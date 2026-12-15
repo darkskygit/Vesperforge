@@ -18,6 +18,14 @@
 
 namespace vf::dsv41 {
 
+template <class Read>
+decltype(auto) profile_decode_readout(const Session& session, Read&& read) {
+    if (!session.generation_profile) return std::forward<Read>(read)();
+    ProfileScope scope(session.generation_profile, false);
+    ProfileTimer timer(&scope.totals.phase(ProfilePhase::sync_eval));
+    return std::forward<Read>(read)();
+}
+
 struct Model {
     Config config;
     Weights weights;
@@ -187,7 +195,7 @@ std::array<CopyBatchStep, MAX_COHORT_VERIFY_LANES> forward_verify_cohort(
 // Propose up to max_drafts speculative tokens from the checkpoint-local DSpark drafter
 // without mutating session state.
 DsparkProposal forward_dspark_propose(const Model& model,
-                                      const Session& session,
+                                      Session& session,
                                       uint32_t anchor_token,
                                       int max_drafts,
                                       float confidence_threshold = 0.0f,

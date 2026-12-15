@@ -9,13 +9,13 @@
 //   - Opt-in Metal 4 NAX sparse prefill with FP32 reference tolerances
 //   - Batched quantized grouped wo_a (no 64 MiB BF16 dequant expansion) + wo_b
 //
-// Zero mx::eval() calls in the forward path. CPU quant::* and select_* helpers are
-// retained for standalone unit tests and snapshot verification.
+// The default forward path stays lazy. CPU quant::* and select_* helpers
+// support standalone unit tests and snapshot verification.
 
 #include "metal_kernel.hpp"
 #include "precision.hpp"
 #include "deepseek41_state.hpp"
-#include "deepseek41_profile.hpp"
+#include "deepseek41_linear.hpp"
 #include "deepseek41_quant.hpp"
 
 #include <algorithm>
@@ -712,10 +712,6 @@ inline Array rms_norm(const Array& x, const Array& weight, float eps) {
 inline Array linear_f32_quant_aware(const Array& x, const Weights& weights,
                                     const std::string& prefix, bool exact_lanes) {
     auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
-    if (auto* profile = decode_profile) {
-        profile->projection(weights, prefix, x_f32,
-                            weights.has(prefix + ".scales") ? "dequantize_matmul" : "matmul");
-    }
     Array w_f32(0.0f);
     if (weights.has(prefix + ".scales")) {
         const auto qparams = weights.quant(prefix);
@@ -734,7 +730,7 @@ inline Array linear_f32_quant_aware(const Array& x, const Weights& weights,
                : mx::matmul(x_f32, wt);
 }
 
-// Pure GPU Compressor + PackedKV append (zero CPU loops, zero mx::eval()).
+// Pure GPU Compressor + PackedKV append.
 inline void compress_and_append_owner(const Array& x_norm,
                                       int start_pos,
                                       int layer,
@@ -814,6 +810,9 @@ inline void compress_and_append_owner(const Array& x_norm,
         throw std::invalid_argument("unsupported compress_ratio");
     }
 
+    if (active_profile && pend.has_pending) {
+        profile_eval(ProfilePhase::kv_append, *pend.kv_f32, *pend.score_f32);
+    }
     if (!latent.has_value()) return;
 
     const Array inv_freqs = rope::layer_inv_freqs_gpu(cfg, layer);
@@ -829,13 +828,9 @@ inline void compress_and_append_owner(const Array& x_norm,
     auto main_packed = quant::pack_fp4_e4m3_gpu(main_kv, cfg.global_kv_group_size);
 
     pool.append_gpu(main_packed, idx_packed);
-    if (auto* profile = decode_profile) {
-        if (const auto* slab = pool.page_ptr(0)) {
-            profile->roots(DecodePhase::indexer, {slab->main_bytes, slab->index_bytes});
-        }
-        if (pend.has_pending) {
-            profile->roots(DecodePhase::indexer, {*pend.kv_f32, *pend.score_f32});
-        }
+    if (active_profile) {
+        const auto* slab = pool.page_ptr(0);
+        profile_eval(ProfilePhase::kv_append, slab->main_bytes, slab->index_bytes);
     }
 }
 
@@ -871,13 +866,17 @@ inline Array dequant_index_k_bf16_gpu(const Array& index_k_packed, int hdim, int
         )metal",
         quant::kQuantMetalHeader);
     const uint32_t gx = static_cast<uint32_t>(((total + 255) / 256) * 256);
-    return kernel({mx::contiguous(index_k_packed), Array(total, mx::int32),
-                   row_ids ? mx::contiguous(*row_ids) : Array({0, 0}, mx::int32), Array(packed_rows, mx::int32)},
+    auto packed = mx::contiguous(index_k_packed);
+    auto ids = row_ids ? mx::contiguous(*row_ids) : Array({0, 0}, mx::int32);
+    profile_materialize(packed, ids);
+    auto result = kernel({std::move(packed), Array(total, mx::int32), std::move(ids), Array(packed_rows, mx::int32)},
                   {{rows, hdim}}, {mx::bfloat16},
                   {gx, 1u, 1u}, {256u, 1u, 1u},
                   {{"HDIM", hdim}, {"HALF_DIM", half_dim}, {"GS", gs}, {"IDX_STRIDE", idx_stride},
                    {"GATHERED", row_ids != nullptr}},
                   std::nullopt, false, {})[0];
+    profile_eval(ProfilePhase::indexer_dequant, result);
+    return result;
 }
 
 // GPU Metal kernel: reduce precomputed BF16 indexer dots [q_len * n_heads, kn] with ReLU * iw,
@@ -3166,9 +3165,7 @@ inline SparseAttnLane attention_prepare_lane(const Array& x_norm,
         ring.write_rows_gpu(start_pos, swa_packed);
     }
 
-    if (auto* profile = decode_profile) {
-        profile->roots(DecodePhase::swa, {q, swa_src, ring.ring_array()});
-    }
+    if (active_profile) profile_eval(ProfilePhase::swa_write, q, swa_src, ring.ring_array());
 
     // CSA2 compressed KV and Indexer on GPU.
     const int ratio = cfg.compress_ratio(layer);
@@ -3191,6 +3188,7 @@ inline SparseAttnLane attention_prepare_lane(const Array& x_norm,
             auto iq = rope::apply_partial_traditional_gpu(*iq_in, inv_freqs, start_pos, 1, cfg.rope_head_dim, false);
             iq = quant::fp4_ue8m0_bf16_gpu(iq, cfg.index_k_group_size);
             const Array& iw = *iw_in;
+            profile_eval(ProfilePhase::indexer_query, iq, iw);
 
             const bool is_cand_src = (layer == cfg.candidate_source_layer);
             const bool uses_cands = (cfg.candidate_source_layer >= 0 && layer > cfg.candidate_source_layer);
@@ -3265,12 +3263,15 @@ inline SparseAttnLane attention_prepare_lane(const Array& x_norm,
                             : mx::zeros({1, cfg.packed_global_kv_bytes_per_row()}, mx::uint8);
     Array topk_arg = has_global ? *shared.topk_idxs : mx::full({seqlen, 1}, -1, mx::int32);
 
-    if (auto* profile = decode_profile) {
-        if (cfg.is_index_source(layer)) {
-            profile->roots(DecodePhase::indexer, {topk_arg});
-            if (layer == cfg.candidate_source_layer && shared.cand_mask) {
-                profile->roots(DecodePhase::indexer, {*shared.cand_mask});
+    if (active_profile && cfg.is_index_source(layer)) {
+        if (layer == cfg.candidate_source_layer && shared.cand_mask) {
+            if (shared.cand_blocks) {
+                profile_eval(ProfilePhase::indexer_score_topk, topk_arg, *shared.cand_mask, *shared.cand_blocks);
+            } else {
+                profile_eval(ProfilePhase::indexer_score_topk, topk_arg, *shared.cand_mask);
             }
+        } else {
+            profile_eval(ProfilePhase::indexer_score_topk, topk_arg);
         }
     }
 
@@ -3281,9 +3282,7 @@ inline SparseAttnLane attention_prepare_lane(const Array& x_norm,
 
 // Output inverse RoPE (-angle) on o[..., -rope_head_dim:] before cohort wo_a.
 inline Array attention_finish_lane(const Array& o, const SparseAttnLane& lane, const Config& cfg) {
-    auto result = rope::apply_partial_traditional_gpu(o, lane.inv_freqs, lane.start_pos, 1, cfg.rope_head_dim, true);
-    if (auto* profile = decode_profile) profile->roots(DecodePhase::sparse, {result});
-    return result;
+    return rope::apply_partial_traditional_gpu(o, lane.inv_freqs, lane.start_pos, 1, cfg.rope_head_dim, true);
 }
 
 inline Array attention_forward_lane(const Array& x_norm,
@@ -3337,6 +3336,7 @@ inline std::vector<SparseAttnLane> attention_prepare_exact_rows(
     }
     ring.write_rows_gpu(start_pos, swa_packed);
     Array swa_src = ring.ring_array();
+    profile_eval(ProfilePhase::swa_write, q, swa_src);
 
     const int ratio = cfg.compress_ratio(layer);
     const int owner_idx = (ratio > 0) ? cfg.kv_source_index(layer) : -1;
@@ -3369,6 +3369,7 @@ inline std::vector<SparseAttnLane> attention_prepare_exact_rows(
             auto iq = rope::apply_partial_traditional_gpu(*iq_in, inv_freqs, start_pos, 1, cfg.rope_head_dim, false);
             iq = quant::fp4_ue8m0_bf16_gpu(iq, cfg.index_k_group_size);
             const Array& iw = *iw_in;
+            profile_eval(ProfilePhase::indexer_query, iq, iw);
             Array idx_k_full = pool.index_view(max_vis_len);
 
             std::optional<Array> pre_dequant_k;
@@ -3460,6 +3461,13 @@ inline std::vector<SparseAttnLane> attention_prepare_exact_rows(
         }
     }
 
+    if (active_profile && cfg.is_index_source(layer)) {
+        std::vector<Array> roots = shared.topk_by_row;
+        roots.insert(roots.end(), shared.cand_by_row.begin(), shared.cand_by_row.end());
+        roots.insert(roots.end(), shared.cand_blocks_by_row.begin(), shared.cand_blocks_by_row.end());
+        profile_eval(ProfilePhase::indexer_score_topk, roots);
+    }
+
     Array dummy_global = mx::zeros({1, cfg.packed_global_kv_bytes_per_row()}, mx::uint8);
     std::vector<SparseAttnLane> row_lanes;
     row_lanes.reserve(static_cast<size_t>(seqlen));
@@ -3542,21 +3550,10 @@ inline Array attention_output_proj_cohort(const Array& o_all,
         if (qmode == QuantMode::mxfp8 && qparams.group_size == 32 && qparams.bits == 8 &&
             !weights.biases(attn_prefix + ".wo_a").has_value()) {
             if (woa8_policy.has_value()) {
-                Woa8Route route = Woa8Route::dequant_bf16_fallback;
                 auto out = woa8_dispatch(o, w_raw, s_raw, cfg.o_groups, cfg.o_lora_rank,
-                                         group_in_dim, exact_lanes, *woa8_policy, &route);
-                if (auto* profile = decode_profile) {
-                    const char* tag = route == Woa8Route::gemv_q8_to_bf16
-                        ? "dsv41_woa8_gemv"
-                        : (route == Woa8Route::mxfp8_qmm_prefill ? "woa8_mxfp8_qmm"
-                                                                 : "woa8_deq_matmul");
-                    profile->projection(weights, attn_prefix + ".wo_a", o_g, tag);
-                }
+                                         group_in_dim, exact_lanes, *woa8_policy);
                 return decode_linear(weights, out, attn_prefix + ".wo_b", exact_lanes);
             }
-        }
-        if (auto* profile = decode_profile) {
-            profile->projection(weights, attn_prefix + ".wo_a", o_g, "stock_qmv");
         }
         const auto* mname = mode_name(qmode);
         auto w_g = mx::reshape(w_raw, {cfg.o_groups, cfg.o_lora_rank, w_raw.shape(-1)});
@@ -3581,14 +3578,8 @@ inline Array attention_output_proj_cohort(const Array& o_all,
         const auto& w_raw = weights.get(attn_prefix + ".wo_a.weight");
         if (exact_lanes) {
             if (auto shared = bf16_gemv::project_grouped_wgn(o, w_raw)) {
-                if (auto* profile = decode_profile) {
-                    profile->projection(weights, attn_prefix + ".wo_a", o_g, "dsv41_bf16_gemv");
-                }
                 return decode_linear(weights, *shared, attn_prefix + ".wo_b", exact_lanes);
             }
-        }
-        if (auto* profile = decode_profile) {
-            profile->projection(weights, attn_prefix + ".wo_a", o_g, "matmul");
         }
         auto woa = mx::reshape(w_raw, {cfg.o_groups, cfg.o_lora_rank, group_in_dim});
         o_proj = exact_lanes
