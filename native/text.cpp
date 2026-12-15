@@ -317,7 +317,7 @@ int deepseek_dspark_batch_k() {
     return static_cast<int>(std::min<long>(val, 5));
 }
 
-// Optional confidence probability threshold for DSpark prefix truncation (default 0.4).
+// Optional DSpark prefix cutoff on the cumulative product of draft confidences (default 0.4).
 float deepseek_dspark_conf_threshold() {
     const char* env = std::getenv("VESPERFORGE_DSV41_DSPARK_CONF");
     if (!env || !*env) {

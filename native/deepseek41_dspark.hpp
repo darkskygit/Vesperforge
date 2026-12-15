@@ -29,6 +29,23 @@ struct DsparkProposal {
     int raw_block_size = 0;
 };
 
+// Drafts to keep under the confidence head: draft j survives verification with probability
+// S_j = prob_0 * ... * prob_j, so the block stops at the first j with S_j < threshold.
+// A threshold of 0 or less, or NaN, keeps every draft. A NaN product stops the block.
+inline int dspark_confident_drafts(const std::vector<float>& probs, float threshold) {
+    if (!(threshold > 0.0f)) {
+        return static_cast<int>(probs.size());
+    }
+    float survival = 1.0f;
+    for (size_t j = 0; j < probs.size(); ++j) {
+        survival *= probs[j];
+        if (!(survival >= threshold)) {
+            return static_cast<int>(j);
+        }
+    }
+    return static_cast<int>(probs.size());
+}
+
 inline std::string dspark_key(const std::string& prefix, const std::string& suffix) {
     return prefix.empty() ? suffix : (prefix + "." + suffix);
 }
@@ -370,19 +387,13 @@ inline DsparkProposal propose_dspark_block(const Weights& weights,
             const float* logits_ptr = conf_logits.data<float>();
             proposal.confidence_logits.resize(static_cast<size_t>(block_len));
             proposal.confidence_probs.resize(static_cast<size_t>(block_len));
-            int keep_drafts = block_len;
-            bool truncated = false;
             for (int step = 0; step < block_len; ++step) {
                 const float logit = logits_ptr[step];
-                const float prob = 1.0f / (1.0f + std::exp(-logit));
                 proposal.confidence_logits[static_cast<size_t>(step)] = logit;
-                proposal.confidence_probs[static_cast<size_t>(step)] = prob;
-                if (!truncated && confidence_threshold > 0.0f && prob < confidence_threshold) {
-                    keep_drafts = step;
-                    truncated = true;
-                }
+                proposal.confidence_probs[static_cast<size_t>(step)] = 1.0f / (1.0f + std::exp(-logit));
             }
-            proposal.draft_tokens.resize(static_cast<size_t>(keep_drafts));
+            proposal.draft_tokens.resize(
+                static_cast<size_t>(dspark_confident_drafts(proposal.confidence_probs, confidence_threshold)));
         }
     } else {
         auto readout = vf::verify_readout(base_logits);

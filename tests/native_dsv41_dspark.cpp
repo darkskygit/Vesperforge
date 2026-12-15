@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -230,7 +231,7 @@ Model build_mini_dspark_model(const Config& cfg, uint32_t seed = 77u) {
 }
 
 void test_tap_mean_folding() {
-    std::printf("[1/7] Tap 4-stream FP32 left-associative mean folding...\n");
+    std::printf("[1/8] Tap 4-stream FP32 left-associative mean folding...\n");
     const int n = 7;
     const int hc = 4;
     const int dim = 64;
@@ -255,7 +256,7 @@ void test_tap_mean_folding() {
 }
 
 void test_bidirectional_vs_causal_and_no_ring_mutation() {
-    std::printf("[2/7] Bidirectional block attention vs causal contrast and ring immutability...\n");
+    std::printf("[2/8] Bidirectional block attention vs causal contrast and ring immutability...\n");
     const int block_len = 5;
     const int hist_len = 6;
     const int num_heads = 8;
@@ -317,7 +318,7 @@ void test_bidirectional_vs_causal_and_no_ring_mutation() {
 }
 
 void test_main_proj_norm_and_trailing_kv_proj_only() {
-    std::printf("[3/7] main_proj -> main_norm order and trailing-window kv_proj_only with DS_CONE...\n");
+    std::printf("[3/8] main_proj -> main_norm order and trailing-window kv_proj_only with DS_CONE...\n");
     // Target layers {2, 3} all live >= candidate_source_layer (2), so DS_CONE runs cleanly.
     Config cfg = make_dspark_mini_config({2, 3});
     Model model = build_mini_dspark_model(cfg, 401u);
@@ -383,7 +384,7 @@ void test_main_proj_norm_and_trailing_kv_proj_only() {
 }
 
 void test_ring_zero_copy_rollback() {
-    std::printf("[4/7] DSpark ring partial-rejection zero-copy rollback...\n");
+    std::printf("[4/8] DSpark ring partial-rejection zero-copy rollback...\n");
     Config cfg = make_dspark_mini_config({1, 2, 3});
     const int init_len = 20;
     DsparkRing ring(cfg.dspark_ring_size, cfg.window_size, cfg.head_dim);
@@ -405,7 +406,7 @@ void test_ring_zero_copy_rollback() {
 }
 
 void test_markov_tie_break_and_confidence_truncation() {
-    std::printf("[5/7] Sequential Markov head tie-break and confidence head truncation...\n");
+    std::printf("[5/8] Sequential Markov head tie-break and confidence head truncation...\n");
     Config cfg = make_dspark_mini_config({1, 2, 3});
     Model model = build_mini_dspark_model(cfg, 601u);
 
@@ -473,6 +474,25 @@ void test_markov_tie_break_and_confidence_truncation() {
     require(trunc_prop.draft_tokens == std::vector<uint32_t>({11, 12}),
             "confidence threshold truncation must stop at step 2");
 
+    // Every step has confidence logit +1.0 (prob ~0.731 >= 0.5), but the survival product
+    // falls to ~0.534 after two drafts and ~0.391 after three, so the block stops at step 2.
+    for (int j = 0; j < 5; ++j) {
+        conf_w[static_cast<size_t>(cfg.hidden_size + j)] = 1.0f;
+    }
+    model.weights.tensors.insert_or_assign(
+        lp + ".confidence_head.proj.weight",
+        mx::astype(Array(conf_w.data(), {1, cfg.hidden_size + cfg.dspark_markov_rank}, mx::float32), mx::bfloat16));
+    auto cumulative_prop = forward_dspark_propose(model, session, 10u, 5, 0.5f, true, false, false);
+    require(cumulative_prop.confidence_probs.size() == 5, "cumulative confidence probs size");
+    for (float p : cumulative_prop.confidence_probs) {
+        require(p >= 0.5f, "every per-step confidence must pass the threshold on its own");
+    }
+    require(cumulative_prop.draft_tokens == std::vector<uint32_t>({11, 12}),
+            "confidence truncation must use the cumulative survival product");
+    auto loose_prop = forward_dspark_propose(model, session, 10u, 5, 0.3f, true, false, false);
+    require(loose_prop.draft_tokens == std::vector<uint32_t>({11, 12, 13}),
+            "a lower threshold must keep drafts until the product drops below it");
+
     // Non-finite logit at a mid-chain Markov step must safely clamp the GPU token index
     // and return an empty proposal without crashing or emitting partial drafts.
     std::vector<float> bad_head = m_head;
@@ -485,8 +505,26 @@ void test_markov_tie_break_and_confidence_truncation() {
             "non-finite Markov logit must abort single-graph proposal safely");
 }
 
+void test_confident_drafts_cumulative_product() {
+    std::printf("[6/8] Confidence cutoff on the cumulative survival product...\n");
+    const std::vector<float> probs{0.9f, 0.8f, 0.7f, 0.95f};
+    // Products: 0.9, 0.72, 0.504, 0.4788.
+    require(dspark_confident_drafts(probs, 0.0f) == 4, "threshold 0 keeps every draft");
+    require(dspark_confident_drafts(probs, -1.0f) == 4, "negative threshold keeps every draft");
+    require(dspark_confident_drafts(probs, 0.45f) == 4, "every product above the threshold keeps every draft");
+    require(dspark_confident_drafts(probs, 0.49f) == 3, "the fourth product 0.4788 stops at draft 3");
+    require(dspark_confident_drafts(probs, 0.55f) == 2, "the third product 0.504 stops at draft 2");
+    require(dspark_confident_drafts(probs, 0.75f) == 1, "the second product 0.72 stops at draft 1");
+    require(dspark_confident_drafts(probs, 0.95f) == 0, "the first prob below the threshold keeps no draft");
+    require(dspark_confident_drafts({}, 0.5f) == 0, "an empty block keeps no draft");
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    require(dspark_confident_drafts({nan, 0.9f}, 0.5f) == 0, "a NaN first confidence keeps no draft");
+    require(dspark_confident_drafts({0.9f, nan, 0.0f}, 0.5f) == 1, "a NaN confidence stops the block at its step");
+    require(dspark_confident_drafts(probs, nan) == 4, "a NaN threshold keeps every draft");
+}
+
 void test_six_row_verify_zero_ulp_parity() {
-    std::printf("[6/7] 6-row forward_verify_step (1 anchor + 5 drafts) 0-ULP parity...\n");
+    std::printf("[7/8] 6-row forward_verify_step (1 anchor + 5 drafts) 0-ULP parity...\n");
     Config cfg = make_dspark_mini_config({1, 2, 3});
     Model model = build_mini_dspark_model(cfg, 701u);
 
@@ -572,7 +610,7 @@ void test_six_row_verify_zero_ulp_parity() {
 }
 
 void test_end_to_end_dspark_loop_zero_ulp() {
-    std::printf("[7/7] End-to-end 4L+3L DSpark propose + verify loop 0-ULP parity...\n");
+    std::printf("[8/8] End-to-end 4L+3L DSpark propose + verify loop 0-ULP parity...\n");
     Config cfg = make_dspark_mini_config({1, 2, 3});
     Model model = build_mini_dspark_model(cfg, 801u);
 
@@ -606,27 +644,43 @@ void test_end_to_end_dspark_loop_zero_ulp() {
         ref_out.push_back(ref_cur);
     }
 
-    std::vector<uint32_t> spec_out;
-    uint32_t spec_cur = seed_tok;
-    while (static_cast<int>(spec_out.size()) < target_tokens) {
-        const int rem = target_tokens - static_cast<int>(spec_out.size());
-        auto prop = forward_dspark_propose(model, spec_sess, spec_cur, std::min(4, std::max(1, rem - 1)),
-                                           0.0f, true);
-        std::vector<int32_t> ids;
-        ids.push_back(static_cast<int32_t>(spec_cur));
-        for (uint32_t dt : prop.draft_tokens) {
-            if (static_cast<int>(ids.size()) >= rem) break;
-            ids.push_back(static_cast<int32_t>(dt));
+    // Run the speculative loop on `sess` with confidence cutoff `threshold` and return its tokens.
+    auto spec_loop = [&](Session& sess, float threshold, uint32_t& cur) {
+        std::vector<uint32_t> out;
+        cur = seed_tok;
+        while (static_cast<int>(out.size()) < target_tokens) {
+            const int rem = target_tokens - static_cast<int>(out.size());
+            auto prop = forward_dspark_propose(model, sess, cur, std::min(4, std::max(1, rem - 1)),
+                                               threshold, true);
+            std::vector<int32_t> ids;
+            ids.push_back(static_cast<int32_t>(cur));
+            for (uint32_t dt : prop.draft_tokens) {
+                if (static_cast<int>(ids.size()) >= rem) break;
+                ids.push_back(static_cast<int32_t>(dt));
+            }
+            auto res = forward_verify_step(model, sess, ids, nullptr, nullptr,
+                                           vf::precision::exact, rem);
+            for (uint32_t tok : res.emitted) {
+                out.push_back(tok);
+                cur = tok;
+            }
         }
-        auto res = forward_verify_step(model, spec_sess, ids, nullptr, nullptr,
-                                       vf::precision::exact, rem);
-        for (uint32_t tok : res.emitted) {
-            spec_out.push_back(tok);
-            spec_cur = tok;
-        }
-    }
+        return out;
+    };
 
+    uint32_t spec_cur = 0;
+    std::vector<uint32_t> spec_out = spec_loop(spec_sess, 0.0f, spec_cur);
     require(spec_out == ref_out, "end-to-end DSpark speculative sequence diverged from 1-by-1 decode");
+    for (float threshold : {0.4f, 0.75f}) {
+        Session gated_sess(cfg);
+        std::vector<Session*> gated_v{&gated_sess};
+        std::vector<Array> gated_pref;
+        forward_prefill_cohort(model, gated_v, {{.tokens = prompt, .flush_cone = true, .emit_logits = true}},
+                               nullptr, vf::precision::exact, false, gated_pref);
+        uint32_t gated_cur = 0;
+        require(spec_loop(gated_sess, threshold, gated_cur) == ref_out,
+                "end-to-end DSpark sequence with a cumulative confidence cutoff diverged from 1-by-1 decode");
+    }
     Array ref_next(0.0f), spec_next(0.0f);
     forward_decode_batch(model, ref_v, {static_cast<int32_t>(ref_cur)}, nullptr, nullptr,
                          vf::precision::exact, ref_next);
@@ -722,9 +776,10 @@ int main() {
         test_main_proj_norm_and_trailing_kv_proj_only();
         test_ring_zero_copy_rollback();
         test_markov_tie_break_and_confidence_truncation();
+        test_confident_drafts_cumulative_product();
         test_six_row_verify_zero_ulp_parity();
         test_end_to_end_dspark_loop_zero_ulp();
-        std::printf("ALL 7 native_dsv41_dspark TESTS PASSED (0 ULP)\n");
+        std::printf("ALL 8 native_dsv41_dspark TESTS PASSED (0 ULP)\n");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "native_dsv41_dspark FAILED: %s\n", e.what());

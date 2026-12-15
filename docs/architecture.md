@@ -178,7 +178,8 @@ values and the stock output probe bit for bit. When a checkpoint includes the
 working-set headroom above trunk plus drafter weights, Vesperforge injects
 trailing `256`-token context KV rings during prefill and decode and drafts up
 to `4` speculative tokens below `65,536` context tokens or `3` at `>= 65,536`
-tokens (default confidence cutoff `0.4`, overrideable up to `5` drafts) per
+tokens (default cutoff `0.4` on the cumulative confidence product of the drafts so far,
+overrideable up to `5` drafts) per
 `W = 1` verify step after checking the `0 ms` n-gram copy cache (`0 ULP`
 verification, controlled by `VESPERFORGE_DSV41_DSPARK=0`,
 `VESPERFORGE_DSV41_DSPARK_K`, and `VESPERFORGE_DSV41_DSPARK_CONF`).
