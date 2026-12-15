@@ -10,7 +10,8 @@
 //! Tool arguments stream as a JSON object whose deltas concatenate exactly to the final
 //! `arguments_json` of [`SemanticEvent::ToolCallDone`]. String-typed parameters stream as
 //! they arrive (JSON-escaped); other values are held until the value closes and are then
-//! emitted as JSON. A call whose framing is cut off is never completed.
+//! emitted as JSON. A Qwen function call can end at the dedicated close token
+//! between parameters.
 //!
 //! The parser also records the generated token IDs per [`ReplaySeg`] so the next turn can
 //! replay them verbatim ([`crate::dialect`]), and [`EventEmitter`] bounds the queue toward
@@ -236,7 +237,38 @@ enum ValueKind {
     String,
     /// Held, then emitted as JSON (falls back to a string when it is not JSON and the
     /// schema does not forbid strings, unless `require_json` is set).
-    Held { string_allowed: bool, require_json: bool },
+    Held { string_allowed: bool, require_json: bool, xml_scalars: XmlScalars },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct XmlScalars {
+    boolean: bool,
+    integer: bool,
+    number: bool,
+    compact: bool,
+}
+
+impl XmlScalars {
+    fn normalize(self, text: &str) -> Option<&str> {
+        let quoted = text.strip_prefix('"').and_then(|value| value.strip_suffix('"'));
+        let scalar = quoted.unwrap_or(text);
+        if self.boolean {
+            if scalar.eq_ignore_ascii_case("true") {
+                return Some("true");
+            }
+            if scalar.eq_ignore_ascii_case("false") {
+                return Some("false");
+            }
+        }
+        let number = quoted?.trim();
+        let integer = !number.contains(['.', 'e', 'E']);
+        if (self.number || self.integer && integer)
+            && serde_json::from_str::<Value>(number).is_ok_and(|value| value.is_number())
+        {
+            return Some(number);
+        }
+        None
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1437,9 +1469,21 @@ impl StreamParser {
         if types == ["string"] || (types.is_empty() && is_enum_of_strings) {
             ValueKind::String
         } else {
+            let xml_scalars = if matches!(self.cfg.dialect.kind, DialectKind::Qwen4 | DialectKind::Qwen38) {
+                XmlScalars {
+                    boolean: types.contains(&"boolean"),
+                    integer: types.contains(&"integer"),
+                    number: types.contains(&"number"),
+                    compact: !types.is_empty()
+                        && types.iter().all(|&kind| matches!(kind, "boolean" | "integer" | "number" | "null")),
+                }
+            } else {
+                XmlScalars::default()
+            };
             ValueKind::Held {
                 string_allowed: types.is_empty() || types.contains(&"string"),
                 require_json: false,
+                xml_scalars,
             }
         }
     }
@@ -1489,15 +1533,21 @@ impl StreamParser {
         call.stage = CallStage::BetweenArgs;
         let delta = match call.value_kind {
             ValueKind::String => "\"".to_string(),
-            ValueKind::Held { string_allowed, require_json } => match serde_json::from_str::<Value>(call.value.trim()) {
-                Ok(value) if require_json || !(value.is_string() && !string_allowed) => value.to_string(),
-                _ if !require_json && string_allowed => json_string(&call.value),
-                _ => {
-                    let why = format!("argument `{}` is not valid JSON for its schema", call.key);
-                    self.break_call(why);
-                    return;
+            ValueKind::Held { string_allowed, require_json, xml_scalars } => {
+                let text = call.value.trim();
+                match serde_json::from_str::<Value>(text) {
+                    Ok(value) if require_json || string_allowed || !value.is_string() => value.to_string(),
+                    _ if !require_json && string_allowed => json_string(&call.value),
+                    _ => {
+                        let Some(value) = (!require_json).then(|| xml_scalars.normalize(text)).flatten() else {
+                            let why = format!("argument `{}` is not valid JSON for its schema", call.key);
+                            self.break_call(why);
+                            return;
+                        };
+                        value.to_owned()
+                    }
                 }
-            },
+            }
         };
         self.args_delta(delta);
     }
@@ -1623,9 +1673,11 @@ impl StreamParser {
                 }
                 CallStage::Value { first } => {
                     let framing = call.framing;
-                    let terminator = match framing {
-                        QwenFraming::Function => QWEN_VALUE_END,
-                        QwenFraming::Invoke { .. } => INVOKE_VALUE_END,
+                    // Scalar-only values can also use a closing tag on the same line.
+                    let terminator = match (framing, call.value_kind) {
+                        (QwenFraming::Function, ValueKind::Held { xml_scalars: XmlScalars { compact: true, .. }, .. })
+                        | (QwenFraming::Invoke { .. }, _) => INVOKE_VALUE_END,
+                        (QwenFraming::Function, _) => QWEN_VALUE_END,
                     };
                     let mut buf = std::mem::take(&mut call.buf);
                     if first {
@@ -1764,8 +1816,6 @@ impl StreamParser {
     }
 
     fn close_call(&mut self) -> Step {
-        let ids = self.cfg.dialect.ids.clone();
-        let _ = ids;
         // GLM: a call without arguments closes straight from the name.
         if self.cfg.dialect.kind == DialectKind::Glm53 || self.cfg.dialect.kind == DialectKind::Bailing {
             let header = self.call.as_ref().is_some_and(|c| c.stage == CallStage::Header && c.broken.is_none());
@@ -1798,6 +1848,10 @@ impl StreamParser {
             && call.added
             && match self.cfg.dialect.kind {
                 DialectKind::Glm53 | DialectKind::Bailing => call.stage == CallStage::BetweenArgs,
+                DialectKind::Qwen4 | DialectKind::Qwen38 => call.stage == CallStage::AfterFunction
+                    || (call.framing == QwenFraming::Function
+                        && call.stage == CallStage::BetweenArgs
+                        && call.buf.trim().is_empty()),
                 _ => call.stage == CallStage::AfterFunction,
             };
         if !complete {
@@ -2210,6 +2264,7 @@ impl StreamParser {
                                     ValueKind::Held {
                                         string_allowed: true,
                                         require_json: true,
+                                        xml_scalars: XmlScalars::default(),
                                     }
                                 };
                                 self.open_value_with_kind(key, kind);
@@ -2931,5 +2986,97 @@ impl EventEmitter {
 
     pub fn queued_bytes(&self) -> usize {
         self.bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::dialect::ControlIds;
+
+    fn parse_qwen_call(schema_type: Value, body: &str) -> ParseOutcome {
+        let kind = DialectKind::Qwen38;
+        let controls = ["<think>", "</think>", "<tool_call>", "</tool_call>", "<|im_start|>", "<|im_end|>"];
+        let control_id = |token: &str| {
+            controls.iter().position(|&control| control == token).map(|index| 256 + index as u32)
+        };
+        let stop = control_id("<|im_end|>").unwrap();
+        let ids = ControlIds::resolve(kind, control_id, &[stop]).unwrap();
+        let (open, close) = (ids.tool_open, ids.tool_close);
+        let tool = ToolDef::from_value(&json!({
+            "name": "update",
+            "parameters": {"type": "object", "properties": {"value": {"type": schema_type}}}
+        })).unwrap();
+        let mut parser = StreamParser::new(ParserConfig {
+            dialect: Dialect::new(kind, ids).unwrap(),
+            tools: vec![tool],
+            starts_in_reasoning: false,
+            reasoning_prefix: Vec::new(),
+            parallel_tool_calls: true,
+            tools_enabled: true,
+            call_id_prefix: "test".into(),
+        });
+        parser.push(open, b"<tool_call>");
+        for byte in body.bytes() {
+            parser.push(u32::from(byte), &[byte]);
+        }
+        parser.push(close, b"</tool_call>");
+        parser.finish(None, StopReason::EndTurn)
+    }
+
+    #[test]
+    fn qwen_normalizes_held_xml_scalars_by_schema() {
+        for (schema, value, expected) in [
+            (json!("boolean"), "True", Some(json!(true))),
+            (json!("boolean"), "False", Some(json!(false))),
+            (json!("boolean"), r#""true""#, Some(json!(true))),
+            (json!("boolean"), r#""False""#, Some(json!(false))),
+            (json!(["boolean", "null"]), r#""TrUE""#, Some(json!(true))),
+            (json!("integer"), r#""42""#, Some(json!(42))),
+            (json!("number"), r#""3.14""#, Some(json!(3.14))),
+            (json!("integer"), r#""3.14""#, None),
+            (json!("boolean"), r#""yes""#, None),
+            (json!("number"), r#""01""#, None),
+            (json!("integer"), r#""\"42\"""#, None),
+            (json!("string"), "True", Some(json!("True"))),
+            (json!(["string", "boolean"]), "False", Some(json!("False"))),
+            (json!(["string", "integer"]), r#""42""#, Some(json!("42"))),
+        ] {
+            let body = format!("<function=update>\n<parameter=value>\n{value}\n</parameter>\n</function>");
+            let outcome = parse_qwen_call(schema, &body);
+            if let Some(expected) = expected {
+                assert!(outcome.errors.is_empty(), "{body}: {:?}", outcome.errors);
+                assert_eq!(outcome.tool_calls.len(), 1, "{body}");
+                let arguments: Value = serde_json::from_str(&outcome.tool_calls[0].arguments_json).unwrap();
+                assert_eq!(arguments, json!({"value": expected}), "{body}");
+            } else {
+                assert!(outcome.tool_calls.is_empty(), "{body}");
+                assert!(outcome.errors[0].contains("not valid JSON for its schema"), "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn qwen_control_close_accepts_a_missing_function_end_between_parameters() {
+        for (parameter, complete) in [
+            ("\ntrue\n</parameter>\n", true),
+            ("\ntrue\n</parameter>\n</function>", true),
+            ("True</parameter>", true),
+            ("\ntrue", false),
+            ("\ntrue\n</parameter", false),
+            ("True</parameter", false),
+            ("\ntrue\n</parameter>\n<parameter=", false),
+            ("\ntrue\n</parameter>\n</fun", false),
+        ] {
+            let body = format!("<function=update>\n<parameter=value>{parameter}");
+            let outcome = parse_qwen_call(json!("boolean"), &body);
+            assert_eq!(outcome.errors.is_empty(), complete, "{body}");
+            assert_eq!(outcome.tool_calls.len(), usize::from(complete), "{body}");
+            if complete {
+                assert_eq!(outcome.tool_calls[0].arguments_json, r#"{"value":true}"#, "{body}");
+            }
+        }
     }
 }
