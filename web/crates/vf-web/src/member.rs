@@ -78,7 +78,7 @@ impl MemberView {
         let back_w = (measurer.measure_width(back_label, sm.size, false) + 28.0).max(64.0);
         let back_rect = Rect::new(lx, cy - 13.0, back_w, 26.0);
         let back_r = geom.capsule(back_rect.h);
-        scene.fill_rect(back_rect, theme.color(mode, "well"), back_r);
+        scene.fill_rect(back_rect, crate::tokens::Palette2026::for_mode(mode).well, back_r);
         scene.icon(
             IconId::ChevLeft,
             Rect::new(back_rect.x + 6.0, back_rect.y + 6.0, 14.0, 14.0),
@@ -112,7 +112,7 @@ impl MemberView {
         let ro_label = "Read-only";
         let ro_w = (measurer.measure_width(ro_label, xs.size, false) + 14.0).max(60.0);
         let ro_rect = Rect::new(rx - ro_w, cy - 10.0, ro_w, 20.0);
-        scene.fill_rect(ro_rect, theme.color(mode, "well"), geom.capsule(ro_rect.h));
+        scene.fill_rect(ro_rect, crate::tokens::Palette2026::for_mode(mode).well, geom.capsule(ro_rect.h));
         let ro_tw = measurer.measure_width(ro_label, xs.size, false);
         scene.text(
             ro_rect.x + ((ro_rect.w - ro_tw) * 0.5).max(4.0),
@@ -141,7 +141,7 @@ impl MemberView {
             let pill_w = tw + 14.0 + bar_w + bar_gap;
             if rx - pill_w >= lx + 100.0 {
                 let pill = Rect::new(rx - pill_w, cy - 10.0, pill_w, 20.0);
-                scene.fill_rect(pill, theme.color(mode, "well"), geom.capsule(pill.h));
+                scene.fill_rect(pill, crate::tokens::Palette2026::for_mode(mode).well, geom.capsule(pill.h));
                 if has_bar && let Some(win) = window.filter(|&w| w > 0) {
                     let track = Rect::new(pill.x + 7.0, pill.y + 8.0, bar_w, 4.0);
                     scene.fill_rect(track, theme.color(mode, "sep"), 2.0);
@@ -232,7 +232,7 @@ impl MemberView {
         let st_w = (measurer.measure_width(status_lbl, xs.size, false) + 12.0).max(44.0);
         if lx + st_w <= rx {
             let st_rect = Rect::new(lx, cy - 9.0, st_w, 18.0);
-            scene.fill_rect(st_rect, theme.color(mode, "well"), geom.capsule(st_rect.h));
+            scene.fill_rect(st_rect, crate::tokens::Palette2026::for_mode(mode).well, geom.capsule(st_rect.h));
             let slw = measurer.measure_width(status_lbl, xs.size, false);
             scene.text(
                 st_rect.x + ((st_rect.w - slw) * 0.5).max(4.0),

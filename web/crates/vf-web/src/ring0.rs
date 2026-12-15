@@ -1,3 +1,5 @@
+use crate::ui::button::{ButtonHit, ButtonKind, button, icon_button};
+use crate::ui::surface::{FloatDepth, FloatKind, Plates, float};
 use vf_gpui::boundary::{PluginHealthRecord, PluginHealthState, ReloadReport, ReloadStageStatus};
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
@@ -6,7 +8,7 @@ use vf_gpui::scene::{
     SceneBuilder,
 };
 use vf_gpui::text::{TextMeasurer, TypeStep, truncate_middle, type_metrics};
-use vf_gpui::theme::{Color, ThemeDiagnostic, ThemeMode, ThemeTokenStore};
+use vf_gpui::theme::{Color, ThemeMode, ThemeTokenStore};
 use vf_harness_proto::events::RunPhase;
 use vf_harness_proto::ext::SandboxMode;
 use vf_harness_proto::tree::NodeKind;
@@ -115,14 +117,14 @@ pub fn session_display_title(state: &ClientState, listed: Option<&str>) -> (Stri
 }
 
 /// Most severe plugin state that needs the person, as a color token for the menu dot.
-pub fn plugin_issue(state: &ClientState, theme: &ThemeTokenStore) -> Option<&'static str> {
+pub fn plugin_issue(state: &ClientState) -> Option<&'static str> {
     let records = state.boundary.records();
     let live = || records.iter().filter(|rec| !rec.disabled);
     if live().any(|rec| rec.state == PluginHealthState::BreakerOpen) {
         Some("err")
     } else if live().any(|rec| {
         matches!(
-            visible_health(rec, theme),
+            rec.state,
             PluginHealthState::RolledBack
                 | PluginHealthState::Degraded
                 | PluginHealthState::NeedsTrust
@@ -190,7 +192,7 @@ pub fn layout_host_islands(
     right_items.push(IslandItem::Menu {
         open: input.menu_open,
         issue: (!state.safe_mode)
-            .then(|| plugin_issue(state, theme))
+            .then(|| plugin_issue(state))
             .flatten(),
     });
     let right_widths: Vec<f32> = right_items
@@ -338,24 +340,6 @@ pub fn layout_host_islands(
     }
 }
 
-fn theme_diagnostics<'a>(
-    rec: &'a PluginHealthRecord,
-    theme: &'a ThemeTokenStore,
-) -> impl Iterator<Item = &'a ThemeDiagnostic> {
-    theme
-        .diagnostics
-        .iter()
-        .filter(move |diag| diag.plugin_id == rec.plugin_id)
-}
-
-fn visible_health(rec: &PluginHealthRecord, theme: &ThemeTokenStore) -> PluginHealthState {
-    if rec.state == PluginHealthState::Healthy && theme_diagnostics(rec, theme).next().is_some() {
-        PluginHealthState::Degraded
-    } else {
-        rec.state
-    }
-}
-
 /// Slides of the host menu controls: the segmented thumbs and the switch knobs.
 #[derive(Clone, Debug)]
 pub struct HostMenuControls {
@@ -419,13 +403,15 @@ pub(crate) fn render_host_menu(
     reduced_motion: bool,
     measurer: &dyn TextMeasurer,
     scene: &mut SceneBuilder,
-    plates: Option<&mut crate::ui::plates::Plates>,
+    depth: FloatDepth,
+    canvas: bool,
+    plates: &mut Plates,
 ) -> Rect {
     // The menu sits on the overlay layer, above dialogs and their scrim. The caller's layer
     // comes back.
     let prev = scene.layer();
     scene.set_layer(vf_gpui::scene::LayerId::Overlay);
-    let rect = draw_host_menu(state, anchor, with_plugins, scroll_y, max_scroll_y, viewport_w, viewport_h, top, theme, mode, motion, now_ms, reduced_motion, measurer, scene, plates);
+    let rect = draw_host_menu(state, anchor, with_plugins, scroll_y, max_scroll_y, viewport_w, viewport_h, top, theme, mode, motion, now_ms, reduced_motion, measurer, scene, depth, canvas, plates);
     scene.set_layer(prev);
     rect
 }
@@ -447,7 +433,9 @@ fn draw_host_menu(
     reduced_motion: bool,
     measurer: &dyn TextMeasurer,
     scene: &mut SceneBuilder,
-    plates: Option<&mut crate::ui::plates::Plates>,
+    depth: FloatDepth,
+    canvas: bool,
+    plates: &mut Plates,
 ) -> Rect {
     let pal = crate::tokens::Palette2026::for_mode(mode);
     let u = theme.geometry().space_unit;
@@ -463,9 +451,9 @@ fn draw_host_menu(
 
     if !with_plugins {
         let rect = Rect::new(px, py, pop_w, rows_h.min(max_h));
-        draw_host_menu_surface(scene, &pal, rect, plates);
+        float(scene, &pal, rect, FloatKind::HostMenu { canvas }, depth, plates);
         block_menu_hits(scene, rect);
-        render_menu_rows(state, rect, &pal, mode, motion, now_ms, reduced_motion, measurer, scene);
+        render_menu_rows(state, rect, &pal, crate::ui::ControlSurface::Float(depth), motion, now_ms, reduced_motion, measurer, scene);
         *max_scroll_y = 0.0;
         *scroll_y = 0.0;
         return rect;
@@ -483,7 +471,7 @@ fn draw_host_menu(
     let degraded: Vec<&PluginHealthRecord> = records
         .iter()
         .copied()
-        .filter(|r| !r.disabled && visible_health(r, theme) == PluginHealthState::Degraded)
+        .filter(|r| !r.disabled && r.state == PluginHealthState::Degraded)
         .collect();
     let needs_trust: Vec<&PluginHealthRecord> = records
         .iter()
@@ -493,7 +481,7 @@ fn draw_host_menu(
     let healthy: Vec<&PluginHealthRecord> = records
         .iter()
         .copied()
-        .filter(|r| !r.disabled && visible_health(r, theme) == PluginHealthState::Healthy)
+        .filter(|r| !r.disabled && r.state == PluginHealthState::Healthy)
         .collect();
 
     let disabled: Vec<_> = records.iter().copied().filter(|rec| rec.disabled).collect();
@@ -505,13 +493,13 @@ fn draw_host_menu(
         ("Disabled", &disabled),
     ];
     let header_h = 28.0;
-    let content_h = measure_popover_content_h(state, &groups, &healthy, theme, u);
+    let content_h = measure_popover_content_h(state, &groups, &healthy, u);
     let pop_h = (rows_h + crate::menu::MENU_SEP_H + header_h + content_h + 2.0 * u).min(max_h);
     let rect = Rect::new(px, py, pop_w, pop_h);
 
-    draw_host_menu_surface(scene, &pal, rect, plates);
+    float(scene, &pal, rect, FloatKind::HostMenu { canvas }, depth, plates);
     block_menu_hits(scene, rect);
-    render_menu_rows(state, rect, &pal, mode, motion, now_ms, reduced_motion, measurer, scene);
+    render_menu_rows(state, rect, &pal, crate::ui::ControlSurface::Float(depth), motion, now_ms, reduced_motion, measurer, scene);
 
     // The plugin list sits under a separator: "Plugins" with the count of each state.
     let meta = crate::tokens::TypeRole::Meta.metrics();
@@ -556,7 +544,7 @@ fn draw_host_menu(
         cy += 2.0 * u + meta.line_height + u;
         let is_last_group = last_non_empty_group == Some(group_idx) && healthy.is_empty();
         for (row_idx, rec) in list.iter().enumerate() {
-            cy = render_popover_row(state, rec, rect.x, cy, rect.w, theme, mode, measurer, scene);
+            cy = render_popover_row(state, rec, rect.x, cy, rect.w, theme, mode, measurer, scene, plates);
             if !(is_last_group && row_idx + 1 == list.len()) {
                 scene.line(rect.x + 8.0, cy, rect.x + rect.w - 8.0, cy, pal.line, 1.0);
             }
@@ -594,26 +582,13 @@ fn draw_host_menu(
         cy += 28.0;
         if state.popover_healthy_expanded {
             for rec in &healthy {
-                cy = render_popover_row(state, rec, rect.x, cy, rect.w, theme, mode, measurer, scene);
+                cy = render_popover_row(state, rec, rect.x, cy, rect.w, theme, mode, measurer, scene, plates);
             }
         }
     }
 
     scene.pop_clip();
     body_rect
-}
-
-fn draw_host_menu_surface(
-    scene: &mut SceneBuilder,
-    pal: &crate::tokens::Palette2026,
-    rect: Rect,
-    plates: Option<&mut crate::ui::plates::Plates>,
-) {
-    if let Some(plates) = plates {
-        plates.solid_menu(scene, rect, pal);
-    } else {
-        crate::menu::draw_menu_surface(scene, pal, rect);
-    }
 }
 
 fn block_menu_hits(scene: &mut SceneBuilder, rect: Rect) {
@@ -646,7 +621,7 @@ fn render_menu_rows(
     state: &ClientState,
     rect: Rect,
     pal: &crate::tokens::Palette2026,
-    mode: ThemeMode,
+    surface: crate::ui::ControlSurface,
     motion: &HostMenuControls,
     now_ms: u64,
     reduced_motion: bool,
@@ -698,7 +673,7 @@ fn render_menu_rows(
     segmented(
         scene,
         pal,
-        mode,
+        surface,
         measurer,
         row_right(row),
         row.y + row.h * 0.5,
@@ -716,7 +691,7 @@ fn render_menu_rows(
     segmented(
         scene,
         pal,
-        mode,
+        surface,
         measurer,
         row_right(row),
         row.y + row.h * 0.5,
@@ -732,7 +707,7 @@ fn render_menu_rows(
     pressable(scene, row, "host_menu:notify_away", "ring0:toggle_notify_away");
     label(scene, row, "Notify when away", pal.fg1);
     let on = motion.notify.value(f32::from(u8::from(state.notify_when_away)), now_ms, reduced_motion);
-    switch(scene, pal, mode, row_right(row), row.y + row.h * 0.5, on);
+    switch(scene, pal, surface, row_right(row), row.y + row.h * 0.5, on, 1.0);
     y += MENU_ROW_H;
 
     y = menu_separator(scene, pal, rect, y);
@@ -741,7 +716,7 @@ fn render_menu_rows(
     pressable(scene, row, "host_menu:safe_mode", "ring0:toggle_safe_mode");
     label(scene, row, "Safe mode", pal.fg1);
     let on = motion.safe.value(f32::from(u8::from(state.safe_mode)), now_ms, reduced_motion);
-    switch(scene, pal, mode, row_right(row), row.y + row.h * 0.5, on);
+    switch(scene, pal, surface, row_right(row), row.y + row.h * 0.5, on, 1.0);
     y += MENU_ROW_H;
 
     let row = row_at(y);
@@ -813,7 +788,6 @@ fn measure_popover_content_h(
     state: &ClientState,
     groups: &[(&str, &[&PluginHealthRecord])],
     healthy: &[&PluginHealthRecord],
-    theme: &ThemeTokenStore,
     u: f32,
 ) -> f32 {
     if groups.iter().all(|(_, list)| list.is_empty()) && healthy.is_empty() {
@@ -826,14 +800,14 @@ fn measure_popover_content_h(
         }
         h += 2.0 * u + 16.0 + u;
         for rec in list {
-            h += popover_row_height(state, rec, theme);
+            h += popover_row_height(state, rec);
         }
     }
     if !healthy.is_empty() {
         h += 28.0;
         if state.popover_healthy_expanded {
             for rec in healthy {
-                h += popover_row_height(state, rec, theme);
+                h += popover_row_height(state, rec);
             }
         }
     }
@@ -854,15 +828,11 @@ fn overflow_height(rec: &PluginHealthRecord) -> f32 {
     }
 }
 
-const THEME_DIAGNOSTIC_ROW_H: f32 = 22.0;
-
 fn popover_row_height(
     state: &ClientState,
     rec: &PluginHealthRecord,
-    theme: &ThemeTokenStore,
 ) -> f32 {
     let mut h = 28.0;
-    h += THEME_DIAGNOSTIC_ROW_H * theme_diagnostics(rec, theme).count() as f32;
     if rec.reload_report.is_some() || rec.last_diagnostic.is_some() {
         h += 20.0;
     }
@@ -891,7 +861,9 @@ fn render_popover_row(
     mode: ThemeMode,
     measurer: &dyn TextMeasurer,
     scene: &mut SceneBuilder,
+    plates: &mut Plates,
 ) -> f32 {
+    let pal = crate::tokens::Palette2026::for_mode(mode);
     let geom = theme.geometry();
     let u = geom.space_unit;
     let sm = type_metrics(geom.text_base, TypeStep::Sm);
@@ -905,7 +877,7 @@ fn render_popover_row(
             "disabled".to_owned(),
         )
     } else {
-        match visible_health(rec, theme) {
+        match rec.state {
             PluginHealthState::BreakerOpen => (
                 IconId::X,
                 theme.default_color(mode, "err"),
@@ -1042,26 +1014,6 @@ fn render_popover_row(
         cy += 20.0;
     }
 
-    for diag in theme_diagnostics(rec, theme) {
-        let label = match diag.code.as_str() {
-            "unknown_token" => "Unknown theme token",
-            "token_locked" => "Theme token is locked",
-            "invalid_color" => "Invalid theme color",
-            "invalid_value" => "Invalid theme value",
-            "contrast_clamped" => "Theme contrast adjusted",
-            "geometry_clamped" => "Theme geometry adjusted",
-            "alpha_clamped" => "Theme transparency adjusted",
-            _ => "Theme override rejected",
-        };
-        let color = theme.default_color(mode, "ink-3");
-        crate::ui::meta_row(
-            scene, measurer,
-            Rect::new(x + pad_x + 24.0, cy + 1.0, (w - 2.0 * pad_x - 24.0).max(60.0), sm.line_height),
-            sm, [(label, color), (diag.token.as_str(), color)], crate::ui::MetaOverflow::Ellipsis, false, FontWeight::Regular,
-        );
-        cy += THEME_DIAGNOSTIC_ROW_H;
-    }
-
     {
         let mut bx = x + w - pad_x;
         let payload_id = serde_json::json!({
@@ -1074,152 +1026,42 @@ fn render_popover_row(
             let btn_w = 96.0;
             bx -= btn_w;
             let brect = Rect::new(bx, cy + 4.0, btn_w, 24.0);
-            scene.fill_rect(brect, theme.default_color(mode, "accent-fill"), geom.capsule(brect.h));
-            scene.text(
-                brect.x + 10.0,
-                brect.y + 4.0,
-                "Review trust",
-                theme.default_color(mode, "on-accent"),
-                xs.size,
-                xs.line_height,
-                false,
-                FontWeight::Medium,
-                false,
-                Some(btn_w - 8.0),
-            );
             let hover_id = format!("health_pop:review_trust:{}", rec.plugin_id);
-            scene.set_hit_hover(&hover_id, HitHoverStyle::Solid { radius: geom.capsule(brect.h) });
-            scene.push_hit(HitRegion {
-                id: hover_id,
-                rect: brect,
-                cursor: CursorKind::Pointer,
-                action: "ring0:review_trust".to_owned(),
-                payload: rec.plugin_id.clone(),
-            });
+            button(scene, &pal, brect, ButtonKind::Primary.style().compact(), "Review trust",
+                ButtonHit { id: Some(&hover_id), ..ButtonHit::new("ring0:review_trust", &rec.plugin_id) });
             cy += 32.0;
         } else {
             let more_w = 28.0;
             bx -= more_w;
             let more_rect = Rect::new(bx, cy + 4.0, more_w, 24.0);
-            scene.stroke_rect(
-                more_rect,
-                theme.default_color(mode, "sep"),
-                1.0,
-                geom.capsule(more_rect.h),
-                false,
-            );
-            scene.icon(
-                IconId::More,
-                Rect::new(more_rect.x + 6.0, more_rect.y + 4.0, 16.0, 16.0),
-                theme.default_color(mode, "ink"),
-                ICON_STROKE,
-            );
             let hover_id = format!("health_pop:more:{}", rec.plugin_id);
-            scene.set_hit_hover(&hover_id, HitHoverStyle::Neutral { radius: geom.capsule(more_rect.h) });
-            scene.push_hit(HitRegion {
-                id: hover_id,
-                rect: more_rect,
-                cursor: CursorKind::Pointer,
-                action: "health_pop:toggle_overflow".to_owned(),
-                payload: rec.plugin_id.clone(),
-            });
+            icon_button(scene, &pal, more_rect, ButtonKind::Secondary.style().compact(), IconId::More,
+                ButtonHit { id: Some(&hover_id), ..ButtonHit::new("health_pop:toggle_overflow", &rec.plugin_id) },
+                ("More plugin actions", None));
             bx -= 2.0 * u;
 
             let reload_w = 58.0;
             bx -= reload_w;
             let reload_rect = Rect::new(bx, cy + 4.0, reload_w, 24.0);
-            scene.fill_rect(
-                reload_rect,
-                theme.default_color(mode, "well"),
-                geom.capsule(reload_rect.h),
-            );
-            scene.text(
-                reload_rect.x + 10.0,
-                reload_rect.y + 4.0,
-                "Reload",
-                theme.default_color(mode, "ink"),
-                xs.size,
-                xs.line_height,
-                false,
-                FontWeight::Medium,
-                false,
-                None,
-            );
             let hover_id = format!("health_pop:reload:{}", rec.plugin_id);
-            scene.set_hit_hover(&hover_id, HitHoverStyle::Neutral { radius: geom.capsule(reload_rect.h) });
-            scene.push_hit(HitRegion {
-                id: hover_id,
-                rect: reload_rect,
-                cursor: CursorKind::Pointer,
-                action: "ring0:reload_plugin".to_owned(),
-                payload: payload_id.clone(),
-            });
+            button(scene, &pal, reload_rect, ButtonKind::Secondary.style().compact(), "Reload",
+                ButtonHit { id: Some(&hover_id), ..ButtonHit::new("ring0:reload_plugin", payload_id.clone()) });
             bx -= 2.0 * u;
 
             if rec.state == PluginHealthState::BreakerOpen {
                 let reset_w = 54.0;
                 bx -= reset_w;
                 let reset_rect = Rect::new(bx, cy + 4.0, reset_w, 24.0);
-                scene.stroke_rect(
-                    reset_rect,
-                    theme.default_color(mode, "sep"),
-                    1.0,
-                    geom.capsule(reset_rect.h),
-                    false,
-                );
-                scene.text(
-                    reset_rect.x + 10.0,
-                    reset_rect.y + 4.0,
-                    "Reset",
-                    theme.default_color(mode, "ink"),
-                    xs.size,
-                    xs.line_height,
-                    false,
-                    FontWeight::Medium,
-                    false,
-                    None,
-                );
                 let hover_id = format!("health_pop:reset:{}", rec.plugin_id);
-                scene.set_hit_hover(&hover_id, HitHoverStyle::Neutral { radius: geom.capsule(reset_rect.h) });
-                scene.push_hit(HitRegion {
-                    id: hover_id,
-                    rect: reset_rect,
-                    cursor: CursorKind::Pointer,
-                    action: "ring0:retry_plugin".to_owned(),
-                    payload: payload_id,
-                });
+                button(scene, &pal, reset_rect, ButtonKind::Secondary.style().compact(), "Reset",
+                    ButtonHit { id: Some(&hover_id), ..ButtonHit::new("ring0:retry_plugin", payload_id) });
             } else if rec.reload_report.is_some() || rec.last_diagnostic.is_some() {
                 let det_w = 60.0;
                 bx -= det_w;
                 let det_rect = Rect::new(bx, cy + 4.0, det_w, 24.0);
-                scene.stroke_rect(
-                    det_rect,
-                    theme.default_color(mode, "sep"),
-                    1.0,
-                    geom.capsule(det_rect.h),
-                    false,
-                );
-                scene.text(
-                    det_rect.x + 10.0,
-                    det_rect.y + 4.0,
-                    "Details",
-                    theme.default_color(mode, "ink"),
-                    xs.size,
-                    xs.line_height,
-                    false,
-                    FontWeight::Medium,
-                    false,
-                    None,
-                );
                 let hover_id = format!("health_pop:details:{}", rec.plugin_id);
-                scene.set_hit_hover(&hover_id, HitHoverStyle::Neutral { radius: geom.capsule(det_rect.h) });
-                scene.push_hit(HitRegion {
-                    id: hover_id,
-                    rect: det_rect,
-                    cursor: CursorKind::Pointer,
-                    action: "health_pop:toggle_details".to_owned(),
-                    payload: rec.plugin_id.clone(),
-                });
+                button(scene, &pal, det_rect, ButtonKind::Secondary.style().compact(), "Details",
+                    ButtonHit { id: Some(&hover_id), ..ButtonHit::new("health_pop:toggle_details", &rec.plugin_id) });
             }
             cy += 32.0;
         }
@@ -1239,7 +1081,7 @@ fn render_popover_row(
             );
         } else if let Some(diag) = &rec.last_diagnostic {
             let box_rect = Rect::new(x + pad_x + 24.0, cy, w - 2.0 * pad_x - 24.0, 38.0);
-            scene.fill_rect(box_rect, theme.default_color(mode, "well"), geom.radius_block);
+            scene.fill_rect(box_rect, pal.well, geom.radius_block);
             scene.text(
                 box_rect.x + 8.0,
                 box_rect.y + 4.0,
@@ -1274,18 +1116,7 @@ fn render_popover_row(
         let menu_w = 196.0;
         let height = overflow_height(rec);
         let menu_rect = Rect::new(x + w - pad_x - menu_w, cy, menu_w, height - 4.0);
-        scene.fill_rect(
-            menu_rect,
-            theme.default_color(mode, "card-raised"),
-            geom.radius_card,
-        );
-        scene.stroke_rect(
-            menu_rect,
-            theme.default_color(mode, "sep"),
-            1.0,
-            geom.radius_card,
-            false,
-        );
+        float(scene, &pal, menu_rect, FloatKind::Menu, FloatDepth::Nested, plates);
         let toggle = if rec.disabled {
             ("Enable for this session", "ring0:enable_plugin")
         } else {
@@ -1365,7 +1196,7 @@ pub fn render_reload_strip(
     if active_failures.is_empty() {
         if let Some((pid, new_hash, _)) = &state.reload_success {
             let strip = Rect::new(bounds.x, bounds.y, bounds.w, 32.0);
-            scene.fill_rect(strip, theme.color(mode, "well"), 0.0);
+            scene.fill_rect(strip, crate::tokens::Palette2026::for_mode(mode).well, 0.0);
             scene.fill_rect(
                 Rect::new(strip.x, strip.y, 2.0, strip.h),
                 theme.color(mode, "ok"),
@@ -1403,7 +1234,7 @@ pub fn render_reload_strip(
     }
 
     let strip = Rect::new(bounds.x, bounds.y, bounds.w, 32.0);
-    scene.fill_rect(strip, theme.color(mode, "well"), 0.0);
+    scene.fill_rect(strip, crate::tokens::Palette2026::for_mode(mode).well, 0.0);
     scene.fill_rect(
         Rect::new(strip.x, strip.y, 2.0, strip.h),
         theme.color(mode, "warn"),
@@ -1441,7 +1272,7 @@ pub fn render_reload_strip(
     let reload_rect = Rect::new(rx, strip.y + 4.0, reload_w, 24.0);
     scene.fill_rect(
         reload_rect,
-        theme.color(mode, "well"),
+        crate::tokens::Palette2026::for_mode(mode).well,
         geom.capsule(reload_rect.h),
     );
     if is_reloading {
@@ -1634,7 +1465,7 @@ pub fn render_reload_strip(
         for (_, report) in &active_failures {
             let block_h = 64.0;
             let block_rect = Rect::new(bounds.x, dy, bounds.w, block_h);
-            scene.fill_rect(block_rect, theme.color(mode, "well"), 0.0);
+            scene.fill_rect(block_rect, crate::tokens::Palette2026::for_mode(mode).well, 0.0);
             scene.fill_rect(
                 Rect::new(block_rect.x, block_rect.y, 2.0, block_rect.h),
                 theme.color(mode, "warn"),
@@ -1733,7 +1564,7 @@ fn render_reload_stages_block(
 
     if let Some((msg, ptr)) = failed_diag {
         let diag_rect = Rect::new(x, y + 22.0, w, 34.0);
-        scene.fill_rect(diag_rect, theme.color(mode, "well"), geom.radius_block);
+        scene.fill_rect(diag_rect, crate::tokens::Palette2026::for_mode(mode).well, geom.radius_block);
         let txt = if let Some(p) = ptr {
             format!("{msg}  {p}")
         } else {

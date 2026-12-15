@@ -2996,10 +2996,7 @@ function connectTeamEventStream(teamId, minAfter = 0) {
   source.onopen = () => {
     if (eventSource !== source || generation !== addressGeneration) return;
     reconnectSeconds = 1;
-    if (client) {
-      client.set_connection_connected();
-      scheduleRender();
-    }
+    if (client?.set_connection_connected()) scheduleRender();
   };
   source.onmessage = (ev) => {
     if (!client || eventSource !== source || generation !== addressGeneration) return;

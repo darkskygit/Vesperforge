@@ -973,12 +973,13 @@ pub(crate) fn render_diff_file_card_measured(
                 payload: String::new(),
             });
         }
+        let well = pal.well_on(pal.bg1);
         if foot_h == 0.0 {
             let inner_r = (R_CARD - 1.0).max(0.0);
-            scene.fill_rect(Rect::new(code_rect.x, code_rect.y, code_rect.w, (code_rect.h - 1.0).max(0.0)), pal.well, inner_r);
-            scene.fill_rect(Rect::new(code_rect.x, code_rect.y, code_rect.w, inner_r.min(code_rect.h)), pal.well, 0.0);
+            scene.fill_rect(Rect::new(code_rect.x, code_rect.y, code_rect.w, (code_rect.h - 1.0).max(0.0)), well, inner_r);
+            scene.fill_rect(Rect::new(code_rect.x, code_rect.y, code_rect.w, inner_r.min(code_rect.h)), well, 0.0);
         } else {
-            scene.fill_rect(code_rect, pal.well, 0.0);
+            scene.fill_rect(code_rect, well, 0.0);
         }
         scene.line(card.x, card.y + head_h, card.right(), card.y + head_h, pal.line, 1.0);
         let lang = lang_from_path(&file.path);
@@ -1140,7 +1141,7 @@ pub(crate) fn render_diff_file_card_measured(
             }
             if hunk_pending {
                 // Dim pending hunk rows to 40% visual contrast and suppress all hits.
-                scene.fill_rect(row_r, pal.well.faded(0.6), 0.0);
+                scene.fill_rect(row_r, well.faded(0.6), 0.0);
             } else if !opts.is_stream && !opts.mention_read_only
                 && let Some(no) = line.line_no
             {
@@ -1197,8 +1198,8 @@ pub(crate) fn render_diff_file_card_measured(
         }
         scene.gradient_fill(
             Rect::new(code_rect.right() - 28.0, code_rect.y, 28.0, code_rect.h),
-            pal.well.faded(0.0),
-            pal.well,
+            well.faded(0.0),
+            well,
         );
 
         // 2px `accent` range bar for hovered file-level revert button (inset above bottom-left corner radius)
@@ -1294,8 +1295,9 @@ pub(crate) fn render_diff_file_card_measured(
         let fy = card.y + head_h + body_h;
         let foot_r = Rect::new(card.x + 1.0, fy, card.w - 2.0, foot_h - 1.0);
         let inner_r = (R_CARD - 1.0).max(0.0);
-        scene.fill_rect(foot_r, pal.well, inner_r);
-        scene.fill_rect(Rect::new(foot_r.x, foot_r.y, foot_r.w, inner_r.min(foot_r.h)), pal.well, 0.0);
+        let well = pal.well_on(pal.bg1);
+        scene.fill_rect(foot_r, well, inner_r);
+        scene.fill_rect(Rect::new(foot_r.x, foot_r.y, foot_r.w, inner_r.min(foot_r.h)), well, 0.0);
         if footer_range_bar {
             let bar_h = (foot_r.h - (R_CARD - 2.0)).max(1.0);
             scene.fill_rect(Rect::new(foot_r.x, foot_r.y, 2.0, bar_h), pal.accent, 0.0);
@@ -1478,7 +1480,7 @@ pub struct ArchiveWorktreeDialog {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn render_apply_preflight_dialog(
+pub(crate) fn render_apply_preflight_dialog(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
@@ -1487,6 +1489,7 @@ pub fn render_apply_preflight_dialog(
     vw: f32,
     vh: f32,
     keys: Keycaps,
+    plates: &mut crate::ui::surface::Plates,
 ) {
     block_hits(scene, Rect::new(0.0, 0.0, vw, vh), "dialog:surface");
 
@@ -1502,9 +1505,7 @@ pub fn render_apply_preflight_dialog(
         + if extra_files > 0 { 22.0 } else { 0.0 }
         + if has_err { 28.0 } else { 0.0 };
     let r = Rect::new((vw - w) * 0.5, (vh - h) * 0.5, w, h);
-    scene.shadow(r, 12.0, 12.0, 32.0, pal.shadow_float);
-    scene.fill_rect(r, pal.raised, 12.0);
-    scene.stroke_rect(r, pal.line2, 1.0, 12.0, false);
+    crate::ui::surface::dialog_shell(scene, pal, r, plates);
 
     let mut y = r.y + 18.0;
     let title = if dlg.target_label.is_empty() {
@@ -1559,13 +1560,14 @@ pub fn render_apply_preflight_dialog(
     button(scene, pal, cancel_r, ButtonKind::Secondary.style(), "Cancel", ButtonHit::new("worktree:apply_cancel", ""));
 }
 
-pub fn render_archive_worktree_dialog(
+pub(crate) fn render_archive_worktree_dialog(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
     dlg: &ArchiveWorktreeDialog,
     vw: f32,
     vh: f32,
+    plates: &mut crate::ui::surface::Plates,
 ) {
     block_hits(scene, Rect::new(0.0, 0.0, vw, vh), "dialog:surface");
 
@@ -1575,9 +1577,7 @@ pub fn render_archive_worktree_dialog(
     let shown = dlg.files.len().min(6);
     let h = 108.0 + (shown as f32) * 22.0 + if dlg.running_jobs > 0 { 24.0 } else { 0.0 };
     let r = Rect::new((vw - w) * 0.5, (vh - h) * 0.5, w, h);
-    scene.shadow(r, 12.0, 12.0, 32.0, pal.shadow_float);
-    scene.fill_rect(r, pal.raised, 12.0);
-    scene.stroke_rect(r, pal.line2, 1.0, 12.0, false);
+    crate::ui::surface::dialog_shell(scene, pal, r, plates);
 
     let mut y = r.y + 18.0;
     let title = if shown > 0 { "Unapplied worktree changes" }
@@ -1620,7 +1620,7 @@ pub struct IrreversibleRevertDialog {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn render_irreversible_revert_dialog(
+pub(crate) fn render_irreversible_revert_dialog(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
@@ -1629,6 +1629,7 @@ pub fn render_irreversible_revert_dialog(
     vw: f32,
     vh: f32,
     keys: Keycaps,
+    plates: &mut crate::ui::surface::Plates,
 ) {
     let prev = scene.layer();
     scene.set_layer(vf_gpui::scene::LayerId::Overlay);
@@ -1640,9 +1641,7 @@ pub fn render_irreversible_revert_dialog(
     let show_hint = dlg.hint_until_ms.is_some_and(|u| now_ms < u);
     let h = if show_hint { 150.0 } else { 130.0 };
     let r = Rect::new((vw - w) * 0.5, (vh - h) * 0.5, w, h);
-    scene.shadow(r, 12.0, 12.0, 32.0, pal.shadow_float);
-    scene.fill_rect(r, pal.raised, 12.0);
-    scene.stroke_rect(r, pal.line2, 1.0, 12.0, false);
+    crate::ui::surface::dialog_shell(scene, pal, r, plates);
 
     let raw_path = match &dlg.request {
         vf_harness_proto::workspace::RevertDiffRequest::File { path, .. }

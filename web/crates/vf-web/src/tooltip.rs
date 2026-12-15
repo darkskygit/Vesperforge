@@ -1,9 +1,10 @@
+use crate::ui::surface::{FloatKind, float};
 use vf_gpui::layout::Rect;
 use vf_gpui::motion::{MotionCause, SpringSpec, SpringValue};
 use vf_gpui::scene::{FontWeight, LayerId, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 
-use crate::tokens::{Palette2026, R_CHIP, RectExt, TypeRole, truncate_end};
+use crate::tokens::{Palette2026, RectExt, TypeRole, truncate_end};
 
 pub const TOOLTIP_HOVER_DELAY_MS: u64 = 500;
 pub const TOOLTIP_FOCUS_DELAY_MS: u64 = 800;
@@ -244,13 +245,14 @@ impl TooltipState {
 }
 
 /// Renders the active tooltip strictly on `LayerId::Overlay` at 8 px above (or below) `target`.
-pub fn render_tooltip(
+pub(crate) fn render_tooltip(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
     viewport: Rect,
     target: &TooltipTarget,
     alpha: f32,
+    plates: &mut crate::ui::surface::Plates,
 ) {
     if alpha <= 0.001 || target.label.is_empty() {
         return;
@@ -289,8 +291,8 @@ pub fn render_tooltip(
         false
     };
 
-    scene.fill_rect(box_rect, pal.raised, R_CHIP);
-    scene.stroke_rect(box_rect, pal.line2, 1.0, R_CHIP, false);
+    let depth = plates.float_depth(box_rect);
+    float(scene, pal, box_rect, FloatKind::Tooltip, depth, plates);
 
     let text_x = box_rect.x + TOOLTIP_PAD_X;
     let text_y = box_rect.y + TOOLTIP_PAD_Y;
@@ -443,10 +445,37 @@ mod tests {
             Rect::new(0.0, 0.0, 1280.0, 800.0),
             &target,
             1.0,
+            &mut crate::ui::surface::Plates::default(),
         );
         let frame = scene.finish();
         assert!(frame.commands.is_empty(), "tooltip must not draw on Content layer");
         assert!(!frame.overlay.is_empty(), "tooltip must draw on Overlay layer");
+    }
+
+    #[test]
+    fn tooltip_uses_nested_fill_only_where_it_overlaps_a_visible_surface() {
+        use crate::ui::surface::{FloatKind, FloatDepth, Plates};
+        use vf_gpui::scene::DrawCommand;
+
+        let pal = Palette2026::dark();
+        let mut scene = SceneBuilder::new(800.0, 600.0, 1.0);
+        let viewport = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let mut plates = Plates::default();
+        scene.push_layer(1.0, 1.0, (0.0, 0.0), (0.0, 150.0));
+        scene.push_clip(Rect::new(0.0, 0.0, 270.0, 60.0));
+        float(&mut scene, &pal, Rect::new(40.0, 0.0, 600.0, 80.0),
+            FloatKind::Menu, FloatDepth::Base, &mut plates);
+        scene.pop_clip();
+        scene.pop_layer();
+        for x in [100.0, 500.0] {
+            render_tooltip(&mut scene, &pal, &FixedMeasurer, viewport, &sample_target(x, 200.0), 1.0, &mut plates);
+        }
+
+        let fills: Vec<_> = scene.finish().overlay.into_iter().filter_map(|cmd| match cmd {
+            DrawCommand::FillRect { color, .. } if color == pal.float.to_css() || color == pal.float_2.to_css() => Some(color),
+            _ => None,
+        }).collect();
+        assert_eq!(fills, [pal.float_2.to_css(), pal.float.to_css()]);
     }
 
     #[test]
@@ -461,6 +490,7 @@ mod tests {
             Rect::new(0.0, 0.0, 1280.0, 800.0),
             &sample_target(100.0, 200.0),
             1.0,
+            &mut crate::ui::surface::Plates::default(),
         );
         assert_eq!(scene.layer(), LayerId::Content);
 

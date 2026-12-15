@@ -245,11 +245,12 @@ impl RollbackDialog {
             step_of(plan.range.tip_node_id)
                 .map_or_else(|| "the old tip".to_owned(), |n| format!("step {n}"))
         };
-        let range_summary = format!(
-            "{} steps, \"{}\" to {end}",
-            plan.range.steps,
-            truncate_middle(first_summary.lines().next().unwrap_or(""), 40)
-        );
+        let summary = first_summary.lines().next().unwrap_or_default().trim();
+        let range_summary = if summary.is_empty() {
+            format!("{} steps to {end}", plan.range.steps)
+        } else {
+            format!("{} steps, \"{}\" to {end}", plan.range.steps, truncate_middle(summary, 40))
+        };
         let mut dialog = Self {
             choices,
             selected: None,
@@ -922,7 +923,7 @@ impl Ctx<'_> {
 
 /// Renders the open dialog or drawer. `queue_total` counts every Ring 0 dialog waiting.
 #[allow(clippy::too_many_arguments)]
-pub fn render_rollback(
+pub(crate) fn render_rollback(
     dialog: &mut RollbackDialog,
     queue_total: usize,
     viewport_w: f32,
@@ -934,6 +935,7 @@ pub fn render_rollback(
     measurer: &dyn TextMeasurer,
     keys: Keycaps,
     scene: &mut SceneBuilder,
+    plates: &mut crate::ui::surface::Plates,
 ) {
     let geom = theme.geometry().clone();
     let ctx = Ctx {
@@ -951,7 +953,7 @@ pub fn render_rollback(
     let scrim = Rect::new(0.0, 0.0, viewport_w, viewport_h);
     block_hits(scene, scrim, "rollback:noop");
     if dialog.plan.running_jobs > 0 || dialog.plan.other_session_running_jobs > 0 {
-        render_process_blocked(dialog, viewport_w, viewport_h, now_ms, reduced_motion, &ctx, scene);
+        render_process_blocked(dialog, viewport_w, viewport_h, now_ms, reduced_motion, &ctx, scene, plates);
     } else if dialog.run_blocked() {
         render_blocked(
             dialog,
@@ -961,6 +963,7 @@ pub fn render_rollback(
             reduced_motion,
             &ctx,
             scene,
+            plates,
         );
     } else if dialog.is_drawer() {
         render_drawer(
@@ -972,6 +975,7 @@ pub fn render_rollback(
             reduced_motion,
             &ctx,
             scene,
+            plates,
         );
     } else {
         render_small(
@@ -983,6 +987,7 @@ pub fn render_rollback(
             reduced_motion,
             &ctx,
             scene,
+            plates,
         );
     }
 }
@@ -997,17 +1002,8 @@ fn rollback_scroll_hit(scene: &mut SceneBuilder, rect: Rect) {
     });
 }
 
-fn surface(rect: Rect, ctx: &Ctx<'_>, scene: &mut SceneBuilder) {
-    let geom = ctx.theme.geometry();
-    if ctx.mode == ThemeMode::Light {
-        scene.fill_rect(
-            Rect::new(rect.x, rect.y + 4.0, rect.w, rect.h),
-            Color::rgba(11, 15, 19, 41),
-            geom.radius_overlay,
-        );
-    }
-    scene.fill_rect(rect, ctx.c("card-raised"), geom.radius_overlay);
-    scene.stroke_rect(rect, ctx.c("sep"), 1.0, geom.radius_overlay, false);
+fn surface(rect: Rect, ctx: &Ctx<'_>, scene: &mut SceneBuilder, plates: &mut crate::ui::surface::Plates) {
+    crate::ui::surface::dialog_shell(scene, &Palette2026::for_mode(ctx.mode), rect, plates);
     block_hits(scene, rect, "rollback:noop");
 }
 
@@ -1019,6 +1015,7 @@ fn render_process_blocked(
     reduced_motion: bool,
     ctx: &Ctx<'_>,
     scene: &mut SceneBuilder,
+    plates: &mut crate::ui::surface::Plates,
 ) {
     let w = 520.0_f32.min(viewport_w - 32.0);
     let inner = w - 40.0;
@@ -1037,7 +1034,7 @@ fn render_process_blocked(
     let warning_h = warnings.len() as f32 * ctx.base.line_height;
     let h = 116.0 + warning_h + if dialog.plan.running_jobs > 0 { 36.0 } else { 0.0 };
     let rect = Rect::new((viewport_w - w) * 0.5, (viewport_h - h) * 0.5, w, h);
-    surface(rect, ctx, scene);
+    surface(rect, ctx, scene, plates);
     title_row(dialog, 1, rect.x + 20.0, rect.y + 18.0, inner, ctx, scene);
     let mut y = rect.y + 48.0;
     for line in warnings {
@@ -1061,6 +1058,7 @@ fn render_blocked(
     reduced_motion: bool,
     ctx: &Ctx<'_>,
     scene: &mut SceneBuilder,
+    plates: &mut crate::ui::surface::Plates,
 ) {
     let u = ctx.u;
     let pad = 5.0 * u;
@@ -1098,7 +1096,7 @@ fn render_blocked(
         width,
         height,
     );
-    surface(rect, ctx, scene);
+    surface(rect, ctx, scene, plates);
     let x = rect.x + pad;
     label(
         scene,
@@ -1309,16 +1307,14 @@ fn footer_buttons(
     };
     let cancel_w = button_width(ctx.measurer, cancel_label, ctx.base, u).max(88.0);
     let cancel = Rect::new(approve.x - 2.0 * u - cancel_w, y, cancel_w, 32.0);
-    rollback_button(
-        scene,
-        ctx.mode,
-        cancel,
-        cancel_label,
-        ctx.base,
-        u,
+    let (cancel, cancel_ink) = button_face(
+        scene, &pal, cancel,
         ButtonKind::Secondary.style().focused(dialog.focus == RollbackFocus::Cancel).disabled(applying),
-        ButtonHit::new("rollback:cancel", ""),
+        Some(ButtonHit::new("rollback:cancel", "")),
     );
+    let label_w = ctx.measurer.measure_weighted(cancel_label, ctx.base.size, false, FontWeight::Medium);
+    label(scene, cancel.x + (cancel.w - label_w) * 0.5, cancel.y + (cancel.h - ctx.base.line_height) * 0.5,
+        cancel_label, cancel_ink, ctx.base, FontWeight::Medium, label_w);
     let enabled = if refused {
         true
     } else {
@@ -1332,11 +1328,7 @@ fn footer_buttons(
     if !process_blocked && !armed && !reduced_motion && !applying && !refused {
         let p = (now_ms.saturating_sub(dialog.opened_at_ms) as f32 / ARM_DELAY_MS as f32)
             .clamp(0.0, 1.0);
-        scene.fill_rect(
-            Rect::new(approve.x, approve.y, approve.w * p, approve.h),
-            pal.sel,
-            crate::tokens::R_DECK_BTN,
-        );
+        crate::ui::button::button_progress(scene, &pal, approve, p);
     }
     let mut tx = approve.x + 2.5 * u;
     if applying {
@@ -1414,6 +1406,7 @@ fn render_small(
     reduced_motion: bool,
     ctx: &Ctx<'_>,
     scene: &mut SceneBuilder,
+    plates: &mut crate::ui::surface::Plates,
 ) {
     let u = ctx.u;
     let pad = 6.0 * u;
@@ -1469,7 +1462,7 @@ fn render_small(
         w,
         h,
     );
-    surface(rect, ctx, scene);
+    surface(rect, ctx, scene, plates);
     title_row(
         dialog,
         queue_total,
@@ -1816,6 +1809,7 @@ fn render_drawer(
     reduced_motion: bool,
     ctx: &Ctx<'_>,
     scene: &mut SceneBuilder,
+    plates: &mut crate::ui::surface::Plates,
 ) {
     let u = ctx.u;
     let pad = 6.0 * u;
@@ -1824,7 +1818,7 @@ fn render_drawer(
     let w = 1040.0_f32.min((viewport_w - 32.0).max(280.0));
     let h = (viewport_h - safe_top - 64.0).max(260.0);
     let rect = Rect::new(((viewport_w - w) * 0.5).max(8.0), safe_top + 32.0, w, h);
-    surface(rect, ctx, scene);
+    surface(rect, ctx, scene, plates);
     let inner = w - 2.0 * pad;
     title_row(
         dialog,
@@ -2014,7 +2008,7 @@ fn render_drawer_list(
     scene: &mut SceneBuilder,
 ) {
     let u = ctx.u;
-    scene.fill_rect(rect, ctx.c("card"), 0.0);
+    scene.fill_rect(rect, Palette2026::for_mode(ctx.mode).well, 0.0);
     scene.line(
         rect.x + rect.w,
         rect.y,
@@ -2126,7 +2120,6 @@ fn render_compare_pane(
 ) {
     let u = ctx.u;
     let geom = ctx.theme.geometry().clone();
-    scene.fill_rect(rect, ctx.c("card-raised"), 0.0);
     let Some(file) = dialog.selected_file().cloned() else {
         return;
     };
@@ -2201,7 +2194,7 @@ fn render_compare_pane(
             y += 24.0 + u;
         }
         let chip = Rect::new(cx, y, cw, 24.0);
-        scene.fill_rect(chip, ctx.c("well"), geom.capsule(chip.h));
+        scene.fill_rect(chip, Palette2026::for_mode(ctx.mode).well, geom.capsule(chip.h));
         mono_label(
             scene,
             chip.x + 2.0 * u,
@@ -2400,7 +2393,7 @@ fn render_diff_area(
             let total_h = lines.len() as f32 * DIFF_ROW_H;
             dialog.diff_max_scroll = (total_h - rect.h).max(0.0);
             dialog.diff_scroll = dialog.diff_scroll.clamp(0.0, dialog.diff_max_scroll);
-            scene.fill_rect(rect, ctx.c("well"), geom.radius_block);
+            scene.fill_rect(rect, Palette2026::for_mode(ctx.mode).well, geom.radius_block);
             scene.push_clip(rect);
             let first = (dialog.diff_scroll / DIFF_ROW_H).floor() as usize;
             let visible = (rect.h / DIFF_ROW_H).ceil() as usize + 1;
@@ -2809,7 +2802,7 @@ pub fn render_record_card(
     };
     let cap_w = measurer.measure_weighted(cap_text, xs.size, false, FontWeight::Medium) + 4.0 * u;
     let cap = Rect::new(bounds.x + 3.0 * u, bounds.y + 6.0, cap_w, 20.0);
-    scene.stroke_rect(cap, cap_color, 1.0, 10.0, false);
+    scene.stroke_rect(cap, cap_color, 1.0, crate::tokens::R_CARD, false);
     label(
         scene,
         cap.x + 2.0 * u,
@@ -2975,7 +2968,7 @@ pub fn render_record_card(
     y += layout.actions_height();
     if save_open {
         let download = "Download";
-        let download_width = measurer.measure_width(download, sm.size, false) + 4.0;
+        let download_width = button_width(measurer, download, sm, u);
         for r in rows {
             for version in &r.versions {
                 let row = Rect::new(body_x, y, layout.body_width, RECORD_VERSION_H);
@@ -2999,21 +2992,14 @@ pub fn render_record_card(
                     FontWeight::Regular,
                     (row.w - download_width - u).max(1.0),
                 );
-                label(
-                    scene,
-                    right - download_width,
-                    row.y + 18.0,
-                    download,
-                    c("accent"),
-                    sm,
-                    FontWeight::Medium,
-                    download_width,
-                );
-                hit(
-                    scene,
-                    row,
-                    "rollback:save_blob",
-                    format!("{}|{}", version.hash, version.download_path),
+                rollback_button(
+                    scene, mode,
+                    Rect::new(right - download_width, row.y + 14.0, download_width, 24.0),
+                    download, sm, u, ButtonKind::Ghost.style().compact(),
+                    ButtonHit {
+                        target: Some(row),
+                        ..ButtonHit::new("rollback:save_blob", format!("{}|{}", version.hash, version.download_path))
+                    },
                 );
                 y += RECORD_VERSION_H;
             }
@@ -3377,6 +3363,7 @@ mod tests {
                 &measurer,
                 Keycaps::default(),
                 &mut scene,
+                &mut crate::ui::surface::Plates::default(),
             );
             let frame = scene.finish();
             let text = scene_text(&frame);
@@ -3509,6 +3496,7 @@ mod tests {
                 &measurer,
                 Keycaps::default(),
                 &mut scene,
+                &mut crate::ui::surface::Plates::default(),
             );
             scene.finish()
         };

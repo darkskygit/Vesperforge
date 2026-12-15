@@ -124,7 +124,7 @@ pub(crate) fn siblings(state: &ClientState, turn: i64) -> Option<(usize, &[vf_ha
 
 fn row_preview(kind: NodeKind, text: &str) -> String {
     match kind {
-        NodeKind::Summary | NodeKind::Compaction => super::plain_preview_line(text),
+        NodeKind::Assistant | NodeKind::Summary | NodeKind::Compaction => super::plain_preview_line(text),
         _ => text.to_owned(),
     }
 }
@@ -152,7 +152,7 @@ fn path_rows(state: &ClientState) -> Vec<Row> {
         {
             rows.push(Row {
                 id: node.id, turn, tip: node.id, kind: node.kind,
-                text: if standalone { super::plain_preview_line(&node.body) } else { super::first_line(&node.body) },
+                text: row_preview(node.kind, &super::first_line(&node.body)),
                 label: None, branch: None, active: true,
                 current: false, depth: 0, fork: false, line: None, hidden: 0,
                 time: node.created_ms,

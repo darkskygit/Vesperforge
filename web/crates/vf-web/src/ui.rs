@@ -4,7 +4,7 @@ pub(crate) mod button;
 pub(crate) mod hit;
 pub(crate) mod keycap;
 pub mod menu;
-pub(crate) mod plates;
+pub(crate) mod surface;
 pub(crate) mod text;
 pub(crate) mod toggle;
 
@@ -231,7 +231,7 @@ pub fn assert_overlay_wins_hit_and_restores_layer(
 #[cfg(test)]
 pub(crate) fn assert_overlay_panel_and_hits(
     frame: &vf_gpui::scene::SceneFrame,
-    glass_plates: &[crate::ui::plates::GlassPlateSpec],
+    glass_plates: &[crate::ui::surface::GlassPlateSpec],
     overlay_action: &str,
     allowed_actions: &[&str],
     layer_after: Option<vf_gpui::scene::LayerId>,

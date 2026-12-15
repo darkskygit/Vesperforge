@@ -1056,7 +1056,7 @@ fn deck_popovers_sit_above_the_tray_and_give_back_the_layer() {
     let pal = crate::tokens::Palette2026::light();
     let mut scene = vf_gpui::scene::SceneBuilder::new(800.0, 600.0, 1.0);
     crate::ui::hit(&mut scene, vf_gpui::layout::Rect::new(0.0, 0.0, 800.0, 600.0), "page:bg", "");
-    let mut plates = crate::ui::plates::Plates::default();
+    let mut plates = crate::ui::surface::Plates::default();
     crate::deck_popovers::render_context_popover(
         &mut scene,
         &pal,
@@ -1548,19 +1548,8 @@ fn project_slash_expands_once_and_preserves_attachments_and_ring_zero() {
     let radius = app.theme.geometry().radius_card;
     app.load_path_snapshot(snapshot("s1", vec![registration.clone()]));
     assert_eq!(app.theme.color(app.mode, "err"), error_color);
-    assert!(app.theme.geometry().radius_card < 100.0);
-    assert!(
-        app.theme
-            .diagnostics
-            .iter()
-            .any(|diag| diag.code == "token_locked")
-    );
-    assert!(
-        app.theme
-            .diagnostics
-            .iter()
-            .any(|diag| { diag.code == "unknown_token" && diag.token == "missing-color" })
-    );
+    assert_eq!(app.theme.geometry().radius_card, radius);
+    assert!(app.theme.diagnostics.is_empty());
     assert!(
         app.key_router
             .conflicts
@@ -1579,7 +1568,7 @@ fn project_slash_expands_once_and_preserves_attachments_and_ring_zero() {
         "Theme geometry adjusted",
         "radius-card",
     ] {
-        assert!(frame.scene.all_commands().any(|cmd| {
+        assert!(!frame.scene.all_commands().any(|cmd| {
             matches!(cmd, vf_gpui::scene::DrawCommand::Text { text, .. } if text == expected)
         }));
     }
@@ -3286,6 +3275,7 @@ fn tooltip_dispatch_ui_event_lifecycle() {
         Rect::new(0.0, 0.0, 1280.0, 800.0),
         target,
         alpha,
+        &mut crate::ui::surface::Plates::default(),
     );
     let rendered = overlay_scene.finish();
     assert!(rendered.commands.is_empty());
@@ -6316,6 +6306,19 @@ fn the_host_menu_uses_a_plate_only_with_an_empty_overlay() {
     assert!(frame.glass_plates.is_empty());
 }
 
+#[cfg(feature = "visual-fixture")]
+#[test]
+fn tree_fixture_shows_the_reply_heading_without_markdown() {
+    let mut app = VfWebApp::new(ThemeMode::Dark, false);
+    app.set_reduced_motion(true);
+    app.load_demo_state("tree-reply-heading");
+    let frame = app.render_frame(1440.0, 900.0, 2.0);
+    assert!(frame.scene.hit_regions.iter().any(|hit| hit.action == "nav:row" && hit.payload == "2"));
+    assert!(frame.scene.overlay.iter().any(|draw| {
+        matches!(draw, vf_gpui::scene::DrawCommand::Text { text, .. } if text == "Retry behavior")
+    }));
+}
+
 #[test]
 fn narrow_drawer_stays_below_host_menu_and_modal_scrim() {
     use crate::tokens::Palette2026;
@@ -6331,7 +6334,7 @@ fn narrow_drawer_stays_below_host_menu_and_modal_scrim() {
     assert!(frame.glass_plates.is_empty());
     assert!(frame.scene.overlay.iter().any(|command| {
         matches!(command, DrawCommand::FillRect { rect, color, .. }
-            if *rect == menu.rect.snap(2.0) && *color == Palette2026::for_mode(app.mode).raised.to_css())
+            if *rect == menu.rect.snap(2.0) && *color == Palette2026::for_mode(app.mode).float.to_css())
     }));
 
     app.host_menu_open = false;

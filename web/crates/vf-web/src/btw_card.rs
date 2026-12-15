@@ -255,10 +255,10 @@ pub(crate) fn draw_card(
     rect: Rect,
     scroll_y: f32,
     now_ms: u64,
+    plates: &mut crate::ui::surface::Plates,
 ) {
-    scene.shadow(rect, R_CARD, 8.0, 24.0, pal.shadow_float);
-    scene.fill_rect(rect, pal.raised, R_CARD);
-    scene.stroke_rect(rect, pal.line2, 1.0, R_CARD, false);
+    crate::ui::surface::float(scene, pal, rect, crate::ui::surface::FloatKind::Menu,
+        crate::ui::surface::FloatDepth::Base, plates);
     block_hits(scene, rect, "btw:card");
 
     // Head: the state icon, the question and three keys at the right.
@@ -322,7 +322,7 @@ pub(crate) fn draw_card(
     }
     if scroll_y < max_scroll - 0.5 {
         let fade = Rect::new(body.x, body.bottom() - FADE_H, body.w, FADE_H);
-        scene.gradient_fill(fade, pal.raised.faded(0.0), pal.raised);
+        scene.gradient_fill(fade, pal.float.faded(0.0), pal.float);
     }
     scene.pop_clip();
 }

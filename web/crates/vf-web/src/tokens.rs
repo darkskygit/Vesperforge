@@ -67,6 +67,7 @@ pub struct Palette2026 {
     pub bg1: Color,
     pub bg2: Color,
     pub well: Color,
+    pub control_well: Color,
     pub raised: Color,
     pub line: Color,
     pub line2: Color,
@@ -92,7 +93,8 @@ pub struct Palette2026 {
     pub shadow_deck: Color,
     pub shadow_float: Color,
     pub glass_fill: Color,
-    pub glass_solid: Color,
+    pub float: Color,
+    pub float_2: Color,
     pub glass_border_top: Color,
     pub glass_border_bottom: Color,
     pub syntax_k: Color,
@@ -106,6 +108,11 @@ pub struct Palette2026 {
 }
 
 impl Palette2026 {
+    /// The opaque stop for a fade over a well. Match the Canvas alpha precision.
+    pub fn well_on(self, surface: Color) -> Color {
+        let alpha = (f32::from(self.well.a) * 100.0 / 255.0).round() / 100.0;
+        self.well.mix(surface, alpha)
+    }
     pub const fn for_mode(mode: ThemeMode) -> Self {
         match mode {
             ThemeMode::Light => Self::light(),
@@ -119,7 +126,8 @@ impl Palette2026 {
             bg0: Color::rgb(0xF3, 0xF3, 0xF1),
             bg1: Color::rgb(0xFF, 0xFF, 0xFF),
             bg2: Color::rgb(0xF4, 0xF4, 0xF2),
-            well: Color::rgb(0xFA, 0xFA, 0xF8),
+            well: Color::rgba(0, 0, 0, 5),
+            control_well: Color::rgba(0, 0, 0, 13),
             raised: Color::rgb(0xFF, 0xFF, 0xFF),
             line: Color::rgba(0, 0, 0, 20),
             line2,
@@ -145,7 +153,8 @@ impl Palette2026 {
             shadow_deck: Color::rgba(0, 0, 0, 36),
             shadow_float: Color::rgba(0, 0, 0, 64),
             glass_fill: Color::rgba(252, 252, 251, 250),
-            glass_solid: Color::rgb(252, 252, 251),
+            float: Color::rgb(252, 252, 251),
+            float_2: Color::rgb(252, 252, 251),
             glass_border_top: line2,
             glass_border_bottom: line2,
             syntax_k: Color::rgb(0x7A, 0x3F, 0xC4),
@@ -164,7 +173,8 @@ impl Palette2026 {
             bg0: Color::rgb(0x0E, 0x0F, 0x11),
             bg1: Color::rgb(0x15, 0x16, 0x18),
             bg2: Color::rgb(0x1D, 0x1E, 0x21),
-            well: Color::rgb(0x11, 0x12, 0x14),
+            well: Color::rgba(0, 0, 0, 41),
+            control_well: Color::rgba(0, 0, 0, 41),
             raised: Color::rgb(0x23, 0x25, 0x28),
             line: Color::rgba(255, 255, 255, 20),
             line2: Color::rgba(255, 255, 255, 36),
@@ -190,7 +200,8 @@ impl Palette2026 {
             shadow_deck: Color::rgba(0, 0, 0, 150),
             shadow_float: Color::rgba(0, 0, 0, 180),
             glass_fill: Color::rgba(50, 52, 56, 235),
-            glass_solid: Color::rgb(46, 48, 52),
+            float: Color::rgb(46, 48, 52),
+            float_2: Color::rgb(58, 60, 64),
             glass_border_top: Color::rgba(255, 255, 255, 56),
             glass_border_bottom: Color::rgba(255, 255, 255, 13),
             syntax_k: Color::rgb(0xC2, 0x97, 0xFF),

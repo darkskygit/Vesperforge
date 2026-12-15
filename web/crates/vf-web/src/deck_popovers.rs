@@ -1,3 +1,4 @@
+use crate::ui::surface::{FloatDepth, FloatKind, float};
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
@@ -96,6 +97,7 @@ pub(crate) fn render_model_menu(
     anchor: Rect,
     menu: &ModelMenu,
     scroll: f32,
+    plates: &mut crate::ui::surface::Plates,
 ) -> (Rect, f32) {
     let ui_tm = TypeRole::Ui.metrics();
     let meta_tm = TypeRole::Meta.metrics();
@@ -133,7 +135,7 @@ pub(crate) fn render_model_menu(
     let visible_h = h.min((anchor.y - 14.0).max(MODEL_ROW_H));
     let r = Rect::new(x, anchor.y - visible_h - 6.0, w, visible_h);
     let max_scroll = h - visible_h;
-    crate::menu::draw_menu_surface(scene, pal, r);
+    float(scene, pal, r, FloatKind::Menu, FloatDepth::Base, plates);
     block_hits(scene, r, "composer:menu_bg");
 
     if max_scroll > 0.0 { scene.push_clip(r); }
@@ -237,6 +239,7 @@ pub(crate) fn render_deck_menu(
     measurer: &dyn TextMeasurer,
     anchor: Rect,
     menu: &DeckMenu,
+    plates: &mut crate::ui::surface::Plates,
 ) {
     let ui_tm = TypeRole::Ui.metrics();
     let meta_tm = TypeRole::Meta.metrics();
@@ -271,7 +274,7 @@ pub(crate) fn render_deck_menu(
         + crate::perm_rules::session_rules_extra_height(rules);
     let x = anchor.x.min(scene.viewport_width() - w - 8.0).max(8.0);
     let r = Rect::new(x, anchor.y - h - 6.0, w, h);
-    crate::menu::draw_menu_surface(scene, pal, r);
+    float(scene, pal, r, FloatKind::Menu, FloatDepth::Base, plates);
     block_hits(scene, r, "composer:menu_bg");
     for (i, item) in menu.items.iter().enumerate() {
         let row = Rect::new(r.x + 4.0, r.y + 4.0 + row_h * i as f32, r.w - 8.0, row_h);
@@ -290,10 +293,8 @@ pub(crate) fn render_deck_menu(
         let external_toggle = item.action.as_ref().is_some_and(|(action, _)| action == "team:toggle_external_inbox");
         if external_toggle {
             scene.fill_rect(Rect::new(row.x + 8.0, row.y, row.w - 16.0, 1.0), pal.line, 0.0);
-            let track = Rect::new(row.right() - 34.0, cy - 8.0, 26.0, 16.0);
-            scene.fill_rect(track, if item.checked { pal.fg1 } else { pal.line2 }, 8.0);
-            let knob_x = if item.checked { track.right() - 14.0 } else { track.x + 2.0 };
-            scene.fill_rect(Rect::new(knob_x, track.y + 2.0, 12.0, 12.0), pal.bg1, 6.0);
+            crate::ui::toggle::switch(scene, pal, crate::ui::ControlSurface::Float(FloatDepth::Base), row.right() - 8.0, cy,
+                if item.checked { 1.0 } else { 0.0 }, 1.0);
         } else if item.checked {
             scene.icon(IconId::Check, Rect::new(row.x + 8.0, cy - 8.0, 16.0, 16.0), pal.fg1, ICON_STROKE);
         }
@@ -329,7 +330,7 @@ pub(crate) fn render_context_popover(
     measurer: &dyn TextMeasurer,
     anchor: Rect,
     ctx: &ContextPopover,
-    plates: &mut crate::ui::plates::Plates,
+    plates: &mut crate::ui::surface::Plates,
 ) {
     // The glass surface moves drawing to the overlay layer. The caller's layer comes back.
     let prev = scene.layer();
@@ -343,12 +344,12 @@ fn draw_context_popover(
     measurer: &dyn TextMeasurer,
     anchor: Rect,
     ctx: &ContextPopover,
-    plates: &mut crate::ui::plates::Plates,
+    plates: &mut crate::ui::surface::Plates,
 ) {
     let h = ctx.height();
     let x = (anchor.x + 1.0).min(scene.viewport_width() - 8.0 - 262.0).max(8.0);
     let pop = Rect::new(x, anchor.y - h - 7.0, 262.0, h);
-    plates.menu(scene, pop, 10.0, pal);
+    float(scene, pal, pop, FloatKind::DeckMenu, FloatDepth::Base, plates);
     block_hits(scene, pop, "composer:usage_popover");
 
     let label_tm = TypeRole::Meta.metrics();

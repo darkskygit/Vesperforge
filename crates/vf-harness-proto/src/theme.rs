@@ -463,24 +463,6 @@ impl ThemeTokenStore {
         self.diagnostics.clear();
     }
 
-    /// Replaces the project declarations while keeping host and user preferences.
-    pub fn replace_project_overrides(
-        &mut self,
-        mode: ThemeMode,
-        viewport_height: f32,
-        requests: impl IntoIterator<Item = ThemeOverrideRequest>,
-    ) {
-        self.cached_overrides
-            .retain(|(origin, _, _)| *origin != Origin::Project);
-        self.cached_overrides.extend(
-            requests
-                .into_iter()
-                .map(|req| (Origin::Project, viewport_height, req)),
-        );
-        self.cached_overrides.sort_by_key(|(origin, _, _)| *origin);
-        self.replay_overrides_for_mode(mode);
-    }
-
     /// Replays cached overrides onto `mode` after switching Light or Dark theme.
     pub fn replay_overrides_for_mode(&mut self, mode: ThemeMode) {
         self.diagnostics.clear();

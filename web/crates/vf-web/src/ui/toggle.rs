@@ -7,11 +7,20 @@ use crate::tokens::{Palette2026, R_CHIP, TypeRole};
 
 use super::hit;
 
-/// The well a segmented control or a switch sits in. It is darker than the menu face.
-fn groove(pal: &Palette2026, mode: ThemeMode) -> Color {
-    match mode {
-        ThemeMode::Light => pal.bg2,
-        ThemeMode::Dark => pal.well,
+use super::surface::FloatDepth;
+
+#[derive(Clone, Copy)]
+pub(crate) enum ControlSurface {
+    Paper,
+    Float(FloatDepth),
+}
+
+impl ControlSurface {
+    fn color(self, pal: &Palette2026) -> Color {
+        match self {
+            Self::Paper => pal.bg1,
+            Self::Float(depth) => depth.color(pal),
+        }
     }
 }
 
@@ -32,10 +41,10 @@ pub fn segmented_width(measurer: &dyn TextMeasurer, labels: &[&str]) -> f32 {
 /// the index of the chosen segment, fractional while the thumb slides. Each segment is a hit
 /// region with `action` and its payload.
 #[allow(clippy::too_many_arguments)]
-pub fn segmented(
+pub(crate) fn segmented(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
-    mode: ThemeMode,
+    surface: ControlSurface,
     measurer: &dyn TextMeasurer,
     right: f32,
     cy: f32,
@@ -49,7 +58,7 @@ pub fn segmented(
     let labels: Vec<&str> = segments.iter().map(|(l, _)| *l).collect();
     let w = segmented_width(measurer, &labels);
     let track = Rect::new(right - w, cy - SEG_H * 0.5, w, SEG_H);
-    scene.fill_rect(track, groove(pal, mode), R_CHIP);
+    scene.fill_rect(track, pal.control_well, R_CHIP);
     let mut cells = Vec::with_capacity(segments.len());
     let mut x = track.x + 2.0;
     for label in &labels {
@@ -63,7 +72,7 @@ pub fn segmented(
     let t = (selected - lo as f32).clamp(0.0, 1.0);
     if let (Some(a), Some(b)) = (cells.get(lo), cells.get(hi)) {
         let thumb = Rect::new(a.x + (b.x - a.x) * t, track.y + 2.0, a.w + (b.w - a.w) * t, SEG_H - 4.0);
-        scene.fill_rect(thumb, pal.raised, R_CHIP - 2.0);
+        scene.fill_rect(thumb, surface.color(pal), R_CHIP - 2.0);
         scene.stroke_rect(thumb, pal.line2, 1.0, R_CHIP - 2.0, false);
     }
     for (i, ((label, payload), cell)) in segments.iter().zip(&cells).enumerate() {
@@ -97,18 +106,21 @@ pub const SWITCH_H: f32 = 16.0;
 
 /// A neutral switch whose right edge is `right` and center is `cy`. `on` runs from `0.0` (off)
 /// to `1.0` (on) while the knob slides.
-pub fn switch(scene: &mut SceneBuilder, pal: &Palette2026, mode: ThemeMode, right: f32, cy: f32, on: f32) {
+pub(crate) fn switch(scene: &mut SceneBuilder, pal: &Palette2026, surface: ControlSurface, right: f32, cy: f32, on: f32, opacity: f32) {
     let on = on.clamp(0.0, 1.0);
     let track = Rect::new(right - SWITCH_W, cy - SWITCH_H * 0.5, SWITCH_W, SWITCH_H);
-    scene.fill_rect(track, pal.fg1.mix(groove(pal, mode), on), SWITCH_H * 0.5);
+    scene.fill_rect(track, pal.control_well.faded(opacity), SWITCH_H * 0.5);
+    if on > 0.0 {
+        scene.fill_rect(track, pal.fg1.faded(on * opacity), SWITCH_H * 0.5);
+    }
     if on < 1.0 {
-        scene.stroke_rect(track, pal.line2.faded(1.0 - on), 1.0, SWITCH_H * 0.5, false);
+        scene.stroke_rect(track, pal.line2.faded((1.0 - on) * opacity), 1.0, SWITCH_H * 0.5, false);
     }
     let knob_x = track.x + 2.0 + (SWITCH_W - 16.0) * on;
     let knob = Rect::new(knob_x, track.y + 2.0, 12.0, 12.0);
-    scene.fill_rect(knob, pal.bg1.mix(pal.raised, on), R_CHIP);
+    scene.fill_rect(knob, pal.bg1.mix(surface.color(pal), on).faded(opacity), R_CHIP);
     if on < 1.0 {
-        scene.stroke_rect(knob, pal.line2.faded(1.0 - on), 1.0, R_CHIP, false);
+        scene.stroke_rect(knob, pal.line2.faded((1.0 - on) * opacity), 1.0, R_CHIP, false);
     }
 }
 

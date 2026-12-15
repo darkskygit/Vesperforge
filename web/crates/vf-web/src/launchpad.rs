@@ -1,9 +1,10 @@
+use crate::ui::surface::{FloatDepth, FloatKind, float};
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, LayerId, PathData, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
 
-use crate::menu::{MENU_PAD, draw_menu_surface, menu_row_hover};
+use crate::menu::{MENU_PAD, menu_row_hover};
 use crate::tokens::{
     Palette2026, R_CARD, R_CHIP, R_DECK, RectExt, TypeRole,
     single_axis_bounds, truncate_end,
@@ -520,13 +521,14 @@ fn render_workspace_editor_field(
 
 /// Renders the workspace editor dropdown or inline error on `LayerId::Overlay`.
 /// Called after `render_command_deck` so its hit regions sit above `deck:bg`.
-pub fn render_workspace_editor_overlay(
+pub(crate) fn render_workspace_editor_overlay(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
     field: Rect,
     editor: &WorkspaceEditorView<'_>,
     narrow: bool,
+    plates: &mut crate::ui::surface::Plates,
 ) {
     let prev = scene.layer();
     scene.set_layer(LayerId::Overlay);
@@ -545,7 +547,7 @@ pub fn render_workspace_editor_overlay(
         let err_w = (widest + 2.0 * pad_x).min(field.w);
         let err_h = 2.0 * pad_y + (lines.len().max(1) as f32) * meta.line_height;
         let err_rect = Rect::new(field.x, field.y - err_h - 4.0, err_w, err_h);
-        draw_menu_surface(scene, pal, err_rect);
+        float(scene, pal, err_rect, FloatKind::Menu, FloatDepth::Base, plates);
         block_hits(scene, err_rect, "launchpad:ws_menu_bg");
         for (idx, line) in lines.iter().enumerate() {
             scene.text(
@@ -574,7 +576,7 @@ pub fn render_workspace_editor_overlay(
     let row_h = if narrow { 44.0 } else { 30.0 };
     let menu_h = 2.0 * MENU_PAD + visible.len() as f32 * row_h;
     let menu_rect = Rect::new(field.x, field.bottom() + 4.0, field.w, menu_h);
-    draw_menu_surface(scene, pal, menu_rect);
+    float(scene, pal, menu_rect, FloatKind::Menu, FloatDepth::Base, plates);
     block_hits(scene, menu_rect, "launchpad:ws_menu_bg");
 
     let ui_tm = TypeRole::Ui.metrics();

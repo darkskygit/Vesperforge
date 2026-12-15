@@ -830,6 +830,35 @@ impl SceneBuilder {
         }
     }
 
+    /// Returns the visible viewport bounds of a rectangle drawn in the current scopes.
+    pub fn visible_rect(&self, rect: Rect) -> Option<Rect> {
+        let mut bounds = rect.snap(self.dpr);
+        for scope in self.scopes.iter().rev() {
+            match scope {
+                Scope::Clip { rect, .. } => bounds = bounds.intersect(*rect),
+                Scope::Layer(DrawCommand::PushLayer {
+                    alpha, scale, origin_x, origin_y, offset_x, offset_y,
+                }) => {
+                    if *alpha == 0.0 {
+                        return None;
+                    }
+                    bounds = Rect::new(
+                        origin_x + (bounds.x - origin_x) * scale + offset_x,
+                        origin_y + (bounds.y - origin_y) * scale + offset_y,
+                        bounds.w * scale,
+                        bounds.h * scale,
+                    );
+                }
+                Scope::Layer(_) => unreachable!("layer scope stores PushLayer"),
+            }
+            if bounds.w <= 0.0 || bounds.h <= 0.0 {
+                return None;
+            }
+        }
+        bounds = bounds.intersect(Rect::new(0.0, 0.0, self.width, self.height));
+        (bounds.w > 0.0 && bounds.h > 0.0).then_some(bounds)
+    }
+
     pub fn viewport_width(&self) -> f32 {
         self.width
     }

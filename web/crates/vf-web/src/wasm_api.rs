@@ -215,11 +215,15 @@ impl WasmClient {
         self.app.finish_turn_detail_request(generation, ok, body);
     }
 
-    pub fn set_connection_connected(&mut self) {
+    pub fn set_connection_connected(&mut self) -> bool {
+        if matches!(self.app.state.connection, crate::state::ConnectionStatus::Connected) {
+            return false;
+        }
         if matches!(self.app.state.connection, crate::state::ConnectionStatus::Reconnecting { .. }) {
             self.app.snap_surface_motion();
         }
         self.app.state.connection = crate::state::ConnectionStatus::Connected;
+        true
     }
 
     pub fn set_connection_reconnecting(&mut self, retry_in_s: u32) {
@@ -509,8 +513,7 @@ impl WasmClient {
         let parsed_origin = match origin {
             "core" => vf_harness_proto::ext::Origin::Core,
             "user_global" => vf_harness_proto::ext::Origin::UserGlobal,
-            "session" => vf_harness_proto::ext::Origin::Session,
-            _ => vf_harness_proto::ext::Origin::Project,
+            _ => return Err(JsValue::from_str("theme overrides require a host or user origin")),
         };
         let req = serde_json::from_str(raw_req)
             .map_err(|err| JsValue::from_str(&format!("invalid theme override: {err}")))?;

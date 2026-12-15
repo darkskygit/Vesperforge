@@ -1,3 +1,4 @@
+use crate::ui::surface::{FloatDepth, FloatKind, float};
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{
@@ -10,7 +11,7 @@ use vf_harness_proto::search::{SearchHitKind, SearchHitView, SearchIndexStatus, 
 use vf_harness_proto::tree::NodeKind;
 
 use crate::tokens::{
-    NARROW_BREAKPOINT, PALETTE_TOP, PALETTE_W, Palette2026, R_DECK, R_DECK_BTN, RectExt, TypeRole,
+    NARROW_BREAKPOINT, PALETTE_TOP, PALETTE_W, Palette2026, R_DECK_BTN, RectExt, TypeRole,
     format_relative_time, truncate_end,
 };
 use crate::ui::{Keycaps, MetaOverflow, block_hits, hit, hit_styled, match_label, match_spans, meta_row};
@@ -646,7 +647,7 @@ pub(crate) fn render_omni_palette(
     measurer: &dyn TextMeasurer,
     vw: f32,
     vh: f32,
-    plates: &mut crate::ui::plates::Plates,
+    plates: &mut crate::ui::surface::Plates,
     query: &str,
     list: &PaletteList,
     selected: usize,
@@ -687,7 +688,7 @@ pub(crate) fn render_omni_palette(
     let total_h = (48.0 + body_h + 12.0 + preview_h).min((vh - pal_y - 24.0).max(160.0));
     let rect = Rect::new(pal_x, pal_y, pal_w, total_h);
 
-    plates.panel(scene, rect, R_DECK, pal);
+    float(scene, pal, rect, FloatKind::Panel, FloatDepth::Base, plates);
     block_hits(scene, rect, "palette:panel");
 
     // Search input header (`48px`)

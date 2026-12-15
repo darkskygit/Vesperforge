@@ -263,9 +263,9 @@ pub fn render_pulse_bar(
             let pct = percent.clamp(0.0, 100.0);
             let tx = row.alloc_left(STAGE_TRACK_W, None);
             draw_stage_track(scene, pal, tx, cy, 0, pct);
-            row.left_text(scene, measurer, "Loading weights", pal.fg1, 12.0, ui_tm.line_height, false, FontWeight::Medium, None);
+            row.left_text(scene, measurer, "Loading weights", pal.fg1, mono_tm.size, ui_tm.line_height, false, FontWeight::Medium, None);
             let pct_s = format!("{:.0}%", pct);
-            row.left_text(scene, measurer, &pct_s, pal.fg1, 13.0, mono_tm.line_height, true, FontWeight::Medium, None);
+            row.left_text(scene, measurer, &pct_s, pal.fg1, ui_tm.size, mono_tm.line_height, true, FontWeight::Medium, None);
             let el_s = format!("{elapsed_s:.1}s");
             row.right_text(scene, measurer, &el_s, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, None);
             // Determinate 2px progress line on bottom divider
@@ -283,13 +283,13 @@ pub fn render_pulse_bar(
             let frac = progress.map_or(1.0, |(completed, total)| (completed as f32 / total as f32).clamp(0.0, 1.0));
             let tx = row.alloc_left(STAGE_TRACK_W, None);
             draw_stage_track(scene, pal, tx, cy, 1, frac * 100.0);
-            row.left_text(scene, measurer, "Prefilling", pal.fg1, 12.0, ui_tm.line_height, false, FontWeight::Medium, None);
+            row.left_text(scene, measurer, "Prefilling", pal.fg1, mono_tm.size, ui_tm.line_height, false, FontWeight::Medium, None);
             let el_s = format!("{elapsed_s:.1}s");
             if let Some((completed, total)) = progress {
                 if let Some(rate) = tok_s {
                     let num = format_prefill_rate(*rate);
-                    row.left_text(scene, measurer, &num, pal.fg1, 13.0, mono_tm.line_height, true, FontWeight::Medium, if narrow { Some(9.0) } else { None });
-                    row.left_text(scene, measurer, "tok/s", pal.fg3, 12.0, mono_tm.line_height, false, FontWeight::Regular, Some(3.5));
+                    row.left_text(scene, measurer, &num, pal.fg1, ui_tm.size, mono_tm.line_height, true, FontWeight::Medium, if narrow { Some(9.0) } else { None });
+                    row.left_text(scene, measurer, "tok/s", pal.fg3, mono_tm.size, mono_tm.line_height, false, FontWeight::Regular, Some(3.5));
                 }
                 let sx = row.alloc_left(SPARK_W, if narrow { Some(9.0) } else { None });
                 draw_speed_line(scene, pal, Rect::new(sx, cy - 7.0, SPARK_W, 14.0), sparkline);
@@ -331,11 +331,11 @@ pub fn render_pulse_bar(
         } => {
             let tx = row.alloc_left(STAGE_TRACK_W, None);
             draw_stage_track(scene, pal, tx, cy, 2, 100.0);
-            row.left_text(scene, measurer, "Decoding", pal.fg1, 12.0, ui_tm.line_height, false, FontWeight::Medium, None);
+            row.left_text(scene, measurer, "Decoding", pal.fg1, mono_tm.size, ui_tm.line_height, false, FontWeight::Medium, None);
             if let Some(rate) = tok_s {
                 let tps_num = format!("{rate:.1}");
-                row.left_text(scene, measurer, &tps_num, pal.fg1, 13.0, mono_tm.line_height, true, FontWeight::Medium, if narrow { Some(9.0) } else { None });
-                row.left_text(scene, measurer, "tok/s", pal.fg3, 12.0, mono_tm.line_height, false, FontWeight::Regular, Some(3.5));
+                row.left_text(scene, measurer, &tps_num, pal.fg1, ui_tm.size, mono_tm.line_height, true, FontWeight::Medium, if narrow { Some(9.0) } else { None });
+                row.left_text(scene, measurer, "tok/s", pal.fg3, mono_tm.size, mono_tm.line_height, false, FontWeight::Regular, Some(3.5));
             }
             let sx = row.alloc_left(SPARK_W, if narrow { Some(9.0) } else { None });
             draw_speed_line(scene, pal, Rect::new(sx, cy - 7.0, SPARK_W, 14.0), sparkline);
@@ -359,7 +359,7 @@ pub fn render_pulse_bar(
         PulseState::RunningTool { command, elapsed_s } => {
             let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
             row.left_spinner_box(scene, SPINNER_BOX, SPINNER_R, pal.accent, phase, None);
-            row.left_text(scene, measurer, "Running", pal.fg1, 12.0, ui_tm.line_height, false, FontWeight::Medium, Some(PULSE_PH_GAP));
+            row.left_text(scene, measurer, "Running", pal.fg1, mono_tm.size, ui_tm.line_height, false, FontWeight::Medium, Some(PULSE_PH_GAP));
             let el_s = format!("{elapsed_s:.1}s");
             row.right_text(scene, measurer, &el_s, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, None);
             let cmd_max = (row.remaining_w() - PULSE_GAP * 2.0).max(40.0);
@@ -382,7 +382,7 @@ pub fn render_pulse_bar(
             let ix = row.alloc_left(16.0, None);
             scene.icon(vf_gpui::scene::IconId::Clock, Rect::new(ix, cy - 8.0, 16.0, 16.0),
                 pal.fg2, vf_gpui::scene::ICON_STROKE);
-            row.left_text(scene, measurer, "Waiting", pal.fg1, 12.0, ui_tm.line_height, false,
+            row.left_text(scene, measurer, "Waiting", pal.fg1, mono_tm.size, ui_tm.line_height, false,
                 FontWeight::Medium, Some(PULSE_PH_GAP));
             let elapsed = crate::proc_popover::elapsed_text(*elapsed_ms);
             row.right_text(scene, measurer, &elapsed, pal.fg2, mono_tm.size, mono_tm.line_height,
@@ -397,7 +397,7 @@ pub fn render_pulse_bar(
             approval_id,
         } => {
             row.left_dot_box(scene, 7.0, 7.0, pal.amber_dot, None);
-            row.left_text(scene, measurer, "Awaiting approval", pal.amber, 12.0, ui_tm.line_height, false, FontWeight::Medium, Some(PULSE_PH_GAP));
+            row.left_text(scene, measurer, "Awaiting approval", pal.amber, mono_tm.size, ui_tm.line_height, false, FontWeight::Medium, Some(PULSE_PH_GAP));
 
             // Right buttons: `Allow once ⌘↵` (accent) + `Jump`
             let allow_label = "Allow once";
@@ -520,7 +520,7 @@ pub fn render_pulse_bar(
         PulseState::Summarizing { elapsed_s } => {
             let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
             row.left_spinner_box(scene, SPINNER_BOX, SPINNER_R, pal.accent, phase, None);
-            row.left_text(scene, measurer, "Summarizing", pal.fg1, 12.0, ui_tm.line_height, false, FontWeight::Medium, Some(PULSE_PH_GAP));
+            row.left_text(scene, measurer, "Summarizing", pal.fg1, mono_tm.size, ui_tm.line_height, false, FontWeight::Medium, Some(PULSE_PH_GAP));
             let el_s = format!("{elapsed_s:.1}s");
             row.right_text(scene, measurer, &el_s, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, None);
         }
@@ -532,7 +532,7 @@ pub fn render_pulse_bar(
             let phase = ((now_ms as f32 / 900.0) * 360.0) % 360.0;
             row.left_spinner_box(scene, SPINNER_BOX, SPINNER_R, pal.accent, phase, None);
             let title = format!("{running_count} of {member_count} running");
-            row.left_text(scene, measurer, &title, pal.fg1, 12.0, ui_tm.line_height, false, FontWeight::Medium, Some(PULSE_PH_GAP));
+            row.left_text(scene, measurer, &title, pal.fg1, mono_tm.size, ui_tm.line_height, false, FontWeight::Medium, Some(PULSE_PH_GAP));
             let (mins, secs) = (elapsed_s / 60, elapsed_s % 60);
             let el_s = if mins > 0 { format!("{mins}m {secs:02}s") } else { format!("{secs}s") };
             row.right_text(scene, measurer, &el_s, pal.fg2, mono_tm.size, mono_tm.line_height, true, FontWeight::Regular, None);

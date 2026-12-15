@@ -649,6 +649,7 @@ pub(crate) fn confirmation(
     retire: Option<&crate::app::RetireMember>,
     archive: Option<&crate::app::ArchiveTeam>,
     keys: crate::ui::Keycaps,
+    plates: &mut crate::ui::surface::Plates,
 ) {
     let previous = scene.layer();
     scene.set_layer(LayerId::Overlay);
@@ -688,9 +689,7 @@ pub(crate) fn confirmation(
     let lines = measure.wrap_lines(&message, width - 40.0, TypeRole::Ui.metrics().size, false);
     let h = 97.0 + lines.len() as f32 * 18.0;
     let card = Rect::new((viewport.w - width) * 0.5, (viewport.h - h) * 0.5, width, h);
-    scene.shadow(card, 12.0, 12.0, 32.0, pal.shadow_float);
-    scene.fill_rect(card, pal.raised, 12.0);
-    scene.stroke_rect(card, pal.line2, 1.0, 12.0, false);
+    crate::ui::surface::dialog_shell(scene, pal, card, plates);
     label(
         scene,
         Rect::new(card.x + 20.0, card.y + 16.0, width - 40.0, title_tm.line_height),

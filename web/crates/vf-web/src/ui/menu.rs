@@ -1,9 +1,9 @@
-//! The solid floating menu shared by the host menu, the session row menu and the Deck menus.
+//! Shared menu row layout and feedback.
 
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::SceneBuilder;
 
-use crate::tokens::{Palette2026, R_CARD, R_CHIP, RectExt};
+use crate::tokens::{Palette2026, R_CHIP, RectExt};
 
 /// Inset of the rows from the menu edge.
 pub const MENU_PAD: f32 = 4.0;
@@ -12,13 +12,6 @@ pub const MENU_ROW_H: f32 = 30.0;
 pub const MENU_SEP_H: f32 = 9.0;
 /// Text starts 12 px inside the menu, 8 px inside a row.
 pub const MENU_TEXT_X: f32 = 8.0;
-
-/// Draws the menu body: a float shadow, a solid `raised` fill and a 1 px `line2` border.
-pub fn draw_menu_surface(scene: &mut SceneBuilder, pal: &Palette2026, r: Rect) {
-    scene.shadow(r, R_CARD, 8.0, 24.0, pal.shadow_float);
-    scene.fill_rect(r, pal.raised, R_CARD);
-    scene.stroke_rect(r, pal.line2, 1.0, R_CARD, false);
-}
 
 /// Paints the hover fill of a menu row whose hit id is `id`.
 pub fn menu_row_hover(scene: &mut SceneBuilder, pal: &Palette2026, row: Rect, id: &str) {

@@ -1,3 +1,4 @@
+use crate::ui::surface::{FloatDepth, FloatKind, float};
 use std::collections::VecDeque;
 
 use vf_harness_proto::jobs::JobView;
@@ -94,7 +95,7 @@ use vf_gpui::scene::{FontWeight, HitHoverStyle, ICON_STROKE, IconId, LayerId, Sc
 use vf_gpui::text::TextMeasurer;
 use vf_harness_proto::jobs::JobStatus;
 
-use crate::menu::{MENU_PAD, MENU_ROW_H, MENU_SEP_H, draw_menu_surface, menu_separator};
+use crate::menu::{MENU_PAD, MENU_ROW_H, MENU_SEP_H, menu_separator};
 use crate::state::ClientState;
 use crate::tokens::{Palette2026, R_CHIP, RectExt, TypeRole};
 use crate::ui::{KeyedPresenceAnimator, block_hits, hit, hit_styled, hit_with_tooltip};
@@ -191,6 +192,7 @@ pub(crate) fn render(
     wall_ms: u64,
     narrow: bool,
     scroll: f32,
+    plates: &mut crate::ui::surface::Plates,
 ) -> (Rect, f32) {
     if rows.is_empty() {
         return (Rect::default(), 0.0);
@@ -220,7 +222,7 @@ pub(crate) fn render(
     let h = 2.0 * MENU_PAD + rows.len() as f32 * row_h + footer;
     let panel = Rect::new(x, y, w, h.min((scene.viewport_height() - y - 8.0).max(row_h)));
     let max_scroll = h - panel.h;
-    draw_menu_surface(scene, pal, panel);
+    float(scene, pal, panel, FloatKind::Menu, FloatDepth::Base, plates);
     block_hits(scene, panel, "proc:surface");
     if max_scroll > 0.0 { scene.push_clip(panel); }
     let mut y = panel.y + MENU_PAD - scroll.clamp(0.0, max_scroll);

@@ -1,8 +1,10 @@
+use crate::tokens::{Palette2026, R_CARD};
+use crate::ui::button::{ButtonHit, ButtonKind, button, button_face, button_progress, focus_ring};
 use std::collections::VecDeque;
 
 use vf_gpui::input::{CursorKind, HitRegion};
 use vf_gpui::layout::Rect;
-use vf_gpui::scene::{FontWeight, HOST_SAFE_BOTTOM, HitHoverStyle, SceneBuilder};
+use vf_gpui::scene::{FontWeight, HOST_SAFE_BOTTOM, SceneBuilder};
 use vf_gpui::text::{TextMeasurer, TypeStep, truncate_middle, type_metrics};
 use vf_gpui::theme::{Color, ThemeMode, ThemeTokenStore};
 use vf_harness_proto::ext::{SandboxMode, SandboxPolicy};
@@ -536,7 +538,7 @@ pub fn trigger_approve_action(
 
 /// Renders the active Ring 0 security dialog (scrim from `y = 28` plus centered modal).
 #[allow(clippy::too_many_arguments)]
-pub fn render_security_dialog(
+pub(crate) fn render_security_dialog(
     queue: &mut SecurityDialogQueue,
     viewport_w: f32,
     viewport_h: f32,
@@ -547,6 +549,7 @@ pub fn render_security_dialog(
     measurer: &dyn TextMeasurer,
     keys: crate::ui::Keycaps,
     scene: &mut SceneBuilder,
+    plates: &mut crate::ui::surface::Plates,
 ) {
     let total_count = queue.total_count();
     let Some(active) = queue.active.as_mut() else {
@@ -606,10 +609,8 @@ pub fn render_security_dialog(
             .min((viewport_h - safe_top - dlg_h).max(0.0));
     let dlg_rect = Rect::new(dlg_x, dlg_y, dlg_w, dlg_h);
 
-    let pal = crate::tokens::Palette2026::for_mode(mode);
-    crate::ui::plates::draw_solid_panel(
-        scene, dlg_rect, geom.radius_overlay, &pal, theme.color(mode, "sep"),
-    );
+    let pal = Palette2026::for_mode(mode);
+    crate::ui::surface::dialog_shell(scene, &pal, dlg_rect, plates);
     scene.push_hit(HitRegion {
         id: "dialog:surface".to_owned(),
         rect: dlg_rect,
@@ -882,10 +883,10 @@ fn render_trust_body(
 
     let mut bx = x;
     let (tier_label, tier_col) = match t.req.tier {
-        PluginTier::B => ("Tier B  JS worker", theme.color(mode, "ink")),
-        PluginTier::C1 => ("Tier C1  Project command", theme.color(mode, "warn")),
-        PluginTier::A => ("Tier A  Declarative", theme.color(mode, "ink")),
-        PluginTier::C2 => ("Tier C2  Global service", theme.color(mode, "ink")),
+        PluginTier::B => ("JS worker", theme.color(mode, "ink")),
+        PluginTier::C1 => ("Project command", theme.color(mode, "warn")),
+        PluginTier::A => ("Declarative", theme.color(mode, "ink")),
+        PluginTier::C2 => ("Global service", theme.color(mode, "ink")),
     };
     let tier_border = match t.req.tier {
         PluginTier::C1 => theme.color(mode, "warn"),
@@ -893,7 +894,7 @@ fn render_trust_body(
     };
     let tier_w = measurer.measure_width(tier_label, xs.size, false) + 4.0 * u;
     let tier_rect = Rect::new(bx, y, tier_w, 20.0);
-    scene.stroke_rect(tier_rect, tier_border, 1.0, 10.0, false);
+    scene.stroke_rect(tier_rect, tier_border, 1.0, R_CARD, false);
     scene.text(
         tier_rect.x + 2.0 * u,
         tier_rect.y + 2.0,
@@ -915,7 +916,7 @@ fn render_trust_body(
             y += 24.0;
         }
         let crect = Rect::new(bx, y, cw, 20.0);
-        scene.fill_rect(crect, theme.color(mode, "well"), 10.0);
+        scene.fill_rect(crect, Palette2026::for_mode(mode).well, R_CARD);
         scene.text(
             crect.x + 1.5 * u,
             crect.y + 2.0,
@@ -940,7 +941,7 @@ fn render_trust_body(
         };
         let box_h = 4.0 * u + sm.line_height + rows_count * (24.0 + u);
         let box_rect = Rect::new(x, y, w, box_h);
-        scene.fill_rect(box_rect, theme.color(mode, "well"), geom.radius_block);
+        scene.fill_rect(box_rect, Palette2026::for_mode(mode).well, geom.radius_block);
         scene.fill_rect(
             Rect::new(box_rect.x, box_rect.y, 2.0, box_rect.h),
             theme.color(mode, "warn"),
@@ -1070,34 +1071,10 @@ fn render_trust_body(
     let copy_label = if copied { "Copied" } else { "Copy" };
     let copy_w = 56.0;
     let copy_rect = Rect::new(x + w - copy_w, y, copy_w, 24.0);
-    if focus == DialogFocusTarget::CopyHash {
-        scene.stroke_rect(
-            copy_rect,
-            theme.color(mode, "accent"),
-            1.5,
-            geom.capsule(copy_rect.h),
-            false,
-        );
-    }
-    scene.text(
-        copy_rect.x + 8.0,
-        copy_rect.y + 4.0,
+    button(scene, &Palette2026::for_mode(mode), copy_rect,
+        ButtonKind::Ghost.style().compact().focused(focus == DialogFocusTarget::CopyHash),
         copy_label,
-        theme.color(mode, if copied { "ok" } else { "accent" }),
-        xs.size,
-        xs.line_height,
-        false,
-        FontWeight::Medium,
-        false,
-        Some(copy_w - 8.0),
-    );
-    scene.push_hit(HitRegion {
-        id: "dialog:copy_hash".to_owned(),
-        rect: copy_rect,
-        cursor: CursorKind::Pointer,
-        action: "dialog:copy_hash".to_owned(),
-        payload: String::new(),
-    });
+        ButtonHit { target: Some(copy_rect), ..ButtonHit::new("dialog:copy_hash", "") });
     y += 24.0 + 3.0 * u;
 
     scene.text(
@@ -1175,34 +1152,9 @@ fn render_trust_body(
             format!("Show {hidden} more")
         };
         let toggle_rect = Rect::new(x, y, 120.0, 22.0);
-        if focus == DialogFocusTarget::ShowMorePermissions {
-            scene.stroke_rect(
-                toggle_rect,
-                theme.color(mode, "accent"),
-                1.0,
-                geom.capsule(toggle_rect.h),
-                false,
-            );
-        }
-        scene.text(
-            toggle_rect.x + 2.0,
-            toggle_rect.y + 2.0,
-            toggle_lbl,
-            theme.color(mode, "accent"),
-            sm.size,
-            sm.line_height,
-            false,
-            FontWeight::Medium,
-            false,
-            Some(116.0),
-        );
-        scene.push_hit(HitRegion {
-            id: "dialog:toggle_perms".to_owned(),
-            rect: toggle_rect,
-            cursor: CursorKind::Pointer,
-            action: "dialog:toggle_perms".to_owned(),
-            payload: String::new(),
-        });
+        button(scene, &Palette2026::for_mode(mode), toggle_rect,
+            ButtonKind::Ghost.style().compact().focused(focus == DialogFocusTarget::ShowMorePermissions),
+            &toggle_lbl, ButtonHit::new("dialog:toggle_perms", ""));
         y += 24.0;
     }
 
@@ -1265,7 +1217,6 @@ fn render_elevation_body(
     let u = geom.space_unit;
     let base = type_metrics(geom.text_base, TypeStep::Base);
     let sm = type_metrics(geom.text_base, TypeStep::Sm);
-    let xs = type_metrics(geom.text_base, TypeStep::Xs);
 
     match &el.variant {
         ElevationVariant::ProtectedRead { target_path } => {
@@ -1276,7 +1227,7 @@ fn render_elevation_body(
             let lines = measurer.wrap_lines(&body, (w - 6.0 * u).max(80.0), sm.size, false);
             let box_h = 4.0 * u + sm.line_height + (lines.len().max(1) as f32) * sm.line_height;
             let box_rect = Rect::new(x, y, w, box_h);
-            scene.fill_rect(box_rect, theme.color(mode, "well"), geom.radius_block);
+            scene.fill_rect(box_rect, Palette2026::for_mode(mode).well, geom.radius_block);
             scene.fill_rect(
                 Rect::new(box_rect.x, box_rect.y, 2.0, box_rect.h),
                 theme.color(mode, "err"),
@@ -1488,35 +1439,9 @@ fn render_elevation_body(
 
     if let ElevationVariant::ProtectedRead { target_path } = &el.variant {
         let cb_rect = Rect::new(x, y + 3.0, 16.0, 16.0);
-        let outline_col = match mode {
-            ThemeMode::Light => theme.color(mode, "ink-3"),
-            ThemeMode::Dark => theme.color(mode, "ink").faded(0.60),
-        };
-        if el.checkbox_checked {
-            scene.fill_rect(cb_rect, theme.color(mode, "accent"), 3.0);
-            scene.text(
-                cb_rect.x + 3.0,
-                cb_rect.y,
-                "v",
-                theme.color(mode, "on-accent"),
-                xs.size,
-                xs.line_height,
-                true,
-                FontWeight::Medium,
-                false,
-                None,
-            );
-        } else {
-            scene.stroke_rect(cb_rect, outline_col, 1.0, 3.0, false);
-        }
+        crate::ui::toggle::checkbox(scene, theme, mode, cb_rect, el.checkbox_checked, false);
         if focus == DialogFocusTarget::ProtectedCheckbox {
-            scene.stroke_rect(
-                Rect::new(cb_rect.x - 2.0, cb_rect.y - 2.0, 20.0, 20.0),
-                theme.color(mode, "accent"),
-                1.5,
-                4.0,
-                false,
-            );
+            focus_ring(scene, theme, mode, cb_rect);
         }
         scene.text(
             x + 24.0,
@@ -1628,34 +1553,18 @@ fn render_dialog_footer(
     let approve_rect = Rect::new(rect.x + rect.w - approve_w, rect.y, approve_w, 32.0);
     let safe_rect = Rect::new(approve_rect.x - 2.0 * u - safe_w, rect.y, safe_w, 32.0);
 
-    let safe_bg = if is_applying {
-        theme.color(mode, "well").faded(0.5)
-    } else {
-        theme.color(mode, "well")
-    };
-    let safe_fg = if is_applying {
-        theme.color(mode, "ink").faded(0.5)
-    } else {
-        theme.color(mode, "ink")
-    };
-    scene.fill_rect(safe_rect, safe_bg, geom.capsule(safe_rect.h));
-    if active.focus == DialogFocusTarget::SafeButton && !is_applying {
-        scene.stroke_rect(
-            Rect::new(
-                safe_rect.x - 2.0,
-                safe_rect.y - 2.0,
-                safe_rect.w + 4.0,
-                safe_rect.h + 4.0,
-            ),
-            theme.color(mode, "accent"),
-            2.0,
-            geom.capsule(safe_rect.h + 4.0),
-            false,
-        );
-    }
+    let pal = Palette2026::for_mode(mode);
+    let safe_style = ButtonKind::Secondary.style()
+        .disabled(is_applying)
+        .focused(active.focus == DialogFocusTarget::SafeButton);
+    let (safe_rect, safe_fg) = button_face(scene, &pal, safe_rect, safe_style,
+        (!is_applying).then(|| ButtonHit {
+            target: Some(safe_rect),
+            ..ButtonHit::new("dialog:safe", "")
+        }));
     scene.text(
         safe_rect.x + 2.5 * u,
-        safe_rect.y + 6.0,
+        safe_rect.y + (safe_rect.h - base.line_height) * 0.5,
         safe_label,
         safe_fg,
         base.size,
@@ -1665,69 +1574,31 @@ fn render_dialog_footer(
         false,
         Some(safe_w - 4.0 * u),
     );
-    if !is_applying {
-        scene.set_hit_hover("dialog:safe", HitHoverStyle::Neutral { radius: geom.capsule(safe_rect.h) });
-        scene.push_hit(HitRegion {
-            id: "dialog:safe".to_owned(),
-            rect: safe_rect,
-            cursor: CursorKind::Pointer,
-            action: "dialog:safe".to_owned(),
-            payload: String::new(),
-        });
-    }
 
-    let (base_fill, base_fg) = if is_destructive {
-        (theme.color(mode, "err"), theme.color(mode, "on-accent"))
-    } else {
-        (theme.color(mode, "accent-fill"), theme.color(mode, "on-accent"))
-    };
-
-    let (btn_fill, btn_fg) = if gate_met {
-        (base_fill, base_fg)
-    } else {
-        (base_fill.faded(0.45), base_fg.faded(0.65))
-    };
-    scene.fill_rect(approve_rect, btn_fill, geom.capsule(approve_rect.h));
+    let kind = if is_destructive { ButtonKind::Reversed } else { ButtonKind::Primary };
+    let approve_style = kind.style()
+        .disabled(!gate_met)
+        .focused(active.focus == DialogFocusTarget::ApproveButton);
+    let (approve_rect, btn_fg) = button_face(scene, &pal, approve_rect, approve_style,
+        gate_met.then(|| ButtonHit {
+            target: Some(approve_rect),
+            ..ButtonHit::new("dialog:approve", "")
+        }));
 
     if !armed && !reduced_motion && !is_applying && active.arm_delay_ms > 0 {
         let elapsed = now_ms.saturating_sub(active.opened_at_ms);
-        let progress = (elapsed as f32 / active.arm_delay_ms as f32).clamp(0.0, 1.0);
-        scene.fill_rect(
-            Rect::new(
-                approve_rect.x,
-                approve_rect.y,
-                approve_rect.w * progress,
-                approve_rect.h,
-            ),
-            theme.color(mode, "accent").faded(0.24),
-            geom.capsule(approve_rect.h),
-        );
-    }
-
-    if active.focus == DialogFocusTarget::ApproveButton && !is_applying {
-        scene.stroke_rect(
-            Rect::new(
-                approve_rect.x - 2.0,
-                approve_rect.y - 2.0,
-                approve_rect.w + 4.0,
-                approve_rect.h + 4.0,
-            ),
-            theme.color(mode, "accent"),
-            2.0,
-            geom.capsule(approve_rect.h + 4.0),
-            false,
-        );
+        button_progress(scene, &pal, approve_rect, elapsed as f32 / active.arm_delay_ms as f32);
     }
 
     let mut label_x = approve_rect.x + 2.5 * u;
     if is_applying {
         let phase = ((now_ms / 16) % 360) as f32;
-        scene.spinner(label_x + 6.0, approve_rect.y + 16.0, 6.0, btn_fg, phase);
+        scene.spinner(label_x + 6.0, approve_rect.y + approve_rect.h * 0.5, 6.0, btn_fg, phase);
         label_x += 16.0;
     }
     scene.text(
         label_x,
-        approve_rect.y + 6.0,
+        approve_rect.y + (approve_rect.h - base.line_height) * 0.5,
         approve_label,
         btn_fg,
         base.size,
@@ -1740,7 +1611,7 @@ fn render_dialog_footer(
     if show_hint_in_btn {
         scene.text(
             approve_rect.x + approve_rect.w - 2.5 * u - hint_text_w,
-            approve_rect.y + 8.0,
+            approve_rect.y + (approve_rect.h - xs.line_height) * 0.5,
             hint_text,
             btn_fg.faded(0.70),
             xs.size,
@@ -1750,17 +1621,6 @@ fn render_dialog_footer(
             false,
             None,
         );
-    }
-
-    if gate_met {
-        scene.set_hit_hover("dialog:approve", HitHoverStyle::Solid { radius: geom.capsule(approve_rect.h) });
-        scene.push_hit(HitRegion {
-            id: "dialog:approve".to_owned(),
-            rect: approve_rect,
-            cursor: CursorKind::Pointer,
-            action: "dialog:approve".to_owned(),
-            payload: String::new(),
-        });
     }
 
     if active.key_hint_until_ms.is_some_and(|until| now_ms < until) {

@@ -1127,7 +1127,7 @@ fn render_node(
             }
             let track_w = (bounds.x + bounds.w - track_x).max(64.0);
             let track = Rect::new(track_x, bounds.y + 7.0, track_w, 4.0);
-            scene.fill_rect(track, env.theme.color(mode, "well"), 2.0);
+            scene.fill_rect(track, crate::tokens::Palette2026::for_mode(mode).well, 2.0);
             let ratio = match (val.as_f64(), max_val.and_then(|m| m.as_f64())) {
                 (Some(v), Some(m)) if m > 0.0 => (v / m).clamp(0.0, 1.0) as f32,
                 _ => 0.30,
@@ -1167,7 +1167,7 @@ fn render_node(
         }
         ViewNode::Code { content, .. } => {
             let text = eval_tmpl(content, ctx, budget)?;
-            scene.fill_rect(bounds, env.theme.color(mode, "well"), geom.radius_block);
+            scene.fill_rect(bounds, crate::tokens::Palette2026::for_mode(mode).well, geom.radius_block);
             let lines: Vec<&str> = text.lines().collect();
             let show_nums = lines.len() > 3;
             let gutter_w = if show_nums { 36.0 } else { 0.0 };
@@ -1218,7 +1218,7 @@ fn render_node(
             if let Some(p_tmpl) = path {
                 let p_text = eval_tmpl(p_tmpl, ctx, budget)?;
                 let hdr = Rect::new(bounds.x, y, bounds.w, 24.0);
-                scene.fill_rect(hdr, env.theme.color(mode, "well"), geom.radius_block);
+                scene.fill_rect(hdr, crate::tokens::Palette2026::for_mode(mode).well, geom.radius_block);
                 scene.text(
                     hdr.x + 2.0 * u,
                     hdr.y + 3.0,
@@ -1325,7 +1325,7 @@ fn render_node(
                         );
                     }
                     DiffRow::Folded { count } => {
-                        scene.fill_rect(r, env.theme.color(mode, "well"), 0.0);
+                        scene.fill_rect(r, crate::tokens::Palette2026::for_mode(mode).well, 0.0);
                         scene.text(
                             r.x + 16.0,
                             r.y,
@@ -1353,7 +1353,7 @@ fn render_node(
             let mw = max_width.map_or(bounds.w, |v| (v as f32).clamp(16.0, bounds.w.max(16.0)));
             let mh = max_height.map_or(bounds.h, |v| (v as f32).clamp(16.0, 1600.0));
             let img_rect = Rect::new(bounds.x, bounds.y, bounds.w.min(mw), bounds.h.min(mh));
-            scene.fill_rect(img_rect, env.theme.color(mode, "well"), geom.radius_block);
+            scene.fill_rect(img_rect, crate::tokens::Palette2026::for_mode(mode).well, geom.radius_block);
             scene.stroke_rect(
                 img_rect,
                 env.theme.color(mode, "sep"),
@@ -1507,7 +1507,7 @@ fn button_colors(
 ) -> (Option<Color>, Color, Option<Color>) {
     let (fill, fg, border) = match tone {
         Tone::Default => (
-            Some(theme.color(mode, "well")),
+            Some(crate::tokens::Palette2026::for_mode(mode).well),
             theme.color(mode, "ink"),
             Some(theme.color(mode, "sep")),
         ),

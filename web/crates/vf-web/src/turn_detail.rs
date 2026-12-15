@@ -252,7 +252,7 @@ impl Draw<'_> {
             && (size == 44.0 || self.hovered.is_some_and(|id| id == copy_id || id.strip_prefix("detail:well:") == Some(name.as_str())))
         {
             let key = Rect::new(rect.right() - size, copy_y, size, size);
-            self.scene.fill_rect(key, self.pal.well, R_CHIP);
+            self.scene.fill_rect(key, self.pal.well_on(self.pal.bg1), R_CHIP);
             self.button(key, IconId::Copy, "detail:copy_well", &name, "Copy", true);
         }
         rect.bottom() + 6.0

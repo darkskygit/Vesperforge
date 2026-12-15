@@ -17,7 +17,7 @@ use vf_gpui::motion::{MotionCause, PresenceTable, SpringSpec, SpringValue};
 use vf_gpui::scroll::{ScrollAxes, ScrollDelta, ScrollId, ScrollRegion, ScrollRouter, WheelInput};
 use vf_gpui::scene::SceneFrame;
 use vf_gpui::text::{CachedTextMeasurer, truncate_middle};
-use vf_gpui::theme::{ThemeMode, ThemeOverrideRequest, ThemeTokenStore};
+use vf_gpui::theme::{ThemeMode, ThemeTokenStore};
 use vf_gpui::virtual_list::{VirtualItemMetrics, VirtualListState};
 use vf_harness_proto::events::{
     ActionRequest, ActionResponse, ApprovalDecision, ApprovalId, RunPhase, ServerEventEnvelope,
@@ -121,7 +121,7 @@ pub(crate) enum PresenceKey {
 #[derive(Clone, Debug)]
 pub(crate) enum PresenceSnapshot {
     Unit,
-    Dialog(crate::workbench::DialogKind, std::rc::Rc<[vf_gpui::scene::DrawCommand]>),
+    Dialog(crate::workbench::DialogKind, std::rc::Rc<[vf_gpui::scene::DrawCommand]>, Option<Rect>),
     Rename(String, Rect, String),
     RowMenu(String, Rect, Rect, bool),
     Turn(i64),
@@ -500,9 +500,9 @@ pub struct RenderedAppFrame {
     pub content_damage: Option<Rect>,
     pub overlay_unchanged: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub scrim: Option<crate::ui::plates::ScrimPlateSpec>,
+    pub scrim: Option<crate::ui::surface::ScrimPlateSpec>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub glass_plates: Vec<crate::ui::plates::GlassPlateSpec>,
+    pub glass_plates: Vec<crate::ui::surface::GlassPlateSpec>,
     pub composer_text: String,
     pub composer_placeholder: String,
     pub composer_disabled: bool,
@@ -705,7 +705,7 @@ pub struct VfWebApp {
     pub(crate) needs_rerender: bool,
     pub(crate) last_frame: Option<SceneFrame>,
     pub(crate) frame_dirty: FrameDirtyMask,
-    pub(crate) last_plates: crate::ui::plates::Plates,
+    pub(crate) last_plates: crate::ui::surface::Plates,
     pub(crate) last_deck_rect: Option<Rect>,
     pub(crate) stream_paint: Option<crate::workbench::StreamPaint>,
     pub(crate) modality: crate::state::InputModality,
@@ -1008,7 +1008,7 @@ impl VfWebApp {
             needs_rerender: false,
             last_frame: None,
             frame_dirty: FrameDirtyMask::default(),
-            last_plates: crate::ui::plates::Plates::default(),
+            last_plates: crate::ui::surface::Plates::default(),
             last_deck_rect: None,
             stream_paint: None,
             modality: crate::state::InputModality::default(),
@@ -1259,6 +1259,7 @@ impl VfWebApp {
             )
         });
         self.host_menu_open = self.demo.host_menu_open;
+        self.state.notify_when_away = name == "host-menu-switch-on";
         self.state.can_sign_out = self.demo.can_sign_out;
         if let Some(connection) = self.demo.connection.clone() {
             self.state.connection = connection;
@@ -1276,6 +1277,26 @@ impl VfWebApp {
             if self.demo.plugin_failures {
                 crate::demo::record_plugin_failures(&mut self.state.boundary);
             }
+        }
+        self.state.popover_overflow_plugin =
+            (name == "host-menu-plugin-overflow").then(|| crate::demo::DEMO_PLUGINS[0].to_owned());
+        self.tree_nav = Default::default();
+        if name == "tree-reply-heading" {
+            let view = crate::demo::tree_reply_view();
+            self.state.session = Some(vf_harness_proto::tree::SessionMeta {
+                uid: view.session_uid.clone(),
+                workspace_root: "/workspace".to_owned(),
+                title: "Check the retry behavior".to_owned(),
+                active_branch: view.active_branch.clone(),
+                created_ms: 0,
+                archived: false,
+            });
+            self.tree_nav.cache = Some(view);
+            self.tree_nav.open = Some(crate::bridge::tree::TreePanel {
+                filter: 1,
+                selected: Some(2),
+                ..Default::default()
+            });
         }
         if let Some((node, index, actual)) = self.demo.viewer {
             self.open_viewer("viewer:open", &format!("{node}:{index}"));
@@ -3059,32 +3080,8 @@ impl VfWebApp {
         self.sync_project_declarations();
     }
 
-    fn sync_project_theme(&mut self) {
-        self.snap_motion();
-        let overrides = self.state.plugin_registrations.values().filter_map(|reg| {
-            if self.address_loading
-                || self.state.safe_mode
-                || reg.disabled
-                || reg.needs_trust
-                || reg.diagnostic.is_some()
-            {
-                return None;
-            }
-            reg.declarations
-                .theme
-                .as_ref()
-                .map(|theme| ThemeOverrideRequest {
-                    plugin_id: reg.plugin_id.clone(),
-                    colors: theme.colors.clone(),
-                    geometry: theme.geometry.clone(),
-                })
-        });
-        self.theme
-            .replace_project_overrides(self.mode, self.last_viewport.1, overrides);
-    }
-
     fn sync_project_declarations(&mut self) {
-        self.sync_project_theme();
+        self.snap_motion();
         self.key_router.clear_plugins();
         let mut commands = Vec::new();
         let mut occupied: BTreeSet<String> = BUILTIN_SLASH_COMMANDS

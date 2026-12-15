@@ -310,6 +310,48 @@ pub fn trust_request() -> crate::state::TrustRequest {
     }
 }
 
+pub(crate) fn tree_reply_view() -> vf_harness_proto::tree::SessionTreeView {
+    use vf_harness_proto::tree::{NodeKind, SessionTreeView, TreeItemSkeleton, TreeTurnNode};
+    SessionTreeView {
+        session_uid: "demo-tree".to_owned(),
+        active_branch: "main".to_owned(),
+        active_head_node_id: Some(2),
+        tree_rev: 1,
+        branches: Vec::new(),
+        nodes: vec![TreeTurnNode {
+            kind: NodeKind::User,
+            turn_node_id: 1,
+            tip_node_id: 2,
+            parent_node_id: None,
+            user_parent_node_id: None,
+            depth: 0,
+            branch_ids: Vec::new(),
+            is_detached_tip: false,
+            on_active_path: true,
+            bookmark_label: None,
+            prompt_preview: "Check the retry behavior".to_owned(),
+            last_reply_node_id: Some(2),
+            reply_preview: "## Retry behavior".to_owned(),
+            tool_names: Vec::new(),
+            changed_files: Vec::new(),
+            steps: 1,
+            tokens_out: 40,
+            duration_ms: 900,
+            has_compaction: false,
+            has_file_checkpoint: false,
+            created_ms: 0,
+            items: vec![TreeItemSkeleton {
+                node_id: 2,
+                kind: NodeKind::Assistant,
+                summary: "## Retry behavior".to_owned(),
+                bookmark_label: None,
+            }],
+        }],
+        total_nodes: 2,
+        truncated: false,
+    }
+}
+
 fn rewind_plan(untracked: bool) -> serde_json::Value {
     serde_json::json!({
         "kind": "file_rollback_plan",
@@ -599,10 +641,10 @@ pub const DEMO_SCENES: &[&str] = &[
     "ctx-popover-no-kv", "ctx-popover-no-window", "ctx-popover-off", "ctx-popover-pending",
     "ctx-popover-zero", "danger",
     "deck-button-pressed", "deck-narrow-long-model", "deck-plan-idle", "deck-plan-narrow", "deck-running-empty",
-    "deck-running-typing", "deck-states", "dialog-keycap", "drawer-narrow-apply-row",
+    "deck-running-typing", "deck-states", "dialog-host-menu", "dialog-keycap", "drawer-narrow-apply-row",
     "drawer-narrow-changes", "drawer-narrow-details", "drawer-narrow-line-focused",
-    "drawer-narrow-mid", "drawer-narrow-peek", "drawer-narrow-team", "empty", "host-menu", "host-menu-plugins", "host-menu-reconnecting",
-    "host-menu-rollback", "host-menu-sign-in", "host-menu-sign-out", "hover-four-classes",
+    "drawer-narrow-mid", "drawer-narrow-peek", "drawer-narrow-team", "empty", "host-menu", "host-menu-plugin-overflow", "host-menu-plugins", "host-menu-reconnecting",
+    "host-menu-rollback", "host-menu-sign-in", "host-menu-sign-out", "host-menu-switch-on", "hover-four-classes",
     "launchpad-empty-config", "launchpad-inplace", "launchpad-resident", "launchpad-unreachable",
     "launchpad-worktree-chip", "launchpad-ws-edit", "launchpad-ws-error", "launchpad-ws-hover",
     "locate-wash", "map", "markdown-heading-code",
@@ -616,7 +658,7 @@ pub const DEMO_SCENES: &[&str] = &[
     "review-clean", "review-dismiss-undo", "review-findings", "review-focused", "review-no-changes",
     "review-partial", "review-running", "review-running-closed", "review-running-hover",
     "review-steered", "review-worktree-420",
-    "rewind-no-files-toast", "rollback-button-focused", "slash-with-skills", "step-blocked-in-plan", "step-durations",
+    "rewind-no-files-toast", "rollback-button-focused", "rollback-conflict-drawer", "slash-with-skills", "step-blocked-in-plan", "step-durations",
     "step-rule-marker", "sticky-plan-progress", "stream-thumbs", "team",
     "team-activity", "team-archive-confirm", "team-archived", "team-conflict", "team-drafting", "team-eight",
     "team-five", "team-launchpad", "team-launchpad-full", "team-launchpad-no-model",
@@ -627,7 +669,7 @@ pub const DEMO_SCENES: &[&str] = &[
     "topbar-narrow-full-access", "topbar-worktree-crumb", "tray-attach-1", "tray-attach-5-scroll",
     "tray-attach-failed", "tray-attach-unsupported", "tray-attach-uploading", "tray-queue-1",
     "tray-queue-3", "tray-queue-6-fold", "tray-queue-6-open", "tray-queue-and-attach",
-    "tray-queue-editing", "tray-queue-paused", "viewer-100", "viewer-fit", "work-row-open",
+    "tray-queue-editing", "tray-queue-paused", "tree-reply-heading", "viewer-100", "viewer-fit", "work-row-open",
 ];
 
 /// Fixed content handles of the fixture images. The screenshot host registers a picture for
@@ -930,6 +972,7 @@ fn load_engine_and_media_demo(name: &str) -> Option<DemoOverride> {
             right_stage: RightStageMode::Details,
             ..idle()
         },
+        "host-menu-switch-on" => DemoOverride { host_menu_open: true, ..idle() },
         "host-menu-sign-out" => DemoOverride {
             host_menu_open: true,
             can_sign_out: true,
@@ -945,7 +988,7 @@ fn load_engine_and_media_demo(name: &str) -> Option<DemoOverride> {
             connection: Some(crate::state::ConnectionStatus::LoadError { message: "401".to_owned() }),
             ..idle()
         },
-        "host-menu-plugins" => DemoOverride {
+        "host-menu-plugins" | "host-menu-plugin-overflow" => DemoOverride {
             host_menu_open: true,
             plugin_failures: true,
             ..idle()
@@ -1284,6 +1327,13 @@ pub fn load_demo(name: &str, mode: ThemeMode) -> DemoOverride {
             undo_toast: Some(("Rewound".to_owned(), "Undo".to_owned())),
             ..base(mode)
         },
+        "rollback-conflict-drawer" => {
+            let mut plan = rewind_plan(false);
+            if let Some(file) = plan["files"].as_array_mut().and_then(|files| files.first_mut()) {
+                file["status"] = serde_json::json!("conflict");
+            }
+            DemoOverride { pulse: None, rollback_plan: Some(plan), ..base(mode) }
+        }
         "host-menu-rollback" => DemoOverride {
             pulse: None,
             rollback_plan: Some(rewind_plan(false)),
@@ -1299,7 +1349,13 @@ pub fn load_demo(name: &str, mode: ThemeMode) -> DemoOverride {
                 .to_vec(),
             ..base(mode)
         },
-        "dialog-keycap" => DemoOverride { pulse: None, trust_dialog: true, ..base(mode) },
+        "dialog-host-menu" | "dialog-keycap" => DemoOverride {
+            pulse: None,
+            trust_dialog: true,
+            host_menu_open: name == "dialog-host-menu",
+            ..base(mode)
+        },
+        "tree-reply-heading" => DemoOverride { pulse: None, ..base(mode) },
         "work-row-open" => DemoOverride { pulse: None, turns: work_turns(), open_work: vec![(1, 0)], ..base(mode) },
         "step-durations" => DemoOverride { pulse: None, turns: work_turns(), ..base(mode) },
         "rail-archive-undo" => DemoOverride {

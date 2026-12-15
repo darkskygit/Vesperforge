@@ -118,7 +118,7 @@ fn button_fill(scene: &mut SceneBuilder, pal: &Palette2026, r: Rect, style: Butt
     let (fill, fg) = match style.kind {
         ButtonKind::Primary => (Some(pal.accent_bg), Color::rgb(255, 255, 255)),
         ButtonKind::Reversed => (Some(pal.fg1), pal.bg1),
-        ButtonKind::Secondary => (Some(pal.raised), pal.fg1),
+        ButtonKind::Secondary => (None, pal.fg1),
         ButtonKind::Ghost if style.selected => (Some(pal.sel), pal.fg1),
         ButtonKind::Ghost if style.tinted => (Some(pal.hover), pal.fg2),
         ButtonKind::Ghost => (None, pal.fg2),
@@ -179,6 +179,15 @@ pub fn button_face(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, styl
         activate(scene, pal, r, style, hit, matches!(style.kind, ButtonKind::Primary | ButtonKind::Reversed));
     }
     (r, fg)
+}
+
+pub(crate) fn button_progress(scene: &mut SceneBuilder, pal: &Palette2026, face: Rect, progress: f32) {
+    scene.push_clip(face);
+    scene.fill_rect(
+        Rect::new(face.x, face.y, face.w * progress.clamp(0.0, 1.0), face.h),
+        pal.sel, R_DECK_BTN,
+    );
+    scene.pop_clip();
 }
 
 pub fn button(scene: &mut SceneBuilder, pal: &Palette2026, rect: Rect, style: ButtonStyle, text: &str, hit: ButtonHit<'_>) {
@@ -260,7 +269,7 @@ mod tests {
                 }).collect();
                 match kind {
                     ButtonKind::Primary | ButtonKind::Reversed => assert_eq!(fills, [(pal.well.to_css().as_str(), R_DECK_BTN)]),
-                    ButtonKind::Secondary => assert_eq!(fills, [(pal.raised.to_css().as_str(), R_DECK_BTN)]),
+                    ButtonKind::Secondary => assert!(fills.is_empty()),
                     ButtonKind::Ghost => assert!(fills.is_empty()),
                 }
             }

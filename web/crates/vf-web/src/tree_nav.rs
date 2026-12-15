@@ -1,14 +1,15 @@
+use crate::ui::surface::{FloatDepth, FloatKind, float};
 use vf_gpui::anchor::DomAnchor;
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, HitHoverStyle, ICON_STROKE, IconId, PathData, SceneBuilder};
 use vf_gpui::text::TextMeasurer;
-use vf_gpui::theme::{Color, ThemeMode};
+use vf_gpui::theme::Color;
 use vf_harness_proto::tree::NodeKind;
 
 use crate::app::VfWebApp;
 use crate::bridge::tree;
-use crate::ui::{SWITCH_W, segmented, segmented_width, switch};
-use crate::tokens::{NARROW_BREAKPOINT, PALETTE_TOP, Palette2026, R_DECK, RectExt, TypeRole, truncate_end};
+use crate::ui::{ControlSurface, SWITCH_W, segmented, segmented_width, switch};
+use crate::tokens::{NARROW_BREAKPOINT, PALETTE_TOP, Palette2026, RectExt, TypeRole, truncate_end};
 use crate::ui::{Keycaps, block_hits, format_clock, hit, hit_styled, hit_with_tooltip, match_label, match_spans};
 
 #[derive(Clone)]
@@ -63,7 +64,7 @@ pub(crate) fn snapshot(app: &VfWebApp) -> Option<TreeSnapshot> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render(
     app: &VfWebApp, panel: &TreeSnapshot, scene: &mut SceneBuilder, pal: &Palette2026,
-    stage: Rect, keys: Keycaps, plates: &mut crate::ui::plates::Plates, motion: crate::workbench::SurfaceMotion,
+    stage: Rect, keys: Keycaps, plates: &mut crate::ui::surface::Plates, motion: crate::workbench::SurfaceMotion,
 ) -> (Rect, f32, f32) {
     let rows = &panel.rows;
     let saving = panel.saving;
@@ -91,14 +92,13 @@ pub(crate) fn render(
     let desired = header_h + (rows.len().max(1) as f32 * row_h) + footer_h + error_h + menu_h;
     let x = if narrow { 0.0 } else { stage.x + (stage.w - width) * 0.5 };
     let rect = Rect::new(x, top, width, if narrow { available } else { desired.max(240.0).min(available) });
-    let radius = if narrow { 0.0 } else { R_DECK };
     let screen = Rect::new(0.0, 0.0, vw, vh);
     block_hits(scene, screen, "nav:scrim");
     hit_styled(scene, screen, "nav:close", "", HitHoverStyle::None);
     if narrow {
         scene.fill_rect(rect, pal.bg1, 0.0);
     } else {
-        plates.panel(scene, rect, radius, pal);
+        float(scene, pal, rect, FloatKind::Panel, FloatDepth::Base, plates);
     }
     block_hits(scene, rect, "nav:panel");
     scene.push_clip(rect);
@@ -112,8 +112,9 @@ pub(crate) fn render(
     let tabs = [("Prompts", "0"), ("All", "1"), ("Labeled", "2")];
     let tabs_w = segmented_width(&measurer, &tabs.map(|(label, _)| label));
     let tabs_right = if stacked { x + 12.0 + tabs_w } else { close.x - 10.0 };
+    let surface = if narrow { ControlSurface::Paper } else { ControlSurface::Float(FloatDepth::Base) };
     let first_tab = scene.hit_count();
-    segmented(scene, pal, app.mode, &measurer, tabs_right, top + if stacked { 66.0 } else { 24.0 },
+    segmented(scene, pal, surface, &measurer, tabs_right, top + if stacked { 66.0 } else { 24.0 },
         &tabs, panel.filter, panel.filter as f32, "nav:filter");
     if narrow {
         scene.retain_hits_from(first_tab, |hit| { hit.rect.y = top + 44.0; hit.rect.h = 44.0; true });
@@ -301,12 +302,12 @@ pub(crate) fn render(
                 format!("{} {} changed since", p.conflicted_files, if p.conflicted_files == 1 { "file" } else { "files" })
             }
                 else { format!("Restore {} {}", p.restore_files, if p.restore_files == 1 { "file" } else { "files" }) };
-            toggle(scene, pal, app.mode, Rect::new(control_x, control_y, if stacked { width - 24.0 } else { restore_w - 4.0 },
+            toggle(scene, pal, surface, Rect::new(control_x, control_y, if stacked { width - 24.0 } else { restore_w - 4.0 },
                 if stacked { 44.0 } else { 40.0 }), "nav:restore", &text, panel.restore_files, p.conflicted_files > 0, alpha);
             if stacked { control_y += 44.0; } else { control_x += restore_w; }
         }
         if summary {
-            toggle(scene, pal, app.mode, Rect::new(control_x, control_y, 140.0, if stacked { 44.0 } else { 40.0 }),
+            toggle(scene, pal, surface, Rect::new(control_x, control_y, 140.0, if stacked { 44.0 } else { 40.0 }),
                 "nav:summary", "Carry a summary", panel.carry_summary, false, alpha);
         }
         if other_files {
@@ -325,12 +326,9 @@ pub(crate) fn render(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn toggle(scene: &mut SceneBuilder, pal: &Palette2026, mode: ThemeMode, r: Rect, action: &str, label: &str, on: bool, conflict: bool, alpha: f32) {
+fn toggle(scene: &mut SceneBuilder, pal: &Palette2026, surface: ControlSurface, r: Rect, action: &str, label: &str, on: bool, conflict: bool, alpha: f32) {
     let cy = r.y + r.h * 0.5;
-    switch(scene, pal, mode, r.x + SWITCH_W, cy, if on { 1.0 } else { 0.0 });
-    if alpha < 1.0 {
-        scene.fill_rect(Rect::new(r.x, cy - 8.0, SWITCH_W, 16.0), pal.bg1.faded(1.0 - alpha), 8.0);
-    }
+    switch(scene, pal, surface, r.x + SWITCH_W, cy, if on { 1.0 } else { 0.0 }, alpha);
     let mut offset = SWITCH_W + 5.0;
     if conflict {
         scene.icon(IconId::Warning, Rect::new(r.x + offset, cy - 6.0, 12.0, 12.0), pal.amber.faded(alpha), ICON_STROKE);

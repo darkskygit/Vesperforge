@@ -1,3 +1,4 @@
+use crate::ui::surface::{FloatDepth, FloatKind, float};
 use std::collections::BTreeMap;
 
 use vf_gpui::input::{CursorKind, HitRegion};
@@ -322,6 +323,7 @@ pub(crate) fn render_row_menu(
     row: Rect,
     bounds: Rect,
     archived: bool,
+    plates: &mut crate::ui::surface::Plates,
 ) {
     let ui_tm = TypeRole::Ui.metrics();
     let item_h = 30.0;
@@ -349,7 +351,7 @@ pub(crate) fn render_row_menu(
         row.y - 2.0 - h
     };
     let r = Rect::new(x, y, w, h);
-    crate::menu::draw_menu_surface(scene, pal, r);
+    float(scene, pal, r, FloatKind::Menu, FloatDepth::Base, plates);
     scene.push_hit(HitRegion {
         id: "sessions:menu_bg".to_owned(),
         rect: r,

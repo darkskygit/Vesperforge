@@ -1,3 +1,4 @@
+use crate::ui::surface::{FloatDepth, FloatKind, float};
 use std::collections::{BTreeMap, BTreeSet};
 
 use vf_gpui::input::{CursorKind, HitRegion};
@@ -2465,11 +2466,12 @@ fn render_job_card(
             scene.selectable_break(start, SpanBreak::Block);
             if state.expanded {
                 let fade = 16.0_f32.min(inset.h * 0.5);
+                let well = pal.well_on(pal.bg1);
                 if state.scroll_max - state.offset_from_bottom > 0.5 {
-                    scene.gradient_fill(Rect::new(inset.x, inset.y, inset.w, fade), pal.well, pal.well.faded(0.0));
+                    scene.gradient_fill(Rect::new(inset.x, inset.y, inset.w, fade), well, well.faded(0.0));
                 }
                 if state.offset_from_bottom > 0.5 {
-                    scene.gradient_fill(Rect::new(inset.x, inset.bottom() - fade, inset.w, fade), pal.well.faded(0.0), pal.well);
+                    scene.gradient_fill(Rect::new(inset.x, inset.bottom() - fade, inset.w, fade), well.faded(0.0), well);
                 }
                 if state.scroll_max > 0.0 {
                     scene.push_hit(HitRegion {
@@ -3096,12 +3098,13 @@ fn render_preview_box(scene: &mut SceneBuilder, pal: &Palette2026, measurer: &dy
 }
 
 /// Renders the deferred approval split-button dropdown on `LayerId::Overlay` after the Command Deck.
-pub fn render_deferred_split_menu(
+pub(crate) fn render_deferred_split_menu(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
     menu: &DeferredSplitMenu,
     keys: Keycaps,
+    plates: &mut crate::ui::surface::Plates,
 ) {
     let menu_r = menu.rect;
     let approval_id = &menu.approval_id;
@@ -3116,7 +3119,7 @@ pub fn render_deferred_split_menu(
 
     let prev_layer = scene.layer();
     scene.set_layer(vf_gpui::scene::LayerId::Overlay);
-    crate::menu::draw_menu_surface(scene, pal, menu_r);
+    float(scene, pal, menu_r, FloatKind::Menu, FloatDepth::Base, plates);
     crate::ui::block_hits(scene, menu_r, "approval:split_menu_bg");
 
     let row0 = Rect::new(menu_r.x + 4.0, menu_r.y + 4.0, menu_r.w - 8.0, row_h);

@@ -1,3 +1,4 @@
+use crate::ui::surface::{FloatDepth, FloatKind, float};
 use std::collections::{BTreeMap, BTreeSet};
 
 use vf_gpui::layout::Rect;
@@ -8,7 +9,7 @@ use crate::bridge::build_changes;
 use crate::composer::{BUILTIN_SLASH_COMMANDS, ComposerState};
 use crate::state::ClientState;
 use crate::app::team::TeamState;
-use crate::tokens::{Palette2026, R_CARD, RectExt, TypeRole, truncate_end};
+use crate::tokens::{Palette2026, RectExt, TypeRole, truncate_end};
 use crate::ui::{block_hits, hit, match_label, match_spans};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -370,7 +371,7 @@ pub fn build_slash_items(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn render_mention_popup(
+pub(crate) fn render_mention_popup(
     scene: &mut SceneBuilder,
     pal: &Palette2026,
     measurer: &dyn TextMeasurer,
@@ -379,6 +380,7 @@ pub fn render_mention_popup(
     is_at_mode: bool,
     deck_rect: Rect,
     topbar_h: f32,
+    plates: &mut crate::ui::surface::Plates,
 ) {
     if items.is_empty() {
         return;
@@ -414,9 +416,7 @@ pub fn render_mention_popup(
         mh,
     );
 
-    scene.shadow(mr, R_CARD, 8.0, 24.0, pal.shadow_float);
-    scene.fill_rect(mr, pal.raised, R_CARD);
-    scene.stroke_rect(mr, pal.line2, 1.0, R_CARD, false);
+    float(scene, pal, mr, FloatKind::Menu, FloatDepth::Base, plates);
     block_hits(scene, mr, "composer:slash_menu");
 
     let ui_tm = TypeRole::Ui.metrics();

@@ -539,7 +539,7 @@ pub(crate) fn render_deck_overlays(
     pal: &Palette2026,
     vm: &DeckViewModel,
     overlays: DeckOverlays,
-    plates: &mut crate::ui::plates::Plates,
+    plates: &mut crate::ui::surface::Plates,
 ) {
     use crate::app::{PresenceKey as Key, PresenceSnapshot as Snapshot};
     use crate::workbench::SurfaceMotion;
@@ -575,9 +575,9 @@ pub(crate) fn render_deck_overlays(
                     render_context_popover(scene, pal, &measurer, *anchor, popover, plates);
                 }
                 Snapshot::Model(anchor, menu) => {
-                    return Some(render_model_menu(scene, pal, &measurer, *anchor, menu, app.model_menu_scroll));
+                    return Some(render_model_menu(scene, pal, &measurer, *anchor, menu, app.model_menu_scroll, plates));
                 }
-                Snapshot::Deck(anchor, menu) => render_deck_menu(scene, pal, &measurer, *anchor, menu),
+                Snapshot::Deck(anchor, menu) => render_deck_menu(scene, pal, &measurer, *anchor, menu, plates),
                 _ => unreachable!(),
             }
             None

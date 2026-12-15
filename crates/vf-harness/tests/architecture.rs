@@ -792,7 +792,7 @@ fn corner_slot(method: &str) -> Option<usize> {
 
 fn type_slots(method: &str) -> &[usize] {
     match method {
-        "text" | "text_weighted" => &[4, 5],
+        "text" | "text_weighted" | "left_text" | "right_text" => &[4, 5],
         "measure_width" | "measure_weighted" => &[1],
         "wrap_lines" => &[2],
         _ => &[],
@@ -1107,9 +1107,9 @@ fn craft_ratchet_corner_radii() {
         "literal nonzero corner radii",
         BTreeMap::from([
             ("deck.rs", 9),
-            ("deck_popovers.rs", 14),
-            ("dialogs.rs", 6),
-            ("inspector.rs", 11),
+            ("deck_popovers.rs", 12),
+            ("dialogs.rs", 1),
+            ("inspector.rs", 2),
             ("launchpad.rs", 3),
             ("lightbox.rs", 1),
             ("member.rs", 2),
@@ -1123,15 +1123,14 @@ fn craft_ratchet_corner_radii() {
             ("rail.rs", 5),
             ("review_card.rs", 3),
             ("ring0.rs", 2),
-            ("rollback.rs", 1),
             ("stream.rs", 14),
             ("team_feed.rs", 10),
             ("team_strip.rs", 6),
-            ("team_tab.rs", 9),
+            ("team_tab.rs", 6),
             ("tray_attachments.rs", 2),
-            ("tree_nav.rs", 8),
+            ("tree_nav.rs", 7),
             ("view_renderer.rs", 6),
-            ("workbench.rs", 5),
+            ("workbench.rs", 1),
         ]),
         |_, c| c.corner_radii,
     );
@@ -1152,16 +1151,15 @@ fn craft_ratchet_component_boundaries() {
         "raw scene draws outside UI components",
         BTreeMap::from([
             ("app/turn_detail.rs", 1),
-            ("btw_card.rs", 3),
             ("deck.rs", 15),
-            ("deck_popovers.rs", 21),
-            ("dialogs.rs", 17),
-            ("inspector.rs", 30),
+            ("deck_popovers.rs", 19),
+            ("dialogs.rs", 7),
+            ("inspector.rs", 21),
             ("launchpad.rs", 17),
             ("layout_row.rs", 1),
             ("lightbox.rs", 2),
             ("member.rs", 8),
-            ("mention_menu.rs", 5),
+            ("mention_menu.rs", 2),
             ("palette.rs", 9),
             ("pause_card.rs", 14),
             ("perm_rules.rs", 1),
@@ -1170,20 +1168,20 @@ fn craft_ratchet_component_boundaries() {
             ("pulse.rs", 10),
             ("rail.rs", 16),
             ("review_card.rs", 7),
-            ("ring0.rs", 19),
-            ("rollback.rs", 17),
+            ("ring0.rs", 12),
+            ("rollback.rs", 12),
             ("stream.rs", 41),
             ("team_feed.rs", 10),
             ("team_strip.rs", 12),
-            ("team_tab.rs", 11),
-            ("tooltip.rs", 4),
+            ("team_tab.rs", 8),
+            ("tooltip.rs", 2),
             ("topbar.rs", 7),
             ("tray_attachments.rs", 7),
             ("tray_queue.rs", 3),
-            ("tree_nav.rs", 9),
+            ("tree_nav.rs", 8),
             ("turn_detail.rs", 7),
             ("view_renderer.rs", 23),
-            ("workbench.rs", 7),
+            ("workbench.rs", 3),
         ]),
         |file, c| {
             if matches!(file, "ui.rs" | "prose.rs" | "tokens.rs" | "builtins.rs")
@@ -1216,6 +1214,8 @@ fn craft_scan_counts_production_nodes_and_demo_branches() {
         fn draw() {
             scene.text(12.0, 5.0, "", color, 13.0, 18.0, false, FontWeight::Semibold, false, None);
             measurer.wrap_lines("", 400.0, 12.0, false);
+            row.left_text(scene, measurer, "", color, 12.0, ui.line_height, false, weight, None);
+            row.right_text(scene, measurer, "", color, mono.size, 20.0, true, weight, None);
             scene.fill_rect(rect, color, 0.0);
             scene.stroke_rect(rect, color, 1.0, (6.0), false);
             scene.shadow(rect, R_CARD, 2.0, 4.0, color);
@@ -1258,7 +1258,7 @@ fn craft_scan_counts_production_nodes_and_demo_branches() {
     let mut scan = CraftScan::default();
     scan.visit_file(&file);
     assert_eq!(scan.type_roles, Some(2));
-    assert_eq!(scan.counts.type_scale, 3);
+    assert_eq!(scan.counts.type_scale, 5);
     assert_eq!(scan.counts.semibold, 1);
     assert_eq!(scan.counts.corner_radii, 1);
     assert_eq!(scan.counts.middledot, 3);

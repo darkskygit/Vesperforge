@@ -31,15 +31,18 @@ The palette is neutral. One blue carries what is running and the one primary act
 
 ### 3.1 Semantic tokens
 
-There are 29 color tokens and 11 geometry tokens (section 4), 40 in total. `theme-tokens.json` is the source of every value and also lists each value in OKLCH.
+The theme schema in `theme-tokens.json` defines 29 color tokens and 11 geometry tokens. The host palette defines the workbench float colors and recess overlays below.
 
 | Token | Light | Dark | Role |
 |---|---|---|---|
 | `canvas` | `#F3F3F1` | `#0E0F11` | Run rail and the window behind the stage |
 | `paper` | `#FFFFFF` | `#151618` | The stage, the reading column and the topbar |
 | `card` | `#FFFFFF` | `#151618` | Change, command and member cards in the work stream |
-| `card-raised` | `#FFFFFF` | `#232528` | The run dock, buttons and solid popovers |
-| `well` | `#FAFAF8` | `#111214` | Code, diff and command output inside a card |
+| `card-raised` | `#FFFFFF` | `#232528` | The run dock and raised cards in the work stream |
+| `well` | 2 percent black | 16 percent black | Recess for code, diffs and output over their parent surface |
+| `control_well` | 5 percent black | 16 percent black | Recess for segmented controls and switches |
+| `float` | `#FCFCFB` | `#2E3034` | Solid menus, panels, dialogs, tooltips and glass fallback |
+| `float_2` | `#FCFCFB` | `#3A3C40` | A menu or tooltip drawn over another float |
 | `bubble` | `#F4F4F2` | `#1D1E21` | Prompt blocks and the pinned prompt row |
 | `ink` | `#1B1B1A` | `#ECECEA` | Primary text, the strong reversed button fill |
 | `ink-2` | `#5F5F5B` | `#A3A4A0` | Secondary text |
@@ -193,7 +196,7 @@ Hover and press come in four classes. Icon keys, chips, menu rows, list rows and
 
 Motion uses critically damped springs that can reverse from their current position and velocity. Hover takes 120 ms and press takes 80 ms. Menus, popovers, dialogs and toasts fade in with `OVERLAY` and out with `OVERLAY_EXIT`. They move up to 8 px or scale from 0.98. Tooltips only fade in and move immediately between nearby targets. A closing surface releases input in its first frame. Narrow drawers slide with `PANEL_UNIT`. The status bar uses `OVERLAY` to expand and `OVERLAY_EXIT` to retract. The first message moves the run dock from the center to the bottom with `PANEL_PX`. The Launchpad content fades out as the first prompt fades in. A touch drag scrolls with the finger and ends in a `FLING` that stops at the edge without a bounce. The first load, a session or branch switch, history backfill, reconnect, returning to the tab, and a viewport or theme change place their results immediately. `prefers-reduced-motion` places every result immediately. The running spinner rotates once per second and stops under reduced motion.
 
-Elevation: the run dock floats on a soft shadow and a 150 px fade above it. The command palette and popovers use a deeper shadow. Dark mode relies on the surface ladder `canvas` < `paper` < `bubble` < `card-raised`.
+Elevation: the run dock floats on a soft shadow and a 150 px fade above it. The command palette and popovers use a deeper shadow. In dark mode the surface ladder goes from canvas to paper, prompt blocks, raised cards, floats and nested floats. An opaque fade stop uses the parent surface blended with `well`.
 
 ## 5. Theme override safety clamp
 
@@ -306,7 +309,7 @@ Host buttons and inline labels can carry a built-in vector icon. The host draws 
 | `button` | Row, center, `gap` 1.5u | Height 28, padding 0 2.5u, capsule, label `base` weight 500. Icon only: 28 by 28. | From tone (section 3.3) | Hover: fill 8 percent toward `ink`. Pressed: 14 percent. Focus: 2 px `accent` outside with 1 px gap. Disabled: 50 percent opacity, no pointer. |
 | `toggle` | Row: 28 by 16 track, then label | Gap 2u | Off: `ink-3` track, `paper` knob. On: `accent` track, `on-accent` knob | Focus `accent`. `Space` toggles. |
 | `input` | Fixed height 28, `flex_grow: 1` | Padding 0 2u, capsule, text `base` | `paper` fill, 1 px `sep-strong` border, placeholder `ink-3` | Focus: border `accent` plus 2 px `accent` at 40 percent alpha. `Enter` runs `on_submit`. |
-| `select` | Like `input` with a 12 px chevron | Menu row 28, max 8 rows visible | Menu in `card-raised` with `sep` and elevation | Up and down move, `Enter` picks, `Esc` closes |
+| `select` | Like `input` with a 12 px chevron | Menu row 28, max 8 rows visible | Menu in `float` with `line2` and elevation | Up and down move, `Enter` picks, `Esc` closes |
 | `progress` | Row: optional label, then 4 px track | Track radius full, min width 64 | Track `well`, fill `accent` | Indeterminate when `max_expr` is absent and the value is not a number: sliding 30 percent segment |
 | `markdown` | Column of blocks | Block gap 2u, paragraphs `base` | Links `accent` underlined on hover. Inline code on `well` with a 4 px radius. Tables with `sep`. | Code blocks inside follow `code` |
 | `code` | Column, `overflow_x: scroll` | Padding 2u 3u, text `sm` mono, line height 18 | `well`, `ink`, syntax palette, `radius-block` | Line numbers in `ink-3` above 3 lines. Copy button appears on hover (host chrome). |
@@ -340,14 +343,14 @@ Host menu:
 +--------------------------------------+
 ```
 
-The host menu, the session row menu and the Deck menus share a solid material with a `shadow_float` shadow (offset 8, blur 24), a 1 px `line2` border with radius 10, 4 px padding, 30 px rows with a `hover` fill of radius 6, `Ui` 13/18 labels in `fg1`, and separators of 1 px `line` inset 8 px on each side with 4 px above and below. Check marks are 16 px and labels start 32 px into a row that has an icon. The menus use no glass, so nothing under them shows through.
+The host menu, the session row menu and the Deck menus share a solid `float` material with a `shadow_float` shadow (offset 8, blur 24), a 1 px `line2` border with radius 10, 4 px padding, 30 px rows with a `hover` fill of radius 6, `Ui` 13/18 labels in `fg1`, and separators of 1 px `line` inset 8 px on each side with 4 px above and below. Check marks are 16 px and labels start 32 px into a row that has an icon. The menus use opaque fills. A menu over another float uses `float_2`. A tooltip uses `float_2` wherever its bounds overlap another float.
 
 | Part | Spec |
 |---|---|
 | Surface | Width 256 (420 with plugin records, at most viewport width - 16), right aligned to the menu button, 4 px below the topbar, down to at most 16 px above the viewport bottom with internal scroll. Colors come from the built-in `Palette2026`, so no theme override reaches it. Height 167 in the common case. The menu rests on a solid CSS plate in the primary layer. Above a dialog or narrow drawer it draws a solid surface on the overlay canvas. While a security dialog is open the menu button is drawn above its scrim so Safe mode and Recovery stay one click away. Plugin rows use the built-in colors too. Closes on `Esc`, outside click or a click on the menu button. While it is open every plugin `surface` iframe gets `pointer-events: none` and `inert`, so an iframe can neither take the click that closes the menu nor take focus. Both are removed on close. |
 | Rows | Labels start 12 px into the menu. `Theme` with a segmented control (`System`, `Light`, `Dark`), `Glass` with a segmented control (`Auto`, `Solid`), `Notify when away` with a switch, a separator, `Safe mode` with a switch and `Open Recovery` with a 12 px `External` icon in `fg3`. The switch rows and `Open Recovery` are clickable over their whole width. |
-| Segmented control | A 22 px groove (`bg2` light, `well` dark) with radius 6. The chosen segment is a `raised` thumb with a 1 px `line2` border, inset 2, radius 4, that slides over `M_HOVER`. `Meta` 11 Medium labels, 9 px side padding, `fg1` chosen and `fg2` otherwise, `fg1` on hover. Selection stays neutral. |
-| Switch | 28 by 16, radius 8. Off: the groove color with a 1 px `line2` border and a 12 px `raised` knob on the left. On: an `fg1` track with a `bg1` knob on the right. The knob slides over `M_HOVER`. |
+| Segmented control | A 22 px groove with radius 6 lays `control_well` over its parent surface. The selected segment uses the parent surface color and a 1 px `line2` border, inset 2, radius 4, that slides over `M_HOVER`. The light groove has at least 1.10 to 1 contrast against the menu surface. `Meta` 11 Medium labels, 9 px side padding, `fg1` chosen and `fg2` otherwise, `fg1` on hover. Selection stays neutral. |
+| Switch | 28 by 16 with radius 8. The off track uses the same recess and a 1 px `line2` border. Its 12 px knob uses the parent surface color. The on track uses neutral `fg1` with a `bg1` knob. The knob slides over `M_HOVER`. |
 | Conditional rows | Each under its own separator, after the rows above. While the connection reconnects or needs sign-in: a 6 px dot (`amber_dot` or `red`), `Reconnecting…` with a 22 px outlined `Reconnect` key or `Sign in required` with a 22 px outlined `Sign in` key. With `can_sign_out`: `Sign out` in `red`. A healthy connection takes no row. |
 | Plugins | Only outside Safe mode and only when plugin records exist. Under a separator: "Plugins" `Meta` weight 500 `fg3`, then the counts with their state colors, in a 28 px row. |
 | Groups | Isolated, Rolled back, Degraded, Needs trust, Disabled, then Healthy folded as "> N healthy". Group labels in `Meta` 11 `fg3`, like the rail's group labels. |
@@ -611,10 +614,10 @@ One submit path handles every message from the composer. The run and wait state 
 
 | Part | Spec |
 |---|---|
-| Card | The Deck's x and width, its bottom 8 px above the Deck top, so it sits above the Pulse Bar and the tray. `raised` fill, 1 px `line2`, `radius-card`, the popover shadow. It is drawn on the content layer after the Deck and the tray and before the Deck menus, so the menus, the `@` and `/` popovers and the narrow drawers cover it and the `Mod+K` glass blurs it. |
+| Card | The Deck's x and width, its bottom 8 px above the Deck top, so it sits above the Pulse Bar and the tray. `float` fill, 1 px `line2`, `radius-card` and the popover shadow. It is drawn on the content layer after the Deck and the tray and before the Deck menus, so the menus, the `@` and `/` popovers and the narrow drawers cover it and the `Mod+K` glass blurs it. |
 | Height | Grows with the answer from 96 px up to `min(0.4 x stage height, stage height - Deck stack height - 200)`, then scrolls inside. While it streams the body follows the end until the reader scrolls up. |
 | Head | 32 px: a 14 px `Chat` icon in `fg3`, a spinner until the first token, the question in `Ui` 13 `fg2` cut at the end, and three 22 px keys at the right named by their tooltips: `Copy` once the answer is done, `Keep as branch` (active once the answer is done) and `Discard` with the `esc` keycap. |
-| Body | The answer in the stream's Markdown, 12 px padding, text only. A body scrolled away from its top shows a 1 px `line` under the head, and one with more text below fades into `raised` over its last 16 px. A refused or broken stream shows a 14 px `Warning` in `amber`, the reason and a `Retry` key. |
+| Body | The answer in the stream's Markdown, 12 px padding, text only. A body scrolled away from its top shows a 1 px `line` under the head, and one with more text below fades into `float` over its last 16 px. A refused or broken stream shows a 14 px `Warning` in `amber`, the reason and a `Retry` key. |
 | Room | The stream keeps the card height plus 8 px of room below its end, so the newest output and an approval card stay above the card. The approval split menu flips up from the card top. |
 | Keep | Makes the question and its answer a named branch at the complete turn boundary the answer read from, at once, whether the branch is idle or a run works. The keep key turns into a spinner until the kernel answers. Then the card leaves, the branch joins the branch count and the toast reads `Kept as branch` with `Open`. The view stays on its branch. A refused keep leaves the card and its answer in place with the reason in a toast. |
 | Discard | `X`, or `Esc` before it stops the run. Nothing stays. A new `/btw` replaces the card and cancels its stream. |
@@ -945,10 +948,10 @@ Both security dialogs (workspace plugin trust in section 13.1 and sandbox allow 
 | Layer | Top layer together with the host islands (section 8.1). The `scrim` covers the whole viewport and the islands stay above it, so the host menu button stays clickable for Safe mode and Recovery. Nothing a plugin draws can sit above the dialog. |
 | Plugin iframes | On open, every `surface` iframe is hidden (`display: none`, not just covered) and its slot shows the placeholder "Paused while a security dialog is open" (`xs`, `ink-3` on `card`). Its `MessagePort` queue is held, not delivered, and is bounded at 64 messages per instance. On overflow the host drops the oldest messages and marks the instance as overflowed. On close, iframes are shown again and the held messages are delivered in order. An overflowed instance first receives one `{"kind": "resync"}` message so it reloads its state from `$doc` instead of trusting a partial stream. |
 | Plugin input | Plugin keybindings, `ViewSpec` actions and `composer.dock` actions are suspended while open. Host reserved keys still work. |
-| Surface | `card-raised`, `radius-overlay`, width 560 px (min(560, viewport width - 32)), padding 6u (24 px), max height viewport height - 56 - 2 x 48 with the body scrolling and the title and footer fixed. Light elevation `0 8px 24px rgba(11,15,19,0.16)`. |
+| Surface | `float`, radius 14, a 1 px `line2` border and a shadow with 16 px offset and 40 px blur. Width is at most 560 px with a viewport margin. The body scrolls within its 24 px padding while the title and footer stay fixed. |
 | Title | `Title` (16/24), weight 500, `ink`. |
-| Field grid | Two columns. Label column 96 px, `sm` (12/18) `ink-3` (5.31 Light, 4.67 Dark on `card-raised`). Value column mono `sm` `ink`, middle truncated with the full value in a tooltip and in Copy. Row height 24 px, row gap 1u. |
-| Footer | Right aligned buttons, 32 px high, capsules, gap 2u, `base` weight 500. Footer top margin 6u. The safe button is on the left of the pair and holds default focus. |
+| Field grid | Two columns. Label column 96 px, `sm` (12/18) `ink-3`. Value column mono `sm` `ink`, middle truncated with the full value in a tooltip and in Copy. Row height 24 px, row gap 1u. |
+| Footer | Right aligned buttons, 28 px high with radius 8, gap 2u and `base` weight 500. Footer top margin 6u. The safe button is on the left of the pair and holds default focus. |
 | Arm delay | The approving button is disabled for 500 ms after open (1500 ms for a protected read, 10.3) and shows a left to right fill sweep of `accent` at 24 percent alpha over the same time. Under `prefers-reduced-motion` the sweep is replaced by the label "Ready in 0.5 s" counting down, the delay stays. |
 | Keys | `Esc` and `Enter` (on the default button or anywhere outside the approving button) choose the safe answer. `Enter` or `Space` on the focused approving button does not approve. It shows the inline hint "Press ⌘↵ to confirm" (`xs`, `ink-2`, under the button) for 2 s. Only a pointer click on the armed approving button or `Mod+Enter` after arming approves. Key repeat events are ignored. |
 | Focus | Focus is trapped inside the dialog. Tab order follows reading order. On close, focus returns to the element that opened the dialog, or to the transcript if that element is gone. |
@@ -976,7 +979,7 @@ Opening policy: the modal opens on its own once, at session load, for each pendi
    |                                                                            |
    |  repo.check                                                                |
    |  .vf/plugins/repo-check/plugin.toml                                        |
-   |  [Tier C1  Project command]  [tools] [hooks] [views]                       |
+   |  [Project command]  [tools] [hooks] [views]                       |
    |                                                                            |
    |  Fingerprint  sha256 3f9a 1c2b 7e40 d1aa                         [Copy]    |
    |                                                                            |
@@ -1015,7 +1018,7 @@ Changed plugin variant inserts a callout under the identity block and changes th
 | Title | New: "Trust this plugin?" Changed: "Plugin changed. Trust the new version?" |
 | Plugin id | Mono `base` (13/20) weight 500 `ink`. Never truncated. Wraps if longer than the dialog. |
 | Manifest path | `sm` `ink-3`, relative to the workspace root. |
-| Tier badge | Pill 20 px, radius full, padding 0 2u, `xs` (11/16) weight 500. Tier B "Tier B  JS worker": 1 px `sep` outline, `ink` text. Tier C1 "Tier C1  Project command": 1 px `warn` outline and `warn` text (4.98 Light, 7.84 Dark on `card-raised`). |
+| Plugin type badge | Height 20 px, radius 10, padding 2u on each side and `xs` (11/16) weight 500. "JS worker", "Declarative" and "Global service" use `sep` and `ink`. "Project command" uses `warn` for the outline and text. |
 | Capability badges | Show one pill per enabled category in kernel order `commands`, `tools`, `hooks`, `views`, `state`, `services`, `network`, `documents`, `records`, `backend tasks`. Pill 20 px, padding 0 1.5u, `xs` weight 500, `well` fill and `ink` text. Permission rows show risk. The sandbox line shows the effective policy. Gap 1u, wraps. |
 | Fingerprint | Label "Fingerprint". Value "sha256 " plus the first 16 hex digits of `content_hash` in 4 groups of 4, lower case, mono `sm`. `[Copy]` is a 24 px ghost icon button that copies the full 64 digit hash and shows "Copied" for 1.5 s. Tooltip shows the full hash. |
 | Changed callout | `well` fill, `radius-block`, 2 px left rule `warn`, padding 2u 3u. Heading "Changed since you trusted it" `sm` weight 500 `warn` (4.34 Light, 9.78 Dark on `well`, below 4.5 in Light, see 3.5). Rows use the field grid. `Trusted` shows the previous 16 digit fingerprint and trust date. `Adds` and `Removes` list the capability and permission diff from the reload handshake (stage 2). `Adds` values in `ink` with the risk tag, `Removes` values in `ink-3`. With no permission change the callout says "Same permissions. Only the content changed." |
@@ -1023,7 +1026,7 @@ Changed plugin variant inserts a callout under the identity block and changes th
 | Risk tag | `high`: icon `[!]` and word in `err`. `elevated`: icon `[!]` and word in `warn`. Plain rows show an `ink-3` dot and no word. Color is never the only signal: the word is always present for high and elevated. |
 | Sandbox line | One `sm` `ink-3` line under the rows, from the effective `SandboxPolicy` for Tier C1 and the worker caps for Tier B: "Runs inside the OS sandbox. Workspace write. Network off." or "Runs in a JS worker. 64 MB memory, 2 s per call." with the real values from the worker caps, never hardcoded in the client |
 | Scope note | `sm` `ink-3`. Fixed copy as in the layout. Trust applies to one workspace, plugin ID and content hash (`workspace`, `plugin_id`, `content_hash`). |
-| Buttons | Safe: "Keep read-only preview", `well` fill, `ink`. Approving: "Trust this hash", `accent-fill` fill, `on-accent` (5.99 Light, 8.31 Dark), with the keycap "⌘↵" in the same button at 70 percent alpha, `xs`. Arm delay 500 ms. |
+| Buttons | The safe action "Keep read-only preview" uses `Secondary` with a `line2` outline. "Trust this hash" uses `Primary` and shows the shortcut at 70 percent alpha. The arm delay is 500 ms. |
 
 The kernel maps each contribution to a permission row.
 
@@ -1146,14 +1149,14 @@ Two sizes. Without conflicts it is the 560 px dialog. With at least one conflict
 |---|---|
 | Title | "Roll back files?". Queue counter as in section 13. |
 | Lead | `base` `ink`: "Restore N files to how they were before step K." K is the step index of the anchor child in the transcript. |
-| Field grid | Section 13 grid. `Range`: step count and the summary of the first and last node. `Restore`: counts by change, with the word for what restore does. `Conflicts`: "none", or "2 files changed outside these steps" in `warn` (4.98 Light, 7.84 Dark on `card-raised`). |
+| Field grid | Section 13 grid. `Range`: step count and the summary of the first and last node. `Restore`: counts by change, with the word for what restore does. `Conflicts`: "none", or "2 files changed outside these steps" in `warn` (on `float`). |
 | Not restored | When the range has calls the rollback cannot undo (shell, plugin and MCP calls), one line below the file list: a 14 px `warn` warning icon and "N files changed by commands are not restored." It is the only sentence about them. |
-| File list | Rows 28 px. Checkbox 16 px (outline rule of section 10.3: `ink-3` on Light at 5.31, `ink` at 60 percent on Dark at 5.80). Change letter `M`, `A` or `D` in mono `xs` weight 500 `ink-3` in a 16 px column. Path mono `sm` `ink`, middle truncated. Diff stat mono `xs`: added count in `diff-add-ink` (6.42 Light, 7.05 Dark), removed count in `diff-del-ink` (6.04 Light, 6.05 Dark), both on `card-raised`. Action word right aligned `sm` `ink-3`: "Restore before", "Delete", "Recreate", or "Keep current" when unchecked. Click on a row opens its diff inline below the row (unified `diff` primitive, current to before, max 240 px with scroll). |
+| File list | Rows 28 px. Checkbox 16 px (outline rule of section 10.3: `ink-3` on Light at 5.31, `ink` at 60 percent on Dark at 5.80). Change letter `M`, `A` or `D` in mono `xs` weight 500 `ink-3` in a 16 px column. Path mono `sm` `ink`, middle truncated. Diff stat mono `xs`: added count in `diff-add-ink` (6.42 Light, 7.05 Dark), removed count in `diff-del-ink` (6.04 Light, 6.05 Dark), both on `float`. Action word right aligned `sm` `ink-3`: "Restore before", "Delete", "Recreate", or "Keep current" when unchecked. Click on a row opens its diff inline below the row (unified `diff` primitive, current to before, max 240 px with scroll). |
 | Locked rows | `no_saved_copy`: checkbox disabled and unchecked, action word "No saved copy" with an info icon, tooltip "This file was not captured, so it cannot be restored." |
 | Folded rows | `already_restored` rows fold to "> N already match", `sm` `ink-3`. They need no write. |
 | Many files | Above 200 rows the list virtualizes. The body scrolls, the title and footer stay fixed (section 13). |
 | What happens | Section label `sm` weight 500 `ink`. Lines `sm` `ink`, built from the plan. Fixed sentences only, chosen by condition (15.6). |
-| Buttons | Safe: "Cancel", `well` fill. Approving: "Roll back N files", or for a rewind "Rewind" or "Roll back files" after the switch, `accent-fill` fill, with "⌘↵" at 70 percent alpha. N follows the checked rows. With N = 0 the button is disabled and reads "Nothing to roll back". |
+| Buttons | "Cancel" uses `Secondary` with centered text. Approving: "Roll back N files", or for a rewind "Rewind" or "Roll back files" after the switch, `accent-fill` fill, with "⌘↵" at 70 percent alpha. N follows the checked rows. With N = 0 the button is disabled and reads "Nothing to roll back". |
 
 ### 15.4 Compare drawer (with conflicts)
 
@@ -1186,11 +1189,11 @@ Two sizes. Without conflicts it is the 560 px dialog. With at least one conflict
 | Surface | Same layer, scrim, padding and rules as section 13. Width min(1040, viewport width - 32). Height viewport height - 56 - 2 x 32. Title row and footer fixed. |
 | Header | Title "Roll back files?" plus "2 conflicts" in `sm` weight 500 `warn`. Lead line as in 15.3 with the conflict sentence in `warn`. |
 | File list | Left column 280 px, `card` fill, right 1 px `sep`. Groups "CONFLICTS" first, then "READY", then folded "already match" and "No saved copy". Group labels as in 14.3. Rows 28 px: conflict rows carry a `warn` triangle and the choice word ("Keep" or "Restore") right aligned in `sm` `ink-3` (4.94 Light, 5.13 Dark on `card`). Selected row `bubble` fill with `accent-ink` text. Ready rows keep the checkbox of 15.3. |
-| Compare pane | Right side, `card-raised`, padding 3u. File path mono `base` weight 500 with the conflict kind right aligned in `sm` `warn`. |
+| Compare pane | The right side uses the dialog’s `float` with padding 3u. The file list uses a `well` overlay on that same surface. File path mono `base` weight 500 with the conflict kind right aligned in `sm` `warn`. |
 | Versions row | Three chips, 24 px capsules, `well` fill, `ink` text (15.28 Light, 16.83 Dark): "Before step K", "After step M", "Now on disk", each with size and the first 8 hex of the content hash in mono `xs`. An absent image reads "None" ("Now on disk  None" for a deleted file). Click on a chip copies its full hash. |
 | Diff tabs | `tabs` primitive. "If restored": `current` to `before`, the exact change the rollback writes. Default tab. "Since the agent": `after` to `current`, what changed outside the steps. "Agent's change": `before` to `after`, what the steps did. Each is the unified `diff` primitive. Side by side is not used in the drawer. |
 | Limits | Text diff for files up to 2 MB and 20,000 lines. Larger or binary files show "No text compare for this file." with the three sizes and hashes only. The choice still works. |
-| Choice | Radio group under the diff, 28 px rows, 16 px radio with the outline rule of the checkbox. Label `base` weight 500 `ink`, consequence `sm` `ink-3` (5.31 Light, 4.67 Dark on `card-raised`). The two options are in 15.5. |
+| Choice | Radio group under the diff, 28 px rows, 16 px radio with the outline rule of the checkbox. Label `base` weight 500 `ink`, consequence `sm` `ink-3` (on `float`). The two options are in 15.5. |
 | Summary bar | Footer left: "What happens" plus one sentence with the counts. `Details` expands the full 15.6 sentence list above the footer (160 ms). |
 | Narrow | Under 900 px viewport the drawer fills the width minus 32 px. The file list takes the full width. Selecting a file replaces the list with the compare pane and a `Back` ghost button. |
 | Arm | The approving button arms 500 ms after open. Changing a choice does not re-arm it, because every overwrite is saved (15.5) and the kernel checks the choices against the plan on apply (15.6). |
