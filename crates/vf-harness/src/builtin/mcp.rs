@@ -197,10 +197,11 @@ async fn discover_http(
 }
 
 async fn discover(name: &str, origin: Origin, client: RemoteClient) -> Result<Vec<Contribution>, DiscoveryError> {
-    let listed = client
+    let mut listed = client
         .list_tools()
         .await
         .map_err(|reason| DiscoveryError::Failed(format!("failed tools/list: {reason}").into()))?;
+    listed.sort_by(|a, b| a.name.cmp(&b.name));
     let client = Arc::new(client);
     let mut names = HashSet::new();
     listed
@@ -217,7 +218,7 @@ async fn discover(name: &str, origin: Origin, client: RemoteClient) -> Result<Ve
                     spec: ToolSpec {
                         name: format!("mcp__{name}__{}", tool.name),
                         description: tool.description.unwrap_or_default(),
-                        parameters: tool.input_schema,
+                        parameters: crate::ext::canonicalize_json_keys(tool.input_schema),
                         class: ExecClass::Mcp,
                     },
                     name: tool.name,

@@ -1338,21 +1338,32 @@ async fn branch_summary_rejects_steer_and_yields_to_new_prompt() {
         .unwrap_err();
     assert!(matches!(steer_err, KernelError::Conflict(_)));
 
-    // 2. Sending a new Prompt MUST fence/cancel the branch_summary run and start immediately!
-    let snap_before_new = kernel.snapshot(&addr).unwrap();
-    let prompt_ack = kernel
-        .dispatch(KernelCommand::Prompt {
-            addr: addr.clone(),
-            op: OpId("p3".to_owned()),
-            content: vec![ContentPart::Text {
-                text: "Prompt 3 interrupts summary".to_owned(),
-            }],
-            expected_head: snap_before_new.head,
-            turn_key: None,
-            plan_implement: false,
-        })
-        .await
-        .unwrap();
+    let mut database = db::open(&store.path().join("harness.sqlite")).unwrap();
+    let summary_run = nav.nav.summary_run_id.unwrap();
+    let prompt = |op: &str| KernelCommand::Prompt {
+        addr: addr.clone(),
+        op: OpId(op.to_owned()),
+        content: vec![ContentPart::Text {
+            text: "Prompt 3 interrupts summary".to_owned(),
+        }],
+        expected_head: kernel.snapshot(&addr).unwrap().head,
+        turn_key: None,
+        plan_implement: false,
+    };
+    // Even the reserved key cannot fence a run with an outstanding execution.
+    db::write_tx(&mut database, |tx| {
+        tx.execute(
+            "INSERT INTO exec (call_node_id, run_id, class, state, lock_protocol) VALUES (?1, ?2, 'read', 'intent', ?3)",
+            rusqlite::params![turn1_tip, summary_run, db::WRITE_LOCK_PROTOCOL],
+        )?;
+        Ok(())
+    }).unwrap();
+    assert!(matches!(kernel.dispatch(prompt("busy")).await, Err(KernelError::Busy(_))));
+    db::write_tx(&mut database, |tx| {
+        tx.execute("DELETE FROM exec WHERE run_id = ?1", [summary_run])?;
+        Ok(())
+    }).unwrap();
+    let prompt_ack = kernel.dispatch(prompt("p3")).await.unwrap();
     assert!(prompt_ack.run.is_some());
     summary_release.notify_waiters();
     wait_run_done(&kernel, &addr, prompt_ack.run.unwrap()).await;

@@ -80,7 +80,11 @@ while IFS= read -r line; do
             case "$line" in
                 *'"cursor":"more"'*) result "$id" '{"tools":[{"name":"other","inputSchema":{"type":"object"}}]}' ;;
                 *)
-                    if [ "$mode" = scope ]; then
+                    if [ "$mode" = keys_a ]; then
+                        result "$id" '{"tools":[{"name":"zeta","inputSchema":{"type":"object"}},{"name":"alpha","inputSchema":{"type":"object","properties":{"z":{"type":"string"},"a":{"type":"boolean"}}}}]}'
+                    elif [ "$mode" = keys_b ]; then
+                        result "$id" '{"tools":[{"name":"alpha","inputSchema":{"properties":{"a":{"type":"boolean"},"z":{"type":"string"}},"type":"object"}},{"name":"zeta","inputSchema":{"type":"object"}}]}'
+                    elif [ "$mode" = scope ]; then
                         result "$id" '{"tools":[{"name":"scoped","inputSchema":{"type":"object"}}]}'
                     else
                         result "$id" '{"tools":[{"name":"echo","inputSchema":{"type":"object"}}],"nextCursor":"more"}'
@@ -692,4 +696,24 @@ async fn acp_can_mount_a_session_tool_over_the_user_default() {
     let _ = http.await;
     assert_eq!(call(&registry, &f.work, json!({})).await.content, "ready");
     handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn discovery_canonicalizes_remote_tool_and_schema_order() {
+    let fixture = Fixture::new();
+    let addr = SessionAddr { session: "fixture".into(), branch: "main".into() };
+    let mut bytes = Vec::new();
+    for mode in ["keys_a", "keys_b"] {
+        let (registry, handle) = fixture.install(
+            json!({"mcpServers":{"local":fixture.server(mode)}}), PermissionMode::Ask,
+        ).await;
+        let tools: Vec<_> = registry.pin(&addr).tools().into_iter()
+            .filter(|tool| tool.name.starts_with("mcp__local__")).collect();
+        assert_eq!(tools.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>(),
+            ["mcp__local__alpha", "mcp__local__zeta"]);
+        let schemas: Vec<_> = tools.iter().map(|tool| (&tool.name, &tool.parameters)).collect();
+        bytes.push(serde_json::to_vec(&schemas).unwrap());
+        handle.shutdown().await;
+    }
+    assert_eq!(bytes[0], bytes[1]);
 }

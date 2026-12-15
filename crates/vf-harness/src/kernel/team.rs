@@ -503,7 +503,7 @@ pub(super) fn role_notes(conn: &Connection, session: i64) -> Result<RoleNotes, K
 
 impl SessionKernel {
     pub(super) fn allows_full_team(&self, workspace: &Path) -> bool {
-        self.sandbox_grants
+        self.capabilities.full_access_teams
             && self
                 .inner
                 .plugin_host

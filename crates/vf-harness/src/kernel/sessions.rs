@@ -1866,7 +1866,7 @@ impl SessionKernel {
 
         let (reverted, undo_pair, mut diff) = outcome;
         let undo_id = if reverted {
-            let mut undos = self.inner.diff_undos.lock().unwrap();
+            let mut undos = super::lock(&self.inner.diff_undos);
             if let Some((pre_state, post_state)) = undo_pair {
                 let id = uuid::Uuid::new_v4().to_string();
                 undos.insert(
@@ -1909,7 +1909,7 @@ impl SessionKernel {
     ) -> Result<RevertDiffResult, KernelError> {
         self.workspace_of(uid)?;
         let entry = {
-            let mut undos = self.inner.diff_undos.lock().unwrap();
+            let mut undos = super::lock(&self.inner.diff_undos);
             match undos.get(uid) {
                 Some(entry) if entry.created_at.elapsed() <= DIFF_UNDO_TTL && entry.undo_id == undo_id => {
                     entry.clone()
@@ -1957,7 +1957,7 @@ impl SessionKernel {
         .map_err(|err| KernelError::Invalid(format!("undo revert task failed: {err}")))??;
 
         {
-            let mut undos = self.inner.diff_undos.lock().unwrap();
+            let mut undos = super::lock(&self.inner.diff_undos);
             if undos.get(uid).is_some_and(|e| e.undo_id == undo_id) {
                 undos.remove(uid);
             }

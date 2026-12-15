@@ -749,7 +749,6 @@ impl SessionKernel {
         // Spawn background output reader + reaper holding a Weak<Inner> so dropping SessionKernel
         // drops Inner -> JobManager::drop -> kills all live job process groups.
         let weak_inner = Arc::downgrade(&self.inner);
-        let sandbox_grants = self.sandbox_grants;
         let model_windows = self.model_windows.clone();
         let task_entry = entry.clone();
         let task_addr = addr.clone();
@@ -864,8 +863,7 @@ impl SessionKernel {
             if let Some(inner) = weak_inner.upgrade() {
                 let kernel = SessionKernel {
                     inner,
-                    sandbox_grants,
-                    headless: false,
+                    capabilities: super::HostCapabilities::BACKGROUND_WAKE,
                     model_windows,
                 };
                 let tail_json =
@@ -1304,7 +1302,10 @@ impl SessionKernel {
             let Ok(s) = tree::session(tx, &addr.session) else {
                 return Ok((Vec::new(), None));
             };
-            if s.archived || team::admit_write(tx, s.id).is_err() {
+            if s.archived || team::run_policy(tx, s.id)?.is_some_and(|preset| preset.access == SandboxMode::ReadOnly)
+                || tx.query_row("SELECT EXISTS (SELECT 1 FROM member WHERE session_id = ?1 AND status = 'exited')",
+                    [s.id], |row| row.get::<_, bool>(0))?
+            {
                 return Ok((Vec::new(), None));
             }
             if self.plan_mode(tx, s.id)? {
@@ -1374,7 +1375,7 @@ impl SessionKernel {
                 &attachments,
                 None,
                 None,
-                true,
+                super::HostCapabilities::BACKGROUND_WAKE,
                 &mut envs,
             )?;
             Ok((envs, Some(start)))
@@ -1508,7 +1509,7 @@ mod tests {
         let start = RunStart {
             run_id, epoch: 1, session_id,
             workspace: dir.path().join("workspace"),
-            selection: None, interactive: false, headless: false, caller_env: None, inherited_guards: Vec::new(), max_model_calls: None,
+            selection: None, capabilities: super::super::HostCapabilities::HEADLESS_CLI, caller_env: None, inherited_guards: Vec::new(), max_model_calls: None,
         };
         assert!(matches!(
             kernel.finish_if_idle(&member, &start, None, true).await.unwrap(),
@@ -1524,6 +1525,76 @@ mod tests {
         assert!(lock(&kernel.inner.jobs.entries).is_empty());
         let jobs = kernel.with_db(|conn| kernel.session_jobs(conn, session_id)).unwrap();
         assert_eq!(jobs[0].status, JobStatus::Stopped);
+    }
+
+    #[tokio::test]
+    async fn team_job_exit_wakes_a_writable_member_that_can_start_another_job() {
+        use std::sync::atomic::AtomicBool;
+        use crate::kernel::model::ToolCallReq;
+        use vf_harness_proto::events::RunPhase;
+        struct Restart(AtomicBool);
+        impl Model for Restart {
+            fn family(&self) -> &str { "fixture" }
+            fn complete<'a>(&'a self, _: ModelRequest, _: &'a (dyn Fn(Delta) + Send + Sync))
+                -> BoxFuture<'a, Result<ModelTurn, ModelError>>
+            {
+                Box::pin(async {
+                    if self.0.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        return Ok(ModelTurn::default());
+                    }
+                    Ok(ModelTurn {
+                        tool_calls: vec![ToolCallReq {
+                            call_id: "restart".into(), name: "job_start".into(),
+                            args: json!({"command":"printf fixture"}), thought: None,
+                        }],
+                        ..ModelTurn::default()
+                    })
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let kernel = builtin::start_kernel(
+            dir.path().join("data"), Arc::new(Restart(AtomicBool::new(false))), PermissionMode::Ask, None,
+        ).unwrap();
+        let addr = kernel.open(workspace, HostInjection::default()).await.unwrap();
+        let call_node_id = kernel.write(|tx| {
+            let session = tree::session(tx, &addr.session)?.id;
+            tx.execute("INSERT INTO team (id, lead_session_id, preset, budget)
+                VALUES (1, ?1, 'workspace_write', '{}')", [session])?;
+            tx.execute("INSERT INTO member (session_id, team_id) VALUES (?1, 1)", [session])?;
+            tx.execute("INSERT INTO node (session_id, kind, body, call_id, meta_json, created_ms)
+                VALUES (?1, 'tool_call', '', 'previous-job', '{\"tool\":\"job_start\",\"args\":{}}', 0)", [session])?;
+            let call = tx.last_insert_rowid();
+            tx.execute("UPDATE branch SET head_node_id = ?1 WHERE session_id = ?2", params![call, session])?;
+            Ok(call)
+        }).unwrap();
+        let mut stream = kernel.subscribe(&addr, crate::kernel::Cursor::Live).unwrap();
+        kernel.deliver_job_wakes(addr.clone(), vec![PendingWake {
+            meta: JobWakeMeta {
+                job_id: "job_fixture".into(), call_node_id, command: "fixture".into(), reason: "exited 0".into(),
+            },
+            tail_summary: Vec::new(),
+        }]);
+        let mut restarted = false;
+        loop {
+            match stream.next().await.unwrap().ev {
+                ServerEvent::ApprovalRequested { .. } => panic!("a team job requested approval"),
+                ServerEvent::NodeCommitted { node, .. }
+                    if node.kind == NodeKind::ToolResult && node.call_id.as_deref() == Some("restart") =>
+                {
+                    let details: Value = serde_json::from_str(&node.body).unwrap();
+                    assert!(details["job_id"].is_string(), "{details}");
+                    restarted = true;
+                }
+                ServerEvent::RunState { phase: RunPhase::Done, .. } => break,
+                ServerEvent::RunState { phase: RunPhase::Failed, .. } => panic!("job wake failed"),
+                _ => (),
+            }
+        }
+        assert!(restarted);
+        kernel.shutdown().await;
     }
 
     #[cfg(unix)]
@@ -1553,7 +1624,7 @@ mod tests {
         let start = RunStart {
             run_id, epoch: 1, session_id,
             workspace: workspace.clone(),
-            selection: None, interactive: false, headless: false, caller_env: None, inherited_guards: Vec::new(), max_model_calls: None,
+            selection: None, capabilities: super::super::HostCapabilities::HEADLESS_CLI, caller_env: None, inherited_guards: Vec::new(), max_model_calls: None,
         };
         let ctx = ToolCtx { caller_env: None, workspace: workspace.clone(), run: crate::sandbox::RunPolicy::HOST };
         let command = format!("cat '{}' > /dev/null; printf ready", gate.display());

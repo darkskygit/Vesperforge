@@ -1,5 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, atomic::Ordering};
+use std::time::SystemTime;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
@@ -33,9 +39,52 @@ impl Drop for ReloadSlot<'_> {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct Stat {
+    kind: fs::FileType,
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    names: BTreeSet<std::ffi::OsString>,
+}
+
+fn stat(path: &Path, directory: bool) -> io::Result<Option<Stat>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let names = if directory && meta.is_dir() {
+        fs::read_dir(path)?.map(|entry| entry.map(|entry| entry.file_name())).collect::<io::Result<_>>()?
+    } else {
+        BTreeSet::new()
+    };
+    Ok(Some(Stat {
+        kind: meta.file_type(), len: meta.len(), modified: meta.modified()?,
+        #[cfg(unix)]
+        identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        names,
+    }))
+}
+
+type PluginFiles = BTreeMap<PathBuf, (bool, io::Result<Option<Stat>>)>;
+
+pub(super) struct WorkspacePluginStamp {
+    addr: SessionAddr,
+    revision: (u64, u64),
+    disabled: BTreeSet<String>,
+    files: PluginFiles,
+}
+
 fn directories(workspace: &Path) -> Vec<PathBuf> {
+    find_directories(workspace, &mut |_, _| {})
+}
+
+fn find_directories(workspace: &Path, observe: &mut dyn FnMut(&Path, bool)) -> Vec<PathBuf> {
     let mut paths = vec![PathBuf::from(".vf")];
     for root in [".vf", ".vf/plugins"] {
+        observe(&workspace.join(root), true);
         if let Ok(entries) = std::fs::read_dir(workspace.join(root)) {
             paths.extend(entries.flatten().filter_map(|entry| {
                 entry
@@ -46,7 +95,13 @@ fn directories(workspace: &Path) -> Vec<PathBuf> {
             }));
         }
     }
-    paths.retain(|path| workspace.join(path).join("plugin.toml").is_file());
+    paths.retain(|path| {
+        let directory = workspace.join(path);
+        let manifest = directory.join("plugin.toml");
+        observe(&directory, false);
+        observe(&manifest, false);
+        manifest.is_file()
+    });
     paths.sort();
     paths
 }
@@ -545,11 +600,31 @@ impl SessionKernel {
         };
         let registry = &self.inner.registry;
         let host = &self.inner.plugin_host;
-        let paths = directories(&workspace);
+        let (trust_revision, trust_path) = host.trust_stamp();
+        let revision = (self.inner.plugin_stamp_revision.load(Ordering::Acquire), trust_revision);
+        let disabled = self.with_db(|conn| disabled_plugins(conn, tree::session(conn, &addr.session)?.id))?;
+        let stamp = lock(&self.inner.plugin_stamps).get(&workspace).cloned();
+        if stamp.is_some_and(|stamp| stamp.addr == *addr
+            && stamp.revision == revision && stamp.disabled == disabled
+            && stamp.files.iter().all(|(path, (directory, expected))|
+                expected.as_ref().is_ok_and(|expected| stat(path, *directory).is_ok_and(|actual| actual == *expected))))
+            && (self.inner.plugin_stamp_revision.load(Ordering::Acquire), host.trust_stamp().0) == revision
+        {
+            return Ok(());
+        }
+        let mut files = PluginFiles::new();
+        let mut complete = true;
+        let mut observe = |path: &Path, directory| {
+            files.entry(path.to_owned()).or_insert_with(|| (directory, stat(path, directory)));
+        };
+        if let Some(path) = trust_path {
+            observe(path, false);
+        }
+        let paths = find_directories(&workspace, &mut observe);
         let mut candidates: BTreeMap<String, Vec<(&Path, PluginPreview)>> = BTreeMap::new();
         let mut diagnostics = BTreeMap::new();
         for path in &paths {
-            match PluginPreview::read(&workspace, path) {
+            match PluginPreview::read_observing(&workspace, path, &mut observe) {
                 Ok(preview) => candidates
                     .entry(preview.manifest.id.clone())
                     .or_default()
@@ -560,12 +635,9 @@ impl SessionKernel {
             }
         }
 
-        let (registered, disabled) = self.with_db(|conn| {
+        let registered = self.with_db(|conn| {
             let session = tree::session(conn, &addr.session)?;
-            Ok((
-                plugin_registrations(conn, session.id, &addr.branch)?,
-                disabled_plugins(conn, session.id)?,
-            ))
+            plugin_registrations(conn, session.id, &addr.branch)
         })?;
         let mut ids_by_path = BTreeMap::new();
         for mut registration in registered {
@@ -638,6 +710,7 @@ impl SessionKernel {
                     .is_none_or(|doc| doc.content_hash != *hash)
             {
                 let Some((slot, _)) = self.begin_reload(&workspace, addr, &id, hash, None) else {
+                    complete = false;
                     continue;
                 };
                 if let Err(rollback) = registry
@@ -657,6 +730,11 @@ impl SessionKernel {
                 None
             };
             self.register_plugin(addr, path, preview, trusted)?;
+        }
+        if complete {
+            lock(&self.inner.plugin_stamps).insert(workspace, Arc::new(WorkspacePluginStamp {
+                addr: addr.clone(), revision, disabled, files,
+            }));
         }
         Ok(())
     }
@@ -989,6 +1067,9 @@ impl SessionKernel {
             self.start_tool_retry(addr.clone(), retry);
         }
         if let Some(ack) = ack {
+            if !ack.duplicate && parsed == Some(HostAction::TogglePluginDisabled) {
+                self.inner.plugin_stamp_revision.fetch_add(1, Ordering::AcqRel);
+            }
             if !ack.duplicate && parsed == Some(HostAction::TogglePluginDisabled)
                 && input["disabled"] == true
                 && let (Ok(workspace), Some(id)) = (self.workspace(addr).and_then(|path| Ok(path.canonicalize()?)), input["plugin_id"].as_str())
@@ -1011,6 +1092,9 @@ impl SessionKernel {
                 "unknown host action {action}"
             ))),
         };
+        if matches!(parsed, Some(HostAction::TrustPlugin | HostAction::ReloadPlugin | HostAction::RetryPlugin)) {
+            self.inner.plugin_stamp_revision.fetch_add(1, Ordering::AcqRel);
+        }
         let ack = match result {
             Ok(ack) => ack,
             Err(err) => {

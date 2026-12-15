@@ -2,7 +2,7 @@ use std::future::pending;
 use std::io;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -19,7 +19,7 @@ use vf_harness::front::{acp, cli, daemon};
 use vf_harness::kernel::model::{
     Delta, Message, Model, ModelError, ModelRequest, ModelTurn, ToolCallReq, Usage,
 };
-use vf_harness::kernel::{KernelConfig, SessionKernel, db};
+use vf_harness::kernel::{Cursor, KernelConfig, SessionKernel, db};
 use vf_harness_proto::events::{KernelCommand, RunPhase, ServerEvent};
 use vf_harness_proto::fold::RunFold;
 use vf_harness_proto::tree::{ExecClass, OpId, SessionAddr};
@@ -29,6 +29,7 @@ const TOOL_CALLS: usize = 301;
 #[derive(Default)]
 struct ModelFixture {
     cancelled: Arc<Notify>,
+    budget_steps: AtomicUsize,
 }
 
 struct Running(Arc<Notify>);
@@ -50,6 +51,10 @@ impl Model for ModelFixture {
         sink: &'a (dyn Fn(Delta) + Send + Sync),
     ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
         Box::pin(async move {
+            if matches!(req.messages.last(), Some(Message::ToolResult { call_id, .. }) if call_id == "broken") {
+                let _running = Running(self.cancelled.clone());
+                pending::<()>().await;
+            }
             let text = match req.messages.last() {
                 Some(Message::User { text, .. }) => text.as_str(),
                 _ => "",
@@ -58,6 +63,20 @@ impl Model for ModelFixture {
                 text: "finished".into(),
                 ..ModelTurn::default()
             };
+            if !req.disable_tool_calls && (text == "budget" ||
+                matches!(req.messages.last(), Some(Message::ToolResult { call_id, .. }) if call_id.starts_with("budget-")))
+            {
+                let step = self.budget_steps.fetch_add(1, Ordering::Relaxed);
+                if step < 4 {
+                    turn.tool_calls.push(ToolCallReq {
+                        call_id: format!("budget-{step}"),
+                        name: "large_result".into(),
+                        args: json!({}),
+                        thought: None,
+                    });
+                }
+                return Ok(turn);
+            }
             match text {
                 "hang" => {
                     let _running = Running(self.cancelled.clone());
@@ -69,6 +88,14 @@ impl Model for ModelFixture {
                     turn.tool_calls.push(ToolCallReq {
                         call_id: "outside".into(),
                         name: "probe".into(),
+                        args: json!({}),
+                        thought: None,
+                    });
+                }
+                "large" | "broken" => {
+                    turn.tool_calls.push(ToolCallReq {
+                        call_id: text.into(),
+                        name: "large_result".into(),
                         args: json!({}),
                         thought: None,
                     });
@@ -121,7 +148,13 @@ impl Tool for Probe {
     }
 
     fn call<'a>(&'a self, _args: Value, _ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput> {
-        Box::pin(async { ToolOutput::ok("probe completed") })
+        Box::pin(async {
+            if self.0.name == "large_result" {
+                ToolOutput::ok("x".repeat(5000))
+            } else {
+                ToolOutput::ok("probe completed")
+            }
+        })
     }
 }
 
@@ -142,6 +175,17 @@ fn kernel(dir: &Path, nested: bool) -> (SessionKernel, Arc<ModelFixture>) {
             description: "test approval".into(),
             parameters: json!({"type":"object"}),
             class: ExecClass::Shell,
+        }))),
+    });
+    contributions.push(Contribution {
+        origin: Origin::Core,
+        plugin_id: "fixture".into(),
+        order: 0,
+        item: Item::Tool(Arc::new(Probe(ToolSpec {
+            name: "large_result".into(),
+            description: "large result fixture".into(),
+            parameters: json!({"type":"object"}),
+            class: ExecClass::Read,
         }))),
     });
     if nested {
@@ -741,4 +785,94 @@ async fn oversized_acp_frame_reports_parse_error_then_resumes_framing() {
     assert_eq!(init["result"]["protocolVersion"], 1);
     client.input.shutdown().await.unwrap();
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn full_tool_output_reaches_stdio_and_missing_body_cancels_the_driver() {
+    let dir = tempfile::tempdir().unwrap();
+    let (kernel, _) = kernel(dir.path(), false);
+    let db = db::open(&dir.path().join("data/harness.sqlite")).unwrap();
+    let workspace = workspace(dir.path());
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let args = |prompt: &str| cli::RunArgs {
+        workspace: Some(workspace.clone()),
+        prompt: prompt.into(),
+        json: true,
+        ..cli::RunArgs::default()
+    };
+    let code = cli::run(kernel.clone(), args("large"), &mut stdout, &mut stderr, pending()).await;
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stderr));
+    let lines: Vec<Value> = String::from_utf8(stdout).unwrap().lines()
+        .map(|line| serde_json::from_str(line).unwrap()).collect();
+    let full = lines.iter().find(|v| v["node"]["kind"] == "tool_result").unwrap();
+    assert_eq!(full["node"]["body"].as_str().unwrap().len(), 5000);
+    let addr = SessionAddr {
+        session: lines[0]["session_uid"].as_str().unwrap().into(),
+        branch: "main".into(),
+    };
+    let mut compact = kernel.subscribe(&addr, Cursor::After(0)).unwrap();
+    loop {
+        let env = compact.next().await.expect("missing compact result");
+        if let ServerEvent::NodeCommitted { node, .. } = env.ev
+            && node.kind == vf_harness_proto::tree::NodeKind::ToolResult
+        {
+            assert_eq!(node.body.len(), 4096);
+            assert!(node.body_truncated);
+            break;
+        }
+    }
+    db.execute_batch(
+        "CREATE TRIGGER missing_result AFTER INSERT ON change_log
+         WHEN json_extract(NEW.payload_json, '$.ev.node.kind') = 'tool_result'
+         BEGIN
+             UPDATE change_log SET payload_json = json_set(payload_json, '$.ev.node.id', -1)
+             WHERE seq = NEW.seq;
+         END;",
+    ).unwrap();
+    let status = || db.query_row("SELECT status FROM run ORDER BY id DESC LIMIT 1", [], |row| row.get::<_, String>(0)).unwrap();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = cli::run(kernel.clone(), args("broken"), &mut stdout, &mut stderr, pending()).await;
+    assert_eq!(code, 1);
+    let stdout = String::from_utf8(stdout).unwrap();
+    let end: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(end["status"], "failed");
+    assert_eq!(end["error"]["code"], "node_body_unavailable");
+    assert!(end["error"]["message"].as_str().unwrap().starts_with("could not read the full tool output of node -1:"));
+    assert_eq!(status(), "aborted");
+
+    let (mut client, _, task) = connect(&kernel, 64 * 1024);
+    let session = client.new_session(1, &workspace).await;
+    client.prompt(2, &session, "broken").await;
+    let reply = client.until(|value| value["id"] == 2 && value.get("method").is_none()).await;
+    assert_eq!(reply["error"]["data"]["kind"], "node_body_unavailable");
+    assert!(reply["error"]["message"].as_str().unwrap().starts_with("could not read the full tool output of node -1:"));
+    assert_eq!(status(), "aborted");
+    client.input.shutdown().await.unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn default_and_limited_kernels_have_separate_loop_budgets() {
+    let left = tempfile::tempdir().unwrap();
+    let right = tempfile::tempdir().unwrap();
+    let (limited, limited_model) = kernel(left.path(), false);
+    let limited = limited.with_loop_budget(Some(2), None);
+    let (default, default_model) = kernel(right.path(), false);
+    let run = |kernel, workspace| async move {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        cli::run(kernel, cli::RunArgs {
+            workspace: Some(workspace), prompt: "budget".into(),
+            json: true, ..cli::RunArgs::default()
+        }, &mut stdout, &mut stderr, pending()).await
+    };
+    let (limited, default) = tokio::join!(
+        run(limited, workspace(left.path())),
+        run(default, workspace(right.path())),
+    );
+    assert_eq!((limited, default), (0, 0));
+    assert_eq!(limited_model.budget_steps.load(Ordering::Relaxed), 2);
+    assert_eq!(default_model.budget_steps.load(Ordering::Relaxed), 5);
 }

@@ -138,6 +138,10 @@ impl PluginHost {
         self.timeout
     }
 
+    pub(crate) fn trust_stamp(&self) -> (u64, Option<&Path>) {
+        self.trust.stamp()
+    }
+
     pub(crate) fn trusted(&self, workspace: &Path, id: &str, hash: &str) -> io::Result<bool> {
         self.trust.is_trusted(workspace, id, hash)
     }
@@ -231,7 +235,15 @@ pub struct PluginPreview {
 
 impl PluginPreview {
     pub fn read(workspace: &Path, directory: &Path) -> Result<Self, Diagnostic> {
-        let content = PluginContent::read(workspace, directory)?;
+        Self::read_observing(workspace, directory, &mut |_, _| {})
+    }
+
+    pub(crate) fn read_observing(
+        workspace: &Path,
+        directory: &Path,
+        observe: &mut dyn FnMut(&Path, bool),
+    ) -> Result<Self, Diagnostic> {
+        let content = PluginContent::read_observing(workspace, directory, observe)?;
         let manifest = content.validated.manifest;
         let rules = Rules::new(
             manifest.id.clone(),
@@ -742,7 +754,9 @@ async fn prepare(
                 items.push(make(Item::Tool(Arc::new(ServiceTool(entry.clone(), ToolSpec {
                     name: tool.name().into(),
                     description: description.unwrap_or_else(|| tool.name()).into(),
-                    parameters: parameters.cloned().unwrap_or_else(|| serde_json::json!({"type": "object"})),
+                    parameters: super::canonicalize_json_keys(
+                        parameters.cloned().unwrap_or_else(|| serde_json::json!({"type": "object"})),
+                    ),
                     class: plugin_exec_class(tool.class()),
                 })))));
             }
@@ -790,7 +804,8 @@ async fn prepare(
                         "invalid advertised tool",
                     ));
                 }
-                let spec = tool.spec(declaration.unwrap().class());
+                let mut spec = tool.spec(declaration.unwrap().class());
+                spec.parameters = super::canonicalize_json_keys(spec.parameters);
                 items.push(make(Item::Tool(Arc::new(ProcessTool {
                     runner: runner.clone(),
                     spec,

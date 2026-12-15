@@ -1862,10 +1862,18 @@ async fn retire_team_member(
     }
 }
 
+#[derive(Serialize)]
+struct WebTeamSnapshot {
+    #[serde(flatten)]
+    view: vf_harness_proto::team::TeamSnapshot,
+    /// Committed change log sequence of each entry in `main`.
+    main_seq: Vec<Option<u64>>,
+}
+
 /// The read-only view of one team for its lead's page. It holds committed posts and states only.
 async fn team_snapshot(State(state): State<AppState>, Path(team): Path<i64>) -> Response {
-    match tokio::task::spawn_blocking(move || state.kernel.team_snapshot(team)).await {
-        Ok(Ok(view)) => ([(header::CACHE_CONTROL, "no-store")], Json(view)).into_response(),
+    match tokio::task::spawn_blocking(move || state.kernel.team_snapshot_with_order(team)).await {
+        Ok(Ok((view, main_seq))) => ([(header::CACHE_CONTROL, "no-store")], Json(WebTeamSnapshot { view, main_seq })).into_response(),
         Ok(Err(err)) => error(err),
         Err(err) => error(KernelError::Io(std::io::Error::other(err))),
     }

@@ -973,7 +973,7 @@ impl SessionKernel {
         query: ContextProbeQuery,
     ) -> Result<ContextProbe, KernelError> {
         let family = self.inner.model.family().to_owned();
-        let (session_id, target_head, branch_rev, selection, tools, snap) = self.with_db(|conn| {
+        let (session_id, target_head, branch_rev, selection, snap) = self.with_db(|conn| {
             let session = super::tree::session(conn, &addr.session)?;
             let branch = super::tree::branch(conn, session.id, addr)?;
             let mut full = super::tree::path(conn, &addr.session, branch.head)?;
@@ -991,10 +991,8 @@ impl SessionKernel {
                 None => branch.head,
             };
             let selection = self.model_selection(&full).ok().flatten();
-            let snap = self.pin_workspace_in(conn, addr)?;
-            let mut tools = snap.tools();
-            super::driver::retain_session_tools(conn, session.id, &mut tools, &snap)?;
-            Ok((session.id, target_head, branch.rev, selection, tools, snap))
+            let snap = self.prompt_snapshot_in(conn, addr, session.id, &[])?;
+            Ok((session.id, target_head, branch.rev, selection, snap))
         })?;
         let model = selection.as_ref().map(|selected| selected.model.clone());
         if self.model_catalog().is_some() && selection.is_none() {
@@ -1008,7 +1006,6 @@ impl SessionKernel {
             });
         }
         let identity = self.inner.model.identity(selection.as_ref());
-        let sections = snap.sections();
         let memory_enabled = self.inner.registry.has_core_tool(super::memory::MEMORY_READ);
         let messages = self.with_db(|conn| {
             self.project_path(
@@ -1017,14 +1014,14 @@ impl SessionKernel {
                 session_id,
                 target_head,
                 (&family, identity),
-                &sections,
+                &snap.sections,
                 memory_enabled,
             )
         })?;
         let mut request = ModelRequest {
             selection,
             messages,
-            tools,
+            tools: snap.tools,
             cache_key: Some(addr.session.clone()),
             disable_tool_calls: false,
             ephemeral_store: false,

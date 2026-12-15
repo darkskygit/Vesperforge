@@ -339,6 +339,7 @@ impl Args {
             explicit_models: (!models.is_empty()).then(|| models.clone()),
             explicit_mcp_config: mcp_config.clone(),
             explicit_no_memory: (!memory).then_some(true),
+            api_key_fingerprint: None,
         };
         Ok(Self {
             listen,
@@ -370,9 +371,6 @@ impl Args {
     async fn kernel(
         self,
     ) -> Result<(SessionKernel, String, Option<PathBuf>, bool), String> {
-        if self.max_model_calls.is_some() || self.max_tool_calls.is_some() {
-            SessionKernel::configure_process_loop_budget(self.max_model_calls, self.max_tool_calls)?;
-        }
         if !self.data_dir.join("harness.sqlite").exists()
             && let Some(legacy) = vf_harness::kernel::home::legacy_sqlite_path()
             && legacy.exists()
@@ -416,7 +414,8 @@ impl Args {
                 if let Some(endpoint) = model_endpoint {
                     kernel.protect_plugin_model_endpoint(&endpoint).await;
                 }
-                Ok((kernel.with_mcp(mcp), self.listen, self.default_workspace, self.service))
+                let kernel = kernel.with_mcp(mcp).with_loop_budget(self.max_model_calls, self.max_tool_calls);
+                Ok((kernel, self.listen, self.default_workspace, self.service))
             }
 
             Err(err) => {
@@ -503,14 +502,10 @@ fn acp(args: Args) -> ExitCode {
         } else {
             None
         };
-        match daemon::connect(&args.data_dir, args.explicit.clone(), Mode::Acp).await {
-            Ok(Some(stream)) if local_flag.is_none() => {
+        match daemon::connect(&args.data_dir, args.explicit.clone(), Mode::Acp, local_flag).await {
+            Ok(Some(stream)) => {
                 return acp_exit(daemon::bridge_acp(stream, input, output, shutdown).await, true, |msg| eprintln!("{msg}"));
             }
-            Ok(Some(_)) => eprintln!(
-                "vesperforge-harness: running in-process because {} sets local ACP options",
-                local_flag.unwrap()
-            ),
             Ok(None) => (),
             Err(err) => {
                 eprintln!("vesperforge-harness acp: daemon: {err}");
@@ -566,9 +561,9 @@ fn run(mut args: Args) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        match daemon::connect(&args.data_dir, args.explicit.clone(), Mode::Run).await {
-            Ok(Some(stream)) if args.streams.is_none() => return ExitCode::from(daemon::run(stream, run, shutdown).await),
-            Ok(Some(_)) => eprintln!("vesperforge-harness: running in-process because --streams sets a local limit"),
+        let local_flag = args.streams.is_some().then_some("--streams");
+        match daemon::connect(&args.data_dir, args.explicit.clone(), Mode::Run, local_flag).await {
+            Ok(Some(stream)) => return ExitCode::from(daemon::run(stream, run, shutdown).await),
             Ok(None) => (),
             Err(err) => {
                 eprintln!("vesperforge-harness run: daemon: {err}");
@@ -634,6 +629,7 @@ fn serve(args: Args) -> ExitCode {
             explicit_mcp_config: args.mcp_config.clone().or_else(||
                 vf_harness::kernel::home::resolve_vesperforge_home().map(|path| path.join("mcp.json"))),
             explicit_no_memory: Some(!args.memory),
+            api_key_fingerprint: InstanceOptions::api_key_fingerprint(),
         };
         let (kernel, listen, default_workspace, service) = match args.kernel().await {
             Ok(started) => started,

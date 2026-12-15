@@ -75,8 +75,7 @@ pub(crate) struct RunStart {
     pub session_id: i64,
     pub workspace: PathBuf,
     pub selection: Option<ModelSelection>,
-    pub interactive: bool,
-    pub headless: bool,
+    pub capabilities: super::HostCapabilities,
     pub caller_env: Option<Arc<std::collections::BTreeMap<String, String>>>,
     pub inherited_guards: Vec<crate::ext::Contribution>,
     /// A headless root run limit that also caps the final model call.
@@ -499,7 +498,7 @@ async fn pin_driver(
                 provider,
             }) as Arc<dyn LoopDriver>)
         });
-    let budget = budget.unwrap_or_else(|| RunBudget::root(start.max_model_calls));
+    let budget = budget.unwrap_or_else(|| RunBudget::root(*lock(&kernel.inner.loop_budget), start.max_model_calls));
     Ok(Driver::with_budget(snap.core_driver(), alternate, budget))
 }
 
@@ -736,9 +735,8 @@ async fn step_loop(
                 return Ok(End::Fenced);
             }
         }
-        // A member never waits for a person, whatever host started its run.
         if matches!(next, CheckedDirective::Park)
-            && (!start.interactive || kernel.is_member(start.session_id)?)
+            && (!start.capabilities.interactive_questions || kernel.is_member(start.session_id)?)
         {
             driver.disable_alternate();
             next = tokio::select! {
@@ -773,8 +771,7 @@ async fn step_loop(
 
             let max_turns = start.max_model_calls.is_some() && limit == loop_driver::MODEL_LIMIT;
             let summary = if principal.is_root() && !max_turns {
-                let view = kernel.request_view(addr, start)?;
-                let (request, _, _) = kernel.build_request(addr, start, &view).await?;
+                let (request, _, _, registry_rev) = kernel.build_request(addr, start).await?;
                 let mut request = super::handoff::build_handoff(request, false);
                 if let Some(Message::User { text, .. }) = request.messages.last_mut() {
                     *text = format!("The run reached its budget. {text}");
@@ -783,7 +780,7 @@ async fn step_loop(
                 tokio::select! {
                     biased;
                     () = cancelled(cancel) => return Ok(End::Cancelled),
-                    result = kernel.side_request(start.session_id, view.rev, estimate, None, call) => {
+                    result = kernel.side_request(start.session_id, registry_rev, estimate, None, call) => {
                         result.ok().and_then(|(turn, gen_id)| {
                             (!turn.text.trim().is_empty()).then_some((turn.text, gen_id))
                         })
@@ -888,8 +885,7 @@ async fn step_loop(
                 let mut parse_retry_hint: Option<String> = None;
                 let mut attempt = 0;
                 let (turn, draft) = loop {
-                    let view = kernel.request_view(addr, start)?;
-                    let (mut req, step_base_seq, tail) = kernel.build_request(addr, start, &view).await?;
+                    let (mut req, step_base_seq, tail, _) = kernel.build_request(addr, start).await?;
                     if let Some(hint) = parse_retry_hint.take() {
                         let hint = match hint.trim() {
                             "" | crate::builtin::llm::STREAM_ERROR => String::new(),
@@ -1265,18 +1261,22 @@ impl SessionKernel {
     /// What the next request of the run shows the model. Plan mode keeps the same tools and
     /// sections, so the request keeps its prefix when the mode changes. A team run sees only
     /// what its boundary lets it use.
-    pub(super) fn request_view(
+    pub(super) fn prompt_snapshot_in(
         &self,
+        conn: &rusqlite::Connection,
         addr: &SessionAddr,
-        start: &RunStart,
-    ) -> Result<RegistrySnapshot, KernelError> {
-        let snap = self
-            .pin_workspace(addr)?
-            .with_session_guards(&start.inherited_guards);
-        Ok(match self.team_run(start)? {
-            Some(team) => snap.for_run(&team.boundary),
-            None => snap,
-        })
+        session_id: i64,
+        guards: &[crate::ext::Contribution],
+    ) -> Result<PromptSnapshot, KernelError> {
+        let mut snap = self.pin_workspace_in(conn, addr)?.with_session_guards(guards);
+        if let Some(preset) = team::run_policy(conn, session_id)? {
+            let session = tree::session(conn, &addr.session)?;
+            let boundary = self.inner.plugin_host.run_boundary(Path::new(&session.workspace_root), preset)?;
+            snap = snap.for_run(&boundary);
+        }
+        let mut tools = snap.tools();
+        retain_session_tools(conn, session_id, &mut tools, &snap)?;
+        Ok(PromptSnapshot { rev: snap.rev, tools, sections: snap.sections() })
     }
 
     fn owns_run(&self, addr: &SessionAddr, start: &RunStart) -> Result<bool, KernelError> {
@@ -1395,6 +1395,7 @@ async fn run_tool(
         return Ok(true);
     }
     let team = kernel.team_run(&start)?;
+    let capabilities = team.as_ref().map_or(start.capabilities, |team| super::HostCapabilities::for_team(team.preset.access));
     // Read once per call so a mode a person switches during the run governs every later call.
     let approval = kernel.approval_mode(start.session_id)?;
     // Plan mode confines a fine-grained run to reads: a plugin published under a wider boundary
@@ -1465,24 +1466,10 @@ async fn run_tool(
         }
         // A synchronous call works for its parent, so it never names the parent's session.
         SET_TITLE if commits && !principal.is_root() => Some("a subtask cannot rename its session"),
-        // No person answers a team, a subtask or a host without a question card, so the call
-        // fails at once instead of waiting.
-        ASK_USER
-            if origin == Origin::Core
-                && (team.is_some()
-                    || !start.interactive
-                    || !principal.is_root()
-                    || kernel.is_member(start.session_id)?) =>
-        {
+        ASK_USER if origin == Origin::Core && !capabilities.interactive_questions => {
             Some(ASK_USER_UNAVAILABLE)
         }
-        _ if origin == Origin::Core
-            && tool_id == JOB_TOOLS
-            && (!principal.is_root()
-                || match &team {
-                    Some(team) => team.boundary.mode == SandboxMode::ReadOnly,
-                    None => !start.interactive,
-                }) =>
+        _ if origin == Origin::Core && tool_id == JOB_TOOLS && !capabilities.background_jobs =>
         {
             Some("background jobs require an interactive root session or a writable team session")
         }
@@ -1638,7 +1625,7 @@ async fn run_tool(
     // Every guard has voted already, so a deny still stands, and the sandbox still confines it.
     // Plan mode remembers nothing: a rule from before the switch never answers a call in it.
     if verdict.decision == ToolDecision::AskHuman
-        && !start.headless
+        && capabilities.interactive_approvals
         && team.is_none()
         && !plan
         && let Some(rule) = kernel.session_allows(&addr.session, &start.workspace,
@@ -2075,7 +2062,7 @@ async fn run_tool(
     // A team run takes no temporary sandbox exception: its preset is the whole boundary. Plan
     // mode takes none either, so a read-only call never asks to write.
     let exception = sandbox
-        .filter(|_| kernel.sandbox_grants && team.is_none() && !plan)
+        .filter(|_| capabilities.sandbox_elevation && !plan)
         .and_then(|outcome| {
             sandbox_action::file_exception(outcome, &start.workspace, &call.name, &args)
         });
@@ -2766,19 +2753,15 @@ impl SessionKernel {
         &self,
         addr: &SessionAddr,
         start: &RunStart,
-        snap: &RegistrySnapshot,
-    ) -> Result<(ModelRequest, u64, Option<i64>), KernelError> {
-        // Even section visibility can consult a tool's spec during conflict resolution.
+    ) -> Result<(ModelRequest, u64, Option<i64>, u64), KernelError> {
         let family = self.inner.model.family().to_owned();
         let identity = self.inner.model.identity(start.selection.as_ref());
-        let sections = snap.sections();
-        let mut tools = snap.tools();
         let memory_enabled = self.inner.registry.has_core_tool(super::memory::MEMORY_READ);
-        let (kernel, addr, start, snap) = (self.clone(), addr.clone(), start.clone(), snap.clone());
+        let (kernel, addr, start) = (self.clone(), addr.clone(), start.clone());
         self.read_async(move |conn| {
             let tx = conn.transaction()?;
             let conn = &tx;
-            retain_session_tools(conn, start.session_id, &mut tools, &snap)?;
+            let prompt = kernel.prompt_snapshot_in(conn, &addr, start.session_id, &start.inherited_guards)?;
             let step_base_seq = tree::last_seq(conn, start.session_id, &addr.branch)?;
             let tail: Option<i64> = conn.query_row(
                 "SELECT tail_node_id FROM run WHERE id = ?1",
@@ -2791,20 +2774,21 @@ impl SessionKernel {
                 start.session_id,
                 tail,
                 (&family, identity),
-                &sections,
+                &prompt.sections,
                 memory_enabled,
             )?;
             Ok((
                 ModelRequest {
                     selection: start.selection.clone(),
                     messages,
-                    tools,
+                    tools: prompt.tools,
                     cache_key: Some(addr.session.clone()),
                     disable_tool_calls: false,
                     ephemeral_store: false,
                 },
                 step_base_seq,
                 tail,
+                prompt.rev,
             ))
         }).await
     }
@@ -2996,7 +2980,7 @@ impl SessionKernel {
             let b = tree::branch(tx, s.id, &addr)?;
             let inputs = team::mail::post_nodes(&posts);
             let (start, ids, _) =
-                self.open_turn_in_tx(tx, &s, &addr, &b, inputs, &[], None, None, false, &mut envs)?;
+                self.open_turn_in_tx(tx, &s, &addr, &b, inputs, &[], None, None, self.capabilities, &mut envs)?;
             team::mail::adopted_in_tx(tx, team_id, s.id, &addr, &posts, &ids, &mut envs)?;
             Ok((Some(start), envs))
         })?;
@@ -3316,7 +3300,7 @@ impl SessionKernel {
             tx.execute(
                 "INSERT INTO exec (call_node_id, run_id, class, state, final_args_json, approval_fp, lock_protocol)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![call_node, start.run_id, class.as_str(), if start.headless { "denied" } else { "awaiting" }, args.to_string(), fp, db::WRITE_LOCK_PROTOCOL],
+                params![call_node, start.run_id, class.as_str(), if start.capabilities.interactive_approvals { "awaiting" } else { "denied" }, args.to_string(), fp, db::WRITE_LOCK_PROTOCOL],
             )?;
             let session_rule = self.approval_binding(&start.workspace).and_then(|binding| {
                 match actuation {
@@ -3343,8 +3327,9 @@ impl SessionKernel {
                     },
                 },
             )?;
-            let parked = tx.execute("UPDATE run SET status = 'parked' WHERE id = ?1 AND status = 'running'", [start.run_id])?;
-            if parked == 1 {
+            if start.capabilities.interactive_approvals
+                && tx.execute("UPDATE run SET status = 'parked' WHERE id = ?1 AND status = 'running'", [start.run_id])? == 1
+            {
                 envs.push(tree::log(tx, start.session_id, None, addr, Some(start.run_id), run_state(addr, start.run_id, start.epoch, "parked"))?);
             }
             Ok(Some(envs))
@@ -3841,6 +3826,12 @@ fn tool_event(
     }
 }
 
+pub(super) struct PromptSnapshot {
+    pub rev: u64,
+    pub tools: Vec<crate::ext::ToolSpec>,
+    pub sections: Vec<(String, String)>,
+}
+
 /// Filters tools by session role for runs and context probes.
 pub(super) fn retain_session_tools(
     conn: &rusqlite::Connection,
@@ -4192,8 +4183,7 @@ mod tests {
             session_id: session,
             workspace,
             selection: None,
-            interactive: true,
-            headless: false,
+            capabilities: crate::kernel::HostCapabilities::WEB,
             caller_env: None,
             inherited_guards: Vec::new(),
             max_model_calls: None,

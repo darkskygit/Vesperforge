@@ -427,8 +427,7 @@ fn spawn(
             session_id: parent.session_id,
             workspace: parent.workspace.clone(),
             selection: parent.selection.clone(),
-            interactive: false,
-            headless: parent.headless,
+            capabilities: parent.capabilities.for_subtask(),
             caller_env: parent.caller_env.clone(),
             inherited_guards,
             max_model_calls: None,
@@ -566,7 +565,6 @@ pub(super) async fn run(
     };
     lock(&kernel.inner.live).insert(child.start.run_id, stop.clone());
     kernel.emit(envs);
-    let kernel = kernel.clone().without_sandbox_grants();
     let outcome = async {
         let mut child_driver = pin_driver(
             &kernel,

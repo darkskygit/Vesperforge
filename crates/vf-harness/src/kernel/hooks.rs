@@ -231,7 +231,7 @@ impl Effects {
                 let directive = match fields["flow"].as_str() {
                     Some("continue") => Some(Directive::CallModel {}),
                     Some("finish") => Some(Directive::Finish {}),
-                    Some("park") if start.interactive => Some(Directive::Park {}),
+                    Some("park") if start.capabilities.interactive_questions => Some(Directive::Park {}),
                     _ => None,
                 };
                 accepted.flow = directive
@@ -589,7 +589,7 @@ impl SessionKernel {
         };
         self.refresh_workspace_plugins(addr).await?;
         let snap = self.pin_workspace(addr)?;
-        let note = self.generate_handoff(addr, &snap, &snap, &base, None, None).await?;
+        let note = self.generate_handoff(addr, &snap, &[], &base, None, None).await?;
         let (ack, envs) = self.write(|tx| {
             if let Some(env) = tree::claim_op(tx, base.session, &op.0, &fingerprint)? {
                 return Ok((duplicate_ack(&env), Vec::new()));
@@ -665,9 +665,8 @@ impl SessionKernel {
                     .and_then(|raw| serde_json::from_str(&raw).ok()),
             })
         })?;
-        let prompt_view = self.request_view(addr, start)?;
         let note = self
-            .generate_handoff(addr, snap, &prompt_view, &base, held, Some((start.run_id, start.epoch)))
+            .generate_handoff(addr, snap, &start.inherited_guards, &base, held, Some((start.run_id, start.epoch)))
             .await?;
         let envs = self.write(|tx| {
             if let Some((provider, grant)) = &note.provider
@@ -712,7 +711,7 @@ impl SessionKernel {
         &self,
         addr: &SessionAddr,
         hook_snap: &'a RegistrySnapshot,
-        prompt_view: &RegistrySnapshot,
+        guards: &[crate::ext::Contribution],
         base: &HandoffBase,
         held: Option<&super::team::budget::StreamPermit>,
         progress_run: Option<(i64, i64)>,
@@ -739,27 +738,25 @@ impl SessionKernel {
         let selection = base.selection.clone();
         let family = self.inner.model.family().to_owned();
         let identity = self.inner.model.identity(selection.as_ref());
-        let sections = prompt_view.sections();
         let memory_enabled = self.inner.registry.has_core_tool(super::memory::MEMORY_READ);
-        let (messages, tools, bound) = self.with_db(|conn| {
+        let (messages, prompt, bound) = self.with_db(|conn| {
+            let prompt = self.prompt_snapshot_in(conn, addr, base.session, guards)?;
             let messages = self.project_path(
                 conn,
                 addr,
                 base.session,
                 base.head,
                 (&family, identity),
-                &sections,
+                &prompt.sections,
                 memory_enabled,
             )?;
-            let mut tools = prompt_view.tools();
-            super::driver::retain_session_tools(conn, base.session, &mut tools, &prompt_view)?;
             let bound = self.handoff_bounds_results(conn, addr, base.head, selection.as_ref())?;
-            Ok((messages, tools, bound))
+            Ok((messages, prompt, bound))
         })?;
         let request = super::model::ModelRequest {
             selection: selection.clone(),
             messages,
-            tools,
+            tools: prompt.tools,
             cache_key: Some(addr.session.clone()),
             disable_tool_calls: false,
             ephemeral_store: false,
@@ -772,7 +769,7 @@ impl SessionKernel {
         let (turn, gen_id) = self
             .side_request(
                 base.session,
-                prompt_view.rev,
+                prompt.rev,
                 base.before.unwrap_or_default(),
                 held,
                 self.inner.model.complete(request, sink),

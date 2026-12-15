@@ -204,7 +204,7 @@ pub(super) async fn run_to(
     cwd: Option<PathBuf>,
     caller_env: Option<Arc<BTreeMap<String, String>>>,
 ) -> u8 {
-    let kernel = kernel.headless();
+    let kernel = kernel.with_host_capabilities(crate::kernel::HostCapabilities::HEADLESS_CLI);
     let (split, line_start) = (false, true);
     let mut io = Output { target, json: args.json, split, line_start };
     let forwarded = caller_env.is_some();
@@ -277,7 +277,7 @@ async fn open(
         }
     };
     let overlay = overlay.expect("a scoped host has an overlay");
-    let (snapshot, events) = (kernel.snapshot(overlay.addr())?, kernel.subscribe(overlay.addr(), Cursor::Live)?);
+    let (snapshot, events) = (kernel.snapshot(overlay.addr())?, kernel.subscribe_with_mode(overlay.addr(), Cursor::Live, vf_harness_proto::events::PayloadMode::Full)?);
     let op = OpId(format!("cli:{}", uuid::Uuid::new_v4().simple()));
     let content = vec![ContentPart::Text { text: args.prompt.clone() }];
     let ack = kernel.prompt_host_with_limit(&overlay, op, content, args.max_turns)?;
@@ -343,16 +343,13 @@ async fn drive(
                 continue;
             }
         };
-        let Some(mut env) = env else {
+        let Some(env) = env else {
+            if stop.is_none() {
+                kernel.cancel_run_and_wait(run).await;
+            }
             break;
         };
         if env.run != Some(run) { continue; }
-        if let ServerEvent::NodeCommitted { session_uid, node, .. } = &mut env.ev
-            && node.body_truncated
-            && let Ok(body) = kernel.node_raw_body(session_uid, node.id)
-        {
-            (node.body, node.body_truncated) = (body, false);
-        }
         let update = fold.observe(run, env.seq, &env.ev);
         let stale_delta = matches!(env.ev, ServerEvent::TokenDelta { .. } | ServerEvent::ReasoningDelta { .. })
             && matches!(update, RunUpdate::None);
@@ -364,6 +361,11 @@ async fn drive(
             io.answer(text).await;
         }
         match env.ev {
+            ServerEvent::Error { code, .. } if code == "node_body_unavailable" => {
+                kernel.cancel_run_and_wait(run).await;
+                stop = None;
+                break;
+            }
             ServerEvent::NodeCommitted { node, .. } if node.kind == NodeKind::Assistant => {
                 io.split = true;
                 end.text = node.body;
@@ -373,8 +375,9 @@ async fn drive(
                 io.write(true, &format!("[tool] {}\n", tool.unwrap_or_default())).await;
             }
             // The driver records the denial in the same transaction as the request.
-            ServerEvent::ApprovalRequested { .. } | ServerEvent::UserQuestionRequested { .. }
-                if stop.is_none() => timer.as_mut().reset(cancel(3, &mut stop)),
+            ServerEvent::ApprovalRequested { .. } if stop.is_none() => {
+                timer.as_mut().reset(cancel(3, &mut stop))
+            }
             _ => {}
         }
     }

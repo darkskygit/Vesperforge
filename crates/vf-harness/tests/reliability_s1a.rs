@@ -188,7 +188,6 @@ async fn configured_call_budgets_settle_the_turn_with_a_tool_free_handoff() {
         }
     }
 
-    SessionKernel::configure_process_loop_budget(Some(65), Some(65)).unwrap();
     for (batch, expected_calls, denied) in [(1, 65, 0), (66, 1, 66)] {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("workspace");
@@ -206,7 +205,8 @@ async fn configured_call_budgets_settle_the_turn_with_a_tool_free_handoff() {
             PermissionMode::SandboxAuto,
             None,
         )
-        .unwrap();
+        .unwrap()
+        .with_loop_budget(Some(65), Some(65));
         let addr = kernel
             .open(workspace, HostInjection::default())
             .await

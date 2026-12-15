@@ -953,3 +953,107 @@ async fn tree_summarize_abandoned_reuses_abandoned_branch_prefix() {
     assert!(text.contains("turn two abandoned root"), "{text}");
     assert!(text.contains("2 abandoned turns"), "{text}");
 }
+
+fn cache_prefix(request: &ModelRequest) -> (Vec<String>, Vec<u8>) {
+    let system = request.messages.iter().take_while(|message| matches!(message, Message::System { .. }))
+        .filter_map(|message| match message {
+            Message::System { text } => Some(text.clone()),
+            _ => None,
+        }).collect();
+    let tools: Vec<_> = request.tools.iter().map(|tool| (&tool.name, &tool.description, &tool.parameters, tool.class)).collect();
+    (system, serde_json::to_vec(&tools).unwrap())
+}
+
+#[tokio::test]
+async fn branch_summary_btw_probe_and_handoff_share_the_run_prefix() {
+    let mut f = Fixture::with_window(Some(200_000)).await;
+    f.prompt("first turn").await;
+    let first = f.kernel.snapshot(&f.addr).unwrap().head.unwrap();
+    f.prompt("second turn").await;
+    f.kernel.probe_context(&f.addr, ContextProbeQuery::default()).await.unwrap();
+    let side = f.kernel.prepare_btw(&f.addr, &vf_harness_proto::events::BtwRequest {
+        question: "one detail".into(), head: None,
+    }).unwrap();
+    f.kernel.run_btw(side, &|_| {}).await.unwrap();
+    let compact = f.compact();
+    f.kernel.dispatch(compact).await.unwrap();
+    let nav = f.kernel.navigate_tree(&f.addr.session, Some(&f.addr.branch), TreeNavigateRequest {
+        target_node_id: first, mode: TreeNavigateMode::RewindInPlace,
+        placement: TreeNavigatePlacement::After, branch_name: None, expected_rev: None,
+        restore_files: false, summarize_abandoned: true, summary_focus: None,
+    }).await.unwrap();
+    let run = nav.nav.summary_run_id.unwrap();
+    loop {
+        let event = f.events.next().await.unwrap();
+        if event.run == Some(run) && matches!(event.ev, ServerEvent::RunState { phase: RunPhase::Done | RunPhase::Failed, .. }) {
+            assert!(matches!(event.ev, ServerEvent::RunState { phase: RunPhase::Done, .. }));
+            break;
+        }
+    }
+    let requests = f.model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    let prefix = cache_prefix(&requests[0]);
+    assert!(!prefix.0.is_empty());
+    assert!(requests.iter().all(|request| cache_prefix(request) == prefix));
+    assert_eq!(cache_prefix(&f.model.probed.lock().unwrap()[0]), prefix);
+}
+
+#[tokio::test]
+async fn readonly_team_handoff_and_side_paths_use_the_confined_plugin_prefix() {
+    let mut f = Fixture::with_window(Some(200_000)).await;
+    f.windows().await;
+    f.set_cap(5_000).await;
+    let workspace = f.data.path().join("workspace").canonicalize().unwrap();
+    let plugin = workspace.join(".vf/plugins/tool");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(plugin.join("plugin.toml"), r#"
+id = "fixture.tool"
+version = "1"
+[capabilities]
+tools = ["fixture_print"]
+[[cli_tool]]
+name = "fixture_print"
+description = "Print one argument"
+argv = ["/usr/bin/printf", "<%s>", { param = "text" }]
+"#).unwrap();
+    f.kernel.refresh_workspace_plugins(&f.addr).await.unwrap();
+    let preview = vf_harness::ext::reload::PluginPreview::read(&workspace, &plugin).unwrap();
+    let trust = KernelCommand::Action {
+        addr: f.addr.clone(), op: f.op(), instance: "host".into(),
+        view_revision: f.kernel.view_revision(&f.addr).unwrap(), action_id: "trust_plugin".into(),
+        input: json!({"plugin_id":"fixture.tool", "content_hash":preview.content_hash}),
+    };
+    f.kernel.dispatch(trust).await.unwrap();
+    f.kernel.probe_context(&f.addr, ContextProbeQuery::default()).await.unwrap();
+    assert!(f.model.probed.lock().unwrap()[0].tools.iter().any(|tool| tool.name == "fixture_print"));
+
+    std::fs::write(workspace.join("notes.txt"), "a".repeat(24 * 1024)).unwrap();
+    f.read_step("large-read", 4_000);
+    let make = KernelCommand::CreateTeam {
+        op: f.op(), workspace: workspace.to_string_lossy().into_owned(),
+        preset: vf_harness_proto::events::TeamPreset::ReadOnly,
+        brief: "Summarize the notes".into(), selection: None, session_uid: Some(f.addr.session.clone()),
+    };
+    f.kernel.dispatch(make).await.unwrap();
+    loop {
+        if let ServerEvent::RunState { phase: RunPhase::Done | RunPhase::Failed, .. } = f.events.next().await.unwrap().ev {
+            break;
+        }
+    }
+    let view = f.kernel.snapshot(&f.addr).unwrap();
+    let anchor = view.nodes.iter().find(|node| node.kind == NodeKind::ToolResult).unwrap().id;
+    f.kernel.probe_context(&f.addr, ContextProbeQuery { head: Some(anchor), handoff: false }).await.unwrap();
+    let side = f.kernel.prepare_btw(&f.addr, &vf_harness_proto::events::BtwRequest {
+        question: "one note".into(), head: Some(anchor),
+    }).unwrap();
+    f.kernel.run_btw(side, &|_| {}).await.unwrap();
+    let requests = f.model.requests.lock().unwrap();
+    let first = &requests[0];
+    let handoff = &requests[1];
+    assert!(handoff.disable_tool_calls);
+    assert!(!first.tools.iter().any(|tool| tool.name == "fixture_print"));
+    let prefix = cache_prefix(first);
+    assert_eq!(cache_prefix(handoff), prefix);
+    assert_eq!(cache_prefix(requests.last().unwrap()), prefix);
+    assert_eq!(cache_prefix(f.model.probed.lock().unwrap().last().unwrap()), prefix);
+}

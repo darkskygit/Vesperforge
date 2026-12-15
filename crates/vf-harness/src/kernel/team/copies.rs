@@ -596,7 +596,7 @@ fn executable(_: &fs::Metadata) -> bool {
 
 /// Text larger than this on either side counts as a binary change. A file this large is not merged
 /// line by line, and the limit bounds an export to two such files in memory at a time.
-pub(super) const TEXT_LIMIT: u64 = 4 * 1024 * 1024;
+pub(super) use vf_harness_proto::limits::MAX_WORKSPACE_TEXT_BYTES as TEXT_LIMIT;
 /// Equal lengths are compared in chunks of this size, so a large file is never held whole.
 const CHUNK: usize = 64 * 1024;
 

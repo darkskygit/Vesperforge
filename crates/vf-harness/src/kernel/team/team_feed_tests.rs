@@ -507,3 +507,60 @@ async fn team_snapshot_projects_handoffs_changes_external_leads_and_wait_events(
         })
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn snapshots_order_handoffs_and_main_entries_by_commit_after_clock_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let (kernel, addrs, mut conn) = sessions(dir.path(), 2).await;
+    let [lead, worker] = [0, 1].map(|i| id_of(&conn, &addrs[i].session));
+    let source = append(&mut conn, lead, "tool_call", "", json!({"tool":"start_member"}));
+    db::write_tx(&mut conn, |tx| {
+        tx.execute("INSERT INTO team (id, lead_session_id, preset, budget) VALUES (1, ?1, 'workspace_write', '{}')", [lead])?;
+        tx.execute("INSERT INTO member (session_id, team_id) VALUES (?1, 1)", [lead])?;
+        tx.execute("INSERT INTO member (session_id, team_id, started_by, source_node) VALUES (?1, 1, ?2, ?3)",
+            params![worker, lead, source])?;
+        Ok(())
+    }).unwrap();
+    let call = append(&mut conn, worker, "tool_call", "", json!({"tool":"send"}));
+    let first = post(&mut conn, worker, call, "lead", "before handoff");
+    let handoff = append(&mut conn, worker, "compaction", "handoff", json!({}));
+    let call = append(&mut conn, worker, "tool_call", "", json!({"tool":"send"}));
+    let last = post(&mut conn, worker, call, "lead", "after handoff");
+    let call = append(&mut conn, worker, "tool_call", "", json!({"tool":"send"}));
+    let report = post(&mut conn, worker, call, "user", "public report");
+    let run = db::write_tx(&mut conn, |tx| {
+        tx.execute("INSERT INTO run (session_id, branch_id, owner, epoch, status, updated_ms, lock_protocol)
+                    VALUES (?1, 'main', 'fixture', 1, 'failed', 10, ?2)", params![worker, db::WRITE_LOCK_PROTOCOL])?;
+        let run = tx.last_insert_rowid();
+        super::mail::run_closed_in_tx(tx, 1, worker, &addrs[1], run, "failed", &mut Vec::new())?;
+        tx.execute("INSERT INTO team_retirement (session_id, at_ms, applied, diff_stats_json)
+                    VALUES (?1, 0, 1, ?2)", params![worker,
+            serde_json::to_string(&vf_harness_proto::team::TeamDiffStats::default()).unwrap()])?;
+        super::mail::member_event(tx, 1, worker, &addrs[1], "member_retired", json!({}), None)?;
+        Ok(run)
+    }).unwrap();
+    conn.execute_batch("DROP TRIGGER message_sent; UPDATE message SET created_ms = 1000 - id;").unwrap();
+    db::write_tx(&mut conn, |tx| {
+        tx.execute("UPDATE node SET created_ms = 2000 WHERE id = ?1", [handoff])?;
+        Ok(())
+    }).unwrap();
+    let (snapshot, seq) = kernel.team_snapshot_with_order(1).unwrap();
+    let activity: Vec<_> = snapshot.activity.iter().map(|post| post.message).collect();
+    assert_eq!(activity, [first["message"].as_i64().unwrap(), handoff, last["message"].as_i64().unwrap()]);
+    assert!(matches!(snapshot.main.as_slice(),
+        [MainEntry::Post(post), MainEntry::Run { run: failed, .. }, MainEntry::Run { status, .. }]
+        if post.message == report["message"].as_i64().unwrap() && *failed == run && status == "retired"
+    ));
+    assert!(seq.iter().all(Option::is_some) && seq.windows(2).all(|pair| pair[0] < pair[1]));
+    let mut stream = kernel.subscribe_team(1, 0).unwrap();
+    let mut main = Vec::new();
+    for _ in 0..snapshot.last_seq {
+        let Some(TeamEvent::Journal(event)) = stream.next().await else { panic!("missing team commit") };
+        if event.subject["message"] == report["message"] && event.kind == "post"
+            || matches!(event.kind.as_str(), "run_closed" | "member_retired")
+        {
+            main.push(event.kind);
+        }
+    }
+    assert_eq!(main, ["post", "run_closed", "member_retired"]);
+}

@@ -595,9 +595,7 @@ impl RegistrySnapshot {
                         .any(|item| item.origin == Origin::Core && items_conflict(candidate, item))
             }));
         }
-        items.sort_by(|a, b| {
-            (a.origin, a.order, &a.plugin_id).cmp(&(b.origin, b.order, &b.plugin_id))
-        });
+        items.sort_by(|a, b| compare_prompt_items(a, b));
         base.chain(items)
     }
 
@@ -705,16 +703,17 @@ impl Registry {
         Self::with_workspace_items(global, BTreeMap::new())
     }
 
-    pub(crate) fn with_workspace_items(global: Vec<Contribution>, workspace_items: WorkspaceItems) -> Self {
+    pub(crate) fn with_workspace_items(mut global: Vec<Contribution>, workspace_items: WorkspaceItems) -> Self {
         assert!(
             global.iter().filter(|item| external_driver(item)).count() <= 1,
             "{DRIVER_CONFLICT}"
         );
+        global.sort_by(compare_prompt_items);
         Self {
             counter: AtomicU64::new(1),
             global: RwLock::new(Arc::new(Layer {
                 rev: 1,
-                items: sorted(global).into(),
+                items: global.into(),
                 plugins: BTreeMap::new(),
             })),
             workspace_items,
@@ -729,7 +728,8 @@ impl Registry {
     }
 
     /// Replaces the global contributions and returns the new revision.
-    pub fn publish_global(&self, contribs: Vec<Contribution>) -> Result<u64, OverlayError> {
+    pub fn publish_global(&self, mut contribs: Vec<Contribution>) -> Result<u64, OverlayError> {
+        contribs.sort_by(compare_prompt_items);
         let mut global = self.global.write().unwrap_or_else(PoisonError::into_inner);
         let drivers = contribs.iter().filter(|item| external_driver(item)).count();
         if drivers > 1
@@ -751,7 +751,7 @@ impl Registry {
         let rev = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
         *global = Arc::new(Layer {
             rev,
-            items: sorted(contribs).into(),
+            items: contribs.into(),
             plugins: global.plugins.clone(),
         });
         Ok(rev)
@@ -1113,6 +1113,33 @@ fn items_conflict(a: &Contribution, b: &Contribution) -> bool {
 
 fn external_driver(item: &Contribution) -> bool {
     item.origin != Origin::Core && matches!(item.item, Item::Driver(_))
+}
+
+fn item_sort_key(item: &Item) -> &str {
+    match item {
+        Item::Tool(tool) => &tool.spec().name,
+        Item::Section { key, .. } => key,
+        _ => "",
+    }
+}
+
+fn compare_prompt_items(a: &Contribution, b: &Contribution) -> std::cmp::Ordering {
+    (a.origin, a.order, &a.plugin_id).cmp(&(b.origin, b.order, &b.plugin_id))
+        .then_with(|| item_sort_key(&a.item).cmp(item_sort_key(&b.item)))
+}
+
+pub(crate) fn canonicalize_json_keys(value: Value) -> Value {
+    match value {
+        Value::Object(object) => Value::Object(
+            object.into_iter()
+                .map(|(key, value)| (key, canonicalize_json_keys(value)))
+                .collect::<BTreeMap<_, _>>()
+                .into_iter()
+                .collect(),
+        ),
+        Value::Array(array) => Value::Array(array.into_iter().map(canonicalize_json_keys).collect()),
+        value => value,
+    }
 }
 
 fn sorted(mut items: Vec<Contribution>) -> Vec<Contribution> {

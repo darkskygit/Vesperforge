@@ -87,7 +87,7 @@ impl SessionKernel {
             return Err(KernelError::Invalid("the question is empty".to_owned()));
         }
         let family = self.inner.model.family().to_owned();
-        let (session_id, anchor, selection, tools, snap) = self.with_db(|conn| {
+        let (session_id, anchor, selection, snap) = self.with_db(|conn| {
             let session = tree::session(conn, &addr.session)?;
             let branch = tree::branch(conn, session.id, addr)?;
             let mut path = tree::path(conn, &addr.session, branch.head)?;
@@ -106,14 +106,10 @@ impl SessionKernel {
             path.truncate(turn_boundary(&path));
             let anchor = path.last().map(|node| node.id);
             let selection = self.model_selection(&path)?;
-            let snap = self.pin_workspace_in(conn, addr)?;
-            // The same tools as a run step of this session, so the prompt prefix is the same.
-            let mut tools = snap.tools();
-            super::driver::retain_session_tools(conn, session.id, &mut tools, &snap)?;
-            Ok((session.id, anchor, selection, tools, snap))
+            let snap = self.prompt_snapshot_in(conn, addr, session.id, &[])?;
+            Ok((session.id, anchor, selection, snap))
         })?;
         let identity = self.inner.model.identity(selection.as_ref());
-        let sections = snap.sections();
         let memory_enabled = self.inner.registry.has_core_tool(super::memory::MEMORY_READ);
         let mut messages = self.with_db(|conn| {
             self.project_path(
@@ -122,7 +118,7 @@ impl SessionKernel {
                 session_id,
                 anchor,
                 (&family, identity),
-                &sections,
+                &snap.sections,
                 memory_enabled,
             )
         })?;
@@ -142,7 +138,7 @@ impl SessionKernel {
             request: ModelRequest {
                 selection,
                 messages,
-                tools,
+                tools: snap.tools,
                 cache_key: Some(addr.session.clone()),
                 disable_tool_calls: true,
                 ephemeral_store: true,

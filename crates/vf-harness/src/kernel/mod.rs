@@ -42,7 +42,7 @@ pub mod workspace_git;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
@@ -52,14 +52,14 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use vf_harness_proto::events::{
-    ApprovalDecision, ApprovalId, ApprovalSource, ContentPart, Envelope, KernelCommand, RunPhase,
+    ApprovalDecision, ApprovalId, ApprovalSource, ContentPart, Envelope, KernelCommand, PayloadMode, RunPhase,
     RunProgressStage, ServerEvent, WaitFor, WaitKind,
 };
 use vf_harness_proto::ext::SandboxMode;
 use vf_harness_proto::layout::StageLayoutRef;
 use vf_harness_proto::rollback::{FileRollbackFileRow, FileRollbackRange};
 use vf_harness_proto::tree::{
-    Branch, ExecStatus, NavigateTreeResponse, Node, NodeKind, OpId, SessionAddr, SessionTreeView,
+    BRANCH_SUMMARY_TURN_KEY, Branch, ExecStatus, NavigateTreeResponse, Node, NodeKind, OpId, SessionAddr, SessionTreeView,
     TreeNavigateMode, TreeNavigatePlacement, TreeNavigatePreview, TreeNavigateRequest,
     TurnDetailView, TurnSummary,
 };
@@ -77,6 +77,8 @@ use tree::NewNode;
 pub use btw::{BTW_REMINDER, BtwCall};
 pub use secret::Secret;
 pub use tree::BranchSummary;
+
+const RESERVED_BRANCH_SUMMARY: &str = "turn_key \"branch_summary\" is reserved for branch summary runs";
 
 /// Kernel failure. `code` is the stable name front ends put on the wire.
 #[derive(Debug)]
@@ -116,6 +118,7 @@ impl KernelError {
             Self::StaleView { .. } => "stale_view",
             Self::Conflict(_) => "conflict",
             Self::HostActionFailed(_) => "host_action_failed",
+            Self::Invalid(message) if message == RESERVED_BRANCH_SUMMARY => "invalid_input",
             Self::Invalid(_) => "invalid",
             Self::Unsupported(_) => "unsupported",
             Self::Blob(_) => "blob",
@@ -600,6 +603,8 @@ struct Inner {
     registry: Arc<Registry>,
     permission_mode: Option<PermissionMode>,
     plugin_host: Arc<crate::ext::reload::PluginHost>,
+    plugin_stamp_revision: AtomicU64,
+    plugin_stamps: Mutex<HashMap<PathBuf, Arc<actions::WorkspacePluginStamp>>>,
     plugin_reloads: Mutex<HashMap<(PathBuf, String), actions::PendingReload>>,
     sandbox_offers: Mutex<HashMap<i64, sandbox_action::Offer>>,
     rollback_plans: Mutex<HashMap<String, rollback::CachedPlan>>,
@@ -628,6 +633,7 @@ struct Inner {
     /// Call nodes explicitly approved once by a human, until their receipt commits.
     human_approved: Mutex<std::collections::HashSet<i64>>,
     teams: team::budget::Teams,
+    loop_budget: Mutex<driver::loop_driver::LoopBudget>,
     /// Serializes member wakes of this process. Held only across one wake's short transaction.
     wake_gate: Mutex<()>,
     reap_gate: Mutex<()>,
@@ -650,12 +656,61 @@ impl Drop for Inner {
     }
 }
 
+/// What a host can do during a run. Team membership takes precedence over the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostCapabilities {
+    pub interactive_approvals: bool,
+    pub interactive_questions: bool,
+    pub sandbox_elevation: bool,
+    pub background_jobs: bool,
+    pub full_access_teams: bool,
+}
+
+impl HostCapabilities {
+    pub const WEB: Self = Self {
+        interactive_approvals: true,
+        interactive_questions: true,
+        sandbox_elevation: true,
+        background_jobs: true,
+        full_access_teams: true,
+    };
+    pub const BACKGROUND_WAKE: Self = Self::WEB;
+    pub const ACP: Self = Self {
+        interactive_approvals: true,
+        ..Self::HEADLESS_CLI
+    };
+    pub const HEADLESS_CLI: Self = Self {
+        interactive_approvals: false,
+        interactive_questions: false,
+        sandbox_elevation: false,
+        background_jobs: false,
+        full_access_teams: false,
+    };
+
+    fn for_team(access: SandboxMode) -> Self {
+        Self {
+            background_jobs: access != SandboxMode::ReadOnly,
+            ..Self::HEADLESS_CLI
+        }
+    }
+
+    fn for_subtask(self) -> Self {
+        Self { interactive_approvals: self.interactive_approvals, ..Self::HEADLESS_CLI }
+    }
+
+    fn for_tool_retry(self) -> Self {
+        Self {
+            sandbox_elevation: self.sandbox_elevation,
+            ..self.for_subtask()
+        }
+    }
+}
+
 /// The transport independent session kernel. Clones share one instance.
 #[derive(Clone)]
 pub struct SessionKernel {
     inner: Arc<Inner>,
-    sandbox_grants: bool,
-    headless: bool,
+    capabilities: HostCapabilities,
     model_windows: Arc<Mutex<ModelWindowCache>>,
 }
 
@@ -1073,8 +1128,7 @@ impl SessionKernel {
         let (search_wake, search_woken) = std::sync::mpsc::sync_channel(1);
         let callbacks = Arc::new(plugin_views::ServiceCallbacks::default());
         let kernel = Self {
-            sandbox_grants: true,
-            headless: false,
+            capabilities: HostCapabilities::WEB,
             model_windows: Arc::default(),
             inner: Arc::new(Inner {
                 shutdown_token: tokio_util::sync::CancellationToken::new(),
@@ -1094,6 +1148,8 @@ impl SessionKernel {
                 registry: cfg.registry,
                 permission_mode,
                 plugin_host: Arc::new(plugin_host.for_kernel(callbacks.clone())),
+                plugin_stamp_revision: AtomicU64::new(0),
+                plugin_stamps: Mutex::default(),
                 plugin_reloads: Mutex::new(HashMap::new()),
                 sandbox_offers: Mutex::new(HashMap::new()),
                 rollback_plans: Mutex::new(HashMap::new()),
@@ -1123,6 +1179,7 @@ impl SessionKernel {
                     .log_poll
                     .map_or(LOG_POLL, |interval| interval.max(Duration::from_millis(1))),
                 log_poll_explicit: cfg.log_poll.is_some(),
+                loop_budget: Mutex::default(),
                 search: search.clone(),
                 search_wake,
                 reviews: review::Reviews::default(),
@@ -1148,15 +1205,9 @@ impl SessionKernel {
         Ok(kernel)
     }
 
-    /// Configure a host that can report denials but cannot settle sandbox grants.
-    pub fn without_sandbox_grants(mut self) -> Self {
-        self.sandbox_grants = false;
+    pub(crate) fn with_host_capabilities(mut self, capabilities: HostCapabilities) -> Self {
+        self.capabilities = capabilities;
         self
-    }
-
-    pub(crate) fn headless(mut self) -> Self {
-        self.headless = true;
-        self.without_sandbox_grants()
     }
 
     /// Instance id of this process, the `owner` of every run it drives.
@@ -1897,7 +1948,7 @@ impl SessionKernel {
                 plan_fp,
                 choices,
             } => {
-                self.inner.diff_undos.lock().unwrap().remove(&addr.session);
+                lock(&self.inner.diff_undos).remove(&addr.session);
                 let kernel = self.clone();
                 tokio::task::spawn_blocking(move || {
                     kernel.file_rollback(&addr, &op, &plan_id, &plan_fp, &choices)
@@ -1982,7 +2033,7 @@ impl SessionKernel {
                 op,
                 node_id,
                 label,
-            } => self.label_node_cmd(&session_uid, &op, node_id, label.as_deref()),
+            } => self.label_node_cmd(&session_uid, Some(&op), node_id, label.as_deref()),
         }
     }
 
@@ -2100,6 +2151,9 @@ impl SessionKernel {
         overlay: Option<&HostOverlay>,
         max_model_calls: Option<std::num::NonZeroUsize>,
     ) -> Result<Ack, KernelError> {
+        if turn_key.as_deref().map(str::trim) == Some(BRANCH_SUMMARY_TURN_KEY) {
+            return Err(KernelError::Invalid(RESERVED_BRANCH_SUMMARY.into()));
+        }
         self.reap_peers()?;
         if content.is_empty() {
             return Err(KernelError::Invalid("prompt content is empty".to_owned()));
@@ -2138,7 +2192,13 @@ impl SessionKernel {
             let mut envs = Vec::new();
             let mut fenced_summary_run = None;
             if let Some(run) = active_run(tx, s.id, &addr.branch)? {
-                if run.turn_key.as_deref() == Some("branch_summary") {
+                if run.turn_key.as_deref() == Some(BRANCH_SUMMARY_TURN_KEY)
+                    && tx.query_row(
+                        "SELECT NOT EXISTS (SELECT 1 FROM exec WHERE run_id = ?1)",
+                        [run.id],
+                        |row| row.get::<_, bool>(0),
+                    )?
+                {
                     tx.execute(
                         "UPDATE run SET status = 'fenced', updated_ms = ?1 WHERE id = ?2",
                         params![db::now_ms(), run.id],
@@ -2170,7 +2230,6 @@ impl SessionKernel {
                     plan_implement.then(|| json!({ "plan_action": "implement" })),
                 ),
             );
-            let interactive = overlay.is_none();
             let (start, ids, op_event) = self.open_turn_in_tx(
                 tx,
                 &s,
@@ -2180,7 +2239,7 @@ impl SessionKernel {
                 std::slice::from_ref(&content),
                 Some(&op.0),
                 turn_key.as_deref(),
-                interactive,
+                self.capabilities,
                 &mut envs,
             )?;
             let ack = Ack {
@@ -2202,7 +2261,6 @@ impl SessionKernel {
         }
         if let Some(mut start) = start {
             start.max_model_calls = max_model_calls;
-            start.headless = self.headless;
             start.caller_env = overlay.and_then(|overlay| overlay.caller_env.clone());
             self.start_driver(addr, start);
         }
@@ -2225,7 +2283,7 @@ impl SessionKernel {
         attachments: &[Vec<ContentPart>],
         op: Option<&str>,
         turn_key: Option<&str>,
-        interactive: bool,
+        capabilities: HostCapabilities,
         envs: &mut Vec<Envelope>,
     ) -> Result<(driver::RunStart, Vec<i64>, usize), KernelError> {
         self.admit_run()?;
@@ -2379,8 +2437,8 @@ impl SessionKernel {
             session_id: s.id,
             workspace,
             selection,
-            interactive,
-            headless: false,
+            capabilities: team::run_policy(tx, s.id)?
+                .map_or(capabilities, |preset| HostCapabilities::for_team(preset.access)),
             caller_env: None,
             inherited_guards: Vec::new(),
             max_model_calls: None,
@@ -2443,7 +2501,7 @@ impl SessionKernel {
                         addr.branch
                     ))
                 })?;
-            if run.turn_key.as_deref() == Some("branch_summary") {
+            if run.turn_key.as_deref() == Some(BRANCH_SUMMARY_TURN_KEY) {
                 return Err(KernelError::Conflict(
                     "cannot steer a branch summary run".to_owned(),
                 ));
@@ -2534,6 +2592,22 @@ impl SessionKernel {
             status: Some("cancelling".to_owned()),
             ..Ack::default()
         })
+    }
+
+    /// Cancels the run and waits for its driver to store the end.
+    pub(crate) async fn cancel_run_and_wait(&self, run: i64) {
+        if self.cancel_run(run).is_err() {
+            return;
+        }
+        loop {
+            let closed = self.inner.run_closed.notified();
+            tokio::pin!(closed);
+            closed.as_mut().enable();
+            if !lock(&self.inner.live).contains_key(&run) {
+                return;
+            }
+            closed.await;
+        }
     }
 
     /// The model change a host applies through its own overlay. The overlay must still own the
@@ -3165,77 +3239,29 @@ impl SessionKernel {
         node_id: i64,
         label: Option<&str>,
     ) -> Result<LabelNodeResponse, KernelError> {
-        let (resp, envs) = self.write(|tx| {
-            let s = tree::session(tx, session_uid)?;
-            team::admit_write(tx, s.id)?;
-            tree::node(tx, session_uid, node_id)?;
-            let active_branch: String = tx.query_row(
-                "SELECT active_branch FROM session WHERE id = ?1",
-                [s.id],
-                |row| row.get(0),
-            )?;
-            let stored = tree::set_node_label(tx, s.id, node_id, label)?;
-            let addr = SessionAddr {
-                session: session_uid.to_owned(),
-                branch: active_branch.clone(),
-            };
-            let env = tree::log(
-                tx,
-                s.id,
-                None,
-                &addr,
-                None,
-                ServerEvent::DocPatch {
-                    session_uid: session_uid.to_owned(),
-                    scope: "node_label".to_owned(),
-                    plugin_id: "core".to_owned(),
-                    branch_id: Some(active_branch),
-                    key: Some(node_id.to_string()),
-                    value: json!({ "node_id": node_id, "label": stored }),
-                },
-            )?;
-            let tree_rev = env.seq.unwrap_or(0) + 1;
-            let tree_ev = tree::log(
-                tx,
-                s.id,
-                None,
-                &addr,
-                None,
-                ServerEvent::TreeUpdated {
-                    session_uid: session_uid.to_owned(),
-                    tree_rev,
-                    updated_siblings: Vec::new(),
-                    turn_summary: None,
-                },
-            )?;
-            Ok((
-                LabelNodeResponse {
-                    node_id,
-                    label: stored,
-                },
-                vec![env, tree_ev],
-            ))
-        })?;
-        self.emit(envs);
-        Ok(resp)
+        let ack = self.label_node_cmd(session_uid, None, node_id, label)?;
+        let label = ack.result.and_then(|result| result["label"].as_str().map(str::to_owned));
+        Ok(LabelNodeResponse { node_id, label })
     }
 
     fn label_node_cmd(
         &self,
         session_uid: &str,
-        op: &OpId,
+        op: Option<&OpId>,
         node_id: i64,
         label: Option<&str>,
     ) -> Result<Ack, KernelError> {
-        let request = op_fingerprint(
-            "label_node",
-            json!({ "session_uid": session_uid, "node_id": node_id, "label": label }),
-        );
         let (ack, envs) = self.write(|tx| {
             let s = tree::session(tx, session_uid)?;
             team::admit_write(tx, s.id)?;
-            if let Some(env) = tree::claim_op(tx, s.id, &op.0, &request)? {
-                return Ok((duplicate_ack(&env), Vec::new()));
+            if let Some(op) = op {
+                let request = op_fingerprint(
+                    "label_node",
+                    json!({ "session_uid": session_uid, "node_id": node_id, "label": label }),
+                );
+                if let Some(env) = tree::claim_op(tx, s.id, &op.0, &request)? {
+                    return Ok((duplicate_ack(&env), Vec::new()));
+                }
             }
             tree::node(tx, session_uid, node_id)?;
             let active_branch: String = tx.query_row(
@@ -3251,7 +3277,7 @@ impl SessionKernel {
             let env = tree::log(
                 tx,
                 s.id,
-                Some(op.0.as_str()),
+                op.map(|op| op.0.as_str()),
                 &addr,
                 None,
                 ServerEvent::DocPatch {
@@ -3270,7 +3296,6 @@ impl SessionKernel {
                 result: Some(json!({ "node_id": node_id, "label": stored })),
                 ..Ack::default()
             };
-            let tree_rev = env.seq.unwrap_or(0) + 1;
             let tree_ev = tree::log(
                 tx,
                 s.id,
@@ -3279,7 +3304,7 @@ impl SessionKernel {
                 None,
                 ServerEvent::TreeUpdated {
                     session_uid: session_uid.to_owned(),
-                    tree_rev,
+                    tree_rev: 0,
                     updated_siblings: Vec::new(),
                     turn_summary: None,
                 },
@@ -3657,11 +3682,12 @@ impl SessionKernel {
                 let now = db::now_ms();
                 tx.execute(
                     "INSERT INTO run (session_id, branch_id, owner, turn_key, epoch, tail_node_id, status, started_ms, updated_ms, lock_protocol)
-                     VALUES (?1, ?2, ?3, 'branch_summary', ?4, ?5, 'running', ?6, ?6, ?7)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7, ?7, ?8)",
                     params![
                         s.id,
                         dest_branch,
                         self.owner(),
+                        BRANCH_SUMMARY_TURN_KEY,
                         epoch,
                         final_head,
                         now,
@@ -3816,13 +3842,10 @@ impl SessionKernel {
         let identity = self.inner.model.identity(selection.as_ref());
         let memory_enabled = self.inner.registry.has_core_tool(memory::MEMORY_READ);
         let built = self.with_db(|conn| {
-            let snap = self.pin_workspace_in(conn, &abandoned_addr)?;
-            let mut tools = snap.tools();
-            driver::retain_session_tools(conn, session_id, &mut tools, &snap)?;
-            let sections = snap.sections();
-            let messages = self.project_path(conn, &abandoned_addr, session_id, abandoned_head, (&family, identity), &sections, memory_enabled)?;
+            let snap = self.prompt_snapshot_in(conn, &abandoned_addr, session_id, &[])?;
+            let messages = self.project_path(conn, &abandoned_addr, session_id, abandoned_head, (&family, identity), &snap.sections, memory_enabled)?;
             let bound = self.handoff_bounds_results(conn, &abandoned_addr, abandoned_head, selection.as_ref())?;
-            Ok((snap.rev, tools, messages, bound))
+            Ok((snap.rev, snap.tools, messages, bound))
         });
         let outcome = tokio::select! {
             biased;
@@ -3905,7 +3928,7 @@ impl SessionKernel {
                     if handoff::validate_branch_summary(&turn.text).is_ok() =>
                 {
                     let mut meta = json!({
-                        "source": "branch_summary",
+                        "source": BRANCH_SUMMARY_TURN_KEY,
                         "abandoned_head": abandoned_head,
                         "lca_node_id": lca_node_id,
                         "abandoned_turns": abandoned_turns,
@@ -4056,6 +4079,15 @@ impl SessionKernel {
 
     /// Streams events of one branch. `Cursor::After(seq)` first replays the durable log.
     pub fn subscribe(&self, addr: &SessionAddr, from: Cursor) -> Result<EventStream, KernelError> {
+        self.subscribe_with_mode(addr, from, PayloadMode::Compact)
+    }
+
+    pub fn subscribe_with_mode(
+        &self,
+        addr: &SessionAddr,
+        from: Cursor,
+        mode: PayloadMode,
+    ) -> Result<EventStream, KernelError> {
         let workspace = self.session_workspace(&addr.session)?;
         let root = workspace.canonicalize().unwrap_or(workspace);
         let mut live = self.inner.bus.sessions.subscribe(addr.session.clone(), root);
@@ -4111,6 +4143,25 @@ impl SessionKernel {
                                 }
                                 if let ServerEvent::NodeCommitted { node, .. } = &mut env.ev {
                                     kernel.clear_expired_grant(node);
+                                    if mode == PayloadMode::Full
+                                        && node.kind == NodeKind::ToolResult
+                                        && node.body_truncated
+                                    {
+                                        let id = node.id;
+                                        let session_uid = addr.session.clone();
+                                        match kernel.read_async(move |conn| tree::node_raw_body(conn, &session_uid, id)).await {
+                                            Ok(body) => (node.body, node.body_truncated) = (body, false),
+                                            Err(err) => {
+                                                env.ev = ServerEvent::Error {
+                                                    code: "node_body_unavailable".into(),
+                                                    message: format!("could not read the full tool output of node {id}: {err}"),
+                                                    pointer: None,
+                                                };
+                                                let _ = tx.send(env).await;
+                                                return;
+                                            }
+                                        }
+                                    }
                                 }
                                 if let (Some(run), ServerEvent::UsageUpdated { size, .. }) = (env.run, &mut env.ev)
                                     && let Some(windows) = kernel.cached_model_windows()

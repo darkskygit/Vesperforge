@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
@@ -18,6 +19,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::builtin::tools::CREDENTIAL_ENV;
 use crate::kernel::{
     SessionKernel,
     db::WRITE_LOCK_PROTOCOL,
@@ -38,9 +40,22 @@ pub struct InstanceOptions {
     pub explicit_models: Option<Vec<String>>,
     pub explicit_mcp_config: Option<PathBuf>,
     pub explicit_no_memory: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_fingerprint: Option<String>,
 }
 
 impl InstanceOptions {
+    pub fn api_key_fingerprint() -> Option<String> {
+        let key = std::env::var("VF_HARNESS_API_KEY").ok()?;
+        if key.is_empty() {
+            return None;
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"vf-api-key-v1:");
+        hash.update(key);
+        Some(format!("{:x}", hash.finalize()))
+    }
+
     fn mismatch(&self, active: &Self) -> Option<&'static str> {
         [
             (
@@ -71,6 +86,12 @@ impl InstanceOptions {
                 self.explicit_no_memory
                     .is_some_and(|v| Some(v) != active.explicit_no_memory),
                 "--no-memory",
+            ),
+            (
+                self.api_key_fingerprint
+                    .as_ref()
+                    .is_some_and(|v| Some(v) != active.api_key_fingerprint.as_ref()),
+                "VF_HARNESS_API_KEY",
             ),
         ]
         .into_iter()
@@ -470,22 +491,29 @@ async fn connect_socket(data_dir: &Path) -> io::Result<Option<UnixStream>> {
 
 pub async fn connect(
     data_dir: &Path,
-    explicit: InstanceOptions,
+    mut explicit: InstanceOptions,
     mode: Mode,
+    local_flag: Option<&str>,
 ) -> io::Result<Option<BufReader<UnixStream>>> {
     let Some(mut stream) = connect_socket(data_dir).await? else {
         return Ok(None);
     };
     check_peer(&stream, unsafe { libc::geteuid() })?;
+    if let Some(flag) = local_flag {
+        eprintln!("vesperforge-harness: running in-process because {flag} applies only to this process");
+        return Ok(None);
+    }
+    explicit.api_key_fingerprint = InstanceOptions::api_key_fingerprint();
     let caller_env = std::env::vars_os()
         .map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
         .collect::<Option<_>>();
-    let Some(caller_env) = caller_env else {
+    let Some(mut caller_env): Option<BTreeMap<String, String>> = caller_env else {
         eprintln!(
             "vesperforge-harness: running in-process because the caller environment is not UTF-8"
         );
         return Ok(None);
     };
+    caller_env.retain(|name, _| !CREDENTIAL_ENV.contains(&name.as_str()));
     let hello = DaemonHello {
         write_lock_protocol: WRITE_LOCK_PROTOCOL,
         explicit,
@@ -666,13 +694,22 @@ mod tests {
         assert!(stderr.is_empty());
     }
 
+    #[test]
+    fn only_an_explicit_api_key_mismatch_requires_the_local_model() {
+        let active = InstanceOptions { api_key_fingerprint: Some("active".into()), ..Default::default() };
+        let other = InstanceOptions { api_key_fingerprint: Some("other".into()), ..Default::default() };
+        assert_eq!(other.mismatch(&active), Some("VF_HARNESS_API_KEY"));
+        assert_eq!(active.mismatch(&active), None);
+        assert_eq!(InstanceOptions::default().mismatch(&active), None);
+    }
+
     #[tokio::test]
     async fn long_data_dir_without_daemon_connects_as_none() {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().join("x".repeat(121));
         fs::create_dir(&data_dir).unwrap();
         assert!(
-            connect(&data_dir, InstanceOptions::default(), Mode::Acp)
+            connect(&data_dir, InstanceOptions::default(), Mode::Acp, None)
                 .await
                 .unwrap()
                 .is_none()
@@ -704,7 +741,7 @@ mod tests {
             send(stream.get_mut(), &HandshakeAck::Accepted).await
         };
         let client = async {
-            let stream = connect(&data_dir, InstanceOptions::default(), Mode::Acp).await?;
+            let stream = connect(&data_dir, InstanceOptions::default(), Mode::Acp, None).await?;
             assert!(stream.is_some());
             Ok(())
         };

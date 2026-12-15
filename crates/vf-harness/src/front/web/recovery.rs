@@ -66,7 +66,7 @@ impl Nonces {
     }
 }
 
-const THEME: &str = include_str!("../../../assets/recovery-theme.css");
+const THEME: &str = include_str!("../../../../../web/assets/recovery-theme.css");
 
 const STYLE: &str = r#"
 body { margin: 0; background: var(--paper); color: var(--ink); font: var(--text-base)/1.5 var(--font-sans); }

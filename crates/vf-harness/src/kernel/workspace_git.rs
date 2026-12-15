@@ -30,7 +30,7 @@ const FILE_LINES: usize = 400;
 /// Bytes of line text one diff view keeps.
 const VIEW_BYTES: usize = 512 * 1024;
 /// An untracked file larger than this counts as binary in a diff view.
-const TEXT_LIMIT: u64 = 4 * 1024 * 1024;
+use vf_harness_proto::limits::MAX_WORKSPACE_TEXT_BYTES as TEXT_LIMIT;
 const RECORD: &str = "isolation.json";
 
 /// What an isolated workspace directory holds.

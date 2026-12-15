@@ -10,6 +10,8 @@ use vf_harness::front::web::{AccessToken, guard, router, router_with_web_dir};
 use vf_harness::kernel::model::{Delta, Message, Model, ModelError, ModelRequest, ModelTurn};
 use vf_harness::kernel::{KernelConfig, Secret, SessionKernel};
 
+mod support;
+
 struct Echo;
 
 impl Model for Echo {
@@ -1691,4 +1693,145 @@ async fn host_command_validation_and_replay_use_the_original_revision_and_input(
         reply["current_revision"],
         kernel.view_revision(&addr).unwrap()
     );
+}
+
+#[tokio::test]
+async fn reserved_prompt_key_is_rejected_and_snapshot_detects_a_new_plugin_entry() {
+    let data = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let plugin = workspace.path().join(".vf/plugins/entry");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        "id = \"repo.entry\"\nversion = \"1\"\nrun = [\"./worker\"]\n",
+    ).unwrap();
+    let base = serve_router(router(web_kernel(data.path(), Arc::new(Echo)))).await;
+    let client = reqwest::Client::new();
+    let addr = json_response(post_json(&client, format!("{base}/v1/sessions"), json!({
+        "cwd": workspace.path(),
+    })).await).await;
+    let failed = post_json(&client, format!("{base}/v1/commands"), json!({
+        "type": "prompt", "addr": addr, "op": "fixture-reserved",
+        "content": [{"type":"text", "text":"hello"}],
+        "turn_key": " branch_summary ",
+    })).await;
+    assert_eq!(failed.status(), 400);
+    let error: Value = serde_json::from_str(&failed.text().await.unwrap()).unwrap();
+    assert_eq!(error["code"], "invalid_input");
+    assert_eq!(error["message"], "turn_key \"branch_summary\" is reserved for branch summary runs");
+    let missing = web_snapshot(&client, &base, &addr).await;
+    assert!(missing["plugins"][0]["diagnostic"].is_object());
+    let unchanged = web_snapshot(&client, &base, &addr).await;
+    assert_eq!(unchanged["last_seq"], missing["last_seq"]);
+    let worker = plugin.join("worker");
+    let script = r#"#!/bin/sh
+IFS= read -r request || exit 1
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"points":[],"tools":[]},"tools":[]}}'
+"#;
+    support::write_executable(&worker, script, 0o755);
+    let found = web_snapshot(&client, &base, &addr).await;
+    assert_eq!(found["plugins"][0]["plugin_id"], "repo.entry");
+    assert_eq!(found["plugins"][0]["needs_trust"], true);
+    assert_eq!(found["plugins"][0]["content_hash"].as_str().unwrap().len(), 64);
+    json_response(post_json(&client, format!("{base}/v1/commands"), json!({
+        "type": "action", "addr": addr, "op": "trust-entry", "instance": "host",
+        "view_revision": found["view_revision"], "action_id": "trust_plugin",
+        "input": {"plugin_id":"repo.entry", "content_hash":found["plugins"][0]["content_hash"]},
+    })).await).await;
+    let trusted = web_snapshot(&client, &base, &addr).await;
+    assert_eq!(trusted["plugins"][0]["needs_trust"], false);
+    let hash = &trusted["plugins"][0]["content_hash"];
+    assert_eq!(hash, &found["plugins"][0]["content_hash"]);
+    support::write_executable(&worker, &format!("{script}# Change the trusted entry.\n"), 0o755);
+    let changed = web_snapshot(&client, &base, &addr).await;
+    assert_ne!(&changed["plugins"][0]["content_hash"], hash);
+    assert_eq!(changed["plugins"][0]["needs_trust"], true);
+}
+
+#[tokio::test]
+async fn web_team_post_to_lead_never_waits_for_approval_or_a_question() {
+    use vf_harness::ext::{Contribution, GuardInput, Item, ToolGuard};
+    use vf_harness::kernel::{Cursor, HostInjection};
+    use vf_harness::kernel::model::ToolCallReq;
+    use vf_harness_proto::events::{RunPhase, ServerEvent};
+    use vf_harness_proto::ext::{Origin, ToolDecision};
+    use vf_harness_proto::tree::NodeKind;
+
+    struct AskRead;
+    impl ToolGuard for AskRead {
+        fn decide(&self, input: &GuardInput<'_>) -> Result<ToolDecision, String> {
+            Ok(if input.tool == "read" { ToolDecision::AskHuman } else { ToolDecision::Allow })
+        }
+    }
+    struct Lead;
+    impl Model for Lead {
+        fn family(&self) -> &str { "fixture" }
+        fn complete<'a>(&'a self, request: ModelRequest, _: &'a (dyn Fn(Delta) + Send + Sync))
+            -> BoxFuture<'a, Result<ModelTurn, ModelError>>
+        {
+            Box::pin(async move {
+                let tool_calls = if matches!(request.messages.last(),
+                    Some(Message::User { text, .. }) if text.contains("check the guard"))
+                {
+                    [
+                        ("ask_user", json!({"question":"Continue?"})),
+                        ("read", json!({"path":"fixture.txt"})),
+                    ].into_iter().map(|(tool, args)| ToolCallReq {
+                        call_id: tool.into(), name: tool.into(), args, thought: None,
+                    }).collect()
+                } else {
+                    Vec::new()
+                };
+                Ok(ModelTurn { text: "settled".into(), tool_calls, ..ModelTurn::default() })
+            })
+        }
+    }
+    let data = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut items = builtin::core_contributions(PermissionMode::Ask);
+    items.push(Contribution {
+        origin: Origin::UserGlobal, plugin_id: "fixture.guard".into(), order: 0,
+        item: Item::Guard(Arc::new(AskRead)),
+    });
+    let kernel = SessionKernel::start(KernelConfig {
+        data_dir: data.path().to_path_buf(), model: Arc::new(Lead),
+        registry: Arc::new(Registry::new(items)), streams: None, log_poll: None,
+    }).unwrap();
+    let lead = kernel.open(workspace.path().to_path_buf(), HostInjection::default()).await.unwrap();
+    let mut events = kernel.subscribe(&lead, Cursor::Live).unwrap();
+    let base = serve_router(router(kernel.clone())).await;
+    let client = reqwest::Client::new();
+    let ack = json_response(post_json(&client, format!("{base}/v1/commands"), json!({
+        "type":"create_team", "op":"create", "workspace":workspace.path(),
+        "preset":"workspace_write", "brief":"get ready", "session_uid":lead.session,
+    })).await).await;
+    let team = ack["team"].as_i64().unwrap();
+    let mut wait_for_done = async || {
+        loop {
+            let event = events.next().await.unwrap();
+            match event.ev {
+                ServerEvent::ApprovalRequested { .. } | ServerEvent::UserQuestionRequested { .. } => {
+                    panic!("team lead parked for human input");
+                }
+                ServerEvent::RunState { phase: RunPhase::Done, .. } => break,
+                ServerEvent::RunState { phase: RunPhase::Failed | RunPhase::Parked, .. } => {
+                    panic!("team lead did not finish");
+                }
+                _ => (),
+            }
+        }
+    };
+    wait_for_done().await;
+    json_response(post_json(&client, format!("{base}/v1/commands"), json!({
+        "type":"post", "op":"ask", "team":team, "targets":["lead"], "body":"check the guard",
+    })).await).await;
+    wait_for_done().await;
+    let view = kernel.snapshot(&lead).unwrap();
+    for (id, reason) in [("ask_user", "ask_user"), ("read", "a team run cannot ask for approval")] {
+        let node = view.nodes.iter().find(|node|
+            node.kind == NodeKind::ToolResult && node.call_id.as_deref() == Some(id)
+        ).unwrap();
+        assert!(node.body.contains(reason), "{node:?}");
+        assert_eq!(node.meta.as_ref().unwrap()["is_error"], true);
+    }
 }

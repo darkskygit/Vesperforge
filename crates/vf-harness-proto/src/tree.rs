@@ -3,6 +3,8 @@ use serde_json::Value;
 
 use crate::workspace::{GitFileDiff, GitFileStatus};
 
+pub const BRANCH_SUMMARY_TURN_KEY: &str = "branch_summary";
+
 /// Session-level metadata stored for a causal conversation tree.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionMeta {

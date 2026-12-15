@@ -1,7 +1,7 @@
 //! Run-local driver selection and the shared budget for its run tree.
 
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use crate::ext::loop_driver::{CoreReactDriver, Directive, DriverInput, DriverPhase, LoopDriver};
 use crate::kernel::{KernelError, SessionKernel, lock};
@@ -10,25 +10,20 @@ const SUBTASKS: usize = 32;
 const MAX_SUBTASK_DEPTH: u8 = 4;
 
 #[derive(Clone, Copy, Default)]
-struct LoopBudget {
+pub(crate) struct LoopBudget {
     max_model_calls: Option<usize>,
     max_tool_calls: Option<usize>,
 }
 
-static PROCESS_BUDGET: OnceLock<LoopBudget> = OnceLock::new();
-
 impl SessionKernel {
-    /// Sets the binary's default limits before it starts any sessions. An unset limit is unbounded.
-    pub fn configure_process_loop_budget(
+    /// Sets the default limits of this kernel's future runs. An unset limit is unbounded.
+    pub fn with_loop_budget(
+        self,
         max_model_calls: Option<usize>,
         max_tool_calls: Option<usize>,
-    ) -> Result<(), &'static str> {
-        PROCESS_BUDGET
-            .set(LoopBudget {
-                max_model_calls,
-                max_tool_calls,
-            })
-            .map_err(|_| "run budget already configured")
+    ) -> Self {
+        *lock(&self.inner.loop_budget) = LoopBudget { max_model_calls, max_tool_calls };
+        self
     }
 }
 
@@ -57,8 +52,7 @@ pub(super) struct RunBudget {
 }
 
 impl RunBudget {
-    pub(super) fn root(model_limit: Option<NonZeroUsize>) -> Self {
-        let mut limits = PROCESS_BUDGET.get().copied().unwrap_or_default();
+    pub(super) fn root(mut limits: LoopBudget, model_limit: Option<NonZeroUsize>) -> Self {
         if let Some(limit) = model_limit {
             limits.max_model_calls = Some(limit.get());
         }

@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::sync::{
@@ -22,7 +22,7 @@ use rusqlite::params;
 use serde_json::{Value, json};
 use std::os::unix::fs::MetadataExt;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::{TcpListener, UnixStream};
+use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::process::{Child, Command};
 use vf_harness::{
     builtin::{self, guard::PermissionMode},
@@ -170,7 +170,8 @@ impl Fixture {
             "full-access",
             "--no-memory",
         ])
-        .env("SERVE_ONLY_VAR", "1");
+        .env("SERVE_ONLY_VAR", "1")
+        .env("VF_HARNESS_API_KEY", "fixture");
         cmd
     }
 
@@ -1073,4 +1074,68 @@ async fn dead_peer_recovers_on_passive_stream_and_next_request_without_false_kil
         .unwrap();
     assert!(!still_waiting);
     kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn forwarded_hello_strips_host_credentials_and_local_flags_send_no_hello() {
+    use sha2::{Digest, Sha256};
+    let fixture = Fixture::start().await;
+    let data = fixture.data.join("x".repeat(120));
+    let locks = data.join("locks");
+    std::fs::create_dir_all(&locks).unwrap();
+    let socket_root = tempfile::tempdir_in("/tmp").unwrap();
+    let socket_dir = socket_root.path().join("private");
+    std::fs::DirBuilder::new().mode(0o700).create(&socket_dir).unwrap();
+    let socket = socket_dir.join("d.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::fs::write(locks.join("daemon.sock.path"), socket.as_os_str().as_encoded_bytes()).unwrap();
+    for (mode, flags, local_flag) in [
+        ("run", vec![], None),
+        ("run", vec!["--streams", "1"], Some("--streams")),
+        ("acp", vec!["--permission-mode", "plan"], Some("--permission-mode")),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vesperforge-harness"));
+        command.arg(mode).arg("--data-dir").arg(&data)
+            .args(["--base-url", &fixture.endpoint, "--protocol", "chat", "--model", FIXTURE_MODEL])
+            .args(flags)
+            .current_dir(&fixture.workspace)
+            .env("VESPERFORGE_HOME", &fixture.home)
+            .env("OPENAI_API_KEY", "project-fixture-key")
+            .env("ANTHROPIC_API_KEY", "another-project-fixture-key")
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        if mode == "run" {
+            command.args(["--resume", "missing-fixture-session", "hello"]);
+        }
+        let credentials = [
+            ("VF_HARNESS_API_KEY", "fixture-harness-key"),
+            ("VF_HARNESS_TOKEN", "fixture-harness-token"),
+            ("VF_SERVE_API_KEY", "fixture-serve-key"),
+            ("VF_SERVE_TOKEN", "fixture-serve-token"),
+        ];
+        command.envs(credentials);
+        let child = command.spawn().unwrap();
+        let (connection, _) = listener.accept().await.unwrap();
+        let mut input = BufReader::new(connection);
+        let mut hello = String::new();
+        input.read_line(&mut hello).await.unwrap();
+        let reason = if let Some(flag) = local_flag {
+            assert!(hello.is_empty(), "local-only flags must close before the hello");
+            format!("{flag} applies only to this process")
+        } else {
+            for (_, value) in credentials {
+                assert!(!hello.contains(value));
+            }
+            let hello: Value = serde_json::from_str(&hello).unwrap();
+            let digest = format!("{:x}", Sha256::digest(b"vf-api-key-v1:fixture-harness-key"));
+            assert_eq!(hello["api_key_fingerprint"], digest);
+            assert_eq!(hello["caller_env"]["OPENAI_API_KEY"], "project-fixture-key");
+            assert_eq!(hello["caller_env"]["ANTHROPIC_API_KEY"], "another-project-fixture-key");
+            input.get_mut().write_all(b"{\"Mismatch\":{\"flag\":\"VF_HARNESS_API_KEY\"}}\n").await.unwrap();
+            "VF_HARNESS_API_KEY differs from the active serve daemon".to_owned()
+        };
+        let result = child.wait_with_output().await.unwrap();
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(stderr.lines().filter(|line| line.contains("running in-process because")).collect::<Vec<_>>(),
+            [format!("vesperforge-harness: running in-process because {reason}")]);
+    }
 }

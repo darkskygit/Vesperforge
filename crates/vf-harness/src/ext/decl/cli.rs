@@ -295,7 +295,7 @@ impl CliTemplateTool {
                 Some(vf_harness_proto::ext::PluginToolClass::Actuate) => ExecClass::Plugin,
                 _ => ExecClass::Shell,
             },
-            parameters: template.parameters(),
+            parameters: crate::ext::canonicalize_json_keys(template.parameters()),
         };
         Ok(Self {
             template,

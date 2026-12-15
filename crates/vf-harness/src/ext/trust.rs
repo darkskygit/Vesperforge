@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError, atomic::{AtomicU64, Ordering}};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -28,6 +28,14 @@ pub(crate) struct PluginContent {
 
 impl PluginContent {
     pub(crate) fn read(workspace: &Path, directory: &Path) -> Result<Self, Diagnostic> {
+        Self::read_observing(workspace, directory, &mut |_, _| {})
+    }
+
+    pub(crate) fn read_observing(
+        workspace: &Path,
+        directory: &Path,
+        observe: &mut dyn FnMut(&Path, bool),
+    ) -> Result<Self, Diagnostic> {
         let canonical = workspace
             .canonicalize()
             .map_err(|err| Diagnostic::new("", err))?;
@@ -40,9 +48,11 @@ impl PluginContent {
             directory
         };
         let directory = canonical.join(relative);
+        observe(&directory, false);
         let root =
             safe_files::directory(&canonical, relative).map_err(|err| Diagnostic::new("", err))?;
         let workspace = canonical;
+        observe(&directory.join("plugin.toml"), false);
         let manifest = safe_files::read(&root, Path::new("plugin.toml"), MANIFEST_LIMIT)
             .map_err(|err| Diagnostic::new("", err))?;
         let validated = ValidatedManifest::parse(
@@ -57,6 +67,13 @@ impl PluginContent {
             _ => None,
         }
         .map(|(pointer, path)| {
+            let mut entry_path = directory.clone();
+            for part in Path::new(path).components() {
+                if let std::path::Component::Normal(name) = part {
+                    entry_path.push(name);
+                    observe(&entry_path, false);
+                }
+            }
             let bytes = safe_files::read(&root, Path::new(path), ENTRY_LIMIT)
                 .map_err(|err| Diagnostic::new(pointer, err))?;
             hash_part(&mut hasher, path.as_bytes());
@@ -64,7 +81,7 @@ impl PluginContent {
             Ok::<_, Diagnostic>(bytes)
         })
         .transpose()?;
-        let surfaces = read_surfaces(&root, &directory)?;
+        let surfaces = read_surfaces(&root, &directory, observe)?;
         for (path, bytes) in &surfaces {
             hash_part(&mut hasher, b"surface");
             hash_part(&mut hasher, path.as_os_str().as_encoded_bytes());
@@ -96,7 +113,11 @@ pub(crate) fn surface_mime(path: &Path) -> Option<&'static str> {
     })
 }
 
-fn read_surfaces(root: &File, directory: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, Diagnostic> {
+fn read_surfaces(
+    root: &File,
+    directory: &Path,
+    observe: &mut dyn FnMut(&Path, bool),
+) -> Result<BTreeMap<PathBuf, Vec<u8>>, Diagnostic> {
     fn collect(
         root: &File,
         directory: &Path,
@@ -104,6 +125,7 @@ fn read_surfaces(root: &File, directory: &Path) -> Result<BTreeMap<PathBuf, Vec<
         assets: &mut BTreeMap<PathBuf, Vec<u8>>,
         budget: &mut u64,
         depth: usize,
+        observe: &mut dyn FnMut(&Path, bool),
     ) -> io::Result<()> {
         if depth > 16 {
             return Err(io::Error::other("surface directory is too deep"));
@@ -113,11 +135,13 @@ fn read_surfaces(root: &File, directory: &Path) -> Result<BTreeMap<PathBuf, Vec<
             let path = relative.join(entry.file_name());
             let kind = entry.file_type()?;
             if kind.is_dir() {
-                collect(root, directory, &path, assets, budget, depth + 1)?;
+                observe(&directory.join(&path), true);
+                collect(root, directory, &path, assets, budget, depth + 1, observe)?;
             } else if kind.is_file() && surface_mime(&path).is_some() {
                 if assets.len() >= 512 {
                     return Err(io::Error::other("too many surface files"));
                 }
+                observe(&directory.join(&path), false);
                 let bytes = safe_files::read(root, &path, *budget)?;
                 *budget -= bytes.len() as u64;
                 assets.insert(path, bytes);
@@ -129,6 +153,7 @@ fn read_surfaces(root: &File, directory: &Path) -> Result<BTreeMap<PathBuf, Vec<
     let relative = Path::new("surfaces");
     let mut assets = BTreeMap::new();
     let read = || -> io::Result<BTreeMap<PathBuf, Vec<u8>>> {
+        observe(&directory.join(relative), true);
         match fs::symlink_metadata(directory.join(relative)) {
             Ok(meta) if meta.is_dir() => {}
             Ok(_) => return Err(io::Error::other("expected a surface directory")),
@@ -136,7 +161,7 @@ fn read_surfaces(root: &File, directory: &Path) -> Result<BTreeMap<PathBuf, Vec<
             Err(err) => return Err(err),
         }
         let mut budget = ENTRY_LIMIT;
-        collect(root, directory, relative, &mut assets, &mut budget, 0)?;
+        collect(root, directory, relative, &mut assets, &mut budget, 0, observe)?;
         Ok(assets)
     };
     read().map_err(|err| Diagnostic::new("/surfaces", err))
@@ -160,6 +185,7 @@ struct Grant {
 pub struct TrustStore {
     path: Option<PathBuf>,
     grants: Mutex<Vec<Grant>>,
+    revision: AtomicU64,
     revoked: tokio::sync::watch::Sender<()>,
 }
 
@@ -168,6 +194,7 @@ impl Default for TrustStore {
         Self {
             path: None,
             grants: Mutex::new(Vec::new()),
+            revision: AtomicU64::new(0),
             revoked: tokio::sync::watch::channel(()).0,
         }
     }
@@ -191,6 +218,10 @@ impl TrustStore {
         };
         store.access(false, |_| Ok(()))?;
         Ok(store)
+    }
+
+    pub(crate) fn stamp(&self) -> (u64, Option<&Path>) {
+        (self.revision.load(Ordering::Acquire), self.path.as_deref())
     }
 
     pub fn is_trusted(&self, workspace: &Path, plugin_id: &str, hash: &str) -> io::Result<bool> {
@@ -276,7 +307,10 @@ impl TrustStore {
                 });
                 Ok(())
             },
-            |()| publish(),
+            |()| {
+                publish();
+                self.revision.fetch_add(1, Ordering::AcqRel);
+            },
         )
     }
 
@@ -286,6 +320,7 @@ impl TrustStore {
             grants.retain(|grant| grant.workspace != workspace || grant.plugin_id != plugin_id);
             Ok(())
         })?;
+        self.revision.fetch_add(1, Ordering::AcqRel);
         self.revoked.send_replace(());
         Ok(())
     }

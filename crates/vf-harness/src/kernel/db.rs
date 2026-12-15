@@ -134,6 +134,8 @@ CREATE TABLE IF NOT EXISTS generation (
     effort          TEXT
 ) STRICT;
 
+CREATE INDEX IF NOT EXISTS idx_generation_session ON generation(session_id);
+
 CREATE TABLE IF NOT EXISTS node (
     id              INTEGER PRIMARY KEY,
     session_id      INTEGER NOT NULL REFERENCES session(id) ON DELETE CASCADE,

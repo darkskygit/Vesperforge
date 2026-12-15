@@ -482,7 +482,7 @@ When `plugin_reload` fails at any stage and the host keeps the last known good s
 
 Static HTML and CSS served by the harness before any plugin loads. No Wasm. Every action is a plain form `POST` so the page works with scripts disabled. It links `recovery-theme.css`, which carries the same tokens, and follows the system color scheme.
 
-`recovery-theme.css` is generated from `theme-tokens.json`. It defines every color token for both schemes, `--scrim`, the radius ladder and the Ring 0 values `--ring0-surface`, `--ring0-ink`, `--ring0-accent` and `--ring0-on-accent`, which stay the same in both schemes. The two copies under `web/assets/` and `crates/vf-harness/assets/` are identical.
+`recovery-theme.css` is generated from `theme-tokens.json`. It defines every color token for both schemes, `--scrim`, the radius ladder and the Ring 0 values `--ring0-surface`, `--ring0-ink`, `--ring0-accent` and `--ring0-on-accent`, which stay the same in both schemes. The browser and the recovery page share the file under `web/assets/`.
 
 ```text
 +----------------------------------------------------------------------------------+

@@ -218,9 +218,6 @@ def stage_web():
         if not source.is_file() or not source.stat().st_size:
             raise ValueError(f"missing or empty asset: {source}")
 
-    css = Path("web/assets/recovery-theme.css").read_bytes()
-    if css != Path("crates/vf-harness/assets/recovery-theme.css").read_bytes():
-        raise ValueError("web and recovery theme CSS differ")
     json.loads(Path("web/assets/theme-tokens.json").read_bytes())
     with (generated / "vf_web_bg.wasm").open("rb") as wasm:
         if wasm.read(8) != b"\0asm\x01\0\0\0":

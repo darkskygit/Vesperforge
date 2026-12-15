@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -241,10 +241,6 @@ fn contribution(item: Item) -> Contribution {
 }
 
 fn open(dir: &Path, script: &Arc<Script>) -> SessionKernel {
-    static BUDGETS: Once = Once::new();
-    BUDGETS.call_once(|| {
-        SessionKernel::configure_process_loop_budget(Some(64), Some(256)).unwrap();
-    });
     let mut items = vec![
         contribution(Item::Driver(script.clone())),
         contribution(Item::Tool(script.clone())),
@@ -260,6 +256,7 @@ fn open(dir: &Path, script: &Arc<Script>) -> SessionKernel {
         log_poll: Some(Duration::from_millis(15)),
     })
     .unwrap()
+    .with_loop_budget(Some(64), Some(256))
 }
 
 struct Turn {

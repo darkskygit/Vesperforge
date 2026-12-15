@@ -21,7 +21,7 @@ use super::{
 };
 
 const PLAN_TTL: Duration = Duration::from_secs(600);
-const DIFF_BYTES: u64 = 2_000_000;
+use vf_harness_proto::limits::MAX_DIFF_PAYLOAD_BYTES;
 const DIFF_LINES: u64 = 20_000;
 
 type SavedImage = Image<FileRollbackImage>;
@@ -1389,7 +1389,7 @@ impl SessionKernel {
             .into_iter()
             .flatten()
         {
-            if image.bytes > DIFF_BYTES || image.lines.is_none_or(|lines| lines > DIFF_LINES) {
+            if image.bytes > MAX_DIFF_PAYLOAD_BYTES as u64 || image.lines.is_none_or(|lines| lines > DIFF_LINES) {
                 return Ok(too_large);
             }
         }

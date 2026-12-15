@@ -576,7 +576,15 @@ pub(crate) fn log(
         "INSERT INTO change_log (session_id, op_id, payload_json) VALUES (?1, ?2, ?3)",
         params![session_id, key, payload],
     )?;
-    env.seq = Some(tx.last_insert_rowid().max(0) as u64);
+    let seq = tx.last_insert_rowid();
+    env.seq = Some(seq.max(0) as u64);
+    if let ServerEvent::TreeUpdated { tree_rev: rev @ 0, .. } = &mut env.ev {
+        *rev = seq.max(0) as u64;
+        tx.execute(
+            "UPDATE change_log SET payload_json = json_set(payload_json, '$.ev.tree_rev', ?1) WHERE seq = ?1",
+            [seq],
+        )?;
+    }
     Ok(env)
 }
 
@@ -773,7 +781,7 @@ pub(crate) const MAX_LABEL_CHARS: usize = 64;
 pub(crate) const MAX_TREE_NODES: usize = 500;
 const PROMPT_PREVIEW_CHARS: usize = 120;
 const REPLY_PREVIEW_CHARS: usize = 160;
-const MAX_DIFF_BYTES: usize = 2_000_000;
+use vf_harness_proto::limits::MAX_DIFF_PAYLOAD_BYTES as MAX_DIFF_BYTES;
 
 /// Whether a node opens a new user turn (excluding mid-run steering and job wakeups).
 pub(crate) fn is_turn_start(kind: NodeKind, meta: Option<&Value>) -> bool {

@@ -30,7 +30,7 @@ pub(super) struct ServiceCallbacks(pub OnceLock<Weak<Inner>>);
 impl ServiceCallbacks {
     fn kernel(&self) -> Result<SessionKernel, RpcError> {
         let inner = self.0.get().and_then(Weak::upgrade).ok_or_else(|| rpc("kernel is closed"))?;
-        Ok(SessionKernel { inner, sandbox_grants: true, headless: false, model_windows: Default::default() })
+        Ok(SessionKernel { inner, capabilities: super::HostCapabilities::WEB, model_windows: Default::default() })
     }
 }
 

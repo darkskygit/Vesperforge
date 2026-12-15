@@ -1149,3 +1149,11 @@ mod tests {
         assert_eq!(env, back);
     }
 }
+
+/// Controls whether branch events include full committed tool output.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PayloadMode {
+    #[default]
+    Compact,
+    Full,
+}

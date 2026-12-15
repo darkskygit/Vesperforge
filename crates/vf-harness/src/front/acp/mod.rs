@@ -133,7 +133,7 @@ where
         result
     };
     let conn = Arc::new(Conn {
-        kernel: kernel.clone().without_sandbox_grants(),
+        kernel: kernel.clone().with_host_capabilities(crate::kernel::HostCapabilities::ACP),
         peer: peer.clone(),
         client: Mutex::new(ClientCaps::default()),
         sessions: Mutex::new(HashMap::new()),
@@ -617,7 +617,7 @@ impl Conn {
         }
         let events = self
             .kernel
-            .subscribe(slot.overlay.addr(), Cursor::Live)
+            .subscribe_with_mode(slot.overlay.addr(), Cursor::Live, vf_harness_proto::events::PayloadMode::Full)
             .map_err(|e| kernel_error(&e))?;
         // Coordinate with disconnect cleanup so it cannot miss a newly started run.
         let sessions = lock(&self.sessions);
@@ -657,24 +657,15 @@ impl Conn {
                 env = events.next() => env,
                 Some(_) = asks.join_next(), if !asks.is_empty() => continue,
             };
-            let Some(mut env) = env else {
-                return Err(if turn.fold.exit(None).error.is_some_and(|(code, _)| code != "closed") {
-                    turn.failure()
-                } else {
-                    rpc_error(SERVER_ERROR, "the event stream closed", None)
-                });
+            let Some(env) = env else {
+                self.kernel.cancel_run_and_wait(run).await;
+                let exit = turn.fold.exit(None);
+                let (code, message) = exit.error.unwrap_or(("closed", "the event stream closed"));
+                let data = (code != "closed").then(|| json!({ "kind": code }));
+                return Err(rpc_error(SERVER_ERROR, message, data));
             };
             if env.run != Some(run) {
                 continue;
-            }
-            if let ServerEvent::NodeCommitted {
-                session_uid, node, ..
-            } = &mut env.ev
-                && node.body_truncated
-                && let Ok(full_body) = self.kernel.node_raw_body(session_uid, node.id)
-            {
-                node.body = full_body;
-                node.body_truncated = false;
             }
             for update in turn.updates(run, env.seq, &env.ev) {
                 self.peer.notify("session/update", update).await;
