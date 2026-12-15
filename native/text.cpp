@@ -1608,7 +1608,7 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
     const auto& weights = model.weights;
     const int rows = static_cast<int>(tokens.size());
     const bool use_fast_weights = precision::detail::active
-        ? ((precision::current().effective() & precision::w_mask) != 0 || std::getenv("VESPERFORGE_FAST_HOT_WEIGHTS") != nullptr)
+        ? (precision::current().effective() & precision::w_mask) != 0
         : allow_fast_weights;
     const DecodeHotWeightsScope hot(weights, decoding && !model.dense_27b, rows, use_fast_weights);
     if (model.glm) {
@@ -2931,7 +2931,7 @@ void decode_glm_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> nex
     auto x = glm_embedding(model, {tokens.data(), width});
     glm_schedule::Decode schedule(flags, async_interval);
     const bool use_fast_weights = precision::detail::active
-        ? ((precision::current().effective() & precision::w_mask) != 0 || std::getenv("VESPERFORGE_FAST_HOT_WEIGHTS") != nullptr)
+        ? (precision::current().effective() & precision::w_mask) != 0
         : allow_fast_weights;
     const DecodeHotWeightsScope hot(model.weights, true, width, use_fast_weights);
     auto scores = glm53::batch_decode(model.weights, *model.glm, {caches.data(), width},
@@ -2988,9 +2988,7 @@ void decode_qwen27_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> 
 
     const auto* setting = std::getenv("VESPERFORGE_QWEN27_SHARED_ATTENTION");
     const bool shared_attention = !setting || std::string_view(setting) == "1";
-    const auto* wide_setting = std::getenv("VESPERFORGE_QWEN27_WIDE_QMV");
-    const bool stock_m4 = width == 4 && (precision::current().has(precision::c_qwen_wide_m4) ||
-        (wide_setting && std::string_view(wide_setting) == "1"));
+    const bool stock_m4 = width == 4 && precision::current().has(precision::c_qwen_wide_m4);
     std::array<qwen35::AttentionLane, max_lanes> attention_lanes{};
     qwen35::DecodeEvaluation pending(8, layers, width);
     for (int i = 0; i < layers; ++i) {
@@ -3607,8 +3605,7 @@ FlashVerifyOutput verify_flash_trunk_rows(
 
     const auto& w = model.weights;
     const bool use_fast_weights = !precision::detail::active ||
-        (precision::current().effective() & precision::w_mask) != 0 ||
-        std::getenv("VESPERFORGE_FAST_HOT_WEIGHTS") != nullptr;
+        (precision::current().effective() & precision::w_mask) != 0;
     // More than four rows always take the original weights (the hot overlay serves 1-4 rows).
     std::optional<DecodeHotWeightsScope> hot(std::in_place, w, true, rows, use_fast_weights);
     auto x = embedding(w, ids, {}, embedding_name, streams);
@@ -4630,8 +4627,7 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
 
     const auto& w = model.weights;
     const bool use_fast_weights = !precision::detail::active ||
-        (precision::current().effective() & precision::w_mask) != 0 ||
-        std::getenv("VESPERFORGE_FAST_HOT_WEIGHTS") != nullptr;
+        (precision::current().effective() & precision::w_mask) != 0;
     // More than four rows always take the original weights (the hot overlay serves 1-4 rows).
     std::optional<DecodeHotWeightsScope> hot(std::in_place, w, true, rows, use_fast_weights);
     auto x = embedding(w, {ids.data(), static_cast<size_t>(rows)}, {}, embedding_name, streams);
@@ -4978,7 +4974,7 @@ void decode_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
 
     const auto& w = model.weights;
     const bool use_fast_weights = precision::detail::active
-        ? ((precision::current().effective() & precision::w_mask) != 0 || std::getenv("VESPERFORGE_FAST_HOT_WEIGHTS") != nullptr)
+        ? (precision::current().effective() & precision::w_mask) != 0
         : allow_fast_weights;
     const DecodeHotWeightsScope hot(w, true, width, use_fast_weights);
     auto x = embedding(w, {tokens.data(), width}, {}, embedding_name, streams);
@@ -4989,14 +4985,8 @@ void decode_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
     const bool fuse_moe = !moe_setting || std::string_view(moe_setting) == "1";
     const auto* hoist = std::getenv("VESPERFORGE_FLASH_BATCH_HOIST");
     const bool share_attention = hoist ? std::string_view(hoist) == "1" : model.scoped_batch_defaults;
-    const auto* exact = std::getenv("VESPERFORGE_BATCH_EXACT_LANES");
-    const auto* wide = std::getenv("VESPERFORGE_FLASH_BATCH_WIDE_QMV");
-    const bool plan_wide = precision::current().has(precision::c_flash_wide_qmv);
-    const bool exact_lanes = exact ? std::string_view(exact) != "0"
-                                  : (!plan_wide && (!wide || std::string_view(wide) != "1"));
-    const auto* wide_attention = std::getenv("VESPERFORGE_FLASH_BATCH_ATTENTION_WIDE_QMV");
-    const bool exact_attention = exact_lanes &&
-        (exact || !wide_attention || std::string_view(wide_attention) != "1");
+    const bool exact_lanes = !precision::current().has(precision::c_flash_wide_qmv);
+    const bool exact_attention = exact_lanes;
     const bool hc_v2 = flash_hc_v2::enabled(model.scoped_batch_defaults);
     const bool hc_cross = hc_v2 && flash_hc_v2::cross_write_enabled(model.scoped_batch_defaults);
     HcResidual hc_residual;
@@ -9019,8 +9009,7 @@ extern "C" int vf_glm_mtp_draft_p(void* handle, uint32_t token, uint32_t* output
                                                     nullptr, 1, &session));
         std::optional<vf::mx::config::ScopedUpdate> tf32;
         vf::glm_tf32_scope(tf32);
-        const vf::DecodeHotWeightsScope hot(model.weights, true, 1,
-            std::getenv("VESPERFORGE_FAST_HOT_WEIGHTS") != nullptr);
+        const vf::DecodeHotWeightsScope hot(model.weights, true, 1, false);
         const vf::glm_schedule::Decode schedule(flags, interval);
         *output = vf::glm_mtp::draft(model.weights, *model.glm_nextn, *session.glm_mtp_state,
                                      token, vf::glm_embedding(model, {&token, 1}), schedule);
@@ -9041,8 +9030,7 @@ extern "C" int vf_glm_verify_mtp2_p(void* handle, uint32_t tok0, uint32_t draft1
                                                     nullptr, 1, &session));
         std::optional<vf::mx::config::ScopedUpdate> tf32;
         vf::glm_tf32_scope(tf32);
-        const vf::DecodeHotWeightsScope hot(model.weights, true, 2,
-            std::getenv("VESPERFORGE_FAST_HOT_WEIGHTS") != nullptr);
+        const vf::DecodeHotWeightsScope hot(model.weights, true, 2, false);
         vf::glm_schedule::Decode schedule(flags, interval);
         std::vector<uint32_t> stops = model.glm_mtp_eos;
         stops.insert(stops.end(), session.stop_ids.begin(), session.stop_ids.end());
@@ -9082,8 +9070,7 @@ extern "C" int vf_glm_verify_mtp2_batch_p(const vf::MtpLane* lanes, size_t count
                                                     nullptr, count, lanes[0].session));
         std::optional<vf::mx::config::ScopedUpdate> tf32;
         vf::glm_tf32_scope(tf32);
-        const vf::DecodeHotWeightsScope hot(model.weights, true, 2 * count,
-            std::getenv("VESPERFORGE_FAST_HOT_WEIGHTS") != nullptr);
+        const vf::DecodeHotWeightsScope hot(model.weights, true, 2 * count, false);
         vf::glm_schedule::Decode schedule(flags, interval);
         std::vector<vf::glm_mtp::BatchVerifyLane> batch_lanes;
         batch_lanes.reserve(count);

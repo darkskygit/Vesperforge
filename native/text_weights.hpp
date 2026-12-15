@@ -6,6 +6,7 @@
 #include "metal_kernel.hpp"
 #include "nax_verify_qmv.hpp"
 #include "oqh_fwht.hpp"
+#include "precision.hpp"
 #include "row_exact_qmv.hpp"
 
 #include <mlx/mlx.h>
@@ -804,12 +805,11 @@ public:
             !weights.has_fast_hot_weights) {
             return;
         }
-        const auto* exact = std::getenv("VESPERFORGE_EXACT_ONLY");
-        const auto* fast = std::getenv("VESPERFORGE_FAST_HOT_WEIGHTS");
-        if ((!exact || std::string_view(exact) != "1") &&
-            (!fast || std::string_view(fast) == "1")) {
-            decode_hot_weights = &weights;
+        if (precision::detail::active &&
+            (precision::current().effective() & precision::w_mask) == 0) {
+            return;
         }
+        decode_hot_weights = &weights;
     }
 
     ~DecodeHotWeightsScope() { decode_hot_weights = previous; }

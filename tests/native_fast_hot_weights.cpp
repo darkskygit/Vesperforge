@@ -1,8 +1,19 @@
+// Build and run (links native/mlx_ffi.cpp for vf_mlx_use_nax_tf32 checks):
+//   clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Inative -I"$MLX_ROOT/include" \
+//     -isystem "$MLX_ROOT/include/metal_cpp" tests/native_fast_hot_weights.cpp native/mlx_ffi.cpp \
+//     -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -framework Foundation -framework Metal \
+//     -framework Accelerate -o /tmp/native_fast_hot_weights && /tmp/native_fast_hot_weights
 #include "glm_batch.hpp"
 #include "weights_fixture.hpp"
 
+#include <atomic>
 #include <cassert>
+#include <cstdlib>
 #include <iostream>
+#include <thread>
+
+extern "C" bool vf_mlx_is_nax_available() noexcept;
+extern "C" bool vf_mlx_use_nax_tf32() noexcept;
 
 namespace {
 using namespace vf;
@@ -15,7 +26,6 @@ void insert_pack(Weights& weights, const std::string& prefix, const std::vector<
 
 void check_routing() {
     unsetenv("VESPERFORGE_FAST_HOT_WEIGHTS");
-    unsetenv("VESPERFORGE_EXACT_ONLY");
     Weights weights;
     weights.defaults = {128, 8};
     weights.has_fast_hot_weights = true;
@@ -50,13 +60,24 @@ void check_routing() {
             check(false, true, false);
             check(true, true, rows <= 4);
             check(true, false, false);
-            setenv("VESPERFORGE_FAST_HOT_WEIGHTS", "0", 1);
-            check(true, true, false);
+            // Under an active Plan::exact scope, VESPERFORGE_FAST_HOT_WEIGHTS=1 must never
+            // bypass exact routing even if the caller passes allow=true.
             setenv("VESPERFORGE_FAST_HOT_WEIGHTS", "1", 1);
-            setenv("VESPERFORGE_EXACT_ONLY", "1", 1);
-            check(true, true, false);
-            unsetenv("VESPERFORGE_EXACT_ONLY");
-            check(true, true, rows <= 4);
+            {
+                precision::Context exact_ctx;
+                exact_ctx.plan = precision::exact;
+                exact_ctx.phase = precision::Phase::decode;
+                const precision::Scope exact_scope(exact_ctx);
+                check(true, true, false);
+            }
+            {
+                precision::Context lossy_ctx;
+                lossy_ctx.plan = bits == 6 ? precision::w_hot_hi6
+                                           : (bits == 5 ? precision::w_hot_hi5 : precision::w_hot_hi4);
+                lossy_ctx.phase = precision::Phase::decode;
+                const precision::Scope lossy_scope(lossy_ctx);
+                check(true, true, rows <= 4);
+            }
             unsetenv("VESPERFORGE_FAST_HOT_WEIGHTS");
             assert(mx::array_equal(weights.linear(x, "hot"), exact).item<bool>());
             assert(fast_hot_weight_calls == before + (rows <= 4 ? 2 : 0));
@@ -170,16 +191,51 @@ void check_flash_routed_kernel() {
                                                  shared_down.biases, true, 128, 8);
     assert(mx::array_equal(exact, reference + mx::sigmoid(selector) * shared_out).item<bool>());
 }
+void check_tf32_scope_isolation() {
+    // Thread-local ScopedUpdate must not leak across concurrent threads and must never
+    // perturb vf_mlx_use_nax_tf32(), which reports the process baseline for snapshot dialects.
+    const char* env = std::getenv("MLX_ENABLE_TF32");
+    const bool expected_nax_tf32 = vf_mlx_is_nax_available() && (!env || std::atoi(env) != 0);
+    const int baseline = mx::config::get("MLX_ENABLE_TF32", 1);
+    const int flipped = baseline == 0 ? 1 : 0;
+    assert(vf_mlx_use_nax_tf32() == expected_nax_tf32);
+    {
+        const mx::config::ScopedUpdate local_flip(mx::config::ConfigDict{{"MLX_ENABLE_TF32", flipped}});
+        assert(mx::config::get("MLX_ENABLE_TF32", 1) == flipped);
+        assert(vf_mlx_use_nax_tf32() == expected_nax_tf32);
+    }
+    std::atomic<bool> entered{false};
+    std::atomic<bool> release{false};
+    std::thread worker([&] {
+        const mx::config::ScopedUpdate scoped(mx::config::ConfigDict{{"MLX_ENABLE_TF32", flipped}});
+        assert(mx::config::get("MLX_ENABLE_TF32", 1) == flipped);
+        assert(vf_mlx_use_nax_tf32() == expected_nax_tf32);
+        entered.store(true, std::memory_order_release);
+        while (!release.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+    });
+    while (!entered.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    assert(mx::config::get("MLX_ENABLE_TF32", 1) == baseline);
+    assert(vf_mlx_use_nax_tf32() == expected_nax_tf32);
+    release.store(true, std::memory_order_release);
+    worker.join();
+    assert(mx::config::get("MLX_ENABLE_TF32", 1) == baseline);
+    assert(vf_mlx_use_nax_tf32() == expected_nax_tf32);
+}
 }
 
 int main() {
     // Match GLM's exact FP32 policy on Apple M5 NAX (where MLX otherwise defaults float32 matmul to TF32).
-    setenv("MLX_ENABLE_TF32", "0", 0);
+    const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
     mx::set_default_device(mx::Device::cpu);
     check_routing();
     mx::set_default_device(mx::Device::gpu);
     check_routing();
     check_mla_absorption();
     check_flash_routed_kernel();
+    check_tf32_scope_isolation();
     std::cout << "fast hot weight routing passed on CPU and Metal\n";
 }

@@ -2416,6 +2416,29 @@ mod tests {
         assert_eq!(snapshot_dialect_for(true, false), NAX_FP32_DIALECT);
         assert_eq!(snapshot_dialect_for(false, false), NON_NAX_DIALECT);
         assert_eq!(snapshot_dialect_for(false, true), NON_NAX_DIALECT);
+        // Process-baseline TF32 detection matches MLX's std::atoi(MLX_ENABLE_TF32) != 0
+        // on NAX GPUs and stays stable across concurrent snapshot_dialect() probes.
+        let env_tf32 = std::env::var("MLX_ENABLE_TF32").map_or(true, |raw| {
+            let s = raw.trim_start();
+            let (sign, rest) = if let Some(r) = s.strip_prefix('-') {
+                (-1i64, r)
+            } else if let Some(r) = s.strip_prefix('+') {
+                (1i64, r)
+            } else {
+                (1i64, s)
+            };
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<i64>().map_or(0, |n| sign * n) != 0
+        });
+        let expected_tf32 = unsafe { vf_mlx_is_nax_available() } && env_tf32;
+        assert_eq!(unsafe { vf_mlx_use_nax_tf32() }, expected_tf32);
+        let expected_dialect = snapshot_dialect_for(unsafe { vf_mlx_is_nax_available() }, expected_tf32);
+        let threads: Vec<_> = (0..4)
+            .map(|_| std::thread::spawn(snapshot_dialect))
+            .collect();
+        for handle in threads {
+            assert_eq!(handle.join().unwrap(), expected_dialect);
+        }
         assert_ne!(nax.key, v1.key);
         assert_ne!(nax_fp32.key, v1.key);
         assert_ne!(non_nax.key, v1.key);

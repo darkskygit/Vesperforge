@@ -2,7 +2,6 @@
 #include "stream_sync.hpp"
 
 #include <mlx/backend/metal/device.h>
-#include <mlx/config.h>
 #include <mlx/device.h>
 #include <mlx/memory.h>
 #include <mlx/stream.h>
@@ -13,6 +12,7 @@
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <limits>
 #include <string>
@@ -117,8 +117,14 @@ extern "C" bool vf_mlx_is_nax_available() noexcept {
 
 extern "C" bool vf_mlx_use_nax_tf32() noexcept {
     try {
-        return mlx::core::metal::is_nax_available() &&
-               mlx::core::config::get("MLX_ENABLE_TF32", 1) != 0;
+        if (!mlx::core::metal::is_nax_available()) {
+            return false;
+        }
+        // Read the process baseline env with MLX's atoi semantics rather than
+        // mlx::core::config::get so thread-local ScopedUpdate overrides cannot pollute
+        // cached snapshot dialects.
+        const char* env = std::getenv("MLX_ENABLE_TF32");
+        return !env || std::atoi(env) != 0;
     } catch (...) {
         return false;
     }
