@@ -6,8 +6,9 @@
 // Preserves the exact M=1 stock reduction order of 8 E4M3 values per SIMD lane
 // per 256-element K step: FP32 8-element local dot product, multiply by the
 // group-32 E8M0 scale, accumulate across K, simd_sum, and round to BF16.
-// Loads each weight row once across W active lanes (1 <= W <= 16) with
-// vectorized 64-bit weight loads and 4-wide FP16 E4M3 unpacking.
+// Loads each weight row once across W active lanes (1 <= W <= 16) and tiles
+// 17 <= W <= 128 in 16-lane blocks with cooperative shared activation loads,
+// vectorized 64-bit weight loads, and 4-wide FP16 E4M3 unpacking.
 
 #include "metal_kernel.hpp"
 #include "text_weights.hpp"
@@ -32,11 +33,12 @@ inline bool enabled() {
     return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
-// Enable W=2..16 for all qualifying shapes because single-read weight sharing
-// avoids W-way DRAM re-reads. Leave W=1 on stock MLX fp_qmv_fast, which already
-// saturates DRAM bandwidth across the DeepSeek-V4.1 projections.
+// Enable W=2..128 for all qualifying shapes because single-read and 16-lane
+// tiled weight sharing avoids W-way DRAM re-reads. Leave W=1 on stock MLX
+// fp_qmv_fast, which already saturates DRAM bandwidth across the DeepSeek-V4.1
+// projections.
 inline bool shape_qualified(int lanes, int k, int n) {
-    return lanes >= 2 && lanes <= 16 &&
+    return lanes >= 2 && lanes <= 128 &&
            n >= 512 && k >= 1024 && (k % 256) == 0;
 }
 
@@ -56,7 +58,7 @@ inline bool supports(const Array& x, const Array& w, const Array& scales,
     const int lanes = x.shape(0);
     const int k = x.shape(1);
     const int n = w.shape(0);
-    if (lanes < 1 || lanes > 16 || n <= 0 || k <= 0 || (k % 256) != 0) {
+    if (lanes < 1 || lanes > 128 || n <= 0 || k <= 0 || (k % 256) != 0) {
         return false;
     }
     if (w.shape(1) != k / 4 || scales.shape(0) != n || scales.shape(1) != k / 32) {
@@ -255,6 +257,153 @@ inline Array launch(const Array& x, const Array& w, const Array& scales, int sg,
         {})[0];
 }
 
+inline Array launch_tiled(const Array& x, const Array& w, const Array& scales, int sg) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_mxfp8_gemv_tiled",
+        {"x", "w", "sc"},
+        {"y"},
+        R"metal(
+        const int sg = int(simdgroup_index_in_threadgroup);
+        const int lid = int(thread_index_in_simdgroup);
+        const int base_row = int(threadgroup_position_in_grid.y) * SG + sg;
+        const int tile_idx = int(threadgroup_position_in_grid.z);
+        const int first_l = tile_idx * TILE_R;
+        const int active_l = min(TILE_R, W_LANES - first_l);
+        threadgroup bfloat4 x_tg[SG][64];
+
+        const int k_u2 = K_IN / 8;
+        const int k_g = K_IN / 32;
+        const int k4 = K_IN / 4;
+        const device bfloat4* x4 = (const device bfloat4*)x + size_t(first_l) * k4 + lid * 2;
+        const int safe_row = min(base_row, N_OUT - 1);
+        const device uint2* w2 = (const device uint2*)w + size_t(safe_row) * k_u2 + lid;
+        const device uint8_t* scs = sc + size_t(safe_row) * k_g + (lid >> 2);
+
+        float res[TILE_R];
+        #pragma unroll
+        for (int l = 0; l < TILE_R; ++l) {
+            res[l] = 0.0f;
+        }
+
+        if (active_l == TILE_R) {
+            for (int k = 0; k < K_IN; k += 256) {
+                const uint2 words = w2[0];
+                const float s = decode_e8m0_f(scs[0]);
+                const float4 wa = decode_e4m3x4_f(words.x);
+                const float4 wb = decode_e4m3x4_f(words.y);
+                #pragma unroll
+                for (int lb = 0; lb < TILE_R; lb += SG) {
+                    const device bfloat4* xl = x4 + size_t(lb + sg) * k4;
+                    x_tg[sg][lid * 2] = xl[0];
+                    x_tg[sg][lid * 2 + 1] = xl[1];
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    #pragma unroll
+                    for (int dl = 0; dl < SG; ++dl) {
+                        const float4 xa = float4(x_tg[dl][lid * 2]);
+                        const float4 xb = float4(x_tg[dl][lid * 2 + 1]);
+                        float acc = 0.0f;
+                        acc += xa.x * wa.x;
+                        acc += xa.y * wa.y;
+                        acc += xa.z * wa.z;
+                        acc += xa.w * wa.w;
+                        acc += xb.x * wb.x;
+                        acc += xb.y * wb.y;
+                        acc += xb.z * wb.z;
+                        acc += xb.w * wb.w;
+                        res[lb + dl] += s * acc;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                w2 += 32;
+                scs += 8;
+                x4 += 64;
+            }
+        } else {
+            for (int k = 0; k < K_IN; k += 256) {
+                const uint2 words = w2[0];
+                const float s = decode_e8m0_f(scs[0]);
+                const float4 wa = decode_e4m3x4_f(words.x);
+                const float4 wb = decode_e4m3x4_f(words.y);
+                #pragma unroll
+                for (int lb = 0; lb < TILE_R; lb += SG) {
+                    const int load_l = lb + sg;
+                    if (load_l < active_l) {
+                        const device bfloat4* xl = x4 + size_t(load_l) * k4;
+                        x_tg[sg][lid * 2] = xl[0];
+                        x_tg[sg][lid * 2 + 1] = xl[1];
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    #pragma unroll
+                    for (int dl = 0; dl < SG; ++dl) {
+                        if (lb + dl < active_l) {
+                            const float4 xa = float4(x_tg[dl][lid * 2]);
+                            const float4 xb = float4(x_tg[dl][lid * 2 + 1]);
+                            float acc = 0.0f;
+                            acc += xa.x * wa.x;
+                            acc += xa.y * wa.y;
+                            acc += xa.z * wa.z;
+                            acc += xa.w * wa.w;
+                            acc += xb.x * wb.x;
+                            acc += xb.y * wb.y;
+                            acc += xb.z * wb.z;
+                            acc += xb.w * wb.w;
+                            res[lb + dl] += s * acc;
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                w2 += 32;
+                scs += 8;
+                x4 += 64;
+            }
+        }
+
+        const bool valid_row = base_row < N_OUT;
+        #pragma unroll
+        for (int l = 0; l < TILE_R; ++l) {
+            const float v = simd_sum(res[l]);
+            if (lid == 0 && valid_row && l < active_l) {
+                y[size_t(first_l + l) * N_OUT + base_row] = static_cast<bfloat16_t>(v);
+            }
+        }
+        )metal",
+        R"metal(
+        inline float4 decode_e4m3x4_f(uint32_t word) {
+            const uchar4 b = as_type<uchar4>(word);
+            const ushort4 v = ushort4(b & uchar4(0x7Fu));
+            const ushort4 sign_bit = ushort4(b & uchar4(0x80u)) << 8;
+            const ushort4 u = (v << 7) | (((v + ushort4(1)) >> 7) << 14) | sign_bit;
+            return float4(as_type<half4>(u) * half4(256.0h));
+        }
+        inline float decode_e8m0_f(uint8_t bits) {
+            const uint32_t out = (bits == 0)
+                ? 0x400000u
+                : (bits == 0xFFu ? 0x7FC00000u : (uint32_t(bits) << 23));
+            return as_type<float>(out);
+        }
+        )metal",
+        true);
+
+    const Array x_contig = x.flags().row_contiguous ? x : mx::contiguous(x);
+    const int lanes = x_contig.shape(0);
+    const int k = x_contig.shape(1);
+    const int n = w.shape(0);
+    constexpr int tile_r = 16;
+    const int tg_y = (n + sg - 1) / sg;
+    const int n_tiles = (lanes + tile_r - 1) / tile_r;
+    ++calls;
+    return kernel(
+        {x_contig, w, scales},
+        {{lanes, n}},
+        {mx::bfloat16},
+        {32u, static_cast<uint32_t>(tg_y * sg), static_cast<uint32_t>(n_tiles)},
+        {32u, static_cast<uint32_t>(sg), 1u},
+        {{"SG", sg}, {"TILE_R", tile_r}, {"W_LANES", lanes}, {"K_IN", k}, {"N_OUT", n}},
+        std::nullopt,
+        false,
+        {})[0];
+}
+
 inline std::optional<Array> project(const Array& x, const Array& w, const Array& scales,
                                     Quant params, QuantMode mode,
                                     bool check_shape_gate = true) {
@@ -263,6 +412,10 @@ inline std::optional<Array> project(const Array& x, const Array& w, const Array&
     }
     const int lanes = x.shape(0);
     const int n = w.shape(0);
+    if (lanes > 16) {
+        const int sg = (n >= 2048) ? 8 : 4;
+        return launch_tiled(x, w, scales, sg);
+    }
     const int sg = (lanes > 4) ? ((n >= 2048) ? 8 : 4) : 1;
     const int rps = (lanes == 4 && n >= 5120) ? 2 : 1;
     return launch(x, w, scales, sg, rps);

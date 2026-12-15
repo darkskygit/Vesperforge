@@ -10,6 +10,7 @@
 //   /tmp/native_dsv41_gemv --bench-mxfp8
 //   /tmp/native_dsv41_gemv --bench-moe
 //   /tmp/native_dsv41_gemv --bench-w16
+//   /tmp/native_dsv41_gemv --bench-w128
 //   /tmp/native_dsv41_gemv --woa8-diag
 
 #include "deepseek41.hpp"
@@ -211,7 +212,7 @@ void test_bf16_head_parity() {
     const array w(std::move(weights), {n, k}, mx::bfloat16);
     auto wt = mx::transpose(w);
 
-    for (int width : {2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 15, 16}) {
+    for (int width : {2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 15, 16, 17, 24, 31, 32, 48, 64, 96, 127, 128}) {
         auto x = make_distinct_lanes_bf16(width, k, 7100u + static_cast<uint64_t>(width));
         mx::eval(x);
 
@@ -236,30 +237,37 @@ void test_bf16_head_parity() {
         require_zero_diff(compare_bf16(ref_bf16, *out), "head_bf16_w" + std::to_string(width));
         require_zero_diff(compare_f32(ref_f32, mx::astype(*out, mx::float32)),
                           "head_f32_w" + std::to_string(width));
+        if (width >= 32) {
+            mx::clear_cache();
+        }
     }
 
-    // Verify non-divisible-by-4 tail N and non-contiguous sliced input.
+    // Verify non-divisible-by-4 tail N and non-contiguous sliced input across single and tiled paths.
     {
         const int tail_n = 1027;
         const int tail_k = 1280;
         auto w_tail = make_rand_bf16({tail_n, tail_k}, 7201);
-        auto x_pad = make_distinct_lanes_bf16(3, tail_k + 16, 7202);
-        auto x_slice = mx::slice(x_pad, {0, 4}, {3, tail_k + 4});
-        mx::eval(w_tail, x_pad);
-        std::vector<array> refs;
+        mx::eval(w_tail);
         auto wt_tail = mx::transpose(w_tail);
-        for (int l = 0; l < 3; ++l) {
-            refs.push_back(mx::matmul(mx::slice(x_slice, {l, 0}, {l + 1, tail_k}), wt_tail));
+        for (int width : {3, 17, 31}) {
+            auto x_pad = make_distinct_lanes_bf16(width, tail_k + 16, 7202u + static_cast<uint64_t>(width));
+            auto x_slice = mx::slice(x_pad, {0, 4}, {width, tail_k + 4});
+            mx::eval(x_pad);
+            std::vector<array> refs;
+            refs.reserve(static_cast<size_t>(width));
+            for (int l = 0; l < width; ++l) {
+                refs.push_back(mx::matmul(mx::slice(x_slice, {l, 0}, {l + 1, tail_k}), wt_tail));
+            }
+            auto ref = mx::concatenate(std::move(refs), 0);
+            auto out = vf::dsv41::bf16_gemv::project(x_slice, w_tail);
+            if (!out) {
+                throw std::runtime_error("bf16_gemv::project declined tail shape");
+            }
+            require_zero_diff(compare_bf16(ref, *out), "bf16_tail_sliced_w" + std::to_string(width));
         }
-        auto ref = mx::concatenate(std::move(refs), 0);
-        auto out = vf::dsv41::bf16_gemv::project(x_slice, w_tail);
-        if (!out) {
-            throw std::runtime_error("bf16_gemv::project declined tail shape");
-        }
-        require_zero_diff(compare_bf16(ref, *out), "bf16_tail_sliced_w3");
     }
 
-    // Verify env toggle VESPERFORGE_DSV41_BF16_GEMV=0 falls back cleanly.
+    // Verify env toggle VESPERFORGE_DSV41_BF16_GEMV=0 and out-of-range guards fall back cleanly.
     {
         auto x = make_distinct_lanes_bf16(2, 1024, 7301);
         auto w_small = make_rand_bf16({1024, 1024}, 7302);
@@ -270,19 +278,23 @@ void test_bf16_head_parity() {
         if (bypassed.has_value()) {
             throw std::runtime_error("VESPERFORGE_DSV41_BF16_GEMV=0 did not disable kernel");
         }
-        // W=1 and small N < 1024 must decline.
+        // W=1, W=129, and small N < 1024 must decline.
         auto x1 = make_distinct_lanes_bf16(1, 1024, 7303);
+        auto x129 = make_distinct_lanes_bf16(129, 1024, 7305);
         auto w_tiny = make_rand_bf16({64, 1024}, 7304);
-        mx::eval(x1, w_tiny);
+        mx::eval(x1, x129, w_tiny);
         if (vf::dsv41::bf16_gemv::project(x1, w_small).has_value()) {
             throw std::runtime_error("W=1 must fall back to stock");
+        }
+        if (vf::dsv41::bf16_gemv::project(x129, w_small).has_value()) {
+            throw std::runtime_error("W=129 must fall back to stock");
         }
         if (vf::dsv41::bf16_gemv::project(x, w_tiny).has_value()) {
             throw std::runtime_error("N < 1024 must fall back to stock");
         }
     }
     mx::clear_cache();
-    std::printf("PASS [bf16_head_parity]: W=2..16 x 129280 logits 0-ULP + tail + env toggle\n");
+    std::printf("PASS [bf16_head_parity]: W=2..128 x 129280 logits 0-ULP + tail + env toggle\n");
 }
 
 void test_bf16_woa_grouped_parity() {
@@ -294,7 +306,7 @@ void test_bf16_woa_grouped_parity() {
     auto w_3d_t = mx::transpose(w_3d, {0, 2, 1});
     mx::eval(w_2d);
 
-    for (int width : {2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 15, 16}) {
+    for (int width : {2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 15, 16, 17, 24, 31, 32, 48, 64, 96, 127, 128}) {
         auto x_flat = make_distinct_lanes_bf16(width, groups * k, 7500u + static_cast<uint64_t>(width));
         auto o = mx::reshape(x_flat, {width, groups, k});
         mx::eval(o);
@@ -315,6 +327,18 @@ void test_bf16_woa_grouped_parity() {
             throw std::runtime_error("project_grouped_wgn declined grouped wo_a shape");
         }
         require_zero_diff(compare_bf16(ref, *out), "wo_a_grouped_w" + std::to_string(width));
+        if (width >= 32) {
+            mx::clear_cache();
+        }
+    }
+
+    // Verify W=129 declines grouped BF16 GEMV cleanly.
+    {
+        auto o129 = make_rand_bf16({129, groups, k}, 7599u);
+        mx::eval(o129);
+        if (vf::dsv41::bf16_gemv::project_grouped_wgn(o129, w_2d).has_value()) {
+            throw std::runtime_error("project_grouped_wgn accepted W=129");
+        }
     }
 
     // Verify decode_linear routes BF16 head via bf16_gemv when exact_lanes=true.
@@ -323,7 +347,7 @@ void test_bf16_woa_grouped_parity() {
         auto w_head = make_rand_bf16({1024, 1024}, 7601);
         mx::eval(w_head);
         weights.tensors.emplace("head.weight", w_head);
-        for (int width : {4, 16}) {
+        for (int width : {4, 16, 17, 32, 128}) {
             auto x = make_distinct_lanes_bf16(width, 1024, 7602u + static_cast<uint64_t>(width));
             mx::eval(x);
 
@@ -338,7 +362,7 @@ void test_bf16_woa_grouped_parity() {
     }
 
     mx::clear_cache();
-    std::printf("PASS [bf16_woa_grouped_parity]: W=2..16 x 8x[1024,4096] 0-ULP + decode_linear\n");
+    std::printf("PASS [bf16_woa_grouped_parity]: W=2..128 x 8x[1024,4096] 0-ULP + decode_linear\n");
 }
 
 // Exhaustively verify all 256 E4M3 codes (including +/-0, subnormals, max, NaN)
@@ -374,7 +398,7 @@ void test_mxfp8_special_codes_parity() {
     auto sc = mx::contiguous(array(sc_bytes.data(), {n, k / 32}, mx::uint8));
     mx::eval(w, sc);
 
-    for (int width : {1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 15, 16}) {
+    for (int width : {1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 15, 16, 17, 24, 31, 32, 48, 64, 96, 127, 128}) {
         auto x = make_distinct_lanes_bf16(width, k, 7700u + static_cast<uint64_t>(width));
         mx::eval(x);
         auto ref = mx::squeeze(mx::quantized_matmul(
@@ -401,7 +425,7 @@ void test_mxfp8_special_codes_parity() {
         }
     }
     mx::clear_cache();
-    std::printf("PASS [mxfp8_special_codes_parity]: all 256 E4M3 x 256 E8M0 codes W=1..16 0-ULP\n");
+    std::printf("PASS [mxfp8_special_codes_parity]: all 256 E4M3 x 256 E8M0 codes W=1..128 0-ULP\n");
 }
 
 void test_mxfp8_shapes_parity() {
@@ -425,7 +449,7 @@ void test_mxfp8_shapes_parity() {
         auto w = mx::contiguous(q[0]);
         auto sc = mx::contiguous(q[1]);
         mx::eval(w, sc);
-        for (int width : {1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 15, 16}) {
+        for (int width : {1, 4, 6, 8, 12, 16, 17, 24, 31, 32, 48, 64, 96, 127, 128}) {
             auto x = make_distinct_lanes_bf16(width, s.k, 7850u + static_cast<uint64_t>(width));
             mx::eval(x);
             std::vector<array> ref_lanes;
@@ -442,6 +466,9 @@ void test_mxfp8_shapes_parity() {
             }
             require_zero_diff(compare_bf16(ref, *out),
                               std::string("mxfp8_") + s.name + "_w" + std::to_string(width));
+            if (width >= 64) {
+                mx::clear_cache();
+            }
         }
         mx::clear_cache();
     }
@@ -483,16 +510,18 @@ void test_mxfp8_shapes_parity() {
         }
         require_zero_diff(compare_bf16(ref, got_off), "mxfp8_env_off_fallback");
 
-        // Verify non-divisible tail N on both SG=4 (N=519) and SG=8 (N=2049) for W=7 and W=16.
+        // Verify non-divisible tail N on both SG=4 (N=519) and SG=8 (N=2049) across single and tiled widths.
         for (int n_tail : {519, 2049}) {
             auto qt = mx::quantize(make_rand_bf16({n_tail, tail_k}, 7910u + static_cast<uint64_t>(n_tail)),
                                    32, 8, "mxfp8");
             auto wt = mx::contiguous(qt[0]);
             auto sct = mx::contiguous(qt[1]);
             mx::eval(wt, sct);
-            for (int width : {7, 16}) {
-                auto xt = make_distinct_lanes_bf16(width, tail_k, 7920u + static_cast<uint64_t>(n_tail + width));
-                mx::eval(xt);
+            for (int width : {7, 16, 17, 31, 32, 127, 128}) {
+                auto x_pad_t = make_distinct_lanes_bf16(width, tail_k + 16,
+                                                        7920u + static_cast<uint64_t>(n_tail + width));
+                auto xt = mx::slice(x_pad_t, {0, 8}, {width, tail_k + 8});
+                mx::eval(x_pad_t);
                 auto ref_t = mx::squeeze(mx::quantized_matmul(
                     mx::expand_dims(xt, 1), mx::expand_dims(wt, 0), mx::expand_dims(sct, 0),
                     std::nullopt, true, 32, 8, "mxfp8"), 1);
@@ -505,15 +534,19 @@ void test_mxfp8_shapes_parity() {
             }
         }
 
-        // W=1 stays on stock MLX.
+        // W=1 and W=129 stay on stock MLX.
         auto x1 = make_distinct_lanes_bf16(1, tail_k, 7903);
-        mx::eval(x1);
+        auto x129 = make_distinct_lanes_bf16(129, tail_k, 7904);
+        mx::eval(x1, x129);
         if (vf::dsv41::mxfp8_gemv::project(x1, w, sc, vf::Quant{32, 8}, vf::QuantMode::mxfp8).has_value()) {
             throw std::runtime_error("W=1 MXFP8 must stay on stock MLX");
         }
+        if (vf::dsv41::mxfp8_gemv::project(x129, w, sc, vf::Quant{32, 8}, vf::QuantMode::mxfp8).has_value()) {
+            throw std::runtime_error("W=129 MXFP8 must stay on stock MLX");
+        }
     }
     mx::clear_cache();
-    std::printf("PASS [mxfp8_shapes_parity]: all 7 DeepSeek shapes W=1..16 0-ULP + tail + env toggle\n");
+    std::printf("PASS [mxfp8_shapes_parity]: all 7 DeepSeek shapes W=1..128 0-ULP + tail + env toggle\n");
 }
 
 // Exhaustively verify all non-NaN E4M3 codes x 8 E8M0 exponents including e=0
@@ -560,7 +593,7 @@ void test_woa8_special_codes_parity() {
         mx::dequantize(w_u32, sc_u8, std::nullopt, 32, 8, "mxfp8", std::nullopt, mx::bfloat16));
     mx::eval(w_u32, sc_u8, w_bf16);
 
-    for (int width : {1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 15, 16}) {
+    for (int width : {1, 4, 6, 8, 12, 16, 17, 24, 31, 32, 48, 64, 96, 127, 128}) {
         auto x = mx::reshape(make_distinct_lanes_bf16(width, groups * k, 5100u + static_cast<uint64_t>(width)),
                              {width, groups, k});
         mx::eval(x);
@@ -577,7 +610,7 @@ void test_woa8_special_codes_parity() {
     }
 
     mx::clear_cache();
-    std::printf("PASS [woa8_special_codes_parity]: all 254 non-NaN E4M3 x 8 E8M0 + subnormals + cancellation W=1..16 0-ULP\n");
+    std::printf("PASS [woa8_special_codes_parity]: all 254 non-NaN E4M3 x 8 E8M0 + subnormals + cancellation W=1..128 0-ULP\n");
 }
 
 // Full M-range, transposed-stride, exact_lanes=true/false, probe rejection,
@@ -613,8 +646,8 @@ void test_woa8_dispatch_full_range_parity() {
             throw std::runtime_error("woa8_probe_policy accepted non-exact BF16 weights");
         }
 
-        // Verify exact_lanes=true for M in {1..17}, including non-contiguous transposed stride.
-        for (int m : {1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 15, 16, 17}) {
+        // Verify exact_lanes=true for M in {1..129}, including non-contiguous transposed stride.
+        for (int m : {1, 4, 6, 8, 12, 16, 17, 24, 31, 32, 48, 64, 96, 127, 128, 129}) {
             auto x_gmk = make_rand_bf16({groups, m, k}, 9600u + static_cast<uint64_t>(m));
             // Non-contiguous transposed [M, G, K] view exercising real transpose strides.
             auto x_trans = mx::transpose(x_gmk, {1, 0, 2});
@@ -623,13 +656,16 @@ void test_woa8_dispatch_full_range_parity() {
             vf::dsv41::Woa8Route route = vf::dsv41::Woa8Route::dequant_bf16_fallback;
             auto ref = vf::dsv41::woa8_stock_bf16_reference(x_trans, w_bf16, groups, n, k, true);
             auto got = vf::dsv41::woa8_dispatch(x_trans, w_u32, sc_u8, groups, n, k, true, policy, &route);
-            if (m <= 16 && route != vf::dsv41::Woa8Route::gemv_q8_to_bf16) {
-                throw std::runtime_error("exact_lanes W<=16 did not route to gemv_q8_to_bf16");
+            if (m <= 128 && route != vf::dsv41::Woa8Route::gemv_q8_to_bf16) {
+                throw std::runtime_error("exact_lanes W<=128 did not route to gemv_q8_to_bf16");
             }
-            if (m == 17 && route != vf::dsv41::Woa8Route::dequant_bf16_fallback) {
-                throw std::runtime_error("exact_lanes M=17 did not route to dequant_bf16_fallback");
+            if (m == 129 && route != vf::dsv41::Woa8Route::dequant_bf16_fallback) {
+                throw std::runtime_error("exact_lanes M=129 did not route to dequant_bf16_fallback");
             }
             require_zero_diff(compare_bf16(ref, got), "woa8_exact_transposed_m" + std::to_string(m));
+            if (m >= 32) {
+                mx::clear_cache();
+            }
         }
 
         // Verify exact_lanes=false across M in {1, 2, 3, 4, 5, 16, 31, 32, 33, 63, 64, 65, 256, 1024, 2047, 2048, 2049}.
@@ -689,14 +725,15 @@ void test_woa8_dispatch_full_range_parity() {
                 }
                 if (cycle == 0) {
                     for (auto [m, exact] : std::vector<std::pair<int, bool>>{
-                             {1, false}, {2, true}, {4, true}, {4, false}, {8, true}, {16, true}, {32, false}, {65, false}}) {
+                             {1, false}, {2, true}, {4, true}, {4, false}, {8, true}, {16, true},
+                             {17, true}, {32, true}, {64, true}, {128, true}, {32, false}, {65, false}}) {
                         auto o_all = make_distinct_lanes_bf16(m, groups * k, 9810u + static_cast<uint64_t>(m));
                         mx::eval(o_all);
                         const uint64_t before = vf::dsv41::bf16_gemv::woa8_calls;
                         auto ref_out = vf::dsv41::attention_output_proj_cohort(o_all, w_stock, "attn", cfg, exact);
                         auto got_out = vf::dsv41::attention_output_proj_cohort(
                             o_all, w_woa8, "attn", cfg, exact, model.woa8_policy(0));
-                        if ((exact && m <= 16) && vf::dsv41::bf16_gemv::woa8_calls != before + 1) {
+                        if ((exact && m <= 128) && vf::dsv41::bf16_gemv::woa8_calls != before + 1) {
                             throw std::runtime_error("adopted model policy did not dispatch woa8 gemv");
                         }
                         require_zero_diff(
@@ -1344,6 +1381,149 @@ void run_bench_w16() {
     }
 }
 
+void run_bench_w128() {
+    std::printf("\n=== Cold-DRAM M=4,16,32,64,128 benchmark (old fallback vs tiled shared-weight kernel) ===\n");
+    // 1. WOA8 grouped 8 x [1024, 4096] (34.6 MB packed+scales per layer, ring=12 -> 415 MB cold DRAM)
+    {
+        constexpr int g = 8;
+        constexpr int n = 1024;
+        constexpr int k = 4096;
+        constexpr int ring = 12;
+        std::vector<array> ws, scs;
+        ws.reserve(ring);
+        scs.reserve(ring);
+        for (int r = 0; r < ring; ++r) {
+            auto raw = make_rand_bf16({g * n, k}, 99600u + static_cast<uint64_t>(r));
+            auto q = mx::quantize(raw, 32, 8, "mxfp8");
+            auto w = mx::contiguous(q[0]);
+            auto sc = mx::contiguous(q[1]);
+            mx::eval(w, sc);
+            ws.push_back(std::move(w));
+            scs.push_back(std::move(sc));
+        }
+        const double gb = static_cast<double>(ws[0].nbytes() + scs[0].nbytes()) / 1e9;
+        for (int m : {4, 16, 32, 64, 128}) {
+            auto x = mx::reshape(make_distinct_lanes_bf16(m, g * k, 99650u + static_cast<uint64_t>(m)),
+                                 {m, g, k});
+            mx::eval(x);
+            const double us_gemv = bench_gpu_us([&](int i) {
+                const int idx = i % ring;
+                return *vf::dsv41::bf16_gemv::project_grouped_woa8_wgn(x, ws[idx], scs[idx]);
+            }, ring, 1, 7);
+            if (m <= 16) {
+                std::printf("woa8   [M=%3d, 8x4096->1024, %5.1fMB]: current=%8.1f us (%5.1f us/row, %5.1f GB/s)\n",
+                            m, gb * 1e3, us_gemv, us_gemv / m, gb / (us_gemv * 1e-6));
+            } else {
+                const double us_tier3 = bench_gpu_us([&](int i) {
+                    const int idx = i % ring;
+                    auto w_bf16 = mx::dequantize(ws[idx], scs[idx], std::nullopt, 32, 8, "mxfp8",
+                                                 std::nullopt, mx::bfloat16);
+                    auto woa = mx::reshape(w_bf16, {g, n, k});
+                    auto woa_t = mx::transpose(woa, {0, 2, 1});
+                    auto o_g = mx::transpose(x, {1, 0, 2});
+                    auto o_proj = mx::squeeze(mx::matmul(mx::expand_dims(o_g, 2), mx::expand_dims(woa_t, 1)), 2);
+                    return mx::reshape(mx::transpose(o_proj, {1, 0, 2}), {m, g * n});
+                }, ring, 1, 5);
+                std::printf("woa8   [M=%3d, 8x4096->1024, %5.1fMB]: before=%8.1f us (%5.1f us/row) | "
+                            "after=%8.1f us (%5.1f us/row, %5.1f GB/s) | speedup=%.2fx\n",
+                            m, gb * 1e3,
+                            us_tier3, us_tier3 / m,
+                            us_gemv, us_gemv / m, gb / (us_gemv * 1e-6),
+                            us_tier3 / us_gemv);
+            }
+            std::fflush(stdout);
+        }
+        ws.clear();
+        scs.clear();
+        mx::clear_cache();
+    }
+    // 2. MXFP8 wo_b and wq_b
+    {
+        struct ShapeSpec { const char* name; int k; int n; int ring; };
+        const std::vector<ShapeSpec> shapes = {
+            {"wo_b", 8192, 5120, 8},
+            {"wq_b", 1280, 32768, 8},
+        };
+        for (const auto& s : shapes) {
+            std::vector<array> ws, scs;
+            ws.reserve(static_cast<size_t>(s.ring));
+            scs.reserve(static_cast<size_t>(s.ring));
+            for (int r = 0; r < s.ring; ++r) {
+                auto raw = make_rand_bf16({s.n, s.k}, 99700u + static_cast<uint64_t>(s.n) * 7u + static_cast<uint64_t>(r));
+                auto q = mx::quantize(raw, 32, 8, "mxfp8");
+                auto w = mx::contiguous(q[0]);
+                auto sc = mx::contiguous(q[1]);
+                mx::eval(w, sc);
+                ws.push_back(std::move(w));
+                scs.push_back(std::move(sc));
+            }
+            const double gb = static_cast<double>(ws[0].nbytes() + scs[0].nbytes()) / 1e9;
+            for (int m : {4, 16, 32, 64, 128}) {
+                auto x = make_distinct_lanes_bf16(m, s.k, 99750u + static_cast<uint64_t>(m));
+                mx::eval(x);
+                const double us_ours = bench_gpu_us([&](int i) {
+                    const int idx = i % s.ring;
+                    return *vf::dsv41::mxfp8_gemv::project(x, ws[idx], scs[idx], vf::Quant{32, 8}, vf::QuantMode::mxfp8);
+                }, s.ring, 1, 7);
+                if (m <= 16) {
+                    std::printf("mxfp8  %-10s [M=%3d, %4dx%5d, %4.1fMB]: current=%8.1f us (%5.1f us/row, %5.1f GB/s)\n",
+                                s.name, m, s.k, s.n, gb * 1e3, us_ours, us_ours / m, gb / (us_ours * 1e-6));
+                } else {
+                    const double us_ex = bench_gpu_us([&](int i) {
+                        const int idx = i % s.ring;
+                        return mx::squeeze(mx::quantized_matmul(
+                            mx::expand_dims(x, 1), mx::expand_dims(ws[idx], 0), mx::expand_dims(scs[idx], 0),
+                            std::nullopt, true, 32, 8, "mxfp8"), 1);
+                    }, s.ring, 1, 5);
+                    std::printf("mxfp8  %-10s [M=%3d, %4dx%5d, %4.1fMB]: before=%8.1f us (%5.1f us/row) | "
+                                "after=%8.1f us (%5.1f us/row, %5.1f GB/s) | speedup=%.2fx\n",
+                                s.name, m, s.k, s.n, gb * 1e3,
+                                us_ex, us_ex / m,
+                                us_ours, us_ours / m, gb / (us_ours * 1e-6),
+                                us_ex / us_ours);
+                }
+                std::fflush(stdout);
+            }
+            ws.clear();
+            scs.clear();
+            mx::clear_cache();
+        }
+    }
+    // 3. BF16 head (5120 -> 129280, 1324 MB cold DRAM)
+    {
+        constexpr int k = 5120;
+        constexpr int n = 129280;
+        auto w = make_rand_bf16({n, k}, 99801);
+        auto wt = mx::transpose(w);
+        auto wt_exp = mx::expand_dims(wt, 0);
+        mx::eval(w);
+        const double gb = static_cast<double>(n) * k * 2.0 / 1e9;
+        for (int m : {4, 16, 32, 64, 128}) {
+            auto x = make_distinct_lanes_bf16(m, k, 99850u + static_cast<uint64_t>(m));
+            mx::eval(x);
+            const double us_ours = bench_gpu_us([&](int) {
+                return *vf::dsv41::bf16_gemv::project(x, w);
+            }, 1, 1, 7);
+            if (m <= 16) {
+                std::printf("bf16   head       [M=%3d, 5120->129280, %6.1fMB]: current=%8.1f us (%5.1f us/row, %5.1f GB/s)\n",
+                            m, gb * 1e3, us_ours, us_ours / m, gb / (us_ours * 1e-6));
+            } else {
+                const double us_ex = bench_gpu_us([&](int) {
+                    return mx::squeeze(mx::matmul(mx::expand_dims(x, 1), wt_exp), 1);
+                }, 1, 1, 3);
+                std::printf("bf16   head       [M=%3d, 5120->129280, %6.1fMB]: before=%8.1f us (%5.1f us/row) | "
+                            "after=%8.1f us (%5.1f us/row, %5.1f GB/s) | speedup=%.2fx\n",
+                            m, gb * 1e3,
+                            us_ex, us_ex / m,
+                            us_ours, us_ours / m, gb / (us_ours * 1e-6),
+                            us_ex / us_ours);
+            }
+            std::fflush(stdout);
+        }
+        mx::clear_cache();
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1354,6 +1534,7 @@ int main(int argc, char** argv) {
         bool bench_mxfp8 = false;
         bool bench_moe = false;
         bool bench_w16 = false;
+        bool bench_w128 = false;
         bool woa8_diag = false;
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg(argv[i]);
@@ -1365,6 +1546,8 @@ int main(int argc, char** argv) {
                 bench_moe = true;
             } else if (arg == "--bench-w16") {
                 bench_w16 = true;
+            } else if (arg == "--bench-w128") {
+                bench_w128 = true;
             } else if (arg == "--woa8-diag") {
                 woa8_diag = true;
             } else {
@@ -1389,6 +1572,9 @@ int main(int argc, char** argv) {
         }
         if (bench_w16) {
             run_bench_w16();
+        }
+        if (bench_w128) {
+            run_bench_w128();
         }
         if (woa8_diag) {
             run_woa8_diag();
