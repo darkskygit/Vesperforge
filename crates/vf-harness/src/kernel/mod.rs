@@ -4205,9 +4205,7 @@ impl SessionKernel {
             )?);
         }
         if status != "done" {
-            envs.extend(driver::subtask::close_approvals(
-                tx, s.id, addr, run_id, epoch,
-            )?);
+            envs.extend(driver::subtask::close_approvals(tx, s.id, addr, run_id)?);
         }
         tx.execute(
             "UPDATE exec SET state = 'unknown' WHERE run_id = ?1 AND state = 'intent'",

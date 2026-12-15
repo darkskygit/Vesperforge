@@ -252,8 +252,8 @@ impl SessionKernel {
 
     /// Stops the runs of `team` that a person picked from a snapshot. Every target must be a
     /// member of the team, or nothing stops. A target stops only while its run still works under
-    /// the same id and epoch in this process. A newer turn, an ended run or a run of another
-    /// process is skipped with its reason. An accepted stop is a `stopping` team event, and later
+    /// the same ID in this process, with a positive snapshot epoch at most the current epoch.
+    /// A skipped target reports its reason. An accepted stop logs a `stopping` team event. Later
     /// posts still wake the member.
     pub(in crate::kernel) fn stop_members(
         &self,
@@ -299,7 +299,7 @@ impl SessionKernel {
                     _ if stops.contains(&target.run) => Some("the run is named twice"),
                     None => Some("the run ended"),
                     Some((id, _, _)) if id != target.run => Some("a newer turn runs"),
-                    Some((_, epoch, _)) if epoch != target.epoch => Some("the epoch differs"),
+                    Some((_, epoch, _)) if target.epoch <= 0 || epoch < target.epoch => Some("the epoch differs"),
                     Some((_, _, owner)) if owner != self.inner.owner => {
                         Some("another process drives the run")
                     }

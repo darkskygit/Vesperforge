@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -37,6 +38,34 @@ impl Model for Gated {
         Box::pin(async move {
             self.0.acquire().await.unwrap().forget();
             Ok(text("done"))
+        })
+    }
+}
+
+struct ParseThenHold {
+    release: Semaphore,
+    attempted: AtomicBool,
+}
+
+impl Model for ParseThenHold {
+    fn family(&self) -> &str {
+        "parse-then-hold"
+    }
+
+    fn complete<'a>(
+        &'a self,
+        _: ModelRequest,
+        _: &'a (dyn Fn(Delta) + Send + Sync),
+    ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
+        Box::pin(async move {
+            if self.attempted.swap(true, Ordering::Relaxed) {
+                return std::future::pending().await;
+            }
+            self.release.acquire().await.unwrap().forget();
+            Err(ModelError {
+                kind: "output_parse_error".into(),
+                message: "incomplete tool call".into(),
+            })
         })
     }
 }
@@ -163,6 +192,52 @@ fn stop(team: i64, session: &str, (run, epoch): (i64, i64)) -> KernelCommand {
             epoch,
         }],
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_snapshot_accepts_an_older_epoch_of_the_same_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(ParseThenHold {
+        release: Semaphore::new(0),
+        attempted: AtomicBool::new(false),
+    });
+    let (kernel, workspace) = kernel(dir.path(), model.clone());
+    let first = create(&kernel, "start", &workspace, "plan the release").await;
+    let (team, lead) = team_of(&first);
+    let old = run_of(&snapshot(&kernel, team), &lead).unwrap();
+    let mut events = kernel
+        .subscribe(&main_branch(&lead), Cursor::After(0))
+        .unwrap();
+    model.release.add_permits(1);
+    loop {
+        if let ServerEvent::RunState {
+            run_id,
+            epoch,
+            phase: RunPhase::Running,
+            ..
+        } = next(&mut events).await
+            && run_id == old.0
+            && epoch > old.1 as u64
+        {
+            break;
+        }
+    }
+    let bumped = run_of(&snapshot(&kernel, team), &lead).unwrap();
+    assert_eq!(bumped, (old.0, old.1 + 1));
+    for invalid in [0, bumped.1 + 1] {
+        let skipped = kernel
+            .dispatch(stop(team, &lead, (old.0, invalid)))
+            .await
+            .unwrap();
+        let target = &skipped.result.unwrap()["targets"][0];
+        assert_eq!(target["status"], "skipped");
+        assert_eq!(target["reason"], "the epoch differs");
+    }
+    let stopped = kernel.dispatch(stop(team, &lead, old)).await.unwrap();
+    assert_eq!(stopped.status.as_deref(), Some("stopping"));
+    assert_eq!(stopped.result.unwrap()["targets"][0]["status"], "stopping");
+    assert_eq!(ended(&mut events, old.0).await, RunPhase::Aborted);
+    assert_eq!(run_of(&snapshot(&kernel, team), &lead), None);
 }
 
 #[cfg(unix)]

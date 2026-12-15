@@ -17,13 +17,14 @@ use crate::kernel::{
 };
 
 // The immutable config at a parked tail is the join point. Later prompts on the
-// same branch have a different epoch and never become children of the old run.
+// same branch have a different run ID and never become children of the old run.
 const LINKS: &str = "WITH RECURSIVE links(parent,child) AS (
     SELECT p.id, c.id FROM run p JOIN node n ON n.id = p.tail_node_id
     JOIN run c ON c.session_id = p.session_id AND c.owner = p.owner
       AND c.branch_id = json_extract(n.meta_json, '$.subtask_branch')
     WHERE p.session_id = ?1 AND p.status = 'parked' AND n.kind = 'config'
-      AND c.epoch = 1 AND c.id > p.id AND c.status IN ('running', 'parked', 'fenced')
+      AND c.id = (SELECT MIN(id) FROM run WHERE session_id = c.session_id AND branch_id = c.branch_id)
+      AND c.id > p.id AND c.status IN ('running', 'parked', 'fenced')
 )";
 
 pub(in crate::kernel) fn in_subtask(
@@ -123,7 +124,7 @@ pub(super) fn approval(
         Some(start.run_id),
         event.clone(),
     )?];
-    if start.epoch == 1 {
+    if addr.branch != "main" {
         forward(tx, start.session_id, addr, start.run_id, &event, &mut envs)?;
     }
     Ok(envs)
@@ -184,9 +185,8 @@ pub(in crate::kernel) fn close_approvals(
     session: i64,
     addr: &SessionAddr,
     run: i64,
-    epoch: i64,
 ) -> Result<Vec<Envelope>, KernelError> {
-    if epoch != 1 {
+    if addr.branch == "main" {
         return Ok(Vec::new());
     }
     retire_approvals(tx, session, addr, run, Some(ExecStatus::Unknown))
@@ -303,7 +303,8 @@ pub(in crate::kernel) fn principal(
         "WITH RECURSIVE up(id, depth) AS (
             SELECT ?2, 0
             UNION ALL
-            SELECT p.id, up.depth + 1 FROM up JOIN run c ON c.id = up.id AND c.epoch = 1
+            SELECT p.id, up.depth + 1 FROM up JOIN run c ON c.id = up.id
+              AND c.id = (SELECT MIN(id) FROM run WHERE session_id = c.session_id AND branch_id = c.branch_id)
             JOIN run p ON p.session_id = ?1 AND p.owner = c.owner AND p.id < c.id
               AND p.status IN ('parked', 'fenced')
             JOIN node n ON n.id = p.tail_node_id AND n.kind = 'config'
@@ -440,14 +441,15 @@ impl Child {
     /// A direct move lets active tools finish. The driver wakes approval and
     /// display waits on a fence. Only a parent move cancels the whole subtree.
     async fn watch_head(
-        &self,
+        child_addr: &SessionAddr,
+        child_run: i64,
         kernel: &SessionKernel,
         addr: &SessionAddr,
         parent: &RunStart,
     ) -> Result<(), KernelError> {
-        let mut events = kernel.subscribe(&self.addr, Cursor::After(0))?;
+        let mut events = kernel.subscribe(child_addr, Cursor::After(0))?;
         while let Some(env) = events.next().await {
-            if env.run != Some(self.start.run_id) {
+            if env.run != Some(child_run) {
                 continue;
             }
             if let ServerEvent::RunState { phase, .. } = env.ev
@@ -549,7 +551,7 @@ pub(super) async fn run(
         .get(&start.run_id)
         .cloned()
         .ok_or_else(|| KernelError::Stale("parent driver has stopped".to_owned()))?;
-    let Some((child, envs)) = spawn(kernel, addr, start, child_addr, prompt, cancel)? else {
+    let Some((mut child, envs)) = spawn(kernel, addr, start, child_addr, prompt, cancel)? else {
         return Ok(Some(if *cancel.borrow() {
             End::Cancelled
         } else {
@@ -567,17 +569,18 @@ pub(super) async fn run(
             Some(driver.child_budget()),
         )
         .await?;
+        let child_run = child.start.run_id;
         let mut child_loop = Box::pin(step_loop(
             &kernel,
             &child.addr,
-            &child.start,
+            &mut child.start,
             cancel,
-            principal.child(child.start.run_id),
+            principal.child(child_run),
             &mut child_driver,
         ));
         tokio::select! {
             result = &mut child_loop => result,
-            moved = child.watch_head(&kernel, addr, start) => {
+            moved = Child::watch_head(&child.addr, child_run, &kernel, addr, start) => {
                 let _ = stop.send(true);
                 let result = child_loop.await;
                 moved?;
@@ -613,8 +616,7 @@ impl SessionKernel {
 }
 
 fn usage(conn: &Connection, session: i64, branch: &str, run: i64) -> Result<Usage, KernelError> {
-    // Use the run that wrote each marker, even after the parent resumed or
-    // moved. Only epoch one on a fresh branch belongs to the spawning turn.
+    // Use the original run of each fresh branch, even after its epoch changes.
     let mut stmt = conn.prepare_cached(
         "WITH RECURSIVE family(id, branch, owner) AS (
             SELECT id, branch_id, owner FROM run
@@ -625,8 +627,9 @@ fn usage(conn: &Connection, session: i64, branch: &str, run: i64) -> Result<Usag
               AND json_extract(m.payload_json, '$.run') = p.id
               AND json_extract(m.payload_json, '$.ev.type') = 'node_committed'
               AND json_extract(m.payload_json, '$.ev.node.kind') = 'config'
-            JOIN run c ON c.session_id = ?1 AND c.owner = p.owner AND c.epoch = 1 AND c.id > p.id
+            JOIN run c ON c.session_id = ?1 AND c.owner = p.owner AND c.id > p.id
               AND c.branch_id = json_extract(m.payload_json, '$.ev.node.meta.subtask_branch')
+              AND c.id = (SELECT MIN(id) FROM run WHERE session_id = c.session_id AND branch_id = c.branch_id)
         )
         SELECT payload_json FROM family f JOIN change_log
           ON session_id = ?1 AND json_extract(payload_json, '$.addr.branch') = f.branch

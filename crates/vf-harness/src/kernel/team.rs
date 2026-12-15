@@ -423,7 +423,7 @@ pub(super) struct RoleNotes {
     pub member_identity: Option<String>,
 }
 
-fn sanitize_reminder_tag(raw: &str) -> String {
+pub(super) fn sanitize_reminder_tag(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let (mut out, mut i) = (String::with_capacity(raw.len()), 0);
     while i < bytes.len() {
@@ -473,8 +473,11 @@ pub(super) fn role_notes(conn: &Connection, session: i64) -> Result<RoleNotes, K
                 "Use send with to: \"user\" for every user-facing report or question. ",
                 "For a question, set needs_reply and call wait_for on its message id. ",
                 "Split independent work and start members in parallel with start_member and copy: true. ",
-                "Use member_diff to review a member's changes and merge_check before merging a copy. ",
-                "Review their results, integrate accepted work, and send the final report to the user. ",
+                "Use member_diff to inspect a member's patch and its merge_check status. ",
+                "When the user asked for changes in the workspace, apply each accepted patch with retire_member and apply_first set to true. ",
+                "When the user asked only for analysis or a review, leave the copies in place. ",
+                "Call retire_member without apply_first only to discard work you reject. ",
+                "Send the final report to the user. ",
                 "To wait for a member's report, call wait_for on the message id that start_member returned. ",
                 "Project memory is read-only during team runs, so if the user asks to remember something, tell them to save it in a single-agent chat. ",
                 "Do not send the same task again. ",

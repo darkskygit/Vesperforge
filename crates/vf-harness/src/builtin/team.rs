@@ -321,7 +321,10 @@ impl RetireMember {
                 .to_owned(),
             parameters: json!({
                 "type": "object",
-                "properties": { "member": { "type": "string" }, "apply_first": { "type": "boolean" } },
+                "properties": { "member": { "type": "string" }, "apply_first": {
+                        "type": "boolean",
+                        "description": "Set to true to apply the member's patch before retiring, or false to discard it"
+                } },
                 "required": ["member"],
                 "additionalProperties": false
             }),

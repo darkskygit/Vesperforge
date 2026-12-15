@@ -37,7 +37,7 @@ const PROGRESS_EVENT: &str = "response.vf.progress";
 /// How long a request may wait for its response head before the model snapshot is read, and how
 /// often it is read after that. A backend that answers at once is never asked.
 const LOAD_POLL: Duration = Duration::from_millis(250);
-
+pub(crate) const STREAM_ERROR: &str = "the model stream reported an error";
 
 /// One configured chat endpoint, such as a local `vesperforge-serve` or a remote API.
 pub struct AdapterModel {
@@ -799,7 +799,6 @@ fn net(_: reqwest::Error) -> ModelError {
 /// Reads a bounded error body from a non-2xx model response and extracts a short message.
 async fn read_error_detail(mut response: reqwest::Response) -> Option<String> {
     const MAX_BYTES: usize = 4096;
-    const MAX_CHARS: usize = 160;
     let mut bytes = Vec::new();
     while let Ok(Some(chunk)) = response.chunk().await {
         let remain = MAX_BYTES.saturating_sub(bytes.len());
@@ -823,7 +822,13 @@ async fn read_error_detail(mut response: reqwest::Response) -> Option<String> {
                 .map(ToOwned::to_owned)
         })
         .unwrap_or_else(|| text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_owned());
-    let compact: String = extracted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let detail = sanitize_error_text(&extracted);
+    (detail != STREAM_ERROR).then_some(detail)
+}
+
+fn sanitize_error_text(text: &str) -> String {
+    const MAX_CHARS: usize = 160;
+    let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let lower = compact.to_ascii_lowercase();
     if compact.is_empty()
         || lower.contains("://")
@@ -833,14 +838,14 @@ async fn read_error_detail(mut response: reqwest::Response) -> Option<String> {
         || lower.contains("token=")
         || lower.contains("key=")
     {
-        return None;
+        return STREAM_ERROR.to_owned();
     }
     if compact.chars().count() <= MAX_CHARS {
-        Some(compact)
+        compact
     } else {
         let mut out: String = compact.chars().take(MAX_CHARS - 1).collect();
         out.push('…');
-        Some(out)
+        out
     }
 }
 
@@ -1013,7 +1018,7 @@ impl Collector {
                 | StreamEvent::Done {
                     usage: Some(usage), ..
                 } => merge_usage(&mut self.usage, &usage),
-                StreamEvent::Error { code, .. } => {
+                StreamEvent::Error { code, message } => {
                     let kind = match code.as_deref() {
                         Some("rate_limit" | "rate_limit_exceeded" | "too_many_requests") => {
                             "rate_limit"
@@ -1025,11 +1030,12 @@ impl Collector {
                             | "permission_denied",
                         ) => "auth",
                         Some("unexpected_eof") => "unexpected_eof",
+                        Some("output_parse_error" | "grammar_violation") => "output_parse_error",
                         _ => "model",
                     };
                     return Err(ModelError {
                         kind: kind.to_owned(),
-                        message: "the model stream reported an error".to_owned(),
+                        message: sanitize_error_text(&message),
                     });
                 }
                 StreamEvent::ToolCallDelta { .. } => {
@@ -1335,6 +1341,57 @@ mod tests {
     use super::*;
     use crate::kernel::model::ImagePart;
     use serde_json::json;
+
+    #[test]
+    fn output_parse_stream_errors_keep_only_safe_diagnostics() {
+        for (code, detail, kind, expected) in [
+            ("output_parse_error", "argument\tapply_first\n is invalid", "output_parse_error", "argument apply_first is invalid"),
+            ("grammar_violation", "incomplete tool call", "output_parse_error", "incomplete tool call"),
+            ("unknown_error", "model unavailable", "model", "model unavailable"),
+        ] {
+            let mut parser = IncrementalStreamParser::new(&ChatProtocol::OpenaiResponses);
+            let frame = SseFrame {
+                event: Some("response.failed".to_owned()),
+                data: json!({
+                    "type": "response.failed",
+                    "response": {"error": {"code": code, "message": detail}}
+                })
+                .to_string(),
+            };
+            let events = parser.push_frame(frame).unwrap();
+            let err = Collector::new(ModelTurn::default(), false)
+                .apply(events, &|_| {})
+                .unwrap_err();
+            assert_eq!(err.kind, kind);
+            assert_eq!(err.message, expected);
+        }
+        let long_detail = "界".repeat(200);
+        for detail in [
+            " \t ",
+            "BEARER\tfixture",
+            "https://invalid.example",
+            "API_KEY",
+            "some SECRET",
+            "TOKEN=fixture",
+            "KEY=fixture",
+            &format!("{long_detail} SECRET"),
+        ] {
+            let err = Collector::new(ModelTurn::default(), false)
+                .apply(
+                    vec![StreamEvent::Error {
+                        code: Some("output_parse_error".into()),
+                        message: detail.into(),
+                    }],
+                    &|_| {},
+                )
+                .unwrap_err();
+            assert_eq!(err.kind, "output_parse_error");
+            assert_eq!(err.message, STREAM_ERROR);
+        }
+        let truncated = sanitize_error_text(&long_detail);
+        assert_eq!(truncated.chars().count(), 160);
+        assert!(truncated.ends_with('…'));
+    }
 
     #[tokio::test]
     async fn model_windows_ignore_unlisted_or_missing() {

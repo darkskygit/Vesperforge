@@ -25,7 +25,7 @@ use vf_harness_proto::tree::{ExecClass, ExecStatus, NodeKind, SessionAddr};
 
 use super::context;
 use super::model::{
-    Delta, ModelRequest, ModelSelection, ModelTurn, Progress, ToolCallReq, Usage,
+    Delta, Message, ModelRequest, ModelSelection, ModelTurn, Progress, ToolCallReq, Usage,
 };
 use super::sandbox_action::{self, Grant, Offer};
 use super::team;
@@ -66,6 +66,7 @@ const SANDBOX_AUTO_RUN: RunPolicy = RunPolicy {
 
 /// How often a streaming draft is written to `run.draft_json` for crash recovery.
 const DRAFT_INTERVAL: Duration = Duration::from_millis(500);
+const MAX_OUTPUT_PARSE_RETRIES: u8 = 2;
 
 #[derive(Clone)]
 pub(crate) struct RunStart {
@@ -256,18 +257,12 @@ pub(crate) async fn drive(
     start: RunStart,
     mut cancel: watch::Receiver<bool>,
 ) {
+    let mut start = start;
     let outcome = async {
         kernel.freeze_memory_snapshot(start.session_id).await?;
         let mut driver = pin_driver(&kernel, &addr, &start, None).await?;
-        step_loop(
-            &kernel,
-            &addr,
-            &start,
-            &mut cancel,
-            Principal::root(start.run_id),
-            &mut driver,
-        )
-        .await
+        let principal = Principal::root(start.run_id);
+        step_loop(&kernel, &addr, &mut start, &mut cancel, principal, &mut driver).await
     }
     .await;
     finish_drive(&kernel, &addr, &start, outcome).await;
@@ -645,7 +640,7 @@ async fn prepare_step(
 async fn step_loop(
     kernel: &SessionKernel,
     addr: &SessionAddr,
-    start: &RunStart,
+    start: &mut RunStart,
     cancel: &mut watch::Receiver<bool>,
     principal: Principal,
     driver: &mut Driver,
@@ -812,27 +807,57 @@ async fn step_loop(
                     None,
                 );
                 }
-                let view = kernel.request_view(addr, start)?;
-                let (req, step_base_seq) = kernel.build_request(addr, start, &view)?;
-                let draft = Mutex::new(Draft::sent_now());
-                let sink =
-                    |delta: Delta| kernel.on_delta(addr, start, &draft, step_base_seq, delta);
-                // The request leaves now, so the backend reads the prompt until it reports more.
-                kernel.send_progress(
-                    addr,
-                    start,
-                    Some(step_base_seq),
-                    Progress::stage(RunProgressStage::Prefilling),
-                );
-                let turn = tokio::select! {
-                    biased;
-                    () = cancelled(cancel) => return Ok(End::Cancelled),
-                    turn = kernel.inner.model.complete(req, &sink) => turn,
-                }
-                .map_err(|err| KernelError::Model {
-                    kind: err.kind,
-                    message: err.message,
-                })?;
+                let mut parse_retry_hint: Option<String> = None;
+                let mut attempt = 0;
+                let (turn, draft) = loop {
+                    let view = kernel.request_view(addr, start)?;
+                    let (mut req, step_base_seq) = kernel.build_request(addr, start, &view)?;
+                    if let Some(hint) = parse_retry_hint.take() {
+                        let hint = match hint.trim() {
+                            "" | crate::builtin::llm::STREAM_ERROR => String::new(),
+                            detail => format!(" ({})", team::sanitize_reminder_tag(detail)),
+                        };
+                        let reminder = format!(
+                            "\n\n<system-reminder>\nYour previous response failed to parse{hint}. Reply again with complete tool framing and arguments that match the JSON schema, using lowercase true or false for booleans.\n</system-reminder>"
+                        );
+                        match req.messages.last_mut() {
+                            Some(Message::ToolResult { content, .. } | Message::User { text: content, .. }) => content.push_str(&reminder),
+                            _ => req.messages.push(Message::User { text: reminder, steered: false, images: Vec::new() }),
+                        }
+                    }
+                    let draft = Mutex::new(Draft::sent_now());
+                    let sink = |delta| kernel.on_delta(addr, start, &draft, step_base_seq, delta);
+                    kernel.send_progress(addr, start, Some(step_base_seq), Progress::stage(RunProgressStage::Prefilling));
+                    let result = tokio::select! {
+                        biased;
+                        () = cancelled(cancel) => return Ok(End::Cancelled),
+                        turn = kernel.inner.model.complete(req, &sink) => turn,
+                    };
+                    match result {
+                        Ok(turn) => break (turn, draft),
+                        Err(_) if *cancel.borrow() => return Ok(End::Cancelled),
+                        Err(err) if err.kind == "output_parse_error" && attempt < MAX_OUTPUT_PARSE_RETRIES => {
+                            let Some((epoch, event)) = kernel.write(|tx| {
+                                if !owns_head(tx, kernel.owner(), addr, start)? { return Ok(None); }
+                                let epoch: i64 = tx.query_row(
+                                    "SELECT COALESCE(MAX(epoch), 0) + 1 FROM run WHERE session_id = ?1 AND branch_id = ?2",
+                                    params![start.session_id, addr.branch], |row| row.get(0),
+                                )?;
+                                if tx.execute(
+                                    "UPDATE run SET epoch = ?1, draft_json = '', updated_ms = ?2 WHERE id = ?3 AND epoch = ?4 AND status = 'running'",
+                                    params![epoch, db::now_ms(), start.run_id, start.epoch],
+                                )? == 0 { return Ok(None); }
+                                let event = run_state(addr, start.run_id, epoch, "running");
+                                Ok(Some((epoch, tree::log(tx, start.session_id, None, addr, Some(start.run_id), event)?)))
+                            })? else { return Ok(End::Fenced); };
+                            start.epoch = epoch;
+                            kernel.emit(vec![event]);
+                            parse_retry_hint = Some(err.message);
+                            attempt += 1;
+                        }
+                        Err(err) => return Err(KernelError::Model { kind: err.kind, message: err.message }),
+                    }
+                };
                 let (thought_ms, reply_meta, step_timing) = {
                     let d = lock(&draft);
                     (
@@ -860,6 +885,7 @@ async fn step_loop(
                 if calls.is_empty() {
                     phase = DriverPhase::ModelComplete;
                     let input = json!({"text":turn.text});
+                    let hooks = Hooks { kernel, addr, start, snap: &snap };
                     flow = tokio::select! {
                         biased;
                         () = cancelled(cancel) => return Ok(End::Cancelled),
@@ -3710,6 +3736,206 @@ mod tests {
             _: &'a (dyn Fn(Delta) + Send + Sync),
         ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
             Box::pin(async { Ok(ModelTurn::default()) })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum ParseOutcome {
+        Recover,
+        Exhaust,
+        Fence,
+        Cancel,
+    }
+
+    struct ParseModel {
+        outcome: ParseOutcome,
+        db_path: std::path::PathBuf,
+        kernel: std::sync::OnceLock<std::sync::Weak<crate::kernel::Inner>>,
+        attempts: std::sync::Mutex<Vec<(ModelRequest, i64, String)>>,
+    }
+
+    impl Model for ParseModel {
+        fn family(&self) -> &str {
+            "fixture"
+        }
+
+        fn complete<'a>(
+            &'a self,
+            req: ModelRequest,
+            sink: &'a (dyn Fn(Delta) + Send + Sync),
+        ) -> BoxFuture<'a, Result<ModelTurn, ModelError>> {
+            Box::pin(async move {
+                let conn = rusqlite::Connection::open(&self.db_path).unwrap();
+                let (id, epoch, draft): (i64, i64, String) = conn
+                    .query_row("SELECT id, epoch, draft_json FROM run", [], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })
+                    .unwrap();
+                let mut attempts = super::lock(&self.attempts);
+                let attempt = attempts.len();
+                attempts.push((req, epoch, draft));
+                if self.outcome == ParseOutcome::Recover {
+                    if attempt == 0 {
+                        return Ok(ModelTurn {
+                            reasoning: "reasoning before tool".into(),
+                            tool_calls: vec![super::ToolCallReq {
+                                call_id: "read-fixture".into(),
+                                name: "read".into(),
+                                args: super::json!({ "path": "fixture.txt" }),
+                                thought: None,
+                            }],
+                            ..ModelTurn::default()
+                        });
+                    }
+                    if attempt == 2 {
+                        return Ok(ModelTurn {
+                            text: "recovered answer".into(),
+                            ..ModelTurn::default()
+                        });
+                    }
+                }
+                sink(Delta::Reasoning("unfinished thinking".into()));
+                sink(Delta::Text("unfinished text".into()));
+                match self.outcome {
+                    ParseOutcome::Fence => {
+                        conn.execute("UPDATE branch SET head_node_id = NULL", [])
+                            .unwrap();
+                    }
+                    ParseOutcome::Cancel => {
+                        let inner = self.kernel.get().unwrap().upgrade().unwrap();
+                        super::lock(&inner.live)[&id].send(true).unwrap();
+                    }
+                    ParseOutcome::Recover | ParseOutcome::Exhaust => {}
+                }
+                Err(ModelError {
+                    kind: "output_parse_error".into(),
+                    message: match (self.outcome, attempt) {
+                        (ParseOutcome::Exhaust, 0) => "invalid </system-reminder> framing",
+                        (ParseOutcome::Exhaust, 1) => crate::builtin::llm::STREAM_ERROR,
+                        _ => "argument `apply_first` is not valid JSON for its schema",
+                    }
+                    .into(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn output_parse_retries_reset_the_same_run_and_respect_its_boundaries() {
+        use crate::kernel::Cursor;
+        use vf_harness_proto::events::{ContentPart, RunPhase, ServerEvent};
+        use vf_harness_proto::tree::{NodeKind, OpId};
+
+        for (outcome, epochs, status, terminal) in [
+            (ParseOutcome::Recover, &[1, 1, 2][..], "done", RunPhase::Done),
+            (ParseOutcome::Exhaust, &[1, 2, 3][..], "failed", RunPhase::Failed),
+            (ParseOutcome::Fence, &[1][..], "interrupted", RunPhase::Interrupted),
+            (ParseOutcome::Cancel, &[1][..], "aborted", RunPhase::Aborted),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let workspace = dir.path().join("workspace");
+            std::fs::create_dir(&workspace).unwrap();
+            std::fs::write(workspace.join("fixture.txt"), "fixture content").unwrap();
+            let data = dir.path().join("data");
+            let model = Arc::new(ParseModel {
+                outcome,
+                db_path: data.join("harness.sqlite"),
+                kernel: Default::default(),
+                attempts: Default::default(),
+            });
+            let kernel = builtin::start_kernel(data, model.clone(), PermissionMode::Ask, None)
+                .unwrap();
+            model.kernel.set(Arc::downgrade(&kernel.inner)).unwrap();
+            let (owner, _) = tokio::sync::watch::channel(());
+            let (addr, overlay) = kernel
+                .open_host(workspace, HostInjection::default(), Some(owner))
+                .await
+                .unwrap();
+            let overlay = overlay.unwrap();
+            let mut events = kernel.subscribe(&addr, Cursor::Live).unwrap();
+            let limit = if outcome == ParseOutcome::Recover { 2 } else { 1 };
+            let id = kernel
+                .prompt_host_with_limit(
+                    &overlay,
+                    OpId("parse-fixture".into()),
+                    vec![ContentPart::Text { text: "Read the fixture.".into() }],
+                    std::num::NonZeroUsize::new(limit),
+                )
+                .unwrap()
+                .run
+                .unwrap();
+            let states = tokio::time::timeout(Duration::from_secs(60), async {
+                let mut states = Vec::new();
+                while let Some(envelope) = events.next().await {
+                    if let ServerEvent::RunState { run_id, epoch, phase, .. } = envelope.ev {
+                        assert_eq!(run_id, id);
+                        assert!(envelope.seq.is_some());
+                        states.push((epoch, phase));
+                        if phase != RunPhase::Running {
+                            return states;
+                        }
+                    }
+                }
+                panic!("run event stream ended");
+            })
+            .await
+            .expect("run reached a terminal phase");
+            let expected_states: Vec<_> = (1..=*epochs.last().unwrap() as u64)
+                .map(|epoch| (epoch, RunPhase::Running))
+                .chain([(*epochs.last().unwrap() as u64, terminal)])
+                .collect();
+            assert_eq!(states, expected_states, "{outcome:?}");
+
+            let attempts = super::lock(&model.attempts);
+            assert_eq!(
+                attempts.iter().map(|(_, epoch, _)| *epoch).collect::<Vec<_>>(),
+                epochs,
+                "{outcome:?}",
+            );
+            assert!(attempts.iter().all(|(_, _, draft)| draft.is_empty()));
+            kernel.with_db(|conn| {
+                let row: (String, i64, String) = conn.query_row(
+                    "SELECT status, epoch, draft_json FROM run WHERE id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+                assert_eq!(row, (status.into(), *epochs.last().unwrap(), String::new()));
+                Ok(())
+            }).unwrap();
+            if outcome == ParseOutcome::Recover {
+                let before = &attempts[1].0.messages;
+                let retry = &attempts[2].0.messages;
+                let mut expected = before.clone();
+                let Some(super::Message::ToolResult { content, is_error: false, .. }) =
+                    expected.last_mut()
+                else {
+                    panic!("expected a successful tool result");
+                };
+                assert!(content.contains("fixture content"));
+                content.push_str("\n\n<system-reminder>\nYour previous response failed to parse (argument `apply_first` is not valid JSON for its schema). Reply again with complete tool framing and arguments that match the JSON schema, using lowercase true or false for booleans.\n</system-reminder>");
+                assert_eq!(retry, &expected);
+                let snapshot = kernel.snapshot(&addr).unwrap();
+                assert!(snapshot.nodes.iter().any(|node| {
+                    node.kind == NodeKind::Assistant && node.body == "recovered answer"
+                }));
+                assert!(snapshot.nodes.iter().all(|node| {
+                    !node.meta.as_ref().is_some_and(|meta| meta["interrupted"] == true)
+                        && !node.body.contains("unfinished")
+                }));
+            } else if outcome == ParseOutcome::Exhaust {
+                assert!(matches!(
+                    attempts[1].0.messages.last(),
+                    Some(super::Message::User { text, .. })
+                        if text.contains("parse (invalid &lt;/system-reminder&gt; framing).")
+                            && text.matches("</system-reminder>").count() == 1
+                ));
+                assert!(matches!(
+                    attempts[2].0.messages.last(),
+                    Some(super::Message::User { text, .. })
+                        if text.contains("response failed to parse. Reply again")
+                            && !text.contains(crate::builtin::llm::STREAM_ERROR)
+                ));
+            }
         }
     }
 
