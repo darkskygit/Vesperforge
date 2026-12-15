@@ -1,9 +1,11 @@
 //! Local forwarding to the kernel owned by serve.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, ErrorKind};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::io::{self, ErrorKind, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -14,6 +16,7 @@ use tokio::io::{
 };
 use tokio::net::{UnixListener, UnixStream};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::kernel::{
     SessionKernel,
@@ -24,6 +27,7 @@ use crate::kernel::{
 use super::{acp, cli};
 
 const SOCKET: &str = "daemon.sock";
+const SOCKET_POINTER: &str = "daemon.sock.path";
 const HELLO_LIMIT: usize = 512 * 1024;
 const FRAME_LIMIT: usize = 32 * 1024 * 1024;
 
@@ -113,6 +117,8 @@ enum RunFrame {
 pub struct Daemon {
     listener: UnixListener,
     path: PathBuf,
+    pointer: Option<PathBuf>,
+    _fallback_dir: Option<SocketDir>,
     _lock: FileLock,
 }
 
@@ -126,9 +132,26 @@ impl Daemon {
             )
         })?;
         let path = locks.join(SOCKET);
+        let pointer = locks.join(SOCKET_POINTER);
         unlink(&path)?;
-        // The directory keeps the socket private while bind and chmod are in progress.
         let staging = locks.join(".d");
+        let temp = staging.join(format!("s.{}", std::process::id()));
+        if !fits_sun_path(&path) || !fits_sun_path(&temp) {
+            let dir = SocketDir::create()?;
+            let path = dir.0.join("d.sock");
+            let listener = bind_private(&dir.0.join("s.tmp"), &path)?;
+            publish_socket_pointer(&locks, &pointer, &path)?;
+            return Ok(Self {
+                listener,
+                path,
+                pointer: Some(pointer),
+                _fallback_dir: Some(dir),
+                _lock: lock,
+            });
+        }
+
+        unlink(&pointer)?;
+        // The directory keeps the socket private while bind and chmod are in progress.
         match fs::DirBuilder::new().mode(0o700).create(&staging) {
             Ok(()) => (),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {
@@ -137,19 +160,15 @@ impl Daemon {
             }
             Err(err) => return Err(err),
         }
-        let temp = staging.join(format!("{SOCKET}.{}.tmp", std::process::id()));
-        let bound = (|| {
-            let listener = UnixListener::bind(&temp)?;
-            fs::set_permissions(&temp, fs::Permissions::from_mode(0o600))?;
-            fs::rename(&temp, &path)?;
-            Ok(Self {
-                listener,
-                path,
-                _lock: lock,
-            })
-        })();
+        let bound = bind_private(&temp, &path);
         let _ = fs::remove_dir_all(staging);
-        bound
+        Ok(Self {
+            listener: bound?,
+            path,
+            pointer: None,
+            _fallback_dir: None,
+            _lock: lock,
+        })
     }
 
     pub async fn accept(
@@ -189,10 +208,70 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
+        if let Some(pointer) = &self.pointer
+            && let Err(err) = unlink(pointer)
+        {
+            eprintln!("vesperforge-harness serve: remove daemon socket pointer: {err}");
+        }
         if let Err(err) = unlink(&self.path) {
             eprintln!("vesperforge-harness serve: remove daemon socket: {err}");
         }
     }
+}
+
+struct SocketDir(PathBuf);
+
+impl SocketDir {
+    fn create() -> io::Result<Self> {
+        let path = Path::new("/tmp").join(format!("vf-d-{}", Uuid::new_v4().simple()));
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        let dir = Self(path);
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700))?;
+        Ok(dir)
+    }
+}
+
+impl Drop for SocketDir {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_dir_all(&self.0) {
+            eprintln!("vesperforge-harness serve: remove private socket directory: {err}");
+        }
+    }
+}
+
+fn publish_socket_pointer(locks: &Path, pointer: &Path, target: &Path) -> io::Result<()> {
+    let temp = locks.join(format!(".socket-path-{}", Uuid::new_v4().simple()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)?;
+    let result = (|| {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(target.as_os_str().as_bytes())?;
+        fs::rename(&temp, pointer)
+    })();
+    if result.is_err() {
+        let _ = unlink(&temp);
+    }
+    result
+}
+
+fn sun_path_limit() -> usize {
+    // A zeroed sockaddr_un is valid. Leave a byte for the path terminator.
+    let address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    address.sun_path.len() - 1
+}
+
+fn fits_sun_path(path: &Path) -> bool {
+    path.as_os_str().as_encoded_bytes().len() <= sun_path_limit()
+}
+
+fn bind_private(temp: &Path, path: &Path) -> io::Result<UnixListener> {
+    let listener = UnixListener::bind(temp)?;
+    fs::set_permissions(temp, fs::Permissions::from_mode(0o600))?;
+    fs::rename(temp, path)?;
+    Ok(listener)
 }
 
 fn unlink(path: &Path) -> io::Result<()> {
@@ -337,22 +416,65 @@ impl<W: AsyncWrite + Unpin> cli::RunOutput for FrameOutput<'_, W> {
     }
 }
 
-pub async fn connect(
-    data_dir: &Path,
-    explicit: InstanceOptions,
-    mode: Mode,
-) -> io::Result<Option<BufReader<UnixStream>>> {
-    let mut stream = match UnixStream::connect(data_dir.join("locks").join(SOCKET)).await {
-        Ok(stream) => stream,
+async fn connect_socket(data_dir: &Path) -> io::Result<Option<UnixStream>> {
+    let locks = data_dir.join("locks");
+    let native = locks.join(SOCKET);
+    if fits_sun_path(&native) {
+        match UnixStream::connect(&native).await {
+            Ok(stream) => return Ok(Some(stream)),
+            Err(err) if err.kind() == ErrorKind::ConnectionRefused => return Ok(None),
+            Err(err) if err.kind() == ErrorKind::NotFound => (),
+            Err(err) => return Err(err),
+        }
+    }
+
+    let bytes = match fs::read(locks.join(SOCKET_POINTER)) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let target = Path::new(OsStr::from_bytes(&bytes));
+    let invalid_pointer =
+        || io::Error::new(ErrorKind::PermissionDenied, "invalid daemon socket pointer");
+    if !target.is_absolute() || !fits_sun_path(target) || bytes.contains(&0) {
+        return Err(invalid_pointer());
+    }
+    let parent = target.parent().ok_or_else(invalid_pointer)?;
+    let metadata = match fs::symlink_metadata(parent) {
+        Ok(metadata) => metadata,
+        // The daemon may have removed its private directory after we read the pointer.
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if metadata.is_symlink()
+        || !metadata.is_dir()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o777 != 0o700
+    {
+        return Err(invalid_pointer());
+    }
+
+    match UnixStream::connect(target).await {
+        Ok(stream) => Ok(Some(stream)),
         Err(err)
             if matches!(
                 err.kind(),
                 ErrorKind::NotFound | ErrorKind::ConnectionRefused
             ) =>
         {
-            return Ok(None);
+            Ok(None)
         }
-        Err(err) => return Err(err),
+        Err(err) => Err(err),
+    }
+}
+
+pub async fn connect(
+    data_dir: &Path,
+    explicit: InstanceOptions,
+    mode: Mode,
+) -> io::Result<Option<BufReader<UnixStream>>> {
+    let Some(mut stream) = connect_socket(data_dir).await? else {
+        return Ok(None);
     };
     check_peer(&stream, unsafe { libc::geteuid() })?;
     let caller_env = std::env::vars_os()
@@ -501,6 +623,54 @@ pub async fn bridge_acp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn long_data_dir_without_daemon_connects_as_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("x".repeat(121));
+        fs::create_dir(&data_dir).unwrap();
+        assert!(
+            connect(&data_dir, InstanceOptions::default(), Mode::Acp)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn long_data_dir_binds_forwards_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("x".repeat(121));
+        let locks = data_dir.join("locks");
+        fs::create_dir_all(&locks).unwrap();
+        let daemon = Daemon::bind(&data_dir).unwrap();
+        let pointer = locks.join(SOCKET_POINTER);
+        assert_eq!(
+            fs::read(&pointer).unwrap(),
+            daemon.path.as_os_str().as_bytes()
+        );
+        assert_eq!(fs::metadata(&pointer).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&daemon.path).unwrap().mode() & 0o777, 0o600);
+        assert!(!locks.join(SOCKET).exists());
+        let private_dir = daemon.path.parent().unwrap().to_owned();
+        let handshake = async {
+            let (stream, _) = daemon.listener.accept().await?;
+            check_peer(&stream, unsafe { libc::geteuid() })?;
+            let mut stream = BufReader::new(stream);
+            let hello: DaemonHello = read(&mut stream, HELLO_LIMIT).await?;
+            assert_eq!(hello.write_lock_protocol, WRITE_LOCK_PROTOCOL);
+            send(stream.get_mut(), &HandshakeAck::Accepted).await
+        };
+        let client = async {
+            let stream = connect(&data_dir, InstanceOptions::default(), Mode::Acp).await?;
+            assert!(stream.is_some());
+            Ok(())
+        };
+        tokio::try_join!(client, handshake).unwrap();
+        drop(daemon);
+        assert!(!pointer.exists());
+        assert!(!private_dir.exists());
+    }
 
     #[tokio::test]
     async fn socket_credentials_reject_a_different_uid() {
